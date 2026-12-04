@@ -309,13 +309,8 @@ static HEAD: [Entry<'static>; 1] = [Entry::new(
     literal!(Value::try_bytes(b"application/json")),
 )];
 
-impl<T> status::Source for Response<T> {
-    type Value = ();
-
-    #[inline]
-    fn code((): ()) -> Code {
-        Code::OK
-    }
+impl<T> status::Constant for Response<T> {
+    const CODE: Code = Code::OK;
 }
 
 impl<T> Body<T> {

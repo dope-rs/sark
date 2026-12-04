@@ -13,7 +13,7 @@ use common::{
     server::peer::{Endpoint as _, Receive as _, Response as _},
 };
 use dope_test::harness::server::Pair;
-use sark_h2::conn;
+use sark_http::preface::CLIENT_PREFACE;
 
 #[test]
 fn selects_protocol_owners() {
@@ -55,7 +55,7 @@ fn selects_protocol_owners() {
                         .expect("WebSocket while H2 bank is full"), WEBSOCKET_REPLY);
                     let mut rejected = Peer::try_open(address, Duration::from_secs(3))
                         .expect("second H2");
-                    rejected.write_all(conn::CLIENT_PREFACE).expect("second preface");
+                    rejected.write_all(CLIENT_PREFACE).expect("second preface");
                     assert_eq!(rejected.read(&mut [0]).expect("late build closes"), 0);
                     let mut pending = Peer::try_open(address, Duration::from_secs(3))
                         .expect("unselected connection");

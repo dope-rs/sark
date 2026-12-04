@@ -28,11 +28,6 @@ pub const LONG: &[u8; 8] = b"X-Long: ";
 pub const CR_NAME: &[u8; 15] = b"x\rtoken: ok\r\n\r\n";
 pub const FOLD_NAME: &[u8; 15] = b"x-token\x1a ok\r\n\r\n";
 pub const MIXED_NAME: &[u8; 15] = b"X-ToKeN: ok\r\n\r\n";
-pub const UNORDERED: &[u8; 28] = b"/?limit=7&flag=true&count=41";
-pub const ORDERED: &[u8; 18] = b"/?count=41&limit=7";
-pub const QUERY_PREFIX: &[u8; 20] = b"countdown=41&limit=7";
-pub const QUERY: &[u8; 8] = b"count=41";
-pub const BAD_QUERY: &[u8; 23] = b"/path?count=41&flag=bad";
 
 pub trait Headers {
     fn padded(&self, length: usize) -> Vec<u8>;

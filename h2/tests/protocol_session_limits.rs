@@ -46,16 +46,18 @@ fn reuses_resource_capacity() {
         .expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_headers(Boundary::End, frame::Block::End)
                 .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    while conn.ingress().poll_event().is_some() {}
+    Session::new(&mut conn).try_drain().expect("drain input");
     conn.transfer().drain(usize::MAX);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(3, &block)
                 .try_headers(Boundary::End, frame::Block::End)
@@ -82,7 +84,8 @@ fn reuses_resource_capacity() {
         .expect("protocol scenario precondition");
     assert_eq!(conn.status().streams().active_len(), 0);
     conn.transfer().drain(usize::MAX);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(5, &block)
                 .try_headers(Boundary::End, frame::Block::End)
@@ -109,14 +112,15 @@ fn reuses_peer_limit() {
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Controls::new(Ack::Required)
                 .try_settings(&[(SettingId::MaxConcurrentStreams as u16, 1)])
                 .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    while conn.ingress().poll_event().is_some() {}
+    Session::new(&mut conn).try_drain().expect("drain input");
 
     let request = [field::literal!(entry(b":method", b"GET"))];
     assert!(
@@ -138,14 +142,15 @@ fn reuses_peer_limit() {
     let response = Fields::new(&[Entry::new(b":status", b"200")])
         .try_encode()
         .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &response)
                 .try_headers(Boundary::End, frame::Block::End)
                 .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    while conn.ingress().poll_event().is_some() {}
+    Session::new(&mut conn).try_drain().expect("drain input");
     assert!(
         (conn
             .streams()
@@ -170,7 +175,8 @@ fn zero_limit_keeps_slots() {
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(
                 1,
@@ -197,7 +203,8 @@ fn goaway_tracks_peer_id() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_headers(Boundary::End, frame::Block::End)
@@ -205,10 +212,14 @@ fn goaway_tracks_peer_id() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(3, &block)
                 .try_headers(Boundary::End, frame::Block::End)
@@ -216,10 +227,14 @@ fn goaway_tracks_peer_id() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(5, &block)
                 .try_headers(Boundary::End, frame::Block::End)
@@ -227,7 +242,10 @@ fn goaway_tracks_peer_id() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
 
@@ -261,7 +279,8 @@ fn window_update_expands() {
         .map(|(_, value)| value.send_window())
         .expect("protocol scenario precondition")
         .value();
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Control::new(id.into_u32())
                 .try_window(1000)
@@ -283,7 +302,8 @@ fn server_rejects_push() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_headers(Boundary::More, frame::Block::End)
@@ -291,7 +311,10 @@ fn server_rejects_push() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
 
@@ -313,7 +336,8 @@ fn reset_emits_and_evicts() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_headers(Boundary::More, frame::Block::End)
@@ -321,7 +345,10 @@ fn reset_emits_and_evicts() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
     conn.transfer().drain(usize::MAX);

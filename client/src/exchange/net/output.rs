@@ -2,7 +2,7 @@ use dope::{
     core::driver::{self, route::Identity},
     manifold::client::close,
 };
-use dope_fiber::reply::usage;
+use dope_fiber::reply::{self, usage};
 
 use crate::{
     capacity,
@@ -40,11 +40,9 @@ pub(crate) fn publish<'s, 'd, ID: Identity, P, const N: usize>(
             owner.pool.seal(driver.region_token(), current);
         }
         let outcome = net::Outcome::from_result(event);
-        let Err(rejected) = owner
-            .pool
-            .lane(current.position())
-            .select(driver.region_token())
-            .try_push(outcome)
+        let Err(rejected) =
+            reply::raw::Push::new(owner.pool.lane(current.position()), driver.region_token())
+                .try_push(outcome)
         else {
             continue;
         };

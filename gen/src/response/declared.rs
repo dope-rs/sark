@@ -56,7 +56,14 @@ pub(crate) fn build(
     st.attrs
         .retain(|attr| !attr.path().is_ident("header") && !attr.path().is_ident("header_static"));
     let name = &st.ident;
-    let fields = super::headers::group(paths, name, &fixed, &Generics::new(st.generics.clone()));
+    let fields = super::headers::declaration(
+        paths,
+        name,
+        &fixed,
+        &Generics::new(st.generics.clone()),
+        quote::quote!(),
+        quote::quote!(#name),
+    );
     let ns_http = &paths.http;
     let output = syn::parse2(quote::quote!(#ns_http::payload::response::declared::Reply<#name>))?;
     let metadata = configs::build(
@@ -72,9 +79,9 @@ pub(crate) fn build(
     Ok(quote::quote! {
         #st
 
+        #fields
         impl #ns_http::payload::response::declared::Spec for #name {
             const STATUS: #ns_http::payload::response::status::Code = #status;
-            const FIELDS: #ns_http::payload::response::headers::Group<'static> = #fields;
             const BODY: &'static [::core::primitive::u8] = #body;
             const HEAD: #ns_http::payload::response::declared::Head<#output> =
                 #ns_http::payload::response::declared::Head::<#output>::new::<{

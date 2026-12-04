@@ -362,7 +362,7 @@ pub(crate) fn duplex_echo(request: DuplexReq, state: &State) -> DuplexEcho {
 sark_fiber::define_task_route! {
     #[grpc]
     pub H2TaskApp: State => {
-        POST "/decimal" => request(query) crate::common::route::body::decimal::sum,
+        POST "/decimal" => request(query) crate::common::route::baseline::sum,
         POST "/nested" => async(capacity = 8, body = json) nested,
         POST "/segmented" => segmented,
         POST "/large" => async(capacity = 8, body = json) large,
@@ -374,7 +374,7 @@ sark_fiber::define_task_route! {
         POST "/blocked" => async(capacity = 2, body = discarded) blocked,
         POST "/parked" => async(capacity = 8, body = discarded) repark,
         POST "/users/:user_id/teams/:team_id/retained-header" => request(path, header, query) async(capacity = 8, body = discarded) retained_header,
-        GET "/pipeline" => crate::common::route::body::Full,
+        GET "/pipeline" => crate::common::route::baseline::Full,
         POST "/tree0" => async(capacity = 1, body = discarded) quick,
         POST "/tree1" => async(capacity = 1, body = discarded) quick,
         POST "/tree2" => async(capacity = 1, body = discarded) quick,

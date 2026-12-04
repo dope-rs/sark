@@ -1,3 +1,5 @@
+use crate::h1::chunk::Axis;
+
 #[derive(Clone, Copy)]
 pub struct Limit {
     pub(super) body_bytes: usize,
@@ -6,6 +8,7 @@ pub struct Limit {
 
 #[derive(Clone, Copy)]
 pub(in crate::h1) struct Framing {
+    pub(super) body_axis: Axis,
     pub(super) wire_bytes: usize,
     pub(super) line_bytes: usize,
     pub(in crate::h1) trailer_bytes: usize,
@@ -14,6 +17,7 @@ pub(in crate::h1) struct Framing {
 
 impl Framing {
     pub(in crate::h1) const DEFAULT: Self = Self {
+        body_axis: Axis::Body,
         wire_bytes: usize::MAX,
         line_bytes: 1024,
         trailer_bytes: 16 * 1024,
@@ -22,6 +26,14 @@ impl Framing {
 }
 
 impl Limit {
+    pub const NO_CONTENT: Self = Self {
+        body_bytes: 0,
+        framing: Framing {
+            body_axis: Axis::ForbiddenContent,
+            ..Framing::DEFAULT
+        },
+    };
+
     pub const fn with_body(body: usize) -> Self {
         Self {
             body_bytes: body,
@@ -39,6 +51,7 @@ impl Limit {
         Self {
             body_bytes: body,
             framing: Framing {
+                body_axis: Axis::Body,
                 wire_bytes: wire,
                 line_bytes: line,
                 trailer_bytes: trailers,

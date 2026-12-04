@@ -1,4 +1,4 @@
-use crate::common::route::body::{self, Full};
+use crate::common::route::baseline::{self, Full};
 use sark_http::payload::{fixed, response::status};
 
 #[sark_fiber::response(raw)]
@@ -10,10 +10,10 @@ pub struct PingReply<'d> {
 
 const OK: PingReply<'static> = PingReply {
     status: status::Code::OK,
-    body: fixed::Body::new(&body::OK),
+    body: fixed::Body::new(&baseline::OK),
 };
 
-#[sark_fiber::static_response(status::Code::OK, &body::OK)]
+#[sark_fiber::static_response(status::Code::OK, &baseline::OK)]
 #[header("content-type", "text/plain")]
 #[skip(date, server)]
 pub struct Lean;

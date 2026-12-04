@@ -1,10 +1,11 @@
 use std::{marker, num};
 
 use o3::buffer::{bytes::window::reserve, storage::inline};
+use sark_http::preface::CLIENT_PREFACE;
 
 use crate::{
     Endpoint,
-    conn::{self, config},
+    conn::config,
     flow, frame,
 };
 
@@ -128,7 +129,7 @@ impl<R: crate::Role> Initial<R> {
         frame::HEADER_LEN
             + settings.len()
             + match crate::Endpoint::of::<R>() {
-                Endpoint::Client => conn::CLIENT_PREFACE.len(),
+                Endpoint::Client => CLIENT_PREFACE.len(),
                 Endpoint::Server => 0,
             }
             + if target.increment().is_some() {

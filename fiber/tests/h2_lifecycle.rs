@@ -21,6 +21,7 @@ use sark_h2::{
     conn::config,
     frame::{controls::RstStream, numbers::ErrorCode, payload::Payload},
 };
+use sark_http::field::{self, Entry, Pseudo, Value};
 
 #[test]
 fn records_exchange_life() {
@@ -174,34 +175,39 @@ fn close_pending_in_order() {
                     peer.try_send(stream, b"first-", Boundary::More)
                         .expect("H2 peer send");
                 }
-                let fence = peer
+                let mut fields = Request::new(b"/pipeline")
+                    .try_headers()
+                    .expect("GET headers");
+                fields[0] =
+                    Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET")));
+                let direct = peer
                     .client
                     .streams()
                     .headers()
-                    .request(
-                        Request::new(b"/quick")
-                            .try_headers()
-                            .expect("application fence"),
-                        Boundary::End,
-                    )
+                    .request(fields, Boundary::End)
+                    .expect("synchronous request");
+                let fence = Request::new(b"/quick")
+                    .try_start(peer.client, Boundary::End)
                     .expect("fence stream");
                 peer.try_flush().expect("H2 peer flush");
-                let (_, reply) = peer.try_response(fence).expect("H2 peer response");
-                assert_eq!(reply, b"quick");
+                let (_, bodies) = peer
+                    .try_statuses(&[direct, fence], b"200")
+                    .expect("H2 replies");
+                assert_eq!(bodies[0], b"ok");
+                assert_eq!(bodies[1], b"quick");
             },
             |result| result.expect("H2 server"),
         )
         .expect("observed H2 runtime");
 
-    let opened = facts
+    let mut opened = facts
         .iter()
-        .filter_map(|&(kind, stream)| (kind == "exchange-opened").then_some(stream))
-        .take(3)
-        .collect::<Vec<_>>();
-    assert_eq!(opened.len(), 3);
+        .enumerate()
+        .filter_map(|(at, &(kind, stream))| (kind == "exchange-opened").then_some((at, stream)));
     let expected = opened
-        .into_iter()
-        .flat_map(|stream| {
+        .by_ref()
+        .take(3)
+        .flat_map(|(_, stream)| {
             [
                 ("pre-admission-released", stream),
                 ("request-owner-scope-closed", stream),
@@ -210,6 +216,12 @@ fn close_pending_in_order() {
             ]
         })
         .collect::<Vec<_>>();
+    let (_, direct) = opened.next().expect("synchronous request opened");
+    let (fence, _) = opened.next().expect("fence opened");
+    assert!(
+        facts[..fence].contains(&("response-committed", direct)),
+        "streams awaiting DATA must allow a ready response in the same ingress turn",
+    );
     let actual = facts
         .iter()
         .skip_while(|event| event.0 != "session-closing")
@@ -250,7 +262,6 @@ fn reset_pending_owner() {
                 let mut limits = CONFIG;
                 limits.max_outbound_bytes = 1;
                 let server = Server::new(limits, 1, state).with_config(config::Config {
-                    event_capacity: 1,
                     ..Default::default()
                 });
                 server

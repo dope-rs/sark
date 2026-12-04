@@ -37,8 +37,8 @@ use dope::manifold::timing;
 use dope::runtime::random::HashState;
 use dope_test::{alloc::Tracker, harness::server::Pair, reclaim::Reports};
 use dope_tls::{
-    rustls::{ClientConnection, StreamOwned},
-    tls::{Tls, endpoint, roles},
+    rustls::{self, ClientConnection, StreamOwned},
+    tls::{Tls, endpoint},
 };
 use o3::base::cell::region::Token;
 use o3::buffer::hold::limits::Bound;
@@ -108,14 +108,9 @@ fn shared_driver_tls() {
                 .expect("H2 plan")
                 .with_config(config::Config {
                     stream_capacity: 1,
-                    event_capacity: if phase == Some(deadline::Phase::Total) {
-                        1
-                    } else {
-                        schedule::LIMIT + 4
-                    },
                     ..Default::default()
                 });
-                let owner = Owner::<Tls<roles::Server>, KeyTag<2>>::try_new(h2.connections())
+                let owner = Owner::<Tls<rustls::ServerConnection>, KeyTag<2>>::try_new(h2.connections())
                     .expect("TLS owner");
                 let storage =
                     storage::Value::new((owner, date::Clock::new().expect("H1 Date clock")));
@@ -471,8 +466,8 @@ fn shared_driver_tls() {
                         assert_eq!(closing, Some(initial));
                         break;
                     }
-                    client.ingress().ingest(&input[..read]).expect("H2 ingress");
-                    while let Some(event) = client.ingress().poll_event() {
+                    let _ = client.ingress().ingest(&input[..read]).expect("H2 ingress");
+                    while let Some(event) = Peer::try_event(&mut client).expect("decode input") {
                         match event {
                             Event::Head {
                                 stream_id: id,
@@ -653,7 +648,7 @@ fn tls_mixed_lifecycle() {
                         ..Default::default()
                     });
                 }
-                let owner = Owner::<Tls<roles::Server>, KeyTag<2>>::try_new(
+                let owner = Owner::<Tls<rustls::ServerConnection>, KeyTag<2>>::try_new(
                     plan.connections(),
                 ).expect("mixed TLS owner");
                 let bank = Bank::<tls::Rpc>::try_new(
@@ -776,8 +771,8 @@ fn tls_mixed_lifecycle() {
                     'resumed: loop {
                         let read = wire.read(&mut input).expect("response after releasing header");
                         assert_ne!(read, 0, "resumed request");
-                        client.ingress().ingest(&input[..read]).expect("resumed ingress");
-                        while let Some(event) = client.ingress().poll_event() {
+                        let _ = client.ingress().ingest(&input[..read]).expect("resumed ingress");
+                        while let Some(event) = Peer::try_event(&mut client).expect("decode input") {
                             match event {
                                 Event::Trailers { stream_id: id, head, boundary: Boundary::End, .. } => {
                                     assert_eq!(id.id(), rpc);
@@ -849,14 +844,14 @@ fn tls_mixed_lifecycle() {
                     while !ended[0] || (rpc.is_some() && !ended[1]) {
                         let read = wire.read(&mut input).expect("mixed TLS response");
                         assert_ne!(read, 0, "complete mixed responses");
-                        client.ingress().ingest(&input[..read]).expect("mixed H2 ingress");
+                        let _ = client.ingress().ingest(&input[..read]).expect("mixed H2 ingress");
                         let index = |id| {
                             if id == http { 0 } else {
                                 assert_eq!(Some(id), rpc);
                                 1
                             }
                         };
-                        while let Some(event) = client.ingress().poll_event() {
+                        while let Some(event) = Peer::try_event(&mut client).expect("decode input") {
                             match event {
                                 Event::Head { stream_id: id, head, boundary } => {
                                     let index = index(id.id());
@@ -932,8 +927,8 @@ fn tls_mixed_lifecycle() {
                 'terminal: loop {
                     let read = wire.read(&mut input).expect("terminal H2 response");
                     assert_ne!(read, 0, "terminal GOAWAY");
-                    client.ingress().ingest(&input[..read]).expect("deadline ingress");
-                    while let Some(event) = client.ingress().poll_event() {
+                    let _ = client.ingress().ingest(&input[..read]).expect("deadline ingress");
+                    while let Some(event) = Peer::try_event(&mut client).expect("decode input") {
                         match event {
                             Event::GoAway { last_stream_id: last, error, .. } => {
                                 if !pressure { assert_eq!(last, stream); }

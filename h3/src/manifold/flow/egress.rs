@@ -4,7 +4,7 @@ use dope_quic::{
     wire::stream::{Direction, Id},
 };
 use sark_core::life::{self, mode};
-use sark_http::{self, field::metadata::section::rules};
+use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
     link::Flush,
@@ -13,28 +13,24 @@ use crate::{
 
 /// Exclusive egress authority borrowed from one HTTP/3 session.
 #[repr(transparent)]
-pub struct Egress<'session, 'd, P: rules::Policy, H: sark_http::field::metadata::block::Initial> {
+pub struct Egress<'session, 'd, P: rules::Policy, H: block::Initial> {
     session: &'session mut manifold::Session<'d, P, H>,
 }
 
-impl<'session, 'd, P: rules::Policy, H: sark_http::field::metadata::block::Initial>
-    Egress<'session, 'd, P, H>
-{
+impl<'session, 'd, P: rules::Policy, H: block::Initial> Egress<'session, 'd, P, H> {
     pub(in crate::manifold) const fn new(sess: &'session mut manifold::Session<'d, P, H>) -> Self {
         Self { session: sess }
     }
 
     /// Opens the required local H3 streams through an existing QUIC scope.
-    pub fn start_scope<const ID: u8, B>(
+    pub fn start_scope<const ID: u8, B, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
     ) -> Result<Id, manifold::Error>
     where
         B: stream::Retain<'d>,
     {
-        Ok(self
-            .start_as::<ID, B, (), mode::Disabled>(quic, &mut mode::Disabled, ())?
-            .0)
+        Ok(self.start_as(quic, &mut mode::Disabled, ())?.0)
     }
 
     pub(in crate::manifold) fn start_with<const ID: u8, B, C: Copy, O: life::Mode<C, Id>>(
@@ -46,13 +42,12 @@ impl<'session, 'd, P: rules::Policy, H: sark_http::field::metadata::block::Initi
     where
         B: stream::Retain<'d>,
     {
-        self.start_as::<ID, B, C, O>(quic, life, handle)
-            .map(|started| started.1)
+        self.start_as(quic, life, handle).map(|started| started.1)
     }
 
-    fn start_as<const ID: u8, B, C: Copy, O: life::Mode<C, Id>>(
+    fn start_as<const ID: u8, B, C: Copy, O: life::Mode<C, Id>, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
         life: &mut O,
         handle: C,
     ) -> Result<(Id, report::Report), manifold::Error>
@@ -60,41 +55,41 @@ impl<'session, 'd, P: rules::Policy, H: sark_http::field::metadata::block::Initi
         B: stream::Retain<'d>,
     {
         self.session.validate(quic)?;
-        let ctrl = quic.open_handle(Direction::Uni)?;
+        let ctrl = quic.sender().open_handle(Direction::Uni)?;
         let id = ctrl.id();
         self.session
             .h3
             .control()
             .open(manifold::resident_target(ctrl))?;
-        let mut out = self.settle_as::<ID, B, C, O>(quic, life, handle)?;
+        let mut out = self.settle_as(quic, life, handle)?;
         if self.session.h3.settings().local().table().get() > 0 {
-            let dec = quic.open_handle(Direction::Uni)?;
+            let dec = quic.sender().open_handle(Direction::Uni)?;
             self.session
                 .h3
                 .control()
                 .open_decoder(manifold::resident_target(dec))?;
-            let next = self.settle_as::<ID, B, C, O>(quic, life, handle)?;
+            let next = self.settle_as(quic, life, handle)?;
             out = out.merged(next);
         }
         Ok((id, out))
     }
 
     /// Opens one application stream through an existing QUIC scope.
-    pub fn open_scope<const ID: u8, B: stream::Recv>(
+    pub fn open_scope<const ID: u8, B: stream::Recv, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
     ) -> Result<crate::stream::Owned, manifold::Error> {
         let origin = self.session.bind_scope(quic)?.origin();
         self.session.h3.admit()?;
-        let handle = quic.open_handle(Direction::Bidi)?;
-        quic.try_attach(handle)?;
+        let handle = quic.sender().open_handle(Direction::Bidi)?;
+        handle.try_attach(quic)?;
         Ok(crate::stream::Owned::new(origin, handle.local()))
     }
 
     /// Flushes one bounded write turn through an existing QUIC scope.
-    pub fn flush_scope<const ID: u8, B>(
+    pub fn flush_scope<const ID: u8, B, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
     ) -> Result<Flush, manifold::Error>
     where
         B: stream::Retain<'d>,
@@ -104,20 +99,26 @@ impl<'session, 'd, P: rules::Policy, H: sark_http::field::metadata::block::Initi
 
     /// Settles all scheduled writes, reporting only the flush state.
     /// Request queues use [`Self::flush_with`] to account for pending releases.
-    pub fn settle_scope<const ID: u8, B>(
+    pub fn settle_scope<const ID: u8, B, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
     ) -> Result<Flush, manifold::Error>
     where
         B: stream::Retain<'d>,
     {
-        let report = self.settle_as::<ID, B, (), mode::Disabled>(quic, &mut mode::Disabled, ())?;
+        let report = self.settle_as(quic, &mut mode::Disabled, ())?;
         Ok(report.flush())
     }
 
-    pub(in crate::manifold) fn flush_with<const ID: u8, B, C: Copy, O: life::Mode<C, Id>>(
+    pub(in crate::manifold) fn flush_with<
+        const ID: u8,
+        B,
+        C: Copy,
+        O: life::Mode<C, Id>,
+        const TRACKED: usize,
+    >(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
         life: &mut O,
         handle: C,
     ) -> Result<report::Report, manifold::Error>
@@ -129,9 +130,15 @@ impl<'session, 'd, P: rules::Policy, H: sark_http::field::metadata::block::Initi
         net.pump::<P, H, C, O>(&mut self.session.h3, life, handle)
     }
 
-    pub(super) fn settle_as<const ID: u8, B, C: Copy, O: life::Mode<C, Id>>(
+    pub(in crate::manifold) fn settle_as<
+        const ID: u8,
+        B,
+        C: Copy,
+        O: life::Mode<C, Id>,
+        const TRACKED: usize,
+    >(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
         life: &mut O,
         handle: C,
     ) -> Result<report::Report, manifold::Error>

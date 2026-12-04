@@ -197,7 +197,7 @@ fn reuses_connection() {
                 },
             )
         };
-        let ((), served) = thread::raw::scope(server, process::STACK, |join| {
+        let ((), served) = thread::Join::scope(server, process::STACK, |join| {
             let result = (|| {
         Plan::new(
             addr,
@@ -251,7 +251,7 @@ fn keeps_pipeline_order() {
             },
         )
     };
-    let ((), served) = thread::raw::scope(server, process::STACK, |join| {
+    let ((), served) = thread::Join::scope(server, process::STACK, |join| {
         let result = (|| {
     Plan::new(
         addr,

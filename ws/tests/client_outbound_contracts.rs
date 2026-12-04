@@ -76,7 +76,7 @@ fn close_seals_generation() {
                     .expect("retire next generation");
             }
         };
-        thread::raw::scope(peer, process::STACK, |join| {
+        thread::Join::scope(peer, process::STACK, |join| {
             let result = (|| {
                 let opened = Gate::new();
                 let closed = Gate::new();
@@ -110,9 +110,7 @@ fn close_seals_generation() {
                             messages: &messages,
                         },
                         |app| {
-                            fibers::TEST
-                                .try_wait(app, &opened, 1)
-                                .expect("open driver");
+                            fibers::TEST.try_wait(app, &opened, 1).expect("open driver");
                             let handle = app.root_client();
                             if !direct {
                                 let mut close = pin!(Task::new(
@@ -156,9 +154,14 @@ fn close_seals_generation() {
                             }
                         },
                         &mut (),
-                        |native| native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
+                        |native| {
+                            native
+                                .expect("native WebSocket runtime")
+                                .expect("WebSocket connector")
+                                .unwrap_or_else(|error| {
+                                    panic!("WebSocket session: {:?}", error.cause())
+                                })
+                        },
                     )
                     .expect("WebSocket operation");
                 assert_eq!(messages.hits(), 1);
@@ -186,7 +189,7 @@ fn close_rejection_open() {
             .expect("WebSocket operation");
         stream.read_to_end(&mut Vec::new()).expect("retire peer");
     };
-    thread::raw::scope(peer, process::STACK, |join| {
+    thread::Join::scope(peer, process::STACK, |join| {
         let result = (|| {
             let config = client::Config::new("localhost", "/");
             let config = config.expect("WebSocket configuration");
@@ -226,9 +229,14 @@ fn close_rejection_open() {
                             .expect("WebSocket wait");
                     },
                     &mut (),
-                    |native| native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
+                    |native| {
+                        native
+                            .expect("native WebSocket runtime")
+                            .expect("WebSocket connector")
+                            .unwrap_or_else(|error| {
+                                panic!("WebSocket session: {:?}", error.cause())
+                            })
+                    },
                 )
                 .expect("WebSocket operation");
             assert_eq!(closed.hits(), 1);

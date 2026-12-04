@@ -19,6 +19,7 @@ use crate::{
             section::{self, rules, storage},
         },
     },
+    request::{Target, query::Entries},
     uri,
 };
 
@@ -48,6 +49,9 @@ impl<P: section::Policy> AsRef<P::Selection> for Selected<P> {
 }
 
 impl<B, S, C> RetainedHead<B, S, C> {
+    pub fn split_selection(self) -> (RetainedHead<B, (), C>, S) {
+        (RetainedHead { fields: self.fields, pick: (), control: self.control }, self.pick)
+    }
     pub fn fields(&self) -> &B {
         &self.fields
     }
@@ -79,10 +83,10 @@ impl<B, S, C> RetainedHead<B, S, C> {
 
 /// The built-in policy admits every field before retaining this immutable owner;
 /// a request plan exists only after both final verdicts are valid.
-impl<const PREFIX: usize> field::Source
+impl<const PREFIX: usize, S: rules::RawSelection> field::Source
     for RetainedHead<
         packed::Decoded<pool::Span, PREFIX>,
-        Selected<rules::RetainRaw<PREFIX>>,
+        Selected<rules::RetainRaw<PREFIX, S>>,
         block::Plan,
     >
 {
@@ -384,6 +388,23 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
         scratch: &[u8],
     ) -> rules::Retention {
         self.core.check::<A>(known, field, retained, scratch)
+    }
+
+    pub(in crate::field::metadata) fn path(
+        &mut self, value: record::Span<'_>, start: usize,
+    ) -> rules::Retention {
+        if self.core.control.validation() != block::Validation::Valid {
+            return rules::Retention::Discard;
+        }
+        let Some(end) = self.core.control.accept_path(value) else {
+            return rules::Retention::Discard;
+        };
+        if let Some(bytes) = value.as_slice()
+            && Target::check_start(start).is_ok()
+        {
+            return self.policy.path(&Entries::decoded(bytes, start), end);
+        }
+        rules::Retention::Retain
     }
 
     pub(in crate::field::metadata) fn store(

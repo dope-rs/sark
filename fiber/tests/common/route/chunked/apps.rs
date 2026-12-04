@@ -219,6 +219,7 @@ sark_fiber::define_route! {
         POST "/expect" => request(query) fixed_echo,
         POST "/limited" => limited,
         GET "/ping" => crate::common::route::body::ping,
+        HEAD "/async/discard" => async(capacity = 8, body = discarded) async_discard,
         POST "/public/expect" => request(query) fixed_echo,
     }
 }

@@ -2,9 +2,9 @@
 
 use std::num::NonZero;
 
+use crate::protocol::codec::output;
 use dope_fiber::reply::{layout, usage};
 use o3::depot::capacity;
-use crate::protocol::codec::output;
 
 use crate::config;
 
@@ -30,11 +30,7 @@ impl Plan {
         let items = item(heads.checked_add(data))?;
         let bound = item(output.data_items().checked_add(fixed))?;
         let lane = item(data.checked_add(fixed))?.min(bound);
-        let limit = layout::Limit::new(
-            layout::Data::new(lane),
-            usage::Bytes::new(bytes),
-            usage::Values::new(lane),
-        );
+        let limit = layout::Limit::new(layout::Data::new(lane), usage::Bytes::new(bytes), lane);
         let scale = |value, error| lanes.get().checked_mul(value).ok_or(error);
         let entries = scale(entries, config::Error::ResponseEntries)?;
         let items = scale(items, config::Error::ResponseItems)?;
@@ -45,7 +41,7 @@ impl Plan {
                 layout::Entries::new(entries),
                 layout::Data::new(items),
                 usage::Bytes::new(bytes),
-                usage::Values::new(items),
+                items,
             ),
             limit,
         )

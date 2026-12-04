@@ -1,6 +1,7 @@
 use crate::{
     field::{
         self,
+        Origin,
         metadata::{block::table, map::record},
     },
     payload::compress::dynamic::Field,
@@ -150,3 +151,13 @@ impl<'a> Table<'a> {
 }
 
 pub static TABLE: Table<'_> = Table(field::literal!(table::Table::try_new(ENTRIES)));
+
+pub fn field<F: Origin>(
+    name: &[u8],
+    value: &[u8],
+) -> Option<record::Match<usize, usize>> {
+    match const { TABLE.0.declared::<F, true>() } {
+        Some(found) => found,
+        None => TABLE.lookup(name, value),
+    }
+}

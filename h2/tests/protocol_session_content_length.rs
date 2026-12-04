@@ -14,27 +14,30 @@ use common::{
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
-    conn::{CLIENT_PREFACE, Error, config::Config, event::Event, machine::Connection},
+    conn::{event::Event, machine::Connection},
     frame::{Block, numbers::ErrorCode},
     stream::Id,
 };
-use sark_http::field::metadata::map::record::Entry;
+use sark_http::{field::metadata::map::record::Entry, preface::CLIENT_PREFACE};
 
 #[test]
 fn counts_unpadded_data() {
     for (length, expected) in LENGTHS {
         for trailers in [false, true] {
-            let mut conn = Connection::<ServerRole>::with_config(Config {
-                event_capacity: 1,
-                ..Config::default()
-            })
-            .expect("single-event server");
-            conn.ingress().ingest(CLIENT_PREFACE).expect("peer preface");
-            conn.ingress().poll_event().expect("preface event");
-            conn.ingress()
+            let mut conn = Connection::<ServerRole>::try_new().expect("server");
+            let _ = conn.ingress().ingest(CLIENT_PREFACE).expect("peer preface");
+            Session::new(&mut conn)
+                .try_event()
+                .expect("decode input")
+                .expect("preface event");
+            let _ = conn
+                .ingress()
                 .ingest(common::INITIAL_SETTINGS)
                 .expect("peer settings");
-            conn.ingress().poll_event().expect("settings event");
+            Session::new(&mut conn)
+                .try_event()
+                .expect("decode input")
+                .expect("settings event");
             conn.transfer().drain(usize::MAX);
             let block = Fields::new(&[
                 GET[0],
@@ -45,7 +48,8 @@ fn counts_unpadded_data() {
             ])
             .try_encode()
             .expect("request block");
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(
                     &Frame::new(1, &block)
                         .try_headers(Boundary::More, Block::End)
@@ -55,26 +59,22 @@ fn counts_unpadded_data() {
             let prefix = Frame::new(1, &BODY[..2])
                 .try_padded(Boundary::More, 3)
                 .expect("padded prefix");
+            let _ = conn.ingress().ingest(&prefix).expect("buffered prefix");
             assert!(matches!(
-                conn.ingress().ingest(&prefix),
-                Err(Error::EventFull { used: 1, limit: 1 })
-            ));
-            assert!(matches!(
-                conn.ingress().poll_event(),
+                Session::new(&mut conn).try_event().expect("decode input"),
                 Some(Event::Head { .. })
             ));
-            conn.ingress().resume().expect("retry prefix once");
-            assert!(matches!(
-                conn.ingress().poll_event(),
-                Some(Event::Data { data, boundary: Boundary::More, .. })
-                    if data.contiguous() == Some(&BODY[..2])
-            ));
+            assert!(
+                matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Data { ref data, boundary: Boundary::More, .. }
+                   ) if data.contiguous() == Some(&BODY[..2]))
+            );
             let boundary = if trailers {
                 Boundary::More
             } else {
                 Boundary::End
             };
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(
                     &Frame::new(1, &BODY[2..])
                         .try_padded(boundary, 2)
@@ -82,12 +82,12 @@ fn counts_unpadded_data() {
                 )
                 .expect("suffix ingress");
             if trailers && expected >= BODY.len() as u64 {
-                assert!(matches!(
-                    conn.ingress().poll_event(),
-                    Some(Event::Data { data, boundary: Boundary::More, .. })
-                        if data.contiguous() == Some(&BODY[2..])
-                ));
-                conn.ingress()
+                assert!(
+                    matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Data { ref data, boundary: Boundary::More, .. }
+                       ) if data.contiguous() == Some(&BODY[2..]))
+                );
+                let _ = conn
+                    .ingress()
                     .ingest(
                         &Frame::new(1, &[])
                             .try_headers(Boundary::End, Block::End)
@@ -95,7 +95,10 @@ fn counts_unpadded_data() {
                     )
                     .expect("trailer ingress");
             }
-            let event = conn.ingress().poll_event().expect("body disposition");
+            let event = Session::new(&mut conn)
+                .try_event()
+                .expect("decode input")
+                .expect("body disposition");
             if expected != BODY.len() as u64 {
                 assert!(matches!(
                     event,
@@ -119,11 +122,11 @@ fn counts_unpadded_data() {
             } else {
                 assert!(matches!(
                     event,
-                    Event::Data { data, boundary: Boundary::End, .. }
+                    Event::Data { ref data, boundary: Boundary::End, .. }
                         if data.contiguous() == Some(&BODY[2..])
                 ));
             }
-            assert!(conn.ingress().poll_event().is_none());
+            assert!(conn.next().is_none());
         }
     }
 }
@@ -141,7 +144,7 @@ fn initial_end_is_empty() {
         ])
         .try_encode()
         .expect("request block");
-        server
+        let _ = server
             .ingress()
             .ingest(
                 &Frame::new(1, &request)
@@ -157,15 +160,19 @@ fn initial_end_is_empty() {
         ])
         .try_encode()
         .expect("response block");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(stream.into_u32(), &block)
                     .try_headers(Boundary::End, Block::End)
                     .expect("response headers"),
             )
             .expect("response ingress");
-        let request = server.ingress().poll_event();
-        let response = conn.ingress().poll_event().expect("response disposition");
+        let request = Session::new(&mut server).try_event().expect("decode input");
+        let response = Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .expect("response disposition");
         if empty {
             assert!(matches!(
                 request,
@@ -197,8 +204,8 @@ fn initial_end_is_empty() {
                 }
             ));
         }
-        assert!(server.ingress().poll_event().is_none());
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(server.next().is_none());
+        assert!(conn.next().is_none());
     }
 }
 
@@ -213,7 +220,8 @@ fn empty_ignores_length() {
                 .request(request, Boundary::End)
                 .expect("request");
             let block = Fields::new(response).try_encode().expect("response block");
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(
                     &Frame::new(stream.into_u32(), &block)
                         .try_headers(
@@ -228,18 +236,22 @@ fn empty_ignores_length() {
                 )
                 .expect("response ingress");
             assert!(matches!(
-                conn.ingress().poll_event(),
+                Session::new(&mut conn).try_event().expect("decode input"),
                 Some(Event::Head { .. })
             ));
             if let Some(body) = body {
-                conn.ingress()
+                let _ = conn
+                    .ingress()
                     .ingest(
                         &Frame::new(stream.into_u32(), body)
                             .try_padded(Boundary::End, 2)
                             .expect("terminal DATA"),
                     )
                     .expect("DATA ingress");
-                let event = conn.ingress().poll_event().expect("body disposition");
+                let event = Session::new(&mut conn)
+                    .try_event()
+                    .expect("decode input")
+                    .expect("body disposition");
                 if body.is_empty() {
                     assert!(matches!(
                         event,
@@ -256,7 +268,7 @@ fn empty_ignores_length() {
                     ));
                 }
             }
-            assert!(conn.ingress().poll_event().is_none());
+            assert!(conn.next().is_none());
         }
     }
 }
@@ -276,7 +288,8 @@ fn rejects_forbidden_length() {
         ])
         .try_encode()
         .expect("response block");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(stream.into_u32(), &block)
                     .try_headers(Boundary::More, Block::End)
@@ -284,13 +297,13 @@ fn rejects_forbidden_length() {
             )
             .expect("response ingress");
         assert!(matches!(
-            conn.ingress().poll_event(),
+            Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::StreamReset {
                 error: ErrorCode::ProtocolError,
                 ..
             })
         ));
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
     }
 }
 
@@ -310,7 +323,8 @@ fn connect_retains_tunnel() {
             ])
             .try_encode()
             .expect("response block");
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(
                     &Frame::new(stream.into_u32(), &block)
                         .try_headers(Boundary::More, Block::End)
@@ -318,7 +332,7 @@ fn connect_retains_tunnel() {
                 )
                 .expect("response ingress");
             assert!(matches!(
-                conn.ingress().poll_event(),
+                Session::new(&mut conn).try_event().expect("decode input"),
                 Some(Event::Head { .. })
             ));
             let boundary = if trailers {
@@ -326,7 +340,8 @@ fn connect_retains_tunnel() {
             } else {
                 Boundary::End
             };
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(
                     &Frame::new(stream.into_u32(), BODY)
                         .try_padded(boundary, 2)
@@ -334,12 +349,13 @@ fn connect_retains_tunnel() {
                 )
                 .expect("tunnel ingress");
             assert!(matches!(
-                conn.ingress().poll_event(),
+                Session::new(&mut conn).try_event().expect("decode input"),
                 Some(Event::Data { data, boundary: actual, .. })
                     if actual == boundary && data.contiguous() == Some(BODY)
             ));
             if trailers {
-                conn.ingress()
+                let _ = conn
+                    .ingress()
                     .ingest(
                         &Frame::new(stream.into_u32(), &[])
                             .try_headers(Boundary::End, Block::End)
@@ -347,14 +363,14 @@ fn connect_retains_tunnel() {
                     )
                     .expect("trailer ingress");
                 assert!(matches!(
-                    conn.ingress().poll_event(),
+                    Session::new(&mut conn).try_event().expect("decode input"),
                     Some(Event::StreamReset {
                         error: ErrorCode::ProtocolError,
                         ..
                     })
                 ));
             }
-            assert!(conn.ingress().poll_event().is_none());
+            assert!(conn.next().is_none());
         }
     }
 }
@@ -384,15 +400,15 @@ fn connect_before_response() {
             Boundary::More,
         )
         .expect("CONNECT request");
-    server
+    let _ = server
         .ingress()
         .ingest(client.output().0)
         .expect("CONNECT ingress");
     assert!(matches!(
-        server.ingress().poll_event(),
+        Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Head { .. })
     ));
-    server
+    let _ = server
         .ingress()
         .ingest(
             &Frame::new(id.into_u32(), BODY)
@@ -401,11 +417,11 @@ fn connect_before_response() {
         )
         .expect("DATA before any response");
     assert!(matches!(
-        server.ingress().poll_event(),
+        Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Data { data, boundary: Boundary::End, .. })
             if data.contiguous() == Some(BODY)
     ));
-    assert!(server.ingress().poll_event().is_none());
+    assert!(server.next().is_none());
 }
 
 #[test]
@@ -423,7 +439,8 @@ fn failed_connect_length() {
         ])
         .try_encode()
         .expect("failure response");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(stream.into_u32(), &block)
                     .try_headers(Boundary::More, Block::End)
@@ -431,19 +448,20 @@ fn failed_connect_length() {
             )
             .expect("response ingress");
         assert!(matches!(
-            conn.ingress().poll_event(),
+            Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::Head { .. })
         ));
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(stream.into_u32(), BODY)
                     .try_data(Boundary::End)
                     .expect("response DATA"),
             )
             .expect("response body ingress");
-        let event = conn
-            .ingress()
-            .poll_event()
+        let event = Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
             .expect("response body disposition");
         if length == b"4" {
             assert!(
@@ -458,6 +476,6 @@ fn failed_connect_length() {
                 }
             ));
         }
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
     }
 }

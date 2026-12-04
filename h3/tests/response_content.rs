@@ -24,7 +24,7 @@ use sark_http::field::{
 };
 
 #[test]
-fn stream_finish_follows_data() {
+fn data_before_fin() {
     let mut conn = Connection::<_, _, block::Plan>::new().expect("server");
     conn.reply()
         .send(Id::ZERO, b"body".to_vec(), Boundary::More)
@@ -32,10 +32,13 @@ fn stream_finish_follows_data() {
     conn.reply().finish(Id::ZERO).expect("finish");
     let data = conn.events().poll_write().expect("write").expect("data");
     assert_eq!(data.boundary(), Boundary::More);
-    assert_eq!(data.into_bytes(), b"\x00\x04body");
+    assert_eq!(
+        data.try_bytes().expect("H3 wire bytes"),
+        b"\x00\x04body"
+    );
     let end = conn.events().poll_write().expect("write").expect("finish");
     assert_eq!(end.boundary(), Boundary::End);
-    assert!(end.into_bytes().is_empty());
+    assert!(end.try_bytes().expect("H3 wire bytes").is_empty());
     assert!(conn.events().poll_write().expect("drained").is_none());
 }
 
@@ -73,7 +76,7 @@ fn connect_content() {
 }
 
 #[test]
-fn received_content_uses_originating_method() {
+fn method_and_status_body() {
     for (method, status, length, body, expected) in [
         (&b"HEAD"[..], &b"200"[..], &b"7"[..], &b""[..], None),
         (b"GET", b"304", b"7", b"", None),
@@ -174,7 +177,7 @@ fn received_content_uses_originating_method() {
 }
 
 #[test]
-fn connect_rejects_push_promise() {
+fn connect_rejects_promise() {
     let mut conn = Connection::<_, _, block::Response>::new().expect("client");
     Send::new(&mut conn)
         .headers(
@@ -200,7 +203,7 @@ fn connect_rejects_push_promise() {
         Some(Event::Headers { .. })
     ));
     let promise = VarInt::ZERO
-        .try_promise(&Authority.try_request().expect("promised request"))
+        .try_promise(&Authority.try_block().expect("promised request"))
         .expect("PUSH_PROMISE");
     assert_eq!(
         Receive::new(&mut conn).owned(Id::ZERO, promise, Boundary::More),

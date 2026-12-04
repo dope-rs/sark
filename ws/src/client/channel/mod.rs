@@ -1,24 +1,22 @@
 //! Driver-bound WebSocket channel and shared wake state.
 
+use dope::manifold::app::{Maintain, Park};
+use dope::manifold::client::app;
+use dope::manifold::network::conn::egress::metadata::Queue;
 use std::{cell, marker::PhantomData, task::Poll, time};
 
 use dope::core::driver;
 use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::driver::schedule::app::Work;
 use dope::core::driver::schedule::ready::wake;
 use dope::core::driver::settings::errors;
-use dope::core::executor::task::{
-    Fiber, PollFn,
-    context::Context,
-    wait::{self, Capacity},
-};
+use dope::core::executor::task::{Fiber, PollFn, context::Context, wait};
 use dope::manifold::client::port::{self, batch::Error};
-use dope::manifold::client::{conn, open};
+use dope::manifold::client::{conn, conn::open};
 use dope::manifold::network::client::topology::plan;
-use dope::manifold::network::conn::egress::{Queue, metadata::batch};
+use dope::manifold::network::conn::egress::metadata::batch;
 use dope::manifold::network::conn::identity;
 use dope::manifold::service::health;
-use dope::net::link::egress::{self, lane::LaneCount};
+use dope::net::link::egress::{self, lane::Capacity};
 use o3::{base::cell::region, buffer::storage};
 use wake::store;
 
@@ -61,7 +59,7 @@ pub(super) struct SharedState<'d, ID: Identity> {
 }
 
 impl<'d, ID: Identity> SharedState<'d, ID> {
-    pub(super) fn new(cap: Capacity, driver: driver::Reference<'d>) -> Self {
+    pub(super) fn new(cap: wait::Capacity, driver: driver::Reference<'d>) -> Self {
         use std::cell::Cell;
 
         let active = wait::Queue::new(driver, cap);
@@ -125,13 +123,6 @@ impl<'d, ID: Identity> SharedState<'d, ID> {
         self.send_plan.set(None);
         self.send_waiter.wake_once();
     }
-
-    pub(super) fn flush_wake(&self, work: Work<'_, 'd>) {
-        use dope::core::executor::task::wait::WakeStatus;
-        if self.wake_pending.get() && self.active_waiters.wake(work) == WakeStatus::Complete {
-            self.wake_pending.set(false);
-        }
-    }
 }
 
 pub struct Port<'d, ID: Identity = KeyTag<0>> {
@@ -158,7 +149,7 @@ impl<'d, ID: Identity> Port<'d, ID> {
         }
     }
 
-    pub fn capacity(&self) -> LaneCount {
+    pub fn capacity(&self) -> Capacity {
         self.io.capacity()
     }
 
@@ -258,7 +249,7 @@ impl<'d, ID: Identity> Port<'d, ID> {
     pub(super) fn try_final(
         &self,
         conn: conn::Id<'d, ID>,
-        sink: &Queue<'_, 'd>,
+        sink: &Queue<'_, 'd, storage::Shared>,
         region: &mut region::Token<region::Identity<'d>>,
         plan: Plan<'_>,
     ) -> Result<(), client::Error> {
@@ -267,13 +258,37 @@ impl<'d, ID: Identity> Port<'d, ID> {
         {
             plan.admits(state)?;
         }
-        let mut draft = batch::Draft::try_new(*sink, region, plan.batch())
-            .map_err(client::Error::Admission)?;
+        let mut draft =
+            batch::Draft::try_new(*sink, region, plan.batch()).map_err(client::Error::Admission)?;
         plan.encode(&self.shared.rng, &mut draft)?;
         draft.publish().map_err(client::Error::Incomplete)?;
         if plan.is_close() {
             self.shared.close(conn);
         }
         Ok(())
+    }
+}
+
+impl<'d, ID: Identity> Maintain<'d> for &SharedState<'d, ID> {
+    fn park(self, Park { work, .. }: Park<'_, '_, 'd>) {
+        use dope::core::executor::task::wait::WakeStatus;
+        if self.wake_pending.get() && self.active_waiters.wake(work) == WakeStatus::Complete {
+            self.wake_pending.set(false);
+        }
+    }
+}
+
+impl<'d, ID: Identity> app::Prepare<'d, codec::Status, storage::Shared, ID>
+    for &SharedState<'d, ID>
+{
+    fn prepare(self, _: app::Output<'_, 'd, codec::Status, storage::Shared, ID>) {
+        self.wake_waiter();
+    }
+}
+
+impl<ID: Identity> app::Stop for &SharedState<'_, ID> {
+    fn stop(self) {
+        self.wake_waiter();
+        self.wake();
     }
 }

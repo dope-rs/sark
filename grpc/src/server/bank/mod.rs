@@ -5,10 +5,10 @@ use crate::{
     Code, metadata,
     protocol::section,
     server::{
-        call, config,
+        Connection, call, config,
         runtime::{
             run::Failure,
-            state::{self, State, lanes::Kind, storage, store::Store},
+            state::{self, lanes::Kind, storage},
         },
     },
 };
@@ -18,17 +18,13 @@ use dope::{
         route::Identity,
         schedule::{app::Work, clock, ready},
     },
-    manifold::network::listener::conn::Id,
+    manifold::network::{listener::conn::Id, wire},
 };
 use lease::Lease;
 use node::Node;
 use o3::{
     alloc::{self, array},
-    buffer::{
-        self,
-        resident::{self, bound},
-        storage::Shared,
-    },
+    buffer::{self, resident::bound},
     depot::{
         capacity::Count,
         index::{self, bitmap::Fill, set},
@@ -36,24 +32,19 @@ use o3::{
 };
 use sark_core::{
     life,
-    manifold::{
-        schedule,
-        server::{self, drain},
-        stream::Message as _,
-    },
+    manifold::{schedule, server::drain, stream::Boundary},
 };
 use sark_h2::{
-    ServerRole,
-    conn::{event, machine},
+    conn::event,
     server::{
         app,
+        runtime::input,
         state::Projection,
         task::{response::Deadline, timers},
     },
     stream::Key,
 };
-use sark_http::field::metadata::section::rules;
-use std::{cell, marker::PhantomData, mem, num, pin::Pin, ptr};
+use std::{cell, marker::PhantomData, mem, num, pin::Pin, ptr, task::Poll};
 
 pub struct Bank<G> {
     pub(in crate::server) limits: config::Limits,
@@ -81,18 +72,6 @@ impl<G> Bank<G> {
             route: PhantomData,
         })
     }
-
-    pub fn is_request(head: &section::Owner) -> bool {
-        for field in head.iter() {
-            if field.name == b"content-type"
-                && (field.value == b"application/grpc"
-                    || field.value.starts_with(b"application/grpc+"))
-            {
-                return true;
-            }
-        }
-        false
-    }
 }
 
 const _: () = {
@@ -102,7 +81,7 @@ const _: () = {
     );
 };
 
-impl<'bank, 'd, ID, G, Route, P, T> app::Spec<'d, ID> for &'bank Bank<G>
+impl<'bank, 'd, ID, G, Route, P, T> app::raw::Spec<'d, ID> for &'bank Bank<G>
 where
     ID: Identity + 'd,
     P: Iterator,
@@ -113,7 +92,7 @@ where
     type Failure = Failure;
     type Fields = section::Plan;
     type Egress = bound::Unbounded;
-    type State = State<'bank, 'd, G, Route, P, T>;
+    type State = state::raw::Active<'bank, 'd, G, Route, P, T>;
     const TIMING: bool = true;
     const FAULT: bool = true;
     const ARM_AFTER_FLUSH: bool = true;
@@ -141,23 +120,17 @@ where
                 capacity: extent,
             });
         }
-        Ok(State {
+        Ok(state::raw::Active {
             storage: storage::raw::Lazy::Cold(capacity),
             active: lease,
         })
     }
 
-    fn drive<'work, M, D, const RETRY: bool>(
+    unsafe fn drive<'s, 'w, 'work, W, M, D>(
         self: Pin<&mut Self>,
         state: &mut Self::State,
-        native: &mut machine::Connection<
-            'd,
-            ServerRole,
-            section::Plan,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            event::Ignore,
-        >,
+        native: &mut Connection<'d, event::Ignore>,
+        mut source: Option<&mut input::raw::Source<'s, 'w, 'd, W>>,
         _: &mut (),
         _: &(),
         work: Work<'work, 'd>,
@@ -169,152 +142,307 @@ where
         egress: schedule::Egress,
     ) -> Result<drain::Progress, app::Error<Failure>>
     where
+        'd: 'w,
+        W: wire::Spec + 'w,
         M: life::Mode<Id<'d, ID>, Key, Observer: timers::Transitions>,
         D: app::Diagnostic<Failure, Id<'d, ID>>,
     {
+        use crate::server::output::raw;
+
         let _reserve = work.share::<2>();
         if matches!(egress, schedule::Egress::Released) {
             state.released();
         }
         let now = driver.driver_ref().clock().now();
-        let mut events = drain::Events::new(work);
-        let (storage, readyset, limits) = unsafe { state.parts() };
-        let store = match storage {
-            storage::raw::Lazy::Ready(store) => store,
-            slot @ &mut storage::raw::Lazy::Cold(capacity) => loop {
-                match events.next(native) {
-                    Some(server::Event::Head { message, head }) => {
-                        let store = unsafe { slot.insert(limits, capacity) }
-                            .map_err(Failure::Build)
+        let mut total = drain::Progress::default();
+        loop {
+            let mut parsed = Ok(Poll::Ready(()));
+            let mut events = drain::Events::new(work);
+            let (storage, readyset, limits) = (
+                &mut state.storage,
+                &state.active.node.value,
+                &state.active.owner.limits,
+            );
+            let store = match storage {
+                storage::raw::Lazy::Ready(store) => store,
+                slot @ &mut storage::raw::Lazy::Cold(capacity) => loop {
+                    let Some(mut ready) = (unsafe {
+                        input::raw::Source::next(source.as_deref_mut(), native, &mut parsed)
+                    }) else {
+                        if let Err(cause) = parsed {
+                            return Err(cause.into());
+                        }
+                        total.merge(events.finish());
+                        while native.poll_wake().is_some() {}
+                        return Ok(total);
+                    };
+                    if events.permit().is_none() {
+                        total.merge(events.finish());
+                        return Ok(total);
+                    }
+                    match unsafe { ready.get_mut() } {
+                        event::Event::Head {
+                            stream_id: sid,
+                            head,
+                            boundary,
+                        } => {
+                            let (key, boundary, head) =
+                                (*sid, *boundary, unsafe { ptr::read(head) });
+                            let native = unsafe {
+                                ready.finish::<false>(
+                                    matches!(boundary, Boundary::End).then_some(key),
+                                )
+                            };
+                            let store = unsafe { slot.insert(limits, capacity) }
+                                .map_err(Failure::Build)
+                                .map_err(app::Error::Application)?;
+                            unsafe {
+                                store.initial::<G, _, _, _>(
+                                    readyset,
+                                    native,
+                                    limits,
+                                    now,
+                                    key,
+                                    boundary,
+                                    head.into_parts().0,
+                                    owner,
+                                    report,
+                                )
+                            }
                             .map_err(app::Error::Application)?;
-                        unsafe {
-                            store.initial::<G, _, _, _>(
-                                readyset,
-                                native,
-                                limits,
-                                now,
-                                message.key(),
-                                message.boundary(),
-                                head.into_parts().0,
-                                owner,
-                                report,
-                            )
+                            break store;
                         }
-                        .map_err(app::Error::Application)?;
-                        break store;
-                    }
-                    Some(event) => drop(event),
-                    None => {
-                        let progress = events.finish();
-                        if !progress.is_exhausted() {
-                            while native.poll_wake().is_some() {}
+                        event::Event::Data {
+                            stream_id: sid,
+                            data,
+                            boundary,
+                        } => {
+                            let key = matches!(*boundary, Boundary::End).then_some(*sid);
+                            unsafe {
+                                ptr::drop_in_place(data);
+                                ready.finish::<false>(key);
+                            }
                         }
-                        return Ok(progress);
-                    }
-                }
-            },
-        };
-        if unsafe { store.expire(readyset, native, now, &mut events) }.is_continue() {
-            let mut released = mem::take(&mut store.io.egress_released);
-            loop {
-                if !released && let Some(plane) = store.io.work.next(readyset, native) {
-                    match plane {
-                        Kind::Protocol => match events.next(native) {
-                            Some(server::Event::Head { message, head }) => unsafe {
-                                store
-                                    .initial::<G, _, _, _>(
-                                        readyset,
-                                        native,
-                                        limits,
-                                        now,
-                                        message.key(),
-                                        message.boundary(),
-                                        head.into_parts().0,
-                                        owner,
-                                        report,
-                                    )
-                                    .map_err(app::Error::Application)?;
-                            },
-                            Some(server::Event::Data { message, data }) => {
-                                if let Some(entry) = store.rows.entry(message.key()) {
-                                    unsafe {
-                                        Store::data(
-                                            &mut store.io,
-                                            entry,
-                                            readyset,
-                                            native,
-                                            limits,
-                                            data,
-                                            message.boundary(),
-                                        );
-                                    }
-                                }
+                        event::Event::Trailers {
+                            stream_id: sid,
+                            head,
+                            boundary,
+                        } => {
+                            let key = matches!(*boundary, Boundary::End).then_some(*sid);
+                            unsafe {
+                                ptr::drop_in_place(head);
+                                ready.finish::<false>(key);
                             }
-                            Some(server::Event::Trailers { message, head }) => {
-                                if let Some(entry) = store.rows.entry(message.key()) {
-                                    unsafe {
-                                        Store::trailers(
-                                            &mut store.io,
-                                            entry,
-                                            readyset,
-                                            native,
-                                            head.into_parts().0,
-                                            message.boundary(),
-                                        );
-                                    }
-                                }
-                            }
-                            Some(server::Event::Reset { stream, .. }) => {
-                                if let Some(entry) = store.rows.entry(stream) {
-                                    unsafe {
-                                        Store::discard(&mut store.io, entry, readyset, native)
-                                    };
-                                }
-                            }
-                            Some(event) => drop(event),
-                            None => break,
+                        }
+                        event::Event::StreamReset { stream_id: sid, .. } => {
+                            let key = *sid;
+                            unsafe { ready.finish::<true>(Some(key)) };
+                        }
+                        event::Event::GoAway { debug, .. } => unsafe {
+                            ptr::drop_in_place(debug);
+                            ready.finish::<false>(None);
                         },
-                        Kind::Semantic => {
-                            if unsafe {
-                                store.semantic::<G, _>(readyset, native, limits, &mut events)
-                            }
-                            .is_break()
-                            {
-                                break;
-                            }
+                        event::Event::PushPromise { head, .. } => unsafe {
+                            ptr::drop_in_place(head);
+                            ready.finish::<false>(None);
+                        },
+                        event::Event::PrefaceComplete
+                        | event::Event::SettingsApplied
+                        | event::Event::SettingsAck
+                        | event::Event::Ping { .. } => {
+                            unsafe { ready.finish::<false>(None) };
                         }
-                        Kind::Output => {
-                            if unsafe { store.produce(readyset, native, limits, &mut events) }
-                                .is_break()
-                            {
-                                break;
-                            }
-                        }
+                        event::Event::EgressRetired { write } => match *write {},
                     }
-                    released = mem::take(&mut store.io.egress_released);
-                    continue;
+                },
+            };
+            if unsafe { store.expire(readyset, native, now, &mut events) }.is_continue() {
+                let mut released = mem::take(&mut store.io.egress_released);
+                'service: loop {
+                    if !released
+                        && let Some(plane) = store.io.work.next(
+                            readyset,
+                            matches!(parsed, Ok(Poll::Ready(()))) || native.has_event(),
+                        )
+                    {
+                        match plane {
+                            Kind::Protocol => 'protocol: {
+                                let Some(mut ready) = (unsafe {
+                                    input::raw::Source::next(
+                                        source.as_deref_mut(),
+                                        native,
+                                        &mut parsed,
+                                    )
+                                }) else {
+                                    match parsed {
+                                        Err(cause) if !cause.is_pressure() => {
+                                            return Err(cause.into());
+                                        }
+                                        _ => break 'protocol,
+                                    }
+                                };
+                                if events.permit().is_none() {
+                                    break 'service;
+                                }
+                                match unsafe { ready.get_mut() } {
+                                    event::Event::Head {
+                                        stream_id: sid,
+                                        head,
+                                        boundary,
+                                    } => {
+                                        let (key, boundary, head) =
+                                            (*sid, *boundary, unsafe { ptr::read(head) });
+                                        let native = unsafe {
+                                            ready.finish::<false>(
+                                                matches!(boundary, Boundary::End).then_some(key),
+                                            )
+                                        };
+                                        unsafe {
+                                            store.initial::<G, _, _, _>(
+                                                readyset,
+                                                native,
+                                                limits,
+                                                now,
+                                                key,
+                                                boundary,
+                                                head.into_parts().0,
+                                                owner,
+                                                report,
+                                            )
+                                        }
+                                        .map_err(app::Error::Application)?;
+                                    }
+                                    event::Event::Data {
+                                        stream_id: sid,
+                                        data,
+                                        boundary,
+                                    } => {
+                                        let (key, boundary, data) =
+                                            (*sid, *boundary, unsafe { ptr::read(data) });
+                                        let native = unsafe {
+                                            ready.finish::<false>(
+                                                matches!(boundary, Boundary::End).then_some(key),
+                                            )
+                                        };
+                                        if let Some(entry) = store.rows.entry(key) {
+                                            unsafe {
+                                                state::raw::Store::data(
+                                                    &mut store.io,
+                                                    entry,
+                                                    readyset,
+                                                    native,
+                                                    limits,
+                                                    data,
+                                                    boundary,
+                                                )
+                                            };
+                                        }
+                                    }
+                                    event::Event::Trailers {
+                                        stream_id: sid,
+                                        head,
+                                        boundary,
+                                    } => {
+                                        let (key, boundary, head) =
+                                            (*sid, *boundary, unsafe { ptr::read(head) });
+                                        let native = unsafe {
+                                            ready.finish::<false>(
+                                                matches!(boundary, Boundary::End).then_some(key),
+                                            )
+                                        };
+                                        if let Some(entry) = store.rows.entry(key) {
+                                            unsafe {
+                                                state::raw::Store::trailers(
+                                                    &mut store.io,
+                                                    entry,
+                                                    readyset,
+                                                    native,
+                                                    head.into_parts().0,
+                                                    boundary,
+                                                )
+                                            };
+                                        }
+                                    }
+                                    event::Event::StreamReset { stream_id: sid, .. } => {
+                                        let key = *sid;
+                                        let native = unsafe { ready.finish::<true>(Some(key)) };
+                                        if let Some(entry) = store.rows.entry(key) {
+                                            unsafe {
+                                                state::raw::Store::discard(
+                                                    &mut store.io,
+                                                    entry,
+                                                    readyset,
+                                                    native,
+                                                )
+                                            };
+                                        }
+                                    }
+                                    event::Event::GoAway { debug, .. } => unsafe {
+                                        ptr::drop_in_place(debug);
+                                        ready.finish::<false>(None);
+                                    },
+                                    event::Event::PushPromise { head, .. } => unsafe {
+                                        ptr::drop_in_place(head);
+                                        ready.finish::<false>(None);
+                                    },
+                                    event::Event::PrefaceComplete
+                                    | event::Event::SettingsApplied
+                                    | event::Event::SettingsAck
+                                    | event::Event::Ping { .. } => {
+                                        unsafe { ready.finish::<false>(None) };
+                                    }
+                                    event::Event::EgressRetired { write } => match *write {},
+                                }
+                            }
+                            Kind::Semantic => {
+                                if unsafe {
+                                    store.semantic::<G, _>(readyset, native, limits, &mut events)
+                                }
+                                .is_break()
+                                {
+                                    break;
+                                }
+                            }
+                            Kind::Output => {
+                                if unsafe {
+                                    raw::produce(store, readyset, native, limits, &mut events)
+                                }
+                                .is_break()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        released = mem::take(&mut store.io.egress_released);
+                        continue;
+                    }
+                    while let Some(wake) = native.poll_wake() {
+                        store.rows.wake(wake);
+                    }
+                    unsafe { raw::egress(store, readyset, native, owner, report, released) };
+                    if !released && store.io.work.blocked(readyset).is_none() {
+                        break;
+                    }
+                    released = false;
                 }
-                while let Some(wake) = native.poll_wake() {
-                    store.rows.wake(wake);
-                }
-                unsafe { store.egress(readyset, native, owner, report, released) };
-                if !released && store.io.work.blocked(readyset).is_none() {
-                    break;
-                }
-                released = false;
+            }
+            let rearm = native.has_event()
+                || matches!(store.deadline(), Some(at) if at <= now)
+                || store.io.egress_released
+                || !readyset.get::<1>().is_empty()
+                || store.io.work.blocked(readyset).is_some()
+                || store.rows.has_runnable();
+            let progress = events.finish();
+            if rearm && !progress.is_exhausted() {
+                wake.wake();
+            }
+            total.merge(progress);
+            match parsed {
+                Err(_) if progress.has_drained() && !progress.is_exhausted() => {}
+                Err(cause) => return Err(cause.into()),
+                Ok(_) => return Ok(total),
             }
         }
-        let rearm = native.has_event()
-            || matches!(store.deadline(), Some(at) if at <= now)
-            || store.io.egress_released
-            || !readyset.get::<1>().is_empty()
-            || store.io.work.blocked(readyset).is_some()
-            || store.rows.has_runnable();
-        let progress = events.finish();
-        if rearm && !progress.is_exhausted() {
-            wake.wake();
-        }
-        Ok(progress)
     }
 
     fn activity(state: &Self::State) -> schedule::Quiescence {
@@ -328,14 +456,7 @@ where
     fn expire<M, D>(
         self: Pin<&mut Self>,
         _: &mut Self::State,
-        _: &mut machine::Connection<
-            'd,
-            ServerRole,
-            section::Plan,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            event::Ignore,
-        >,
+        _: &mut Connection<'d, event::Ignore>,
         _: Id<'d, ID>,
         _: &mut Projection<'_, 'd, M, D>,
         _: &mut schedule::Egress,
@@ -350,14 +471,7 @@ where
     fn closing<M>(
         self: Pin<&mut Self>,
         state: &mut Self::State,
-        native: &mut machine::Connection<
-            'd,
-            ServerRole,
-            section::Plan,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            event::Ignore,
-        >,
+        native: &mut Connection<'d, event::Ignore>,
         owner: Id<'d, ID>,
         mode: &mut M,
     ) where

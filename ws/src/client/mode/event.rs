@@ -1,7 +1,5 @@
-use dope::{
-    core::driver::route::Identity,
-    manifold::{client::conn, network::conn::egress},
-};
+use dope::manifold::network::conn::egress::metadata::Queue;
+use dope::{core::driver::route::Identity, manifold::client::conn};
 use o3::{
     base::cell::{local::Access, region},
     buffer::storage,
@@ -20,7 +18,7 @@ pub(in crate::client) trait Event<'d, H, ID: Identity> {
         handler: &mut H,
         port: &channel::Port<'d, ID>,
         id: conn::Id<'d, ID>,
-        sink: egress::Queue<'_, 'd, storage::Shared>,
+        sink: Queue<'_, 'd, storage::Shared>,
         region: &mut region::Token<region::Identity<'d>>,
     );
 
@@ -50,7 +48,7 @@ impl<'d, H: client::Handler<'d>, ID: Identity> Event<'d, H, ID> for mode::Local 
         handler: &mut H,
         _: &channel::Port<'d, ID>,
         _: conn::Id<'d, ID>,
-        _: egress::Queue<'_, 'd, storage::Shared>,
+        _: Queue<'_, 'd, storage::Shared>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
         handler.open(Access::new(region));
@@ -86,7 +84,7 @@ impl<'d, H: client::Observer, ID: Identity> Event<'d, H, ID> for mode::Observe {
         handler: &mut H,
         _: &channel::Port<'d, ID>,
         _: conn::Id<'d, ID>,
-        _: egress::Queue<'_, 'd, storage::Shared>,
+        _: Queue<'_, 'd, storage::Shared>,
         _: &mut region::Token<region::Identity<'d>>,
     ) {
         handler.open();
@@ -118,7 +116,7 @@ impl<'d, H: client::Egress<'d, ID>, ID: Identity> Event<'d, H, ID> for mode::Egr
         handler: &mut H,
         port: &channel::Port<'d, ID>,
         id: conn::Id<'d, ID>,
-        sink: egress::Queue<'_, 'd, storage::Shared>,
+        sink: Queue<'_, 'd, storage::Shared>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
         let mut sender = send::Sender::new(id, sink, port, region);

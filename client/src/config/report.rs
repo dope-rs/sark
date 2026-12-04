@@ -115,7 +115,7 @@ pub trait Policy<E>: config::Guard {
     fn retire<'d, D: Footprint, C, K>(
         state: &Self::State<'d>,
         token: &mut region::Token<region::Identity<'d>>,
-        lane: reply::Lane<'_, 'd, D, D::Amount, C, K>,
+        lane: reply::raw::Lane<'_, 'd, D, D::Amount, C, K>,
         work: app::Work<'_, 'd>,
         reason: close::Reason,
     ) -> reply::Progress
@@ -149,7 +149,7 @@ impl<'d, W: wire::Spec<TerminalFailure = failure::Never> + 'd> Impossible
 
 fn retire<'d, D: Footprint, E: conn::Detail, C, K>(
     cause: Option<&Error<E>>,
-    lane: reply::Lane<'_, 'd, D, D::Amount, C, K>,
+    lane: reply::raw::Lane<'_, 'd, D, D::Amount, C, K>,
     work: app::Work<'_, 'd>,
     token: &mut region::Token<region::Identity<'d>>,
     reason: close::Reason,
@@ -225,7 +225,7 @@ impl<E: Impossible> Policy<E> for Never {
     fn retire<'d, D: Footprint, C, K>(
         state: &Self::State<'d>,
         token: &mut region::Token<region::Identity<'d>>,
-        lane: reply::Lane<'_, 'd, D, D::Amount, C, K>,
+        lane: reply::raw::Lane<'_, 'd, D, D::Amount, C, K>,
         work: app::Work<'_, 'd>,
         reason: close::Reason,
     ) -> reply::Progress
@@ -415,7 +415,7 @@ impl<E> Policy<E> for Retain {
     fn retire<'d, D: Footprint, C, K>(
         state: &Self::State<'d>,
         token: &mut region::Token<region::Identity<'d>>,
-        lane: reply::Lane<'_, 'd, D, D::Amount, C, K>,
+        lane: reply::raw::Lane<'_, 'd, D, D::Amount, C, K>,
         work: app::Work<'_, 'd>,
         reason: close::Reason,
     ) -> reply::Progress

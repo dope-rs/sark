@@ -1,9 +1,9 @@
 use std::convert::Infallible;
 
 use dope::manifold::client::attempt;
+use dope::manifold::client::conn::open;
 use dope::manifold::client::port::error::Open;
 use dope::manifold::network::conn::event;
-use dope::manifold::client::open as opening;
 use dope_fiber::reply;
 use sark_http::uri;
 
@@ -12,18 +12,18 @@ pub enum Error<M = Infallible> {
     Resolve(uri::Host),
     IdentityExhausted,
     Activation(Open),
-    Reply(reply::Error),
+    Reply(reply::raw::Error),
     Mailbox(M),
     Attempt(attempt::ConnectFault),
 }
 
-impl<M> From<opening::Exhaustion> for Error<M> {
-    fn from(cause: opening::Exhaustion) -> Self {
+impl<M> From<open::Exhaustion> for Error<M> {
+    fn from(cause: open::Exhaustion) -> Self {
         match cause {
-            opening::Exhaustion::Identity => Self::IdentityExhausted,
-            opening::Exhaustion::Submission(error) => Self::Attempt(
-                attempt::ConnectFault::Transport(event::ConnectError::Admission(error)),
-            ),
+            open::Exhaustion::Identity => Self::IdentityExhausted,
+            open::Exhaustion::Submission(error) => Self::Attempt(attempt::ConnectFault::Transport(
+                event::ConnectError::Admission(error),
+            )),
         }
     }
 }

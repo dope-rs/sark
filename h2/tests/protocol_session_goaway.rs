@@ -22,7 +22,8 @@ fn post_goaway_refuses_head() {
         } else {
             frame::Block::More
         };
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(3, &block[..split])
                     .try_headers(Boundary::More, chain)
@@ -30,7 +31,8 @@ fn post_goaway_refuses_head() {
             )
             .expect("refused HEADERS");
         if split != block.len() {
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(
                     &Frame::new(3, &block[split..])
                         .try_continue(frame::Block::End)
@@ -40,7 +42,7 @@ fn post_goaway_refuses_head() {
         }
 
         assert!(!conn.status().streams().get(id).is_some());
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
         assert_eq!(
             Wire::new(conn.output().0)
                 .try_reset()
@@ -50,7 +52,8 @@ fn post_goaway_refuses_head() {
         conn.transfer().drain(usize::MAX);
 
         let window = conn.status().flow().recv_window().value();
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(3, b"x")
                     .try_data(Boundary::More)
@@ -60,7 +63,8 @@ fn post_goaway_refuses_head() {
         assert_eq!(conn.status().flow().recv_window().value(), window - 1);
         conn.transfer().drain(usize::MAX);
 
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(3, &block)
                     .try_headers(Boundary::More, frame::Block::End)
@@ -73,10 +77,11 @@ fn post_goaway_refuses_head() {
                 .expect("protocol fixture"),
             Some((id, ErrorCode::StreamClosed))
         );
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
 
         conn.transfer().drain(usize::MAX);
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(1, &block)
                     .try_headers(Boundary::More, frame::Block::End)
@@ -89,6 +94,6 @@ fn post_goaway_refuses_head() {
                 .expect("protocol fixture"),
             Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed))
         );
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
     }
 }

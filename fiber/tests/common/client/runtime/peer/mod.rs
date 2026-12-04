@@ -145,7 +145,7 @@ pub fn closed<S: Socket>(stream: &mut Conn<S>) -> Result<(), Error<S::Error>> {
 pub fn try_shutdown(stream: &Stream<'_>) -> Result<(), peer::Error> {
     match stream.shutdown(net::Shutdown::Both) {
         Ok(()) => Ok(()),
-        Err(peer::Error::Syscall(error)) if error.is_not_connected() => Ok(()),
+        Err(peer::Error::Syscall(error)) if error.is_not_conn() => Ok(()),
         Err(error) => Err(error),
     }
 }

@@ -1,3 +1,4 @@
+use common::protocol::Session;
 use common::protocol::conn::{Control, Controls};
 use sark_h2::{
     conn::event::Event,
@@ -23,7 +24,8 @@ fn expands_conn_window() {
 
     let initial = conn.status().flow().send_window().value();
     let wu = Control::new(0).try_window(1000).expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&wu)
         .expect("valid protocol fixture must be accepted");
     assert_eq!(conn.status().flow().send_window().value(), initial + 1000);
@@ -91,28 +93,31 @@ fn ignores_unknown_frame() {
     let mut bytes = vec![0, 0, payload.len() as u8, 0x99, 0];
     bytes.extend_from_slice(&0u32.to_be_bytes());
     bytes.extend_from_slice(&payload);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&bytes)
         .expect("valid protocol fixture must be accepted");
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
     let ack = Controls::new(Ack::Complete)
         .try_settings(&[])
         .expect("protocol fixture");
     let split = bytes.len() - 1;
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&bytes[..split])
         .expect("fragmented unknown frame");
-    assert!(conn.ingress().poll_event().is_none());
-    conn.ingress().resume().expect("incomplete frame resume");
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
+    let _ = conn.ingress().resume().expect("incomplete frame resume");
+    assert!(conn.next().is_none());
     let mut tail = bytes[split..].to_vec();
     tail.extend_from_slice(&ack);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&tail)
         .expect("completed unknown frame and following ACK");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::SettingsAck)
     ));
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }

@@ -10,7 +10,7 @@ fn rejects_fixed_layout() {
     };
     let result = startup::Plan::<0>::try_new(
         "127.0.0.1:0".parse().expect("loopback bind address"),
-        config::raw::Identity::from_seed(&[0x6a; 32])
+        config::keys::Identity::from_seed(&[0x6a; 32])
             .expect("fixture signing key")
             .server()
             .expect("fixture TLS config"),

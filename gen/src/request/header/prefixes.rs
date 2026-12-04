@@ -193,7 +193,7 @@ impl Group {
                     case.body.clone()
                 } else {
                     let ident = local("tail");
-                    let cond = bytes::Case::Folded.emit(&ident, &case.tail);
+                    let cond = bytes::folded(&ident, &case.tail);
                     let len = self.probe.len;
                     let body = &case.body;
                     quote::quote! {

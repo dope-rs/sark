@@ -61,12 +61,12 @@ fn request_plain() {
             let frame = Frame::new(1 + index as u32 * 2, wire)
                 .try_headers(Boundary::End, Block::End)
                 .expect("HEADERS");
-            conn.ingress().ingest(&frame).expect(example);
+            let _ = conn.ingress().ingest(&frame).expect(example);
             let Some(Event::Head {
                 head,
                 boundary: Boundary::End,
                 ..
-            }) = conn.ingress().poll_event()
+            }) = Session::new(&mut conn).try_event().expect(example)
             else {
                 panic!("request head");
             };
@@ -152,12 +152,12 @@ fn response_plain() {
             let frame = Frame::new(id.into_u32(), wire)
                 .try_headers(Boundary::End, Block::End)
                 .expect("HEADERS");
-            conn.ingress().ingest(&frame).expect(example);
+            let _ = conn.ingress().ingest(&frame).expect(example);
             let Some(Event::Head {
                 head,
                 boundary: Boundary::End,
                 ..
-            }) = conn.ingress().poll_event()
+            }) = Session::new(&mut conn).try_event().expect(example)
             else {
                 panic!("response head");
             };

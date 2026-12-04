@@ -70,7 +70,10 @@ impl Server {
         client: impl FnOnce(&mut Peer<'_, '_>),
         finish: impl for<'cause> FnOnce(
             Result<
-                lending::Result<Install, Result<(), ExecutionError>, bus::Fault>,
+                Result<
+                    Result<(), ExecutionError>,
+                    lending::Error<Install, Result<(), ExecutionError>, bus::Fault>,
+                >,
                 creation::Cause<'cause, &'cause Infallible>,
             >,
         ) + Send,
@@ -131,7 +134,7 @@ impl Server {
                     no_delay: Some(Switch::On),
                     ..Default::default()
                 },
-                transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
+                transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
                 egress: Default::default(),
             },
             settings::Receive::fixed::<64, { 32 << 10 }>(),
@@ -164,7 +167,10 @@ pub trait RunMode: Sized {
         session: &mut Core<'env, 'd, Q, R>,
         state: &State,
         task_cap: usize,
-    ) -> lending::Result<Install, Result<(), ExecutionError>, Q::Error> {
+    ) -> Result<
+        Result<(), ExecutionError>,
+        lending::Error<Install, Result<(), ExecutionError>, Q::Error>,
+    > {
         let (plan, timers) = self.into_parts(plan, task_cap);
         Token::scope(|brand| {
             let fiber = sark_fiber::Config::new(task_cap);
@@ -250,10 +256,13 @@ impl Server {
         mode: impl RunMode,
         finish: impl for<'cause> FnOnce(
             Result<
-                lending::Result<
-                    Install,
+                Result<
                     Result<(), ExecutionError>,
-                    <C::Shutdown as executor::Startup>::Error,
+                    lending::Error<
+                        Install,
+                        Result<(), ExecutionError>,
+                        <C::Shutdown as executor::Startup>::Error,
+                    >,
                 >,
                 creation::Cause<'cause, &'cause Infallible>,
             >,

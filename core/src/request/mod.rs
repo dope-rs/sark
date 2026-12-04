@@ -35,7 +35,7 @@ pub trait Projection<R: route::Schema>: Seal {
     fn retain(head: Self::Data<Bytes>) -> Self::Data<storage::Shared>;
 }
 
-pub trait Read<R: route::Schema>: Projection<R> {
+pub trait Read<R: route::Schema>: raw::Compressed<R> {
     fn project<O: Source>(head: raw::Parsed<Head<O, R::Frame>, R>) -> Self::Data<O>;
 }
 

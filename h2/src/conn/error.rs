@@ -13,7 +13,8 @@ use o3::{
     mem::rc,
 };
 use sark_core::{
-    body::credit, deadline,
+    body::credit,
+    deadline,
     manifold::{
         client::{event, io},
         schedule,
@@ -123,10 +124,6 @@ pub enum Error {
         limit: usize,
     },
     PayloadFull {
-        used: usize,
-        limit: usize,
-    },
-    EventFull {
         used: usize,
         limit: usize,
     },
@@ -333,7 +330,6 @@ impl Error {
             | Self::HeaderEncodeFull { .. }
             | Self::HeaderDecodeFull { .. }
             | Self::PayloadFull { .. }
-            | Self::EventFull { .. }
             | Self::OutputAppend(_)
             | Self::Output(io::Error::Capacity(_))
             | Self::OutputBarrier

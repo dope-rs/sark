@@ -16,7 +16,7 @@ where
     pub(crate) fn lane(
         &self,
         position: conn::Id<'d, ID>,
-    ) -> reply::Lane<
+    ) -> reply::raw::Lane<
         '_,
         'd,
         net::Outcome<'d, F::Stored>,
@@ -26,15 +26,18 @@ where
     > {
         // Every caller uses this directory's admitted generation. Its immutable
         // entry count is the capacity of this same reply arena.
-        reply::Arena::lane(unsafe {
+        reply::raw::Arena::lane(unsafe {
             depot::raw::Proof::new((
                 &self.responses,
-                reply::LaneIndex::from_conn(position.lane()),
+                reply::raw::LaneIndex::from_conn(position.lane()),
             ))
         })
     }
 
-    pub(super) fn released(&self, released: reply::Released) -> &Entry<'d, ID, Tag, F::State<'d>> {
+    pub(super) fn released(
+        &self,
+        released: reply::raw::Released,
+    ) -> &Entry<'d, ID, Tag, F::State<'d>> {
         // Released came from this pool's arena; both arrays use its exact capacity.
         unsafe { &*self.directory.entries.as_ptr().add(released.index().get()) }
     }

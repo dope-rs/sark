@@ -55,15 +55,15 @@ pub const GROUP: headers::Group<'static> = field::literal!(headers::Group::try_n
     b"authorization: secret\r\nx-generated: private\r\n",
 ));
 
-pub const EMPTY: field::Group<'static> = field::literal!(field::Group::try_new(&[], b""));
+pub const EMPTY: headers::Group<'static, ()> = field::literal!(headers::Group::try_new(&[], b""));
 
 pub const MISMATCHES: [(
-    Result<headers::Group<'static>, field::Mismatch>,
-    field::Mismatch,
+    Result<headers::Group<'static>, headers::Mismatch>,
+    headers::Mismatch,
 ); 3] = [
     (
         headers::Group::try_new(&GROUP_ENTRIES, b"authorization: Secret"),
-        field::Mismatch {
+        headers::Mismatch {
             offset: 15,
             expected: Some(b's'),
             actual: Some(b'S'),
@@ -71,7 +71,7 @@ pub const MISMATCHES: [(
     ),
     (
         headers::Group::try_new(&GROUP_ENTRIES, b"authorization: "),
-        field::Mismatch {
+        headers::Mismatch {
             offset: 15,
             expected: Some(b's'),
             actual: None,
@@ -79,7 +79,7 @@ pub const MISMATCHES: [(
     ),
     (
         headers::Group::try_new(&[], b"!"),
-        field::Mismatch {
+        headers::Mismatch {
             offset: 0,
             expected: None,
             actual: Some(b'!'),

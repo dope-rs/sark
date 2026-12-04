@@ -152,7 +152,7 @@ fn observes_both_listeners() {
     };
     use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
     use dope::core::driver::settings::claim::Needs;
-    use dope::core::executor::task::{self, PollFn, race::Race};
+    use dope::core::executor::task::{self, PollFn, Race};
 
     use dope::core::io::event::net::accept;
     use dope::core::io::socket::Listener;

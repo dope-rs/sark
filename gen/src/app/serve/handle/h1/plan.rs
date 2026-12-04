@@ -25,7 +25,6 @@ pub(in crate::app::serve) struct H1Plan<'source, 'spec> {
     pub(super) streaming: bool,
     pub(in crate::app::serve) stamp: TokenStream,
     pub(in crate::app::serve) egress_bound: TokenStream,
-    pub(super) operations: Vec<usize>,
     pub(in crate::app::serve) state: State,
 }
 
@@ -40,7 +39,7 @@ pub(in crate::app::serve) struct State {
 }
 
 impl State {
-    fn new(paths: &Paths, plan: &serve::ProtocolPlan<'_>, ops: &[usize], clear: bool) -> Self {
+    fn new(paths: &Paths, plan: &serve::ProtocolPlan<'_>, clear: bool) -> Self {
         let spec = plan.spec;
         let core = &paths.core;
         let http = &paths.http;
@@ -56,23 +55,11 @@ impl State {
         let header = quote!(#h1::wire::head::Header);
         let tag = format_ident!("__{}H1Tag", spec.name);
         let active = quote!(#h1::session::raw::Active);
-        let selected: Vec<_> = plan
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| ops[*index] == *index)
-            .collect();
-        let bodies: Vec<_> = selected
-            .iter()
-            .copied()
-            .filter(|(_, item)| {
-                !item.entry.mode.is_upgrade()
-                    && (!item.is_bodyless() || matches!(item.mode, serve::Mode::Fiber { .. }))
-            })
-            .collect();
+        let selected = plan.entries.iter().enumerate();
+        let bodies = selected.clone().filter(|(_, item)| !item.entry.mode.is_upgrade());
         let mut input_v = Vec::new();
         let mut work_v = Vec::new();
-        let has_body = !bodies.is_empty();
+        let has_body = bodies.clone().next().is_some();
         let mut bounds = Vec::new();
         let mut own_b = Vec::new();
         let mut params = Vec::new();
@@ -149,8 +136,7 @@ impl State {
                         >,
                     }
                 });
-                let finished = (!item.is_bodyless()
-                    && !matches!(item.mode, serve::Mode::Fiber { .. }))
+                let finished = (!matches!(item.mode, serve::Mode::Fiber { .. }))
                 .then(|| {
                     quote! {
                         <#project as #core::request::Projection<#request>>::Data<
@@ -311,14 +297,16 @@ impl State {
         empty: bool,
     ) -> (TokenStream, TokenStream, TokenStream) {
         let tag = &self.tag;
-        if empty {
-            return (quote!(0 as #tag), quote!(0 as #tag), TokenStream::new());
-        }
-        let fixed = format_ident!("{tag}InputFixed{index:04}");
+        let fixed = if empty {
+            quote!(0 as #tag)
+        } else {
+            let fixed = format_ident!("{tag}InputFixed{index:04}");
+            quote!(#fixed)
+        };
         let chunked = format_ident!("{tag}InputChunked{index:04}");
         let state = &self.ty;
         (
-            quote!(#fixed),
+            fixed,
             quote!(#chunked),
             quote!(const { <#state>::__INPUT_LAYOUT };),
         )
@@ -335,23 +323,7 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
         plan: &'source serve::ProtocolPlan<'spec>,
         clear: Option<&'source TokenStream>,
     ) -> Self {
-        let mut upgrade = false;
-        let mut sync = BTreeMap::new();
-        let mut ops = Vec::with_capacity(plan.entries.len());
-        for (index, route) in plan.entries.iter().enumerate() {
-            let entry = route.entry;
-            upgrade |= entry.mode.is_upgrade();
-            let op = if matches!(route.mode, serve::Mode::Sync)
-                && entry.guards.is_empty()
-                && entry.route.qself.is_none()
-                && let Some(handler) = entry.route.path.get_ident()
-            {
-                *sync.entry((entry.method, handler)).or_insert(index)
-            } else {
-                index
-            };
-            ops.push(op);
-        }
+        let upgrade = plan.entries.iter().any(|route| route.entry.mode.is_upgrade());
         let duplex = plan.duplex.state();
         let clock = plan.spec.state_generics.lifetime("clock");
         let h1 = &paths.h1;
@@ -368,7 +340,7 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
             decode::egress(paths, plan.spec, &plan.entries, &driver)
         };
         let streams = plan.entries.iter().any(serve::RouteSpec::is_streaming);
-        let state = State::new(paths, plan, &ops, clear.is_some());
+        let state = State::new(paths, plan, clear.is_some());
         Self {
             cleartext: clear,
             upgrade,
@@ -376,7 +348,6 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
             stamp,
             egress_bound: egress,
             source: plan,
-            operations: ops,
             state,
         }
     }
@@ -450,10 +421,6 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
     pub(super) fn heads(
         &self,
     ) -> impl Iterator<Item = (usize, &serve::RouteSpec<'spec, serve::Mode<'spec>>)> {
-        self.source
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| self.operations[*index] == *index)
+        self.source.entries.iter().enumerate()
     }
 }

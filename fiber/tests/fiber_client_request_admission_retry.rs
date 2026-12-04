@@ -289,7 +289,7 @@ fn get_retries() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("retry listener");
         let addr = acceptor.local_addr().expect("listener address");
-        let (served, ()) = thread::raw::scope(
+        let (served, ()) = thread::Join::scope(
             move || {
                 let config = Config::new(addr.to_string())
                     .retry(Policy::default())

@@ -1,4 +1,5 @@
 use dope::core::dope_sys::io::reactor::event;
+use dope_tls::rustls;
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time};
 
 use dope::core::driver;
@@ -27,15 +28,12 @@ use dope_test::{
     fibers,
     harness::{GUARD, observe::VecCellExt as _},
 };
-use dope_tls::{
-    tls,
-    tls::{endpoint, roles},
-};
+use dope_tls::{tls, tls::endpoint};
 use sark_client::{Ready, channel, config, config::report, request, session::Connector};
 
 use crate::common::client::runtime::{self, Failure, WaitError};
 
-type Network = env::Bundle<tcp::Tcp, tls::Tls<roles::Client>, timing::Balanced>;
+type Network = env::Bundle<tcp::Tcp, tls::Tls<rustls::ClientConnection>, timing::Balanced>;
 
 type Owner<'s, 'w, 'd> = Machine<
     'w,
@@ -44,7 +42,7 @@ type Owner<'s, 'w, 'd> = Machine<
     Connector<
         's,
         KeyTag<0>,
-        channel::Port<'w, 'd, KeyTag<0>, tls::Tls<roles::Client>, report::Retain>,
+        channel::Port<'w, 'd, KeyTag<0>, tls::Tls<rustls::ClientConnection>, report::Retain>,
         OpenFailures,
     >,
     service::Pool<
@@ -66,11 +64,11 @@ type Handle<'app, 's, 'w, 'd> = request::Handle<
     Connector<
         's,
         KeyTag<0>,
-        channel::Port<'w, 'd, KeyTag<0>, tls::Tls<roles::Client>, report::Retain>,
+        channel::Port<'w, 'd, KeyTag<0>, tls::Tls<rustls::ClientConnection>, report::Retain>,
         OpenFailures,
     >,
     KeyTag<0>,
-    tls::Tls<roles::Client>,
+    tls::Tls<rustls::ClientConnection>,
     report::Retain,
 >;
 
@@ -110,13 +108,14 @@ impl OpenFailures {
     }
 }
 
-impl<'w, 'd: 'w> start::Sink<'w, 'd, tls::Tls<roles::Client>, KeyTag<0>, failure::Possible>
+impl<'w, 'd: 'w>
+    start::Sink<'w, 'd, tls::Tls<rustls::ClientConnection>, KeyTag<0>, failure::Possible>
     for OpenFailures
 {
     fn fail(
         &self,
         _: attempt::Completion<'_, 'd>,
-        cause: open::Error<'w, tls::Tls<roles::Client>>,
+        cause: open::Error<'w, tls::Tls<rustls::ClientConnection>>,
         _: &mut driver::Local<'d>,
     ) {
         self.0.push(cause.into_cause());
@@ -143,17 +142,17 @@ pub enum Error<R> {
 }
 
 pub struct Plan {
-    http: channel::Plan<KeyTag<0>, tls::Tls<roles::Client>, report::Retain>,
-    tls: domain::Owner<tls::Tls<roles::Client>, KeyTag<0>>,
+    http: channel::Plan<KeyTag<0>, tls::Tls<rustls::ClientConnection>, report::Retain>,
+    tls: domain::Owner<tls::Tls<rustls::ClientConnection>, KeyTag<0>>,
     address: SocketAddr,
-    endpoint: endpoint::Config<roles::Client>,
+    endpoint: endpoint::Config<rustls::ClientConnection>,
 }
 
 impl Plan {
     pub fn new(
         address: SocketAddr,
         config: config::Config,
-        endpoint: endpoint::Config<roles::Client>,
+        endpoint: endpoint::Config<rustls::ClientConnection>,
         capacity: usize,
         timers: usize,
         target: usize,

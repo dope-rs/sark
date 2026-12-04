@@ -1,10 +1,12 @@
+use common::protocol::Session;
 use common::protocol::conn::Controls;
 use sark_h2::{conn::event::Event, stream::Id};
+use sark_http::preface::CLIENT_PREFACE;
 pub mod common;
 
 use sark_h2::{
     ClientRole, ServerRole,
-    conn::{CLIENT_PREFACE, Error, config, machine::Connection},
+    conn::{Error, config, machine::Connection},
     frame,
     frame::{Ack, layout::Header, numbers::SettingId},
 };
@@ -33,9 +35,9 @@ fn client_starts_frames() {
 #[test]
 fn client_starts_event() {
     let mut conn = Connection::<ClientRole>::try_new().expect("client fixture");
-    let ev = conn
-        .ingress()
-        .poll_event()
+    let ev = Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(ev, Event::PrefaceComplete));
 }
@@ -43,12 +45,13 @@ fn client_starts_event() {
 #[test]
 fn server_accepts_preface() {
     let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(CLIENT_PREFACE)
         .expect("valid protocol fixture must be accepted");
-    let ev = conn
-        .ingress()
-        .poll_event()
+    let ev = Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(ev, Event::PrefaceComplete));
 }
@@ -73,24 +76,27 @@ fn server_rejects_preface() {
 fn server_waits_for_preface() {
     let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
     let partial = &CLIENT_PREFACE[..23];
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(partial)
         .expect("valid protocol fixture must be accepted");
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }
 
 #[test]
 fn server_joins_preface() {
     let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&CLIENT_PREFACE[..10])
         .expect("valid protocol fixture must be accepted");
-    assert!(conn.ingress().poll_event().is_none());
-    conn.ingress()
+    assert!(conn.next().is_none());
+    let _ = conn
+        .ingress()
         .ingest(&CLIENT_PREFACE[10..])
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PrefaceComplete)
     ));
 }
@@ -99,11 +105,12 @@ fn server_joins_preface() {
 fn server_blocks_early_ping() {
     let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(CLIENT_PREFACE)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PrefaceComplete)
     ));
 
@@ -121,7 +128,7 @@ fn server_blocks_early_ping() {
 fn client_blocks_early_ping() {
     let mut conn = Connection::<ClientRole>::try_new().expect("client fixture");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PrefaceComplete)
     ));
     conn.transfer().drain(usize::MAX);
@@ -147,10 +154,14 @@ fn server_accepts_push_one() {
             .expect("protocol fixture"),
     );
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&preface)
         .expect("valid protocol fixture must be accepted");
 
+    Session::new(&mut conn)
+        .try_drain()
+        .expect("parse initial settings");
     assert!((conn.status().peer().enable_push) == (config::Push::Enabled));
 }
 
@@ -164,11 +175,12 @@ fn client_push_starts_off() {
 fn rejects_initial_ack() {
     let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(CLIENT_PREFACE)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PrefaceComplete)
     ));
 
@@ -186,11 +198,12 @@ fn rejects_initial_ack() {
 fn rejects_initial_unknown() {
     let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(CLIENT_PREFACE)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PrefaceComplete)
     ));
 
@@ -210,20 +223,22 @@ fn joins_initial_settings() {
         .expect("protocol fixture");
     let mut first = CLIENT_PREFACE.to_vec();
     first.extend_from_slice(&settings[..4]);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&first)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PrefaceComplete)
     ));
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&settings[4..])
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::SettingsApplied)
     ));
 }
@@ -245,45 +260,42 @@ fn parses_pipeline() {
             .try_ping([3u8; 8])
             .expect("ping fixture"),
     );
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&feed)
         .expect("valid protocol fixture must be accepted");
 
-    let mut events = Vec::new();
-    while let Some(e) = conn.ingress().poll_event() {
-        events.push(e);
-    }
-    assert_eq!(events.len(), 3);
-    assert!(matches!(events[0], Event::PrefaceComplete));
-    assert!(matches!(events[1], Event::SettingsApplied));
     assert!(matches!(
-    events[2],
-    Event::Ping {
-                ack: Ack::Required,
-                opaque: actual
-            } if actual == [3u8; 8]
+        Session::new(&mut conn).try_event().expect("decode input"),
+        Some(Event::PrefaceComplete)
     ));
+    assert!(matches!(
+        Session::new(&mut conn).try_event().expect("decode input"),
+        Some(Event::SettingsApplied)
+    ));
+    assert!(
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Ping { ack: Ack::Required, opaque }) if opaque == [3; 8])
+    );
+    assert!(
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_none()
+    );
 }
 
 #[test]
 fn preserves_initial_frame() {
-    let mut conn = Connection::<ServerRole>::with_config(config::Config {
-        event_capacity: 1,
-        ..config::Config::default()
-    })
-    .expect("one-event connection");
+    let mut conn = Connection::<ServerRole>::try_new().expect("server");
     let mut wire = CLIENT_PREFACE.to_vec();
     wire.extend_from_slice(
         &Controls::new(Ack::Required)
             .try_ping([0; 8])
             .expect("ping fixture"),
     );
+    let _ = conn.ingress().ingest(&wire).expect("buffer initial frame");
     assert!(matches!(
-        conn.ingress().ingest(&wire),
-        Err(Error::EventFull { .. })
-    ));
-    assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PrefaceComplete)
     ));
     assert!(matches!(

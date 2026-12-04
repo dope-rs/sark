@@ -1,16 +1,17 @@
+use dope::manifold::app::{Maintain, Park};
+use dope::manifold::client::app::Stop;
 use o3::base::Either;
 use std::{cell, convert::Infallible, num::NonZero, ops::ControlFlow};
 
 use dope::core::client;
 use dope::core::driver;
 use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::driver::schedule::app;
 use dope::core::driver::schedule::ready::wake;
 use dope::manifold::app::{creation, env};
+use dope::manifold::client::conn::engine::Machine;
 use dope::manifold::client::session::codec::staging;
 use dope::manifold::client::session::ingress;
 use dope::manifold::client::{conn, port, side};
-use dope::manifold::client::conn::engine::Machine;
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::conn::{egress::pair, pool::change};
 use dope::manifold::network::wire;
@@ -94,41 +95,6 @@ impl<'d, ID: Identity> Shared<'d, ID> {
     pub(in crate::client::manifold) fn wake_senders(&self) {
         if self.sender_waiters.has_waiters() {
             self.sender_wake.set(SenderWake::All);
-        }
-    }
-
-    pub(in crate::client::manifold) fn flush_wake(&self, work: app::Work<'_, 'd>) {
-        loop {
-            match self.change_waiters.drain_one(work) {
-                wake::Drain::Woke => {}
-                wake::Drain::Empty => break,
-                wake::Drain::Exhausted => return,
-            }
-        }
-        let mut pending = self.sender_wake.get();
-        while pending != SenderWake::None {
-            let Some(lease) = work.lease() else {
-                self.sender_wake.set(pending);
-                return;
-            };
-            if self.sender_waiters.wake_one::<0>() == wake::Once::Empty {
-                break;
-            }
-            drop(lease.commit());
-            if let SenderWake::Capacity(count) = &mut pending {
-                let Some(left) = NonZero::new(count.get() - 1) else {
-                    break;
-                };
-                *count = left;
-            }
-        }
-        self.sender_wake.set(SenderWake::None);
-        loop {
-            match self.completion_waiters.drain_one(work) {
-                wake::Drain::Woke => {}
-                wake::Drain::Empty => break,
-                wake::Drain::Exhausted => return,
-            }
         }
     }
 
@@ -289,5 +255,49 @@ impl<'life, 'd: 'life, ID: Identity + 'life> client::Provider<'d> for &'life Por
     {
         let (source, bound) = context.into_parts();
         Handle::new(*source.get_ref(), bound)
+    }
+}
+
+impl<'d, ID: Identity> Maintain<'d> for &Shared<'d, ID> {
+    fn park(self, Park { work, regions }: Park<'_, '_, 'd>) {
+        self.get_mut(&mut regions.1);
+        loop {
+            match self.change_waiters.drain_one(work) {
+                wake::Drain::Woke => {}
+                wake::Drain::Empty => break,
+                wake::Drain::Exhausted => return,
+            }
+        }
+        let mut pending = self.sender_wake.get();
+        while pending != SenderWake::None {
+            let Some(lease) = work.lease() else {
+                self.sender_wake.set(pending);
+                return;
+            };
+            if self.sender_waiters.wake_one::<0>() == wake::Once::Empty {
+                break;
+            }
+            drop(lease.commit());
+            if let SenderWake::Capacity(count) = &mut pending {
+                let Some(left) = NonZero::new(count.get() - 1) else {
+                    break;
+                };
+                *count = left;
+            }
+        }
+        self.sender_wake.set(SenderWake::None);
+        loop {
+            match self.completion_waiters.drain_one(work) {
+                wake::Drain::Woke => {}
+                wake::Drain::Empty => break,
+                wake::Drain::Exhausted => return,
+            }
+        }
+    }
+}
+
+impl<ID: Identity> Stop for &Port<'_, ID> {
+    fn stop(self) {
+        self.shared.wake_all();
     }
 }

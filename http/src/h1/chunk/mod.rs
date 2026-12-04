@@ -140,7 +140,7 @@ impl Framer {
                         let offset = wire;
                         wire = Self::wire(wire, 1, limits)?;
                         let size = size.finish(byte, offset, limits.line_bytes)?;
-                        (body, active) = Self::check_size(body, size.value(), max_body)?;
+                        (body, active) = Self::check_size(body, size.value(), max_body, limits)?;
                         pos += 1;
                     }
                     Active::Data(left) => {
@@ -153,8 +153,8 @@ impl Framer {
                         let bytes = &tail[..amount.get()];
                         let consumed = amount.saturating_add(pos);
                         pos = consumed.get();
-                        let remaining = num::NonZero::new(left.get() - amount.get());
-                        let boundary = if remaining.is_some() {
+                        let left = num::NonZero::new(left.get() - amount.get());
+                        let boundary = if left.is_some() {
                             Boundary::More
                         } else {
                             Boundary::End
@@ -165,7 +165,7 @@ impl Framer {
                         } else {
                             &mut active
                         };
-                        match remaining {
+                        match left {
                             Some(left) => *phase = Active::Data(left),
                             None => *phase = Active::DataCr,
                         }
@@ -259,7 +259,12 @@ impl Framer {
         }
     }
 
-    fn check_size(current: usize, size: usize, maximum: usize) -> Result<(usize, Active), Error> {
+    fn check_size(
+        current: usize,
+        size: usize,
+        maximum: usize,
+        limits: &Framing,
+    ) -> Result<(usize, Active), Error> {
         let total = current.checked_add(size).ok_or(Error::Overflow {
             axis: Axis::Body,
             value: current,
@@ -267,7 +272,7 @@ impl Framer {
         })?;
         if total > maximum {
             return Err(Error::Limit {
-                axis: Axis::Body,
+                axis: limits.body_axis,
                 actual: total,
                 maximum,
             });

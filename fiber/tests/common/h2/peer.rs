@@ -4,6 +4,8 @@ use std::{
     net::{SocketAddr, TcpStream},
     num::NonZero,
     ops::ControlFlow,
+    ptr,
+    task::Poll,
     thread,
     time::Duration,
 };
@@ -116,6 +118,28 @@ impl<'a, 'd, W: io::Write> Peer<'a, 'd, W> {
 }
 
 impl<'d> Peer<'_, 'd> {
+    pub fn try_event(
+        client: &mut Connection<'d, ClientRole>,
+    ) -> Result<Option<Event<'d, ClientRole>>, Error> {
+        while !client.has_event() {
+            if client
+                .ingress()
+                .resume()
+                .map_err(Error::Connection)?
+                .is_pending()
+            {
+                return Ok(None);
+            }
+        }
+        let Some(mut incoming) = client.next() else {
+            unreachable!("event")
+        };
+        // SAFETY: move the event once, then clear its old cell before native access.
+        let event = unsafe { ptr::read(incoming.get_mut()) };
+        unsafe { incoming.finish::<false>(None) };
+        Ok(Some(event))
+    }
+
     pub fn try_rpc(&mut self, path: &[u8], payload: &[u8]) -> Result<(Vec<Owned>, Vec<u8>), Error> {
         let metadata = Metadata::new();
         let fields =
@@ -175,12 +199,13 @@ impl<'d> Peer<'_, 'd> {
             if read == 0 {
                 return Err(Error::Closed);
             }
-            self.client
+            let _ = self
+                .client
                 .ingress()
                 .ingest(&input[..read])
                 .map_err(Error::Connection)?;
             let mut applied = false;
-            while let Some(event) = self.client.ingress().poll_event() {
+            while let Some(event) = Self::try_event(&mut *self.client)? {
                 applied |= matches!(event, Event::SettingsApplied);
             }
             self.try_flush()?;
@@ -215,10 +240,8 @@ impl<'d> Peer<'_, 'd> {
 
     pub fn try_fragment(&mut self, fragment: NonZero<usize>) -> Result<(), Error> {
         let (stream, client) = (&mut *self.socket, &mut *self.client);
-        use sark_h2::{
-            conn::CLIENT_PREFACE,
-            frame::{self, layout, numbers, payload},
-        };
+        use sark_h2::frame::{self, layout, numbers, payload};
+        use sark_http::preface::CLIENT_PREFACE;
 
         let fragment = fragment.get();
         let output = client.output().0;
@@ -306,11 +329,12 @@ impl<'d> Peer<'_, 'd> {
             if read == 0 {
                 return Err(Error::Closed);
             }
-            self.client
+            let _ = self
+                .client
                 .ingress()
                 .ingest(&input[..read])
                 .map_err(Error::Connection)?;
-            while let Some(event) = self.client.ingress().poll_event() {
+            while let Some(event) = Self::try_event(&mut *self.client)? {
                 let (fields, boundary) = match event {
                     Event::Head {
                         stream_id: stream,
@@ -365,11 +389,12 @@ impl<'d> Peer<'_, 'd> {
             if read == 0 {
                 return Err(Error::Closed);
             }
-            self.client
+            let _ = self
+                .client
                 .ingress()
                 .ingest(&input[..read])
                 .map_err(Error::Connection)?;
-            while let Some(event) = self.client.ingress().poll_event() {
+            while let Some(event) = Self::try_event(&mut *self.client)? {
                 if let Event::StreamReset {
                     stream_id: stream,
                     error,
@@ -404,26 +429,27 @@ impl<'d> Peer<'_, 'd> {
             let mut result = self.client.ingress().ingest(&input[..read]);
             loop {
                 let mut drained = false;
-                while let Some(event) = self.client.ingress().poll_event() {
+                while let Some(event) = self.client.next() {
                     drained = true;
-                    let (stream, fields, boundary) = match event {
+                    let (stream, fields, boundary) = match *event.get() {
                         Event::Head {
                             stream_id: id,
-                            head,
+                            ref head,
                             boundary,
-                        } => (id, head.into_parts().0, boundary),
+                        } => (id, head.fields(), boundary),
                         Event::Trailers {
                             stream_id: id,
-                            head,
+                            ref head,
                             boundary,
-                        } => (id, head.into_parts().0, boundary),
+                        } => (id, head.fields(), boundary),
                         Event::Data {
                             stream_id: stream,
-                            data,
+                            ref data,
                             boundary,
                         } => {
                             let Some(index) = wanted.iter().position(|wanted| *wanted == stream)
                             else {
+                                event.discard();
                                 continue;
                             };
                             for segment in data.chunks() {
@@ -433,6 +459,7 @@ impl<'d> Peer<'_, 'd> {
                                 done[index] = true;
                                 order.push(index);
                             }
+                            event.discard();
                             continue;
                         }
                         Event::StreamReset {
@@ -440,15 +467,23 @@ impl<'d> Peer<'_, 'd> {
                             error,
                             ..
                         } if wanted.contains(&stream.id()) => {
+                            event.discard();
                             return Err(Error::StreamReset {
                                 stream: stream.id(),
                                 error,
                             });
                         }
-                        Event::GoAway { .. } => return Err(Error::GoAway),
-                        _ => continue,
+                        Event::GoAway { .. } => {
+                            event.discard();
+                            return Err(Error::GoAway);
+                        }
+                        _ => {
+                            event.discard();
+                            continue;
+                        }
                     };
                     let Some(index) = wanted.iter().position(|wanted| *wanted == stream) else {
+                        event.discard();
                         continue;
                     };
                     ok[index] = fields
@@ -458,9 +493,11 @@ impl<'d> Peer<'_, 'd> {
                         done[index] = true;
                         order.push(index);
                     }
+                    event.discard();
                 }
                 match result {
-                    Ok(()) => break,
+                    Ok(Poll::Pending) => break,
+                    Ok(Poll::Ready(())) => result = self.client.ingress().resume(),
                     Err(error) if drained && error.is_pressure() => {
                         result = self.client.ingress().resume();
                     }

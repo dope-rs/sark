@@ -1,5 +1,7 @@
 use dope::core::driver::schedule::clock;
-use std::{net::SocketAddr, pin::Pin, rc};
+use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
+use dope_quic::runtime::mux::{Disposition, handler::Change};
+use std::{pin::Pin, rc};
 
 use dope_quic::{
     conn::{
@@ -7,7 +9,7 @@ use dope_quic::{
         stream::{self, BoundEvent},
         wire::ingress::events,
     },
-    errors::{Receive, detail},
+    errors::detail::Diagnostic,
     runtime::mux::{
         self,
         handler::{self, writable},
@@ -80,10 +82,13 @@ impl<'d> Link<'d> {
             let stream = target.stream_id();
             proof.write()?.replies.streams[slot] = Some((connection_key(self.handle), stream));
             if let Some(wire) = request.head.wire {
-                let send = quic.resolve_send(stream).map_err(Failure::Stream)?;
-                quic.send(send, wire).map_err(Failure::Stream)?;
+                let send = quic
+                    .registry()
+                    .resolve_send(stream)
+                    .map_err(Failure::Stream)?;
+                quic.sender().send(send, wire).map_err(Failure::Stream)?;
                 if request.data.boundary == Boundary::End {
-                    quic.finish(send).map_err(Failure::Stream)?;
+                    quic.sender().finish(send).map_err(Failure::Stream)?;
                 }
                 continue;
             }
@@ -94,7 +99,7 @@ impl<'d> Link<'d> {
             }
             .to_string();
             let boundary = if request.data.bytes.is_empty() {
-                request.data.body_boundary()
+                request.data.end()
             } else {
                 Boundary::More
             };
@@ -154,7 +159,7 @@ impl<'d> Link<'d> {
                         continue;
                     }
                     target
-                        .data(rest, request.data.body_boundary())
+                        .data(rest, request.data.end())
                         .map_err(Failure::Send)?;
                 } else {
                     let size = request
@@ -164,7 +169,7 @@ impl<'d> Link<'d> {
                     let mut chunks = request.data.bytes.chunks(size).peekable();
                     while let Some(bytes) = chunks.next() {
                         let boundary = if chunks.peek().is_none() {
-                            request.data.body_boundary()
+                            request.data.end()
                         } else {
                             Boundary::More
                         };
@@ -348,7 +353,7 @@ impl Client<'_> {
                     if let Some((stream, data)) = result? {
                         link.h3
                             .send()
-                            .data(stream, data.bytes, data.body_boundary())
+                            .data(stream, data.bytes, data.end())
                             .map_err(Failure::Send)?;
                         if let Some(trailers) = data.trailers {
                             link.h3
@@ -422,7 +427,6 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
     type Writable = writable::Off;
 
     const ESTABLISHED: bool = true;
-    const STREAMS: bool = true;
 
     fn create<'scope>(
         self: Pin<&'scope mut Self>,
@@ -453,26 +457,32 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
         }
     }
 
-    fn established<'scope>(
+    fn transition<'scope>(
         self: Pin<&'scope mut Self>,
         link: &'scope mut Self::Connection,
         mut conn: scope::Access<'scope, 'd, DIALER, B>,
         _: id::Handle<id::Driver<'d>, DIALER>,
-        _: clock::Moment<'d>,
-    ) {
-        let this = self.get_mut();
-        if let Err(error) = link
-            .h3
-            .egress()
-            .start_scope(&mut conn)
-            .map_err(Failure::Flush)
-            .and_then(|_| link.try_send(&this.proof, &mut conn, Dispatch::Established))
-        {
-            this.proof.fail(error);
+        change: Change<clock::Moment<'d>>,
+    ) -> Disposition {
+        match change {
+            Change::Established(_) => {
+                let this = self.get_mut();
+                if let Err(error) = link
+                    .h3
+                    .egress()
+                    .start_scope(&mut conn)
+                    .map_err(Failure::Flush)
+                    .and_then(|_| link.try_send(&this.proof, &mut conn, Dispatch::Established))
+                {
+                    this.proof.fail(error);
+                }
+            }
+            _ => {}
         }
+        Disposition::Accept
     }
 
-    fn stream<'scope>(
+    fn stream<'scope, const READY: bool>(
         self: Pin<&'scope mut Self>,
         link: &'scope mut Self::Connection,
         mut conn: scope::Access<'scope, 'd, DIALER, B>,
@@ -503,8 +513,22 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
         mux::Disposition::Accept
     }
 
-    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, _: Receive, _: usize) {
-        self.proof.reject();
+    fn observer(
+        self: Pin<&mut Self>,
+        interest: handler::Interest,
+    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, DIALER>>> {
+        matches!(interest, handler::Interest::Transport).then_some(self)
+    }
+}
+
+impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, DIALER>> for Pin<&mut Client<'_>> {
+    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, DIALER>) {
+        match event {
+            SocketEvent::Packet(_, _, _) => {
+                self.proof.reject();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -512,21 +536,18 @@ impl<'d> release::Sink<id::Handle<id::Driver<'d>, DIALER>> for Pin<&mut Client<'
     type Mode = evidence::Off;
 }
 
-impl<'peer, 'd> events::Sink<id::Handle<id::Driver<'d>, DIALER>, &'peer SocketAddr>
-    for Pin<&mut Client<'_>>
-{
-    const DIAGNOSTICS: bool = true;
-
-    fn certificate(
-        &mut self,
-        _: id::Handle<id::Driver<'d>, DIALER>,
-        _: &'peer SocketAddr,
-        _: &rustls::Error,
-    ) {
+impl<I, P> events::Certificate<I, P> for Pin<&mut Client<'_>> {
+    fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         self.proof.reject();
     }
 
-    fn diagnostic(&mut self, _: &'peer SocketAddr, _: usize, _: &detail::Diagnostic) {
+    fn packets(&mut self) -> Option<&mut (impl events::Packet<P> + '_)> {
+        Some(self)
+    }
+}
+
+impl<P> events::Packet<P> for Pin<&mut Client<'_>> {
+    fn packet(&mut self, _: P, _: usize, _: &Diagnostic) {
         self.proof.reject();
     }
 }

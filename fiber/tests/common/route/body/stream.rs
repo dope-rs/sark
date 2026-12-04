@@ -123,7 +123,7 @@ pub(crate) fn pending() -> Stream<Chunks<Chunk<'d>>, [Entry<'d>; 1]> {
 
 sark_fiber::define_route! {
     pub StreamPendingDispatch: () => {
-        GET "/pipeline" => crate::common::route::body::Full,
+        GET "/pipeline" => crate::common::route::baseline::Full,
         GET "/stream" => stream(capacity = 32) pending,
     }
 }

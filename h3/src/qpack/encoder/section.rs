@@ -1,6 +1,9 @@
+use std::marker::PhantomData;
+
 use o3::alloc;
 use sark_http::{
     self, field,
+    field::Origin,
     field::metadata::{
         block::Connect,
         map::record::{Entry, Span},
@@ -205,13 +208,14 @@ impl<'a, C: Capture> Section<'a, C> {
         }
     }
 
-    fn try_encode(&mut self, field: Entry<'_>) -> Result<(), encoder::Error> {
+    fn try_encode<F: Origin>(&mut self, source: F) -> Result<(), encoder::Error> {
+        let field = source.record();
         self.identity.check(field.name, field.value.len())?;
         self.identity.try_field(field.name, field.value)?;
         if matches!(field.indexing, field::Indexing::Never) {
             return self.output.literal(field, self.encoding);
         }
-        if let Some(found) = statics::STATIC.lookup(field) {
+        if let Some(found) = statics::field::<F>(field) {
             return match found.exact {
                 Some(index) => self.output.use_static(index),
                 None => self
@@ -244,6 +248,11 @@ impl<'field, C: Capture> field::Sink<'field> for &mut Section<'_, C> {
 
     fn entry(self, field: field::Entry<'field>) -> Result<Self, Self::Error> {
         self.try_encode(field.as_record())?;
+        Ok(self)
+    }
+
+    fn constant<F: field::Constant>(self) -> Result<Self, Self::Error> {
+        self.try_encode(PhantomData::<F>)?;
         Ok(self)
     }
 

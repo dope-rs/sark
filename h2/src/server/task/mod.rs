@@ -1,21 +1,56 @@
 //! Generated-task HTTP/2 execution with pre-FIN request construction.
 
-use crate::stream;
+use crate::{
+    conn::{event, machine},
+    stream,
+};
 use core::convert::Infallible;
 use dope::{
     core::driver::route::Identity,
     manifold::network::listener::{conn, handler},
     net::link::egress::data,
 };
-use o3::{alloc, buffer::segments, mem::slot};
+use o3::{
+    alloc,
+    buffer::{resident, segments, storage::Shared},
+    mem::slot,
+};
 use sark_core::life::{self, exchange, mode};
-use sark_http::owner::{self, cause};
+use sark_core::{body::flow, decode::incoming, route};
+use sark_http::request::Id;
+use sark_http::{
+    field::metadata::section::rules,
+    owner::{self, cause},
+};
 
+pub(in crate::server) mod input;
 pub mod raw;
 pub mod registry;
 pub mod response;
 pub mod timers;
 pub mod works;
+
+type Connection<'d, F, E = event::Retirement> = machine::Connection<
+    'd,
+    crate::ServerRole,
+    F,
+    Shared<resident::State<'d>>,
+    rules::RejectPush,
+    E,
+>;
+
+type Product<'d, Tag, Q, Phase> = incoming::raw::Buffered<
+    Tag,
+    <Q as route::Own<'d, Infallible, Infallible>>::Fields,
+    flow::raw::Receiver<
+        'd,
+        <Q as route::Own<'d, Infallible, Infallible>>::Codec,
+        Infallible,
+        Infallible,
+        Phase,
+    >,
+    Id<'d>,
+>;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Build<E = Infallible> {

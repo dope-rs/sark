@@ -603,10 +603,13 @@ pub(super) fn extras<'source, 'spec>(
                     #v_plan: #ns_h1::server::run::Plan<#g_id, #g_date, #profile, Self::Input, #g_d>,
                     #v_wire: #g_prep, #n_clock: &#g_clock #ns_h1::server::date::Clock,
                     #v_core: &mut #ns_drive::life::Core<#l_core, 'd, #g_start, #g_report>,
-                ) -> #ns_lend::Result<
-                    #ns_build<#g_error>,
+                ) -> ::core::result::Result<
                     ::core::result::Result<#ns_exec::Requested<#g_start>, #ns_list::ExecutionError>,
-                    #g_start::Error,
+                    #ns_lend::Error<
+                        #ns_build<#g_error>,
+                        ::core::result::Result<#ns_exec::Requested<#g_start>, #ns_list::ExecutionError>,
+                        #g_start::Error,
+                    >,
                 >
                 where #g_wire: #ns_fiber::dope::manifold::network::wire::Spec + 'd,
                     #g_id: #ns_fiber::Identity + 'd, #g_date: #ns_fiber::Identity,

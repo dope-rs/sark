@@ -1,7 +1,7 @@
 use sark_http::{
     field::{
         Indexing, head,
-        metadata::{block, map::record},
+        metadata::{block, map::record, section::rules},
     },
     payload::response::status,
 };
@@ -10,7 +10,7 @@ use crate::{
     details::Fault,
     protocol::{
         request::{self, timeout},
-        section::{Seal, seal},
+        section::{GRPC_MEDIA_TYPE, Seal, seal},
     },
 };
 
@@ -153,8 +153,7 @@ impl Seal {
                 None => false,
             },
             Field::ContentType => {
-                let grpc =
-                    value.is_equal(b"application/grpc") || value.starts_with(b"application/grpc+");
+                let grpc = rules::matches_media_type(value, GRPC_MEDIA_TYPE);
                 if grpc {
                     self.observe(seal::Flag::GrpcContentType);
                 }

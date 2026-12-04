@@ -70,9 +70,8 @@ impl<'d, ID: Identity> FixedReady<'d, ID> {
         token: &region::Token<region::Identity<'d>>,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
-            queue: token.bind(
-                tagged::Domain::<[links::raw::Chain; 1], _>::new(capacity).allocate::<()>()?,
-            ),
+            queue: token
+                .bind(tagged::Domain::<[links::raw::Chain; 1], _>::new(capacity).allocate::<()>()?),
             route: PhantomData,
         })
     }
@@ -104,7 +103,8 @@ impl<'d, ID: Identity> ReadyQueue<'d, ID, ()> for FixedReady<'d, ID> {
         if !node.hook.is_linked(index) {
             // SAFETY: the token exclusively lends this root and its detached node.
             unsafe {
-                node.hook.push::<false, _>(queue, NonZero::<u32>::MAX, index)
+                node.hook
+                    .push::<false, _>(queue, NonZero::<u32>::MAX, index)
             };
         }
         Ok(())
@@ -128,11 +128,7 @@ impl<'d, ID: Identity> ReadyQueue<'d, ID, ()> for FixedReady<'d, ID> {
         }
     }
 
-    fn pop_front(
-        &self,
-        token: &mut region::Token<region::Identity<'d>>,
-        (): (),
-    ) -> Option<usize> {
+    fn pop_front(&self, token: &mut region::Token<region::Identity<'d>>, (): ()) -> Option<usize> {
         let queue = token.borrow_mut(&self.queue);
         let [head] = depot::raw::TagStore::heads(queue);
         // SAFETY: the token exclusively lends this root and its original single head.
@@ -161,6 +157,6 @@ impl<'d, ID: Identity> PoolTag<'d, ID> for () {
         entry: &mut Registration<'target, 'd, Self::Lanes>,
         wake: &wake::Waker<'d>,
     ) -> Result<(), Error> {
-        queue.try_register::<0>(entry, wake).map_err(Into::into)
+        entry.try_register::<0>(queue, wake).map_err(Into::into)
     }
 }

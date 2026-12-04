@@ -56,7 +56,8 @@ pub trait Ingress {
 
 impl Ingress for Connection<'_, ServerRole> {
     fn try_owned(&mut self, bytes: &[u8]) -> Result<(), conn::Error> {
-        self.ingress().ingest_owned(Shared::try_copy(bytes)?)
+        let _ = self.ingress().ingest_owned(Shared::try_copy(bytes)?)?;
+        Ok(())
     }
 
     fn try_chunks(&mut self, frame: &[u8; 14]) -> Result<(), conn::Error> {
@@ -102,12 +103,13 @@ impl life::Observer<(), Key> for Release<'_> {
     fn observe(&mut self, event: life::Event<(), Key>) {
         if let life::Event::ResponseOwnership(effect) = event {
             assert!(
-                effect.change()
-                    == owner::Change::StagingReleased(
-                        owner::cause::Staging::Closed,
-                    )
+                effect.change() == owner::Change::StagingReleased(owner::cause::Staging::Closed,)
             );
-            assert_eq!(self.pool.available(), 1, "owner released before notification");
+            assert_eq!(
+                self.pool.available(),
+                1,
+                "owner released before notification"
+            );
             assert_eq!(effect.key().stream().id(), self.stream);
             assert_eq!(effect.charge(), self.charge);
             self.count += 1;

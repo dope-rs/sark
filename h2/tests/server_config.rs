@@ -1,3 +1,4 @@
+use common::protocol::Session;
 use std::num::NonZero;
 
 use common::{
@@ -42,7 +43,6 @@ fn preserves_protocol() {
 
     let protocol = Config {
         stream_capacity: 3,
-        event_capacity: 7,
         recv_window_target: 8192,
         ..Config::default()
     };
@@ -56,7 +56,6 @@ fn preserves_protocol() {
         .with_streams(NonZero::<usize>::MIN.saturating_add(511))
         .build()
         .expect("server headroom");
-    assert_eq!(machine.event_capacity, 7);
     assert_eq!(machine.recv_window_target, 8192);
     let admitted = Validated::<ServerRole>::new(machine).expect("connection admission");
     assert_eq!(admitted.stream_count().get(), 512);
@@ -73,13 +72,10 @@ fn receives_after_partial() {
     };
 
     const RECEIVE: usize = 64 << 10;
-    let machine = server::Plan::new(
-        CONFIG,
-        settings::Receive::fixed::<2, { RECEIVE as u32 }>(),
-    )
-    .expect("server plan")
-    .build()
-    .expect("receive capacity");
+    let machine = server::Plan::new(CONFIG, settings::Receive::fixed::<2, { RECEIVE as u32 }>())
+        .expect("server plan")
+        .build()
+        .expect("receive capacity");
     let size = machine.local_settings.max_frame_size.into_usize();
     let mut server = Connection::<ServerRole>::with_config(machine).expect("server");
     let mut client = Connection::<ClientRole>::try_new().expect("client");
@@ -88,11 +84,11 @@ fn receives_after_partial() {
         .headers()
         .request(POST, Boundary::More)
         .expect("request");
-    server
+    let _ = server
         .ingress()
         .ingest(client.output().0)
         .expect("request ingress");
-    while server.ingress().poll_event().is_some() {}
+    Session::new(&mut server).try_drain().expect("drain input");
     let mut wire = Vec::new();
     for _ in 0..5 {
         wire.extend_from_slice(
@@ -115,12 +111,12 @@ fn receives_after_partial() {
     let mut total = 0;
     for part in parts {
         let bytes = storage::Shared::try_copy(part).expect("receive owner");
-        server
+        let _ = server
             .ingress()
             .ingest_owned(bytes)
             .expect("fragment followed by full receive buffer");
-        while let Some(event) = server.ingress().poll_event() {
-            if let Event::Data { data, .. } = event {
+        while let Some(event) = Session::new(&mut server).try_event().expect("decode input") {
+            if let Event::Data { ref data, .. } = event {
                 for part in data.chunks() {
                     assert!(part.iter().all(|byte| *byte == b'a'));
                     total += part.len();

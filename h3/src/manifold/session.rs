@@ -2,27 +2,26 @@ use dope::core::driver::Seed;
 use dope_quic::{
     conn::{
         scope,
-        stream::resident::{Handle, Local},
+        stream::resident::{Handle, Local, Owner},
     },
     stream::Recv,
 };
-use sark_http::{field::metadata::section::rules, payload::compress::dynamic::hash};
+use sark_http::{
+    field::metadata::{block, section::rules},
+    payload::compress::dynamic::hash,
+};
 
 use crate::{
     conn::{Connection, io, options, options::plan},
     manifold::{Binding, Error, credits, flow},
 };
 
-pub struct Session<
-    'd,
-    P: rules::Policy = rules::RetainRaw,
-    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
-> {
+pub struct Session<'d, P: rules::Policy = rules::RetainRaw, H: block::Initial = block::Response> {
     pub(in crate::manifold) h3: Connection<'d, P, rules::RejectPush, H>,
     pub(in crate::manifold) receive_credits: credits::Ledger,
 }
 
-impl<H: sark_http::field::metadata::block::Initial> Session<'_, rules::RetainRaw, H> {
+impl<H: block::Initial> Session<'_, rules::RetainRaw, H> {
     pub fn new() -> Result<Self, options::Error> {
         Self::with_config(options::Config::default())
     }
@@ -32,7 +31,7 @@ impl<H: sark_http::field::metadata::block::Initial> Session<'_, rules::RetainRaw
     }
 }
 
-impl<'d, P: rules::Policy, H: sark_http::field::metadata::block::Initial> Session<'d, P, H> {
+impl<'d, P: rules::Policy, H: block::Initial> Session<'d, P, H> {
     pub fn from_plan(config: plan::Config) -> Result<Self, options::Error> {
         let seed = Seed::acquire().map_err(options::Error::Entropy)?;
         Self::from_seed(config, hash::Seed::new(&seed))
@@ -47,15 +46,15 @@ impl<'d, P: rules::Policy, H: sark_http::field::metadata::block::Initial> Sessio
     }
 }
 
-impl<'d, P: rules::Policy, H: sark_http::field::metadata::block::Initial> Session<'d, P, H> {
-    pub(in crate::manifold) fn validate<const ID: u8, B>(
+impl<'d, P: rules::Policy, H: block::Initial> Session<'d, P, H> {
+    pub(in crate::manifold) fn validate<const ID: u8, B, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
+        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
     ) -> Result<(), Error>
     where
         B: Recv,
     {
-        let current = quic.resident_origin();
+        let current = quic.registry().origin();
         match self.h3.origin() {
             Some(found) => {
                 if found == current {
@@ -71,9 +70,9 @@ impl<'d, P: rules::Policy, H: sark_http::field::metadata::block::Initial> Sessio
         }
     }
 
-    pub(in crate::manifold) fn bind_scope<'scope, const ID: u8, B>(
+    pub(in crate::manifold) fn bind_scope<'scope, const ID: u8, B, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'scope, 'd, ID, B>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
     ) -> Result<Binding<'scope>, Error>
     where
         B: Recv,
@@ -81,10 +80,10 @@ impl<'d, P: rules::Policy, H: sark_http::field::metadata::block::Initial> Sessio
         let bound = self.h3.origin();
 
         match bound {
-            Some(origin) => Ok(Binding::new(origin, quic.resident_owner(origin)?)),
+            Some(origin) => Ok(Binding::new(origin, Owner::try_new(quic, origin)?)),
             None => {
-                let origin = quic.resident_origin();
-                let owner = quic.resident_owner(origin)?;
+                let origin = quic.registry().origin();
+                let owner = Owner::try_new(quic, origin)?;
                 self.h3.bind(origin)?;
                 Ok(Binding::new(origin, owner))
             }
@@ -97,7 +96,7 @@ impl<'d, P: rules::Policy, H: sark_http::field::metadata::block::Initial> Sessio
         local: Local,
     ) -> Result<Handle<'scope>, Error> {
         let owner = self.bind_scope(quic)?.owner();
-        Ok(quic.bind_resident(owner, local)?)
+        Ok(owner.bind(quic, local)?)
     }
 
     pub fn h3(&self) -> &Connection<'d, P, rules::RejectPush, H> {

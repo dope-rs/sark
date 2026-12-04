@@ -24,7 +24,7 @@ fn bad_index_zero() {
         conn.ingress().ingest(&frame),
         Err(Error::Hpack(decode::Error::BadIndex))
     ));
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }
 
 #[test]
@@ -39,9 +39,9 @@ fn rejects_large_update() {
     .expect("connection");
     Session::new(&mut conn).try_prime().expect("preface");
     let ack = Controls::new(Ack::Complete).try_settings(&[]).expect("ACK");
-    conn.ingress().ingest(&ack).expect("acknowledgement");
+    let _ = conn.ingress().ingest(&ack).expect("acknowledgement");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::SettingsAck)
     ));
     let frame = Frame::new(1, &[0x3f, 0xe1, 0x1f])
@@ -54,7 +54,7 @@ fn rejects_large_update() {
             limit: 256
         }))
     ));
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }
 
 #[test]
@@ -68,7 +68,7 @@ fn rejects_truncated_string() {
         conn.ingress().ingest(&frame),
         Err(Error::Hpack(decode::Error::NeedMore))
     ));
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }
 
 #[test]
@@ -83,5 +83,5 @@ fn rejects_integer_overflow() {
         conn.ingress().ingest(&frame),
         Err(Error::Hpack(decode::Error::BadInteger(_)))
     ));
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }

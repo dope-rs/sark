@@ -3,7 +3,8 @@ use std::num::NonZero;
 use o3::buffer::storage;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::frame;
-use sark_http::field::Entry;
+use sark_h3::frame::{ErrorCode, Payload};
+use sark_http::field::{Entry, Lower, Pseudo, Source, Value, literal};
 
 use crate::common::h3::proof::Dispatch;
 
@@ -39,6 +40,7 @@ impl<'a> Spec<'a> {
                 trailers: None,
             },
             expect: Expected {
+                body: None,
                 status: b"200",
                 content_type: None,
                 error: None,
@@ -48,6 +50,111 @@ impl<'a> Spec<'a> {
             dispatch: Dispatch::Initial,
             read_response: true,
         }
+    }
+
+    pub fn response(mut self, status: &'a [u8], body: &'a [u8]) -> Self {
+        self.expect.status = status;
+        self.serves(body)
+    }
+
+    pub fn serves(mut self, body: &'a [u8]) -> Self {
+        self.expect.body = Some(body);
+        self
+    }
+
+    pub fn after(mut self, dispatch: Dispatch) -> Self {
+        self.dispatch = dispatch;
+        self
+    }
+
+    pub fn quick(dispatch: Dispatch) -> Self {
+        Self::new(b"/async/quick", b"")
+            .after(dispatch)
+            .serves(b"quick")
+    }
+
+    pub fn split(mut self, at: usize) -> Self {
+        self.data.split = Some(at);
+        self
+    }
+
+    pub fn head(path: &'a [u8], bytes: &'a [u8]) -> Self {
+        let mut request = Self::new(path, bytes).serves(b"");
+        request.head.method = b"HEAD";
+        request
+    }
+
+    pub fn json(path: &'a [u8], bytes: &'a [u8]) -> Self {
+        let mut request = Self::new(path, bytes);
+        request.head.content_type = Some(b"application/json");
+        request
+    }
+
+    pub const INCOMPLETE: &'static str = "H3(Incomplete { stream_id: 0, buffered: 1, cause: VarInt(Underflow { actual: 0, required: 1 }) })";
+
+    pub fn incomplete() -> Vec<u8> {
+        let mut wire = [0x21, 0].repeat(33);
+        wire.push(frame::TYPE_HEADERS.get() as u8);
+        wire
+    }
+
+    pub const METADATA: [Entry<'static>; 7] = [
+        Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET"))),
+        Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))),
+        Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/metadata"))),
+        Entry::new(
+            literal!(Lower::try_bytes(b"host")),
+            literal!(Value::try_bytes(b"x")),
+        ),
+        Entry::new(
+            literal!(Lower::try_bytes(b"x-ignored")),
+            literal!(Value::try_bytes(b"discarded value")),
+        ),
+        Entry::new(
+            literal!(Lower::try_bytes(b"x-name")),
+            literal!(Value::try_bytes(b"alice")),
+        ),
+        Entry::content_length::<0>(),
+    ];
+
+    pub fn length_head(len: usize) -> Result<Vec<u8>, String> {
+        let length = len.to_string();
+        let fields = [
+            Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"POST"))),
+            Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))),
+            Entry::pseudo(
+                Pseudo::Authority,
+                literal!(Value::try_bytes(b"example.com")),
+            ),
+            Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/body"))),
+            Entry::new(
+                literal!(Lower::try_bytes(b"content-length")),
+                Value::try_bytes(length.as_bytes())
+                    .map_err(|error| format!("decimal length: {error:?}"))?,
+            ),
+        ];
+
+        Self::headers(fields)
+    }
+
+    pub fn headers(fields: impl Source) -> Result<Vec<u8>, String> {
+        use sark_h3::qpack::encoder::Encoder;
+        let mut block = Vec::new();
+        Encoder::new()
+            .encode(0, fields, &mut block)
+            .map_err(|error| format!("request head: {error:?}"))?;
+        let mut wire = Vec::new();
+        Payload::encode(frame::TYPE_HEADERS, &block, &mut wire)
+            .map_err(|error| format!("HEADERS frame: {error:?}"))?;
+        Ok(wire)
+    }
+
+    pub fn bad_length(path: &'a [u8], body: &'a [u8], length: usize) -> Self {
+        let mut request = Self::new(path, body);
+        request.data.declared_body_len = Some(length);
+        request.expect.error = Some(ErrorCode::Message);
+        request.expect.input_finished = false;
+        request
     }
 
     pub fn duplex(body: &'a [u8]) -> Self {
@@ -63,6 +170,10 @@ impl<'a> Spec<'a> {
         request.data.boundary = Boundary::More;
         request.expect.input_finished = false;
         request
+    }
+
+    pub fn echo(body: &'a [u8]) -> Self {
+        Self::new(b"/body", body).serves(body)
     }
 
     pub fn classic(body: &'a [u8]) -> Self {
@@ -94,7 +205,7 @@ pub struct Data<'a> {
 }
 
 impl Data<'_> {
-    pub(crate) fn body_boundary(&self) -> Boundary {
+    pub(crate) fn end(&self) -> Boundary {
         if self.trailers.is_some() {
             Boundary::More
         } else {
@@ -105,6 +216,7 @@ impl Data<'_> {
 
 #[derive(Clone, Copy)]
 pub struct Expected<'a> {
+    pub body: Option<&'a [u8]>,
     pub status: &'a [u8],
     pub content_type: Option<&'a [u8]>,
     pub error: Option<frame::ErrorCode>,

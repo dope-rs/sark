@@ -2,23 +2,20 @@ use sark_h3::qpack::encoder::Encoder;
 use sark_http::field::literal;
 use sark_http::field::metadata::block;
 
-use crate::common::{
-    conn::bridge::{Pair, certificate, try_receive, try_send},
-    field::entry,
-};
+use crate::common::{conn::bridge::Pair, field::entry};
 
 pub mod common;
 
 use std::time::{Duration, Instant};
 
 use dope_quic::wire::stream::Id;
+use o3::buffer::write::Sink;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{event::Event, io::Step, options},
     frame::{Payload, STREAM_TYPE_QPACK_ENCODER, TYPE_DATA, TYPE_HEADERS},
     manifold::Session,
 };
-use sark_http::payload::response::Body as _;
 
 #[test]
 fn blocked_credit_is_split() {
@@ -29,8 +26,9 @@ fn blocked_credit_is_split() {
         .encode_for(8, [dynamic])
         .expect("fixture dynamic entry must be encodable");
     let setup = encoder.take_wire();
-    let section = encoder
-        .encode_for(
+    let mut block = Vec::new();
+    encoder
+        .encode(
             0,
             [
                 literal!(entry(b":method", b"POST")),
@@ -39,11 +37,9 @@ fn blocked_credit_is_split() {
                 literal!(entry(b":path", b"/blocked")),
                 dynamic,
             ],
+            &mut block,
         )
         .expect("blocked request section must be encodable");
-    let mut block = Vec::new();
-    assert!(section.try_prefix(&mut block).is_ok());
-    block.extend_from_slice(section.lines());
     let mut request = Vec::new();
     Payload::encode(TYPE_HEADERS, &block, &mut request)
         .expect("request HEADERS frame must be encodable");
@@ -52,10 +48,9 @@ fn blocked_credit_is_split() {
     Payload::encode(TYPE_DATA, b"after-progress", &mut data)
         .expect("request DATA frame must be encodable");
     let mut input = Vec::new();
-    STREAM_TYPE_QPACK_ENCODER
-        .encode(&mut input)
-        .expect("varint");
-    input.extend_from_slice(&setup);
+    input
+        .write_slices([STREAM_TYPE_QPACK_ENCODER.pack().as_ref(), &setup])
+        .expect("encoder stream instructions");
 
     let Pair {
         mut server,
@@ -64,7 +59,6 @@ fn blocked_credit_is_split() {
     } = Pair::try_with(
         Pair::try_credit(credit).expect("bridge credit"),
         Pair::try_credit(credit).expect("bridge credit"),
-        certificate,
     )
     .expect("QUIC bridge fixture");
     let mut h3 = Session::<_, block::Plan>::with_config(options::Config {
@@ -79,22 +73,21 @@ fn blocked_credit_is_split() {
     })
     .expect("fixed bridge scenario must create a server session");
 
-    let stream = client.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let stream = streams
-            .send()
+    let stream = client.access(|mut scope| {
+        let stream = scope
+            .sender()
             .open_bidi()
             .expect("request stream must be admissible");
-        streams
-            .send()
+        scope
+            .sender()
             .send(stream.send(), &request)
             .expect("request HEADERS bytes must be admissible");
-        streams
-            .send()
+        scope
+            .sender()
             .send(stream.send(), &data)
             .expect("request DATA bytes must be admissible");
-        streams
-            .send()
+        scope
+            .sender()
             .finish(stream.send())
             .expect("request stream must be finishable");
         stream.id()
@@ -102,10 +95,9 @@ fn blocked_credit_is_split() {
     assert_eq!(stream.get(), 0);
 
     let req_at = Instant::now();
-    try_send(&mut space, &mut client, &mut server, req_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    server.with_scope(|mut scope| {
+    Pair::try_send(&mut space, &mut client, &mut server, req_at).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    server.access(|mut scope| {
         assert!(matches!(
             h3.ingress()
                 .consume(&mut scope, |_| ())
@@ -114,12 +106,10 @@ fn blocked_credit_is_split() {
         ));
     });
 
-    try_send(&mut space, &mut server, &mut client, req_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_send(&mut space, &mut client, &mut server, req_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    server.with_scope(|mut scope| {
+    Pair::try_send(&mut space, &mut server, &mut client, req_at).expect("QUIC bridge transfer");
+    Pair::try_send(&mut space, &mut client, &mut server, req_at).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    server.access(|mut scope| {
         assert!(matches!(
             h3.ingress()
                 .consume(&mut scope, |_| ())
@@ -128,24 +118,22 @@ fn blocked_credit_is_split() {
         ));
     });
 
-    let qpack_id = client.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let qpack_id = streams
-            .send()
+    let qpack_id = client.access(|mut scope| {
+        let qpack_id = scope
+            .sender()
             .open_uni()
             .expect("QPACK encoder stream must be admissible");
-        streams
-            .send()
+        scope
+            .sender()
             .send(qpack_id, &input)
             .expect("QPACK encoder bytes must be admissible");
         qpack_id.id()
     });
     assert_eq!(qpack_id.get(), 2);
     let enc_at = req_at + Duration::from_millis(1);
-    try_send(&mut space, &mut client, &mut server, enc_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    server.with_scope(|mut scope| {
+    Pair::try_send(&mut space, &mut client, &mut server, enc_at).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    server.access(|mut scope| {
         let headers = h3.ingress().consume(&mut scope, |event| {
             matches!(event, Event::Headers { message, .. } if message.stream_id() == Id::ZERO)
         }).expect("unblocked request headers");
@@ -158,17 +146,15 @@ fn blocked_credit_is_split() {
         ));
     });
 
-    try_send(&mut space, &mut server, &mut client, enc_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_send(&mut space, &mut client, &mut server, enc_at, certificate)
-        .expect("QUIC bridge transfer");
-    try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
-    server.with_scope(|mut scope| {
+    Pair::try_send(&mut space, &mut server, &mut client, enc_at).expect("QUIC bridge transfer");
+    Pair::try_send(&mut space, &mut client, &mut server, enc_at).expect("QUIC bridge transfer");
+    Pair::try_receive(&mut h3, &mut server).expect("HTTP/3 bridge ingress");
+    server.access(|mut scope| {
         let data = h3
             .ingress()
             .consume(&mut scope, |event| {
-                matches!(event, Event::Data { data, message }
-                if data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"after-progress".iter().copied())
+                matches!(event, Event::Data { data: Some(data), message }
+                if data.into_iter().flatten().eq(b"after-progress")
                     && matches!(message.boundary(), Boundary::End))
             })
             .expect("released request DATA");

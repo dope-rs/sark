@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use common::retry::aggressive;
 use dope::core::Errno;
+use dope::core::executor::task::time::budget;
 use dope::manifold::client::attempt;
 use dope::manifold::client::close::LocalOrigin;
 use dope::manifold::network::conn::event;
 use dope::manifold::network::conn::pool::change::opening::Exhaustion;
-use dope::core::executor::task::time::budget;
 use dope_test::alloc::Tracker;
 use sark_client::{
     Error, Failure, Safety, conn, connect,
@@ -82,10 +82,10 @@ fn budget_is_final() {
 
 #[test]
 fn reply_domain_is_final() {
-    use dope_fiber::reply::{self, LaneIndex};
+    use dope_fiber::reply::{self};
 
-    let cause = reply::Error::Lane {
-        index: LaneIndex::new::<1>(),
+    let cause = reply::raw::Error::Lane {
+        index: reply::raw::LaneIndex::new::<1>(),
         capacity: NonZero::<u32>::MIN,
     };
     for method in [Method::GET, Method::POST] {

@@ -26,7 +26,8 @@ fn push_requires_policy() {
         .try_start()
         .expect("protocol scenario precondition");
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(
                 1,
@@ -37,7 +38,7 @@ fn push_requires_policy() {
         )
         .expect("protocol scenario precondition");
 
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()
@@ -90,7 +91,8 @@ fn rejects_invalid_promises() {
         let mut conn = Session::<ClientRole, Authority>::try_connect().expect(case);
         Session::new(&mut conn).try_start().expect(case);
         let block = fields.try_encode().expect(case);
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(1, &block)
                     .try_push(2, frame::Block::End)
@@ -98,7 +100,7 @@ fn rejects_invalid_promises() {
             )
             .expect(case);
 
-        assert!(conn.ingress().poll_event().is_none(), "{case}");
+        assert!(conn.next().is_none(), "{case}");
         assert_eq!(
             Wire::new(conn.output().0).try_reset().expect(case),
             Some((promised, ErrorCode::ProtocolError)),
@@ -124,5 +126,5 @@ fn rejects_push_on_idle() {
             .get(Id::new(2).expect("fixture domain"))
             .is_some()
     );
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }

@@ -7,8 +7,7 @@ use std::{cell::Cell, pin::Pin};
 use common::recipe::{Construction, Lexical};
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings;
-use dope::manifold::network::listener::handler::Application;
-use dope::manifold::network::wire;
+use dope::manifold::network::listener::handler::failures::Build as _;
 use o3::alloc;
 use sark_h2::server::{
     self,
@@ -32,15 +31,12 @@ fn reports_construction() {
         settings::Receive::fixed::<2, 4096>(),
     )
     .expect("server plan");
-    let mut app = app::App::<KeyTag<0>, _, wire::Identity, _>::try_sync(
+    let mut app = app::App::<KeyTag<0>, _, _, _, _, _>::try_sync(
         service::Route::<_, bound::Unbounded>::new(Lexical(&calls)),
         plan,
         report,
     )
     .expect("application admission");
-    Application::<KeyTag<0>>::build_failed(
-        Pin::new(&mut app),
-        runtime::Build::App(alloc::Error::Overflow),
-    );
+    runtime::Build::App(alloc::Error::Overflow).rejected(Pin::new(&mut app));
     assert_eq!(observed.take(), Some(runtime::Build::App(alloc::Error::Overflow)));
 }

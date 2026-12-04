@@ -57,7 +57,7 @@ pub const LISTENER: Prepared<tcp::Tcp> = Prepared {
         keep_alive_interval: None,
         keep_alive_retries: None,
     },
-    transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
+    transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
     egress: egress::Config::DEFAULT,
 };
 

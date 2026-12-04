@@ -31,7 +31,7 @@ use sark_http::{
     field::metadata::{block, section::storage::Bytes},
     payload::response::{Method, status},
 };
-use std::{borrow::BorrowMut, convert::Infallible, ops::ControlFlow};
+use std::{borrow::BorrowMut, convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
 
 #[derive(Clone, Copy, Debug)]
 pub enum InputWork {
@@ -64,6 +64,14 @@ where
     D: State<'d>,
     B: Recv,
 {
+    pub(in crate::manifold) fn flow(&self) -> ControlFlow<()> {
+        if self.conn.view().output().lifecycle.state.is_closing() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
     pub(in crate::manifold) fn progress(
         &mut self,
         id: requests::Id,
@@ -105,6 +113,41 @@ where
         Ok(())
     }
 
+    pub fn start<C: flow::raw::Buffer<'d>, G: credit::Origin>(
+        &mut self,
+        input: &server::raw::Input<'_, 'd, A, O::Retention, G, ID>,
+        length: Option<usize>,
+        max: usize,
+        limit: usize,
+        boundary: Boundary,
+    ) -> Result<admit::Start, ErrorCode> {
+        let plan = admit::Plan::new(C::INTAKE.retention(), max, admit::Length::from_option(length));
+        match plan.try_start(limit, boundary) {
+            Ok(start) => Ok(start),
+            Err(error) => {
+                if boundary == Boundary::End {
+                    self.input_end(input);
+                }
+                Err(ErrorCode::from(&error))
+            }
+        }
+    }
+
+    pub fn fail_start<'input, const CLOSE: bool, G: credit::Origin>(
+        &mut self,
+        root: server::raw::Input<'input, 'd, A, O::Retention, G, ID>,
+        input: credit::raw::Loan<&'input mut MaybeUninit<A::Incoming>, G>,
+        code: ErrorCode,
+    ) {
+        let mut root = root.vacant(input.into_vacant());
+        root.reserve();
+        if CLOSE {
+            self.close(code);
+        } else {
+            root.reject_input(code, self);
+        }
+    }
+
     pub fn input_end<G>(&mut self, input: &server::raw::Input<'_, 'd, A, O::Retention, G, ID>)
     where
         G: credit::Origin,
@@ -127,12 +170,6 @@ where
         use sark_core::life::exchange::Id;
 
         self.life.body(Id::new(self.handle, input.id().stream_id()))
-    }
-
-    pub fn ready(&mut self, id: requests::Id) -> Result<(), ErrorCode> {
-        use crate::manifold::server::deadline::Error;
-
-        D::transition(self.deadline, id, Transition::ResponseReady, self.now).map_err(Error::code)
     }
 
     pub fn encoder<'a, 's>(
@@ -190,8 +227,9 @@ where
         'd: 'body,
         Q::Body: flow::raw::Buffer<'d> + 'body,
     {
-        match self.ready(id) {
-            Err(code) => {
+        match D::transition(self.deadline, id, Transition::ResponseReady, self.now) {
+            Err(error) => {
+                let code = error.code();
                 self.close(code);
                 drop(head);
                 drop(body);
@@ -259,7 +297,7 @@ where
             return None;
         }
         let code = Code::from_u16(code.wire_code());
-        if let Err(error) = self.conn.try_stop(resident, code) {
+        if let Err(error) = self.conn.sender().try_stop(resident, code) {
             let error: manifold::Error = error.into();
             self.close(error.code());
             return None;

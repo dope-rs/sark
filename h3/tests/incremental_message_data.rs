@@ -8,7 +8,7 @@ use std::{
 
 use common::{
     conn::{
-        bridge::{Pair, try_receive, try_send},
+        bridge::Pair,
         build::{Fields as _, Settings as _},
         next_event,
         payload::Prefix as _,
@@ -33,10 +33,7 @@ use sark_h3::{
     link::{Handoff, Status},
     manifold::Session,
 };
-use sark_http::{
-    field::{literal, metadata::block::ContentError},
-    payload::response::Body as _,
-};
+use sark_http::field::{literal, metadata::block::ContentError};
 
 #[test]
 fn data_releases_fragments() {
@@ -89,7 +86,9 @@ fn data_releases_fragments() {
         }
         let mut owner = vec![b'x'; 1 << 20];
         let pointer = owner.as_ptr();
-        let bytes = storage::Shared::<resident::State<'_>>::from(storage::Shared::try_from(&mut owner).expect("owner"));
+        let bytes = storage::Shared::<resident::State<'_>>::from(
+            storage::Shared::try_from(&mut owner).expect("owner"),
+        );
         let expected = if boundary == Boundary::End {
             Status::Suspended
         } else {
@@ -113,7 +112,10 @@ fn data_releases_fragments() {
         }
         let event = next_event(&mut conn).expect("chunk").expect("DATA");
         let (message, data) = match event {
-            Event::Data { message, data: Some(data) } => Some((message, data)),
+            Event::Data {
+                message,
+                data: Some(data),
+            } => Some((message, data)),
             _ => None,
         }
         .expect("DATA");
@@ -138,7 +140,7 @@ fn data_releases_fragments() {
 }
 
 #[test]
-fn content_length_rejects_inconsistent_body() {
+fn rejects_length_mismatch() {
     let trailers = [literal!(entry(b"x-trailer", b"done"))]
         .try_headers()
         .expect("trailers");
@@ -255,8 +257,9 @@ fn unknown_releases_chunks() {
             .owned(id, header, Boundary::More)
             .expect("unknown header");
         for _ in 0..16 {
-            let bytes =
-                storage::Shared::<resident::State<'_>>::from(storage::Shared::try_copy(&[0x06; 64]).expect("owner"));
+            let bytes = storage::Shared::<resident::State<'_>>::from(
+                storage::Shared::try_copy(&[0x06; 64]).expect("owner"),
+            );
             assert!(matches!(
                 Receive::new(&mut conn).hold(id, bytes, Boundary::More),
                 Handoff::Accepted(Ok(Status::Open))
@@ -381,19 +384,18 @@ fn data_spans_quic_window() {
         mut server,
         mut client,
         mut space,
-    } = Pair::try_new(|_| {}).expect("QUIC pair");
+    } = Pair::try_new().expect("QUIC pair");
     let mut h3 = Session::<_, block::Plan>::new().expect("H3 session");
     let mut request = Request(&[]).try_encode().expect("request");
     frame::Payload::encode(TYPE_DATA, &vec![b'x'; 2 << 20], &mut request)
         .expect("large DATA frame");
-    client.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let stream = streams.send().open_bidi().expect("request stream");
-        streams
-            .send()
-            .send(stream.send(), &request)
+    client.access(|mut scope| {
+        let stream = scope.sender().open_bidi().expect("request stream").send();
+        scope
+            .sender()
+            .send(stream, &request)
             .expect("request bytes");
-        streams.send().finish(stream.send()).expect("request FIN");
+        scope.sender().finish(stream).expect("request FIN");
     });
     let mut received = 0;
     let mut chunks = 0;
@@ -401,14 +403,14 @@ fn data_spans_quic_window() {
     let mut now = Instant::now();
     for _ in 0..4096 {
         now = client.view().send_at(now + Duration::from_millis(1));
-        try_send(&mut space, &mut client, &mut server, now, |_| {}).expect("client transfer");
-        try_receive(&mut h3, &mut server).expect("H3 ingress");
-        server.with_scope(|mut scope| {
+        Pair::try_send(&mut space, &mut client, &mut server, now).expect("client transfer");
+        Pair::try_receive(&mut h3, &mut server).expect("H3 ingress");
+        server.access(|mut scope| {
             while let Step::Item(()) | Step::More = h3
                 .ingress()
                 .consume(&mut scope, |event| {
                     if let Event::Data { data, .. } = event {
-                        assert!(data.iter().flat_map(IntoIterator::into_iter).flatten().all(|byte| *byte == b'x'));
+                        assert!(data.iter().flatten().flatten().all(|byte| *byte == b'x'));
                         received += data.as_ref().map_or(0, |data| data.len().get());
                         chunks += 1;
                     }
@@ -424,7 +426,7 @@ fn data_spans_quic_window() {
             break;
         }
         now = server.view().send_at(now + Duration::from_millis(1));
-        try_send(&mut space, &mut server, &mut client, now, |_| {}).expect("credit transfer");
+        Pair::try_send(&mut space, &mut server, &mut client, now).expect("credit transfer");
     }
     assert!(finished);
     assert_eq!(received, 2 << 20);

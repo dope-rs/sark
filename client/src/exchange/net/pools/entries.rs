@@ -8,7 +8,7 @@ use dope::{
         port::{self, error::Open},
     },
 };
-use dope_fiber::reply::{self, LaneIndex};
+use dope_fiber::reply::{self};
 use o3::{
     alloc::{self, array},
     base::{cell::region, time::Positive},
@@ -137,8 +137,8 @@ impl<'d, ID: Identity, Tag: net::PoolTag<'d, ID>, S> Directory<'d, ID, Tag, S> {
     ) -> Result<conn::Id<'d, ID>, net::Open> {
         let position = active.connection();
         let Some(entry) = self.entries.get(position.index().into_usize()) else {
-            return Err(net::Open::Reply(reply::Error::Lane {
-                index: LaneIndex::from_conn(position.lane()),
+            return Err(net::Open::Reply(reply::raw::Error::Lane {
+                index: reply::raw::LaneIndex::from_conn(position.lane()),
                 capacity: *self.entries.extent(),
             }));
         };

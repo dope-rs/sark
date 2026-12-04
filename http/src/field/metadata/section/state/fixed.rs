@@ -11,8 +11,9 @@ use crate::field::{
     },
 };
 
-pub struct Raw<C: block::Initial = block::Plan> {
+pub struct Raw<C: block::Initial = block::Plan, S = ()> {
     pub(super) core: state::Core<C>,
+    pub(super) selection: S,
 }
 
 pub struct Discard<C: block::Initial = block::Plan> {
@@ -27,10 +28,11 @@ pub enum Omit {
     Skip,
 }
 
-impl<C: block::Initial> Raw<C> {
+impl<C: block::Initial, S: rules::RawSelection> Raw<C, S> {
     pub fn h2(kind: block::Kind, connect: block::Connect) -> Self {
         Self {
             core: state::Core::new(kind, connect, block::Version::Two),
+            selection: S::default(),
         }
     }
 
@@ -47,7 +49,18 @@ impl<C: block::Initial> Raw<C> {
         retained: &[u8],
         scratch: &[u8],
     ) -> rules::Retention {
-        self.core.check::<A>(known, field, retained, scratch)
+        let retention = self.core.check::<A>(known, field, retained, scratch);
+        if let Some((matched, base)) = S::CONTENT_TYPE
+            && known == head::Name::Regular
+            && retention == rules::Retention::Retain
+            && self.core.control.is_request()
+            && self.selection != matched
+            && field.name.is_equal(b"content-type")
+            && rules::matches_media_type(field.value, base)
+        {
+            self.selection = matched;
+        }
+        retention
     }
 
     #[doc(hidden)]
@@ -129,7 +142,7 @@ const _: () = {
     assert!(core::mem::size_of::<Discard<block::Response>>() == 24);
 };
 
-impl<C: block::Initial> rules::Validate for Raw<C> {
+impl<C: block::Initial, S> rules::Validate for Raw<C, S> {
     fn value(&mut self, check: block::Validation) {
         self.core.value(check);
     }

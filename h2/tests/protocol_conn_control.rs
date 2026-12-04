@@ -1,3 +1,4 @@
+use common::protocol::Session;
 use common::protocol::conn::{Control, Controls};
 use sark_h2::{conn::event::Event, stream::Id};
 
@@ -26,7 +27,8 @@ fn replies_to_ping() {
     let ping = Controls::new(Ack::Required)
         .try_ping(opaque)
         .expect("ping fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&ping)
         .expect("valid protocol fixture must be accepted");
     let out = conn.output().0;
@@ -36,8 +38,7 @@ fn replies_to_ping() {
     let pong = &out[9..9 + 8];
     assert_eq!(pong, &opaque);
     assert!(matches!(
-    conn.ingress()
-                .poll_event(),
+    Session::new(&mut conn).try_event().expect("decode input"),
     Some(Event::Ping {
                 ack: Ack::Required,
                 opaque: actual,
@@ -56,13 +57,13 @@ fn accepts_ping_ack() {
     let ack = Controls::new(Ack::Complete)
         .try_ping(opaque)
         .expect("ping fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&ack)
         .expect("valid protocol fixture must be accepted");
     assert!(conn.output().0.is_empty());
     assert!(matches!(
-    conn.ingress()
-                .poll_event(),
+    Session::new(&mut conn).try_event().expect("decode input"),
     Some(Event::Ping {
                 ack: Ack::Complete,
                 opaque: actual,
@@ -92,13 +93,14 @@ fn receives_goaway() {
     let goaway = Control::new(7)
         .try_goaway(ErrorCode::InternalError, b"down")
         .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&goaway)
         .expect("valid protocol fixture must be accepted");
     assert!((conn.status().lifecycle().goaway()) == (Some(ErrorCode::InternalError)));
-    let ev = conn
-        .ingress()
-        .poll_event()
+    let ev = Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
         .expect("valid protocol fixture must be accepted");
     let (last, error, debug) = match ev {
         Event::GoAway {
@@ -151,7 +153,8 @@ fn client_replies_to_ping() {
     let ping = Controls::new(Ack::Required)
         .try_ping(opaque)
         .expect("ping fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(&ping)
         .expect("valid protocol fixture must be accepted");
     let out = conn.output().0;

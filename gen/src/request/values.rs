@@ -22,7 +22,7 @@ pub(crate) fn emit_query(
         }},
         _ => {
             quote::quote! {{
-                ::core::option::Option::Some(#ns_core::route::field::query::value(&#entry)
+                ::core::option::Option::Some(#ns_core::request::field::Path::parse_query(&#entry)
                     .map_err(|#cause| #ns_core::route::Error::Query {
                         field: #field,
                         cause: #cause,
@@ -105,7 +105,7 @@ impl FieldPlan {
                     #ns_http::field::metadata::section::storage::Slot::exact::<#index>();
             }
         });
-        let declaration = quote::quote! {
+        let decl = quote::quote! {
             #admitted
             #[repr(u16)]
             #[derive(::core::clone::Clone, ::core::marker::Copy)]
@@ -203,7 +203,7 @@ impl FieldPlan {
             .map(|spec| {
                 let ident = &spec.ident;
                 let slot = &spec.variant;
-                let v_encoding = local("encoding");
+                let encoding = local("encoding");
                 let other: Vec<_> = self
                     .entries
                     .iter()
@@ -223,13 +223,13 @@ impl FieldPlan {
                         #v_slot: Self::Header,
                         #v_value: &[::core::primitive::u8],
                         #v_span: #ns_http::request::span::Span,
-                        #v_encoding: #ns_http::field::head::AcceptEncoding,
+                        #encoding: #ns_http::field::head::AcceptEncoding,
                     ) -> ::core::result::Result<(), Self::Error> {
                         match #v_slot {
                             #kind::#slot => {
                                 match &mut #v_heads.#ident {
-                                    ::core::option::Option::Some(#v_value) => #v_value.append(#v_encoding),
-                                    ::core::option::Option::None => #v_heads.#ident = ::core::option::Option::Some(#v_encoding),
+                                    ::core::option::Option::Some(#v_value) => #v_value.append(#encoding),
+                                    ::core::option::Option::None => #v_heads.#ident = ::core::option::Option::Some(#encoding),
                                 }
                                 ::core::result::Result::Ok(())
                             }
@@ -238,7 +238,7 @@ impl FieldPlan {
                     }
                 }
             });
-        (declaration, def, raw, span, set, quote::quote!(#encoding))
+        (decl, def, raw, span, set, quote::quote!(#encoding))
     }
 
     fn header_arms(&self, kind: &proc_macro2::Ident, fold: bool) -> Vec<proc_macro2::TokenStream> {
@@ -258,37 +258,5 @@ impl FieldPlan {
             )
         }))
         .emit()
-    }
-
-    pub(crate) fn parse_query(
-        &self,
-        paths: &Paths,
-        identity: &proc_macro2::Ident,
-    ) -> proc_macro2::TokenStream {
-        let [name, headers] = ["name", "headers"].map(local);
-        let arms = lengths::LengthArms::collect(self.entries.iter().map(|spec| {
-            let field = quote::format_ident!("Query{}", spec.slot);
-            let ident = &spec.ident;
-            let bytes = &spec.bytes;
-            let lit = syn::LitByteStr::new(bytes.as_slice(), proc_macro2::Span::call_site());
-            let parsed = emit_query(paths, spec.kind, quote::quote!(#identity::#field));
-            (
-                bytes.len(),
-                quote::quote! {
-                    if #name == #lit {
-                        if #headers.#ident.is_none() {
-                            #headers.#ident = #parsed;
-                        }
-                    }
-                },
-            )
-        }))
-        .emit();
-        quote::quote! {
-            match #name.len() {
-                #( #arms )*
-                _ => {}
-            }
-        }
     }
 }

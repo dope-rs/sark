@@ -4,10 +4,12 @@ use sark_http::{
     self, field,
     field::{
         Entry, Lower,
-        metadata::{block::Connect, integer},
+        Origin,
+        metadata::{block::Connect, integer, map::record},
     },
     payload::{compress::dynamic, response},
 };
+use std::marker::PhantomData;
 
 use crate::hpack::encode;
 
@@ -88,32 +90,37 @@ impl<W: write::Sink> Sink<'_, W> {
     pub(super) fn finish(self) {
         drop(self.draft.finish());
     }
+
+    fn field<F: Origin>(&mut self, source: F) -> Result<(), Error<W::Error>> {
+        let header = source.record();
+        self.admit(header.name.len(), header.value.len())?;
+        if header.name == b":protocol" && self.connect == Connect::Disabled {
+            return Err(Error::ConnectDisabled);
+        }
+        match encode::Encoder::encode_field(&mut self.draft, source, self.out, self.mode) {
+            Ok(()) => {}
+            Err(encode::Error::Dynamic(cause)) => return Err(Error::Dynamic(cause)),
+            Err(encode::Error::Write(cause)) => return Err(Error::Write(cause)),
+        }
+        if let Some(method) = self.method.as_deref_mut()
+            && header.name == b":method"
+        {
+            *method = response::Method::from_bytes(header.value);
+        }
+        Ok(())
+    }
 }
 
 impl<'field, W: write::Sink> field::Sink<'field> for &mut Sink<'_, W> {
     type Error = Error<W::Error>;
 
     fn entry(self, header: Entry<'field>) -> Result<Self, Self::Error> {
-        self.admit(header.name().len(), header.value().as_bytes().len())?;
-        if header.name() == b":protocol" && self.connect == Connect::Disabled {
-            return Err(Error::ConnectDisabled);
-        }
-        match encode::Encoder::encode_field(
-            &mut self.draft,
-            header.as_record(),
-            self.out,
-            self.mode,
-        ) {
-            Ok(()) => {}
-            Err(encode::Error::Dynamic(cause)) => return Err(Error::Dynamic(cause)),
-            Err(encode::Error::Write(cause)) => return Err(Error::Write(cause)),
-        }
-        // Pseudo-names enter through Entry; generated names prove lowercase tokens.
-        if let Some(method) = self.method.as_deref_mut()
-            && header.name() == b":method"
-        {
-            *method = response::Method::from_bytes(header.value().as_bytes());
-        }
+        self.field(header.as_record())?;
+        Ok(self)
+    }
+
+    fn constant<C: field::Constant>(self) -> Result<Self, Self::Error> {
+        self.field(PhantomData::<C>)?;
         Ok(self)
     }
 
@@ -126,8 +133,14 @@ impl<'field, W: write::Sink> field::Sink<'field> for &mut Sink<'_, W> {
         let name = name.as_ref();
         let vlen = encoded.encoded_len();
         self.admit(name.len(), vlen)?;
-        encode::Encoder::encode_name(&self.draft, name, indexing, self.out, self.mode)
-            .map_err(Error::Write)?;
+        encode::Encoder::encode_name::<_, _, record::Entry<'_>>(
+            &self.draft,
+            name,
+            indexing,
+            self.out,
+            self.mode,
+        )
+        .map_err(Error::Write)?;
         integer::PrefixedInt::<7>::new(vlen as u64)
             .try_encode(0, self.out)
             .map_err(Error::Write)?;

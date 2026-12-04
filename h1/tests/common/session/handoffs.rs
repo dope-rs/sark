@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, pin::Pin};
 
 use dope::{
@@ -11,8 +12,8 @@ use dope::{
             conn::egress::{self, exec},
             listener::{
                 conn,
-                conn::write::{self, End, body, error},
-                handler::{Application, failures},
+                conn::write::{self, End, error},
+                handler::{Application, events, failures},
             },
             wire::Identity,
         },
@@ -45,7 +46,7 @@ pub struct Facts {
 pub enum Error {
     Output(error::Admission),
     Stage(switch::Error<Staged>),
-    Publish(body::Failure),
+    Publish(egress::Failure),
     Retain(storage::AllocError),
     Project(range::Error),
     Attach(switch::Mode<Kind, Infallible>),
@@ -95,7 +96,8 @@ impl App<'_> {
         self.facts.first.set(chunk.as_ref().first().copied());
         let length = chunk.as_ref().len();
         let mut output = MaybeUninit::uninit();
-        let output = write::raw::Output::try_new(native, driver, &mut output).map_err(Error::Output)?;
+        let output =
+            write::raw::Output::try_new(native, driver, &mut output).map_err(Error::Output)?;
         state
             .try_stage(switch::Transition::new(
                 Kind::Connect,
@@ -126,18 +128,20 @@ impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for 
     type Build = Infallible;
     type Wire = Identity;
     type WireFailure = failures::Close;
+    type Activity = events::Enabled;
+    type Closing = events::Enabled;
     type Egress = Content<'d>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::Unbounded>;
     type Input = receive::Coupled<true>;
     const NOTIFY: bool = true;
 
-    fn connection(self: Pin<&Self>, _: &Seed) -> Result<Self::Conn, Self::Build> {
+    fn connection(
+        self: Pin<&Self>,
+        _: &Seed,
+        _: Option<&IpAddr>,
+    ) -> Result<Self::Conn, Self::Build> {
         Ok(switch::Enabled::default())
-    }
-
-    fn build_failed(self: Pin<&mut Self>, cause: Self::Build) {
-        match cause {}
     }
 
     fn is_blocked(
@@ -148,30 +152,6 @@ impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for 
     ) -> bool {
         matches!(state.mode(), switch::Mode::Switching(_))
             || matches!(pending, egress::Pending::Present)
-    }
-
-    fn close(self: Pin<&mut Self>, _: &mut Self::Conn, _: conn::Id<'d, ID>) {
-        self.get_mut().closed.hit();
-    }
-
-    fn send(
-        self: Pin<&mut Self>,
-        state: &mut Self::Conn,
-        native: Native<'_, 'w, 'd, ID>,
-        _: &mut driver::Local<'d>,
-    ) {
-        let Ok(_drained) = native.try_drain() else {
-            return;
-        };
-        let this = self.get_mut();
-        if let Some(staged) = state.commit() {
-            if let Some(tail) = staged.tail.take() {
-                this.absorb_raw(tail.as_ref());
-            }
-            this.facts.owner.set(Some(staged.owner));
-            this.facts.mode.set(Some(state.mode()));
-            this.moved.hit();
-        }
     }
 
     fn receive<'call, R: TryRetain>(
@@ -193,6 +173,56 @@ impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> Application<'w, 'd, ID> for 
                     .set(this.facts.error.take().or(Some(error)));
                 receive::Outcome::CloseAfter
             }
+        }
+    }
+}
+
+impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self>
+    for App<'observe>
+{
+    fn wake(
+        self: Pin<&mut Self>,
+        state: &mut switch::Enabled<Staged>,
+        native: conn::Ctx<
+            '_,
+            'w,
+            'd,
+            ID,
+            Identity,
+            Content<'d>,
+            (),
+            exec::Guaranteed<bound::Unbounded>,
+        >,
+        _: &mut driver::Local<'d>,
+        reason: events::Wake,
+    ) {
+        if let events::Wake::Sent = reason {
+            let Ok(_drained) = native.try_drain() else {
+                return;
+            };
+            let this = self.get_mut();
+            if let Some(staged) = state.commit() {
+                if let Some(tail) = staged.tail.take() {
+                    this.absorb_raw(tail.as_ref());
+                }
+                this.facts.owner.set(Some(staged.owner));
+                this.facts.mode.set(Some(state.mode()));
+                this.moved.hit();
+            }
+        }
+    }
+}
+
+impl<'w, 'observe: 'd, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self>
+    for App<'observe>
+{
+    fn closing(
+        self: Pin<&mut Self>,
+        _: &mut switch::Enabled<Staged>,
+        end: events::End<'_, 'd, ID>,
+    ) {
+        if let events::End::Closing(_) = end {
+            self.get_mut().closed.hit();
         }
     }
 }

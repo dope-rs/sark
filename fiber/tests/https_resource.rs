@@ -1,3 +1,4 @@
+use dope_tls::rustls;
 pub mod common;
 
 use std::{cell::Cell, net::Ipv4Addr};
@@ -17,7 +18,7 @@ use dope::manifold;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::timing::interval::{Component, Interval};
 use dope::runtime::random::HashState;
-use dope_tls::tls::{self, endpoint, roles};
+use dope_tls::tls::{self, endpoint};
 use sark_core::life::mode::Disabled;
 use sark_fiber::{Config, Throughput};
 use sark_h1::server::{
@@ -136,7 +137,7 @@ fn preserves_resource() {
                         let wire = endpoint::Config::from(config);
                         let plan = server.with_bound(listener);
                         let owner = plan
-                            .owner::<tls::Tls<roles::Server>>()
+                            .owner::<tls::Tls<rustls::ServerConnection>>()
                             .map_err(|error| BranchError::First(prepare::Error::Resource(error)))?;
                         let clock = date::Clock::new()
                             .map_err(|error| BranchError::First(prepare::Error::Date(error)))?;

@@ -8,7 +8,7 @@ use common::{
         call::egress::{capacity::try_window, reply::Reply},
         session::{SumReply, SumRequest},
         settings::Settings,
-        wire::{Peer, deadline},
+        wire::{Peer, deadline::Response},
     },
 };
 use dope::manifold::network::listener::handler::failures;
@@ -48,9 +48,8 @@ fn expiry() {
                     peer.try_flush().expect("client settings");
                     try_window(&mut peer.socket, 1).expect("one byte window");
                 }
-                let fields =
-                    deadline::try_fields(b"/benchmark.BenchmarkService/GetSum", Some(timeout))
-                        .expect("fields");
+                let fields = Peer::try_deadline(b"/benchmark.BenchmarkService/GetSum", timeout)
+                    .expect("fields");
                 let stream = peer
                     .client
                     .streams()
@@ -79,17 +78,22 @@ fn expiry() {
                         .expect("partial prefix");
                     assert_eq!(sent, ControlFlow::Continue(3));
                 }
-                let replies =
-                    deadline::try_replies(&mut peer, &[stream]).expect("deadline terminal");
+                let reply = Response::try_read(&mut peer, stream).expect("deadline terminal");
                 if partial {
-                    assert_eq!(replies[0].body.len(), 1);
-                    assert_eq!(replies[0].code, None);
-                    assert_eq!(replies[0].reset, Some(ErrorCode::InternalError));
+                    assert_eq!(reply.body.len(), 1);
+                    assert_eq!(reply.code, None);
+                    assert_eq!(reply.reset, Some(ErrorCode::InternalError));
                     try_window(&mut peer.socket, 64).expect("restore window");
                 } else {
-                    assert!(replies[0].body.is_empty());
-                    assert_eq!(replies[0].code, Some(Code::DeadlineExceeded));
-                    assert_eq!(replies[0].reset, None);
+                    assert!(reply.body.is_empty());
+                    assert_eq!(reply.code, Some(Code::DeadlineExceeded));
+                    assert_eq!(reply.reset, None);
+                    let end = peer
+                        .client
+                        .streams()
+                        .try_send(stream, &[], Boundary::End)
+                        .expect("finish expired upload");
+                    assert_eq!(end, ControlFlow::Continue(0));
                 }
                 let body = SumRequest { a: 1, b: 2 }.encode_to_vec();
                 let reply = Reply::try_reuse(

@@ -37,7 +37,7 @@ fn recycles_failures() {
             &PATHS,
         )
     };
-    let ((), served) = thread::raw::scope(server, process::STACK, |join| {
+    let ((), served) = thread::Join::scope(server, process::STACK, |join| {
         let result = (|| {
             let plan = (Plan::new(
                 addr,
@@ -136,7 +136,7 @@ fn skips_blocked_report() {
                 .expect("TLS server config"),
         )
     };
-    let ((), served) = thread::raw::scope(server, process::STACK, |join| {
+    let ((), served) = thread::Join::scope(server, process::STACK, |join| {
         let result = (|| {
             let plan = Plan::new(
                 addr,

@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, ops::ControlFlow};
+use std::{net::SocketAddr, ops::ControlFlow, ptr};
 
 use o3::buffer::storage::inline;
 
@@ -92,30 +92,33 @@ impl Reply {
         let mut sent = false;
         while !finished {
             peer.try_read().map_err(Error::Peer)?;
-            while let Some(received) = peer.client.ingress().poll_event() {
-                match received {
+            while let Some(mut received) = peer.client.next() {
+                let result = match unsafe { received.get_mut() } {
                     event::Event::Ping {
                         ack: Ack::Complete,
                         opaque,
                     } => {
-                        if opaque != *b"reserved" || reserved {
-                            return Err(Error::Fence { opaque, sent });
+                        if *opaque != *b"reserved" || reserved {
+                            Err(Error::Fence {
+                                opaque: *opaque,
+                                sent,
+                            })
+                        } else {
+                            reserved = true;
+                            Ok(())
                         }
-                        reserved = true;
                     }
                     event::Event::StreamReset {
                         stream_id: id,
                         error,
                         ..
-                    } if id.id() == stream => {
-                        return Err(Error::Reset {
-                            stream,
-                            code: error,
-                        });
-                    }
+                    } if id.id() == stream => Err(Error::Reset {
+                        stream,
+                        code: *error,
+                    }),
                     event::Event::Data {
                         stream_id: id,
-                        mut data,
+                        data,
                         ..
                     } if id.id() == stream => {
                         while !data.is_empty() {
@@ -123,25 +126,40 @@ impl Reply {
                             data.copy_prefix(&mut bytes);
                             wire.extend_from_slice(bytes.as_ref());
                         }
+                        Ok(())
                     }
                     event::Event::Trailers {
                         stream_id: id,
                         head,
                         boundary,
-                    } if id.id() == stream => {
-                        heads.push((Section::Trailing, head.into_parts().0));
-                        finished = matches!(boundary, Boundary::End);
+                    } => {
+                        let (id, boundary) = (id.id(), *boundary);
+                        let head = unsafe { ptr::read(head) };
+                        unsafe { received.finish::<false>(None) };
+                        if id == stream {
+                            heads.push((Section::Trailing, head.into_parts().0));
+                            finished = matches!(boundary, Boundary::End);
+                        }
+                        continue;
                     }
                     event::Event::Head {
                         stream_id: id,
                         head,
                         boundary,
-                    } if id.id() == stream => {
-                        heads.push((Section::Initial, head.into_parts().0));
-                        finished = matches!(boundary, Boundary::End);
+                    } => {
+                        let (id, boundary) = (id.id(), *boundary);
+                        let head = unsafe { ptr::read(head) };
+                        unsafe { received.finish::<false>(None) };
+                        if id == stream {
+                            heads.push((Section::Initial, head.into_parts().0));
+                            finished = matches!(boundary, Boundary::End);
+                        }
+                        continue;
                     }
-                    _ => {}
-                }
+                    _ => Ok(()),
+                };
+                received.discard();
+                result?;
             }
             if reserved && !sent {
                 if !finished && (!request.is_empty() || end) {

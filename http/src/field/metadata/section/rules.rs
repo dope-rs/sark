@@ -4,6 +4,7 @@ use core::{convert::Infallible, ops};
 
 use state::{complete, decode, fixed};
 
+use crate::request::query::Entries;
 use crate::field::{
     head,
     metadata::{
@@ -169,6 +170,9 @@ pub trait Plan: section::Policy<Block = storage::Fields> + Default {
     const SKIP_DISCARDED: bool;
 
     fn disposition(input: Candidate<'_, Self>) -> Disposition<Self::Inspect>;
+    fn path(&mut self, _: &Entries<'_, true>, _: usize) -> Retention {
+        Retention::Retain
+    }
     fn inspect(token: Self::Inspect, input: Observation<'_, Self>) -> block::Validation;
     fn commit(input: Commit<'_, Self>) -> block::Validation;
 }
@@ -177,22 +181,33 @@ impl<P: Plan> Policy for P {
     type State<C: block::Initial> = state::Decoder<P, C>;
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct RetainRaw<const PREFIX: usize = 0>;
+/// Selects a protocol by an exact content-type or its '+' suffix.
+pub trait RawSelection: Copy + Default + Eq {
+    const CONTENT_TYPE: Option<(Self, &'static [u8])>;
+}
 
-impl<const PREFIX: usize> section::Policy for RetainRaw<PREFIX> {
-    type Selection = ();
+impl RawSelection for () {
+    const CONTENT_TYPE: Option<(Self, &'static [u8])> = None;
+}
+
+pub fn matches_media_type(value: record::Span<'_>, base: &[u8]) -> bool {
+    value.starts_with(base) && matches!(value.get(base.len()), None | Some(b'+'))
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct RetainRaw<const PREFIX: usize = 0, S = ()>(S);
+
+impl<const PREFIX: usize, S: RawSelection> section::Policy for RetainRaw<PREFIX, S> {
+    type Selection = S;
     type Block = packed::Decoded<o3::buffer::pool::Span, PREFIX>;
 
     fn finish(self) -> Self::Selection {
-        match self {
-            Self => (),
-        }
+        self.0
     }
 }
 
-impl<const PREFIX: usize> Policy for RetainRaw<PREFIX> {
-    type State<C: block::Initial> = fixed::Raw<C>;
+impl<const PREFIX: usize, S: RawSelection> Policy for RetainRaw<PREFIX, S> {
+    type State<C: block::Initial> = fixed::Raw<C, S>;
 }
 
 #[derive(Clone, Copy, Default)]

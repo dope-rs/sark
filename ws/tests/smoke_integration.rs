@@ -1,9 +1,9 @@
-use dope::core::platform::thread;
-use dope::runtime::process;
-use dope_test::fibers;
 use common::client::Failure;
 use common::client::Goal;
 use common::server::Plan;
+use dope::core::platform::thread;
+use dope::runtime::process;
+use dope_test::fibers;
 use std::{cell, convert, io::Read, marker::PhantomPinned, net::TcpListener, rc};
 
 use common::{
@@ -37,7 +37,7 @@ fn opening_has_one_owner() {
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind allocation probe");
         let addr = sock.local_addr().expect("allocation probe address");
-        let (proof, len) = thread::raw::scope(
+        let (proof, len) = thread::Join::scope(
             move || {
                 let (mut stream, _) = sock.accept().expect("accept allocation probe");
                 let req = app::Upgrade::new(&stream)
@@ -75,9 +75,14 @@ fn opening_has_one_owner() {
                                 Ok::<_, fibers::Run>(())
                             },
                             &mut retired,
-                            |native| native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
+                            |native| {
+                                native
+                                    .expect("native WebSocket runtime")
+                                    .expect("WebSocket connector")
+                                    .unwrap_or_else(|error| {
+                                        panic!("WebSocket session: {:?}", error.cause())
+                                    })
+                            },
                         );
                     opened
                         .as_ref()
@@ -161,13 +166,15 @@ fn codec_round_trip() -> Result<(), Failure> {
                 let mut retired = reclaim::Events(Vec::new());
                 let config = client::Config::new("127.0.0.1", "/ws");
                 let config = config.expect("WebSocket configuration");
-                let seen = Probe::new(addr, config).run(
-                    Goal::Echo("ping"),
-                    &mut retired,
-                    |native| native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
-                )?;
+                let seen =
+                    Probe::new(addr, config).run(Goal::Echo("ping"), &mut retired, |native| {
+                        native
+                            .expect("native WebSocket runtime")
+                            .expect("WebSocket connector")
+                            .unwrap_or_else(|error| {
+                                panic!("WebSocket session: {:?}", error.cause())
+                            })
+                    })?;
                 assert_eq!(seen.reply(), Some("pong"));
                 let retired = retired.0;
                 assert!(

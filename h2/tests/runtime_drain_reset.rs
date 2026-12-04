@@ -1,3 +1,4 @@
+use common::protocol::Session;
 use o3::buffer::resident::bound;
 use sark_h2::server::service;
 
@@ -69,11 +70,13 @@ fn reset_completes_drain() {
                     }
                     let received = socket.read(&mut input).expect("GOAWAY before timeout");
                     assert_ne!(received, 0, "request remains live through GOAWAY");
-                    client
+                    let _ = client
                         .ingress()
                         .ingest(&input[..received])
                         .expect("H2 input");
-                    while let Some(event) = client.ingress().poll_event() {
+                    while let Some(event) =
+                        Session::new(&mut client).try_event().expect("decode input")
+                    {
                         match event {
                             Event::GoAway {
                                 last_stream_id: last,
@@ -84,7 +87,7 @@ fn reset_completes_drain() {
                                 assert_eq!(error, ErrorCode::NoError);
                                 goaway = true;
                             }
-                            event => assert!(
+                            ref event => assert!(
                                 matches!(
                                     event,
                                     Event::PrefaceComplete

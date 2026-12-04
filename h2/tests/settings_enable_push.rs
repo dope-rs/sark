@@ -1,3 +1,4 @@
+use common::protocol::Session;
 pub mod common;
 
 use common::protocol::conn::Controls;
@@ -12,7 +13,7 @@ fn accepts_only_zero() {
     for value in [0, 1, 2] {
         let mut conn = Connection::<ClientRole>::try_new().expect("client fixture");
         assert!(matches!(
-            conn.ingress().poll_event(),
+            Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::PrefaceComplete)
         ));
         conn.transfer().drain(usize::MAX);
@@ -21,7 +22,7 @@ fn accepts_only_zero() {
             .expect("settings fixture");
         let result = conn.ingress().ingest(&settings);
         if value == 0 {
-            result.expect("server may disable push");
+            let _ = result.expect("server may disable push");
             assert!(conn.status().peer().enable_push == Push::Disabled);
             assert_eq!(
                 conn.output().0,
@@ -30,7 +31,7 @@ fn accepts_only_zero() {
                     .expect("settings ACK fixture")
             );
             assert!(matches!(
-                conn.ingress().poll_event(),
+                Session::new(&mut conn).try_event().expect("decode input"),
                 Some(Event::SettingsApplied)
             ));
         } else {
@@ -42,7 +43,7 @@ fn accepts_only_zero() {
                 }) if actual == value
             ));
             assert!(conn.output().0.is_empty());
-            assert!(conn.ingress().poll_event().is_none());
+            assert!(conn.next().is_none());
         }
     }
 }

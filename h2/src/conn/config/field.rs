@@ -2,7 +2,6 @@
 pub enum Field {
     Stream,
     Hpack,
-    Event,
     Inbound,
     Outbound,
 }

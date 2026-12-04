@@ -1,9 +1,6 @@
 use std::{cell::Cell, iter};
 
-use common::{
-    headers::{Frames, Response},
-    protocol::Session,
-};
+use common::{headers::Frames, protocol::Session};
 use o3::buffer::pool::Pool;
 use sark_h2::conn::event::Event;
 
@@ -14,13 +11,12 @@ use o3::buffer::storage::Shared;
 use sark_h2::{
     ServerRole,
     conn::{
-        CLIENT_PREFACE, Error,
         config::{Config, Validated},
         machine::Connection,
     },
     frame::{Ack, payload::Ping},
 };
-use sark_http::field::metadata::section::rules;
+use sark_http::{field::metadata::section::rules, preface::CLIENT_PREFACE};
 
 use crate::common::INITIAL_SETTINGS;
 
@@ -42,11 +38,11 @@ fn run_has_no_alloc() {
         .expect("header fixture construction")
         .into_iter();
     assert!(warm.len() > 16 && warm.len() <= 65);
-    (conn.ingress().ingest_from(&mut warm))
+    let _ = (conn.ingress().ingest_from(&mut warm))
         .as_ref()
         .expect("warm owner run");
     assert!(warm.next().is_none());
-    Response::new(&mut conn)
+    Session::new(&mut conn)
         .try_finish()
         .ok()
         .expect("request must accept a terminal response");
@@ -58,10 +54,10 @@ fn run_has_no_alloc() {
         .into_iter();
     assert!(frames.len() > 16 && frames.len() <= 65);
     let (count, _) = Tracker::during(|| {
-        (conn.ingress().ingest_from(&mut frames))
+        let _ = (conn.ingress().ingest_from(&mut frames))
             .as_ref()
             .expect("measured owner run");
-        Response::new(&mut conn)
+        Session::new(&mut conn)
             .try_finish()
             .ok()
             .expect("request must accept a terminal response");
@@ -91,11 +87,11 @@ fn run_combines_owners() {
         .collect::<Result<Vec<_>, _>>())
     .expect("chunk allocation");
     let mut source = chunks.into_iter();
-    (conn.ingress().ingest_from(&mut source))
+    let _ = (conn.ingress().ingest_from(&mut source))
         .as_ref()
         .expect("combined owner run");
     assert!(source.next().is_none());
-    Response::new(&mut conn)
+    Session::new(&mut conn)
         .try_finish()
         .ok()
         .expect("request must accept a terminal response");
@@ -124,7 +120,7 @@ fn feed_releases_owners() {
             .try_append(&frame)
             .expect("frame fits receive lease")
             .commit();
-        (conn.ingress().ingest_owned(lease.freeze().into_shared()))
+        let _ = (conn.ingress().ingest_owned(lease.freeze().into_shared()))
             .as_ref()
             .expect("retained owner frame");
     }
@@ -132,7 +128,7 @@ fn feed_releases_owners() {
         pool.acquire().is_some(),
         "the final receive owner is independent from the published request owner",
     );
-    Response::new(&mut conn)
+    Session::new(&mut conn)
         .try_finish()
         .ok()
         .expect("request must accept a terminal response");
@@ -166,7 +162,7 @@ fn run_releases_before_pull() {
                 .commit();
             Some(lease.freeze().into_shared())
         });
-        (conn.ingress().ingest_from(&mut source))
+        let _ = (conn.ingress().ingest_from(&mut source))
             .as_ref()
             .expect("owner run");
     }
@@ -174,7 +170,7 @@ fn run_releases_before_pull() {
         pool.acquire().is_some(),
         "ReceiveRun retained no transport owner after header commit",
     );
-    Response::new(&mut conn)
+    Session::new(&mut conn)
         .try_finish()
         .ok()
         .expect("request must accept a terminal response");
@@ -182,22 +178,18 @@ fn run_releases_before_pull() {
 
 #[test]
 fn run_stops_when_blocked() {
-    let config = (Validated::new(Config {
-        event_capacity: 1,
-        ..Config::default()
-    }))
-    .expect("single-event server config");
+    let config = (Validated::new(Config::default())).expect("single-event server config");
     let mut conn: Connection<ServerRole, rules::Discard> =
         (config.open()).expect("server allocation");
     conn.transfer().drain(usize::MAX);
-    (conn.ingress().ingest(CLIENT_PREFACE))
+    let _ = (conn.ingress().ingest(CLIENT_PREFACE))
         .as_ref()
         .expect("client preface");
-    while conn.ingress().poll_event().is_some() {}
-    (conn.ingress().ingest(INITIAL_SETTINGS))
+    Session::new(&mut conn).try_drain().expect("drain input");
+    let _ = (conn.ingress().ingest(INITIAL_SETTINGS))
         .as_ref()
         .expect("initial settings");
-    while conn.ingress().poll_event().is_some() {}
+    Session::new(&mut conn).try_drain().expect("drain input");
     conn.transfer().drain(usize::MAX);
 
     let mut blocker = Vec::new();
@@ -208,7 +200,7 @@ fn run_stops_when_blocked() {
     .encode(&mut blocker))
     .as_ref()
     .expect("test operation must succeed");
-    (conn.ingress().ingest(&blocker))
+    let _ = (conn.ingress().ingest(&blocker))
         .as_ref()
         .expect("blocking ping");
 
@@ -241,49 +233,61 @@ fn run_stops_when_blocked() {
         Some(frozen.into_shared())
     });
 
-    assert!(conn.ingress().ingest_from(&mut source) == Err(Error::EventFull { used: 1, limit: 1 }));
-    assert_eq!(pulls.get(), owners);
-    assert!(matches!(conn.ingress().poll_event(), Some(Event::Ping {
-            ack: Ack::Required,
-            opaque
-        }) if opaque == [7; 8]));
-    (conn.ingress().resume())
+    assert!(
+        conn.ingress()
+            .ingest_from(&mut source)
+            .expect("pending source")
+            .is_ready()
+    );
+    assert_eq!(pulls.get(), 0);
+    let ready = Session::new(&mut conn)
+        .try_next()
+        .expect("decode input")
+        .expect("pending result");
+    assert!(matches!(*ready.get(), Event::Ping {
+        ack: Ack::Required,
+        opaque
+    } if opaque == [7; 8]));
+    ready.discard();
+    let _ = (conn.ingress().ingest_from(&mut source))
         .as_ref()
-        .expect("blocked event resumes");
-    Response::new(&mut conn)
+        .expect("request source resumes");
+    assert_eq!(pulls.get(), owners);
+    Session::new(&mut conn)
         .try_finish()
         .ok()
         .expect("request must accept a terminal response");
 
-    (conn.ingress().ingest_from(&mut source))
+    let _ = (conn.ingress().ingest_from(&mut source))
         .as_ref()
         .expect("tail run");
     assert_eq!(pulls.get(), owners + 1);
-    assert!(matches!(conn.ingress().poll_event(), Some(Event::Ping {
-            ack: Ack::Required,
-            opaque
-        }) if opaque == [9; 8]));
+    let ready = Session::new(&mut conn)
+        .try_next()
+        .expect("decode input")
+        .expect("pending result");
+    assert!(matches!(*ready.get(), Event::Ping {
+        ack: Ack::Required,
+        opaque
+    } if opaque == [9; 8]));
+    ready.discard();
     assert!(source.next().is_none());
 }
 
 #[test]
 fn blocked_keeps_owner() {
-    let config = (Validated::new(Config {
-        event_capacity: 1,
-        ..Config::default()
-    }))
-    .expect("single-event server config");
+    let config = (Validated::new(Config::default())).expect("single-event server config");
     let mut conn: Connection<ServerRole, rules::Discard> =
         (config.open()).expect("server allocation");
     conn.transfer().drain(usize::MAX);
-    (conn.ingress().ingest(CLIENT_PREFACE))
+    let _ = (conn.ingress().ingest(CLIENT_PREFACE))
         .as_ref()
         .expect("client preface");
-    while conn.ingress().poll_event().is_some() {}
-    (conn.ingress().ingest(INITIAL_SETTINGS))
+    Session::new(&mut conn).try_drain().expect("drain input");
+    let _ = (conn.ingress().ingest(INITIAL_SETTINGS))
         .as_ref()
         .expect("initial settings");
-    while conn.ingress().poll_event().is_some() {}
+    Session::new(&mut conn).try_drain().expect("drain input");
     conn.transfer().drain(usize::MAX);
 
     let mut ping = Vec::new();
@@ -294,7 +298,7 @@ fn blocked_keeps_owner() {
     .encode(&mut ping))
     .as_ref()
     .expect("test operation must succeed");
-    (conn.ingress().ingest(&ping))
+    let _ = (conn.ingress().ingest(&ping))
         .as_ref()
         .expect("blocking ping");
 
@@ -303,43 +307,39 @@ fn blocked_keeps_owner() {
         .try_wire()
         .expect("header fixture construction");
     assert!(frames.len() > 16 && frames.len() <= 65);
-    let capacity = (frames.iter().map(Vec::len).max()).expect("owner frames");
-    let pool = (Pool::try_new(1, capacity)).expect("receive pool allocation");
-    for frame in &frames[..frames.len() - 1] {
-        let frozen = pool
-            .try_copy(frame)
-            .expect("frame fits receive lease")
-            .expect("a non-final receive owner was released despite event backpressure");
-        (conn.ingress().ingest_owned(frozen.into_shared()))
-            .as_ref()
-            .expect("non-final owner frame");
-    }
-
-    let frame = (frames.last()).expect("final owner frame");
+    let wire = frames.into_iter().flatten().collect::<Vec<_>>();
+    let pool = Pool::try_new(1, wire.len()).expect("receive pool allocation");
     let last = pool
-        .try_copy(frame)
-        .expect("final frame fits receive lease")
-        .expect("final receive lease");
+        .try_copy(&wire)
+        .expect("request fits receive lease")
+        .expect("receive lease");
     assert!(
-        conn.ingress().ingest_owned(last.into_shared())
-            == Err(Error::EventFull { used: 1, limit: 1 })
+        conn.ingress()
+            .ingest_owned(last.into_shared())
+            .expect("pending owner")
+            .is_ready()
     );
     assert!(
         pool.acquire().is_none(),
         "the final owner must remain replayable while commit is blocked"
     );
-    assert!(matches!(conn.ingress().poll_event(), Some(Event::Ping {
-            ack: Ack::Required,
-            opaque
-        }) if opaque == [7; 8]));
-    (conn.ingress().resume())
+    let ready = Session::new(&mut conn)
+        .try_next()
+        .expect("decode input")
+        .expect("pending result");
+    assert!(matches!(*ready.get(), Event::Ping {
+        ack: Ack::Required,
+        opaque
+    } if opaque == [7; 8]));
+    ready.discard();
+    let _ = (conn.ingress().resume())
         .as_ref()
         .expect("blocked event resumes");
     assert!(
         pool.acquire().is_some(),
         "the final receive owner was released immediately after commit",
     );
-    Response::new(&mut conn)
+    Session::new(&mut conn)
         .try_finish()
         .ok()
         .expect("request must accept a terminal response");

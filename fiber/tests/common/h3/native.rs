@@ -116,37 +116,37 @@ where
                 |event| matches!(event, Event::ExchangeRetired(exchange) if exchange.stream() == stream),
             )
         {
-            this.server.select(now, server).map_err(Failure::Access)?.run(
-                |state, mut quic| {
+            this.server.connections(now).run(server, |conn| {
+                    let (state, mut quic) = conn.map_err(Failure::Access)?;
                     assert!(matches!(state.phase(&mut quic, stream).map_err(Failure::Receive)?, Phase::Missing));
-                    let recv = quic.resolve_recv(stream).map_err(Failure::Stream)?;
-                    assert!(!quic.is_recv_eof(recv), "request FIN was not sent");
+                    let recv = quic.registry().resolve_recv(stream).map_err(Failure::Stream)?;
+                    assert!(!quic.registry().is_recv_eof(recv), "request FIN was not sent");
                     Ok::<_, Failure>(())
                 },
             )?;
-            this.client.select(now, client).map_err(Failure::Access)?.run(
-                |link, mut quic| {
-                    assert!(quic.view().stopped(stream).map_err(Failure::Stream)?.is_none());
+            this.client.connections(now).run(client, |conn| {
+                    let (link, mut quic) = conn.map_err(Failure::Access)?;
+                    assert!(quic.view().try_stopped(stream).map_err(Failure::Stream)?.is_none());
                     let (id, data) = this.proof.write()?.tail(0)?.ok_or_else(|| {
                         Failure::Scenario("unsent tail missing".to_owned())
                     })?;
-                    link.h3.send().data(id, data.bytes, data.body_boundary()).map_err(Failure::Send)?;
+                    link.h3.send().data(id, data.bytes, data.end()).map_err(Failure::Send)?;
                     link.h3.egress().settle_scope(&mut quic).map_err(Failure::Flush)?;
                     Ok::<_, Failure>(())
                 },
             )?;
             *this.phase = 2;
         } else if *this.phase == 2 {
-            let eof = this.server.select(now, server).map_err(Failure::Access)?.run(
-                |state, mut quic| {
-                    assert!(!quic.view().is_closing(), "late DATA closed the connection");
-                    let recv = quic.resolve_recv(stream).map_err(Failure::Stream)?;
-                    if !quic.is_recv_eof(recv) {
+            let eof = this.server.connections(now).run(server, |conn| {
+                    let (state, mut quic) = conn.map_err(Failure::Access)?;
+                    assert!(!quic.view().output().lifecycle.state.is_closing(), "late DATA closed the connection");
+                    let recv = quic.registry().resolve_recv(stream).map_err(Failure::Stream)?;
+                    if !quic.registry().is_recv_eof(recv) {
                         return Ok(false);
                     }
                     assert!(matches!(state.phase(&mut quic, stream).map_err(Failure::Receive)?, Phase::Missing));
-                    if let Some(handle) = quic.resident_handle(stream) {
-                        let released = quic.try_release(handle)
+                    if let Some(handle) = quic.registry().handle(stream) {
+                        let released = handle.try_release(&mut quic)
                             .map_err(|error| Failure::Receive(manifold::Error::Stale(error)))?;
                         assert!(
                             matches!(released, resident::Release::Vacant),
@@ -160,9 +160,10 @@ where
             )?;
             if eof {
                 *this.delivered = true;
-                this.client.select(now, client).map_err(Failure::Access)?.run(
-                    |link, mut quic| link.try_send(this.proof, &mut quic, Dispatch::AfterFailure),
-                )?;
+                this.client.connections(now).run(client, |conn| {
+                    let (link, mut quic) = conn.map_err(Failure::Access)?;
+                    link.try_send(this.proof, &mut quic, Dispatch::AfterFailure)
+                })?;
                 *this.phase = 3;
             }
         }

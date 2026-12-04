@@ -9,14 +9,14 @@ use crate::common::{
     conn::{Connection as _, next_event, payload::Write as _},
     field::entry,
     ledger::Section as _,
-    message::Frame as _,
+    message::{Frame as _, qpack::Wire as _},
     qpack,
 };
 
 pub mod common;
 
 use dope_quic::wire::stream::Id;
-use o3::buffer::{resident, storage};
+use o3::buffer::{resident, storage, write::Sink as _};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -70,7 +70,8 @@ fn cancel_partial_headers() {
         .poll_write()
         .expect("feedback")
         .expect("cancel")
-        .into_bytes();
+        .try_bytes()
+        .expect("H3 wire bytes");
     assert!(
         Instruction::decode(&cancel)
             == Ok(Some((Instruction::StreamCancellation { stream_id: 0 }, 1)))
@@ -172,17 +173,12 @@ fn reset_unblocks_next() {
             ..
         }
     ));
-    let wire = output.into_bytes();
-    let mut prefix = Vec::new();
-    STREAM_TYPE_QPACK_DECODER
-        .encode(&mut prefix)
-        .expect("varint");
+    let wire = output.try_bytes().expect("H3 wire bytes");
     let cancel = wire
-        .strip_prefix(prefix.as_slice())
-        .expect("decoder stream type prefix")
-        .to_vec();
+        .strip_prefix(STREAM_TYPE_QPACK_DECODER.pack().as_ref())
+        .expect("decoder stream type prefix");
     assert!(
-        Instruction::decode(&cancel)
+        Instruction::decode(cancel)
             == Ok(Some((Instruction::StreamCancellation { stream_id: 0 }, 1,)))
     );
     assert!(
@@ -205,16 +201,12 @@ fn reset_unblocks_next() {
     ));
     assert_eq!(
         sender
-            .ingest(&cancel)
+            .ingest(cancel)
             .expect("fixed H3 QPACK scenario must succeed"),
         cancel.len()
     );
 
-    let mut input = Vec::new();
-    STREAM_TYPE_QPACK_ENCODER
-        .encode(&mut input)
-        .expect("varint");
-    input.extend_from_slice(&code);
+    let input = code.try_wire().expect("encoder stream instructions");
     Receive::new(&mut receiver)
         .owned(Id::new(2).expect("stream id"), input, Boundary::More)
         .expect("fixed H3 QPACK scenario must succeed");
@@ -230,7 +222,7 @@ fn reset_unblocks_next() {
             ..
         }
     ));
-    let feedback = output.into_bytes();
+    let feedback = output.try_bytes().expect("H3 wire bytes");
     assert_eq!(
         sender
             .ingest(&feedback)
@@ -304,9 +296,9 @@ fn feedback_resumes_commit() {
         .expect("wire budget full");
 
     let mut input = Vec::new();
-    STREAM_TYPE_QPACK_ENCODER
-        .encode(&mut input)
-        .expect("varint");
+    input
+        .write_slice(STREAM_TYPE_QPACK_ENCODER.pack().as_ref())
+        .expect("encoder stream prefix");
     qpack::Instruction::Capacity(128)
         .try_encode(&mut input)
         .expect("QPACK fixture");
@@ -330,11 +322,10 @@ fn feedback_resumes_commit() {
         .expect("fixed H3 QPACK scenario must succeed")
         .expect("decoder stream type owner");
     assert!(prefix.stream_id() == Id::new(2).expect("stream id"));
-    let mut expected = Vec::new();
-    STREAM_TYPE_QPACK_DECODER
-        .encode(&mut expected)
-        .expect("varint");
-    assert_eq!(prefix.into_bytes(), expected);
+    assert_eq!(
+        prefix.try_bytes().expect("H3 wire bytes"),
+        STREAM_TYPE_QPACK_DECODER.pack().as_ref()
+    );
     assert!(
         !Receive::new(&mut receiver).is_blocked(Id::new(3).expect("stream id")),
         "accepting the prefix must resume the exact retained encoder transaction"
@@ -347,7 +338,7 @@ fn feedback_resumes_commit() {
         .expect("insert count feedback produced by the resumed commit");
     assert!(feedback.stream_id() == Id::new(2).expect("stream id"));
     assert!(
-        Instruction::decode(&feedback.into_bytes())
+        Instruction::decode(&feedback.try_bytes().expect("H3 wire bytes"))
             == Ok(Some((
                 Instruction::InsertCountIncrement {
                     increment: NonZero::<u64>::MIN.saturating_add(1)

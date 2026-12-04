@@ -3,17 +3,12 @@ use core::{
     ptr::{self, NonNull},
 };
 
-use o3::buffer::storage;
+use o3::buffer::{resident, storage};
 use sark_core::{life::session, manifold::stream::Boundary};
 use sark_http::{field, field::metadata::section::rules};
 
 use crate::{
-    conn::{
-        self, event, machine,
-        machine::ops::state,
-        outputs,
-        outputs::headers::{self, Encoded},
-    },
+    conn::{self, event, machine, machine::ops::state, outputs, outputs::headers::Encoded},
     stream,
 };
 
@@ -23,7 +18,7 @@ pub struct Headers<
     'd,
     R: crate::Role,
     F: rules::Policy = rules::RetainRaw,
-    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> = storage::Shared,
+    C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
 > {
@@ -41,7 +36,7 @@ impl<'d, R, F, C, A, E> Headers<'_, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
-    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -74,17 +69,17 @@ where
     }
 
     /// # Safety
-    /// connection is exclusively borrowed by this Headers call. No selected
+    /// conn is exclusively borrowed by this Headers call. No selected
     /// field exists until the returned pointer is issued.
     unsafe fn prepared<S: field::Source>(
-        connection: *mut machine::Connection<'d, R, F, C, A, E>,
+        conn: *mut machine::Connection<'d, R, F, C, A, E>,
         key: stream::Key,
         source: S,
         boundary: Boundary,
     ) -> Result<NonNull<Encoded>, conn::Error> {
         // SAFETY: no selected field loan exists on entry.
-        let connection = unsafe { &mut *connection };
-        if !connection.egress.headers.is_idle() {
+        let conn = unsafe { &mut *conn };
+        if !conn.egress.headers.is_idle() {
             return Err(conn::Error::HeaderBusy);
         }
         let machine::Connection {
@@ -96,7 +91,7 @@ where
                     ..
                 },
             ..
-        } = connection;
+        } = conn;
         let send = {
             let record = active
                 .store
@@ -108,6 +103,7 @@ where
             }
         };
         egress.headers.prepare(
+            None,
             source,
             peer,
             stream::raw::Marked::new(key, matches!(boundary, Boundary::End)),
@@ -142,27 +138,27 @@ where
     }
 
     /// # Safety
-    /// selected is connection's sole live prepared field loan. The original
+    /// selected is conn's sole live prepared field loan. The original
     /// root remains exclusively borrowed and is not reborrowed until return.
     unsafe fn publish(
-        connection: *mut machine::Connection<'d, R, F, C, A, E>,
+        conn: *mut machine::Connection<'d, R, F, C, A, E>,
         selected: NonNull<Encoded>,
     ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
         let key = unsafe { selected.as_ref() }.stream();
         // SAFETY: state and outbound are disjoint from the selected field.
-        let state = unsafe { &mut *ptr::addr_of_mut!((*connection).state) };
-        let owner = unsafe { ptr::addr_of_mut!((*connection).egress.headers) };
+        let state = unsafe { &mut *ptr::addr_of_mut!((*conn).state) };
+        let owner = unsafe { ptr::addr_of_mut!((*conn).egress.headers) };
         let record = match state.active_streams.store.active_mut(key) {
             Some(record) => record,
             None => {
-                unsafe { headers::Encoder::discard_selected(owner, selected) };
+                unsafe { Encoded::discard(owner, selected) };
                 return Err(conn::Error::InactiveStream(key));
             }
         };
         let send = match unsafe {
-            headers::Encoder::commit_selected(
+            Encoded::commit(
                 owner,
-                &mut *ptr::addr_of_mut!((*connection).egress.outbound),
+                &mut *ptr::addr_of_mut!((*conn).egress.outbound),
                 selected,
             )
         }? {
@@ -223,7 +219,7 @@ where
 impl<'d, F, C, A, E> Headers<'_, 'd, crate::ClientRole, F, C, A, E>
 where
     F: rules::Policy,
-    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {
@@ -290,7 +286,7 @@ where
 impl<'d, 'a, F, C, A, E> Headers<'a, 'd, crate::ServerRole, F, C, A, E>
 where
     F: rules::Policy,
-    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
     E: event::Evidence,
 {

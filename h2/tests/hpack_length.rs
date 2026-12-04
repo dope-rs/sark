@@ -36,7 +36,7 @@ fn rejects_huge_lengths() {
             res.is_err(),
             "len={len:#x} must be a clean error, not a panic"
         );
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
     }
 }
 
@@ -58,5 +58,5 @@ fn rejects_large_length() {
         result,
         Err(Error::Hpack(decode::Error::BadString))
     ));
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }

@@ -4,8 +4,8 @@ use dope::core::io::socket;
 use dope::core::io::socket::option;
 use dope::manifold;
 use dope::manifold::app::env::quota;
-use dope::manifold::network::listener::config;
 use dope::manifold::network::conn::egress;
+use dope::manifold::network::listener::config;
 use dope::net::tcp;
 use o3::buffer::{bytes::window::Snapshot, storage};
 
@@ -125,7 +125,7 @@ impl Config {
                 no_delay: Some(option::Switch::On),
                 ..Default::default()
             },
-            transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
+            transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
             egress: Default::default(),
         }
         .try_prepare()

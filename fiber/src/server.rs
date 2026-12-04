@@ -42,7 +42,10 @@ pub trait Serve<S>: Sized {
         wire: Wire,
         clock: &'c date::Clock,
         core: &mut life::Core<'env, 'd, Q, Report>,
-    ) -> lending::Result<Build<E>, Result<Requested<Q>, listener::ExecutionError>, Q::Error>
+    ) -> Result<
+        Result<Requested<Q>, listener::ExecutionError>,
+        lending::Error<Build<E>, Result<Requested<Q>, listener::ExecutionError>, Q::Error>,
+    >
     where
         W: wire::Spec + 'd,
         ID: Identity + 'd,

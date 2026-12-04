@@ -111,7 +111,7 @@ fn accepts_terminal_304() {
         let mut acceptor =
             TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("terminal listener");
         let addr = acceptor.local_addr().expect("listener address");
-        let (served, ()) = thread::raw::scope(
+        let (served, ()) = thread::Join::scope(
             move || {
                 flavor
                     .get(addr, "/start")
@@ -170,7 +170,7 @@ fn preserves_method_policy() {
             let mut acceptor =
                 TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("policy listener");
             let addr = acceptor.local_addr().expect("listener address");
-            let (served, ()) = thread::raw::scope(move || {
+            let (served, ()) = thread::Join::scope(move || {
                 Request::new(
                     flavor,
                     addr,

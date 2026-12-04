@@ -47,24 +47,24 @@ fn initial_encoder_clamp() {
             ..Config::default()
         })
         .expect("server");
-        server
+        let _ = server
             .ingress()
             .ingest(client.output().0)
             .expect("client preface");
         client.transfer().drain(usize::MAX);
-        while server.ingress().poll_event().is_some() {}
-        client
+        Session::new(&mut server).try_drain().expect("drain input");
+        let _ = client
             .ingress()
             .ingest(server.output().0)
             .expect("server settings");
         server.transfer().drain(usize::MAX);
-        server
+        let _ = server
             .ingress()
             .ingest(client.output().0)
             .expect("settings acknowledgement");
         client.transfer().drain(usize::MAX);
         assert!(matches!(
-            server.ingress().poll_event(),
+            Session::new(&mut server).try_event().expect("decode input"),
             Some(Event::SettingsAck)
         ));
         client
@@ -72,12 +72,12 @@ fn initial_encoder_clamp() {
             .headers()
             .request(POST, Boundary::More)
             .expect("request");
-        server
+        let _ = server
             .ingress()
             .ingest(client.output().0)
             .expect("initial table update");
         assert!(matches!(
-            server.ingress().poll_event(),
+            Session::new(&mut server).try_event().expect("decode input"),
             Some(Event::Head { .. })
         ));
     }
@@ -100,19 +100,19 @@ fn initial_until_ack() {
     let first = capacity::Fields::new(Id::new(1).expect("id"), &hpack::DYNAMIC_REFERENCES)
         .try_encode(&mut encoder)
         .expect("headers");
-    server
+    let _ = server
         .ingress()
         .ingest(&first)
         .expect("initial table references");
     assert!(matches!(
-        server.ingress().poll_event(),
+        Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Head { .. })
     ));
 
     let ack = Controls::new(Ack::Complete).try_settings(&[]).expect("ack");
-    server.ingress().ingest(&ack).expect("acknowledgement");
+    let _ = server.ingress().ingest(&ack).expect("acknowledgement");
     assert!(matches!(
-        server.ingress().poll_event(),
+        Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::SettingsAck)
     ));
     encoder.set_max_size(64);
@@ -123,13 +123,13 @@ fn initial_until_ack() {
         .try_split(NonZero::new(1).expect("chunk"))
         .expect("fragments");
     for frame in frames {
-        server
+        let _ = server
             .ingress()
             .ingest(&frame)
             .expect("fragmented table update");
     }
     assert!(matches!(
-        server.ingress().poll_event(),
+        Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Head { .. })
     ));
 }
@@ -160,11 +160,17 @@ fn ack_requires_update() {
         let ack = Controls::new(Ack::Complete).try_settings(&[]).expect("ack");
         let owner = storage::Shared::try_copy(&ack).expect("ACK owner");
         let mut consumed = 0;
-        server
-            .ingress()
-            .borrow_scope(&owner, &budget, &mut consumed)
-            .expect("acknowledgement");
+        let _ = unsafe {
+            server
+                .ingress()
+                .borrow_scope(&owner, &budget, &mut consumed)
+        }
+        .expect("acknowledgement");
         assert_eq!(consumed, ack.len());
+        assert!(matches!(
+            Session::new(&mut server).try_event().expect("decode input"),
+            Some(Event::SettingsAck)
+        ));
         let mut encoder = Encoder::try_new(4096).expect("encoder");
         let headers = capacity::Fields::new(Id::new(1).expect("id"), &hpack::GET)
             .try_encode(&mut encoder)

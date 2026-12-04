@@ -1,16 +1,14 @@
-use sark_http::field::metadata::block;
-use std::time::{Duration, Instant};
+use std::{array, time::{Duration, Instant}};
 
-use crate::common::conn::{
-    bridge::{Pair, certificate, try_receive, try_send},
-    build::Fields as _,
-};
 pub mod common;
 
 use dope_quic::{
-    conn::stream::access::bindings,
+    conn::{
+        life::options::{Config, Options},
+        stream::resident,
+    },
     errors::Code,
-    wire::stream::{Direction, Id},
+    wire::{stream::{Direction, Id}, varint::VarInt},
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
@@ -18,59 +16,54 @@ use sark_h3::{
     conn::{
         event::{Event, Origin, Rejection},
         io::Step,
+        options,
     },
-    frame,
+    frame::{self, ErrorCode, Payload},
     link::Flush,
     manifold::{self, Session},
     qpack::stream::Instruction,
 };
-use sark_http::field::{literal, metadata::block::ContentError};
+use sark_http::field::{
+    literal,
+    metadata::block::{self, ContentError},
+};
 
-use crate::common::{field::entry, message::promise::Authority};
+use crate::common::{
+    conn::{bridge::Pair, build::Fields as _},
+    field::entry,
+    message::promise::Authority,
+};
 
 #[test]
-fn qpack_cancellation_stops_response_owner() {
-    for request_arrived in [false, true] {
-        let options = Pair::try_config()
-            .expect("server options")
-            .into_builder()
-            .send_bytes(1027)
-            .try_build()
-            .expect("bounded output");
+fn qpack_cancel_stops_send() {
+    for received in [false, true] {
+        let mut options = Config::from(Pair::try_config().expect("server options"));
+        options.streams.max_send_bytes = 1027;
+        let options = Options::try_from(options).expect("bounded output");
         let Pair {
             mut server,
             mut client,
             mut space,
-        } = Pair::try_with(
-            options,
-            Pair::try_config().expect("client options"),
-            certificate,
-        )
-        .expect("QUIC pair");
+        } = Pair::try_with(options, Pair::try_config().expect("client options"))
+            .expect("QUIC pair");
         let mut h3 = Session::<_, block::Plan>::new().expect("server H3");
-        let control = h3.egress().start(&mut server).expect("control stream");
-        let id = client.with_scope(|mut scope| {
-            scope
-                .streams()
-                .send()
-                .open_bidi()
-                .expect("request stream")
-                .id()
-        });
+        let control = server
+            .access(|mut scope| h3.egress().start_scope(&mut scope))
+            .expect("control stream");
+        let id =
+            client.access(|mut scope| scope.sender().open_bidi().expect("request stream").id());
         let mut now = Instant::now();
-        if request_arrived {
+        if received {
             let request = Authority.try_headers().expect("request HEADERS");
-            client.with_scope(|mut scope| {
-                let mut streams = scope.streams();
-                let send = streams.view().resolve_send(id).expect("request sender");
-                streams.send().send(send, &request).expect("request bytes");
-                streams.send().finish(send).expect("request FIN");
+            client.access(|mut scope| {
+                let send = scope.registry().resolve_send(id).expect("request sender");
+                scope.sender().send(send, &request).expect("request bytes");
+                scope.sender().finish(send).expect("request FIN");
             });
             now = client.view().send_at(now);
-            try_send(&mut space, &mut client, &mut server, now, certificate)
-                .expect("request transfer");
-            try_receive(&mut h3, &mut server).expect("request ingress");
-            server.with_scope(|mut scope| {
+            Pair::try_send(&mut space, &mut client, &mut server, now).expect("request transfer");
+            Pair::try_receive(&mut h3, &mut server).expect("request ingress");
+            server.access(|mut scope| {
                 while !matches!(
                     h3.ingress()
                         .consume(&mut scope, |_| ())
@@ -87,8 +80,8 @@ fn qpack_cancellation_stops_response_owner() {
                     .expect("response owner");
             }
             assert!(matches!(
-                h3.egress()
-                    .settle(&mut server)
+                server
+                    .access(|mut scope| h3.egress().settle_scope(&mut scope))
                     .expect("each complete DATA write fits the native limit"),
                 Flush::Blocked
             ));
@@ -96,45 +89,38 @@ fn qpack_cancellation_stops_response_owner() {
                 h3.h3().retained(id).expect("staged owner").resident_bytes,
                 1024
             );
-            server.with_scope(|mut scope| {
-                let streams = scope.streams();
-                let send = streams.view().resolve_send(id).expect("response sender");
-                assert!(streams.view().buffered(send) > 0);
-            });
+            assert!(server.view().try_buffered(id).expect("response sender") > 0);
         }
 
-        let mut feedback = vec![frame::STREAM_TYPE_QPACK_DECODER.get() as u8];
-        for cancelled in [control, id] {
-            assert!(
-                Instruction::StreamCancellation {
-                    stream_id: cancelled.get(),
-                }
-                .try_encode(&mut feedback)
-                .is_ok()
-            );
+        let mut feedback = Vec::from(frame::STREAM_TYPE_QPACK_DECODER.pack().as_ref());
+        for stream in [control, id] {
+            Instruction::StreamCancellation {
+                stream_id: stream.get(),
+            }
+            .try_encode(&mut feedback)
+            .expect("encode stream cancellation");
         }
-        client.with_scope(|mut scope| {
-            let mut streams = scope.streams();
-            let decoder = streams.send().open_uni().expect("decoder stream");
-            streams
-                .send()
+        client.access(|mut scope| {
+            let decoder = scope.sender().open_uni().expect("decoder stream");
+            scope
+                .sender()
                 .send(decoder, &feedback)
                 .expect("QPACK cancellation");
         });
         now = client.view().send_at(now + Duration::from_millis(1));
-        try_send(&mut space, &mut client, &mut server, now, certificate)
+        Pair::try_send(&mut space, &mut client, &mut server, now)
             .expect("cancellation precedes STOP_SENDING");
-        try_receive(&mut h3, &mut server).expect("cancellation ingress");
-        server.with_scope(|mut scope| {
+        Pair::try_receive(&mut h3, &mut server).expect("cancellation ingress");
+        server.access(|mut scope| {
             let mut stopped = 0;
             loop {
                 match h3.ingress().consume(&mut scope, |event| {
-                    matches!(event, Event::Stopped { stream_id, error_code, .. }
-                        if *stream_id == id
-                            && *error_code == Code::from_u16(frame::ErrorCode::RequestCancelled.wire_code()))
+                    matches!(event, Event::Stopped { stream_id: stream, error_code: error, .. }
+                        if *stream == id
+                            && *error == Code::from_u16(ErrorCode::RequestCancelled.wire_code()))
                 }).expect("response cancellation") {
-                    Step::Item(cancelled) => {
-                        assert!(cancelled);
+                    Step::Item(matched) => {
+                        assert!(matched);
                         stopped += 1;
                     }
                     Step::More => {}
@@ -142,16 +128,14 @@ fn qpack_cancellation_stops_response_owner() {
                 }
             }
             assert_eq!(stopped, 1);
-            let streams = scope.streams();
-            let send = streams.view().resolve_send(id).expect("cancelled request");
-            assert!(!streams.view().is_send_open(send));
-            assert_eq!(streams.view().buffered(send), 0);
-            let critical = streams.view().resolve_send(control).expect("control sender");
-            assert!(streams.view().is_send_open(critical));
+            let view = scope.view();
+            assert!(!view.try_open(id).expect("cancelled request"));
+            assert_eq!(view.try_buffered(id).expect("cancelled request"), 0);
+            assert!(view.try_open(control).expect("control sender"));
         });
-        try_receive(&mut h3, &mut server)
+        Pair::try_receive(&mut h3, &mut server)
             .expect("native Stopped preserves the original resident generation");
-        server.with_scope(|mut scope| {
+        server.access(|mut scope| {
             while !matches!(
                 h3.ingress()
                     .consume(&mut scope, |_| ())
@@ -170,27 +154,25 @@ fn goaway_preserves_ids() {
         client: mut quic,
         mut server,
         mut space,
-    } = Pair::try_new(certificate).expect("QUIC pair");
-    let mut h3 = Session::new().expect("H3 client");
-    server.with_scope(|mut scope| {
-        let mut streams = scope.streams();
-        let control = streams.send().open_uni().expect("peer control");
-        streams
-            .send()
+    } = Pair::try_new().expect("QUIC pair");
+    let mut h3 = Session::<_, block::Response>::new().expect("H3 client");
+    server.access(|mut scope| {
+        let control = scope.sender().open_uni().expect("peer control");
+        scope
+            .sender()
             .send(control, &[0, 4, 0, 7, 1, 0])
             .expect("peer shutdown");
     });
     let now = server.view().send_at(Instant::now());
-    try_send(&mut space, &mut server, &mut quic, now, certificate).expect("peer shutdown transfer");
-    try_receive(&mut h3, &mut quic).expect("control ingress");
-    quic.with_scope(|mut scope| {
+    Pair::try_send(&mut space, &mut server, &mut quic, now).expect("peer shutdown transfer");
+    Pair::try_receive(&mut h3, &mut quic).expect("control ingress");
+    quic.access(|mut scope| {
         assert!(matches!(
             h3.egress().open_scope(&mut scope),
             Err(manifold::Error::H3(conn::Error::GoAway(0)))
         ));
         let next = scope
-            .streams()
-            .send()
+            .sender()
             .open_handle(Direction::Bidi)
             .expect("untouched stream id");
         assert_eq!(next.id(), Id::ZERO);
@@ -204,42 +186,42 @@ fn raw_terminal_binding() {
             mut server,
             mut client,
             mut space,
-        } = Pair::try_new(certificate).expect("QUIC pair");
-        let mut h3 = Session::new().expect("H3 client");
-        let id = client.with_scope(|mut scope| {
+        } = Pair::try_new().expect("QUIC pair");
+        let mut h3 = Session::<_, block::Response>::new().expect("H3 client");
+        let id = client.access(|mut scope| {
             let target = h3.egress().open_scope(&mut scope).expect("request");
             let id = target.stream_id();
-            let mut streams = scope.streams();
-            let handle = streams.resident().handle(id).expect("resident");
-            streams.binding().try_bind(handle, 7).expect("binding");
-            let send = streams.view().resolve_send(id).expect("send stream");
-            streams
-                .send()
+            let handle = scope.registry().handle(id).expect("resident");
+            handle.try_bind(&mut scope, 7).expect("binding");
+            let send = scope.registry().resolve_send(id).expect("send stream");
+            scope
+                .sender()
                 .send(send, b"request")
                 .expect("request bytes");
             id
         });
         let mut now = client.view().send_at(Instant::now());
-        try_send(&mut space, &mut client, &mut server, now, certificate).expect("request transfer");
+        Pair::try_send(&mut space, &mut client, &mut server, now).expect("request transfer");
         let code = Code::from_u16(42);
-        let mut received_reset = false;
+        let mut retired = false;
         for reset in order {
-            received_reset |= reset;
-            server.with_scope(|mut scope| {
-                let mut streams = scope.streams();
+            retired |= reset;
+            server.access(|mut scope| {
                 if reset {
-                    let send = streams.view().resolve_send(id).expect("response stream");
-                    streams.send().reset(send, code).expect("peer reset");
+                    let send = scope.registry().resolve_send(id).expect("response stream");
+                    scope
+                        .sender()
+                        .reset(send, code, &mut ())
+                        .expect("peer reset");
                 } else {
-                    let recv = streams.view().resolve_recv(id).expect("request stream");
-                    streams.receive().stop(recv, code).expect("peer stop");
+                    let recv = scope.registry().resolve_recv(id).expect("request stream");
+                    scope.sender().stop(recv, code).expect("peer stop");
                 }
             });
             now = server.view().send_at(now + Duration::from_millis(1));
-            try_send(&mut space, &mut server, &mut client, now, certificate)
-                .expect("terminal transfer");
-            try_receive(&mut h3, &mut client).expect("raw notification");
-            client.with_scope(|mut scope| {
+            Pair::try_send(&mut space, &mut server, &mut client, now).expect("terminal transfer");
+            Pair::try_receive(&mut h3, &mut client).expect("raw notification");
+            client.access(|mut scope| {
                 let consumed = h3
                     .ingress()
                     .consume(&mut scope, |event| match (reset, event) {
@@ -264,22 +246,19 @@ fn raw_terminal_binding() {
                     })
                     .expect("consume terminal");
                 assert!(matches!(consumed, Step::Item(true)));
-                let handle = scope.streams().resident().handle(id);
-                if received_reset {
+                let handle = scope.registry().handle(id);
+                if retired {
                     if let Some(handle) = handle {
                         assert!(matches!(
-                            scope.streams().binding().try_release(handle),
-                            Ok(bindings::Release::Vacant)
+                            handle.try_release(&mut scope),
+                            Ok(resident::Release::Vacant)
                         ));
                     }
                 } else {
-                    let slot = handle.and_then(|handle| {
-                        scope
-                            .streams()
-                            .binding()
-                            .try_slot(handle)
-                            .expect("remaining resident")
-                    });
+                    let slot = handle
+                        .expect("remaining resident")
+                        .try_slot(&scope)
+                        .expect("remaining binding");
                     assert_eq!(slot, Some(7));
                 }
             });
@@ -288,15 +267,15 @@ fn raw_terminal_binding() {
 }
 
 #[test]
-fn stop_preserves_queued_final_headers() {
+fn stop_keeps_final_headers() {
     for order in [[true, false], [false, true]] {
         let Pair {
             mut server,
             mut client,
             mut space,
-        } = Pair::try_new(certificate).expect("QUIC pair");
-        let mut h3 = Session::new().expect("H3 client");
-        let id = client.with_scope(|mut scope| {
+        } = Pair::try_new().expect("QUIC pair");
+        let mut h3 = Session::<_, block::Response>::new().expect("H3 client");
+        let id = client.access(|mut scope| {
             let target = h3.egress().open_scope(&mut scope).expect("request");
             h3.send()
                 .bind(target)
@@ -309,42 +288,40 @@ fn stop_preserves_queued_final_headers() {
             target.stream_id()
         });
         let mut now = client.view().send_at(Instant::now());
-        try_send(&mut space, &mut client, &mut server, now, certificate).expect("request transfer");
+        Pair::try_send(&mut space, &mut client, &mut server, now).expect("request transfer");
         let code = Code::from_u16(42);
         let headers = [literal!(entry(b":status", b"200"))]
             .try_headers()
             .expect("response headers");
         for stop in order {
-            server.with_scope(|mut scope| {
-                let mut streams = scope.streams();
+            server.access(|mut scope| {
                 if stop {
-                    let recv = streams.view().resolve_recv(id).expect("request stream");
-                    streams.receive().stop(recv, code).expect("peer stop");
+                    let recv = scope.registry().resolve_recv(id).expect("request stream");
+                    scope.sender().stop(recv, code).expect("peer stop");
                 } else {
-                    let send = streams.view().resolve_send(id).expect("response stream");
-                    streams.send().send(send, &headers).expect("response bytes");
-                    streams.send().finish(send).expect("response FIN");
+                    let send = scope.registry().resolve_send(id).expect("response stream");
+                    scope.sender().send(send, &headers).expect("response bytes");
+                    scope.sender().finish(send).expect("response FIN");
                 }
             });
             now = server.view().send_at(now + Duration::from_millis(1));
-            try_send(&mut space, &mut server, &mut client, now, certificate)
-                .expect("peer transfer");
-            try_receive(&mut h3, &mut client).expect("queue peer event");
+            Pair::try_send(&mut space, &mut server, &mut client, now).expect("peer transfer");
+            Pair::try_receive(&mut h3, &mut client).expect("queue peer event");
         }
-        client.with_scope(|mut scope| {
-            let handle = scope.streams().resident().handle(id).expect("resident");
-            assert!(scope.streams().try_recv_eof(handle).expect("native EOF"));
+        client.access(|mut scope| {
+            let handle = scope.registry().handle(id).expect("resident");
+            assert!(scope.registry().try_recv_eof(handle).expect("native EOF"));
             let stopped = h3
                 .ingress()
                 .consume(&mut scope, |event| {
-                    matches!(event, Event::Stopped { stream_id, error_code, .. }
-                        if *stream_id == id && *error_code == code)
+                    matches!(event, Event::Stopped { stream_id: stream, error_code: error, .. }
+                        if *stream == id && *error == code)
                 })
                 .expect("consume stop");
             assert!(matches!(stopped, Step::Item(true)));
             assert!(matches!(
-                scope.streams().binding().try_attach(handle),
-                Ok(bindings::Attach::Present)
+                handle.try_attach(&mut scope),
+                Ok(resident::Attach::Present)
             ));
             let finished = h3
                 .ingress()
@@ -354,10 +331,10 @@ fn stop_preserves_queued_final_headers() {
                 })
                 .expect("consume final headers");
             assert!(matches!(finished, Step::Item(true)));
-            if let Some(handle) = scope.streams().resident().handle(id) {
+            if let Some(handle) = scope.registry().handle(id) {
                 assert!(matches!(
-                    scope.streams().binding().try_release(handle),
-                    Ok(bindings::Release::Vacant)
+                    handle.try_release(&mut scope),
+                    Ok(resident::Release::Vacant)
                 ));
             }
         });
@@ -365,34 +342,34 @@ fn stop_preserves_queued_final_headers() {
 }
 
 #[test]
-fn reset_reconciles_final_credit_quantum() {
+fn reset_drains_last_credit() {
     let Pair {
         mut server,
         mut client,
         mut space,
-    } = Pair::try_new(certificate).expect("QUIC pair");
+    } = Pair::try_new().expect("QUIC pair");
     let mut response = [literal!(entry(b":status", b"200"))]
         .try_headers()
         .expect("response headers");
     let mut healthy = response.clone();
-    frame::Payload::encode(frame::TYPE_DATA, &[7; 64], &mut healthy).expect("DATA frame");
-    // CREDIT_QUANTUM=32 resumes before popping: the final DATA receipt stays queued.
-    for _ in 0..31 {
-        frame::Payload::encode(
-            dope_quic::wire::varint::VarInt::new(0x21).expect("unknown frame type"),
+    Payload::encode(frame::TYPE_DATA, &[7; 64], &mut healthy).expect("DATA frame");
+    let quantum = 32;
+    for _ in 1..quantum {
+        Payload::encode(
+            VarInt::from_u8(0x21),
             &[],
             &mut response,
         )
         .expect("ignorable frame");
     }
-    frame::Payload::encode(frame::TYPE_DATA, &[7], &mut response).expect("final DATA frame");
-    let mut config = conn::options::Config::default();
+    Payload::encode(frame::TYPE_DATA, &[7], &mut response).expect("last DATA retains queued credit");
+    let mut config = options::Config::default();
     config.ingress.retained_bytes = healthy.len();
     let mut h3 = Session::<_, block::Response>::with_config(config).expect("H3 client");
     let code = Code::from_u16(42);
     let mut now = Instant::now();
     for (reset, response) in [(true, &response), (false, &healthy)] {
-        let id = client.with_scope(|mut scope| {
+        let id = client.access(|mut scope| {
             let target = h3.egress().open_scope(&mut scope).expect("request");
             h3.send()
                 .bind(target)
@@ -405,42 +382,39 @@ fn reset_reconciles_final_credit_quantum() {
             target.stream_id()
         });
         now = client.view().send_at(now + Duration::from_millis(1));
-        try_send(&mut space, &mut client, &mut server, now, certificate).expect("request transfer");
+        Pair::try_send(&mut space, &mut client, &mut server, now).expect("request transfer");
         now = server.view().send_at(now + Duration::from_millis(30));
-        try_send(&mut space, &mut server, &mut client, now, certificate)
+        Pair::try_send(&mut space, &mut server, &mut client, now)
             .expect("request FIN acknowledgement");
-        client.with_scope(|mut scope| {
-            let streams = scope.streams();
-            let send = streams.view().resolve_send(id).expect("request sender");
-            assert_eq!(streams.view().buffered(send), 0);
-            assert!(!streams.view().is_send_open(send));
-        });
-        server.with_scope(|mut scope| {
-            let mut streams = scope.streams();
-            let send = streams.view().resolve_send(id).expect("response stream");
-            streams.send().send(send, response).expect("response bytes");
-            streams.send().finish(send).expect("response FIN");
+        let view = client.view();
+        assert_eq!(view.try_buffered(id).expect("request sender"), 0);
+        assert!(!view.try_open(id).expect("request sender"));
+        server.access(|mut scope| {
+            let send = scope.registry().resolve_send(id).expect("response stream");
+            scope.sender().send(send, response).expect("response bytes");
+            scope.sender().finish(send).expect("response FIN");
         });
         now = server.view().send_at(now + Duration::from_millis(1));
-        try_send(&mut space, &mut server, &mut client, now, certificate)
-            .expect("response transfer");
-        try_receive(&mut h3, &mut client).expect("queue response");
+        Pair::try_send(&mut space, &mut server, &mut client, now).expect("response transfer");
+        Pair::try_receive(&mut h3, &mut client).expect("queue response");
         if reset {
-            client.with_scope(|mut scope| {
-                let handle = scope.streams().resident().handle(id).expect("resident");
-                assert!(scope.streams().try_recv_eof(handle).expect("native FIN"));
+            client.access(|scope| {
+                let handle = scope.registry().handle(id).expect("resident");
+                assert!(scope.registry().try_recv_eof(handle).expect("native FIN"));
             });
-            server.with_scope(|mut scope| {
-                let mut streams = scope.streams();
-                let send = streams.view().resolve_send(id).expect("response stream");
-                streams.send().reset(send, code).expect("peer reset");
+            server.access(|mut scope| {
+                let send = scope.registry().resolve_send(id).expect("response stream");
+                scope
+                    .sender()
+                    .reset(send, code, &mut ())
+                    .expect("peer reset");
             });
             now = server.view().send_at(now + Duration::from_millis(1));
-            try_send(&mut space, &mut server, &mut client, now, certificate)
-                .expect("reset transfer");
-            try_receive(&mut h3, &mut client).expect("replace queued terminal with peer reset");
+            Pair::try_send(&mut space, &mut server, &mut client, now).expect("reset transfer");
+            Pair::try_receive(&mut h3, &mut client)
+                .expect("replace queued terminal with peer reset");
         } else {
-            client.with_scope(|mut scope| {
+            client.access(|mut scope| {
                 assert!(matches!(
                     h3.ingress()
                         .consume(
@@ -453,19 +427,19 @@ fn reset_reconciles_final_credit_quantum() {
                 ));
             });
         }
-        client.with_scope(|mut scope| {
+        client.access(|mut scope| {
             assert!(matches!(
                 h3.ingress()
                     .consume(&mut scope, |event| match (reset, event) {
                         (
                             true,
                             Event::Reset {
-                                stream_id,
-                                error_code,
+                                stream_id: stream,
+                                error_code: error,
                                 released: 3,
                                 ..
                             },
-                        ) => *stream_id == id && *error_code == code,
+                        ) => *stream == id && *error == code,
                         (false, Event::Data { message, .. }) =>
                             message.stream_id() == id && message.boundary() == Boundary::End,
                         _ => false,
@@ -473,10 +447,10 @@ fn reset_reconciles_final_credit_quantum() {
                     .expect("terminal delivery reconciles receive credit"),
                 Step::Item(true)
             ));
-            if let Some(handle) = scope.streams().resident().handle(id) {
+            if let Some(handle) = scope.registry().handle(id) {
                 assert!(matches!(
-                    scope.streams().binding().try_release(handle),
-                    Ok(bindings::Release::Vacant)
+                    handle.try_release(&mut scope),
+                    Ok(resident::Release::Vacant)
                 ));
             }
             assert!(matches!(
@@ -490,7 +464,7 @@ fn reset_reconciles_final_credit_quantum() {
 }
 
 #[test]
-fn rejected_stream_absorbs_inflight_data() {
+fn reject_drains_inflight() {
     let headers = [
         literal!(entry(b":method", b"POST")),
         literal!(entry(b":scheme", b"https")),
@@ -500,24 +474,23 @@ fn rejected_stream_absorbs_inflight_data() {
     ]
     .try_headers()
     .expect("request headers");
-    let mut malformed = headers.clone();
-    frame::Payload::encode(frame::TYPE_DATA, b"x", &mut malformed).expect("excess DATA");
-    let mut continuation = Vec::new();
-    frame::Payload::encode(frame::TYPE_DATA, b"inflight", &mut continuation)
+    let mut invalid = headers.clone();
+    Payload::encode(frame::TYPE_DATA, b"x", &mut invalid).expect("excess DATA");
+    let mut inflight = Vec::new();
+    Payload::encode(frame::TYPE_DATA, b"inflight", &mut inflight)
         .expect("inflight DATA");
-    let code = Code::from_u16(frame::ErrorCode::Message.wire_code());
+    let code = Code::from_u16(ErrorCode::Message.wire_code());
     for reset in [false, true] {
         let Pair {
             mut server,
             mut client,
             mut space,
-        } = Pair::try_new(certificate).expect("QUIC pair");
+        } = Pair::try_new().expect("QUIC pair");
         let mut h3 = Session::<_, block::Plan>::new().expect("H3 server");
-        let [bad, healthy] = client.with_scope(|mut scope| {
-            std::array::from_fn(|_| {
+        let [bad, healthy] = client.access(|mut scope| {
+            array::from_fn(|_| {
                 scope
-                    .streams()
-                    .send()
+                    .sender()
                     .open_handle(Direction::Bidi)
                     .expect("request stream")
                     .id()
@@ -526,39 +499,40 @@ fn rejected_stream_absorbs_inflight_data() {
         let mut now = Instant::now();
         let mut observed = [0; 4];
         for stage in 0..3 {
-            client.with_scope(|mut scope| {
-                let mut streams = scope.streams();
-                let rejected = streams.view().resolve_send(bad).expect("open sender");
+            client.access(|mut scope| {
+                let rejected = scope.registry().resolve_send(bad).expect("open sender");
                 match stage {
-                    0 => streams
-                        .send()
-                        .send(rejected, &malformed)
+                    0 => scope
+                        .sender()
+                        .send(rejected, &invalid)
                         .expect("unfinished malformed request"),
                     1 => {
-                        streams
-                            .send()
-                            .send(rejected, &continuation)
+                        scope
+                            .sender()
+                            .send(rejected, &inflight)
                             .expect("continuation before peer sees STOP");
-                        let next = streams
-                            .view()
+                        let next = scope
+                            .registry()
                             .resolve_send(healthy)
                             .expect("healthy sender");
-                        streams
-                            .send()
+                        scope
+                            .sender()
                             .send(next, &headers)
                             .expect("healthy request");
-                        streams.send().finish(next).expect("healthy FIN");
+                        scope.sender().finish(next).expect("healthy FIN");
                     }
-                    _ if reset => streams.send().reset(rejected, code).expect("late RESET"),
-                    _ => streams.send().finish(rejected).expect("late FIN"),
+                    _ if reset => scope
+                        .sender()
+                        .reset(rejected, code, &mut ())
+                        .expect("late RESET"),
+                    _ => scope.sender().finish(rejected).expect("late FIN"),
                 }
             });
             now = client.view().send_at(now + Duration::from_millis(1));
-            // Keep the server's STOP/RESET packets queued: the peer may still send.
-            try_send(&mut space, &mut client, &mut server, now, certificate)
-                .expect("native request transfer");
-            try_receive(&mut h3, &mut server).expect("native request ingress");
-            server.with_scope(|mut scope| {
+            Pair::try_send(&mut space, &mut client, &mut server, now)
+                .expect("client sends with server STOP and RESET still queued");
+            Pair::try_receive(&mut h3, &mut server).expect("native request ingress");
+            server.access(|mut scope| {
                 loop {
                     let step = h3
                         .ingress()
@@ -572,35 +546,39 @@ fn rejected_stream_absorbs_inflight_data() {
                                 (
                                     0,
                                     Event::Rejected {
-                                        stream_id,
+                                        stream_id: stream,
                                         error:
                                             Rejection::Content(ContentError::Exceeded {
                                                 remaining: 0,
                                                 actual: 1,
                                             }),
                                     },
-                                ) if *stream_id == bad => 1,
+                                ) if *stream == bad => 1,
                                 (1, Event::Headers { message, .. })
                                     if message.stream_id() == healthy
                                         && message.boundary() == Boundary::End =>
                                 {
                                     2
                                 }
-                                (2, Event::Finished { stream_id })
-                                    if !reset && *stream_id == bad =>
+                                (2, Event::Finished { stream_id: stream })
+                                    if !reset && *stream == bad =>
                                 {
                                     3
                                 }
                                 (
                                     2,
                                     Event::Reset {
-                                        stream_id,
-                                        error_code,
+                                        stream_id: stream,
+                                        error_code: error,
                                         ..
                                     },
-                                ) if reset && *stream_id == bad && *error_code == code => 3,
-                                _ => panic!("unexpected H3 event in stage {stage}"),
+                                ) if reset && *stream == bad && *error == code => 3,
+                                _ => observed.len(),
                             };
+                            assert!(
+                                index < observed.len(),
+                                "unexpected H3 event in stage {stage}"
+                            );
                             observed[index] += 1;
                         })
                         .expect("scoped message delivery");
@@ -608,22 +586,27 @@ fn rejected_stream_absorbs_inflight_data() {
                         break;
                     }
                 }
-                let resident = scope.streams().resident().handle(bad);
+                let resident = scope.registry().handle(bad);
                 match resident {
                     Some(handle) if stage < 2 => {
-                        assert!(!scope.streams().try_recv_eof(handle).expect("open receiver"));
+                        assert!(
+                            !scope
+                                .registry()
+                                .try_recv_eof(handle)
+                                .expect("open receiver")
+                        );
                         assert!(matches!(
-                            scope.streams().binding().try_attach(handle),
-                            Ok(bindings::Attach::Present)
+                            handle.try_attach(&mut scope),
+                            Ok(resident::Attach::Present)
                         ));
                     }
                     Some(handle) => assert!(matches!(
-                        scope.streams().binding().try_release(handle),
-                        Ok(bindings::Release::Vacant)
+                        handle.try_release(&mut scope),
+                        Ok(resident::Release::Vacant)
                     )),
                     None => assert_eq!(stage, 2),
                 }
-                assert!(!scope.view().lifecycle().is_closing());
+                assert!(!scope.view().output().lifecycle.state.is_closing());
             });
         }
         assert_eq!(observed, [0, 1, 1, 1]);
@@ -631,26 +614,24 @@ fn rejected_stream_absorbs_inflight_data() {
 }
 
 #[test]
-fn raw_unknown_uni_releases_binding() {
+fn unknown_uni_drops_owner() {
     for (parsed, reset) in [(false, true), (true, true), (true, false)] {
         let Pair {
             mut client,
             mut server,
             mut space,
-        } = Pair::try_new(certificate).expect("QUIC pair");
-        let mut h3 = Session::new().expect("H3 client");
-        let id = server.with_scope(|mut scope| {
-            let mut streams = scope.streams();
-            let send = streams.send().open_uni().expect("unknown stream");
-            streams.send().send(send, &[0x21]).expect("unknown type");
+        } = Pair::try_new().expect("QUIC pair");
+        let mut h3 = Session::<_, block::Response>::new().expect("H3 client");
+        let id = server.access(|mut scope| {
+            let send = scope.sender().open_uni().expect("unknown stream");
+            scope.sender().send(send, &[0x21]).expect("unknown type");
             send.id()
         });
         let mut now = server.view().send_at(Instant::now());
-        try_send(&mut space, &mut server, &mut client, now, certificate)
-            .expect("unknown stream transfer");
+        Pair::try_send(&mut space, &mut server, &mut client, now).expect("unknown stream transfer");
         if parsed {
-            try_receive(&mut h3, &mut client).expect("unknown stream ingress");
-            client.with_scope(|mut scope| {
+            Pair::try_receive(&mut h3, &mut client).expect("unknown stream ingress");
+            client.access(|mut scope| {
                 assert!(matches!(
                     h3.ingress().consume(&mut scope, |_| ()),
                     Ok(Step::Idle)
@@ -658,25 +639,26 @@ fn raw_unknown_uni_releases_binding() {
             });
         }
         let code = Code::from_u16(42);
-        server.with_scope(|mut scope| {
-            let mut streams = scope.streams();
-            let send = streams.view().resolve_send(id).expect("unknown stream");
+        server.access(|mut scope| {
+            let send = scope.registry().resolve_send(id).expect("unknown stream");
             if reset {
-                streams.send().reset(send, code).expect("peer reset");
+                scope
+                    .sender()
+                    .reset(send, code, &mut ())
+                    .expect("peer reset");
             } else {
-                streams.send().finish(send).expect("peer FIN");
+                scope.sender().finish(send).expect("peer FIN");
             }
         });
         now = server.view().send_at(now + Duration::from_millis(1));
-        try_send(&mut space, &mut server, &mut client, now, certificate)
-            .expect("terminal transfer");
-        try_receive(&mut h3, &mut client).expect("terminal ingress");
-        client.with_scope(|mut scope| {
+        Pair::try_send(&mut space, &mut server, &mut client, now).expect("terminal transfer");
+        Pair::try_receive(&mut h3, &mut client).expect("terminal ingress");
+        client.access(|mut scope| {
             let event = h3
                 .ingress()
                 .consume(&mut scope, |event| {
-                    matches!(event, Event::Reset { stream_id, error_code, origin, .. }
-                    if *stream_id == id && *error_code == code
+                    matches!(event, Event::Reset { stream_id: stream, error_code: error, origin, .. }
+                    if *stream == id && *error == code
                         && *origin == if parsed { Origin::Transport } else { Origin::Wire })
                 })
                 .expect("terminal consumption");
@@ -684,7 +666,7 @@ fn raw_unknown_uni_releases_binding() {
                 (reset, event),
                 (true, Step::Item(true)) | (false, Step::Idle)
             ));
-            assert!(scope.streams().resident().handle(id).is_none());
+            assert!(scope.registry().handle(id).is_none());
         });
     }
 }

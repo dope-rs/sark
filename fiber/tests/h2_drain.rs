@@ -70,11 +70,14 @@ fn sent_completes_drain() {
                     if received == 0 {
                         break;
                     }
-                    peer.client
+                    let _ = peer
+                        .client
                         .ingress()
                         .ingest(&input[..received])
                         .expect("H2 input");
-                    while let Some(event) = peer.client.ingress().poll_event() {
+                    while let Some(event) =
+                        Peer::try_event(&mut *peer.client).expect("decode input")
+                    {
                         match event {
                             Event::GoAway {
                                 last_stream_id: last,
@@ -194,11 +197,14 @@ fn deadline_completes_drain() {
                         if received == 0 {
                             break;
                         }
-                        peer.client
+                        let _ = peer
+                            .client
                             .ingress()
                             .ingest(&input[..received])
                             .expect("H2 input");
-                        while let Some(event) = peer.client.ingress().poll_event() {
+                        while let Some(event) =
+                            Peer::try_event(&mut *peer.client).expect("decode input")
+                        {
                             match event {
                                 Event::GoAway {
                                     last_stream_id: last,
@@ -317,11 +323,14 @@ fn releases_before_notify() {
                 loop {
                     let read = peer.socket.read(&mut input).expect("response HEADERS");
                     assert_ne!(read, 0, "response must commit before closing");
-                    peer.client
+                    let _ = peer
+                        .client
                         .ingress()
                         .ingest(&input[..read])
                         .expect("response input");
-                    while let Some(event) = peer.client.ingress().poll_event() {
+                    while let Some(event) =
+                        Peer::try_event(&mut *peer.client).expect("decode input")
+                    {
                         if matches!(event, Event::Head {
                             stream_id: id, boundary: Boundary::More, ..
                         } if id == stream)

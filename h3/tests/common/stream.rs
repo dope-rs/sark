@@ -6,6 +6,7 @@ use sark_h3::{
         event::Role,
         io::{Receive, Send, Step},
         options,
+        output::Content,
     },
 };
 use sark_http::field::metadata::block;
@@ -20,6 +21,7 @@ pub const RESPONSES: [&[u8]; 3] = [b"103", b"100", b"200"];
 pub enum Error {
     Config(options::Error),
     Connection(conn::Error),
+    Control,
 }
 
 pub trait Stream {
@@ -52,8 +54,15 @@ impl<P: rules::Policy, A: rules::Push, H: block::Initial> Stream for conn::Conne
                     let _ = peer.events().poll_write().map_err(Error::Connection)?;
                 }
                 while let Some(write) = peer.events().poll_write().map_err(Error::Connection)? {
+                    let Content::Wire {
+                        prefix,
+                        payload: None,
+                    } = &write.content
+                    else {
+                        return Err(Error::Control);
+                    };
                     Receive::new(self)
-                        .borrowed(write.stream_id(), &write.prefix, Boundary::More)
+                        .borrowed(write.stream_id(), prefix, Boundary::More)
                         .map_err(Error::Connection)?;
                 }
                 while let Step::Item(_) | Step::More =

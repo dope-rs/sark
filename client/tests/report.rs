@@ -85,22 +85,22 @@ fn retains_wire_borrow() {
                 layout::Limit::new(
                     layout::Data::new(1),
                     usage::Bytes::new(1),
-                    usage::Values::new(1),
+                    1,
                 ),
             )
             .expect("reply layout");
             // SAFETY: every armed state and published cause ends before the enclosing pool.
             for is_wire in [false, true] {
-                let arena = reply::Storage::<(), usage::Usage>::try_new(
+                let arena = reply::raw::Storage::<(), usage::Usage>::try_new(
                     layout, driver.region_token().proof(),
                 )
                     .expect("reply storage")
                     .try_arena::<report::Error, ()>()
                     .expect("reply arena");
-                let lane = arena.try_lane(reply::LaneIndex::ZERO).expect("reply lane");
-                let first = lane.register(driver.region_token(), [recv::Accepted::Unit], ())
+                let lane = arena.try_lane(reply::raw::LaneIndex::ZERO).expect("reply lane");
+                let first = reply::raw::Receiver::try_new(lane, driver.region_token(), [recv::Accepted::Unit], ())
                     .expect("first reply");
-                let second = lane.register(driver.region_token(), [recv::Accepted::Unit], ())
+                let second = reply::raw::Receiver::try_new(lane, driver.region_token(), [recv::Accepted::Unit], ())
                     .expect("second reply");
                 let state = <Retain as Policy<&str>>::vacant(driver.region_token());
                 assert!(matches!(

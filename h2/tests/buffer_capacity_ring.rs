@@ -1,3 +1,6 @@
+pub mod common;
+
+use common::protocol::Session;
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{config::Config, event::Event, machine::Connection},
@@ -41,12 +44,12 @@ fn inbound_wrap_parses() {
     })
     .expect("construct the wrapping ingress ring");
     for chunk in client.output().0.chunks(32) {
-        server
+        let _ = server
             .ingress()
             .ingest(chunk)
             .expect("ingest one handshake chunk");
     }
-    while server.ingress().poll_event().is_some() {}
+    Session::new(&mut server).try_drain().expect("drain input");
 
     let mut frames = Vec::new();
     for byte in 1..=4 {
@@ -57,17 +60,17 @@ fn inbound_wrap_parses() {
         .encode(&mut frames)
         .expect("frame allocation");
     }
-    server
+    let _ = server
         .ingress()
         .ingest(&frames[..52])
         .expect("ingest frames through the ring tail");
-    server
+    let _ = server
         .ingress()
         .ingest(&frames[52..])
         .expect("ingest frames through the wrapped ring head");
 
     let mut seen = Vec::new();
-    while let Some(event) = server.ingress().poll_event() {
+    while let Some(event) = Session::new(&mut server).try_event().expect("decode input") {
         if let Event::Ping { opaque, .. } = event {
             seen.push(opaque[0]);
         }

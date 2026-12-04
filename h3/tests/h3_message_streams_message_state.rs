@@ -26,7 +26,7 @@ use sark_h3::{
     frame::{TYPE_DATA, TYPE_HEADERS},
     qpack::encoder::Encoder,
 };
-use sark_http::{field::metadata::strings::Encoding, payload::response::Body as _};
+use sark_http::field::metadata::strings::Encoding;
 
 #[test]
 fn fragmented_decode() {
@@ -157,7 +157,7 @@ fn streams_share_states() {
             Id::ZERO,
             VarInt::new(9)
                 .expect("push id")
-                .try_promise(&Authority.try_request().expect("promised GET"))
+                .try_promise(&Authority.try_block().expect("promised GET"))
                 .expect("push promise"),
             Boundary::More,
         )

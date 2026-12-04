@@ -55,14 +55,18 @@ fn survives_table_churn() {
     ])
     .try_with(&mut encoder)
     .expect("HPACK table");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &first)
                 .try_headers(Boundary::End, frame::Block::End)
                 .expect("protocol wire fixture"),
         )
         .expect("first HEADERS frame fits ingress");
-    let event = conn.ingress().poll_event().expect("first retained head");
+    let event = Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
+        .expect("first retained head");
     let Event::Head { head, .. } = event else {
         assert!(matches!(event, Event::Head { .. }));
         return;
@@ -83,7 +87,8 @@ fn survives_table_churn() {
         ])
         .try_with(&mut encoder)
         .expect("HPACK table");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(1 + index * 2, &block)
                     .try_headers(Boundary::End, frame::Block::End)
@@ -91,7 +96,7 @@ fn survives_table_churn() {
             )
             .expect("churn HEADERS frame fits ingress");
         assert!(matches!(
-            conn.ingress().poll_event(),
+            Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::Head { .. })
         ));
     }
@@ -137,14 +142,15 @@ fn keeps_connect_authority() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_headers(Boundary::More, frame::Block::End)
                 .expect("protocol wire fixture"),
         )
         .expect("CONNECT HEADERS frame fits ingress");
-    let event = conn.ingress().poll_event();
+    let event = Session::new(&mut conn).try_event().expect("decode input");
     let Some(Event::Head { head, .. }) = event else {
         assert!(matches!(event, Some(Event::Head { .. })));
         return;
@@ -180,14 +186,15 @@ fn survives_direct_splits() {
         Session::new(&mut conn)
             .try_prime()
             .expect("protocol fixture");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(1, &block[..split])
                     .try_headers(Boundary::End, frame::Block::More)
                     .expect("protocol wire fixture"),
             )
             .expect("partial HEADERS frame fits ingress");
-        assert!(conn.ingress().poll_event().is_none(), "split {split}");
+        assert!(conn.next().is_none(), "split {split}");
         let mut tail = Vec::new();
         Continuation::new(
             Id::new(1).expect("fixture domain"),
@@ -197,12 +204,13 @@ fn survives_direct_splits() {
         .expect("remaining HPACK bytes form a valid CONTINUATION")
         .encode(&mut tail)
         .expect("frame allocation");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(&tail)
             .expect("CONTINUATION frame fits ingress");
-        let event = conn
-            .ingress()
-            .poll_event()
+        let event = Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
             .expect("completed continuation emits headers");
         let Event::Head { head, .. } = event else {
             assert!(matches!(event, Event::Head { .. }));
@@ -251,14 +259,15 @@ fn survives_indexed_splits() {
             break;
         }
 
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(1, &block[..split])
                     .try_headers(Boundary::End, frame::Block::More)
                     .expect("protocol wire fixture"),
             )
             .expect("partial indexed HEADERS frame fits ingress");
-        assert!(conn.ingress().poll_event().is_none(), "split {split}");
+        assert!(conn.next().is_none(), "split {split}");
         let mut tail = Vec::new();
         Continuation::new(
             Id::new(1).expect("fixture domain"),
@@ -268,12 +277,13 @@ fn survives_indexed_splits() {
         .expect("remaining indexed bytes form a valid CONTINUATION")
         .encode(&mut tail)
         .expect("frame allocation");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(&tail)
             .expect("indexed CONTINUATION frame fits ingress");
-        let event = conn
-            .ingress()
-            .poll_event()
+        let event = Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
             .expect("completed indexed continuation emits headers");
         let Event::Head { head, .. } = event else {
             assert!(matches!(event, Event::Head { .. }));
@@ -293,7 +303,8 @@ fn survives_indexed_splits() {
             ])
             .try_with(&mut encoder)
             .expect("HPACK table");
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(
                     &Frame::new(1 + index * 2, &churn)
                         .try_headers(Boundary::End, frame::Block::End)
@@ -301,7 +312,7 @@ fn survives_indexed_splits() {
                 )
                 .expect("table-churn HEADERS frame fits ingress");
             assert!(matches!(
-                conn.ingress().poll_event(),
+                Session::new(&mut conn).try_event().expect("decode input"),
                 Some(Event::Head { .. })
             ));
         }
@@ -326,7 +337,8 @@ fn retains_split_integer() {
     let mut encoder = Encoder::try_new(4096).expect("encoder");
     let (warm, indexed) = encoder.try_wide().expect("HPACK wide index");
     assert_eq!(&indexed[indexed.len() - 2..], &[0xff, 0x00]);
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &warm)
                 .try_headers(Boundary::End, frame::Block::End)
@@ -334,7 +346,7 @@ fn retains_split_integer() {
         )
         .expect("warm table");
     assert!(matches!(
-        conn.ingress().poll_event(),
+        Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::Head { .. })
     ));
 
@@ -343,9 +355,13 @@ fn retains_split_integer() {
             .try_split(NonZero::new(chunk).expect("chunk"))
             .expect("frames")
         {
-            conn.ingress().ingest(&wire).expect("complete integer");
+            let _ = conn.ingress().ingest(&wire).expect("complete integer");
         }
-        let head = match conn.ingress().poll_event().expect("retained head") {
+        let head = match Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .expect("retained head")
+        {
             Event::Head { head, .. } => Some(head),
             _ => None,
         }
@@ -379,7 +395,8 @@ fn validates_push_method() {
     .try_encode()
     .expect("protocol fixture");
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_push(2, frame::Block::End)
@@ -387,7 +404,7 @@ fn validates_push_method() {
         )
         .expect("invalid-method PUSH_PROMISE fits ingress");
 
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()
@@ -421,7 +438,8 @@ fn validates_push_authority() {
     .try_encode()
     .expect("protocol fixture");
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_push(2, frame::Block::End)
@@ -429,7 +447,7 @@ fn validates_push_authority() {
         )
         .expect("foreign-authority PUSH_PROMISE fits ingress");
 
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()

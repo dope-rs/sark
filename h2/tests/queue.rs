@@ -1,7 +1,10 @@
+pub mod common;
+
+use common::protocol::Session;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ServerRole,
-    conn::{CLIENT_PREFACE, event::Event, machine::Connection},
+    conn::{event::Event, machine::Connection},
     frame::{
         Ack, Block,
         layout::Headers,
@@ -10,7 +13,7 @@ use sark_h2::{
     hpack::encode::Encoder,
     stream::Id,
 };
-use sark_http::field::metadata::map::record::Entry;
+use sark_http::{field::metadata::map::record::Entry, preface::CLIENT_PREFACE};
 
 #[test]
 fn reads_split_headers() {
@@ -61,9 +64,9 @@ fn reads_split_headers() {
             );
         }
         let mut seen = 0;
-        while let Some(event) = server.ingress().poll_event() {
-            if let Event::Head { head, .. } = event {
-                let (headers, _, _) = head.into_parts();
+        while let Some(event) = Session::new(&mut server).try_event().expect("decode input") {
+            if let Event::Head { ref head, .. } = event {
+                let headers = head.fields();
                 assert_eq!(headers.get(b"x-fragments"), Some(b"retained".as_slice()));
                 seen += 1;
             }
@@ -94,7 +97,7 @@ fn skips_split_extensions() {
             );
         }
         let mut seen = 0;
-        while let Some(event) = server.ingress().poll_event() {
+        while let Some(event) = Session::new(&mut server).try_event().expect("decode input") {
             if let Event::Ping { opaque, .. } = event {
                 assert_eq!(opaque, [7; 8]);
                 seen += 1;

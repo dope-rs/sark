@@ -18,7 +18,6 @@ use crate::{
 pub enum Error {
     ZeroCapacity(Field),
     StreamCapacity(capacity::Error),
-    EventCapacity(capacity::Error),
     HpackPlan(plan::Error),
     IngressCount(capacity::Error),
     RetentionCount(capacity::Error),

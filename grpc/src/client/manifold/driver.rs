@@ -1,3 +1,6 @@
+use dope::manifold::app::Maintain;
+use dope::manifold::client::app::SendEvents;
+use dope::manifold::network::conn::egress::metadata::Queue;
 use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, ops::ControlFlow};
 
 use dope::core::driver::route::Identity;
@@ -11,11 +14,11 @@ use dope::manifold::client::app::connect::Full;
 use dope::manifold::client::app::failure::Observed;
 use dope::manifold::client::app::{request, resume};
 use dope::manifold::client::close::Request as _;
-use dope::manifold::client::open;
+use dope::manifold::client::conn::open;
 use dope::manifold::client::port::error::Open;
 use dope::manifold::client::session::{
     self, codec,
-    response::{flow, work},
+    response::{self, work},
 };
 use dope::manifold::client::{app, attempt, close, conn};
 use dope::manifold::network::{
@@ -44,19 +47,12 @@ impl<'port, 'd: 'port, ID: Identity> Driver<'port, 'd, ID> {
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Application<'port, 'd, W, ID>
-    for Driver<'port, 'd, ID>
+impl<'port, 'd: 'port, ID: Identity + 'd>
+    SendEvents<'d, Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>, ID>
+    for &mut Driver<'port, 'd, ID>
 {
-    type ConnState = ();
-    type Continuation = resume::Retained;
-    type Receipt = ();
-    type Connect = Full;
-    type Failure = Observed;
-    type Send = Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>;
-    type Requests = request::Enabled;
-
     fn sent(
-        &mut self,
+        self,
         conn: conn::Id<'d, ID>,
         _: egress::Pending,
         token: &mut region::Token<region::Identity<'d, 1>>,
@@ -69,15 +65,33 @@ impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Application<'port,
     }
 
     fn cancel(
-        &mut self,
-        _: slot::Occupied<'_, Self::Send>,
+        self,
+        _: slot::Occupied<
+            '_,
+            Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>,
+        >,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let state = self.port.shared.get_mut(token);
         self.port.shared.wake_space(state);
     }
+}
 
-    fn transmit_failed(
+impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Application<'port, 'd, W, ID>
+    for Driver<'port, 'd, ID>
+{
+    type ConnState = ();
+    type Continuation = resume::Retained;
+    type Connect = Full;
+    type Failure = Observed;
+    type Send = Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>;
+    type Requests = request::Enabled;
+
+    fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send, ID>> {
+        Some(self)
+    }
+
+    fn send_failed(
         &self,
         conn: conn::Id<'d, ID>,
         failure: conn::Transmit,
@@ -99,7 +113,7 @@ impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Application<'port,
         _: &mut Self::ConnState,
         _: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) {
         let state = self.port.shared.get_mut(driver.state_token());
@@ -107,43 +121,10 @@ impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Application<'port,
         self.port.shared.wake_all();
     }
 
-    fn quarantine(
-        &self,
-        conn: conn::Id<'d, ID>,
-        _: &mut Self::ConnState,
-        reason: close::Reason,
-        regions: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        let state = self.port.shared.get_mut(&mut regions.1);
-        state.retire(conn, reason);
-        self.port.shared.wake_all();
-    }
-
-    fn clear_send(
-        &mut self,
-        conn: conn::Id<'d, ID>,
-        _: &Self::ConnState,
-        _: close::Reason,
-        work: Work<'_, 'd>,
-        driver: &mut driver::Local<'d>,
-    ) -> egress::Cleared {
-        let mut drain = match self.port.io.retire(conn, work, driver.region_token()) {
-            ControlFlow::Break(result) => return result,
-            ControlFlow::Continue(drain) => drain,
-        };
-        while let quota::Admission::Item(value) = drain.take() {
-            drop(value);
-        }
-        drain.finish()
-    }
-
     fn disconnect(
         &mut self,
         proof: conn::Retired<'d, ID, Self>,
-        _: &mut Self::ConnState,
+        _: slot::Occupied<'_, impl AsMut<Self::ConnState>>,
         reason: &close::Reason,
         transmit: &mut Option<conn::Transmit>,
         driver: &mut driver::Local<'d>,
@@ -166,26 +147,52 @@ impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Application<'port,
         self.port.shared.progress()
     }
 
-    fn park(
-        &mut self,
-        work: Work<'_, 'd>,
-        regions: &mut (
-            region::Token<region::Identity<'d>>,
-            region::Token<region::Identity<'d, 1>>,
-        ),
-    ) {
-        self.port.shared.get_mut(&mut regions.1);
-        self.port.shared.flush_wake(work);
+    fn maintenance(&mut self) -> Option<impl Maintain<'d>> {
+        Some(&self.port.shared)
     }
 
-    fn shutdown(&mut self) {
-        self.port.shared.wake_all();
+    fn stopping(&mut self) -> Option<impl app::Stop> {
+        Some(self.port)
     }
 }
 
 impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'port, 'd, W, ID>
     for Driver<'port, 'd, ID>
 {
+    fn clear_send(
+        &mut self,
+        conn: conn::Id<'d, ID>,
+        _: &Self::ConnState,
+        _: close::Reason,
+        work: Work<'_, 'd>,
+        driver: &mut driver::Local<'d>,
+    ) -> egress::Cleared {
+        let mut drain = match self.port.io.retire(conn, work, driver.region_token()) {
+            ControlFlow::Break(result) => return result,
+            ControlFlow::Continue(drain) => drain,
+        };
+        while let quota::Admission::Item(value) = drain.take() {
+            drop(value);
+        }
+        drain.finish()
+    }
+
+    fn quarantine(
+        &self,
+        conn: conn::Id<'d, ID>,
+        _: &mut Self::ConnState,
+        reason: close::Reason,
+        regions: &mut (
+            region::Token<region::Identity<'d>>,
+            region::Token<region::Identity<'d, 1>>,
+        ),
+    ) {
+        let state = self.port.shared.get_mut(&mut regions.1);
+        state.retire(conn, reason);
+        self.port.shared.wake_all();
+    }
+
+    type Observation = ();
     type Codec = codec::Bytes;
     type Pending = Pending<'d>;
 
@@ -201,7 +208,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
         work: &mut A,
         close: &conn::Closing,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !conn.next(work, false)? {
@@ -231,15 +238,20 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
             selected.commit();
             let pending = conn.direct();
             if let Some(head) = retained {
-                *pending = flow::Pending::Ready(Pending::Owner(head.into_inner()));
-                Pending::resume(pending, self.port, id, close, driver);
+                Pending::settle(
+                    pending.ready(Pending::Owner(head.into_inner())),
+                    self.port,
+                    id,
+                    close,
+                    driver,
+                );
             } else {
-                *pending = flow::Pending::default();
+                *pending = response::raw::Pending::default();
             }
             return Ok(true);
         };
         self.reject(cause, id, close, driver);
-        *conn.direct() = flow::Pending::default();
+        *conn.direct() = response::raw::Pending::default();
         Ok(false)
     }
 
@@ -251,16 +263,16 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
         work: &mut A,
         close: &impl close::Request,
         _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if !conn.admit(work) {
+        if conn.admit(work).is_pending() {
             return Ok(false);
         }
         let cause = 'eof: {
             let (source, _, _, _) = conn.parts();
             let Some(count) = NonZero::new(source.as_ref().len()) else {
-                *conn.clear(&self.codec) = flow::Pending::default();
+                *conn.clear(&self.codec) = response::raw::Pending::default();
                 return Ok(true);
             };
             let view = match buffer::View::new(&*source).try_get(0..count.get()) {
@@ -279,32 +291,21 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
             );
             let pending = conn.clear(&self.codec);
             if let Some(head) = retained {
-                *pending = flow::Pending::Ready(Pending::Owner(head.into_inner()));
-                Pending::resume(pending, self.port, id, close, driver);
+                Pending::settle(
+                    pending.ready(Pending::Owner(head.into_inner())),
+                    self.port,
+                    id,
+                    close,
+                    driver,
+                );
             } else {
-                *pending = flow::Pending::default();
+                *pending = response::raw::Pending::default();
             }
             return Ok(true);
         };
         self.reject(scope::Error::Range(cause), id, close, driver);
-        *conn.clear(&self.codec) = flow::Pending::default();
+        *conn.clear(&self.codec) = response::raw::Pending::default();
         Ok(true)
-    }
-
-    fn resume<A: work::Admission>(
-        &mut self,
-        conn: &mut session::Connection<'port, 'd, ID, Self, W>,
-        id: conn::Id<'d, ID>,
-        work: &mut A,
-        close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: egress::Queue<'_, 'd, Self::Send>,
-        driver: &mut driver::Local<'d>,
-    ) {
-        if work.admit() {
-            let (_, _, _, pending) = conn.parts();
-            Pending::resume(pending, self.port, id, close, driver);
-        }
     }
 }
 
@@ -380,7 +381,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Requests<'por
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Connected<'port, 'd, W, ID>
+impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Connected<'port, 'd, W, ID>
     for Driver<'port, 'd, ID>
 {
     fn register(&self, active: &conn::Activation<'_, 'd, ID>) -> app::Admission {
@@ -400,7 +401,7 @@ impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Connected<'port, '
         active: conn::Activation<'_, 'd, ID>,
         _: &mut Self::ConnState,
         close: &conn::Closing,
-        _: egress::Queue<'_, 'd, Self::Send>,
+        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) {
         let (_, _, lifetime, ready) = active.into_parts();
@@ -418,7 +419,7 @@ impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Connected<'port, '
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Failed<'port, 'd, W, ID>
+impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Failed<'port, 'd, W, ID>
     for Driver<'port, 'd, ID>
 {
     fn failed(
@@ -432,7 +433,7 @@ impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Failed<'port, 'd, 
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Exhausted<'port, 'd, W, ID>
+impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Exhausted<'port, 'd, W, ID>
     for Driver<'port, 'd, ID>
 {
     fn exhaust(
@@ -447,5 +448,23 @@ impl<'port, 'd: 'port, ID: Identity, W: wire::Spec + 'd> app::Exhausted<'port, '
             .exhaust(cause);
         self.port.shared.wake();
         self.port.shared.wake_senders();
+    }
+}
+
+impl<'port, 'd: 'port, ID: Identity + 'd> response::Resume<'d, Driver<'port, 'd, ID>, (), ID>
+    for Pending<'d>
+{
+    fn resume<A: work::Admission>(
+        pending: response::raw::Ready<'_, Self>,
+        app: &mut Driver<'port, 'd, ID>,
+        _: &mut (),
+        id: conn::Id<'d, ID>,
+        work: &mut A,
+        close: &impl close::Request,
+        driver: &mut driver::Local<'d>,
+    ) {
+        if work.admit().is_ready() {
+            Pending::settle(pending, app.port, id, close, driver);
+        }
     }
 }

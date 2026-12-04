@@ -26,10 +26,7 @@ use dope::{
     net::{link::egress, tcp},
 };
 use dope_test::{alloc::Tracker, fibers::Yield};
-use dope_tls::{
-    rustls,
-    tls::{Tls, roles},
-};
+use dope_tls::{rustls, tls::Tls};
 use o3::{
     alloc,
     base::cell::region,
@@ -140,10 +137,11 @@ impl<'d> app::Response<Id<'d, KeyTag<2>>> for WireFaults<'_> {
     }
 }
 
-impl<'d> Fault<'d, Tls<roles::Server>, Infallible, KeyTag<2>, runtime::Build<task::Build>>
+impl<'d>
+    Fault<'d, Tls<rustls::ServerConnection>, Infallible, KeyTag<2>, runtime::Build<task::Build>>
     for WireFaults<'_>
 {
-    fn open<'w>(&mut self, cause: open::Error<'w, Tls<roles::Server>>)
+    fn open<'w>(&mut self, cause: open::Error<'w, Tls<rustls::ServerConnection>>)
     where
         'd: 'w,
     {
@@ -158,8 +156,11 @@ impl<'d> Fault<'d, Tls<roles::Server>, Infallible, KeyTag<2>, runtime::Build<tas
         self.opens.set(self.opens.get() + 1);
     }
 
-    fn wire<'w>(&mut self, id: Id<'d, KeyTag<2>>, cause: terminal::Error<'w, Tls<roles::Server>>)
-    where
+    fn wire<'w>(
+        &mut self,
+        id: Id<'d, KeyTag<2>>,
+        cause: terminal::Error<'w, Tls<rustls::ServerConnection>>,
+    ) where
         'd: 'w,
     {
         assert_eq!(id.index().get(), 0);
@@ -249,13 +250,13 @@ impl<'d> app::Response<Id<'d, KeyTag<2>>> for MixedFaults<'_> {
 impl<'d>
     Fault<
         'd,
-        Tls<roles::Server>,
+        Tls<rustls::ServerConnection>,
         run::Failure,
         KeyTag<2>,
         runtime::Build<task::Build<state::Error>>,
     > for MixedFaults<'_>
 {
-    fn open<'w>(&mut self, cause: open::Error<'w, Tls<roles::Server>>)
+    fn open<'w>(&mut self, cause: open::Error<'w, Tls<rustls::ServerConnection>>)
     where
         'd: 'w,
     {
@@ -264,8 +265,11 @@ impl<'d>
             .set(previous.and(Err(format!("mixed TLS open: {:?}", cause.into_cause()))));
     }
 
-    fn wire<'w>(&mut self, _: Id<'d, KeyTag<2>>, cause: terminal::Error<'w, Tls<roles::Server>>)
-    where
+    fn wire<'w>(
+        &mut self,
+        _: Id<'d, KeyTag<2>>,
+        cause: terminal::Error<'w, Tls<rustls::ServerConnection>>,
+    ) where
         'd: 'w,
     {
         let previous = self.terminal.replace(Ok(None));
@@ -474,7 +478,7 @@ pub const LISTENER: Prepared<tcp::Tcp> = Prepared {
         keep_alive_interval: None,
         keep_alive_retries: None,
     },
-    transport: tcp::Config::for_tcp(Some(socket::Reuse::Address), None),
+    transport: socket::Config::for_tcp(Some(socket::Reuse::Address), None),
     egress: egress::Config::DEFAULT,
 };
 

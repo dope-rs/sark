@@ -1,39 +1,18 @@
 //! Static application binding for HTTP server carriers.
 
-use std::{convert::Infallible, fmt::Debug, pin::Pin};
+use std::{convert::Infallible, fmt::Debug};
 
-use crate::stream;
-use dope::core::driver::{
-    self,
-    route::Identity,
-    schedule::{app::Work, clock, ready},
-};
-use dope::manifold::app::receive;
+use crate::{frame::numbers, stream};
+use dope::core::driver::route::Identity;
 use dope::manifold::network::{
     listener::{conn::Id, handler::failures},
     wire::{self, failure, open, terminal},
 };
-use o3::{
-    buffer::{resident, storage::Shared},
-    depot::capacity,
-};
-use resident::bound;
-use sark_http::field::metadata::section::rules;
-
+use o3::depot::capacity;
 use sark_core::life::{self, exchange};
-use sark_core::manifold::{schedule, server::drain};
-
-use crate::{
-    ServerRole,
-    conn::{event, machine},
-    frame::numbers,
-    server::{
-        state::Projection,
-        task::{response::Deadline, timers},
-    },
-};
 
 mod error;
+pub mod raw;
 pub use error::Error;
 
 /// Cold-path resource requirements supplied by one application.
@@ -75,132 +54,6 @@ impl Capacity {
 
     pub const fn data(self) -> u32 {
         self.data
-    }
-}
-
-/// Header plan and resource layout known before a carrier is constructed.
-pub trait Spec<'d, ID: Identity + 'd>: Sized {
-    type Failure;
-    type Fields: rules::Policy;
-    type Evidence: event::Evidence;
-    type Egress: bound::Bound + 'd;
-    type State;
-    type Work: Default;
-    type Config;
-    const TIMING: bool;
-    const FAULT: bool;
-    const ARM_AFTER_FLUSH: bool = false;
-    type Build;
-
-    fn layout(&self, limits: &Self::Config) -> Layout;
-
-    fn state(&self, capacity: Capacity, limits: &Self::Config) -> Result<Self::State, Self::Build>;
-
-    fn accept<M>(self: Pin<&Self>, owner: Id<'d, ID>, mode: &mut M) -> receive::Outcome
-    where
-        M: life::Mode<Id<'d, ID>, stream::Key>,
-    {
-        mode.observe(life::Event::SessionOpened(owner));
-        receive::Outcome::Continue
-    }
-
-    fn expire<M, D>(
-        self: Pin<&mut Self>,
-        state: &mut Self::State,
-        native: &mut machine::Connection<
-            'd,
-            ServerRole,
-            Self::Fields,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            Self::Evidence,
-        >,
-        owner: Id<'d, ID>,
-        mode: &mut Projection<'_, 'd, M, D>,
-        egress: &mut schedule::Egress,
-    ) -> Deadline
-    where
-        M: life::Mode<Id<'d, ID>, stream::Key>,
-        D: timers::Policy<'d>;
-
-    fn drive<'work, M, P, const RETRY: bool>(
-        self: Pin<&mut Self>,
-        state: &mut Self::State,
-        native: &mut machine::Connection<
-            'd,
-            ServerRole,
-            Self::Fields,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            Self::Evidence,
-        >,
-        workload: &mut Self::Work,
-        limits: &Self::Config,
-        work: Work<'work, 'd>,
-        owner: Id<'d, ID>,
-        wake: ready::Target<'d>,
-        driver: &mut driver::Local<'d>,
-        mode: &mut M,
-        report: &mut P,
-        egress: schedule::Egress,
-    ) -> Result<drain::Progress, Error<Self::Failure>>
-    where
-        M: life::Mode<Id<'d, ID>, stream::Key, Observer: timers::Transitions>,
-        P: Diagnostic<Self::Failure, Id<'d, ID>>;
-
-    fn has_work(
-        self: Pin<&Self>,
-        _state: &Self::State,
-        _native: &mut machine::Connection<
-            'd,
-            ServerRole,
-            Self::Fields,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            Self::Evidence,
-        >,
-        _limits: &Self::Config,
-    ) -> bool {
-        false
-    }
-
-    fn activity(state: &Self::State) -> schedule::Quiescence;
-
-    fn deadline(&self, state: &Self::State) -> Option<clock::Deadline<'d>>;
-
-    fn closing<M>(
-        self: Pin<&mut Self>,
-        state: &mut Self::State,
-        native: &mut machine::Connection<
-            'd,
-            ServerRole,
-            Self::Fields,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            Self::Evidence,
-        >,
-        owner: Id<'d, ID>,
-        mode: &mut M,
-    ) where
-        M: life::Mode<Id<'d, ID>, stream::Key>;
-
-    fn retired<M>(
-        self: Pin<&Self>,
-        _state: &Self::State,
-        _native: &machine::Connection<
-            'd,
-            ServerRole,
-            Self::Fields,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            Self::Evidence,
-        >,
-        owner: Id<'d, ID>,
-        mode: &mut M,
-    ) where
-        M: life::Mode<Id<'d, ID>, stream::Key>,
-    {
-        mode.observe(life::Event::SessionClosed(owner));
     }
 }
 

@@ -1,4 +1,4 @@
-use std::{convert::Infallible, task};
+use std::{convert::Infallible, iter, task};
 
 use dope::core::driver::schedule::ready::wake::table;
 use dope::{
@@ -227,31 +227,8 @@ impl<'d> State<'d> {
     where
         I: Iterator<Item = Shared<resident::State<'d>>>,
     {
-        if let Some(error) = self.ingress.fault.take() {
-            return Err(error.take().0);
-        }
-        if self.ingress.pending.is_some() {
-            self.ingress
-                .drive(&mut self.calls, &mut self.connection, Ok(()), waiters)?;
-            if self.ingress.pending.is_some() {
-                return Ok(());
-            }
-        }
-        let result = self.connection.ingress().ingest_from(source);
         self.ingress
-            .drive(&mut self.calls, &mut self.connection, result, waiters)
-    }
-
-    pub(in crate::client) fn resume(
-        &mut self,
-        waiters: &table::Table<'d>,
-    ) -> Result<(), crate::Status> {
-        if let Some(error) = self.ingress.fault.take() {
-            return Err(error.take().0);
-        }
-        let result = self.connection.ingress().resume();
-        self.ingress
-            .drive(&mut self.calls, &mut self.connection, result, waiters)
+            .drive(&mut self.calls, &mut self.connection, source, waiters)
     }
 
     pub(in crate::client) fn drive(
@@ -331,22 +308,17 @@ impl<'d> State<'d> {
         if self.ingress.fault.has_error() {
             return;
         }
-        if (self.ingress.pending.is_some() || self.connection.has_event())
-            && let Err(status) =
-                self.ingress
-                    .drive(&mut self.calls, &mut self.connection, Ok(()), waiters)
+        if (self.ingress.pending.is_some()
+            || self.connection.has_event()
+            || self.connection.is_blocked())
+            && let Err(status) = self.ingress.drive(
+                &mut self.calls,
+                &mut self.connection,
+                &mut iter::empty(),
+                waiters,
+            )
         {
             self.ingress.fault.store(status);
-            return;
-        }
-        if self.ingress.pending.is_none() && self.connection.is_blocked() {
-            let result = self.connection.ingress().resume();
-            if let Err(status) =
-                self.ingress
-                    .drive(&mut self.calls, &mut self.connection, result, waiters)
-            {
-                self.ingress.fault.store(status);
-            }
         }
     }
 

@@ -1,42 +1,27 @@
-use core::{mem, ops};
-
-use crate::{
-    request::{field, path},
-    route::Schema,
+use core::{borrow::Borrow, mem, ops};
+use o3::buffer;
+use sark_http::{
+    h1::head::line,
+    request::{
+        RangeError,
+        query::{Entries, Entry},
+    },
 };
-pub use sark_http::request::{
-    RangeError as Error,
-    query::{Entries, Entry},
-};
 
-pub fn value<T: field::Path, const WIRE: bool>(entry: &Entry<'_, WIRE>) -> Result<T, field::Error> {
-    let (bytes, start) = entry.value();
-    // A nonempty wire field starts below its owner's u32 end. An empty final
-    // value can begin exactly at that end, which has no packed Span.
-    if !WIRE || bytes.is_empty() {
-        entry.try_span().map_err(field::Error::Span)?;
-    }
-    T::parse(path::Capture::new(bytes, start))
-}
+use crate::route::Schema;
 
 pub trait Fields<R: Schema> {
     type Input<L, V>;
     const READ: bool = true;
 
-    fn parse_input<S: o3::buffer::raw::Source>(
+    fn parse_input<S: buffer::raw::Source>(
         headers: &mut R::RawHeaders,
-        input: &Self::Input<
-            sark_http::h1::head::line::Request<S>,
-            sark_http::h1::head::line::Parts,
-        >,
+        input: &Self::Input<line::Request<S>, line::Parts>,
     ) -> Result<(), R::Error>;
 
-    fn parse_line<
-        S: o3::buffer::raw::Source,
-        P: core::borrow::Borrow<sark_http::h1::head::line::Parts>,
-    >(
+    fn parse_line<S: buffer::raw::Source, P: Borrow<line::Parts>>(
         headers: &mut R::RawHeaders,
-        line: &sark_http::h1::head::line::Request<S, P>,
+        line: &line::Request<S, P>,
     ) -> Result<(), R::Error> {
         if Self::READ
             && let Some(entries) = line.query()
@@ -69,7 +54,7 @@ pub trait Fields<R: Schema> {
         range: ops::Range<usize>,
     ) -> Result<(), R::Error>
     where
-        R::Error: From<Error>,
+        R::Error: From<RangeError>,
     {
         if Self::READ {
             Self::parse(headers, Entries::try_new(bytes, range)?)?;
@@ -85,9 +70,9 @@ impl<R: Schema<Query = Self>> Fields<R> for Discard {
     type Input<L, V> = V;
     const READ: bool = false;
 
-    fn parse_input<S: o3::buffer::raw::Source>(
+    fn parse_input<S: buffer::raw::Source>(
         _: &mut R::RawHeaders,
-        _: &sark_http::h1::head::line::Parts,
+        _: &line::Parts,
     ) -> Result<(), R::Error> {
         Ok(())
     }

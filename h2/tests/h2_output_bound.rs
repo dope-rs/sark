@@ -1,3 +1,4 @@
+use common::protocol::Session;
 use o3::buffer::resident::bound;
 use sark_h2::server::service;
 
@@ -55,12 +56,12 @@ fn rejects_oversized_owner() {
             socket
                 .read_to_end(&mut response)
                 .expect("rejected connection closes");
-            client
+            let _ = client
                 .ingress()
                 .ingest(&response)
                 .expect("response ingress");
-            while let Some(event) = client.ingress().poll_event() {
-                assert!(!matches!(event, Event::Data { .. }), "rejected owner data");
+            while let Some(event) = Session::new(&mut client).try_event().expect("decode input") {
+                assert!(!matches!(&event, Event::Data { .. }), "rejected owner data");
             }
         },
     )

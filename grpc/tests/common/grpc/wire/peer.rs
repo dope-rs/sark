@@ -63,15 +63,18 @@ impl<'d> Peer<'d> {
             peer.try_flush()?;
             *code = 'reset: loop {
                 peer.try_read()?;
-                while let Some(item) = peer.client.ingress().poll_event() {
-                    if let event::Event::StreamReset {
-                        stream_id: id,
-                        error,
-                        ..
-                    } = item
-                        && id.id() == stream
-                    {
-                        break 'reset error;
+                while let Some(item) = peer.client.next() {
+                    let code = match item.get() {
+                        event::Event::StreamReset {
+                            stream_id: id,
+                            error,
+                            ..
+                        } if id.id() == stream => Some(*error),
+                        _ => None,
+                    };
+                    item.discard();
+                    if let Some(code) = code {
+                        break 'reset code;
                     }
                 }
             };
@@ -92,6 +95,15 @@ impl<'d> Peer<'d> {
     }
 
     pub fn try_read(&mut self) -> Result<(), Failure> {
+        if self
+            .client
+            .ingress()
+            .resume()
+            .map_err(Failure::Protocol)?
+            .is_ready()
+        {
+            return Ok(());
+        }
         let read = self.socket.read(&mut self.input).map_err(Failure::Io)?;
         if read == 0 {
             return Err(Failure::Io(io::Error::new(
@@ -102,7 +114,20 @@ impl<'d> Peer<'d> {
         self.client
             .ingress()
             .ingest(&self.input[..read])
+            .map(|_| ())
             .map_err(Failure::Protocol)
+    }
+
+    pub fn try_deadline<'a>(
+        path: &'a [u8],
+        timeout: &'a [u8],
+    ) -> Result<[Entry<'a>; 7], field::Error> {
+        let [method, scheme, path, host, kind, te] = Self::try_headers(path)?;
+        let timeout = Entry::new(
+            field::literal!(Lower::try_bytes(b"grpc-timeout")),
+            Value::try_bytes(timeout)?,
+        );
+        Ok([method, scheme, path, host, kind, te, timeout])
     }
 
     pub fn try_headers(path: &[u8]) -> Result<[Entry<'_>; 6], field::Error> {

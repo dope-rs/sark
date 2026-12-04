@@ -1,9 +1,9 @@
 use crate::{
     ServerRole,
-    conn::{config, ingress::PrefacePhase, machine, machine::ops::Drain},
+    conn::{config, ingress::PrefacePhase, machine::ops::Drain},
     server::{
         Plan,
-        app::{Capacity, Spec},
+        app::{self, Capacity},
         runtime::{Build, app::Carrier, output::End},
         task::timers,
     },
@@ -12,13 +12,13 @@ use dope::{core::driver::route::Identity, manifold::app::receive::limits::Budget
 use sark_core::manifold::schedule;
 use sark_http::payload::compress::dynamic::hash;
 
-pub struct State<'d, ID: Identity + 'd, A: Spec<'d, ID>, D: timers::Policy<'d>> {
+pub struct State<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, D: timers::Policy<'d>> {
     pub(in crate::server) carrier: Carrier<'d, ID, A>,
     pub(in crate::server) app: A::State,
     pub(in crate::server) deadlines: D::State,
 }
 
-impl<'d, ID: Identity + 'd, A: Spec<'d, ID>, D: timers::Policy<'d>> State<'d, ID, A, D> {
+impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, D: timers::Policy<'d>> State<'d, ID, A, D> {
     pub(super) fn try_new(
         app: &A,
         plan: &Plan<Budget, A::Config, config::Validated<ServerRole>>,
@@ -29,8 +29,7 @@ impl<'d, ID: Identity + 'd, A: Spec<'d, ID>, D: timers::Policy<'d>> State<'d, ID
         let protocol = &plan.protocol;
         let domain = protocol.stream_count();
         let timer = timers.state(domain).map_err(Build::Deadlines)?;
-        let carrier = machine::Connection::from_runtime(protocol, seed, preface)
-            .map_err(Build::Connection)?;
+        let carrier = protocol.build(seed, preface).map_err(Build::Connection)?;
         let capacity = Capacity::new(domain, protocol.data_events().raw());
         let app = app.state(capacity, &plan.config).map_err(Build::App)?;
         Ok(Self {

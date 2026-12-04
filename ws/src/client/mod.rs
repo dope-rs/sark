@@ -9,7 +9,7 @@ use dope::core::executor::task::{
     wait::{self, Waiter},
 };
 use dope::manifold::app::receive;
-use dope::manifold::client::{close, conn, deadline, open};
+use dope::manifold::client::{close, conn, conn::open, deadline};
 use dope::manifold::network::conn::egress::metadata::batch;
 use dope::manifold::network::conn::egress::reserve::exact;
 use dope::manifold::network::conn::event;
@@ -23,7 +23,11 @@ use o3::{
         write::consume::{self, scope},
     },
 };
-use sark_http::{field, h1::codec::decode::response, uri::target};
+use sark_http::{
+    field,
+    h1::{framing, head::ParseError},
+    uri::target,
+};
 
 pub mod channel;
 #[doc(hidden)]
@@ -185,8 +189,10 @@ const _: () = assert!(
         <= core::mem::size_of::<Error>() + core::mem::size_of::<usize>()
 );
 
+#[derive(Clone, Copy)]
 pub enum Fault {
-    Open(response::Error<crate::upgrade::Error>),
+    Head(ParseError<crate::upgrade::Error>),
+    Framing(framing::Error),
     Handshake(crate::upgrade::Error),
     Input(scope::Error),
     OpenTail { actual: usize },

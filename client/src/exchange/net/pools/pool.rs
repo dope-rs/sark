@@ -32,7 +32,7 @@ where
     F: report::Policy<E>,
 {
     pub(crate) directory: Directory<'d, ID, Tag, F::State<'d>>,
-    pub(crate) responses: reply::Arena<
+    pub(crate) responses: reply::raw::Arena<
         'd,
         net::Outcome<'d, F::Stored>,
         reply::usage::Usage,
@@ -113,7 +113,7 @@ where
         let reply = self.lane(bound.position());
         let depth = match cause {
             Some(cause) => reply.fail_one(driver.region_token(), cause),
-            None => reply.complete(driver.region_token()),
+            None => reply::raw::Push::new(reply, driver.region_token()).complete(),
         };
         let access = entry
             .admission
@@ -155,7 +155,7 @@ where
         bound: &Bound<'_, 'd, ID, Tag, F::State<'d>>,
     ) -> Option<Tag> {
         let reply = self.lane(bound.position());
-        if matches!(reply.registration(token), Err(slab::Vacancy::Full)) {
+        if matches!(reply.admission(token), Err(slab::Vacancy::Full)) {
             return None;
         }
         self.directory.schedule(token, bound)
@@ -328,7 +328,7 @@ where
                 reuse::Claim::Unavailable => continue,
             }
             let reply = self.lane(bound.position());
-            match reply.registration(driver.region_token()) {
+            match reply.admission(driver.region_token()) {
                 Err(slab::Vacancy::IdentityExhausted) => {
                     return net::Acquire::Reply(attach::Error::IdentityExhausted);
                 }
@@ -410,7 +410,7 @@ where
         ready: Tag::Ready,
         reports: F::Pool,
         token: &region::Token<region::Identity<'d>>,
-        replies: reply::Arena<
+        replies: reply::raw::Arena<
             'd,
             net::Outcome<'d, F::Stored>,
             reply::usage::Usage,

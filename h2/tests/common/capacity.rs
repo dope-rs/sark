@@ -5,7 +5,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     ClientRole, ServerRole,
     conn::{
-        self, CLIENT_PREFACE, config,
+        self, config,
         config::{Config, capacity},
         machine::Connection,
     },
@@ -18,9 +18,12 @@ use sark_h2::{
     hpack::encode::{self, Encoder},
     stream::Id,
 };
-use sark_http::field::{self, metadata::map::record::Entry};
+use sark_http::{
+    field::{self, metadata::map::record::Entry},
+    preface::CLIENT_PREFACE,
+};
 
-use crate::common::{headers::entry, hpack};
+use crate::common::{headers::entry, hpack, protocol::Session};
 
 pub const POST: [field::Entry<'static>; 4] = [
     field::literal!(entry(b":method", b"POST")),
@@ -59,17 +62,21 @@ impl Upload {
         let outbound = client.output().0;
         let settings = Header::parse(&outbound[CLIENT_PREFACE.len()..]).map_err(Build::Parse)?;
         let head_end = CLIENT_PREFACE.len() + frame::HEADER_LEN + settings.length.into_usize();
-        server
+        let _ = server
             .ingress()
             .ingest(&outbound[..head_end])
             .map_err(Build::Connection)?;
-        while server.ingress().poll_event().is_some() {}
+        Session::new(&mut server)
+            .try_drain()
+            .map_err(Build::Connection)?;
         server.transfer().drain(usize::MAX);
-        server
+        let _ = server
             .ingress()
             .ingest(&outbound[head_end..])
             .map_err(Build::Connection)?;
-        while server.ingress().poll_event().is_some() {}
+        Session::new(&mut server)
+            .try_drain()
+            .map_err(Build::Connection)?;
         server.transfer().drain(usize::MAX);
         client.transfer().drain(usize::MAX);
         Ok((client, server, id))

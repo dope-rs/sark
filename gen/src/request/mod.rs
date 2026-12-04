@@ -115,6 +115,7 @@ pub(super) fn build(
         view: head_v,
         kinds,
         projection: project,
+        scalar,
         wire,
         capture,
     } = binding::build(
@@ -265,12 +266,11 @@ pub(super) fn build(
     } else {
         let qwire = symbols.ident("__WIRE");
         let qsource = symbols.ident("__Source");
-        let v_name = local("name");
         let parse = if ordered {
             use query::try_ordered;
             try_ordered(paths, &qplan, &identity, &symbols)?
         } else {
-            qplan.parse_query(paths, &identity)
+            query::unordered(paths, &qplan, &identity)
         };
         (
             quote!(#raw_head),
@@ -291,7 +291,6 @@ pub(super) fn build(
                         #v_heads: &mut Self,
                         #v_entry: #ns_http::request::query::Entry<'_, #qwire>,
                     ) -> ::core::result::Result<(), #error> {
-                        let #v_name = #v_entry.name();
                         #parse
                         ::core::result::Result::Ok(())
                     }
@@ -441,6 +440,7 @@ pub(super) fn build(
 
         impl #ns_core::route::Schema for #name<'static> {
             type Head = #ns_core::request::#project;
+            const SCALAR_QUERY: ::core::primitive::bool = #scalar;
             type Query = #qkind;
             type RawParams = #raw_ty;
             type Body = #body_ty;

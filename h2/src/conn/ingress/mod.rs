@@ -1,6 +1,7 @@
-use std::num::NonZero;
-
-use o3::buffer::{pool, resident, segments::queue, storage};
+use o3::{
+    buffer::{pool, resident, segments::queue, storage},
+    mem,
+};
 use sark_core::life::session;
 use sark_http::{
     self,
@@ -38,7 +39,6 @@ pub(super) struct Fields {
 
 pub(super) struct Config {
     pub(super) capacity: queue::Capacity,
-    pub(super) event_capacity: NonZero<u32>,
     pub(super) retention: input::Plan,
     pub(super) headers: Fields,
     pub(super) preface: PrefacePhase,
@@ -52,7 +52,7 @@ pub(super) struct Ingress<
     E: event::Evidence = event::Retirement,
 > {
     pub(super) input: input::FrameInput<'d, C>,
-    pub(super) events: events::Events<'d, K, Selected<P>, P::Block, E>,
+    pub(super) event: mem::raw::Storage<event::Event<'d, K, Selected<P>, P::Block, E>>,
     pub(super) headers: headers::Blocks<P, K>,
     /// The decoder stopped at a resumable capacity boundary. Event ownership
     /// may be drained independently before the next decoder turn.
@@ -71,19 +71,22 @@ impl<
         use crate::conn::{
             build::Ingress,
             event::Event,
-            ingress::{events::Events, headers::Blocks, input::FrameInput},
+            ingress::{headers::Blocks, input::FrameInput},
         };
         let Config {
             capacity,
-            event_capacity: events,
             retention: retain,
             headers,
             preface,
         } = config;
-        let first = (preface == PrefacePhase::InitialSettings).then_some(Event::PrefaceComplete);
+        let event = if preface == PrefacePhase::InitialSettings {
+            mem::raw::Storage::filled(Event::PrefaceComplete, ())
+        } else {
+            mem::raw::Storage::new(())
+        };
         Ok(Self {
             input: FrameInput::try_new(capacity, retain, preface).map_err(Ingress::Input)?,
-            events: Events::try_new(events, first).map_err(Ingress::Events)?,
+            event,
             headers: Blocks::try_new(headers.plan, headers.decoder, headers.cap, headers.connect)?,
             decoder_blocked: false,
         })

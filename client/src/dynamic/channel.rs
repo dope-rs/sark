@@ -226,8 +226,8 @@ impl<ID: Identity> Plan<ID> {
         let active = queue::Queue::try_new(driver.driver_ref(), self.timers, lanes)
             .map_err(creation::Error::Wake)?;
         let origins = origin::Registry::try_new(self.origins).map_err(CreateError::Origins)?;
-        let replies = reply::Storage::try_new(net.arena(), driver.regions().0.proof())
-            .and_then(reply::Storage::try_arena)?;
+        let replies = reply::raw::Storage::try_new(net.arena(), driver.regions().0.proof())
+            .and_then(reply::raw::Storage::try_arena)?;
         let builder = &mut driver.storage();
         let ingress = ingress::Plan::local(ingress::Bytes::new(resident), parts);
         let parts = segments::raw::Header::try_new(segments::Plan {

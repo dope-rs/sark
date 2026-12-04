@@ -1,5 +1,5 @@
 use crate::common::{
-    conn::next_event,
+    conn::{build::Fields as _, next_event},
     message::{Frame as _, promise::Authority},
 };
 use sark_http::field::metadata::block;
@@ -25,7 +25,7 @@ fn waiter_removal() {
             .stop(Id::new(8).expect("stream"), None, Code::from_u16(0))
             .is_ok()
     );
-    let block = Authority.try_request().expect("request");
+    let block = Authority.try_block().expect("request");
     for id in [first, second] {
         let wire = (&block).try_frame(TYPE_HEADERS).expect("frame");
         Receive::new(&mut conn)

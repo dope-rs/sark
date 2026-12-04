@@ -159,11 +159,14 @@ fn reset_reuses_slot() {
                         while received.is_empty() {
                             let count = peer.socket.read(&mut input).expect("first stream chunk");
                             assert_ne!(count, 0);
-                            peer.client
+                            let _ = peer
+                                .client
                                 .ingress()
                                 .ingest(&input[..count])
                                 .expect("ingress");
-                            while let Some(event) = peer.client.ingress().poll_event() {
+                            while let Some(event) =
+                                Peer::try_event(&mut *peer.client).expect("decode input")
+                            {
                                 if let Event::Data {
                                     stream_id: id,
                                     data,

@@ -9,6 +9,7 @@ use sark_h2::{
     conn::event::Event,
     frame::numbers::{Limit, Type},
 };
+use std::ptr;
 pub mod common;
 
 use sark_core::manifold::stream::Boundary;
@@ -42,37 +43,41 @@ fn data_emits_updates() {
         .try_prime()
         .expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
+    Session::new(&mut conn)
+        .try_next()
+        .expect("decode input")
+        .expect("pending result")
+        .discard();
     conn.transfer().drain(usize::MAX);
 
     let payload = b"hello world!";
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, payload)
             .try_data(Boundary::More)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    let (id, data, end) = match conn
-        .ingress()
-        .poll_event()
-        .expect("scenario must emit DATA")
-    {
+    let mut ready = Session::new(&mut conn)
+        .try_next()
+        .expect("decode input")
+        .expect("DATA");
+    let (id, data, end) = match unsafe { ready.get_mut() } {
         Event::Data {
-            stream_id: id,
+            stream_id: sid,
             data,
-            boundary: end,
-        } => Some((id, data, end)),
-        _ => None,
-    }
-    .expect("scenario must emit DATA");
+            boundary,
+        } => (*sid, unsafe { ptr::read(data) }, *boundary),
+        _ => panic!("expected DATA"),
+    };
+    unsafe { ready.finish::<false>(matches!(end, Boundary::End).then_some(id)) };
     assert!((id) == (Id::new(1).expect("fixture domain")));
     assert!(data.chunks().flatten().eq(payload.iter()));
     assert!(matches!(end, Boundary::More));
@@ -94,14 +99,18 @@ fn data_emits_updates() {
     conn.transfer().drain(usize::MAX);
 
     let chunk = vec![0u8; 12_000];
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, &chunk)
             .try_data(Boundary::More)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
+    Session::new(&mut conn)
+        .try_next()
+        .expect("decode input")
+        .expect("pending result")
+        .discard();
     assert_eq!(count_wu(conn.output().0), 2);
 }
 
@@ -140,27 +149,32 @@ fn upload_replenishes() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
+    assert!(
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some()
+    );
     conn.transfer().drain(usize::MAX);
 
     let mut read = 0usize;
     for _ in 0..20 {
         let chunk = vec![7u8; 10_000];
-        (conn.ingress().ingest(
+        let _ = (conn.ingress().ingest(
             &Frame::new(1, &chunk)
                 .try_data(Boundary::More)
                 .expect("protocol fixture"),
         ))
         .as_ref()
         .expect("test operation must succeed");
-        while let Some(ev) = conn.ingress().poll_event() {
+        while let Some(ev) = Session::new(&mut conn).try_event().expect("decode input") {
             if let Event::Data { data, .. } = ev {
                 read += data.len();
             }
@@ -201,23 +215,35 @@ fn data_closes_remote() {
             .try_prime()
             .expect("protocol fixture");
         let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(1, &block)
                     .try_headers(Boundary::More, Block::End)
                     .expect("protocol fixture"),
             )
             .expect("request head");
-        assert!(conn.ingress().poll_event().is_some());
+        assert!(
+            Session::new(&mut conn)
+                .try_event()
+                .expect("decode input")
+                .is_some()
+        );
         let before = conn.status().flow().recv_window().value();
-        conn.ingress()
+        let _ = conn
+            .ingress()
             .ingest(
                 &Frame::new(1, payload)
                     .try_data(Boundary::End)
                     .expect("protocol fixture"),
             )
             .expect("final DATA");
-        assert!(conn.ingress().poll_event().is_some());
+        assert!(
+            Session::new(&mut conn)
+                .try_event()
+                .expect("decode input")
+                .is_some()
+        );
         let entry = conn.status().streams().get(Id::FIRST_CLIENT);
         assert!(entry.map(|(_, value)| value.state()) == Some(stream::State::HalfClosedRemote));
         assert!(conn.status().flow().recv_window() == Window::with(before - payload.len() as i32));
@@ -243,14 +269,19 @@ fn rejects_recv_overflow() {
         .expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
+    assert!(
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some()
+    );
     conn.transfer().drain(usize::MAX);
 
     let huge = vec![0u8; 65_536];
@@ -265,7 +296,7 @@ fn rejects_recv_overflow() {
             amount: 65_536,
         }))
     ));
-    (conn.ingress().resume())
+    let _ = (conn.ingress().resume())
         .as_ref()
         .expect("test operation must succeed");
 }
@@ -286,14 +317,19 @@ fn backpressure_keeps_flow() {
         .try_prime()
         .expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
+    assert!(
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some()
+    );
     conn.transfer().drain(usize::MAX);
     for opaque in 0..3 {
         (conn.control().ping([opaque; 8]))
@@ -327,12 +363,17 @@ fn backpressure_keeps_flow() {
     assert!((entry.map(|(_, value)| value.recv_window())) == (Some(flow_old)));
     assert!(entry.is_some());
     conn.transfer().drain(usize::MAX);
-    (conn.ingress().resume())
+    let _ = (conn.ingress().resume())
         .as_ref()
         .expect("test operation must succeed");
     assert_eq!(
         conn.status().flow().recv_window().value(),
         conn_old.value() - 2
+    );
+    assert!(
+        matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::StreamReset {
+    stream_id: stream, error: ErrorCode::FlowControl, ..
+    }) if stream.id() == Id::FIRST_CLIENT)
     );
     assert!(
         !conn
@@ -347,12 +388,7 @@ fn backpressure_keeps_flow() {
             .expect("protocol fixture"))
             == (Some((Id::new(1).expect("fixture domain"), ErrorCode::FlowControl)))
     );
-    assert!(
-        matches!(conn.ingress().poll_event(), Some(Event::StreamReset {
-        stream_id: stream, error: ErrorCode::FlowControl, ..
-    }) if stream.id() == Id::FIRST_CLIENT)
-    );
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 }
 
 #[test]
@@ -382,41 +418,56 @@ fn refuses_stream_over_cap() {
         .expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(1, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
-    (conn.ingress().ingest(
+    assert!(
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some()
+    );
+    let _ = (conn.ingress().ingest(
         &Frame::new(3, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
-    (conn.ingress().ingest(
+    assert!(
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some()
+    );
+    let _ = (conn.ingress().ingest(
         &Frame::new(5, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_some());
+    assert!(
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some()
+    );
     assert_eq!(conn.status().streams().active_len(), 3);
 
     conn.transfer().drain(usize::MAX);
-    (conn.ingress().ingest(
+    let _ = (conn.ingress().ingest(
         &Frame::new(7, &block)
             .try_headers(Boundary::More, Block::End)
             .expect("protocol fixture"),
     ))
     .as_ref()
     .expect("test operation must succeed");
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
     let out = conn.output().0;
     let h = (Header::parse(out)).expect("captured frame has a complete header");
     assert!((h.kind) == (frame::numbers::Type::RstStream));

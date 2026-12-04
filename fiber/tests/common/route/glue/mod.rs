@@ -34,24 +34,6 @@ pub struct Minimal {}
 #[sark_fiber::request(full)]
 pub struct Full {}
 
-#[sark_fiber::request]
-pub struct QueryReq {
-    #[query("count", default = "0")]
-    pub count: usize,
-    #[query("limit", default = "0")]
-    pub limit: u64,
-    #[query("flag", default = "false")]
-    pub flag: bool,
-}
-
-#[sark_fiber::request(ordered)]
-pub struct Ordered {
-    #[query("count", default = "0")]
-    pub count: usize,
-    #[query("limit", default = "0")]
-    pub limit: u64,
-}
-
 pub fn try_fields<R: Schema, const NEGOTIATE: bool>(
     bytes: &[u8],
     mut cursor: field::Cursor,

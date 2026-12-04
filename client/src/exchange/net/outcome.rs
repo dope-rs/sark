@@ -1,8 +1,8 @@
 use std::convert::Infallible;
 
+use crate::{capacity, conn, protocol};
 use dope_fiber::reply::usage;
 use protocol::response;
-use crate::{capacity, conn, protocol};
 
 pub(crate) enum Outcome<'d, E = Infallible> {
     Event(response::Event<'d>),
@@ -12,9 +12,7 @@ pub(crate) enum Outcome<'d, E = Infallible> {
 }
 
 impl<'d, E> Outcome<'d, E> {
-    pub(crate) fn from_result(
-        emission: Result<response::Event<'d>, protocol::Error>,
-    ) -> Self {
+    pub(crate) fn from_result(emission: Result<response::Event<'d>, protocol::Error>) -> Self {
         match emission {
             Ok(event) => Self::Event(event),
             Err(error) => Self::Error(error),
@@ -35,9 +33,9 @@ impl<E> usage::Footprint for Outcome<'_, E> {
                     response::Event::Data(data) => data.len(),
                     response::Event::Trailers(fields) => fields.as_bytes().len(),
                 };
-                usage::Usage::new(usage::Bytes::new(bytes), usage::Values::new(1))
+                usage::Usage::new(usage::Bytes::new(bytes), 1)
             }
-            Self::Error(_) => usage::Usage::new(usage::Bytes::ZERO, usage::Values::new(1)),
+            Self::Error(_) => usage::Usage::new(usage::Bytes::ZERO, 1),
             Self::Terminal(_) | Self::Transport(_) => usage::Usage::ZERO,
         }
     }

@@ -1,25 +1,14 @@
 use std::ops;
 
-use o3::buffer::{segments::queue, write::consume};
+use o3::buffer::{segments::queue, write::consume::Consume as _};
 use sark_core::life::session;
 
-use crate::conn::{
-    self,
-    ingress::input::{self, Frame, Source as _},
-};
+use crate::{conn, frame};
 
-/// Header bytes either remain in the queue or borrow the current receive turn.
-pub(crate) enum Input<
-    'a,
-    'bytes,
-    'd,
-    C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
-> {
-    Queued(&'a mut input::FrameInput<'d, C>),
-    Borrowed {
-        bytes: &'bytes [u8],
-        consumed: &'a mut bool,
-    },
+pub(crate) enum Input<'a, 'bytes, C> {
+    Queued(&'a mut queue::Fifo<C>, ops::Range<usize>, usize),
+    /// One unpadded HEADERS payload, split from the original receive turn.
+    Borrowed(&'bytes [u8], &'a mut usize),
 }
 
 pub(crate) enum Bytes<'a, C> {
@@ -27,42 +16,37 @@ pub(crate) enum Bytes<'a, C> {
     Borrowed(&'a [u8]),
 }
 
-impl<'d, C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>>
-    Input<'_, '_, 'd, C>
-{
+impl<C: session::Storage> Input<'_, '_, C> {
     pub(crate) fn len(&self) -> usize {
         match self {
-            Self::Queued(input) => input.bytes.len(),
-            Self::Borrowed { bytes, .. } => bytes.len(),
+            Self::Queued(_, range, _) => range.len(),
+            Self::Borrowed(payload, _) => payload.len(),
         }
     }
 
-    pub(crate) fn get(&self, range: ops::Range<usize>) -> Result<Bytes<'_, C>, conn::Error> {
-        let error = conn::Error::InputRange {
-            offset: range.start,
-            need: range.len(),
-            have: self.len(),
-        };
+    pub(crate) fn get(&self) -> Result<Bytes<'_, C>, conn::Error> {
         match self {
-            Self::Queued(input) => input.bytes.prefix(usize::MAX).get(range).map(Bytes::Queued),
-            Self::Borrowed { bytes, .. } => bytes.get(range).map(Bytes::Borrowed),
+            Self::Queued(queue, range, _) => queue
+                .prefix(usize::MAX)
+                .get(range.clone())
+                .map(Bytes::Queued)
+                .ok_or(conn::Error::InputRange {
+                    offset: range.start,
+                    need: range.len(),
+                    have: queue.len(),
+                }),
+            Self::Borrowed(payload, _) => Ok(Bytes::Borrowed(payload)),
         }
-        .ok_or(error)
     }
 
-    pub(crate) fn prepare(&mut self, total: usize) -> Result<Frame<'_, C>, conn::Error> {
+    pub(crate) fn consume(self) -> Result<(), conn::Error> {
         match self {
-            Self::Queued(input) => input.prepare(total),
-            Self::Borrowed { bytes, consumed } => {
-                consume::Error::check(total, bytes.len()).map_err(conn::Error::Consume)?;
-                Ok(Frame::Headers(consumed))
+            Self::Queued(queue, _, total) => queue.try_consume(total).map_err(conn::Error::Consume),
+            Self::Borrowed(payload, consumed) => {
+                *consumed += frame::HEADER_LEN + payload.len();
+                Ok(())
             }
         }
-    }
-
-    pub(crate) fn consume(&mut self, total: usize) -> Result<(), conn::Error> {
-        self.prepare(total)?.commit();
-        Ok(())
     }
 }
 

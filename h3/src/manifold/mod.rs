@@ -3,18 +3,30 @@ use std::{marker, mem, num};
 
 use conn::{
     scope, stream,
-    stream::resident::{Foreign, Handle, Key, Local, Origin, Owner, Stale},
+    stream::resident::{Attach, Foreign, Handle, Key, Local, Origin, Owner, Stale},
 };
 use dope_quic::{
     conn,
     conn::stream::{event::Item, recv::credit},
     errors,
-    stream::Recv,
-    wire::stream::Id,
+    stream::{Recv, Retain},
+    wire::stream::{Direction, Id, Kind},
 };
-use sark_http::field::metadata::{block, section::rules};
+use sark_core::life;
+use sark_http::{
+    field::metadata::{block, section::rules},
+    owner::cause,
+};
 
-use crate::{conn::event, frame};
+use crate::{
+    conn::{
+        event, io,
+        io::{ingress::schedule::Status, write::Gate},
+    },
+    frame,
+    link::Pump,
+    manifold::flow::report,
+};
 
 mod credits;
 pub mod encoder;
@@ -32,12 +44,12 @@ pub use session::Session;
 pub enum Credit {
     Capacity {
         stream_id: Id,
-        credit: credit::Detached<credit::Local>,
+        credit: credit::Detached<false>,
     },
     Mismatch {
         stream_id: Id,
         held: usize,
-        credit: credit::Detached<credit::Local>,
+        credit: credit::Detached<false>,
     },
     Missing {
         stream_id: Id,
@@ -57,7 +69,7 @@ pub enum Credit {
         stream_id: Id,
         retained: usize,
         queued: usize,
-        credit: credit::Detached<credit::Local>,
+        credit: credit::Detached<false>,
     },
 }
 
@@ -128,6 +140,105 @@ pub(in crate::manifold) struct BoundNote<'conn> {
     handle: Option<Handle<'conn>>,
 }
 
+impl<'scope> BoundNote<'scope> {
+    pub(in crate::manifold) fn drive<
+        'd,
+        P: rules::Policy,
+        H: block::Initial,
+        const ID: u8,
+        B,
+        C: Copy,
+        O: life::Mode<C, Id>,
+        const TRACKED: usize,
+    >(
+        self,
+        session: &mut Session<'d, P, H>,
+        quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
+        life: &mut O,
+        handle: C,
+    ) -> Result<Option<report::Report>, Error>
+    where
+        B: Retain<'d>,
+    {
+        let Self {
+            event,
+            owner,
+            handle: bound,
+        } = self;
+        let key = bound.map(|handle| handle.local().key());
+        let (id, result, cause) = match event {
+            Event::Writable => {
+                session.h3.session.set_gate(Gate::Open)?;
+                return Ok(None);
+            }
+            Event::Readable { stream_id: id } => {
+                if let Some(handle) = bound {
+                    match handle.try_attach(quic)? {
+                        Attach::Added => {
+                            if id.kind() == Kind::ClientBidi && H::REQUEST {
+                                quic.sender().try_prepare(handle)?;
+                            }
+                        }
+                        Attach::Present => {}
+                    }
+                }
+                let mut net =
+                    flow::Transport::new(quic, &mut session.receive_credits, owner, bound);
+                if let Some(key) = key {
+                    Pump::new(&mut net, &mut session.h3).token(id, key.raw().get())?;
+                } else {
+                    Pump::new(&mut net, &mut session.h3).event(id)?;
+                }
+                if id.direction() == Direction::Uni
+                    && let Some(handle) = bound
+                    && !Status::new(&session.h3).retains(handle.local())
+                {
+                    handle.try_release(quic)?;
+                }
+                if session.h3.control().has_encoder() {
+                    return Ok(None);
+                }
+                let cap = session.h3.qpack.qpack_encoder.maximum();
+                if cap == 0 {
+                    return Ok(None);
+                }
+                let mut opened = session.egress().settle_as(quic, life, handle)?;
+                let bound = quic.sender().open_handle(Direction::Uni)?;
+                session.h3.control().open_encoder(resident_target(bound))?;
+                let next = session.egress().settle_as(quic, life, handle)?;
+                opened = opened.merged(next);
+                session.h3.control().set_capacity(cap)?;
+                return Ok(Some(opened));
+            }
+            Event::Reset {
+                stream_id: id,
+                error_code: code,
+            } => (
+                id,
+                io::Receive::new(&mut session.h3).reset(id, resident_token(key)?, code),
+                cause::Staging::Reset,
+            ),
+            Event::Stopped {
+                stream_id: id,
+                error_code: code,
+            } => (
+                id,
+                io::Receive::new(&mut session.h3).stop(id, resident_token(key)?, code),
+                cause::Staging::PeerRetired,
+            ),
+        };
+        let charge = result.map_err(|(error, retired)| {
+            owners::Projection::new(life, handle).retired(id, retired, cause);
+            error
+        })?;
+        owners::Projection::new(life, handle).retired(id, charge, cause);
+        if let Some(handle) = bound {
+            handle.try_attach(quic)?;
+        }
+        Ok(None)
+    }
+}
+
 impl<'conn> Notification<'conn> {
     pub fn resident(event: stream::BoundEvent<'conn>) -> Self {
         Self {
@@ -147,19 +258,20 @@ impl<'conn> Notification<'conn> {
         H: block::Initial,
         const ID: u8,
         B: Recv,
+        const TRACKED: usize,
     >(
         self,
         session: &mut Session<'d, P, H>,
-        quic: &mut scope::Access<'conn, 'd, ID, B>,
+        quic: &mut scope::Access<'conn, 'd, ID, B, TRACKED>,
     ) -> Result<BoundNote<'conn>, Error> {
         let owner = session.bind_scope(quic)?.owner();
         let handle = match (self.key, self.event) {
             (Some(key), event) => event
                 .stream_id()
-                .map(|id| quic.bind_resident(owner, Local::new(id, key)))
+                .map(|id| owner.bind(quic, Local::new(id, key)))
                 .transpose()?,
             (None, event) => {
-                let handle = event.stream_id().and_then(|id| quic.resident_handle(id));
+                let handle = event.stream_id().and_then(|id| quic.registry().handle(id));
                 if handle.is_none() && matches!(event, Event::Readable { .. }) {
                     return Err(stream::Error::InvalidStream.into());
                 }

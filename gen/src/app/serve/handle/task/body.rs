@@ -6,7 +6,7 @@ use crate::{
         inputs,
         serve::{
             self,
-            handle::{self, task::h2},
+            handle::{self, task::h2::input},
         },
         spec,
     },
@@ -99,8 +99,9 @@ impl Stage {
             ),
             _ => (2, false),
         };
-        WAITS[..if empty { 0 } else { count }]
+        WAITS[..count]
             .iter()
+            .filter(move |(_, _, fixed)| !empty || !fixed)
             .map(move |&(name, phase, fixed)| {
                 let stage = if recv {
                     Stage::Receiving(phase)
@@ -334,7 +335,7 @@ pub(in crate::app::serve::handle) fn build(
     context: &handle::Context<'_, '_, '_>,
 ) -> syn::Result<Body> {
     let (h2def, h2) = match paths.h2() {
-        Some(_) => h2::incoming(paths, context)?,
+        Some(_) => input::incoming(paths, context)?,
         None => (TokenStream::new(), TokenStream::new()),
     };
     let (h3def, h3) = match paths.h3() {

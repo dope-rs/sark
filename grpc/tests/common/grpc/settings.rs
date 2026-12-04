@@ -1,6 +1,6 @@
 use std::{cell::Cell, convert::Infallible, fmt, net};
 
-use crate::common::grpc::session;
+use crate::common::grpc::session::App;
 use dope::core::driver::life::creation::Cause;
 use dope::core::driver::route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn};
 use dope::core::driver::settings::{self, claim::Needs, errors};
@@ -8,9 +8,7 @@ use dope::core::executor::{
     self,
     session::{self, Session},
 };
-use dope::core::io::{
-    socket::{self, Listener, option},
-};
+use dope::core::io::socket::{self, Listener, option};
 use dope::manifold;
 use dope::manifold::app::env::quota;
 use dope::manifold::network::listener::{ExecutionError, config::Flights};
@@ -29,7 +27,7 @@ use sark_h2::conn::config;
 use sark_h2::server::{
     self,
     app::{self, Fault},
-    runtime::{self, app::App},
+    runtime,
 };
 
 const H2: u8 = 0;
@@ -74,7 +72,7 @@ impl Settings {
                     no_delay: Some(option::Switch::On),
                     ..Default::default()
                 },
-                transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
+                transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
                 egress: Default::default(),
             },
             settings::Receive::fixed::<4, { 1 << 20 }>(),
@@ -90,7 +88,7 @@ impl Settings {
 
     pub fn try_serve<C: executor::Build, R>(
         self,
-        bank: &Bank<session::App>,
+        bank: &Bank<App>,
         context: C,
         listener: Listener,
         report: R,
@@ -128,6 +126,8 @@ impl Settings {
             (plan, bank, report),
             &mut reports,
             |(plan, bank, report), _, core| {
+                use sark_h2::server::runtime::app::App;
+
                 let (install, protocol) = plan.into_install(wire::Identity);
                 let app =
                     App::plain(bank, protocol, report).map_err(manifold::BuildError::Factory)?;

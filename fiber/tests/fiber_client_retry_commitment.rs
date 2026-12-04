@@ -168,7 +168,7 @@ fn post_is_not_replayed() {
             let mut acceptor =
                 TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
             let address = acceptor.local_addr().expect("peer address");
-            let (served, ()) = thread::raw::scope(
+            let (served, ()) = thread::Join::scope(
                 move || {
                     let config = Config::new(address.to_string())
                         .retry(policy)
@@ -202,7 +202,7 @@ fn scoped_timeouts_commit() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = thread::raw::scope(
+        let (served, ()) = thread::Join::scope(
             move || {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
@@ -230,7 +230,7 @@ fn stream_failure_commits() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = thread::raw::scope(
+        let (served, ()) = thread::Join::scope(
             move || {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
@@ -316,7 +316,7 @@ fn redirect_failure_commits() {
         );
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = thread::raw::scope(
+        let (served, ()) = thread::Join::scope(
             move || {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
@@ -351,7 +351,7 @@ fn scoped_capacity_commits() {
     for flavor in FLAVORS {
         let mut acceptor = TcpAcceptor::bind(([127, 0, 0, 1], 0).into()).expect("peer listener");
         let address = acceptor.local_addr().expect("peer address");
-        let (served, ()) = thread::raw::scope(
+        let (served, ()) = thread::Join::scope(
             move || {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)

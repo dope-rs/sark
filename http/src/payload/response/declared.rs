@@ -7,9 +7,8 @@ use super::{
 use crate::{h1, payload};
 
 /// An input-independent response whose fields and body are admitted constants.
-pub trait Spec: Sized {
+pub trait Spec: headers::Fields {
     const STATUS: Code;
-    const FIELDS: headers::Group<'static>;
     const BODY: &'static [u8];
     const HEAD: Head<Reply<Self>>;
 }
@@ -20,13 +19,8 @@ impl<D: Spec> Reply<D> {
     pub const VALUE: Self = Self(PhantomData);
 }
 
-impl<S: Spec> status::Source for Reply<S> {
-    type Value = ();
-
-    #[inline]
-    fn code((): ()) -> Code {
-        S::STATUS
-    }
+impl<S: Spec> status::Constant for Reply<S> {
+    const CODE: Code = S::STATUS;
 }
 
 impl<'req, 'd, Ranges: Copy + 'd, D, S: Spec> dispatch::Response<'req, 'd, D, Ranges> for Reply<S> {
@@ -40,7 +34,7 @@ impl<'req, 'd, Ranges: Copy + 'd, D, S: Spec> dispatch::Response<'req, 'd, D, Ra
         self,
         writer: W,
     ) -> W::Done {
-        writer.fixed::<Self, _, _>((), S::FIELDS, payload::fixed::Body::new(S::BODY))
+        writer.fixed::<Self, _, _>((), PhantomData::<S>, payload::fixed::Body::new(S::BODY))
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::{
-    app::serve::{self, app},
+    app::{inputs::Serving, serve::{self, app}},
     runtime::paths::Paths,
 };
 
@@ -12,6 +12,8 @@ mod task;
 mod tasks;
 
 pub(super) use h1::plan::H1Plan;
+use head::plan;
+use task::body;
 
 pub(super) struct Context<'view, 'source, 'spec> {
     pub(super) plan: &'source serve::ProtocolPlan<'spec>,
@@ -50,23 +52,23 @@ pub(super) fn build<'source, 'spec>(
     plan: &'source serve::ProtocolPlan<'spec>,
     exec: &serve::Execution<'source, 'spec>,
     h1: Option<&H1Plan<'source, 'spec>>,
-    entry: Option<&crate::app::inputs::Serving>,
+    entry: Option<&Serving>,
 ) -> syn::Result<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
     let context = Context::new(plan, exec);
     let dispatch = dispatch::Dispatch::build(paths, &context);
-    let head = head::Head::build(
+    let head = plan::build(
         paths,
         context.plan.spec,
         &dispatch.methods,
         &context.plan.entries,
         context.plan.duplex.connect(),
     );
-    let body = task::body::build(paths, &context)?;
-    let (app, direct, h2_queued, h3_queued, entry) =
+    let body = body::build(paths, &context)?;
+    let (app, direct, h2_queue, h3_queue, entry) =
         app::build(paths, plan, exec, h1, &dispatch.shape, entry);
-    let tasks = tasks::Tasks::build(paths, &context, &h3_queued);
+    let tasks = tasks::Tasks::build(paths, &context, &h3_queue);
     let neutral = task::build(
-        paths, &context, &dispatch, &head, &tasks, &body, &h2_queued, &h3_queued,
+        paths, &context, &dispatch, &head, &tasks, &body, &h2_queue, &h3_queue,
     )?;
     let duplex = plan.duplex.definitions(paths, h1.is_some());
     let h1 = h1.map(|plan| h1::build(paths, &context, plan, &dispatch, &head.names, &direct));

@@ -19,7 +19,7 @@ fn rejects_window_overflow() {
         .try_connect()
         .expect("open request stream");
     let initial = server.status().peer().initial_window_size;
-    server
+    let _ = server
         .ingress()
         .ingest(
             &Control::new(stream.into_u32())
@@ -35,8 +35,9 @@ fn rejects_window_overflow() {
         .expect("repeated window settings");
     let error = wire
         .chunks(2)
-        .try_for_each(|chunk| server.ingress().ingest(chunk))
-        .err().expect("the intermediate window exceeds the protocol maximum");
+        .try_for_each(|chunk| server.ingress().ingest(chunk).map(|_| ()))
+        .err()
+        .expect("the intermediate window exceeds the protocol maximum");
     assert_eq!(
         error,
         Error::Adjust(flow::Adjust {
@@ -48,7 +49,7 @@ fn rejects_window_overflow() {
     assert_eq!(error.code(), ErrorCode::FlowControl);
     assert_eq!(server.status().peer().initial_window_size, initial);
     assert!(server.queued() == 0);
-    assert!(server.ingress().poll_event().is_none());
+    assert!(server.next().is_none());
 }
 
 #[test]

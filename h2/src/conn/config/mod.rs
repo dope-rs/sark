@@ -43,7 +43,6 @@ pub(crate) const DEFAULT_MAX_HEADER_LIST_SIZE: u32 = 16_384;
 #[doc(hidden)]
 pub const DEFAULT_INBOUND_CAPACITY: usize = 1 << 20;
 pub(super) const DEFAULT_OUTBOUND_CAPACITY: usize = 1 << 20;
-pub(super) const DEFAULT_EVENT_CAPACITY: usize = 1 << 13;
 pub(super) const DEFAULT_DATA_EVENTS: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(63);
 pub(super) const DEFAULT_HEADER_EVENTS: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(63);
 const DEFAULT_INGRESS_SEGMENTS: usize = DEFAULT_DATA_EVENTS.get() + DEFAULT_HEADER_EVENTS.get() + 1;
@@ -193,7 +192,6 @@ pub struct Config {
     pub hpack_encoder: capacity::Encoder,
     pub recv_window_target: u32,
     pub stream_capacity: usize,
-    pub event_capacity: usize,
     pub payload_capacity: capacity::Payload,
     pub inbound_capacity: usize,
     pub outbound_capacity: usize,
@@ -209,7 +207,6 @@ impl Default for Config {
             hpack_encoder: capacity::Encoder::default(),
             recv_window_target: DEFAULT_RECV_WINDOW,
             stream_capacity: DEFAULT_STREAM_CAPACITY,
-            event_capacity: DEFAULT_EVENT_CAPACITY,
             payload_capacity: capacity::Payload::default(),
             inbound_capacity: DEFAULT_INBOUND_CAPACITY,
             outbound_capacity: DEFAULT_OUTBOUND_CAPACITY,
@@ -236,7 +233,6 @@ pub(super) struct BufferPlans {
     pub(super) outbound_headers: limits::Block,
     pub(super) header_wire: pool::Layout,
     pub(super) ingress: queue::Capacity,
-    pub(super) event_capacity: NonZero<u32>,
 }
 
 impl<R: crate::Role> Validated<R> {
@@ -264,7 +260,7 @@ impl<R: crate::Role> Validated<R> {
         self.build(seed, ingress::PrefacePhase::for_role::<R>())
     }
 
-    pub(super) fn build<'d, F, C, A, E>(
+    pub(crate) fn build<'d, F, C, A, E>(
         &self,
         seed: hash::Seed,
         preface: ingress::PrefacePhase,
@@ -290,7 +286,6 @@ impl<R: crate::Role> Validated<R> {
         Ok(machine::Connection {
             ingress: ingress::Ingress::try_new(ingress::Config {
                 capacity: buffers.ingress,
-                event_capacity: buffers.event_capacity,
                 retention: buffers.retention,
                 headers: ingress::Fields {
                     plan: buffers.header_plan,
@@ -321,7 +316,6 @@ impl<R: crate::Role> Validated<R> {
             hpack_encoder: encoder,
             recv_window_target: recv,
             stream_capacity: stream,
-            event_capacity: events,
             payload_capacity: payload,
             inbound_capacity: inbound,
             outbound_capacity: outbound,
@@ -344,8 +338,6 @@ impl<R: crate::Role> Validated<R> {
         let egress = limits::Capacity::new(outbound)?;
         let streams = map::Plan::new(stream).map_err(Error::StreamCapacity)?;
         let count = streams.capacity();
-        let events = Count::try_from(events).map_err(Error::EventCapacity)?;
-        let events = events.nonzero().ok_or(Error::ZeroCapacity(Field::Event))?;
         if local.initial_window_size > flow::Window::MAX as u32 {
             return Err(Error::InitialWindowOverflow {
                 actual: local.initial_window_size,
@@ -405,7 +397,6 @@ impl<R: crate::Role> Validated<R> {
                 outbound_headers: block,
                 header_wire: wire,
                 ingress,
-                event_capacity: events,
             },
             marker: marker::PhantomData,
         })

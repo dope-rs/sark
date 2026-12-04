@@ -4,6 +4,7 @@ use std::{
     io::{self, Read, Write},
     net::{self, TcpStream},
     ops::ControlFlow,
+    task::Poll,
     time::Duration,
 };
 
@@ -30,17 +31,24 @@ use dope_test::{
     harness::{scenario::run, server::Pair},
     reclaim,
 };
-use o3::buffer::{resident::bound, segments};
+use o3::buffer::{resident::bound, segments, storage::Shared};
 use sark_core::manifold::{Invoke, Route, stream::Boundary};
 use sark_h2::{
     ClientRole,
-    conn::{DataBlock, Error, config, event::Event, machine::Connection},
+    conn::{
+        DataBlock, Error, config,
+        event::{self, Event},
+        machine::{Connection, ready},
+    },
     frame::{Ack, numbers},
     server::{self, Config, runtime, service, service::Request},
     stream::Id,
 };
 use sark_http::{
-    field,
+    field::{
+        self,
+        metadata::section::rules::{RejectPush, RetainRaw},
+    },
     payload::response::{Fixed, dispatch, headers, status::Code},
     request::Source,
 };
@@ -76,10 +84,13 @@ pub trait Configure {
     where
         F: for<'e> FnOnce(
                 Result<
-                    lending::Result<
-                        manifold::BuildError<config::Error>,
+                    Result<
                         Result<(), listener::ExecutionError>,
-                        Fault,
+                        lending::Error<
+                            manifold::BuildError<config::Error>,
+                            Result<(), listener::ExecutionError>,
+                            Fault,
+                        >,
                     >,
                     Cause<'e, &'e Infallible>,
                 >,
@@ -102,7 +113,7 @@ impl Configure for Config {
                     no_delay: Some(Switch::On),
                     ..Default::default()
                 },
-                transport: tcp::Config::for_tcp(Some(socket::Reuse::Port), None),
+                transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
                 egress: Default::default(),
             },
             settings::Receive::fixed::<2, { 64 << 10 }>(),
@@ -120,10 +131,13 @@ impl Configure for Config {
     where
         F: for<'e> FnOnce(
                 Result<
-                    lending::Result<
-                        manifold::BuildError<config::Error>,
+                    Result<
                         Result<(), listener::ExecutionError>,
-                        Fault,
+                        lending::Error<
+                            manifold::BuildError<config::Error>,
+                            Result<(), listener::ExecutionError>,
+                            Fault,
+                        >,
                     >,
                     Cause<'e, &'e Infallible>,
                 >,
@@ -185,11 +199,14 @@ pub trait Peer<'d> {
     ) -> Result<Id, ReadError>;
     fn try_send_all(&mut self, id: Id, bytes: &[u8], fin: bool) -> Result<(), ReadError>;
     fn try_flush<W: Write>(&mut self, socket: &mut W) -> io::Result<()>;
-    fn try_event(
-        &mut self,
+    fn try_event<'a>(
+        &'a mut self,
         socket: &mut TcpStream,
         input: &mut [u8],
-    ) -> Result<Event<'d, ClientRole>, ReadError>;
+    ) -> Result<
+        ready::raw::Incoming<'a, 'd, ClientRole, RetainRaw, Shared, RejectPush, event::Retirement>,
+        ReadError,
+    >;
     fn try_ping(&mut self, socket: &mut TcpStream) -> Result<(), ReadError>;
     fn try_read(&mut self, socket: &mut TcpStream, id: Id) -> Result<Vec<u8>, ReadError>;
     fn try_reset(
@@ -252,40 +269,50 @@ impl<'d> Peer<'d> for Connection<'d, ClientRole> {
         }
     }
 
-    fn try_event(
-        &mut self,
+    fn try_event<'a>(
+        &'a mut self,
         socket: &mut TcpStream,
         input: &mut [u8],
-    ) -> Result<Event<'d, ClientRole>, ReadError> {
-        loop {
-            if let Some(event) = self.ingress().poll_event() {
-                return Ok(event);
-            }
+    ) -> Result<
+        ready::raw::Incoming<'a, 'd, ClientRole, RetainRaw, Shared, RejectPush, event::Retirement>,
+        ReadError,
+    > {
+        while !self.has_event() {
             self.try_flush(socket).map_err(ReadError::Io)?;
-            let result = if self.is_blocked() {
-                self.ingress().resume()
-            } else {
-                let read = socket.read(input).map_err(ReadError::Io)?;
-                if read == 0 {
-                    return Err(ReadError::Closed);
+            let result = match self.ingress().resume() {
+                Ok(Poll::Pending) => {
+                    let read = socket.read(input).map_err(ReadError::Io)?;
+                    if read == 0 {
+                        return Err(ReadError::Closed);
+                    }
+                    self.ingress().ingest(&input[..read])
                 }
-                self.ingress().ingest(&input[..read])
+                result => result,
             };
             match result {
                 Err(Error::HeaderDecodeFull { .. } | Error::PayloadFull { .. })
                     if self.has_event() => {}
-                result => result.map_err(ReadError::Protocol)?,
+                result => {
+                    let _ = result.map_err(ReadError::Protocol)?;
+                }
             }
+        }
+        match self.next() {
+            Some(event) => Ok(event),
+            None => unreachable!("event"),
         }
     }
 
     fn try_ping(&mut self, socket: &mut TcpStream) -> Result<(), ReadError> {
         let mut input = [0; 16 * 1024];
         loop {
-            if matches!(
-                self.try_event(socket, &mut input)?,
+            let event = self.try_event(socket, &mut input)?;
+            let done = matches!(
+                *event.get(),
                 Event::Ping { ack: Ack::Complete, opaque } if opaque == PROBE
-            ) {
+            );
+            event.discard();
+            if done {
                 return Ok(());
             }
         }
@@ -295,7 +322,8 @@ impl<'d> Peer<'d> for Connection<'d, ClientRole> {
         let mut body = Vec::new();
         let mut input = [0; 16 * 1024];
         loop {
-            let edge = match self.try_event(socket, &mut input)? {
+            let event = self.try_event(socket, &mut input)?;
+            let edge = match *event.get() {
                 Event::Head {
                     stream_id: seen,
                     boundary,
@@ -305,20 +333,21 @@ impl<'d> Peer<'d> for Connection<'d, ClientRole> {
                     stream_id: seen,
                     boundary,
                     ..
-                } if seen == id => boundary,
+                } if seen == id => Some(boundary),
                 Event::Data {
                     stream_id: seen,
-                    data,
+                    ref data,
                     boundary,
                 } if seen == id => {
                     for segment in data.chunks() {
                         body.extend_from_slice(segment);
                     }
-                    boundary
+                    Some(boundary)
                 }
-                _ => continue,
+                _ => None,
             };
-            if matches!(edge, Boundary::End) {
+            event.discard();
+            if matches!(edge, Some(Boundary::End)) {
                 return Ok(body);
             }
         }
@@ -331,13 +360,17 @@ impl<'d> Peer<'d> for Connection<'d, ClientRole> {
     ) -> Result<numbers::ErrorCode, ReadError> {
         let mut input = [0; 16 * 1024];
         loop {
-            if let Event::StreamReset {
-                stream_id: seen,
-                error,
-                ..
-            } = self.try_event(socket, &mut input)?
-                && seen == id
-            {
+            let event = self.try_event(socket, &mut input)?;
+            let error = match *event.get() {
+                Event::StreamReset {
+                    stream_id: seen,
+                    error,
+                    ..
+                } if seen == id => Some(error),
+                _ => None,
+            };
+            event.discard();
+            if let Some(error) = error {
                 return Ok(error);
             }
         }

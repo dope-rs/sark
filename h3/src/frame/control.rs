@@ -59,7 +59,7 @@ impl Wire for Control<'_> {
         self.header.encode(out)?;
         match self.payload {
             Payload::Settings(settings) => settings.encode(out),
-            Payload::Varint(value) => value.encode(out),
+            Payload::Varint(value) => out.write_slice(value.pack().as_ref()),
         }
     }
 }

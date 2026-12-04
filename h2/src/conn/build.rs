@@ -14,7 +14,6 @@ pub enum Headers {
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Ingress {
     Input(alloc::Error),
-    Events(alloc::Error),
     Decoder(alloc::Error),
     HeaderLayout(pool::LayoutError),
     Pool(alloc::Exhausted),

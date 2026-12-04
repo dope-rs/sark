@@ -31,11 +31,7 @@ fn scoped_ack_pressure() {
             .get_mut()
             .try_budget(4096, token.proof())
             .expect("receive budget");
-        let plan = Validated::new(Config {
-            event_capacity: 2,
-            ..Config::default()
-        })
-        .expect("server config");
+        let plan = Validated::new(Config::default()).expect("server config");
         let mut server: Connection<
             ServerRole,
             rules::RetainRaw,
@@ -46,9 +42,13 @@ fn scoped_ack_pressure() {
         let ping = Controls::new(Ack::Complete)
             .try_ping(Default::default())
             .expect("PING ACK");
-        for _ in 0..2 {
-            server.ingress().ingest(&ping).expect("fill events");
-        }
+        assert!(
+            server
+                .ingress()
+                .ingest(&ping)
+                .expect("pending ping")
+                .is_ready()
+        );
         let mut client = Connection::<ClientRole>::try_new().expect("client");
         client.transfer().drain(usize::MAX);
         let stream = client
@@ -67,66 +67,62 @@ fn scoped_ack_pressure() {
             .expect("receive vacant")
             .into_shared();
         let mut consumed = 0;
-        assert!(matches!(
-            server
-                .ingress()
-                .borrow_scope(&owner, &budget, &mut consumed),
-            Err(Error::EventFull { used: 2, limit: 2 })
-        ));
+        assert!(
+            // SAFETY: the original server is bound to budget and both owners remain live.
+            unsafe { server.ingress().borrow_scope(&owner, &budget, &mut consumed) }
+                .expect("pending ping leaves scoped input")
+                .is_ready()
+        );
         assert_eq!(consumed, 0);
-        assert!(matches!(
-            server.ingress().poll_event(),
-            Some(Event::Ping { .. })
-        ));
-        assert!(matches!(
-            server
-                .ingress()
-                .borrow_scope(&owner, &budget, &mut consumed),
-            Err(Error::EventFull { used: 2, limit: 2 })
-        ));
+        let ready = server.next().expect("pending ping");
+        assert!(matches!(ready.get(), Event::Ping { .. }));
+        ready.discard();
+        assert!(
+            // SAFETY: the same server, source and admitted budget remain live.
+            unsafe { server.ingress().borrow_scope(&owner, &budget, &mut consumed) }
+                .expect("scoped settings ack")
+                .is_ready()
+        );
         assert_eq!(consumed, 9);
-        assert!(matches!(
-            server.ingress().poll_event(),
-            Some(Event::Ping { .. })
-        ));
-        assert!(matches!(
-            server.ingress().poll_event(),
-            Some(Event::SettingsAck)
-        ));
+        let ready = server.next().expect("settings ack");
+        assert!(matches!(ready.get(), Event::SettingsAck));
+        ready.discard();
         owner.try_consume(consumed).expect("commit ACK prefix");
-        server
-            .ingress()
-            .borrow_scope(&owner, &budget, &mut consumed)
+        // SAFETY: prefix consumption preserves the source owner and original bound server.
+        let _ = unsafe { server.ingress().borrow_scope(&owner, &budget, &mut consumed) }
             .expect("retry HEADERS");
         assert_eq!(consumed, wire.len() - 9);
-        assert!(
-            matches!(server.ingress().poll_event(), Some(Event::Head { stream_id, .. }) if stream_id.id() == stream)
-        );
-        assert!(server.ingress().poll_event().is_none());
+        let ready = Session::new(&mut server)
+            .try_next()
+            .expect("decode input")
+            .expect("pending result");
+        assert!(matches!(*ready.get(), Event::Head { stream_id, .. } if stream_id.id() == stream));
+        ready.discard();
+        assert!(server.next().is_none());
         drop(owner);
         assert_eq!(pool.available(), 1);
         assert_eq!(budget.resident(), 0);
         for part in wire[..9].chunks(4) {
             let owner = storage::Shared::try_copy(part).expect("ACK fragment");
-            server
-                .ingress()
-                .borrow_scope(&owner, &budget, &mut consumed)
+            // SAFETY: this fragment owner is live and the original server keeps its budget.
+            let _ = unsafe { server.ingress().borrow_scope(&owner, &budget, &mut consumed) }
                 .expect("retained ACK fragments");
             assert_eq!(consumed, part.len());
         }
-        assert!(matches!(
-            server.ingress().poll_event(),
-            Some(Event::SettingsAck)
-        ));
-        assert!(server.ingress().poll_event().is_none());
+        let ready = Session::new(&mut server)
+            .try_next()
+            .expect("decode input")
+            .expect("pending result");
+        assert!(matches!(*ready.get(), Event::SettingsAck));
+        ready.discard();
+        assert!(server.next().is_none());
         let mut bad = wire[..9].to_vec();
         bad[2] = 6;
         bad.extend_from_slice(&[0; 6]);
         let owner = storage::Shared::try_copy(&bad).expect("invalid ACK owner");
         assert!(matches!(
-            server
-                .ingress()
-                .borrow_scope(&owner, &budget, &mut consumed),
+            // SAFETY: invalid bytes do not change the live owner or original budget binding.
+            unsafe { server.ingress().borrow_scope(&owner, &budget, &mut consumed) },
             Err(Error::ParseError(ParseError::SettingsSize {
                 actual: 6,
                 ack: Ack::Complete,

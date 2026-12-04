@@ -3,17 +3,16 @@
 
 use std::{
     io::{self, ErrorKind, Read as _, Write as _},
+    mem,
     net::{SocketAddr, TcpStream},
     task::Poll,
     time::Duration,
 };
 
-use dope::core::{
-    executor::{
-        self, session,
-        task::{self, PollFn},
-    },
-    io as native,
+use dope::core::dope_sys::io::reactor::event;
+use dope::core::executor::{
+    self, session,
+    task::PollFn,
 };
 use dope_test::fibers;
 use sark_ws::{frame, mask};
@@ -29,58 +28,58 @@ pub enum Read {
     Unmasked,
 }
 
-pub fn try_poll<'d, T>(
-    app: &mut session::App<
-        '_,
-        '_,
-        'd,
-        impl executor::raw::App<'d>,
-        impl native::Report,
-        impl executor::Startup,
-    >,
-    run: &mut impl FnMut() -> Result<T, Read>,
-) -> Result<T, Read> {
-    fibers::TEST
-        .try_run(
-            app,
-            PollFn::new(|cx| match run() {
-                Err(Read::Io(error))
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
-                {
-                    cx.wake();
-                    Poll::Pending
-                }
-                result => Poll::Ready(result),
-            }),
-        )
-        .map_err(Read::Drive)?
-}
-
-pub fn try_write<'d>(
-    app: &mut session::App<
-        '_,
-        '_,
-        'd,
-        impl executor::raw::App<'d>,
-        impl native::Report,
-        impl executor::Startup,
-    >,
-    mut socket: &TcpStream,
-    mut bytes: &[u8],
-) -> Result<(), Read> {
-    try_poll(app, &mut || {
-        while !bytes.is_empty() {
-            let written = socket.write(bytes).map_err(Read::Io)?;
-            if written == 0 {
-                return Err(Read::Io(ErrorKind::WriteZero.into()));
-            }
-            bytes = &bytes[written..];
-        }
-        Ok(())
-    })
-}
-
 pub trait Peer: Sized {
+    fn try_poll<'d, T>(
+        app: &mut session::App<
+            '_,
+            '_,
+            'd,
+            impl executor::raw::App<'d>,
+            impl event::Report<Event = crate::common::Reported>,
+            impl executor::Startup,
+        >,
+        run: &mut impl FnMut() -> Result<T, Read>,
+    ) -> Result<T, Read> {
+        fibers::TEST
+            .try_run(
+                app,
+                PollFn::new(|cx| match run() {
+                    Err(Read::Io(error))
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                    {
+                        cx.wake();
+                        Poll::Pending
+                    }
+                    result => Poll::Ready(result),
+                }),
+            )
+            .map_err(Read::Drive)?
+    }
+
+    fn try_write<'d>(
+        app: &mut session::App<
+            '_,
+            '_,
+            'd,
+            impl executor::raw::App<'d>,
+            impl event::Report<Event = crate::common::Reported>,
+            impl executor::Startup,
+        >,
+        mut socket: &TcpStream,
+        mut bytes: &[u8],
+    ) -> Result<(), Read> {
+        Self::try_poll(app, &mut || {
+            while !bytes.is_empty() {
+                let written = socket.write(bytes).map_err(Read::Io)?;
+                if written == 0 {
+                    return Err(Read::Io(ErrorKind::WriteZero.into()));
+                }
+                bytes = &bytes[written..];
+            }
+            Ok(())
+        })
+    }
+
     fn try_socket(bind: SocketAddr) -> io::Result<Self>;
     fn try_connect(bind: SocketAddr) -> Result<(Self, Vec<u8>), Read>;
     fn try_upgrade(&self, buf: &mut Vec<u8>) -> Result<Vec<u8>, Read>;
@@ -120,7 +119,7 @@ impl Peer for TcpStream {
         loop {
             if let Some(end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
                 let tail = buf.split_off(end + 4);
-                return Ok((std::mem::take(buf), tail));
+                return Ok((mem::take(buf), tail));
             }
             let read = sock.read(&mut tmp)?;
             if read == 0 {

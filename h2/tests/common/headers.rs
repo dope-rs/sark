@@ -6,8 +6,6 @@ use o3::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ServerRole,
-    conn::{Error, event::Event, machine::Connection},
     frame::{
         Block,
         layout::Headers,
@@ -23,10 +21,7 @@ use sark_http::{
     field,
     field::{
         base64,
-        metadata::{
-            map::record::Entry,
-            section::rules::{Policy, Push},
-        },
+        metadata::{map::record::Entry, section::rules::Push},
     },
     payload::response::headers,
 };
@@ -80,6 +75,8 @@ pub struct Counted<'a, S> {
 }
 
 impl<S: field::Source> field::Source for Counted<'_, S> {
+    const SECTION_SIZE: Option<usize> = Some(0);
+
     fn emit<'field, Out: field::Sink<'field>>(
         &'field self,
         fields: Out,
@@ -227,42 +224,6 @@ impl Frames {
         .map_err(Build::Encode)?;
         Shared::try_copy(&wire).map_err(Build::Owner)
     }
-}
-
-use sark_http::field::metadata::section::state::Selected;
-
-pub struct Response<'a, 'd, P: Policy> {
-    conn: &'a mut Connection<'d, ServerRole, P>,
-}
-
-impl<'a, 'd, P: Policy> Response<'a, 'd, P> {
-    pub fn new(conn: &'a mut Connection<'d, ServerRole, P>) -> Self {
-        Self { conn }
-    }
-
-    pub fn try_finish(self) -> Result<(), Consume<'d, Selected<P>, P::Block>> {
-        let conn = self.conn;
-        let id = match conn.ingress().poll_event() {
-            Some(Event::Head { stream_id: id, .. }) => id,
-            event => return Err(Consume::Event(event)),
-        };
-        conn.streams()
-            .headers()
-            .respond_key(
-                id,
-                [field::literal!(entry(b":status", b"204"))],
-                Boundary::End,
-            )
-            .map_err(Consume::Response)?;
-        conn.transfer().drain(usize::MAX);
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub enum Consume<'d, S, B> {
-    Event(Option<Event<'d, ServerRole, S, B>>),
-    Response(Error),
 }
 
 #[derive(Debug)]

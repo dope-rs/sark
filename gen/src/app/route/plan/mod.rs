@@ -14,6 +14,7 @@ pub(in crate::app) struct Plan {
 }
 
 pub(super) struct Route {
+    ordinal: usize,
     pub(super) method: route::Method,
     protocol: Option<Vec<u8>>,
     path: syn::LitStr,
@@ -53,17 +54,17 @@ impl Target {
             (Self::Path(left), Self::Path(right)) if left.len() == right.len() => (left, right),
             _ => return Relation::Disjoint,
         };
-        let mut left_specific = false;
-        let mut right_specific = false;
+        let mut narrower = false;
+        let mut wider = false;
         for segments in left.iter().zip(right) {
             match segments {
                 (Literal(a), Literal(b)) if a != b => return Relation::Disjoint,
-                (Literal(_), Param) => left_specific = true,
-                (Param, Literal(_)) => right_specific = true,
+                (Literal(_), Param) => narrower = true,
+                (Param, Literal(_)) => wider = true,
                 _ => {}
             }
         }
-        match (left_specific, right_specific) {
+        match (narrower, wider) {
             (false, false) => Relation::Same,
             (true, true) => Relation::Ambiguous,
             _ => Relation::Ordered,
@@ -73,17 +74,20 @@ impl Target {
 
 impl Plan {
     pub(in crate::app) fn new(entries: &[spec::Entry]) -> syn::Result<Self> {
-        let routes = entries
-            .iter()
-            .map(|entry| {
-                let raw = entry.path.value();
+        let primary = entries.iter().enumerate().map(|(i, entry)| (i, entry, &entry.paths.0));
+        let aliases = entries.iter().enumerate().flat_map(|(i, entry)| {
+            entry.paths.1.iter().map(move |path| (i, entry, path))
+        });
+        let routes = primary.chain(aliases)
+            .map(|(ordinal, entry, path)| {
+                let raw = path.value();
                 let (target, params) = if raw == "*" {
                     if !matches!(
                         entry.method,
                         route::Method::Options | route::Method::Connect
                     ) {
                         return Err(syn::Error::new_spanned(
-                            &entry.path,
+                            path,
                             "only OPTIONS or classic CONNECT may use the asterisk request target",
                         ));
                     }
@@ -91,17 +95,17 @@ impl Plan {
                 } else {
                     let Some(rest) = raw.strip_prefix('/') else {
                         return Err(syn::Error::new_spanned(
-                            &entry.path,
+                            path,
                             "an HTTP route path must start with `/`",
                         ));
                     };
                     if raw.as_bytes().contains(&b'?') || raw.as_bytes().contains(&b'#') {
                         return Err(syn::Error::new_spanned(
-                            &entry.path,
+                            path,
                             "a route pattern cannot contain a query or fragment",
                         ));
                     }
-                    let (segments, params) = route::Seg::parse(&entry.path, rest)?;
+                    let (segments, params) = route::Seg::parse(path, rest)?;
                     let params = params
                         .into_iter()
                         .map(|(name, depth)| Param { name, depth })
@@ -109,12 +113,13 @@ impl Plan {
                     (Target::Path(segments), params)
                 };
                 Ok(Route {
+                    ordinal,
                     method: entry.method,
                     protocol: entry
                         .protocol
                         .as_ref()
                         .map(|protocol| protocol.value().into_bytes()),
-                    path: entry.path.clone(),
+                    path: path.clone(),
                     target,
                     params,
                 })
@@ -155,13 +160,13 @@ impl Plan {
         use quote::quote;
         let ns_core = &paths.core;
         let state = spec.state.ty();
-        let environment = spec.state_generics.lifetime("env");
+        let env = spec.state_generics.lifetime("env");
         let checks = self
             .routes
             .iter()
-            .zip(spec.route_specs.iter())
-            .map(|(route, entry)| {
-                let schema = entry.schema(paths, state, &environment);
+            .map(|route| {
+                let entry = &spec.route_specs[route.ordinal];
+                let schema = entry.schema(paths, state, &env);
                 let names = route
                     .params
                     .iter()
@@ -197,7 +202,7 @@ impl Plan {
         let [v_rstate, v_tail] = generics.locals(["__route_state", "__tail"]);
         let [v_byte] = generics.locals(["__byte"]);
         let matched = |index: usize, captures: proc_macro2::TokenStream| {
-            let variant = variants[index];
+            let variant = variants[self.route(index).ordinal];
             quote! {
                 return ::core::option::Option::Some(#choice::#variant {
                     path_end: #v_pend,

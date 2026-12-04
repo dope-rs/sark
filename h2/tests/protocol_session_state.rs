@@ -65,9 +65,12 @@ fn reset_rejects_frames() {
         ("reset_headers_close", false),
     ] {
         let mut conn = Session::<ServerRole>::try_connect().expect(case);
-        conn.ingress().ingest(&request).expect(case);
+        let _ = conn.ingress().ingest(&request).expect(case);
         assert!(
-            conn.ingress().poll_event().is_some(),
+            Session::new(&mut conn)
+                .try_event()
+                .expect("decode input")
+                .is_some(),
             "{case}: request event"
         );
         let key = conn
@@ -91,7 +94,7 @@ fn reset_rejects_frames() {
         } else {
             Frame::new(1, &block).try_headers(Boundary::End, frame::Block::End)
         };
-        conn.ingress().ingest(&late.expect(case)).expect(case);
+        let _ = conn.ingress().ingest(&late.expect(case)).expect(case);
         assert_eq!(
             Wire::new(conn.output().0).try_reset().expect(case),
             Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed)),
@@ -118,9 +121,12 @@ fn closed_rejects_frames() {
         ("closed_headers_emit_reset", false),
     ] {
         let mut conn = Session::<ServerRole>::try_connect().expect(case);
-        conn.ingress().ingest(&request).expect(case);
+        let _ = conn.ingress().ingest(&request).expect(case);
         assert!(
-            conn.ingress().poll_event().is_some(),
+            Session::new(&mut conn)
+                .try_event()
+                .expect("decode input")
+                .is_some(),
             "{case}: request event"
         );
         conn.streams()
@@ -140,7 +146,8 @@ fn closed_rejects_frames() {
         if data {
             let window = conn.status().flow().recv_window().value();
             let late = Frame::new(1, b"x").try_data(Boundary::More).expect(case);
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(&late)
                 .expect("closed DATA keeps connection flow control");
             assert_eq!(
@@ -149,7 +156,8 @@ fn closed_rejects_frames() {
                 "{case}"
             );
         } else {
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(&request)
                 .expect("closed HEADERS keep HPACK state");
         }
@@ -158,7 +166,7 @@ fn closed_rejects_frames() {
             Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed)),
             "{case}"
         );
-        assert!(conn.ingress().poll_event().is_none(), "{case}");
+        assert!(conn.next().is_none(), "{case}");
     }
 }
 
@@ -166,7 +174,8 @@ fn closed_rejects_frames() {
 fn closed_reset_is_ignored() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_headers(Boundary::More, frame::Block::End)
@@ -174,10 +183,14 @@ fn closed_reset_is_ignored() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Control::new(1)
                 .try_reset(ErrorCode::Cancel)
@@ -185,7 +198,10 @@ fn closed_reset_is_ignored() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
     assert!(
@@ -197,14 +213,15 @@ fn closed_reset_is_ignored() {
     );
     conn.transfer().drain(usize::MAX);
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Control::new(1)
                 .try_reset(ErrorCode::Cancel)
                 .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
     assert!(conn.output().0.is_empty());
 }
 
@@ -219,9 +236,12 @@ fn remote_end_rejects() {
         ("remote_headers_reset", false),
     ] {
         let mut conn = Session::<ServerRole>::try_connect().expect(case);
-        conn.ingress().ingest(&request).expect(case);
+        let _ = conn.ingress().ingest(&request).expect(case);
         assert!(
-            conn.ingress().poll_event().is_some(),
+            Session::new(&mut conn)
+                .try_event()
+                .expect("decode input")
+                .is_some(),
             "{case}: request event"
         );
         assert!(
@@ -243,7 +263,7 @@ fn remote_end_rejects() {
                 .expect(case);
             Frame::new(1, &trailing).try_headers(Boundary::End, frame::Block::End)
         };
-        conn.ingress().ingest(&late.expect(case)).expect(case);
+        let _ = conn.ingress().ingest(&late.expect(case)).expect(case);
         assert_eq!(
             Wire::new(conn.output().0).try_reset().expect(case),
             Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed)),
@@ -256,6 +276,7 @@ fn remote_end_rejects() {
                 "{case}"
             );
         }
+        Session::new(&mut conn).try_drain().expect(case);
         assert!(
             !conn.status().streams().get(Id::FIRST_CLIENT).is_some(),
             "{case}"
@@ -297,7 +318,8 @@ fn caps_continuations() {
         .expect("protocol scenario precondition") as usize;
 
     let first = vec![0u8; cap - 1];
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &first)
                 .try_headers(Boundary::More, frame::Block::More)

@@ -20,7 +20,7 @@ impl Report {
         self.released
     }
 
-    pub(super) const fn merged(mut self, next: Self) -> Self {
+    pub(in crate::manifold) const fn merged(mut self, next: Self) -> Self {
         self.released |= next.released;
         self.flush = next.flush;
         self

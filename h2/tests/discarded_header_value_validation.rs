@@ -42,12 +42,13 @@ fn validates_dropped_value() {
                 .try_split(NonZero::new(chunk).expect("fragment"))
                 .expect("frames")
             {
-                conn.ingress()
+                let _ = conn
+                    .ingress()
                     .ingest(&wire)
                     .expect("discard malformed request");
             }
             assert!(!conn.status().streams().get(id).is_some());
-            assert!(conn.ingress().poll_event().is_none());
+            assert!(conn.next().is_none());
         }
     }
 }
@@ -66,11 +67,12 @@ fn validates_indexed_value() {
             .try_split(NonZero::new(block.len()).expect("block"))
             .expect("frame")
         {
-            conn.ingress()
+            let _ = conn
+                .ingress()
                 .ingest(&wire)
                 .expect("reject malformed retained value");
         }
         assert!(!conn.status().streams().get(id).is_some());
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
     }
 }

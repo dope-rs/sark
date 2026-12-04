@@ -1,5 +1,5 @@
-use sark_core::life::exchange;
 use o3::{alloc, buffer::segments};
+use sark_core::life::exchange;
 use sark_core::manifold::{Invoke, Route};
 use sark_core::route::Schema;
 use sark_http::payload::response::Body as _;
@@ -23,7 +23,7 @@ use dope::{
 };
 use dope_tls::{
     rustls::{self, ClientConnection, StreamOwned},
-    tls::{Tls, roles},
+    tls::Tls,
 };
 use o3::{base::marker::ThreadBound, buffer::resident::bound};
 use sark_h2::{
@@ -31,8 +31,8 @@ use sark_h2::{
     frame::{self, numbers::ErrorCode},
     hpack::encode::fields::Error::List,
     server::{
-        app::{self, Fault},
         app::Error::Connection,
+        app::{self, Fault},
         runtime,
         service::Request,
     },
@@ -271,18 +271,22 @@ impl<'d> app::Response<Id<'d, KeyTag<0>>> for Diagnostic<'_> {
     }
 }
 
-impl<'d> Fault<'d, Tls<roles::Server>, Infallible, KeyTag<0>, runtime::Build<alloc::Error>>
+impl<'d>
+    Fault<'d, Tls<rustls::ServerConnection>, Infallible, KeyTag<0>, runtime::Build<alloc::Error>>
     for Diagnostic<'_>
 {
-    fn open<'w>(&mut self, _: open::Error<'w, Tls<roles::Server>>)
+    fn open<'w>(&mut self, _: open::Error<'w, Tls<rustls::ServerConnection>>)
     where
         'd: 'w,
     {
         self.0.set(self.0.get().and(Err(Unexpected::Open)));
     }
 
-    fn wire<'w>(&mut self, _: Id<'d, KeyTag<0>>, _: terminal::Error<'w, Tls<roles::Server>>)
-    where
+    fn wire<'w>(
+        &mut self,
+        _: Id<'d, KeyTag<0>>,
+        _: terminal::Error<'w, Tls<rustls::ServerConnection>>,
+    ) where
         'd: 'w,
     {
         self.0.set(self.0.get().and(Err(Unexpected::Wire)));

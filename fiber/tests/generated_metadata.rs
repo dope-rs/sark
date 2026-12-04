@@ -27,16 +27,18 @@ fn resumes_partial_pipeline() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
             SkipDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
+                &mut reports,
             )
             .as_ref()
             .map_err(|error| error.cause())
             .expect("server execution");
+            reports.events().expect("retirement");
             Ok::<(), Infallible>(())
         },
         |addr| {
@@ -76,16 +78,18 @@ fn selects_requested_fields() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
             SelectiveDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
+                &mut reports,
             )
             .as_ref()
             .map_err(|error| error.cause())
             .expect("server execution");
+            reports.events().expect("retirement");
             Ok::<(), Infallible>(())
         },
         |addr| {
@@ -172,15 +176,20 @@ fn skip_shapes_headers() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-SkipDispatch::serve(
-    plan.with_bound(listener), context, (),
-    sark_fiber::Config::new(MAX_CONNECTIONS), &mut (),
-)
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("server execution");
-Ok::<(), Infallible>(())
-},
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            SkipDispatch::serve(
+                plan.with_bound(listener),
+                context,
+                (),
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+                &mut reports,
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("server execution");
+            reports.events().expect("retirement");
+            Ok::<(), Infallible>(())
+        },
         |bind| {
         let lean = String::from_utf8(bind.try_get("/lean").expect("lean response")).expect("utf8");
         assert!(lean.starts_with("HTTP/1.1 200 "), "lean status: {lean:?}");

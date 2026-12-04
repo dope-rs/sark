@@ -34,7 +34,7 @@ pub struct Projection<'a, O, C> {
 /// All H3 session roots have been destroyed and their release callbacks completed.
 /// This excludes request credit and payload aliases transferred to QUIC.
 #[must_use]
-pub(in crate::manifold) struct Closed(());
+pub struct Closed(());
 
 impl Closed {
     pub(in crate::manifold) fn apply(self, snapshot: audit::Snapshot) -> audit::Snapshot {
@@ -49,7 +49,7 @@ impl<'a, O, C> Projection<'a, O, C> {
 }
 
 impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
-    pub(in crate::manifold) fn close<P: rules::Policy, H: block::Initial>(
+    pub fn close<P: rules::Policy, H: block::Initial>(
         self,
         session: manifold::Session<'_, P, H>,
     ) -> Closed {
@@ -82,6 +82,16 @@ impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
         sink.apply(owner::Effect::new(id, charge, owner::Change::Handoff));
     }
 
+    pub(in crate::manifold) fn retired(self, id: Id, charge: hold::Charge, cause: cause::Staging) {
+        if O::ENABLED && !charge.is_empty() {
+            self.unstage(owner::Effect::new(
+                id,
+                charge,
+                owner::Change::StagingReleased(cause),
+            ));
+        }
+    }
+
     pub(in crate::manifold) fn discarded(self, charge: hold::Charge, id: Id, gone: admit::Cause) {
         if !O::ENABLED {
             return;
@@ -109,11 +119,12 @@ impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
     }
 }
 
-impl<C: Copy, O: life::Mode<C, Id>> release::Sink for Projection<'_, O, C>
+impl<C: Copy, O: life::Mode<C, Id>> release::Observer for Projection<'_, O, C>
 where
     O::Retention: release::Mode,
 {
     type Mode = O::Retention;
+    const ENABLED: bool = O::ENABLED;
 
     fn release(
         &mut self,
@@ -195,7 +206,7 @@ where
         code: frame::ErrorCode,
     ) {
         let code = errors::Code::from_u16(code.wire_code());
-        if let Err(error) = quic.try_reset(handle, code, &mut self) {
+        if let Err(error) = quic.sender().try_reset(handle, code, &mut self) {
             manifold::close_connection_scoped(quic, Reset::from(error).code(&mut self));
         }
     }
@@ -218,17 +229,19 @@ where
         code: frame::ErrorCode,
     ) -> Result<(), Reset> {
         let code = errors::Code::from_u16(code.wire_code());
-        let origin = quic.resident_origin();
+        let origin = quic.registry().origin();
         let id = target.stream_id();
         if let Some(key) = target.key() {
             let local = Local::new(id, key);
-            let owner = quic.resident_owner(origin).map_err(Reset::Foreign)?;
-            let bound = quic.bind_resident(owner, local).map_err(Reset::Stale)?;
-            quic.try_reset(bound, code, self).map_err(Reset::from)?;
+            let owner = resident::Owner::try_new(quic, origin).map_err(Reset::Foreign)?;
+            let bound = owner.bind(quic, local).map_err(Reset::Stale)?;
+            quic.sender()
+                .try_reset(bound, code, self)
+                .map_err(Reset::from)?;
             return Ok(());
         }
-        let id = quic.resolve_send(id).map_err(Reset::Stream)?;
-        quic.reset_with(id, code, self).map_err(Reset::Stream)?;
+        let id = quic.registry().resolve_send(id).map_err(Reset::Stream)?;
+        quic.sender().reset(id, code, self).map_err(Reset::Stream)?;
         Ok(())
     }
 }

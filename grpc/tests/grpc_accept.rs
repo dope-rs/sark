@@ -119,12 +119,13 @@ fn accept_capacity() {
             let mut refused = false;
             while !refused {
                 peer.try_read().expect("capacity response");
-                while let Some(item) = peer.client.ingress().poll_event() {
-                    if let Event::StreamReset { stream_id: id, error, .. } = item {
+                while let Some(item) = peer.client.next() {
+                    if let Event::StreamReset { stream_id: id, error, .. } = item.get() {
                         assert_eq!(id.id(), second);
-                        assert_eq!(error, ErrorCode::RefusedStream);
+                        assert_eq!(*error, ErrorCode::RefusedStream);
                         refused = true;
                     }
+                    item.discard();
                 }
                 peer.try_flush().expect("control output");
             }
@@ -141,23 +142,29 @@ fn accept_capacity() {
             let mut wire = Vec::new();
             let status = 'complete: loop {
                 peer.try_read().expect("accepted call response");
-                while let Some(item) = peer.client.ingress().poll_event() {
-                    let fields = match item {
-                        Event::Data { stream_id: id, data, .. } if id.id() == first => {
-                            for bytes in data.chunks() { wire.extend_from_slice(bytes); }
-                            continue;
-                        }
-                        Event::Head { stream_id: id, head, boundary: Boundary::End }
-                            if id.id() == first => head.into_parts().0,
-                        Event::Trailers { stream_id: id, head, boundary: Boundary::End }
-                            if id.id() == first => head.into_parts().0,
-                        Event::StreamReset { stream_id: id, error, .. } => {
-                            assert_ne!(id.id(), first, "accepted call reset: {error:?}");
-                            continue;
-                        }
-                        _ => continue,
+                while let Some(item) = peer.client.next() {
+                    let status = 'event: {
+                        let fields = match item.get() {
+                            Event::Data { stream_id: id, data, .. } if id.id() == first => {
+                                for bytes in data.chunks() { wire.extend_from_slice(bytes); }
+                                break 'event None;
+                            }
+                            Event::Head { stream_id: id, head, boundary: Boundary::End }
+                                if id.id() == first => head.fields(),
+                            Event::Trailers { stream_id: id, head, boundary: Boundary::End }
+                                if id.id() == first => head.fields(),
+                            Event::StreamReset { stream_id: id, error, .. } => {
+                                assert_ne!(id.id(), first, "accepted call reset: {error:?}");
+                                break 'event None;
+                            }
+                            _ => break 'event None,
+                        };
+                        Some(Status::from_fields(fields).expect("status"))
                     };
-                    break 'complete Status::from_fields(&fields).expect("status");
+                    item.discard();
+                    if let Some(status) = status {
+                        break 'complete status;
+                    }
                 }
                 peer.try_flush().expect("response credit");
             };

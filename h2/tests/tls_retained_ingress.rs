@@ -4,7 +4,7 @@ use o3::buffer::resident::bound;
 
 use std::{cell::Cell, io::Read, net::Ipv4Addr, ops::ControlFlow, sync::Arc};
 
-use common::{body::Peer as _, tls};
+use common::{body::Peer as _, protocol, tls};
 use dope::core::BranchError;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
@@ -23,12 +23,8 @@ use dope::net::tcp;
 use dope::runtime::random::HashState;
 use dope_test::{harness::server::Pair, reclaim::Reports};
 use dope_tls::{
-    config::raw::Identity,
-    tls::{
-        Tls,
-        endpoint::{self, layout::Staged},
-        roles,
-    },
+    config::keys::Identity,
+    tls::endpoint::{self, layout::Staged},
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
@@ -108,7 +104,7 @@ fn retains_across_records() {
                                     .map_err(lending::Error::Build)?;
                                 let (install, protocol) = plan.into_install(wire);
                                 let app =
-                                    app::App::<KeyTag<0>, _, Tls<roles::Server>, _>::try_sync(
+                                    app::App::try_sync(
                                         service::Route::<_, bound::Unbounded>::new(handler),
                                         protocol,
                                         fault,
@@ -200,11 +196,11 @@ fn retains_across_records() {
                     while !acked {
                         let read = wire.read(&mut input).expect("TLS control response");
                         assert_ne!(read, 0, "TLS control response ended");
-                        client
+                        let _ = client
                             .ingress()
                             .ingest(&input[..read])
                             .expect("H2 control response");
-                        while let Some(event) = client.ingress().poll_event() {
+                        while let Some(event) = protocol::Session::new(&mut client).try_event().expect("decode input") {
                             match event {
                                 Event::Ping {
                                     ack: Ack::Complete,
@@ -213,7 +209,7 @@ fn retains_across_records() {
                                     assert_eq!(opaque, tls::PING);
                                     acked = true;
                                 }
-                                event => assert!(
+                                ref event => assert!(
                                     matches!(
                                         event,
                                         Event::PrefaceComplete
@@ -245,15 +241,15 @@ fn retains_across_records() {
                     while !ended {
                         let read = wire.read(&mut input).expect("TLS response");
                         assert_ne!(read, 0, "TLS response ended");
-                        client
+                        let _ = client
                             .ingress()
                             .ingest(&input[..read])
                             .expect("H2 response");
-                        while let Some(event) = client.ingress().poll_event() {
+                        while let Some(event) = protocol::Session::new(&mut client).try_event().expect("decode input") {
                             match event {
                                 Event::Head {
                                     stream_id: id,
-                                    head,
+                                    ref head,
                                     boundary,
                                     ..
                                 } => {
@@ -268,7 +264,7 @@ fn retains_across_records() {
                                 }
                                 Event::Data {
                                     stream_id: id,
-                                    data,
+                                    ref data,
                                     boundary,
                                 } => {
                                     assert_eq!(id, stream);
@@ -287,7 +283,7 @@ fn retains_across_records() {
                                     assert_eq!(error, ErrorCode::EnhanceYourCalm);
                                     ended = true;
                                 }
-                                event => assert!(
+                                ref event => assert!(
                                     matches!(
                                         event,
                                         Event::PrefaceComplete

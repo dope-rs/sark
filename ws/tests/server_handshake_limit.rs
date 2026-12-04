@@ -1,3 +1,5 @@
+use dope::core::dope_sys::io::reactor::event::Reclaimed;
+use dope_test::reclaim::Events;
 use common::server::Plan;
 use std::{
     cell::Cell,
@@ -15,7 +17,7 @@ use dope::{
         driver::route::KeyTag,
         io::socket::{Listener, option},
     },
-    manifold::{network::listener::handler, timing::Throughput},
+    manifold::{network::listener::handler, timing::{Policy as _, Throughput}},
 };
 use dope_test::{
     alloc::Tracker,
@@ -70,16 +72,18 @@ fn absolute_open_deadline() {
                 )
                 .expect("listener plan");
                 plan.timing = handler::Timing::Timeout(Duration::from_millis(250));
+                let mut reports = Events::default();
                 plan.run(
                     app,
                     bound,
                     context,
                     |app, wait| {
-                        app.drive_until(wait).expect("server drive");
+                        assert!(app.drive_until(wait).expect("server drive").is_continue());
                     },
-                    &mut (),
+                    &mut reports,
                     |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
                 );
+                assert!(reports.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)), "{:?}", reports.0);
                 assert_eq!(failures.get(), 3);
                 assert_eq!(calls.get(), 1);
                 Ok(())
@@ -205,6 +209,7 @@ fn bounds_open_retention() {
                 option::Buffer::try_from(256 * 1024_usize).expect("buffer"),
             )
             .expect("listener plan");
+            let mut reports = Events::default();
             plan.run(
                 app,
                 bound,
@@ -215,15 +220,15 @@ fn bounds_open_retention() {
                     held.write_all(OPENING).expect("held opening");
                     held.set_nonblocking(true).expect("nonblocking peer");
                     let mut head = Vec::new();
-                    let mut response = peer::try_poll(app, &mut || held.try_upgrade(&mut head))
+                    let mut response = TcpStream::try_poll(app, &mut || held.try_upgrade(&mut head))
                         .expect("held upgrade");
                     let mut socket = TcpStream::try_socket(bind).expect("opening connection");
                     socket.set_nonblocking(true).expect("nonblocking opening");
                     Backend::set(held.as_fd(), Kind::RecvBuffer, &Value::new(256 * 1024))
                         .expect("bounded receive window");
-                    peer::try_write(app, &held, &start).expect("start held response");
+                    TcpStream::try_write(app, &held, &start).expect("start held response");
                     let mut prefix = (&held).take(10);
-                    peer::try_poll(app, &mut || {
+                    TcpStream::try_poll(app, &mut || {
                         prefix.read_to_end(&mut response).map_err(peer::Read::Io)
                     })
                     .expect("held frame header");
@@ -237,12 +242,12 @@ fn bounds_open_retention() {
                                 .expect("coalesced large frame"),
                         );
                     }
-                    peer::try_write(app, &socket, &request[..length - split])
+                    TcpStream::try_write(app, &socket, &request[..length - split])
                         .expect("incomplete opening prefix");
                     fibers::TEST
                         .try_wait(app, &seen.handle(), 1)
                         .expect("prefix consumed before delimiter suffix");
-                    peer::try_write(app, &socket, &request[length - split..])
+                    TcpStream::try_write(app, &socket, &request[length - split..])
                         .expect("delimiter suffix and coalesced frame");
                     let end = socket.shutdown(Shutdown::Write);
                     if accepted {
@@ -252,7 +257,7 @@ fn bounds_open_retention() {
                             .expect("input settled while output remains blocked");
                     } else {
                         assert_eq!(
-                            peer::try_poll(app, &mut || {
+                            TcpStream::try_poll(app, &mut || {
                                 socket.read(&mut [0; 1]).map_err(peer::Read::Io)
                             })
                             .expect("early rejection EOF"),
@@ -261,24 +266,24 @@ fn bounds_open_retention() {
                     }
 
                     assert_eq!(
-                        peer::try_poll(app, &mut || held.try_next(&mut response))
+                        TcpStream::try_poll(app, &mut || held.try_next(&mut response))
                             .expect("held response"),
                         (0x2, vec![0xa7; 4 * 1024 * 1024])
                     );
                     if accepted {
-                        let (head, mut tail) = peer::try_poll(app, &mut || {
+                        let (head, mut tail) = TcpStream::try_poll(app, &mut || {
                             socket.try_head(&mut head).map_err(peer::Read::Io)
                         })
                         .expect("bounded upgrade");
                         assert!(head.starts_with(b"HTTP/1.1 101"));
                         assert_eq!(
-                            peer::try_poll(app, &mut || socket.try_next(&mut tail))
+                            TcpStream::try_poll(app, &mut || socket.try_next(&mut tail))
                                 .expect("coalesced frame response"),
                             (0x2, vec![0xa7; 4 * 1024 * 1024])
                         );
                         assert!(tail.is_empty());
                         assert_eq!(
-                            peer::try_poll(app, &mut || {
+                            TcpStream::try_poll(app, &mut || {
                                 socket.read(&mut [0; 1]).map_err(peer::Read::Io)
                             })
                             .expect("server EOF"),
@@ -286,9 +291,10 @@ fn bounds_open_retention() {
                         );
                     }
                 },
-                &mut (),
+                &mut reports,
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
+            assert!(reports.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)), "{:?}", reports.0);
             assert_eq!(calls.get(), 1 + usize::from(accepted));
             assert_eq!(rejected.get(), !accepted);
         })

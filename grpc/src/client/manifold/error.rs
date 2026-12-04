@@ -2,9 +2,9 @@ use std::mem;
 
 use dope::core::Errno;
 use dope::core::driver::schedule::ready::wake::{fanout, table};
+use dope::manifold::client::conn::open;
 use dope::manifold::client::{close, conn};
 use dope::manifold::network::conn::egress::reserve::exact;
-use dope::manifold::client::open;
 use o3::{
     buffer::{hold, write::consume::scope},
     depot::queue::resident,
@@ -20,7 +20,7 @@ pub enum Error {
     NotConnected,
     Exhausted(open::Exhaustion),
     StaleCapability,
-    Change(fanout::Error),
+    Change(fanout::storage::Reject),
     Completion(table::Error),
     Sender(resident::Reject),
     Disconnected(close::Reason),

@@ -35,7 +35,8 @@ fn reset_removes_stream() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_headers(Boundary::More, frame::Block::End)
@@ -43,7 +44,10 @@ fn reset_removes_stream() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
     assert!(
@@ -53,16 +57,17 @@ fn reset_removes_stream() {
             .is_some()
     );
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Control::new(1)
                 .try_reset(ErrorCode::Cancel)
                 .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    let ev = conn
-        .ingress()
-        .poll_event()
+    let ev = Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
         .expect("scenario emits the expected event");
     let (id, error) = match ev {
         Event::StreamReset {
@@ -131,7 +136,8 @@ fn response_emits_headers() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &block)
                 .try_headers(Boundary::End, frame::Block::End)
@@ -139,7 +145,10 @@ fn response_emits_headers() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
     conn.transfer().drain(usize::MAX);
@@ -169,7 +178,8 @@ fn response_emits_headers() {
 fn trailers_emit_final() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
 
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(
                 1,
@@ -179,7 +189,7 @@ fn trailers_emit_final() {
             .expect("protocol fixture"),
         )
         .expect("protocol scenario precondition");
-    let event = conn.ingress().poll_event();
+    let event = Session::new(&mut conn).try_event().expect("decode input");
     assert!(event.is_some(), "scenario emits the expected event");
     let Some(Event::Head { stream_id: key, .. }) = event else {
         panic!("expected request headers");
@@ -325,7 +335,8 @@ fn rejects_bad_trailers() {
 #[test]
 fn rejects_bad_response() {
     let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(
                 1,
@@ -336,7 +347,10 @@ fn rejects_bad_response() {
         )
         .expect("protocol scenario precondition");
     assert!(
-        conn.ingress().poll_event().is_some(),
+        Session::new(&mut conn)
+            .try_event()
+            .expect("decode input")
+            .is_some(),
         "scenario emits the expected event"
     );
     conn.streams()

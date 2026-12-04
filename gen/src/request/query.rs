@@ -1,4 +1,42 @@
-use crate::{macros::tokens::local, request::values::FieldPlan, runtime::paths::Paths};
+use crate::{
+    macros::tokens::local,
+    request::values::{FieldPlan, emit_query},
+    runtime::paths::Paths,
+};
+
+fn pattern(name: &[u8]) -> Option<proc_macro2::TokenStream> {
+    if name.iter().any(|byte| matches!(byte, b'=' | b'&')) {
+        return None;
+    }
+    Some(quote::quote! { [#(#name,)*] | [#(#name,)* b'=', ..] })
+}
+
+pub(super) fn unordered(
+    paths: &Paths,
+    plan: &FieldPlan,
+    identity: &proc_macro2::Ident,
+) -> proc_macro2::TokenStream {
+    let [entry, headers] = ["entry", "headers"].map(local);
+    let arms = plan.entries().iter().filter_map(|field| {
+        let pattern = pattern(&field.bytes)?;
+        let start = field.bytes.len() + 1;
+        let slot = quote::format_ident!("Query{}", field.slot);
+        let parsed = emit_query(paths, field.kind, quote::quote!(#identity::#slot));
+        let ident = &field.ident;
+        Some(quote::quote! { #pattern => {
+            if #headers.#ident.is_none() {
+                let #entry = #entry.skip(#start);
+                #headers.#ident = #parsed;
+            }
+        } })
+    });
+    quote::quote! {
+        match #entry.as_bytes() {
+            #(#arms,)*
+            _ => {}
+        }
+    }
+}
 
 pub(in crate::request) fn try_ordered(
     paths: &Paths,
@@ -20,20 +58,24 @@ pub(in crate::request) fn try_ordered(
         .iter()
         .zip((0u8..u8::MAX).zip(1u8..=u8::MAX))
         .map(|(field, (state, next))| {
-            use crate::request::{header::bytes, values::emit_query};
             let ident = &field.ident;
-            let name = bytes::Case::Exact.emit(&local("name"), &field.bytes);
             let slot = quote::format_ident!("Query{state}");
             let assign = emit_query(paths, field.kind, quote::quote!(#identity::#slot));
-            quote::quote! {
-                #state => {
-                    if #name {
+            let matched = pattern(&field.bytes).map(|pattern| {
+                let start = field.bytes.len() + 1;
+                quote::quote! {
+                    if ::core::matches!(#v_entry.as_bytes(), #pattern) {
+                        let #v_entry = #v_entry.skip(#start);
                         #v_heads.#ident = #assign;
                         #v_heads.#query = #next;
                         break;
                     }
+                }
+            });
+            quote::quote! {
+                #state => {
+                    #matched
                     #v_heads.#query = #next;
-                    continue;
                 }
             }
         })
@@ -44,7 +86,7 @@ pub(in crate::request) fn try_ordered(
             match #v_heads.#query {
                 #( #states, )*
                 #v_state => {
-                    let #v_range = #v_entry.name_range();
+                    let #v_range = #v_entry.split().0.range();
                     return ::core::result::Result::Err(#ns_core::route::Error::QueryExhausted {
                         state: #v_state,
                         fields: #count,

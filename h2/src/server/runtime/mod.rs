@@ -5,7 +5,7 @@ use o3::depot::heap;
 
 #[doc(hidden)]
 pub mod app;
-pub(in crate::server) mod input;
+pub mod input;
 
 pub mod output;
 mod plan;

@@ -5,7 +5,10 @@ use common::conn::{
     native::{CODE, Native, Receiver},
 };
 use dope::core::{
-    driver::settings::{self, claim::Needs},
+    driver::{
+        route::Id,
+        settings::{self, claim::Needs},
+    },
     executor::{
         Build,
         drive::{self, clock},
@@ -14,7 +17,7 @@ use dope::core::{
     io::datagram::payload::Len,
 };
 use dope_quic::{
-    config,
+    config::keys::Identity,
     conn::{life::tls::clients::Authority, stream::resident},
     proto::cid,
     runtime::{
@@ -23,7 +26,7 @@ use dope_quic::{
     },
     wire::stream::Direction,
 };
-use dope_test::harness::scenario::TIMEOUT;
+use dope_test::{harness::scenario::TIMEOUT, reclaim::Reports};
 use sark_h3::{
     conn::{
         event::{Event, Origin},
@@ -36,12 +39,12 @@ use std::net::SocketAddr;
 
 #[test]
 fn preserves_first_terminal() {
-    let identity = config::raw::Identity::from_seed(&[0x71; 32]).expect("identity");
+    let identity = Identity::from_seed(&[0x71; 32]).expect("identity");
     let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-    let auth = Authority::try_new(
-        config::raw::Identity::client(identity.public_key()).expect("client TLS"),
-        bind.ip().into(),
-    )
+    let auth = Authority::try_new((
+        Identity::client(identity.public_key()).expect("client TLS"),
+        bind.ip(),
+    ))
     .expect("client authority");
     let config = Config {
         max_conns: 1,
@@ -70,11 +73,12 @@ fn preserves_first_terminal() {
             Len::try_from(2048).expect("packet size"),
         )))
         .expect("driver config");
+    let mut reports = Reports::new(config, [Id::fixed::<1>(), Id::fixed::<2>()]);
     ().run(
         config,
         (),
         (),
-        &mut (),
+        &mut reports,
         |_, _, core| {
             let (server, client) = {
                 let driver = core.driver();
@@ -128,20 +132,23 @@ fn preserves_first_terminal() {
                         let server = ends.server.sole().expect("native server");
                         match phase {
                             0 => {
-                                ends.client.select(now, client).expect("client scope").run(
-                                    |_, mut quic| {
-                                        let handle =
-                                            quic.open_handle(Direction::Uni).expect("peer uni");
-                                        original = Some(handle.local());
-                                        assert!(matches!(
-                                            quic.try_release(handle),
-                                            Ok(resident::Release::Vacant)
-                                        ));
-                                        let send =
-                                            quic.resolve_send(handle.id()).expect("peer send");
-                                        quic.send(send, &[0x21]).expect("first STREAM");
-                                    },
-                                );
+                                ends.client.connections(now).run(client, |link| {
+                                    let (_, mut quic) = link.expect("client scope");
+                                    let handle = quic
+                                        .sender()
+                                        .open_handle(Direction::Uni)
+                                        .expect("peer uni");
+                                    original = Some(handle.local());
+                                    assert!(matches!(
+                                        handle.try_release(&mut quic),
+                                        Ok(resident::Release::Vacant)
+                                    ));
+                                    let send = quic
+                                        .registry()
+                                        .resolve_send(handle.id())
+                                        .expect("peer send");
+                                    quic.sender().send(send, &[0x21]).expect("first STREAM");
+                                });
                                 phase = 1;
                             }
                             1 => {
@@ -149,20 +156,20 @@ fn preserves_first_terminal() {
                                     break 'step Ok(());
                                 };
                                 let key = key.expect("native Readable generation");
-                                ends.server
-                                    .select(now, server)
-                                    .expect("server pre-admission stop")
-                                    .run(|_, mut quic| {
-                                        let handle = quic
-                                            .resident_handle_key(key)
-                                            .expect("first STREAM resident");
-                                        assert!(matches!(
-                                            quic.try_release(handle),
-                                            Ok(resident::Release::Vacant)
-                                        ));
-                                        let recv = quic.resolve_recv(id).expect("peer receiver");
-                                        quic.stop(recv, CODE).expect("peer STOP_SENDING");
-                                    });
+                                ends.server.connections(now).run(server, |link| {
+                                    let (_, mut quic) = link.expect("server pre-admission stop");
+                                    let handle = quic
+                                        .registry()
+                                        .handle_key(key)
+                                        .expect("first STREAM resident");
+                                    assert!(matches!(
+                                        handle.try_release(&mut quic),
+                                        Ok(resident::Release::Vacant)
+                                    ));
+                                    let recv =
+                                        quic.registry().resolve_recv(id).expect("peer receiver");
+                                    quic.sender().stop(recv, CODE).expect("peer STOP_SENDING");
+                                });
                                 phase = 2;
                             }
                             2 => {
@@ -177,17 +184,13 @@ fn preserves_first_terminal() {
                             }
                             3 => {
                                 let original = original.expect("original local uni");
-                                let pending = ends
-                                    .client
-                                    .select(now, client)
-                                    .expect("client ACK scope")
-                                    .run(|_, quic| {
-                                        assert!(quic.view().is_ready());
-                                        let send = quic
-                                            .resolve_send(original.id())
-                                            .expect("stopped sender");
-                                        quic.stopped(send)
-                                    });
+                                let pending = ends.client.connections(now).run(client, |link| {
+                                    let (_, quic) = link.expect("client ACK scope");
+                                    assert!(quic.view().output().lifecycle.state.is_ready());
+                                    quic.view()
+                                        .try_stopped(original.id())
+                                        .expect("stopped sender")
+                                });
                                 if let Some(code) = pending {
                                     assert_eq!(code, CODE);
                                     break 'step Ok(());
@@ -198,62 +201,58 @@ fn preserves_first_terminal() {
                                 assert_eq!(Some((id, key)), ends.server.handler().first);
                                 assert_eq!(code, CODE);
                                 let key = key.expect("native Reset generation");
-                                ends.server
-                                    .select(now, server)
-                                    .expect("server consume scope")
-                                    .run(|h3, mut quic| {
-                                        assert!(quic.view().is_ready());
-                                        assert!(quic.resident_handle_key(key).is_some());
-                                        let event = h3
-                                            .ingress()
-                                            .consume(&mut quic, |event| {
-                                                matches!(
-                                                    event,
-                                                    Event::Reset {
-                                                        stream_id: seen,
-                                                        error_code: code,
-                                                        origin: Origin::Transport,
-                                                        ..
-                                                    } if *seen == id && *code == CODE
-                                                )
-                                            })
-                                            .expect("later-scope reset");
-                                        assert!(matches!(event, Step::Item(true)));
-                                        assert!(matches!(
-                                            h3.ingress()
-                                                .consume(&mut quic, Event::completion)
-                                                .expect("empty after reset"),
-                                            Step::Idle
-                                        ));
-                                        assert!(quic.resident_handle_key(key).is_none());
-                                    });
-                                ends.client
-                                    .select(now, client)
-                                    .expect("client consume scope")
-                                    .run(|h3, mut quic| {
-                                        assert!(quic.resident_handle_key(original.key()).is_some());
-                                        let event = h3
-                                            .ingress()
-                                            .consume(&mut quic, |event| {
-                                                matches!(
-                                                    event,
-                                                    Event::Stopped {
-                                                        stream_id: seen,
-                                                        error_code: code,
-                                                        origin: Origin::Transport
-                                                    } if *seen == original.id() && *code == CODE
-                                                )
-                                            })
-                                            .expect("later-scope stopped");
-                                        assert!(matches!(event, Step::Item(true)));
-                                        assert!(matches!(
-                                            h3.ingress()
-                                                .consume(&mut quic, Event::completion)
-                                                .expect("empty after stopped"),
-                                            Step::Idle
-                                        ));
-                                        assert!(quic.resident_handle_key(original.key()).is_none());
-                                    });
+                                ends.server.connections(now).run(server, |link| {
+                                    let (h3, mut quic) = link.expect("server consume scope");
+                                    assert!(quic.view().output().lifecycle.state.is_ready());
+                                    assert!(quic.registry().handle_key(key).is_some());
+                                    let event = h3
+                                        .ingress()
+                                        .consume(&mut quic, |event| {
+                                            matches!(
+                                                event,
+                                                Event::Reset {
+                                                    stream_id: seen,
+                                                    error_code: code,
+                                                    origin: Origin::Transport,
+                                                    ..
+                                                } if *seen == id && *code == CODE
+                                            )
+                                        })
+                                        .expect("later-scope reset");
+                                    assert!(matches!(event, Step::Item(true)));
+                                    assert!(matches!(
+                                        h3.ingress()
+                                            .consume(&mut quic, Event::completion)
+                                            .expect("empty after reset"),
+                                        Step::Idle
+                                    ));
+                                    assert!(quic.registry().handle_key(key).is_none());
+                                });
+                                ends.client.connections(now).run(client, |link| {
+                                    let (h3, mut quic) = link.expect("client consume scope");
+                                    assert!(quic.registry().handle_key(original.key()).is_some());
+                                    let event = h3
+                                        .ingress()
+                                        .consume(&mut quic, |event| {
+                                            matches!(
+                                                event,
+                                                Event::Stopped {
+                                                    stream_id: seen,
+                                                    error_code: code,
+                                                    origin: Origin::Transport
+                                                } if *seen == original.id() && *code == CODE
+                                            )
+                                        })
+                                        .expect("later-scope stopped");
+                                    assert!(matches!(event, Step::Item(true)));
+                                    assert!(matches!(
+                                        h3.ingress()
+                                            .consume(&mut quic, Event::completion)
+                                            .expect("empty after stopped"),
+                                        Step::Idle
+                                    ));
+                                    assert!(quic.registry().handle_key(original.key()).is_none());
+                                });
                                 assert_eq!(ends.server.handler().terminals, 1);
                                 assert_eq!(ends.client.handler().terminals, 1);
                                 phase = 4;
@@ -275,4 +274,5 @@ fn preserves_first_terminal() {
         },
         |native| native.expect("driver retirement"),
     );
+    reports.closed().expect("native close ownership");
 }

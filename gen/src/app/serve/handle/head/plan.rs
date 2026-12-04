@@ -1,25 +1,135 @@
 use crate::{
-    app::{route, serve::duplex, spec},
+    app::{route, serve::{self, duplex, handle::{dispatch, head::{Head, Names, target}}}, spec},
     runtime::paths::Paths,
 };
 
-pub(super) struct Plan<'a> {
-    pub(super) spec: &'a spec::Spec,
-    pub(super) variants: &'a [proc_macro2::TokenStream],
-    pub(super) names: &'a super::Names,
-    pub(super) matcher: &'a proc_macro2::TokenStream,
-    pub(super) connect: duplex::Connect,
-    pub(super) arms: &'a [proc_macro2::TokenStream],
-    pub(super) method: &'a proc_macro2::TokenStream,
-    pub(super) requests: &'a [syn::Ident],
-    pub(super) declaration: Option<&'a proc_macro2::TokenStream>,
-    pub(super) arguments: Option<&'a proc_macro2::TokenStream>,
-    pub(super) bounds: &'a proc_macro2::TokenStream,
-}
+pub(in crate::app::serve::handle) fn build<M>(
+    paths: &Paths,
+    spec: &spec::Spec,
+    methods: &dispatch::Methods,
+    entries: &[serve::RouteSpec<'_, M>],
+    connect: duplex::Connect,
+) -> Head {
+    let symbols = &spec.state_generics;
+    let [n_name, n_slot] = symbols.locals(["__name", "__slot"]);
+    use quote::{format_ident, quote};
 
-impl Plan<'_> {
-    pub(super) fn build(&self, paths: &Paths) -> proc_macro2::TokenStream {
-        let symbols = &self.spec.state_generics;
+    let ns_core = &paths.core;
+    let ns_http = &paths.http;
+    let vis = &spec.vis;
+    let prepared = format_ident!("{}Head", spec.name);
+    let policy = format_ident!("{}Policy", spec.name);
+    let choice = format_ident!("{}HeadRoute", spec.name);
+    let select = format_ident!("{}HeadSelection", spec.name);
+    let cause_id = format_ident!("{}HeadCause", spec.name);
+    let env = symbols.lifetime("env");
+    let requests: Vec<_> = entries
+        .iter()
+        .map(|item| item.entry.schema(paths, spec.state.ty(), &env))
+        .collect();
+    let params: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, _)| symbols.ident(&format!("__HeadRequest{index}")))
+        .collect();
+    let decls = (!params.is_empty()).then(|| quote!(<#(
+        #params: #ns_core::route::Schema<Head: #ns_core::request::Read<#params>>,
+    )*>));
+    let args = (!params.is_empty()).then(|| quote!(<#( #params, )*>));
+    let path = format_ident!("{}HeadPath", spec.name);
+    let (path_ty, choose, project) = target::plan(paths, entries, &params, &choice, &path);
+    let policy_t = match requests.is_empty() {
+        true => quote!(#policy),
+        false => quote!(#policy<#( #requests, )*>),
+    };
+    let mut bounds = proc_macro2::TokenStream::new();
+    let defs: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let variant = &item.prepared;
+            let param = &params[index];
+            let captures = spec.route_plan.capture_type(paths, index);
+            if spec.route_plan.has_params(index) {
+                bounds.extend(quote! {
+                    <#param as #ns_core::route::Schema>::RawParams:
+                        #ns_core::route::Params<Captures = #captures>,
+                });
+            } else {
+                bounds.extend(quote!(#param: #ns_core::route::Schema<RawParams = ()>,));
+            }
+            quote! {
+                #variant {
+                    path_end: ::core::primitive::usize,
+                    captures: <<#param as #ns_core::route::Schema>::RawParams
+                        as #ns_core::route::RawParams>::Captures,
+                },
+            }
+        })
+        .collect();
+    let mut causes_t = Vec::new();
+    let mut causes_a = Vec::new();
+    let causes: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let variant = &item.prepared;
+            let request = &requests[index];
+            item.entry.request.any().then(|| {
+                let param = symbols.ident(&format!("__Cause{index}"));
+                causes_a.push(quote!(<#request as #ns_http::request::Fields>::Error));
+                causes_t.push(param.clone());
+                quote!(#variant(#param),)
+            })
+        })
+        .collect();
+    let cause = if causes.is_empty() {
+        quote!(::core::convert::Infallible)
+    } else {
+        quote!(#cause_id<#( #causes_a, )*>)
+    };
+    let cause_ty = (!causes.is_empty()).then(|| {
+        quote! {
+            #[doc(hidden)]
+            #[derive(::core::fmt::Debug)]
+            #vis enum #cause_id<#( #causes_t, )*> {
+                #( #causes )*
+            }
+        }
+    });
+    let variants: Vec<_> = entries.iter().map(|item| &item.prepared).collect();
+    let heads = spec.route_plan.compile(paths, symbols, &choice, &variants);
+    let dispo: Vec<proc_macro2::TokenStream> = entries
+        .iter()
+        .zip(&params)
+        .map(|(item, request)| {
+            let variant = &item.prepared;
+            quote! {
+                #path::#variant(_) => {
+                    let ::core::option::Option::Some(#n_slot) =
+                        <#request as #ns_http::request::Fields>::span(#n_name)
+                    else {
+                        return #ns_http::field::metadata::section::rules::Disposition::Discard;
+                    };
+                    let #n_slot =
+                        <<#request as #ns_http::request::Fields>::Header
+                            as #ns_http::request::Slot>::into_tag(#n_slot);
+                    #ns_http::field::metadata::section::rules::Disposition::Tagged(
+                        #ns_http::field::metadata::section::storage::Tag::user(#n_slot),
+                    )
+                }
+            }
+        })
+        .collect();
+    let names = Names {
+        prepared_ident: prepared,
+        head_plan_ident: policy,
+        head_plan: policy_t,
+        head_route_ident: choice,
+        head_selection_ident: select,
+        cause,
+    };
+    let built = {
         let [n_field, n_input] = symbols.locals(["__field", "__input"]);
         let [n_known, n_method] = symbols.locals(["__known", "__method"]);
         let [n_mbytes] = symbols.locals(["__method_bytes"]);
@@ -30,28 +140,22 @@ impl Plan<'_> {
         let [n_value, v_this] = symbols.locals(["__value", "this"]);
         use quote::quote;
 
-        let ns_core = &paths.core;
-        let ns_http = &paths.http;
-        let vis = &self.spec.vis;
-        let requests = self.requests;
-        let declaration = self.declaration;
-        let arguments = self.arguments;
-        let bounds = self.bounds;
-        let constraints = (!bounds.is_empty()).then(|| quote!(where #bounds));
-        let variants = self.variants;
-        let plan = &self.names.head_plan_ident;
-        let route = &self.names.head_route_ident;
-        let select = &self.names.head_selection_ident;
-        let matcher = self.matcher;
+        let requests = &params;
+        let clause = (!bounds.is_empty()).then(|| quote!(where #bounds));
+        let variants = &defs;
+        let plan = &names.head_plan_ident;
+        let route = &names.head_route_ident;
+        let select = &names.head_selection_ident;
+        let matcher = heads;
         let retain = quote! {
             false #(
                 || <#requests as #ns_core::route::Schema>::AUTHORITY
             )*
         };
-        let connect = self.spec.route_specs.iter().any(|entry| {
+        let tunnel = spec.route_specs.iter().any(|entry| {
             matches!(entry.method, route::Method::Connect) && entry.protocol.is_none()
         });
-        let protocol = match self.connect {
+        let protocol = match connect {
             duplex::Connect::Enabled => quote! {
                 #ns_http::field::metadata::section::rules::Disposition::Tagged(
                     #ns_http::field::metadata::section::storage::Tag::PROTOCOL,
@@ -61,59 +165,59 @@ impl Plan<'_> {
                 quote!(#ns_http::field::metadata::section::rules::Disposition::Discard)
             }
         };
-        let classic = connect.then(|| quote! {
+        let mutable = tunnel.then(|| quote!(mut));
+        let finish = tunnel.then(|| quote!(self.connect();));
+        let regular = tunnel.then(|| quote!(#v_this.connect();));
+        let classic = tunnel.then(|| quote! {
             fn connect(&mut self) {
-                if self.selected.route.is_none()
-                    && self.method == ::core::option::Option::Some(#ns_http::method::Known::Connect)
-                    && self.selected.target.is_none()
+                if self.method == ::core::option::Option::Some(#ns_http::method::Known::Connect)
+                    && ::core::matches!(self.selected.target, #path::Waiting(::core::option::Option::None))
                     && self.protocol.is_none()
                 {
-                    self.selected.route = Self::select(
+                    if let ::core::option::Option::Some(route) = Self::select(
                         #ns_http::method::Known::Connect, b"*", ::core::option::Option::None,
-                    );
+                    ) {
+                        self.choose(route, ::core::option::Option::None, ::core::option::Option::None);
+                    }
                 }
             }
         });
-        let mutable = connect.then(|| quote!(mut));
-        let finish = connect.then(|| quote!(self.connect();));
-        let regular = connect.then(|| quote!(#v_this.connect();));
-        let arms = self.arms;
-        let method = self.method;
+        let arms = dispo;
+        let method = &methods.head_method_key;
         let (key, proto) = match variants.is_empty() {
             true => (quote!(_), quote!(_)),
             false => (quote!(#n_method), quote!(#n_rproto)),
         };
 
         quote! {
-            enum #route #declaration {
+            #path_ty
+            enum #route #decls {
                 #( #variants )*
             }
 
             #[doc(hidden)]
-            #vis struct #plan #declaration {
+            #vis struct #plan #decls {
                 method: ::core::option::Option<
                     #ns_http::method::Known,
                 >,
                 protocol: ::core::option::Option<::core::ops::Range<::core::primitive::usize>>,
-                selected: #select #arguments,
+                selected: #select #args,
             }
 
             #[doc(hidden)]
-            #vis struct #select #declaration {
-                route: ::core::option::Option<#route #arguments>,
-                target: ::core::option::Option<::core::ops::Range<::core::primitive::usize>>,
+            #vis struct #select #decls {
+                target: #path #args,
                 authority: ::core::option::Option<::core::ops::Range<::core::primitive::usize>>,
                 host: ::core::option::Option<::core::ops::Range<::core::primitive::usize>>,
             }
 
-            impl #declaration ::core::default::Default for #plan #arguments {
+            impl #decls ::core::default::Default for #plan #args {
                 fn default() -> Self {
                     Self {
                         method: ::core::option::Option::None,
                         protocol: ::core::option::Option::None,
                         selected: #select {
-                            route: ::core::option::Option::None,
-                            target: ::core::option::Option::None,
+                            target: #path::Waiting(::core::option::Option::None),
                             authority: ::core::option::Option::None,
                             host: ::core::option::Option::None,
                         },
@@ -121,31 +225,29 @@ impl Plan<'_> {
                 }
             }
 
-            impl #declaration #plan #arguments #constraints {
+            impl #decls #plan #args #clause {
                 #[inline(always)]
                 fn select(
                     #key: #ns_http::method::Known,
                     #n_target: &[::core::primitive::u8],
                     #proto: ::core::option::Option<&[::core::primitive::u8]>,
-                ) -> ::core::option::Option<#route #arguments> {
+                ) -> ::core::option::Option<#route #args> {
                     #matcher
                     ::core::option::Option::None
                 }
 
                 #classic
+                #choose
 
                 fn resolve(
                     &mut self,
                     #n_kept: &[::core::primitive::u8],
                 ) -> #ns_http::field::metadata::block::Validation {
-                    if self.selected.route.is_some() {
-                        return #ns_http::field::metadata::block::Validation::Valid;
-                    }
-                    let (#n_method, #n_target) = match (self.method, self.selected.target.clone()) {
+                    let (#n_method, #n_target) = match (self.method, &self.selected.target) {
                         (
                             ::core::option::Option::Some(#n_method),
-                            ::core::option::Option::Some(#n_target),
-                        ) => (#n_method, #n_target),
+                            #path::Waiting(::core::option::Option::Some(#n_target)),
+                        ) => (#n_method, #n_target.clone()),
                         _ => return #ns_http::field::metadata::block::Validation::Valid,
                     };
                     let #n_rproto = match self.protocol.as_ref() {
@@ -159,18 +261,20 @@ impl Plan<'_> {
                         }
                         ::core::option::Option::None => ::core::option::Option::None,
                     };
-                    let ::core::option::Option::Some(#n_target) = #n_kept.get(#n_target) else {
+                    let ::core::option::Option::Some(bytes) = #n_kept.get(#n_target.clone()) else {
                         return #ns_http::field::metadata::block::Validation::Malformed;
                     };
-                    self.selected.route = Self::select(#n_method, #n_target, #n_rproto);
+                    if let ::core::option::Option::Some(route) = Self::select(#n_method, bytes, #n_rproto) {
+                        self.choose(route, ::core::option::Option::Some(#n_target), ::core::option::Option::None);
+                    }
                     #ns_http::field::metadata::block::Validation::Valid
                 }
             }
 
-            impl #declaration #ns_http::field::metadata::section::Policy for #plan #arguments
-                #constraints
+            impl #decls #ns_http::field::metadata::section::Policy for #plan #args
+                #clause
             {
-                type Selection = #select #arguments;
+                type Selection = #select #args;
                 type Block = #ns_http::field::metadata::section::storage::Fields;
 
                 fn finish(#mutable self) -> Self::Selection {
@@ -179,11 +283,13 @@ impl Plan<'_> {
                 }
             }
 
-            impl #declaration #ns_http::field::metadata::section::rules::Plan for #plan #arguments
-                #constraints
+            impl #decls #ns_http::field::metadata::section::rules::Plan for #plan #args
+                #clause
             {
                 type Inspect = #ns_http::field::metadata::section::rules::Inspect;
                 const SKIP_DISCARDED: ::core::primitive::bool = true;
+
+                #project
 
                 fn disposition(
                     #n_input: #ns_http::field::metadata::section::rules::Candidate<'_, Self>,
@@ -200,7 +306,7 @@ impl Plan<'_> {
                             );
                         }
                         #ns_http::field::head::Name::Authority => {
-                            return if #connect || #retain {
+                            return if #tunnel || #retain {
                                 #ns_http::field::metadata::section::rules::Disposition::Tagged(
                                     #ns_http::field::metadata::section::storage::Tag::AUTHORITY,
                                 )
@@ -228,9 +334,9 @@ impl Plan<'_> {
                         _ => return #ns_http::field::metadata::section::rules::Disposition::Discard,
                     }
                     #regular
-                    match #v_this.selected.route.as_ref() {
+                    match &#v_this.selected.target {
                         #( #arms )*
-                        ::core::option::Option::None =>
+                        #path::Missing | #path::Waiting(_) =>
                             #ns_http::field::metadata::section::rules::Disposition::Discard,
                     }
                 }
@@ -259,8 +365,10 @@ impl Plan<'_> {
                     let (#v_this, #n_tag, #n_value, #n_kept) = #n_input.into_parts();
                     match #n_tag {
                         #ns_http::field::metadata::section::storage::Tag::PATH => {
-                            #v_this.selected.target = ::core::option::Option::Some(#n_value);
-                            return #v_this.resolve(#n_kept);
+                            if ::core::matches!(#v_this.selected.target, #path::Waiting(_)) {
+                                #v_this.selected.target = #path::Waiting(::core::option::Option::Some(#n_value));
+                                return #v_this.resolve(#n_kept);
+                            }
                         }
                         #ns_http::field::metadata::section::storage::Tag::AUTHORITY =>
                             #v_this.selected.authority = ::core::option::Option::Some(#n_value),
@@ -277,5 +385,11 @@ impl Plan<'_> {
 
             }
         }
+    };
+    Head {
+        names,
+        plan: built,
+        causes: quote!(#cause_ty),
+        method: methods.head_method_key.clone(),
     }
-}
+ }

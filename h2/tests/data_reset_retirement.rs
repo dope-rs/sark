@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 
 use common::{
     capacity::{RESPONSE_OK, RETAINED_BODY, Upload},
-    protocol::session::Frame,
+    protocol::{Session, session::Frame},
     retain::Release,
 };
 use o3::buffer::{Residency as _, hold, pool::Pool, storage::Shared};
@@ -56,20 +56,20 @@ fn retires_rejected_data() {
     let wire = Frame::new(id.into_u32(), &[])
         .try_padded(Boundary::More, 1)
         .expect("flow violation");
-    server.ingress().ingest(&wire).expect("reset stream");
-    let (stream, error, retired) = server
-        .ingress()
-        .poll_event()
-        .and_then(|event| match event {
-            Event::StreamReset {
-                stream_id: stream,
-                error,
-                retired: Some(retired),
-                ..
-            } => Some((stream, error, retired)),
-            _ => None,
-        })
-        .expect("reset with retirement");
+    let _ = server.ingress().ingest(&wire).expect("reset stream");
+    let event = Session::new(&mut server)
+        .try_event()
+        .expect("decode reset")
+        .expect("reset event");
+    let (stream, error, retired) = match event {
+        Event::StreamReset {
+            stream_id: sid,
+            error,
+            retired: Some(retired),
+            ..
+        } => (sid, error, retired),
+        _ => panic!("reset with retirement"),
+    };
     assert_eq!(stream.id(), id);
     assert_eq!(error, ErrorCode::FlowControl);
     assert_eq!(
@@ -77,7 +77,7 @@ fn retires_rejected_data() {
         hold::Charge::from_commit(2 * RETAINED_BODY.len(), 2 * body.resident(), 2)
     );
     assert!(server.status().flow().send_window() == credit);
-    assert!(server.ingress().poll_event().is_none());
+    assert!(server.next().is_none());
 }
 
 #[test]

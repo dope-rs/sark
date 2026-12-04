@@ -123,7 +123,8 @@ fn peer_count_wrap() {
         .poll_write()
         .expect("capacity")
         .expect("capacity")
-        .into_bytes();
+        .try_bytes()
+        .expect("H3 wire bytes");
     decoder.ingest(&capacity).expect("capacity input");
     let feedback = Id::new(6).expect("decoder id");
     Receive::new(&mut sender)
@@ -140,7 +141,9 @@ fn peer_count_wrap() {
             .expect("literal section");
         while let Some(write) = sender.events().poll_write().expect("write") {
             if write.stream_id() == id {
-                decoder.ingest(&write.into_bytes()).expect("insertion");
+                decoder
+                    .ingest(&write.try_bytes().expect("H3 wire bytes"))
+                    .expect("insertion");
             }
         }
         assert_eq!(decoder.insert_count(), ordinal + 1);
@@ -156,7 +159,8 @@ fn peer_count_wrap() {
         .poll_write()
         .expect("header")
         .expect("header")
-        .into_bytes();
+        .try_bytes()
+        .expect("H3 wire bytes");
     let block = match Payload::parse(&wire, 256).expect("frame") {
         (Payload::Headers(block), _) => Some(block),
         _ => None,

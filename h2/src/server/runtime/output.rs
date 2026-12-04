@@ -1,5 +1,4 @@
-use dope::manifold::network::listener::conn::write;
-use dope::manifold::network::listener::conn::write::error;
+use dope::manifold::network::conn::egress;
 use o3::buffer::write::consume;
 use sark_core::manifold::client::io;
 
@@ -17,8 +16,8 @@ pub(crate) enum End {
 /// Exact output failure after rejected payload owners and receipts are released.
 #[derive(Debug)]
 pub enum Failure {
-    Capacity(write::Reject),
+    Capacity(egress::Reject),
     Input(io::Error),
     Prefix(consume::Error),
-    Mismatch(error::Cause),
+    Mismatch(egress::Cause),
 }

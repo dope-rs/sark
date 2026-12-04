@@ -74,32 +74,38 @@ pub(super) fn build(
     let args = (!params.is_empty()).then(|| quote::quote!(<#(#params),*>));
     let bounds =
         (!params.is_empty()).then(|| quote::quote!(<#(#params: #ns_http::field::AsValue),*>));
-    let (borrow, writes) = if fixed.is_empty() {
+    let (group, writes) = if fixed.is_empty() {
         (quote::quote!(), quote::quote!())
     } else {
-        let fields = group(paths, name, fixed, names);
-        let group = names.ident("__SARK_GROUP");
         (
+            declaration(
+                paths,
+                name,
+                fixed,
+                names,
+                quote::quote!(#args),
+                quote::quote!(#source #args),
+            ),
             quote::quote! {
-                impl #args ::core::borrow::Borrow<#ns_http::payload::response::headers::Group<'static>>
-                    for #source #args
-                {
-                    fn borrow(&self) -> &#ns_http::payload::response::headers::Group<'static> {
-                        const #group: #ns_http::payload::response::headers::Group<'static> = #fields;
-                        &#group
-                    }
-                }
+                let #sink = #ns_http::field::Sink::<#ns_http::payload::response::headers::Application>
+                    ::declared::<Self>(#sink)?;
             },
-            quote::quote!(let #sink = #sink.group(self)?;),
         )
     };
+    let size = vars.is_empty().then(|| {
+        quote::quote! {
+            const SECTION_SIZE: ::core::option::Option<::core::primitive::usize> =
+                <Self as #ns_http::payload::response::headers::Fields>::FIELDS.section_size();
+        }
+    });
     quote::quote! {{
         struct #source #args (#(#params,)*);
-        #borrow
+        #group
 
         impl #bounds #ns_http::field::Source<#ns_http::payload::response::headers::Application>
             for #source #args
         {
+            #size
             #[inline]
             fn emit<#lifetime, #out: #ns_http::field::Sink<#lifetime, #ns_http::payload::response::headers::Application>>(
                 &#lifetime self,
@@ -114,11 +120,13 @@ pub(super) fn build(
     }}
 }
 
-pub(super) fn group(
+pub(super) fn declaration(
     paths: &Paths,
     name: &syn::Ident,
     fixed: &[(syn::LitStr, syn::LitStr)],
     names: &crate::types::Generics,
+    params: proc_macro2::TokenStream,
+    source: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let ns_http = &paths.http;
     let mut fields = Vec::with_capacity(fixed.len());
@@ -140,12 +148,24 @@ pub(super) fn group(
     }
     let wire = syn::LitByteStr::new(&wire, name.span());
     let entries = names.ident("__SARK_FIELDS");
-    quote::quote! {{
-        const #entries: &[#ns_http::payload::response::headers::Entry<'static>] = &[#(#fields),*];
-        #ns_http::field::literal!(
-            #ns_http::payload::response::headers::Group::try_new(#entries, #wire)
-        )
-    }}
+    let indices = 0..fields.len();
+    let out = names.ident("__SarkOutput");
+    let sink = names.ident("sink");
+    let lifetime = names.lifetime("field");
+    quote::quote! {
+        impl #params #ns_http::payload::response::headers::Fields for #source {
+            const FIELDS: #ns_http::payload::response::headers::Group<'static> = {
+                const #entries: &[#ns_http::payload::response::headers::Entry<'static>] = &[#(#fields),*];
+                #ns_http::field::literal!(#ns_http::payload::response::headers::Group::try_new(#entries, #wire))
+            };
+            fn emit<#lifetime, #out: #ns_http::field::Sink<#lifetime, #ns_http::payload::response::headers::Application>>(#sink: #out)
+                -> ::core::result::Result<#out, #out::Error>
+            {
+                #(let #sink = #sink.constant::<#ns_http::payload::response::headers::Line<Self, #indices>>()?;)*
+                ::core::result::Result::Ok(#sink)
+            }
+        }
+    }
 }
 
 pub(super) fn status(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::Expr>> {
@@ -180,12 +200,19 @@ pub(crate) fn success(
         let path = attr.path();
         !path.is_ident("status") && !path.is_ident("header") && !path.is_ident("header_static")
     });
-    let fields = group(paths, name, &fixed, names);
+    let fields = declaration(
+        paths,
+        name,
+        &fixed,
+        names,
+        quote::quote!(),
+        quote::quote!(#name),
+    );
     let http = &paths.http;
     Ok(Some(quote::quote! {
+        #fields
         impl #http::payload::response::dispatch::Success for #name {
             const STATUS: #http::payload::response::status::Code = #status;
-            const FIELDS: #http::payload::response::headers::Group<'static> = #fields;
         }
     }))
 }

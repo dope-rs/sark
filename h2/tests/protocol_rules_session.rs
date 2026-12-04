@@ -20,24 +20,29 @@ fn continues_after_failure() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &bad)
                 .try_headers(Boundary::End, Block::End)
                 .expect("protocol wire fixture"),
         )
         .expect("invalid request HEADERS frame fits ingress");
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 
     let good = Request::new(&[]).try_encode().expect("protocol fixture");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(3, &good)
                 .try_headers(Boundary::End, Block::End)
                 .expect("protocol wire fixture"),
         )
         .expect("valid request HEADERS frame fits ingress");
-    let ev = conn.ingress().poll_event().expect("good Headers");
+    let ev = Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
+        .expect("good Headers");
     let id = match ev {
         Event::Head { stream_id: id, .. } => Some(id),
         _ => None,
@@ -59,14 +64,15 @@ fn keeps_dynamic_updates() {
     ])
     .try_with(&mut encoder)
     .expect("HPACK table");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(1, &bad)
                 .try_headers(Boundary::End, Block::End)
                 .expect("protocol wire fixture"),
         )
         .expect("invalid dynamic-table HEADERS frame fits ingress");
-    assert!(conn.ingress().poll_event().is_none());
+    assert!(conn.next().is_none());
 
     let good = Fields::new(&[
         Entry::new(b":method", b"GET"),
@@ -76,16 +82,17 @@ fn keeps_dynamic_updates() {
     ])
     .try_with(&mut encoder)
     .expect("HPACK table");
-    conn.ingress()
+    let _ = conn
+        .ingress()
         .ingest(
             &Frame::new(3, &good)
                 .try_headers(Boundary::End, Block::End)
                 .expect("protocol wire fixture"),
         )
         .expect("valid dynamic-table HEADERS frame fits ingress");
-    let (id, headers) = match conn
-        .ingress()
-        .poll_event()
+    let (id, headers) = match Session::new(&mut conn)
+        .try_event()
+        .expect("decode input")
         .expect("dynamic-table request must emit Headers")
     {
         Event::Head {

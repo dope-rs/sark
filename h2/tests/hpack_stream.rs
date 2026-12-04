@@ -20,7 +20,7 @@ fn rejects_split_huffman() {
         let result = conn
             .ingress()
             .ingest(&first)
-            .and_then(|()| conn.ingress().ingest(&last));
+            .and_then(|_| conn.ingress().ingest(&last));
         assert_eq!(
             result,
             Err(Error::Hpack(decode::Error::Encoding {
@@ -33,7 +33,7 @@ fn rejects_split_huffman() {
             })),
             "split at {split}"
         );
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
     }
 }
 
@@ -58,7 +58,7 @@ fn rejects_incomplete() {
             ),
             "{encoded:02x?}"
         );
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
     }
 }
 
@@ -78,7 +78,7 @@ fn rejects_split_overflow() {
         let result = conn
             .ingress()
             .ingest(&first)
-            .and_then(|()| conn.ingress().ingest(&last));
+            .and_then(|_| conn.ingress().ingest(&last));
         assert!(
             matches!(
                 result,
@@ -90,6 +90,6 @@ fn rejects_split_overflow() {
             ),
             "split at {split}"
         );
-        assert!(conn.ingress().poll_event().is_none());
+        assert!(conn.next().is_none());
     }
 }
