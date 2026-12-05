@@ -3,6 +3,7 @@ use o3::buffer::{
     pool, storage,
     write::{self, Sink as _, consume},
 };
+use sark_core::manifold::stream::Boundary;
 
 use crate::{
     frame,
@@ -11,7 +12,7 @@ use crate::{
 };
 
 pub(super) struct Frames {
-    max: numbers::Limit,
+    pub(super) max: numbers::Limit,
     pub(super) first: [u8; frame::HEADER_LEN],
 }
 
@@ -28,12 +29,12 @@ pub(super) enum Block {
 }
 
 impl Frames {
-    pub(super) fn new(max: numbers::Limit, target: stream::raw::Marked) -> Self {
+    pub(super) fn new(max: numbers::Limit, id: stream::Id, boundary: Boundary) -> Self {
         let first = layout::Header {
             length: max.take(max.into_usize()),
             kind: numbers::Type::Headers,
-            flags: numbers::Flags(u8::from(target.marked()) * numbers::Flags::END_STREAM),
-            stream_id: target.key().id(),
+            flags: numbers::Flags(u8::from(boundary == Boundary::End) * numbers::Flags::END_STREAM),
+            stream_id: id,
         }
         .wire_bytes();
         Self { max, first }
@@ -49,16 +50,6 @@ impl Frames {
             next,
             used: 0,
         }
-    }
-
-    /// # Safety
-    /// These bytes contain the first header and the committed wire that returned `used`.
-    pub(super) unsafe fn finish(&self, bytes: &mut [u8], used: usize) {
-        let end = bytes.len() - used;
-        // SAFETY: the first frame and each continuation have a header before their committed payload.
-        let last = unsafe { bytes.get_unchecked_mut(end - frame::HEADER_LEN..end) };
-        last[..3].copy_from_slice(&self.max.take(used).wire_bytes());
-        last[4] |= numbers::Flags::END_HEADERS;
     }
 }
 

@@ -17,7 +17,7 @@ use crate::{
 pub(in crate::app::serve::handle) struct Body {
     pub(in crate::app::serve::handle) definition: TokenStream,
     pub(super) h2: TokenStream,
-    pub(super) h3: TokenStream,
+    pub(super) h3: (TokenStream, TokenStream),
 }
 
 impl Body {
@@ -66,7 +66,7 @@ impl Product {
         fields: &[(syn::Ident, TokenStream)],
     ) -> TokenStream {
         let h1 = &paths.h1;
-        let types = fields.iter().map(|(_, ty)| ty);
+        let types = fields.iter().map(|field| &field.1);
         quote!(#h1::session::raw::Input<#tag, #(#types),*>)
     }
 
@@ -99,10 +99,11 @@ impl Stage {
             ),
             _ => (2, false),
         };
-        WAITS[..count]
-            .iter()
-            .filter(move |(_, _, fixed)| !empty || !fixed)
-            .map(move |&(name, phase, fixed)| {
+        WAITS
+            .into_iter()
+            .take(count)
+            .filter(move |wait| !empty || !wait.2)
+            .map(move |(name, phase, fixed)| {
                 let stage = if recv {
                     Stage::Receiving(phase)
                 } else {
@@ -170,7 +171,7 @@ impl Stage {
                     (format_ident!("fields"), head.clone()),
                     (format_ident!("body"), body.clone()),
                 ],
-                quote!(#core::decode::incoming::raw::Buffered<
+                quote!(#core::decode::raw::Buffered<
                     #raw::Tag, #head, #body, #http::request::Id<'d>,
                 >),
             )
@@ -180,7 +181,7 @@ impl Stage {
                     (format_ident!("head"), head.clone()),
                     (format_ident!("body"), body.clone()),
                 ],
-                quote!(#core::decode::incoming::raw::Buffered<#raw::Tag, #head, #body>),
+                quote!(#core::decode::raw::Buffered<#raw::Tag, #head, #body>),
             )
         };
         Product {
@@ -267,7 +268,7 @@ impl Stage {
         let response = quote!(#h1::wire::response::Context);
         let exchange = quote!(#core::life::exchange::Id<
             #fiber::dope::manifold::network::listener::conn::Id<'d, #identity>, u64>);
-        let request = quote!(#core::decode::incoming::raw::Buffered<(), #fields, #body, #id>);
+        let request = quote!(#core::decode::raw::Buffered<(), #fields, #body, #id>);
         let fields = vec![
             (format_ident!("response"), response),
             (format_ident!("exchange"), exchange),
@@ -340,7 +341,7 @@ pub(in crate::app::serve::handle) fn build(
     };
     let (h3def, h3) = match paths.h3() {
         Some(_) => define_h3(paths, context.plan.spec, &context.plan.entries),
-        None => (TokenStream::new(), TokenStream::new()),
+        None => Default::default(),
     };
     Ok(Body {
         definition: quote!(#h2def #h3def),
@@ -353,7 +354,7 @@ fn define_h3<M>(
     paths: &Paths,
     spec: &spec::Spec,
     entries: &[serve::RouteSpec<'_, M>],
-) -> (TokenStream, TokenStream) {
+) -> (TokenStream, (TokenStream, TokenStream)) {
     let core = &paths.core;
     let fiber = &paths.fiber;
     let stored = entries
@@ -362,11 +363,11 @@ fn define_h3<M>(
     let scope = spec.driver_scope(stored.clone().map(|item| item.entry));
     let lives = &scope.lifetimes;
     let params = &scope.parameters;
-    let args = &scope.arguments;
+    let args = scope.arguments();
     let (decl, actual, bounds) = if stored.clone().next().is_some() {
         (
             quote!(#(#lives,)* #(#params,)*),
-            quote!(#(#lives,)* #(#args,)*),
+            quote!(#(#lives,)* #args),
             spec.scope_bounds(paths, &scope, stored.map(|item| item.entry)),
         )
     } else {
@@ -431,15 +432,18 @@ fn define_h3<M>(
             }
             variants.push(quote!(#variant { #fields } = #value,));
             release.push(quote! {
-                Self::#variant { .. } => {
-                    let input = unsafe { input.project(pointer.cast::<#layout>()) };
-                    Some(input.release())
+                #ident::#variant { .. } => {
+                    let pointer = input.as_mut_ptr().cast::<#layout>();
+                    unsafe { input.project(pointer) }.release()
                 }
             });
         }
     }
     if count == 0 {
-        return (TokenStream::new(), quote!(::core::convert::Infallible));
+        return (
+            TokenStream::new(),
+            (quote!(::core::convert::Infallible), quote!(match *input {})),
+        );
     }
     let repr = if u8::try_from(count - 1).is_ok() {
         quote!(u8)
@@ -466,19 +470,12 @@ fn define_h3<M>(
                 pub(super) type Tag = #repr;
                 #(#tags)*
             }
-            impl<#decl> #core::decode::incoming::Incoming for #ty #clause {
-                fn release<O: #core::body::credit::Origin>(
-                    mut input: #core::body::credit::raw::Loan<
-                        #core::o3::mem::slot::Occupied<'_, Self>, O,
-                    >,
-                ) -> Option<#core::body::credit::Release<O>> {
-                    const { Self::__LAYOUT };
-                    let mut pointer = input.as_mut_ptr();
-                    match unsafe { pointer.as_mut() } { #(#release)* }
-                }
-            }
         },
-        ty,
+        (ty, quote! {
+            const { <Self::Incoming>::__LAYOUT };
+            let mut input = input;
+            match *input { #(#release)* }
+        }),
     )
 }
 

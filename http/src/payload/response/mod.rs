@@ -1,8 +1,19 @@
 //! Response state, encoding, and ownership handoff.
 
-use o3::buffer::write::{Sink, consume};
+use o3::buffer::{
+    resident::bound::{AtMost, Unbounded},
+    segments, storage,
+    write::{Sink, consume},
+};
 
-use crate::payload::response::status::Code;
+use std::{borrow::Cow, convert::Infallible, marker::PhantomData};
+
+use crate::{
+    field,
+    payload::{self, fixed},
+};
+use headers::{Application, List, Name};
+use status::Code;
 
 mod body;
 pub mod bounded;
@@ -11,17 +22,143 @@ pub mod dispatch;
 pub mod encoded;
 pub mod exact;
 pub mod headers;
-pub mod output;
 pub mod status;
 
-pub use body::{Body, Destination};
+pub use body::Body;
 
-pub type Fixed<H, B> = output::Output<H, B, output::Fixed>;
-pub type Static<'body, H> = output::Output<H, crate::payload::fixed::Body<'body>, output::Static>;
+pub trait Destination<'place, 'd, S, Ranges: Copy + 'd = ()> {
+    type Place;
+    type Stored;
+
+    fn empty(place: Self::Place) -> Self::Stored;
+    fn owned(place: Self::Place, body: storage::NonEmpty<Vec<u8>>) -> Self::Stored;
+    fn allocated(place: Self::Place, body: storage::NonEmpty<storage::Owned>) -> Self::Stored;
+    fn shared<const COPIED: bool>(
+        place: Self::Place,
+        body: storage::NonEmpty<storage::Shared>,
+    ) -> Self::Stored;
+    fn retained<const INPUT: bool>(
+        place: Self::Place,
+        body: segments::raw::Data<'d, (), Ranges>,
+    ) -> Self::Stored;
+    fn fixed<const DEFERRED: bool>(
+        place: Self::Place,
+        body: storage::NonEmpty<&'d [u8]>,
+    ) -> Self::Stored;
+}
+
+pub struct Output<H, B, F = Fixed> {
+    pub status: Code,
+    pub fields: H,
+    pub body: B,
+    form: PhantomData<fn() -> F>,
+}
+
+impl<H: Copy> Copy for Output<H, fixed::Body<'_>, Static> {}
+impl<H: Copy> Clone for Output<H, fixed::Body<'_>, Static> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<H, B, F> Output<H, B, F> {
+    pub fn new(status: Code, fields: H, body: B) -> Self {
+        Self {
+            status,
+            fields,
+            body,
+            form: PhantomData,
+        }
+    }
+
+    pub fn status(&self) -> Code {
+        self.status
+    }
+
+    pub fn body(&self) -> &B {
+        &self.body
+    }
+}
+
+pub enum Fixed {}
+pub enum Static {}
+pub struct Encoded<const EXACT: bool>;
+
+impl<'req, 'd, Ranges: Copy + 'd, D, H: field::Source<Application>, B: Body<'d, Ranges>>
+    dispatch::Emit<'req, 'd, D, Ranges> for Output<H, B, Fixed>
+{
+    type Kind = dispatch::Sync;
+    type Stream = dispatch::Never;
+    type Bound = Unbounded;
+
+    const BODY: payload::Kind = payload::Kind::Inline;
+
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
+        self,
+        writer: W,
+    ) -> W::Done {
+        writer.fixed::<Code, _, _>(self.status, self.fields, self.body)
+    }
+}
+
+impl<'body: 'd, 'req, 'd, Ranges: Copy + 'd, D, H: field::Source<Application>>
+    dispatch::Emit<'req, 'd, D, Ranges> for Output<H, fixed::Body<'body>, Static>
+{
+    type Kind = dispatch::Sync;
+    type Stream = dispatch::Never;
+    type Bound = AtMost<0>;
+
+    const BODY: payload::Kind = payload::Kind::Static;
+
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
+        self,
+        writer: W,
+    ) -> W::Done {
+        writer.statics::<Code, _>(self.status, self.fields, self.body)
+    }
+}
+
 /// Fixed array response with an explicit representation length in HTTP/2.
-pub type SizedStatic<'body, H, const N: usize> = output::Output<H, &'body [u8; N], output::Static>;
-pub type Exact<H, B> = output::Output<H, B, output::Encoded<true>>;
-pub type Bounded<H, B> = output::Output<H, B, output::Encoded<false>>;
+impl<'body: 'd, 'req, 'd, Ranges: Copy + 'd, D, H: field::Source<Application>, const N: usize>
+    dispatch::Emit<'req, 'd, D, Ranges> for Output<H, &'body [u8; N], Static>
+{
+    type Kind = dispatch::Sync;
+    type Stream = dispatch::Never;
+    type Bound = AtMost<0>;
+
+    const BODY: payload::Kind = payload::Kind::Static;
+
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
+        self,
+        writer: W,
+    ) -> W::Done {
+        writer.sized_static::<Code, _, N>(self.status, self.fields, self.body)
+    }
+}
+
+impl<
+    'req,
+    'd,
+    Ranges: Copy + 'd,
+    D,
+    H: field::Source<Application>,
+    B: encoded::Source<EXACT>,
+    const EXACT: bool,
+> dispatch::Emit<'req, 'd, D, Ranges> for Output<H, B, Encoded<EXACT>>
+{
+    type Kind = dispatch::Sync;
+    type Stream = dispatch::Never;
+    type Bound = Unbounded;
+
+    const BODY: payload::Kind = payload::Kind::Inline;
+
+    fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
+        self,
+        writer: W,
+    ) -> W::Done {
+        writer.encoded::<EXACT, Code>(self.status, self.fields, self.body)
+    }
+}
 
 /// Request methods whose semantics affect response content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +208,20 @@ impl Content {
             Self::Allowed
         }
     }
+
+    pub fn length<S: dispatch::Source<Kind>, Kind>(
+        self,
+        status: Code,
+        source: Option<&S>,
+    ) -> Option<u64> {
+        if S::remaining(&mut S::Count::default()).is_some()
+            && (self == Self::Allowed || self == Self::Suppressed && status != Code::RESET_CONTENT)
+        {
+            Some(source.map_or(0, S::length))
+        } else {
+            None
+        }
+    }
 }
 
 /// Consumes one body into the admitted output without repeating its size check.
@@ -83,9 +234,11 @@ pub trait Encode: Sized {
         W: Sink<Error = consume::Error>;
 }
 
-use std::borrow::Cow;
-
-use headers::{List, Name};
+impl Encode for Infallible {
+    fn encode<W: Sink<Error = consume::Error>>(self, _: &mut W) -> Result<(), consume::Error> {
+        match self {}
+    }
+}
 
 pub struct Response<'field, B = [u8; 0], T = (), S = Code, N = Name<Cow<'field, str>>> {
     pub(crate) status: S,
@@ -145,16 +298,16 @@ impl<'field> Response<'field, [u8; 0]> {
     }
 }
 
-impl<'field, 'req, 'd, Ranges: Copy + 'd, D, B> dispatch::Response<'req, 'd, D, Ranges>
+impl<'field, 'req, 'd, Ranges: Copy + 'd, D, B> dispatch::Emit<'req, 'd, D, Ranges>
     for Response<'field, B, (), Code>
 where
     B: Body<'d, Ranges>,
 {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
-    type Bound = o3::buffer::resident::bound::Unbounded;
+    type Bound = Unbounded;
 
-    const BODY: crate::payload::Kind = crate::payload::Kind::Inline;
+    const BODY: payload::Kind = payload::Kind::Inline;
 
     fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
         self,

@@ -1,4 +1,7 @@
-use sark_http::payload::{fixed, response::status};
+use sark_http::{
+    field::head,
+    payload::{fixed, response::status},
+};
 
 #[sark_fiber::response(raw)]
 #[header("content-type", "text/plain")]
@@ -23,7 +26,7 @@ pub struct PairReq {
     #[path]
     pub req: storage::Shared,
     #[header("accept-encoding")]
-    pub encoding: Option<sark_http::field::head::AcceptEncoding>,
+    pub encoding: Option<head::Qualities>,
 }
 
 #[sark_fiber::handler]

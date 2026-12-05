@@ -19,7 +19,7 @@ use queue::{
     tagged,
 };
 
-use crate::exchange::net::pools::entries::Bound;
+use dope::manifold::client::conn;
 
 pub(crate) trait PoolTag<'d, ID: Identity>: Copy {
     type Ready: ReadyQueue<'d, ID, Self>;
@@ -37,15 +37,16 @@ pub(crate) trait PoolTag<'d, ID: Identity>: Copy {
 }
 
 pub(crate) trait ReadyQueue<'d, ID: Identity, Tag: Copy> {
-    fn push_back<S>(
+    fn push_back(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
-        bound: &Bound<'_, 'd, ID, Tag, S>,
+        id: conn::Id<'d, ID>,
+        tag: Tag,
     ) -> Result<(), entry::Error<NonZero<u32>>>;
-    fn remove<S>(
+    fn remove(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
-        bound: &Bound<'_, 'd, ID, Tag, S>,
+        id: conn::Id<'d, ID>,
     );
     fn pop_front(&self, token: &mut region::Token<region::Identity<'d>>, tag: Tag)
     -> Option<usize>;
@@ -85,13 +86,14 @@ impl<'d, ID: Identity> FixedReady<'d, ID> {
 impl<'d, ID: Identity> ReadyQueue<'d, ID, ()> for FixedReady<'d, ID> {
     /// The directory owns the generation; this queue retains only membership.
     /// Retirement removes membership before that directory slot can be reused.
-    fn push_back<S>(
+    fn push_back(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
-        bound: &Bound<'_, 'd, ID, (), S>,
+        id: conn::Id<'d, ID>,
+        (): (),
     ) -> Result<(), entry::Error<NonZero<u32>>> {
         let queue = token.borrow_mut(&self.queue);
-        let index = bound.connection().index().into_usize();
+        let index = id.index().into_usize();
         let Some(node) = queue.get(index) else {
             return Err(entry::Error {
                 index,
@@ -110,13 +112,13 @@ impl<'d, ID: Identity> ReadyQueue<'d, ID, ()> for FixedReady<'d, ID> {
         Ok(())
     }
 
-    fn remove<S>(
+    fn remove(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
-        bound: &Bound<'_, 'd, ID, (), S>,
+        id: conn::Id<'d, ID>,
     ) {
         let queue = token.borrow_mut(&self.queue);
-        let index = bound.connection().index().into_usize();
+        let index = id.index().into_usize();
         let Some(node) = queue.get(index) else {
             return;
         };

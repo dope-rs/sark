@@ -4,6 +4,7 @@ use std::env;
 
 use proc_macro_crate::{self, Error, FoundCrate};
 use proc_macro2::Span;
+use quote::ToTokens;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Requirement {
@@ -20,7 +21,7 @@ pub(crate) enum H1 {
 
 pub(crate) fn require(package: &str, context: &str) -> syn::Result<proc_macro2::TokenStream> {
     match optional(package)? {
-        Some(path) => Ok(path),
+        Some(path) => Ok(path.into_token_stream()),
         None => Err(syn::Error::new(
             Span::call_site(),
             format!("{context} requires {package} as a direct dependency"),
@@ -28,7 +29,7 @@ pub(crate) fn require(package: &str, context: &str) -> syn::Result<proc_macro2::
     }
 }
 
-fn optional(package: &str) -> syn::Result<Option<proc_macro2::TokenStream>> {
+fn optional(package: &str) -> syn::Result<Option<syn::Path>> {
     match proc_macro_crate::crate_name(package) {
         Ok(FoundCrate::Itself) => own_path(package).map(Some),
         Ok(FoundCrate::Name(name)) => named_path(&name).map(Some),
@@ -79,10 +80,10 @@ fn optional(package: &str) -> syn::Result<Option<proc_macro2::TokenStream>> {
     }
 }
 
-fn own_path(package: &str) -> syn::Result<proc_macro2::TokenStream> {
+fn own_path(package: &str) -> syn::Result<syn::Path> {
     let name = package.replace('-', "_");
     match env::var("CARGO_CRATE_NAME") {
-        Ok(current) if current == name => Ok(quote::quote!(crate)),
+        Ok(current) if current == name => Ok(syn::parse_quote!(crate)),
         Ok(_) | Err(env::VarError::NotPresent) => named_path(&name),
         Err(env::VarError::NotUnicode(value)) => Err(syn::Error::new(
             Span::call_site(),
@@ -91,7 +92,7 @@ fn own_path(package: &str) -> syn::Result<proc_macro2::TokenStream> {
     }
 }
 
-fn named_path(name: &str) -> syn::Result<proc_macro2::TokenStream> {
+fn named_path(name: &str) -> syn::Result<syn::Path> {
     let ident = syn::parse_str::<proc_macro2::Ident>(name)?;
-    Ok(quote::quote!(::#ident))
+    Ok(syn::parse_quote!(::#ident))
 }

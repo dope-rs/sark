@@ -39,7 +39,7 @@ fn compressed_fields() {
     let mut request = Spec::new(b"/metadata", b"").serves(b"hello-h3");
     request.head.method = b"GET";
     request.head.fields = Some(&Spec::METADATA);
-    request.expect.content_type = Some(b"text/plain");
+    request.expect.field = Some((b"content-type", b"text/plain"));
     Scenario::new("generated-head-through-native-dispatch", [request])
         .run()
         .expect("H3 scenario");
@@ -263,7 +263,7 @@ fn classic_rejects_length() {
 fn static_response() {
     let mut declared = Spec::new(b"/pipeline", b"").serves(b"ok");
     declared.head.method = b"GET";
-    declared.expect.content_type = Some(b"text/plain");
+    declared.expect.field = Some((b"content-type", b"text/plain"));
     let proof = Scenario::new(
         "static-response-owner-projection",
         [Spec::quick(Dispatch::Initial), declared],
@@ -284,19 +284,6 @@ fn static_response() {
             .iter()
             .any(|event| matches!(event, Event::ResponseOwnership(_)))
     );
-}
-
-#[test]
-fn direct_stream_fin() {
-    Scenario::new(
-        "direct-stream-fin",
-        [
-            Spec::new(b"/direct/stream", b"").serves(b"direct"),
-            Spec::head(b"/direct/stream", b""),
-        ],
-    )
-    .run()
-    .expect("H3 scenario");
 }
 
 #[test]

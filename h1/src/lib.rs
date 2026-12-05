@@ -3,7 +3,10 @@
 use std::{convert::Infallible, mem, num::NonZero, ops};
 
 use o3::buffer::{self, bytes::scope, storage, write::consume::Consume};
-use sark_http::{h1, payload::fixed};
+use sark_http::{
+    h1,
+    payload::{fixed, response::dispatch},
+};
 use storage::range;
 use wire::{InputError, recv};
 
@@ -15,6 +18,8 @@ pub mod switch;
 pub mod wire;
 
 pub use sark_ws;
+
+type Counted<S, K> = (S, <S as dispatch::Extent<K>>::Count);
 
 /// Canonical zero-copy interim response emitted only when an admitted request
 /// actually suspends for body input.
@@ -57,7 +62,7 @@ impl<'a> View<'a> {
         let len = self.as_slice().len();
         *self = self
             .try_get(used..len)
-            .map_err(|_| InputError::Range(range::Error::new(0..used, len)))?;
+            .map_err(|_range| InputError::Range(range::Error::new(0..used, len)))?;
         Ok(())
     }
 
@@ -105,7 +110,7 @@ impl Cursor<'_, '_> {
             Self::Buffered(source) => {
                 source
                     .try_consume(used)
-                    .map_err(|_| InputError::Range(range::Error::new(0..used, len)))?;
+                    .map_err(|_range| InputError::Range(range::Error::new(0..used, len)))?;
             }
         }
         Ok(())

@@ -21,7 +21,7 @@ fn some<T>(value: Option<T>) -> T {
 fn vacancy_is_zero_alloc() {
     let mut run = Runtime::<Handle, usize, Blocked>::try_new().expect("bounded runtime fixture");
     let (_, allocs) = Tracker::count(|| {
-        run.try_vacant(Handle::key(0)).expect("vacant owner").insert(7, None);
+        run.try_vacant(Handle::key(0)).expect("vacant owner").insert(7);
     });
 
     assert_eq!(allocs, 0);
@@ -163,7 +163,7 @@ fn insertion_schedules_data() {
 #[test]
 fn reject_before_build() {
     let mut run = Runtime::<Handle, usize, Blocked>::try_new().expect("bounded runtime fixture");
-    run.try_vacant(Handle::key(0)).ok().expect("vacant owner").store(7, None);
+    run.try_vacant(Handle::key(0)).expect("vacant owner").insert(7);
     for index in [0, 1, 4] {
         let error = run
             .try_vacant(Handle::key(index))
@@ -195,7 +195,7 @@ fn reject_before_build() {
 fn store_idle_without_alloc() {
     let mut run = Runtime::<Handle, usize, Blocked>::try_new().expect("bounded runtime fixture");
     let ((), allocs) = Tracker::count(|| {
-        run.try_vacant(Handle::key(0)).ok().expect("vacant owner").store(7, None);
+        run.try_vacant(Handle::key(0)).expect("vacant owner").insert(7);
     });
     assert_eq!(allocs, 0);
     assert!(!run.has_runnable());
@@ -204,6 +204,6 @@ fn store_idle_without_alloc() {
 }
 
 const _: () = assert!(
-    mem::size_of::<schedule::Vacant<'static, Handle, usize, Blocked>>()
+    mem::size_of::<schedule::Vacancy<'static, Handle, usize>>()
         == 3 * mem::size_of::<usize>()
 );

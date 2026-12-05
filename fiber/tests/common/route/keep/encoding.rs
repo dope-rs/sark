@@ -1,16 +1,20 @@
-use std::{cell::Cell, num::NonZero};
+use std::{cell::Cell, fmt::Debug, num::NonZero};
 
+use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use o3::buffer::{
     resident::bound,
     write::{Sink, consume},
 };
+use sark_core::life::{self, audit};
 use sark_http::{
     field,
     payload::{
-        fixed,
+        Kind, fixed,
         response::{Encode, bounded, dispatch, exact, headers, status::Code},
     },
 };
+
+use crate::common::route::keep::events::Log;
 
 #[sark_fiber::request]
 pub struct Request {
@@ -31,18 +35,18 @@ pub struct Request {
 pub struct Reply<'req, 'd>(Request<'d, &'req [u8]>);
 
 #[sark_fiber::handler]
-pub fn plain(request: Request) -> Reply<'req, 'd> {
+pub(crate) fn plain(request: Request) -> Reply<'req, 'd> {
     Reply(request)
 }
 
 #[sark_fiber::handler]
-pub fn optional(request: Request) -> Reply<'req, 'd> {
+pub(crate) fn optional(request: Request) -> Reply<'req, 'd> {
     Reply(request)
 }
 
 #[sark_fiber::handler]
 #[gzip(required)]
-pub fn required(request: Request) -> Reply<'req, 'd> {
+pub(crate) fn required(request: Request) -> Reply<'req, 'd> {
     Reply(request)
 }
 
@@ -65,6 +69,10 @@ impl field::Source<headers::Application> for Fields<'_> {
             (2, _) => (
                 field::literal!(headers::Name::try_bytes(b"x-content-length")),
                 field::literal!(field::Value::try_bytes(b"identity")),
+            ),
+            (3, _) => (
+                field::literal!(headers::Name::try_bytes(b"cache-control")),
+                field::literal!(field::Value::try_bytes(b"public, max-age=60")),
             ),
             _ => (
                 field::literal!(headers::Name::try_bytes(b"x-drift")),
@@ -129,11 +137,11 @@ impl bounded::Body for Overflow<'_> {
     }
 }
 
-impl<'req, 'd, D, Ranges: Copy + 'd> dispatch::Response<'req, 'd, D, Ranges> for Reply<'req, 'd> {
+impl<'req, 'd, D, Ranges: Copy + 'd> dispatch::Emit<'req, 'd, D, Ranges> for Reply<'req, 'd> {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
     type Bound = bound::Unbounded;
-    const BODY: sark_http::payload::Kind = sark_http::payload::Kind::Inline;
+    const BODY: Kind = Kind::Inline;
 
     fn consume<W: dispatch::Transaction<'req, 'd, Self::Stream, Ranges>>(
         self,
@@ -184,33 +192,20 @@ impl<'req, 'd, D, Ranges: Copy + 'd> dispatch::Response<'req, 'd, D, Ranges> for
     }
 }
 
-pub struct Observer<'a>(
-    pub super::events::Log<'a, 'static>,
-    pub &'a Cell<Vec<String>>,
-);
+pub struct Observer<'a, 'name>(pub Log<'a, 'name>, pub &'a Cell<Vec<String>>);
 
-impl<'d, ID: dope::core::driver::route::Identity>
-    sark_core::life::Observer<dope::manifold::network::listener::conn::Id<'d, ID>, u64>
-    for Observer<'_>
-{
-    fn observe(
-        &mut self,
-        event: sark_core::life::Event<dope::manifold::network::listener::conn::Id<'d, ID>, u64>,
-    ) {
-        sark_core::life::Observer::observe(&mut self.0, event);
+impl<'d, ID: Identity> life::Observer<conn::Id<'d, ID>, u64> for Observer<'_, '_> {
+    fn observe(&mut self, event: life::Event<conn::Id<'d, ID>, u64>) {
+        self.0.observe(event);
     }
 
-    fn diagnostic<E: std::fmt::Debug>(&mut self, cause: &E) {
+    fn diagnostic<E: Debug>(&mut self, cause: &E) {
         let mut errors = self.1.take();
         errors.push(format!("{cause:?}"));
         self.1.set(errors);
     }
 
-    fn audit(
-        &mut self,
-        conn: dope::manifold::network::listener::conn::Id<'d, ID>,
-        state: sark_core::life::audit::Snapshot,
-    ) {
-        sark_core::life::Observer::audit(&mut self.0, conn, state);
+    fn audit(&mut self, conn: conn::Id<'d, ID>, state: audit::Snapshot) {
+        self.0.audit(conn, state);
     }
 }

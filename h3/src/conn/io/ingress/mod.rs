@@ -1,4 +1,5 @@
 mod parts;
+pub(crate) mod raw;
 mod receive;
 pub(crate) mod schedule;
 pub(in crate::conn) mod stream;

@@ -1,10 +1,9 @@
-use o3::buffer::storage::Shared;
 use dope_quic::{errors, wire::stream::Id};
+use o3::buffer::storage::{self, Shared};
 use o3::buffer::{hold, resident};
 use sark_core::manifold::stream::Boundary;
-use sark_http::field::metadata::section::rules;
+use sark_http::field::metadata::{block, section::rules};
 
-mod buf;
 mod recv;
 
 use ingress::schedule::Credit;
@@ -21,11 +20,43 @@ use crate::{
     link::Handoff,
 };
 
-fn is_blocked<P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>(
+trait Segment<'d>: AsRef<[u8]> {
+    fn retain(self) -> Result<Shared<resident::State<'d>>, conn::Error>;
+}
+
+impl<'d> Segment<'d> for &[u8] {
+    fn retain(self) -> Result<Shared<resident::State<'d>>, conn::Error> {
+        let owner = Shared::try_copy(self).map_err(|error| conn::Error::Build(error.into()))?;
+        Ok(Shared::from(owner))
+    }
+}
+
+impl<'d> Segment<'d> for Vec<u8> {
+    fn retain(mut self) -> Result<Shared<resident::State<'d>>, conn::Error> {
+        let owner = Shared::try_from(&mut self)
+            .map_err(|error| conn::Error::Build(storage::BuildError::Exhausted(error)))?;
+        Ok(Shared::from(owner))
+    }
+}
+
+impl<'d> Segment<'d> for Shared<resident::State<'d>> {
+    fn retain(self) -> Result<Self, conn::Error> {
+        Ok(self)
+    }
+}
+
+fn is_blocked<P: rules::Policy, A: rules::Push, H: block::Initial>(
     state: &conn::Connection<'_, P, A, H>,
     id: Id,
 ) -> bool {
     state.qpack.blocked.contains(id) || state.streams.is_blocked(id)
+}
+
+fn rejected(budget: &mut conn::ByteBudget, bytes: usize, error: conn::Error) -> Handoff {
+    Handoff::Rejected(match budget.release(bytes) {
+        Ok(()) => error,
+        Err(cause) => cause,
+    })
 }
 
 /// Exclusive capability for applying one H3 input transaction.
@@ -35,14 +66,12 @@ pub struct Receive<
     'd,
     P: rules::Policy = rules::RetainRaw,
     A: rules::Push = rules::RejectPush,
-    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+    H: block::Initial = block::Response,
 > {
     conn: &'a mut conn::Connection<'d, P, A, H>,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
-    Receive<'a, 'd, P, A, H>
-{
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Receive<'a, 'd, P, A, H> {
     pub const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
@@ -52,72 +81,103 @@ impl<'d, P, A, H> Receive<'_, 'd, P, A, H>
 where
     P: rules::Policy,
     A: rules::Push,
-    H: sark_http::field::metadata::block::Initial,
+    H: block::Initial,
 {
-    fn prepare(
-        &mut self,
+    fn input<S: Segment<'d>>(
+        self,
         id: Id,
         token: Option<event::Token>,
-        bytes: usize,
+        source: Option<S>,
         credit: conn::CreditMode,
-    ) -> Result<&mut Recv<'d>, conn::Error> {
-        let conn = &mut *self.conn;
-        conn.ingress.budget.try_reserve(bytes)?;
-        if is_blocked(conn, id) {
-            let error = match credit {
-                conn::CreditMode::Open => conn::Error::AppendBlocked {
-                    stream_id: id.get(),
-                },
-                conn::CreditMode::Held => conn::Error::HandoffBlocked {
-                    stream_id: id.get(),
-                },
-            };
-            conn.ingress.budget.release(bytes)?;
-            return Err(error);
-        }
-        match conn.streams.receive(conn.ingress.segments.get(), id, token) {
-            Ok(recv) => Ok(recv),
-            Err(error) => {
-                conn.ingress.budget.release(bytes)?;
-                Err(error)
+        boundary: Boundary,
+    ) -> Handoff {
+        let (mut parts, streams) = ingress::Parts::split(self.conn);
+        let len = match &source {
+            Some(source) => {
+                let len = source.as_ref().len();
+                if let Err(error) = parts.ingress.budget.try_reserve(len) {
+                    return Handoff::Rejected(error);
+                }
+                len
             }
+            None => 0,
+        };
+        let entry = if parts.qpack.blocked.contains(id) {
+            Ok(None)
+        } else {
+            streams.receive(parts.ingress.segments.get(), id, token)
+        };
+        let input = match entry {
+            Ok(Some(input)) => input,
+            Ok(None) => {
+                let error = match (source.is_none(), credit) {
+                    (true, _) => conn::Error::FinishBlocked {
+                        stream_id: id.get(),
+                    },
+                    (false, conn::CreditMode::Held) => conn::Error::HandoffBlocked {
+                        stream_id: id.get(),
+                    },
+                    (false, conn::CreditMode::Open) => conn::Error::AppendBlocked {
+                        stream_id: id.get(),
+                    },
+                };
+                return rejected(&mut parts.ingress.budget, len, error);
+            }
+            Err(error) => return rejected(&mut parts.ingress.budget, len, error),
+        };
+        if let Some(source) = source {
+            if let Err(error) = input.recv.append(source, len, boundary, credit) {
+                return rejected(&mut parts.ingress.budget, len, error);
+            }
+        } else {
+            input.recv.merge(Boundary::End);
         }
+        let state = match input.request {
+            Some(state) => {
+                let read = stream::request(&mut parts, id, input.recv, state);
+                stream::complete(&mut parts, streams, id, Resume::Idle, read)
+            }
+            None => stream::unidirectional(&mut parts, streams, id, Resume::Idle),
+        };
+        Handoff::Accepted(state)
     }
 
-    fn commit(self, id: Id, bytes: usize, appended: Result<(), conn::Error>) -> Handoff {
-        match appended {
-            Ok(()) => Handoff::Accepted(stream::drive(self.conn, id, Resume::Idle)),
-            Err(error) => Handoff::Rejected(match self.conn.release_rx(bytes) {
-                Ok(()) => error,
-                Err(error) => error,
-            }),
-        }
+    pub fn borrowed(self, id: Id, bytes: &[u8], boundary: Boundary) -> Result<(), conn::Error> {
+        self.input(
+            id,
+            Some(id.into()),
+            Some(bytes),
+            conn::CreditMode::Open,
+            boundary,
+        )
+        .into_result()
     }
 
-    pub fn borrowed(mut self, id: Id, bytes: &[u8], boundary: Boundary) -> Result<(), conn::Error> {
-        let len = bytes.len();
-        let recv = self.prepare(id, Some(id.into()), len, conn::CreditMode::Open)?;
-        let appended = recv.append(bytes, boundary);
-        self.commit(id, len, appended).into_result()
-    }
-
-    pub fn owned(mut self, id: Id, bytes: Vec<u8>, boundary: Boundary) -> Result<(), conn::Error> {
-        let len = bytes.len();
-        let recv = self.prepare(id, Some(id.into()), len, conn::CreditMode::Open)?;
-        let appended = recv.append_owned(bytes, boundary);
-        self.commit(id, len, appended).into_result()
+    pub fn owned(self, id: Id, bytes: Vec<u8>, boundary: Boundary) -> Result<(), conn::Error> {
+        self.input(
+            id,
+            Some(id.into()),
+            Some(bytes),
+            conn::CreditMode::Open,
+            boundary,
+        )
+        .into_result()
     }
 
     pub fn shared(
-        mut self,
+        self,
         id: Id,
         bytes: Shared<resident::State<'d>>,
         boundary: Boundary,
     ) -> Result<(), conn::Error> {
-        let len = bytes.len();
-        let recv = self.prepare(id, Some(id.into()), len, conn::CreditMode::Open)?;
-        let appended = recv.append_pool(bytes, boundary);
-        self.commit(id, len, appended).into_result()
+        self.input(
+            id,
+            Some(id.into()),
+            Some(bytes),
+            conn::CreditMode::Open,
+            boundary,
+        )
+        .into_result()
     }
 
     pub fn hold(self, id: Id, bytes: Shared<resident::State<'d>>, boundary: Boundary) -> Handoff {
@@ -125,34 +185,18 @@ where
     }
 
     pub(crate) fn hold_with(
-        mut self,
+        self,
         id: Id,
         token: Option<event::Token>,
         bytes: Shared<resident::State<'d>>,
         boundary: Boundary,
     ) -> Handoff {
-        let len = bytes.len();
-        let recv = match self.prepare(id, token, len, conn::CreditMode::Held) {
-            Ok(prepared) => prepared,
-            Err(error) => return Handoff::Rejected(error),
-        };
-        let appended = recv.append_held(bytes, boundary);
-        self.commit(id, len, appended)
+        self.input(id, token, Some(bytes), conn::CreditMode::Held, boundary)
     }
 
     pub(crate) fn finish(self, id: Id, token: Option<event::Token>) -> Result<(), conn::Error> {
-        let conn = self.conn;
-        if is_blocked(conn, id) {
-            return Err(conn::Error::FinishBlocked {
-                stream_id: id.get(),
-            });
-        }
-        let recv = conn
-            .streams
-            .receive(conn.ingress.segments.get(), id, token)?;
-        recv.merge(Boundary::End);
-        stream::drive(conn, id, Resume::Idle)?;
-        Ok(())
+        self.input::<&[u8]>(id, token, None, conn::CreditMode::Open, Boundary::End)
+            .into_result()
     }
 
     pub fn is_blocked(self, id: Id) -> bool {
@@ -217,14 +261,12 @@ where
             if conn.ingress.data_credit == conn::CreditMode::Held {
                 released = conn::try_add_credit(released, queued)?;
             }
-            conn::io::ingress::try_event(&mut conn.ingress.events)?.push_back(
-                event::Event::Reset {
-                    stream_id: token,
-                    error_code: code,
-                    origin,
-                    released,
-                },
-            );
+            ingress::try_event(&mut conn.ingress.events)?.push_back(event::Event::Reset {
+                stream_id: token,
+                error_code: code,
+                origin,
+                released,
+            });
             Ok(())
         })()
         .map_err(|error| (error, hold::Charge::default()))?;
@@ -260,7 +302,7 @@ where
             Some(token) => (token, event::Origin::Transport),
             None => (id.into(), event::Origin::Wire),
         };
-        conn::io::ingress::try_event(&mut conn.ingress.events)
+        ingress::try_event(&mut conn.ingress.events)
             .map_err(|error| (error, hold::Charge::default()))?
             .push_front(event::Event::Stopped {
                 stream_id: token,

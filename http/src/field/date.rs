@@ -4,10 +4,10 @@ use core::{
     ops,
 };
 
-use dope_runtime::civil::{Error as CivilError, Source as _, System};
+use dope_runtime::civil::{self, Source};
 use o3::base::time;
 
-use crate::h1::codec::numbers::raw::PAIRS;
+use crate::h1::codec::numbers;
 
 const DAYS: [[u8; 3]; 7] = [
     *b"Thu", *b"Fri", *b"Sat", *b"Sun", *b"Mon", *b"Tue", *b"Wed",
@@ -30,7 +30,7 @@ impl Stamp {
         let seconds = unix.ticks();
         let days = seconds / 86_400;
         let day = days as i64;
-        let (year, month, date) = civil(day);
+        let (year, month, date) = calendar(day);
         if year > 9_999 {
             return None;
         }
@@ -42,7 +42,7 @@ impl Stamp {
         let mut bytes = *b"Thu, 01 Jan 1970 00:00:00 GMT";
         write(&mut bytes, 0, &DAYS[(days % 7) as usize]);
         pair(&mut bytes, 5, date as usize);
-        // SAFETY: civil's nonnegative era-day calculation yields months 1 through 12.
+        // SAFETY: calendar's nonnegative era-day calculation yields months 1 through 12.
         let month = unsafe { &*MONTHS.as_ptr().add(month as usize - 1) };
         write(&mut bytes, 8, month);
         pair(&mut bytes, 12, year as usize / 100);
@@ -91,24 +91,24 @@ impl Clock {
     }
 
     fn read() -> Result<Stamp, Error> {
-        let now = System::NEW.read()?;
+        let now = civil::System::NEW.read()?;
         Stamp::from_unix(now.floor_secs()).ok_or(Error::Range)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    Civil(CivilError),
+    Civil(civil::Error),
     Range,
 }
 
-impl From<CivilError> for Error {
-    fn from(error: CivilError) -> Self {
+impl From<civil::Error> for Error {
+    fn from(error: civil::Error) -> Self {
         Self::Civil(error)
     }
 }
 
-const fn civil(day: i64) -> (i64, u8, u8) {
+const fn calendar(day: i64) -> (i64, u8, u8) {
     let shifted = day + 719_468;
     let era = shifted / 146_097;
     let era_day = shifted - era * 146_097;
@@ -127,8 +127,7 @@ const fn civil(day: i64) -> (i64, u8, u8) {
 const fn pair(bytes: &mut [u8; Stamp::LEN], at: usize, value: usize) {
     // SAFETY: civil dates, daytime remainders, and the admitted four-digit year
     // supply only values below 100. Each call selects a fixed two-byte output slot.
-    let pair = unsafe { &*PAIRS.as_ptr().add(value) };
-    write(bytes, at, pair);
+    unsafe { numbers::raw::pair(bytes.as_mut_ptr().add(at), value) };
 }
 
 const fn write<const N: usize>(bytes: &mut [u8; Stamp::LEN], at: usize, value: &[u8; N]) {

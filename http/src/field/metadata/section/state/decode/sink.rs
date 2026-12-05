@@ -1,25 +1,22 @@
 use core::convert::Infallible;
 
-use super::Final;
-use crate::field::metadata::hpack::decode::mode::store::FieldState;
 use crate::field::{
     self, head,
     metadata::{
-        block, lower,
+        block,
+        hpack::decode::mode::Mode,
+        lower,
         lower::{scratch::Scratch, tagged::Tagged},
-        map::record,
         section::{
             self, rules,
-            state::{self, fixed},
+            state::{self, complete, decode::Final, fixed},
             storage,
         },
         strings,
     },
 };
 
-pub trait Sink<P: section::Policy, C: block::Initial>: rules::Validate + Sized {
-    type Error: Into<lower::Error>;
-    type Rule: Copy;
+pub trait Sink<P: section::Policy, C: block::Initial>: complete::Sink<P, C> {
     type Direct;
     type Scratch;
 
@@ -30,20 +27,7 @@ pub trait Sink<P: section::Policy, C: block::Initial>: rules::Validate + Sized {
         scratch: &mut storage::Scratch,
         name: block::Named<'_>,
         indexing: field::Indexing,
-    ) -> Result<FieldState<Self::Rule, Self::Direct, Self::Scratch>, lower::Error>;
-    fn indexed(
-        &mut self,
-        name: block::Named<'_>,
-    ) -> FieldState<Self::Rule, Self::Direct, Self::Scratch>;
-    fn field<A: rules::Push>(
-        &mut self,
-        writer: &mut storage::Writer<P::Block>,
-        scratch: &mut storage::Scratch,
-        rule: Self::Rule,
-        name: record::Span<'_>,
-        value: record::Span<'_>,
-        indexing: field::Indexing,
-    ) -> Result<(), lower::Error>;
+    ) -> Result<Mode<Self::Rule, Self::Direct, Self::Scratch>, lower::Error>;
     fn string(
         field: &mut Self::Direct,
         writer: &mut storage::Writer<P::Block>,
@@ -77,8 +61,6 @@ pub trait Sink<P: section::Policy, C: block::Initial>: rules::Validate + Sized {
 }
 
 impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
-    type Error = lower::Error;
-    type Rule = rules::Decision<P::Inspect>;
     type Direct = Tagged;
     type Scratch = Scratch;
 
@@ -95,39 +77,19 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
         scratch: &mut storage::Scratch,
         name: block::Named<'_>,
         indexing: field::Indexing,
-    ) -> Result<FieldState<Self::Rule, Tagged, Scratch>, lower::Error> {
+    ) -> Result<Mode<Self::Rule, Tagged, Scratch>, lower::Error> {
         let known = name.proof().head();
-        let mut next = self.core.control;
-        let check = next.accept_name(known);
-        let start = match self.decision(name.span(), known, next, check) {
+        let names = self.core.control.next_name(known);
+        let start = match self.decision(name.span(), known, names.check) {
             rules::Decision::Tagged(known, tag) => {
-                FieldState::PlainDirect(Tagged::begin(&mut writer.lease, known, tag, indexing)?)
+                Mode::Direct(Tagged::begin(&mut writer.lease, known, tag, indexing)?)
             }
-            rules::Decision::Scratch => FieldState::PlainScratch(Scratch::begin(scratch, indexing)),
-            rules::Decision::Skip => FieldState::PlainSkip,
-            rule => FieldState::PlainBuffered(rule),
+            rules::Decision::Scratch => Mode::Scratch(Scratch::begin(scratch, indexing)),
+            rules::Decision::Skip => Mode::Validate,
+            rule => Mode::Buffered(rule),
         };
-        self.core.control = next;
+        self.core.control.names = names;
         Ok(start)
-    }
-
-    fn indexed(&mut self, name: block::Named<'_>) -> FieldState<Self::Rule, Tagged, Scratch> {
-        match self.decide(name.span(), name.proof()) {
-            rules::Decision::Skip => FieldState::IndexedSkip,
-            rule => FieldState::IndexedBuffered(rule),
-        }
-    }
-
-    fn field<A: rules::Push>(
-        &mut self,
-        writer: &mut storage::Writer<P::Block>,
-        scratch: &mut storage::Scratch,
-        rule: Self::Rule,
-        name: record::Span<'_>,
-        value: record::Span<'_>,
-        indexing: field::Indexing,
-    ) -> Result<(), lower::Error> {
-        self.push::<A>(&mut writer.lease, scratch, rule, name, value, indexing)
     }
 
     fn string(
@@ -178,7 +140,7 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
         writer: storage::Writer<P::Block>,
         scratch: &mut storage::Scratch,
     ) -> Result<Final<P, C>, lower::Error> {
-        self.finish_fields(writer, scratch)
+        self.finish_block(writer, scratch)
     }
 }
 
@@ -186,8 +148,6 @@ impl<P, C: block::Initial, S: rules::RawSelection> Sink<P, C> for fixed::Raw<C, 
 where
     P: section::Policy<Selection = S, Block: storage::Block<Format = storage::Raw>>,
 {
-    type Error = Infallible;
-    type Rule = head::Name;
     type Direct = Infallible;
     type Scratch = Infallible;
 
@@ -201,36 +161,12 @@ where
         _: &mut storage::Scratch,
         name: block::Named<'_>,
         _: field::Indexing,
-    ) -> Result<FieldState<head::Name, Infallible, Infallible>, lower::Error> {
+    ) -> Result<Mode<head::Name, Infallible, Infallible>, lower::Error> {
         Ok(if self.accept(name.proof()) == block::Validation::Valid {
-            FieldState::PlainBuffered(name.proof().head())
+            Mode::Buffered(name.proof().head())
         } else {
-            FieldState::PlainSkip
+            Mode::Validate
         })
-    }
-
-    fn indexed(
-        &mut self,
-        name: block::Named<'_>,
-    ) -> FieldState<head::Name, Infallible, Infallible> {
-        if self.accept(name.proof()) == block::Validation::Valid {
-            FieldState::IndexedBuffered(name.proof().head())
-        } else {
-            FieldState::IndexedSkip
-        }
-    }
-
-    fn field<A: rules::Push>(
-        &mut self,
-        writer: &mut storage::Writer<P::Block>,
-        scratch: &mut storage::Scratch,
-        known: head::Name,
-        name: record::Span<'_>,
-        value: record::Span<'_>,
-        indexing: field::Indexing,
-    ) -> Result<(), lower::Error> {
-        self.push_field::<A>(&mut writer.lease, scratch, known, name, value, indexing)?;
-        Ok(())
     }
 
     fn string(
@@ -281,7 +217,7 @@ where
         scratch: &mut storage::Scratch,
     ) -> Result<Final<P, C>, Infallible> {
         scratch.clear();
-        let outcome = C::finish(self.core.control);
+        let outcome = C::finish(&self.core.control);
         Ok(Final::new(
             writer.finish(),
             self.selection,
@@ -293,8 +229,6 @@ where
 }
 
 impl<C: block::Initial> Sink<rules::Discard, C> for fixed::Discard<C> {
-    type Error = Infallible;
-    type Rule = fixed::Omit;
     type Direct = Tagged;
     type Scratch = Infallible;
 
@@ -310,62 +244,23 @@ impl<C: block::Initial> Sink<rules::Discard, C> for fixed::Discard<C> {
         _: &mut storage::Scratch,
         name: block::Named<'_>,
         indexing: field::Indexing,
-    ) -> Result<FieldState<fixed::Omit, Tagged, Infallible>, lower::Error> {
+    ) -> Result<Mode<fixed::Omit, Tagged, Infallible>, lower::Error> {
         let rule = self.route(name.proof());
-        let mut next = self.core.control;
-        let check = next.accept_name(name.proof().head());
-        let start = match (check, rule) {
-            (block::Validation::Valid, fixed::Omit::Authority) => {
-                FieldState::PlainDirect(Tagged::begin(
-                    &mut writer.lease,
-                    head::Name::Authority,
-                    storage::Tag::AUTHORITY,
-                    indexing,
-                )?)
-            }
+        let names = self.core.control.next_name(name.proof().head());
+        let start = match (names.check, rule) {
+            (block::Validation::Valid, fixed::Omit::Authority) => Mode::Direct(Tagged::begin(
+                &mut writer.lease,
+                head::Name::Authority,
+                storage::Tag::AUTHORITY,
+                indexing,
+            )?),
             (block::Validation::Valid, fixed::Omit::Discard(known)) => {
-                FieldState::PlainBuffered(fixed::Omit::Discard(known))
+                Mode::Buffered(fixed::Omit::Discard(known))
             }
-            _ => FieldState::PlainSkip,
+            _ => Mode::Validate,
         };
-        self.core.control = next;
+        self.core.control.names = names;
         Ok(start)
-    }
-
-    fn indexed(&mut self, name: block::Named<'_>) -> FieldState<fixed::Omit, Tagged, Infallible> {
-        if self.accept(name.proof()) != block::Validation::Valid {
-            return FieldState::IndexedSkip;
-        }
-        match self.route(name.proof()) {
-            fixed::Omit::Skip => FieldState::IndexedSkip,
-            rule => FieldState::IndexedBuffered(rule),
-        }
-    }
-
-    fn field<A: rules::Push>(
-        &mut self,
-        writer: &mut storage::Writer<storage::Fields>,
-        scratch: &mut storage::Scratch,
-        rule: fixed::Omit,
-        name: record::Span<'_>,
-        value: record::Span<'_>,
-        indexing: field::Indexing,
-    ) -> Result<(), lower::Error> {
-        match rule {
-            fixed::Omit::Authority => {
-                self.push_authority::<A>(&mut writer.lease, scratch, name, value, indexing)?
-            }
-            fixed::Omit::Discard(known) => {
-                self.retain::<A>(
-                    known,
-                    record::View::new(name, value).with_index(indexing),
-                    writer.lease.as_slice(),
-                    scratch.authority(),
-                );
-            }
-            fixed::Omit::Skip => {}
-        }
-        Ok(())
     }
 
     fn string(

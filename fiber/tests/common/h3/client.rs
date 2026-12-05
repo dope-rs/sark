@@ -314,13 +314,13 @@ impl Client<'_> {
                             return Ok(None);
                         };
                         let request = proof.requests[slot];
-                        if let Some(expected) = request.expect.content_type
-                            && !fields.iter().any(|field| {
-                                field.name == b"content-type" && field.value == expected
-                            })
+                        if let Some((name, value)) = request.expect.field
+                            && !fields
+                                .iter()
+                                .any(|field| field.name == name && field.value == value)
                         {
                             return Err(Failure::Scenario(format!(
-                                "stream {} missing response content-type {expected:?}",
+                                "stream {} missing response field {name:?} = {value:?}",
                                 stream.get()
                             )));
                         }
@@ -492,19 +492,27 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
     ) -> mux::Disposition {
         let this = self.get_mut();
         if let stream::Event::Readable { id } = event.event() {
-            match this.proof.read() {
-                Ok(proof)
-                    if proof
-                        .slot(connection_key(link.handle), id)
-                        .is_some_and(|slot| !proof.requests[slot].read_response) =>
-                {
-                    return mux::Disposition::Defer;
+            match this.proof.write() {
+                Ok(mut proof) => {
+                    if let Some(slot) = proof.slot(connection_key(link.handle), id) {
+                        match proof.requests[slot].read_after_polls {
+                            Some(0) => {}
+                            Some(n) if proof.stream.polls.get() >= n => {
+                                assert_eq!(
+                                    proof.stream.drops.get(),
+                                    0,
+                                    "final chunk must still be held"
+                                );
+                                proof.requests[slot].read_after_polls = Some(0);
+                            }
+                            _ => return mux::Disposition::Defer,
+                        }
+                    }
                 }
                 Err(error) => {
                     this.proof.fail(error);
                     return mux::Disposition::Accept;
                 }
-                _ => {}
             }
         }
         if let Err(error) = this.try_stream(link, &mut conn, Notification::resident(event)) {

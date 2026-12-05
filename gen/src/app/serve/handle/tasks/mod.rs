@@ -44,12 +44,13 @@ impl Tasks {
                 }
             };
             return Self {
-                h3_drive_body: paths.h3().map_or_else(TokenStream::new, |_| {
-                    quote! {
+                h3_drive_body: match paths.h3() {
+                    Some(_) => quote! {
                         if #n_build { #n_parent.wake(); }
                         #core::o3::mem::quota::Admission::Empty
-                    }
-                }),
+                    },
+                    None => TokenStream::new(),
+                },
                 resume_body: absent,
                 task_work_body: quote!(false),
                 cancel_one_body: quote! {
@@ -121,7 +122,8 @@ impl Tasks {
                 && (task.is_stream() || matches!(task.route.mode, serve::Mode::Stream { .. }));
             let body = task.phase("Body");
             let body_key = flat::case(phase, &body);
-            let (_, quota) = flat::quota(context.exec.queued_quota(task), quote!(#this.#f_quotas));
+            let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
+            let quota = quote!(#core::manifold::task::Quota::new(#quota));
             if let serve::Mode::Fiber { fiber, .. } = &task.route.mode {
                 let future = task.phase("Future");
                 let case = flat::case(phase, &future);
@@ -178,7 +180,7 @@ impl Tasks {
         let core = &paths.core;
         let [this, task, scope, entry] = names.locals(["this", "__task", "__scope", "__entry"]);
         let [f_core, f_tasks, f_quotas] = ["core", "tasks", "quotas"].map(local);
-        let quotas = if context.exec.queued().any(|task| task.capacity().is_some()) {
+        let quotas = if !context.plan.quotas.is_empty() {
             quote!(#this.#f_quotas)
         } else {
             quote!(&mut ())
@@ -187,6 +189,9 @@ impl Tasks {
             quote! {
                 if let Some(#entry) = #scope.entry(&#task) {
                     <Self::Queued as #core::manifold::task::Storage<'d>>::cancel(#entry, #quotas);
+                    ::core::ops::ControlFlow::Continue(())
+                } else {
+                    ::core::ops::ControlFlow::Break(())
                 }
             }
         } else {

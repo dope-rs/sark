@@ -12,26 +12,31 @@ const GZIP: &str = "Content-Encoding: gzip\r\n";
 
 #[test]
 fn decodes_gzip_body() {
-    let payload = "decodedx";
     let encoded = [gzip::DECODED, gzip::X, gzip::EMPTY].concat();
-    peer::with_body(GZIP, &encoded, |addr| {
-        for flavor in FLAVORS {
-            Request::get(
-                flavor,
-                addr,
-                Config::new(addr.to_string()).decode(Policy::Strict),
-                "/",
-            )
-            .try_run(|result| {
-                let response = result.expect("HTTP response");
-                assert_eq!(response.status().as_u16(), 200);
-                assert!(response.chunks().flatten().eq(payload.as_bytes()));
-                assert!(response.headers().get("content-encoding").is_none());
-                assert!(response.headers().get("content-length").is_none());
-            })
-            .unwrap_or_else(|cause| panic!("{}: {:?}", "HTTP request execution", cause.cause()));
-        }
-    });
+    for (member, expected) in [
+        (encoded.as_slice(), b"decodedx".as_slice()),
+        (gzip::EMPTY, &[]),
+    ] {
+        peer::with_body(GZIP, member, |addr| {
+            for flavor in FLAVORS {
+                Request::get(
+                    flavor,
+                    addr,
+                    Config::new(addr.to_string()).decode(Policy::Strict),
+                    "/",
+                )
+                .try_run(|result| {
+                    let response = result.expect("HTTP response");
+                    assert_eq!(response.status().as_u16(), 200);
+                    assert!(response.chunks().flatten().eq(expected.iter()));
+                    assert_eq!(response.count().into_raw(), u32::from(!expected.is_empty()));
+                    assert!(response.headers().get("content-encoding").is_none());
+                    assert!(response.headers().get("content-length").is_none());
+                })
+                .unwrap_or_else(|cause| panic!("{}: {:?}", "HTTP request execution", cause.cause()));
+            }
+        });
+    }
 }
 
 #[test]
@@ -189,7 +194,7 @@ fn honors_decode_memory() {
                         Error::Decompression(inflate::DecodeError::Allocation {
                             requested,
                             available,
-                            cause: o3::buffer::resident::AllocError::Budget(cause),
+                            cause: o3::buffer::storage::AllocError::Budget(cause),
                         }) if *requested == limit && *available == 1024
                             && cause.into_parts().0.get() == *requested
                             && cause.into_parts().1 == *available

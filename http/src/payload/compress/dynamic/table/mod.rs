@@ -11,11 +11,8 @@ pub(super) mod state;
 mod storage;
 mod view;
 
-use edit::{
-    input::{Input, Insert},
-    remove::Remove,
-};
-pub(in crate::payload::compress::dynamic) use storage::{Memory, Parts, PartsMut, Storage};
+use edit::input::Input;
+pub(in crate::payload::compress::dynamic) use storage::{Memory, Parts, Storage};
 pub use view::View;
 use view::entry::Entry;
 

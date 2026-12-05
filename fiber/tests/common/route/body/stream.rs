@@ -23,7 +23,7 @@ use sark_http::{
 };
 
 use crate::common::{
-    chunks::{Chunks, Trace},
+    chunks::{Chunks, Counted, Trace},
     route::body::OwnedReply,
 };
 
@@ -121,10 +121,30 @@ pub(crate) fn pending() -> Stream<Chunks<Chunk<'d>>, [Entry<'d>; 1]> {
     )])
 }
 
+#[sark_fiber::request]
+pub struct Extent {
+    #[query("n", default = "0")]
+    n: u64,
+}
+
+#[sark_fiber::handler]
+pub(crate) fn counted(request: Extent) -> Stream<Counted<'d>, (), true> {
+    Counted::reply(request.n)
+}
+
+#[sark_fiber::handler]
+pub(crate) async fn counted_later(request: Extent) -> Stream<Counted<'d>, (), true> {
+    Yield::new().await;
+    Counted::reply(request.n)
+}
+
 sark_fiber::define_route! {
     pub StreamPendingDispatch: () => {
         GET "/pipeline" => crate::common::route::baseline::Full,
         GET "/stream" => stream(capacity = 32) pending,
+        GET "/count" => request(query) stream(capacity = 1) counted,
+        HEAD "/count" => request(query) stream(capacity = 1) counted,
+        GET "/later-count" => request(query) async stream(capacity = global, body = discarded) counted_later,
     }
 }
 

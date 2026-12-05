@@ -97,7 +97,7 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>
     {
         let mut done = false;
         let flush = 'pump: {
-            if schedule::Status::new(h3).cancelled(None) {
+            if schedule::Status::new(h3).has_cancel(None) {
                 break 'pump Flush::Blocked;
             }
             for _ in 0..32 {
@@ -130,7 +130,7 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>
                         admit::Outcome::Failed { error, .. } => return Err(error.into()),
                     }
                     h3.events().resume()?;
-                    if schedule::Status::new(h3).cancelled(None) {
+                    if schedule::Status::new(h3).has_cancel(None) {
                         break 'pump Flush::Blocked;
                     }
                     continue;
@@ -171,7 +171,7 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>
                 Flush::Drained
             }
         };
-        if flush != Flush::Blocked || !schedule::Status::new(h3).cancelled(None) {
+        if flush != Flush::Blocked || !schedule::Status::new(h3).has_cancel(None) {
             let gate = match flush {
                 Flush::Blocked => Gate::Held,
                 Flush::Drained | Flush::Pending => Gate::Open,

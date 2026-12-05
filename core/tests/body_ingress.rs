@@ -1,7 +1,7 @@
 use sark_core::body::flow;
 pub mod common;
 
-use common::{BodyStorage, CREDIT, LIMITS, trace::Trace};
+use common::{BodyStorage, CREDIT, LIMITS, Trace};
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::{NonEmpty, Shared};
 use o3::buffer::{pool, resident, segments};

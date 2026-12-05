@@ -7,7 +7,10 @@ use crate::{
     },
     stream::Key,
 };
-use dope::{core::driver::route::Identity, manifold::network::listener::conn::Id};
+use dope::{
+    core::driver::{route::Identity, schedule::app::Permit},
+    manifold::network::listener::conn::Id,
+};
 use o3::buffer::{resident, storage::Shared};
 use sark_core::{
     life::{self, exchange},
@@ -43,6 +46,7 @@ where
         head: Head<Self::Fields>,
         key: Key,
         boundary: Boundary,
+        permit: Permit<'_, 'd>,
         native: &mut Connection<'d, Self::Fields>,
         core: Pin<&mut R>,
         book: &mut task::raw::Requests<R::Incoming, 9>,
@@ -104,21 +108,25 @@ where
                     return Ok(ControlFlow::Break(()));
                 }
             }
-            _ if events.permit().is_none() => return Ok(ControlFlow::Break(())),
             event::Event::Head {
                 stream_id: sid,
                 head,
                 boundary,
             } => {
+                let Some(permit) = events.permit() else {
+                    return Ok(ControlFlow::Break(()));
+                };
                 let (key, boundary, head) = (*sid, *boundary, unsafe { ptr::read(head) });
                 let native =
                     unsafe { ready.finish::<false>((boundary == Boundary::End).then_some(key)) };
                 return self
                     .head(
-                        head, key, boundary, native, core, book, registry, index, limits, turn,
+                        head, key, boundary, permit, native, core, book, registry, index, limits,
+                        turn,
                     )
                     .map(ControlFlow::Continue);
             }
+            _ if events.permit().is_none() => return Ok(ControlFlow::Break(())),
             event::Event::Trailers {
                 stream_id: sid,
                 head,
@@ -206,6 +214,7 @@ where
         head: Head<R::Plan>,
         key: Key,
         boundary: Boundary,
+        permit: Permit<'_, 'd>,
         native: &mut Connection<'d, R::Plan>,
         mut core: Pin<&mut R>,
         book: &mut task::raw::Requests<R::Incoming, 9>,
@@ -219,7 +228,7 @@ where
                 turn.owner, key,
             )));
         if let ControlFlow::Break(code) = core.as_mut().begin(
-            head, book, native, key, boundary, registry, index, limits, turn,
+            head, book, native, key, boundary, permit, registry, index, limits, turn,
         )? {
             book.rejected(
                 native, core, registry, index, turn.owner, key, code, turn.mode,

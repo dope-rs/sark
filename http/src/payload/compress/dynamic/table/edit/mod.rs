@@ -1,6 +1,4 @@
 pub(in crate::payload::compress::dynamic::table) mod input;
-mod raw;
-pub(in crate::payload::compress::dynamic::table) mod remove;
 use mode::records;
 use table::{Table, ring::Cursor, slot::Slot, state};
 
@@ -55,8 +53,9 @@ impl Edit<'_, mode::Direct> {
     }
 
     fn trim(&mut self) {
-        while let Some(oldest) = state::raw::Pop::oldest(self.table.storage.parts_mut()) {
-            table::Remove::new(oldest).remove();
+        let mut storage = &mut self.table.storage;
+        while let Some(oldest) = state::Pop::oldest(storage) {
+            storage = oldest.remove();
         }
     }
 }
@@ -100,15 +99,15 @@ impl Edit<'_, mode::Staged> {
         tail: Cursor,
     ) {
         let ready = self.evict(size);
-        ready.finish(records::Staged::new(slot), tail).commit();
+        ready.publish(records::Staged::new(slot), tail);
     }
 
-    fn evict(&mut self, incoming: state::Size) -> state::raw::Ready<'_, mode::Staged> {
-        let mut parts = self.table.storage.parts_mut();
+    fn evict(&mut self, incoming: state::Size) -> state::Ready<'_, mode::Staged> {
+        let mut storage = &mut self.table.storage;
         loop {
-            match state::raw::Ready::admit(parts, incoming) {
+            match state::Ready::admit(storage, incoming) {
                 state::Admission::Evict(oldest) => {
-                    parts = oldest.commit();
+                    storage = oldest.remove();
                 }
                 state::Admission::Ready(ready) => return ready,
             }
@@ -116,9 +115,9 @@ impl Edit<'_, mode::Staged> {
     }
 
     fn trim(&mut self) {
-        let mut parts = self.table.storage.parts_mut();
-        while let Some(oldest) = state::raw::Pop::oldest(parts) {
-            parts = oldest.commit();
+        let mut storage = &mut self.table.storage;
+        while let Some(oldest) = state::Pop::oldest(storage) {
+            storage = oldest.remove();
         }
     }
 }

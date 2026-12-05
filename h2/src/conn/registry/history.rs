@@ -48,25 +48,24 @@ impl<R: crate::Role> History<R> {
         !Self::is_peer(id)
     }
 
-    pub(crate) fn classify(&self, stream: stream::Nonzero) -> Past {
-        let id = stream.get();
-        let opened = if Self::is_peer(id) {
-            id <= self.last_peer_id
-        } else {
-            self.next_local_id.peek().is_none_or(|next| id < next)
-        };
-        if opened { Past::Closed } else { Past::Idle }
+    fn opening(&self, id: stream::Id) -> Result<(), Past> {
+        if Self::is_peer(id) {
+            if id > self.last_peer_id {
+                return Ok(());
+            }
+        } else if self.next_local_id.peek().is_some_and(|next| id >= next) {
+            return Err(Past::Idle);
+        }
+        Err(Past::Closed)
     }
 
-    pub(crate) fn peer(&mut self, proof: stream::Nonzero) -> Option<Peer<'_, R>> {
-        let id = proof.get();
-        if !Self::is_peer(id) || id <= self.last_peer_id {
-            return None;
-        }
-        Some(Peer {
-            history: self,
-            id: proof,
-        })
+    pub(crate) fn classify(&self, stream: stream::Nonzero) -> Past {
+        self.opening(stream.get()).err().unwrap_or(Past::Idle)
+    }
+
+    pub(crate) fn peer(&mut self, id: stream::Nonzero) -> Result<Peer<'_, R>, Past> {
+        self.opening(id.get())?;
+        Ok(Peer { history: self, id })
     }
 
     pub(crate) fn last_peer_id(&self) -> stream::Id {

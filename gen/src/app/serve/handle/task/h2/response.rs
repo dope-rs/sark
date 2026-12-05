@@ -39,15 +39,11 @@ pub(super) fn task_events(
         names.locals(["__connection", "__registry", "__index", "__limits"]);
     let [row, value] = names.locals(["__selected_row", "__selected_value"]);
     let [this, storage] = names.locals(["this", "__storage"]);
-    let [f_tasks, f_quotas, f_makers, f_state, f_timer] =
-        ["tasks", "quotas", "task_producers", "state", "timer"].map(local);
+    let [f_tasks, f_makers, f_state, f_timer] =
+        ["tasks", "task_producers", "state", "timer"].map(local);
     let count = names.ident("__DATA");
     let identity = names.ident("__ID");
-    let total = context
-        .exec
-        .queued()
-        .filter(|task| task.capacity().is_some())
-        .count();
+    let quotas = super::quotas(context.plan.quotas.len(), &this);
     let take = selected_row(spec, &input);
     let mut arms = TokenStream::new();
     for item in &context.plan.entries {
@@ -62,16 +58,10 @@ pub(super) fn task_events(
         {
             let task = serve::Task::new(item, task);
             let case = flat::case(&flat::name(spec, true), &task.phase("Future"));
-            let quota_i = context.exec.queued_quota(task).map_or(0, |index| index);
-            let quota = usize::from(producer.quota.is_some());
+            let quota = task.quota_args();
             let maker = syn::Index::from(producer.slot);
             let codec = quote!(<#schema as #core::route::Own<'d,::core::convert::Infallible,::core::convert::Infallible>>::Codec);
             let finished = format_ident!("{}Build", item.prepared);
-            let quotas = if total == 0 {
-                quote!(&mut [])
-            } else {
-                quote!(#this.#f_quotas)
-            };
             for (variant, done) in [(&open, false), (&finished, true)] {
                 let layout = product(&def, find_case(&def, variant)?);
                 let selected = if done {
@@ -87,7 +77,7 @@ pub(super) fn task_events(
                     }
                 } else {
                     quote! {
-                        #storage.consume::<Self::Incoming, #schema, #codec, #phase, _, _, _, _, _, _, #quota_i, #quota, true, #count>(
+                        #storage.consume::<Self::Incoming, #schema, #codec, #phase, _, _, _, _, _, _, #quota, true, #count>(
                             #row,#value.into_uninit(),#phase::#finished,#data,#boundary,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,
                             &#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#limits,#turn.mode)
                     }
@@ -229,12 +219,8 @@ pub(super) fn task_response(
     let [conn, registry, index, key] =
         names.locals(["__connection", "__registry", "__index", "__key"]);
     let row = names.local("__selected_row");
-    let [f_state, f_tasks, f_quotas] = ["state", "tasks", "quotas"].map(local);
-    let quotas = if context.exec.queued().any(|task| task.capacity().is_some()) {
-        quote!(#this.#f_quotas)
-    } else {
-        quote!(&mut [])
-    };
+    let [f_state, f_tasks] = ["state", "tasks"].map(local);
+    let quotas = super::quotas(context.plan.quotas.len(), &this);
     let (out_p, out_e) = if context.exec.queued().next().is_some() {
         (
             quote!(let #this=self.as_mut().project();),

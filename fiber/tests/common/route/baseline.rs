@@ -2,7 +2,7 @@ use sark_http::{
     field::text::IntError,
     payload::{
         fixed,
-        response::{self, status},
+        response::{Output, Static, status},
     },
 };
 
@@ -29,7 +29,7 @@ pub struct Reply {
 }
 
 #[sark_fiber::handler]
-pub(crate) fn sum(request: Request) -> Result<Reply, response::Static<'d, ()>> {
+pub(crate) fn sum(request: Request) -> Result<Reply, Output<(), fixed::Body<'d>, Static>> {
     let body = match request.value {
         Ok(value) => request
             .a
@@ -42,7 +42,7 @@ pub(crate) fn sum(request: Request) -> Result<Reply, response::Static<'d, ()>> {
             IntError::Overflow => b"overflow",
         })),
     }
-    .map_err(|body| response::Static::new(status::Code::BAD_REQUEST, (), body))?;
+    .map_err(|body| Output::<_, _, Static>::new(status::Code::BAD_REQUEST, (), body))?;
     Ok(Reply {
         status: status::Code::OK,
         body,

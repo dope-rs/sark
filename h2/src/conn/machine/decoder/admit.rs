@@ -29,7 +29,7 @@ use crate::conn::machine::decoder::{
 };
 
 enum Opening<'s, 'h, R: crate::Role> {
-    Open(registry::raw::Vacant<'s>, history::Peer<'h, R>),
+    Open(registry::Vacant<'s>, history::Peer<'h, R>),
     Refuse(history::Peer<'h, R>),
     Reset(numbers::ErrorCode),
 }
@@ -70,7 +70,7 @@ where
     };
     let outcome;
     'open: {
-        let admitted = registry::raw::Admission::new(
+        let admitted = registry::Admission::new(
             &mut active.store,
             &mut active.send_wakes,
             history,
@@ -78,7 +78,7 @@ where
             limit,
         );
         let opening = match admitted {
-            registry::raw::Admission::Active(entry) => {
+            registry::Admission::Active(entry) => {
                 let done = 'active: {
                     let section = entry.get().section();
                     let action =
@@ -132,28 +132,28 @@ where
                 outcome = done;
                 break 'open;
             }
-            registry::raw::Admission::Exhausted(id) => {
+            registry::Admission::Exhausted(id) => {
                 return Err(conn::Error::Admission(conn::Admission::IdentityExhausted(
                     id,
                 )));
             }
-            registry::raw::Admission::Full(_) | registry::raw::Admission::Open(_, _)
+            registry::Admission::Full(_) | registry::Admission::Open(_, _)
                 if matches!(Endpoint::of::<R>(), Endpoint::Client) =>
             {
                 return Err(conn::Error::Protocol(conn::Protocol::Idle(id)));
             }
-            registry::raw::Admission::Past(history::Past::Closed) => {
+            registry::Admission::Past(history::Past::Closed) => {
                 Opening::Reset(numbers::ErrorCode::StreamClosed)
             }
-            registry::raw::Admission::Past(history::Past::Idle) => {
+            registry::Admission::Past(history::Past::Idle) => {
                 return Err(conn::Error::Protocol(conn::Protocol::Peer {
                     actual: id,
                     last: history.last_peer_id(),
                     endpoint: Endpoint::of::<R>(),
                 }));
             }
-            registry::raw::Admission::Full(opening) => Opening::Refuse(opening),
-            registry::raw::Admission::Open(vacant, opening) => {
+            registry::Admission::Full(opening) => Opening::Refuse(opening),
+            registry::Admission::Open(vacant, opening) => {
                 if life.is_goaway() {
                     Opening::Refuse(opening)
                 } else {

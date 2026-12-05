@@ -10,7 +10,8 @@ use std::cell::Cell;
 use sark_h2::server::service::Request;
 use sark_http::{
     o3::buffer::resident::bound,
-    payload::response::{Fixed, headers::Entry, status::Code},
+    payload::response::{Output, headers::Entry, status::Code},
+    request::Source,
 };
 
 use crate::common::headers::TEXT;
@@ -45,13 +46,15 @@ impl<'d, 'value, F: Fn()>
     > for Fairness<'_, F>
 {
     type Response<'req>
-        =
-        Fixed<[Entry<'req>; 1], &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>>
+        = Output<
+        [Entry<'req>; 1],
+        &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
+    >
     where
         'd: 'req,
         Self: 'req;
 
-    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+    fn invoke<'req, 'state, O: Source + 'req>(
         request: <Request as Schema>::View<
             'req,
             'd,
@@ -73,7 +76,7 @@ impl<'d, 'value, F: Fn()>
                 (state.first)();
             }
         }
-        let response = Fixed::new(Code::OK, [TEXT], request.body);
+        let response = Output::new(Code::OK, [TEXT], request.body);
         let returned = response
             .body()
             .as_slice()

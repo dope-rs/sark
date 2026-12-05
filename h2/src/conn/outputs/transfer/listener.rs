@@ -92,11 +92,10 @@ where
             };
             let failure = 'prepare: {
                 let protocol = &mut *carrier;
-                let (selected, prefix) = protocol
-                    .egress
-                    .outbound
-                    .transfer()
-                    .select(demand::Prefix::<{ write::HEADER_CAPACITY }>::FULL);
+                let (selected, prefix) = Selected::new(
+                    &mut protocol.egress.outbound,
+                    demand::Prefix::<{ write::HEADER_CAPACITY }>::FULL,
+                );
                 let Selected {
                     bytes,
                     head,

@@ -2,7 +2,8 @@
 
 use core::{convert::Infallible, ops};
 
-use state::{complete, decode, fixed};
+use o3::buffer::pool;
+use state::{decode, fixed};
 
 use crate::request::query::Entries;
 use crate::field::{
@@ -85,14 +86,14 @@ pub struct Candidate<'a, P: ?Sized> {
 pub struct Observation<'a, P: ?Sized> {
     policy: &'a mut P,
     field: record::View<'a>,
-    retained: &'a [u8],
+    retained: &'a pool::Span,
 }
 
 pub struct Commit<'a, P: ?Sized> {
     policy: &'a mut P,
     tag: storage::Tag,
     range: ops::Range<usize>,
-    retained: &'a [u8],
+    retained: &'a pool::Span,
 }
 
 impl<'a, P: ?Sized> Candidate<'a, P> {
@@ -118,7 +119,7 @@ impl<'a, P: ?Sized> Candidate<'a, P> {
 }
 
 impl<'a, P: ?Sized> Observation<'a, P> {
-    pub(super) fn new(policy: &'a mut P, field: record::View<'a>, retained: &'a [u8]) -> Self {
+    pub(super) fn new(policy: &'a mut P, field: record::View<'a>, retained: &'a pool::Span) -> Self {
         Self {
             policy,
             field,
@@ -126,7 +127,7 @@ impl<'a, P: ?Sized> Observation<'a, P> {
         }
     }
 
-    pub fn into_parts(self) -> (&'a mut P, record::View<'a>, &'a [u8]) {
+    pub fn into_parts(self) -> (&'a mut P, record::View<'a>, &'a pool::Span) {
         (self.policy, self.field, self.retained)
     }
 }
@@ -136,7 +137,7 @@ impl<'a, P: ?Sized> Commit<'a, P> {
         policy: &'a mut P,
         tag: storage::Tag,
         range: ops::Range<usize>,
-        retained: &'a [u8],
+        retained: &'a pool::Span,
     ) -> Self {
         Self {
             policy,
@@ -146,7 +147,7 @@ impl<'a, P: ?Sized> Commit<'a, P> {
         }
     }
 
-    pub fn into_parts(self) -> (&'a mut P, storage::Tag, ops::Range<usize>, &'a [u8]) {
+    pub fn into_parts(self) -> (&'a mut P, storage::Tag, ops::Range<usize>, &'a pool::Span) {
         (self.policy, self.tag, self.range, self.retained)
     }
 
@@ -157,7 +158,7 @@ impl<'a, P: ?Sized> Commit<'a, P> {
 
 pub trait Policy: section::Policy {
     #[doc(hidden)]
-    type State<C: block::Initial>: decode::Sink<Self, C> + complete::Sink<Self, C>;
+    type State<C: block::Initial>: decode::Sink<Self, C>;
 }
 
 /// Applies value validity carried by a decoded or indexed field.
@@ -199,7 +200,7 @@ pub struct RetainRaw<const PREFIX: usize = 0, S = ()>(S);
 
 impl<const PREFIX: usize, S: RawSelection> section::Policy for RetainRaw<PREFIX, S> {
     type Selection = S;
-    type Block = packed::Decoded<o3::buffer::pool::Span, PREFIX>;
+    type Block = packed::Decoded<pool::Span, PREFIX>;
 
     fn finish(self) -> Self::Selection {
         self.0

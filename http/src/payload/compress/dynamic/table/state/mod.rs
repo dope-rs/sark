@@ -2,7 +2,8 @@ use std::num;
 
 use crate::payload::compress::dynamic::{ENTRY_OVERHEAD, mode, plan::layout, table::ring::Cursor};
 
-pub(in crate::payload::compress::dynamic::table) mod raw;
+mod sealed;
+pub(super) use sealed::{Pop, Ready};
 
 /// Retained ring bounds are `start < count` and `offset <= count`.
 pub(in crate::payload::compress::dynamic::table) const fn position(
@@ -19,8 +20,8 @@ pub(in crate::payload::compress::dynamic::table) const fn position(
 }
 
 pub(in crate::payload::compress::dynamic::table) enum Admission<'a, M: mode::Kind> {
-    Evict(raw::Pop<'a, M>),
-    Ready(raw::Ready<'a, M>),
+    Evict(Pop<'a, M>),
+    Ready(Ready<'a, M>),
 }
 
 pub(in crate::payload::compress::dynamic) struct State<M: mode::Kind> {

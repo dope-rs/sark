@@ -16,11 +16,11 @@ pub(in crate::server) struct Frames<'a, H> {
 }
 
 impl<'a, H: Sink> Frames<'a, H> {
-    pub(super) const fn new(user: &'a H, limit: usize) -> Self {
+    pub(in crate::server) const fn new(user: &'a H, limit: usize) -> Self {
         Self { user, limit }
     }
 
-    pub(super) fn append<P>(&self, state: &mut server::ConnState<P>, chunk: &[u8]) -> bool {
+    pub(in crate::server) fn append<P>(&self, state: &mut server::ConnState<P>, chunk: &[u8]) {
         let buffered = state.acc.remaining();
         if let Err(error) = consume::Error::check(chunk.len(), server::WS_MAX_ACC - buffered) {
             if matches!(
@@ -34,17 +34,15 @@ impl<'a, H: Sink> Frames<'a, H> {
                 state.acc.clear();
                 self.user.failed(server::Error::Capacity(error));
             }
-            return false;
+            return;
         }
         if let Err(error) = state.acc.write_slice(chunk) {
             self.user.failed(server::Error::Allocate(error));
             state.phase = server::Phase::Closed;
-            return false;
         }
-        true
     }
 
-    pub(super) fn pump<P>(&self, state: &mut server::ConnState<P>, out: &mut Output<'_>) {
+    pub(in crate::server) fn pump<P>(&self, state: &mut server::ConnState<P>, out: &mut Output<'_>) {
         match state.phase {
             server::Phase::Active => self.drive(state, out),
             server::Phase::Rejected(code) if out.response.close_code(code as u16).is_ok() => {
@@ -60,7 +58,7 @@ impl<'a, H: Sink> Frames<'a, H> {
         }
     }
 
-    pub(super) fn drive<P>(&self, state: &mut server::ConnState<P>, out: &mut Output<'_>) {
+    pub(in crate::server) fn drive<P>(&self, state: &mut server::ConnState<P>, out: &mut Output<'_>) {
         let mut bytes = match state.acc.try_as_mut() {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -78,7 +76,7 @@ impl<'a, H: Sink> Frames<'a, H> {
         }
     }
 
-    pub(super) fn chunk<P>(
+    pub(in crate::server) fn chunk<P>(
         &self,
         temp: &mut Vec<u8>,
         state: &mut server::ConnState<P>,

@@ -4,7 +4,7 @@ use o3::buffer::storage::Shared;
 use std::{mem, ops};
 
 use o3::{buffer, buffer::resident, mem::rc};
-use request::{Literal, Route, field, frame::proof, path};
+use request::{Literal, Route, field, frame::proof};
 use sark_http::request::{Bytes, span};
 
 use crate::{request, route};
@@ -29,20 +29,19 @@ impl<'req, R: route::Schema>
 {
     pub fn get(self) -> &'req [u8] {
         let path = self.req.owner().path();
-        let range = self.cap.start()..self.cap.end();
-        unsafe { path.get_unchecked(range) }
+        unsafe { path.get_unchecked(self.cap.range()) }
     }
 
-    pub fn try_parse<T: field::Path>(self) -> Result<T, field::Error> {
-        let start = self.cap.start();
-        T::parse(path::Capture::new(self.get(), start))
+    pub fn try_parse<T: field::Value>(self) -> Result<T, field::Error> {
+        let range = self.cap.range();
+        T::parse(self.get(), range)
     }
 }
 
 impl<'d, R: route::Schema> Path<'_, request::raw::Parsed<request::Parts<'d, R::Frame>, R>> {
     /// Retains a capture within this route, whose end fits the immutable owner.
     pub fn try_get(self) -> Result<Bytes<'d>, rc::Error> {
-        let range = self.cap.start()..self.cap.end();
+        let range = self.cap.range();
         Ok(match self.req.owner().head.route {
             Route::Frame(path) => {
                 let start = path.start() + range.start;
@@ -56,12 +55,12 @@ impl<'d, R: route::Schema> Path<'_, request::raw::Parsed<request::Parts<'d, R::F
         })
     }
 
-    pub fn try_parse<T: field::Path>(self) -> Result<T, field::Error> {
+    pub fn try_parse<T: field::Value>(self) -> Result<T, field::Error> {
         let path = self.req.owner().head.borrow().path();
-        let range = self.cap.start()..self.cap.end();
+        let range = self.cap.range();
         // SAFETY: this capture was matched from this exact retained request.
-        let value = unsafe { path.get_unchecked(range) };
-        T::parse(path::Capture::new(value, self.cap.start()))
+        let value = unsafe { path.get_unchecked(range.clone()) };
+        T::parse(value, range)
     }
 
     fn static_path(self, path: &'d [u8], range: ops::Range<usize>) -> Bytes<'d> {

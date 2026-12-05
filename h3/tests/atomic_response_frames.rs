@@ -2,6 +2,7 @@ use dope_quic::stream::send::Buffer;
 use dope_quic::wire::stream::Id;
 use sark_h3::{
     conn::{
+        self,
         io::replies,
         output::{Content, Write},
     },
@@ -16,10 +17,7 @@ pub mod common;
 
 use dope_quic::wire::varint::VarInt;
 use sark_core::manifold::stream::Boundary;
-use sark_h3::{
-    conn::Connection,
-    frame::{TYPE_DATA, TYPE_HEADERS},
-};
+use sark_h3::frame::{TYPE_DATA, TYPE_HEADERS};
 
 #[test]
 fn empty_finishes_headers() {
@@ -38,7 +36,7 @@ fn empty_finishes_headers() {
     assert!(charge.is_empty());
     assert!(conn.retained(stream).expect("retained charge") == charge);
 
-    let headers = frame(&mut conn, TYPE_HEADERS);
+    let headers = frame(conn.events().poll_write(), TYPE_HEADERS);
     assert!(matches!(headers.boundary(), Boundary::End));
     assert!(conn.events().poll_write().expect("write queue").is_none());
 }
@@ -70,10 +68,10 @@ fn keeps_body_owner() {
             charge
         );
 
-        let headers = frame(&mut conn, TYPE_HEADERS);
+        let headers = frame(conn.events().poll_write(), TYPE_HEADERS);
         assert!(headers.stream_id() == target.stream_id());
         assert!(matches!(headers.boundary(), Boundary::More));
-        let data = frame(&mut conn, TYPE_DATA);
+        let data = frame(conn.events().poll_write(), TYPE_DATA);
         assert!(data.stream_id() == target.stream_id());
         let boundary = data.boundary();
         assert!(
@@ -99,12 +97,8 @@ fn keeps_body_owner() {
     }
 }
 
-fn frame<'d>(conn: &mut Connection<'d>, kind: VarInt) -> Write<'d> {
-    let write = (conn)
-        .events()
-        .poll_write()
-        .expect("write queue")
-        .expect("queued write");
+fn frame(next: Result<Option<Write<'_>>, conn::Error>, kind: VarInt) -> Write<'_> {
+    let write = next.expect("write queue").expect("queued write");
     let actual = match &write.content {
         Content::Wire { prefix, .. } => Header::parse(prefix).expect("valid frame prefix").kind,
         Content::Data { .. } => TYPE_DATA,

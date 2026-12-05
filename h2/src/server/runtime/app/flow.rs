@@ -141,6 +141,23 @@ where
         .app
         .as_mut()
         .expire(app, native, id, &mut view, &mut egress);
+    let mut drive = |router: pin::Pin<&mut A>,
+                     app: &mut A::State,
+                     native: &mut Carrier<'d, ID, A>,
+                     source: Option<&mut input::raw::Source<'s, 'w, 'd, W>>,
+                     driver: &mut driver::Local<'d>,
+                     view: &mut Projection<'_, 'd, M, D>,
+                     fault: &mut P,
+                     egress| {
+        let _reserve = work.share::<2>();
+        // SAFETY: both calls drive this connection with its bound input or no input.
+        unsafe {
+            router.drive::<W, _, _>(
+                app, native, source, this.execution, cfg, work, id, wake, driver, view, fault,
+                egress,
+            )
+        }
+    };
     let mut result = if matches!(expiry, Deadline::Ready) {
         'drive: {
             if native.status().lifecycle().is_closing() {
@@ -155,22 +172,10 @@ where
                 source.discard();
                 break 'drive Err(cause.into());
             }
-            unsafe {
-                this.app.as_mut().drive::<W, _, _>(
-                    app,
-                    native,
-                    source.as_deref_mut(),
-                    this.execution,
-                    cfg,
-                    work,
-                    id,
-                    wake,
-                    driver,
-                    &mut view,
-                    this.fault,
-                    egress,
-                )
-            }
+            drive(
+                this.app.as_mut(), app, native, source.as_deref_mut(), driver, &mut view,
+                this.fault, egress,
+            )
         }
     } else {
         Ok(drain::Progress::default())
@@ -212,22 +217,10 @@ where
             if native.status().lifecycle().is_closing() {
                 continue;
             }
-            match unsafe {
-                this.app.as_mut().drive::<W, _, _>(
-                    app,
-                    native,
-                    None,
-                    this.execution,
-                    cfg,
-                    work,
-                    id,
-                    wake,
-                    driver,
-                    &mut view,
-                    this.fault,
-                    schedule::Egress::Released,
-                )
-            } {
+            match drive(
+                this.app.as_mut(), app, native, None, driver, &mut view, this.fault,
+                schedule::Egress::Released,
+            ) {
                 Ok(progress) => {
                     if progress.is_exhausted() {
                         wake.wake();

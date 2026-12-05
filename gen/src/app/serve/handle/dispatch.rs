@@ -122,7 +122,7 @@ impl Shape {
         let spec = context.plan.spec;
         let lives = &spec.state_generics.lifetimes;
         let decls = &spec.state_generics.parameters;
-        let values = &spec.state_generics.arguments;
+        let values = spec.state_generics.arguments();
         let clauses = &spec.state_generics.predicates;
         let routes = &spec.route_bounds;
         let core = &context.core_ident;
@@ -134,7 +134,7 @@ impl Shape {
             || (!matches!(spec.state, spec::State::Declared { .. }) && matches!(spec.driver, spec::Driver::Present));
         let core_d = has_d.then(|| quote!('d,));
         let args = CoreArgs {
-            inputs: quote!(#g_brand, #l_env, #( #lives, )* #core_d #( #values, )*),
+            inputs: quote!(#g_brand, #l_env, #( #lives, )* #core_d #values),
             id: g_id.clone(),
             wire: g_wire.clone(),
             queued: context.exec.queued().next().is_some(),

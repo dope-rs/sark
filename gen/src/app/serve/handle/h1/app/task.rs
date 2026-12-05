@@ -28,7 +28,7 @@ pub(super) fn pending_type(
     let bound = &plan.egress_bound;
     quote!((
         #fiber::dope::manifold::network::conn::egress::NonEmpty<
-            #h1::server::payload::Frame<'d>, #bound
+            #core::manifold::Content<'d, #h1::session::output::Frame<'d>>, #bound
         >,
         <#mode as #core::life::sequence::Mode<
             #fiber::dope::manifold::network::listener::conn::Id<'d, #id>
@@ -171,13 +171,16 @@ fn stream_arm(
     let state = spec.state.ty();
     let core = &paths.core;
     let stream = quote!(<#route as #core::manifold::Route<#state>>::Stream<'d>);
+    let kind = quote!(<#route as #core::manifold::Route<#state>>::Kind);
     let fresh = !task.is_stream();
+    let counter = names.local("counter");
     quote! {
-        #project::#variant { stream: #child } => {
+        #project::#variant { stream: #child, counter: #counter } => {
             let #child = ::core::ptr::NonNull::from(unsafe { #child.get_unchecked_mut() });
+            let #counter = ::core::ptr::NonNull::from(#counter);
             unsafe {
-                #output.active.poll::<#activate, #fresh, _, #stream, _, _, _, _, _, _, _>(
-                    #member, #child, #parent, #end_case,
+                #output.active.poll::<#activate, #fresh, _, #stream, #kind, _, _, _, _, _, _, _>(
+                    #member, #child, #counter, #parent, #end_case,
                     #quota, #life, &mut #output.session, #exchange,
                     &mut #output.connection, #ctx, #driver,
                 )
@@ -260,7 +263,7 @@ pub(super) fn cancel_selected(
         }
         for (variant, staged) in phases {
             arms.push(quote! {
-                #phase::#variant { .. } => <Self::Activity as #h1::session::raw::Activity>::cancel::<#staged, _, _, _, _>(
+                #phase::#variant { .. } => <Self::Activity as #h1::session::output::Activity>::cancel::<#staged, _, _, _, _>(
                     #active, #member, #quota, #life, #exchange,
                 ),
             });
@@ -316,12 +319,7 @@ pub(super) fn methods(
     ]);
     let [f_tasks, f_quotas] = ["tasks", "quotas"].map(local);
     let enabled = plan.has_tasks();
-    let count = context
-        .exec
-        .tasks()
-        .iter()
-        .filter(|task| task.quota().is_some())
-        .count();
+    let count = context.plan.quotas.len();
     let credits = if count == 0 {
         quote!(())
     } else {
@@ -376,7 +374,7 @@ pub(super) fn methods(
     };
     let id = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #identity>);
     let ex_id = quote!(#core::life::exchange::Id<#id, u64>);
-    let response = quote!(#h1::session::raw::Response<
+    let response = quote!(#h1::session::output::raw::Response<
         'd, Self::Activity, <#mode as #core::life::sequence::Mode<#id>>::Session,
     >);
     quote! {

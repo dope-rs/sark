@@ -4,7 +4,7 @@ use o3::{alloc, buffer::storage::inline};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     VarInt,
-    conn::{Connection, Error, event::io::Send},
+    conn::{Connection, Error, io::Send, output::Content},
     frame::{EncodeError, Header, Payload, Settings, TYPE_DATA},
 };
 use sark_http::field::metadata::block;
@@ -60,7 +60,10 @@ fn reserves_data_once() {
     result.expect("recovered allocation");
     assert_eq!(allocs, 1);
     let output = conn.events().poll_write().expect("write").expect("DATA");
-    assert_eq!(&output.prefix[..3], &[0, 0x40, 0x80]);
-    assert_eq!(&output.prefix[3..], &payload);
+    assert!(matches!(
+        &output.content,
+        Content::Wire { prefix, payload: None }
+            if prefix.strip_prefix(&[0, 0x40, 0x80]) == Some(payload.as_slice())
+    ));
     assert_eq!(output.boundary(), Boundary::End);
 }

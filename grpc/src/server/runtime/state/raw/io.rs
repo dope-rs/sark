@@ -18,7 +18,7 @@ use sark_core::{
     manifold::stream::Boundary,
 };
 use sark_h2::{conn::event, server::response, stream::Key};
-use std::{mem::MaybeUninit, num::NonZero};
+use std::num::NonZero;
 
 pub struct Io<'d> {
     pub(in crate::server) input: input::Store<'d>,
@@ -232,9 +232,8 @@ impl<'d> Io<'d> {
         value: I,
         limits: &Limits,
     ) -> Result<bool, Code> {
-        let len = match encode::length(value.len()) {
-            Ok(len) => len,
-            Err(_) => return Err(Code::ResourceExhausted),
+        let Ok(len) = u32::try_from(value.len()) else {
+            return Err(Code::ResourceExhausted);
         };
         if len as usize > limits.bytes() {
             return Err(Code::ResourceExhausted);
@@ -310,28 +309,16 @@ unsafe fn encode<I: buffer::raw::Initializer>(
             Ok(target) => target,
             Err(_) => break 'inline,
         };
-        let header = unsafe { write(value, target.body().spare_parts()) };
+        let header = unsafe { encode::raw::frame(value, target.body()) };
         let written = target.prepend(header).len().get();
         unsafe { pending.commit(written) };
         return Ok(written);
     }
     let mut target = write::Prefix::<storage::Owned, { message::HEADER_LEN }>::try_with(limit)?;
-    let header = unsafe { write(value, target.body().spare_parts()) };
+    let header = unsafe { encode::raw::frame(value, target.body()) };
     let shared = storage::NonEmpty::<storage::Shared>::from(target.prepend(header));
     let written = shared.len().get();
     let shared = storage::NonEmpty::<storage::Shared<resident::State<'_>>>::from(shared);
     *pending = response::raw::Pending::Retained(segments::raw::Data::from(shared));
     Ok(written)
-}
-
-/// # Safety
-/// Count and payload are disjoint parts of the admitted writer; count is zero and bound fits u32.
-unsafe fn write<I: buffer::raw::Initializer, L: buffer::raw::Length>(
-    value: I,
-    (count, payload): (&mut L, &mut [MaybeUninit<u8>]),
-) -> [u8; message::HEADER_LEN] {
-    let len = payload.len();
-    unsafe { value.initialize(payload) };
-    *count = L::from_usize(len);
-    message::Frame::header(message::Compression::Plain, (*count).into_usize() as u32)
 }

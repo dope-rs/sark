@@ -1,5 +1,5 @@
 use crate::{
-    conn::{event, machine::streams, outputs::headers::Encoded},
+    conn::{DataBlock, event, machine::streams},
     server::{
         app::respond,
         response::Count,
@@ -19,7 +19,7 @@ use sark_http::{
     field::metadata::section::rules,
     owner::{Change, Effect, cause},
 };
-use std::{ops::ControlFlow, ptr::NonNull};
+use std::ops::ControlFlow;
 
 pub(in crate::server) unsafe fn head<
     'row,
@@ -300,7 +300,7 @@ pub(in crate::server) unsafe fn commit<
         Shared<resident::State<'d>>,
         rules::RejectPush,
         E,
-        NonNull<Encoded>,
+        true,
     >,
     stored: A,
     owner: C,
@@ -334,7 +334,7 @@ where
         }
     };
     let (writer, progress) = prepared.commit();
-    let progress = progress.map(|step| step.map_break(|_| crate::conn::DataBlock::Egress));
+    let progress = progress.map(|step| step.map_break(DataBlock::from));
     unsafe {
         head::<_, _, _, _, _, _, _, N, LIVE, TAGGED, TASK, true>(
             output, writer, progress, owner, end, mode, report,

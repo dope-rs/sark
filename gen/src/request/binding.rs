@@ -1,18 +1,18 @@
 use crate::{macros::tokens::local, request::fields, runtime::paths::Paths, types};
 use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
+use std::{fmt::Display, str::FromStr};
 
 fn defaults(
     paths: &Paths,
     kind: types::ValueKind,
     default: &syn::LitStr,
     req: &syn::Ident,
-) -> syn::Result<[proc_macro2::TokenStream; 2]> {
-    let raw = default.value();
+) -> syn::Result<[TokenStream; 2]> {
     let value = match kind {
         types::ValueKind::Bytes => {
             let ns_http = &paths.http;
-            let bytes = syn::LitByteStr::new(raw.as_bytes(), default.span());
+            let bytes = syn::LitByteStr::new(default.value().as_bytes(), default.span());
             return Ok([
                 quote::quote!(&#bytes[..]),
                 quote::quote! {
@@ -30,11 +30,12 @@ fn defaults(
         types::ValueKind::Encoding => {
             return Err(syn::Error::new_spanned(
                 default,
-                "AcceptEncoding has no default",
+                "a Qualities header cannot declare a default",
             ));
         }
         types::ValueKind::Bool => {
             use syn::LitBool;
+            let raw = default.value();
             let b = if raw == "true" {
                 true
             } else if raw == "false" {
@@ -54,8 +55,8 @@ fn defaults(
 
 fn integer<T>(default: &syn::LitStr, suffix: &str) -> syn::Result<TokenStream>
 where
-    T: std::str::FromStr + std::fmt::Display,
-    T::Err: std::fmt::Display,
+    T: FromStr + Display,
+    T::Err: Display,
 {
     let value = default.value().parse::<T>()
         .map_err(|error| syn::Error::new_spanned(default, error))?;
@@ -147,7 +148,7 @@ pub(super) fn build<'a>(
     fields: &'a fields::Fields,
     ordered: bool,
     symbols: &types::Generics,
-    view_fields: &mut Vec<proc_macro2::TokenStream>,
+    members: &mut Vec<TokenStream>,
 ) -> syn::Result<Binding> {
     let ordered = ordered && !fields.queries.is_empty();
     let entries = fields.headers.iter().chain(&fields.queries);
@@ -157,21 +158,21 @@ pub(super) fn build<'a>(
     let query = symbols.ident("__query");
     use syn::Type;
     let names: Vec<&syn::Ident> = entries.clone().map(|field| &field.ident).collect();
-    let needs_head = fields.peer.is_some() || !fields.paths.is_empty();
+    let head = fields.peer.is_some() || !fields.paths.is_empty();
     if names.is_empty() {
         return Ok(Binding {
             declaration: TokenStream::new(),
             code: TokenStream::new(),
             view: TokenStream::new(),
             kinds: Vec::new(),
-            projection: if needs_head {
+            projection: if head {
                 quote!(Wire)
             } else {
                 quote!(Values<()>)
             },
-            scalar: (!needs_head).into_token_stream(),
+            scalar: (!head).into_token_stream(),
             capture: quote!(()),
-            wire: needs_head,
+            wire: head,
         });
     }
     let locals: Vec<_> = (0..names.len())
@@ -201,33 +202,28 @@ pub(super) fn build<'a>(
         views.push(view);
         owned.push(own);
     }
-    view_fields.extend(
+    members.extend(
         names
             .iter()
             .zip(&locals)
             .map(|(name, value)| quote::quote!(#name: #value)),
     );
     let bytes = kinds.iter().any(|kind| matches!(kind, types::ValueKind::Bytes));
-    let (early, scalar) = if !needs_head && !bytes && fields.headers.is_empty() {
+    let wire = head || bytes;
+    let (early, scalar) = if !wire && fields.headers.is_empty() {
         let values = tys.iter().map(|ty| types::View::new(ty).value());
         (quote! {
             impl #raw {
                 const SCALAR_QUERY: ::core::primitive::bool = true
-                    #(&& <#values as #ns_core::request::field::Path>::EARLY_QUERY)*;
+                    #(&& <#values as #ns_core::request::field::Value>::EARLY_QUERY)*;
             }
         }, quote!(#raw::SCALAR_QUERY))
     } else {
         (TokenStream::new(), quote!(false))
     };
-    let declaration = quote! {
-        #vis type #inner<'d> = (#(#modes,)*);
-        #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::default::Default)]
-        #vis struct #raw { #( #names: #raw_ty, )* #state }
-        #early
-    };
     let pattern = quote!(#raw { #(#names: #locals,)* .. });
     let task = local("request");
-    let (code, view, capture, projection) = if bytes {
+    let (code, view, capture) = if bytes {
         let frame = quote!(<#schema<'static> as #ns_core::route::Schema>::Frame);
         let read = quote!(let #pattern = *#req.headers(););
         let code = quote! {
@@ -244,7 +240,6 @@ pub(super) fn build<'a>(
             code,
             quote!(#read #(let #locals = #views;)*),
             quote!(#raw::try_from_task(&#task).map_err(#ns_core::route::Input::Retain)?),
-            quote!(Wire),
         )
     } else {
         let code = quote! {
@@ -252,26 +247,30 @@ pub(super) fn build<'a>(
                 fn from(#pattern: #raw) -> Self { (#(#views,)*) }
             }
         };
-        let (input, projection) = if needs_head {
-            (quote!(#inner::from(*#req.headers())), quote!(Wire))
+        let input = if head {
+            quote!(#inner::from(*#req.headers()))
         } else {
-            (quote!(*#req), quote!(Values<#inner<'static>>))
+            quote!(*#req)
         };
         (
             code,
             quote!(let (#(#locals,)*) = #input;),
             quote!(#inner::from(*#task.headers())),
-            projection,
         )
     };
     Ok(Binding {
-        declaration,
+        declaration: quote! {
+            #vis type #inner<'d> = (#(#modes,)*);
+            #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::default::Default)]
+            #vis struct #raw { #( #names: #raw_ty, )* #state }
+            #early
+        },
         code,
         view,
         kinds,
-        projection,
+        projection: if wire { quote!(Wire) } else { quote!(Values<#inner<'static>>) },
         scalar,
         capture,
-        wire: needs_head || bytes,
+        wire,
     })
 }

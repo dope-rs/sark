@@ -1,14 +1,12 @@
+use o3::buffer::storage::Shared;
+
+use crate::common::nested::Rating;
+
 #[derive(Clone, Copy)]
 #[sark_json::json(encode)]
 pub struct Price {
     pub price: u64,
     pub quantity: u64,
-}
-
-#[sark_json::json(encode)]
-pub struct Rating {
-    pub score: u64,
-    pub count: u64,
 }
 
 #[sark_json::json(encode)]
@@ -68,9 +66,9 @@ pub struct Generic<const r#__FIRST: usize, const __W: usize = 0, const __SIZE: u
 
 #[sark_json::json]
 pub struct OwnedItem {
-    pub name: o3::buffer::storage::Shared,
+    pub name: Shared,
     #[field(seq)]
-    pub tags: Vec<o3::buffer::storage::Shared>,
+    pub tags: Vec<Shared>,
 }
 
 #[sark_json::json(encode)]

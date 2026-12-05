@@ -22,7 +22,7 @@ pub(crate) fn emit_query(
         }},
         _ => {
             quote::quote! {{
-                ::core::option::Option::Some(#ns_core::request::field::Path::parse_query(&#entry)
+                ::core::option::Option::Some(#ns_core::request::field::Value::parse_query(&#entry)
                     .map_err(|#cause| #ns_core::route::Error::Query {
                         field: #field,
                         cause: #cause,
@@ -159,7 +159,7 @@ impl FieldPlan {
                 let parsed = match spec.kind {
                     types::ValueKind::Bytes => quote::quote!(#v_span),
                     types::ValueKind::Encoding => quote::quote! {
-                        #ns_http::field::head::AcceptEncoding::try_parse(#v_value)
+                        #ns_http::field::head::Qualities::try_parse(#v_value)
                             .map_err(|#v_cause| #ns_core::route::Error::Header {
                                 field: #identity::#field,
                                 cause: #ns_core::request::field::Error::AcceptEncoding(#v_cause),
@@ -168,7 +168,7 @@ impl FieldPlan {
                     types::ValueKind::U8 | types::ValueKind::U16
                     | types::ValueKind::Usize | types::ValueKind::U64 | types::ValueKind::Bool => {
                         quote::quote! {
-                            #ns_core::request::field::Value::parse_value(#v_value, #v_span)
+                            #ns_core::request::field::Value::parse(#v_value, #v_span.start()..#v_span.end())
                                 .map_err(|#v_cause| #ns_core::route::Error::Header {
                                     field: #identity::#field,
                                     cause: #v_cause,
@@ -223,7 +223,7 @@ impl FieldPlan {
                         #v_slot: Self::Header,
                         #v_value: &[::core::primitive::u8],
                         #v_span: #ns_http::request::span::Span,
-                        #encoding: #ns_http::field::head::AcceptEncoding,
+                        #encoding: #ns_http::field::head::Qualities,
                     ) -> ::core::result::Result<(), Self::Error> {
                         match #v_slot {
                             #kind::#slot => {

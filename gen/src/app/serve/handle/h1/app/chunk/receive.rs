@@ -3,7 +3,7 @@ use crate::{
         inputs,
         serve::{
             Fiber, Mode, RouteSpec,
-            flat::{self, Flat},
+            flat::Flat,
             handle::{
                 Context,
                 h1::{
@@ -61,7 +61,7 @@ fn resume_selection(
         ).assume_init();
         let #progress = {
             let #h1::session::raw::Input {
-                request: #core::decode::incoming::raw::Buffered { body: #body, .. },
+                request: #core::decode::raw::Buffered { body: #body, .. },
                 ingress: #ingress, #fields ..
             } = #selected.get_mut();
             #receive
@@ -86,6 +86,8 @@ fn buffered_inputs(
     let limits = route::chunk_limit(paths, item);
     let tag = &plan.state.tag;
     let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
+    let env = names.lifetime("env");
+    let head = quote!(<Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>);
     let [
         input,
         turn,
@@ -109,30 +111,17 @@ fn buffered_inputs(
     ]);
     let f_state = tokens::local("state");
     let (_, _, proof) = plan.state.input_tags(index, item.is_bodyless());
-    let env = names.lifetime("env");
-    let head = quote!(<Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>);
-    let (storage, mutable, call) = if let Mode::Duplex { family } = &item.mode {
+    let (planargs, storage, output) = if let Mode::Duplex { family } = &item.mode {
         let family = family.index();
-        (
-            TokenStream::new(),
-            TokenStream::new(),
-            quote!(#head::respond::<
-                true, 0, #family, true, _, _, _, _, _,
-            >(#selected, #progress, #input, #root, #turn, #life, #id,
-                *#this.#f_state, (), #clock, (), [], 0 as #tag, #native)),
-        )
+        (quote!(true, 0, #family, true), TokenStream::new(), quote!((), #clock, (), []))
     } else {
         let (polled, reserve, quota, storage, gzip) = response_storage(context, direct, item, task);
-        let mutable = (!storage.is_empty()).then(|| quote!(mut));
-        (
-            storage,
-            quote!(#mutable),
-            quote!(#head::respond::<
-                #polled, _, 0, false, _, _, _, _, _,
-            >(#selected, #progress, #input, #root, #turn, #life, #id,
-                *#this.#f_state, #gzip, #clock, #reserve, #quota, 0 as #tag, #native)),
-        )
+        (quote!(#polled, _, 0, false), storage, quote!(#gzip, #clock, #reserve, #quota))
     };
+    let mutable = (!storage.is_empty()).then(|| quote!(mut));
+    let call = quote!(#head::respond::<#planargs, _, _, _, _, _, _>(
+        #selected, #progress, #input, #root, #turn, #life, #id,
+        *#this.#f_state, #output, 0 as #tag, #native));
     let arms = [true, false]
         .into_iter()
         .filter(|fixed| !fixed || !item.is_bodyless())
@@ -217,30 +206,17 @@ fn task_finish(
     let layout = stage
         .h1_product(paths, names, tag, &schema, Some(&fiber.body), false)
         .layout;
-    let [input, turn, life, native, this, tasks] =
-        names.locals(["input", "turn", "lifecycle", "native", "this", "tasks"]);
-    let [f_tasks, f_quotas, f_makers, f_state, f_timer] =
-        ["tasks", "quotas", "task_producers", "state", "timer"].map(tokens::local);
-    let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
-    let case = flat::case(&flat::name(context.plan.spec, false), &task.phase("Task"));
-    let maker = syn::Index::from(fiber.slot);
+    let [input, turn, life, native] = names.locals(["input", "turn", "lifecycle", "native"]);
     let state_ty = &plan.state.ty;
     quote! {
         #state::#variant { .. } => {
-            let mut #this = self.project();
-            let mut #tasks = #this.#f_tasks.as_mut().scope();
             unsafe {
                 const {
                     assert!(::core::mem::size_of::<#state_ty>() >= ::core::mem::size_of::<#layout>());
                     assert!(::core::mem::align_of::<#state_ty>() >= ::core::mem::align_of::<#layout>());
                 }
-                <Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::finish_task::<
-                    #buffered, #count, { ::core::primitive::u32::MAX as ::core::primitive::usize },
-                    _, _, _, _,
-                >(
-                    #input, #root, #turn, #life, &mut #tasks, #case, #quota,
-                    &#this.#f_makers.#maker, *#this.#f_state, &*#this.#f_timer,
-                    0 as #tag, #native,
+                <Self as #h1::session::raw::Task<#env, 'd, #identity, #wire, #mode, #index>>::finish::<#buffered>(
+                    self, #input, #root, #turn, #life, 0 as #tag, #native,
                 )
             }
         }
@@ -283,17 +259,11 @@ fn task_input(
     let terminal = Stage::Receiving(Phase::Finished)
         .h1_product(paths, names, tag, &request, Some(&fiber.body), false)
         .layout;
-    let [input, turn, life, native, this, pool] =
-        names.locals(["input", "turn", "lifecycle", "native", "this", "tasks"]);
-    let [f_tasks, f_quotas, f_makers, f_state, f_timer] =
-        ["tasks", "quotas", "task_producers", "state", "timer"].map(tokens::local);
-    let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
-    let case = flat::case(&flat::name(context.plan.spec, false), &task.phase("Task"));
-    let maker = syn::Index::from(fiber.slot);
+    let [input, turn, life, native] = names.locals(["input", "turn", "lifecycle", "native"]);
     let method = if discard {
         format_ident!("discard")
     } else {
-        format_ident!("resume_task")
+        format_ident!("resume")
     };
     let codec = product.codec;
     let select = resume_selection(
@@ -340,17 +310,13 @@ fn task_input(
                 assert!(::core::mem::offset_of!(#layout, request) == ::core::mem::offset_of!(#terminal, request));
                 assert!(::core::mem::offset_of!(#layout, request.body) == ::core::mem::offset_of!(#terminal, request.body));
             }
-            let mut #this = self.project();
-            let mut #pool = #this.#f_tasks.as_mut().scope();
             unsafe {
                 #select
                 drop(#selected.into_uninit());
-                <Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::#method::<
-                    #build_a #count, { ::core::primitive::u32::MAX as ::core::primitive::usize },
-                    #extent, #frame, _, _, _, _, _,
+                <Self as #h1::session::raw::Task<#env, 'd, #identity, #wire, #mode, #index>>::#method::<
+                    #build_a #extent, #frame, _,
                 >(
-                    #progress, #input, #root, #turn, #life, &mut #pool, #case, #quota,
-                    &#this.#f_makers.#maker, *#this.#f_state, &*#this.#f_timer,
+                    self, #progress, #input, #root, #turn, #life,
                     0 as #tag, #work #finished #native,
                 )
             }

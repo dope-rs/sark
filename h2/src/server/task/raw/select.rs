@@ -7,12 +7,12 @@ use crate::{
     },
     stream,
 };
-use dope::core::driver::{route::Identity, schedule::app::Work};
+use dope::core::driver::{route::Identity, schedule::app::Permit};
 use dope::manifold::network::listener::conn::Id;
 use o3::{alloc,depot::{array::Index,capacity},mem::slot};
 use sark_core::{
     body::{admit, credit, flow},
-    decode::incoming,
+    decode,
     life,
     manifold::{
         self,
@@ -87,7 +87,7 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
         max_body: usize,
         boundary: Boundary,
         [open_tag, ready]: [Tag; 2],
-        work: Option<Work<'turn, 'd>>,
+        permit: Option<Permit<'turn, 'd>>,
         limits: &server::Config,
         carrier: &mut Connection<'d, F, Self::Evidence>,
         owner: Id<'d, ID>,
@@ -150,7 +150,7 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
                     start,
                     [open_tag, ready],
                     &mut ledger,
-                    work,
+                    permit,
                     limits,
                     carrier,
                     owner,
@@ -178,7 +178,7 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
         boundary: Boundary,
         [open_tag, ready]: [Tag; 2],
         [hold_tag, stop_tag]: [Tag; 2],
-        work: Option<Work<'turn, 'd>>,
+        permit: Option<Permit<'turn, 'd>>,
         limits: &server::Config,
         carrier: &mut Connection<'d, F, Self::Evidence>,
         owner: Id<'d, ID>,
@@ -310,7 +310,7 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
                     start,
                     [open_tag, ready],
                     &mut ledger,
-                    work,
+                    permit,
                     limits,
                     carrier,
                     owner,
@@ -359,7 +359,7 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
         if !carrier.streams().headers().is_ready() {
             return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
         }
-        let pointer = row.as_mut_ptr().cast::<incoming::raw::Buffered<
+        let pointer = row.as_mut_ptr().cast::<decode::raw::Buffered<
             Tag,
             RequestHead<Q>,
             flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered, C::Parts>,

@@ -120,7 +120,7 @@ impl Tagged {
         match keep {
             rules::Retention::Discard => self.rollback(lease),
             rules::Retention::Retain => {
-                state.store(self.known, rules::Store::Tagged(self.tag), range, bytes)
+                state.store(self.known, rules::Store::Tagged(self.tag), range, lease)
             }
         }
     }

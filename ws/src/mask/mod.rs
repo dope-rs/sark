@@ -1,6 +1,6 @@
 use core::mem;
 
-mod raw;
+pub(crate) mod raw;
 
 /// A WebSocket masking key stored in native word order.
 #[repr(transparent)]

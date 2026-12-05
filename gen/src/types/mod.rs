@@ -1,17 +1,20 @@
-use syn::ext::IdentExt as _;
+use proc_macro2::TokenStream;
+use syn::{GenericParam, ext::IdentExt as _};
 
 use crate::runtime::paths::Paths;
 
 mod generics;
+mod imports;
 mod lifetime;
 
 pub(crate) mod lengths;
 
-pub(crate) use generics::{Generics, Imports};
+pub(crate) use generics::Generics;
+pub(crate) use imports::Imports;
 pub(super) use lifetime::Lifetimes;
 
-pub(crate) fn nested_visibility(visibility: &syn::Visibility) -> syn::Visibility {
-    match visibility {
+pub(crate) fn nested_visibility(vis: &syn::Visibility) -> syn::Visibility {
+    match vis {
         syn::Visibility::Inherited => syn::parse_quote!(pub(super)),
         syn::Visibility::Restricted(scope) => {
             let mut scope = scope.clone();
@@ -22,10 +25,10 @@ pub(crate) fn nested_visibility(visibility: &syn::Visibility) -> syn::Visibility
                     scope.path.segments.insert(0, syn::parse_quote!(super));
                 }
             }
-            scope.in_token = Some(syn::token::In::default());
+            scope.in_token = Some(Default::default());
             syn::Visibility::Restricted(scope)
         }
-        visibility => visibility.clone(),
+        vis => vis.clone(),
     }
 }
 
@@ -143,12 +146,12 @@ impl<'a> View<'a> {
         if Self::new(inner).is_named("bool") {
             return Ok(ValueKind::Bool);
         }
-        if Self::new(inner).is_named("AcceptEncoding") {
+        if Self::new(inner).is_named("Qualities") {
             return Ok(ValueKind::Encoding);
         }
         Err(syn::Error::new_spanned(
             self.ty,
-            "request fields require Shared, u8, u16, usize, u64, or bool, optionally Option; accept-encoding also supports Option<AcceptEncoding>",
+            "request fields require Shared, u8, u16, usize, u64, or bool, optionally Option; accept-encoding also supports Option<Qualities>",
         ))
     }
 }
@@ -203,4 +206,22 @@ fn generic_inner<'a>(ty: &'a syn::Type, want: &str) -> Option<&'a syn::Type> {
         return None;
     };
     Some(inner)
+}
+
+pub(crate) fn arguments<'a>(params: impl IntoIterator<Item = &'a GenericParam>) -> TokenStream {
+    let mut output = TokenStream::new();
+    for param in params {
+        match param {
+            GenericParam::Lifetime(_) => {}
+            GenericParam::Type(value) => {
+                let name = &value.ident;
+                output.extend(quote::quote!(#name,));
+            }
+            GenericParam::Const(value) => {
+                let name = &value.ident;
+                output.extend(quote::quote!({ #name },));
+            }
+        }
+    }
+    output
 }

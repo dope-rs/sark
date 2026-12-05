@@ -24,6 +24,7 @@ use sark_grpc::{
             Input, Limits, Output,
             error::{Error, Field, Operation},
         },
+        runtime::state,
     },
 };
 use sark_h2::{
@@ -90,6 +91,35 @@ fn invalid_limits() {
             } if maximum == u32::MAX as usize && error.requested() == bytes
         );
     }
+}
+
+#[test]
+fn lease_extent() -> Result<(), state::Error> {
+    use common::grpc::session::App;
+    use dope::core::driver::route::KeyTag;
+    use o3::depot::capacity::Count;
+    use sark_h2::server::app;
+    use state::Error;
+    use std::num::NonZeroU32;
+
+    let limits = Limits::default().try_calls(1).expect("one stream");
+    let bank = &Bank::<App>::try_new(NonZeroU32::MIN, limits).map_err(Error::Storage)?;
+    let state = <&Bank<App> as app::raw::Spec<'_, KeyTag<0>>>::state;
+    let one = app::Capacity::new(Count::new(1), 0);
+    let two = app::Capacity::new(Count::new(2), 0);
+    std::assert_matches!(
+        state(&bank, two, &()).err(),
+        Some(Error::Extent { requested, capacity: 1 }) if requested == two.streams()
+    );
+    {
+        let _lease = state(&bank, one, &())?;
+        std::assert_matches!(
+            state(&bank, two, &()).err(),
+            Some(Error::Connections { capacity }) if capacity.get() == 1
+        );
+    }
+    let _reused = state(&bank, one, &())?;
+    Ok(())
 }
 
 #[test]

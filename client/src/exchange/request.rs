@@ -1,6 +1,6 @@
 //! Per-request policies, buffers, and transaction state.
 
-use std::{mem, ops, time};
+use std::{fmt, mem, ops, time};
 
 use o3::{
     alloc,
@@ -11,9 +11,7 @@ use crate::{
     protocol::{redirect, retry},
 };
 use sark_http::{
-    field,
-    h1::codec::numbers::Wire as _,
-    method,
+    field, method,
     payload::response::{Method, status},
     uri::target,
 };
@@ -254,11 +252,12 @@ impl Request {
                 .map_err(Error::Capacity)?;
         }
         if !body.is_empty() {
-            let mut digits = [std::mem::MaybeUninit::uninit(); 20];
             buffer
                 .write_slices([
                     b"Content-Length: ",
-                    body.len().decimal_uninit(&mut digits),
+                    body.len()
+                        .format_into(&mut fmt::NumBuffer::new())
+                        .as_bytes(),
                     b"\r\n",
                 ])
                 .map_err(capacity::Error::RequestBytes)

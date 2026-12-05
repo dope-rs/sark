@@ -12,6 +12,7 @@ struct Path<'a> {
 struct StateKey<'a> {
     depth: usize,
     routes: Vec<Path<'a>>,
+    mount: Option<usize>,
 }
 
 pub(super) struct State {
@@ -19,6 +20,7 @@ pub(super) struct State {
     pub(super) accept: Vec<usize>,
     pub(super) literals: Vec<(Vec<u8>, usize)>,
     pub(super) fallback: Option<usize>,
+    pub(super) mounts: [Option<usize>; 2],
 }
 
 #[derive(Default)]
@@ -48,7 +50,7 @@ impl Machine {
             .map(|(method, routes)| {
                 (
                     method,
-                    Self::intern(StateKey { depth: 0, routes }, &mut keys, &mut queue),
+                    Self::intern(StateKey { depth: 0, routes, mount: None }, &mut keys, &mut queue),
                 )
             })
             .collect();
@@ -56,15 +58,19 @@ impl Machine {
         let mut states = Vec::new();
         while let Some(key) = queue.pop_front() {
             let mut accept = Vec::new();
+            let mut mount = None;
             let mut params = Vec::new();
             let mut branches = collections::BTreeMap::<&[u8], Vec<Path<'_>>>::new();
             for path in key.routes {
                 let Some(segment) = path.segments.get(key.depth) else {
-                    accept.push(path.index);
+                    if matches!(plan.route(path.index).target, super::Target::Mount(_)) {
+                        mount = Some(path.index);
+                    } else {
+                        accept.push(path.index);
+                    }
                     continue;
                 };
                 if let route::Seg::Literal(name) = segment {
-                    // A newly encountered literal also matches every earlier parameter.
                     let branch = branches.entry(name).or_insert_with(|| {
                         let mut branch = Vec::with_capacity(params.len() + 1);
                         branch.extend_from_slice(&params);
@@ -78,13 +84,14 @@ impl Machine {
                     params.push(path);
                 }
             }
-            // All paths ending here have the same depth.
             accept.sort_by_key(|&index| plan.route(index).params.len());
+            let nearest = mount.or(key.mount);
             let mut next = |routes| {
                 Self::intern(
                     StateKey {
                         depth: key.depth + 1,
                         routes,
+                        mount: nearest,
                     },
                     &mut keys,
                     &mut queue,
@@ -97,6 +104,7 @@ impl Machine {
                 .collect();
             states.push(State {
                 depth: key.depth,
+                mounts: [nearest, mount.and(key.mount)],
                 accept,
                 literals,
                 fallback,

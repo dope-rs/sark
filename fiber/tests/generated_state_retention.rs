@@ -13,7 +13,6 @@ use dope::{
     core::{
         driver::route::KeyTag,
         executor::{Build as _, session::Session},
-        io::Report as _,
     },
     manifold::{network::listener, timing::interval::Interval},
     runtime::random::HashState,
@@ -52,9 +51,7 @@ fn retains_generic_body() {
                 .as_ref()
                 .map_err(|error| error.cause())
                 .expect("server execution");
-                for event in reports.into_events().expect("native reclamation") {
-                    client::Shutdown.report(event);
-                }
+                client::Shutdown.try_observe(reports).expect("native reclamation");
                 assert_eq!(encoded.get(), 1);
                 Ok::<(), Infallible>(())
             },
@@ -145,9 +142,7 @@ fn retains_scoped_body() {
                 .as_ref()
                 .map_err(|error| error.cause())
                 .expect("driver retirement");
-                for event in reports.into_events().expect("native reclamation") {
-                    client::Shutdown.report(event);
-                }
+                client::Shutdown.try_observe(reports).expect("native reclamation");
                 Ok::<(), Infallible>(())
             },
             |address| {
@@ -185,9 +180,7 @@ fn retains_state_to_finish() {
                 .as_ref()
                 .map_err(|error| error.cause())
                 .expect("server execution");
-                for event in reports.into_events().expect("native reclamation") {
-                    client::Shutdown.report(event);
-                }
+                client::Shutdown.try_observe(reports).expect("native reclamation");
                 assert_eq!(encoded.get(), task::CASES.len());
                 Ok::<(), Infallible>(())
             },

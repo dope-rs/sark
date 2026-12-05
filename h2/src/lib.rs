@@ -1,7 +1,6 @@
 use o3::buffer::hold;
 use sark_http::field::metadata::block;
 
-pub mod client;
 pub mod conn;
 pub mod flow;
 pub mod frame;

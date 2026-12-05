@@ -163,14 +163,14 @@ pub(super) fn h3_push(
             Self: #loan,
             #origin: #core::body::credit::Origin,
             #observer: #core::life::Mode<
-                    #h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #id>,
-                    #h3::quic::wire::stream::Id,
+                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
+                    #h3::dope_quic::wire::stream::Id,
                 > + #h3::manifold::server::failure::Sink<
-                    #h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #id>,
+                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
                 >,
-            #observer::Retention: #h3::quic::stream::release::Mode,
-            #deadline: #h3::manifold::server::deadline::state::State<'d>,
-            #buffer: #h3::quic::stream::Retain<'d>,
+            #observer::Retention: #h3::dope_quic::stream::release::Mode,
+            #deadline: #h3::manifold::server::deadline::State<'d>,
+            #buffer: #h3::dope_quic::stream::Retain<'d>,
         { #body }
     }
 }
@@ -239,7 +239,7 @@ pub(super) fn h3_poll(
             let task = serve::Task::new(item, task);
             let case = flat::case(queued, &task.phase("Future"));
             let maker = syn::Index::from(kind.slot);
-            let (count, quota) = flat::quota(kind.quota, quote!(#this.#f_quotas));
+            let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
             arms.extend(quote! {
                 #incoming::#open { body: #body, .. } => {
                     let #body = ::core::ptr::NonNull::from(#body);
@@ -284,7 +284,7 @@ pub(super) fn h3_poll(
                 let invoke = if item.entry.method == route::Method::Head {
                     quote! {
                         let #app = self.as_ref().get_ref().#f_core.#f_state;
-                        let (#head, #body) = #core::decode::incoming::raw::Buffered::take(#input);
+                        let (#head, #body) = #core::decode::raw::Buffered::take(#input);
                         unsafe { #root.respond::<false, #route, #state, #schema, _, _, _>(
                             #body, #head, #app, #ledger, #native,
                         ); }
@@ -293,7 +293,7 @@ pub(super) fn h3_poll(
                 } else {
                     let case = flat::case(queued, &task.phase("Body"));
                     let (count, quota) =
-                        flat::quota(context.exec.queued_quota(task), quote!(#this.#f_quotas));
+                        flat::quota(task.quota(), quote!(#this.#f_quotas));
                     quote! {
                         let #this = self.as_mut().project().#f_core.project();
                         let #app = *#this.#f_state;
@@ -344,14 +344,14 @@ pub(super) fn h3_poll(
             Self: #loan,
             #origin: #core::body::credit::Origin,
             #observer: #core::life::Mode<
-                    #h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #id>,
-                    #h3::quic::wire::stream::Id,
+                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
+                    #h3::dope_quic::wire::stream::Id,
                 > + #h3::manifold::server::failure::Sink<
-                    #h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #id>,
+                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
                 >,
-            #observer::Retention: #h3::quic::stream::release::Mode,
-            #deadline: #h3::manifold::server::deadline::state::State<'d>,
-            #buffer: #h3::quic::stream::Recv,
+            #observer::Retention: #h3::dope_quic::stream::release::Mode,
+            #deadline: #h3::manifold::server::deadline::State<'d>,
+            #buffer: #h3::dope_quic::stream::Recv,
         { #execute }
     }
 }
@@ -479,14 +479,14 @@ pub(super) fn h3_finish(
             Self: #loan,
             #origin: #core::body::credit::Origin,
             #observer: #core::life::Mode<
-                    #h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #id>,
-                    #h3::quic::wire::stream::Id,
+                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
+                    #h3::dope_quic::wire::stream::Id,
                 > + #h3::manifold::server::failure::Sink<
-                    #h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #id>,
+                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
                 >,
-            #observer::Retention: #h3::quic::stream::release::Mode,
-            #deadline: #h3::manifold::server::deadline::state::State<'d>,
-            #buffer: #h3::quic::stream::Recv,
+            #observer::Retention: #h3::dope_quic::stream::release::Mode,
+            #deadline: #h3::manifold::server::deadline::State<'d>,
+            #buffer: #h3::dope_quic::stream::Recv,
         { #execute }
     }
 }

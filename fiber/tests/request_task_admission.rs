@@ -6,7 +6,6 @@ pub mod common;
 use std::{cell::Cell, mem::MaybeUninit, num::NonZero, pin::pin, ptr, task::Poll};
 
 use dope::core::{
-    dope_sys::io::reactor::event::Report as _,
     driver::route::indices::SlotIndex,
     executor::task::{
         Task,
@@ -23,7 +22,7 @@ use o3::buffer::{resident, segments, storage};
 use o3::mem::{Rejected, slot};
 use sark_core::{
     body::{self, admit, flow},
-    decode::incoming::raw::Buffered,
+    decode::raw::Buffered,
     life::{exchange, mode},
     route::Own,
 };
@@ -104,9 +103,7 @@ fn discard_keeps_pipeline() -> Result<(), Error> {
             .as_ref()
             .map_err(|error| error.cause())
             .expect("server execution");
-            for event in reports.into_events().expect("native reclamation") {
-                Shutdown.report(event);
-            }
+            Shutdown.try_observe(reports).expect("native reclamation");
             let failures = failures.into_inner();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -243,16 +240,12 @@ fn first_poll_drops_request() {
                         else {
                             panic!("fixed task ready");
                         };
-                        let (mut state, context, permit) = selected.into_parts(driver.context());
-                        let (output, requeue) = {
-                            let mut context = context;
-                            let admit = context.admitted(permit);
-                            // SAFETY: Ready discards this same selected slot before output use.
-                            let (output, context) =
-                                unsafe { admit.invoke(state.parts_mut().0.value()) };
-                            let requeue = context.take_requeue();
-                            (output, requeue)
-                        };
+                        let (mut state, mut context, permit) =
+                            selected.into_parts(driver.context());
+                        let admit = context.admitted(permit);
+                        // SAFETY: Ready discards this same selected slot before output use.
+                        let (output, _) = unsafe { admit.invoke(state.parts_mut().0.value()) };
+                        let requeue = context.into_requeue();
                         let state = state.into_parts().0;
                         match &output {
                             Poll::Ready(_) => state.discard(),

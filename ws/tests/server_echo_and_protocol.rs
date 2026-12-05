@@ -38,15 +38,11 @@ fn retains_tail_and_output() {
         if eof {
             let mut bytes = [];
             let mut writer = write::raw::Slice::new(&mut bytes);
-            let Ok(Some(emit)) = session.prepare(writer.stage(), &mut scratch) else {
+            let Ok(Some(mut emit)) = session.prepare(writer.stage(), &mut scratch) else {
                 panic!("initial activation");
             };
-            match emit.into_parts().0 {
-                machine::Payload::Vacant(permit) => {
-                    permit.commit();
-                }
-                machine::Payload::Present { .. } => panic!("initial output"),
-            }
+            assert!(emit.output().is_none(), "initial output");
+            emit.commit();
         }
         let mut first = [b'x'; 256].try_masked(0x2, true).expect("first frame");
         let mut tail = if eof {
@@ -80,31 +76,27 @@ fn retains_tail_and_output() {
         for _ in 0..8 {
             let mut prefix = [0; 160];
             let mut writer = write::raw::Slice::new(&mut prefix);
-            let Ok(Some(emit)) = session.prepare(writer.stage(), &mut scratch) else {
+            let Ok(Some(mut emit)) = session.prepare(writer.stage(), &mut scratch) else {
                 panic!("output admission");
             };
-            let body = match emit.into_parts().0 {
-                machine::Payload::Present { output, permit } if !deferred => {
-                    assert_eq!(calls.get(), 1);
-                    deferred = true;
-                    assert!(matches!(
-                        permit.pending::<(), ()>(output, ()),
-                        machine::Transaction::Pending { .. }
-                    ));
-                    if eof {
-                        session.finish(()).expect("input EOF").0.commit();
-                    }
-                    None
+            let body = if !deferred && emit.output().is_some() {
+                assert_eq!(calls.get(), 1);
+                deferred = true;
+                assert!(matches!(
+                    emit.pending::<(), ()>(()),
+                    machine::Transaction::Pending { .. }
+                ));
+                if eof {
+                    session.finish(()).expect("input EOF").0.commit();
                 }
-                machine::Payload::Present { output, permit } => {
+                None
+            } else {
+                let body = emit.output().take();
+                if body.is_some() {
                     assert_eq!(calls.get(), owned + 1);
-                    permit.commit();
-                    Some(output)
                 }
-                machine::Payload::Vacant(permit) => {
-                    permit.commit();
-                    None
-                }
+                emit.commit();
+                body
             };
             output.extend_from_slice(writer.into_mut());
             if let Some(body) = body {
@@ -162,19 +154,11 @@ fn defers_final_fragment() {
     for pass in 0..2 {
         let mut prefix = [0; 160];
         let mut writer = write::raw::Slice::new(&mut prefix);
-        let Ok(Some(emit)) = session.prepare(writer.stage(), &mut scratch) else {
+        let Ok(Some(mut emit)) = session.prepare(writer.stage(), &mut scratch) else {
             panic!("output admission");
         };
-        let body = match emit.into_parts().0 {
-            machine::Payload::Present { output, permit } => {
-                permit.commit();
-                Some(output)
-            }
-            machine::Payload::Vacant(permit) => {
-                permit.commit();
-                None
-            }
-        };
+        let body = emit.output().take();
+        emit.commit();
         output.extend_from_slice(writer.into_mut());
         if let Some(body) = body {
             for chunk in &body {

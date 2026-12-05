@@ -1,6 +1,6 @@
 pub mod common;
 
-use common::{BodyStorage, trace::Trace};
+use common::{BodyStorage, Trace};
 use o3::buffer::storage::{NonEmpty, Shared};
 
 use o3::buffer::{pool, resident};

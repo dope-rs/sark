@@ -1,10 +1,15 @@
 use core::{num::NonZero, ops};
 
-use crate::field::metadata::{block, map::record, section::storage};
+use crate::field::{
+    head::Qualities,
+    metadata::{block, map::record, section::storage},
+};
 
+mod bound;
 pub mod query;
 pub mod raw;
 pub mod span;
+pub use bound::Bound;
 
 mod bytes;
 mod id;
@@ -70,7 +75,7 @@ pub trait Fields: Sized {
         slot: Self::Header,
         value: &[u8],
         span: Span,
-        _encoding: crate::field::head::AcceptEncoding,
+        _encoding: Qualities,
     ) -> Result<(), Self::Error> {
         Self::set(headers, slot, value, span)
     }
@@ -271,27 +276,6 @@ pub struct Layout {
     route: Option<Span>,
 }
 
-/// A layout validated against the immutable owner carried with it.
-pub struct Bound<O> {
-    owner: O,
-    layout: Layout,
-}
-
-impl<O: Source> Bound<O> {
-    pub fn try_bind(owner: O, layout: Layout) -> Result<Self, Error> {
-        if !layout.is_valid(owner.as_ref()) {
-            return Err(Error::InvalidRange);
-        }
-        Ok(Self { owner, layout })
-    }
-}
-
-impl<O> Bound<O> {
-    pub fn into_parts(self) -> (O, Layout) {
-        (self.owner, self.layout)
-    }
-}
-
 impl Layout {
     /// The single checked construction path for a retained layout: the target
     /// span is packed for `form` and the companion spans are proved to sit
@@ -330,7 +314,15 @@ impl Layout {
         host: Option<ops::Range<usize>>,
         plan: block::Plan,
     ) -> Result<Self, Error> {
-        let [path, pseudo, host] = checked_spans(owner, path, pseudo, host)?;
+        let path = checked_span(path)?;
+        let pseudo = checked_span(pseudo)?;
+        let host = checked_span(host)?;
+        if path.is_some_and(|span| span.end() > owner.len())
+            || pseudo.is_some_and(|span| span.end() > owner.len())
+            || host.is_some_and(|span| span.end() > owner.len())
+        {
+            return Err(Error::InvalidRange);
+        }
         let layout = Self::from_spans(path, path_len, pseudo, host, plan)?;
         if layout.checked(owner).is_some() {
             Ok(layout)
@@ -453,24 +445,6 @@ impl Layout {
 
 fn checked_span(range: Option<ops::Range<usize>>) -> Result<Option<Span>, Error> {
     range.map(Span::from_range).transpose().map_err(Error::Span)
-}
-
-fn checked_spans(
-    owner: &[u8],
-    path: Option<ops::Range<usize>>,
-    pseudo: Option<ops::Range<usize>>,
-    host: Option<ops::Range<usize>>,
-) -> Result<[Option<Span>; 3], Error> {
-    let path = checked_span(path)?;
-    let pseudo = checked_span(pseudo)?;
-    let host = checked_span(host)?;
-    if path.is_some_and(|span| span.end() > owner.len())
-        || pseudo.is_some_and(|span| span.end() > owner.len())
-        || host.is_some_and(|span| span.end() > owner.len())
-    {
-        return Err(Error::InvalidRange);
-    }
-    Ok([path, pseudo, host])
 }
 
 const _: () = assert!(core::mem::size_of::<Target>() == 8);

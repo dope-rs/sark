@@ -1,14 +1,12 @@
 use std::{borrow::BorrowMut, ops::ControlFlow};
 
 use o3::buffer::{
+    resident::bound::AtMost,
     storage::NonEmpty,
     write::{self, Sink as _},
 };
 
-use crate::{
-    payload::{owned, response},
-    request::Id,
-};
+use crate::payload::{owned, response};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 #[repr(transparent)]
@@ -35,8 +33,9 @@ impl<'a> Body<'a> {
 }
 
 impl<'body_d: 'd, 'd, Ranges: Copy + 'd> response::Body<'d, Ranges> for Body<'body_d> {
-    type Bound = o3::buffer::resident::bound::AtMost<0>;
-    type Prepared = Option<NonEmpty<&'body_d [u8]>>;
+    type Bound = AtMost<0>;
+    type Storage = NonEmpty<&'body_d [u8]>;
+    type Prepared = Option<Self::Storage>;
 
     const INLINE: bool = true;
 
@@ -51,7 +50,7 @@ impl<'body_d: 'd, 'd, Ranges: Copy + 'd> response::Body<'d, Ranges> for Body<'bo
         Ok(NonEmpty::try_new(self.bytes).ok())
     }
 
-    fn try_prepare_into<L: BorrowMut<usize>>(
+    fn try_inline<L: BorrowMut<usize>>(
         self,
         out: &mut write::raw::Slice<'_, L>,
     ) -> Result<ControlFlow<usize, Self::Prepared>, owned::Error> {
@@ -62,22 +61,6 @@ impl<'body_d: 'd, 'd, Ranges: Copy + 'd> response::Body<'d, Ranges> for Body<'bo
             return Ok(ControlFlow::Break(bytes.len().get()));
         }
         Ok(ControlFlow::Continue(body))
-    }
-
-    fn store<
-        'place,
-        const DEFERRED_FIXED: bool,
-        S,
-        D: response::Destination<'place, 'd, S, Ranges>,
-    >(
-        body: Self::Prepared,
-        place: D::Place,
-        _: Option<Id<'d>>,
-    ) -> D::Stored {
-        match body {
-            Some(body) => D::fixed::<DEFERRED_FIXED>(place, body),
-            None => D::empty(place),
-        }
     }
 }
 

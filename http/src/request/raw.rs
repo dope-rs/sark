@@ -1,11 +1,13 @@
 use core::ops;
 
+use o3::buffer::pool;
+
 use crate::{
     field::metadata::{
         packed,
         section::{
             rules,
-            state::{RetainedHead, Selected},
+            state::{RetainedHead, decode::Head},
             storage::{self, Block},
         },
     },
@@ -28,13 +30,8 @@ pub trait Bind: Sized {
     ) -> Result<Bound<Self::Owner>, Error>;
 }
 
-impl<const PREFIX: usize, S: rules::RawSelection> Bind
-    for RetainedHead<
-        packed::Decoded<o3::buffer::pool::Span, PREFIX>,
-        Selected<rules::RetainRaw<PREFIX, S>>,
-    >
-{
-    type Owner = packed::Decoded<o3::buffer::pool::Span, PREFIX>;
+impl<const PREFIX: usize, S: rules::RawSelection> Bind for Head<rules::RetainRaw<PREFIX, S>> {
+    type Owner = packed::Decoded<pool::Span, PREFIX>;
 
     unsafe fn try_bind(
         self,
@@ -61,7 +58,7 @@ impl<S> Bind for RetainedHead<storage::Fields, S> {
     ) -> Result<Bound<Self::Owner>, Error> {
         let (fields, _, plan) = self.into_parts();
         let owner = fields.into_bytes();
-        let layout = Layout::from_kept(owner.as_bytes(), path, path_len, pseudo, host, plan)?;
+        let layout = Layout::from_kept(owner.as_ref(), path, path_len, pseudo, host, plan)?;
         Ok(Bound { owner, layout })
     }
 }

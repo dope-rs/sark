@@ -5,8 +5,8 @@ use o3::{
     buffer::{hold, storage::range, write::consume::scope},
 };
 use sark_http::h1::{
-    chunk,
-    codec::decode::{chunks, trailer},
+    chunk::{self, trailer},
+    codec::decode::chunks,
     framing, head, switch,
 };
 

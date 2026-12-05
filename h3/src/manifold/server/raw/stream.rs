@@ -1,11 +1,12 @@
 use crate::manifold::{
     self,
-    encoder::Encoder,
     server::{
-        self,
-        deadline::state,
-        failure, rotation,
-        task::{flow, ingress::head, pending},
+        self, deadline, failure, rotation,
+        task::{
+            flow,
+            ingress::{self, head},
+            pending,
+        },
     },
 };
 use dope::core::{
@@ -42,7 +43,7 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
         >,
         driver: &mut driver::Local<'d>,
         body_tag: Tag,
-        quota: [&mut u32; N],
+        quota: task::Quota<'_, N>,
         conns: router::Set<
             'scope,
             'd,
@@ -58,7 +59,7 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
     ) -> step::Flow
     where
         F: Fiber<'d, Output = V>,
-        V: dispatch::Response<'d, 'd, R, Infallible>,
+        V: dispatch::Emit<'d, 'd, R, Infallible>,
         Case: Copy
             + schedule::raw::Variant<Self::Queued, Value = schedule::raw::Future<Case, F, Id<'d>>>,
         Tag: Copy + schedule::raw::Variant<Self::Queued, Value = task::Body<Tag, V::Stream>>,
@@ -66,34 +67,23 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         O::Retention: release::Mode,
         L: rotation::Policy<'d>,
-        E: state::State<'d>,
+        E: deadline::State<'d>,
         B: Retain<'d>,
         Auth: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     {
-        const {
-            assert!(N <= 1);
-        }
         let (mut selected, mut context, permit) = selected.into_parts(driver);
-        let output = {
-            let mut value = selected.parts_mut().0.value();
-            let future = unsafe { value.as_mut().map_unchecked_mut(|value| &mut value.future) };
-            unsafe { context.admitted(permit).invoke(future).0 }
+        let mut future = selected.parts_mut().0.value();
+        let admitted = context.admitted(permit);
+        let Poll::Ready(value) = (unsafe { admitted.invoke(future.as_mut().fiber()).0 }) else {
+            let requeue = context.into_requeue();
+            return pending::<true, _, _, _, ID>(selected, requeue, life, build, parent);
         };
-        let value = match output {
-            Poll::Pending => {
-                let requeue = context.take_requeue();
-                drop(context);
-                return pending::<true, _, _, _, ID>(selected, requeue, life, build, parent);
-            }
-            Poll::Ready(value) => value,
-        };
-        let request = selected.parts_mut().0.value().as_ref().get_ref().id;
+        let request = future.as_ref().get_ref().id;
         let queue = selected.parts_mut().0.owners();
         let mut selected = selected.into_parts().0;
         let target = *selected.target();
         let empty = unsafe { selected.clear() };
-        let _ = context.take_requeue();
-        drop(context);
+        let _ = context.into_requeue();
         let mut entry = empty.idle();
         if build {
             parent.wake();
@@ -104,10 +94,7 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
                 Err(_) => {
                     let flow = flow(queue, build);
                     drop(value);
-                    drop(entry);
-                    for rest in quota {
-                        *rest += 1;
-                    }
+                    quota.release(entry);
                     return Err(flow);
                 }
             };
@@ -134,28 +121,17 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
                             },
                             _ => {
                                 drop(value);
-                                drop(entry);
-                                for rest in quota {
-                                    *rest += 1;
-                                }
+                                quota.release(entry);
                                 break 'reply ControlFlow::Break(());
                             }
                         };
                         unsafe { server::raw::stop(root) };
                         let flow = Id::new(native.handle, id.stream_id());
                         native.life.observe(Event::TaskPollReady(flow));
-                        let cancel = native.h3.ingress().cancelled(
-                            native.conn,
-                            id.stream_id(),
-                            native.life,
-                            native.handle,
-                        );
+                        let cancel = ingress::cancelled(&mut native, id);
                         if !matches!(cancel, Ok(false)) {
                             drop(value);
-                            drop(entry);
-                            for rest in quota {
-                                *rest += 1;
-                            }
+                            quota.release(entry);
                             drop(task);
                             break 'reply selected.finish(
                                 &mut native,
@@ -165,17 +141,13 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
                                 cancel.err(),
                             );
                         }
-                        if let Err(error) = E::transition(
-                            native.deadline,
+                        if let Err(error) = native.deadline.transition(
                             id,
                             Transition::ResponseReady,
                             native.now,
                         ) {
                             drop(value);
-                            drop(entry);
-                            for rest in quota {
-                                *rest += 1;
-                            }
+                            quota.release(entry);
                             drop(task);
                             break 'reply selected.finish(
                                 &mut native,
@@ -187,13 +159,8 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
                         }
                         let method = unsafe { ptr::addr_of!((*place).method).read() };
                         let owner = unsafe { server::raw::vacant(root.cast::<u8>()) };
-                        let writer = Encoder::new::<O, id::Handle<id::Driver<'d>, ID>>(
-                            native.h3.h3_mut(),
-                            id.target(),
-                            method,
-                            owner,
-                            Complete(Outcome::Completed),
-                        );
+                        let writer =
+                            native.encoder(id, method, owner, Complete(Outcome::Completed));
                         let error = 'failed: {
                             let reply;
                             let source;
@@ -229,10 +196,7 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
                                     )
                                 };
                             }
-                            drop(entry);
-                            for rest in quota {
-                                *rest += 1;
-                            }
+                            quota.release(entry);
                             drop(task);
                             break 'reply unsafe {
                                 selected.send_reply::<true, _, _, _>(
@@ -245,10 +209,7 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
                             };
                         };
                         let code = failure::response(native.life, native.handle, id, error);
-                        drop(entry);
-                        for rest in quota {
-                            *rest += 1;
-                        }
+                        quota.release(entry);
                         drop(task);
                         selected.finish(&mut native, id, false, Err(code), None)
                     }
@@ -256,10 +217,7 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
                 Err(error) => {
                     manifold::close_connection_scoped(&mut conn, error.code());
                     drop(value);
-                    drop(entry);
-                    for rest in quota {
-                        *rest += 1;
-                    }
+                    quota.release(entry);
                     ControlFlow::Break(())
                 }
             };

@@ -83,9 +83,9 @@ impl State {
         }
     }
 
-    pub(crate) fn discard_initial(&mut self, stream: u64) {
+    pub(crate) fn cancel(&mut self, stream: u64) {
         if let Tracking::Active { ledger, .. } = &mut self.outstanding {
-            ledger.discard_initial(stream);
+            ledger.cancel(stream);
         }
     }
 
@@ -112,10 +112,10 @@ impl State {
 
     pub(crate) fn apply(
         &mut self,
-        instruction: stream::Instruction,
-        published: u64,
+        input: stream::Instruction,
+        visible: u64,
     ) -> Result<(), stream::Error> {
-        match instruction {
+        match input {
             stream::Instruction::SectionAcknowledgment { stream_id: stream } => {
                 let received = self.known_received_count;
                 let ledger = match &mut self.outstanding {
@@ -130,9 +130,7 @@ impl State {
                 }
             }
             stream::Instruction::StreamCancellation { stream_id: stream } => {
-                if let Tracking::Active { ledger, .. } = &mut self.outstanding {
-                    ledger.cancel(stream);
-                }
+                self.cancel(stream);
             }
             stream::Instruction::InsertCountIncrement { increment: delta } => {
                 let known = self.known_received_count;
@@ -143,11 +141,11 @@ impl State {
                     });
                 };
                 let received = advance.received();
-                if received > published {
+                if received > visible {
                     return Err(stream::Error::IncrementBeyondTable {
                         known,
                         increment: delta.get(),
-                        inserted: published,
+                        inserted: visible,
                     });
                 }
                 if let Tracking::Active { ledger, .. } = &mut self.outstanding {

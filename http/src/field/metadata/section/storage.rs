@@ -3,12 +3,13 @@ use std::collections;
 
 use o3::{
     base::num::bounded,
-    buffer::{bytes::scope, pool, pool::owners, storage, write::consume},
+    buffer::{pool, pool::owners, storage, write::consume},
 };
 
-use crate::field::{
-    self,
-    metadata::packed::{Decoded, prefix},
+use crate::{
+    field::{self, metadata::packed::{Decoded, prefix}},
+    payload::compress::dynamic::ENTRY_OVERHEAD,
+    request::query::Entries,
 };
 
 const MAX_SLOT: u32 = u16::MAX as u32 - Tag::USER_BASE as u32;
@@ -101,8 +102,8 @@ impl Fields {
     pub fn target(
         &self,
         range: ops::Range<usize>,
-    ) -> Option<crate::request::query::Entries<'_, true>> {
-        crate::request::query::Entries::target(&self.storage, range)
+    ) -> Option<Entries<'_, true>> {
+        Entries::target(&self.storage, range)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -122,19 +123,8 @@ impl Fields {
 }
 
 #[doc(hidden)]
-pub struct Bytes<S = pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>> {
-    storage: S,
-}
-
-/// Moves immutable field storage into one owner identity without changing its format.
-pub trait Scope: crate::request::Source {
-    type Scoped<'id>: crate::request::Source + Into<scope::Owner<'id, storage::Shared>>;
-
-    fn bind<'id>(self, identity: scope::Owner<'id, ()>) -> Self::Scoped<'id>;
-
-    fn unbind<'id>(head: Self::Scoped<'id>) -> Self;
-
-    fn source<'req, 'id: 'req>(head: &'req Self::Scoped<'id>) -> scope::View<'req, 'id>;
+pub struct Bytes {
+    storage: pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
 }
 
 impl Bytes {
@@ -143,53 +133,10 @@ impl Bytes {
     ) -> Self {
         Self { storage }
     }
+
 }
 
-impl Scope for Bytes {
-    type Scoped<'id> = Bytes<
-        scope::Owner<'id, pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>,
-    >;
-
-    fn bind<'id>(self, identity: scope::Owner<'id, ()>) -> Self::Scoped<'id> {
-        Bytes {
-            storage: identity.bind(self.storage),
-        }
-    }
-
-    fn unbind<'id>(head: Self::Scoped<'id>) -> Self {
-        Self {
-            storage: head.storage.into_inner(),
-        }
-    }
-
-    fn source<'req, 'id: 'req>(head: &'req Self::Scoped<'id>) -> scope::View<'req, 'id> {
-        head.storage.view()
-    }
-}
-
-impl Scope for storage::Shared {
-    type Scoped<'id> = scope::Owner<'id, storage::Shared>;
-
-    fn bind<'id>(self, identity: scope::Owner<'id, ()>) -> Self::Scoped<'id> {
-        identity.bind(self)
-    }
-
-    fn unbind<'id>(head: Self::Scoped<'id>) -> Self {
-        head.into_inner()
-    }
-
-    fn source<'req, 'id: 'req>(head: &'req Self::Scoped<'id>) -> scope::View<'req, 'id> {
-        head.view()
-    }
-}
-
-impl<S: AsRef<[u8]>> Bytes<S> {
-    pub fn as_bytes(&self) -> &[u8] {
-        self.storage.as_ref()
-    }
-}
-
-impl<S: AsRef<[u8]>> AsRef<[u8]> for Bytes<S> {
+impl AsRef<[u8]> for Bytes {
     fn as_ref(&self) -> &[u8] {
         self.storage.as_ref()
     }
@@ -198,22 +145,6 @@ impl<S: AsRef<[u8]>> AsRef<[u8]> for Bytes<S> {
 impl From<Bytes> for storage::Shared {
     fn from(value: Bytes) -> Self {
         value.storage.into_shared()
-    }
-}
-
-impl<'id>
-    From<
-        Bytes<
-            scope::Owner<'id, pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>,
-        >,
-    > for scope::Owner<'id, storage::Shared>
-{
-    fn from(
-        head: Bytes<
-            scope::Owner<'id, pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>,
-        >,
-    ) -> Self {
-        head.storage.into_shared()
     }
 }
 
@@ -373,6 +304,25 @@ pub struct Writer<B: Block> {
 }
 
 impl<B: Block> Writer<B> {
+    /// Retained layout for a field-list limit that charges 32 bytes per field.
+    pub fn try_layout(
+        base: pool::Layout,
+        limit: usize,
+    ) -> Result<pool::Layout, (usize, pool::LayoutError)> {
+        let prefix = B::PREFIX.len();
+        if prefix == 0 {
+            return Ok(base);
+        }
+        let capacity = if limit <= ENTRY_OVERHEAD {
+            limit.max(prefix)
+        } else {
+            let covered = ENTRY_OVERHEAD - prefix::Prefix::LEN;
+            limit.checked_add(prefix.saturating_sub(covered))
+                .ok_or((limit, pool::LayoutError::CapacityTooLarge))?
+        };
+        pool::Layout::new(base.slots() as usize, capacity).map_err(|error| (capacity, error))
+    }
+
     pub fn try_new(mut lease: pool::Span) -> Result<Self, consume::Error> {
         lease.truncate(0);
         lease.try_append(B::PREFIX)?.commit();
@@ -396,30 +346,6 @@ pub trait Block: Sized {
     fn from(storage: Finished<Self>) -> Self;
 
     fn into_bytes(self) -> Bytes;
-}
-
-/// Retained layout for a field-list limit that includes 32 bytes per field.
-#[doc(hidden)]
-pub fn try_layout<B: Block>(
-    base: pool::Layout,
-    limit: usize,
-) -> Result<pool::Layout, (usize, pool::LayoutError)> {
-    let prefix = B::PREFIX.len();
-    if prefix == 0 {
-        return Ok(base);
-    }
-    // Packed fields use nine bytes beyond their name and value; tagged fields
-    // retain no more. One admitted field therefore pays for this much prefix.
-    let capacity = if limit <= crate::payload::compress::dynamic::ENTRY_OVERHEAD {
-        limit.max(prefix).max(1)
-    } else {
-        limit
-            .checked_add(prefix.saturating_sub(
-                crate::payload::compress::dynamic::ENTRY_OVERHEAD - prefix::Prefix::LEN,
-            ))
-            .ok_or((limit, pool::LayoutError::CapacityTooLarge))?
-    };
-    pool::Layout::new(base.slots() as usize, capacity).map_err(|error| (capacity, error))
 }
 
 impl Block for Fields {

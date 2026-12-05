@@ -1,3 +1,5 @@
+use crate::{runtime::{H1, paths::Paths}, types::Lifetimes};
+
 pub(crate) struct Attrs {
     pub(crate) required_gzip: bool,
     max_body: Option<syn::Expr>,
@@ -6,13 +8,15 @@ pub(crate) struct Attrs {
 }
 
 impl Attrs {
+    pub(crate) const DEFAULT: Self = Self {
+        required_gzip: false,
+        max_body: None,
+        date: true,
+        server: true,
+    };
+
     pub(crate) fn take(source: &mut Vec<syn::Attribute>) -> syn::Result<Self> {
-        let mut attrs = Self {
-            required_gzip: false,
-            max_body: None,
-            date: true,
-            server: true,
-        };
+        let mut attrs = Self::DEFAULT;
         for attr in source.iter() {
             if attr.path().is_ident("gzip") {
                 let option = attr.parse_args::<syn::Ident>()?;
@@ -55,13 +59,13 @@ impl Attrs {
 }
 
 pub(crate) fn build(
-    paths: &crate::runtime::paths::Paths,
+    paths: &Paths,
     name: &impl quote::ToTokens,
-    parameters: &proc_macro2::TokenStream,
+    params: &proc_macro2::TokenStream,
     output: Option<&syn::Type>,
-    retained_body: bool,
+    retained: bool,
     attrs: &Attrs,
-    h1: crate::runtime::H1,
+    h1: H1,
 ) -> proc_macro2::TokenStream {
     use quote::quote;
     let ns_http = &paths.http;
@@ -70,18 +74,17 @@ pub(crate) fn build(
         None => quote!(1024 * 1024),
     };
     let policy = match h1 {
-        crate::runtime::H1::Available(_) => {
+        H1::Available(_) => {
             let ns_h1 = &paths.h1;
             let mode = match output {
                 Some(_) if attrs.required_gzip => quote!(#ns_h1::route::Mode::RequiredGzip),
-                Some(_) if retained_body => quote!(#ns_h1::route::Mode::Gzip),
+                Some(_) if retained => quote!(#ns_h1::route::Mode::Gzip),
                 Some(output) => {
-                    let static_lifetime =
+                    let lifetime =
                         syn::Lifetime::new("'static", proc_macro2::Span::call_site());
-                    let ty =
-                        crate::types::Lifetimes::new(output).response(&static_lifetime, None, &[]);
+                    let ty = Lifetimes::new(output).response(&lifetime, None, &[]);
                     quote! {
-                        match <#ty as #ns_http::payload::response::dispatch::Response<
+                        match <#ty as #ns_http::payload::response::dispatch::Emit<
                             'static, 'static, #name,
                         >>::BODY {
                             #ns_http::payload::Kind::Inline => #ns_h1::route::Mode::Gzip,
@@ -103,7 +106,7 @@ pub(crate) fn build(
                 quote!(Omit)
             };
             quote! {
-                impl #parameters #ns_h1::route::PolicyOf for #name {
+                impl #params #ns_h1::route::PolicyOf for #name {
                     const POLICY: #ns_h1::route::Policy = #ns_h1::route::Policy::new(
                         #mode,
                         #ns_http::h1::head::response::Date::#date,
@@ -112,10 +115,10 @@ pub(crate) fn build(
                 }
             }
         }
-        crate::runtime::H1::Missing => quote!(),
+        H1::Missing => quote!(),
     };
     quote! {
-        impl #parameters #name {
+        impl #params #name {
             pub const MAX_BODY: usize = #max;
         }
         #policy

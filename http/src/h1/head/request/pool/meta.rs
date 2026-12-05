@@ -18,17 +18,17 @@ pub struct Meta<'d> {
 
 impl<'d> Meta<'d> {
     pub fn method(&self) -> &str {
-        let layout = self.layout();
-        self.text(0..layout.method_end())
+        self.text(0..usize::from(self.layout().method))
     }
 
     pub fn target(&self) -> &str {
         let layout = self.layout();
-        self.text(layout.target_start()..layout.target_end())
+        let separator = usize::from(layout.head != 0);
+        self.text(usize::from(layout.method) + separator..usize::from(layout.end))
     }
 
     pub fn transition(&self) -> switch::Intent {
-        self.layout().transition()
+        self.layout().intent
     }
 
     pub fn select(

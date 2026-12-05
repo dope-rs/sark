@@ -6,7 +6,7 @@ use crate::common::{
     conn::next_event,
     field::entry,
     ledger::{Section as _, owner::Held},
-    message::Frame as _,
+    message::{Frame as _, qpack::Wire as _},
 };
 pub mod common;
 
@@ -20,11 +20,10 @@ use sark_h3::{
         event::{Event, Frame, Phase, Role, Site, Token, Violation},
         options::{Config, Decode, Ingress, Qpack},
     },
-    frame::{Payload, STREAM_TYPE_QPACK_ENCODER, TYPE_DATA},
+    frame::{Payload, TYPE_DATA},
     link::{Pump, Recv as _},
     qpack::encoder::Encoder,
 };
-use sark_http::payload::response::Body as _;
 
 #[test]
 fn quantum_preserves_owner() {
@@ -68,7 +67,7 @@ fn quantum_preserves_owner() {
 }
 
 #[test]
-fn quantum_preserves_pending_credit() {
+fn retains_pending_credit() {
     let stream = Id::new(2).expect("stream id");
     let next = Id::new(6).expect("stream id");
     let mut receiver = Connection::<_, _, block::Plan>::new().expect("server");
@@ -89,7 +88,6 @@ fn quantum_preserves_pending_credit() {
     assert_eq!(link.accepted.len(), 65);
     assert_eq!(link.released.len(), 63);
 
-    // The last pull in the credit quantum refills the one-slot receipt ring.
     let (id, bytes, resume) = receiver
         .events()
         .poll_credit()
@@ -274,9 +272,7 @@ fn pump_commits_credit() {
     Payload::encode(TYPE_DATA, b"after-unblock", &mut data)
         .expect("fixed H3 transport scenario must succeed");
     let data_len = data.len();
-    let mut wire = Vec::new();
-    STREAM_TYPE_QPACK_ENCODER.encode(&mut wire).expect("varint");
-    wire.extend_from_slice(&setup);
+    let wire = setup.try_wire().expect("encoder stream");
     let wire_len = wire.len();
 
     let mut receiver = Connection::<_, _, block::Plan>::with_config(Config {

@@ -137,14 +137,14 @@ pub(super) fn build(
             Self: #loan,
             #origin: #core::body::credit::Origin,
             #observer: #core::life::Mode<
-                    #h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #identity>,
-                    #h3::quic::wire::stream::Id,
+                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #identity>,
+                    #h3::dope_quic::wire::stream::Id,
                 > + #h3::manifold::server::failure::Sink<
-                    #h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #identity>,
+                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #identity>,
                 >,
-            #observer::Retention: #h3::quic::stream::release::Mode,
-            #deadline: #h3::manifold::server::deadline::state::State<'d>,
-            #buffer: #h3::quic::stream::Recv,
+            #observer::Retention: #h3::dope_quic::stream::release::Mode,
+            #deadline: #h3::manifold::server::deadline::State<'d>,
+            #buffer: #h3::dope_quic::stream::Recv,
         {
             #state
             #select

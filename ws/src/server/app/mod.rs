@@ -1,5 +1,5 @@
 use std::net::IpAddr;
-use std::{convert, mem, pin, ptr};
+use std::{convert, mem, pin};
 
 use conn::write::{self, body, error};
 use dope::core::{driver, driver::Seed, driver::route::Identity};
@@ -27,7 +27,6 @@ use o3::{
 pub(super) mod frames;
 use frames::Frames;
 mod opening;
-pub(super) mod session;
 mod sink;
 pub use sink::Sink;
 
@@ -72,7 +71,7 @@ impl<'w, 'd: 'w, ID: Identity, H: Sink> handler::Application<'w, 'd, ID> for App
         _: &Seed,
         _: Option<&IpAddr>,
     ) -> Result<Self::Conn, Self::Build> {
-        Ok(ConnState::new(self.max_message_size))
+        Ok(ConnState::new(Phase::Handshake, self.max_message_size))
     }
 
     fn accept(
@@ -264,8 +263,8 @@ impl<H: Sink> App<H> {
             return Outcome::CloseAfter;
         }
 
-        if !Frames::new(&self.user, self.limit).append(state, chunk) && state.phase == Phase::Closed
-        {
+        Frames::new(&self.user, self.limit).append(state, chunk);
+        if state.phase == Phase::Closed {
             Self::close(state, &mut conn);
             return Outcome::CloseAfter;
         }
@@ -307,14 +306,7 @@ impl<H: Sink> App<H> {
                     &mut out,
                 );
             }
-            if !out.finish(state, &self.user) {
-                native.get_mut().truncate(0);
-            }
-            let end = if state.phase == Phase::Closed && state.pending.is_none() {
-                write::End::Close
-            } else {
-                write::End::Open
-            };
+            let end = out.stage(state, &self.user);
             write::raw::Output::finish(native, end);
             return match Self::send_pending(state, conn, driver) {
                 Commit::Committed | Commit::Deferred => Commit::Committed,
@@ -377,14 +369,7 @@ impl<H: Sink> App<H> {
                 state.phase = Phase::Closed;
             }
             Frames::new(&self.user, self.limit).pump(state, &mut out);
-            if !out.finish(state, &self.user) {
-                native.get_mut().truncate(0);
-            }
-            let end = if state.phase == Phase::Closed && state.pending.is_none() {
-                write::End::Close
-            } else {
-                write::End::Open
-            };
+            let end = out.stage(state, &self.user);
             write::raw::Output::finish(native, end);
             if opening && !matches!(state.phase, Phase::Handshake | Phase::Opening) {
                 conn.cancel();
@@ -426,44 +411,27 @@ impl<H: Sink> App<H> {
         conn: &mut Ctx<'_, '_, 'd, ID>,
         driver: &mut driver::Local<'d>,
     ) -> Commit {
-        let pending = ptr::from_mut(&mut state.pending);
-        // SAFETY: this pointer retains the sole pending field loan through admission.
-        if let Some(value) = unsafe { &mut *pending } {
-            // SAFETY: the matched Some initializes this exact field. No state access
-            // occurs until admit returns the same loan or consumes it.
-            let value = unsafe {
-                slot::raw::Vacant::new(&mut *ptr::from_mut(value).cast::<mem::MaybeUninit<_>>())
-                    .assume_init()
-            };
-            match conn.try_send::<storage::Shared, 0>(value, driver) {
-                Ok(()) => {
-                    // SAFETY: admission consumed the field; retire only its old Option.
-                    unsafe { pending.write(None) };
+        if let Some(pending) = state.pending.take() {
+            let mut place = mem::MaybeUninit::uninit();
+            let value = slot::raw::Vacant::new(&mut place).insert(pending);
+            if let Err(rejected) = conn.try_send::<storage::Shared, 0>(value, driver) {
+                let (value, error) = rejected.into_parts();
+                let cause = match error {
+                    body::Error::Deferred(_) => {
+                        state.pending = Some(value.into_inner());
+                        return Commit::Deferred;
+                    }
+                    body::Error::Closed => None,
+                    body::Error::Rejected(cause) => Some(egress::Failure::Capacity(cause)),
+                    body::Error::Unavailable(cause) => Some(egress::Failure::Reserve(cause)),
+                };
+                drop(value);
+                state.phase = Phase::Closed;
+                match cause {
+                    Some(cause) => conn.reject(conn::Failure::Write(cause)),
+                    None => conn.close_after(),
                 }
-                Err(rejected) => {
-                    let (value, cause) = rejected.into_parts();
-                    let cause = match cause {
-                        body::Error::Deferred(_) => {
-                            mem::forget(value);
-                            return Commit::Deferred;
-                        }
-                        body::Error::Closed => {
-                            drop(value);
-                            // SAFETY: the exact field was dropped; retire its old tag.
-                            unsafe { pending.write(None) };
-                            Self::close(state, conn);
-                            return Commit::Closed;
-                        }
-                        body::Error::Rejected(cause) => egress::Failure::Capacity(cause),
-                        body::Error::Unavailable(cause) => egress::Failure::Reserve(cause),
-                    };
-                    drop(value);
-                    // SAFETY: the exact field was dropped; retire its old tag.
-                    unsafe { pending.write(None) };
-                    state.phase = Phase::Closed;
-                    conn.reject(conn::Failure::Write(cause));
-                    return Commit::Closed;
-                }
+                return Commit::Closed;
             }
         }
         if state.eof

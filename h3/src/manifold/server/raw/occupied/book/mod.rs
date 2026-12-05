@@ -5,7 +5,7 @@ use crate::{
         encoder::Pending,
         requests::{self, Error, exchange::Stop},
         server::{
-            self, deadline::state, failure, rotation, session::finish, startup, task::ingress::head,
+            self, deadline, failure, rotation, session::retire, startup, task::ingress::head,
         },
     },
 };
@@ -17,17 +17,11 @@ use dope_quic::{
 use o3::{
     alloc,
     buffer::{resident, segments, storage},
-    depot::{
-        self,
-        arena::hash::runtime::{self, entry::Live},
-        index::Initialized,
-    },
     mem,
 };
 use sark_core::{
     body::credit,
     deadline::timeline::Transition,
-    decode::incoming::Incoming as _,
     life::{self, Event, Outcome, audit::Snapshot, exchange},
     manifold::stream::Boundary,
 };
@@ -86,7 +80,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         L: rotation::State<'d>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         let Some(live) = self
@@ -101,12 +95,12 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
             Phase::Stopped => {
                 if boundary == Boundary::End {
                     if let Err(error) =
-                        D::transition(native.deadline, id, Transition::InputFinished, native.now)
+                        native.deadline.transition(id, Transition::InputFinished, native.now)
                     {
                         return native.close(error.code());
                     }
                     live.remove();
-                    if let Err(error) = finish::removed(
+                    if let Err(error) = retire::removed(
                         native.h3,
                         native.deadline,
                         native.now,
@@ -178,7 +172,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
     ) where
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         use crate::manifold::server::raw::Entry;
@@ -188,40 +182,34 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
         };
         let flow = exchange::Id::new(native.handle, id.stream_id());
         'released: {
-            let live = unsafe {
-                depot::raw::Proof::<_, Initialized<runtime::Indexed>>::new((
-                    &selected.entry,
-                    selected.entry.slot_index(),
-                ))
-            };
-            let slot = Live::project_raw(live);
+            let slot = selected.entry.as_ptr();
             let place = unsafe { ptr::addr_of_mut!((*slot).entry) };
             match unsafe { &mut *place } {
                 Entry::Active(task) => {
                     selected.idle();
                     let task = unsafe { ptr::from_mut(task).read() };
                     unsafe { server::raw::stop(place) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                     native.life.observe(Event::TaskCancelled(flow));
                 }
                 Entry::Streaming(task) => {
                     selected.idle();
                     let task = unsafe { ptr::from_mut(task).read() };
                     unsafe { server::raw::stop(place) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                 }
                 Entry::Initial(initial, task) => {
                     selected.idle();
                     let task = unsafe { ptr::from_mut(task).read() };
                     let initial = unsafe { server::raw::take_slot(place, initial) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                     Pending::discard(initial, native.h3.h3_mut(), id);
                 }
-                Entry::Chunk(chunk, task) => {
+                Entry::Chunk(chunk, task) | Entry::FinalChunk(chunk, task) => {
                     selected.idle();
                     let task = unsafe { ptr::from_mut(task).read() };
                     let chunk = unsafe { server::raw::take_slot(place, chunk) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                     drop(chunk);
                 }
                 Entry::Response(initial) | Entry::Closing(initial) => {
@@ -239,18 +227,9 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                         let loan = unsafe { ledger.bind_mut(input) };
                         unsafe { server::raw::stop(place) };
                         let loan = unsafe { loan.into_slot() };
-                        match <A::Incoming>::release(loan) {
-                            Some(release) => {
-                                let result = release.try_abandon(&mut ledger, proof);
-                                selected.remove();
-                                result.map_err(Error::from)
-                            }
-                            None => {
-                                selected.remove();
-                                drop(proof);
-                                Ok(())
-                            }
-                        }
+                        let result = A::release(loan).try_abandon(&mut ledger, proof);
+                        selected.remove();
+                        result.map_err(Error::from)
                     });
                     if let Err(error) = released {
                         return native.close(error.code());
@@ -268,7 +247,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     let proof = native.life.body(flow);
                     selected.remove();
                     drop(proof);
-                    if let Err(error) = finish::removed(
+                    if let Err(error) = retire::removed(
                         native.h3,
                         native.deadline,
                         native.now,
@@ -284,7 +263,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
 
             selected.entry.discard();
         }
-        let retired = finish::removed(
+        let retired = retire::removed(
             native.h3,
             native.deadline,
             native.now,
@@ -316,13 +295,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
         self.body_credit.scope(|mut ledger| {
             let proof = life.body(flow);
             let mut selected = self.entries.entry(id)?;
-            let live = unsafe {
-                depot::raw::Proof::<_, Initialized<runtime::Indexed>>::new((
-                    &selected.entry,
-                    selected.entry.slot_index(),
-                ))
-            };
-            let slot = Live::project_raw(live);
+            let slot = selected.entry.as_ptr();
             let place = unsafe { ptr::addr_of_mut!((*slot).entry) };
             let finished;
             match unsafe { &mut *place } {
@@ -335,7 +308,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     let task = unsafe { ptr::from_mut(task).read() };
                     unsafe { server::raw::stop(place) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                     life.observe(Event::TaskCancelled(flow));
                 }
                 Entry::Streaming(task) => {
@@ -347,7 +320,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     let task = unsafe { ptr::from_mut(task).read() };
                     unsafe { server::raw::stop(place) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                 }
                 Entry::Initial(initial, task) => {
                     drop(proof);
@@ -358,10 +331,10 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     let task = unsafe { ptr::from_mut(task).read() };
                     let initial = unsafe { server::raw::take_slot(place, initial) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                     Pending::discard(initial, h3.h3_mut(), id);
                 }
-                Entry::Chunk(chunk, task) => {
+                Entry::Chunk(chunk, task) | Entry::FinalChunk(chunk, task) => {
                     drop(proof);
                     if SEND_STOP {
                         server::raw::stop_stream(conn, resident, id.stream_id());
@@ -370,7 +343,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     let task = unsafe { ptr::from_mut(task).read() };
                     let chunk = unsafe { server::raw::take_slot(place, chunk) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                     drop(chunk);
                 }
                 Entry::Response(initial) | Entry::Closing(initial) => {
@@ -411,7 +384,8 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                 }
                 Entry::Duplex(state) => {
                     let state = unsafe { server::raw::withdraw(place, state) };
-                    let bytes = state.input.into_buffer().discard();
+                    use crate::Source;
+                    let bytes = state.input.into_buffer().len();
                     selected.stop();
                     drop(proof);
                     if SEND_STOP {
@@ -423,17 +397,9 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     let loan = unsafe { ledger.bind_mut(input) };
                     unsafe { server::raw::stop(place) };
                     let loan = unsafe { loan.into_slot() };
-                    match <A::Incoming>::release(loan) {
-                        Some(release) => {
-                            let result = release.try_abandon(&mut ledger, proof);
-                            selected.stop();
-                            result.map_err(Error::from)?;
-                        }
-                        None => {
-                            selected.stop();
-                            drop(proof);
-                        }
-                    }
+                    let result = A::release(loan).try_abandon(&mut ledger, proof);
+                    selected.stop();
+                    result.map_err(Error::from)?;
                     if SEND_STOP {
                         server::raw::stop_stream(conn, resident, id.stream_id());
                     }

@@ -7,11 +7,9 @@ use crate::{
         owners::Projection,
         requests::{self, Tag},
         server::{
-            self,
-            deadline::state,
-            failure,
-            session::{self, finish},
-            task::ingress::head,
+            self, deadline, failure,
+            session::{self, retire},
+            task::ingress::{self, head},
         },
     },
 };
@@ -24,8 +22,7 @@ use dope_quic::{
 use o3::{
     depot::{
         self,
-        arena::hash::runtime::{self, entry::Live},
-        index::Initialized,
+        arena::hash::{self, runtime::entry::Live},
         queue::links,
     },
     mem::slot,
@@ -64,10 +61,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     pub(super) fn idle(&mut self) {
         use crate::manifold::server::raw::Queue;
         let index = self.entry.slot_index();
-        let live = unsafe {
-            depot::raw::Proof::<_, Initialized<runtime::Indexed>>::new((&self.entry, index))
-        };
-        let slot = Live::project_raw(live);
+        let slot = self.entry.as_ptr();
         match unsafe { ptr::addr_of!((*slot).queue).read() } {
             Queue::Ready => {
                 unsafe { depot::raw::Hooks::chain_unlink(&*self, self.ready, index) }.idle();
@@ -146,7 +140,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        E: state::State<'d>,
+        E: deadline::State<'d>,
         B: Recv,
     {
         let outcome = match native.send(owner, id) {
@@ -193,19 +187,26 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
             schedule::raw::Attached<'plane, 'd, server::Handle<'d, ID>>,
             T,
         >,
-        quota: [&mut u32; N],
+        quota: task::Quota<'_, N>,
         native: &mut head::Head<'_, '_, 'd, A, L, D, B, ID>,
     ) -> ControlFlow<()>
     where
         T: schedule::raw::Variant<A::Queued, Value = task::Body<T, S>>,
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         let outcome = match native.send(owner, id) {
             Ok(ControlFlow::Break(owner)) => {
-                unsafe { Entry::hold_stream::<RESIDENT, _, _>(root.cast(), owner, task) };
+                unsafe {
+                    Entry::hold_task::<RESIDENT, _, _>(
+                        root.cast(),
+                        owner,
+                        task,
+                        Entry::Initial((), ()),
+                    )
+                };
                 drop(entry);
                 self.queue::<true, false>();
                 return native.flow();
@@ -220,7 +221,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
             Ok(ControlFlow::Continue(Complete(outcome))) => Ok(outcome),
             Err(code) => Err(code),
         };
-        task::Storage::discard(entry, quota);
+        quota.discard(entry);
         drop(task);
         self.finish(native, id, false, outcome, None)
     }
@@ -238,14 +239,10 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
-        let cancel =
-            native
-                .h3
-                .ingress()
-                .cancelled(native.conn, id.stream_id(), native.life, native.handle);
+        let cancel = ingress::cancelled(native, id);
         if !matches!(cancel, Ok(false)) {
             Pending::discard(reply, native.h3.h3_mut(), id);
             return self.finish(native, id, closing, Ok(Outcome::Cancelled), cancel.err());
@@ -260,7 +257,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         let id = self.id();
@@ -268,7 +265,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         selected.entry.get_mut().entry = Entry::Responding(code);
         selected.queue::<false, false>();
         if let Err(error) =
-            D::transition(native.deadline, id, Transition::ResponseReady, native.now)
+            native.deadline.transition(id, Transition::ResponseReady, native.now)
         {
             native.close(error.code());
         }
@@ -281,12 +278,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         let id = self.id();
         if let Err(error) =
-            D::transition(native.deadline, id, Transition::ResponseReady, native.now)
+            native.deadline.transition(id, Transition::ResponseReady, native.now)
         {
             let code = error.code();
             native.h3.h3_mut().reply().discard(id.target());
@@ -305,7 +302,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         let id = self.id();
@@ -328,7 +325,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         let id = self.id();
@@ -354,7 +351,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Retain<'d>,
     {
         use life::exchange::Id;
@@ -368,11 +365,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         };
         unsafe { server::raw::stop(place) };
         drop(task);
-        let cancel =
-            native
-                .h3
-                .ingress()
-                .cancelled(native.conn, id.stream_id(), native.life, native.handle);
+        let cancel = ingress::cancelled(native, id);
         if !matches!(cancel, Ok(false)) {
             return self.finish(native, id, false, Ok(Outcome::Cancelled), cancel.err());
         }
@@ -409,7 +402,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         use life::exchange::Id;
@@ -434,7 +427,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
             }
         };
         let retired = match removed {
-            Some(finished) => finish::removed(
+            Some(finished) => retire::removed(
                 native.h3,
                 native.deadline,
                 native.now,
@@ -442,7 +435,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
                 id,
                 !finished,
             ),
-            None => finish::retained(native.deadline, id, native.now),
+            None => retire::retained(native.deadline, id, native.now),
         };
         Id::new(native.handle, id.stream_id()).retire(native.life, outcome);
         if let Err(error) = retired {
@@ -465,10 +458,8 @@ unsafe impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID:
     depot::raw::Hooks for Occupied<'_, 'd, A, M, ID>
 {
     unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
-        let live = unsafe {
-            depot::raw::Proof::<_, Initialized<runtime::Indexed>>::new((&self.entry, index))
-        };
-        let slot = Live::project_raw(live);
+        // SAFETY: this intrusive link belongs to a live row in the same request table.
+        let slot = unsafe { hash::raw::Core::project(&self.entry, index) };
         unsafe { &*ptr::addr_of!((*slot).ready) }
     }
 }

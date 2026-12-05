@@ -1,7 +1,6 @@
 use crate::{
     field::{
-        self,
-        Origin,
+        self, Origin,
         metadata::{block::table, map::record},
     },
     payload::compress::dynamic::Field,
@@ -83,7 +82,14 @@ impl<'a> Table<'a> {
         self.0.get(offset).map(Field::from)
     }
 
-    pub fn lookup(&self, name: &[u8], value: &[u8]) -> Option<record::Match<usize, usize>> {
+    pub fn lookup<F: Origin>(
+        &self,
+        name: &[u8],
+        value: &[u8],
+    ) -> Option<record::Match<usize, usize>> {
+        if let Some(found) = const { TABLE.0.declared::<F, true>() } {
+            return found;
+        }
         let (start, end) = match name {
             b":authority" => (0, 1),
             b":method" => (1, 3),
@@ -151,13 +157,3 @@ impl<'a> Table<'a> {
 }
 
 pub static TABLE: Table<'_> = Table(field::literal!(table::Table::try_new(ENTRIES)));
-
-pub fn field<F: Origin>(
-    name: &[u8],
-    value: &[u8],
-) -> Option<record::Match<usize, usize>> {
-    match const { TABLE.0.declared::<F, true>() } {
-        Some(found) => found,
-        None => TABLE.lookup(name, value),
-    }
-}

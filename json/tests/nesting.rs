@@ -1,7 +1,6 @@
-use std::{ops::ControlFlow, task::Poll};
+use o3::mem::slot::raw::Vacant;
 use std::mem::MaybeUninit;
-use o3::mem::slot;
-use sark_json::segment::Materialize;
+use std::{ops::ControlFlow, task::Poll};
 
 use std::{num::NonZero, pin::Pin};
 
@@ -16,7 +15,7 @@ use sark_json::{
     segment::{Decode, Decoder, Nested, Outcome},
 };
 
-use crate::common::{Bytes as _, segment::*};
+use crate::common::{Bytes as _, nested::Node, segment::*};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -58,9 +57,9 @@ fn flat_delimiters() {
 
 #[test]
 fn flat_depth_limit() {
-    let accepted = Compound::arrays(NonZero::new(128).expect("nesting depth"));
+    let accepted = Node::json(NonZero::new(64).expect("nesting depth"), "");
     let mut index = 0;
-    let (result, (alloc, bytes)) = Tracker::usage(|| accepted.as_slice().skip_value(&mut index));
+    let (result, (alloc, bytes)) = Tracker::usage(|| accepted.as_bytes().skip_value(&mut index));
     result.expect("accept JSON nesting at the depth limit");
     assert_eq!(index, accepted.len());
     assert_eq!((alloc, bytes), (0, 0));
@@ -141,13 +140,13 @@ fn segmented_depth_limit() {
 fn rejects_delimiters() {
     let bad =
         (storage::Shared::try_copy(br#"[{"value":[}}]"#)).expect("allocate bounded JSON fixture");
-    let mut bad_storage = MaybeUninit::uninit();
-    let bad = slot::raw::Vacant::new(&mut bad_storage).insert(Nested::<Number>::one(bad).expect("sequence input"));
-    let Outcome::Pending(bad) = Materialize::step(bad, NonZero::<usize>::MAX) else {
+    let mut place = MaybeUninit::uninit();
+    let bad = Vacant::new(&mut place).insert(Nested::<Number>::new([bad]).expect("sequence input"));
+    let Outcome::Pending(bad) = segment::raw::Materialize::step(bad, NonZero::<usize>::MAX) else {
         panic!("malformed sequence must release its input");
     };
     assert!(matches!(
-        Materialize::step(bad, NonZero::<usize>::MAX),
+        segment::raw::Materialize::step(bad, NonZero::<usize>::MAX),
         Outcome::Failed(sark_json::parsing::Error::Parse(sark_json::Error::Invalid))
     ));
 }

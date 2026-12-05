@@ -9,8 +9,6 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::h1::head::request) struct Line {
     pub(in crate::h1::head::request) target: request::Target,
-    /// The request-line method length; the method range is the block prefix.
-    method: u32,
     pub(in crate::h1::head::request) auth: span::Span,
     pub(super) route: Option<span::Span>,
     intent: switch::Intent,
@@ -20,14 +18,12 @@ pub(in crate::h1::head::request) struct Line {
 impl Line {
     pub(in crate::h1::head::request) const fn new(
         layout: request::Layout,
-        method: u32,
         auth: span::Span,
         intent: switch::Intent,
         expect: expect::Decision,
     ) -> Self {
         Self {
             target: layout.target(),
-            method,
             auth,
             route: layout.route(),
             intent,
@@ -46,9 +42,8 @@ impl Line {
         request::Layout::new(self.target, auth, self.route)
     }
 
-    /// The method range, measured once by the request-line parse.
-    pub(super) const fn method(self) -> span::Span {
-        span::Span::from_start(self.method)
+    pub(super) const fn method_end(self) -> u32 {
+        (self.target.start() - 1) as u32
     }
 
     pub(in crate::h1::head::request) const fn transition(self) -> switch::Intent {
@@ -60,4 +55,4 @@ impl Line {
     }
 }
 
-const _: () = assert!(size_of::<Line>() == size_of::<[u32; 8]>());
+const _: () = assert!(size_of::<Line>() == size_of::<[u32; 7]>());

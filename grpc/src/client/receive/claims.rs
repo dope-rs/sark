@@ -3,16 +3,12 @@ use std::{convert::Infallible, mem::size_of};
 use dope::core::driver::schedule::ready::wake::table;
 use o3::{
     alloc,
-    base::num::bounded,
-    depot::{
-        self,
-        arena::slab::{self, key},
-    },
+    depot::arena::slab::{self, key},
     mem,
 };
 
 use crate::client::receive::{
-    Cancel, Response, StreamKey, StreamTag, UnaryKey, UnaryResult, UnaryTag, budget,
+    Cancel, Response, StreamKey, StreamTag, UnaryKey, UnaryResult, UnaryTag, budget, sealed,
 };
 use crate::client::{config, state::calls};
 
@@ -209,14 +205,7 @@ impl<'d> Claims<'d> {
         drop(metadata);
         drop(deframer);
         if let Cancel::Complete(slot) = cancel {
-            // SAFETY: the original Shared lends this Claims owner's fixed completion table.
-            unsafe {
-                table::Table::wake_one(depot::raw::Proof::new((
-                    waiters,
-                    bounded::raw::U32::<0, { u32::MAX - 1 }>::from_proven(slot.index() as u32)
-                        .into(),
-                )));
-            }
+            table::Table::wake_one(sealed::slot(waiters, slot));
         }
         Some(target)
     }
@@ -272,14 +261,7 @@ impl<'d> Claims<'d> {
         };
         let ready = slot.insert(Delivery { value, charge });
         *claim = Completion::Ready(ready);
-        let slot = key.slot();
-        // SAFETY: the original Shared lends this Claims owner's fixed completion table.
-        unsafe {
-            table::Table::wake_one(depot::raw::Proof::new((
-                waiters,
-                bounded::raw::U32::<0, { u32::MAX - 1 }>::from_proven(slot.index() as u32).into(),
-            )));
-        }
+        table::Table::wake_one(sealed::slot(waiters, key.slot()));
         Ok(())
     }
 
@@ -361,14 +343,7 @@ impl<'d> Claims<'d> {
             }
             Stream::Open { tail, .. } => *tail = terminal,
         }
-        let slot = key.slot(self.offset);
-        // SAFETY: the original Shared lends this Claims owner's fixed completion table.
-        unsafe {
-            table::Table::wake_one(depot::raw::Proof::new((
-                waiters,
-                bounded::raw::U32::<0, { u32::MAX - 1 }>::from_proven(slot.index() as u32).into(),
-            )));
-        }
+        table::Table::wake_one(sealed::slot(waiters, key.slot(self.offset)));
         Ok(())
     }
 

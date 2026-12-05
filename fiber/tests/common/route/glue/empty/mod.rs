@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use sark_fiber::request::BodyLen;
 use sark_http::{
-    field::head::AcceptEncoding,
+    field::head::Qualities,
     payload::{fixed, response::status::Code},
 };
 
@@ -35,7 +35,7 @@ pub struct Inspected {
     #[header("x-proof")]
     pub proof: Option<Shared>,
     #[header("accept-encoding")]
-    pub encoding: Option<AcceptEncoding>,
+    pub encoding: Option<Qualities>,
 }
 
 #[sark_fiber::response(raw)]
@@ -52,7 +52,7 @@ pub(crate) async fn inspect(request: Inspected) -> Reply<'d> {
         (Some(b"kept"), 1, None) => b"body",
         (Some(b"kept"), 1, Some(encoding))
             if Ok(encoding)
-                == AcceptEncoding::try_parse(fields::ENCODING_VALUE) =>
+                == Qualities::try_parse(fields::ENCODING_VALUE) =>
         {
             b"encoded"
         }

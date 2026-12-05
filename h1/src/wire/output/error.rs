@@ -26,6 +26,7 @@ pub enum Error {
     Informational(Code),
     Tunnel(Code),
     StreamingVersion(Version),
+    StreamLength { remaining: u64, offered: usize },
     Compression(compress::Error),
     NotAcceptable(Coding),
 }
@@ -44,7 +45,8 @@ impl Error {
             | Self::Size(_)
             | Self::Build(_)
             | Self::Owner(_)
-            | Self::Compression(_) => canned::INTERNAL_SERVER_ERROR,
+            | Self::Compression(_)
+            | Self::StreamLength { .. } => canned::INTERNAL_SERVER_ERROR,
             Self::NotAcceptable(_) => canned::NOT_ACCEPTABLE,
             Self::Informational(_) | Self::Tunnel(_) | Self::StreamingVersion(_) => {
                 canned::INTERNAL_SERVER_ERROR

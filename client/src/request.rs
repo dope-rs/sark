@@ -18,7 +18,7 @@ pub type Handle<'app, 'w, 'd, B, ID = KeyTag<0>, W = wire::Identity, F = report:
 impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w> crate::Host<'app>
     for Handle<'app, 'w, 'd, B, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     fn host(&self) -> &'app str {
         let requests: &'app _ = &self.port.protocol.requests;
@@ -29,7 +29,7 @@ where
 impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w>
     crate::Once<'app, 'd, ID> for Handle<'app, 'w, 'd, B, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     fn send_once<'r>(
         &'r self,
@@ -45,12 +45,12 @@ where
 impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w> crate::Ready<'d>
     for Handle<'app, 'w, 'd, B, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     type Error = Error;
 
     fn connections(&self) -> usize {
-        self.port.protocol.transport.pool.directory.len()
+        self.port.protocol.transport.pool.len()
     }
 
     fn wait_active<'r>(&'r self) -> impl Fiber<'d, Output = Result<(), Self::Error>> + 'r {
@@ -59,12 +59,12 @@ where
         let net = &self.port.protocol.transport;
         let mut entry = queue::Registration::new();
         PollFn::new(move |cx: &mut Context<'_, 'd>| {
-            if net.pool.responses.is_exhausted() {
+            if net.pool.responses().is_exhausted() {
                 entry.clear();
                 net.waiters.begin_drain();
                 return Poll::Ready(Err(Error::Reply(attach::Error::IdentityExhausted)));
             }
-            if net.pool.directory.len() != 0 {
+            if net.pool.len() != 0 {
                 entry.clear();
                 return Poll::Ready(Ok(()));
             }
@@ -86,7 +86,7 @@ where
 impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w>
     crate::Request<'app, 'd, ID> for Handle<'app, 'w, 'd, B, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     type Error = Failure<F::Detail<'app>>;
 
@@ -104,7 +104,7 @@ where
 impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w>
     Handle<'app, 'w, 'd, B, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     pub fn sleep(&self, duration: time::Duration) -> Result<sleep::Sleep<'d>, sleep::Error> {
         sleep::Sleep::new(self.port.protocol.timer, duration)

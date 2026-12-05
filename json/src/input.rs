@@ -5,8 +5,8 @@ use o3::buffer::write::consume;
 use crate::{
     Error, Nesting,
     parsing::Depth,
-    segment::{Atom, ValueKind},
     source::{
+        atom::{Atom, ValueKind},
         outputs,
         string::{Checked, String},
     },
@@ -34,6 +34,7 @@ pub trait Input {
     fn string_span(&self, index: &mut usize) -> crate::Result<StringSpan<'_>>;
 
     fn parse_u64(&self, index: &mut usize) -> crate::Result<u64>;
+    fn parse_i64(&self, index: &mut usize) -> crate::Result<i64>;
     fn parse_bool(&self, index: &mut usize) -> crate::Result<bool>;
 }
 
@@ -74,9 +75,7 @@ impl Input for [u8] {
     }
 
     fn name(&self, index: &mut usize) -> crate::Result<Name<'_>> {
-        let (span, next) = string_at(self, *index)?;
-        *index = next;
-        Ok(Name::new(span))
+        self.string_span(index).map(Name::new)
     }
 
     fn take_null(&self, index: &mut usize) -> Taken {
@@ -100,8 +99,8 @@ impl Input for [u8] {
     }
 
     fn string_span(&self, index: &mut usize) -> crate::Result<StringSpan<'_>> {
-        let (span, next) = string_at(self, *index)?;
-        *index = next;
+        let span = StringSpan::parse(self, *index, None)?;
+        *index = span.end + 1;
         Ok(span)
     }
 
@@ -118,19 +117,19 @@ impl Input for [u8] {
         Ok(value)
     }
 
+    fn parse_i64(&self, index: &mut usize) -> crate::Result<i64> {
+        let first = *self.get(*index).ok_or(Error::Invalid)?;
+        let (kind, next) = atom_with::<true>(self, *index, first, None)?;
+        let value = kind.i64()?;
+        *index = next;
+        Ok(value)
+    }
+
     fn parse_bool(&self, index: &mut usize) -> crate::Result<bool> {
         let (value, next) = bool_at(self, *index)?;
         *index = next;
         Ok(value)
     }
-}
-
-pub fn parse_i64(input: &[u8], index: &mut usize) -> crate::Result<i64> {
-    let first = *input.get(*index).ok_or(Error::Invalid)?;
-    let (kind, next) = atom_with::<true>(input, *index, first, None)?;
-    let value = kind.i64()?;
-    *index = next;
-    Ok(value)
 }
 
 #[derive(Clone, Copy)]
@@ -192,7 +191,8 @@ fn prop_at(input: &[u8], index: usize, first: bool, want: &[u8]) -> crate::Resul
         next = byte_at(input, next, b',').ok_or(Error::Invalid)?;
         next = ws_at(input, next);
     }
-    let (span, end) = string_at(input, next)?;
+    let span = StringSpan::parse(input, next, None)?;
+    let end = span.end + 1;
     if !Name::new(span).is_equal(want) {
         return Err(Error::Invalid);
     }
@@ -214,8 +214,8 @@ impl Limit {
         consume::Error::check(len, self.capacity).map_err(Error::Token)
     }
 
-    fn scan_end(self, len: usize) -> usize {
-        len.min(self.start.saturating_add(self.capacity + self.overhead + 1))
+    fn after_open(self, rest: &[u8]) -> &[u8] {
+        &rest[..rest.len().min(self.capacity + self.overhead)]
     }
 }
 
@@ -236,11 +236,11 @@ pub(crate) fn inline_plain<'a>(
         capacity: usize::from(capacity),
         overhead: 2,
     };
-    let (span, end) = string_with::<true>(input, *index, Some(limit))?;
+    let span = StringSpan::parse(input, *index, Some(limit))?;
     if span.escaped {
         return Err(Error::Invalid);
     }
-    *index = end;
+    *index = span.end + 1;
     Ok(span.content)
 }
 
@@ -273,19 +273,19 @@ fn value_with<const UTF8: bool>(
     limit: Option<Limit>,
     depth: Depth,
 ) -> crate::Result<usize> {
-    match input.get(index) {
-        Some(b'"') => string_with::<UTF8>(input, index, limit).map(|(_, end)| end),
-        Some(&open) if matches!(open, b'{' | b'[') => {
-            group_at::<UTF8>(input, index, open, limit, depth)
-        }
-        Some(&first) if matches!(first, b't' | b'f' | b'n' | b'-' | b'0'..=b'9') => {
-            atom_with::<false>(input, index, first, limit).map(|(_, end)| end)
+    let Some((&first, rest)) = input.get(index..).and_then(<[u8]>::split_first) else {
+        return Err(Error::Invalid);
+    };
+    match first {
+        b'"' => Ok(StringSpan::scan::<UTF8>(rest, index + 1, limit)?.end + 1),
+        b'{' | b'[' => group_after::<UTF8>(rest, index + 1, first, limit, depth),
+        b't' | b'f' | b'n' | b'-' | b'0'..=b'9' => {
+            Ok(atom_with::<false>(input, index, first, limit)?.1)
         }
         _ => Err(Error::Invalid),
     }
 }
 
-#[inline(always)]
 fn atom_with<const INTEGER: bool>(
     input: &[u8],
     index: usize,
@@ -308,75 +308,67 @@ fn atom_with<const INTEGER: bool>(
     Ok((atom.finish()?, next))
 }
 
-fn string_at(input: &[u8], index: usize) -> crate::Result<(StringSpan<'_>, usize)> {
-    string_with::<true>(input, index, None)
-}
-
-fn string_with<const UTF8: bool>(
-    input: &[u8],
-    index: usize,
-    limit: Option<Limit>,
-) -> crate::Result<(StringSpan<'_>, usize)> {
-    let start = byte_at(input, index, b'"').ok_or(Error::Invalid)?;
-    check_limit(limit, start)?;
-    let mut string = String::<Checked<UTF8>>::new();
-    let mut next = start;
-    let scan_end = limit.map_or(input.len(), |limit| limit.scan_end(input.len()));
-    while next < input.len() {
-        // SAFETY: the preceding limit check and loop bound admit this same-input suffix.
-        let skipped = string.skip(unsafe { input.get_unchecked(next..scan_end) });
-        next += skipped.len();
-        check_limit(limit, next)?;
-        let Some(&byte) = input.get(next) else {
-            break;
+impl<'a> StringSpan<'a> {
+    fn parse(input: &'a [u8], index: usize, limit: Option<Limit>) -> crate::Result<Self> {
+        let Some([b'"', rest @ ..]) = input.get(index..) else {
+            return Err(Error::Invalid);
         };
-        let step = string.step(byte)?;
-        check_limit(limit, next + 1)?;
-        if step.is_none() {
-            let removed = string.removed();
-            return Ok((
-                StringSpan {
-                    // SAFETY: next advanced from start within this unchanged input.
-                    content: Content(unsafe { input.get_unchecked(start..next) }),
-                    start,
-                    end: next,
-                    escaped: removed != 0,
-                    decoded_len: next - start - removed,
-                },
-                next + 1,
-            ));
-        }
-        next += 1;
+        Self::scan::<true>(rest, index + 1, limit)
     }
-    Err(Error::Invalid)
+
+    fn scan<const UTF8: bool>(
+        rest: &'a [u8],
+        start: usize,
+        limit: Option<Limit>,
+    ) -> crate::Result<Self> {
+        let body = limit.map_or(rest, |limit| limit.after_open(rest));
+        let mut string = String::<Checked<UTF8>>::new();
+        let mut suffix = body;
+        loop {
+            let skipped = string.skip(suffix);
+            let offset = body.len() - suffix.len() + skipped.len();
+            let Some((content, [byte, tail @ ..])) = body.split_at_checked(offset) else {
+                break;
+            };
+            if string.step(*byte)?.is_none() {
+                let end = start + offset;
+                check_limit(limit, end + 1)?;
+                let removed = string.removed();
+                return Ok(Self {
+                    content: Content(content),
+                    start,
+                    end,
+                    escaped: removed != 0,
+                    decoded_len: offset - removed,
+                });
+            }
+            suffix = tail;
+        }
+        check_limit(limit, start + body.len())?;
+        Err(Error::Invalid)
+    }
 }
 
-fn group_at<const UTF8: bool>(
-    input: &[u8],
-    index: usize,
+fn group_after<const UTF8: bool>(
+    rest: &[u8],
+    start: usize,
     open: u8,
     limit: Option<Limit>,
     depth: Depth,
 ) -> crate::Result<usize> {
-    let mut next = byte_at(input, index, open).ok_or(Error::Invalid)?;
-    check_limit(limit, next)?;
+    check_limit(limit, start)?;
     let mut nesting = Nesting::<UTF8>::start_depth(open, depth)?;
-    let scan_end = limit.map_or(input.len(), |limit| limit.scan_end(input.len()));
-    while next < input.len() {
-        // SAFETY: the preceding limit check and loop bound admit this same-input suffix.
-        let skipped = nesting.skip(unsafe { input.get_unchecked(next..scan_end) });
-        next += skipped.len();
-        check_limit(limit, next)?;
-        let Some(&byte) = input.get(next) else {
-            break;
-        };
-        next += 1;
-        let done = nesting.step(byte)?;
-        check_limit(limit, next)?;
-        if done {
-            return Ok(next);
+    let body = limit.map_or(rest, |limit| limit.after_open(rest));
+    let mut suffix = body;
+    while let Some([byte, tail @ ..]) = suffix.get(nesting.skip(suffix).len()..) {
+        suffix = tail;
+        if nesting.step(*byte)? {
+            let end = start + (body.len() - tail.len());
+            check_limit(limit, end)?;
+            return Ok(end);
         }
     }
+    check_limit(limit, start + body.len())?;
     Err(Error::Invalid)
 }
 

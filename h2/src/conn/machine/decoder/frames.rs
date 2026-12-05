@@ -267,10 +267,10 @@ where
                     .store
                     .lookup(&state.stream_history, proof)
                 {
-                    registry::raw::Lookup::Class(history::Past::Idle) => {
+                    registry::Lookup::Class(history::Past::Idle) => {
                         return Err(conn::Error::Protocol(conn::Protocol::Idle(id)));
                     }
-                    registry::raw::Lookup::Class(history::Past::Closed) => {
+                    registry::Lookup::Class(history::Past::Closed) => {
                         let retired = state.retire_write::<E>(egress, id);
                         if let Some(write) = retired {
                             event.insert(event::Event::EgressRetired { write });
@@ -278,7 +278,7 @@ where
                         }
                         continue;
                     }
-                    registry::raw::Lookup::Active(key, _) => {
+                    registry::Lookup::Active(key, _) => {
                         let resets = state.lifecycle.peer_reset_count.next()?;
                         (key, resets)
                     }

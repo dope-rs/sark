@@ -92,12 +92,13 @@ pub(super) fn build(
             },
         )
     };
-    let size = vars.is_empty().then(|| {
-        quote::quote! {
-            const SECTION_SIZE: ::core::option::Option<::core::primitive::usize> =
-                <Self as #ns_http::payload::response::headers::Fields>::FIELDS.section_size();
-        }
-    });
+    if vars.is_empty() {
+        return quote::quote! {{
+            struct #source;
+            #group
+            ::core::marker::PhantomData::<#source>
+        }};
+    }
     quote::quote! {{
         struct #source #args (#(#params,)*);
         #group
@@ -105,7 +106,6 @@ pub(super) fn build(
         impl #bounds #ns_http::field::Source<#ns_http::payload::response::headers::Application>
             for #source #args
         {
-            #size
             #[inline]
             fn emit<#lifetime, #out: #ns_http::field::Sink<#lifetime, #ns_http::payload::response::headers::Application>>(
                 &#lifetime self,

@@ -32,7 +32,7 @@ fn requires_nonempty_port() {
                         assert_eq!(check, Validation::Valid);
                         assert_eq!(gate.accept_value(name, value), Validation::Valid);
                     }
-                    let (plan, check) = Plan::finish(gate).into_parts();
+                    let (plan, check) = Plan::finish(&gate).into_parts();
                     assert_eq!(check, expected);
                     assert_eq!(
                         plan.map(Plan::form),

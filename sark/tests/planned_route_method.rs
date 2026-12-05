@@ -27,7 +27,8 @@ fn admitted_content_length() {
         (b"FROB", b"/probe", false, None),
         (b"POST", b"/probe?n=9", false, Some(b"07".as_slice())),
         (b"POST", b"/probe?n=x", false, Some(b"07")),
-        (b"POST", b"/probe?n=x", true, Some(b"07")),
+        (b"POST", b"/probe?skip=1&n=9", true, Some(b"07")),
+        (b"POST", b"/probe?skip=1&n=x", true, Some(b"07")),
         (b"POST", b"/probe?n=x", false, Some(b"08")),
     ] {
         let mut fields = [
@@ -84,7 +85,7 @@ fn admitted_content_length() {
                     Err(HeadError::Schema(ProbeRouterHeadCause::R0000(route::Error::Query {
                         field: EchoRequestIdentity::Query0,
                         cause: Error::Integer { start, end, cause: IntError::InvalidByte },
-                    }))) if start == Tag::PREFIX_LEN + 9 && end == start + 1
+                    }))) if end == Tag::PREFIX_LEN + path.len() && start + 1 == end
                 ));
             }
             continue 'case;

@@ -1,9 +1,9 @@
 use o3::buffer::storage::Shared;
-use std::mem::MaybeUninit;
+use std::{mem::MaybeUninit, ops::ControlFlow};
 
 use dope::core::io::transfer;
 use o3::buffer::{self, hold, resident, storage::Owned, write::consume};
-use sark_http::h1::codec::decode::{chunks, trailer};
+use sark_http::h1::{chunk::trailer, codec::decode::chunks};
 
 use crate::protocol::{
     Error,
@@ -329,8 +329,8 @@ impl<'d> Chunks<'d> {
                         return Err(Error::Trailer(error));
                     }
                 };
-                match plan.split() {
-                    Err((mut plan, count)) => loop {
+                match plan {
+                    ControlFlow::Continue((mut plan, count)) => loop {
                         match plan.try_append() {
                             Ok(()) => {
                                 state.framing = Framing::Chunked(Chunks {
@@ -360,11 +360,11 @@ impl<'d> Chunks<'d> {
                             }
                         }
                     },
-                    Ok((mut plan, count)) => loop {
+                    ControlFlow::Break((mut plan, count)) => loop {
                         let error = match plan.try_append() {
                             Ok(append) => match pending.finish() {
                                 Ok(data) => {
-                                    let owner = append.commit().into_owner();
+                                    let owner = append.commit();
                                     let consumed = match buffer::raw::Input::from(source)
                                         .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
                                     {

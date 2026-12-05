@@ -238,6 +238,25 @@ fn direct_stream_fin() {
                 .try_statuses(&[stream], b"200")
                 .expect("direct stream FIN");
             assert_eq!(bodies[0], b"alpha-beta-gamma");
+
+            let mut fields = Request::new(b"/count?n=18446744073709551615")
+                .try_headers()
+                .expect("headers");
+            fields[0] = Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"HEAD")));
+            let stream = peer
+                .client
+                .streams()
+                .headers()
+                .request(fields, Boundary::End)
+                .expect("request");
+            peer.try_flush().expect("flush");
+            let (fields, body) = peer.try_response(stream).expect("response FIN");
+            assert!(
+                fields
+                    .iter()
+                    .any(|f| f.name == b"content-length" && f.value == b"18446744073709551615")
+            );
+            assert!(body.is_empty());
         },
         |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
@@ -439,7 +458,7 @@ fn guard_precedes_body() {
                     });
                     result.map(|()| server.state.guard_counts())
                 }
-                .map(|actual| assert_eq!(actual, Some((1, 0))))
+                .map(|actual| assert_eq!(actual, Some((3, 1))))
             },
             |address| {
                 let (mut socket, mut client) =
@@ -459,6 +478,17 @@ fn guard_precedes_body() {
                     })
                 );
                 assert_eq!(body, b"guarded");
+
+                for (path, status) in [
+                    (b"/guarded/task/bad".as_slice(), b"400"),
+                    (b"/guarded/task/1".as_slice(), b"200"),
+                ] {
+                    let stream = Request::new(path)
+                        .try_start(peer.client, Boundary::End)
+                        .expect("guarded task");
+                    peer.try_flush().expect("guarded head");
+                    peer.try_statuses(&[stream], status).expect("guarded status");
+                }
             },
             |result| result.expect("H2 server"),
         )

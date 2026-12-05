@@ -2,6 +2,8 @@
 
 pub mod percent;
 
+use percent::octet;
+
 pub(crate) const fn hex(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -25,6 +27,13 @@ pub enum IntError {
 impl<'a> Ascii<'a> {
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes }
+    }
+
+    pub fn hex_octet(&self) -> Option<u8> {
+        let &[high, low] = self.bytes else {
+            return None;
+        };
+        octet::decode(high, low)
     }
 
     pub fn parse_u8(&self) -> Result<u8, IntError> {

@@ -1,16 +1,14 @@
+use core::num::NonZero;
+
 use crate::{
-    field::metadata::{
-        block::{self, buffer},
-        section::rules,
-        strings::Cursor,
-    },
+    field::metadata::{block::buffer, section::rules, strings::Cursor},
     payload::compress::dynamic::insert::stages,
 };
 
 use crate::field::metadata::hpack::decode::{
-    self,
+    self, Admission,
     decoder::{
-        Core, kind,
+        Core,
         literal::{self, Path},
         lookup, payload,
     },
@@ -19,8 +17,25 @@ use crate::field::metadata::hpack::decode::{
 
 pub(in crate::field::metadata::hpack::decode) enum Outcome<E> {
     Complete(stages::Ready),
-    NeedMore(u8, stages::Ready),
+    Integer(stages::Ready, limit::Number, limit::Integer),
+    Literal(stages::Ready, mode::Index, usize),
     Failed(E),
+}
+
+enum Name<'a> {
+    Literal(strings::Encoded<'a>),
+    Indexed(NonZero<usize>),
+}
+
+fn literal_parts<'a>(
+    number: usize,
+    input: &mut &'a [u8],
+) -> Result<(Name<'a>, strings::Encoded<'a>), decode::Error> {
+    let name = match NonZero::new(number) {
+        Some(index) => Name::Indexed(index),
+        None => Name::Literal(strings::Encoded::take(input)?),
+    };
+    Ok((name, strings::Encoded::take(input)?))
 }
 
 pub(in crate::field::metadata::hpack::decode) fn run<M: mode::Kind, A: rules::Push>(
@@ -28,22 +43,44 @@ pub(in crate::field::metadata::hpack::decode) fn run<M: mode::Kind, A: rules::Pu
     mut table: stages::Ready,
     input: &mut &[u8],
     budget: &mut limit::Budget,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Outcome<M::Error> {
-    while let Some((first, rest)) = input.split_first() {
-        let mut tail = *input;
-        let parsed = match kind::Kind::parse(&mut tail) {
-            Ok(parsed) => parsed,
-            Err(decode::Error::NeedMore) => {
-                *input = rest;
-                return Outcome::NeedMore(*first, table);
-            }
-            Err(cause) => return Outcome::Failed(cause.into()),
+    while let Some((&first, mut tail)) = input.split_first() {
+        let (mask, target) = match first {
+            0x80.. => (0x7f, limit::Integer::Indexed),
+            0x40..=0x7f => (0x3f, limit::Integer::LiteralName(mode::Index::Indexed)),
+            0x20..=0x3f => (0x1f, limit::Integer::DynamicSize),
+            0x10..=0x1f => (0x0f, limit::Integer::LiteralName(mode::Index::Never)),
+            _ => (0x0f, limit::Integer::LiteralName(mode::Index::Plain)),
         };
-        let result = match parsed {
-            kind::Kind::Indexed(index) => indexed::<M, A>(core, &table, index, budget, sink),
-            kind::Kind::Literal { index, name, value } => {
-                match read_literal::<M, A>(core, table, index, name, value, budget, sink) {
+        let prefix = first & mask;
+        let value = if prefix < mask {
+            usize::from(prefix)
+        } else {
+            let mut number = limit::Number::new(u64::from(mask));
+            match number.feed(&mut tail) {
+                Ok(limit::Progress::Complete) => number.value() as usize,
+                Ok(limit::Progress::Pending) => {
+                    *input = tail;
+                    return Outcome::Integer(table, number, target);
+                }
+                Err(cause) => return Outcome::Failed(cause.into()),
+            }
+        };
+        let result = match target {
+            limit::Integer::Indexed => indexed::<M, A>(core, &table, value, budget, sink),
+            limit::Integer::LiteralName(index) => {
+                let mut bytes = tail;
+                let (name, encoded) = match literal_parts(value, &mut bytes) {
+                    Ok(field) => field,
+                    Err(decode::Error::NeedMore) => {
+                        *input = tail;
+                        return Outcome::Literal(table, index, value);
+                    }
+                    Err(cause) => return Outcome::Failed(cause.into()),
+                };
+                tail = bytes;
+                match read_literal::<M, A>(core, table, index, name, encoded, budget, sink) {
                     Ok(decoder) => {
                         table = decoder;
                         Ok(())
@@ -51,8 +88,8 @@ pub(in crate::field::metadata::hpack::decode) fn run<M: mode::Kind, A: rules::Pu
                     Err(cause) => return Outcome::Failed(cause),
                 }
             }
-            kind::Kind::Resize(size) => core
-                .resize(&mut table, budget, size)
+            limit::Integer::DynamicSize => core
+                .resize(&mut table, budget, value)
                 .map_err(M::Error::from),
         };
         if let Err(cause) = result {
@@ -68,7 +105,7 @@ fn indexed<M: mode::Kind, A: rules::Push>(
     table: &stages::Ready,
     index: usize,
     budget: &mut limit::Budget,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<(), M::Error> {
     core.field(budget)?;
     let field = lookup::get(table, index)?;
@@ -79,10 +116,10 @@ fn read_literal<M: mode::Kind, A: rules::Push>(
     core: &mut Core,
     table: stages::Ready,
     index: mode::Index,
-    name: kind::Name<'_>,
+    name: Name<'_>,
     value: strings::Encoded<'_>,
     budget: &mut limit::Budget,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<stages::Ready, M::Error> {
     core.field(budget)?;
     match index {
@@ -97,21 +134,21 @@ fn read_plain<M: mode::Kind, A: rules::Push>(
     core: &mut Core,
     table: stages::Ready,
     index: mode::Index,
-    name: kind::Name<'_>,
+    name: Name<'_>,
     value: strings::Encoded<'_>,
     budget: &mut limit::Budget,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<stages::Ready, M::Error> {
-    let context: limit::Literal<M> = literal::context(&table, budget, index);
+    let context: limit::Literal = literal::context(&table, budget, index);
     let (len, name) = match name {
-        kind::Name::Literal(encoded) => {
-            encoded.decode_named(&mut core.name_scratch, context.retention().option())?
+        Name::Literal(encoded) => {
+            encoded.decode_named(&mut core.name_scratch, context.retention::<M>().option())?
         }
-        kind::Name::Indexed(index) => {
+        Name::Indexed(index) => {
             let field = lookup::get(&table, index.get())?;
-            let name = match context.retention().admit(field.name().span().len()) {
-                limit::Admission::Admitted => Some(field.name()),
-                limit::Admission::Exceeded => None,
+            let name = match context.retention::<M>().admit(field.name().span().len()) {
+                Admission::Admitted => Some(field.name()),
+                Admission::Exceeded => None,
             };
             (field.name().span().len(), name)
         }
@@ -160,29 +197,25 @@ fn read_plain<M: mode::Kind, A: rules::Push>(
         Ok(value) => value,
         Err(error) => return Err(M::failed(table, context.mode, sink, error)),
     };
-    M::finish::<A>(
-        context.mode,
-        sink,
-        budget,
-        mode::Field {
-            name: name.unwrap_or(block::Named::from_slice(&[])),
-            value: mode::Value::new(name.and(value), len),
-        },
-    )?;
+    let record = match (name, value) {
+        (Some(name), Some(value)) => mode::Record::Retained(name, value),
+        _ => mode::Record::Counted(len),
+    };
+    M::finish::<A>(context.mode, sink, budget, record)?;
     Ok(table)
 }
 
 fn read_indexed<M: mode::Kind, A: rules::Push>(
     core: &mut Core,
     table: stages::Ready,
-    name: kind::Name<'_>,
+    name: Name<'_>,
     value: strings::Encoded<'_>,
     budget: &mut limit::Budget,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<stages::Ready, M::Error> {
-    let context: limit::Literal<M> = literal::context(&table, budget, mode::Index::Indexed);
+    let context: limit::Literal = literal::context(&table, budget, mode::Index::Indexed);
     let (path, mut context) = match name {
-        kind::Name::Literal(encoded) => {
+        Name::Literal(encoded) => {
             let insert = match table.begin() {
                 stages::Begin::Name(mut decoder) => match payload::store(&mut decoder, encoded)? {
                     payload::Outcome::Stored => stages::Begin::Name(decoder),
@@ -197,7 +230,7 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
                 }
                 stages::Begin::Omitted(decoder) => {
                     let decoded = encoded
-                        .decode_into(&mut core.name_scratch, context.retention().option())?;
+                        .decode_into(&mut core.name_scratch, context.retention::<M>().option())?;
                     let (decoder, next) = literal::name(
                         core,
                         decoder,
@@ -210,8 +243,8 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
                 }
             }
         }
-        kind::Name::Indexed(index) => {
-            let (path, decoded) = literal::indexed(core, table, index, context.retention())?;
+        Name::Indexed(index) => {
+            let (path, decoded) = literal::indexed(core, table, index, context.retention::<M>())?;
             let name = path.name(core, decoded.retention)?;
             let context = context.begin(sink, name, decoded.len)?;
             (path, context)
@@ -235,7 +268,7 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
             }
         },
     };
-    let decoded = match decode_value::<M>(&mut context, sink, value, &mut core.value_scratch) {
+    let decoded = match read_value::<M>(&mut context, sink, value, &mut core.value_scratch) {
         Ok(decoded) => decoded,
         Err(error) => return Err(M::failed(decoder, context.mode, sink, error)),
     };
@@ -250,9 +283,9 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
     )
 }
 
-fn decode_value<M: mode::Kind>(
+fn read_value<M: mode::Kind>(
     context: &mut limit::Named<M>,
-    sink: &mut M::Sink,
+    sink: &mut M,
     input: strings::Encoded<'_>,
     buf: &mut buffer::Values,
 ) -> Result<strings::Decoded, M::Error> {
@@ -288,4 +321,7 @@ fn decode_value<M: mode::Kind>(
     }
 }
 
-const _: () = assert!(core::mem::size_of::<usize>() >= core::mem::size_of::<u64>());
+const _: () = {
+    assert!(size_of::<usize>() >= size_of::<u64>());
+    assert!(size_of::<Name<'_>>() <= 4 * size_of::<usize>());
+};

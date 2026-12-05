@@ -5,7 +5,7 @@ use prost::Message;
 
 use sark_core::manifold::{schedule, stream::Boundary};
 use sark_grpc::{
-    Code, encode,
+    Code,
     protocol::request,
     server::{
         call,
@@ -13,7 +13,7 @@ use sark_grpc::{
         runtime::state,
     },
 };
-use sark_h2::{conn::DataBlock, stream::Key};
+use sark_h2::stream::Key;
 
 #[derive(Clone, Copy, Debug, PartialEq, prost::Message)]
 #[prost(skip_debug)]
@@ -48,9 +48,8 @@ unsafe impl buffer::raw::Initializer for &SumReply {
         Message::encoded_len(*self)
     }
 
-    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
-        // SAFETY: the caller retained this message and its exact admitted encoded extent.
-        let _ = unsafe { encode::raw::encode(self, target) };
+    unsafe fn initialize(self, mut target: &mut [MaybeUninit<u8>]) {
+        self.encode_raw(&mut target);
     }
 }
 
@@ -87,10 +86,7 @@ unsafe impl<'d> call::raw::Application<'d> for App {
     unsafe fn begin_call<'id>(
         head: request::Head,
         limits: &Limits,
-        call: region::Value<
-            region::Identity<'id>,
-            slot::Occupied<'_, schedule::Vacant<'_, Key, Self::Call, DataBlock, 7>>,
-        >,
+        call: region::Value<region::Identity<'id>, schedule::Vacancy<'_, Key, Self::Call>>,
         ready: region::Value<
             region::Identity<'id>,
             set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,
@@ -102,7 +98,7 @@ unsafe impl<'d> call::raw::Application<'d> for App {
             b"/benchmark.BenchmarkService/StreamSum" => Route::Stream,
             _ => {
                 drop(head);
-                unsafe { Self::Call::reject(call, Code::Unimplemented) };
+                Self::Call::reject(call.into_inner(), Code::Unimplemented);
                 return;
             }
         };

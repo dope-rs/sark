@@ -1,12 +1,12 @@
-use std::ops::ControlFlow;
+use std::{convert::Infallible, ops::ControlFlow, ptr::NonNull};
 
 use o3::{
-    buffer::{resident, storage},
+    buffer::{resident, segments, storage},
     mem::slot,
 };
 use sark_core::{
     body::credit,
-    life::{self, session},
+    life::{self, owners, session},
     manifold::stream::Boundary,
 };
 use sark_http::{field::metadata::section::rules, owner::cause};
@@ -14,10 +14,11 @@ use sark_http::{field::metadata::section::rules, owner::cause};
 use crate::{
     conn::{
         self, event, machine,
-        machine::streams::{Headers, Limit, Writer},
-        registry,
+        machine::streams::{Headers, Limit, Writer, writer},
+        outputs::{Full, headers},
+        registry::{self, record::Notice},
     },
-    frame::{layout, numbers},
+    frame::numbers,
     stream,
 };
 
@@ -41,7 +42,70 @@ const _: () = {
     assert!(align_of::<Set<'_, '_, crate::ClientRole>>() == align_of::<usize>());
 };
 
-impl<'d, R, F, C, A, E> Set<'_, 'd, R, F, C, A, E>
+pub(super) fn finish<'d, R, F, C, A, E>(
+    writer: Writer<'_, 'd, R, F, C, A, E>,
+) -> Result<(), conn::Error>
+where
+    R: crate::Role,
+    F: rules::Policy,
+    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
+    A: rules::Push,
+    E: event::Evidence,
+{
+    let streams = &mut writer.conn.state.active_streams;
+    // SAFETY: the writer's original exclusive loan keeps this selected row active until removal.
+    let row = unsafe {
+        registry::raw::Transition::selected(&mut streams.store, &mut streams.send_wakes, writer.key)
+    };
+    if row.get().state == stream::State::Closed {
+        row.remove(false)?;
+    }
+    Ok(())
+}
+
+pub(super) fn reset<'d, V: event::Evidence, R, F, C, A, E>(
+    writer: Writer<'_, 'd, R, F, C, A, E>,
+    error: numbers::ErrorCode,
+) -> Option<V::Retired>
+where
+    R: crate::Role,
+    F: rules::Policy,
+    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
+    A: rules::Push,
+    E: event::Evidence,
+{
+    let conn = writer.conn;
+    let streams = &mut conn.state.active_streams;
+    // SAFETY: consuming the writer ends all loans before changing this same active row.
+    let row = unsafe {
+        registry::raw::Transition::selected(&mut streams.store, &mut streams.send_wakes, writer.key)
+    };
+    row.reset(
+        error,
+        &mut streams.pending_reset,
+        &mut streams.reset_count,
+        false,
+    );
+    conn.state.retire_reset::<V>(&mut conn.egress, writer.key)
+}
+
+pub(super) fn publish<'d, R, F, C, A, E>(
+    writer: &mut Writer<'_, 'd, R, F, C, A, E, true>,
+) -> Result<ControlFlow<Full, stream::Sending>, conn::Error>
+where
+    R: crate::Role,
+    F: rules::Policy,
+    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
+    A: rules::Push,
+    E: event::Evidence,
+{
+    let egress = &mut writer.conn.egress;
+    // SAFETY: only fresh preparation or the matching held block issues this phase.
+    // Its connection loan precludes another publication and preserves a direct ring tail.
+    unsafe { headers::raw::commit(&mut egress.headers, &mut egress.outbound, writer.key) }
+}
+
+impl<'a, 'd, R, F, C, A, E> Set<'a, 'd, R, F, C, A, E>
 where
     R: crate::Role,
     F: rules::Policy,
@@ -83,14 +147,7 @@ where
         data: &[u8],
         boundary: Boundary,
     ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-        let key = self
-            .conn
-            .status()
-            .streams()
-            .get(id)
-            .map(|(key, _)| key)
-            .ok_or(conn::Error::UnknownStream(id))?;
-        self.try_to(key, data, &[], boundary, Limit::MAX)
+        self.try_parts(id, data, &[], boundary)
     }
 
     pub fn try_parts(
@@ -100,14 +157,17 @@ where
         second: &[u8],
         boundary: Boundary,
     ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-        let key = self
+        let writer = self
             .conn
-            .status()
             .streams()
-            .get(id)
-            .map(|(key, _)| key)
+            .by_id(id)
             .ok_or(conn::Error::UnknownStream(id))?;
-        self.try_to(key, first, second, boundary, Limit::MAX)
+        Self::write(writer, first, second, boundary, Limit::MAX)
+    }
+
+    pub(super) fn by_id(self, id: stream::Id) -> Option<Writer<'a, 'd, R, F, C, A, E>> {
+        let key = self.conn.state.active_streams.store.key(id.nonzero()?)?;
+        Writer::checked(self.conn, key)
     }
 
     pub fn try_to(
@@ -118,9 +178,18 @@ where
         boundary: Boundary,
         max: Limit,
     ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-        let mut writer = Writer::new(self.conn, key)?;
+        Self::write(Writer::new(self.conn, key)?, first, second, boundary, max)
+    }
+
+    fn write(
+        mut writer: Writer<'_, 'd, R, F, C, A, E>,
+        first: &[u8],
+        second: &[u8],
+        boundary: Boundary,
+        max: Limit,
+    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
         let sent = writer.send_parts(first, second, boundary, max)?;
-        if matches!(sent, ControlFlow::Continue(_)) {
+        if sent.is_continue() {
             writer.finish()?;
         }
         Ok(sent)
@@ -133,6 +202,28 @@ where
     F: rules::Policy,
     E: event::Evidence,
 {
+    /// # Safety
+    /// The selected body is the still-live Some field of the same exclusively held duplex output.
+    pub(crate) unsafe fn duplex<K: Copy, M: life::Mode<K, stream::Key>>(
+        &mut self,
+        key: stream::Key,
+        child: NonNull<segments::raw::Data<'d, (), Infallible>>,
+        parent: NonNull<Option<segments::raw::Data<'d, (), Infallible>>>,
+        boundary: Boundary,
+        owner: &mut owners::Sink<'_, K, M>,
+    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
+        let mut writer = Writer::new(self.conn, key)?;
+        unsafe {
+            writer::raw::send::<false, true, _, _>(
+                (&mut writer).into(),
+                child,
+                parent.as_ptr().cast(),
+                boundary,
+                owner,
+            )
+        }
+    }
+
     pub fn retire(
         &mut self,
         key: stream::Key,
@@ -205,33 +296,19 @@ where
             .state
             .active_streams
             .store
-            .release(key, registry::raw::Notice::Cancel);
+            .release(key, Notice::Cancel);
         self.retire(key, error)
     }
 
     /// # Safety
     /// This is the same key's first prepared duplex response, before any registry transition.
     pub(crate) unsafe fn hold(&mut self, key: stream::Key) {
-        unsafe { self.conn.state.active_streams.store.hold(key) };
+        unsafe { self.conn.state.active_streams.hold(key) };
     }
 
     /// # Safety
     /// The same key's unique DuplexHead/Duplex input has just been consumed.
     pub(crate) unsafe fn unhold(&mut self, key: stream::Key) {
-        unsafe { self.conn.state.active_streams.store.unhold(key) };
-    }
-}
-
-/// # Safety
-/// `length` must not exceed the byte sum of these unchanged source slices.
-pub(super) unsafe fn parts(source: layout::Parts<'_>, length: usize) -> (&[u8], &[u8]) {
-    let split = length.min(source.first.len());
-    // SAFETY: the admitted sum covers length; split lies in first and the
-    // remainder lies in second. Both output borrows retain the source lifetime.
-    unsafe {
-        (
-            source.first.get_unchecked(..split),
-            source.second.get_unchecked(..length - split),
-        )
+        unsafe { self.conn.state.active_streams.unhold(key) };
     }
 }

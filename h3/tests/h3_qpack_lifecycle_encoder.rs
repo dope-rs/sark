@@ -175,7 +175,7 @@ fn cancel_reuses_slot() {
 }
 
 #[test]
-fn cancel_after_request_fin_is_delivered() {
+fn cancels_after_fin() {
     let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     let request = Authority.try_headers().expect("request HEADERS");
     Receive::new(&mut conn)
@@ -273,10 +273,7 @@ fn error_preserves_budget() {
         ..Config::default()
     })
     .expect("fixed QPACK test contract must hold");
-    let mut input = Vec::new();
-    STREAM_TYPE_QPACK_ENCODER
-        .encode(&mut input)
-        .expect("varint");
+    let mut input = STREAM_TYPE_QPACK_ENCODER.pack().as_ref().to_vec();
     qpack::Instruction::Capacity(128)
         .try_encode(&mut input)
         .expect("QPACK fixture");

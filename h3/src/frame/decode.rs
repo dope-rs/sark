@@ -3,7 +3,7 @@ use std::num::NonZero;
 use dope_quic::wire::varint;
 
 use crate::{
-    frame::{self, Decoded, ParseError, PayloadView, Settings},
+    frame::{self, Decoded, ParseError, Settings},
     sources,
 };
 
@@ -59,34 +59,26 @@ impl Decoder {
             return Err(ParseError::FrameTooLarge);
         }
         let end = head.checked_add(len).ok_or(ParseError::FrameTooLarge)?;
-        let payload = || {
-            cursor
-                .into_span(len)
-                .map(PayloadView::new)
-                .ok_or(ParseError::NeedMore)
-        };
+        let payload = || cursor.bounded(len).ok_or(ParseError::NeedMore);
         let decoded = match kind {
-            frame::TYPE_HEADERS => Decoded::Headers(payload()?),
+            frame::TYPE_HEADERS => Decoded::Headers(payload()?.span()),
             frame::TYPE_CANCEL_PUSH => Decoded::CancelPush {
-                push_id: exact(&payload()?)?,
+                push_id: exact(payload()?)?,
             },
-            frame::TYPE_SETTINGS => Decoded::Settings(Settings::from_view(&payload()?)?),
+            frame::TYPE_SETTINGS => Decoded::Settings(Settings::from_cursor(payload()?)?),
             frame::TYPE_PUSH_PROMISE => {
-                let payload = payload()?;
-                let (push_id, consumed) =
-                    frame::decode_varint_source(&payload).map_err(ParseError::payload)?;
-                let block = payload
-                    .span
-                    .suffix(consumed)
-                    .map(PayloadView::new)
-                    .ok_or(ParseError::NeedMore)?;
-                Decoded::PushPromise { push_id, block }
+                let mut payload = payload()?;
+                let push_id = frame::decode_payload_varint(&mut payload)?;
+                Decoded::PushPromise {
+                    push_id,
+                    block: payload.span(),
+                }
             }
             frame::TYPE_GOAWAY => Decoded::GoAway {
-                id: exact(&payload()?)?,
+                id: exact(payload()?)?,
             },
             frame::TYPE_MAX_PUSH_ID => Decoded::MaxPushId {
-                push_id: exact(&payload()?)?,
+                push_id: exact(payload()?)?,
             },
             _ => return Ok(Self::fragment(kind, len, head, total)),
         };
@@ -123,9 +115,8 @@ impl Decoder {
 }
 
 fn exact<'a, I: sources::Chunks<'a>>(
-    payload: &PayloadView<'a, I>,
+    mut cursor: sources::Cursor<'a, I>,
 ) -> Result<varint::VarInt, ParseError> {
-    let mut cursor = crate::Source::cursor(payload);
     let value = frame::decode_payload_varint(&mut cursor)?;
     if cursor.remaining() != 0 {
         return Err(ParseError::BadVarInt);

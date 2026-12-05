@@ -34,7 +34,7 @@ use o3::{
 use sark_core::{
     body::{self, admit, credit, flow},
     deadline::timeline::Transition,
-    decode::incoming,
+    decode,
     life,
     manifold::{
         schedule::ControlTurn,
@@ -191,7 +191,7 @@ where
         let key = row.key();
         let call = identify(self.connection, key);
         let mut evidence = mode.body(call);
-        let receiver = incoming::raw::Buffered::body(value.reborrow());
+        let receiver = decode::raw::Buffered::body(value.reborrow());
         let part = match flow::raw::Codec::step_closed(receiver, ledger, &mut evidence, budget) {
             Poll::Pending => {
                 drop(evidence);
@@ -218,7 +218,7 @@ where
         };
         let id = value.prefix;
         let request =
-            incoming::raw::Buffered::request::<Q, _, _>(value, part, ledger, &mut evidence);
+            decode::raw::Buffered::request::<Q, _, _>(value, part, ledger, &mut evidence);
         drop(evidence);
         if let Some(observer) = mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::HandlerStarted);
@@ -336,7 +336,7 @@ where
                 let borrowed = unsafe { borrowed.project(product) };
                 unsafe {
                     flow::raw::Receiver::join(
-                        &mut incoming::raw::Buffered::body(borrowed),
+                        &mut decode::raw::Buffered::body(borrowed),
                         ledger,
                         &mut evidence,
                         source,
@@ -393,7 +393,7 @@ where
                 .as_mut_ptr()
                 .cast::<task::Product<'d, Tag, Q, admit::Open>>();
             let progress = flow::raw::Codec::poll_open(
-                incoming::raw::Buffered::body(unsafe { borrowed.project(product) }),
+                decode::raw::Buffered::body(unsafe { borrowed.project(product) }),
                 ledger,
                 &mut evidence,
                 budget,

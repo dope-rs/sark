@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use dope_test::fibers::Yield;
 use o3::buffer::write::{Sink, consume};
-use sark_http::payload::response::{Encode, Exact, exact, status};
+use sark_http::payload::response::{Encode, Encoded, Output, exact, status};
 
 pub struct State<'a, 'b> {
     pub first: &'a [u8],
@@ -38,7 +38,7 @@ pub struct ModeRequest {
     mode: usize,
 }
 
-type Response<'a, 'b> = Exact<(), Body<'a, 'b>>;
+type Response<'a, 'b> = Output<(), Body<'a, 'b>, Encoded<true>>;
 type Outcome<'a, 'b> = Result<Response<'a, 'b>, Response<'a, 'b>>;
 
 struct Rejected<'a, 'b>(Body<'a, 'b>);
@@ -65,7 +65,7 @@ pub const CASES: [(&[u8], &[u8]); 3] = [
 ];
 
 #[sark::handler]
-pub async fn reply<'a, 'b>(request: ModeRequest, state: &State<'a, 'b>) -> Outcome<'a, 'b> {
+pub(crate) async fn reply<'a, 'b>(request: ModeRequest, state: &State<'a, 'b>) -> Outcome<'a, 'b> {
     let mut body = Body {
         first: state.first,
         second: state.second,
@@ -83,7 +83,7 @@ pub async fn reply<'a, 'b>(request: ModeRequest, state: &State<'a, 'b>) -> Outco
 }
 
 sark::define_route! {
-    pub App: State<'a, 'b> => {
+    pub(crate) App: State<'a, 'b> => {
         GET "/" => request(query) async(capacity = 2, body = discarded) reply,
     }
 }

@@ -1,8 +1,8 @@
 use core::mem::size_of;
 use std::num::NonZero;
 
-use dope_quic::wire::stream::Id;
-use sark_http::{self, field::metadata::section::rules};
+use dope_quic::{conn::stream::resident::Local, wire::stream::Id};
+use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
     conn::{
@@ -13,7 +13,7 @@ use crate::{
                 Receive,
                 stream::{drive, table},
             },
-            write::feedback::{Feedback, FeedbackMut},
+            write::feedback::Feedback,
         },
     },
     qpack::stream,
@@ -43,22 +43,18 @@ pub(crate) struct Credit<
     'd,
     P: rules::Policy = rules::RetainRaw,
     A: rules::Push = rules::RejectPush,
-    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+    H: block::Initial = block::Response,
 > {
     conn: &'a mut conn::Connection<'d, P, A, H>,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
-    Credit<'a, 'd, P, A, H>
-{
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Credit<'a, 'd, P, A, H> {
     pub(crate) const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
 }
 
-impl<P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
-    Credit<'_, '_, P, A, H>
-{
+impl<P: rules::Policy, A: rules::Push, H: block::Initial> Credit<'_, '_, P, A, H> {
     pub(crate) fn hold(self) {
         self.conn.ingress.data_credit = conn::CreditMode::Held;
     }
@@ -107,15 +103,16 @@ impl<P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Ini
         if let Some(token) = open
             && self.conn.streams.token(id).is_none()
         {
-            self.conn
+            let _ = self
+                .conn
                 .streams
                 .receive(self.conn.ingress.segments.get(), id, Some(token))?;
         }
-        let discarded = Credit::new(self.conn).clear(id, true)?;
-        if self.conn.streams.rejected(id) {
+        let discard = Credit::new(self.conn).clear(id, true)?;
+        if self.conn.streams.barrier(id).is_rejected() {
             Receive::new(self.conn).defer(id)?;
         }
-        Ok(discarded)
+        Ok(discard)
     }
 
     fn clear(self, id: Id, retain: bool) -> Result<Discard, conn::Error> {
@@ -123,17 +120,11 @@ impl<P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Ini
             return Err(conn::Error::ClosedCriticalStream(id.get()));
         }
         let cancel = if self.conn.settings.local_settings.table().get() != 0 {
-            let limit = Feedback::new(
-                &self.conn.qpack.feedback,
-                &self.conn.session,
-                &self.conn.queues,
-            )
-            .limit();
-            let feedback = FeedbackMut::new(
+            let feedback = Feedback::new(
                 &mut self.conn.qpack.feedback,
                 &mut self.conn.queues.write_budget,
             )
-            .try_cancel(id.get(), limit)?;
+            .try_cancel(id.get(), &self.conn.session)?;
             Some(feedback)
         } else {
             None
@@ -148,8 +139,6 @@ impl<P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Ini
             Some((token, bytes)) => (Some(token), bytes),
             None => (None, 0),
         };
-        // Parser receipts already released the HTTP/3 budget; retire their
-        // transport credit and queued resume together with this stream.
         for _ in 0..self.conn.ingress.receive_credits.len() {
             let Some(front) = self.conn.ingress.receive_credits.front_entry() else {
                 break;
@@ -189,23 +178,19 @@ pub(crate) struct Status<
     'd,
     P: rules::Policy = rules::RetainRaw,
     A: rules::Push = rules::RejectPush,
-    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+    H: block::Initial = block::Response,
 > {
     conn: &'a conn::Connection<'d, P, A, H>,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
-    Status<'a, 'd, P, A, H>
-{
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Status<'a, 'd, P, A, H> {
     pub(crate) const fn new(conn: &'a conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
 }
 
-impl<P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
-    Status<'_, '_, P, A, H>
-{
-    pub(crate) fn cancelled(&self, id: Option<Id>) -> bool {
+impl<P: rules::Policy, A: rules::Push, H: block::Initial> Status<'_, '_, P, A, H> {
+    pub(crate) fn has_cancel(&self, id: Option<Id>) -> bool {
         self.conn.ingress.cancellations != 0
             && id.is_none_or(|id| {
                 (&self.conn.ingress.events).into_iter().any(|event| {
@@ -215,15 +200,15 @@ impl<P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Ini
     }
 
     /// Whether this stream still owns an outstanding DATA delivery.
-    pub(crate) fn data_held(&self, id: Id) -> bool {
-        self.conn.streams.data_held(id)
+    pub(crate) fn is_held(&self, id: Id) -> bool {
+        self.conn.streams.barrier(id).is_held()
     }
 
-    pub(crate) fn rejected(&self, id: Id) -> bool {
-        self.conn.streams.rejected(id)
+    pub(crate) fn is_rejected(&self, id: Id) -> bool {
+        self.conn.streams.barrier(id).is_rejected()
     }
 
-    pub(crate) fn retains(&self, local: dope_quic::conn::stream::resident::Local) -> bool {
+    pub(crate) fn contains(&self, local: Local) -> bool {
         self.conn.streams.token(local.id()).is_some()
             || (&self.conn.ingress.events).into_iter().any(|event| {
                 !matches!(
@@ -262,12 +247,12 @@ impl<P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Ini
                 stream_id: id.get(),
             }
         };
-        Feedback::new(
+        Feedback::can_prepare(
             &self.conn.qpack.feedback,
+            &self.conn.queues.write_budget,
             &self.conn.session,
-            &self.conn.queues,
+            cmd,
         )
-        .can_prepare(cmd)
         .then_some(id)
     }
 }
@@ -279,18 +264,13 @@ pub(in crate::conn::io) struct Schedule<
     'd,
     P: rules::Policy,
     A: rules::Push,
-    H: sark_http::field::metadata::block::Initial,
+    H: block::Initial,
 > {
     conn: &'connection mut conn::Connection<'d, P, A, H>,
 }
 
-impl<
-    'connection,
-    'd,
-    P: rules::Policy,
-    A: rules::Push,
-    H: sark_http::field::metadata::block::Initial,
-> Schedule<'connection, 'd, P, A, H>
+impl<'connection, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
+    Schedule<'connection, 'd, P, A, H>
 {
     pub(in crate::conn::io) const fn new(
         conn: &'connection mut conn::Connection<'d, P, A, H>,

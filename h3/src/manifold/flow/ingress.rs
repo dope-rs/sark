@@ -214,7 +214,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                     &mut owners::Projection::new(&mut mode::Disabled, ()),
                 )?;
             }
-            if !Status::new(&self.session.h3).rejected(*id) {
+            if !Status::new(&self.session.h3).is_rejected(*id) {
                 handle.try_release(quic)?;
             }
         }
@@ -240,7 +240,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 event::Completion::Stopped { .. } => {
                     (handle.id().direction() == Direction::Uni
                         || quic.registry().try_recv_eof(handle)?)
-                        && !Status::new(&self.session.h3).retains(handle.local())
+                        && !Status::new(&self.session.h3).contains(handle.local())
                 }
                 event::Completion::More => false,
             };
@@ -280,30 +280,6 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         quic.registry()
             .handle_key(key)
             .ok_or(Error::InvalidStream.into())
-    }
-
-    pub(in crate::manifold) fn cancelled<
-        const ID: u8,
-        B: stream::Recv,
-        C: Copy,
-        O: life::Mode<C, Id>,
-    >(
-        &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
-        id: Id,
-        life: &mut O,
-        handle: C,
-    ) -> Result<bool, ErrorCode>
-    where
-        O::Retention: release::Mode,
-    {
-        if !Status::new(&self.session.h3).cancelled(Some(id)) {
-            return Ok(false);
-        }
-        self.session.validate(quic).map_err(|error| error.code())?;
-        self.cancel(quic, id, life, handle)
-            .map_err(|error| error.code())?;
-        Ok(true)
     }
 
     pub(in crate::manifold) fn cancel<'scope, const ID: u8, B, C: Copy, O, const TRACKED: usize>(

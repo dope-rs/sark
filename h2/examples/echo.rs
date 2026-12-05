@@ -36,7 +36,7 @@ use sark_h2::server::{
 };
 use sark_http::{
     field,
-    payload::response::{SizedStatic, dispatch, headers, status::Code},
+    payload::response::{self, Static, dispatch, headers, status::Code},
     request,
 };
 
@@ -63,7 +63,7 @@ impl<'d, 'value>
     > for Echo
 {
     type Response<'req>
-        = SizedStatic<'d, &'d [headers::Entry<'d>; 1], 19>
+        = response::Output<&'d [headers::Entry<'d>; 1], &'d [u8; 19], Static>
     where
         'd: 'req,
         Self: 'req;
@@ -81,7 +81,7 @@ impl<'d, 'value>
         'state: 'req,
         'd: 'req,
     {
-        SizedStatic::new(Code::OK, FIELDS, b"hello from sark-h2\n")
+        response::Output::new(Code::OK, FIELDS, b"hello from sark-h2\n")
     }
 }
 
@@ -134,10 +134,10 @@ fn serve<'run>(
     let result = native.run(
         (),
         plan,
-        |plan, _, core| {
+        |plan, _storage, core| {
             let (install, protocol) = plan.into_install::<wire::Identity, _>(wire::Identity);
             let route = service::Route::<_, bound::AtMost<0>>::new(Echo);
-            let app = app::App::<_, _, wire::Identity>::try_sync(route, protocol, failures::Close)
+            let app = app::App::try_sync(route, protocol, failures::Close)
                 .map_err(manifold::BuildError::Factory)
                 .map_err(lending::Error::Build)?;
             let hash = HashState::new(core.driver(), listener::Domain::for_listener(0));

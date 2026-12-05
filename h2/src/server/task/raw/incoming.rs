@@ -16,7 +16,7 @@ use o3::{
 use sark_core::{
     body::{self, admit, credit, flow},
     deadline::timeline::Transition,
-    decode::incoming,
+    decode,
     life::{self, exchange},
     manifold::{
         schedule::{ControlTurn, Entry},
@@ -101,8 +101,8 @@ pub unsafe trait Incoming<'d>: Sized {
             assert!(DATA <= 1 && READY <= 1);
             assert!(
                 READY == 0
-                    || offset_of!(incoming::raw::Buffered<Tag,H,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered>,Prefix>,body)
-                        == offset_of!(incoming::raw::Buffered<Tag,H,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered,C::Parts>,Prefix>,body)
+                    || offset_of!(decode::raw::Buffered<Tag,H,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered>,Prefix>,body)
+                        == offset_of!(decode::raw::Buffered<Tag,H,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered,C::Parts>,Prefix>,body)
             );
         }
         let original = selected.as_mut_ptr();
@@ -110,13 +110,13 @@ pub unsafe trait Incoming<'d>: Sized {
         let mut root = unsafe { selected.project(pointer.cast::<Self>()) }.into_uninit();
         let metadata = unsafe { original.as_ptr().read() };
         let storage = root.as_mut_ptr();
-        let selected = storage.cast::<incoming::raw::Buffered<
+        let selected = storage.cast::<decode::raw::Buffered<
             Tag,
             H,
             flow::raw::Receiver<'d, C, Infallible, Infallible>,
             Prefix,
         >>();
-        let finished = storage.cast::<incoming::raw::Buffered<
+        let finished = storage.cast::<decode::raw::Buffered<
             Tag,
             H,
             flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered>,
@@ -197,7 +197,7 @@ pub unsafe trait Incoming<'d>: Sized {
             }
             drop(receiver.into_uninit());
             let body = match unsafe {
-                incoming::raw::Buffered::<
+                decode::raw::Buffered::<
                     Tag,
                     H,
                     flow::raw::Receiver<'d, C, Infallible, Infallible>,
@@ -451,7 +451,7 @@ pub unsafe trait Incoming<'d>: Sized {
             >(selected, ready)
         };
         let metadata = selected.as_mut_ptr();
-        let pointer = unsafe { (*metadata.as_ptr()).as_mut_ptr() }.cast::<incoming::raw::Buffered<
+        let pointer = unsafe { (*metadata.as_ptr()).as_mut_ptr() }.cast::<decode::raw::Buffered<
             Tag,
             RequestHead<Q>,
             flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered>,

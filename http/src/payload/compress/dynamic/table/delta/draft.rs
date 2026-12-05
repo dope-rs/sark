@@ -27,6 +27,17 @@ impl<T: delta::raw::Source> Draft<T> {
         delta::Query::new(self, field)
     }
 
+    pub fn is_newest(&self, field: Entry<'_>) -> bool {
+        let (table, pending) = self.owner.parts();
+        let newest = match pending.len().checked_sub(1) {
+            Some(last) => pending.get(last).map(|(entry, _)| entry),
+            None => table.field(0),
+        };
+        newest.is_some_and(|entry| {
+            entry.name.is_equal(field.name) && entry.value.is_equal(field.value)
+        })
+    }
+
     pub fn needle<'a>(&self, name: &'a [u8]) -> hash::Needle<'a> {
         self.owner.parts().0.needle(name)
     }

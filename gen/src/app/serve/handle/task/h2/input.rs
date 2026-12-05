@@ -1,6 +1,5 @@
 use crate::{
     app::{
-        route::Method,
         serve::{
             self,
             handle::{
@@ -153,14 +152,9 @@ pub(super) fn task_input(
     let scope = spec.driver_scope(entries.iter().map(|item| item.entry));
     let lives = &scope.lifetimes;
     let params = &scope.parameters;
-    let args = &scope.arguments;
-    let outputs = context
-        .exec
-        .fibers()
-        .iter()
-        .filter_map(|(task, _)| task.route.entry.inline.as_ref())
-        .map(|inline| &inline.output)
-        .collect::<Vec<_>>();
+    let args = scope.arguments();
+    let outputs = context.exec.outputs().map(|inline| &inline.output);
+    let outputs = quote!(#(#outputs,)*);
     let bounds = spec.scope_bounds(paths, &scope, entries.iter().map(|item| item.entry));
     let source_b = entries.iter().filter(|item| item.kind == spec::Kind::Fiber).map(|item| {
         if let Some(inline) = &item.entry.inline {
@@ -171,16 +165,16 @@ pub(super) fn task_input(
             quote!(#route: #fiber::manifold::runtime::TaskRoute<
                 'd, #state, ::core::convert::Infallible, ::core::convert::Infallible>,)
         }
-    }).collect::<Vec<_>>();
+    });
     let sig = if entries.is_empty() {
         quote!('d,)
     } else {
-        quote!(#(#lives,)* #(#params,)* #(#outputs,)*)
+        quote!(#(#lives,)* #(#params,)* #outputs)
     };
     let call_a = if entries.is_empty() {
         quote!('d,)
     } else {
-        quote!(#(#lives,)* #(#args,)* #(#outputs,)*)
+        quote!(#(#lives,)* #args #outputs)
     };
     let name = format_ident!("{}H2Incoming", spec.name);
     let vis = &spec.vis;
@@ -188,7 +182,13 @@ pub(super) fn task_input(
         #vis enum #name<#sig>
         where #bounds #(#source_b)* {}
     })?;
+    let mut end = false;
+    let mut task = false;
+    let mut duplex = false;
     for item in entries {
+        end |= item.is_streaming();
+        task |= matches!(&item.mode, serve::Mode::Fiber { fiber, .. } if fiber.stream);
+        duplex |= item.kind == spec::Kind::Duplex && !item.entry.mode.is_upgrade();
         let schema: syn::Type = syn::parse2(item.entry.schema(
             paths,
             state,
@@ -235,29 +235,13 @@ pub(super) fn task_input(
         pending: #h2::server::response::raw::Pending<'d>,
         state: #core::manifold::task::response::State,
     }))?);
-    let streams = context
-        .exec
-        .fibers()
-        .iter()
-        .any(|(task, producer)| producer.stream && task.route.entry.method != Method::Head)
-        || entries
-            .iter()
-            .any(|item| item.kind == spec::Kind::Stream && item.entry.method != Method::Head);
-    if streams {
+    if end {
         input.variants.push(syn::parse2(quote!(End))?);
     }
-    if context
-        .exec
-        .fibers()
-        .iter()
-        .any(|(_, producer)| producer.stream)
-    {
+    if task {
         input.variants.push(syn::parse2(quote!(Task))?);
     }
-    if entries
-        .iter()
-        .any(|item| item.kind == spec::Kind::Duplex && !item.entry.mode.is_upgrade())
-    {
+    if duplex {
         let duplex = context.plan.duplex.ty(paths, true);
         input
             .generics

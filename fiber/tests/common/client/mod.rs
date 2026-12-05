@@ -1,6 +1,16 @@
 use dope::core::dope_sys::io::reactor::event::{Reclaimed, Report};
+use dope_test::reclaim::{self, Reports};
 
 pub struct Shutdown;
+
+impl Shutdown {
+    pub fn try_observe(mut self, reports: Reports<1>) -> Result<(), reclaim::Error> {
+        for event in reports.into_events()? {
+            self.report(event);
+        }
+        Ok(())
+    }
+}
 
 impl Report for Shutdown {
     type Event = crate::common::Reported;

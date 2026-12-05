@@ -1,4 +1,4 @@
-use std::{collections::TryReserveError, mem, num::NonZero, str};
+use std::{collections::TryReserveError, mem, str};
 
 use sark_http::{
     method::Method,
@@ -18,21 +18,14 @@ pub enum Error {
     Loop,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Relation {
-    Same,
-    Cross,
-}
-
 use crate::{Failure, Safety};
 
 fn possibly_committed<E, M>(cause: crate::Error<E, M>) -> Failure<E, M> {
     Failure::new(cause, Safety::PossiblyCommitted)
 }
 
-fn origin_relation(a: &target::Target, b: &target::Target) -> Relation {
-    let same = a
-        .scheme_str()
+fn same_origin(a: &target::Target, b: &target::Target) -> bool {
+    a.scheme_str()
         .zip(b.scheme_str())
         .is_some_and(|(left, right)| {
             let scheme = if left.eq_ignore_ascii_case("http") {
@@ -43,12 +36,7 @@ fn origin_relation(a: &target::Target, b: &target::Target) -> Relation {
                 uri::Scheme::Other
             };
             left.eq_ignore_ascii_case(right) && a.parts().is_same(b.parts(), scheme)
-        });
-    if same {
-        Relation::Same
-    } else {
-        Relation::Cross
-    }
+        })
 }
 
 fn resolve(base: &target::Target, location: &str) -> Result<target::Target, crate::Error> {
@@ -110,12 +98,9 @@ fn absolute(target: Result<target::Target, target::Error>) -> Result<target::Tar
         .map_err(|error| crate::Error::Redirect(Error::Parts(error)))
 }
 
-fn resolve_redirect(
-    current: &target::Target,
-    location: &str,
-) -> Result<target::Target, crate::Error> {
+fn follow(current: &target::Target, location: &str) -> Result<target::Target, crate::Error> {
     let next = resolve(current, location)?;
-    if origin_relation(current, &next) == Relation::Cross {
+    if !same_origin(current, &next) {
         return Err(crate::Error::Request(crate::RequestError::CrossOrigin));
     }
     Ok(next)
@@ -123,31 +108,16 @@ fn resolve_redirect(
 
 enum Current<'a> {
     Borrowed(&'a str),
-    Owned {
-        visited: History,
-        relation: Relation,
-    },
+    Owned { visited: History, same_base: bool },
 }
 
-// Every appended target has passed resolve_redirect against the current origin.
+// Every prior target has the current target's origin.
 struct History {
     current: target::Target,
     prior: Vec<target::Target>,
 }
 
 impl History {
-    fn try_new(capacity: NonZero<usize>, first: target::Target) -> Result<Self, crate::Error> {
-        let mut prior = Vec::new();
-        prior
-            .try_reserve_exact(capacity.get() - 1)
-            .map_err(Error::Allocation)
-            .map_err(crate::Error::Redirect)?;
-        Ok(Self {
-            current: first,
-            prior,
-        })
-    }
-
     fn contains(&self, target: &target::Target, prior: u32) -> bool {
         let path = target.path_query();
         self.current.path_query() == path
@@ -317,10 +287,12 @@ impl<'a> State<'a> {
             Some(path) => Current::Borrowed(path),
             None => {
                 let target = resolve(base, path)?;
-                let relation = origin_relation(base, &target);
                 Current::Owned {
-                    visited: History::try_new(<NonZero<usize>>::MIN, target)?,
-                    relation,
+                    same_base: same_origin(base, &target),
+                    visited: History {
+                        current: target,
+                        prior: Vec::new(),
+                    },
                 }
             }
         };
@@ -342,7 +314,7 @@ impl<'a> State<'a> {
     pub fn is_base(&self) -> bool {
         match &self.current {
             Current::Borrowed(_) => true,
-            Current::Owned { relation, .. } => *relation == Relation::Same,
+            Current::Owned { same_base, .. } => *same_base,
         }
     }
 
@@ -363,27 +335,35 @@ impl<'a> State<'a> {
             base,
             current,
         } = self;
-        let (visited, relation) = match current {
+        let (visited, same_base) = match current {
             Current::Borrowed(path) => {
                 let initial = resolve(base, path)?;
-                let next = resolve_redirect(&initial, location)?;
+                let next = follow(&initial, location)?;
                 if !changed && initial.path_query() == next.path_query() {
                     return Err(crate::Error::Redirect(Error::Loop));
                 }
-                let mut visited = History::try_new(history_capacity(limit), initial)?;
-                visited.try_push(next)?;
-                (visited, Relation::Same)
+                let mut prior = Vec::new();
+                prior
+                    .try_reserve_exact(limit.min(16) as usize)
+                    .map_err(Error::Allocation)
+                    .map_err(crate::Error::Redirect)?;
+                prior.push(initial);
+                let visited = History {
+                    current: next,
+                    prior,
+                };
+                (visited, true)
             }
             Current::Owned {
                 mut visited,
-                relation,
+                same_base,
             } => {
-                let next = resolve_redirect(&visited.current, location)?;
+                let next = follow(&visited.current, location)?;
                 if !changed && visited.contains(&next, phase - limit) {
                     return Err(crate::Error::Redirect(Error::Loop));
                 }
                 visited.try_push(next)?;
-                (visited, relation)
+                (visited, same_base)
             }
         };
         let limit = limit - 1;
@@ -391,7 +371,7 @@ impl<'a> State<'a> {
             limit,
             phase_limit: if changed { limit } else { phase },
             base,
-            current: Current::Owned { visited, relation },
+            current: Current::Owned { visited, same_base },
         })
     }
 }
@@ -403,10 +383,6 @@ impl Target for State<'_> {
             Current::Owned { visited, .. } => visited.current.path_query(),
         }
     }
-}
-
-fn history_capacity(limit: u32) -> NonZero<usize> {
-    <NonZero<usize>>::MIN.saturating_add(limit.min(16) as usize)
 }
 
 fn borrowable_target<'a>(base: &'a target::Target, target: &'a str) -> Option<&'a str> {

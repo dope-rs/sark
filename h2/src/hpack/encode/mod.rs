@@ -1,9 +1,9 @@
-use o3::alloc;
+use o3::{alloc, buffer::write::Sink};
+use sark_http::field::metadata::{huffman::source, integer};
 use sark_http::payload::compress::dynamic::table::delta::{self, buffer};
 
 mod encoder;
 pub mod fields;
-mod literal;
 
 pub use encoder::Encoder;
 
@@ -24,6 +24,22 @@ pub enum Create {
 pub enum Mode {
     Plain,
     Shortest,
+}
+
+impl Mode {
+    fn write<W: Sink>(self, bytes: &[u8], out: &mut W) -> Result<(), W::Error> {
+        if self == Self::Shortest
+            && let Ok(measured) = source::Source::new(bytes).try_measure()
+        {
+            let len = measured.encoded_len();
+            if len < bytes.len() {
+                integer::PrefixedInt::<7>::new(len as u64).try_encode(0x80, out)?;
+                return measured.try_encode(out);
+            }
+        }
+        integer::PrefixedInt::<7>::new(bytes.len() as u64).try_encode(0, out)?;
+        out.write_slice(bytes)
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<Mode>() == core::mem::size_of::<bool>());

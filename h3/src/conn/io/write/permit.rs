@@ -1,9 +1,5 @@
 use dope_quic::stream::release;
-use o3::{
-    buffer::hold,
-    depot::queue::group,
-    mem,
-};
+use o3::{buffer::hold, depot::queue::group, mem};
 
 use crate::{
     conn,
@@ -27,14 +23,14 @@ impl<'a, 'd, const N: usize, T: Stage<'d>> Permit<'a, 'd, N, T> {
     ) -> Result<Self, mem::Rejected<[(stream::Target, T); N], conn::Error>> {
         let lane = budget::WriteClass::Regular.lane();
         let mut rest = entries.iter();
-        let first = rest.next().map(|(_, entry)| (entry, entry.class()));
+        let first = rest.next().map(|item| (&item.1, item.1.class()));
         let added = usize::from(
             first
                 .as_ref()
-                .is_some_and(|(_, class)| *class == budget::WriteClass::Regular),
+                .is_some_and(|item| item.1 == budget::WriteClass::Regular),
         ) + rest
             .clone()
-            .filter(|(_, entry)| entry.class() == budget::WriteClass::Regular)
+            .filter(|item| item.1.class() == budget::WriteClass::Regular)
             .count();
         if added != 0 {
             let queued = queues.writes.lane_len(lane);
@@ -91,39 +87,22 @@ impl<'a, 'd, const N: usize, T: Stage<'d>> Permit<'a, 'd, N, T> {
             entries,
         })
     }
-}
 
-mod raw {
-    use super::*;
-
-    impl<'d, const N: usize, T: Stage<'d>> Permit<'_, 'd, N, T> {
-        pub(in crate::conn) fn commit<M: release::Mode>(self) -> M::Projection {
-            let Self {
-                mut slots,
-                change,
-                entries,
-            } = self;
-            change.commit();
-            let mut retained = hold::Charge::default();
-            for (index, (target, entry)) in entries.into_iter().enumerate() {
-                let class = entry.class();
-                let write = entry.into_write(target);
-                if M::ENABLED && class == budget::WriteClass::Regular {
-                    let charge = write.retained();
-                    retained.logical_bytes += charge.logical_bytes;
-                    retained.resident_bytes += charge.resident_bytes;
-                    retained.owners += charge.owners;
-                }
-                // This exact N-element array retains each admitted entry through conversion.
-                unsafe { slots.value_ptr(index).as_ptr().write(write) };
+    pub(in crate::conn) fn commit<M: release::Mode>(self) -> M::Projection {
+        self.change.commit();
+        let mut retained = hold::Charge::default();
+        self.slots.insert_with(self.entries, |lane, write| {
+            if M::ENABLED && lane == budget::WriteClass::Regular.lane() {
+                let charge = write.retained();
+                retained.logical_bytes += charge.logical_bytes;
+                retained.resident_bytes += charge.resident_bytes;
+                retained.owners += charge.owners;
             }
-            // Every exact destination was written once; no fallible operation intervenes.
-            unsafe { slots.assume_init() };
-            if M::ENABLED {
-                retained.into()
-            } else {
-                M::Projection::default()
-            }
+        });
+        if M::ENABLED {
+            retained.into()
+        } else {
+            M::Projection::default()
         }
     }
 }

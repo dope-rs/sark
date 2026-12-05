@@ -1,6 +1,6 @@
 //! HTTP/3 frame wire values and parsing.
 
-use std::{marker, ops};
+use std::ops;
 
 use dope_quic::wire::varint;
 use o3::{
@@ -63,40 +63,30 @@ impl From<&encoder::Capacity<&mut encoder::State>> for Prefix {
 
 impl Prefix {
     pub(crate) fn try_encode(wire: &impl Wire, expected: usize) -> Result<Self, conn::Error> {
-        let mut prefix = Self::new(expected);
-        match &mut prefix {
-            Self::Inline(bytes) => {
-                let mut output = bytes.fit(expected);
-                let mut writer = write::raw::Slice::new(output.as_mut());
-                wire.encode(&mut writer)
-                    .map_err(|error| conn::Error::prefix_write(expected, error))?;
-                writer.try_complete().map_err(conn::Error::prefix_len)?;
-                output.commit();
-            }
-            Self::Owned(bytes) => {
-                let mut writer = Reserved::try_exact(bytes, expected)
-                    .map_err(|error| conn::Error::Prefix {
-                        required: expected,
-                        error,
-                    })?
-                    .into_staged();
-                wire.encode(&mut writer)
-                    .map_err(|error| conn::Error::prefix_write(expected, error))?;
-                writer
-                    .try_complete()
-                    .map_err(conn::Error::prefix_len)?
-                    .commit();
-            }
-        }
-        Ok(prefix)
-    }
-
-    pub(crate) fn new(expected: usize) -> Self {
         if expected <= conn::INLINE_PREFIX_CAPACITY {
-            Self::Inline(inline::Bytes::new())
-        } else {
-            Self::Owned(Vec::new())
+            let mut bytes = inline::Bytes::new();
+            let mut output = bytes.fit(expected);
+            let mut writer = write::raw::Slice::new(output.as_mut());
+            wire.encode(&mut writer)
+                .map_err(|error| conn::Error::prefix_write(expected, error))?;
+            writer.try_complete().map_err(conn::Error::prefix_len)?;
+            output.commit();
+            return Ok(Self::Inline(bytes));
         }
+        let mut bytes = Vec::new();
+        let mut writer = Reserved::try_exact(&mut bytes, expected)
+            .map_err(|error| conn::Error::Prefix {
+                required: expected,
+                error,
+            })?
+            .into_staged();
+        wire.encode(&mut writer)
+            .map_err(|error| conn::Error::prefix_write(expected, error))?;
+        writer
+            .try_complete()
+            .map_err(conn::Error::prefix_len)?
+            .commit();
+        Ok(Self::Owned(bytes))
     }
 
     pub(crate) fn retention(&self) -> hold::Charge {
@@ -262,62 +252,16 @@ impl Header {
     }
 }
 
-pub(crate) struct PayloadView<'a, I: sources::Chunks<'a>> {
-    span: sources::Span<'a, I>,
-}
-
-impl<'a, I: sources::Chunks<'a>> PayloadView<'a, I> {
-    fn new(span: sources::Span<'a, I>) -> Self {
-        Self { span }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct Chunks<'view, 'a: 'view, I: sources::Chunks<'a>> {
-    chunks: sources::Bounded<'a, I>,
-    view: marker::PhantomData<&'view [u8]>,
-}
-
-impl<'view, 'a: 'view, I: sources::Chunks<'a>> Iterator for Chunks<'view, 'a, I> {
-    type Item = &'view [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.chunks.next()
-    }
-}
-
-impl<'a, I: sources::Chunks<'a>> crate::Source for PayloadView<'a, I> {
-    type Chunks<'view>
-        = Chunks<'view, 'a, I>
-    where
-        Self: 'view;
-
-    fn len(&self) -> usize {
-        self.span.len()
-    }
-
-    fn chunks(&self) -> Self::Chunks<'_> {
-        Chunks {
-            chunks: self.span.chunks(),
-            view: marker::PhantomData,
-        }
-    }
-
-    fn form(&self) -> sources::Form<'_> {
-        self.span.form()
-    }
-}
-
 pub(crate) enum Decoded<'a, I: sources::Chunks<'a>> {
     Data(ops::Range<usize>),
-    Headers(PayloadView<'a, I>),
+    Headers(sources::Span<'a, I>),
     CancelPush {
         push_id: varint::VarInt,
     },
     Settings(Settings),
     PushPromise {
         push_id: varint::VarInt,
-        block: PayloadView<'a, I>,
+        block: sources::Span<'a, I>,
     },
     GoAway {
         id: varint::VarInt,

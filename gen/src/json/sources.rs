@@ -114,7 +114,7 @@ pub(super) fn expr(
             quote::quote!(#ns_json::input::Input::parse_u64(#v_raw, &mut #v_idx)?)
         }
         scalar::Scalar::I64 => {
-            quote::quote!(#ns_json::input::parse_i64(#v_raw, &mut #v_idx)?)
+            quote::quote!(#ns_json::input::Input::parse_i64(#v_raw, &mut #v_idx)?)
         }
         scalar::Scalar::F64 | scalar::Scalar::String => {
             return Err(syn::Error::new_spanned(

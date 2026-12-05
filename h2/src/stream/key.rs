@@ -1,6 +1,11 @@
-use o3::{base::num::bounded, depot::queue::links};
+use core::num::NonZero;
+use o3::{
+    base::num::bounded,
+    depot::{self, index::Stored, queue::links},
+};
+use sark_core::manifold;
 
-use crate::stream::{Id, Nonzero};
+use crate::{conn::registry, stream::{Id, Nonzero}};
 
 /// ABA-safe active stream identity in one machine word.
 /// The high word is the never-reused wire id; the low word is its stable
@@ -8,8 +13,8 @@ use crate::stream::{Id, Nonzero};
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
-    pub(in crate::stream) id: Nonzero,
-    pub(in crate::stream) slot: bounded::raw::U32<0, { u32::MAX - 1 }>,
+    pub(crate) id: Nonzero,
+    pub(crate) slot: bounded::raw::U32<0, { u32::MAX - 1 }>,
 }
 
 impl Key {
@@ -17,24 +22,9 @@ impl Key {
         self.id.get()
     }
 
-    pub(crate) const fn nonzero(self) -> Nonzero {
-        self.id
-    }
-
     #[doc(hidden)]
-    pub const fn identity(self) -> u64 {
-        (self.id().into_u32() as u64) << 32 | self.slot.get() as u64
-    }
-
-    pub(crate) const fn from_parts(id: Nonzero, index: links::Index) -> Self {
-        Self {
-            id,
-            slot: bounded::raw::U32::from_one(index.position()),
-        }
-    }
-
-    pub(crate) const fn slot(self) -> u32 {
-        self.slot.get()
+    pub fn identity(self) -> u64 {
+        manifold::raw::Key::identity(self).get()
     }
 }
 
@@ -59,6 +49,36 @@ impl PartialEq<Id> for Key {
 impl PartialEq<Key> for Id {
     fn eq(&self, other: &Key) -> bool {
         *self == other.id()
+    }
+}
+
+// SAFETY: Stored identities come from the registered wire ID and physical slot.
+unsafe impl depot::raw::Key for Key {
+    type Raw = u64;
+    const VACANT: u64 = 0;
+
+    fn index(self) -> usize {
+        self.slot.into_usize()
+    }
+
+    fn into_raw(self) -> u64 {
+        manifold::raw::Key::identity(self).get()
+    }
+
+    fn from_raw(stored: Stored<Self>) -> Self {
+        let (id, slot) = registry::raw::decode_key(stored);
+        Self {
+            id: Nonzero(id),
+            slot,
+        }
+    }
+}
+
+// SAFETY: The high word is nonzero and the low word is exactly the physical slot.
+unsafe impl manifold::raw::Key for Key {
+    fn identity(self) -> NonZero<u64> {
+        const WORD: NonZero<u64> = NonZero::<u64>::MIN.saturating_add(u32::MAX as u64);
+        NonZero::<u64>::from(self.id.0).saturating_mul(WORD) | u64::from(self.slot.get())
     }
 }
 

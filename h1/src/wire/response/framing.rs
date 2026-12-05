@@ -1,9 +1,12 @@
-use std::mem::MaybeUninit;
+use std::fmt::NumBuffer;
 
 use sark_http::{
     field,
-    h1::{codec::numbers::Wire as _, head::response::Server},
-    payload::response::{headers, status},
+    h1::{
+        codec::numbers::Wire as _,
+        head::response::Server,
+    },
+    payload::response::{Content, headers, status},
 };
 
 use crate::wire::response::{Context, Error, Writer, consts, writer::Measure};
@@ -12,12 +15,22 @@ pub trait Framing {
     fn write(&self, out: &mut Writer<'_>) -> Result<(), Error>;
 }
 
-pub struct Length(pub usize);
+pub struct Length(pub u64);
 
 #[derive(Clone, Copy)]
 pub enum Empty {
     Unframed,
     Zero,
+}
+
+impl Empty {
+    pub(in crate::wire) fn omission(content: Content) -> Option<Self> {
+        match content {
+            Content::Forbidden | Content::Suppressed => Some(Self::Unframed),
+            Content::Empty => Some(Self::Zero),
+            _ => None,
+        }
+    }
 }
 
 impl Framing for Empty {
@@ -31,10 +44,9 @@ impl Framing for Empty {
 
 impl Framing for Length {
     fn write(&self, out: &mut Writer<'_>) -> Result<(), Error> {
-        let mut buf = [MaybeUninit::uninit(); WIDTH];
         out.put_parts([
             consts::CONTENT_LENGTH,
-            self.0.decimal_uninit(&mut buf),
+            self.0.format_into(&mut NumBuffer::new()).as_bytes(),
             consts::CRLF,
         ])
     }
@@ -51,7 +63,7 @@ impl Padded {
         response: Context,
         status: Status::Value,
         headers: &impl field::Source<headers::Application>,
-        server: Server,
+        policy: crate::route::Policy,
         date: Option<&[u8; 29]>,
     ) -> Result<(usize, usize), Error> {
         let mut measure = Measure::default();
@@ -59,7 +71,8 @@ impl Padded {
         measure.add(Writer::status_len::<Status>(status))?;
         measure.add(Self::WIRE_LEN)?;
         measure.add(response.connection_field().len())?;
-        match server {
+        measure.add(policy.vary().len())?;
+        match policy.server {
             Server::Omit => {}
             Server::Include => measure.add(consts::SERVER.len())?,
         }

@@ -4,17 +4,19 @@ use syn::{
     visit::{self, Visit},
 };
 
-use crate::types::Lifetimes;
+use crate::{handler::Mode, runtime::paths::Paths, types::Lifetimes};
 
 pub(super) struct Inputs {
+    pub(super) schema: Type,
     pub(super) request: Request,
     pub(super) state: State,
-    pub(super) timer: Timer,
+    timer: bool,
 }
 
 pub(super) enum Request {
-    Declared(Type),
-    Argument { ty: Type },
+    Implicit,
+    Declared,
+    Argument,
 }
 
 pub(super) enum State {
@@ -22,13 +24,7 @@ pub(super) enum State {
     Argument {
         ty: Type,
         lifetime: Option<syn::Lifetime>,
-        index: usize,
     },
-}
-
-pub(super) enum Timer {
-    Absent,
-    Present,
 }
 
 impl Inputs {
@@ -44,38 +40,46 @@ impl Inputs {
         }
     }
 
-    pub(super) fn parse(
-        fun: &mut ItemFn,
-        declared: Option<Type>,
-        implicit: bool,
-    ) -> syn::Result<Self> {
-        let task = fun.sig.asyncness.is_some();
-        let mut index = 0;
-        let request = match declared {
-            Some(request) => Request::Declared(Self::schema(request)?),
-            None if implicit => Request::Declared(syn::parse_quote!(())),
-            None => {
-                let argument = Self::typed(fun, index, "request")?;
-                index += 1;
-                Request::Argument {
-                    ty: Self::schema((*argument.ty).clone())?,
+    pub(super) fn parse(fun: &mut ItemFn, declared: Option<Type>, mode: Mode) -> syn::Result<Self> {
+        let mut args = fun.sig.inputs.iter_mut().peekable();
+        let implicit = !matches!(mode, Mode::Duplex)
+            && args.peek().is_none_or(|argument| match argument {
+                FnArg::Typed(argument) => match argument.ty.as_ref() {
+                    Type::Reference(_) => true,
+                    Type::Path(path) if matches!(mode, Mode::Task) => path
+                        .path
+                        .segments
+                        .iter()
+                        .any(|segment| !matches!(segment.arguments, syn::PathArguments::None)),
+                    _ => false,
+                },
+                FnArg::Receiver(_) => false,
+            });
+        let (schema, request) = match declared {
+            Some(ty) => (Self::schema(ty)?, Request::Declared),
+            None if implicit => (syn::parse_quote!(()), Request::Implicit),
+            None => match args.next() {
+                Some(FnArg::Typed(argument)) => {
+                    (Self::schema((*argument.ty).clone())?, Request::Argument)
                 }
-            }
+                argument => {
+                    return Err(syn::Error::new_spanned(
+                        argument,
+                        "handler request argument must be typed",
+                    ));
+                }
+            },
         };
-        let next = Self::optional(fun, index)?;
+        let next = args.next().map(Self::typed).transpose()?;
         let (state, timer) = match next {
             Some(argument) => match argument.ty.as_ref() {
-                Type::Reference(refer) => {
-                    index += 1;
-                    (
-                        State::Argument {
-                            ty: (*refer.elem).clone(),
-                            lifetime: refer.lifetime.clone(),
-                            index: index - 1,
-                        },
-                        Self::optional(fun, index)?,
-                    )
-                }
+                Type::Reference(refer) => (
+                    State::Argument {
+                        ty: (*refer.elem).clone(),
+                        lifetime: refer.lifetime.clone(),
+                    },
+                    args.next().map(Self::typed).transpose()?,
+                ),
                 _ => (
                     State::Generic(syn::parse_quote!(__SarkState)),
                     Some(argument),
@@ -83,49 +87,58 @@ impl Inputs {
             },
             None => (State::Generic(syn::parse_quote!(__SarkState)), None),
         };
-        let timer = match (timer, task) {
-            (Some(_), false) => {
+        let timer = match timer {
+            Some(argument) if matches!(mode, Mode::Task) => {
+                *argument.ty = Lifetimes::new(&argument.ty).anonymous("d");
+                true
+            }
+            Some(_) => {
                 return Err(syn::Error::new_spanned(
                     &fun.sig.inputs,
                     "timer argument is only valid on async handlers",
                 ));
             }
-            (Some(argument), true) => {
-                *argument.ty = Lifetimes::new(&argument.ty).anonymous("d");
-                Timer::Present
-            }
-            (None, _) => Timer::Absent,
+            None => false,
         };
-        let consumed = match timer {
-            Timer::Absent => index,
-            Timer::Present => index + 1,
-        };
-        if consumed != fun.sig.inputs.len() {
+        if args.next().is_some() {
             return Err(syn::Error::new_spanned(
                 &fun.sig.inputs,
                 "handler accepts request, state, and timer at most once",
             ));
         }
         Ok(Self {
+            schema,
             request,
             state,
             timer,
         })
     }
 
+    pub(super) fn arguments<T>(&self, request: T, state: T, timer: T) -> [Option<T>; 3] {
+        [
+            matches!(self.request, Request::Argument).then_some(request),
+            matches!(self.state, State::Argument { .. }).then_some(state),
+            self.timer.then_some(timer),
+        ]
+    }
+
     pub(super) fn bind(&self, fun: &mut ItemFn, request: Type, state: Type, timer: Type) {
-        let count = fun.sig.inputs.len();
-        for (index, argument) in fun.sig.inputs.iter_mut().enumerate() {
-            let FnArg::Typed(argument) = argument else {
-                continue;
-            };
-            if index == 0 && matches!(self.request, Request::Argument { .. }) {
-                *argument.ty = request.clone();
-            } else if matches!(self.state, State::Argument { index: at, .. } if at == index) {
-                *argument.ty = state.clone();
-            } else if index + 1 == count && matches!(self.timer, Timer::Present) {
-                *argument.ty = timer.clone();
+        for (argument, ty) in fun
+            .sig
+            .inputs
+            .iter_mut()
+            .zip(self.arguments(request, state, timer).into_iter().flatten())
+        {
+            if let FnArg::Typed(argument) = argument {
+                *argument.ty = ty;
             }
+        }
+    }
+
+    pub(super) fn state_param(&self) -> Option<proc_macro2::TokenStream> {
+        match &self.state {
+            State::Generic(ty) => Some(quote::quote!(#ty,)),
+            State::Argument { .. } => None,
         }
     }
 
@@ -151,24 +164,13 @@ impl Inputs {
         Ok(request)
     }
 
-    fn typed<'a>(fun: &'a ItemFn, index: usize, role: &str) -> syn::Result<&'a syn::PatType> {
-        match fun.sig.inputs.iter().nth(index) {
-            Some(FnArg::Typed(argument)) => Ok(argument),
-            argument => Err(syn::Error::new_spanned(
-                argument,
-                format!("handler {role} argument must be typed"),
-            )),
-        }
-    }
-
-    fn optional(fun: &mut ItemFn, index: usize) -> syn::Result<Option<&mut syn::PatType>> {
-        match fun.sig.inputs.iter_mut().nth(index) {
-            Some(FnArg::Typed(argument)) => Ok(Some(argument)),
-            Some(FnArg::Receiver(receiver)) => Err(syn::Error::new_spanned(
+    fn typed(argument: &mut FnArg) -> syn::Result<&mut syn::PatType> {
+        match argument {
+            FnArg::Typed(argument) => Ok(argument),
+            FnArg::Receiver(receiver) => Err(syn::Error::new_spanned(
                 receiver,
                 "handler arguments must be typed",
             )),
-            None => Ok(None),
         }
     }
 }
@@ -203,32 +205,30 @@ pub(super) struct Body {
 impl Body {
     pub(super) fn take(generics: &mut syn::Generics) -> syn::Result<Option<Self>> {
         let mut body = None;
-        for parameter in &mut generics.params {
-            let syn::GenericParam::Type(parameter) = parameter else {
+        for param in &mut generics.params {
+            let syn::GenericParam::Type(param) = param else {
                 continue;
             };
-            for attribute in &parameter.attrs {
-                if attribute.path().is_ident("body") {
-                    attribute.meta.require_path_only()?;
+            for attr in &param.attrs {
+                if attr.path().is_ident("body") {
+                    attr.meta.require_path_only()?;
                     if body.is_some() {
                         return Err(syn::Error::new_spanned(
-                            attribute,
+                            attr,
                             "duplicate body type parameter",
                         ));
                     }
                     body = Some(Self {
-                        ident: parameter.ident.clone(),
+                        ident: param.ident.clone(),
                     });
                 }
             }
-            parameter
-                .attrs
-                .retain(|attribute| !attribute.path().is_ident("body"));
+            param.attrs.retain(|attr| !attr.path().is_ident("body"));
         }
         Ok(body)
     }
 
-    pub(super) fn in_type(&self, value: &syn::Type) -> bool {
+    pub(super) fn is_in_type(&self, value: &syn::Type) -> bool {
         let mut usage = BodyUse {
             body: &self.ident,
             found: false,
@@ -237,40 +237,35 @@ impl Body {
         usage.found
     }
 
-    pub(super) fn response_bound(
+    pub(super) fn bound(
         &self,
-        paths: &crate::runtime::paths::Paths,
+        paths: &Paths,
         value: &syn::Type,
         lifetime: &syn::Lifetime,
-        declaration: &proc_macro2::TokenStream,
+        marker: &proc_macro2::TokenStream,
     ) -> proc_macro2::TokenStream {
         use quote::quote;
         let http = &paths.http;
-        if !self.in_type(value) {
-            return quote!(<#value as #http::payload::response::dispatch::Response<
-                #lifetime, #lifetime, #declaration,
+        if !self.is_in_type(value) {
+            return quote!(<#value as #http::payload::response::dispatch::Emit<
+                #lifetime, #lifetime, #marker,
             >>::Bound);
         }
         if let syn::Type::Path(path) = value {
             if let Some(segment) = path.path.segments.last() {
                 let result = segment.ident == "Result";
                 if result || segment.ident == "Either" {
-                    if let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments {
-                        let mut types =
-                            arguments.args.iter().filter_map(|argument| match argument {
-                                syn::GenericArgument::Type(ty) => Some(ty),
-                                _ => None,
-                            });
+                    if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
+                        let mut types = args.args.iter().filter_map(|argument| match argument {
+                            syn::GenericArgument::Type(ty) => Some(ty),
+                            _ => None,
+                        });
                         if let (Some(left), Some(right), None) =
                             (types.next(), types.next(), types.next())
                         {
-                            let left = self.response_bound(paths, left, lifetime, declaration);
-                            let error = if result {
-                                quote!(())
-                            } else {
-                                declaration.clone()
-                            };
-                            let right = self.response_bound(paths, right, lifetime, &error);
+                            let left = self.bound(paths, left, lifetime, marker);
+                            let error = if result { quote!(()) } else { marker.clone() };
+                            let right = self.bound(paths, right, lifetime, &error);
                             return quote!(#http::o3::buffer::resident::bound::Max<#left, #right>);
                         }
                     }
@@ -280,7 +275,7 @@ impl Body {
         quote!(#http::o3::buffer::resident::bound::Unbounded)
     }
 
-    pub(super) fn in_bound(&self, value: &syn::WherePredicate) -> bool {
+    pub(super) fn is_in_bound(&self, value: &syn::WherePredicate) -> bool {
         let mut usage = BodyUse {
             body: &self.ident,
             found: false,

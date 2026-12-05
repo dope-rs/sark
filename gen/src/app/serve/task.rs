@@ -3,13 +3,13 @@ use crate::app::serve;
 #[derive(Clone, Copy)]
 pub(in crate::app::serve) struct Task<'a, 'spec> {
     pub(super) route: &'a serve::RouteSpec<'spec, serve::Mode<'spec>>,
-    spec: &'a serve::TaskSpec<'spec>,
+    spec: &'a serve::TaskSpec,
 }
 
 impl<'a, 'spec> Task<'a, 'spec> {
     pub(in crate::app::serve) const fn new(
         route: &'a serve::RouteSpec<'spec, serve::Mode<'spec>>,
-        spec: &'a serve::TaskSpec<'spec>,
+        spec: &'a serve::TaskSpec,
     ) -> Self {
         Self { route, spec }
     }
@@ -18,30 +18,23 @@ impl<'a, 'spec> Task<'a, 'spec> {
         &self.route.entry.route
     }
 
-    pub(in crate::app::serve) fn capacity(self) -> Option<&'spec syn::Expr> {
-        self.spec.capacity.as_ref()
-    }
-
-    pub(in crate::app::serve) fn variant(self) -> syn::Ident {
-        self.spec.variant()
-    }
-
-    pub(in crate::app::serve) const fn slot(self) -> usize {
-        self.spec.slot
-    }
-
-    pub(in crate::app::serve) fn quota(self) -> Option<usize> {
+    pub(in crate::app::serve) const fn quota(self) -> Option<usize> {
         self.spec.quota
     }
 
+    pub(in crate::app::serve) fn quota_args(self) -> proc_macro2::TokenStream {
+        match self.quota() {
+            Some(index) => quote::quote!(#index, 1),
+            None => quote::quote!(0, 0),
+        }
+    }
+
     pub(in crate::app::serve) fn phase(self, phase: &str) -> syn::Ident {
-        quote::format_ident!("{}{}", self.variant(), phase)
+        quote::format_ident!("Task{:04}{}", self.spec.slot, phase)
     }
 
     pub(in crate::app::serve) fn is_queued(self) -> bool {
-        matches!(self.route.mode, serve::Mode::Fiber { .. })
-            || (self.route.entry.method != crate::app::route::Method::Head
-                && matches!(self.route.mode, serve::Mode::Stream { .. }))
+        matches!(self.route.mode, serve::Mode::Fiber { .. }) || self.route.is_streaming()
     }
 
     pub(in crate::app::serve) fn is_stream(self) -> bool {

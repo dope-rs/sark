@@ -27,10 +27,8 @@ pub(in crate::app::serve::handle) fn build<M>(
         .iter()
         .map(|item| item.entry.schema(paths, spec.state.ty(), &env))
         .collect();
-    let params: Vec<_> = entries
-        .iter()
-        .enumerate()
-        .map(|(index, _)| symbols.ident(&format!("__HeadRequest{index}")))
+    let params: Vec<_> = (0..entries.len())
+        .map(|index| symbols.ident(&format!("__HeadRequest{index}")))
         .collect();
     let decls = (!params.is_empty()).then(|| quote!(<#(
         #params: #ns_core::route::Schema<Head: #ns_core::request::Read<#params>>,
@@ -144,6 +142,7 @@ pub(in crate::app::serve::handle) fn build<M>(
         let clause = (!bounds.is_empty()).then(|| quote!(where #bounds));
         let variants = &defs;
         let plan = &names.head_plan_ident;
+        let only = symbols.ident("__SARK_PATH_ONLY");
         let route = &names.head_route_ident;
         let select = &names.head_selection_ident;
         let matcher = heads;
@@ -174,10 +173,10 @@ pub(in crate::app::serve::handle) fn build<M>(
                     && ::core::matches!(self.selected.target, #path::Waiting(::core::option::Option::None))
                     && self.protocol.is_none()
                 {
-                    if let ::core::option::Option::Some(route) = Self::select(
+                    if let ::core::option::Option::Some(route) = Self::select::<true>(
                         #ns_http::method::Known::Connect, b"*", ::core::option::Option::None,
                     ) {
-                        self.choose(route, ::core::option::Option::None, ::core::option::Option::None);
+                        self.choose::<true>(route, ::core::option::Option::None);
                     }
                 }
             }
@@ -227,7 +226,7 @@ pub(in crate::app::serve::handle) fn build<M>(
 
             impl #decls #plan #args #clause {
                 #[inline(always)]
-                fn select(
+                fn select<const #only: ::core::primitive::bool>(
                     #key: #ns_http::method::Known,
                     #n_target: &[::core::primitive::u8],
                     #proto: ::core::option::Option<&[::core::primitive::u8]>,
@@ -241,7 +240,7 @@ pub(in crate::app::serve::handle) fn build<M>(
 
                 fn resolve(
                     &mut self,
-                    #n_kept: &[::core::primitive::u8],
+                    #n_kept: &#ns_http::o3::buffer::pool::Span,
                 ) -> #ns_http::field::metadata::block::Validation {
                     let (#n_method, #n_target) = match (self.method, &self.selected.target) {
                         (
@@ -253,7 +252,7 @@ pub(in crate::app::serve::handle) fn build<M>(
                     let #n_rproto = match self.protocol.as_ref() {
                         ::core::option::Option::Some(#n_proto) => {
                             let ::core::option::Option::Some(#n_proto) =
-                                #n_kept.get(#n_proto.clone())
+                                #n_kept.as_slice().get(#n_proto.clone())
                             else {
                                 return #ns_http::field::metadata::block::Validation::Malformed;
                             };
@@ -261,11 +260,11 @@ pub(in crate::app::serve::handle) fn build<M>(
                         }
                         ::core::option::Option::None => ::core::option::Option::None,
                     };
-                    let ::core::option::Option::Some(bytes) = #n_kept.get(#n_target.clone()) else {
+                    let ::core::option::Option::Some(target) = #ns_http::request::query::Entries::target(#n_kept, #n_target) else {
                         return #ns_http::field::metadata::block::Validation::Malformed;
                     };
-                    if let ::core::option::Option::Some(route) = Self::select(#n_method, bytes, #n_rproto) {
-                        self.choose(route, ::core::option::Option::Some(#n_target), ::core::option::Option::None);
+                    if let ::core::option::Option::Some(route) = Self::select::<false>(#n_method, target.as_bytes(), #n_rproto) {
+                        self.choose::<false>(route, ::core::option::Option::Some(&target));
                     }
                     #ns_http::field::metadata::block::Validation::Valid
                 }

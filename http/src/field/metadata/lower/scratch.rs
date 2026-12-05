@@ -61,7 +61,7 @@ impl Scratch {
                 head::Name::Authority,
                 rules::Store::Scratch,
                 0..bytes.len(),
-                lease.as_slice(),
+                lease,
             ),
         }
         mem::swap(&mut bytes, &mut scratch.authority);

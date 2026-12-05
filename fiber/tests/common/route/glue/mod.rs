@@ -1,19 +1,11 @@
-use sark_core::route::Schema;
-use sark_http::{
-    field::head::AcceptEncoding,
-    h1::{
-        field,
-        head::{self, line},
-    },
-    request::span::Span,
-};
+use sark_http::{field::head::Qualities, request::span::Span};
 
 #[sark_fiber::request]
 pub struct HdrReq {
     #[header("x-token", default = "none")]
     pub x_token: Shared,
     #[header("accept-encoding")]
-    pub encoding: Option<AcceptEncoding>,
+    pub encoding: Option<Qualities>,
 }
 
 #[sark_fiber::request]
@@ -33,28 +25,6 @@ pub struct Minimal {}
 
 #[sark_fiber::request(full)]
 pub struct Full {}
-
-pub fn try_fields<R: Schema, const NEGOTIATE: bool>(
-    bytes: &[u8],
-    mut cursor: field::Cursor,
-    version: line::Version,
-) -> Result<
-    Option<(R::RawHeaders, head::request::Fields)>,
-    head::Error<R::Error, core::convert::Infallible>,
-> {
-    let mut raw = R::RawHeaders::default();
-    let mut fields = head::request::Fields::default();
-    let end = field::read::<R, (), NEGOTIATE>(
-        &mut raw,
-        &mut (),
-        &mut fields,
-        &mut Default::default(),
-        &mut cursor,
-        bytes,
-        version,
-    )?;
-    Ok(end.map(|_| (raw, fields)))
-}
 
 pub mod agnostic;
 

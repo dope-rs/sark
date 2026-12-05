@@ -374,24 +374,24 @@ impl<Tag: Copy> Status<Tag> {
                 return ControlTurn::idle();
             }
         };
-        let prepared = match writer.prepare(field::Response::new(code, ()), Boundary::End) {
-            Ok(prepared) => prepared,
-            Err((writer, error)) if error.is_pressure() => {
-                drop(writer);
-                return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
-            }
-            Err((writer, error)) => {
-                drop(row.into_uninit());
-                let code = error.code();
-                let error = report.failure(mode, call, error);
-                report.retired(mode, owner, writer.reset::<E>(code));
-                if TASK {
-                    call.retire(mode, life::Outcome::Rejected);
+        let prepared =
+            match writer.prepare::<true, _>(field::Response::new(code, ()), Boundary::End) {
+                Ok(prepared) => prepared,
+                Err((_, error)) if error.is_pressure() => {
+                    return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
                 }
-                drop(error);
-                return ControlTurn::idle();
-            }
-        };
+                Err((writer, error)) => {
+                    drop(row.into_uninit());
+                    let code = error.code();
+                    let error = report.failure(mode, call, error);
+                    report.retired(mode, owner, writer.reset::<E>(code));
+                    if TASK {
+                        call.retire(mode, life::Outcome::Rejected);
+                    }
+                    drop(error);
+                    return ControlTurn::idle();
+                }
+            };
         unsafe {
             write::raw::commit::<_, _, _, _, _, _, _, N, true, false, TASK>(
                 response::raw::Output::empty(row, life::Outcome::Rejected),

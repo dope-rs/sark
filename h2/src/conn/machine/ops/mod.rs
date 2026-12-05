@@ -8,8 +8,8 @@ use sark_core::{
 use sark_http::field::metadata::section::rules;
 
 use crate::{
-    ClientRole, client,
-    conn::{event, machine},
+    ClientRole,
+    conn::{event, machine, outputs::transfer},
     stream,
 };
 
@@ -72,7 +72,7 @@ where
     }
 
     pub fn drain(&mut self, n: usize) {
-        self.conn.egress.outbound.transfer().drain(n);
+        self.conn.egress.outbound.drain(n);
         self.flush_resets();
     }
 
@@ -109,12 +109,8 @@ where
         buf: &mut [u8],
     ) -> Result<io::Output<segments::raw::Data<'d, (), Infallible>>, io::Error> {
         self.flush_resets();
-        let write = self
-            .conn
-            .egress
-            .outbound
-            .transfer()
-            .take_write::<R>(&mut self.conn.state, buf)?;
+        let write =
+            transfer::take_write(&mut self.conn.egress.outbound, &mut self.conn.state, buf)?;
         self.flush_resets();
         Ok(write)
     }
@@ -134,11 +130,13 @@ where
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> + 'a,
 {
     /// Borrows the exact client output head across final-link admission.
-    pub fn prepare(mut self, prefix: pool::Cursor) -> Result<client::Prepared<'a, 'd>, io::Reject> {
+    pub fn prepare(
+        mut self,
+        prefix: pool::Cursor,
+    ) -> Result<transfer::Prepared<'a, 'd>, io::Reject> {
         self.flush_resets();
         let conn = self.conn;
-        let write = conn.egress.outbound.transfer().bind_write(prefix)?;
-        Ok(client::Prepared::new(&mut conn.state, write))
+        transfer::Prepared::new(&mut conn.state, &mut conn.egress.outbound, prefix)
     }
 }
 

@@ -1,19 +1,14 @@
 pub mod common;
 
-use std::cell::Cell;
-
-use common::sequence::{Borrowed, Containers, Document, Rows, Slice, TryRow};
+use common::sequence::{Borrowed, Containers, Document, Row, Rows, Slice};
 use sark_json::writing::{EncodeError, TryEncode};
 
 #[test]
 fn encodes_owner_views() {
     let name = String::from("borrowed\"name");
-    let names = [name.as_str()];
+    let names = [Row::from(name.as_str())];
     let value = Document::<Rows<'_>> {
-        rows: Rows {
-            next: Cell::new(&names),
-            second: &names,
-        },
+        rows: Rows::new(&names, &names),
     };
     assert_eq!(
         value.try_encode().expect("borrowed owner views"),
@@ -24,16 +19,11 @@ fn encodes_owner_views() {
 #[test]
 fn borrowed_containers() {
     let name = String::from("a");
-    let vector = vec![TryRow {
-        name: sark_json::Text::from(name.as_str()),
-    }];
+    let row = Row::from(name.as_str());
+    let vector = vec![row];
     let value = Containers {
-        array: [TryRow {
-            name: sark_json::Text::from(name.as_str()),
-        }],
-        vector: vec![TryRow {
-            name: sark_json::Text::from(name.as_str()),
-        }],
+        array: [row],
+        vector: vec![row],
         borrowed: &vector,
     };
     assert_eq!(
@@ -45,11 +35,7 @@ fn borrowed_containers() {
         br#"{"rows":[{"name":"a"}]}"#,
     );
 
-    let names = [name.as_str()];
-    let rows = Rows {
-        next: Cell::new(&names),
-        second: &names,
-    };
+    let rows = Rows::new(&vector, &vector);
     assert_eq!(
         Borrowed { rows: &rows }
             .try_encode()
@@ -60,16 +46,13 @@ fn borrowed_containers() {
 
 #[test]
 fn rejects_changed_sequence() {
-    let names = ["a", "b"];
+    let names = [Row::from("a"), Row::from("b")];
     for (first, second) in [(1, 2), (2, 1)] {
         let value = Document::<Rows<'_>> {
-            rows: Rows {
-                next: Cell::new(&names[..first]),
-                second: &names[..second],
-            },
+            rows: Rows::new(&names[..first], &names[..second]),
         };
         let mut output = b"prefix".to_vec();
-        let error = value.try_append(&mut output).expect_err("changed sequence");
+        let error = value.try_append(&mut output).err().expect("changed sequence");
         assert!(matches!(
             (first < second, error),
             (true, EncodeError::Capacity(_)) | (false, EncodeError::Length(_))

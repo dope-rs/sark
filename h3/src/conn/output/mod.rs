@@ -14,7 +14,7 @@ use o3::{
 use sark_core::manifold::stream::Boundary;
 use sark_http::payload::response::dispatch::chunk::Chunk;
 
-use crate::{conn::io::write::Stage as _, frame::Prefix, stream};
+use crate::{conn::io::write::Stage, frame::Prefix, stream};
 
 mod sealed;
 
@@ -35,6 +35,12 @@ pub struct Write<'d> {
     stream_id: Id,
     pub content: Content<'d>,
     state: Tag,
+}
+
+impl<'d, T: Stage<'d>> From<(stream::Target, T)> for Write<'d> {
+    fn from((target, entry): (stream::Target, T)) -> Self {
+        entry.into_write(target)
+    }
 }
 
 impl Content<'_> {

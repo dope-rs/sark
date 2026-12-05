@@ -1,18 +1,22 @@
 use std::{borrow::Borrow, convert::Infallible, mem::size_of};
 
 use dope::manifold::network::listener::conn::write::End;
-use o3::buffer::{self, bytes::window::Snapshot};
+use o3::{
+    buffer::{self, bytes::window::Snapshot},
+    mem::slot,
+};
 use sark_core::request::Values;
 use sark_http::{
     field::head::MAX_HEADER_LINE_BYTES,
     h1::{
-        field,
+        field::{self, syntax},
         head::{self, line, request::Fields},
     },
     payload::response::Method,
 };
 
-use crate::wire;
+use crate::wire::{self, parsing::Rejection, recv};
+use sark_http::h1::codec::canned;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -54,6 +58,37 @@ pub struct Header<S, T, H, A, P, F> {
     pub params: P,
 }
 
+impl<S, T, H, A, P, F> Header<S, T, H, A, P, F>
+where
+    S: From<line::Request<recv::Buffer>>,
+    T: Default,
+    H: Default,
+    A: head::Admission,
+    F: Default,
+{
+    pub fn try_start<'slot>(
+        place: slot::raw::Vacant<'slot, Self>,
+        request: line::Request<recv::Buffer>,
+        params: P,
+    ) -> Result<slot::Occupied<'slot, Self>, head::Error<Infallible, Infallible>> {
+        let len = request.as_ref().len();
+        if len > A::MAX_BYTES.min(head::MAX_BYTES) {
+            return Err(head::Error::Length { len });
+        }
+        let cursor = field::Cursor::after(&request.request(), 128).map_err(head::Error::Syntax)?;
+        Ok(place.insert(Self {
+            source: request.into(),
+            token: T::default(),
+            raw: H::default(),
+            admission: A::default(),
+            canonical: Fields::default(),
+            flags: F::default(),
+            cursor,
+            params,
+        }))
+    }
+}
+
 pub struct Cold {
     source: line::Parts,
     pub token: Snapshot<{ MAX_HEADER_LINE_BYTES + 2 }>,
@@ -70,14 +105,16 @@ impl Cold {
     ) -> Result<Option<field::End>, head::Error<Infallible, Infallible>> {
         type View = Values<()>;
         let prefix = &input[..input.len().min(head::MAX_BYTES.saturating_sub(base))];
+        let mut offset = self
+            .cursor
+            .next()
+            .checked_sub(base)
+            .ok_or(head::Error::Syntax(syntax::Error::Invalid))?;
         loop {
-            let offset = self.cursor.next() - base;
-            let unread = match prefix.get(offset..) {
-                Some(bytes) => bytes,
-                None => &[],
-            };
+            let unread = prefix.get(offset..).unwrap_or_default();
             match self.cursor.read(unread).map_err(head::Error::Syntax)? {
                 field::Progress::Field(line) => {
+                    offset = line.wire_end() - base;
                     let wire = <View as wire::raw::Storage<(), line::Parts>>::field::<Infallible>(
                         &self.source,
                         &mut self.token,
@@ -125,6 +162,19 @@ impl Cold {
             canonical: Default::default(),
             cursor,
             method,
+        })
+    }
+
+    pub fn rejection<'d, const FRESH: bool>(&mut self, input: &[u8]) -> Option<Rejection<'d>> {
+        let base = if FRESH { 0 } else { self.cursor.next() };
+        let result = match self.read(input, base) {
+            Ok(None) => return None,
+            Ok(Some(_)) => self.canonical.try_admit(&self.source, self.method),
+            Err(error) => Err(error),
+        };
+        Some(match result {
+            Ok(_) => Rejection::Close(canned::NOT_FOUND),
+            Err(error) => Rejection::cold(error),
         })
     }
 

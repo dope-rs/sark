@@ -13,12 +13,13 @@ pub(in crate::h1::head::request) use plan::Kind;
 pub use plan::Plan;
 pub use route::Route;
 
+use core::convert::Infallible;
 use crate::{
     field::head::Name,
     h1::{
         field::{self, Connection, Transfer, expect},
         framing,
-        head::{Semantic, line},
+        head::{self, Semantic, line},
         switch, target,
     },
     payload::response::Method,
@@ -124,10 +125,30 @@ impl Fields {
     ) -> Result<(framing::Admission, request::Layout, span::Span), Semantic> {
         let admit = self.admit_target(target, version, target::Policy::Require)?;
         let auth = admit
-            .authority_span(self.routing.host)
+            .auth_span(self.routing.host)
             .map_err(Semantic::Authority)?;
         let request = target.layout(range, auth).map_err(Semantic::Authority)?;
         Ok((admit, request, auth))
+    }
+
+    pub fn try_admit(
+        &self,
+        parts: &line::Parts,
+        method: Method,
+    ) -> Result<(framing::Admission, request::Layout), head::Error<Infallible, Infallible>> {
+        let version = parts.version();
+        let framing = self
+            .admit_target(parts.plan(), version, target::Policy::Require)
+            .map_err(head::Error::Target)?;
+        self.transition(method, version)
+            .map_err(head::Error::Method)?;
+        let layout = framing
+            .layout(parts.target_span(), self.routing.host_span())
+            .map_err(head::Error::Layout)?;
+        if self.message.has_other() {
+            return Err(head::Error::UnsupportedTransferEncoding);
+        }
+        Ok((framing, layout))
     }
 
     pub(super) const fn connection(self) -> Connection {
@@ -152,15 +173,15 @@ pub enum Coding {
 }
 
 impl Coding {
-    pub const fn identity(self) -> bool {
+    pub const fn allows_plain(self) -> bool {
         matches!(self, Self::Plain | Self::Gzip)
     }
 
-    pub const fn gzip(self) -> bool {
+    pub const fn allows_gzip(self) -> bool {
         matches!(self, Self::Gzip | Self::GzipOnly)
     }
 
-    pub(crate) const fn from_acceptance(identity: bool, gzip: bool) -> Self {
+    pub(crate) const fn from_flags(identity: bool, gzip: bool) -> Self {
         match (identity, gzip) {
             (true, false) => Self::Plain,
             (true, true) => Self::Gzip,
@@ -213,7 +234,7 @@ impl Message {
     }
 
     /// Whether transfer codings remain after removing the final chunked framing.
-    pub const fn has_other_transfer_coding(self) -> bool {
+    pub const fn has_other(self) -> bool {
         self.framing.has_other()
     }
 

@@ -417,13 +417,10 @@ impl<'a> Entry<'a> {
         ))
     }
 
-    pub const fn content_length_in(
-        value: u64,
-        digits: &'a mut [std::mem::MaybeUninit<u8>; 20],
-    ) -> Self {
+    pub fn content_length_in(value: u64, digits: &'a mut std::fmt::NumBuffer<u64>) -> Self {
         Self::from_record(record::Entry::new(
             head::Name::ContentLength.wire(),
-            crate::h1::codec::numbers::raw::decimal_uninit(value, digits),
+            value.format_into(digits).as_bytes(),
         ))
     }
 

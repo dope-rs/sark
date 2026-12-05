@@ -1,4 +1,8 @@
-use crate::{field::metadata::block, payload::response, uri};
+use crate::{
+    field::{metadata::block, text::IntError},
+    payload::response,
+    uri,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -42,7 +46,10 @@ impl Plan {
         self.method
     }
 
-    pub const fn content_length(self) -> Option<u64> {
-        self.length
+    pub fn try_length(self) -> Result<Option<usize>, IntError> {
+        match self.length.map(usize::try_from).transpose() {
+            Ok(length) => Ok(length),
+            Err(_) => Err(IntError::Overflow),
+        }
     }
 }

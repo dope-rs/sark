@@ -1,7 +1,7 @@
 use std::num::NonZero;
 
 use o3::depot::arena::slab::key;
-use sark_core::manifold::schedule;
+use sark_core::manifold::schedule::{self, drive::Advance};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Block {}
@@ -42,7 +42,7 @@ impl Driver {
         &mut self,
         permit: NonZero<usize>,
         mut slot: schedule::Entry<'_, key::Handle, usize>,
-        advance: schedule::Advance<'_, key::Handle, Block>,
+        advance: Advance<'_, key::Handle, Block>,
     ) {
         let class = advance.class();
         *slot.get_mut() += permit.get();

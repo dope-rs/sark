@@ -1,6 +1,5 @@
 use std::{
-    convert, io,
-    mem::MaybeUninit,
+    convert, fmt, io,
     ops::Range,
     process::{ExitCode, Termination},
     str,
@@ -26,10 +25,7 @@ use sark::http::payload::response::{
     dispatch::{Stream, chunk},
     headers::Entry,
 };
-use sark_http::{
-    field::{self, Value},
-    h1::codec::numbers::Wire as _,
-};
+use sark_http::field::{self, Value};
 
 #[sark::request]
 struct Request {
@@ -44,8 +40,8 @@ struct Chunks(Range<usize>);
 type LineError<'d> = BranchError<storage::BuildError<consume::Error>, chunk::Empty<'d>>;
 
 fn line<'d>(index: usize) -> Result<chunk::Chunk<'d>, LineError<'d>> {
-    let mut digits = [MaybeUninit::uninit(); 20];
-    let digits = index.decimal_uninit(&mut digits);
+    let mut digits = fmt::NumBuffer::new();
+    let digits = index.format_into(&mut digits).as_bytes();
     let mut owner = storage::Owned::try_with(b"chunk \n".len() + digits.len())
         .map_err(storage::BuildError::from)
         .map_err(BranchError::First)?;

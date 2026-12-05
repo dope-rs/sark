@@ -5,7 +5,7 @@ use crate::{
             Mode, RouteSpec,
             flat::{self, Flat},
             handle::{
-                self, Context,
+                Context,
                 h1::{plan::H1Plan, route},
                 head,
             },
@@ -18,17 +18,127 @@ use crate::{
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
-pub(super) fn guard_arguments(
+pub(super) fn admission(
     paths: &Paths,
     item: &RouteSpec<'_, Mode<'_>>,
-) -> (TokenStream, TokenStream) {
-    handle::guard_type(&item.entry.guards).map_or_else(
-        || (quote!(()), quote!(())),
-        |guard| {
-            let method = item.entry.method.http_token(paths);
-            (guard, quote!(&#method))
-        },
-    )
+    selected: &TokenStream,
+    origin: &syn::Ident,
+    fresh: &syn::Ident,
+) -> TokenStream {
+    let h1 = &paths.h1;
+    let http = &paths.http;
+    let core = &paths.core;
+    let reject = quote! {
+        let (input, source) = origin.into_parts();
+        return ::core::ops::ControlFlow::Break(unsafe {
+            turn.reject_head(state, input, lifecycle, id, source, error, native)
+        });
+    };
+    let upgrade = item.entry.mode.is_upgrade().then(|| quote! {
+        let line = ::core::borrow::Borrow::<#http::h1::head::line::Request<#origin::Wire>>
+            ::borrow(head).request();
+        let accept = match admission.finish(
+            line.method(), line.target(), line.version(), framing.body(),
+            canonical.routing.connection(), b"",
+        ) {
+            Ok(accept) => accept,
+            Err(cause) => {
+                let error = #http::h1::head::Error::<::core::convert::Infallible, _>::Admission(cause);
+                #reject
+            }
+        };
+        let protocol = (accept, admission.origin(), admission.cookie());
+    });
+    let guarded = !item.entry.guards.is_empty();
+    let method = item.entry.method.http_token(paths);
+    let response = match item.entry.method {
+        Method::Head => quote!(#http::payload::response::Method::Head),
+        Method::Connect => quote!(#http::payload::response::Method::Connect),
+        _ => quote!(#http::payload::response::Method::Other),
+    };
+    let stamp = if guarded {
+        quote!(let stamp = clock.load(); let date = Some(stamp.as_bytes());)
+    } else if matches!(&item.mode, Mode::Sync | Mode::Stream { .. }) {
+        quote! {
+            let stamp;
+            let date = if #selected::WANT_DATE {
+                stamp = clock.load();
+                Some(stamp.as_bytes())
+            } else {
+                None
+            };
+        }
+    } else {
+        TokenStream::new()
+    };
+    let open = quote!(#core::life::sequence::Mode::open(lifecycle, &mut turn.writer.output.session, id));
+    let ids = tokens::local("ids");
+    let next_id = matches!(&item.mode, Mode::Fiber { .. }).then(|| quote! {
+        let request_id = match self.as_ref().project_ref().#ids.try_next() {
+            Ok(value) => value,
+            Err(_) => {
+                let (input, source) = origin.into_parts();
+                let exchange = #open;
+                return ::core::ops::ControlFlow::Break(unsafe {
+                    turn.reject(state, input, lifecycle, id, exchange, source,
+                        #http::h1::codec::canned::SERVICE_UNAVAILABLE.into(), native)
+                });
+            }
+        };
+    });
+    let guard = guarded.then(|| quote! {
+        'guard: {
+            let written = match #h1::session::Check::<'d, #selected::State, #selected::Guard, #selected::Method>
+                ::check(head, &#method, application)
+            {
+                ::core::ops::ControlFlow::Continue(()) => break 'guard,
+                ::core::ops::ControlFlow::Break(reply) =>
+                    <<#selected::Guard as #core::route::guard::Guard<#selected::State>>::Reply<
+                        '_, 'd, ()> as #http::payload::response::dispatch::Emit<'_, 'd>>::consume(
+                        reply, #h1::wire::output::Encoder::<_, _, _, _, false> {
+                            native,
+                            date: #h1::wire::output::Headers {
+                                value: date,
+                                policy: #h1::route::Policy::new(
+                                    #h1::route::Mode::Plain,
+                                    #http::h1::head::response::Date::Include,
+                                    #http::h1::head::response::Server::Include,
+                                ),
+                                response: response.with_connection(#h1::wire::head::Connection::Close),
+                            },
+                            mode: #h1::wire::output::Mode::<()>::Plain,
+                            id: None,
+                            capture: &mut turn.writer.capture,
+                            stream: (),
+                        },
+                    ),
+            };
+            return ::core::ops::ControlFlow::Break(unsafe {
+                origin.finish_guard(state, turn, lifecycle, id, start, written)
+            });
+        }
+    });
+    quote! {
+        let head = origin.head();
+        let parts = ::core::borrow::Borrow::<#http::h1::head::line::Parts>::borrow(head);
+        let (framing, layout) = match canonical.try_admit(parts, #response) {
+            Ok(value) => value,
+            Err(error) => { #reject }
+        };
+        #upgrade
+        let connection = if canonical.routing.connection().can_persist(parts.version()) {
+            #h1::wire::head::Connection::KeepAlive
+        } else {
+            #h1::wire::head::Connection::Close
+        };
+        let response = #h1::wire::response::Context::new(#response, parts.version())
+            .with_connection(connection).with_coding(canonical.message.coding());
+        #stamp
+        #next_id
+        let start = if #fresh { end.wire_len().get() as usize } else { 0 };
+        #guard
+        let exchange = #open;
+    }
 }
 
 pub(super) fn body_call(
@@ -146,16 +256,55 @@ pub(super) fn head_entries(
         quote!(false)
     };
     let common = quote!(#root, #turn, #life, #clock, #id, #app, #native);
+    let raw = quote!(#h1::session::raw);
+    let [identity, wire, mode] = names.idents(["__ID", "__W", "__M"]);
     let env = names.lifetime("env");
-    let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
-    let head = quote!(<Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>);
+    let selected = quote!(<Self as #raw::Head<#env, 'd, #identity, #wire, #mode, #index>>);
+    let [place, occupied] = names.locals(["__head_slot", "__header"]);
+    let [fields, permit, canon] =
+        names.locals(["__head_fields", "__head_admission", "__head_canonical"]);
+    let core = &paths.core;
+    let vacant = quote!(#core::o3::mem::slot::raw::Vacant);
     [
-        quote!(#head::receive::<#negot>(
-            self, #line, #params, #head_tag, #common)),
-        quote!(#head::read_stored::<#negot>(
-            self, #line, #input, #params, #head_tag, #common)),
-        quote!(#head::resume::<#negot>(
-            self, #input, 0 as #tag, #common)),
+        quote!({
+            let mut #fields = ::core::default::Default::default();
+            let mut #permit = ::core::default::Default::default();
+            let mut #canon = ::core::default::Default::default();
+            let #place = #vacant::new(&mut *#root.cast::<::core::mem::MaybeUninit<#pending>>());
+            match <#pending>::scan::<#negot, #request, #project, #line_ty>(
+                #place, #head_tag, &#line, &mut #fields, &mut #permit, &mut #canon, #params,
+            ) {
+                Ok(Some(end)) => #selected::finish_head::<true, _>(
+                    self, #line, end, #fields, #permit, #canon, #params, #common,
+                ),
+                Ok(None) => ::core::ops::ControlFlow::Break(
+                    #turn.pause_head(#root, #line.into_source(), #native, #life, #id),
+                ),
+                Err(error) => ::core::ops::ControlFlow::Break(
+                    #turn.reject_head(#root, #line.into_source(), #life, #id, (), error, #native),
+                ),
+            }
+        }),
+        quote!({
+            let mut #place = ::core::mem::MaybeUninit::uninit();
+            let #occupied = match <#header>::try_start(
+                #vacant::new(&mut #place), #line, #params,
+            ) {
+                Ok(value) => value,
+                Err(error) => return ::core::ops::ControlFlow::Break(
+                    #turn.reject_head(#root, #input, #life, #id, (), error, #native),
+                ),
+            };
+            <#pending>::read::<#negot, false, #index, #identity, #wire, #mode, Self>(
+                self, #occupied, #input, #head_tag, #common)
+        }),
+        quote!({
+            let #place = ::core::ptr::addr_of_mut!((*#root.cast::<#pending>()).value)
+                .cast::<::core::mem::MaybeUninit<#header>>();
+            let #occupied = #vacant::new(&mut *#place).assume_init();
+            <#pending>::read::<#negot, true, #index, #identity, #wire, #mode, Self>(
+                self, #occupied, #input, 0 as #tag, #common)
+        }),
     ]
     .map(|call| {
         quote! {
@@ -181,11 +330,9 @@ pub(super) fn select_head(
     let root = names.local("__request_state");
     let h1 = &paths.h1;
     let selector = &select.head_plan;
-    let tag = &plan.state.tag;
-    let state = &plan.state.ty;
-    let cold_tag = format_ident!("{tag}Unrouted");
+    let state = &plan.state.name;
     let cold = route::cold_type(paths);
-    let pending = quote!(#h1::session::raw::Value<#tag, #cold>);
+    let header = names.local("unrouted_header");
     let [
         turn,
         life,
@@ -209,18 +356,10 @@ pub(super) fn select_head(
         "target",
         "selected",
     ]);
-    let cold = if fresh {
-        quote! {
-            <Self as #h1::session::raw::Dispatch<'d, _, _, _>>::cold::<#tag>(
-                #line, #root, #turn, #life, #id, #cold_tag, #native,
-            )
-        }
+    let take = if fresh {
+        quote!(let #input = #line.into_source();)
     } else {
-        quote! {
-            <Self as #h1::session::raw::Dispatch<'d, _, _, _>>::cold_stored::<#tag>(
-                #line, #input, #root, #turn, #life, #id, #cold_tag, #native,
-            )
-        }
+        quote!(drop(#line);)
     };
     quote! {
         let #selected = {
@@ -228,7 +367,7 @@ pub(super) fn select_head(
             if let Some(#method) = #view.matched()
                 && let Some(#target) = #view.path()
             {
-                <#selector>::select(#method, #target, None)
+                <#selector>::select::<true>(#method, #target, None)
             } else {
                 None
             }
@@ -236,10 +375,22 @@ pub(super) fn select_head(
         if let Some(#selected) = #selected {
             match #selected { #arms }
         }
-        const {
-            assert!(::core::mem::size_of::<#state>() >= ::core::mem::size_of::<#pending>());
-            assert!(::core::mem::align_of::<#state>() >= ::core::mem::align_of::<#pending>());
-        }
-        unsafe { #cold }
+        let #header = #cold::try_new(&#line.request());
+        #take
+        let reason = match #header {
+            Ok(mut header) => match header.rejection::<#fresh>(#input.as_ref()) {
+                Some(reason) => reason,
+                None => {
+                    unsafe { #root.write(#state::Unrouted { header }); }
+                    return ::core::ops::ControlFlow::Break(unsafe {
+                        #turn.pause_head(#root, #input, #native, #life, #id)
+                    });
+                }
+            },
+            Err(error) => #h1::wire::parsing::Rejection::cold(error),
+        };
+        ::core::ops::ControlFlow::Break(unsafe {
+            #turn.reject_line(#root, #input, reason, #native, #life, #id)
+        })
     }
 }

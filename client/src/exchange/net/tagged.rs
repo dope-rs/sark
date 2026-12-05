@@ -1,7 +1,7 @@
 use std::{marker::PhantomData, num};
 
 use dope::core::driver::route::Identity;
-use net::pools::entries::Bound;
+use dope::manifold::client::conn;
 use o3::{
     base::cell::region,
     depot::{
@@ -41,17 +41,18 @@ impl<'d, ID: Identity> Tagged<'d, ID> {
 impl<'d, ID: Identity> net::ReadyQueue<'d, ID, origin::Index<ID>> for Tagged<'d, ID> {
     /// The bound directory entry owns its generation and fixed origin tag.
     /// This queue stores only membership, removed before the slot is reusable.
-    fn push_back<S>(
+    fn push_back(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
-        bound: &Bound<'_, 'd, ID, origin::Index<ID>, S>,
+        id: conn::Id<'d, ID>,
+        tag: origin::Index<ID>,
     ) -> Result<(), entry::Error<num::NonZero<u32>>> {
         let queue = token.borrow_mut(&self.queue);
         // SAFETY: the same Port constructs this queue and registry with one origin extent.
         let source =
-            unsafe { depot::raw::Proof::<_, Physical>::new((&*queue, bound.tag().get())) };
+            unsafe { depot::raw::Proof::<_, Physical>::new((&*queue, tag.get())) };
         let endpoint = runtime::Fifo::endpoint_of(source);
-        let index = bound.connection().index().into_usize();
+        let index = id.index().into_usize();
         let Some(node) = queue.nodes().get(index) else {
             return Err(entry::Error {
                 index,
@@ -67,13 +68,13 @@ impl<'d, ID: Identity> net::ReadyQueue<'d, ID, origin::Index<ID>> for Tagged<'d,
         Ok(())
     }
 
-    fn remove<S>(
+    fn remove(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
-        bound: &Bound<'_, 'd, ID, origin::Index<ID>, S>,
+        id: conn::Id<'d, ID>,
     ) {
         let queue = token.borrow_mut(&self.queue);
-        let index = bound.connection().index().into_usize();
+        let index = id.index().into_usize();
         let Some(node) = queue.nodes().get(index) else {
             return;
         };

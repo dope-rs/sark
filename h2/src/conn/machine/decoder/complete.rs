@@ -14,7 +14,11 @@ use sark_http::{
 
 use crate::{
     Endpoint, conn,
-    conn::{event, ingress::events, registry},
+    conn::{
+        event,
+        ingress::events,
+        registry::{self, record::Active},
+    },
     frame::numbers,
     stream,
 };
@@ -59,7 +63,7 @@ pub(super) fn content(
     framing: block::Framing,
     method: Method,
     boundary: Boundary,
-) -> Result<(stream::Content, u64), numbers::ErrorCode> {
+) -> Result<(block::Content, u64), numbers::ErrorCode> {
     let (content, left) = framing.content(method)?;
     let left = content.receive(left, 0, matches!(boundary, Boundary::End))?;
     Ok((content, left))
@@ -71,13 +75,13 @@ enum Failure {
 }
 
 fn advance<R: crate::Role>(
-    record: &mut registry::raw::Active,
+    record: &mut Active,
     framing: block::Framing,
     control: Option<&R>,
     boundary: Boundary,
     queued: bool,
 ) -> Result<stream::State, Failure> {
-    let interim = control.is_some_and(block::Initial::informational);
+    let interim = control.is_some_and(block::Initial::is_interim);
     if interim && matches!(boundary, Boundary::End) {
         return Err(Failure::Reset(numbers::ErrorCode::ProtocolError));
     }
@@ -110,7 +114,7 @@ fn advance<R: crate::Role>(
         record.finish_head();
     }
     if queued && matches!(boundary, Boundary::End) {
-        unsafe { record.queue_end() };
+        record.queue_end();
     }
     Ok(next)
 }

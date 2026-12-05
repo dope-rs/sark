@@ -7,7 +7,7 @@ pub mod common;
 
 use std::{cell::Cell, convert::Infallible, time::Duration};
 
-use common::session::{Connect, Serve};
+use common::session::{self, Connect};
 use dope_test::harness::server::Pair;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
@@ -35,20 +35,14 @@ fn rejects_split_trailers() {
     pair.run(
         move |context, listener| {
             let calls = Cell::new(0);
-            let reports = Echo::try_plan(bind)
-                .expect("H2 server plan")
-                .try_serve(
-                    service::Route::<_, bound::Unbounded>::new(Echo(&calls)),
-                    context,
-                    listener,
-                    |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
-                )
-                .expect("H2 server resources");
+            session::try_serve(
+                Echo::try_plan(bind).expect("H2 server plan"),
+                service::Route::<_, bound::Unbounded>::new(Echo(&calls)),
+                context,
+                listener,
+            )
+            .expect("H2 server resources");
             assert_eq!(calls.get(), 1);
-            assert!(
-                reports.events().expect("H2 retirement").is_empty(),
-                "retirement: {reports:?}"
-            );
             Ok::<(), Infallible>(())
         },
         move |address| {

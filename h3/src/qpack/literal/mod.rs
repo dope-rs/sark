@@ -8,7 +8,7 @@ use sark_http::field::metadata::{
     strings,
 };
 
-use crate::{qpack::decoder::Error, sources};
+use crate::{Source as _, qpack::decoder::Error, sources};
 
 mod sink;
 
@@ -153,23 +153,6 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
         }
     }
 
-    fn try_for_each(&self, mut feed: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
-        match &self.bytes {
-            LiteralBytes::Borrowed(bytes) => feed(bytes),
-            LiteralBytes::Split(bytes) => {
-                let (first, second) = bytes.parts();
-                feed(first)?;
-                feed(second)
-            }
-            LiteralBytes::Cursor(span) => {
-                for chunk in span.chunks() {
-                    feed(chunk)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
     pub(super) fn write_to<W>(&self, out: &mut W, max_len: usize) -> Result<usize, Error>
     where
         W: write::Sink,
@@ -177,7 +160,7 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
     {
         let mut string = strings::Cursor::new(self.encoded_len(), self.encoding);
         let mut limited = sink::Limited::new(out, max_len);
-        self.try_for_each(|bytes| match string.feed_into(bytes, &mut limited) {
+        let mut feed = |bytes: &[u8]| match string.feed_into(bytes, &mut limited) {
             Ok((progress, _)) => {
                 if progress.consumed() != bytes.len() {
                     return Err(Error::LiteralDecodeInput {
@@ -200,14 +183,26 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
                 }),
                 decoder::DecodeError::Sink(sink::Error::Output(error)) => Err(error.into()),
             },
-        })?;
+        };
+        match &self.bytes {
+            LiteralBytes::Borrowed(bytes) => feed(bytes)?,
+            LiteralBytes::Split(bytes) => {
+                let (first, second) = bytes.parts();
+                feed(first)?;
+                feed(second)?;
+            }
+            LiteralBytes::Cursor(span) => {
+                for chunk in span.chunks() {
+                    feed(chunk)?;
+                }
+            }
+        }
         match string.finish() {
             Ok(len) => Ok(len),
             Err(decoder::Error) => Err(Error::LiteralEncoding),
         }
     }
 
-    #[inline(always)]
     fn borrow(&self, max_len: usize) -> Result<Option<(record::Span<'a>, usize)>, Error> {
         match self.encoding {
             strings::Encoding::Huffman => return Ok(None),
@@ -238,7 +233,6 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
         Ok(Some((bytes, left)))
     }
 
-    #[inline(always)]
     pub(super) fn decode_into<'scratch>(
         &self,
         scratch: &'scratch mut buffer::Values,
@@ -255,7 +249,6 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
         Ok((scratch.valued(), max_len - len))
     }
 
-    #[inline(always)]
     pub(super) fn decode_name<'scratch>(
         &self,
         scratch: &'scratch mut buffer::Names,

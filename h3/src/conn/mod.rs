@@ -94,16 +94,16 @@ pub(super) struct QpackState {
 
 impl QpackState {
     pub(crate) fn published(&self) -> u64 {
-        self.pending_encoder
-            .as_ref()
-            .and_then(ring::Fifo::front)
-            .map_or_else(|| self.qpack_encoder.insert_count(), |(_, base)| *base)
+        if let Some(queue) = &self.pending_encoder
+            && let Some((_, base)) = queue.front()
+        {
+            return *base;
+        }
+        self.qpack_encoder.insert_count()
     }
 
     pub(crate) fn is_pending(&self) -> bool {
-        self.pending_encoder
-            .as_ref()
-            .is_some_and(|pending| !pending.is_empty())
+        matches!(&self.pending_encoder, Some(queue) if !queue.is_empty())
     }
 }
 
@@ -393,6 +393,6 @@ fn start_uni_stream<P: rules::Policy, A: rules::Push, H: block::Initial>(
             stream_id: id.get(),
         });
     }
-    let prefix = frame::Prefix::try_encode(&stream, frame::Wire::encoded_len(&stream))?;
+    let prefix = frame::Prefix::try_encode(&stream, stream.encoded_len())?;
     state.queues.enqueue(target, prefix)
 }

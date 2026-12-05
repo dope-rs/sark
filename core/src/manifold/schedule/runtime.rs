@@ -8,7 +8,7 @@ use o3::{
 use crate::manifold::{
     self,
     schedule::{
-        Activation, Block, InsertResult, LANES, Occupied, Records, Vacant, Wake, drive::Round,
+        Activation, Block, Insert, LANES, Occupied, Records, Vacancy, Wake, drive::Round,
         policy::Policy,
     },
 };
@@ -58,8 +58,8 @@ impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
         &mut self,
         stream: K,
     ) -> Result<
-        ops::ControlFlow<Occupied<'_, K, T, B, N>, Vacant<'_, K, T, B, N>>,
-        super::Insert<K, ()>,
+        ops::ControlFlow<Occupied<'_, K, T, B, N>, Vacancy<'_, K, T, N>>,
+        Insert<K, ()>,
     > {
         let used = self.records.len();
         let limit = self.records.limit.get();
@@ -70,23 +70,25 @@ impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
             ))),
             Ok(ops::ControlFlow::Continue(slot)) => {
                 if used == limit {
-                    return Err(super::Insert::Full {
+                    return Err(Insert::Full {
                         stream,
                         value: (),
                         used,
                         limit,
                     });
                 }
-                Ok(ops::ControlFlow::Continue(Vacant::new(
-                    slot,
-                    &mut self.policy,
-                )))
+                Ok(ops::ControlFlow::Continue(slot))
             }
-            Err(error) => Err(super::Insert::from_direct(error, ())),
+            Err(error) => Err(Insert::from_direct(error, ())),
         }
     }
 
-    pub fn try_insert(&mut self, stream: K, value: T, next: Activation<B>) -> InsertResult<K, T> {
+    pub fn try_insert(
+        &mut self,
+        stream: K,
+        value: T,
+        next: Activation<B>,
+    ) -> Result<(), Insert<K, T>> {
         let (vacant, value) = self.records.try_vacant(stream, value)?;
         let entry = vacant.insert(value);
         Occupied::new(entry, &mut self.policy).activate(next);
@@ -96,9 +98,9 @@ impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
     pub fn try_vacant(
         &mut self,
         stream: K,
-    ) -> Result<Vacant<'_, K, T, B, N>, super::Insert<K, ()>> {
+    ) -> Result<Vacancy<'_, K, T, N>, Insert<K, ()>> {
         let (slot, ()) = self.records.try_vacant(stream, ())?;
-        Ok(Vacant::new(slot, &mut self.policy))
+        Ok(slot)
     }
 
     pub fn wake(&mut self, wake: Wake<K>) -> usize {

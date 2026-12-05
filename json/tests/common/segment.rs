@@ -1,9 +1,14 @@
+use o3::{
+    buffer::storage::Shared,
+    mem::slot::{self, Occupied},
+};
 use std::{mem::MaybeUninit, num::NonZero, ptr, task::Poll};
-use o3::mem::slot;
+
+use crate::common::schema::Sequence;
 
 use sark_json::{
-    parsing,
-    segment::{Decode, Document, Field, Materialize, Order, Outcome, Project, Projection, Ready},
+    Raw, parsing,
+    segment::{self, Decode, Document, Field, Order, Outcome, Project, Projection, Ready},
 };
 
 pub struct Compound;
@@ -29,7 +34,7 @@ impl<I: Iterator> Iterator for Short<I> {
 
 impl<I: Iterator> ExactSizeIterator for Short<I> {}
 
-pub struct RawField<const SEGMENTED: bool = false>(pub sark_json::Raw<o3::buffer::storage::Shared>);
+pub struct RawField<const SEGMENTED: bool = false>(pub Raw<Shared>);
 
 impl<const SEGMENTED: bool> Decode for RawField<SEGMENTED> {
     type State<'d> = Ready<'d, Self>;
@@ -89,25 +94,30 @@ impl<const CANCEL: bool> Decode for Projected<CANCEL> {
 }
 
 // SAFETY: project is the sole owning field; Pending restores that exact field.
-unsafe impl<'d, const CANCEL: bool> Materialize<'d, Projected<CANCEL>> for ProjectState<'d, CANCEL> {
+unsafe impl<'d, const CANCEL: bool> segment::raw::Materialize<'d, Projected<CANCEL>>
+    for ProjectState<'d, CANCEL>
+{
     fn step<'a>(
-        mut owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
-    ) -> Outcome<'d, slot::Occupied<'a, Self>, Projected<CANCEL>> {
+        mut owner: Occupied<'a, Self>,
+        budget: NonZero<usize>,
+    ) -> Outcome<'d, Occupied<'a, Self>, Projected<CANCEL>> {
         let state = owner.get_mut();
         if CANCEL && (1..=3).contains(&state.pending) {
             let mut zero = 0;
-            let _ = state.project.release(&mut zero);
+            let _ = segment::raw::Materialize::release(&mut state.project, &mut zero);
             let mut left = budget.get();
-            let _ = state.project.release(&mut left);
+            let _ = segment::raw::Materialize::release(&mut state.project, &mut left);
             state.pending += 1;
             return Outcome::Pending(owner);
         }
         let pending = state.pending;
         let project = unsafe {
-            slot::raw::Vacant::new(&mut *ptr::from_mut(&mut state.project)
-                .cast::<MaybeUninit<Project<'d>>>()).assume_init()
+            slot::raw::Vacant::new(
+                &mut *ptr::from_mut(&mut state.project).cast::<MaybeUninit<Project<'d>>>(),
+            )
+            .assume_init()
         };
-        match Materialize::step(project, budget) {
+        match segment::raw::Materialize::step(project, budget) {
             Outcome::Pending(project) => {
                 drop(project.into_uninit());
                 owner.get_mut().pending = pending + 1;
@@ -125,28 +135,28 @@ unsafe impl<'d, const CANCEL: bool> Materialize<'d, Projected<CANCEL>> for Proje
     }
 
     fn release(&mut self, budget: &mut usize) -> Poll<()> {
-        self.project.release(budget)
+        segment::raw::Materialize::release(&mut self.project, budget)
     }
 }
 
-pub struct CancelSequence;
+pub struct Cancel;
 
-pub struct CancelSequenceState<'d> {
-    state: <super::schema::Sequence as Decode>::State<'d>,
+pub struct CancelState<'d> {
+    state: <Sequence as Decode>::State<'d>,
     released: bool,
 }
 
-impl Decode for CancelSequence {
-    type State<'d> = CancelSequenceState<'d>;
-    const ORDER: Order = <super::schema::Sequence as Decode>::ORDER;
+impl Decode for Cancel {
+    type State<'d> = CancelState<'d>;
+    const ORDER: Order = <Sequence as Decode>::ORDER;
 
     fn fields<'d>() -> &'d [Field<'d>] {
-        <super::schema::Sequence as Decode>::fields()
+        <Sequence as Decode>::fields()
     }
 
     fn start<'d>(doc: Document<'d>, _: ()) -> Self::State<'d> {
-        CancelSequenceState {
-            state: <super::schema::Sequence as Decode>::start(doc, ()),
+        CancelState {
+            state: <Sequence as Decode>::start(doc, ()),
             released: false,
         }
     }
@@ -157,31 +167,35 @@ impl Decode for CancelSequence {
 }
 
 // SAFETY: state is the sole owning field; Pending restores that exact field.
-unsafe impl<'d> Materialize<'d, CancelSequence> for CancelSequenceState<'d> {
+unsafe impl<'d> segment::raw::Materialize<'d, Cancel> for CancelState<'d> {
     fn step<'a>(
-        mut owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
-    ) -> Outcome<'d, slot::Occupied<'a, Self>, CancelSequence> {
+        mut owner: Occupied<'a, Self>,
+        budget: NonZero<usize>,
+    ) -> Outcome<'d, Occupied<'a, Self>, Cancel> {
         let state = owner.get_mut();
         if !state.released {
             let mut zero = 0;
-            let _ = state.state.release(&mut zero);
+            let _ = segment::raw::Materialize::release(&mut state.state, &mut zero);
             let mut left = budget.get();
-            let _ = state.state.release(&mut left);
+            let _ = segment::raw::Materialize::release(&mut state.state, &mut left);
             state.released = true;
             return Outcome::Pending(owner);
         }
         let state = unsafe {
-            slot::raw::Vacant::new(&mut *ptr::from_mut(&mut state.state)
-                .cast::<MaybeUninit<<super::schema::Sequence as Decode>::State<'d>>>()).assume_init()
+            slot::raw::Vacant::new(
+                &mut *ptr::from_mut(&mut state.state)
+                    .cast::<MaybeUninit<<Sequence as Decode>::State<'d>>>(),
+            )
+            .assume_init()
         };
-        match Materialize::step(state, budget) {
+        match segment::raw::Materialize::step(state, budget) {
             Outcome::Pending(state) => {
                 drop(state.into_uninit());
                 Outcome::Pending(owner)
             }
             Outcome::Ready(_) => {
                 drop(owner.into_uninit());
-                Outcome::Ready(CancelSequence)
+                Outcome::Ready(Cancel)
             }
             Outcome::Failed(error) => {
                 drop(owner.into_uninit());
@@ -191,7 +205,7 @@ unsafe impl<'d> Materialize<'d, CancelSequence> for CancelSequenceState<'d> {
     }
 
     fn release(&mut self, budget: &mut usize) -> Poll<()> {
-        self.state.release(budget)
+        segment::raw::Materialize::release(&mut self.state, budget)
     }
 }
 

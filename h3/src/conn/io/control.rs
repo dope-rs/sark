@@ -1,7 +1,7 @@
 use dope_quic::wire::stream::Direction;
-use sark_http::{self, field::metadata::section::rules};
+use sark_http::field::metadata::{block, section::rules};
 
-use crate::{conn, conn::io::write::feedback::FeedbackMut, frame, stream};
+use crate::{conn, conn::io::write::feedback::Feedback, frame, stream};
 
 /// Exclusive capability for mutating one connection's critical H3 streams.
 #[repr(transparent)]
@@ -10,14 +10,12 @@ pub struct Control<
     'd,
     P: rules::Policy = rules::RetainRaw,
     A: rules::Push = rules::RejectPush,
-    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+    H: block::Initial = block::Response,
 > {
     conn: &'a mut conn::Connection<'d, P, A, H>,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>
-    Control<'a, 'd, P, A, H>
-{
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Control<'a, 'd, P, A, H> {
     pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
@@ -40,7 +38,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::bl
         let prefix = {
             let stream = frame::Stream::control(&conn.settings.local_settings)
                 .map_err(conn::Error::Parse)?;
-            crate::frame::Prefix::try_encode(&stream, crate::frame::Wire::encoded_len(&stream))?
+            crate::frame::Prefix::try_encode(&stream, stream.encoded_len())?
         };
         conn.queues.enqueue(target, prefix)?;
         conn.session.control = Some(target);
@@ -77,7 +75,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::bl
             });
         }
         let prefix = frame::STREAM_TYPE_QPACK_DECODER.get() as u8;
-        FeedbackMut::new(&mut conn.qpack.feedback, &mut conn.queues.write_budget)
+        Feedback::new(&mut conn.qpack.feedback, &mut conn.queues.write_budget)
             .try_prepend(prefix)?;
         conn.session.qpack_decoder = Some(target);
         Ok(())

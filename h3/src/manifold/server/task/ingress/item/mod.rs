@@ -34,7 +34,7 @@ use crate::{
         requests,
         server::{
             self,
-            deadline::{Expire, state::State},
+            deadline::{Expire, State},
             failure,
             rotation::{self, Expired, Failure},
             session,
@@ -49,7 +49,6 @@ where
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
     O::Retention: release::Mode,
     L: rotation::Policy<'d>,
-    E: State<'d>,
     B: stream::Recv,
 {
     state: &'a mut server::Session<'d, R, ID, L, E, O::Retention>,
@@ -179,7 +178,7 @@ where
     ) -> ControlFlow<()> {
         if (owner.is_none() || (slot.is_none() && boundary == Boundary::End))
             && (boundary == Boundary::End
-                || !Status::new(self.state.h3.h3()).retains(handle.local()))
+                || !Status::new(self.state.h3.h3()).contains(handle.local()))
         {
             if let Err(fault) = handle.try_release(self.conn) {
                 let error: manifold::Error = fault.into();
@@ -197,7 +196,7 @@ where
         use sark_core::life::exchange::Id;
 
         let stream = handle.id();
-        if Status::new(self.state.h3.h3()).rejected(stream) {
+        if Status::new(self.state.h3.h3()).is_rejected(stream) {
             return;
         }
         let Some(owner) = owner else {
@@ -275,7 +274,7 @@ where
             }
             Stop::Ignored => return,
         }
-        if Status::new(self.state.h3.h3()).data_held(stream)
+        if Status::new(self.state.h3.h3()).is_held(stream)
             && let Err(error) = self.state.h3.ingress().resume(self.conn, stream)
         {
             manifold::close_connection_scoped(self.conn, error.code());
@@ -357,7 +356,7 @@ where
                 return;
             }
         }
-        if Status::new(state.h3.h3()).cancelled(None) {
+        if Status::new(state.h3.h3()).has_cancel(None) {
             self.step(None);
             return;
         }
@@ -385,7 +384,7 @@ where
             ControlFlow::Continue(input) => input,
         };
         if let Some(id) = input
-            && Status::new(state.h3.h3()).data_held(id.stream_id())
+            && Status::new(state.h3.h3()).is_held(id.stream_id())
             && let Err(error) = state.h3.ingress().resume(conn, id.stream_id())
         {
             manifold::close_connection_scoped(conn, error.code());

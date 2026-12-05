@@ -1,4 +1,4 @@
-use std::marker::PhantomData;
+use std::{convert::Infallible, marker::PhantomData};
 
 use o3::{base::Either, buffer::resident::bound};
 
@@ -7,28 +7,47 @@ use crate::{
     payload::{
         fixed::Body,
         response::{
-            self, declared, encoded, headers,
+            self, declared, encoded, exact, headers,
             status::{self, Code},
         },
     },
 };
 
 pub mod chunk;
+mod counter;
+pub(crate) use counter::Counter;
 
 pub enum Sync {}
 pub enum Polled<const KNOWN: bool = false> {}
 #[derive(Debug)]
 pub enum Never {}
 
-pub trait Source<Kind = Polled<true>> {
-    const KNOWN: bool = true;
+#[doc(hidden)]
+pub trait Extent<K>: Counter<K> {
+    type Count: Copy + Default;
+    fn remaining(_: &mut Self::Count) -> Option<&mut u64> {
+        None
+    }
+}
+impl<S> Extent<Sync> for S {
+    type Count = ();
+}
+impl<S> Extent<Polled> for S {
+    type Count = ();
+}
+impl<S> Extent<Polled<true>> for S {
+    type Count = u64;
 
+    fn remaining(count: &mut u64) -> Option<&mut u64> {
+        Some(count)
+    }
+}
+
+pub trait Source<Kind = Polled<true>>: Extent<Kind> {
     fn length(&self) -> u64;
 }
 
 impl<S> Source<Polled> for S {
-    const KNOWN: bool = false;
-
     fn length(&self) -> u64 {
         0
     }
@@ -88,13 +107,17 @@ pub trait Transaction<'req, 'd, S, Ranges: Copy + 'd = (), Kind = Sync>: Sized {
         S: Source<Kind>;
 }
 
-pub trait Response<'req, 'd, D = (), Ranges: Copy + 'd = ()>: Sized {
+pub trait Emit<'req, 'd, D = (), Ranges: Copy + 'd = ()>: Sized {
     type Kind;
-    type Stream;
+    type Stream: Extent<Self::Kind>;
     type Bound: bound::Bound + 'd;
 
     const BODY: payload::Kind;
     const DECLARED: Option<declared::Head<Self>> = None;
+
+    fn into_exact(self) -> Result<impl exact::Reply, Self> {
+        Err::<(Code, (), Infallible), _>(self)
+    }
 
     fn consume<W: Transaction<'req, 'd, Self::Stream, Ranges, Self::Kind>>(
         self,
@@ -106,12 +129,8 @@ pub trait Success: headers::Fields {
     const STATUS: Code;
 }
 
-impl<S: Success> status::Constant for S {
-    const CODE: Code = S::STATUS;
-}
-
 impl<'req, 'd, Ranges: Copy + 'd, D: Success, B: response::Body<'d, Ranges>>
-    Response<'req, 'd, D, Ranges> for B
+    Emit<'req, 'd, D, Ranges> for B
 {
     type Kind = Sync;
     type Stream = Never;
@@ -124,7 +143,7 @@ impl<'req, 'd, Ranges: Copy + 'd, D: Success, B: response::Body<'d, Ranges>>
     }
 }
 
-impl<'req, 'd, Ranges: Copy + 'd, D: Success> Response<'req, 'd, D, Ranges> for () {
+impl<'req, 'd, Ranges: Copy + 'd, D: Success> Emit<'req, 'd, D, Ranges> for () {
     type Kind = Sync;
     type Stream = Never;
     type Bound = bound::AtMost<0>;
@@ -136,10 +155,10 @@ impl<'req, 'd, Ranges: Copy + 'd, D: Success> Response<'req, 'd, D, Ranges> for 
     }
 }
 
-impl<'req, 'd, Ranges: Copy + 'd, D, L, R> Response<'req, 'd, D, Ranges> for Either<L, R>
+impl<'req, 'd, Ranges: Copy + 'd, D, L, R> Emit<'req, 'd, D, Ranges> for Either<L, R>
 where
-    L: Response<'req, 'd, D, Ranges, Kind = Sync, Stream = Never>,
-    R: Response<'req, 'd, D, Ranges, Kind = Sync, Stream = Never>,
+    L: Emit<'req, 'd, D, Ranges, Kind = Sync, Stream = Never>,
+    R: Emit<'req, 'd, D, Ranges, Kind = Sync, Stream = Never>,
 {
     type Kind = Sync;
     type Stream = Never;
@@ -149,16 +168,16 @@ where
 
     fn consume<W: Transaction<'req, 'd, Never, Ranges>>(self, writer: W) -> W::Done {
         match self {
-            Self::Left(value) => <L as Response<'req, 'd, D, Ranges>>::consume(value, writer),
-            Self::Right(value) => <R as Response<'req, 'd, D, Ranges>>::consume(value, writer),
+            Self::Left(value) => <L as Emit<'req, 'd, D, Ranges>>::consume(value, writer),
+            Self::Right(value) => <R as Emit<'req, 'd, D, Ranges>>::consume(value, writer),
         }
     }
 }
 
-impl<'req, 'd, Ranges: Copy + 'd, D, T, E> Response<'req, 'd, D, Ranges> for Result<T, E>
+impl<'req, 'd, Ranges: Copy + 'd, D, T, E> Emit<'req, 'd, D, Ranges> for Result<T, E>
 where
-    T: Response<'req, 'd, D, Ranges, Kind = Sync, Stream = Never>,
-    E: Response<'req, 'd, (), Ranges, Kind = Sync, Stream = Never>,
+    T: Emit<'req, 'd, D, Ranges, Kind = Sync, Stream = Never>,
+    E: Emit<'req, 'd, (), Ranges, Kind = Sync, Stream = Never>,
 {
     type Kind = Sync;
     type Stream = Never;
@@ -166,10 +185,17 @@ where
 
     const BODY: payload::Kind = payload::Kind::Inline;
 
+    fn into_exact(self) -> Result<impl exact::Reply, Self> {
+        match self {
+            Ok(value) => <T as Emit<'req, 'd, D, Ranges>>::into_exact(value).map_err(Ok),
+            Err(error) => Err(Err(error)),
+        }
+    }
+
     fn consume<W: Transaction<'req, 'd, Never, Ranges>>(self, writer: W) -> W::Done {
         match self {
-            Ok(value) => <T as Response<'req, 'd, D, Ranges>>::consume(value, writer),
-            Err(error) => <E as Response<'req, 'd, (), Ranges>>::consume(error, writer),
+            Ok(value) => <T as Emit<'req, 'd, D, Ranges>>::consume(value, writer),
+            Err(error) => <E as Emit<'req, 'd, (), Ranges>>::consume(error, writer),
         }
     }
 }
@@ -229,7 +255,7 @@ impl<
     S: Source<Polled<KNOWN>>,
     H: field::Source<headers::Application>,
     const KNOWN: bool,
-> Response<'req, 'd, D, Ranges> for Stream<S, H, KNOWN>
+> Emit<'req, 'd, D, Ranges> for Stream<S, H, KNOWN>
 {
     type Kind = Polled<KNOWN>;
     type Stream = S;
@@ -242,7 +268,7 @@ impl<
     }
 }
 
-impl<'req, 'd, Ranges: Copy + 'd, D> Response<'req, 'd, D, Ranges> for std::convert::Infallible {
+impl<'req, 'd, Ranges: Copy + 'd, D> Emit<'req, 'd, D, Ranges> for Infallible {
     type Kind = Sync;
     type Stream = Never;
     type Bound = bound::AtMost<0>;

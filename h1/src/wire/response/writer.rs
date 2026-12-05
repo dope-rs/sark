@@ -206,13 +206,14 @@ impl<'a> Writer<'a> {
         &mut self,
         response: Context,
         date: Option<&[u8; 29]>,
-        server: Server,
+        policy: crate::route::Policy,
     ) -> Result<(), Error> {
         let field = response.connection_field();
         if !field.is_empty() {
             self.put(field)?;
         }
-        match server {
+        self.put(policy.vary())?;
+        match policy.server {
             Server::Omit => {}
             Server::Include => self.put(consts::SERVER)?,
         }

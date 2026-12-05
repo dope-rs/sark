@@ -108,6 +108,12 @@ pub enum DataBlock {
     Egress,
 }
 
+impl From<outputs::Full> for DataBlock {
+    fn from(_: outputs::Full) -> Self {
+        Self::Egress
+    }
+}
+
 impl schedule::Block for DataBlock {
     fn wait(self) -> schedule::Wait {
         match self {

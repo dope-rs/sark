@@ -11,7 +11,6 @@ use dope_quic::{stream::release, wire::stream};
 use o3::{
     alloc,
     depot::{
-        self,
         arena::{
             hash::{
                 self, errors,
@@ -24,7 +23,6 @@ use o3::{
 };
 use sark_core::{
     body::credit::{self, Discard},
-    decode::incoming::Incoming as _,
     life::{self, Event, Outcome},
 };
 use sark_http::payload::response::{Method, dispatch::chunk::Chunk, status::Code};
@@ -125,10 +123,10 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
     }
 
     pub(in crate::manifold) fn phase(&self, owner: requests::Identity, index: u32) -> Phase {
-        self.slots
-            .key_value_at(index as usize)
-            .filter(|(_, slot)| slot.identity == owner)
-            .map_or(Phase::Missing, |(_, slot)| slot.entry.phase())
+        match self.slots.key_value_at(index as usize) {
+            Some((_, slot)) if slot.identity == owner => slot.entry.phase(),
+            _ => Phase::Missing,
+        }
     }
 
     pub(in crate::manifold) fn reserved(&self) -> impl Iterator<Item = requests::Identity> + '_ {
@@ -170,17 +168,12 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
         } else {
             self.ready.first()
         }?;
-        let live = unsafe {
-            depot::raw::Proof::new((
-                (&mut self.slots, (&mut self.ready, &mut self.blocked)),
-                index,
-            ))
-        };
-        let (entry, (ready, blocked)) = Map::bind(live);
+        // SAFETY: this lane retains its live indexed front in the same request table.
+        let entry = unsafe { hash::raw::Core::bind(&mut self.slots, index) };
         Some(server::raw::Occupied {
             entry,
-            ready,
-            blocked,
+            ready: &mut self.ready,
+            blocked: &mut self.blocked,
         })
     }
 
@@ -230,60 +223,52 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
                 Id::new(handle, id.stream_id())
             };
             let place = ptr::from_mut(&mut slot.get_mut().entry);
-            let release = match unsafe { &mut *place } {
+            match unsafe { &mut *place } {
                 Entry::Stopped => {
                     slot.discard();
                     continue;
                 }
-                Entry::Reserved | Entry::Responding(_) => None,
+                Entry::Reserved | Entry::Responding(_) | Entry::Finishing => {}
                 Entry::Incoming(input) => {
                     let loan = unsafe { ledger.bind_mut(input) };
                     unsafe { server::raw::stop(place) };
-                    <A::Incoming>::release(unsafe { loan.into_slot() })
+                    let release = A::release(unsafe { loan.into_slot() });
+                    if let Discard::Rejected { release, error } =
+                        release.try_discard(ledger, life.body(flow))
+                    {
+                        life.diagnostic(&error);
+                        release.discard(life.body(flow));
+                    }
                 }
                 Entry::Duplex(state) => {
                     drop(unsafe { server::raw::take_slot(place, state) });
-                    None
                 }
                 Entry::Active(task) => {
                     let task = unsafe { ptr::from_mut(task).read() };
                     unsafe { server::raw::stop(place) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                     life.observe(Event::TaskCancelled(flow));
-                    None
                 }
                 Entry::Streaming(task) => {
                     let task = unsafe { ptr::from_mut(task).read() };
                     unsafe { server::raw::stop(place) };
-                    A::cancel(app.as_mut(), task);
-                    None
+                    let _ = A::discard_task(app.as_mut(), task);
                 }
                 Entry::Initial(response, task) => {
                     let task = unsafe { ptr::from_mut(task).read() };
                     let response = unsafe { server::raw::take_slot(place, response) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                     drop(response);
-                    None
                 }
-                Entry::Chunk(chunk, task) => {
+                Entry::Chunk(chunk, task) | Entry::FinalChunk(chunk, task) => {
                     let task = unsafe { ptr::from_mut(task).read() };
                     let chunk = unsafe { server::raw::take_slot(place, chunk) };
-                    A::cancel(app.as_mut(), task);
+                    let _ = A::discard_task(app.as_mut(), task);
                     drop(chunk);
-                    None
                 }
-                Entry::Finishing => None,
                 Entry::Response(response) | Entry::Closing(response) => {
                     drop(unsafe { server::raw::take_slot(place, response) });
-                    None
                 }
-            };
-            if let Some(release) = release
-                && let Discard::Rejected { release, error } =
-                    release.try_discard(ledger, life.body(flow))
-            {
-                life.diagnostic(&error);
-                release.discard(life.body(flow));
             }
             slot.discard();
             flow.retire(life, Outcome::Cancelled);

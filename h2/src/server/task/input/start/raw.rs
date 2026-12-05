@@ -20,7 +20,7 @@ use o3::{depot::array::Index, mem::slot};
 use sark_core::{
     body::{self, admit, credit, flow},
     deadline::timeline::Transition,
-    decode::incoming,
+    decode,
     life,
     manifold::{
         self,
@@ -61,7 +61,7 @@ pub(in crate::server::task) unsafe fn buffered<
     start: admit::Start,
     [open_tag, ready]: [Tag; 2],
     ledger: &mut credit::raw::Ledger<'_, O>,
-    work: Option<app::Work<'turn, 'd>>,
+    permit: Option<app::Permit<'turn, 'd>>,
     limits: &server::Config,
     carrier: &mut Connection<'d, F, E>,
     owner: Owner,
@@ -99,7 +99,7 @@ where
         assert!(
             size_of::<I>()
                 >= size_of::<
-                    incoming::raw::Buffered<
+                    decode::raw::Buffered<
                         Tag,
                         RequestHead<Q>,
                         flow::raw::Receiver<
@@ -117,7 +117,7 @@ where
         assert!(
             align_of::<I>()
                 >= align_of::<
-                    incoming::raw::Buffered<
+                    decode::raw::Buffered<
                         Tag,
                         RequestHead<Q>,
                         flow::raw::Receiver<
@@ -133,28 +133,28 @@ where
                 >()
         );
         assert!(
-            offset_of!(incoming::raw::Buffered<Tag,RequestHead<Q>,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered>,Prefix>,body)
-                == offset_of!(incoming::raw::Buffered<Tag,RequestHead<Q>,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered,C::Parts>,Prefix>,body)
+            offset_of!(decode::raw::Buffered<Tag,RequestHead<Q>,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered>,Prefix>,body)
+                == offset_of!(decode::raw::Buffered<Tag,RequestHead<Q>,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered,C::Parts>,Prefix>,body)
         );
         if TASK {
             assert!(size_of::<Prefix>() == size_of::<response::Head<'d>>());
             assert!(align_of::<Prefix>() == align_of::<response::Head<'d>>());
             assert!(
-                offset_of!(incoming::raw::Buffered<Tag,RequestHead<Q>,flow::raw::Receiver<'d,C,Infallible,Infallible>,Prefix>,prefix)
+                offset_of!(decode::raw::Buffered<Tag,RequestHead<Q>,flow::raw::Receiver<'d,C,Infallible,Infallible>,Prefix>,prefix)
                     == offset_of!(response::raw::HeadLayout<'d, I::HeadTag>, head)
             );
         } else {
             assert!(size_of::<Prefix>() == 0);
         }
     }
-    let target = vacant.as_mut_ptr().cast::<incoming::raw::Buffered<
+    let target = vacant.as_mut_ptr().cast::<decode::raw::Buffered<
         Tag,
         RequestHead<Q>,
         flow::raw::Receiver<'d, C, Infallible, Infallible>,
         Prefix,
     >>();
     let body = match unsafe {
-        incoming::raw::Buffered::<
+        decode::raw::Buffered::<
             Tag,
             RequestHead<Q>,
             flow::raw::Receiver<'d, C, Infallible, Infallible>,
@@ -180,9 +180,8 @@ where
     drop(evidence);
     let room = WRITABLE || carrier.queued() < limits.max_outbound_bytes;
     if room
-        && let Some(work) = work
+        && let Some(_permit) = permit
         && (WRITABLE || carrier.streams().headers().is_ready())
-        && let Some(_permit) = work.permit()
     {
         if let Some(observer) = mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::ResponseReady);
@@ -194,7 +193,7 @@ where
         };
     }
     drop(body.into_uninit());
-    let target = target.cast::<incoming::raw::Buffered<
+    let target = target.cast::<decode::raw::Buffered<
         Tag,
         RequestHead<Q>,
         flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered, C::Parts>,
@@ -243,7 +242,7 @@ pub(in crate::server::task) unsafe fn launch<
 >(
     row: Vacancy<'row, stream::Key, I, 9>,
     mut vacant: credit::raw::Loan<slot::raw::Vacant<'value, I>, O>,
-    fields: Q::Fields,
+    head: RequestHead<Q>,
     id: Id<'d>,
     start: admit::Start,
     [open_tag, done_tag, code_tag]: [Tag; 3],
@@ -270,8 +269,12 @@ where
     F: rules::Policy,
     M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
 {
-    use crate::server::response;
-    let result = {
+    use crate::server::{response, task::input::admit::fields};
+    let result = 'initialize: {
+        let fields = match fields::<Q>(head, id) {
+            Ok(fields) => fields,
+            Err(code) => break 'initialize Err(code),
+        };
         let result = unsafe {
             Product::<'d, Tag, Q, admit::Open>::initialize(
                 &mut vacant,
@@ -301,17 +304,17 @@ where
                     )
                 };
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.status()),
         }
     };
     drop(vacant);
     match result {
         Ok(()) => drop(unsafe { row.assume_init() }),
-        Err(error) => unsafe {
+        Err(code) => unsafe {
             response::raw::Status::<Tag>::install::<I, conn::Id<'d, ID>, _, _, _, 9, true>(
                 row,
                 code_tag,
-                error.status(),
+                code,
                 carrier,
                 limits.max_outbound_bytes,
                 mode,

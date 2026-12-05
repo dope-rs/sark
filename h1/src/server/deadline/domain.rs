@@ -72,9 +72,7 @@ impl<'d, ID: Identity> Bound<'d, ID> {
         change: timeline::Transition,
         now: clock::Moment<'d>,
     ) {
-        let mutation = self
-            .timeline
-            .transition(config, change, now, clock::Moment::clamp_add);
+        let mutation = self.timeline.transition(config, change, now);
         if mutation.is_earliest() {
             self.root = Root::Dirty;
         }
@@ -103,20 +101,10 @@ impl<'d, ID: Identity> Domain<'d, ID> {
         })
     }
 
-    /// Looks up the slot for `conn`. Route indices are bounded by the shared
-    /// index encoding, not by this domain's resident capacity, so a missing
-    /// slot is a connection this domain does not track, never a fault.
-    fn slot_mut<'a>(
-        slots: &'a mut [Option<Bound<'d, ID>>],
-        conn: conn::Id<'d, ID>,
-    ) -> Option<&'a mut Option<Bound<'d, ID>>> {
-        slots.get_mut(conn.index().into_usize())
-    }
-
     /// Binds this slot to `conn`, replacing any timeline left behind by the
     /// session that previously owned the same recycled route index.
     fn bind(&mut self, conn: conn::Id<'d, ID>) {
-        let Some(slot) = Self::slot_mut(&mut self.slots, conn) else {
+        let Some(slot) = self.slots.get_mut(conn.index().into_usize()) else {
             return;
         };
         *slot = Some(Bound::new(conn));
@@ -182,7 +170,7 @@ impl<'d, ID: Identity> Domain<'d, ID> {
         slots: &'a mut [Option<Bound<'d, ID>>],
         conn: conn::Id<'d, ID>,
     ) -> Option<&'a mut Bound<'d, ID>> {
-        match Self::slot_mut(slots, conn)? {
+        match slots.get_mut(conn.index().into_usize())? {
             None => None,
             Some(bound) if bound.belongs(conn) => Some(bound),
             Some(_) => None,
@@ -330,7 +318,7 @@ impl<'d, ID: Identity> Domain<'d, ID> {
     }
 
     pub(super) fn close(&mut self, conn: conn::Id<'d, ID>) {
-        let Some(slot) = Self::slot_mut(&mut self.slots, conn) else {
+        let Some(slot) = self.slots.get_mut(conn.index().into_usize()) else {
             return;
         };
         if matches!(slot, Some(bound) if bound.belongs(conn)) {

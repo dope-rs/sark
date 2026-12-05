@@ -3,8 +3,8 @@ use crate::{
     payload::compress::dynamic::insert::stages,
 };
 
-use super::{
-    self as decode,
+use crate::field::metadata::hpack::decode::{
+    self, Admission,
     decoder::{Core, complete, literal, payload, repr},
     limit::{self, Integer, LengthState, Literal, Named, Number, StringState},
     mode, strings,
@@ -17,9 +17,12 @@ pub(super) struct Phase<M: mode::Kind> {
 
 impl<M: mode::Kind> Phase<M> {
     pub(super) fn new(decoder: decode::Decoder) -> Self {
-        let decode::Decoder { dyn_table, core } = decoder;
+        let decode::Decoder {
+            dyn_table: table,
+            core,
+        } = decoder;
         Self {
-            state: State::Representation(dyn_table),
+            state: State::Representation(table),
             core,
         }
     }
@@ -28,7 +31,7 @@ impl<M: mode::Kind> Phase<M> {
         mut self,
         budget: &mut limit::Budget,
         parts: impl IntoIterator<Item = &'a [u8]>,
-        sink: &mut M::Sink,
+        sink: &mut M,
     ) -> Result<Self, M::Error> {
         for input in parts {
             self.state = self
@@ -38,10 +41,10 @@ impl<M: mode::Kind> Phase<M> {
         Ok(self)
     }
 
-    pub(super) fn finish(self, sink: &mut M::Sink) -> Result<decode::Decoder, decode::Error> {
+    pub(super) fn finish(self, sink: &mut M) -> Result<decode::Decoder, decode::Error> {
         match self.state {
-            State::Representation(dyn_table) => decode::Decoder {
-                dyn_table,
+            State::Representation(table) => decode::Decoder {
+                dyn_table: table,
                 core: self.core,
             }
             .finish(),
@@ -56,22 +59,22 @@ impl<M: mode::Kind> Phase<M> {
 pub(super) enum State<M: mode::Kind> {
     Representation(stages::Ready),
     Integer(stages::Ready, Number, Integer),
-    ReadyNamePrefix(stages::Ready, Literal<M>),
-    StagedNamePrefix(stages::Name, Literal<M>),
+    ReadyNamePrefix(stages::Ready, Literal),
+    StagedNamePrefix(stages::Name, Literal),
     ReadyValuePrefix(stages::Ready, Named<M>),
     StagedValuePrefix(stages::Value, Named<M>),
-    ReadyNameLength(stages::Ready, Literal<M>, LengthState),
-    StagedNameLength(stages::Name, Literal<M>, LengthState),
+    ReadyNameLength(stages::Ready, Literal, LengthState),
+    StagedNameLength(stages::Name, Literal, LengthState),
     ReadyValueLength(stages::Ready, Named<M>, LengthState),
     StagedValueLength(stages::Value, Named<M>, LengthState),
-    ReadyNameString(stages::Ready, Literal<M>, StringState),
-    StagedNameString(stages::Name, Literal<M>, StringState),
+    ReadyNameString(stages::Ready, Literal, StringState),
+    StagedNameString(stages::Name, Literal, StringState),
     ReadyValueString(stages::Ready, Named<M>, StringState),
     StagedValueString(stages::Value, Named<M>, StringState),
 }
 
 impl<M: mode::Kind> State<M> {
-    fn recycle(self, sink: &mut M::Sink) {
+    fn recycle(self, sink: &mut M) {
         match self {
             Self::ReadyValuePrefix(table, context)
             | Self::ReadyValueLength(table, context, _)
@@ -101,7 +104,7 @@ impl<M: mode::Kind> State<M> {
         core: &mut Core,
         budget: &mut limit::Budget,
         mut input: &[u8],
-        sink: &mut M::Sink,
+        sink: &mut M,
     ) -> Result<Self, M::Error> {
         let mut phase = self;
         while let Some((&first, rest)) = input.split_first() {
@@ -110,22 +113,15 @@ impl<M: mode::Kind> State<M> {
                     match complete::run::<M, A>(core, decoder, &mut input, budget, sink) {
                         complete::Outcome::Complete(decoder) => State::Representation(decoder),
                         complete::Outcome::Failed(cause) => return Err(cause),
-                        complete::Outcome::NeedMore(first, decoder) => {
-                            let (mask, target) = if first & 0x80 != 0 {
-                                (0x7f, limit::Integer::Indexed)
-                            } else if first & 0xC0 == 0x40 {
-                                (0x3f, limit::Integer::LiteralName(mode::Index::Indexed))
-                            } else if first & 0xE0 == 0x20 {
-                                (0x1f, limit::Integer::DynamicSize)
-                            } else {
-                                let kind = if first & 0x10 != 0 {
-                                    mode::Index::Never
-                                } else {
-                                    mode::Index::Plain
-                                };
-                                (0x0f, limit::Integer::LiteralName(kind))
-                            };
-                            repr::start::<M, A>(core, decoder, budget, first, mask, target, sink)?
+                        complete::Outcome::Integer(table, number, target) => {
+                            if !matches!(target, Integer::DynamicSize) {
+                                core.field(budget)?;
+                            }
+                            State::Integer(table, number, target)
+                        }
+                        complete::Outcome::Literal(table, index, name) => {
+                            core.field(budget)?;
+                            literal::start::<M>(core, table, budget, name, index, sink)?
                         }
                     }
                 }
@@ -219,7 +215,7 @@ impl<M: mode::Kind> State<M> {
                     let amount = input.len().min(string.string.remaining());
                     let bytes = &input[..amount];
                     input = &input[amount..];
-                    core.feed_name(&mut string, &context, bytes)?;
+                    payload::name::<M>(&mut core.name_scratch, &mut string, &context, bytes)?;
                     Self::ready_name(core, decoder, context, string, sink)?
                 }
                 State::StagedNameString(mut decoder, context, mut string) => {
@@ -231,14 +227,14 @@ impl<M: mode::Kind> State<M> {
                             Self::staged_name(decoder, context, string, sink)?
                         }
                         payload::Outcome::Overflow => {
-                            let retain = match context.route() {
-                                mode::NameRoute::Retain => {
-                                    match context.retention().admit(string.string.decoded_len()) {
-                                        limit::Admission::Admitted => strings::Retention::Retained,
-                                        limit::Admission::Exceeded => strings::Retention::Counted,
+                            let retain = match M::NAMES {
+                                strings::Retention::Retained => {
+                                    match context.limit.admit(string.string.decoded_len()) {
+                                        Admission::Admitted => strings::Retention::Retained,
+                                        Admission::Exceeded => strings::Retention::Counted,
                                     }
                                 }
-                                mode::NameRoute::Count => strings::Retention::Counted,
+                                strings::Retention::Counted => strings::Retention::Counted,
                             };
                             core.name_scratch.clear();
                             if matches!(retain, strings::Retention::Retained) {
@@ -249,7 +245,12 @@ impl<M: mode::Kind> State<M> {
                             }
                             let decoder = decoder.discard();
                             string.retention = retain;
-                            core.feed_name(&mut string, &context, bytes)?;
+                            payload::name::<M>(
+                                &mut core.name_scratch,
+                                &mut string,
+                                &context,
+                                bytes,
+                            )?;
                             Self::ready_name(core, decoder, context, string, sink)?
                         }
                     }
@@ -258,8 +259,13 @@ impl<M: mode::Kind> State<M> {
                     let amount = input.len().min(string.string.remaining());
                     let bytes = &input[..amount];
                     input = &input[amount..];
-                    if let Err(error) = core.feed_value::<M>(&mut string, &mut context, bytes, sink)
-                    {
+                    if let Err(error) = payload::value::<M>(
+                        &mut core.value_scratch,
+                        &mut string,
+                        &mut context,
+                        bytes,
+                        sink,
+                    ) {
                         return Err(M::failed(decoder, context.mode, sink, error));
                     }
                     Self::ready_value::<A>(core, decoder, context, string, budget, sink)?
@@ -283,8 +289,8 @@ impl<M: mode::Kind> State<M> {
                             let retain = match context.route() {
                                 mode::Route::Retain => {
                                     match limit.admit(string.string.decoded_len()) {
-                                        limit::Admission::Admitted => strings::Retention::Retained,
-                                        limit::Admission::Exceeded => strings::Retention::Counted,
+                                        Admission::Admitted => strings::Retention::Retained,
+                                        Admission::Exceeded => strings::Retention::Counted,
                                     }
                                 }
                                 mode::Route::Count
@@ -306,9 +312,13 @@ impl<M: mode::Kind> State<M> {
                             }
                             let decoder = decoder.discard();
                             string.retention = retain;
-                            if let Err(error) =
-                                core.feed_value::<M>(&mut string, &mut context, bytes, sink)
-                            {
+                            if let Err(error) = payload::value::<M>(
+                                &mut core.value_scratch,
+                                &mut string,
+                                &mut context,
+                                bytes,
+                                sink,
+                            ) {
                                 return Err(M::failed(decoder, context.mode, sink, error));
                             }
                             Self::ready_value::<A>(core, decoder, context, string, budget, sink)?
@@ -323,9 +333,9 @@ impl<M: mode::Kind> State<M> {
     fn ready_name(
         core: &mut Core,
         decoder: stages::Ready,
-        context: limit::Literal<M>,
+        context: limit::Literal,
         string: limit::StringState,
-        sink: &mut M::Sink,
+        sink: &mut M,
     ) -> Result<State<M>, M::Error> {
         match string.string.completion() {
             Completion::Pending => return Ok(State::ReadyNameString(decoder, context, string)),
@@ -343,7 +353,7 @@ impl<M: mode::Kind> State<M> {
         mut context: limit::Named<M>,
         string: limit::StringState,
         budget: &mut limit::Budget,
-        sink: &mut M::Sink,
+        sink: &mut M,
     ) -> Result<State<M>, M::Error> {
         match string.string.completion() {
             Completion::Pending => return Ok(State::ReadyValueString(decoder, context, string)),
@@ -363,9 +373,9 @@ impl<M: mode::Kind> State<M> {
 
     fn staged_name(
         decoder: stages::Name,
-        context: limit::Literal<M>,
+        context: limit::Literal,
         string: limit::StringState,
-        sink: &mut M::Sink,
+        sink: &mut M,
     ) -> Result<State<M>, M::Error> {
         match string.string.completion() {
             Completion::Pending => return Ok(State::StagedNameString(decoder, context, string)),
@@ -381,7 +391,7 @@ impl<M: mode::Kind> State<M> {
         context: limit::Named<M>,
         string: limit::StringState,
         budget: &mut limit::Budget,
-        sink: &mut M::Sink,
+        sink: &mut M,
     ) -> Result<State<M>, M::Error> {
         match string.string.completion() {
             Completion::Pending => return Ok(State::StagedValueString(decoder, context, string)),

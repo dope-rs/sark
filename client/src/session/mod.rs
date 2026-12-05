@@ -31,7 +31,7 @@ use crate::{
     channel,
     config::report,
     dynamic,
-    exchange::{Reuse, net, net::pools::entries},
+    exchange::{Reuse, net, net::pools},
     protocol::{
         self,
         codec::{
@@ -69,7 +69,7 @@ impl<'s, ID: Identity, P, O> Connector<'s, ID, P, O> {
 }
 
 type Current<'s, 'd, ID, P> = Result<
-    entries::Bound<'s, 'd, ID, <P as Kind<'d, ID>>::Tag, <P as Kind<'d, ID>>::State>,
+    pools::Bound<'s, 'd, ID, <P as Kind<'d, ID>>::Tag, <P as Kind<'d, ID>>::Error, <P as Kind<'d, ID>>::Failure>,
     net::Open,
 >;
 
@@ -94,7 +94,6 @@ where
                 .protocol()
                 .transport
                 .pool
-                .directory
                 .try_current(id),
         }
     }
@@ -105,7 +104,7 @@ where
         state: &mut State<'d>,
         id: conn::Id<'d, ID>,
         close: &impl close::Request,
-    ) -> Option<entries::Bound<'s, 'd, ID, P::Tag, P::State>>
+    ) -> Option<pools::Bound<'s, 'd, ID, P::Tag, P::Error, P::Failure>>
     where
         P: Route<'s, 'd, ID>,
     {
@@ -166,14 +165,14 @@ impl<'s, 'd: 's, ID: Identity + 'd, P: Route<'s, 'd, ID>, O> Maintain<'d>
     fn park(self, Park { work, regions }: Park<'_, '_, 'd>) {
         let region = &mut regions.0;
         let net = &self.root.protocol().transport;
-        if let Some(tag) = net.pool.maintain(work, region) {
+        if let Some(tag) = pools::Bound::maintain(&net.pool, work, region) {
             net.waiters.wake(tag);
         }
-        if net.pool.responses.is_exhausted() {
+        if net.pool.responses().is_exhausted() {
             net.waiters.begin_drain();
         }
         net.waiters.drain(work);
-        if net.pool.directory.len() != 0 && net.waiters.has_io() && work.permit().is_some() {
+        if net.pool.len() != 0 && net.waiters.has_io() && work.permit().is_some() {
             net.waiters.wake_io();
         }
         if self.root.can_wake(region) && work.permit().is_some() {
@@ -290,14 +289,14 @@ where
         _: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
         let net = &self.root.protocol().transport;
-        if net.pool.responses.is_exhausted() {
+        if net.pool.responses().is_exhausted() {
             net.waiters.begin_drain();
         }
-        match net.pool.responses.work() {
+        match net.pool.responses().work() {
             reply::Work::Pending => ControlFlow::Break(()),
             reply::Work::Idle
                 if net.waiters.has_drain()
-                    || (net.pool.directory.len() != 0 && net.waiters.has_io())
+                    || (net.pool.len() != 0 && net.waiters.has_io())
                     || self.root.can_wake(region) =>
             {
                 ControlFlow::Break(())
@@ -331,7 +330,7 @@ where
 {
     fn register(&self, entry: &conn::Activation<'_, 'd, ID, R>) -> app::Admission {
         let protocol = self.root.protocol();
-        match protocol.transport.try_activate(&protocol.io, entry) {
+        match pools::Connection::try_activate(&protocol.transport.pool, &protocol.io, entry) {
             Ok(()) => app::Admission::Attached,
             Err(error) => self.root.reject(entry.completion(), error),
         }
@@ -365,7 +364,7 @@ impl<'s, 'w: 's, 'd: 's + 'w, ID, W, F, O> app::Failed<'w, 'd, W, ID>
 where
     ID: Identity + 'd,
     W: wire::Spec + 'd,
-    F: 'w + report::Policy<terminal::Error<'w, W>>,
+    F: 'w + report::raw::Policy<terminal::Error<'w, W>>,
 {
     fn failed(
         &mut self,
@@ -382,7 +381,7 @@ impl<'s, 'w: 's, 'd: 's + 'w, ID, W, F, O> app::Exhausted<'w, 'd, W, ID>
 where
     ID: Identity + 'd,
     W: wire::Spec + 'd,
-    F: 'w + report::Policy<terminal::Error<'w, W>>,
+    F: 'w + report::raw::Policy<terminal::Error<'w, W>>,
 {
     fn exhaust(
         &mut self,

@@ -118,6 +118,26 @@ pub struct Scenario<'a> {
     pub linked: usize,
 }
 
+pub(crate) fn qpack<'a>(
+    scenario: Scenario<'a>,
+    egress: options::Egress,
+    context: &str,
+    policy: impl for<'d> deadline::Policy<'d>,
+) -> result::Result<(Proof<'a>, Vec<String>), String> {
+    let errors = Cell::new(Vec::new());
+    let proof = scenario.try_run_with(
+        Network::plain,
+        options::Config { egress, ..Default::default() },
+        NonZero::new(700),
+        Disabled,
+        policy,
+        |cause| errors.push(format!("{cause:?}")),
+        Probe::qpack,
+        |outcome| outcome.map_err(|cause| format!("{context}: {cause:?}")),
+    )?;
+    Ok((proof, errors.take()))
+}
+
 impl<'a> Scenario<'a> {
     pub fn run(self) -> result::Result<Proof<'a>, String> {
         self.policies(Disabled, deadline::Disabled)
@@ -242,7 +262,7 @@ impl<'a> Scenario<'a> {
         use sark_core::deadline::{Phase, config::Config};
         let head = action != Some(CancelAction::StopSending);
         let mut blocker = Spec::new(b"/async/stream/two_park", b"");
-        blocker.read_response = false;
+        blocker.read_after_polls = None;
         let pending = Spec::new(
             if fixed {
                 b"/async/qpack/fixed"
@@ -286,25 +306,16 @@ impl<'a> Scenario<'a> {
             action,
             readiness: Readiness::TaskPollReady(usize::from(!head)),
         });
-        let errors = Cell::new(Vec::new());
-        let proof = scenario.try_run_with(
-            Network::plain,
-            options::Config {
-                egress: options::Egress {
-                    write_capacity: slots,
-                    wire_bytes: wire,
-                    resident_bytes: resident,
-                },
-                ..Default::default()
+        qpack(
+            scenario,
+            options::Egress {
+                write_capacity: slots,
+                wire_bytes: wire,
+                resident_bytes: resident,
             },
-            NonZero::new(700),
-            Disabled,
+            "pending response head",
             timers,
-            |cause| errors.push(format!("{cause:?}")),
-            Probe::qpack,
-            |outcome| outcome.map_err(|cause| format!("pending response head: {cause:?}")),
-        );
-        Ok((proof?, errors.take()))
+        )
     }
 
     pub fn quiet(

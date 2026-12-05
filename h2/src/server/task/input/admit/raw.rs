@@ -1,9 +1,9 @@
 use crate::{
-    conn::{DataBlock, Error},
+    conn::Error,
     frame::numbers::ErrorCode,
     server::{
-        self, payload, response,
-        task::{self, Connection, identify, timers::Transitions},
+        RequestHead, payload,
+        task::{self, Connection, identify, input::reject, timers::Transitions},
     },
     stream,
 };
@@ -14,14 +14,14 @@ use o3::{
 };
 use sark_core::{
     body::{self, admit, credit, flow},
-    life,
+    life, route,
     manifold::{
-        schedule::{Insert, Runtime},
+        schedule::Insert,
         task::Storage,
     },
 };
 use sark_http::{field::metadata::section::rules, request::Id};
-use std::{convert::Infallible, mem, ops::ControlFlow, task::Poll};
+use std::{convert::Infallible, mem, task::Poll};
 
 pub(in crate::server) unsafe fn opened<
     'row,
@@ -82,29 +82,27 @@ pub(in crate::server) unsafe fn opened<
     }
 }
 
-pub(in crate::server::task) unsafe fn rejected<'d, I, C, Tag, O, ID, F, M, H>(
+pub(in crate::server::task) fn rejected<'d, Q, C, O, ID, M>(
     failure: Insert<stream::Key, ()>,
-    fields: H,
+    head: RequestHead<Q>,
     id: Id<'d>,
     start: admit::Start,
-    requests: &mut Runtime<stream::Key, I, DataBlock, 9>,
-    carrier: &mut Connection<'d, F>,
     ledger: &mut credit::raw::Ledger<'_, O>,
     owner: conn::Id<'d, ID>,
     key: stream::Key,
-    status: Tag,
-    limits: &server::Config,
     mode: &mut M,
-) -> Result<ControlFlow<ErrorCode>, Error>
+) -> Result<ErrorCode, Error>
 where
-    I: task::raw::Incoming<'d>,
+    Q: route::Own<'d, Infallible, Infallible, Codec = C>,
     C: flow::raw::Codec<'d>,
-    Tag: Copy,
     O: credit::Origin,
     ID: Identity + 'd,
-    F: rules::Policy,
     M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
 {
+    let fields = match super::fields::<Q>(head, id) {
+        Ok(fields) => fields,
+        Err(_) => return Ok(reject::raw::rejected(failure)),
+    };
     let released = 'initialized: {
         let error = match start {
             admit::Start::Open(track) => {
@@ -144,24 +142,9 @@ where
                 }
             }
         };
-        let code = C::reject_init(&error).status();
+        let _ = C::reject_init(&error);
         drop(fields);
-        return Ok(
-            match unsafe {
-                response::raw::Status::<Tag>::queue::<_, conn::Id<'d, ID>, _, _, _, 9, true>(
-                    requests,
-                    carrier,
-                    key,
-                    limits.max_outbound_bytes,
-                    code,
-                    status,
-                    mode,
-                )
-            } {
-                Ok(()) => ControlFlow::Continue(()),
-                Err(code) => ControlFlow::Break(code),
-            },
-        );
+        return Ok(reject::raw::rejected(failure));
     };
     let released = released.try_abandon(ledger, &mut mode.body(identify(owner, key)));
     Err(Error::incoming(failure, released))

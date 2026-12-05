@@ -53,7 +53,7 @@ pub trait Routing<'d>: Decode<'d> + Sized {
             match server.events().poll_token().map_err(Build::Connection)? {
                 Step::Item(Event::Headers { head, .. }) => {
                     let (fields, _, _) = head.into_parts();
-                    return Ok(Some(Block::into_bytes(fields).as_bytes().len()));
+                    return Ok(Some(Block::into_bytes(fields).as_ref().len()));
                 }
                 Step::Item(_) | Step::More => {}
                 Step::Idle => return Ok(None),

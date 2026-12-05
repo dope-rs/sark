@@ -1,9 +1,4 @@
-use std::{
-    mem::{self, MaybeUninit},
-    num::NonZero,
-    ops::ControlFlow,
-    ptr,
-};
+use std::{num::NonZero, ops::ControlFlow};
 
 use dope_quic::{
     stream::{release, send::Buffer},
@@ -29,7 +24,7 @@ use crate::{
         self,
         io::{
             Prepared,
-            prepared::Section,
+            prepared::{Section, sealed},
             write::{self, Entry, budget, plan::Plan},
         },
         output,
@@ -69,19 +64,19 @@ impl<'d> Data<'d> {
         };
         Ok(Self { plan })
     }
+
+    pub(super) fn entry(self, boundary: Boundary) -> Entry<'d> {
+        Entry::planned(budget::WriteClass::Regular, self.plan, boundary)
+    }
 }
 
 /// Ordinary response owners whose initial QPACK references remain unpublished.
 pub struct Pending<'d> {
-    fields: Entry<'d>,
-    trailing: Option<Entry<'d>>,
+    pub(super) fields: Entry<'d>,
+    pub(super) trailing: Option<Entry<'d>>,
 }
 
 impl<'d> Pending<'d> {
-    pub(in crate::conn) const fn new(fields: Entry<'d>, trailing: Option<Entry<'d>>) -> Self {
-        Self { fields, trailing }
-    }
-
     pub(crate) fn discard<P: rules::Policy, A: rules::Push, H: block::Initial>(
         owner: slot::Occupied<'_, Self>,
         reply: Reply<'_, 'd, P, A, H>,
@@ -109,55 +104,14 @@ impl<'d> Pending<'d> {
         if initial.as_ref().is_some_and(|head| !head.is_ready(limit)) {
             return Ok(ControlFlow::Break(owner));
         }
-        let mut backing = owner.into_uninit();
-        let place = backing.get_mut().as_mut_ptr();
-        mem::forget(backing);
-        // SAFETY: the occupied value exclusively owns both initialized fields.
-        let fields = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::addr_of_mut!((*place).fields).cast::<MaybeUninit<Entry<'d>>>(),
-            )
-            .assume_init()
-        };
-        let attempt = match unsafe { &mut *ptr::addr_of_mut!((*place).trailing) } {
-            None => match write::Permit::new(&mut conn.queues, [(target, fields)]) {
-                Ok(permit) => Ok(permit.commit::<M>()),
-                Err(rejected) => {
-                    let ([(_, fields)], error) = rejected.into_parts();
-                    mem::forget(fields.into_uninit());
-                    Err(error)
-                }
-            },
-            Some(trailing) => {
-                let trailing = unsafe {
-                    slot::raw::Vacant::new(
-                        &mut *ptr::from_mut(trailing).cast::<MaybeUninit<Entry<'d>>>(),
-                    )
-                    .assume_init()
-                };
-                match write::Permit::new(&mut conn.queues, [(target, fields), (target, trailing)]) {
-                    Ok(permit) => Ok(permit.commit::<M>()),
-                    Err(rejected) => {
-                        let ([(_, fields), (_, trailing)], error) = rejected.into_parts();
-                        mem::forget(fields.into_uninit());
-                        mem::forget(trailing.into_uninit());
-                        Err(error)
-                    }
-                }
-            }
-        };
-        match attempt {
+        match sealed::enqueue::<M>(owner, &mut conn.queues, target) {
             Ok(retained) => {
                 if let Some(initial) = initial {
-                    initial.publish_initial();
+                    initial.publish();
                 }
                 Ok(ControlFlow::Continue(retained))
             }
-            Err(error) => {
-                // SAFETY: rejected admission returned both unchanged initialized fields.
-                let owner = unsafe {
-                    slot::raw::Vacant::new(&mut *place.cast::<MaybeUninit<Self>>()).assume_init()
-                };
+            Err((owner, error)) => {
                 if conn.queues.is_pressure(&error) {
                     Ok(ControlFlow::Break(owner))
                 } else {
@@ -203,7 +157,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Reply<'a, 'd, 
         self.conn
             .qpack
             .qpack_encoder
-            .discard_initial(target.stream_id().get());
+            .cancel(target.stream_id().get());
     }
 
     pub fn finish(self, target: impl Into<stream::Target>) -> Result<hold::Charge, conn::Error> {
@@ -244,7 +198,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Reply<'a, 'd, 
         let error = if conn.queues.is_pressure(&error) {
             conn.queues
                 .write_budget
-                .check_pending(input.charge(), input.class())
+                .check(input.charge(), input.class())
                 .err()
                 .unwrap_or(error)
         } else {
@@ -270,7 +224,6 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Reply<'a, 'd, P, A, block::Plan> 
             &mut conn.qpack.qpack_encoder,
             conn.settings.peer_settings.as_ref(),
             fields,
-            Boundary::More,
         )?;
         Ok(Prepared::new(
             fields,

@@ -10,7 +10,7 @@ use crate::{
     Reason, metadata,
     protocol::{
         fields,
-        section::{self, seal},
+        section::{self, owner::Valid, seal},
     },
 };
 
@@ -49,7 +49,7 @@ impl field::Source for Fields<'_> {
 #[derive(PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Head {
-    fields: section::Valid,
+    fields: Valid,
 }
 
 impl Head {
@@ -59,7 +59,7 @@ impl Head {
     }
 
     pub(crate) fn from_owner(fields: section::Owner) -> Result<Self, crate::Status> {
-        use section::{Valid, View};
+        use section::View;
 
         let fields = Valid::try_from::<block::Response>(fields, block::Kind::Initial)?;
         if View::<Valid>::new(&fields).code().is_some()
@@ -88,7 +88,7 @@ impl Head {
     }
 
     pub(crate) fn is_grpc(&self) -> bool {
-        section::View::<section::Valid>::new(&self.fields).is_grpc()
+        section::View::<Valid>::new(&self.fields).is_grpc()
     }
 
     pub fn metadata(&self) -> metadata::View<'_> {

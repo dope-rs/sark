@@ -1,15 +1,25 @@
-use std::{borrow::Borrow, num::NonZero};
+use std::{borrow::Borrow, mem, num::NonZero};
+
+use o3::buffer;
 
 use crate::{
-    field::{head::MAX_HEADER_LINE_BYTES, scan},
-    h1::{
-        field::{Limit, Progress, syntax::Error},
-        head::line::{Parts, Request},
+    field::{
+        head::{Error::Routing, Flags, MAX_HEADER_LINE_BYTES, Qualities, headers::Known},
+        scan::{Bytes, Outcome},
     },
+    h1::{
+        field::{End, Limit, Line, Progress, syntax::Error},
+        head::{
+            self, Admission,
+            line::{Parts, Request, Version},
+            request::Fields,
+        },
+    },
+    request::{self, Prefix, span::Span},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Phase {
+enum Phase {
     Name,
     Value { raw: u32 },
     ValueLf { raw: u32 },
@@ -18,15 +28,15 @@ pub(super) enum Phase {
 
 #[derive(Clone, Copy)]
 pub struct Cursor {
-    pub(super) line: u32,
-    pub(super) cursor: u32,
-    pub(super) seen: u32,
-    pub(super) limit: Limit,
-    pub(super) phase: Phase,
+    line: u32,
+    cursor: u32,
+    seen: u32,
+    limit: Limit,
+    phase: Phase,
 }
 
 impl Cursor {
-    pub fn after<S: o3::buffer::raw::Source, P: Borrow<Parts>>(
+    pub fn after<S: buffer::raw::Source, P: Borrow<Parts>>(
         request: &Request<S, P>,
         count: usize,
     ) -> Result<Self, Error> {
@@ -46,7 +56,7 @@ impl Cursor {
             .saturating_add(matches!(self.phase, Phase::ValueLf { .. } | Phase::EndLf) as usize)
     }
 
-    pub(super) fn seed(start: usize, seen: usize, limit: Limit) -> Result<Self, Error> {
+    fn seed(start: usize, seen: usize, limit: Limit) -> Result<Self, Error> {
         let start = Self::try_narrow(start)?;
         let seen = Self::try_narrow(seen)?;
         if seen > limit.count {
@@ -68,7 +78,6 @@ impl Cursor {
         }
     }
 
-    #[inline(always)]
     pub fn read(&mut self, bytes: &[u8]) -> Result<Progress, Error> {
         let base = (self.cursor as usize)
             .checked_add(usize::from(matches!(
@@ -83,8 +92,8 @@ impl Cursor {
             Phase::Name if self.cursor == self.line && byte == b'\r' => {
                 self.ending(bytes.get(1).copied())
             }
-            Phase::Name => match scan::Bytes::new(bytes).name(0) {
-                scan::Outcome::Found((colon, b':')) => {
+            Phase::Name => match Bytes::new(bytes).name(0) {
+                Outcome::Found((colon, b':')) => {
                     let at = base.checked_add(colon).ok_or(Error::TooLarge)?;
                     if at == self.line as usize {
                         return Err(Error::Name {
@@ -95,12 +104,13 @@ impl Cursor {
                     let raw = Self::try_narrow(at.checked_add(1).ok_or(Error::TooLarge)?)?;
                     self.value(bytes, base, colon + 1, raw)
                 }
-                scan::Outcome::Found((offset, actual))
-                | scan::Outcome::Invalid { offset, actual } => Err(Error::Name {
-                    offset: base.checked_add(offset).ok_or(Error::TooLarge)?,
-                    actual,
-                }),
-                scan::Outcome::Partial => self.partial(
+                Outcome::Found((offset, actual)) | Outcome::Invalid { offset, actual } => {
+                    Err(Error::Name {
+                        offset: base.checked_add(offset).ok_or(Error::TooLarge)?,
+                        actual,
+                    })
+                }
+                Outcome::Partial => self.partial(
                     base.checked_add(bytes.len()).ok_or(Error::TooLarge)?,
                     Phase::Name,
                 ),
@@ -122,20 +132,20 @@ impl Cursor {
         pos: usize,
         raw: u32,
     ) -> Result<Progress, Error> {
-        match scan::Bytes::new(bytes).value(pos) {
-            scan::Outcome::Found(end) => self.admit(
+        match Bytes::new(bytes).value(pos) {
+            Outcome::Found(end) => self.admit(
                 raw,
                 Self::try_narrow(base.checked_add(end).ok_or(Error::TooLarge)?)?,
             ),
-            scan::Outcome::Invalid { offset, actual } => Err(Error::Value {
+            Outcome::Invalid { offset, actual } => Err(Error::Value {
                 offset: base.checked_add(offset).ok_or(Error::TooLarge)?,
                 actual,
             }),
-            scan::Outcome::Partial if bytes.last() == Some(&b'\r') => self.partial(
+            Outcome::Partial if bytes.last() == Some(&b'\r') => self.partial(
                 base.checked_add(bytes.len() - 1).ok_or(Error::TooLarge)?,
                 Phase::ValueLf { raw },
             ),
-            scan::Outcome::Partial => self.partial(
+            Outcome::Partial => self.partial(
                 base.checked_add(bytes.len()).ok_or(Error::TooLarge)?,
                 Phase::Value { raw },
             ),
@@ -187,50 +197,282 @@ impl Cursor {
         Ok(Progress::More)
     }
 
-    pub(super) fn try_narrow(value: usize) -> Result<u32, Error> {
-        u32::try_from(value).map_err(|_| Error::TooLarge)
+    fn try_narrow(value: usize) -> Result<u32, Error> {
+        u32::try_from(value).or(Err(Error::TooLarge))
+    }
+
+    pub fn scan<R: request::Fields, A: Admission, const NEGOTIATE: bool>(
+        &mut self,
+        raw: &mut R::RawHeaders,
+        permit: &mut A,
+        fields: &mut Fields,
+        flags: &mut Flags,
+        input: &[u8],
+        version: Version,
+    ) -> Result<Option<End>, head::Error<R::Error, A::Error>> {
+        let len = input.len();
+        let maximum = A::MAX_BYTES.min(head::MAX_BYTES);
+        let input = &input[..len.min(maximum)];
+        let mut line = self.line as usize;
+        let mut seen = self.seen as usize;
+        let limit = self.limit.count as usize;
+        loop {
+            let Some(rest) = input.get(line..) else {
+                return self.more(line, seen, line, Phase::Name, len, maximum);
+            };
+            if seen >= limit {
+                let mut tail = Self::seed(line, seen, self.limit).map_err(head::Error::Syntax)?;
+                return match tail.read(rest) {
+                    Ok(Progress::End(end)) => Ok(Some(end)),
+                    Ok(Progress::More) => {
+                        if len > maximum {
+                            return Err(head::Error::Length { len });
+                        }
+                        *self = tail;
+                        Ok(None)
+                    }
+                    Ok(Progress::Field(_)) | Err(Error::TooMany) => Err(head::Error::Fields {
+                        actual: seen.saturating_add(1),
+                        limit,
+                    }),
+                    Err(cause) => Err(head::Error::Syntax(cause)),
+                };
+            }
+            let cap = rest.len().min(MAX_HEADER_LINE_BYTES + 2);
+            let capped = &rest[..cap];
+            let prefix = R::prefix(rest);
+            let (slot, colon, known) = 'name: {
+                let start = match prefix {
+                    Prefix::User(slot, colon) => {
+                        let name = rest.get(..colon).ok_or(head::Error::Point {
+                            base: line,
+                            relative: colon,
+                            available: rest.len(),
+                        })?;
+                        break 'name (Some(slot), colon, Known::from_name(name));
+                    }
+                    Prefix::Miss(start) => {
+                        if let Some((known, colon)) = Known::from_prefix(capped)
+                            && start <= colon
+                        {
+                            break 'name (None, colon, Some(known));
+                        }
+                        start
+                    }
+                    Prefix::Short => 0,
+                };
+                let (colon, terminal) = match Bytes::new(capped).name(start) {
+                    Outcome::Found(found) => found,
+                    Outcome::Invalid { offset, actual } => {
+                        return Err(head::Error::Name {
+                            offset: point(line, offset, capped.len())?,
+                            actual,
+                        });
+                    }
+                    Outcome::Partial => {
+                        return self.incomplete(line, seen, rest, Phase::Name, len, maximum);
+                    }
+                };
+                if terminal == b'\r' {
+                    if colon == 0 && capped.len() == 1 {
+                        return self.more(line, seen, line, Phase::EndLf, len, maximum);
+                    }
+                    if colon == 0 && rest.starts_with(b"\r\n") {
+                        let len = point(line, 2, input.len())?;
+                        let fields = Self::try_narrow(line).map_err(head::Error::Syntax)?;
+                        let wire =
+                            NonZero::new(Self::try_narrow(len).map_err(head::Error::Syntax)?)
+                                .ok_or(head::Error::Length { len })?;
+                        return Ok(Some(End::new(fields, wire)));
+                    }
+                    return Err(head::Error::Ending {
+                        start: line,
+                        available: capped.len(),
+                    });
+                }
+                if colon == 0 {
+                    return Err(head::Error::Name {
+                        offset: line,
+                        actual: terminal,
+                    });
+                }
+                let name = capped.get(..colon).ok_or(head::Error::Point {
+                    base: line,
+                    relative: colon,
+                    available: capped.len(),
+                })?;
+                break 'name match prefix {
+                    Prefix::Short => (R::slice(name), colon, Known::from_name(name)),
+                    Prefix::Miss(_) | Prefix::User(_, _) => (None, colon, None),
+                };
+            };
+            let at = colon.checked_add(1).ok_or(head::Error::Offset {
+                base: line,
+                relative: colon,
+                suffix: 1,
+                available: capped.len(),
+            })?;
+            let bytes = capped.get(at..).ok_or(head::Error::Offset {
+                base: line,
+                relative: colon,
+                suffix: 1,
+                available: capped.len(),
+            })?;
+            let mut encoding = None;
+            let known = match known {
+                Some(Known::AcceptEncoding) if slot.is_none() && !R::FULL && !NEGOTIATE => None,
+                known => known,
+            };
+            let bounds = if let Some(known) = known {
+                let bounds =
+                    if slot.is_some() && R::ENCODING && matches!(known, Known::AcceptEncoding) {
+                        match Qualities::scan_line(&mut fields.message, flags, bytes).map_err(
+                            |cause| head::Error::Field {
+                                start: line,
+                                available: capped.len(),
+                                cause,
+                            },
+                        )? {
+                            Some((bounds, admitted)) => {
+                                encoding = Some(admitted);
+                                Some(bounds)
+                            }
+                            None => None,
+                        }
+                    } else {
+                        known
+                            .scan_line(fields, flags, bytes, version)
+                            .map_err(|cause| head::Error::Field {
+                                start: line,
+                                available: capped.len(),
+                                cause,
+                            })?
+                    };
+                bounds.map(|bounds| (at + bounds.tail(), at + bounds.start(), at + bounds.end()))
+            } else {
+                match Bytes::new(capped).value(at) {
+                    Outcome::Found(tail) if tail > MAX_HEADER_LINE_BYTES => {
+                        return Err(head::Error::Limit {
+                            observed: tail,
+                            limit: MAX_HEADER_LINE_BYTES,
+                        });
+                    }
+                    Outcome::Found(tail) => Some((tail, at, tail)),
+                    Outcome::Invalid { offset, actual } => {
+                        return Err(head::Error::Value {
+                            offset: point(line, offset, capped.len())?,
+                            actual,
+                        });
+                    }
+                    Outcome::Partial => None,
+                }
+            };
+            let Some((tail, mut start, mut end)) = bounds else {
+                let raw = Self::try_narrow(point(line, at, capped.len())?)
+                    .map_err(head::Error::Syntax)?;
+                return self.incomplete(line, seen, rest, Phase::Value { raw }, len, maximum);
+            };
+            if slot.is_some() || A::FIELDS {
+                while start < end && matches!(capped.get(start), Some(b' ' | b'\t')) {
+                    start += 1;
+                }
+                while end > start && matches!(capped.get(end - 1), Some(b' ' | b'\t')) {
+                    end -= 1;
+                }
+            }
+            if matches!(known, Some(Known::Host)) || slot.is_some() || A::FIELDS {
+                let span = Span::checked(point(line, start, capped.len())?, end - start)
+                    .map_err(|cause| head::Error::Span(request::Error::Span(cause)))?;
+                if matches!(known, Some(Known::Host)) {
+                    fields.routing =
+                        fields
+                            .routing
+                            .try_host(span)
+                            .map_err(|cause| head::Error::Field {
+                                start: line,
+                                available: capped.len(),
+                                cause: Routing(cause),
+                            })?;
+                }
+                if slot.is_some() || A::FIELDS {
+                    let value = capped.get(start..end).ok_or(head::Error::Point {
+                        base: line,
+                        relative: end,
+                        available: capped.len(),
+                    })?;
+                    if let Some(slot) = slot {
+                        match encoding {
+                            Some(encoding) => R::set_encoding(raw, slot, value, span, encoding),
+                            None => R::set(raw, slot, value, span),
+                        }
+                        .map_err(head::Error::Header)?;
+                    }
+                    if A::FIELDS {
+                        let name = capped.get(..colon).ok_or(head::Error::Point {
+                            base: line,
+                            relative: colon,
+                            available: capped.len(),
+                        })?;
+                        permit
+                            .field(name, value, span)
+                            .map_err(head::Error::Admission)?;
+                    }
+                }
+            }
+            line = point(line, tail + 2, input.len())?;
+            seen += 1;
+        }
+    }
+
+    fn incomplete<E, A>(
+        &mut self,
+        line: usize,
+        seen: usize,
+        rest: &[u8],
+        phase: Phase,
+        len: usize,
+        maximum: usize,
+    ) -> Result<Option<End>, head::Error<E, A>> {
+        let observed = rest.len();
+        let limit = MAX_HEADER_LINE_BYTES;
+        if observed > limit && !(observed == limit + 1 && rest.last() == Some(&b'\r')) {
+            return Err(head::Error::Limit { observed, limit });
+        }
+        let (position, phase) = match phase {
+            Phase::Value { raw } if rest.last() == Some(&b'\r') => {
+                (point(line, observed - 1, len)?, Phase::ValueLf { raw })
+            }
+            phase => (point(line, observed, len)?, phase),
+        };
+        self.more(line, seen, position, phase, len, maximum)
+    }
+
+    fn more<E, A>(
+        &mut self,
+        line: usize,
+        seen: usize,
+        position: usize,
+        phase: Phase,
+        len: usize,
+        maximum: usize,
+    ) -> Result<Option<End>, head::Error<E, A>> {
+        if len > maximum {
+            return Err(head::Error::Length { len });
+        }
+        self.line = Self::try_narrow(line).map_err(head::Error::Syntax)?;
+        self.seen = Self::try_narrow(seen).map_err(head::Error::Syntax)?;
+        self.cursor = Self::try_narrow(position).map_err(head::Error::Syntax)?;
+        self.phase = phase;
+        Ok(None)
     }
 }
 
-const _: () = assert!(core::mem::size_of::<Cursor>() == 28);
-
-pub struct Line {
-    pub(super) start: u32,
-    pub(super) raw: u32,
-    pub(super) end: u32,
+fn point<E, A>(base: usize, relative: usize, len: usize) -> Result<usize, head::Error<E, A>> {
+    base.checked_add(relative).ok_or(head::Error::Point {
+        base,
+        relative,
+        available: len,
+    })
 }
 
-impl Line {
-    pub const fn start(&self) -> usize {
-        self.start as usize
-    }
-
-    pub const fn wire_end(&self) -> usize {
-        self.end as usize + 2
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct End {
-    fields: u32,
-    wire: NonZero<u32>,
-}
-
-impl End {
-    pub(super) const fn new(fields: u32, wire: NonZero<u32>) -> Self {
-        Self { fields, wire }
-    }
-
-    pub const fn fields(self) -> u32 {
-        self.fields
-    }
-
-    pub const fn wire_len(self) -> NonZero<u32> {
-        self.wire
-    }
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<End>() == 8);
-    assert!(core::mem::size_of::<Option<End>>() == 8);
-};
+const _: () = assert!(mem::size_of::<Cursor>() == 28);

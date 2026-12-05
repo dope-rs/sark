@@ -4,7 +4,7 @@ use crate::{
         requests,
         server::{
             self,
-            deadline::state,
+            deadline,
             failure,
             task::ingress::head::{self, InputWork},
         },
@@ -37,7 +37,7 @@ use o3::{
 use sark_core::{
     body::{admit, credit, flow},
     deadline::timeline::Transition,
-    decode::incoming,
+    decode,
     life::{self, Event, exchange},
     manifold::{stream::Boundary, task},
     route::Own,
@@ -96,12 +96,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         use flow::PushError;
         let (bound, mut input) = self.into_parts();
-        let pointer = input.as_mut_ptr().cast::<incoming::raw::Buffered<
+        let pointer = input.as_mut_ptr().cast::<decode::raw::Buffered<
             T,
             H,
             flow::raw::Receiver<'d, C, (), Infallible>,
@@ -115,7 +115,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             let root = native.h3.h3.ingress.segments.get();
             unsafe {
                 flow::raw::Receiver::join(
-                    &mut incoming::raw::Buffered::body(input.reborrow().project(pointer)),
+                    &mut decode::raw::Buffered::body(input.reborrow().project(pointer)),
                     ledger,
                     &mut event,
                     source,
@@ -132,7 +132,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                     Boundary::End => {
                         let mut input = input.into_uninit();
                         if let Err(error) = unsafe {
-                            incoming::raw::Buffered::<
+                            decode::raw::Buffered::<
                                 T,
                                 H,
                                 flow::raw::Receiver<'d, C, (), Infallible>,
@@ -189,7 +189,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         let (bound, mut input) = self.into_parts();
@@ -237,7 +237,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     >(
         self,
         product: NonNull<
-            incoming::raw::Buffered<
+            decode::raw::Buffered<
                 T,
                 R::Fields,
                 flow::raw::Receiver<'d, R::Codec, (), Infallible, admit::Finished>,
@@ -273,7 +273,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             >,
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         use crate::manifold::server::raw::Entry;
@@ -288,7 +288,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         let (bound, mut input) = self.into_parts();
         let mut evidence = native.evidence(&bound);
         let part = match flow::raw::Codec::step_closed(
-            incoming::raw::Buffered::body(unsafe { input.reborrow().project(product) }),
+            decode::raw::Buffered::body(unsafe { input.reborrow().project(product) }),
             ledger,
             &mut evidence,
             budget,
@@ -306,14 +306,14 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             Poll::Ready(Ok(part)) => part,
         };
         let mut vacant = input.into_uninit();
-        let product = vacant.as_mut_ptr().cast::<incoming::raw::Buffered<
+        let product = vacant.as_mut_ptr().cast::<decode::raw::Buffered<
             T,
             R::Fields,
             flow::raw::Receiver<'d, R::Codec, (), Infallible, admit::Finished>,
             Id<'d>,
         >>();
         let id = unsafe { ptr::addr_of!((*product.as_ptr()).prefix).read() };
-        let request = incoming::raw::Buffered::request::<R, O, _>(
+        let request = decode::raw::Buffered::request::<R, O, _>(
             unsafe { vacant.reborrow().project(product).into_slot() },
             part,
             ledger,
@@ -359,7 +359,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                 .life
                 .observe(Event::TaskAdmitted(Id::new(native.handle, id.stream_id())));
             if let Err(error) =
-                D::transition(native.deadline, id, Transition::HandlerStarted, native.now)
+                native.deadline.transition(id, Transition::HandlerStarted, native.now)
             {
                 native.close(error.code());
             }

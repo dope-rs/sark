@@ -96,10 +96,10 @@ struct Server {
     server: listener::Config<KeyTag<HTTP_LISTENER_ID>, Throughput>,
 }
 
-fn serve(
-    (input, limits): (Server, config::Config<impl ready::Policy>),
-    context: process::Context<'_>,
-) -> Result<executor::Requested<process::Shutdown<'_>>, Setup> {
+fn serve<'run>(
+    (input, limits): (Server, config::Config<impl ready::Policy + 'run>),
+    context: process::Context<'run>,
+) -> Result<executor::Requested<process::Shutdown<'run>>, Setup> {
     let Server {
         user,
         secret,
@@ -146,10 +146,10 @@ fn serve(
                 let result = async {
                     let id = text::id(key.as_bytes())?;
                     let name = std::str::from_utf8(request.name.as_slice()).map_err(text::Error::Text)?;
-                    let tx = Builder::new(pg).begin().await?;
+                    let tx = Builder::new(*pg).begin().await?;
                     let changed = async {
-                        User::rename(&tx, id, name).await?;
-                        User::by_id(&tx, id).await
+                        User::rename(tx.query(), id, name).await?;
+                        User::by_id(tx.query(), id).await
                     }.await;
                     let user = match (changed, tx.rollback().await) {
                         (Ok(row), Ok(())) => row,
@@ -233,12 +233,12 @@ fn start() -> Result<(), Error<config::Error, Setup>> {
         input::PickPolicy::RoundRobin => {
             let limits = config::Config::<ready::RoundRobin>::new(caps)?;
             let (layout, server) = prepare(input)?;
-            layout.run([(server, limits)], serve).map_err(Error::Run)
+            layout.run([(server, limits)], |input, ctx| serve(input, ctx)).map_err(Error::Run)
         }
         input::PickPolicy::LeastInflight => {
             let limits = config::Config::<ready::LeastLoad>::new(caps)?;
             let (layout, server) = prepare(input)?;
-            layout.run([(server, limits)], serve).map_err(Error::Run)
+            layout.run([(server, limits)], |input, ctx| serve(input, ctx)).map_err(Error::Run)
         }
     }
 }

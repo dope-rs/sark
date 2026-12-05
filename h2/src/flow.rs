@@ -2,7 +2,11 @@ use std::{num::NonZero, ops::ControlFlow};
 
 use sark_core::manifold::stream::Boundary;
 
-use crate::{conn::DataBlock, frame::numbers, stream};
+use crate::{
+    conn::DataBlock,
+    frame::{self, layout, numbers},
+    stream,
+};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Increase {
@@ -165,12 +169,30 @@ impl<'a> Pair<'a> {
         self.conn.available().min(self.stream.available())
     }
 
-    pub(crate) fn debit_up_to(self, stream: stream::Key, limit: numbers::Length) -> Debit<'a> {
-        Debit {
-            length: limit.take(self.available()),
-            pair: self,
+    pub(crate) fn debit_up_to(
+        self,
+        stream: stream::Key,
+        frame: numbers::Limit,
+        len: usize,
+        room: Option<usize>,
+        max: NonZero<usize>,
+    ) -> ControlFlow<DataBlock, Debit<'a>> {
+        let Some(len) = NonZero::new(len) else {
+            return match room {
+                Some(_) => ControlFlow::Continue(Debit {
+                    pair: self,
+                    stream,
+                    length: numbers::Length::ZERO,
+                }),
+                None => ControlFlow::Break(DataBlock::Egress),
+            };
+        };
+        let debit = self.debit(stream, frame, len, room, max)?;
+        ControlFlow::Continue(Debit {
+            pair: debit.pair,
             stream,
-        }
+            length: debit.length.into(),
+        })
     }
 
     pub(crate) fn debit(
@@ -178,9 +200,12 @@ impl<'a> Pair<'a> {
         stream: stream::Key,
         frame: numbers::Limit,
         len: NonZero<usize>,
-        room: NonZero<usize>,
+        room: Option<usize>,
         max: NonZero<usize>,
     ) -> ControlFlow<DataBlock, Debit<'a, NonZero<usize>>> {
+        let Some(room) = room.and_then(NonZero::new) else {
+            return ControlFlow::Break(DataBlock::Egress);
+        };
         let Some(conn) = NonZero::new(self.conn.available()) else {
             return ControlFlow::Break(DataBlock::ConnectionFlow);
         };
@@ -202,6 +227,18 @@ where
 {
     pub(crate) fn length(&self) -> numbers::Length<T> {
         self.length
+    }
+
+    pub(crate) fn boundary(&self, whole: usize, end: Boundary) -> Boundary {
+        if Into::<numbers::Length>::into(self.length).into_usize() == whole {
+            end
+        } else {
+            Boundary::More
+        }
+    }
+
+    pub(crate) fn header(&self, boundary: Boundary) -> [u8; frame::HEADER_LEN] {
+        layout::Data::wire_header(self.stream.id(), boundary, self.length.into())
     }
 
     pub(crate) fn commit(self) {

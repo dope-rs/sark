@@ -1,4 +1,4 @@
-use crate::{macros::tokens, runtime::paths::Paths};
+use crate::{handler::names, macros::tokens, runtime::paths::Paths};
 
 mod field;
 pub(super) mod mode;
@@ -27,13 +27,16 @@ pub(super) fn build(
     if matches!(mode.purpose, mode::Purpose::Decode) && !st.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
             &st.generics,
-            "generic JSON declarations require `encode` or `try_encode`",
+            "generic JSON items require `encode` or `try_encode`",
         ));
     }
     let mut symbols = crate::types::Generics::new(st.generics.clone());
     symbols.reserve().visit_item_struct(&st);
     let marker = symbols.ident("__sark_json_marker");
     let name = st.ident.clone();
+    let prefix = names::encoded("__SarkJson", &name).to_string();
+    let module = quote::format_ident!("{}", prefix.to_lowercase());
+    let mut imports = crate::types::Imports::new(symbols, prefix);
     let vis = st.vis.clone();
     let fields = match &mut st.fields {
         Fields::Named(named) => {
@@ -152,7 +155,9 @@ pub(super) fn build(
     if !matches!(mode.purpose, mode::Purpose::Decode) {
         st.attrs.retain(|attr| !attr.path().is_ident("json"));
         return scope(
-            &st,
+            module,
+            imports,
+            TokenStream::new(),
             quote::quote! {
                 #st
 
@@ -206,7 +211,15 @@ pub(super) fn build(
                 )))
             })
             .collect::<syn::Result<Vec<_>>>()?;
-        segment::decode(paths, &name, &vis, &plan.fields, order, schema, &marker)?
+        segment::decode(
+            paths,
+            &name,
+            &plan.fields,
+            order,
+            schema,
+            &marker,
+            &mut imports,
+        )?
     };
 
     let decode = quote::quote! {
@@ -323,7 +336,9 @@ pub(super) fn build(
 
     st.attrs.retain(|attr| !attr.path().is_ident("json"));
     scope(
-        &st,
+        module,
+        imports,
+        stream,
         quote::quote! {
             #st
             #request
@@ -337,8 +352,6 @@ pub(super) fn build(
                 #borrow
             }
 
-            #stream
-
             #encoder
             #members
         },
@@ -346,35 +359,32 @@ pub(super) fn build(
 }
 
 fn scope(
-    source: &syn::ItemStruct,
+    module: syn::Ident,
+    mut imports: crate::types::Imports,
+    local: proc_macro2::TokenStream,
     output: proc_macro2::TokenStream,
 ) -> syn::Result<proc_macro2::TokenStream> {
     use quote::ToTokens;
-    use syn::{visit::Visit, visit_mut::VisitMut};
-
-    let mut names = crate::types::Generics::new(source.generics.clone());
-    names.reserve().visit_item_struct(source);
-    let prefix = crate::handler::names::encoded("__SarkJson", &source.ident).to_string();
-    let module = quote::format_ident!("{}", prefix.to_lowercase());
-    let mut imports = crate::types::Imports::new(names, prefix);
-    let mut declarations = proc_macro2::TokenStream::new();
-    let mut implementations = proc_macro2::TokenStream::new();
+    use syn::visit_mut::VisitMut;
+    let mut items = proc_macro2::TokenStream::new();
+    let mut impls = proc_macro2::TokenStream::new();
     for item in syn::parse2::<syn::File>(output)?.items {
         if let syn::Item::Impl(mut item) = item {
             imports.bind(&item.generics);
             imports.visit_item_impl_mut(&mut item);
-            item.to_tokens(&mut implementations);
+            item.to_tokens(&mut impls);
         } else {
-            item.to_tokens(&mut declarations);
+            item.to_tokens(&mut items);
         }
     }
     let (outer, inner) = imports.finish()?;
     Ok(quote::quote! {
-        #declarations
+        #items
         #outer
         mod #module {
             #inner
-            #implementations
+            #local
+            #impls
         }
     })
 }

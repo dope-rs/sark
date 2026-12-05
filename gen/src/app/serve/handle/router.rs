@@ -41,7 +41,7 @@ pub(in crate::app) fn build(
     let schema = spec.route_plan.check_schema(paths, spec);
     let lives = &spec.state_generics.lifetimes;
     let decls = &spec.state_generics.parameters;
-    let values = &spec.state_generics.arguments;
+    let values = spec.state_generics.arguments();
     let clauses = &spec.state_generics.predicates;
     let routes = &spec.route_bounds;
     let bounds = quote! {
@@ -70,7 +70,7 @@ pub(in crate::app) fn build(
         | spec::State::Setup { .. }
         | spec::State::Value(_) => {
             let decl = quote!(<#l_state, #( #lives: #l_state, )* #( #decls, )*>);
-            let args = quote!(<#l_state, #( #lives, )* #( #values, )*>);
+            let args = quote!(<#l_state, #( #lives, )* #values>);
             let router = quote! {
                 #[repr(transparent)]
                 #vis struct #name #decl

@@ -85,11 +85,11 @@ impl Scope {
             }
             spec::State::Bound(_) | spec::State::Empty(_) | spec::State::Value(_) => {}
         }
-        for entry in spec.route_specs.iter_mut() {
+        for (index, entry) in spec.route_specs.iter_mut().enumerate() {
             if let Some(inline) = &mut entry.inline {
                 imports.visit_type_mut(&mut inline.request);
                 imports.visit_expr_closure_mut(&mut inline.closure);
-            } else {
+            } else if !spec.route_plan.is_mount(index) {
                 imports.visit_type_path_mut(&mut entry.route);
             }
             for guard in &mut entry.guards {
@@ -117,7 +117,7 @@ impl Scope {
         }
     }
 
-    pub(super) fn finish(self, tokens: TokenStream) -> TokenStream {
+    pub(super) fn finish(self, tokens: TokenStream, files: TokenStream) -> TokenStream {
         let Self {
             module,
             visibility: vis,
@@ -165,6 +165,7 @@ impl Scope {
             mod #module {
                 #scope
                 #inner
+                #files
                 #( #items )*
             }
         }

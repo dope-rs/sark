@@ -10,8 +10,9 @@ use sark_http::{
     o3::buffer::resident::bound,
     payload::{
         fixed::Body,
-        response::{Fixed, Static, headers::Entry, status::Code},
+        response::{Output, Static, headers::Entry, status::Code},
     },
+    request::Source,
 };
 
 use crate::common::headers::TEXT;
@@ -19,8 +20,8 @@ use crate::common::headers::TEXT;
 pub struct Repeater(pub storage::Shared);
 
 impl Repeater {
-    pub fn try_reply<'a>(&self) -> Result<Fixed<[Entry<'a>; 1], storage::Shared>, rc::Error> {
-        Ok(Fixed::new(Code::OK, [TEXT], self.0.try_clone()?))
+    pub fn try_reply<'a>(&self) -> Result<Output<[Entry<'a>; 1], storage::Shared>, rc::Error> {
+        Ok(Output::new(Code::OK, [TEXT], self.0.try_clone()?))
     }
 }
 
@@ -40,12 +41,15 @@ impl<'d, 'value>
     > for Repeater
 {
     type Response<'req>
-        = Result<Fixed<[Entry<'req>; 1], storage::Shared>, Static<'d, [Entry<'req>; 0]>>
+        = Result<
+        Output<[Entry<'req>; 1], storage::Shared>,
+        Output<[Entry<'req>; 0], Body<'d>, Static>,
+    >
     where
         'd: 'req,
         Self: 'req;
 
-    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+    fn invoke<'req, 'state, O: Source + 'req>(
         _: <Request as Schema>::View<
             'req,
             'd,
@@ -61,7 +65,7 @@ impl<'d, 'value>
         match state.try_reply() {
             Ok(reply) => Ok(reply),
             Err(rc::Error::Exhausted) => {
-                Err(Static::new(Code::SERVICE_UNAVAILABLE, [], Body::new(b"")))
+                Err(Output::new(Code::SERVICE_UNAVAILABLE, [], Body::new(b"")))
             }
         }
     }

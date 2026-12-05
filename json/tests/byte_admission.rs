@@ -1,8 +1,12 @@
 pub mod common;
 
-use std::num::NonZero;
+use std::{num::NonZero, str};
 
-use common::values::{ESCAPED_TEXT, INVALID_PLAIN, INVALID_RAW, INVALID_TEXT, RAW_TEXT};
+use common::{
+    decode::INVALID,
+    nested::Node,
+    values::{ESCAPED_TEXT, INVALID_PLAIN, INVALID_RAW, INVALID_TEXT, RAW_TEXT},
+};
 use dope_test::alloc::Tracker;
 use o3::buffer::write;
 use sark_json::{Plain, PlainError, Raw, Text, writing::Write as _};
@@ -15,7 +19,8 @@ fn text_rejects_with_owner() {
     let owner = INVALID_TEXT.to_vec();
     let ptr = owner.as_ptr();
     let (owner, error) = Text::try_new(owner)
-        .expect_err("invalid UTF-8")
+        .err()
+        .expect("invalid UTF-8")
         .into_parts();
     assert_eq!(error.valid_up_to(), 0);
     assert_eq!((owner.as_ptr(), owner.as_slice()), (ptr, INVALID_TEXT));
@@ -26,7 +31,8 @@ fn plain_rejects_with_owner() {
     let owner = INVALID_PLAIN.to_vec();
     let ptr = owner.as_ptr();
     let (owner, error) = Plain::try_new(owner)
-        .expect_err("escape required")
+        .err()
+        .expect("escape required")
         .into_parts();
     assert_eq!(
         error,
@@ -43,7 +49,8 @@ fn raw_rejects_with_owner() {
     let owner = INVALID_RAW.to_vec();
     let ptr = owner.as_ptr();
     let (owner, error) = Raw::try_new(owner)
-        .expect_err("invalid grammar")
+        .err()
+        .expect("invalid grammar")
         .into_parts();
     assert!(matches!(error, sark_json::Error::Invalid));
     assert_eq!((owner.as_ptr(), owner.as_slice()), (ptr, INVALID_RAW));
@@ -59,27 +66,24 @@ fn raw_from_text() {
         assert_eq!((raw.as_ptr(), raw.as_slice()), original);
     }
 
-    for input in common::decode::INVALID
-        .iter()
-        .copied()
-        .chain(["é".as_bytes(), b"null true"])
-    {
-        let (owner, error) = match std::str::from_utf8(input) {
+    for input in INVALID.iter().copied().chain(["é".as_bytes(), b"null true"]) {
+        let (owner, error) = match str::from_utf8(input) {
             Ok(text) => {
                 let (owner, error) = Raw::try_from(Text::from(text))
-                    .expect_err("invalid grammar")
+                    .err()
+                    .expect("invalid grammar")
                     .into_parts();
                 (owner.into_inner(), error)
             }
-            Err(_) => Raw::try_new(input).expect_err("invalid UTF-8").into_parts(),
+            Err(_) => Raw::try_new(input).err().expect("invalid UTF-8").into_parts(),
         };
         assert!(matches!(error, sark_json::Error::Invalid));
         assert_eq!((owner.as_ptr(), owner), (input.as_ptr(), input));
     }
 
-    let text = Text::from(common::nested::Node::json(NonZero::new(65).expect("depth")));
+    let text = Text::from(Node::json(NonZero::new(65).expect("depth"), ""));
     let original = (text.as_ptr(), text.len());
-    let (text, error) = Raw::try_from(text).expect_err("depth limit").into_parts();
+    let (text, error) = Raw::try_from(text).err().expect("depth limit").into_parts();
     assert!(matches!(error, sark_json::Error::Depth));
     assert_eq!((text.as_ptr(), text.len()), original);
 }

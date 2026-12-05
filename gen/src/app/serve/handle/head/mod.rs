@@ -124,13 +124,7 @@ impl Head {
         let missing = fail(true);
         let store_e = typed(&storage, quote!(Storage));
         let bind_e = typed(&bind, quote!(Bind));
-        let len_e = if native.is_some() {
-            quote!(break #bad_len #http::field::text::IntError::Overflow;)
-        } else {
-            quote!(return ::core::result::Result::Err(#core::decode::HeadError::ContentLength(
-                #http::field::text::IntError::Overflow,
-            ));)
-        };
+        let len_e = typed(&bad_len, quote!(ContentLength));
         let reject = |body: proc_macro2::TokenStream, label: &syn::Lifetime, owned: bool| {
             let Some((_, reject)) = native else {
                 return body;
@@ -176,7 +170,7 @@ impl Head {
             }
         });
         let split = planned.then(|| quote! {
-            let (#head, #select) = #head.split_selection();
+            let (#head, #select) = #head.split();
             let #select = #select.into_inner();
         });
         let arms = entries.iter().enumerate().map(|(index, item)| {
@@ -252,16 +246,12 @@ impl Head {
                     quote!(return ::core::result::Result::Err(#schema_e);)
                 };
                 quote! {
-                    match #input {
-                        ::core::ops::ControlFlow::Break(values) => {
-                            match <#reader as #core::request::raw::Compressed<#request>>::from_query(values) {
-                                ::core::result::Result::Ok(values) => {
-                                    ::core::mem::drop(#head);
-                                    values
-                                }
-                                ::core::result::Result::Err(#error) => { #invalid }
-                            }
+                    match #input.map_break(<#reader as #core::request::raw::Compressed<#request>>::from_query) {
+                        ::core::ops::ControlFlow::Break(::core::result::Result::Ok(values)) => {
+                            ::core::mem::drop(#head);
+                            values
                         }
+                        ::core::ops::ControlFlow::Break(::core::result::Result::Err(#error)) => { #invalid }
                         ::core::ops::ControlFlow::Continue((#path_end, #captures, #path_r)) => #project,
                     }
                 }
@@ -269,11 +259,9 @@ impl Head {
                 project
             };
             let body = quote! {
-                let #length = match #plan.content_length()
-                    .map(<::core::primitive::usize as ::core::convert::TryFrom<::core::primitive::u64>>::try_from).transpose()
-                {
+                let #length = match #plan.try_length() {
                     ::core::result::Result::Ok(#length) => #length,
-                    ::core::result::Result::Err(_) => { #len_e }
+                    ::core::result::Result::Err(#error) => { #len_e }
                 };
                 let #head = #project;
                 #finish
@@ -376,7 +364,7 @@ impl Head {
                     ::core::option::Option::Some(#method) => #method,
                     ::core::option::Option::None => { #missing }
                 };
-                if let ::core::option::Option::Some(matched) = <#policy>::select(#method, #route_t, #protocol) {
+                if let ::core::option::Option::Some(matched) = <#policy>::select::<false>(#method, #route_t, #protocol) {
                     match matched { #(#arms,)* }
                 }
                 #missing

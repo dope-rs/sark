@@ -40,7 +40,7 @@ use sark_h2::{
 };
 use sark_http::payload::{
     fixed::Body,
-    response::{Static, headers::Entry, status::Code},
+    response::{Output, Static, headers::Entry, status::Code},
 };
 use sark_http::request::Source;
 
@@ -69,7 +69,7 @@ impl<'d, 'value>
     > for Retained<'_>
 {
     type Response<'req>
-        = Static<'d, [Entry<'req>; 0]>
+        = Output<[Entry<'req>; 0], Body<'d>, Static>
     where
         'd: 'req,
         Self: 'req;
@@ -95,7 +95,7 @@ impl<'d, 'value>
                 .all(|part| part.as_ref().iter().all(|byte| *byte == b'x'))
         );
         state.0.set(state.0.get() + 1);
-        Static::new(Code::OK, [], Body::new(RESPONSE))
+        Output::new(Code::OK, [], Body::new(RESPONSE))
     }
 }
 

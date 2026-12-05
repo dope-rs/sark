@@ -35,7 +35,7 @@ use sark_h2::server::{
 };
 use sark_http::payload::{
     fixed,
-    response::{Static, headers::Entry, status::Code},
+    response::{Output, Static, headers::Entry, status::Code},
 };
 
 use crate::common::headers::TEXT;
@@ -103,7 +103,7 @@ impl<'d, 'value>
     > for Lexical<'_>
 {
     type Response<'req>
-        = Static<'d, [Entry<'req>; 1]>
+        = Output<[Entry<'req>; 1], fixed::Body<'d>, Static>
     where
         'd: 'req,
         Self: 'req;
@@ -122,7 +122,7 @@ impl<'d, 'value>
         'd: 'req,
     {
         state.0.set(state.0.get() + 1);
-        Static::new(Code::OK, [TEXT], fixed::Body::new(b""))
+        Output::new(Code::OK, [TEXT], fixed::Body::new(b""))
     }
 }
 

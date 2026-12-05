@@ -43,4 +43,5 @@ pub enum Mode {
     Tls,
 }
 
+pub mod files;
 pub mod resource;

@@ -9,7 +9,7 @@ mod limit;
 pub(in crate::h1) mod scan;
 mod size;
 mod syntax;
-pub(in crate::h1) mod trailer;
+pub mod trailer;
 
 pub use axis::Axis;
 pub use error::Error;
@@ -37,7 +37,7 @@ pub enum Fragment<'input, T = num::NonZero<usize>> {
         consumed: num::NonZero<usize>,
         /// The trailer suffix in this input, excluding the terminating empty line.
         /// It can start within a field when earlier input held its prefix.
-        /// Use `codec::decode::trailer` to retain complete admitted field lines.
+        /// Use [`trailer::Pending`] to retain complete admitted field lines.
         bytes: &'input [u8],
     },
 }

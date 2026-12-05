@@ -4,7 +4,7 @@ use dope_test::fibers::Yield;
 use o3::buffer::write::{Sink, consume};
 use sark_http::payload::{
     fixed,
-    response::{Encode, Exact, exact, status::Code},
+    response::{Encode, Encoded, Output, exact, status::Code},
 };
 
 pub const CASES: [(&[u8], &[u8], usize); 2] = [
@@ -37,9 +37,9 @@ impl Encode for Incomplete {
 }
 
 #[sark_fiber::handler]
-pub async fn failed() -> Exact<(), Incomplete> {
+pub(crate) async fn failed() -> Output<(), Incomplete, Encoded<true>> {
     Yield::new().await;
-    Exact::new(Code::OK, (), Incomplete)
+    Output::new(Code::OK, (), Incomplete)
 }
 
 #[sark_fiber::response(raw)]
@@ -49,7 +49,7 @@ pub struct Reply<'d> {
 }
 
 #[sark_fiber::handler]
-pub async fn success() -> Reply<'d> {
+pub(crate) async fn success() -> Reply<'d> {
     Yield::new().await;
     Reply {
         status: Code::OK,
@@ -58,7 +58,7 @@ pub async fn success() -> Reply<'d> {
 }
 
 #[sark_fiber::handler]
-pub fn next(state: &__W<'_>) -> Reply<'d> {
+pub(crate) fn next(state: &__W<'_>) -> Reply<'d> {
     state.0.set(state.0.get() + 1);
     Reply {
         status: Code::OK,
@@ -67,7 +67,7 @@ pub fn next(state: &__W<'_>) -> Reply<'d> {
 }
 
 sark_fiber::define_route! {
-    pub App<'e>: __W<'e> => {
+    pub(crate) App<'e>: __W<'e> => {
         GET "/failed" => async(capacity = 1, body = discarded) failed,
         GET "/success" => async(capacity = 1, body = discarded) success,
         GET "/next" => next,

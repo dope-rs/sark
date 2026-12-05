@@ -1,4 +1,4 @@
-use common::client::Shutdown;
+use common::client::{Shutdown, Sockets};
 use common::client::{
     pool::{BURST, WINDOW},
     runtime::peer,
@@ -312,7 +312,7 @@ fn queued_body_yields() {
                             );
                         })
                     },
-                    &mut (),
+                    &mut Sockets,
                 )
                 .unwrap_or_else(|cause| panic!("{}: {:?}", "fixed shutdown", cause.cause()));
             server

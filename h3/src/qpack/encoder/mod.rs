@@ -111,10 +111,10 @@ impl Encoder {
     /// Applies decoder feedback. Cancellation releases current references;
     /// the caller owns application stream closure.
     pub fn ingest(&mut self, buf: &[u8]) -> Result<usize, stream::Error> {
-        let published = self.state.insert_count();
+        let limit = self.state.insert_count();
         let mut tail = buf;
-        while let Some(instruction) = stream::Instruction::take(&mut tail)? {
-            self.state.apply(instruction, published)?;
+        while let Some(step) = stream::Instruction::take(&mut tail)? {
+            self.state.apply(step, limit)?;
         }
         Ok(buf.len() - tail.len())
     }
@@ -339,9 +339,9 @@ impl<'a> Commit<'a> {
         Ok(())
     }
 
-    fn apply(mut self, published: bool) -> buffer::Cache<'a> {
-        if let Some(tracking) = self.tracking.take() {
-            tracking.apply(published);
+    fn apply(self, publish: bool) -> buffer::Cache<'a> {
+        if let Some(tracking) = self.tracking {
+            tracking.apply(publish);
         }
         if let Some(delta) = self.delta {
             delta.apply();
@@ -362,11 +362,7 @@ impl<'a> Commit<'a> {
 }
 
 impl frame::Wire for Commit<'_> {
-    fn encoded_len(&self) -> usize {
-        self.wire_len()
-    }
-
-    fn encode<W: o3::buffer::write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
+    fn encode<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
         match &self.delta {
             Some(delta) => delta.encode(out),
             None => Ok(()),

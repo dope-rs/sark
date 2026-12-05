@@ -20,18 +20,6 @@ pub enum Error {
     Resize { actual: usize, limit: usize },
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Failure<E> {
-    Decode(Error),
-    Sink(E),
-}
-
-impl<E> From<Error> for Failure<E> {
-    fn from(cause: Error) -> Self {
-        Self::Decode(cause)
-    }
-}
-
 impl Error {
     pub(crate) fn retention(
         cause: decoder::DecodeError<alloc::Error>,

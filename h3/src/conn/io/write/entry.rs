@@ -39,20 +39,15 @@ impl<'d> Entry<'d> {
         }
     }
 
-    pub(in crate::conn) fn frame(
-        class: budget::WriteClass,
-        prefix: frame::Prefix,
-        payload: Vec<u8>,
+    pub(in crate::conn::io) fn fields(
+        content: output::Content<'d>,
+        charge: output::WriteCharge,
         boundary: Boundary,
     ) -> Self {
-        let content = output::Content::Wire {
-            prefix,
-            payload: Some(payload),
-        };
         Self {
-            class,
+            class: budget::WriteClass::Regular,
             boundary,
-            charge: content.charge(),
+            charge,
             content,
         }
     }
@@ -65,16 +60,9 @@ impl<'d> Entry<'d> {
         Self {
             class,
             boundary,
-            charge: plan.charge,
-            content: output::Content::Data {
-                length: plan.length,
-                payload: plan.payload.into_payload(),
-            },
+            charge: plan.charge(),
+            content: plan.into_content(),
         }
-    }
-
-    pub(in crate::conn) fn finish(&mut self) {
-        self.boundary = Boundary::End;
     }
 
     pub(in crate::conn) fn retained(&self) -> hold::Charge {

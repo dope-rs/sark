@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use o3::depot::arena::slab::key;
-use sark_core::manifold::schedule;
+use sark_core::manifold::schedule::{self, drive::Advance};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Blocked {
     Stream,
@@ -74,7 +74,7 @@ impl<'a> Reject<'a> {
         &mut self,
         permit: Permit<'a>,
         slot: schedule::Entry<'_, key::Handle, Box<usize>>,
-        advance: schedule::Advance<'_, key::Handle, Blocked>,
+        advance: Advance<'_, key::Handle, Blocked>,
     ) {
         match advance.class() {
             schedule::WorkClass::Control => {

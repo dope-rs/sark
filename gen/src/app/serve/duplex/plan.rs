@@ -123,8 +123,12 @@ impl<'spec> Plan<'spec> {
             })
     }
 
+    fn has_h1_only(&self) -> bool {
+        self.set.iter().any(|family| !family.1)
+    }
+
     fn ident(&self, mux: bool) -> syn::Ident {
-        let suffix = if mux && self.set.iter().any(|(_, enabled)| !enabled) {
+        let suffix = if mux && self.has_h1_only() {
             "TaskDuplex"
         } else {
             "Duplex"
@@ -132,15 +136,18 @@ impl<'spec> Plan<'spec> {
         quote::format_ident!("__{}{suffix}", self.spec.name)
     }
 
-    fn driver(&self, mux: bool) -> Option<proc_macro2::TokenStream> {
+    fn driver(
+        &self,
+        routes: impl Iterator<Item = &'spec syn::TypePath>,
+    ) -> Option<proc_macro2::TokenStream> {
         if matches!(self.spec.driver, spec::Driver::Absent) {
             return None;
         }
         let mut scope = self.spec.state_generics.clone();
         scope.include([syn::parse_quote!('d)]);
-        let types = self
-            .families(mux)
-            .map(|(_, route)| syn::Type::Path(route.clone()))
+        let types = routes
+            .cloned()
+            .map(syn::Type::Path)
             .chain(iter::once(self.spec.state.ty().clone()))
             .collect::<Vec<_>>();
         let scope = scope.used_by(types.iter(), iter::empty(), true);
@@ -151,11 +158,7 @@ impl<'spec> Plan<'spec> {
             .then(|| quote::quote!('d,))
     }
 
-    pub(in crate::app::serve) fn ty(
-        &self,
-        paths: &Paths,
-        mux: bool,
-    ) -> proc_macro2::TokenStream {
+    pub(in crate::app::serve) fn ty(&self, paths: &Paths, mux: bool) -> proc_macro2::TokenStream {
         let l_env = self.spec.state_generics.lifetime("env");
         use quote::quote;
         let ns_core = &paths.core;
@@ -170,10 +173,10 @@ impl<'spec> Plan<'spec> {
             _ => {}
         }
         let ident = self.ident(mux);
-        let driver = self.driver(mux);
+        let driver = self.driver(self.families(mux).map(|family| family.1));
         let lives = &self.spec.state_generics.lifetimes;
-        let values = &self.spec.state_generics.arguments;
-        quote!(#ident<#l_env, #( #lives, )* #driver #( #values, )*>)
+        let values = self.spec.state_generics.arguments();
+        quote!(#ident<#l_env, #( #lives, )* #driver #values>)
     }
 
     pub(in crate::app::serve) fn constructors(
@@ -214,8 +217,7 @@ impl<'spec> Plan<'spec> {
         paths: &Paths,
         h1: bool,
     ) -> proc_macro2::TokenStream {
-        let direct = (h1 && self.set.iter().any(|(_, enabled)| !enabled))
-            .then(|| self.definition(paths, false));
+        let direct = (h1 && self.has_h1_only()).then(|| self.definition(paths, false));
         let mux = self.definition(paths, true);
         quote::quote!(#direct #mux)
     }
@@ -232,59 +234,36 @@ impl<'spec> Plan<'spec> {
             return proc_macro2::TokenStream::new();
         }
         let ident = self.ident(mux);
-        let driver = self.driver(mux);
+        let (variants, routes): (Vec<_>, Vec<_>) = self
+            .families(mux)
+            .map(|(family, route)| (family.variant(), route))
+            .unzip();
+        let driver = self.driver(routes.iter().copied());
         let state = self.spec.state.ty();
         let lives = &self.spec.state_generics.lifetimes;
         let decls = &self.spec.state_generics.parameters;
-        let values = &self.spec.state_generics.arguments;
+        let values = self.spec.state_generics.arguments();
         let clauses = &self.spec.state_generics.predicates;
         let bounds = quote! { #( #lives: #l_env, )* #( #clauses, )* };
-        let kinds: Vec<_> = self
-            .families(mux)
-            .map(|(family, route)| {
-                let kind = family.variant();
-                quote! {
-                    #kind(
-                        <#route as #ns_core::duplex::Route<#l_env, #state>>::Session,
-                    ),
-                }
-            })
-            .collect();
-        let variants: Vec<_> = self
-            .families(mux)
-            .map(|(family, _)| family.variant())
-            .collect();
-        let routes: Vec<_> = self
-            .families(mux)
-            .map(|(_, route)| quote!(#route: #ns_core::duplex::Route<#l_env, #state>,))
-            .collect();
-        let limits: Vec<_> = self
-            .families(mux)
-            .map(|(_, route)| {
-                quote! {
-                    <#route as #ns_core::duplex::Route<#l_env, #state>>::Session:
-                        #ns_core::duplex::Session<'d>,
-                }
-            })
-            .collect();
+        let route_b = quote!(#(#routes: #ns_core::duplex::Route<#l_env, #state>,)*);
         quote! {
             #[doc(hidden)]
             enum #ident<#l_env, #( #lives, )* #driver #( #decls, )*>
             where
                 #bounds
-                #( #routes )*
+                #route_b
             {
-                #( #kinds )*
+                #( #variants(<#routes as #ns_core::duplex::Route<#l_env, #state>>::Session,), )*
             }
 
             impl<#l_env, #( #lives, )* 'd, #( #decls, )*>
                 #ns_core::duplex::Session<'d>
-                for #ident<#l_env, #( #lives, )* #driver #( #values, )*>
+                for #ident<#l_env, #( #lives, )* #driver #values>
             where
                 #bounds
                 'd: #l_env,
-                #( #routes )*
-                #( #limits )*
+                #route_b
+                #( <#routes as #ns_core::duplex::Route<#l_env, #state>>::Session: #ns_core::duplex::Session<'d>, )*
             {
                 #[inline(always)]
                 fn receive(

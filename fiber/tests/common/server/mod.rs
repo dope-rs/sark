@@ -34,7 +34,7 @@ use sark_core::life::{self, mode};
 use sark_fiber::{Config, Throughput, server::Build};
 use sark_h1::server::{date, listener, run};
 
-use crate::common::route::keep::KeepAliveDispatch;
+use crate::common::{client::Shutdown, route::keep::KeepAliveDispatch};
 
 /// Maximum connection count shared by deterministic server scenarios.
 pub const MAX_CONNECTIONS: usize = 16;
@@ -59,7 +59,7 @@ impl Plan {
         listener: Listener,
         observer: O,
     ) -> Result<
-        (executor::Requested<C::Shutdown>, Reports<1>),
+        (),
         provider::Error<
             (
                 O,
@@ -90,7 +90,7 @@ impl Plan {
             }
         };
         let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let result = provider::Error::completed(exec.run(
+        let _done = provider::Error::completed(exec.run(
             (),
             (observer, plan, clock),
             |(observer, plan, clock), _, session| {
@@ -131,8 +131,9 @@ impl Plan {
                 watch.finish(outcome).map_err(lending::Error::Run)
             },
             &mut reports,
-        ));
-        Ok((result?, reports))
+        ))?;
+        std::assert_matches!(Shutdown.try_observe(reports), Ok(()), "native reclamation");
+        Ok(())
     }
 
     pub fn isolated() -> Result<

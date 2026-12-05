@@ -21,6 +21,7 @@ pub use sark_http;
 
 mod config;
 pub mod fiber;
+pub mod files;
 pub mod manifold;
 pub mod server;
 

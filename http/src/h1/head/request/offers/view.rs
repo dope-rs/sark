@@ -51,15 +51,15 @@ impl<'a> View<'a> {
 impl<'a> View<'a, ()> {
     pub(in crate::h1::head::request) fn from_meta(meta: &'a pool::Meta<'_>) -> Option<Self> {
         let layout = meta.layout();
-        if !matches!(layout.transition(), switch::Intent::Upgrade) {
+        if !matches!(layout.intent, switch::Intent::Upgrade) {
             return None;
         }
         let data = meta.data();
-        let end = layout.head_end();
+        let end = usize::from(layout.head);
         let source = if end == 0 {
-            Source::Compact(unsafe { data.get_unchecked(layout.target_end()..) })
+            Source::Compact(unsafe { data.get_unchecked(usize::from(layout.end)..) })
         } else {
-            let start = layout.target_end() + 11;
+            let start = usize::from(layout.end) + 11;
             Source::Head(unsafe { data.get_unchecked(start..end - 2) })
         };
         Some(Self { source, bound: () })

@@ -4,7 +4,7 @@ use sark_http::payload::response::status;
 
 use crate::protocol::{
     request::{Head, timeout},
-    section::{Trailers, Valid, seal},
+    section::{Trailers, owner::Valid, seal},
 };
 
 #[repr(transparent)]

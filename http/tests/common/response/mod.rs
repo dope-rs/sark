@@ -21,8 +21,8 @@ use sark_http::{
     payload::{
         fixed,
         response::{
-            self, Body, dispatch, encoded, exact,
-            headers::{Application, Entry, Group, Name},
+            Body, dispatch, encoded, exact,
+            headers::{Application, Entry, Fields, Group, Name},
             status::{Code, Source},
         },
     },
@@ -45,7 +45,7 @@ impl dispatch::Success for Success {
     const STATUS: Code = Code::CREATED;
 }
 
-impl response::headers::Fields for Success {
+impl Fields for Success {
     const FIELDS: Group<'static> = field::literal!(Group::try_new(
         headers::STATIC,
         b"content-type: text/plain\r\nx-static:  yes\r\n",
@@ -102,7 +102,7 @@ impl<S> Capture<S> {
         headers: &H,
     ) -> Result<Self, (Error, Self)> {
         self.status = Some(status);
-        let mut fields = Fields(&mut self.fields);
+        let mut fields = Sink(&mut self.fields);
         if let Err(error) = headers.emit(&mut fields) {
             return Err((error, self));
         }
@@ -122,9 +122,9 @@ impl<S> Capture<S> {
     }
 }
 
-struct Fields<'a>(&'a mut Vec<(Vec<u8>, Vec<u8>)>);
+struct Sink<'a>(&'a mut Vec<(Vec<u8>, Vec<u8>)>);
 
-impl Fields<'_> {
+impl Sink<'_> {
     fn try_field<E: field::Encode>(&mut self, name: &[u8], encoded: E) -> Result<(), Error> {
         let expected = encoded.encoded_len();
         let mut value = Vec::new();
@@ -146,7 +146,7 @@ impl Fields<'_> {
     }
 }
 
-impl<'field> field::Sink<'field, Application> for &mut Fields<'_> {
+impl<'field> field::Sink<'field, Application> for &mut Sink<'_> {
     type Error = Error;
 
     fn entry(self, field: Entry<'field>) -> Result<Self, Self::Error> {
@@ -165,7 +165,7 @@ impl<'field> field::Sink<'field, Application> for &mut Fields<'_> {
     }
 }
 
-impl<'req, 'd, S> dispatch::Transaction<'req, 'd, S> for Capture<S> {
+impl<'req, 'd, S, Kind> dispatch::Transaction<'req, 'd, S, (), Kind> for Capture<S> {
     type Done = Result<Self, (Error, Self)>;
 
     fn fixed<Status: Source, H, B>(

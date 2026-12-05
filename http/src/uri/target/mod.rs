@@ -1,6 +1,6 @@
 //! Lossless absolute-URI and client-target proofs.
 
-use std::{mem, num, str};
+use std::{fmt, num, str};
 
 use o3::alloc::{self, StrExt as _, array};
 
@@ -209,8 +209,8 @@ impl Target {
             }
             len
         };
-        let mut digits = [mem::MaybeUninit::uninit(); 20];
-        let port = port.map(|port| raw::decimal(port, &mut digits));
+        let mut digits = fmt::NumBuffer::new();
+        let port = port.map(|port| port.get().format_into(&mut digits));
         let end = authority_len + port.map_or(0, |port| port.len() + 1);
         let capacity = end.checked_add(origin.len()?).ok_or(Error::Length)?;
         let path_end = end.checked_add(origin.path_end()).ok_or(Error::Length)?;

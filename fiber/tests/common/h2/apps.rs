@@ -18,7 +18,7 @@ use sark_http::{
     request,
 };
 
-use crate::common::chunks::Chunks;
+use crate::common::{chunks::Chunks, h1};
 use crate::common::h2::{facts::*, *};
 
 #[sark_json::json(ordered)]
@@ -133,8 +133,12 @@ impl Guard<State> for RejectHead {
         } else {
             state.invalid.set(true);
         }
-        if head.method() != &Method::POST || head.path() != Some(b"/guarded/body".as_slice()) {
-            state.invalid.set(true);
+        match (head.method() == &Method::POST, head.path()) {
+            (true, Some(b"/guarded/body" | b"/guarded/task/denied")) => {}
+            (true, Some(path)) if path.starts_with(b"/guarded/task/") => {
+                return ControlFlow::Continue(());
+            }
+            _ => state.invalid.set(true),
         }
         if let Some(body) = state.body.take() {
             return ControlFlow::Break(Either::Left(OwnedReply {
@@ -225,6 +229,14 @@ pub(crate) fn guarded(state: &State) -> StaticReply<'d> {
         status: status::Code::OK,
         body: fixed::Body::new(b"unreachable"),
     }
+}
+
+#[sark_fiber::handler]
+pub(crate) async fn guarded_task(
+    _request: h1::Request,
+    state: &State,
+) -> StaticReply<'d> {
+    guarded(state)
 }
 
 pub const PHYSICAL_BODY: [u8; 256] = [b'p'; 256];
@@ -385,11 +397,13 @@ sark_fiber::define_task_route! {
         POST "/tree7" => async(capacity = 1, body = discarded) quick,
         scope "/guarded" guard (RejectHead,) => [
             POST "/body" => guarded,
+            POST "/task/:req" => request(path) async(capacity = 1, body = discarded) guarded_task,
         ],
         CONNECT "*" => request(header) duplex_echo,
         CONNECT("sark-echo") "/duplex" => request(header) duplex_echo,
         POST "/stream" => async stream(capacity = 2, body = discarded) stream_hold,
         POST "/direct/stream" => stream(capacity = 1) crate::common::route::body::stream::pending,
+        HEAD "/count" => request(query) async stream(capacity = 1, body = discarded) crate::common::route::body::stream::counted_later,
     }
 }
 

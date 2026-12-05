@@ -1,14 +1,14 @@
 pub mod common;
 
-use common::fields::{DATE, ENTRIES, RESPONSE};
+use common::fields::{self, ENTRIES};
 use o3::buffer::write;
+use sark_h1::route;
 use sark_h1::wire::{
     output::{self, Headers},
     response::Writer,
 };
 use sark_http::{
     field,
-    h1::head::response::Server,
     payload::{
         compress::{Compression as _, Gzip},
         response::{headers, status::Code},
@@ -16,9 +16,11 @@ use sark_http::{
 };
 
 const HEADERS: Headers<'static> = Headers {
-    value: Some(DATE),
-    server: Server::Include,
-    response: RESPONSE,
+    policy: route::Policy {
+        mode: route::Mode::RequiredGzip,
+        ..fields::HEADERS.policy
+    },
+    ..fields::HEADERS
 };
 
 #[test]
@@ -32,10 +34,6 @@ fn fixed_scalar_capacity() {
         headers::Entry::new(
             field::literal!(headers::Name::try_bytes(b"content-encoding")),
             field::literal!(field::Value::try_bytes(b"gzip")),
-        ),
-        headers::Entry::new(
-            field::literal!(headers::Name::try_bytes(b"vary")),
-            field::literal!(field::Value::try_bytes(b"Accept-Encoding")),
         ),
     ];
     let mut complete = [0xa5; 256];

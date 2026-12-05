@@ -8,13 +8,13 @@ use dope::{
     },
     manifold::client::{conn::Id, port},
 };
-use dope_fiber::reply::{self, recv::attach};
-use net::pools::entries;
+use dope_fiber::reply::recv::attach;
+use net::pools;
 use o3::{base::cell::region, buffer::pool};
 
 use crate::{
     config::report,
-    exchange::{net, request},
+    exchange::net,
 };
 
 pub(super) enum Acquire<T, D> {
@@ -38,18 +38,18 @@ pub(super) enum Arm<T, D> {
 pub(crate) struct Claim<'s, 'turn, 'd, ID: Identity, Tag = (), E = Infallible, F = report::Never>
 where
     Tag: net::PoolTag<'d, ID>,
-    F: report::Policy<E>,
+    F: report::raw::Policy<E>,
     E: 's,
 {
     driver: &'turn mut driver::Local<'d>,
-    current: entries::Bound<'s, 'd, ID, Tag, F::State<'d>>,
+    current: pools::Bound<'s, 'd, ID, Tag, E, F>,
     owner: &'s net::Transport<'d, ID, Tag, E, F>,
 }
 
 impl<'s, 'turn, 'd, ID: Identity, Tag, E, F> Claim<'s, 'turn, 'd, ID, Tag, E, F>
 where
     Tag: net::PoolTag<'d, ID>,
-    F: report::Policy<E>,
+    F: report::raw::Policy<E>,
     E: 's,
 {
     pub(crate) fn try_acquire(
@@ -67,7 +67,7 @@ where
             Acquire::Pending => Ok(None),
             Acquire::FailureReport => Err(Error::Capacity(capacity::Error::FailureReport)),
             Acquire::Failed(error) => Err(Error::Transport(unsafe {
-                report::raw::scope_error::<E, F>(error)
+                F::scoped(error)
             })),
             Acquire::Reply(error) => {
                 owner.waiters.begin_drain();
@@ -98,7 +98,7 @@ where
                 Err(Error::Capacity(capacity::Error::FailureReport))
             }
             Arm::Failed(error) => Err(Error::Transport(unsafe {
-                report::raw::scope_error::<E, F>(error)
+                F::scoped(error)
             })),
             Arm::Reply(error) => {
                 owner.waiters.begin_drain();
@@ -111,17 +111,8 @@ where
         self.current.connection()
     }
 
-    pub(crate) fn lane(
-        &self,
-    ) -> reply::raw::Lane<
-        's,
-        'd,
-        net::Outcome<'d, F::Stored>,
-        reply::usage::Usage,
-        net::Outcome<'d, F::Stored>,
-        request::Kind,
-    > {
-        self.owner.pool.lane(self.current.position())
+    pub(crate) fn lane(&self) -> net::Lane<'s, 'd, F::Stored> {
+        self.current.lane()
     }
 
     pub(crate) fn region(&mut self) -> &mut region::Token<region::Identity<'d>> {
@@ -134,9 +125,7 @@ where
             current,
             owner,
         } = self;
-        if let Some(tag) = owner
-            .pool
-            .submit(driver.region_token(), current, owner.idle_policy)
+        if let Some(tag) = current.submit(driver.region_token(), owner.idle_policy)
         {
             owner.waiters.wake(tag);
         }
@@ -148,34 +137,29 @@ where
             current,
             owner,
         } = self;
-        if let Some(tag) = owner.pool.release(driver, current, owner.idle_policy) {
+        if let Some(tag) = current.release(driver, owner.idle_policy) {
             owner.waiters.wake(tag);
         }
     }
 
     pub(crate) fn retire(self) {
-        let Self {
-            driver,
-            current,
-            owner,
-        } = self;
-        owner.pool.close_claim(driver.region_token(), current);
+        self.current.close(self.driver.region_token());
     }
 }
 
 const _: () = {
     assert!(
-        mem::size_of::<entries::Bound<'static, 'static, KeyTag<0>, (), ()>>()
+        mem::size_of::<pools::Bound<'static, 'static, KeyTag<0>, ()>>()
             == mem::size_of::<&()>() + mem::size_of::<Id<'static, KeyTag<0>>>()
     );
     assert!(
-        mem::size_of::<Option<entries::Bound<'static, 'static, KeyTag<0>, (), ()>>>()
-            == mem::size_of::<entries::Bound<'static, 'static, KeyTag<0>, (), ()>>()
+        mem::size_of::<Option<pools::Bound<'static, 'static, KeyTag<0>, ()>>>()
+            == mem::size_of::<pools::Bound<'static, 'static, KeyTag<0>, ()>>()
     );
     assert!(
         mem::size_of::<Claim<'static, 'static, 'static, KeyTag<0>>>()
             == mem::size_of::<&mut driver::Local<'static>>()
-                + mem::size_of::<entries::Bound<'static, 'static, KeyTag<0>, (), ()>>()
+                + mem::size_of::<pools::Bound<'static, 'static, KeyTag<0>, ()>>()
                 + mem::size_of::<&net::Transport<'static, KeyTag<0>>>()
     );
 };

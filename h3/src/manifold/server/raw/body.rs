@@ -1,13 +1,18 @@
 use crate::{
-    conn::io::{replies, write::plan::Plan},
+    conn::{
+        Connection,
+        io::{replies, write::Stage},
+    },
     frame::ErrorCode,
     manifold::{
-        self,
+        self, requests,
         server::{
-            self,
-            deadline::state,
-            failure, rotation,
-            task::{flow, ingress::head, pending},
+            self, deadline, failure, rotation,
+            task::{
+                flow,
+                ingress::{self, head},
+                pending,
+            },
         },
     },
 };
@@ -24,16 +29,55 @@ use dope_quic::{
     stream::{Retain, release},
     wire::stream,
 };
-use o3::buffer::hold::evidence::{Off, On};
 use sark_core::{
     life::{self, Outcome},
     manifold::{stream::Boundary, task},
 };
 use sark_http::{
-    owner::{Change, Effect, cause::Acquire},
+    field::metadata::{block, section::rules},
     payload::response::dispatch::chunk::Chunk,
 };
 use std::{fmt::Debug, ops::ControlFlow, pin::Pin, ptr, task::Poll};
+
+pub(super) fn send_chunk<'d, C: Copy, O, P: rules::Policy, T: Stage<'d>>(
+    conn: &mut Connection<'d, P, rules::RejectPush, block::Plan>,
+    life: &mut O,
+    handle: C,
+    id: requests::Id,
+    input: T,
+) -> Result<ControlFlow<T>, ErrorCode>
+where
+    O: life::Mode<C, stream::Id> + failure::Sink<C>,
+{
+    use o3::buffer::hold::evidence::{Off, On};
+    use sark_core::life::{exchange::Id, owners::Projection};
+    use sark_http::owner::{Change, Effect, cause::Acquire};
+
+    let reply = conn.reply();
+    let result = if O::STREAM_CHARGE {
+        reply.send_with::<On, _>(id.target(), input).map(Some)
+    } else {
+        reply.send_with::<Off, _>(id.target(), input).map(|[]| None)
+    };
+    match result {
+        Ok(charge) => {
+            if let Some([charge]) = charge {
+                Projection::new(life).apply(Effect::new(
+                    Id::new(handle, id.stream_id()),
+                    charge,
+                    Change::StagingAcquired(Acquire::StreamChunk),
+                ));
+            }
+            Ok(ControlFlow::Continue(()))
+        }
+        Err((error, input)) if conn.queues.is_pressure(&error) => Ok(ControlFlow::Break(input)),
+        Err((error, input)) => {
+            let code = failure::response(life, handle, id, error);
+            drop(input);
+            Err(code)
+        }
+    }
+}
 
 pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
     fn poll<'plane, 'turn, 'scope, S, Case, O, L, E, B, Auth, const N: usize>(
@@ -47,7 +91,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
             Case,
         >,
         driver: &mut driver::Local<'d>,
-        quota: [&mut u32; N],
+        quota: task::Quota<'_, N>,
         conns: router::Set<
             'scope,
             'd,
@@ -70,15 +114,12 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         O::Retention: release::Mode,
         L: rotation::Policy<'d>,
-        E: state::State<'d>,
+        E: deadline::State<'d>,
         B: Retain<'d>,
         Auth: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     {
         use crate::manifold::server::failure::Event::Response;
 
-        const {
-            assert!(N <= 1);
-        }
         let (mut selected, mut context, permit) = selected.into_parts(driver);
         let output = {
             let mut value = selected.parts_mut().0.value();
@@ -86,21 +127,26 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
             let admit = context.admitted(permit);
             if fields.held {
                 drop(admit);
-                let requeue = context.take_requeue();
-                drop(context);
+                let requeue = context.into_requeue();
                 return pending::<false, _, _, _, ID>(selected, requeue, life, build, parent);
             }
             match unsafe { admit.advance(Pin::new_unchecked(&mut fields.stream)) } {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Some(item)) => {
                     fields.held = true;
-                    Poll::Ready(Some(item.try_into()))
+                    Poll::Ready(Some(item.try_into().map(|item| {
+                        let boundary = if fields.stream.is_final() {
+                            Boundary::End
+                        } else {
+                            Boundary::More
+                        };
+                        (item, boundary)
+                    })))
                 }
                 Poll::Ready(None) => Poll::Ready(None),
             }
         };
-        let requeue = context.take_requeue();
-        drop(context);
+        let requeue = context.into_requeue();
         let item = match output {
             Poll::Pending => {
                 return pending::<true, _, _, _, ID>(selected, requeue, life, build, parent);
@@ -114,7 +160,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
             if build {
                 parent.wake();
             }
-            let item = match item {
+            let (item, boundary) = match item {
                 Ok(item) => item,
                 Err(error) => {
                     life.failure(Response {
@@ -128,20 +174,14 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                             Ok(access) => access,
                             Err(_) => {
                                 let flow = flow(queue, build);
-                                entry.discard();
-                                for rest in quota {
-                                    *rest += 1;
-                                }
+                                quota.discard(entry);
                                 return Err(flow);
                             }
                         };
                         let handle = target.connection();
                         let flush = match state.requests.entries.entry(target.request()) {
                             Ok(root) => {
-                                entry.discard();
-                                for rest in quota {
-                                    *rest += 1;
-                                }
+                                quota.discard(entry);
                                 root.end_body(
                                     &mut head::Head {
                                         h3: &mut state.h3,
@@ -156,10 +196,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                             }
                             Err(error) => {
                                 manifold::close_connection_scoped(&mut conn, error.code());
-                                entry.discard();
-                                for rest in quota {
-                                    *rest += 1;
-                                }
+                                quota.discard(entry);
                                 ControlFlow::Break(())
                             }
                         };
@@ -181,10 +218,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                     Err(_) => {
                         let flow = flow(queue, build);
                         drop(item);
-                        entry.discard();
-                        for rest in quota {
-                            *rest += 1;
-                        }
+                        quota.discard(entry);
                         return Err(flow);
                     }
                 };
@@ -201,9 +235,6 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                         };
                         let mut selected = root;
                         'reply: {
-                            let item = item;
-                            use life::exchange::Id;
-                            use sark_core::life::owners::Projection;
                             let id = selected.id();
                             let place = ptr::from_mut(&mut selected.entry.get_mut().entry);
                             let task = match unsafe { &mut *place } {
@@ -211,21 +242,12 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                                     ptr::from_mut(task).read()
                                 },
                                 _ => {
-                                    entry.discard();
-                                    for rest in quota {
-                                        *rest += 1;
-                                    }
+                                    quota.discard(entry);
                                     break 'reply ControlFlow::Break(());
                                 }
                             };
                             unsafe { server::raw::stop(place) };
-                            let flow = Id::new(native.handle, id.stream_id());
-                            let cancel = native.h3.ingress().cancelled(
-                                native.conn,
-                                id.stream_id(),
-                                native.life,
-                                native.handle,
-                            );
+                            let cancel = ingress::cancelled(&mut native, id);
                             let outcome = 'send: {
                                 if !matches!(cancel, Ok(false)) {
                                     break 'send Ok(Outcome::Cancelled);
@@ -245,62 +267,31 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                                 };
                                 let owner =
                                     unsafe { server::raw::vacant(place.cast::<u8>()) }.insert(plan);
-                                let sent = if O::STREAM_CHARGE {
-                                    native
-                                        .h3
-                                        .h3_mut()
-                                        .reply()
-                                        .send_with::<On, _>(id.target(), (owner, Boundary::More))
-                                        .map(Some)
-                                } else {
-                                    native
-                                        .h3
-                                        .h3_mut()
-                                        .reply()
-                                        .send_with::<Off, _>(id.target(), (owner, Boundary::More))
-                                        .map(|_| None)
-                                };
-                                let charge = match sent {
-                                    Ok(charge) => charge,
-                                    Err((error, (owner, _)))
-                                        if native.h3.h3().queues.is_pressure(&error) =>
-                                    {
-                                        drop(owner.into_uninit());
+                                match send_chunk(
+                                    native.h3.h3_mut(),
+                                    native.life,
+                                    handle,
+                                    id,
+                                    (owner, boundary),
+                                ) {
+                                    Ok(ControlFlow::Break((owner, boundary))) => {
                                         unsafe {
-                                            ptr::addr_of_mut!(
-                                                (*place.cast::<server::raw::Payload<
-                                                    Plan<Chunk<'d>>,
-                                                    Self::Task,
-                                                >>(
-                                                ))
-                                                .other
+                                            server::raw::Entry::hold_task::<true, _, _>(
+                                                place.cast(),
+                                                owner,
+                                                task,
+                                                server::raw::Entry::chunk(boundary),
                                             )
-                                            .write(task);
-                                            place
-                                                .cast::<server::raw::Entry>()
-                                                .write(server::raw::Entry::Chunk((), ()));
-                                        }
+                                        };
                                         drop(entry);
                                         selected.queue::<true, false>();
                                         break 'reply native.flow();
                                     }
-                                    Err((error, (owner, _))) => {
-                                        let code = failure::response(
-                                            native.life,
-                                            native.handle,
-                                            id,
-                                            error,
-                                        );
-                                        drop(owner);
-                                        break 'send Err(code);
+                                    Err(code) => break 'send Err(code),
+                                    Ok(ControlFlow::Continue(())) if boundary == Boundary::End => {
+                                        break 'send Ok(Outcome::Completed);
                                     }
-                                };
-                                if let Some([charge]) = charge {
-                                    Projection::new(native.life).apply(Effect::new(
-                                        flow,
-                                        charge,
-                                        Change::StagingAcquired(Acquire::StreamChunk),
-                                    ));
+                                    Ok(ControlFlow::Continue(())) => {}
                                 }
                                 unsafe { place.write(server::raw::Entry::Streaming(task)) };
                                 entry.value().clear_held();
@@ -308,10 +299,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                                 selected.idle();
                                 break 'reply native.flow();
                             };
-                            entry.discard();
-                            for rest in quota {
-                                *rest += 1;
-                            }
+                            quota.discard(entry);
                             drop(task);
                             selected.finish(&mut native, id, false, outcome, cancel.err())
                         }
@@ -319,10 +307,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                     Err(error) => {
                         manifold::close_connection_scoped(&mut conn, error.code());
                         drop(item);
-                        entry.discard();
-                        for rest in quota {
-                            *rest += 1;
-                        }
+                        quota.discard(entry);
                         ControlFlow::Break(())
                     }
                 };
@@ -336,10 +321,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                 return flow;
             }
         } else {
-            let target = selected.into_parts().0.discard();
-            for rest in quota {
-                *rest += 1;
-            }
+            let target = quota.discard(selected.into_parts().0);
             if build {
                 parent.wake();
             }

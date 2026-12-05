@@ -248,27 +248,7 @@ fn continuation_assembles() {
     assert_eq!(id, Id::FIRST_CLIENT);
     assert!(head.fields().iter().any(|field| field.name == b":method"));
     let bytes = head.fields().as_bytes().as_ptr();
-    let (mut path, mut path_len, mut pseudo, mut host) = (None, None, None, None);
-    for (field, range) in head.fields().ranges() {
-        match field.name {
-            b":path" => {
-                path_len = Some(
-                    field
-                        .value
-                        .iter()
-                        .position(|byte| *byte == b'?')
-                        .unwrap_or(field.value.len()),
-                );
-                path = Some(range);
-            }
-            b":authority" => pseudo = Some(range),
-            b"host" => host = Some(range),
-            _ => {}
-        }
-    }
-    // SAFETY: the original native RetainRaw head owns every range and its completed admission.
-    let bound = unsafe { request::raw::Bind::try_bind(head, path, path_len, pseudo, host) }
-        .expect("bound native head");
+    let bound = request::Bound::try_from(head).expect("bound native head");
     let (owner, layout) = bound.into_parts();
     assert_eq!(owner.as_bytes().as_ptr(), bytes);
     let layout = layout.require().expect("authority");

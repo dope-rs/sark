@@ -1,8 +1,9 @@
-use dope::manifold::network::conn::egress;
+use dope::manifold::network::{conn::egress, listener::conn::write::End};
 use o3::buffer::{
     storage::{self, NonEmpty, Shared},
     write::{self, consume::Consume as _},
 };
+use sark_core::duplex::Directive;
 
 use crate::{
     fragment, inbound,
@@ -66,43 +67,52 @@ impl<'a> Output<'a> {
         })
     }
 
-    /// Completes the EOF transition before separating the output owners.
-    pub(super) fn into_parts<P>(self, state: &mut ConnState<P>) -> Option<NonEmpty<Shared>> {
-        if state.eof
+    pub(super) fn stage(self, state: &mut ConnState, user: &impl Sink) -> End {
+        if state.eof {
+            self.settle(state);
+        }
+        let Some(owner) = self.body else {
+            return if state.phase == Phase::Closed {
+                End::Close
+            } else {
+                End::Open
+            };
+        };
+        match egress::NonEmpty::try_new(owner.into_storage()) {
+            Ok(value) => {
+                state.pending = Some((value, ()));
+                End::Open
+            }
+            Err(rejected) => {
+                let (_, cause) = rejected.into_parts();
+                user.failed(Error::Egress(cause));
+                state.phase = Phase::Closed;
+                End::Close
+            }
+        }
+    }
+
+    pub(super) fn settle<P>(&self, state: &mut ConnState<P>) -> Directive {
+        let active = state.phase == Phase::Active;
+        if active && self.body.is_some() && !state.acc.is_empty() {
+            return Directive::Activate;
+        }
+        let end = state.eof
             && !matches!(state.phase, Phase::Rejected(_))
-            && (self.body.is_none() || (state.phase == Phase::Active && state.acc.is_empty()))
-            && !state
+            && (active || self.body.is_none());
+        let ready = (active || end)
+            && state
                 .inbound
                 .required()
-                .is_some_and(|need| need <= state.acc.remaining())
-        {
+                .is_some_and(|need| need <= state.acc.remaining());
+        if end && !ready {
             state.phase = Phase::Closed;
         }
-        self.body
-    }
-}
-
-mod raw {
-    use super::*;
-
-    impl Output<'_> {
-        pub(in crate::server) fn finish<H: Sink>(self, state: &mut ConnState, user: &H) -> bool {
-            if let Some(owner) = self.into_parts(state) {
-                match egress::NonEmpty::try_new(owner.into_storage()) {
-                    Ok(value) => {
-                        // SAFETY: direct input requires empty pending; pump drained it first.
-                        // Both private callers keep that field vacant through this output.
-                        unsafe { std::ptr::write(&mut state.pending, Some((value, ()))) };
-                    }
-                    Err(rejected) => {
-                        let (_, cause) = rejected.into_parts();
-                        user.failed(Error::Egress(cause));
-                        state.phase = Phase::Closed;
-                        return false;
-                    }
-                }
-            }
-            true
+        match state.phase {
+            Phase::Closed => Directive::FinishSession,
+            Phase::Active if ready => Directive::Activate,
+            Phase::MessageTooBig | Phase::Rejected(_) => Directive::Activate,
+            _ => Directive::Wait,
         }
     }
 }

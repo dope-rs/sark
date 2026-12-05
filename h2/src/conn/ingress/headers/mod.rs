@@ -15,7 +15,7 @@ use sark_http::{
     field::metadata::{
         block,
         hpack::decode,
-        section::{rules, state::decode::Final, storage},
+        section::{rules, state::decode::Final, storage::{self, Writer}},
     },
     payload::compress::dynamic::{mode, plan},
 };
@@ -167,7 +167,7 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
         cap: usize,
         connect: block::Connect,
     ) -> Result<Self, build::Ingress> {
-        let plan = storage::try_layout::<P::Block>(plan, cap)
+        let plan = Writer::<P::Block>::try_layout(plan, cap)
             .map_err(|(_, error)| build::Ingress::HeaderLayout(error))?;
         let mut dec = decode::Decoder::try_from(table, crate::hpack::INITIAL_TABLE_SIZE as usize)
             .map_err(build::Ingress::Decoder)?;

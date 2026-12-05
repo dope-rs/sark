@@ -23,7 +23,7 @@ impl<S: Spec> status::Constant for Reply<S> {
     const CODE: Code = S::STATUS;
 }
 
-impl<'req, 'd, Ranges: Copy + 'd, D, S: Spec> dispatch::Response<'req, 'd, D, Ranges> for Reply<S> {
+impl<'req, 'd, Ranges: Copy + 'd, D, S: Spec> dispatch::Emit<'req, 'd, D, Ranges> for Reply<S> {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
     type Bound = o3::buffer::resident::bound::Unbounded;

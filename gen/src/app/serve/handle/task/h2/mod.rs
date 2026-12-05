@@ -20,6 +20,15 @@ pub(super) mod worker;
 use request::{task_begin, task_guard, task_poll};
 use response::{task_events, task_response};
 
+fn quotas(count: usize, app: &Ident) -> TokenStream {
+    if count == 0 {
+        quote!(&mut [])
+    } else {
+        let field = local("quotas");
+        quote!(#app.#field)
+    }
+}
+
 pub(super) fn task(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
@@ -55,7 +64,7 @@ pub(super) fn task(
         "__limits",
     ]);
     let [head, requests, key] = names.locals(["__head", "__book", "__key"]);
-    let turn = names.local("__turn");
+    let [turn, permit] = names.locals(["__turn", "__permit"]);
     let data_b = task_events(paths, context, h2)?;
     let build_b = task_poll(paths, context)?;
     let guard_b = task_guard(paths, context, h2)?;
@@ -93,16 +102,14 @@ pub(super) fn task(
         Ok(quote! {
         fn #name<#mode_t,#report_t,#param>(
             mut self: ::core::pin::Pin<&mut Self>,
-            #head:#http::field::metadata::section::state::RetainedHead<
-                <#policy as #http::field::metadata::section::Policy>::Block,
-                #http::field::metadata::section::state::Selected<#policy>,
-            >,
+            #head:#http::field::metadata::section::state::decode::Head<#policy>,
             #requests:&mut #h2::server::task::raw::Requests<Self::Incoming,9>,
             #conn:&mut #h2::conn::machine::Connection<
                 'd,#h2::ServerRole,#policy,#core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
             >,
             #key:#h2::stream::Key,
             #boundary:#core::manifold::stream::Boundary,
+            #permit:#fiber::dope::core::driver::schedule::app::Permit<'_, 'd>,
             #registry:&mut Self::Registry,
             #index:&mut Self::Index,
             #limits:&#h2::server::Config,
@@ -402,7 +409,6 @@ pub(super) fn application(
                     let (book, index, #slot) = state;
                     let router = this.#f_core;
                     let mut turn = #h2::server::task::raw::Turn { owner, work, wake, mode, report };
-                    let _reserve = work.share::<2>();
                     #drive
                 }
 

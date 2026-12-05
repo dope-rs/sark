@@ -122,7 +122,7 @@ fn emit_incoming(paths: &Paths, input: &syn::ItemEnum) -> syn::Result<TokenStrea
                 let head = field_type(variant, "head")?;
                 let body = field_type(variant, "body")?;
                 let prefix = field_type(variant, "prefix")?;
-                quote!(#core::decode::incoming::raw::Buffered<#phase,#head,#body,#prefix>)
+                quote!(#core::decode::raw::Buffered<#phase,#head,#body,#prefix>)
             }
         };
         products.push(quote!(type #product #sel_def #sel_cond = #body;));

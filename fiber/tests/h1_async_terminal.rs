@@ -1,24 +1,39 @@
-use dope::core::dope_sys::io::reactor::complete::flags::Flow;
-use dope::core::executor::{Build as _, session::Session};
-use std::convert::Infallible;
+use dope::core::{
+    Errno,
+    dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
+    driver::route::{KeyTag, Route, Tag},
+    executor::{Build as _, session::Session},
+    io::event::net::accept,
+};
+use dope_test::reclaim::Reports;
 pub mod common;
 
 use o3::base::Either;
 use sark_fiber::server::Serve as _;
-use std::{
-    cell::Cell,
-    io::{Read, Write},
-    net::TcpStream,
-    time::Duration,
-};
+use std::{cell::Cell, convert::Infallible, time::Duration};
 
 use common::{
+    client,
     h1::terminal::{__W, App, CASES},
     server::{
-        self, Plan,
+        self, HTTP_LISTENER_ID, Plan,
         accept::{Listener as _, Listeners},
+        peer::request_to_eof,
     },
 };
+
+const FAILURE: accept::Failure = accept::Failure::Syscall(Errno::INVALID_ARGUMENT);
+
+fn assert_accept(reports: Reports<1>, route: Route) {
+    std::assert_matches!(
+        reports.into_events(),
+        Ok(events) if !events.is_empty() && events.iter().all(|event| matches!(
+            event,
+            Reclaimed::AcceptRoute { target, cause, flow: Flow::Last }
+                if target.route() == route && *cause == FAILURE
+        ))
+    );
+}
 
 #[test]
 fn terminal_stops_pipeline() {
@@ -26,16 +41,18 @@ fn terminal_stops_pipeline() {
     pair.run(
         |context, listener| {
             let calls = Cell::new(0);
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
             App::serve(
                 plan.with_bound(listener),
                 context,
                 __W(&calls),
                 sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                &mut (),
+                &mut reports,
             )
             .as_ref()
             .map_err(|error| error.cause())
             .expect("server execution");
+            client::Shutdown.try_observe(reports).expect("native reclamation");
             assert_eq!(
                 calls.get(),
                 1,
@@ -45,13 +62,8 @@ fn terminal_stops_pipeline() {
         },
         |address| {
             for (request, status, count) in CASES {
-                let mut socket = TcpStream::connect(address).expect("connect");
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .expect("timeout");
-                socket.write_all(request).expect("pipeline");
-                let mut response = Vec::new();
-                socket.read_to_end(&mut response).expect("closed response");
+                let response = request_to_eof(address, request, Duration::from_secs(3))
+                    .expect("closed pipeline response");
                 assert!(response.starts_with(status), "{response:?}");
                 assert_eq!(
                     response
@@ -69,28 +81,23 @@ fn terminal_stops_pipeline() {
 #[test]
 #[ignore = "requires Linux native listener shutdown"]
 fn accept_failure_finishes() {
-    use std::{convert::Infallible, net::SocketAddr, os::fd::AsFd as _};
+    use std::{net::SocketAddr, os::fd::AsFd as _};
 
     use dope::{
         core::{
-            Backend, Errno,
+            Backend,
             client::provider,
             dope_sys::io::{
                 file::Dir,
                 socket::{How, Socket as _},
             },
-            io::{event::net::accept, socket::Listener},
+            io::socket::Listener,
+            platform::thread,
         },
         manifold::network::listener::{AcceptError, ExecutionError},
-        runtime::process::control,
+        runtime::process::{self, control},
     };
-    use dope_test::harness::{
-        GUARD,
-        scenario::{
-            process::Deadline,
-            run::{Entry, Task as _},
-        },
-    };
+    use dope_test::harness::{GUARD, scenario::process::Deadline};
 
     assert_eq!(
         std::env::consts::OS,
@@ -108,31 +115,34 @@ fn accept_failure_finishes() {
     let plan = Plan::new(listener.local_addr(), Duration::from_secs(10)).build();
     Deadline::with(GUARD, |_| {
         let (main, worker) = control::Main::try_pair().expect("worker lifecycle");
-        let ((), served) = Entry(move || {
+        let serve = move || {
             worker.run(|context| {
                 let calls = Cell::new(0);
+                let mut reports = Plan::try_reports(&plan).expect("retirement plan");
                 let result = App::serve(
                     plan.with_bound(listener),
                     context,
                     __W(&calls),
                     sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                    &mut (),
+                    &mut reports,
                 );
                 assert!(matches!(
                     result,
                     Err(provider::Error::Output(ExecutionError::Accept {
-                        cause: AcceptError::Completion(accept::Failure::Syscall(error)),
+                        cause: AcceptError::Completion(cause),
                         drive: None,
-                    })) if error == Errno::INVALID_ARGUMENT
+                    })) if cause == FAILURE
                 ));
+                assert_accept(reports, KeyTag::<HTTP_LISTENER_ID>::ROUTE);
                 Ok::<(), Infallible>(())
             })
-        })
-        .with(|| {
+        };
+        let served = thread::Join::scope(serve, process::STACK, |join| {
             main.wait_ready(GUARD).expect("installed server");
             Backend::shutdown::<Errno>(fault.as_fd(), How::READ).expect("stop native listener");
             main.wait_done(GUARD)
                 .expect("finish before external shutdown");
+            join.finish()
         })
         .expect("server worker");
         std::assert_matches!(served, control::Outcome::Done(()));
@@ -150,20 +160,18 @@ fn observes_both_listeners() {
         file::Dir,
         socket::{How, Socket as _},
     };
-    use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+    use dope::core::driver::route::{FrameworkTag, kind};
     use dope::core::driver::settings::claim::Needs;
-    use dope::core::executor::task::{self, PollFn, Race};
+    use dope::core::executor::task::{PollFn, Race};
 
-    use dope::core::io::event::net::accept;
     use dope::core::io::socket::Listener;
-    use dope::core::{Backend, Errno};
+    use dope::core::Backend;
     use dope::manifold::network::listener::config::Prepared;
     use dope::manifold::network::listener::{AcceptError, Domain, Watch};
     use dope::manifold::network::wire;
     use dope::manifold::timing::interval::Interval;
     use dope::runtime::random::HashState;
     use dope_test::harness::{GUARD, scenario::process::Deadline};
-    use dope_test::reclaim::Reports;
     use o3::base::cell::region::Token;
     use sark_core::life::mode::Disabled;
     use sark_h1::server::{date, run::Root};
@@ -257,10 +265,9 @@ fn observes_both_listeners() {
                             let second = prepared
                                 .build(h2_app, h2_sink, &mut session.driver())
                                 .expect("H2 listener");
-                            let h1_wait =
-                                PollFn::new(move |cx| h1_wait.poll(cx.as_ref().completion()));
+                            let h1_wait = PollFn::new(move |cx| h1_wait.poll(cx.completion()));
                             let h2_wait = PollFn::new(move |cx| {
-                                let result = h2_wait.poll(cx.as_ref().completion());
+                                let result = h2_wait.poll(cx.completion());
                                 if let Some(fault) = fault.take() {
                                     Backend::shutdown::<Errno>(fault.as_fd(), How::READ)
                                         .expect("stop selected listener");
@@ -276,39 +283,21 @@ fn observes_both_listeners() {
                         .as_ref()
                         .map_err(|error| error.cause())
                         .expect("combined session retirement");
-                    let (observed, cause) = match result.as_ref().expect("drive") {
-                        ControlFlow::Break(Either::Left(cause)) => (0, cause),
-                        ControlFlow::Break(Either::Right(cause)) => (1, cause),
-                        ControlFlow::Continue(_) => panic!("unexpected shutdown"),
+                    let observed = match result.as_ref().expect("drive") {
+                        ControlFlow::Break(Either::Left(cause)) => Some((0, *cause)),
+                        ControlFlow::Break(Either::Right(cause)) => Some((1, *cause)),
+                        ControlFlow::Continue(_) => None,
                     };
-                    assert_eq!(observed, selected);
-                    assert!(matches!(cause,
-                        AcceptError::Completion(accept::Failure::Syscall(error))
-                            if *error == Errno::INVALID_ARGUMENT
-                    ));
+                    let expected = AcceptError::Completion(FAILURE);
+                    assert_eq!(observed, Some((selected, expected)));
                     let watches = [&h1_watch, &h2_watch];
-                    assert!(matches!(watches[selected].error(),
-                        Some(AcceptError::Completion(accept::Failure::Syscall(error)))
-                            if error == Errno::INVALID_ARGUMENT
-                    ));
+                    assert_eq!(watches[selected].error(), Some(expected));
                     assert!(watches[1 - selected].error().is_none());
                 },
                 |native| native.expect("combined driver"),
             );
             let route = [<KeyTag<0> as Tag>::ROUTE, <KeyTag<2> as Tag>::ROUTE][selected];
-            let events = reports.events().expect("reclaimed resources");
-            assert!(!events.is_empty(), "{reports:?}");
-            assert!(
-                events.iter().all(|event| matches!(
-                    event,
-                    Reclaimed::AcceptRoute {
-                        target,
-                        cause: accept::Failure::Syscall(error),
-                        flow: Flow::Last,
-                    } if target.route() == route && *error == Errno::INVALID_ARGUMENT
-                )),
-                "{reports:?}"
-            );
+            assert_accept(reports, route);
         })
         .expect("combined listener deadline");
     }

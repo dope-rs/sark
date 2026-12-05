@@ -28,7 +28,7 @@ use dope::manifold::network::listener::conn;
 use o3::{
     base::num::Epoch,
     depot::{arena::slab::external, map::direct, queue::indexed::lanes::entry},
-    mem::{Lease, lease},
+    mem::{Lease, lease, slot},
 };
 use sark_core::{
     body::credit,
@@ -36,7 +36,7 @@ use sark_core::{
     life::{self, exchange},
     manifold::{
         schedule::{ControlTurn, DataTurn, Records, Runtime, WorkClass},
-        task::{Body, Head},
+        task::{Body, Head, response::StreamSlot},
     },
 };
 use sark_http::{
@@ -46,8 +46,25 @@ use std::{convert::Infallible, ops::ControlFlow, task::Poll};
 
 pub trait Terminal<'d, Route, Reply, Flat>
 where
-    Reply: dispatch::Response<'d, 'd, Route, Infallible>,
+    Reply: dispatch::Emit<'d, 'd, Route, Infallible>,
 {
+    type Case: schedule::raw::Variant<Flat>;
+    type Receipt;
+    fn place(
+        vacant: slot::raw::Vacant<'_, <Self::Case as schedule::raw::Variant<Flat>>::Value>,
+    ) -> impl StreamSlot<Reply::Stream, Owner = Option<impl Into<Self::Receipt>>>;
+
+    /// # Safety
+    /// The receipt comes from placing the reply in this vacancy of the selected task.
+    unsafe fn held<'slot, ID, Task, Q, const N: usize, const LIVE: bool>(
+        receipt: Self::Receipt,
+        vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Q>,
+        binding: registry::Entry<'_, Task>,
+        quota: [&mut u32; N],
+    ) -> impl super::End<'d, conn::Id<'d, ID>>
+    where
+        ID: Identity + 'd,
+        Q: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>;
     /// # Safety
     /// All three entries name the same selected task and request; headers are idle.
     unsafe fn complete<
@@ -66,7 +83,7 @@ where
     >(
         turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
         carrier: &mut Connection<'d, F>,
-        vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
+        mut vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
         id: Id<'d>,
         complete: Reply,
         binding: registry::Entry<'reg, Task>,
@@ -80,7 +97,67 @@ where
         Queue: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy;
+        F: rules::Policy,
+    {
+        const { assert!(N <= 1) };
+        let owner = turn.owner;
+        let key = incoming.key();
+        let call = identify(owner, key);
+        let mut output = unsafe { response::raw::Output::empty(incoming, life::Outcome::Completed) };
+        let code = 'unwritten: {
+            let (writer, code) = 'unprepared: {
+                let encoder = unsafe {
+                    encode::raw::Encoder::<_, M, _, conn::Id<'d, ID>, true>::new(
+                        (&mut *carrier, key),
+                        output.head(),
+                        Some(id),
+                        Self::place(vacant.borrow::<Self::Case>()),
+                    )
+                };
+                let (ready, receipt) = match Reply::consume(complete, encoder) {
+                    Ok(Ok((ready, owner))) => (ready, owner.map(Into::<Self::Receipt>::into)),
+                    Ok(Err((writer, ref error))) => {
+                        drop(output);
+                        break 'unprepared (writer, task::raw::failure(turn, call, error));
+                    }
+                    Err(ref error) => {
+                        drop(output);
+                        break 'unwritten task::raw::failure(turn, call, error);
+                    }
+                };
+                let Some(receipt) = receipt else {
+                    return unsafe {
+                        finish::raw::complete(output, ready, vacant, binding, quota, turn)
+                    };
+                };
+                let source = unsafe {
+                    Self::held::<_, _, _, N, LIVE>(receipt, vacant, binding, quota)
+                };
+                let (writer, progress) = ready.commit();
+                let progress = progress.map(|step| step.map_break(DataBlock::from));
+                return unsafe {
+                    write::raw::head::<_, _, _, _, _, _, _, 9, LIVE, false, true, true>(
+                        output,
+                        writer,
+                        progress,
+                        owner,
+                        ControlFlow::Continue(source),
+                        turn.mode,
+                        turn.report,
+                    )
+                };
+            };
+            task::raw::release::<ID, _, _, _, N>(vacant, binding, quota);
+            if let Some(retired) = writer.reset::<event::Retirement>(code) {
+                retired.release(turn.mode, owner, cause::Staging::Reset);
+            }
+            call.retire(turn.mode, life::Outcome::Rejected);
+            return ControlTurn::idle();
+        };
+        task::raw::release::<ID, _, _, _, N>(vacant, binding, quota);
+        reject::raw::close::<_, _, _, _, true>(carrier, call, code, turn.mode);
+        ControlTurn::idle()
+    }
 
     unsafe fn poll_stream<
         'plane,
@@ -139,17 +216,14 @@ where
             assert!(N <= 1);
         }
         let (request, output) = {
-            let mut value = selected.parts_mut().0.value();
+            let value = selected.parts_mut().0.value();
             let request = value.as_ref().get_ref().id;
-            // SAFETY: this typed product owns the same pinned Future field.
-            let future = unsafe { value.as_mut().map_unchecked_mut(|value| &mut value.future) };
-            let (output, _) = unsafe { context.admitted(permit).invoke(future) };
+            let (output, _) = unsafe { context.admitted(permit).invoke(value.fiber()) };
             (request, output)
         };
         let output = match output {
             Poll::Pending => {
-                let requeue = context.take_requeue();
-                drop(context);
+                let requeue = context.into_requeue();
                 return works::pending(selected, requeue, index, turn.owner, turn.mode);
             }
             Poll::Ready(output) => output,
@@ -158,8 +232,7 @@ where
         let stream = selected.parts_mut().0.target().stream();
         // SAFETY: The final vacancy retains the pinned storage while Future ends before Context.
         let task_row = unsafe { selected.into_parts().0.clear() };
-        let _ = context.take_requeue();
-        drop(context);
+        let _ = context.into_requeue();
         *sent = true;
         let Some(binding) = table.entry(index, stream) else {
             drop(start::raw::park(task_row, head_tag, output, request));
@@ -222,7 +295,7 @@ where
             WorkClass::Control,
         )
         .apply(incoming);
-        entry.target().reported();
+        entry.target().report.finish();
         let call = identify(turn.owner, stream);
         turn.mode.observe(life::Event::TaskPollReady(call));
         if let Some(observer) = turn.mode.observer() {
@@ -234,208 +307,61 @@ where
     }
 }
 
-impl<'d, Route, Reply, Flat, Case, S> Terminal<'d, Route, Reply, Flat>
-    for Body<Case, S>
+impl<'d, Route, Reply, Flat, Case, S> Terminal<'d, Route, Reply, Flat> for Body<Case, S>
 where
-    Reply: dispatch::Response<'d, 'd, Route, Infallible, Stream = S>,
+    Reply: dispatch::Emit<'d, 'd, Route, Infallible, Stream = S>,
     Case: Copy + Default + schedule::raw::Variant<Flat, Value = Self>,
 {
-    unsafe fn complete<
-        'slot,
-        'reg,
-        'row,
-        ID,
-        I,
-        Task,
-        Queue,
-        M,
-        P,
-        F,
-        const N: usize,
-        const LIVE: bool,
-    >(
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-        carrier: &mut Connection<'d, F>,
-        mut vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
-        id: Id<'d>,
-        complete: Reply,
-        binding: registry::Entry<'reg, Task>,
-        incoming: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
+    type Case = Case;
+    type Receipt = super::Installed;
+
+    fn place(
+        vacant: slot::raw::Vacant<'_, Self>,
+    ) -> impl StreamSlot<S, Owner = Option<impl Into<Self::Receipt>>> {
+        (vacant, Case::default(), true)
+    }
+
+    unsafe fn held<'slot, ID, Task, Q, const N: usize, const LIVE: bool>(
+        _: Self::Receipt,
+        vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Q>,
+        binding: registry::Entry<'_, Task>,
         quota: [&mut u32; N],
-    ) -> ControlTurn<DataBlock>
+    ) -> impl super::End<'d, conn::Id<'d, ID>>
     where
-        'd: 'row,
         ID: Identity + 'd,
-        I: task::raw::Incoming<'d>,
-        Queue: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy,
+        Q: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
     {
-        const {
-            assert!(N <= 1);
+        let mut source = unsafe { vacant.assume_init::<Case>() };
+        if !LIVE {
+            source.target().report.finish();
         }
-        let owner = turn.owner;
-        let key = incoming.key();
-        let call = identify(owner, key);
-        let mut output = unsafe { response::raw::Output::empty(incoming, life::Outcome::Completed) };
-        let error = 'unwritten: {
-            let prepared;
-            {
-                let encoder = unsafe {
-                    encode::raw::Encoder::<_, M, _, conn::Id<'d, ID>, true>::new(
-                        (&mut *carrier, key),
-                        output.head(),
-                        Some(id),
-                        (
-                            schedule::raw::Vacant::borrow::<Case>(&mut vacant),
-                            Case::default(),
-                            true,
-                        ),
-                    )
-                };
-                match <Reply as dispatch::Response<'d, 'd, Route, Infallible>>::consume(
-                    complete, encoder,
-                ) {
-                    Ok(parts) => prepared = parts,
-                    Err(error) => break 'unwritten error,
-                }
-            }
-            let (writer, error) = 'unprepared: {
-                let ready;
-                let source;
-                {
-                    let prepared = prepared;
-                    match prepared {
-                        Ok(parts) => (ready, source) = parts,
-                        Err(error) => break 'unprepared error,
-                    }
-                }
-                'no_stream: {
-                    {
-                        let source = source;
-                        match source {
-                            Some(source) => drop(source.into_uninit()),
-                            None => break 'no_stream,
-                        }
-                    }
-                    let mut source = unsafe { vacant.assume_init::<Case>() };
-                    if !LIVE {
-                        source.target().reported();
-                    }
-                    let source = source.idle();
-                    let (writer, progress) = ready.commit();
-                    let progress = progress.map(|step| step.map_break(|_| DataBlock::Egress));
-                    return unsafe {
-                        write::raw::head::<_, _, _, _, _, _, _, 9, LIVE, false, true, true>(
-                            output,
-                            writer,
-                            progress,
-                            owner,
-                            ControlFlow::Continue((source, binding, quota)),
-                            turn.mode,
-                            turn.report,
-                        )
-                    };
-                }
-                return unsafe { finish::raw::complete(output, ready, vacant, binding, quota, turn) };
-            };
-            drop(output);
-            let code = task::raw::failure(vacant, binding, quota, key, &error, turn);
-            if let Some(retired) = writer.reset::<event::Retirement>(code) {
-                retired.release(turn.mode, owner, cause::Staging::Reset);
-            }
-            call.retire(turn.mode, life::Outcome::Rejected);
-            return ControlTurn::idle();
-        };
-        drop(output);
-        let code = task::raw::failure(vacant, binding, quota, key, &error, turn);
-        if let Some(retired) = carrier.streams().retire(key, code) {
-            retired.release(turn.mode, owner, cause::Staging::Reset);
-        }
-        call.retire(turn.mode, life::Outcome::Rejected);
-        ControlTurn::idle()
+        (source.idle(), binding, quota)
     }
 }
 
 impl<'d, Route, Reply, Flat> Terminal<'d, Route, Reply, Flat> for ()
 where
-    Reply: dispatch::Response<'d, 'd, Route, Infallible>,
+    Reply: dispatch::Emit<'d, 'd, Route, Infallible>,
 {
-    unsafe fn complete<
-        'slot,
-        'reg,
-        'row,
-        ID,
-        I,
-        Task,
-        Queue,
-        M,
-        P,
-        F,
-        const N: usize,
-        const LIVE: bool,
-    >(
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-        carrier: &mut Connection<'d, F>,
-        vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
-        id: Id<'d>,
-        complete: Reply,
-        binding: registry::Entry<'reg, Task>,
-        incoming: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
-        quota: [&mut u32; N],
-    ) -> ControlTurn<DataBlock>
+    type Case = ();
+    type Receipt = (Infallible, Infallible);
+
+    fn place(
+        vacant: slot::raw::Vacant<'_, Flat>,
+    ) -> impl StreamSlot<Reply::Stream, Owner = Option<impl Into<Self::Receipt>>> {
+        drop(vacant)
+    }
+
+    unsafe fn held<'slot, ID, Task, Q, const N: usize, const LIVE: bool>(
+        receipt: Self::Receipt,
+        _: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Q>,
+        _: registry::Entry<'_, Task>,
+        _: [&mut u32; N],
+    ) -> impl super::End<'d, conn::Id<'d, ID>>
     where
-        'd: 'row,
         ID: Identity + 'd,
-        I: task::raw::Incoming<'d>,
-        Queue: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy,
+        Q: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
     {
-        const {
-            assert!(N <= 1);
-        }
-        let owner = turn.owner;
-        let key = incoming.key();
-        let call = identify(owner, key);
-        let mut output = unsafe { response::raw::Output::empty(incoming, life::Outcome::Completed) };
-        let encoder = unsafe {
-            encode::raw::Encoder::<_, M, (), conn::Id<'d, ID>, true>::new(
-                (&mut *carrier, key),
-                output.head(),
-                Some(id),
-                (),
-            )
-        };
-        let prepared = match <Reply as dispatch::Response<'d, 'd, Route, Infallible>>::consume(
-            complete, encoder,
-        ) {
-            Ok(parts) => parts,
-            Err(error) => {
-                drop(output);
-                let code = task::raw::failure(vacant, binding, quota, key, &error, turn);
-                if let Some(retired) = carrier.streams().retire(key, code) {
-                    retired.release(turn.mode, owner, cause::Staging::Reset);
-                }
-                call.retire(turn.mode, life::Outcome::Rejected);
-                return ControlTurn::idle();
-            }
-        };
-        match prepared {
-            Ok((ready, _)) => unsafe {
-                finish::raw::complete(output, ready, vacant, binding, quota, turn)
-            },
-            Err((writer, error)) => {
-                drop(output);
-                let code = task::raw::failure(vacant, binding, quota, key, &error, turn);
-                if let Some(retired) = writer.reset::<event::Retirement>(code) {
-                    retired.release(turn.mode, owner, cause::Staging::Reset);
-                }
-                call.retire(turn.mode, life::Outcome::Rejected);
-                ControlTurn::idle()
-            }
-        }
+        receipt.0
     }
 }

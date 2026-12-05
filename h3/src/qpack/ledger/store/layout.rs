@@ -4,9 +4,10 @@ use crate::qpack::ledger;
 
 #[derive(Clone, Copy)]
 pub(in crate::qpack::ledger) enum Node {
-    Owner,
     Next,
+    Owner,
     HeapPosition,
+    Heap,
     BlockPrevious,
     BlockNext,
 }
@@ -25,35 +26,12 @@ pub(in crate::qpack::ledger) enum Queue {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Nodes {
-    next: capacity::Count,
-    owner: capacity::Count,
-    position: capacity::Count,
-    heap: capacity::Count,
-    previous: capacity::Count,
-    following: capacity::Count,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Counts {
-    required: capacity::Count,
-    minimum: capacity::Count,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Queues {
-    head: capacity::Count,
-    tail: capacity::Count,
-    blocking: capacity::Count,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Layout {
     capacity: capacity::Count,
-    nodes: Nodes,
-    counts: Counts,
+    nodes: [capacity::Count; 6],
+    counts: [capacity::Count; 2],
     pub(in crate::qpack::ledger::store) stream_id: capacity::Count,
-    queues: Queues,
+    queues: [capacity::Count; 3],
     index: compact::Layout,
 }
 
@@ -61,25 +39,10 @@ impl Layout {
     pub(super) fn new(capacity: capacity::Count) -> Result<Self, ledger::Error> {
         let count = capacity.get();
         let mut cursor = Cursor(0);
-        let [next, owner, position, heap, previous, after] =
-            cursor.planes::<6>(count, size_of::<u32>())?;
-        let nodes = Nodes {
-            next,
-            owner,
-            position,
-            heap,
-            previous,
-            following: after,
-        };
-        let [required, minimum] = cursor.planes::<2>(count, size_of::<u64>())?;
-        let counts = Counts { required, minimum };
+        let nodes = cursor.planes(count, size_of::<u32>())?;
+        let counts = cursor.planes(count, size_of::<u64>())?;
         let ids = cursor.plane(count, size_of::<u64>())?;
-        let [head, tail, blocking] = cursor.planes::<3>(count, size_of::<u32>())?;
-        let queues = Queues {
-            head,
-            tail,
-            blocking,
-        };
+        let queues = cursor.planes(count, size_of::<u32>())?;
         let (index, end) =
             compact::Layout::try_new(count, cursor.0).map_err(ledger::Error::Index)?;
         capacity::Count::try_from(end).map_err(|error| ledger::Error::Length {
@@ -95,44 +58,27 @@ impl Layout {
         })
     }
 
-    pub(super) const fn capacity(self) -> usize {
+    pub(super) const fn capacity(&self) -> usize {
         self.capacity.get()
     }
 
-    pub(super) const fn capacity_raw(self) -> u32 {
+    pub(super) const fn capacity_raw(&self) -> u32 {
         self.capacity.raw()
     }
 
-    pub(super) const fn node(self, plane: Node) -> capacity::Count {
-        match plane {
-            Node::Owner => self.nodes.owner,
-            Node::Next => self.nodes.next,
-            Node::HeapPosition => self.nodes.position,
-            Node::BlockPrevious => self.nodes.previous,
-            Node::BlockNext => self.nodes.following,
-        }
+    pub(super) const fn node(&self, plane: Node) -> capacity::Count {
+        self.nodes[plane as usize]
     }
 
-    pub(super) const fn heap(self) -> capacity::Count {
-        self.nodes.heap
+    pub(super) const fn count(&self, plane: Count) -> capacity::Count {
+        self.counts[plane as usize]
     }
 
-    pub(super) const fn count(self, plane: Count) -> capacity::Count {
-        match plane {
-            Count::Required => self.counts.required,
-            Count::Minimum => self.counts.minimum,
-        }
+    pub(super) const fn queue_start(&self, plane: Queue) -> capacity::Count {
+        self.queues[plane as usize]
     }
 
-    pub(super) const fn queue_start(self, plane: Queue) -> capacity::Count {
-        match plane {
-            Queue::Head => self.queues.head,
-            Queue::Tail => self.queues.tail,
-            Queue::Blocking => self.queues.blocking,
-        }
-    }
-
-    pub(super) const fn index(self) -> compact::Layout {
+    pub(super) const fn index(&self) -> compact::Layout {
         self.index
     }
 }
@@ -148,7 +94,9 @@ impl Cursor {
             capacity,
             width,
         };
-        let start = capacity::Count::try_from(offset).map_err(|_| failed)?;
+        let Ok(start) = capacity::Count::try_from(offset) else {
+            return Err(failed);
+        };
         let bytes = capacity.checked_mul(width).ok_or(failed)?;
         self.0 = offset.checked_add(bytes).ok_or(failed)?;
         Ok(start)

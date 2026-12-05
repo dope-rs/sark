@@ -33,6 +33,7 @@ use sark_h1::server::{date, run};
 use sark_http::payload::response::status;
 
 use crate::common::{
+    client::Shutdown,
     h1::retained::NestedReq,
     server::{DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS},
 };
@@ -109,7 +110,7 @@ impl State {
         listener: Listener,
         probe: O,
     ) -> Result<
-        (executor::Requested<C::Shutdown>, Reports<1>),
+        executor::Requested<C::Shutdown>,
         provider::Error<
             (
                 O,
@@ -184,8 +185,9 @@ impl State {
                 })
             },
             &mut reports,
-        ));
-        Ok((result?, reports))
+        ))?;
+        std::assert_matches!(Shutdown.try_observe(reports), Ok(()), "native reclamation");
+        Ok(result)
     }
 }
 

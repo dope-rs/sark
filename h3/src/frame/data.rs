@@ -14,13 +14,13 @@ impl<'a> Data<'a> {
             payload,
         })
     }
+
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.header.header_len + self.payload.len()
+    }
 }
 
 impl Wire for Data<'_> {
-    fn encoded_len(&self) -> usize {
-        self.header.header_len + self.payload.len()
-    }
-
     fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
         self.header.encode(out)?;
         out.write_slice(self.payload)

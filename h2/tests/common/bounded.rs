@@ -8,7 +8,8 @@ use std::cell::Cell;
 
 use o3::buffer::resident::bound;
 use sark_h2::server::service::Request;
-use sark_http::payload::response::{Fixed, status::Code};
+use sark_http::payload::response::{Output, status::Code};
+use sark_http::request::Source;
 
 pub const BODY_LEN: usize = 64 << 10;
 
@@ -30,12 +31,12 @@ impl<'d, 'value, const LIMIT: usize>
     > for Oversized<'_, LIMIT>
 {
     type Response<'req>
-        = Fixed<(), Vec<u8>>
+        = Output<(), Vec<u8>>
     where
         'd: 'req,
         Self: 'req;
 
-    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+    fn invoke<'req, 'state, O: Source + 'req>(
         _: <Request as Schema>::View<
             'req,
             'd,
@@ -49,6 +50,6 @@ impl<'d, 'value, const LIMIT: usize>
         'd: 'req,
     {
         state.0.set(state.0.get() + 1);
-        Fixed::new(Code::OK, (), vec![b'x'; BODY_LEN])
+        Output::new(Code::OK, (), vec![b'x'; BODY_LEN])
     }
 }

@@ -9,7 +9,7 @@ use sark_http::field::metadata::section::{rules, state::Selected};
 
 use crate::{
     ServerRole,
-    conn::{event, machine, registry},
+    conn::{event, machine, registry::record::Notice},
     stream,
 };
 
@@ -67,10 +67,8 @@ where
                     stream_id: key,
                     boundary: Boundary::End,
                     ..
-                } => Some((*key, registry::raw::Notice::End)),
-                event::Event::StreamReset { stream_id: key, .. } => {
-                    Some((*key, registry::raw::Notice::Reset))
-                }
+                } => Some((*key, Notice::End)),
+                event::Event::StreamReset { stream_id: key, .. } => Some((*key, Notice::Reset)),
                 _ => None,
             }
         } else {
@@ -108,11 +106,7 @@ where
         if matches!(crate::Endpoint::of::<R>(), crate::Endpoint::Server)
             && let Some(key) = key
         {
-            let notice = if RESET {
-                registry::raw::Notice::Reset
-            } else {
-                registry::raw::Notice::End
-            };
+            let notice = if RESET { Notice::Reset } else { Notice::End };
             conn.state.active_streams.store.release(key, notice);
         }
         conn

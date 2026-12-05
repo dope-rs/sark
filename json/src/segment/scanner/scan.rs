@@ -1,13 +1,11 @@
-use std::mem;
-
-use o3::alloc::{self, array};
+use std::{mem, num::NonZero, ops::ControlFlow, task::Poll};
 
 use crate::{
     Error, Nesting,
     input::Taken,
     segment::{
-        Atom, Capture, Cursor, Field, Order, Projection, State, ValueKind, input::Input,
-        is_delimiter, state, state::Name,
+        self, Atom, Capture, Cursor, Document, Order, Projection, Release, State, ValueKind,
+        input::Input, is_delimiter, state::Name,
     },
     source::string,
 };
@@ -16,34 +14,8 @@ pub(in crate::segment) struct Scanning<'d> {
     pub(in crate::segment) input: Input<'d>,
     pub(in crate::segment) cursor: Cursor,
     pub(in crate::segment) state: State,
-    pub(in crate::segment) selection: Selection<'d>,
+    pub(in crate::segment) selection: segment::raw::Table<'d>,
     pub(in crate::segment) stream: super::Stream,
-}
-
-pub(in crate::segment) struct Selection<'d> {
-    pub(in crate::segment) fields: &'d [Field<'d>],
-    pub(in crate::segment) order: Order,
-    pub(in crate::segment) next: usize,
-    pub(in crate::segment) values: Vec<Option<state::Value>>,
-    pub(in crate::segment) comma: bool,
-}
-
-impl<'d> Selection<'d> {
-    pub(in crate::segment) fn try_values(
-        fields: &[Field<'_>],
-    ) -> Result<Vec<Option<state::Value>>, alloc::Error> {
-        Ok(array::raw::Block::try_new(fields.len(), ())?
-            .init(|_| None)
-            .into_vec())
-    }
-
-    fn store(&mut self, capture: Capture, end: usize, kind: ValueKind) {
-        if let Some((field, value)) = capture.finish(end, kind) {
-            // SAFETY: Name admits this field in selection.fields. The values table has the
-            // same fixed length; Capture retains a vacant slot until this value completes.
-            *unsafe { self.values.get_unchecked_mut(field) } = Some(value);
-        }
-    }
 }
 
 impl<'d> Scanning<'d> {
@@ -183,14 +155,13 @@ impl<'d> Scanning<'d> {
                 let (byte, advance) = self.cursor.read(&self.input).ok_or(Error::Invalid)?;
                 self.cursor.advance(advance);
                 if string.step(byte)?.is_none() {
-                    self.selection.store(
+                    self.selection.finish(
                         capture,
                         self.cursor.absolute,
                         ValueKind::String {
                             escapes: string.removed(),
                         },
                     );
-                    self.selection.comma = true;
                     State::NameOrEnd
                 } else {
                     State::String { capture, string }
@@ -204,8 +175,7 @@ impl<'d> Scanning<'d> {
                 self.cursor.advance(advance);
                 if nesting.step(byte)? {
                     self.selection
-                        .store(capture, self.cursor.absolute, ValueKind::Compound);
-                    self.selection.comma = true;
+                        .finish(capture, self.cursor.absolute, ValueKind::Compound);
                     State::NameOrEnd
                 } else {
                     State::Compound { capture, nesting }
@@ -221,8 +191,7 @@ impl<'d> Scanning<'d> {
                 }
                 None | Some(_) => {
                     let kind = atom.finish()?;
-                    self.selection.store(capture, self.cursor.absolute, kind);
-                    self.selection.comma = true;
+                    self.selection.finish(capture, self.cursor.absolute, kind);
                     State::NameOrEnd
                 }
             },
@@ -238,5 +207,49 @@ impl<'d> Scanning<'d> {
         };
         *budget -= (self.cursor.absolute - before).max(1);
         Ok(())
+    }
+}
+
+impl<'d> Scanning<'d> {
+    pub(in crate::segment) fn release(self) -> Release<'d> {
+        Document::new(self.input, self.selection.values).release()
+    }
+
+    pub(in crate::segment) fn step<E, W>(
+        &mut self,
+        budget: NonZero<usize>,
+        boundary: ControlFlow<E, W>,
+    ) -> crate::Result<Poll<(ControlFlow<E, W>, usize)>> {
+        let mut left = budget.get();
+        while left != 0 {
+            let pin = self.state.pin(self.cursor.absolute);
+            let end = self.cursor.segment;
+            if self
+                .stream
+                .reap(&mut self.input, &self.selection.values, end, pin, &mut left)
+                .is_pending()
+            {
+                break;
+            }
+            if self.state.is_done() {
+                return Ok(Poll::Ready((boundary, left)));
+            }
+            if boundary.is_continue()
+                && self.cursor.absolute == self.input.len()
+                && self.state.can_wait()
+            {
+                return Ok(Poll::Ready((boundary, left)));
+            }
+            if left == 0 {
+                break;
+            }
+            let skipped = self.skip(left);
+            if skipped != 0 {
+                left -= skipped;
+            } else {
+                self.transition(&mut left)?;
+            }
+        }
+        Ok(Poll::Pending)
     }
 }

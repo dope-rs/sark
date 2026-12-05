@@ -1,11 +1,10 @@
 use dope_quic::wire::varint;
-use o3::buffer::write::{self, Sink};
-use sark_core::manifold::stream::Boundary;
+use o3::buffer::write::Sink;
 use sark_http::{field, payload::response::Method};
 
 use crate::{
     conn,
-    conn::io::write::{Entry, budget},
+    conn::output,
     frame,
     qpack::{self, encoder},
     stream,
@@ -13,7 +12,7 @@ use crate::{
 
 pub(in crate::conn) struct Section<'q, 'd> {
     pub(super) target: stream::Target,
-    pub(super) entry: Entry<'d>,
+    pub(super) content: output::Content<'d>,
     pub(super) qpack: encoder::Commit<'q>,
 }
 
@@ -29,7 +28,6 @@ impl<'q, 'd> Section<'q, 'd> {
         encoder: &'q mut encoder::State,
         peer: Option<&frame::Settings>,
         source: S,
-        boundary: Boundary,
     ) -> Result<(Self, Option<Method>), conn::Error> {
         let prepared = encoder::Prepared::prepare(
             encoder,
@@ -38,7 +36,7 @@ impl<'q, 'd> Section<'q, 'd> {
             encoder::Peer::new(peer, ()),
         )
         .map_err(conn::Error::Encode)?;
-        let (fields, peer) = Self::prepared(target, kind, lead, prepared, boundary)?;
+        let (fields, peer) = Self::prepared(target, kind, lead, prepared)?;
         let ((), method) = peer.into_parts();
         Ok((fields, method))
     }
@@ -48,11 +46,9 @@ impl<'q, 'd> Section<'q, 'd> {
         kind: varint::VarInt,
         lead: Option<varint::VarInt>,
         prepared: encoder::Prepared<'q, C>,
-        boundary: Boundary,
     ) -> Result<(Self, C), conn::Error> {
         let (section, mut qpack, identity) = prepared.into_parts();
-        let prefix = Self::encode(&section, kind, lead);
-        let mut prefix = match prefix {
+        let mut prefix = match Self::encode(&section, kind, lead) {
             Ok(prefix) => prefix,
             Err(error) => {
                 qpack.discard_vec(section.into_lines());
@@ -60,23 +56,24 @@ impl<'q, 'd> Section<'q, 'd> {
             }
         };
         let lines = section.into_lines();
-        let entry = if let frame::Prefix::Inline(bytes) = &mut prefix
+        let payload = if let frame::Prefix::Inline(bytes) = &mut prefix
             && bytes.write_slice(&lines).is_ok()
         {
             qpack.recycle(lines);
-            Entry::single(budget::WriteClass::Regular, prefix, boundary)
+            None
         } else {
-            Entry::frame(budget::WriteClass::Regular, prefix, lines, boundary)
+            Some(lines)
         };
         Ok((
             Self {
                 target,
-                entry,
+                content: output::Content::Wire { prefix, payload },
                 qpack,
             },
             identity,
         ))
     }
+
     fn encode(
         section: &qpack::Section,
         kind: varint::VarInt,
@@ -86,62 +83,16 @@ impl<'q, 'd> Section<'q, 'd> {
             Some(value) => usize::from(value.encoded_len()),
             None => 0,
         };
-        let fields = section.encoded_len();
-        let len = lead_len
-            .checked_add(fields)
-            .ok_or(conn::Error::SectionLength {
-                leading: lead_len,
-                fields,
-            })?;
-        let fields = fields - section.lines().len();
-        let head_len = lead_len
-            .checked_add(fields)
-            .ok_or(conn::Error::SectionPrefix {
-                leading: lead_len,
-                fields,
-            })?;
-        let header = frame::Header::for_payload(kind, len).map_err(conn::Error::Parse)?;
-        let cap = header
-            .header_len
-            .checked_add(head_len)
-            .ok_or(conn::Error::PrefixOverflow {
-                len: header.header_len,
-                additional: head_len,
-            })?;
-        let mut prefix = frame::Prefix::new(cap);
-        match &mut prefix {
-            frame::Prefix::Inline(bytes) => {
-                let mut output = bytes.fit(cap);
-                let mut writer = write::raw::Slice::new(output.as_mut());
-                Self::write_prefix(section, &header, lead, &mut writer)
-                    .map_err(|error| conn::Error::prefix_write(cap, error))?;
-                writer.try_complete().map_err(conn::Error::prefix_len)?;
-                output.commit();
-            }
-            frame::Prefix::Owned(bytes) => {
-                let mut writer = write::Reserved::try_exact(bytes, cap)
-                    .map_err(|error| conn::Error::Prefix {
-                        required: cap,
-                        error,
-                    })?
-                    .into_staged();
-                Self::write_prefix(section, &header, lead, &mut writer)
-                    .map_err(|error| conn::Error::prefix_write(cap, error))?;
-                writer
-                    .try_complete()
-                    .map_err(conn::Error::prefix_len)?
-                    .commit();
-            }
-        }
-        Ok(prefix)
+        let prefix = lead_len + section.prefix_len();
+        let header = frame::Header::for_payload(kind, prefix + section.lines().len())
+            .map_err(conn::Error::Parse)?;
+        frame::Prefix::try_encode(&(&header, lead, section), header.header_len + prefix)
     }
+}
 
-    fn write_prefix<W: Sink>(
-        section: &qpack::Section,
-        header: &frame::Header,
-        lead: Option<varint::VarInt>,
-        output: &mut W,
-    ) -> Result<(), W::Error> {
+impl frame::Wire for (&frame::Header, Option<varint::VarInt>, &qpack::Section) {
+    fn encode<W: Sink>(&self, output: &mut W) -> Result<(), W::Error> {
+        let (header, lead, section) = self;
         header.encode(output)?;
         if let Some(value) = lead {
             output.write_slice(value.pack().as_ref())?;

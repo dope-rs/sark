@@ -6,7 +6,7 @@ pub mod common;
 
 use std::{cell::Cell, convert::Infallible, num::NonZero, time::Duration};
 
-use common::{headers::Generated, recipe::Lexical, session::Serve};
+use common::{headers::Generated, recipe::Lexical, session};
 use dope::manifold::network::listener::handler;
 use dope_test::harness::{peer::Peer, server::Pair};
 use o3::base::time::Positive;
@@ -31,18 +31,13 @@ fn reset_completes_drain() {
                         Positive::from_millis::<250>(),
                         Positive::from_secs::<10>(),
                     ));
-                let reports = plan
-                    .try_serve(
-                        service::Route::<_, bound::Unbounded>::new(Lexical(&calls)),
-                        source,
-                        listener,
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
-                    )
-                    .expect("H2 resources");
-                assert!(
-                    reports.events().expect("H2 retirement").is_empty(),
-                    "{reports:?}"
-                );
+                session::try_serve(
+                    plan,
+                    service::Route::<_, bound::Unbounded>::new(Lexical(&calls)),
+                    source,
+                    listener,
+                )
+                .expect("H2 resources");
                 assert_eq!(calls.get(), 0);
                 Ok::<_, Infallible>(())
             },
