@@ -68,10 +68,12 @@ impl<'a> Span<'a> {
     }
 
     pub fn is_equal(self, bytes: &[u8]) -> bool {
-        let split = self.first.len();
-        bytes.len() == self.len()
-            && bytes.get(..split) == Some(self.first)
-            && bytes.get(split..) == Some(self.second)
+        match (self.first, self.second) {
+            (part, []) | ([], part) => part == bytes,
+            (first, second) => {
+                bytes.len() == self.len() && bytes.starts_with(first) && bytes.ends_with(second)
+            }
+        }
     }
 
     pub fn starts_with(self, prefix: &[u8]) -> bool {

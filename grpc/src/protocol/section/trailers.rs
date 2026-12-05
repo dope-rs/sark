@@ -5,7 +5,7 @@ use sark_http::{field::metadata::block, payload::response::status};
 
 use crate::{
     Reason,
-    protocol::section::{Owner, Valid, seal, view::View},
+    protocol::section::{Owner, owner::Valid, seal, view::View},
 };
 
 #[repr(transparent)]

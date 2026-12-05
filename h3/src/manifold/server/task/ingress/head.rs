@@ -4,7 +4,7 @@ use crate::{
         self,
         encoder::{self, Encoder},
         requests,
-        server::{self, deadline, deadline::state::State, failure, session::finish},
+        server::{self, deadline, deadline::State, failure, session::retire},
     },
 };
 use dope::core::driver::schedule::clock;
@@ -44,7 +44,6 @@ where
     A: server::raw::Application<'d, ID>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id>,
     O::Retention: release::Mode,
-    D: State<'d>,
     B: Recv,
 {
     pub(in crate::manifold) h3: &'a mut manifold::Session<'d, A::Plan, block::Plan>,
@@ -84,7 +83,7 @@ where
             Boundary::More => Transition::BodyProgress,
             Boundary::End => Transition::InputFinished,
         };
-        D::transition(self.deadline, id, change, self.now).map_err(Error::code)
+        self.deadline.transition(id, change, self.now).map_err(Error::code)
     }
 
     pub fn admitted<G>(
@@ -104,7 +103,7 @@ where
             Boundary::More => Transition::HeadAdmitted,
             Boundary::End => Transition::InputAdmitted,
         };
-        D::transition(self.deadline, id, change, self.now).map_err(Error::code)?;
+        self.deadline.transition(id, change, self.now).map_err(Error::code)?;
         let flow = Id::new(self.handle, id.stream_id());
         self.life.observe(Event::HeadAdmitted(flow));
         if matches!(boundary, Boundary::End) {
@@ -227,7 +226,7 @@ where
         'd: 'body,
         Q::Body: flow::raw::Buffer<'d> + 'body,
     {
-        match D::transition(self.deadline, id, Transition::ResponseReady, self.now) {
+        match self.deadline.transition(id, Transition::ResponseReady, self.now) {
             Err(error) => {
                 let code = error.code();
                 self.close(code);
@@ -321,9 +320,9 @@ where
         use sark_core::life::exchange::Id;
 
         let retired = if retained {
-            finish::retained(self.deadline, id, self.now)
+            retire::retained(self.deadline, id, self.now)
         } else {
-            finish::removed(self.h3, self.deadline, self.now, self.conn, id, false)
+            retire::removed(self.h3, self.deadline, self.now, self.conn, id, false)
         };
         Id::new(self.handle, id.stream_id()).retire(self.life, Rejected);
         if let Err(error) = retired {
@@ -345,7 +344,7 @@ where
         let sent = encoder::Pending::send(owner, self.h3.h3_mut(), id, self.life, flow)
             .map_err(|error| failure::response(self.life, self.handle, id, error))?;
         if matches!(&sent, ControlFlow::Continue(response::State::Streaming)) {
-            D::transition(self.deadline, id, Transition::ResponseCommitted, self.now)
+            self.deadline.transition(id, Transition::ResponseCommitted, self.now)
                 .map_err(Error::code)?;
         }
         Ok(sent)
@@ -358,14 +357,8 @@ where
         method: Method,
         code: status::Code,
     ) -> Result<slot::Occupied<'s, encoder::Pending<'d, O::Retention>>, ErrorCode> {
-        Encoder::new::<O, id::Handle<id::Driver<'d>, ID>>(
-            self.h3.h3_mut(),
-            id.target(),
-            method,
-            owner,
-            response::State::Complete(life::Outcome::Rejected),
-        )
-        .status(code)
-        .map_err(|error| failure::response(self.life, self.handle, id, error))
+        self.encoder(id, method, owner, response::State::Complete(Rejected))
+            .status(code)
+            .map_err(|error| failure::response(self.life, self.handle, id, error))
     }
 }

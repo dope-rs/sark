@@ -14,9 +14,9 @@ use sark_h2::{
 pub mod common;
 
 use common::{
-    body::{self, Configure, Peer},
+    body::{self, Peer},
     bounded::{BODY_LEN, Oversized},
-    session::{Connect, Serve},
+    session::{self, Connect},
 };
 
 #[test]
@@ -26,20 +26,13 @@ fn rejects_oversized_owner() {
     pair.run(
         move |context, listener| {
             let calls = Cell::new(0);
-            let reports = body::LIMITS
-                .try_plan(bind)
-                .expect("H2 server plan")
-                .try_serve(
-                    service::Route::<_, bound::AtMost<0>>::new(Oversized::<0>(&calls)),
-                    context,
-                    listener,
-                    |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
-                )
-                .expect("H2 server resources");
-            assert!(
-                reports.events().expect("H2 retirement").is_empty(),
-                "{reports:?}"
-            );
+            session::try_serve(
+                body::try_plan(body::LIMITS, bind).expect("H2 server plan"),
+                service::Route::<_, bound::AtMost<0>>::new(Oversized::<0>(&calls)),
+                context,
+                listener,
+            )
+            .expect("H2 server resources");
             assert_eq!(calls.get(), 1);
             Ok::<(), Infallible>(())
         },
@@ -75,22 +68,13 @@ fn accepts_bounded_owner() {
     pair.run(
         move |context, listener| {
             let calls = Cell::new(0);
-            let reports = body::LIMITS
-                .try_plan(bind)
-                .expect("H2 server plan")
-                .try_serve(
-                    service::Route::<_, bound::AtMost<BODY_LEN>>::new(Oversized::<BODY_LEN>(
-                        &calls,
-                    )),
-                    context,
-                    listener,
-                    |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
-                )
-                .expect("H2 server resources");
-            assert!(
-                reports.events().expect("H2 retirement").is_empty(),
-                "{reports:?}"
-            );
+            session::try_serve(
+                body::try_plan(body::LIMITS, bind).expect("H2 server plan"),
+                service::Route::<_, bound::AtMost<BODY_LEN>>::new(Oversized::<BODY_LEN>(&calls)),
+                context,
+                listener,
+            )
+            .expect("H2 server resources");
             assert_eq!(calls.get(), 1);
             Ok::<(), Infallible>(())
         },

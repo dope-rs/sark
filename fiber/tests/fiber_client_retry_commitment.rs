@@ -70,7 +70,7 @@ fn assert_invalid_head<'d, B: ?Sized, E>(
     >,
     mut response: Stream<'_, 'd, B, KeyTag<0>, E>,
 ) where
-    report::Never: report::Policy<E>,
+    report::Never: report::raw::Policy<E>,
 {
     let result = loop {
         match app.drive(&mut response) {

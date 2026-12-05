@@ -28,11 +28,12 @@ use sark_h2::{
 use sark_http::{
     field::metadata::map::record::Entry,
     o3::buffer::resident::bound,
-    payload::response::{Fixed, headers, status::Code},
+    payload::response::{Output, headers, status::Code},
+    request::Source,
 };
 
 use crate::common::{
-    body::{Configure, LIMITS},
+    body::{self, LIMITS},
     headers::TEXT,
 };
 
@@ -54,7 +55,7 @@ impl<'d, 'value>
     > for Echo<'_>
 {
     type Response<'req>
-        = Fixed<
+        = Output<
         [headers::Entry<'req>; 1],
         &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
     >
@@ -62,7 +63,7 @@ impl<'d, 'value>
         'd: 'req,
         Self: 'req;
 
-    fn invoke<'req, 'state, O: sark_http::request::Source + 'req>(
+    fn invoke<'req, 'state, O: Source + 'req>(
         request: <Request as Schema>::View<
             'req,
             'd,
@@ -76,7 +77,7 @@ impl<'d, 'value>
         'd: 'req,
     {
         state.0.set(state.0.get() + 1);
-        Fixed::new(Code::OK, [TEXT], request.body)
+        Output::new(Code::OK, [TEXT], request.body)
     }
 }
 
@@ -84,12 +85,14 @@ impl Echo<'_> {
     pub fn try_plan(
         bind: net::SocketAddr,
     ) -> Result<runtime::Plan<KeyTag<0>>, server::ConfigError> {
-        server::Config {
-            max_request_body_bytes: 7,
-            max_connection_body_bytes: 7,
-            ..LIMITS
-        }
-        .try_plan(bind)
+        body::try_plan(
+            server::Config {
+                max_request_body_bytes: 7,
+                max_connection_body_bytes: 7,
+                ..LIMITS
+            },
+            bind,
+        )
     }
 }
 

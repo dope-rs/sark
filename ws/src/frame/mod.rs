@@ -2,7 +2,7 @@ use std::num;
 
 use o3::buffer::{
     storage,
-    write::{Init as _, consume},
+    write::{self, Init as _, consume},
 };
 
 mod raw;
@@ -39,40 +39,6 @@ pub struct Head {
     payload_end: num::NonZero<usize>,
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    offset: num::NonZero<usize>,
-}
-
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8], start: usize) -> Result<Option<(Self, &'a [u8; 2])>, Error> {
-        let offset = num::NonZero::<usize>::MIN
-            .saturating_add(1)
-            .checked_add(start)
-            .ok_or(Error::Offset { start, amount: 2 })?;
-        let Some(head) = bytes.get(start..).and_then(|tail| tail.first_chunk::<2>()) else {
-            return Ok(None);
-        };
-        Ok(Some((Self { bytes, offset }, head)))
-    }
-
-    fn take<const N: usize>(&mut self) -> Result<Option<&'a [u8; N]>, Error> {
-        let end = self.offset.checked_add(N).ok_or(Error::Offset {
-            start: self.offset.get(),
-            amount: N,
-        })?;
-        let Some(bytes) = self
-            .bytes
-            .get(self.offset.get()..)
-            .and_then(|tail| tail.first_chunk::<N>())
-        else {
-            return Ok(None);
-        };
-        self.offset = end;
-        Ok(Some(bytes))
-    }
-}
-
 pub const MAX_CONTROL_PAYLOAD: usize = 125;
 pub const MAX_SERVER_CONTROL_WIRE: usize = 2 + MAX_CONTROL_PAYLOAD;
 
@@ -81,26 +47,60 @@ pub const MAX_SERVER_CONTROL_WIRE: usize = 2 + MAX_CONTROL_PAYLOAD;
 /// retains those proofs and never grows a buffer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
-    opcode: u8,
-    fin: bool,
-    payload_len: usize,
+    header: Header,
     masked: bool,
     wire_len: usize,
-    head: u8,
 }
 
-const _: () = assert!(size_of::<Plan>() == 3 * size_of::<usize>());
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Header {
+    first: u8,
+    width: u8,
+}
+
+impl Header {
+    fn try_new(opcode: u8, fin: bool, len: usize) -> Result<Self, PlanError> {
+        match opcode {
+            0x0..=0x2 => {}
+            0x8..=0xa => {
+                if !fin || len > MAX_CONTROL_PAYLOAD {
+                    return Err(PlanError::Control { fin, length: len });
+                }
+            }
+            _ => return Err(PlanError::Opcode { actual: opcode }),
+        }
+        Ok(Self::new(opcode, fin, Self::width(len)))
+    }
+
+    fn new(opcode: u8, fin: bool, width: u8) -> Self {
+        Self {
+            first: (u8::from(fin) << 7) | opcode,
+            width,
+        }
+    }
+
+    const fn len(self, masked: bool) -> usize {
+        self.width as usize + 4 * masked as usize
+    }
+
+    fn width(len: usize) -> u8 {
+        if len <= 125 {
+            2
+        } else if len <= usize::from(u16::MAX) {
+            4
+        } else {
+            10
+        }
+    }
+}
+
+const _: () = assert!(size_of::<Plan>() == 2 * size_of::<usize>());
 
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {
-    plan: Plan,
+    header: Header,
     payload: &'a [u8],
     mask: Option<[u8; 4]>,
-}
-
-pub struct Writer<'a, 'p> {
-    frame: Frame<'p>,
-    dst: &'a mut [u8],
 }
 
 /// A masked frame sequence retaining its admitted payload and header widths.
@@ -115,7 +115,7 @@ pub(crate) struct Frames<'a> {
 }
 
 pub(crate) struct Masked<'a> {
-    plan: Plan,
+    header: Header,
     payload: &'a [u8],
 }
 
@@ -131,13 +131,11 @@ impl<'a> Frames<'a> {
         } else {
             (data.len() - 1) % chunk.get() + 1
         };
-        let head = Plan::new(opcode, data.len() <= chunk.get(), full, true)?.head;
+        let head = Header::try_new(opcode, data.len() <= chunk.get(), full)?.width;
         let last = if last == full {
             head
         } else {
-            // The continuation is no larger than the admitted first frame, so
-            // its header and payload fit within the same wire-length proof.
-            Plan::head(last)
+            Header::width(last)
         };
         Ok(Self {
             data,
@@ -176,25 +174,18 @@ impl<'a> Iterator for Frames<'a> {
         let (payload, tail) = self.data.split_at(self.data.len().min(self.chunk.get()));
         let fin = tail.is_empty();
         let head = if fin { self.last } else { self.head };
-        let plan = Plan {
-            opcode: self.opcode,
-            fin,
-            payload_len: payload.len(),
-            masked: true,
-            wire_len: payload.len() + usize::from(head) + 4,
-            head,
-        };
+        let header = Header::new(self.opcode, fin, head);
         self.data = tail;
         self.opcode = 0;
         self.done = fin;
-        Some(Masked { plan, payload })
+        Some(Masked { header, payload })
     }
 }
 
 impl<'a> Masked<'a> {
     pub(crate) fn bind(self, mask: [u8; 4]) -> Frame<'a> {
         Frame {
-            plan: self.plan,
+            header: self.header,
             payload: self.payload,
             mask: Some(mask),
         }
@@ -205,28 +196,18 @@ const _: () = assert!(size_of::<Frames<'_>>() == 4 * size_of::<usize>());
 
 impl Plan {
     pub fn new(opcode: u8, fin: bool, len: usize, masked: bool) -> Result<Self, PlanError> {
-        match opcode {
-            0x0..=0x2 => {}
-            0x8..=0xa => {
-                if !fin || len > MAX_CONTROL_PAYLOAD {
-                    return Err(PlanError::Control { fin, length: len });
-                }
-            }
-            _ => return Err(PlanError::Opcode { actual: opcode }),
-        }
-        let head = Self::head(len);
-        let prefix = usize::from(head) + if masked { 4 } else { 0 };
-        let wire = prefix.checked_add(len).ok_or(PlanError::Length {
-            payload: len,
-            masked,
-        })?;
+        let header = Header::try_new(opcode, fin, len)?;
+        let wire_len = header
+            .len(masked)
+            .checked_add(len)
+            .ok_or(PlanError::Length {
+                payload: len,
+                masked,
+            })?;
         Ok(Self {
-            opcode,
-            fin,
-            payload_len: len,
+            header,
             masked,
-            wire_len: wire,
-            head,
+            wire_len,
         })
     }
 
@@ -236,23 +217,14 @@ impl Plan {
 
     pub(crate) fn capacity(payload: num::NonZero<u32>) -> num::NonZero<usize> {
         let payload = num::NonZero::<usize>::MIN.saturating_add(payload.get() as usize - 1);
-        payload.saturating_add(usize::from(Self::head(payload.get())))
-    }
-
-    fn head(len: usize) -> u8 {
-        if len <= 125 {
-            2
-        } else if len <= usize::from(u16::MAX) {
-            4
-        } else {
-            10
-        }
+        payload.saturating_add(usize::from(Header::width(payload.get())))
     }
 
     pub fn bind<'a>(self, data: &'a [u8], mask: Option<[u8; 4]>) -> Result<Frame<'a>, BindError> {
-        if data.len() != self.payload_len {
+        let expected = self.wire_len - self.header.len(self.masked);
+        if data.len() != expected {
             return Err(BindError::Payload {
-                expected: self.payload_len,
+                expected,
                 actual: data.len(),
             });
         }
@@ -263,7 +235,7 @@ impl Plan {
             });
         }
         Ok(Frame {
-            plan: self,
+            header: self.header,
             payload: data,
             mask,
         })
@@ -275,40 +247,33 @@ impl<'p> Frame<'p> {
     /// an admitted inbound control request. Those callers retain the opcode
     /// and control-payload proofs; every response is final and unmasked.
     pub(crate) fn server(opcode: u8, payload: &'p [u8]) -> Self {
-        let len = payload.len();
-        let head = Plan::head(len);
         Self {
-            plan: Plan {
-                opcode,
-                fin: true,
-                payload_len: len,
-                masked: false,
-                wire_len: usize::from(head) + len,
-                head,
-            },
+            header: Header::new(opcode, true, Header::width(payload.len())),
             payload,
             mask: None,
         }
     }
 
     pub(crate) const fn wire_len(self) -> usize {
-        self.plan.wire_len
+        self.payload.len() + self.header.len(self.mask.is_some())
     }
 
-    pub fn bind<'a>(self, dst: &'a mut [u8]) -> Result<Writer<'a, 'p>, BindError> {
-        if dst.len() < self.plan.wire_len {
-            return Err(BindError::Capacity {
-                required: self.plan.wire_len,
-                available: dst.len(),
-            });
-        }
-        Ok(Writer { frame: self, dst })
+    pub fn encode(self, dst: &mut [u8]) -> Result<usize, BindError> {
+        let mut output = write::raw::Slice::new(dst);
+        output.try_init(&self).map_err(|error| {
+            let (required, room) = error.into_parts();
+            BindError::Capacity {
+                required: required.get(),
+                available: room,
+            }
+        })?;
+        Ok(output.len())
     }
 
     /// Builds one exact-capacity shared owner. A masked payload is read and
     /// written once; freezing transfers the same allocation into egress.
     pub fn try_owned(self) -> Result<storage::Shared, storage::BuildError<consume::Error>> {
-        let mut owned = storage::Owned::try_with(self.plan.wire_len)?;
+        let mut owned = storage::Owned::try_with(self.wire_len())?;
         owned.try_init(&self).map_err(storage::BuildError::Build)?;
         Ok(owned.freeze())
     }
@@ -316,7 +281,12 @@ impl<'p> Frame<'p> {
 
 impl Head {
     pub fn parse(buf: &[u8], start: usize, max: usize) -> Result<Option<Head>, Error> {
-        let Some((mut reader, &[b0, b1])) = Reader::new(buf, start)? else {
+        let base = num::NonZero::<usize>::MIN
+            .saturating_add(1)
+            .checked_add(start)
+            .ok_or(Error::Offset { start, amount: 2 })?;
+        let Some((&[b0, b1], rest)) = buf.get(start..).and_then(<[u8]>::split_first_chunk::<2>)
+        else {
             return Ok(None);
         };
         if (b0 & 0x70) != 0 {
@@ -327,25 +297,25 @@ impl Head {
         let masked = (b1 & 0x80) != 0;
 
         let marker = b1 & 0x7f;
-        let len = match marker {
+        let (len, tail) = match marker {
             126 => {
-                let Some(&[high, low]) = reader.take::<2>()? else {
+                let Some((&bytes, tail)) = rest.split_first_chunk() else {
                     return Ok(None);
                 };
-                let len = usize::from(u16::from_be_bytes([high, low]));
+                let len = usize::from(u16::from_be_bytes(bytes));
                 if len < 126 {
                     return Err(Error::NonCanonical {
                         marker,
                         length: len as u64,
                     });
                 }
-                len
+                (len, tail)
             }
             127 => {
-                let Some(&[a, b, c, d, e, f, g, h]) = reader.take::<8>()? else {
+                let Some((&bytes, tail)) = rest.split_first_chunk() else {
                     return Ok(None);
                 };
-                let raw = u64::from_be_bytes([a, b, c, d, e, f, g, h]);
+                let raw = u64::from_be_bytes(bytes);
                 if raw & 0x8000_0000_0000_0000 != 0 {
                     return Err(Error::Length { value: raw });
                 }
@@ -358,9 +328,9 @@ impl Head {
                 let Ok(len) = usize::try_from(raw) else {
                     return Err(Error::Length { value: raw });
                 };
-                len
+                (len, tail)
             }
-            short => usize::from(short),
+            short => (usize::from(short), rest),
         };
 
         if len > max {
@@ -370,16 +340,16 @@ impl Head {
             });
         }
 
-        let mask = if masked {
-            let Some(&[a, b, c, d]) = reader.take::<4>()? else {
+        let (mask, payload) = if masked {
+            let Some((&key, payload)) = tail.split_first_chunk() else {
                 return Ok(None);
             };
-            Some([a, b, c, d])
+            (Some(key), payload)
         } else {
-            None
+            (None, tail)
         };
 
-        let offset = reader.offset;
+        let offset = base.saturating_add(rest.len() - payload.len());
         let end = offset.checked_add(len).ok_or(Error::Offset {
             start: offset.get(),
             amount: len,
@@ -409,5 +379,4 @@ impl Head {
 const _: () = {
     assert!(size_of::<Head>() == 3 * size_of::<usize>());
     assert!(size_of::<Option<Head>>() == size_of::<Head>());
-    assert!(size_of::<Reader<'static>>() == 3 * size_of::<usize>());
 };

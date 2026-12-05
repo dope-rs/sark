@@ -42,7 +42,7 @@ pub(super) fn response_storage<'spec>(
             };
         }
         let case = flat::case(&flat::name(spec, true), &task.phase("Body"));
-        let (_, quota) = flat::quota(context.exec.queued_quota(task), quote!(#this.#f_quotas));
+        let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
         quote! {
             let mut #this = self.as_mut().project();
             let #app = *#this.#f_state;
@@ -69,7 +69,7 @@ pub(super) fn task_begin(
 ) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
-    let turn = names.local("__turn");
+    let [turn, permit] = names.locals(["__turn", "__permit"]);
     let state = spec.state.ty();
     let phase = format_ident!("{}H2IncomingPhase", spec.name);
     let [head, length, boundary, book, conn, key, code, this] = names.locals([
@@ -93,6 +93,8 @@ pub(super) fn task_begin(
     ]);
     let f_state = local("state");
     let identity = names.ident("__ID");
+    let total = context.plan.quotas.len();
+    let quotas = super::quotas(total, &this);
     let mut leaves = Vec::new();
     for item in &context.plan.entries {
         let route = &item.entry.route;
@@ -102,20 +104,20 @@ pub(super) fn task_begin(
         let g_open = format_ident!("{}GuardedOpen", item.prepared);
         let g_finish = format_ident!("{}GuardedClosed", item.prepared);
         let guarded = quote!([#phase::#g_open, #phase::#g_finish]);
+        let (call, guard_t, guard_a, guard_k) = match &guard {
+            Some(guard) => (quote!(guarded), quote!(#guard,), quote!(&#method,), quote!(#guarded,)),
+            None => (quote!(start), TokenStream::new(), TokenStream::new(), TokenStream::new()),
+        };
         let execute = match &item.mode {
             serve::Mode::Sync | serve::Mode::Stream { .. } => {
                 let open = format_ident!("{}Open", item.prepared);
                 let ready = format_ident!("{}Ready", item.prepared);
                 let src_slot =
                     response_storage(context, item, h2, &key, &tasks, &index, &app_v, &storage);
-                let (call, guard_t, guard_a) = match guard {
-                    Some(guard) => (quote!(guarded), quote!(#guard,), quote!(&#method,)),
-                    None => (quote!(start), TokenStream::new(), TokenStream::new()),
-                };
-                let guard_k = (!item.entry.guards.is_empty()).then(|| quote!(#guarded,));
-                let direct = names.local("__dispatch_work");
+                let direct = names.local("__direct");
                 quote! {
-                let #direct = #turn.direct(self.as_ref(), #book, #index, #boundary);
+                    let #direct = #turn.can_dispatch(self.as_ref(), #book, #index, #boundary)
+                        .then_some(#permit);
                     #src_slot
                     let (#requests, #account) = unsafe { #book.parts_mut() };
                     unsafe { <Self as #h2::server::task::raw::Select<'d, #identity, 9>>::#call::<#phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, #schema, _, #route, #guard_t #state, _, _, _, _>(
@@ -133,48 +135,22 @@ pub(super) fn task_begin(
             } => {
                 let task = serve::Task::new(item, task);
                 let case = flat::case(&flat::name(spec, true), &task.phase("Future"));
-                let total = context
-                    .exec
-                    .queued()
-                    .filter(|task| task.capacity().is_some())
-                    .count();
-                let index_v = context.exec.queued_quota(task).map_or(0, |index| index);
+                let quota = task.quota_args();
                 let maker = syn::Index::from(producer.slot);
-                let [f_ids, f_tasks, f_quotas, f_makers, f_timer] =
-                    ["ids", "tasks", "quotas", "task_producers", "timer"].map(local);
-                let quota = usize::from(producer.quota.is_some());
-                let quotas = if context.exec.queued().any(|task| task.capacity().is_some()) {
-                    quote!(#this.#f_quotas)
-                } else {
-                    quote!(&mut [])
-                };
+                let [f_ids, f_tasks, f_makers, f_timer] =
+                    ["ids", "tasks", "task_producers", "timer"].map(local);
                 let open = format_ident!("{}Open", item.prepared);
                 let finished = format_ident!("{}Build", item.prepared);
                 let status = format_ident!("Status");
-                let (call, guard_t, guard_a, guard_k) = match guard {
-                    Some(guard) => (
-                        quote!(guarded),
-                        quote!(#guard,),
-                        quote!(&#method,),
-                        quote!(#guarded,),
-                    ),
-                    None => (
-                        quote!(start),
-                        TokenStream::new(),
-                        TokenStream::new(),
-                        TokenStream::new(),
-                    ),
-                };
                 quote! {
                     let #this = self.as_mut().project();
-                    let (#requests, #account) = unsafe { #book.parts_mut() };
                     let #storage = #h2::server::task::raw::Streams {
                         scope: #this.#f_tasks.scope(), table: #tasks, index: #index,
                         quota: #quotas, connection: #turn.owner, key: #key,
                         parent: #turn.wake.into(), tag: #case::Value,
                     };
-                    unsafe { #turn.#call::<Self::Incoming, #schema, _, #guard_t #phase, _, #case, _, #state, _, _, #total, #index_v, #quota>(
-                        #requests, #account, #key, #head, #guard_a #length,
+                    unsafe { #turn.#call::<Self::Incoming, #schema, _, #guard_t #phase, _, #case, _, #state, _, _, #total, #quota>(
+                        #book, #head, #guard_a #length,
                         <#route>::MAX_BODY, #boundary, #this.#f_ids,
                         [#phase::#open, #phase::#finished, #phase::#status], #guard_k
                         #conn, #storage, &#this.#f_makers.#maker, #this.#f_state, #this.#f_timer, #limits,
@@ -239,13 +215,9 @@ pub(super) fn task_poll(
     let [input, build, ledger, this] = names.locals(["__input", "__build", "__ledger", "this"]);
     let [row, value] = names.locals(["__selected_row", "__selected_value"]);
     let [conn, registry, index] = names.locals(["__connection", "__registry", "__index"]);
-    let [f_tasks, f_quotas, f_makers, f_state, f_timer] =
-        ["tasks", "quotas", "task_producers", "state", "timer"].map(local);
-    let total = context
-        .exec
-        .queued()
-        .filter(|task| task.capacity().is_some())
-        .count();
+    let [f_tasks, f_makers, f_state, f_timer] =
+        ["tasks", "task_producers", "state", "timer"].map(local);
+    let quotas = super::quotas(context.plan.quotas.len(), &this);
     let mut arms = TokenStream::new();
     for item in &context.plan.entries {
         let serve::Mode::Fiber {
@@ -257,8 +229,7 @@ pub(super) fn task_poll(
         };
         let task = serve::Task::new(item, task);
         let case = flat::case(&flat::name(spec, true), &task.phase("Future"));
-        let quota_i = context.exec.queued_quota(task).map_or(0, |index| index);
-        let quota_n = usize::from(producer.quota.is_some());
+        let quota = task.quota_args();
         let maker = syn::Index::from(producer.slot);
         let schema = item
             .entry
@@ -270,11 +241,6 @@ pub(super) fn task_poll(
         let done_l = product(&def, find_case(&def, &finished)?);
         let open_i = selected_parts(spec, &input, &quote!(#open_l));
         let done_i = selected_parts(spec, &input, &quote!(#done_l));
-        let quotas = if total == 0 {
-            quote!(&mut [])
-        } else {
-            quote!(#this.#f_quotas)
-        };
         arms.extend(quote!{
             #build_t::#open=>{
                 #open_i
@@ -296,7 +262,7 @@ pub(super) fn task_poll(
                         quota: #quotas, connection: #turn.owner, key: #row.key(),
                         parent: #turn.wake.into(), tag: #case::Value,
                     };
-                unsafe{#storage.finished::<Self::Incoming,#schema,#codec,#phase,_,_,_,_,_,_,#quota_i,#quota_n,true>(
+                unsafe{#storage.finished::<Self::Incoming,#schema,#codec,#phase,_,_,_,_,_,_,#quota,true>(
                     #row,#value,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,
                     &#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#turn.mode)}
             }
@@ -327,13 +293,10 @@ pub(super) fn task_guard(
     let [input, guarded, ledger, this] = names.locals(["__input", "__guarded", "__ledger", "this"]);
     let [conn, registry, index, limits] =
         names.locals(["__connection", "__registry", "__index", "__limits"]);
-    let [f_state, f_ids, f_tasks, f_quotas, f_makers, f_timer] =
-        ["state", "ids", "tasks", "quotas", "task_producers", "timer"].map(local);
-    let total = context
-        .exec
-        .queued()
-        .filter(|task| task.capacity().is_some())
-        .count();
+    let [f_state, f_ids, f_tasks, f_makers, f_timer] =
+        ["state", "ids", "tasks", "task_producers", "timer"].map(local);
+    let total = context.plan.quotas.len();
+    let quotas = super::quotas(total, &this);
     let mut arms = TokenStream::new();
     for item in &context.plan.entries {
         let Some(guard) = handle::guard_type(&item.entry.guards) else {
@@ -366,14 +329,8 @@ pub(super) fn task_guard(
                     if done {
                         let task = serve::Task::new(item, task);
                         let case = flat::case(&flat::name(spec, true), &task.phase("Future"));
-                        let quota_i = context.exec.queued_quota(task).map_or(0, |index| index);
-                        let quota = usize::from(producer.quota.is_some());
+                        let quota = task.quota_args();
                         let maker = syn::Index::from(producer.slot);
-                        let quotas = if total == 0 {
-                            quote!(&mut [])
-                        } else {
-                            quote!(#this.#f_quotas)
-                        };
                         quote! {
                                 let #this=self.as_mut().project();
                                 let #storage = #h2::server::task::raw::Streams {
@@ -381,7 +338,7 @@ pub(super) fn task_guard(
                             quota: #quotas, connection: #turn.owner, key: #input.key(),
                             parent: #turn.wake.into(), tag: #case::Value,
                         };
-                                unsafe{<Self as #h2::server::task::raw::Worker<'d,#identity>>::guard_end::<#schema,#owner_c,#guard,#phase,_,_,#case,_,#state,_,_,_,_,#total,#quota_i,#quota>(
+                                unsafe{<Self as #h2::server::task::raw::Worker<'d,#identity>>::guard_end::<#schema,#owner_c,#guard,#phase,_,_,#case,_,#state,_,_,_,_,#total,#quota>(
                                     #input,&#method,#this.#f_ids,#phase::#receive,#phase::Status,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,
                                     #conn,#storage,&#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#limits,#turn)}
                             }

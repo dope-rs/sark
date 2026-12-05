@@ -214,10 +214,10 @@ pub(super) fn audit(
     });
     let bodies = plan
         .heads()
-        .filter(|(_, item)| !item.entry.mode.is_upgrade())
+        .filter(|entry| !entry.1.entry.mode.is_upgrade())
         .flat_map(|(index, item)| {
             Stage::h1(&item.mode, item.is_bodyless())
-                .map(|(phase, stage, _)| {
+                .map(|(phase, stage, _limit)| {
                     let variant = quote::format_ident!("{phase}{index:04}");
                     let empty = matches!(stage, Stage::Receiving(Phase::Finished) | Stage::BufferedFinish) || matches!(&item.mode,
                         crate::app::serve::Mode::Fiber { fiber, .. }
@@ -247,7 +247,7 @@ pub(super) fn audit(
                         let request = item.entry.schema(paths, state_ty, &env);
                         let project = quote!(<#request as #core::route::Schema>::Head);
                         quote! {
-                            #state::#variant { request: #core::decode::incoming::raw::Buffered { head: #head, .. }, #field .. } => {
+                            #state::#variant { request: #core::decode::raw::Buffered { head: #head, .. }, #field .. } => {
                                 let #bytes = <#project as
                                     #core::request::Projection<#request>>::retained(#head);
                                 (1, #bytes + #retained, usize::from(#bytes != 0) + #parts)
@@ -257,7 +257,7 @@ pub(super) fn audit(
                 })
                 .collect::<Vec<_>>()
         });
-    let prefixes = plan.cleartext.map(|_| {
+    let prefixes = plan.cleartext.is_some().then(|| {
         quote! {
             #state::Prefix { prefix: #prefix } => (1, #prefix.as_ref().len(), 1),
         }

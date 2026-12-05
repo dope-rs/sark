@@ -132,7 +132,7 @@ where
                     }
                 }
                 Phase::Calling { call, lease } => {
-                    let result = call.poll_with(token, Some((lease, &wake)), &mut this.codec);
+                    let result = call.poll_receive(token, Some((lease, &wake)), &mut this.codec);
                     if result.is_ready() {
                         lease.clear();
                     }

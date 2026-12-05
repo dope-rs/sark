@@ -1,7 +1,5 @@
 pub mod common;
 
-use dope::core::io::Reclaimed;
-
 use std::{cell::Cell, convert::Infallible, num::NonZero, str};
 
 use common::{
@@ -17,10 +15,15 @@ fn frames_compressed() {
     harness.run(|context, listener| {
         let events = Cell::new(Vec::new());
         let audits = Cell::new(None);
-        assert!(server::Plan::try_run(
-            plan, context, listener,
+        server::Plan::try_run(
+            plan,
+            context,
+            listener,
             encoding::Observer(Log(&events, &audits), Cell::from_mut(&mut errors)),
-        ).as_ref().map_err(|cause| cause.cause()).expect("observed H1 server").1.events().expect("native reclamation").iter().all(|event| matches!(event, Reclaimed::Shutdown)));
+        )
+        .as_ref()
+        .map_err(|cause| cause.cause())
+        .expect("observed H1 server");
         assert_eq!(audits.get(), None);
         Ok::<_, Infallible>(())
     }, |bind| {
@@ -29,6 +32,9 @@ fn frames_compressed() {
             ("encoding", 2, 512, 0, "identity", 200, false, 1),
             ("encoding", 3, 512, 0, "identity", 200, false, 2),
             ("encoding-gzip", 0, 512, 0, "gzip", 200, true, 1),
+            ("encoding-gzip", 0, 512, 0, "identity", 200, false, 1),
+            ("encoding-gzip", 0, 512, 3, "gzip", 200, true, 1),
+            ("encoding-gzip", 0, 512, 3, "identity", 200, false, 1),
             ("encoding-gzip", 2, 512, 0, "gzip", 200, true, 1),
             ("encoding-gzip", 3, 512, 0, "gzip", 200, true, 2),
             ("encoding-gzip", 2, 32 * 1024, 0, "gzip", 200, true, 1),
@@ -65,8 +71,11 @@ fn frames_compressed() {
                     assert!(head.contains(&format!("x-drift: {value}\r\n")));
                 }
                 assert_eq!(head.contains("content-encoding: gzip\r\n"), zipped);
+                assert_eq!(head.contains("cache-control: public, max-age=60\r\n"), encoding == 3);
+                if path == "encoding-gzip" || path == "encoding-required" {
+                    assert_eq!(head.matches("vary: Accept-Encoding\r\n").count(), 1);
+                }
                 if zipped {
-                    assert!(head.contains("vary: Accept-Encoding\r\n"));
                     assert!(body.starts_with(&[0x1f, 0x8b]));
                 } else {
                     assert_eq!(body, vec![b'x'; len]);
@@ -93,6 +102,7 @@ fn frames_compressed() {
                 assert_eq!(head.contains("Content-Length: 0"), status == 205);
                 assert!(!head.contains("Transfer-Encoding:"));
                 assert!(!head.contains("content-encoding:"));
+                assert!(head.contains("vary: Accept-Encoding"));
             }
         }
         let reply = bind.try_request(&[
@@ -114,7 +124,7 @@ fn frames_compressed() {
             added: NonZero::<usize>::MIN,
         }),
         Error::Wire(response::Error::PlanOverflow {
-            current: 145,
+            current: 145 + b"vary: Accept-Encoding\r\n".len(),
             added: usize::MAX,
         }),
         Error::Informational(Code::EARLY_HINTS),

@@ -53,30 +53,45 @@ pub trait Storage<'d>: Sized {
         >,
         quotas: &mut Self::Quotas,
     ) -> Target;
+}
+
+#[repr(transparent)]
+pub struct Quota<'a, const COUNT: usize>([&'a mut u32; COUNT]);
+
+impl<'a, const COUNT: usize> Quota<'a, COUNT> {
+    pub const fn new(counters: [&'a mut u32; COUNT]) -> Self {
+        const { assert!(COUNT <= 1) };
+        Self(counters)
+    }
 
     /// Discard the selected pinned product before returning its exact route quota.
-    fn discard<'slot, Target: Copy, Source: 'slot, Case, const COUNT: usize>(
-        entry: schedule::raw::Record<
-            'slot,
-            'd,
-            Self,
-            Target,
-            schedule::raw::Attached<'slot, 'd, Source>,
-            Case,
-        >,
-        quota: [&mut u32; COUNT],
+    pub fn discard<'slot, 'd, F, Target: Copy, Place, Case>(
+        self,
+        entry: schedule::raw::Record<'slot, 'd, F, Target, Place, Case>,
     ) -> Target
     where
-        Case: schedule::raw::Variant<Self>,
+        Place: schedule::raw::Placement<'slot, 'd>,
+        Case: schedule::raw::Variant<F>,
     {
-        const {
-            assert!(COUNT <= 1);
-        }
         let target = entry.discard();
-        for left in quota {
+        self.refund();
+        target
+    }
+
+    pub fn release<'slot, 'd, F, Target: Copy, Place>(
+        self,
+        entry: schedule::raw::Vacant<'slot, 'd, F, Target, Place>,
+    ) where
+        Place: schedule::raw::Placement<'slot, 'd>,
+    {
+        drop(entry);
+        self.refund();
+    }
+
+    fn refund(self) {
+        for left in self.0 {
             *left += 1;
         }
-        target
     }
 }
 

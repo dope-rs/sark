@@ -1,3 +1,5 @@
+use std::num::NonZero;
+
 use o3::{alloc::VecExt, buffer::storage::Shared};
 use sark_json::{Error, Text};
 
@@ -54,17 +56,25 @@ pub struct Catalog {
 pub struct Node {
     #[field(seq, nested)]
     pub children: Vec<Node>,
+    #[field(raw)]
+    pub extra: Option<Shared>,
 }
 
 impl Node {
-    pub fn json(depth: NonZero<usize>) -> String {
+    pub fn json(depth: NonZero<usize>, siblings: &str) -> String {
+        const OPEN: &str = r#"{"children":["#;
+        const CLOSE: &str = "]}";
         let depth = depth.get();
-        let mut input = String::with_capacity(depth * 14 + 2);
+        let mut input =
+            String::with_capacity(depth * (OPEN.len() + CLOSE.len()) + siblings.len());
         for _ in 0..depth {
-            input.push_str("{\"children\":[");
+            input.push_str(OPEN);
         }
-        for _ in 0..depth {
-            input.push_str("]}");
+        input.push(']');
+        input.push_str(siblings);
+        input.push('}');
+        for _ in 1..depth {
+            input.push_str(CLOSE);
         }
         input
     }
@@ -110,4 +120,3 @@ impl Catalog {
         })
     }
 }
-use std::num::NonZero;

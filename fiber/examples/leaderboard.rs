@@ -1,7 +1,7 @@
 use std::process::{ExitCode, Termination};
 
 use cartel_redis::protocol::parser::frame::Groups;
-use o3::buffer::{storage::Shared, write::Sink};
+use o3::buffer::write::Sink;
 use sark::http::request::Bytes;
 use sark_http::payload::response::{exact::Overflow, status::Code};
 use sark_json::writing::{TryEncode, TrySize};

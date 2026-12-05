@@ -5,7 +5,7 @@
 pub mod decoder;
 mod error;
 mod length;
-mod octet;
+pub(crate) mod octet;
 pub mod raw;
 mod scan;
 mod utf8;

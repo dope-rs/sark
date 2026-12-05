@@ -1,7 +1,7 @@
-use std::{ops::ControlFlow, task::Poll};
+use o3::mem::slot::raw::Vacant;
+use sark_json::segment::raw::Materialize;
 use std::mem::MaybeUninit;
-use o3::mem::slot;
-use sark_json::segment::Materialize;
+use std::{ops::ControlFlow, task::Poll};
 
 use std::num::NonZero;
 pub mod common;
@@ -19,10 +19,15 @@ fn scoped_field_budget() {
     for budget in [1, 7, 8, 9] {
         let budget = NonZero::new(budget).expect("budget");
         let mut decoder =
-            Decoder::<Message>::new(vec![storage::Shared::<resident::State<'_>>::from(bytes.as_slice())])
-                .expect("decoder");
+            Decoder::<Message>::new(vec![storage::Shared::<resident::State<'_>>::from(
+                bytes.as_slice(),
+            )])
+            .expect("decoder");
         for _ in 0..(bytes.len() + COPIED.len() - 1) / budget.get() {
-            assert!(matches!(decoder.poll(budget, ControlFlow::Break(())), Poll::Pending));
+            assert!(matches!(
+                decoder.poll(budget, ControlFlow::Break(())),
+                Poll::Pending
+            ));
         }
         let value = match decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())) {
             Poll::Ready(Ok(ControlFlow::Break(((), value)))) => Some(value),
@@ -33,26 +38,36 @@ fn scoped_field_budget() {
     }
 }
 
+fn check_replay(frames: Frames<'_>, charged: usize, budget: NonZero<usize>, expected: &[u8]) {
+    let mut place = MaybeUninit::uninit();
+    let mut frames = Vacant::new(&mut place).insert(frames);
+    for _ in 0..(charged - 1) / budget.get() {
+        frames = match Materialize::step(frames, budget) {
+            Outcome::Pending(next) => Some(next),
+            _ => None,
+        }
+        .expect("budget");
+    }
+    let values = match Materialize::step(frames, NonZero::<usize>::MAX) {
+        Outcome::Ready(values) => Some(values),
+        _ => None,
+    }
+    .expect("decode");
+    assert_eq!(values[0].as_slice(), expected);
+}
+
 #[test]
 fn scoped_array_budget() {
     let bytes = segment::ARRAY.concat();
     for budget in [1, 7, 8, 9] {
-        let budget = NonZero::new(budget).expect("budget");
-        let mut frames_storage = MaybeUninit::uninit();
-        let mut frames = slot::raw::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(vec![storage::Shared::<resident::State<'_>>::from(bytes.as_slice())]).expect("frames"));
-        for _ in 0..(bytes.len() + COPIED.len() - 1) / budget.get() {
-            frames = match Materialize::step(frames, budget) {
-                Outcome::Pending(next) => Some(next),
-                _ => None,
-            }
-            .expect("budget");
-        }
-        let values = match Materialize::step(frames, NonZero::<usize>::MAX) {
-            Outcome::Ready(values) => Some(values),
-            _ => None,
-        }
-        .expect("decode");
-        assert_eq!(values[0].as_slice(), COPIED);
+        let owners = vec![storage::Shared::from(bytes.as_slice())];
+        let frames = Frames::from_scoped(owners).expect("frames");
+        check_replay(
+            frames,
+            bytes.len() + COPIED.len(),
+            NonZero::new(budget).expect("budget"),
+            COPIED,
+        );
     }
 }
 
@@ -70,28 +85,13 @@ fn escaped_replay_budget() {
             NonZero::<usize>::MIN,
         ),
     ] {
-        let mut frames_storage = MaybeUninit::uninit();
-        let mut frames = slot::raw::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(
-            bytes
-                .chunks(chunk.get())
-                .map(storage::Shared::<resident::State<'_>>::from)
-                .collect(),
-        )
-        .expect("frames"));
+        let owners = bytes
+            .chunks(chunk.get())
+            .map(storage::Shared::from)
+            .collect();
+        let frames = Frames::from_scoped(owners).expect("frames");
         let charged = bytes.len() + bytes.len() - 4 + bytes.len().div_ceil(chunk.get());
-        for _ in 0..(charged - 1) / budget.get() {
-            frames = match Materialize::step(frames, budget) {
-                Outcome::Pending(next) => Some(next),
-                _ => None,
-            }
-            .expect("budget");
-        }
-        let values = match Materialize::step(frames, budget) {
-            Outcome::Ready(values) => Some(values),
-            _ => None,
-        }
-        .expect("decode");
-        assert_eq!(values[0].as_slice(), segment::ESCAPED_VALUE);
+        check_replay(frames, charged, budget, segment::ESCAPED_VALUE);
     }
 }
 
@@ -100,8 +100,11 @@ fn retains_array_view() {
     for budget in [NonZero::<usize>::MIN, NonZero::<usize>::MAX] {
         let owner = storage::Shared::try_copy(&segment::ARRAY.concat()).expect("owner");
         let expected = owner.as_ref().as_ptr().wrapping_add(2);
-        let mut frames_storage = MaybeUninit::uninit();
-        let mut frames = slot::raw::Vacant::new(&mut frames_storage).insert(Frames::from_scoped(vec![storage::Shared::<resident::State<'_>>::from(owner)]).expect("frames"));
+        let mut place = MaybeUninit::uninit();
+        let mut frames = Vacant::new(&mut place).insert(
+            Frames::from_scoped(vec![storage::Shared::<resident::State<'_>>::from(owner)])
+                .expect("frames"),
+        );
         let values = loop {
             match Materialize::step(frames, budget) {
                 Outcome::Pending(next) => frames = next,

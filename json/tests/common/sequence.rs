@@ -2,9 +2,16 @@ use std::{cell::Cell, iter, slice};
 
 use sark_json::writing::TryEncode;
 
-#[sark_json::json(encode)]
+#[derive(Clone, Copy)]
+#[sark_json::json(try_encode)]
 pub struct Row<'__w> {
     pub name: &'__w [u8],
+}
+
+impl<'a> From<&'a str> for Row<'a> {
+    fn from(name: &'a str) -> Self {
+        Self { name: name.into() }
+    }
 }
 
 #[sark_json::json(encode)]
@@ -18,18 +25,13 @@ where
 }
 
 #[sark_json::json(try_encode)]
-pub struct TryRow<'a> {
-    pub name: &'a [u8],
-}
-
-#[sark_json::json(try_encode)]
 pub struct Containers<'a> {
     #[field(seq, nested)]
-    pub array: [TryRow<'a>; 1],
+    pub array: [Row<'a>; 1],
     #[field(seq, nested)]
-    pub vector: Vec<TryRow<'a>>,
+    pub vector: Vec<Row<'a>>,
     #[field(seq, nested)]
-    pub borrowed: &'a Vec<TryRow<'a>>,
+    pub borrowed: &'a Vec<Row<'a>>,
 }
 
 #[sark_json::json(try_encode)]
@@ -45,32 +47,24 @@ pub struct Borrowed<'a> {
 }
 
 pub struct Rows<'a> {
-    pub next: Cell<&'a [&'a str]>,
-    pub second: &'a [&'a str],
+    next: Cell<&'a [Row<'a>]>,
+    second: &'a [Row<'a>],
 }
 
-pub struct Iter<'a>(slice::Iter<'a, &'a str>);
+impl<'a> Rows<'a> {
+    pub fn new(first: &'a [Row<'a>], second: &'a [Row<'a>]) -> Self {
+        Self {
+            next: Cell::new(first),
+            second,
+        }
+    }
+}
 
 impl<'a> iter::IntoIterator for &'a Rows<'_> {
     type Item = Row<'a>;
-    type IntoIter = Iter<'a>;
+    type IntoIter = iter::Copied<slice::Iter<'a, Row<'a>>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        Iter(self.next.replace(self.second).iter())
-    }
-}
-
-impl<'a> iter::Iterator for Iter<'a> {
-    type Item = Row<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let name = self.0.next()?;
-        Some(Row {
-            name: sark_json::Text::from(*name),
-        })
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
+        self.next.replace(self.second).iter().copied()
     }
 }

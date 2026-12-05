@@ -6,10 +6,11 @@ use std::num::NonZero;
 use common::{
     Bytes as _,
     members::OwnedItem,
+    nested::Node,
     schema::{
-        DepthNode, Escaped, Exact, INVALID_IGNORED_VALUES, NON_STRING_FIELDS, NULL_TEXT_DUPLICATE,
-        NullableText, Optional, Ordered, PLAIN_SEQUENCE_ESCAPED, RAW_SEQUENCE, RawSequence,
-        SAME_LENGTH_NAMES, SEQUENCE, Scalars, Sequence,
+        self, Escaped, Exact, INVALID_IGNORED_VALUES, NON_STRING_FIELDS, NULL_TEXT_DUPLICATE,
+        NullableText, Ordered, PLAIN_SEQUENCE_ESCAPED, RAW_SEQUENCE, RawSequence, SAME_LENGTH_NAMES,
+        SEQUENCE, Scalars, Sequence,
     },
 };
 use dope_test::alloc::Tracker;
@@ -57,7 +58,7 @@ fn ignored_value_grammar() {
 }
 
 #[test]
-fn string_rejection_does_not_allocate() {
+fn rejects_text_no_alloc() {
     for input in NON_STRING_FIELDS {
         let mut decoder = Decoder::<OwnedItem>::new(vec![Shared::<resident::State<'_>>::from(input)])
             .expect("decoder");
@@ -77,7 +78,7 @@ fn string_rejection_does_not_allocate() {
 #[test]
 fn complete_document() {
     for input in [b"{\"value\":1}junk".as_slice(), b"{\"value\":1,}"] {
-        assert!(<Optional as Request>::decode(input).is_err());
+        assert!(<schema::Option as Request>::decode(input).is_err());
         assert!(<Ordered as Decode>::decode_ref(input).is_err());
     }
     assert!(<Exact as Request>::decode(b"{\"value\":1").is_err());
@@ -92,11 +93,11 @@ fn complete_document() {
 
 #[test]
 fn optional_presence() {
-    let first = <Optional as Request>::decode(b"{\"value\":null,\"value\":7}")
+    let first = <schema::Option as Request>::decode(b"{\"value\":null,\"value\":7}")
         .expect("first null retained");
     assert_eq!(first.value, None);
     assert_eq!(
-        <Optional as Decode>::decode_ref(b"{}")
+        <schema::Option as Decode>::decode_ref(b"{}")
             .expect("missing optional")
             .value,
         None,
@@ -114,11 +115,11 @@ fn optional_presence() {
             Some(u64::MAX),
         ),
     ] {
-        let mut decoder =
-            Decoder::<Optional>::new(input.try_segments().expect("segments")).expect("decoder");
+        let mut decoder = Decoder::<schema::Option>::new(input.try_segments().expect("segments"))
+            .expect("decoder");
         assert!(matches!(
             decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())),
-            Poll::Ready(Ok(ControlFlow::Break(((), Optional { value })))) if value == expected
+            Poll::Ready(Ok(ControlFlow::Break(((), schema::Option { value })))) if value == expected
         ));
     }
     let mut decoder =
@@ -191,23 +192,27 @@ fn raw_sequence() {
 
 #[test]
 fn known_depth() {
-    let valid = DepthNode::json(NonZero::new(64).expect("nodes"), "", 0);
-    <DepthNode as Request>::decode(valid.as_bytes()).expect("known nesting within limit");
-    let invalid = DepthNode::json(NonZero::new(65).expect("nodes"), "", 0);
+    let valid = Node::json(NonZero::new(64).expect("nodes"), "");
+    <Node as Request>::decode(valid.as_bytes()).expect("known nesting within limit");
+    let invalid = Node::json(NonZero::new(65).expect("nodes"), "");
     assert!(matches!(
-        <DepthNode as Request>::decode(invalid.as_bytes()),
+        <Node as Request>::decode(invalid.as_bytes()),
         Err(parsing::Error::Parse(Error::Depth)),
     ));
 }
 
 #[test]
 fn raw_depth() {
-    for field in ["ignored", "extra"] {
-        let valid = DepthNode::json(NonZero::new(63).expect("nodes"), field, 4);
-        <DepthNode as Request>::decode(valid.as_bytes()).expect("remaining nesting allowance");
-        let invalid = DepthNode::json(NonZero::new(63).expect("nodes"), field, 5);
+    let depth = NonZero::new(63).expect("nodes");
+    for (within, beyond) in [
+        (r#","ignored":[[[[]]]]"#, r#","ignored":[[[[[]]]]]"#),
+        (r#","extra":[[[[]]]]"#, r#","extra":[[[[[]]]]]"#),
+    ] {
+        let valid = Node::json(depth, within);
+        <Node as Request>::decode(valid.as_bytes()).expect("remaining nesting allowance");
+        let invalid = Node::json(depth, beyond);
         assert!(matches!(
-            <DepthNode as Request>::decode(invalid.as_bytes()),
+            <Node as Request>::decode(invalid.as_bytes()),
             Err(parsing::Error::Parse(Error::Depth)),
         ));
     }

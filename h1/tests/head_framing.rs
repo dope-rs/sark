@@ -6,14 +6,14 @@ use common::head::{self, OWNED, Request, SETS};
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::AllocError;
 use sark_core::request::Wire;
-use sark_h1::wire;
+use sark_h1::wire::{self, head::Cold};
 use sark_http::{
     field::{
         head::{Error::ContentLength, Flags},
         text::IntError,
     },
     h1::{
-        field::{self, Cursor, syntax},
+        field::{Cursor, syntax},
         head::{
             Error, MAX_BYTES,
             line::{self, Version},
@@ -31,7 +31,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn setters_and_owner() {
     SETS.set(Vec::new());
     let mut input = b"GET / HTTP/1.1\r\nHost: local\r\nX-Count: once\r\nX-Other: ".to_vec();
-    let line = line::Request::parse_with(&input, u8::MAX)
+    let line = line::Request::parse_with(input.as_slice(), u8::MAX)
         .expect("valid request line")
         .expect("complete request line");
     let mut cursor = Cursor::after(&line, 128).expect("field start");
@@ -42,12 +42,11 @@ fn setters_and_owner() {
         Flags::default(),
     );
     assert!(
-        field::read::<Request, head::Admission, false>(
+        cursor.scan::<Request, head::Admission, false>(
             &mut raw,
             &mut permit,
             &mut canon,
             &mut flags,
-            &mut cursor,
             &input,
             line.version(),
         )
@@ -123,12 +122,11 @@ fn captured_list_members() {
         let mut cursor = Cursor::after(&line, 128).expect("field start");
         let (mut raw, mut permit, mut canon, mut flags) =
             ((), (), Fields::default(), Flags::default());
-        let result = field::read::<Request, (), false>(
+        let result = cursor.scan::<Request, (), false>(
             &mut raw,
             &mut permit,
             &mut canon,
             &mut flags,
-            &mut cursor,
             &wire[..split],
             line.version(),
         )
@@ -162,15 +160,18 @@ fn bad_field_rejects() {
     let line = line::Request::parse_with(bytes, u8::MAX)
         .expect("valid request line")
         .expect("complete request line");
+    assert!(matches!(
+        Cold::try_new(&line).and_then(|mut cold| cold.read(bytes, line.end() + 1)),
+        Err(Error::Syntax(syntax::Error::Invalid))
+    ));
     let mut cursor = Cursor::after(&line, 128).expect("field start");
     let (mut raw, mut permit, mut canon, mut flags) = ((), (), Fields::default(), Flags::default());
     assert!(
-        field::read::<Request, (), false>(
+        cursor.scan::<Request, (), false>(
             &mut raw,
             &mut permit,
             &mut canon,
             &mut flags,
-            &mut cursor,
             bytes,
             line.version(),
         )
@@ -235,12 +236,11 @@ fn upgrade_order() {
                 Flags::default(),
             );
             let measure = Tracker::begin();
-            let result = field::read::<Request, Admission, false>(
+            let result = cursor.scan::<Request, Admission, false>(
                 &mut raw,
                 &mut permit,
                 &mut canon,
                 &mut flags,
-                &mut cursor,
                 &wire[..split],
                 line.version(),
             );
@@ -312,12 +312,11 @@ fn transfer_coding() {
             let mut cursor = Cursor::after(&line, 128).expect("field start");
             let (mut raw, mut permit, mut canon, mut flags) =
                 ((), (), Fields::default(), Flags::default());
-            let result = field::read::<Request, (), false>(
+            let result = cursor.scan::<Request, (), false>(
                 &mut raw,
                 &mut permit,
                 &mut canon,
                 &mut flags,
-                &mut cursor,
                 &wire[..split],
                 line.version(),
             )
@@ -341,7 +340,7 @@ fn transfer_coding() {
                 );
                 canon = header.canonical;
             }
-            assert_eq!(!canon.message.has_other_transfer_coding(), allowed);
+            assert_eq!(!canon.message.has_other(), allowed);
         }
     }
 }
@@ -358,12 +357,11 @@ fn http10_ignores_upgrade() {
         let mut cursor = Cursor::after(&line, 128).expect("field start");
         let (mut raw, mut permit, mut canon, mut flags) =
             ((), (), Fields::default(), Flags::default());
-        let result = field::read::<Request, (), false>(
+        let result = cursor.scan::<Request, (), false>(
             &mut raw,
             &mut permit,
             &mut canon,
             &mut flags,
-            &mut cursor,
             &wire[..split],
             line.version(),
         )
@@ -397,12 +395,11 @@ fn http10_ignores_upgrade() {
     let mut cursor = Cursor::after(&line, 128).expect("field start");
     let (mut raw, mut permit, mut canon, mut flags) = ((), (), Fields::default(), Flags::default());
     assert!(
-        field::read::<Request, (), false>(
+        cursor.scan::<Request, (), false>(
             &mut raw,
             &mut permit,
             &mut canon,
             &mut flags,
-            &mut cursor,
             bytes,
             line.version(),
         )
@@ -442,12 +439,11 @@ fn whole_and_split() {
                 let mut cursor = Cursor::after(&line, 128).expect("field start");
                 let (mut raw, mut permit, mut canon, mut flags) =
                     ((), (), Fields::default(), Flags::default());
-                let result = field::read::<Request, (), false>(
+                let result = cursor.scan::<Request, (), false>(
                     &mut raw,
                     &mut permit,
                     &mut canon,
                     &mut flags,
-                    &mut cursor,
                     &bytes[..split],
                     line.version(),
                 );
@@ -500,12 +496,11 @@ fn excludes_trailing() {
         let (mut raw, mut permit, mut canon, mut flags) =
             ((), (), Fields::default(), Flags::default());
         assert!(
-            field::read::<Request, (), false>(
+            cursor.scan::<Request, (), false>(
                 &mut raw,
                 &mut permit,
                 &mut canon,
                 &mut flags,
-                &mut cursor,
                 first,
                 line.version(),
             )
@@ -547,12 +542,11 @@ fn storage_before_fields() {
         let (mut raw, mut permit, mut canon, mut flags) =
             ((), (), Fields::default(), Flags::default());
         assert!(
-            field::read::<Request, (), false>(
+            cursor.scan::<Request, (), false>(
                 &mut raw,
                 &mut permit,
                 &mut canon,
                 &mut flags,
-                &mut cursor,
                 bytes,
                 line.version(),
             )
@@ -601,12 +595,11 @@ fn bounds_head_length() {
         }
         let (mut raw, mut permit, mut canon, mut flags) =
             ((), (), Fields::default(), Flags::default());
-        let result = field::read::<Request, (), false>(
+        let result = Cursor::fields(128).scan::<Request, (), false>(
             &mut raw,
             &mut permit,
             &mut canon,
             &mut flags,
-            &mut Cursor::fields(128),
             &input,
             Version::Eleven,
         );
@@ -635,12 +628,11 @@ fn bound_before_retention() {
                 Flags::default(),
             );
             let (result, count) = Tracker::count(|| {
-                field::read::<Request, head::Admission, false>(
+                cursor.scan::<Request, head::Admission, false>(
                     &mut raw,
                     &mut permit,
                     &mut canon,
                     &mut flags,
-                    &mut cursor,
                     &wire[..split],
                     line.version(),
                 )
@@ -671,7 +663,7 @@ fn bound_before_retention() {
             };
             if extra == 0 {
                 assert!(matches!(result, Ok(Some(end)) if end.wire_len().get() as usize == LIMIT));
-                let line = line::Request::parse_with(&wire, u8::MAX)
+                let line = line::Request::parse_with(wire.as_slice(), u8::MAX)
                     .expect("valid request line")
                     .expect("complete request line");
                 canon
@@ -691,30 +683,27 @@ fn keeps_prefix_cursor() {
         let (mut raw, mut permit, mut canon, mut flags) =
             ((), (), Fields::default(), Flags::default());
         let result = match start {
-            4 => field::read::<Request<4>, (), false>(
+            4 => Cursor::fields(16).scan::<Request<4>, (), false>(
                 &mut raw,
                 &mut permit,
                 &mut canon,
                 &mut flags,
-                &mut Cursor::fields(16),
                 head::PREFIX_HOST,
                 Version::Eleven,
             ),
-            5 => field::read::<Request<5>, (), false>(
+            5 => Cursor::fields(16).scan::<Request<5>, (), false>(
                 &mut raw,
                 &mut permit,
                 &mut canon,
                 &mut flags,
-                &mut Cursor::fields(16),
                 head::PREFIX_HOST,
                 Version::Eleven,
             ),
-            _ => field::read::<Request<8>, (), false>(
+            _ => Cursor::fields(16).scan::<Request<8>, (), false>(
                 &mut raw,
                 &mut permit,
                 &mut canon,
                 &mut flags,
-                &mut Cursor::fields(16),
                 head::PREFIX_LENGTH,
                 Version::Eleven,
             ),

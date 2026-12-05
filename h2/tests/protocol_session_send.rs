@@ -147,7 +147,7 @@ fn window_resumes_data() {
     conn.transfer().drain(usize::MAX);
 
     let mut sent = 0;
-    let buf = vec![7u8; 100_000];
+    let buf = vec![7u8; 65_536];
     loop {
         let n = conn
             .streams()
@@ -155,6 +155,7 @@ fn window_resumes_data() {
             .expect("protocol scenario precondition");
         match n {
             ControlFlow::Continue(n) => {
+                assert!(n > 0);
                 sent += n;
                 conn.transfer().drain(usize::MAX);
             }
@@ -169,28 +170,28 @@ fn window_resumes_data() {
     }
     assert_eq!(sent, 65_535);
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Control::new(0)
-                .try_window(100_000)
-                .expect("protocol fixture"),
-        )
-        .expect("protocol scenario precondition");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Control::new(id.into_u32())
-                .try_window(100_000)
-                .expect("protocol fixture"),
-        )
-        .expect("protocol scenario precondition");
+    for stream in [0, id.into_u32()] {
+        let update = Control::new(stream).try_window(1).expect("window update");
+        let _ = conn.ingress().ingest(&update).expect("window accepted");
+    }
+    assert!(matches!(
+        conn.streams().try_send(id, &buf[sent..], Boundary::More),
+        Ok(ControlFlow::Continue(1))
+    ));
+    conn.transfer().drain(usize::MAX);
+    assert_eq!(conn.status().flow().send_window().value(), 0);
+    let (_, stream) = conn.status().streams().get(id).expect("open stream");
+    assert_eq!(stream.send_window().value(), 0);
 
-    let n = conn
-        .streams()
-        .try_send(id, &buf[sent..], Boundary::End)
-        .expect("protocol scenario precondition");
-    assert!(matches!(n, ControlFlow::Continue(count) if count != 0));
+    assert!(matches!(
+        conn.streams().try_send(id, b"", Boundary::End),
+        Ok(ControlFlow::Continue(0))
+    ));
+    let end = Frame::new(id.into_u32(), b"")
+        .try_data(Boundary::End)
+        .expect("empty DATA with END_STREAM");
+    let (head, tail) = conn.output();
+    assert!(head.iter().chain(tail).eq(&end));
 }
 
 #[test]

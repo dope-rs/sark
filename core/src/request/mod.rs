@@ -19,7 +19,6 @@ use crate::{body, request::frame::proof, route};
 
 pub mod field;
 pub mod frame;
-pub mod path;
 pub mod raw;
 
 mod seal;

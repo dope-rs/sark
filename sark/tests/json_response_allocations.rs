@@ -5,7 +5,7 @@ use dope_test::alloc::Tracker;
 use sark::http::{
     field::{self, Value},
     o3::buffer::{storage::Shared, write::Staged},
-    payload::response::{dispatch::Response, status::Code},
+    payload::response::{dispatch::Emit, status::Code},
 };
 use sark_json::Text;
 
@@ -34,7 +34,7 @@ fn writes_borrowed_body() {
     };
 
     let (written, (allocs, _)) = Tracker::usage(|| {
-        Response::<'_, '_, ()>::consume(response, SliceSink(&mut out, Some(&mut fields)))
+        Emit::<'_, '_, ()>::consume(response, SliceSink(&mut out, Some(&mut fields)))
     });
     assert_eq!(allocs, 0);
     assert_eq!(written.expect("encoded body"), (Code::OK, 8));
@@ -59,7 +59,7 @@ fn writes_json_no_alloc() {
     let mut out = [0u8; 128];
 
     let (written, (allocs, _)) =
-        Tracker::usage(|| Response::<'_, '_, ()>::consume(response, SliceSink(&mut out, None)));
+        Tracker::usage(|| Emit::<'_, '_, ()>::consume(response, SliceSink(&mut out, None)));
     let (status, written) = written.expect("json body");
     assert_eq!(status, Code::OK);
     assert_eq!(allocs, 0);
@@ -75,7 +75,7 @@ fn writes_unsigned_no_alloc() {
         let expected = value.to_string();
         let mut out = [0u8; 20];
         let (written, (allocs, _)) = Tracker::usage(|| {
-            Response::<'_, '_, ()>::consume(
+            Emit::<'_, '_, ()>::consume(
                 Unsigned {
                     status: Code::OK,
                     body: value,
@@ -104,7 +104,7 @@ fn visits_length_once() {
 
     let mut out = [0u8; 16];
     let (status, written) =
-        Response::<'_, '_, ()>::consume(response, SliceSink(&mut out, None)).expect("counted body");
+        Emit::<'_, '_, ()>::consume(response, SliceSink(&mut out, None)).expect("counted body");
     assert_eq!(status, Code::OK);
     assert_eq!(&out[..written], b"{}");
     assert_eq!(counts.sizes.get(), 1);

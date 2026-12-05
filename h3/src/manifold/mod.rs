@@ -191,7 +191,7 @@ impl<'scope> BoundNote<'scope> {
                 }
                 if id.direction() == Direction::Uni
                     && let Some(handle) = bound
-                    && !Status::new(&session.h3).retains(handle.local())
+                    && !Status::new(&session.h3).contains(handle.local())
                 {
                     handle.try_release(quic)?;
                 }

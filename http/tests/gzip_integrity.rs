@@ -14,7 +14,7 @@ use o3::{
 };
 use sark_http::payload::{
     compress::{
-        Compression, Gzip, Output,
+        Compression, Gzip,
         inflate::{self, Plan},
     },
     crc32::Hasher,
@@ -26,9 +26,10 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn decodes_owned() {
     let original = b"resident gunzip body".repeat(64);
-    let Output::Compressed(encoded) = Gzip::try_new().expect("encoder").encode(&original) else {
-        panic!("compressible body");
-    };
+    let encoded = Gzip::try_new()
+        .expect("encoder")
+        .encode(&original)
+        .expect("compressible body");
     let mut out = storage::Owned::try_with(original.len()).expect("test output must allocate");
     let mut spare = out.spare();
     spare.fill(0);
@@ -102,7 +103,8 @@ fn verifies_each_member() {
         spare.fill(0);
         let failure = inflate::Gzip::default()
             .decode(encoded.chunks(1), spare)
-            .expect_err("member");
+            .err()
+            .expect("member");
         assert_eq!(failure.written(), if index == 3 { 5 } else { 11 });
         assert!(match failure.error() {
             inflate::Error::Header {
@@ -131,7 +133,8 @@ fn resets_member_history() {
     spare.fill(0);
     let failure = inflate::Gzip::default()
         .decode(encoded.chunks(2), spare)
-        .expect_err("history");
+        .err()
+        .expect("history");
     assert!(matches!(failure.error(), inflate::Error::Inflate { .. }));
     assert_eq!(failure.written(), 1);
     assert!(output.is_empty());
@@ -162,7 +165,8 @@ fn grows_one_owner() {
         let failure = inflate::Gzip::default()
             .decode_owned::<0, _, Infallible>(plan, 4096, &budget, &[])
             .map_err(inflate::Checked::into_work)
-            .expect_err("checksum");
+            .err()
+            .expect("checksum");
         assert!(
             matches!(failure, inflate::DecodeError::Stream(failure) if matches!(failure.error(), inflate::Error::Checksum { .. }))
         );
@@ -182,7 +186,8 @@ fn bounds_unverified_hint() {
         let plan = Plan::try_segments(iter::once(encoded), hint).expect("member header");
         let failure = inflate::Gzip::default()
             .decode_owned::<0, _, Infallible>(plan, hint, &budget, &[])
-            .expect_err("forged member size");
+            .err()
+            .expect("forged member size");
         assert!(matches!(failure,
             inflate::Checked::Work(inflate::DecodeError::Stream(failure))
                 if failure.written() == 0
@@ -209,7 +214,7 @@ fn checked_windows() {
         let hint = 64 * 1024 + 1;
         let plan = Plan::try_segments(iter::once(encoded.as_slice()), hint).expect("member header");
         let mut decoder = inflate::Gzip::default();
-        let (output, allocations) = Tracker::count(|| {
+        let (output, allocs) = Tracker::count(|| {
             clock::Scope::run(|clock| {
                 let check = clock::Check::new(clock.now().clamp_add(Duration::MAX), ());
                 decoder.decode_owned(plan, expected.len(), &budget, &[check])
@@ -217,7 +222,7 @@ fn checked_windows() {
         });
         let output = output.expect("checked decode crosses input and output windows");
         assert_eq!(output.as_ref(), expected);
-        assert!(allocations <= 4, "capacity growth stays geometric");
+        assert!(allocs <= 4, "capacity growth stays geometric");
     });
 }
 
@@ -232,7 +237,8 @@ fn rejects_wrong_length() {
         .expect("valid member header");
     let error = inflate::Gzip::default()
         .decode_plan(plan, spare)
-        .expect_err("output length mismatch must be rejected");
+        .err()
+        .expect("output length mismatch must be rejected");
 
     assert!(matches!(
         error.error(),
@@ -321,7 +327,8 @@ fn preserves_errors() {
     let mut spare = short.spare();
     spare.fill(0);
     let failure = (inflate::Gzip::default().decode(encoded.chunks(3), spare))
-        .expect_err("short output must be rejected");
+        .err()
+        .expect("short output must be rejected");
     assert!(
         failure.error()
             == inflate::Error::Output {
@@ -339,7 +346,8 @@ fn preserves_errors() {
     let mut spare = output.spare();
     spare.fill(0);
     let failure = (inflate::Gzip::default().decode(checksum.chunks(2), spare))
-        .expect_err("checksum mismatch must be rejected");
+        .err()
+        .expect("checksum mismatch must be rejected");
     assert!(matches!(
         failure.error(),
         inflate::Error::Checksum { expected, actual } if expected != actual
@@ -354,7 +362,8 @@ fn preserves_errors() {
     let mut decoder = inflate::Gzip::default();
     let decoded = decoder
         .decode_plan(plan, spare)
-        .expect_err("checksum mismatch must retain the same leaf failure");
+        .err()
+        .expect("checksum mismatch must retain the same leaf failure");
     assert_eq!(decoded, failure);
 
     let mut length = encoded.clone();
@@ -365,7 +374,8 @@ fn preserves_errors() {
     let mut spare = output.spare();
     spare.fill(0);
     let failure = (inflate::Gzip::default().decode(length.chunks(5), spare))
-        .expect_err("length mismatch must be rejected");
+        .err()
+        .expect("length mismatch must be rejected");
     assert!(
         failure.error()
             == inflate::Error::Length {
@@ -381,7 +391,8 @@ fn preserves_errors() {
     let mut spare = output.spare();
     spare.fill(0);
     let failure = (inflate::Gzip::default().decode(trailing.chunks(7), spare))
-        .expect_err("trailing input must be rejected");
+        .err()
+        .expect("trailing input must be rejected");
     assert!(
         failure.error()
             == inflate::Error::Trailing {

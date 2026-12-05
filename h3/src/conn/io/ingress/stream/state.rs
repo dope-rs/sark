@@ -1,5 +1,5 @@
 use core::ops::ControlFlow;
-use dope_quic::wire::stream::Id;
+use dope_quic::wire::{stream::Id, varint::VarInt};
 use sark_core::manifold::stream::Boundary;
 use sark_http::{
     self,
@@ -16,25 +16,19 @@ use sark_http::{
     payload::response::Method,
 };
 
-use crate::conn::io::write::feedback::{Feedback, FeedbackMut};
-
 use crate::{
     conn,
     conn::{
         event,
         io::ingress::{
-            Parts,
+            self, Parts,
             receive::Recv,
             stream::{Barrier, decoder},
         },
         push,
     },
     frame,
-    qpack::{
-        self,
-        decoder::{fields::FieldOutput, inputs},
-        identity::Identity,
-    },
+    qpack::{self, identity::Identity},
 };
 
 #[derive(Default)]
@@ -42,7 +36,6 @@ pub(in crate::conn) struct State {
     phase: event::Phase,
     content: block::Content,
     remaining: u64,
-    // The front field section keeps its absolute RIC while QPACK or feedback waits.
     required: Option<qpack::Reference>,
     pub(super) method: Option<Method>,
     pub(super) data_barrier: Barrier,
@@ -114,11 +107,9 @@ pub(in crate::conn::io::ingress) fn ingest<
         }
         *released = conn::try_add_credit(*released, recv.clear(&mut parts.ingress.budget)?)?;
         if matches!(boundary, Boundary::End) {
-            conn::io::ingress::try_event(&mut parts.ingress.events)?.push_back(
-                event::Event::Finished {
-                    stream_id: recv.token,
-                },
-            );
+            ingress::try_event(&mut parts.ingress.events)?.push_back(event::Event::Finished {
+                stream_id: recv.token,
+            });
         }
         return Ok(None);
     }
@@ -190,20 +181,20 @@ pub(in crate::conn::io::ingress) fn ingest<
                         role,
                     )));
                 }
-                let remaining = state.receive(stream, data.len(), edge)?;
+                let left = state.receive(stream, data.len(), edge)?;
                 if data.is_empty() && next.is_pending() {
                     recv.consume(n, released, &mut parts.ingress.budget)?;
                     recv.decoder = next;
                     state.phase = event::Phase::Data;
                     return Ok(None);
                 }
-                let vacancy = conn::io::ingress::try_event(&mut parts.ingress.events)?;
+                let vacancy = ingress::try_event(&mut parts.ingress.events)?;
                 state.phase = event::Phase::Data;
                 let (data, ready) =
                     recv.take_payload(data, parts.ingress.data_credit, &mut parts.ingress.budget)?;
                 recv.decoder = next;
                 *released = conn::try_add_credit(*released, ready)?;
-                state.remaining = remaining;
+                state.remaining = left;
                 let event = if PUSH {
                     event::Event::PushData {
                         message,
@@ -239,9 +230,9 @@ pub(in crate::conn::io::ingress) fn ingest<
                 }
                 push::check(push_id.get(), parts.session.max_push_id).map_err(conn::Error::Push)?;
                 match promise::<P, A, H, _>(parts, state, stream, &block, push_id, message, edge)? {
-                    ControlFlow::Continue((ready, published)) => {
+                    ControlFlow::Continue((ready, edge)) => {
                         wake = ready;
-                        emitted = published;
+                        emitted = edge;
                     }
                     ControlFlow::Break(decoder::Wait::Qpack) => return Ok(None),
                     ControlFlow::Break(decoder::Wait::Feedback) => {
@@ -278,11 +269,9 @@ pub(in crate::conn::io::ingress) fn ingest<
                 return Ok(wake);
             }
             state.receive(stream, 0, Boundary::End)?;
-            conn::io::ingress::try_event(&mut parts.ingress.events)?.push_back(
-                event::Event::Finished {
-                    stream_id: recv.token,
-                },
-            );
+            ingress::try_event(&mut parts.ingress.events)?.push_back(event::Event::Finished {
+                stream_id: recv.token,
+            });
         }
     }
     Ok(wake)
@@ -306,97 +295,21 @@ where
     event::Event<'d, Selected<P>, P::Block, event::Token, Id, H>:
         From<(K, Head<P, C>)> + From<(Head<P, ()>, K)>,
 {
-    match source.form() {
-        crate::sources::Form::Contiguous(input) => headers_finish::<PUSH, P, A, H, C, K, _>(
-            parts, state, stream, input, kind, key, boundary,
-        ),
-        crate::sources::Form::Segmented => headers_finish::<PUSH, P, A, H, C, K, _>(
-            parts,
-            state,
-            stream,
-            inputs::Segmented::new(source),
-            kind,
-            key,
-            boundary,
-        ),
-    }
-}
-
-fn headers_finish<'source, 'd, const PUSH: bool, P, A, H, C, K, I>(
-    parts: &mut Parts<'_, 'd, P, A, H>,
-    state: &mut State,
-    stream: Id,
-    input: I,
-    kind: block::Kind,
-    key: K,
-    boundary: Boundary,
-) -> Result<ControlFlow<decoder::Wait>, conn::Error>
-where
-    P: rules::Policy,
-    A: rules::Push,
-    H: block::Initial,
-    C: block::Initial,
-    I: inputs::Input<'source>,
-    event::Event<'d, Selected<P>, P::Block, event::Token, Id, H>:
-        From<(K, Head<P, C>)> + From<(Head<P, ()>, K)>,
-{
-    let plan = match parts
-        .qpack
-        .qpack_decoder
-        .prepare(input, &mut state.required)
-        .map_err(conn::Error::Qpack)?
-    {
-        inputs::Prepared::Ready(plan) => plan,
-        inputs::Prepared::Blocked(required) => {
-            parts
-                .qpack
-                .blocked
-                .block(stream, required)
-                .map_err(conn::Error::Qpack)?;
-            return Ok(ControlFlow::Break(decoder::Wait::Qpack));
-        }
-    };
-    let limit = Feedback::new(&parts.qpack.feedback, parts.session, parts.queues).limit();
-    let feedback = match plan.requirement() {
-        qpack::Requirement::Static => None,
-        qpack::Requirement::Dynamic(required) => {
-            match FeedbackMut::new(&mut parts.qpack.feedback, &mut parts.queues.write_budget)
-                .try_section(required, stream.get(), limit)
-            {
-                Ok(feedback) => Some(feedback),
-                Err(conn::Error::Feedback(_)) => {
-                    return Ok(ControlFlow::Break(decoder::Wait::Feedback));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    };
-    let decoder = &mut parts.qpack.qpack_decoder;
-    let mut output = FieldOutput::<P, C>::try_new(
-        &mut decoder.field_pool,
-        &mut decoder.head_scratch,
+    let decoded = match decoder::section::<P, A, H, C, S>(
+        parts,
+        stream,
+        source,
+        &mut state.required,
         kind,
-        parts.settings.local_settings.connect(),
-        decoder.max_field_section_size,
         None,
-    )
-    .map_err(conn::Error::Qpack)?;
-    output
-        .decode::<A, I>(
-            plan,
-            &mut decoder.name_scratch,
-            &mut decoder.value_scratch,
-            &decoder.encoder_stream,
-        )
-        .map_err(conn::Error::Qpack)?;
-    let decoded = output.finish().map_err(conn::Error::Qpack)?;
-    if let Some(feedback) = feedback {
-        feedback.commit();
-    }
+    )? {
+        ControlFlow::Break(wait) => return Ok(ControlFlow::Break(wait)),
+        ControlFlow::Continue(decoded) => decoded,
+    };
     match decoded {
         Final::Initial(head, framing) => {
-            let informational = head.control().informational();
-            if informational && matches!(boundary, Boundary::End) {
+            let interim = head.control().is_interim();
+            if interim && matches!(boundary, Boundary::End) {
                 return Err(conn::Error::MessageMissing {
                     stream_id: stream.get(),
                 });
@@ -407,28 +320,28 @@ where
                     kind: conn::Kind::for_phase::<C>(kind),
                 });
             };
-            let (content, remaining) =
+            let (content, left) =
                 framing
                     .content(method)
                     .map_err(|error| conn::Error::Content {
                         stream_id: stream.get(),
                         error,
                     })?;
-            let remaining = content
-                .receive(remaining, 0, matches!(boundary, Boundary::End))
+            let left = content
+                .receive(left, 0, matches!(boundary, Boundary::End))
                 .map_err(|error| conn::Error::Content {
                     stream_id: stream.get(),
                     error,
                 })?;
-            let vacancy = conn::io::ingress::try_event(&mut parts.ingress.events)?;
-            state.phase = if informational {
+            let vacancy = ingress::try_event(&mut parts.ingress.events)?;
+            state.phase = if interim {
                 event::Phase::Idle
             } else {
                 event::Phase::Headers
             };
-            if !informational {
+            if !interim {
                 state.content = content;
-                state.remaining = remaining;
+                state.remaining = left;
             }
             state.method = Some(method);
             vacancy.push_back(event::Event::from((key, head)));
@@ -453,7 +366,7 @@ where
                     stream_id: stream.get(),
                     error,
                 })?;
-            let vacancy = conn::io::ingress::try_event(&mut parts.ingress.events)?;
+            let vacancy = ingress::try_event(&mut parts.ingress.events)?;
             state.phase = event::Phase::Trailers;
             vacancy.push_back(event::Event::from((head, key)));
         }
@@ -480,7 +393,7 @@ fn promise<'d, P, A, H, S>(
     state: &mut State,
     stream: Id,
     source: &S,
-    push_id: dope_quic::wire::varint::VarInt,
+    push_id: VarInt,
     message: event::Message<event::Token>,
     boundary: Boundary,
 ) -> Result<ControlFlow<decoder::Wait, (Option<Id>, Boundary)>, conn::Error>
@@ -490,93 +403,18 @@ where
     H: block::Initial,
     S: crate::Source + ?Sized,
 {
-    let identity = Identity::new();
-    match source.form() {
-        crate::sources::Form::Contiguous(input) => promise_finish::<P, A, H, _>(
-            parts, state, stream, input, push_id, message, boundary, identity,
-        ),
-        crate::sources::Form::Segmented => promise_finish::<P, A, H, _>(
-            parts,
-            state,
-            stream,
-            inputs::Segmented::new(source),
-            push_id,
-            message,
-            boundary,
-            identity,
-        ),
-    }
-}
-
-fn promise_finish<'source, 'd, P, A, H, I>(
-    parts: &mut Parts<'_, 'd, P, A, H>,
-    state: &mut State,
-    stream: Id,
-    input: I,
-    push_id: dope_quic::wire::varint::VarInt,
-    message: event::Message<event::Token>,
-    boundary: Boundary,
-    mut identity: Identity,
-) -> Result<ControlFlow<decoder::Wait, (Option<Id>, Boundary)>, conn::Error>
-where
-    P: rules::Policy,
-    A: rules::Push,
-    H: block::Initial,
-    I: inputs::Input<'source>,
-{
-    let plan = match parts
-        .qpack
-        .qpack_decoder
-        .prepare(input, &mut state.required)
-        .map_err(conn::Error::Qpack)?
-    {
-        inputs::Prepared::Ready(plan) => plan,
-        inputs::Prepared::Blocked(required) => {
-            parts
-                .qpack
-                .blocked
-                .block(stream, required)
-                .map_err(conn::Error::Qpack)?;
-            return Ok(ControlFlow::Break(decoder::Wait::Qpack));
-        }
-    };
-    let limit = Feedback::new(&parts.qpack.feedback, parts.session, parts.queues).limit();
-    let feedback = match plan.requirement() {
-        qpack::Requirement::Static => None,
-        qpack::Requirement::Dynamic(required) => {
-            match FeedbackMut::new(&mut parts.qpack.feedback, &mut parts.queues.write_budget)
-                .try_section(required, stream.get(), limit)
-            {
-                Ok(feedback) => Some(feedback),
-                Err(conn::Error::Feedback(_)) => {
-                    return Ok(ControlFlow::Break(decoder::Wait::Feedback));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    };
-    let decoder = &mut parts.qpack.qpack_decoder;
-    let mut output = FieldOutput::<P, H>::try_new(
-        &mut decoder.field_pool,
-        &mut decoder.head_scratch,
+    let mut identity = Identity::new();
+    let decoded = match decoder::section::<P, A, H, H, S>(
+        parts,
+        stream,
+        source,
+        &mut state.required,
         block::Kind::PushPromise,
-        parts.settings.local_settings.connect(),
-        decoder.max_field_section_size,
         Some(&mut identity),
-    )
-    .map_err(conn::Error::Qpack)?;
-    output
-        .decode::<A, I>(
-            plan,
-            &mut decoder.name_scratch,
-            &mut decoder.value_scratch,
-            &decoder.encoder_stream,
-        )
-        .map_err(conn::Error::Qpack)?;
-    let decoded = output.finish().map_err(conn::Error::Qpack)?;
-    if let Some(feedback) = feedback {
-        feedback.commit();
-    }
+    )? {
+        ControlFlow::Break(wait) => return Ok(ControlFlow::Break(wait)),
+        ControlFlow::Continue(decoded) => decoded,
+    };
     let ready = match decoded {
         Final::Initial(head, framing) => {
             publish_promise(parts, stream, push_id, message, identity, head, framing)?
@@ -602,7 +440,7 @@ where
 fn publish_promise<'d, P, A, H, C>(
     parts: &mut Parts<'_, 'd, P, A, H>,
     stream: Id,
-    push_id: dope_quic::wire::varint::VarInt,
+    push_id: VarInt,
     message: event::Message<event::Token>,
     identity: Identity,
     head: Head<P, C>,
@@ -622,7 +460,7 @@ where
         .pushes
         .promised(push_id, identity, method)
         .map_err(conn::Error::Push)?;
-    conn::io::ingress::try_event(&mut parts.ingress.events)?.push_back(event::Event::PushPromise {
+    ingress::try_event(&mut parts.ingress.events)?.push_back(event::Event::PushPromise {
         message,
         push_id: push_id.get(),
         head: head.discard_control(),

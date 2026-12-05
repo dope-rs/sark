@@ -45,9 +45,8 @@ fn encodes_admitted_flags() {
         let mut wire = [0; 127];
         plan.bind(&[0x5a; 125], None)
             .expect("matching payload")
-            .bind(&mut wire)
-            .expect("matching capacity")
-            .encode();
+            .encode(&mut wire)
+            .expect("matching capacity");
         assert_eq!(wire[..2], [first, 125]);
     }
 }
@@ -57,18 +56,33 @@ fn parses_boundaries() {
     let cases: &[(usize, &[u8])] = &[
         (0, &[0x82, 0]),
         (125, &[0x82, 125]),
-        (126, &[0x82, 126, 0, 126]),
+        (126, &[0x82, 0xfe, 0, 126, 1, 2, 3, 4]),
         (65_535, &[0x82, 126, 0xff, 0xff]),
         (65_536, &[0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0]),
         (16 * 1024 * 1024, &[0x82, 127, 0, 0, 0, 0, 1, 0, 0, 0]),
     ];
     for &(len, wire) in cases {
-        let head = frame::Head::parse(wire, 0, len)
+        let mut input = vec![0xff];
+        input.extend_from_slice(wire);
+        for end in 1..input.len() {
+            assert!(matches!(
+                frame::Head::parse(&input[..end], 1, len),
+                Ok(None)
+            ));
+        }
+        let head = frame::Head::parse(&input, 1, len)
             .expect("valid frame fixture")
             .expect("complete frame fixture");
         assert_eq!(head.payload_len(), len);
-        assert_eq!(head.start().get(), wire.len());
+        assert_eq!(head.start().get(), input.len());
     }
+    assert!(matches!(
+        frame::Head::parse(&[], usize::MAX, 0),
+        Err(frame::Error::Offset {
+            start: usize::MAX,
+            amount: 2
+        })
+    ));
 }
 
 #[test]
@@ -105,7 +119,7 @@ fn outputs_match() {
         .bind(data, Some(mask))
         .expect("matching payload and mask");
     let mut direct = vec![0xa5; plan.wire_len() + 3];
-    let written = frame.bind(&mut direct).expect("roomy destination").encode();
+    let written = frame.encode(&mut direct).expect("roomy destination");
     assert_eq!(written, plan.wire_len());
 
     let owned = frame.try_owned().expect("exact owned frame");
@@ -144,7 +158,7 @@ fn bind_rejects_drift() {
     let frame = plan.bind(b"ok", None).expect("matching frame");
     let mut short = [0xa5; 3];
     assert!(matches!(
-        frame.bind(&mut short),
+        frame.encode(&mut short),
         Err(frame::BindError::Capacity {
             required: 4,
             available: 3,
@@ -165,7 +179,7 @@ fn owned_masked_extended() {
         let plan = frame::Plan::new(0x2, true, data.len(), true).expect("admitted");
         let frame = plan.bind(&data, Some([1, 2, 3, 4])).expect("admitted");
         let mut direct = vec![0xa5; plan.wire_len() + 4];
-        frame.bind(&mut direct[1..]).expect("admitted").encode();
+        frame.encode(&mut direct[1..]).expect("admitted");
         let owned = frame.try_owned().expect("admitted");
         assert_eq!(direct[0], 0xa5);
         assert_eq!(&direct[1..1 + header.len()], header);

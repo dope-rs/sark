@@ -16,7 +16,7 @@ use o3::{
     mem::slot,
 };
 use sark_core::life::{self, exchange, mode};
-use sark_core::{body::flow, decode::incoming, route};
+use sark_core::{body::flow, decode, route};
 use sark_http::request::Id;
 use sark_http::{
     field::metadata::section::rules,
@@ -39,7 +39,7 @@ type Connection<'d, F, E = event::Retirement> = machine::Connection<
     E,
 >;
 
-type Product<'d, Tag, Q, Phase> = incoming::raw::Buffered<
+type Product<'d, Tag, Q, Phase> = decode::raw::Buffered<
     Tag,
     <Q as route::Own<'d, Infallible, Infallible>>::Fields,
     flow::raw::Receiver<

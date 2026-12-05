@@ -115,10 +115,11 @@ pub(crate) fn build(
     let (src_impl, ty_args, bounds) = st.generics.split_for_impl();
     let view = types::View::new(&body_ty);
     let bound = quote::quote!(#ns_http::o3::buffer::resident::bound);
-    let code = declared.as_ref().map_or_else(
-        || quote::quote!(#ns_http::payload::response::status::Code),
-        |_| quote::quote!(Self),
-    );
+    let code = if declared.is_some() {
+        quote::quote!(Self)
+    } else {
+        quote::quote!(#ns_http::payload::response::status::Code)
+    };
     let constant = declared.map(|value| {
         quote::quote! {
             impl #src_impl #ns_http::payload::response::status::Constant
@@ -164,38 +165,75 @@ pub(crate) fn build(
                 && referent
                     .lifetime
                     .as_ref()
-                    .is_some_and(|lt| lt.ident == "static") =>
+                    .is_some_and(|lt| lt.ident == "d" || lt.ident == "static") =>
         {
             quote::quote!(#ns_http::payload::fixed::Body::new(#value))
         }
         _ => value,
     };
-    let (sh_impl, _, sh_where) = shape.split_for_impl();
     let dispatch = quote::quote!(#ns_http::payload::response::dispatch);
     let target = quote::quote!(#name #ty_args);
+    let split = quote::quote! {{
+        let #response = self;
+        (#status, #head, #init)
+    }};
+    let ns = quote::quote!(#ns_http::payload::response);
+    let (impl_def, project, unpack) = match (mode, vars.is_empty()) {
+        (Mode::Json | Mode::Exact, true) => {
+            let encoded = match mode {
+                Mode::Json => quote::quote!(#ns_json::writing::Body<#body_ty>),
+                _ => quote::quote!(#body_ty),
+            };
+            let required: syn::WherePredicate =
+                syn::parse2(quote::quote!(#encoded: #ns::encoded::Source<true>))?;
+            let mut parts = st.generics.clone();
+            parts.make_where_clause().predicates.push(required.clone());
+            shape.make_where_clause().predicates.push(required);
+            let (params, _, clause) = parts.split_for_impl();
+            let reply = quote::quote!(#ns::exact::Reply);
+            (
+                quote::quote! {
+                    impl #params #reply for #target #clause {
+                        type Status = #code;
+                        type Body = #encoded;
+                        fn into_parts(self) -> (
+                            <Self::Status as #ns::status::Source>::Value,
+                            impl #ns_http::field::Source<#ns::headers::Application> + ::core::marker::Copy,
+                            Self::Body,
+                        ) { #split }
+                    }
+                },
+                quote::quote! {
+                    fn into_exact(self) -> ::core::result::Result<impl #reply, Self> {
+                        if <#encoded as #ns::Encode>::MAX_LEN == ::core::primitive::usize::MAX {
+                            Err(self)
+                        } else {
+                            Ok(self)
+                        }
+                    }
+                },
+                quote::quote!(<Self as #reply>::into_parts(self)),
+            )
+        }
+        _ => (quote::quote!(), quote::quote!(), split),
+    };
+    let (sh_impl, _, sh_where) = shape.split_for_impl();
     let impls = quote::quote! {
         impl #sh_impl
-            #dispatch::Response<'req, 'd, #decl, #ranges> for #target
+            #dispatch::Emit<'req, 'd, #decl, #ranges> for #target
             #sh_where
         {
             type Kind = #dispatch::Sync;
             type Stream = #dispatch::Never;
             type Bound = #bound;
             const BODY: #ns_http::payload::Kind = #ns_http::payload::Kind::#kind;
+            #project
 
             fn consume<#g_sink>(self, #v_sink: #g_sink) -> #g_sink::Done
             where
                 #g_sink: #dispatch::Transaction<'req, 'd, #dispatch::Never, #ranges>,
             {
-                let #v_status;
-                let #v_fields;
-                let #v_body;
-                {
-                    let #response = self;
-                    #v_status = #status;
-                    #v_fields = #head;
-                    #v_body = #init;
-                }
+                let (#v_status, #v_fields, #v_body) = #unpack;
                 #v_sink.#method(#v_status, #v_fields, #v_body)
             }
         }
@@ -205,6 +243,7 @@ pub(crate) fn build(
         #st
 
         #constant
+        #impl_def
         #impls
     })
 }

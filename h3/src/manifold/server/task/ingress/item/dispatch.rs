@@ -22,7 +22,7 @@ use crate::{
         requests::Identity,
         server::{
             self,
-            deadline::state::State,
+            deadline::State,
             failure, rotation,
             task::ingress::{head::Head, item::Item},
         },
@@ -89,7 +89,7 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
                     item.failed(conn::Error::Identity { raw: id.raw() }.into());
                     return;
                 };
-                if !Status::new(item.state.h3.h3()).rejected(id)
+                if !Status::new(item.state.h3.h3()).is_rejected(id)
                     && matches!(id.direction(), Direction::Bidi)
                 {
                     manifold::close_connection_scoped(item.conn, ErrorCode::Internal);

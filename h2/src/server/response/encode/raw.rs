@@ -1,6 +1,6 @@
 use crate::{
     ServerRole,
-    conn::{self, event, machine, machine::streams, outputs::headers::Encoded},
+    conn::{self, event, machine, machine::streams},
     server::response::{self, Head},
     stream,
 };
@@ -23,14 +23,14 @@ use sark_http::{
     },
     request,
 };
-use std::{convert::Infallible, marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
+use std::{convert::Infallible, fmt::NumBuffer, marker::PhantomData};
 
 type Native<'a, 'd, F, B, E> = (
     &'a mut machine::Connection<'d, ServerRole, F, B, rules::RejectPush, E>,
     stream::Key,
 );
-type Writer<'a, 'd, F, B, E, P = stream::Key> =
-    streams::Writer<'a, 'd, ServerRole, F, B, rules::RejectPush, E, P>;
+type Writer<'a, 'd, F, B, E, const PREPARED: bool = false> =
+    streams::Writer<'a, 'd, ServerRole, F, B, rules::RejectPush, E, PREPARED>;
 
 #[doc(hidden)]
 pub struct Encoder<'head, 'd, W, M, A, C, const READY: bool = false> {
@@ -94,7 +94,7 @@ where
         end: Boundary,
         source: Option<S>,
     ) -> Result<
-        (Writer<'connection, 'd, F, B, E, NonNull<Encoded>>, A::Owner),
+        (Writer<'connection, 'd, F, B, E, true>, A::Owner),
         (Writer<'connection, 'd, F, B, E>, conn::Error),
     >
     where
@@ -107,7 +107,7 @@ where
         } else {
             Boundary::More
         };
-        let native = native.prepare(fields, boundary)?;
+        let native = native.prepare::<true, _>(fields, boundary)?;
         if source.is_some() {
             target.state = State::Streaming;
         }
@@ -136,7 +136,7 @@ where
 {
     type Done = Result<
         Result<
-            (Writer<'connection, 'd, F, B, E, NonNull<Encoded>>, A::Owner),
+            (Writer<'connection, 'd, F, B, E, true>, A::Owner),
             (Writer<'connection, 'd, F, B, E>, conn::Error),
         >,
         conn::Error,
@@ -288,7 +288,7 @@ where
             } else {
                 Boundary::More
             };
-            let native = match native.prepare(fields, boundary) {
+            let native = match native.prepare::<true, _>(fields, boundary) {
                 Ok(native) => native,
                 Err(error) => return Ok(Err(error)),
             };
@@ -308,7 +308,7 @@ where
         };
         match storage::NonEmpty::try_new(body) {
             Ok(body) => {
-                let native = match native.prepare(fields, Boundary::More) {
+                let native = match native.prepare::<true, _>(fields, Boundary::More) {
                     Ok(native) => native,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -316,7 +316,7 @@ where
                 Ok(Ok((native, storage.insert(None))))
             }
             Err(body) => {
-                let native = match native.prepare(fields, Boundary::End) {
+                let native = match native.prepare::<true, _>(fields, Boundary::End) {
                     Ok(native) => native,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -344,63 +344,32 @@ where
             ..
         } = self;
         let mut native = Self::writer(native, status)?;
-        let content = match native
-            .method()
-            .map(|method| Content::new(method, status.as_u16()))
-        {
-            Ok(Content::Forbidden | Content::Suppressed | Content::Empty) => {
-                return Ok(Self::prepare(
-                    native,
-                    target,
-                    id,
-                    storage,
-                    fields,
-                    fixed::Body::new(&[]),
-                    Boundary::End,
-                    None::<S>,
-                ));
-            }
-            Ok(content @ (Content::Allowed | Content::Tunnel)) => content,
+        let content = match native.method() {
+            Ok(method) => Content::new(method, status.as_u16()),
             Err(error) => return Ok(Err((native, error))),
         };
-        let Some(source) = source else {
-            return Ok(Self::prepare(
-                native,
-                target,
-                id,
-                storage,
-                fields,
-                fixed::Body::new(&[]),
-                Boundary::End,
-                None::<S>,
-            ));
+        let mut digits = NumBuffer::new();
+        let length = content
+            .length::<S, Kind>(status, source.as_ref())
+            .map(|length| field::Entry::content_length_in(length, &mut digits));
+        let stream = match content {
+            Content::Allowed | Content::Tunnel => source,
+            Content::Forbidden | Content::Suppressed | Content::Empty => None,
         };
-        if <S as dispatch::Source<Kind>>::KNOWN && matches!(content, Content::Allowed) {
-            let mut digits = [MaybeUninit::uninit(); 20];
-            let length = field::Entry::content_length_in(
-                <S as dispatch::Source<Kind>>::length(&source),
-                &mut digits,
-            );
-            return Ok(Self::prepare(
-                native,
-                target,
-                id,
-                storage,
-                (fields, [length]),
-                fixed::Body::new(&[]),
-                Boundary::More,
-                Some(source),
-            ));
-        }
+        let boundary = if stream.is_some() {
+            Boundary::More
+        } else {
+            Boundary::End
+        };
         Ok(Self::prepare(
             native,
             target,
             id,
             storage,
-            fields,
+            (fields, length),
             fixed::Body::new(&[]),
-            Boundary::More,
-            Some(source),
+            boundary,
+            stream,
         ))
     }
 }

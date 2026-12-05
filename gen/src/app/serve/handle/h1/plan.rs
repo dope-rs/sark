@@ -54,7 +54,7 @@ impl State {
         let name = format_ident!("__{}H1State", spec.name);
         let header = quote!(#h1::wire::head::Header);
         let tag = format_ident!("__{}H1Tag", spec.name);
-        let active = quote!(#h1::session::raw::Active);
+        let active = quote!(#h1::session::output::raw::Active);
         let selected = plan.entries.iter().enumerate();
         let bodies = selected.clone().filter(|(_, item)| !item.entry.mode.is_upgrade());
         let mut input_v = Vec::new();
@@ -131,7 +131,7 @@ impl State {
             } else {
                 let check = handle::guard_type(&item.entry.guards).map(|guard| {
                     quote! {
-                        #storage::Source: #h1::session::raw::Check<
+                        #storage::Source: #h1::session::Check<
                             'd, #state, #guard, &'static #http::method::Method,
                         >,
                     }
@@ -382,7 +382,7 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
     pub(in crate::app::serve) fn frame(&self, paths: &Paths) -> TokenStream {
         if self.streaming {
             let h1 = &paths.h1;
-            quote!(#h1::server::payload::Frame<'d>)
+            quote!(#h1::session::output::Frame<'d>)
         } else {
             quote!(::core::convert::Infallible)
         }
@@ -407,7 +407,7 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
                 recv: ::core::default::Default::default(),
                 receive: ::core::default::Default::default(),
                 state: #state,
-                response: #h1::session::raw::Response {
+                response: #h1::session::output::raw::Response {
                     active: #active,
                     session: ::core::default::Default::default(),
                     reason: ::core::option::Option::None,

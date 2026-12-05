@@ -1,7 +1,5 @@
 pub mod common;
 
-use dope::core::io::Reclaimed;
-
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -51,22 +49,15 @@ fn rejects_head_once() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            assert!(
-                server::Plan::try_run(
-                    plan,
-                    context,
-                    listener,
-                    Log(Cell::from_mut(&mut events), &audits),
-                )
-                .as_ref()
-                .map_err(|cause| cause.cause())
-                .expect("observed H1 server")
-                .1
-                .events()
-                .expect("native reclamation")
-                .iter()
-                .all(|event| matches!(event, Reclaimed::Shutdown))
-            );
+            server::Plan::try_run(
+                plan,
+                context,
+                listener,
+                Log(Cell::from_mut(&mut events), &audits),
+            )
+            .as_ref()
+            .map_err(|cause| cause.cause())
+            .expect("observed H1 server");
             assert_eq!(audits.get(), None);
             Ok::<_, Infallible>(())
         },

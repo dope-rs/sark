@@ -1,15 +1,15 @@
 use syn::parse;
 
-#[derive(Default)]
-pub(crate) struct Args {
-    pub(super) request: Option<syn::Type>,
-    pub(super) target: Option<syn::TypePath>,
+pub(crate) enum Args {
+    Signature,
+    Request(syn::Type),
+    Target(syn::TypePath),
 }
 
 impl parse::Parse for Args {
     fn parse(input: parse::ParseStream<'_>) -> syn::Result<Self> {
         if input.is_empty() {
-            return Ok(Self::default());
+            return Ok(Self::Signature);
         }
         if input.peek(syn::Token![impl]) {
             input.parse::<syn::Token![impl]>()?;
@@ -17,10 +17,7 @@ impl parse::Parse for Args {
             if !input.is_empty() {
                 return Err(input.error("unexpected handler argument after impl target"));
             }
-            return Ok(Self {
-                request: None,
-                target: Some(target),
-            });
+            return Ok(Self::Target(target));
         }
         let name: syn::Ident = input.parse()?;
         if name != "request" {
@@ -34,9 +31,6 @@ impl parse::Parse for Args {
         if !input.is_empty() {
             return Err(input.error("unexpected handler argument"));
         }
-        Ok(Self {
-            request: Some(request),
-            target: None,
-        })
+        Ok(Self::Request(request))
     }
 }

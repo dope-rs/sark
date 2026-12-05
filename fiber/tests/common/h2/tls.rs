@@ -47,7 +47,7 @@ use sark_grpc::{
     },
 };
 use sark_h2::{
-    conn::{self, DataBlock},
+    conn,
     frame::numbers::ErrorCode,
     server::{
         app::{self, Fault},
@@ -384,10 +384,7 @@ unsafe impl<'d> call::raw::Application<'d> for Rpc {
     unsafe fn begin_call<'id>(
         head: request::Head,
         limits: &Limits,
-        call: region::Value<
-            region::Identity<'id>,
-            slot::Occupied<'_, schedule::Vacant<'_, Key, Self::Call, DataBlock, 7>>,
-        >,
+        call: region::Value<region::Identity<'id>, schedule::Vacancy<'_, Key, Self::Call>>,
         ready: region::Value<
             region::Identity<'id>,
             set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,
@@ -396,8 +393,7 @@ unsafe impl<'d> call::raw::Application<'d> for Rpc {
     ) {
         if head.path() != UNARY && head.path() != STREAM {
             drop(head);
-            // SAFETY: this original call vacancy has no input payload.
-            unsafe { Self::Call::reject(call, Code::Unimplemented) };
+            Self::Call::reject(call.into_inner(), Code::Unimplemented);
             return;
         }
         // SAFETY: retain this Head and initialize Input in the original call.

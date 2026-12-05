@@ -1,4 +1,7 @@
+use std::{ops, slice};
+
 use crate::{
+    Error,
     input::Taken,
     segment::input::{Input, Position},
 };
@@ -61,11 +64,11 @@ impl Cursor {
         if absolute == input.len() {
             return Some(Self {
                 absolute,
-                segment: input.end(),
+                segment: Position::end(input),
                 local: 0,
             });
         }
-        let (segment, local) = input.locate(absolute)?;
+        let (segment, local) = Position::at(input, absolute)?;
         Some(Self {
             absolute,
             segment,
@@ -73,31 +76,44 @@ impl Cursor {
         })
     }
 
+    pub(super) fn try_copy(
+        input: &Input<'_>,
+        range: &ops::Range<usize>,
+    ) -> crate::Result<Option<Self>> {
+        input.validate(range)?;
+        if range.is_empty() {
+            return Ok(None);
+        }
+        let (segment, local) = Position::at(input, range.start).ok_or(Error::Invalid)?;
+        let (tail, _) = segment.tail(input, local).ok_or(Error::Invalid)?;
+        Ok(
+            (range.len() > tail.len() || tail.source().scope().is_some()).then_some(Self {
+                absolute: range.start,
+                segment,
+                local,
+            }),
+        )
+    }
+
     pub(super) fn read(&self, input: &Input<'_>) -> Option<(u8, Advance)> {
         let chunk = self.chunk(input)?;
         let byte = chunk.bytes.first()?;
-        Some((*byte, chunk.advance(std::slice::from_ref(byte))))
+        Some((*byte, chunk.advance(slice::from_ref(byte))))
     }
 
     pub(super) fn chunk<'a>(&self, input: &'a Input<'_>) -> Option<Chunk<'a>> {
-        input
-            .bytes_at(self.segment, self.local)
-            .map(|(bytes, group_end)| Chunk { bytes, group_end })
+        let (tail, last) = self.segment.tail(input, self.local)?;
+        Some(Chunk {
+            bytes: tail.as_slice(),
+            group_end: last,
+        })
     }
 
     pub(super) fn take(&mut self, input: &Input<'_>, want: u8) -> Taken {
-        self.take_if(input, |byte| byte == want)
-    }
-
-    pub(super) fn take_ws(&mut self, input: &Input<'_>) -> Taken {
-        self.take_if(input, crate::input::is_whitespace)
-    }
-
-    fn take_if(&mut self, input: &Input<'_>, want: impl FnOnce(u8) -> bool) -> Taken {
         let Some((byte, advance)) = self.read(input) else {
             return Taken::No;
         };
-        if !want(byte) {
+        if byte != want {
             return Taken::No;
         }
         self.advance(advance);

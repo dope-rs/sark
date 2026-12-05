@@ -4,10 +4,10 @@ use dope::core::io::socket;
 use dope::core::io::socket::option;
 use dope::manifold;
 use dope::manifold::app::env::quota;
-use dope::manifold::network::conn::egress;
-use dope::manifold::network::listener::config;
+use dope::manifold::network::{conn::egress, listener::config};
 use dope::net::tcp;
 use o3::buffer::{bytes::window::Snapshot, storage};
+use sark_core::duplex;
 
 use crate::inbound;
 
@@ -15,11 +15,25 @@ pub mod app;
 mod error;
 mod output;
 mod response;
+mod session;
 mod sources;
 
-pub use app::session::{Session, Upgrade};
 pub use error::Error;
 pub use response::Response;
+pub use session::Session;
+
+pub trait Upgrade<'state, State>:
+    duplex::Route<'state, State, Session = Session<Self::Handler>>
+{
+    type Handler: app::Sink + 'state;
+}
+
+impl<'state, State, R, H: app::Sink + 'state> Upgrade<'state, State> for R
+where
+    R: duplex::Route<'state, State, Session = Session<H>>,
+{
+    type Handler = H;
+}
 
 const DEFAULT_MAX_MESSAGE: usize = 16 * 1024 * 1024;
 const WS_MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -50,18 +64,18 @@ pub struct ConnState<P = Option<(egress::NonEmpty<storage::Shared>, ())>> {
 
 impl Default for ConnState {
     fn default() -> Self {
-        Self::new(DEFAULT_MAX_MESSAGE)
+        Self::new(Phase::Handshake, DEFAULT_MAX_MESSAGE)
     }
 }
 
 impl<P: Default> ConnState<P> {
-    fn new(max_message_size: usize) -> Self {
+    fn new(phase: Phase, message: usize) -> Self {
         Self {
-            phase: Phase::Handshake,
+            phase,
             eof: false,
             pending: P::default(),
             acc: Acc::new(),
-            inbound: inbound::Inbound::new(max_message_size),
+            inbound: inbound::Inbound::new(message),
         }
     }
 }
@@ -113,7 +127,7 @@ impl Config {
             backlog,
             path,
             max_frame_payload: frame,
-            max_message_size,
+            max_message_size: message,
         } = self;
         let listener = config::Config::<tcp::Tcp> {
             max_connections: max,
@@ -130,6 +144,6 @@ impl Config {
         }
         .try_prepare()
         .map_err(ConfigError::Listener)?;
-        Ok((listener, app::App::new(user, path, frame, max_message_size)))
+        Ok((listener, app::App::new(user, path, frame, message)))
     }
 }

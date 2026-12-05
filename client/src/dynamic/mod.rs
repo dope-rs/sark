@@ -9,7 +9,7 @@ use dope::manifold::network::wire;
 use dope::manifold::timing;
 use dope::net::tcp;
 
-use crate::session as conn;
+use crate::session;
 
 pub mod channel;
 mod handle;
@@ -22,12 +22,14 @@ pub type Connector<'s, 'd, ID = KeyTag<0>> = engine::Machine<
     'd,
     'd,
     ID,
-    conn::Connector<'s, ID, channel::Port<'d, ID>>,
+    session::Connector<'s, ID, channel::Port<'d, ID>>,
     &'s queue::mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, channel::Outcome<'d, ID>, ID>,
     env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
 >;
 
-impl<'s, 'd, ID: Identity> client::Provider<'d> for conn::Connector<'s, ID, channel::Port<'d, ID>> {
+impl<'s, 'd, ID: Identity> client::Provider<'d>
+    for session::Connector<'s, ID, channel::Port<'d, ID>>
+{
     type Client<'app>
         = Handle<'app, 'd, Self, ID>
     where

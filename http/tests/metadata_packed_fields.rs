@@ -40,15 +40,12 @@ fn generated_is_atomic() -> Result<(), map::Error> {
         writer
             .write_slice(&b"short"[..written])
             .map_err(map::Error::Write)?;
-        let error = writer
-            .write_slice(&b"short"[written..])
-            .expect_err("value too large");
         assert_eq!(
-            error.into_parts(),
-            (
+            writer.write_slice(&b"short"[written..]).map_err(|error| error.into_parts()),
+            Err((
                 NonZero::new(5 - written).expect("nonempty write"),
                 4 - written
-            ),
+            )),
         );
         drop(writer);
         assert_eq!(fields.as_bytes(), stable);
@@ -66,8 +63,10 @@ fn generated_is_atomic() -> Result<(), map::Error> {
     assert_eq!(fields.as_bytes(), stable);
 
     let mut writer = fields.try_entry(b"x-generated", 5, field::Indexing::Allowed)?;
-    let error = writer.write_slice(b"longer").expect_err("rejected write");
-    assert_eq!(error.into_parts(), (NonZero::new(6).expect("nonempty"), 5));
+    assert_eq!(
+        writer.write_slice(b"longer").map_err(|error| error.into_parts()),
+        Err((NonZero::new(6).expect("nonempty"), 5)),
+    );
     writer.write_slice(b"exact").map_err(map::Error::Write)?;
     writer.commit()?;
     assert_eq!(fields.get(b"x-generated"), Some(b"exact".as_slice()));
@@ -130,6 +129,7 @@ fn span_projections() {
                     expected.map(<[u8]>::to_vec)
                 );
                 if let Some(value) = expected {
+                    assert_eq!(span.is_equal(value), bytes == value);
                     assert_eq!(span.starts_with(value), bytes.starts_with(value));
                     assert_eq!(span.ends_with(value), bytes.ends_with(value));
                 }

@@ -30,15 +30,12 @@ impl<'d> Open<'d> {
     pub fn seal(mut self, route: Route<&[u8]>) -> Result<Meta<'d>, consume::Error> {
         let method = route.method().as_bytes();
         let target = route.target().as_bytes();
-        let layout = Layout::new(
-            [
-                method.len() as u16,
-                method.len() as u16,
-                (method.len() + target.len()) as u16,
-                0,
-            ],
-            route.transition(),
-        );
+        let layout = Layout {
+            method: method.len() as u16,
+            end: (method.len() + target.len()) as u16,
+            head: 0,
+            intent: route.transition(),
+        };
         let mut out = self.bytes.spare();
         out.write_slices([layout.encode().as_slice(), method, target])?;
         if let Some(offers) = offers::View::from_route(route) {

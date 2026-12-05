@@ -10,16 +10,15 @@ use dope::{
         app::{creation, receive},
         client::{
             close,
-            conn::{Activation, CloseStatus, Id},
-            port::{self, error},
+            conn::{CloseStatus, Id},
+            port::error,
             session::Input,
         },
     },
 };
-use dope_fiber::reply::{self, layout};
+use dope_fiber::reply::{self, layout, usage::Usage};
 use o3::{
     base::cell::region,
-    buffer::pool,
     depot::{capacity::Count, queue::resident::Fixed},
 };
 
@@ -46,6 +45,9 @@ pub(crate) use output::publish;
 pub(crate) use pools::Pool;
 pub(crate) use queues::{PoolTag, ReadyQueue};
 pub(crate) use tagged::Tagged;
+
+type Lane<'s, 'd, D> = reply::raw::Lane<'s, 'd, Outcome<'d, D>, Usage, Outcome<'d, D>, request::Kind>;
+type Responses<'d, D> = reply::raw::Arena<'d, Outcome<'d, D>, Usage, Outcome<'d, D>, request::Kind>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Open {
@@ -140,7 +142,7 @@ impl Plan {
 pub(crate) struct Transport<'d, ID: Identity, Tag = (), E = Infallible, F = report::Never>
 where
     Tag: PoolTag<'d, ID>,
-    F: report::Policy<E>,
+    F: report::raw::Policy<E>,
 {
     pub(crate) pool: pools::Pool<'d, ID, Tag, E, F>,
     pub(crate) waiters: waiters::Waiters<'d, ID, Tag>,
@@ -149,7 +151,7 @@ where
 
 impl<'d, ID: Identity, Tag: PoolTag<'d, ID>, E, F> Transport<'d, ID, Tag, E, F>
 where
-    F: report::Policy<E>,
+    F: report::raw::Policy<E>,
 {
     pub(crate) fn input(
         &self,
@@ -165,21 +167,11 @@ where
         }
     }
 
-    pub(crate) fn try_activate<R>(
-        &self,
-        io: &port::Port<'d, pool::Cursor, ID>,
-        active: &Activation<'_, 'd, ID, R>,
-    ) -> Result<(), Open> {
-        let position = self.pool.directory.try_activate(io, active)?;
-        let response = self.pool.lane(position);
-        response.bind_retire(active.ready());
-        Ok(())
-    }
 }
 
 impl<'d, ID: Identity, E, F> Transport<'d, ID, (), E, F>
 where
-    F: report::Policy<E>,
+    F: report::raw::Policy<E>,
 {
     pub(crate) fn note_connect(
         &self,
@@ -188,8 +180,7 @@ where
     ) -> Result<(), Open> {
         let state = self.idle_policy.available(driver.driver_ref().clock());
         let token = driver.region_token();
-        let reserve = self.pool.try_connect(id)?;
-        self.pool.connect(reserve, token, (), state);
+        pools::Connection::reserve(&self.pool, id, token)?.connect((), state);
         self.waiters.wake(());
         self.waiters.wake_io();
         Ok(())
@@ -198,7 +189,7 @@ where
 
 impl<'d, ID: Identity, Tag: PoolTag<'d, ID>, E, F> Transport<'d, ID, Tag, E, F>
 where
-    F: report::Policy<E>,
+    F: report::raw::Policy<E>,
 {
     pub(crate) fn new(
         pool: pools::Pool<'d, ID, Tag, E, F>,
@@ -216,20 +207,14 @@ where
 
 impl<'d, ID: Identity, E, F> Transport<'d, ID, (), E, F>
 where
-    F: report::Policy<E>,
+    F: report::raw::Policy<E>,
 {
     pub(crate) fn try_new(
         plan: Plan,
         waiters: usize,
         reports: F::Pool,
         context: &storage::Context<'_, 'd>,
-        replies: reply::raw::Arena<
-            'd,
-            Outcome<'d, F::Stored>,
-            reply::usage::Usage,
-            Outcome<'d, F::Stored>,
-            request::Kind,
-        >,
+        replies: Responses<'d, F::Stored>,
     ) -> Result<Self, creation::Error> {
         let ready = queues::FixedReady::try_new(plan.pool.capacity(), context.region())
             .map_err(creation::Error::Allocation)?;

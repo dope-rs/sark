@@ -8,7 +8,7 @@ use dope::{
 };
 use o3::{
     buffer::{pool, resident, segments, storage},
-    mem::raw::Owner,
+    mem,
 };
 use reply::decode::Decoder;
 use session::ingress;
@@ -21,7 +21,7 @@ use crate::{
 pub(crate) struct Protocol<'d, ID: Identity, Tag = (), E = Infallible, F = report::Never>
 where
     Tag: net::PoolTag<'d, ID>,
-    F: report::Policy<E>,
+    F: report::raw::Policy<E>,
 {
     pub(crate) io: port::Port<'d, pool::Cursor, ID>,
     pub(crate) codec: Codec,
@@ -29,6 +29,8 @@ where
     pub(crate) ingress: ingress::Plan<ingress::Local>,
     pub(crate) transport: net::Transport<'d, ID, Tag, E, F>,
     pub(crate) requests: request::Request,
-    pub(crate) response_segments: Owner<segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>>,
+    pub(crate) response_segments: mem::raw::Owner<
+        segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+    >,
     pub(crate) timer: timer::Timer<'d>,
 }

@@ -38,12 +38,9 @@ use sark_h1::{
     pump,
     wire::{self, recv},
 };
-use sark_http::{
-    h1::head::response::Server,
-    payload::{
-        fixed,
-        response::{Encode, bounded, dispatch, status::Code},
-    },
+use sark_http::payload::{
+    fixed,
+    response::{Encode, bounded, dispatch, status::Code},
 };
 
 use crate::common::fields;
@@ -235,17 +232,13 @@ impl<'a> App<'a> {
         }
         if input == b"O" {
             use sark_h1::wire::{
-                output::{self, Encoder, Headers, Mode, Written},
+                output::{self, Encoder, Mode, Written},
                 response,
             };
             let result = dispatch::Transaction::<dispatch::Never>::encoded::<false, Code>(
                 Encoder::<_, _, _, _, false> {
                     native: output,
-                    date: Headers {
-                        value: Some(fields::DATE),
-                        server: Server::Include,
-                        response: fields::RESPONSE,
-                    },
+                    date: fields::HEADERS,
                     mode: Mode::<()>::Plain,
                     id: None,
                     capture: &mut (),

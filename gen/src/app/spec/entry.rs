@@ -178,13 +178,9 @@ pub(super) fn build_route_bound(
     let h1 = &paths.h1;
     let route = &entry.route;
     let head = build_head_bound(paths, generics, entry, state_ty, captures);
-    let upgrade = entry.mode.is_upgrade().then(|| {
-        quote! {
-            <#route as #core::duplex::Route<#env, #state_ty>>::Session:
-                #h1::sark_ws::server::Upgrade,
-        }
-    });
-    let invoke = if entry.inline.is_some() {
+    let invoke = if entry.mode.is_upgrade() {
+        quote!(#route: #h1::sark_ws::server::Upgrade<#env, #state_ty>,)
+    } else if entry.inline.is_some() {
         proc_macro2::TokenStream::new()
     } else {
         match &entry.mode {
@@ -206,7 +202,6 @@ pub(super) fn build_route_bound(
     quote! {
         #invoke
         #head
-        #upgrade
     }
 }
 
@@ -268,10 +263,8 @@ fn task_bound(
         entry.mode,
         Mode::Stream { .. } | Mode::Fiber { stream: true, .. }
     ) {
-        let kind = matches!(entry.mode, Mode::Stream { .. })
-            .then(|| quote::quote!(, Kind = #dispatch::Polled));
         quote::quote! {
-            #route: #core::manifold::Route<#state #kind>,
+            #route: #core::manifold::Route<#state>,
             <#route as #core::manifold::Route<#state>>::Stream<'d>:
                 #fiber::dope::core::executor::task::Stream<
                     'd,

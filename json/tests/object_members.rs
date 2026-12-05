@@ -1,8 +1,9 @@
 pub mod common;
 
 use common::members::{
-    Envelope, Generic, ITEM_VIEW, Item, ItemView, OWNED_ITEM, Offer, OwnedItem, Price, Rating,
+    Envelope, Generic, ITEM_VIEW, Item, ItemView, OWNED_ITEM, Offer, OwnedItem, Price,
 };
+use common::nested::Rating;
 use dope_test::alloc::Tracker;
 use o3::buffer::write::Sink as _;
 use sark_json::parsing::Decode as _;
@@ -57,7 +58,7 @@ fn writes_borrowed_buffer() {
 }
 
 #[test]
-fn flattens_borrowed_decodable_object() {
+fn flattens_borrowed_item() {
     let item = OwnedItem::decode_ref(OWNED_ITEM).expect("item");
     let value = ItemView {
         item: &item,

@@ -4,13 +4,16 @@ use dope::{
     core::driver::{route, schedule::ready::task::owner},
     manifold::network::listener::conn,
 };
-use crate::stream::{self, raw::Marked};
+use o3::base::num::bounded;
+
+use crate::stream::{Key, Report};
 
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
+#[repr(C, align(8))]
 pub struct Target<'d, ID: route::Identity> {
-    key: Marked,
+    pub(super) report: Report,
+    slot: bounded::raw::U32<0, { u32::MAX - 1 }>,
     brand: marker::PhantomData<(&'d mut &'d conn::Id<'d, ID>, *mut conn::Id<'d, ID>)>,
 }
 
@@ -19,22 +22,25 @@ impl<'d, ID: route::Identity> owner::Source for Target<'d, ID> {
 }
 
 impl<'d, ID: route::Identity> Target<'d, ID> {
-    pub(in crate::server) fn new(key: stream::Key) -> Self {
+    pub(super) fn new(key: Key) -> Self {
         Self {
-            key: Marked::new(key, true),
+            report: Report::new(key.id),
+            slot: key.slot,
             brand: marker::PhantomData,
         }
     }
 
-    pub fn stream(self) -> stream::Key { self.key.key() }
-
-    pub fn unreported(self) -> bool { self.key.marked() }
-
-    pub(in crate::server) fn reported(&mut self) { self.key.clear(); }
+    pub fn stream(self) -> Key {
+        Key {
+            id: self.report.stream(),
+            slot: self.slot,
+        }
+    }
 }
 
 const _: () = {
     assert!(mem::size_of::<Target<'static, route::KeyTag<0>>>() == mem::size_of::<u64>());
     assert!(mem::align_of::<Target<'static, route::KeyTag<0>>>() == mem::align_of::<u64>());
+    assert!(mem::size_of::<Option<Target<'static, route::KeyTag<0>>>>() == mem::size_of::<u64>());
 };
 

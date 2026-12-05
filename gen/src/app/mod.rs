@@ -3,6 +3,7 @@ use std::mem;
 use crate::{macros::tokens::local, runtime::paths::Paths};
 
 pub(super) mod inputs;
+mod files;
 pub(crate) mod route;
 mod scope;
 mod serve;
@@ -39,8 +40,9 @@ impl App {
         h1: crate::runtime::H1,
     ) -> syn::Result<proc_macro2::TokenStream> {
         let scope = scope::Scope::new(paths, &mut self.spec);
+        let files = files::definitions(paths, &self.spec, &h1)?;
         let tokens = serve::build(paths, &self.spec, h1, None)?;
-        Ok(scope.finish(tokens))
+        Ok(scope.finish(tokens, files))
     }
 
     pub(super) fn serving(
@@ -71,6 +73,6 @@ impl App {
 
         let scope = scope::Scope::new(paths, &mut self.spec);
         let handle = router::build(paths, &self.spec)?;
-        Ok(scope.finish(handle))
+        Ok(scope.finish(handle, proc_macro2::TokenStream::new()))
     }
 }

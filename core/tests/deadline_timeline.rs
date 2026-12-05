@@ -1,19 +1,15 @@
 pub mod common;
 use std::convert::Infallible;
 
-use common::deadline::{Generation, Range, key};
+use common::deadline::{Seconds, Slots};
 use o3::{
     base::time::Positive,
     depot::{
-        arena::slab::key::{Generation as Epoch, Handle, Parts},
+        arena::slab::key::{Generation, Handle, Parts},
         capacity::Count,
     },
 };
 use sark_core::deadline::{self, config::Config, timeline};
-
-fn add(now: u64, window: Positive) -> u64 {
-    now + window.get().as_secs()
-}
 
 #[test]
 fn exchange_lifetime() {
@@ -29,7 +25,7 @@ fn exchange_lifetime() {
         .with(deadline::Phase::ResponseAdmission, secs_3);
     let mut timeline = timeline::Timeline::EMPTY;
 
-    let opened = timeline.transition(&config, timeline::Transition::AwaitingHead, 0, add);
+    let opened = timeline.transition(&config, timeline::Transition::AwaitingHead, Seconds(0));
     assert!((opened) == (deadline::Mutation::Earliest));
     assert!(
         (timeline.next())
@@ -40,10 +36,10 @@ fn exchange_lifetime() {
     );
 
     assert!(
-        timeline.transition(&config, timeline::Transition::Open, 1, add)
+        timeline.transition(&config, timeline::Transition::Open, Seconds(1))
             == deadline::Mutation::Unchanged
     );
-    timeline.transition(&config, timeline::Transition::HeadAdmitted, 1, add);
+    timeline.transition(&config, timeline::Transition::HeadAdmitted, Seconds(1));
     assert!(
         (timeline.next())
             == (Some(timeline::Expiry {
@@ -52,7 +48,7 @@ fn exchange_lifetime() {
             }))
     );
     assert!(
-        (timeline.transition(&config, timeline::Transition::BodyProgress, 5, add,))
+        (timeline.transition(&config, timeline::Transition::BodyProgress, Seconds(5)))
             == (deadline::Mutation::Contents)
     );
     assert!(timeline.pop_due(6).is_none());
@@ -64,9 +60,9 @@ fn exchange_lifetime() {
             }))
     );
 
-    timeline.transition(&config, timeline::Transition::HandlerStarted, 6, add);
-    timeline.transition(&config, timeline::Transition::InputFinished, 7, add);
-    timeline.transition(&config, timeline::Transition::ResponseReady, 8, add);
+    timeline.transition(&config, timeline::Transition::HandlerStarted, Seconds(6));
+    timeline.transition(&config, timeline::Transition::InputFinished, Seconds(7));
+    timeline.transition(&config, timeline::Transition::ResponseReady, Seconds(8));
     assert!(
         (timeline.next())
             == (Some(timeline::Expiry {
@@ -74,7 +70,7 @@ fn exchange_lifetime() {
                 phase: deadline::Phase::ResponseAdmission,
             }))
     );
-    timeline.transition(&config, timeline::Transition::ResponseCommitted, 9, add);
+    timeline.transition(&config, timeline::Transition::ResponseCommitted, Seconds(9));
     assert!(
         (timeline.next())
             == (Some(timeline::Expiry {
@@ -82,11 +78,11 @@ fn exchange_lifetime() {
                 phase: deadline::Phase::Total,
             }))
     );
-    timeline.transition(&config, timeline::Transition::Retired, 9, add);
+    timeline.transition(&config, timeline::Transition::Retired, Seconds(9));
     assert!(timeline.is_empty());
 
-    timeline.transition(&config, timeline::Transition::AwaitingHead, 10, add);
-    timeline.transition(&config, timeline::Transition::InputAdmitted, 11, add);
+    timeline.transition(&config, timeline::Transition::AwaitingHead, Seconds(10));
+    timeline.transition(&config, timeline::Transition::InputAdmitted, Seconds(11));
     assert!(
         (timeline.next())
             == (Some(timeline::Expiry {
@@ -101,9 +97,9 @@ fn head_replaces_progress() {
     let config = Config::new(deadline::Phase::BodyIdle, Positive::from_secs::<10>())
         .with(deadline::Phase::Head, Positive::from_secs::<1>());
     let mut timeline = timeline::Timeline::EMPTY;
-    timeline.transition(&config, timeline::Transition::HeadAdmitted, 0, add);
-    timeline.transition(&config, timeline::Transition::BodyProgress, 1, add);
-    timeline.transition(&config, timeline::Transition::AwaitingHead, 2, add);
+    timeline.transition(&config, timeline::Transition::HeadAdmitted, Seconds(0));
+    timeline.transition(&config, timeline::Transition::BodyProgress, Seconds(1));
+    timeline.transition(&config, timeline::Transition::AwaitingHead, Seconds(2));
     assert!(
         timeline.pop_due(3)
             == Some(timeline::Expiry {
@@ -121,8 +117,8 @@ fn total_precedes_phase() {
         .with(deadline::Phase::Head, secs_5)
         .with(deadline::Phase::Handler, secs_5);
     let mut timeline = timeline::Timeline::EMPTY;
-    timeline.transition(&config, timeline::Transition::AwaitingHead, 0, add);
-    timeline.transition(&config, timeline::Transition::HandlerStarted, 0, add);
+    timeline.transition(&config, timeline::Transition::AwaitingHead, Seconds(0));
+    timeline.transition(&config, timeline::Transition::HandlerStarted, Seconds(0));
 
     assert!(
         (timeline.pop_due(5))
@@ -151,7 +147,7 @@ fn total_precedes_phase() {
 fn resident_generation() {
     let agenda = deadline::Agenda::<_, _>::try_new(Count::new(1));
     let mut agenda = agenda.expect("agenda allocation");
-    let first = key::<Generation>(0);
+    let first = Slots::key(0);
     assert!(
         deadline::Book::schedule(
             &mut agenda,
@@ -161,7 +157,7 @@ fn resident_generation() {
     );
     let next = Handle::from_parts(Parts::new(
         0,
-        Epoch::MIN.checked_add(1).expect("next generation"),
+        Generation::MIN.checked_add(1).expect("next generation"),
     ));
     assert!(
         deadline::Book::schedule(
@@ -184,7 +180,7 @@ fn resident_generation() {
 
 #[test]
 fn range_error_keeps_domain() {
-    let outside = key::<Range>(1);
+    let outside = Slots::key(1);
 
     let item = deadline::Scheduled::expire(11_u64, deadline::Phase::Head);
     let error = deadline::Error::OutOfRange {
@@ -201,7 +197,7 @@ fn range_error_keeps_domain() {
 
 #[test]
 fn replace_preserves_lanes() {
-    let key = key::<Generation>(0);
+    let key = Slots::key(0);
     let mut agenda =
         deadline::Agenda::<_, _, Infallible>::try_new(Count::new(1)).expect("agenda allocation");
     for (previous, phase) in [
@@ -230,7 +226,7 @@ fn replace_preserves_lanes() {
 
 #[test]
 fn wake_follows_expiry() {
-    let key = key::<Generation>(0);
+    let key = Slots::key(0);
     let mut agenda = deadline::Agenda::try_new(Count::new(1)).expect("agenda allocation");
     let items = [
         deadline::Scheduled::expire(10_u64, deadline::Phase::Total),
@@ -252,11 +248,31 @@ fn wake_follows_expiry() {
 }
 
 #[test]
-fn transition_preserves_minimum() {
+fn cancel_tracks_minimum() {
+    use deadline::{Book, Mutation, Phase, Scheduled};
+
+    let [first, second] = [0, 1].map(Slots::key);
+    let mut agenda = deadline::Agenda::<_, u64>::try_new(Count::new(2)).expect("agenda allocation");
+    let total = Scheduled::expire(10, Phase::Total);
+    let handler = Scheduled::expire(20, Phase::Handler);
+    let peer = Scheduled::expire(15, Phase::Head);
+    for (key, item) in [(first, total), (first, handler), (second, peer)] {
+        assert!(agenda.schedule(key, item).is_ok());
+    }
+    assert!(agenda.cancel_one(first, handler.action) == Mutation::Contents);
+    assert!(agenda.peek() == Some((first, total)));
+    assert!(agenda.schedule(first, handler).is_ok());
+    assert!(agenda.cancel_one(first, total.action) == Mutation::Earliest);
+    assert!(agenda.peek() == Some((second, peer)));
+    assert!(agenda.cancel_one(first, handler.action) == Mutation::Contents);
+}
+
+#[test]
+fn transition_keeps_min() {
     use deadline::{Book, Phase, Scheduled, WakeReason};
     use timeline::Transition;
 
-    let key = key::<Generation>(0);
+    let key = Slots::key(0);
     let mut agenda = deadline::Agenda::try_new(Count::new(1)).expect("agenda allocation");
     let config = Config::new(Phase::Total, Positive::from_secs::<10>())
         .with(Phase::BodyIdle, Positive::from_secs::<5>())
@@ -276,7 +292,7 @@ fn transition_preserves_minimum() {
         (Transition::Open, 2, Some((12, Phase::Total))),
         (Transition::Retired, 2, None),
     ] {
-        assert!(agenda.transition(key, &config, step, now, add).is_ok());
+        assert!(agenda.transition(key, &config, step, Seconds(now)).is_ok());
         assert!(agenda.peek() == expected.map(|(at, phase)| (key, Scheduled::expire(at, phase))));
     }
     assert!(
@@ -286,7 +302,7 @@ fn transition_preserves_minimum() {
     );
     assert!(
         agenda
-            .transition(key, &config, Transition::Retired, 0, add)
+            .transition(key, &config, Transition::Retired, Seconds(0))
             .is_ok()
     );
     assert!(agenda.is_empty());
@@ -296,19 +312,19 @@ fn transition_preserves_minimum() {
 fn poll_bounds_renewals() {
     use deadline::{Book, Poll};
 
-    let [first, second, due] = [0, 1, 2].map(key::<Generation>);
+    let [first, second, due] = [0, 1, 2].map(Slots::key);
     let keys = [first, second];
     let mut agenda = deadline::Agenda::<_, _>::try_new(Count::new(3)).expect("agenda allocation");
     let config = Config::new(deadline::Phase::BodyIdle, Positive::from_secs::<5>());
     for key in keys {
         assert!(
             agenda
-                .transition(key, &config, timeline::Transition::HeadAdmitted, 0, add)
+                .transition(key, &config, timeline::Transition::HeadAdmitted, Seconds(0))
                 .is_ok()
         );
         assert!(
             agenda
-                .transition(key, &config, timeline::Transition::BodyProgress, 3, add)
+                .transition(key, &config, timeline::Transition::BodyProgress, Seconds(3))
                 .is_ok()
         );
     }

@@ -143,7 +143,7 @@ impl<'d> Controller<'d> {
         let total_at = if let Some(key) = observed.exchange
             && observed.stage == Stage::Initial
         {
-            let at = instant(&self.config, deadline::Phase::Total, now);
+            let at = self.config.deadline(deadline::Phase::Total, now);
             if let Some(at) = at {
                 deadline::Book::schedule(
                     &mut self.book,
@@ -155,7 +155,7 @@ impl<'d> Controller<'d> {
         } else {
             None
         };
-        let head_at = instant(&self.config, deadline::Phase::Head, now);
+        let head_at = self.config.deadline(deadline::Phase::Head, now);
         if observed.stage == Stage::Other
             && head_at.is_some()
             && let Some(key) = observed.exchange
@@ -189,8 +189,7 @@ impl<'d> Controller<'d> {
         } else {
             change
         };
-        self.book
-            .transition(key, &self.config, change, now, clock::Moment::clamp_add)?;
+        self.book.transition(key, &self.config, change, now)?;
         Ok(if before == self.deadline() {
             Change::Unchanged
         } else {
@@ -240,17 +239,6 @@ impl<'d> Controller<'d> {
         } else {
             Change::Unchanged
         }
-    }
-}
-
-fn instant<'d>(
-    config: &config::Config,
-    phase: deadline::Phase,
-    now: clock::Moment<'d>,
-) -> Option<clock::Deadline<'d>> {
-    match config.window(phase) {
-        config::Window::Disabled => None,
-        config::Window::Finite(window) => Some(now.clamp_add(window)),
     }
 }
 

@@ -1,8 +1,6 @@
-use core::marker;
-
 use dope_quic::wire::stream::{Direction, Id};
 use sark_core::manifold::stream::Boundary;
-use sark_http::{self, field::metadata::section::rules};
+use sark_http::field::metadata::{block, section::rules};
 
 mod control;
 mod decoder;
@@ -15,7 +13,10 @@ use crate::{
     conn,
     conn::{
         event,
-        io::{Resume, ingress::Parts},
+        io::{
+            Resume,
+            ingress::{self, Parts, receive::Recv},
+        },
     },
     link::Status,
 };
@@ -30,28 +31,61 @@ pub(in crate::conn) enum Barrier {
     Discarding,
 }
 
-pub(super) fn drive<
-    'd,
-    P: rules::Policy,
-    A: rules::Push,
-    H: sark_http::field::metadata::block::Initial,
->(
+impl Barrier {
+    fn is_blocked(self) -> bool {
+        matches!(self, Self::Queued | Self::Held | Self::Rejected)
+    }
+
+    pub(in crate::conn) fn is_rejected(self) -> bool {
+        matches!(self, Self::Rejected | Self::Discarding)
+    }
+
+    pub(in crate::conn) fn is_held(self) -> bool {
+        self == Self::Held
+    }
+}
+
+pub(super) fn drive<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
     conn: &mut conn::Connection<'d, P, A, H>,
     id: Id,
     resume: Resume,
 ) -> Result<Status, conn::Error> {
-    let result = if matches!(id.direction(), Direction::Uni) {
-        uni::resume(conn, id, resume)
-    } else {
-        request(conn, id, resume)
+    let (mut parts, streams) = Parts::split(conn);
+    if id.direction() == Direction::Uni {
+        return unidirectional(&mut parts, streams, id, resume);
+    }
+    let (recv, state) = streams.request_mut(id).ok_or(conn::Error::StreamMissing {
+        stream_id: id.get(),
+    })?;
+    let read = request(&mut parts, id, recv, state);
+    complete(&mut parts, streams, id, resume, read)
+}
+
+pub(super) fn unidirectional<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
+    parts: &mut Parts<'_, 'd, P, A, H>,
+    streams: &mut table::Table<'d>,
+    id: Id,
+    resume: Resume,
+) -> Result<Status, conn::Error> {
+    match uni::resume(parts, streams, id, resume) {
+        Ok(status) => Ok(status),
+        Err(error) => rejected(parts, streams, id, error),
+    }
+}
+
+fn rejected<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
+    parts: &mut Parts<'_, 'd, P, A, H>,
+    streams: &mut table::Table<'d>,
+    id: Id,
+    error: conn::Error,
+) -> Result<Status, conn::Error> {
+    let error = match error {
+        conn::Error::Content { error, .. } => event::Rejection::Content(error),
+        conn::Error::Malformed { kind, .. } => event::Rejection::Malformed { kind },
+        error => return Err(error),
     };
-    let error = match result {
-        Err(conn::Error::Content { error, .. }) => event::Rejection::Content(error),
-        Err(conn::Error::Malformed { kind, .. }) => event::Rejection::Malformed { kind },
-        result => return result,
-    };
-    let vacancy = conn::io::ingress::try_event(&mut conn.ingress.events)?;
-    let token = conn.streams.reject(id)?;
+    let vacancy = ingress::try_event(&mut parts.ingress.events)?;
+    let token = streams.reject(id)?;
     vacancy.push_front(event::Event::Rejected {
         stream_id: token,
         error,
@@ -59,55 +93,54 @@ pub(super) fn drive<
     Ok(Status::Suspended)
 }
 
-fn request<'d, P: rules::Policy, A: rules::Push, H: sark_http::field::metadata::block::Initial>(
-    conn: &mut conn::Connection<'d, P, A, H>,
+pub(super) struct Request {
+    released: usize,
+    held: bool,
+    boundary: Boundary,
+    wake: Option<Id>,
+}
+
+pub(super) fn request<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
+    parts: &mut Parts<'_, 'd, P, A, H>,
     id: Id,
-    resume: Resume,
-) -> Result<Status, conn::Error> {
-    let conn::Connection {
-        settings,
-        qpack,
-        session,
-        streams,
-        queues,
-        ingress,
-        ..
-    } = conn;
-    let mut parts: Parts<'_, 'd, P, A, H> = Parts {
-        settings,
-        qpack,
-        session,
-        queues,
-        ingress,
-        push: marker::PhantomData,
-    };
-    let (released, held, boundary, wake) = {
-        let (recv, state) = streams.request_mut(id).ok_or(conn::Error::StreamMissing {
-            stream_id: id.get(),
-        })?;
-        let boundary = recv.boundary;
-        let mut released = 0;
-        let wake = match state::ingest::<false, _, _, _>(
-            &mut parts,
-            id,
-            recv,
-            state,
-            0,
-            boundary,
-            &mut released,
-        ) {
+    recv: &mut Recv<'d>,
+    state: &mut state::State,
+) -> Result<Request, conn::Error> {
+    let boundary = recv.boundary;
+    let mut released = 0;
+    let wake =
+        match state::ingest::<false, _, _, _>(parts, id, recv, state, 0, boundary, &mut released) {
             Ok(wake) => wake,
             Err(error) => {
                 parts.release(id, released, Resume::Idle)?;
                 return Err(error);
             }
         };
-        let held = matches!(
-            state.data_barrier,
-            Barrier::Queued | Barrier::Held | Barrier::Rejected
-        ) || parts.qpack.blocked.contains(id)
-            || recv.wait.is_some();
-        (released, held, boundary, wake)
+    let held =
+        state.data_barrier.is_blocked() || parts.qpack.blocked.contains(id) || recv.wait.is_some();
+    Ok(Request {
+        released,
+        held,
+        boundary,
+        wake,
+    })
+}
+
+pub(super) fn complete<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
+    parts: &mut Parts<'_, 'd, P, A, H>,
+    streams: &mut table::Table<'d>,
+    id: Id,
+    resume: Resume,
+    read: Result<Request, conn::Error>,
+) -> Result<Status, conn::Error> {
+    let Request {
+        released,
+        held,
+        boundary,
+        wake,
+    } = match read {
+        Ok(read) => read,
+        Err(error) => return rejected(parts, streams, id, error),
     };
     if let Some(ready) = wake
         && let Some(recv) = streams.recv_mut(ready)

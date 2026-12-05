@@ -39,6 +39,7 @@ mod events;
 mod io;
 mod store;
 
+pub(in crate::server) use events::{Cold, Service};
 pub use io::Io;
 pub(in crate::server) use store::Store;
 
@@ -81,7 +82,7 @@ where
     pub fn activity(&self) -> schedule::Quiescence {
         match &self.storage {
             storage::raw::Lazy::Cold(_) => schedule::Quiescence::Quiet,
-            storage::raw::Lazy::Ready(store) if store.is_quiescent(&self.active.node.value) => {
+            storage::raw::Lazy::Ready(store) if store.is_quiescent(self.active.parts().0) => {
                 schedule::Quiescence::Quiet
             }
             storage::raw::Lazy::Ready(_) => schedule::Quiescence::Busy,
@@ -96,7 +97,7 @@ where
     }
 
     pub fn close<E: event::Evidence>(&mut self, native: &mut Connection<'d, E, impl RawSelection>) {
-        let readyset = &self.active.node.value;
+        let readyset = self.active.parts().0;
         if !readyset.get::<0>().is_empty()
             || !readyset.get::<1>().is_empty()
             || !readyset.get::<2>().is_empty()
@@ -176,12 +177,8 @@ where
             let now = driver.driver_ref().clock().now();
             let mut events = drain::Events::new(turn.work);
             'service: {
-                let (storage, readyset, limits) = (
-                    &mut self.storage,
-                    &self.active.node.value,
-                    &self.active.owner.limits,
-                );
-                let store = match storage {
+                let (readyset, limits) = self.active.parts();
+                let store = match &mut self.storage {
                     storage::raw::Lazy::Ready(store) => store,
                     slot @ &mut storage::raw::Lazy::Cold(capacity) => {
                         let mut slot = NonNull::from(slot);
@@ -202,8 +199,7 @@ where
                             // SAFETY: only the first RPC head installs the store and retains this loan.
                             let storage = unsafe { events::Cold::new(slot.as_mut(), capacity) };
                             let route = events::Service {
-                                bank: self.active.owner,
-                                ready: readyset,
+                                lease: &self.active,
                                 now,
                                 storage,
                             };
@@ -259,8 +255,7 @@ where
                                     break 'protocol;
                                 };
                                 let route = events::Service {
-                                    bank: self.active.owner,
-                                    ready: readyset,
+                                    lease: &self.active,
                                     now,
                                     storage: &mut *store,
                                 };

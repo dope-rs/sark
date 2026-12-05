@@ -15,7 +15,7 @@ pub struct Spec<'a> {
     pub data: Data<'a>,
     pub expect: Expected<'a>,
     pub dispatch: Dispatch,
-    pub read_response: bool,
+    pub read_after_polls: Option<usize>,
 }
 
 impl<'a> Spec<'a> {
@@ -42,13 +42,13 @@ impl<'a> Spec<'a> {
             expect: Expected {
                 body: None,
                 status: b"200",
-                content_type: None,
+                field: None,
                 error: None,
                 input_finished: true,
                 connection_closed: false,
             },
             dispatch: Dispatch::Initial,
-            read_response: true,
+            read_after_polls: Some(0),
         }
     }
 
@@ -218,7 +218,7 @@ impl Data<'_> {
 pub struct Expected<'a> {
     pub body: Option<&'a [u8]>,
     pub status: &'a [u8],
-    pub content_type: Option<&'a [u8]>,
+    pub field: Option<(&'a [u8], &'a [u8])>,
     pub error: Option<frame::ErrorCode>,
     pub input_finished: bool,
     pub connection_closed: bool,

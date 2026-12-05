@@ -137,8 +137,7 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
     {
         let admitted = context.admitted(permit);
         drop(admitted);
-        let requeue = context.take_requeue();
-        drop(context);
+        let requeue = context.into_requeue();
         works::pending(selected, requeue, index, turn.owner, turn.mode)
     }
 
@@ -187,7 +186,7 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
         'turn: 'call,
         Case: schedule::raw::Variant<Self, Value = schedule::raw::Future<Case, V, Id<'d>>>,
         V: Fiber<'d>,
-        V::Output: dispatch::Response<'d, 'd, Route, Infallible, Stream = dispatch::Never>,
+        V::Output: dispatch::Emit<'d, 'd, Route, Infallible, Stream = dispatch::Never>,
     {
         const {
             assert!(N <= 1);
@@ -195,15 +194,12 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
             assert!(mem::align_of::<R::Incoming>() >= mem::align_of::<Fixed<'d, Tag, V::Output>>());
         }
         let (request, output) = {
-            let mut value = selected.parts_mut().0.value();
+            let value = selected.parts_mut().0.value();
             let request = value.as_ref().get_ref().id;
-            // SAFETY: this typed product owns the same pinned Future field.
-            let future = unsafe { value.as_mut().map_unchecked_mut(|value| &mut value.future) };
-            let (output, _) = unsafe { context.admitted(permit).invoke(future) };
+            let (output, _) = unsafe { context.admitted(permit).invoke(value.fiber()) };
             (request, output)
         };
-        let requeue = context.take_requeue();
-        drop(context);
+        let requeue = context.into_requeue();
         let output = match output {
             Poll::Pending => {
                 return works::pending(
@@ -396,7 +392,7 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
         > = unsafe {
             depot::raw::Proof::<_, Initialized<()>>::new((
                 entries.as_mut(),
-                binding.task().position(),
+                binding.task(),
             ))
         }
         .into();

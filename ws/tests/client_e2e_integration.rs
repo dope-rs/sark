@@ -198,18 +198,16 @@ fn controls_wait_capacity() {
             frames.resize(ping.wire_len(), 0);
             ping.bind(b"causal", None)
                 .expect("ping payload")
-                .bind(&mut frames)
-                .expect("ping capacity")
-                .encode();
+                .encode(&mut frames)
+                .expect("ping capacity");
             let close = [0x03, 0xe8, b'b', b'y', b'e'];
             let plan = frame::Plan::new(0x8, true, close.len(), false).expect("close plan");
             let start = frames.len();
             frames.resize(start + plan.wire_len(), 0);
             plan.bind(&close, None)
                 .expect("close payload")
-                .bind(&mut frames[start..])
-                .expect("close capacity")
-                .encode();
+                .encode(&mut frames[start..])
+                .expect("close capacity");
             stream.write_all(&frames).expect("write ping and close");
 
             let (fin, opcode, data) = stream.try_client(&mut buf).expect("client frame");

@@ -22,10 +22,22 @@ pub mod duplex;
 pub mod life;
 pub mod requests;
 pub mod schedule;
-pub mod trace;
 
 pub const LIMITS: credit::Limits = credit::Limits::new(16, 4);
 pub const CREDIT: credit::Amount = credit::Amount::new(3, segments::Count::ONE);
+
+#[derive(Default)]
+pub struct Trace {
+    pub changes: Vec<credit::Mutation>,
+}
+
+impl credit::Evidence for Trace {
+    type Change = credit::Mutation;
+
+    fn record(&mut self, change: credit::Mutation) {
+        self.changes.push(change);
+    }
+}
 
 #[repr(C)]
 pub union BodyStorage<'d, C: flow::raw::Codec<'d>> {

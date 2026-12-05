@@ -57,7 +57,7 @@ pub(in crate::server) unsafe fn denied<
 where
     I: task::raw::Incoming<'d>,
     B: guard::raw::Guarded,
-    R: dispatch::Response<
+    R: dispatch::Emit<
             'reply,
             'd,
             (),
@@ -72,7 +72,7 @@ where
     P: task::raw::Diagnostics<Owner, M, E, TASK>,
 {
     use crate::server::task::response::raw::Output;
-    use dispatch::Response;
+    use dispatch::Emit;
     const {
         assert!(size_of::<I>() >= size_of::<response::raw::HeadLayout<'d, I::HeadTag>>());
         assert!(align_of::<I>() >= align_of::<response::raw::HeadLayout<'d, I::HeadTag>>());
@@ -105,7 +105,7 @@ where
             (),
         )
     };
-    let done = <R as Response<'reply, 'd, (), Infallible>>::consume(reply, encoder);
+    let done = <R as Emit<'reply, 'd, (), Infallible>>::consume(reply, encoder);
     unsafe { head.as_ptr().drop_in_place() };
     let code = 'failed: {
         let prepared = match done {
@@ -223,7 +223,7 @@ pub(in crate::server) unsafe fn denied_unretained<
     report: &mut P,
 ) -> ControlFlow<numbers::ErrorCode>
 where
-    R: dispatch::Response<
+    R: dispatch::Emit<
             'reply,
             'd,
             (),
@@ -251,7 +251,7 @@ where
             (),
         )
     };
-    let done = <R as dispatch::Response<'reply, 'd, (), Infallible>>::consume(reply, encoder);
+    let done = <R as dispatch::Emit<'reply, 'd, (), Infallible>>::consume(reply, encoder);
     unsafe { head.as_ptr().drop_in_place() };
     let prepared = match done {
         Ok(done) => done,

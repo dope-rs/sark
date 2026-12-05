@@ -5,7 +5,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use crate::app::serve::handle::h1::app::chunk::headers::{
-    body_call, guard_arguments, response_storage, select_head,
+    admission, body_call, response_storage, select_head,
 };
 use crate::{
     app::{
@@ -13,9 +13,9 @@ use crate::{
         route::Method,
         serve::{
             Mode,
-            flat::{self, Flat},
+            flat::Flat,
             handle::{
-                Context,
+                self, Context,
                 h1::{plan::H1Plan, route},
                 head,
                 task::body::{Phase, Stage},
@@ -23,7 +23,6 @@ use crate::{
             task::Task,
         },
     },
-    macros::tokens,
     runtime::paths::Paths,
 };
 
@@ -43,8 +42,7 @@ pub(super) fn bindings(
     let fiber = &paths.fiber;
     let env = names.lifetime("env");
     let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
-    let [fresh, origin, in_wire, in_head] =
-        names.idents(["__H1_FRESH", "__H1_ORIGIN", "__H1_INPUT", "__H1_HEAD"]);
+    let [fresh, origin, in_wire] = names.idents(["__H1_FRESH", "__H1_ORIGIN", "__H1_INPUT"]);
     let [l_input, l_cursor, l_fresh, stamp, out, owner, l_wire] = names.lives([
         "__head_input",
         "__head_cursor",
@@ -56,9 +54,7 @@ pub(super) fn bindings(
     ]);
     let app = context.plan.spec.state.ty();
     let tag = &plan.state.tag;
-    let [this, pool] = names.locals(["this", "tasks"]);
-    let [f_timer, f_ids, f_tasks, f_quotas, f_makers] =
-        ["timer", "ids", "tasks", "quotas", "task_producers"].map(tokens::local);
+    let this = names.local("this");
     let id_type = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #identity>);
     let session = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::Session);
     let tag_ty = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::TransportTag);
@@ -79,7 +75,7 @@ pub(super) fn bindings(
         let schema = item.entry.schema(paths, app, &env);
         let line = route::line_type(paths, &schema, item.entry);
         let head = route::projection(paths, &schema, item.entry.mode.is_upgrade());
-        let (guard, method_v) = guard_arguments(paths, item);
+        let guard = handle::guard_type(&item.entry.guards).unwrap_or_else(|| quote!(()));
         let method = if item.entry.guards.is_empty() {
             quote!(())
         } else {
@@ -95,23 +91,20 @@ pub(super) fn bindings(
                     #http::h1::head::line::Request<#in_wire>,
                     #http::h1::head::line::Parts>)
         };
+        let selected = quote!(<Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>);
         let origin_b = quote! {
             #origin: #h1::session::raw::ReadHead<
                 #l_input, #l_cursor, #l_fresh, #fresh,
-                Self::Schema, Self::Storage, Self::Line,
-                Wire = #in_wire, Head = #in_head>,
-            #in_head: ::core::borrow::Borrow<Self::Input<#in_wire>>,
+                Self::Schema, Self::Storage, Self::Line>,
+            #origin::Head: #h1::session::Check<'d, Self::State, Self::Guard, Self::Method>
+                + ::core::borrow::Borrow<Self::Input<#origin::Wire>>,
         };
         let mut accept = quote!(());
-        let mut id = quote!(());
-        let mut id_error = quote!(::core::convert::Infallible);
-        let mut protocol = quote!(());
         let mut date = quote!(());
         let mut wire_out = quote!(());
         let mut date_v = quote!(());
         let mut has_date = quote!(false);
-        let mut next = quote!(Ok(()));
-        let mut admitted = quote!(Ok(()));
+        let mut task_def = TokenStream::new();
         let execute = match &item.mode {
             Mode::Sync | Mode::Stream { .. } => {
                 let task = match &item.mode {
@@ -136,8 +129,8 @@ pub(super) fn bindings(
                     #http::h1::head::response::Date::Include));
                 let call = body_call(
                     paths, item,
-                    quote!(<Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::run),
-                    &fresh, quote!(#polled, #repeat, #count, 0, false, _, _, _),
+                    quote!(#selected::run),
+                    &fresh, quote!(#polled, #repeat, #count, 0, false, _, _, _, _),
                     quote!(origin, end, fields, params, framing, layout, response, date,
                         exchange, start, state, turn, lifecycle, id, application, #gzip, #reserve, #quota),
                     quote!(0 as #tag, #fixed, #chunked),
@@ -151,14 +144,28 @@ pub(super) fn bindings(
             }
             Mode::Fiber { task, fiber: producer } => {
                 let task = Task::new(item, task);
-                let case = flat::case(&direct.name, &task.phase("Task"));
-                let count = usize::from(task.quota().is_some());
-                let (_, quota) = flat::quota(
-                    task.quota(), quote!(#this.#f_quotas));
+                let start = direct.start(paths, task, producer.slot);
+                task_def = quote! {
+                    // SAFETY: admission precedes construction, and the published key parks this task.
+                    unsafe impl<#params>
+                        #h1::session::raw::Task<#env, 'd, #identity, #wire, #mode, #index>
+                        for #core_ty
+                    where #bounds
+                    {
+                        fn try_start(
+                            self: ::core::pin::Pin<&mut Self>,
+                            request: <#schema as #core::route::Own<'d>>::Ready,
+                            id: #http::request::Id<'d>,
+                            response: #h1::wire::response::Context,
+                            active: &mut Self::Activity,
+                        ) -> Result<(), #http::payload::fixed::Body<'d>> {
+                            #start
+                        }
+                    }
+                };
                 let build = matches!(producer.body, inputs::Body::Json);
                 let buffer = Stage::Receiving(Phase::Open)
                     .h1_product(paths, names, tag, &schema, Some(&producer.body), false).layout;
-                let maker = syn::Index::from(producer.slot);
                 let finished = format_ident!("{tag}FinishBuffered{index:04}");
                 let root = &plan.state.ty;
                 let work = if matches!(producer.body, inputs::Body::Discarded) {
@@ -175,61 +182,36 @@ pub(super) fn bindings(
                 } else {
                     quote!(0 as #tag, 0 as #tag)
                 };
-                id = quote!(#http::request::Id<'d>);
-                id_error = quote!(#http::payload::fixed::Body<'d>);
-                next = quote! {
-                    match self.project_ref().#f_ids.try_next() {
-                        Ok(id) => Ok(id),
-                        Err(_) => Err(#http::h1::codec::canned::SERVICE_UNAVAILABLE),
-                    }
-                };
                 let call = body_call(
                     paths, item,
-                    quote!(<Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::receive_task),
+                    quote!(<Self as #h1::session::raw::Task<#env, 'd, #identity, #wire, #mode, #index>>::receive),
                     &fresh,
-                    quote!(#build, #count, { ::core::primitive::u32::MAX as ::core::primitive::usize },
-                        #buffer, _, _, _, _, _),
-                    quote!(origin, end, fields, params, framing, layout, response, request_id,
-                        exchange, start, state, turn, lifecycle, id, application,
-                        &mut #pool, #case, #quota, &#this.#f_makers.#maker, &*#this.#f_timer),
+                    quote!(#build, #buffer, _),
+                    quote!(self, origin, end, fields, params, framing, layout, response, request_id,
+                        exchange, start, state, turn, lifecycle, id),
                     quote!(0 as #tag, #fixed, #chunked, #work, #finished),
                 );
                 quote! {
                     const { <#root>::__INPUT_LAYOUT };
-                    let mut #this = self.project();
-                    let mut #pool = #this.#f_tasks.as_mut().scope();
                     #call
                 }
             }
             Mode::Duplex { family } if item.entry.mode.is_upgrade() => {
                 let family = family.index();
                 accept = quote!(#h1::sark_ws::upgrade::request::Admission);
-                protocol = quote!(([u8; 28], Option<#http::request::span::Span>,
-                    Option<#http::request::span::Span>));
-                admitted = quote! {
-                    let request = ::core::borrow::Borrow::<
-                        #http::h1::head::line::Request<#in_wire>>::borrow(head);
-                    let line = request.request();
-                    let accept = admission.finish(
-                        line.method(), line.target(), line.version(), framing.body(),
-                        canonical.routing.connection(), b"",
-                    )?;
-                    Ok((accept, admission.origin(), admission.cookie()))
-                };
                 quote! {
-                    unsafe { <Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::upgrade::<
-                        #fresh, #family, _,
+                    ::core::ops::ControlFlow::Break(unsafe { turn.upgrade::<
+                        #fresh, #family, Self, #route, _, #identity, #wire, #mode, _,
                     >(origin, end, fields, params, layout, response, protocol,
-                        exchange, start, state, turn, lifecycle, id, application, native) }
+                        exchange, start, state, lifecycle, id, application, native) })
                 }
             }
             Mode::Duplex { family } => {
                 let family = family.index();
                 quote! {
                     #proof
-                    unsafe { <Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::run::<
-                        #fresh, false, true, false, 0, #family, true,
-                        (), (), _,
+                    unsafe { #selected::run::<
+                        #fresh, false, true, false, 0, #family, true, _, (), (), _,
                     >(origin, end, fields, params, framing, layout, response, (),
                         exchange, start, state, turn, lifecycle, id, application,
                         (), (), [], <#route>::MAX_BODY,
@@ -244,31 +226,16 @@ pub(super) fn bindings(
         } else {
             quote!(_)
         };
-        let proto_a = if item.entry.mode.is_upgrade() { quote!(protocol) } else { quote!(_) };
-        let req_arg = if matches!(item.mode, Mode::Fiber { .. }) {
-            quote!(request_id)
-        } else {
+        let app_arg = if matches!(item.mode, Mode::Fiber { .. }) && item.entry.guards.is_empty() {
             quote!(_)
-        };
-        let date_sel = if matches!(item.mode,
-            Mode::Sync | Mode::Stream { .. }) {
-            quote!(date)
-        } else {
-            quote!(_)
-        };
-        let frame_a = if item.entry.mode.is_upgrade() { quote!(_) } else { quote!(framing) };
-        let args = if item.entry.mode.is_upgrade() {
-            [quote!(admission), quote!(head), quote!(framing), quote!(canonical)]
-        } else {
-            [quote!(_), quote!(_), quote!(_), quote!(_)]
-        };
-        let [accept_a, head_arg, frame_in, canon_a] = args;
-        let response = match item.entry.method {
-            Method::Head => quote!(#http::payload::response::Method::Head),
-            Method::Connect => quote!(#http::payload::response::Method::Connect),
-            _ => quote!(#http::payload::response::Method::Other),
-        };
+        } else { quote!(application) };
+        let permit = if item.entry.mode.is_upgrade() { quote!(admission) } else { quote!(_) };
+        let clock = if matches!(item.mode, Mode::Sync | Mode::Stream { .. }) || !item.entry.guards.is_empty() {
+            quote!(clock)
+        } else { quote!(_) };
+        let complete = admission(paths, item, &selected, &origin, &fresh);
         quote! {
+            #task_def
             impl<#params>
                 #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>
                 for #core_ty
@@ -285,50 +252,29 @@ pub(super) fn bindings(
                 type State = #app;
                 type Guard = #guard;
                 type Method = #method;
-                type Id = #id;
-                type IdError = #id_error;
-                type Protocol = #protocol;
                 type Date<#stamp> = #date;
                 type Input<#in_wire: #core::o3::buffer::raw::Source> = #query;
-                const METHOD: Self::Method = #method_v;
-                const RESPONSE: #http::payload::response::Method = #response;
                 const WANT_DATE: bool = #has_date;
 
-                fn next(self: ::core::pin::Pin<&Self>) -> Result<Self::Id, Self::IdError> { #next }
-                fn date<#stamp>(#date_arg: Option<&#stamp [u8; 29]>) -> Self::Date<#stamp> { #date_v }
                 fn wire(#date_arg: *const [u8]) -> Self::Wire { #date_v }
-                fn admitted<#in_wire: #core::o3::buffer::raw::Source,
-                    #in_head: ::core::borrow::Borrow<Self::Input<#in_wire>>>(
-                    #accept_a: Self::Admission,
-                    #head_arg: &#in_head,
-                    #frame_in: &#http::h1::framing::Admission,
-                    #canon_a: &#http::h1::head::request::Fields,
-                ) -> Result<Self::Protocol, <Self::Admission as #http::h1::head::Admission>::Error> {
-                    #admitted
-                }
-                unsafe fn execute<#l_input, #l_cursor: #l_input,
+                fn date<#stamp>(#date_arg: Option<&#stamp [u8; 29]>) -> Self::Date<#stamp> { #date_v }
+                unsafe fn finish_head<#l_input, #l_cursor: #l_input,
                     #l_fresh: #l_input, #out, #owner, #l_wire,
-                    const #fresh: bool, #origin,
-                    #in_wire: #core::o3::buffer::raw::Source, #in_head>(
+                    const #fresh: bool, #origin>(
                     self: ::core::pin::Pin<&mut Self>,
                     origin: #origin,
                     end: #http::h1::field::End,
                     fields: <Self::Schema as #http::request::Fields>::RawHeaders,
+                    #permit: Self::Admission,
+                    canonical: #http::h1::head::request::Fields,
                     params: <Self::Schema as #core::route::Schema>::RawParams,
-                    #frame_a: #http::h1::framing::Admission,
-                    layout: #http::request::Layout,
-                    response: #h1::wire::response::Context,
-                    #proto_a: Self::Protocol,
-                    #req_arg: Self::Id,
-                    #date_sel: Self::Date<'_>,
-                    exchange: #core::life::exchange::Id<#id_type, u64>,
-                    start: usize,
                     state: *mut Self::Request,
                     turn: &mut #h1::session::raw::Turn<'_, 'd, Self::Activity,
                         #session, Self::Switch, #capture>,
                     lifecycle: &mut #mode,
+                    #clock: &#h1::server::date::Clock,
                     id: #id_type,
-                    application: &#env Self::State,
+                    #app_arg: &#env Self::State,
                     native: #native,
                 ) -> ::core::ops::ControlFlow<::core::result::Result<
                     ::core::result::Result<#h1::session::Flow,
@@ -337,7 +283,7 @@ pub(super) fn bindings(
                 >, #native>
                 where 'd: #owner + #l_wire,
                     #origin_b
-                { #execute }
+                { #complete #execute }
             }
         }
     });
@@ -428,7 +374,7 @@ pub(super) fn build(
                     assert!(::core::mem::size_of::<#state_ty>() >= ::core::mem::size_of::<#layout>());
                     assert!(::core::mem::align_of::<#state_ty>() >= ::core::mem::align_of::<#layout>());
                 }
-                unsafe { <Self as #h1::session::raw::Dispatch<'d, _, _, _>>::prefix::<#tag>(
+                unsafe { <#layout>::resume(
                     self, 0 as #tag, #input, #root, #turn, #life, #clock, #id, #native,
                 ) }
             },
@@ -436,8 +382,6 @@ pub(super) fn build(
     });
     let line = route::line_owner(paths);
     let line_raw = quote!(#h1::session::raw::Value<#tag, #line>);
-    let cold = route::cold_type(paths);
-    let cold_raw = quote!(#h1::session::raw::Value<#tag, #cold>);
     let dispatch = quote! {
         match unsafe { &mut *#root } {
             #state::Empty => #h1::session::Request::begin::<_, _, _, Self>(
@@ -448,18 +392,18 @@ pub(super) fn build(
                     assert!(::core::mem::size_of::<#state_ty>() >= ::core::mem::size_of::<#line_raw>());
                     assert!(::core::mem::align_of::<#state_ty>() >= ::core::mem::align_of::<#line_raw>());
                 }
-                unsafe { <Self as #h1::session::raw::Dispatch<'d, _, _, _>>::line::<#tag>(
+                unsafe { <#line_raw>::resume(
                     self, 0 as #tag, #input, #root, #turn, #life, #clock, #id, #native,
                 ) }
             },
-            #state::Unrouted { .. } => {
-                const {
-                    assert!(::core::mem::size_of::<#state_ty>() >= ::core::mem::size_of::<#cold_raw>());
-                    assert!(::core::mem::align_of::<#state_ty>() >= ::core::mem::align_of::<#cold_raw>());
-                }
-                unsafe { <Self as #h1::session::raw::Dispatch<'d, _, _, _>>::cold_resume::<#tag>(
-                    #input, #root, #turn, #life, #id, 0 as #tag, #native,
-                ) }
+            #state::Unrouted { header } => {
+                ::core::ops::ControlFlow::Break(match header.rejection::<false>(#input.as_ref()) {
+                    Some(reason) => unsafe {
+                        *#root = #state::Empty;
+                        #turn.reject_line(#root, #input, reason, #native, #life, #id)
+                    },
+                    None => unsafe { #turn.pause_head(#root, #input, #native, #life, #id) },
+                })
             },
             #prefix
             #stored

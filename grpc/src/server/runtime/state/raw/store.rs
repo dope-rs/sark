@@ -53,11 +53,7 @@ where
     T: Default + From<metadata::Decoded>,
 {
     pub(in crate::server) fn deadline(&self) -> Option<clock::Deadline<'d>> {
-        self.io
-            .call_deadlines
-            .as_ref()?
-            .peek()
-            .map(|(_, item)| item.at)
+        Some(self.io.call_deadlines.as_ref()?.peek()?.1.at)
     }
 
     pub(in crate::server) fn is_quiescent(&self, readyset: &set::State<Call, usize, 3>) -> bool {
@@ -126,7 +122,7 @@ where
                 return Ok(());
             }
         };
-        let mut vacant = match selected {
+        let vacant = match selected {
             ControlFlow::Break(entry) => {
                 let code = match head {
                     Err(error) => error.code(),
@@ -141,10 +137,7 @@ where
         let head = match head {
             Ok(head) => head,
             Err(error) => {
-                unsafe {
-                    call::raw::State::write_status(vacant.as_mut_ptr(), error.code(), Phase::Head);
-                    drop(vacant.assume_init(Some(schedule::WorkClass::Control)));
-                }
+                call::raw::State::reject(vacant, error.code());
                 return Ok(());
             }
         };
@@ -156,17 +149,13 @@ where
             None => Ok(()),
         };
         if let Err(code) = deadline {
-            unsafe {
-                call::raw::State::write_status(vacant.as_mut_ptr(), code, Phase::Head);
-                drop(vacant.assume_init(Some(schedule::WorkClass::Control)));
-            }
+            call::raw::State::reject(vacant, code);
             return Ok(());
         }
         region::Token::scope(|token| {
-            let mut vacant = MaybeUninit::new(vacant);
-            let vacant = token.bind(unsafe { slot::raw::Vacant::new(&mut vacant).assume_init() });
-            let ready = token.bind(ready);
-            unsafe { G::begin_call(head, limits, vacant, ready, boundary) };
+            unsafe {
+                G::begin_call(head, limits, token.bind(vacant), token.bind(ready), boundary)
+            };
         });
         Ok(())
     }

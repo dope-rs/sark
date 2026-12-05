@@ -1,5 +1,5 @@
 use crate::{
-    conn::{event, machine::streams, outputs::headers::Encoded},
+    conn::{DataBlock, event, machine::streams},
     frame::numbers::{self, ErrorCode},
     server::{
         self, RequestHead,
@@ -140,7 +140,7 @@ where
         >>::try_view(&view, BorrowMut::borrow_mut(&mut value))
         {
             Ok(request) => {
-                break 'project <_ as dispatch::Response<'_, 'd, Route, Infallible>>::consume(
+                break 'project <_ as dispatch::Emit<'_, 'd, Route, Infallible>>::consume(
                     <Route as Invoke<
                         'd,
                         S,
@@ -335,7 +335,7 @@ pub(in crate::server::task) unsafe fn complete<
         Shared<resident::State<'d>>,
         rules::RejectPush,
         event::Retirement,
-        NonNull<Encoded>,
+        true,
     >,
     vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
     binding: registry::Entry<'reg, T>,
@@ -353,17 +353,17 @@ where
     let key = output.key();
     let (mut writer, progress) = ready.commit();
     let progress = match progress {
-        Ok(progress) => progress.map_break(|_| crate::conn::DataBlock::Egress),
-        Err(error) => {
+        Ok(progress) => progress.map_break(DataBlock::from),
+        Err(ref error) => {
             drop(output);
             let _ = writer.clear();
-            let code = task::raw::failure::<ID, T, M, P, _, _, N>(
-                vacant, binding, quota, key, &error, turn,
-            );
+            let call = identify(turn.owner, key);
+            let code = task::raw::failure(turn, call, error);
+            task::raw::release::<ID, T, _, _, N>(vacant, binding, quota);
             if let Some(retired) = writer.reset::<event::Retirement>(code) {
                 retired.release(turn.mode, turn.owner, cause::Staging::Reset);
             }
-            identify(turn.owner, key).retire(turn.mode, life::Outcome::Rejected);
+            call.retire(turn.mode, life::Outcome::Rejected);
             return ControlTurn::idle();
         }
     };

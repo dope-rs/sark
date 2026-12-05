@@ -26,7 +26,8 @@ unsafe impl buffer::raw::Initializer for &Init<'_> {
         // SAFETY: admission supplies the full writable destination; the source
         // remains borrowed and the copy kernel never reads destination bytes.
         unsafe {
-            self.key.copy_to::<false>(
+            xor::<false>(
+                self.key,
                 target.as_mut_ptr().cast(),
                 self.source.as_ptr(),
                 self.source.len(),
@@ -41,8 +42,9 @@ const ALIGN_MIN: usize = 384;
 
 impl Key {
     pub fn apply(self, buf: &mut [u8]) -> &mut [u8] {
+        let pointer = buf.as_mut_ptr();
         // SAFETY: the exclusive slice retains every initialized byte in place.
-        unsafe { self.copy_to::<true>(buf.as_mut_ptr(), buf.as_ptr(), buf.len()) };
+        unsafe { xor::<true>(self, pointer, pointer, buf.len()) };
         buf
     }
 
@@ -51,48 +53,51 @@ impl Key {
         let len = dst.len().min(src.len());
         // SAFETY: both borrowed slices retain this prefix, and the exclusive
         // destination cannot overlap the immutable source.
-        unsafe { self.copy_to::<false>(dst.as_mut_ptr(), src.as_ptr(), len) };
+        unsafe { xor::<false>(self, dst.as_mut_ptr(), src.as_ptr(), len) };
         &mut dst[..len]
     }
+}
 
-    unsafe fn copy_to<const IN_PLACE: bool>(
-        self,
-        mut dst: *mut u8,
-        src: *const u8,
-        mut len: usize,
-    ) {
-        let mut src = if IN_PLACE { dst.cast_const() } else { src };
-        let mut key = self.0;
-        if len >= ALIGN_MIN {
-            let prefix = dst.align_offset(LANE);
-            if prefix != 0 {
-                unsafe { tail::<IN_PLACE>(dst, src, 0, prefix, key) };
-                dst = unsafe { dst.add(prefix) };
-                src = unsafe { src.add(prefix) };
-                len -= prefix;
-                key = Key(key).advanced(prefix).0;
-            }
+/// # Safety
+/// `dst` is writable for `len` bytes. For in-place masking those bytes must be
+/// initialized. Otherwise `src` must provide `len` readable, disjoint bytes.
+pub(crate) unsafe fn xor<const IN_PLACE: bool>(
+    key: Key,
+    mut dst: *mut u8,
+    src: *const u8,
+    mut len: usize,
+) {
+    let mut src = if IN_PLACE { dst.cast_const() } else { src };
+    let mut key = key.0;
+    if len >= ALIGN_MIN {
+        let prefix = dst.align_offset(LANE);
+        if prefix != 0 {
+            unsafe { tail::<IN_PLACE>(dst, src, 0, prefix, key) };
+            dst = unsafe { dst.add(prefix) };
+            src = unsafe { src.add(prefix) };
+            len -= prefix;
+            key = Key(key).advanced(prefix).0;
         }
-
-        let mut at = 0;
-        while at + BLOCK <= len {
-            let mut value = unsafe { src.add(at).cast::<[u32; 16]>().read_unaligned() };
-            for word in &mut value {
-                *word ^= key;
-            }
-            unsafe { dst.add(at).cast::<[u32; 16]>().write_unaligned(value) };
-            at += BLOCK;
-        }
-        while at + LANE <= len {
-            let mut value = unsafe { src.add(at).cast::<[u32; 4]>().read_unaligned() };
-            for word in &mut value {
-                *word ^= key;
-            }
-            unsafe { dst.add(at).cast::<[u32; 4]>().write_unaligned(value) };
-            at += LANE;
-        }
-        unsafe { tail::<IN_PLACE>(dst, src, at, len, key) };
     }
+
+    let mut at = 0;
+    while at + BLOCK <= len {
+        let mut value = unsafe { src.add(at).cast::<[u32; 16]>().read_unaligned() };
+        for word in &mut value {
+            *word ^= key;
+        }
+        unsafe { dst.add(at).cast::<[u32; 16]>().write_unaligned(value) };
+        at += BLOCK;
+    }
+    while at + LANE <= len {
+        let mut value = unsafe { src.add(at).cast::<[u32; 4]>().read_unaligned() };
+        for word in &mut value {
+            *word ^= key;
+        }
+        unsafe { dst.add(at).cast::<[u32; 4]>().write_unaligned(value) };
+        at += LANE;
+    }
+    unsafe { tail::<IN_PLACE>(dst, src, at, len, key) };
 }
 
 unsafe fn tail<const IN_PLACE: bool>(

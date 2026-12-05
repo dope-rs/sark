@@ -20,7 +20,7 @@ use table::delta;
 
 use crate::hpack::{
     capacity,
-    encode::{Create, Error, Mode, fields, literal},
+    encode::{Create, Error, Mode, fields},
 };
 
 pub struct Encoder {
@@ -195,10 +195,16 @@ impl Encoder {
         if header.indexing == field::Indexing::Never {
             Self::encode_name::<_, _, F>(draft, header.name, header.indexing, out, mode)
                 .map_err(Error::Write)?;
-            return literal::encode(header.value, mode, out).map_err(Error::Write);
+            return mode.write(header.value, out).map_err(Error::Write);
         }
-        let fixed = statics::field::<F>(header.name, header.value);
-        if let Some(index) = fixed.as_ref().and_then(|found| found.exact) {
+        let fixed = statics::TABLE.lookup::<F>(header.name, header.value);
+        let exact = match fixed.as_ref().and_then(|found| found.exact) {
+            None if F::FIELD.is_some() && draft.is_newest(header) => {
+                Some(statics::TABLE.len() + 1)
+            }
+            exact => exact,
+        };
+        if let Some(index) = exact {
             integer::PrefixedInt::<7>::new(index as u64)
                 .try_encode(0x80, out)
                 .map_err(Error::Write)?;
@@ -252,10 +258,10 @@ impl Encoder {
             None => {
                 out.write_byte(if indexed { 0x40 } else { 0 })
                     .map_err(Error::Write)?;
-                literal::encode(header.name, mode, out).map_err(Error::Write)?;
+                mode.write(header.name, out).map_err(Error::Write)?;
             }
         }
-        literal::encode(header.value, mode, out).map_err(Error::Write)
+        mode.write(header.value, out).map_err(Error::Write)
     }
 
     pub(in crate::hpack::encode) fn encode_name<W, T: delta::raw::Source, F: Origin>(
@@ -268,7 +274,7 @@ impl Encoder {
     where
         W: write::Sink,
     {
-        let name_id = match statics::field::<F>(name, &[]) {
+        let name_id = match statics::TABLE.lookup::<F>(name, &[]) {
             Some(found) => Some(found.name),
             None if draft.max_size() == 0 => None,
             None => draft
@@ -283,7 +289,7 @@ impl Encoder {
             Some(index) => integer::PrefixedInt::<4>::new(index as u64).try_encode(prefix, out),
             None => {
                 out.write_byte(prefix)?;
-                literal::encode(name, mode, out)
+                mode.write(name, out)
             }
         }
     }

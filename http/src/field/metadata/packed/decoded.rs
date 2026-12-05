@@ -1,14 +1,21 @@
-use std::mem;
+use std::{mem, ops};
 
 use map::{Owned, record::Entry};
 use o3::{
     alloc,
-    buffer::{bytes::scope, pool, pool::owners, storage::Shared, write},
+    buffer::{pool, pool::owners, storage::Shared, write},
 };
-use packed::{Iter, RangeIter, prefix::Prefix};
+use packed::{
+    RangeIter, Record,
+    prefix::Prefix,
+    sealed::{self, Iter},
+};
 use write::{SpareExt as _, edit};
 
-use crate::field::metadata::{self, lower::plain::Error, map, packed, section::storage};
+use crate::{
+    field::metadata::{self, lower::plain::Error, map, packed, section::storage},
+    request::query::Entries,
+};
 
 #[derive(Debug)]
 #[repr(transparent)]
@@ -26,11 +33,8 @@ impl Decoded {
 }
 
 impl<const PREFIX: usize> Decoded<pool::Span, PREFIX> {
-    pub fn target(
-        &self,
-        range: std::ops::Range<usize>,
-    ) -> Option<crate::request::query::Entries<'_, true>> {
-        crate::request::query::Entries::target(&self.storage, range)
+    pub fn target(&self, range: ops::Range<usize>) -> Option<Entries<'_, true>> {
+        Entries::target(&self.storage, range)
     }
 
     pub fn freeze(self) -> Decoded<storage::Bytes, PREFIX> {
@@ -59,9 +63,9 @@ impl<S: AsRef<[u8]>, const PREFIX: usize> Decoded<S, PREFIX> {
     }
 
     pub fn iter(&self) -> Iter<'_> {
-        // SAFETY: Finished admits PREFIX bytes; frozen and scoped owners preserve
-        // that extent without exposing mutable storage.
-        Iter::new(unsafe { self.storage.as_ref().get_unchecked(PREFIX..) })
+        Iter {
+            current: sealed::records(self),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -103,39 +107,13 @@ impl<const PREFIX: usize> Decoded<storage::Bytes, PREFIX> {
     }
 }
 
-impl<S: storage::Scope, const PREFIX: usize> storage::Scope for Decoded<S, PREFIX> {
-    type Scoped<'id> = Decoded<S::Scoped<'id>, PREFIX>;
-
-    fn bind<'id>(self, identity: scope::Owner<'id, ()>) -> Self::Scoped<'id> {
-        Decoded {
-            storage: S::bind(self.storage, identity),
-        }
-    }
-
-    fn unbind<'id>(head: Self::Scoped<'id>) -> Self {
-        Decoded {
-            storage: S::unbind(head.storage),
-        }
-    }
-
-    fn source<'req, 'id: 'req>(head: &'req Self::Scoped<'id>) -> scope::View<'req, 'id> {
-        S::source(&head.storage)
-    }
-}
-
-impl<'id, S: Into<scope::Owner<'id, Shared>>, const PREFIX: usize> From<Decoded<S, PREFIX>>
-    for scope::Owner<'id, Shared>
-{
-    fn from(head: Decoded<S, PREFIX>) -> Self {
-        head.storage.into()
-    }
-}
-
 impl<const PREFIX: usize> metadata::Metadata for Decoded<pool::Span, PREFIX> {
     type Iter<'a> = Iter<'a>;
 
     fn fields(&self) -> Self::Iter<'_> {
-        self.iter()
+        Iter {
+            current: sealed::records(self),
+        }
     }
 }
 
@@ -183,38 +161,10 @@ const _: () = assert!(
 );
 const _: () = assert!(mem::size_of::<Option<Decoded>>() == mem::size_of::<Decoded>());
 
-pub struct Record<'a> {
-    output: edit::Edit<'a, { Prefix::LEN }>,
-}
-
 impl<const PREFIX: usize> storage::Writer<Decoded<pool::Span, PREFIX>> {
     pub fn try_field(&mut self) -> Result<Record<'_>, Error> {
         let output =
             edit::Edit::try_new(self.lease.spare(), &[0; Prefix::LEN]).map_err(Error::Write)?;
         Ok(Record { output })
-    }
-}
-
-impl<'a> Record<'a> {
-    pub fn finish(mut self, name: usize, indexing: crate::field::Indexing) -> Result<(), Error> {
-        let payload = self.output.len() - Prefix::LEN;
-        let value = payload
-            .checked_sub(name)
-            .ok_or(Error::Layout([0, name, payload]))?;
-        *self.output.prefix() = Prefix::try_new(name, value, indexing)?.to_bytes();
-        self.output.commit();
-        Ok(())
-    }
-}
-
-impl write::Sink for Record<'_> {
-    type Error = write::consume::Error;
-
-    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        write::Sink::write_slice(&mut self.output, bytes)
-    }
-
-    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        write::Sink::write_slices(&mut self.output, slices)
     }
 }

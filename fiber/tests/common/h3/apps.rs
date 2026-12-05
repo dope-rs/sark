@@ -29,7 +29,7 @@ use sark_http::{
     payload::{
         fixed,
         response::{
-            self,
+            self, Encoded, Output,
             dispatch::{
                 Stream,
                 chunk::{self, Chunk},
@@ -342,10 +342,11 @@ pub(crate) async fn stream_h<'d>(
         .resident
         .set(chunk.as_ref().map_or(0, Residency::resident));
     let two = req.kind.as_slice() == b"two_park";
+    let terminal = req.kind.as_slice() == b"terminal";
     let chunks = chunk
         .into_iter()
         .map(Ok)
-        .chain((0..if two { 2 } else { 0 }).map(|_| {
+        .chain((0..if two || terminal { 2 } else { 0 }).map(|_| {
             let mut body = Vec::with_capacity(8192);
             body.resize(697, b'x');
             let body = storage::Shared::try_from(&mut body).map_err(StreamError::Allocation)?;
@@ -355,7 +356,8 @@ pub(crate) async fn stream_h<'d>(
         .chain((req.kind.as_slice() == b"fail").then_some(Err(StreamError::Read("read-failed"))));
     Stream::new(Some(
         Chunks::new(chunks, Some(rc::Rc::clone(&state.stream)))
-            .park(req.kind.as_slice() == b"park" || two),
+            .park(req.kind.as_slice() == b"park" || two)
+            .end_on_last(terminal),
     ))
     .with_status(if req.kind.as_slice() == b"info" {
         status::Code::EARLY_HINTS
@@ -365,8 +367,9 @@ pub(crate) async fn stream_h<'d>(
 }
 
 #[sark_fiber::handler]
-pub(crate) fn direct_stream<'d>() -> Stream<Chunks<Chunk<'d>>> {
-    Stream::new(Some(Chunks::new([Chunk::from(b"direct")], None)))
+pub(crate) fn direct_stream<'d>(state: &State<'_>) -> Stream<Chunks<Chunk<'d>>> {
+    let chunks = Chunks::new([Chunk::from(b"direct")], Some(rc::Rc::clone(&state.stream)));
+    Stream::new(Some(chunks.end_on_last(true)))
 }
 
 pub(crate) struct QpackFields(rc::Rc<Trace>);
@@ -415,8 +418,8 @@ impl response::Encode for Short {
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn short_h(state: &State<'_>) -> response::Exact<QpackFields, Short> {
-    response::Exact::new(
+pub(crate) async fn short_h(state: &State<'_>) -> Output<QpackFields, Short, Encoded<true>> {
+    Output::new(
         status::Code::OK,
         QpackFields(rc::Rc::clone(&state.stream)),
         Short,
@@ -440,8 +443,8 @@ pub(crate) async fn qpack_h<'d>(
 pub(crate) async fn qpack_fixed_h<'d>(
     req: BodyReq,
     state: &State<'_>,
-) -> response::Fixed<QpackFields, request::Bytes<'d>> {
-    response::Fixed::new(
+) -> Output<QpackFields, request::Bytes<'d>> {
+    Output::new(
         status::Code::OK,
         QpackFields::ready(state).await,
         req.payload,
@@ -748,11 +751,12 @@ pub(crate) SrvApp: State<'_> => {
         CONNECT "*" => duplex_h,
         CONNECT("sark-echo") "/duplex" => duplex_h,
         CONNECT("sark-start") "/duplex/start" => duplex_start_h,
+        POST "/direct/stream" => stream(capacity = 1) direct_stream,
+        HEAD "/direct/stream" => stream(capacity = 1) direct_stream,
         POST "/async/stream/:kind" => request(path) async stream(capacity = 1, body = contiguous) stream_h,
         HEAD "/async/stream/:kind" => request(path) async stream(capacity = 1, body = contiguous) stream_h,
         POST "/async/qpack" => async stream(capacity = 1, body = contiguous) qpack_h,
         POST "/async/qpack/fixed" => async(capacity = 1, body = contiguous) qpack_fixed_h,
-        POST "/direct/stream" => stream(capacity = 1) direct_stream,
-        HEAD "/direct/stream" => stream(capacity = 1) direct_stream,
+        HEAD "/count" => request(query) async stream(capacity = 1, body = discarded) crate::common::route::body::stream::counted_later,
     }
 }

@@ -80,7 +80,7 @@ where
             server::Target<'d, ID>,
             schedule::raw::Attached<'_, 'd, server::Target<'d, ID>>,
         > = unsafe {
-            depot::raw::Proof::<_, Initialized<()>>::new((entries.as_mut(), task.task().position()))
+            depot::raw::Proof::<_, Initialized<()>>::new((entries.as_mut(), task.task()))
         }
         .into();
         unsafe { Flat::resume(entry) };
@@ -132,7 +132,7 @@ where
         for left in self.2 {
             *left += 1;
         }
-        if target.unreported() {
+        if target.report.is_pending() {
             mode.observe(life::Event::TaskCancelled(call));
         }
     }

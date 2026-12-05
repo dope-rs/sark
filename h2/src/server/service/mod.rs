@@ -4,7 +4,7 @@ use crate::conn::machine;
 use o3::buffer::{resident, segments, storage::Shared};
 use sark_core::{
     body::{self, admit, flow},
-    decode::incoming,
+    decode,
     request::Head,
 };
 use sark_http::field::metadata::{
@@ -32,7 +32,7 @@ type Ready<'d> = flow::raw::Receiver<
     admit::Buffered,
     <body::Segmented as flow::raw::Buffer<'d>>::Parts,
 >;
-type Product<B> = incoming::raw::Buffered<raw::Phase, Fields, B, ()>;
+type Product<B> = decode::raw::Buffered<raw::Phase, Fields, B, ()>;
 type Connection<'d, F, E> = machine::Connection<
     'd,
     crate::ServerRole,

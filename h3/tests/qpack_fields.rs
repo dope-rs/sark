@@ -3,7 +3,7 @@ use dope_quic::wire::stream::Id;
 use dope_test::alloc::Tracker;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
-    conn::{self, Connection, event::io::Send, output::Content},
+    conn::{self, Connection, io::Send, output::Content},
     frame::ErrorCode,
     qpack::{
         decoder,

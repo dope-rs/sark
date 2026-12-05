@@ -2,7 +2,8 @@ use crate::{
     app::{
         inputs::Serving,
         serve::{
-            self, flat,
+            self,
+            flat::{self, queued},
             handle::{self, dispatch::Shape},
         },
         spec::{Driver, Spec, State},
@@ -115,29 +116,15 @@ pub(super) fn build<'source, 'spec>(
     let identity = &exec.identity;
     let fiber = &exec.fiber;
     let dflat = flat::direct(paths, spec, exec);
-    let h2flat = flat::queued(paths, spec, exec, true);
-    let h3flat = flat::queued(paths, spec, exec, false);
+    let h2flat = queued::build(paths, source, exec, true);
+    let h3flat = queued::build(paths, source, exec, false);
     let dty = &dflat.ty;
     let qty = &g_queued;
-    let direct_q = if active {
-        tasks.iter().filter(|task| task.quota().is_some()).count()
-    } else {
-        0
-    };
-    let queued_q = exec
-        .queued()
-        .filter(|task| task.capacity().is_some())
-        .count();
+    let count = source.quotas.len();
     let f_quotas = local("quotas");
     let v_quotas = symbols.local("quotas");
-    let quota_f = (direct_q != 0).then(|| {
-        quote! {
-            #f_quotas: <#g_store as #ns_fiber::manifold::runtime::Storage>::Quota<
-                [u32; #direct_q], [u32; #queued_q],
-            >,
-        }
-    });
-    let quota_mv = (direct_q != 0).then(|| quote!(#f_quotas: #v_quotas,));
+    let quota_f = (count != 0).then(|| quote!(#f_quotas: [u32; #count],));
+    let quota_mv = (count != 0).then(|| quote!(#f_quotas: #v_quotas,));
     let core_def = &shape.core_generic_def;
     let prod_f = if fibers == 0 {
         TokenStream::new()
@@ -201,7 +188,7 @@ pub(super) fn build<'source, 'spec>(
         if !active {
             TokenStream::new()
         } else if !queued_b {
-            quote!(#f_tasks: (), #quota_mv)
+            quote!(#f_tasks: (),)
         } else {
             let prod_i = make(inline, &quote!(::core::convert::Infallible));
             quote!(#prod_i #f_tasks: #v_tasks, #ids_mv #quota_mv)
@@ -253,22 +240,20 @@ pub(super) fn build<'source, 'spec>(
         core_initializers: core_i,
         entry,
     } = extras;
-    let counts = flat::counts(paths, spec, exec, true);
-    let empty_q = (direct_q != 0 && queued_q == 0).then(|| quote!(let #v_quotas = [];));
+    let counts = flat::counts(paths, source, exec);
     let bind = |queued: &TokenStream,
                 id: &TokenStream,
                 target: &TokenStream,
                 map: Option<&TokenStream>| {
         let mapped = map.map(|map| quote!(.map_err(#map)));
         if !queued_b {
-            quote!(#empty_q)
+            TokenStream::new()
         } else {
             quote! {
             let #v_tasks = #ns_fiber::o3::depot::capacity::Count::new(
                 #v_config.capacity().min(u32::MAX as usize) as u32,
             );
             #counts
-            #empty_q
             let #v_tasks = #ns_fiber::dope::core::executor::task::storage::fixed::schedule::Pool::<
                 'd, #queued, #id, #target, #target,
             >::try_owned(#v_tasks, #n_bind.owners())#mapped?;
@@ -286,38 +271,13 @@ pub(super) fn build<'source, 'spec>(
     let [f_mark, f_core, f_stamp] = ["marker", "core", "stamp"].map(local);
     let out_tys = exec.outputs().map(|inline| &inline.output);
     let bound_ts = exec.outputs().map(|inline| &inline.bound);
-    let inferred = exec.outputs().map(|_| quote!(_, _)).collect::<Vec<_>>();
-    let out_mark = quote!(fn() -> (#(#inferred,)*),);
+    let out_mark = quote!(fn() -> (),);
     let v_state = generics.local("state");
     let ddef = &dflat.definition;
     let h2def = &h2flat.definition;
     let h3def = &h3flat.definition;
     let brand = active
         .then(|| quote!(#v_brand: #ns_fiber::o3::base::cell::region::Token<#ns_fiber::o3::base::cell::region::Identity<#g_brand>>,));
-    let h3_id = symbols.ident("__H3_ID");
-    let mut ports = Vec::new();
-    if let Some(h3) = paths.h3() {
-        let invokes = spec.invocations(
-            paths,
-            spec.route_specs
-                .iter()
-                .filter(|entry| !entry.mode.is_upgrade()),
-            &quote!(()),
-            &quote!(::core::convert::Infallible),
-            false,
-        );
-        ports.push((
-            quote!(try_h3),
-            quote!(const #h3_id: ::core::primitive::u8,),
-            quote!(#ns_fiber::dope::core::driver::route::KeyTag<#h3_id>),
-            quote!(#ns_fiber::dope::manifold::network::wire::Identity),
-            quote!(#h3::manifold::server::Handle<'d, #h3_id>),
-            quote!(#h3::manifold::server::raw::Application<'d, #h3_id>),
-            quote!(()),
-            invokes,
-            &h3flat,
-        ));
-    }
     let owns =
         matches!(spec.state, State::Declared { .. }) && matches!(spec.driver, Driver::Present);
     let driver_p = owns.then(|| quote!('d,));
@@ -333,7 +293,9 @@ pub(super) fn build<'source, 'spec>(
     } = &spec.state
     {
         let public = generics.declaration();
-        let args = &ctor.arguments[..ctor.arguments.len() - 1];
+        let mut declared = decls.iter();
+        let _state = declared.next_back();
+        let args = crate::types::arguments(declared);
         let types = decls.iter().filter_map(|param| match param {
             syn::GenericParam::Type(value) => Some(&value.ident),
             _ => None,
@@ -343,12 +305,17 @@ pub(super) fn build<'source, 'spec>(
             #vis struct #name #impls(
                 ::core::marker::PhantomData<fn() -> (#driver_r #(&#lives (),)* #(*const #types,)*)>
             );
-            #vis type #api #public = #name<#driver_p #(#lives,)* #(#args,)* #state>;
+            #vis type #api #public = #name<#driver_p #(#lives,)* #args #state>;
         }
     } else {
         quote!(#vis struct #api;)
     };
-    let h2_ctors = paths.h2().filter(|_| !infer).map(|h2| {
+    let (h2, h3) = if infer {
+        (None, None)
+    } else {
+        (paths.h2(), paths.h3())
+    };
+    let h2_ctors = h2.map(|h2| {
         let fail = quote!(#h2::server::runtime::startup::Failure);
         let never = quote!(::core::convert::Infallible);
         let target = quote!(#h2::server::Target<'d, #g_id>);
@@ -366,59 +333,65 @@ pub(super) fn build<'source, 'spec>(
             fail, never, target, binds, fields,
         )
     });
-    let ctors =
-        ports
-            .into_iter()
-            .filter(|_| !infer)
-            .map(|(method, native, id, wire, target, app_ty, inline, invoke_b, queued)| {
-                let fields = queued_f(&inline);
-                let bind = bind(&queued.inferred, &id, &target, None);
-                let (task_b, _) = exec.task_bounds(
-                    paths, spec, &inline, &quote!(::core::convert::Infallible),
-                );
-                quote! {
-                    #[inline(always)]
-                    #vis fn #method<
-                        #g_brand: #l_env,
-                        #l_env,
-                        #method_d
-                        #native
-                    >(
-                        #brand
-                        #v_state: &#l_env #state_ty,
-                        #v_config: #ns_fiber::Config,
-                        #n_bind: #ns_fiber::dope::core::driver::Binding<'d>,
-                    ) -> ::core::result::Result<
-                        impl #app_ty + #l_env,
-                        #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::PrepareError,
-                    >
-                    where
-                        'd: #l_env, #( #lives: #l_env, )*
-                        #( #clauses, )* #( #routes )* #task_b #invoke_b
-                    {
-                        #schema
-                        #bind
-                        #ids_prep
-                        ::core::result::Result::Ok(#name {
-                            #f_core: #core_id {
-                                #core_i
-                                #fields
-                                #time_i
-                                #f_state: #v_state,
-                                #f_mark: ::core::marker::PhantomData::<(
-                                    #id,
-                                    #wire,
-                                    #ns_fiber::manifold::runtime::Prepared<#target>,
-                                    fn(&#g_brand ()) -> &#g_brand (),
-                                    #out_mark
-                                )>,
-                            },
-                            #f_life: #ns_core::life::mode::Disabled,
-                            #f_stamp: (),
-                        })
-                    }
-                }
-            });
+    let h3_ctor = h3.map(|h3| {
+        let h3_id = symbols.ident("__H3_ID");
+        let id = quote!(#ns_fiber::dope::core::driver::route::KeyTag<#h3_id>);
+        let target = quote!(#h3::manifold::server::Handle<'d, #h3_id>);
+        let unit = quote!(());
+        let never = quote!(::core::convert::Infallible);
+        let fields = queued_f(&unit);
+        let bind = bind(&h3flat.inferred, &id, &target, None);
+        let (task_b, _) = exec.task_bounds(paths, spec, &unit, &never);
+        let invoke_b = spec.invocations(
+            paths,
+            spec.route_specs.iter().filter(|entry| !entry.mode.is_upgrade()),
+            &unit,
+            &never,
+            false,
+        );
+        quote! {
+            #[inline(always)]
+            #vis fn try_h3<
+                #g_brand: #l_env,
+                #l_env,
+                #method_d
+                const #h3_id: ::core::primitive::u8,
+            >(
+                #brand
+                #v_state: &#l_env #state_ty,
+                #v_config: #ns_fiber::Config,
+                #n_bind: #ns_fiber::dope::core::driver::Binding<'d>,
+            ) -> ::core::result::Result<
+                impl #h3::manifold::server::raw::Application<'d, #h3_id> + #l_env,
+                #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::PrepareError,
+            >
+            where
+                'd: #l_env, #( #lives: #l_env, )*
+                #( #clauses, )* #( #routes )* #task_b #invoke_b
+            {
+                #schema
+                #bind
+                #ids_prep
+                ::core::result::Result::Ok(#name {
+                    #f_core: #core_id {
+                        #core_i
+                        #fields
+                        #time_i
+                        #f_state: #v_state,
+                        #f_mark: ::core::marker::PhantomData::<(
+                            #id,
+                            #ns_fiber::dope::manifold::network::wire::Identity,
+                            #ns_fiber::manifold::runtime::Prepared<#target>,
+                            fn(&#g_brand ()) -> &#g_brand (),
+                            #out_mark
+                        )>,
+                    },
+                    #f_life: #ns_core::life::mode::Disabled,
+                    #f_stamp: (),
+                })
+            }
+        }
+    });
     let app = quote! {
         #defs
         #ddef
@@ -455,7 +428,7 @@ pub(super) fn build<'source, 'spec>(
         impl #impls #app_ty {
             #methods
             #h2_ctors
-            #( #ctors )*
+            #h3_ctor
         }
     };
     (app, dflat, h2flat, h3flat, entry)

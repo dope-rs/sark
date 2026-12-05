@@ -1,12 +1,25 @@
 use o3::depot::arena::{
     hash::runtime::Domain,
-    slab::key::{Generation as Epoch, Handle, Parts},
+    slab::key::{Generation, Handle, Parts},
 };
+use sark_core::deadline::config::Window;
+use std::ops::Add;
 
-pub enum Generation {}
+#[derive(Clone, Copy)]
+pub struct Seconds(pub u64);
 
-pub enum Range {}
+impl Add<Window> for Seconds {
+    type Output = u64;
 
-pub fn key<T>(index: u32) -> Handle<Domain<T>> {
-    Handle::from_parts(Parts::new(index, Epoch::MIN))
+    fn add(self, window: Window) -> Self::Output {
+        self.0.saturating_add(window.0.get().as_secs())
+    }
+}
+
+pub enum Slots {}
+
+impl Slots {
+    pub fn key(index: u32) -> Handle<Domain<Self>> {
+        Handle::from_parts(Parts::new(index, Generation::MIN))
+    }
 }

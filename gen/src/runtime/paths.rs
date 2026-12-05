@@ -48,9 +48,9 @@ pub(crate) enum Path {
 }
 
 impl Path {
-    fn dependency(package: Library, path: Option<proc_macro2::TokenStream>) -> Self {
+    fn dependency(package: Library, path: Option<syn::Path>) -> Self {
         match path {
-            Some(path) => Self::Found(path),
+            Some(path) => Self::Found(path.into_token_stream()),
             None => Self::Missing {
                 package,
                 used: Cell::new(false),
@@ -86,8 +86,12 @@ impl ToTokens for Path {
 
 impl Paths {
     pub(crate) fn resolve(need: runtime::Requirement) -> syn::Result<Self> {
-        let facade = runtime::optional("sark")?;
         let fiber = runtime::optional("sark-fiber")?;
+        let facade = if fiber.as_ref().is_some_and(|path| path.is_ident("crate")) {
+            None
+        } else {
+            runtime::optional("sark")?
+        };
         let json = runtime::optional("sark-json")?;
         let h1 = runtime::optional("sark-h1")?;
         let h2 = runtime::optional("sark-h2")?;

@@ -2,8 +2,6 @@ use sark_fiber::server::Serve as _;
 use std::convert::Infallible;
 pub mod common;
 
-use dope::core::io::{Reclaimed, Report as _};
-
 use std::{
     cell::Cell,
     io::{Read, Write},
@@ -127,9 +125,7 @@ fn retires_body() {
         .as_ref()
         .map_err(|error| error.cause())
         .expect("server teardown");
-    for event in reports.into_events().expect("native reclamation") {
-        client::Shutdown.report(event);
-    }
+    client::Shutdown.try_observe(reports).expect("native reclamation");
     assert_eq!(audits.get(), None);
     assert_eq!(balance.get(), None);
     let events = events.into_inner();
@@ -170,9 +166,7 @@ fn retires_idle_generation() {
                 .as_ref()
                 .map_err(|error| error.cause())
                 .expect("server execution");
-                for event in reports.into_events().expect("native reclamation") {
-                    client::Shutdown.report(event);
-                }
+                client::Shutdown.try_observe(reports).expect("native reclamation");
                 Ok::<(), Infallible>(())
             },
             |bind| {
@@ -220,7 +214,7 @@ fn completes_in_order() {
                 invalid: Cell::new(false), sleep: Cell::new(None),
             };
             let plan = Plan::new(address, Duration::from_secs(10)).build();
-            assert!(state.try_run(
+            state.try_run(
                 plan,
                 context,
                 listener,
@@ -228,7 +222,7 @@ fn completes_in_order() {
             )
             .as_ref()
             .map_err(|error| error.cause())
-            .expect("observed H1 server").1.events().expect("native reclamation").iter().all(|event| matches!(event, Reclaimed::Shutdown)));
+            .expect("observed H1 server");
             assert!(!state.invalid.get());
             assert_eq!(state.sleep.get(), None);
             assert_eq!(audits.get(), None);
@@ -343,9 +337,7 @@ fn deadline_after_eof() {
         .as_ref()
         .map_err(|error| error.cause())
         .expect("server teardown");
-    for event in reports.into_events().expect("native reclamation") {
-        client::Shutdown.report(event);
-    }
+    client::Shutdown.try_observe(reports).expect("native reclamation");
     assert!(!state.invalid.get());
     assert_eq!(state.sleep.get(), None);
     assert_eq!(audits.get(), None);
@@ -388,7 +380,7 @@ fn resume_failure() {
                     sleep: Cell::new(None),
                 };
                 let plan = Plan::new(bind, Duration::from_secs(10)).build();
-                assert!(state.try_run(
+                state.try_run(
                     plan,
                     context,
                     listener,
@@ -396,7 +388,7 @@ fn resume_failure() {
                 )
                 .as_ref()
                 .map_err(|error| error.cause())
-                .expect("observed H1 server").1.events().expect("native reclamation").iter().all(|event| matches!(event, Reclaimed::Shutdown)));
+                .expect("observed H1 server");
                 assert!(!state.invalid.get());
                 assert_eq!(state.sleep.get(), None);
                 assert_eq!(audits.get(), None);

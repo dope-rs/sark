@@ -9,8 +9,7 @@ mod task;
 
 pub(in crate::app::serve) use task::Task;
 
-pub(in crate::app::serve) struct TaskSpec<'a> {
-    capacity: &'a Option<syn::Expr>,
+pub(in crate::app::serve) struct TaskSpec {
     slot: usize,
     quota: Option<usize>,
 }
@@ -50,11 +49,11 @@ impl RouteSpec<'_, Mode<'_>> {
 pub(in crate::app::serve) enum Mode<'a> {
     Sync,
     Fiber {
-        task: TaskSpec<'a>,
+        task: TaskSpec,
         fiber: Fiber<'a>,
     },
     Stream {
-        task: TaskSpec<'a>,
+        task: TaskSpec,
     },
     Duplex {
         family: duplex::Id,
@@ -67,13 +66,6 @@ pub(in crate::app::serve) struct Fiber<'a> {
     slot: usize,
     future: syn::Ident,
     maker: syn::Ident,
-    quota: Option<usize>,
-}
-
-impl TaskSpec<'_> {
-    fn variant(&self) -> syn::Ident {
-        quote::format_ident!("Task{:04}", self.slot)
-    }
 }
 
 pub(in crate::app::serve) struct Execution<'a, 'spec> {
@@ -137,12 +129,6 @@ impl<'a, 'spec> Execution<'a, 'spec> {
         self.tasks.iter().copied().filter(|task| task.is_queued())
     }
 
-    pub(in crate::app::serve) fn queued_quota(&self, task: Task<'_, '_>) -> Option<usize> {
-        self.queued()
-            .filter(|task| task.capacity().is_some())
-            .position(|other| other.slot() == task.slot())
-    }
-
     pub(in crate::app::serve) fn stream_reqs(
         &self,
         paths: &Paths,
@@ -193,7 +179,7 @@ impl<'a, 'spec> Execution<'a, 'spec> {
                 let bound = &inline.bound;
                 makers.extend(quote! {
                     #request: #core::route::Own<'d, #in_type, #ranges>,
-                    #output: #http::payload::response::dispatch::Response<'d, 'd, #route, #ranges,
+                    #output: #http::payload::response::dispatch::Emit<'d, 'd, #route, #ranges,
                         Kind = #http::payload::response::dispatch::Sync,
                         Stream = #http::payload::response::dispatch::Never, Bound = #bound>,
                     #future: #fiber::dope::core::executor::task::Fiber<'d,
@@ -229,7 +215,7 @@ impl<'a, 'spec> Execution<'a, 'spec> {
     ) -> impl Iterator<Item = &'spec spec::Inline> + Clone {
         self.fibers
             .iter()
-            .filter_map(|(task, _)| task.route.entry.inline.as_ref())
+            .filter_map(|pair| pair.0.route.entry.inline.as_ref())
     }
 
     pub(in crate::app::serve) fn producers(
@@ -253,18 +239,27 @@ pub(in crate::app::serve) struct ProtocolPlan<'spec> {
     pub(in crate::app::serve) spec: &'spec spec::Spec,
     pub(in crate::app::serve) entries: Vec<RouteSpec<'spec, Mode<'spec>>>,
     pub(in crate::app::serve) duplex: duplex::Plan<'spec>,
+    quotas: Vec<&'spec syn::Expr>,
 }
 
 impl<'spec> ProtocolPlan<'spec> {
-    fn entries(
-        spec: &'spec spec::Spec,
-        duplex: &mut duplex::Plan<'spec>,
-    ) -> Vec<RouteSpec<'spec, Mode<'spec>>> {
-        let mut direct = 0;
-        let mut queued = 0;
+    fn new(spec: &'spec spec::Spec) -> Self {
+        let mut duplex = duplex::Plan::new(spec);
+        let mut quotas = Vec::new();
         let mut task = 0;
         let mut producer = 0;
-        spec.route_specs
+        let mut register = |capacity: Option<&'spec syn::Expr>| {
+            let slot = task;
+            task += 1;
+            let quota = capacity.map(|capacity| {
+                let index = quotas.len();
+                quotas.push(capacity);
+                index
+            });
+            TaskSpec { slot, quota }
+        };
+        let entries = spec
+            .route_specs
             .iter()
             .enumerate()
             .map(|(index, entry)| {
@@ -275,30 +270,15 @@ impl<'spec> ProtocolPlan<'spec> {
                         body,
                         stream,
                     } => {
-                        let tslot = task;
                         let pslot = producer;
-                        task += 1;
                         producer += 1;
                         (
                             spec::Kind::Fiber,
                             Mode::Fiber {
-                                task: TaskSpec {
-                                    capacity,
-                                    slot: tslot,
-                                    quota: capacity.as_ref().map(|_| {
-                                        let index = direct;
-                                        direct += 1;
-                                        index
-                                    }),
-                                },
+                                task: register(capacity.as_ref()),
                                 fiber: Fiber {
                                     stream: *stream,
                                     body,
-                                    quota: capacity.as_ref().map(|_| {
-                                        let index = queued;
-                                        queued += 1;
-                                        index
-                                    }),
                                     slot: pslot,
                                     future: spec.state_generics.ident(&format!("__F{pslot:04}")),
                                     maker: spec.state_generics.ident(&format!("__MK{pslot:04}")),
@@ -306,27 +286,16 @@ impl<'spec> ProtocolPlan<'spec> {
                             },
                         )
                     }
-                    spec::Mode::Stream { capacity } => {
-                        let slot = task;
-                        task += 1;
-                        (
-                            spec::Kind::Stream,
-                            Mode::Stream {
-                                task: TaskSpec {
-                                    capacity,
-                                    slot,
-                                    quota: capacity
-                                        .as_ref()
-                                        .filter(|_| entry.method != Method::Head)
-                                        .map(|_| {
-                                            let index = direct;
-                                            direct += 1;
-                                            index
-                                        }),
-                                },
-                            },
-                        )
-                    }
+                    spec::Mode::Stream { capacity } => (
+                        spec::Kind::Stream,
+                        Mode::Stream {
+                            task: register(if entry.method == Method::Head {
+                                None
+                            } else {
+                                capacity.as_ref()
+                            }),
+                        },
+                    ),
                     spec::Mode::Duplex { .. } => {
                         let family = duplex.register(entry);
                         (spec::Kind::Duplex, Mode::Duplex { family })
@@ -334,16 +303,12 @@ impl<'spec> ProtocolPlan<'spec> {
                 };
                 RouteSpec::new(index, entry, kind, mode)
             })
-            .collect()
-    }
-
-    fn new(spec: &'spec spec::Spec) -> Self {
-        let mut duplex = duplex::Plan::new(spec);
-        let entries = Self::entries(spec, &mut duplex);
+            .collect();
         Self {
             spec,
             entries,
             duplex,
+            quotas,
         }
     }
 }

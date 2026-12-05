@@ -47,7 +47,6 @@ where
             .protocol()
             .transport
             .pool
-            .directory
             .idle_window(id.index().into_usize())
             .map_or(app::Inbound::Quiescent, app::Inbound::Awaiting)
     }
@@ -132,9 +131,9 @@ where
             Framing::Head => {
                 if storage.head.is_none() && !storage.source.as_ref().is_empty() {
                     let pool = &self.root.protocol().transport.pool;
-                    let found = pool.directory.try_current(id);
+                    let found = pool.try_current(id);
                     let request = found.as_ref().ok().and_then(|current| {
-                        pool.lane(current.position())
+                        current.lane()
                             .front_tag(driver.region_token())
                             .copied()
                             .map(request::Kind::transition)

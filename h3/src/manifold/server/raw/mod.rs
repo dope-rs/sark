@@ -5,9 +5,9 @@ use crate::{
         requests::{self, Error},
         server::{
             self,
-            deadline::{self, state},
+            deadline,
             failure, rotation,
-            session::finish,
+            session::retire,
             task::ingress::head,
         },
     },
@@ -32,7 +32,6 @@ use o3::{
 use sark_core::{
     body::credit,
     deadline::timeline::Transition,
-    decode::incoming,
     duplex::input::PushError,
     life::{self, Event, Outcome, exchange},
     manifold::{
@@ -77,7 +76,11 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
     type Task;
     type Queued: task::Storage<'d>;
 
-    type Incoming: incoming::Incoming;
+    type Incoming;
+
+    fn release<O: credit::Origin>(
+        input: credit::raw::Loan<slot::Occupied<'_, Self::Incoming>, O>,
+    ) -> credit::Release<O>;
 
     fn rejection(error: &task::Error<Self::Admission>) -> route::Reject;
 
@@ -93,7 +96,7 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
 
     fn has_work(self: Pin<&Self>, scope: owner::Scope<Self::Target>) -> bool;
 
-    fn cancel(self: Pin<&mut Self>, task: Self::Task);
+    fn discard_task(self: Pin<&mut Self>, task: Self::Task) -> ControlFlow<()>;
 
     fn resume(self: Pin<&mut Self>, task: &Self::Task) -> ControlFlow<()>;
 
@@ -117,7 +120,7 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         O::Retention: release::Mode,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv;
 
     fn push_input<'a, 'scope, G, O, D, B>(
@@ -136,7 +139,7 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         O::Retention: release::Mode,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Retain<'d>;
 
     fn finish_input<'a, 'scope, G, O, D, B>(
@@ -150,7 +153,7 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         O::Retention: release::Mode,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv;
 
     fn poll_input<'a, 'scope, G, O, D, B>(
@@ -167,7 +170,7 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         O::Retention: release::Mode,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv;
 
     fn drive_tasks<'scope, 'turn, O, L, E, B, A>(
@@ -176,7 +179,7 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
             'scope,
             'd,
             A,
-            server::Session<'d, Self, ID, L, E::State, O::Retention>,
+            server::Session<'d, Self, ID, L, E, O::Retention>,
             ID,
             B,
         >,
@@ -191,8 +194,7 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         O::Retention: release::Mode,
         L: rotation::Policy<'d>,
-        E: deadline::Policy<'d>,
-        E::State: state::State<'d>,
+        E: deadline::State<'d>,
         B: Retain<'d>,
         A: auth::Mode<'d, ID, Identity = id::Driver<'d>>;
 }
@@ -259,14 +261,14 @@ pub(in crate::manifold) fn finish_input<
 ) where
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    D: state::State<'d>,
+    D: deadline::State<'d>,
     B: Recv,
 {
     let Some(mut live) = book.entries.resolve(owner, index, true) else {
         return failure::unbound(native.life, native.conn, owner, index);
     };
     let id = live.id();
-    if let Err(error) = D::transition(native.deadline, id, Transition::InputFinished, native.now) {
+    if let Err(error) = native.deadline.transition(id, Transition::InputFinished, native.now) {
         return native.close(error.code());
     }
     book.body_credit.scope(|mut ledger| {
@@ -281,7 +283,7 @@ pub(in crate::manifold) fn finish_input<
         match unsafe { &mut *place } {
             Entry::Reserved | Entry::Stopped => {
                 live.remove();
-                let retired = finish::removed(
+                let retired = retire::removed(
                     native.h3,
                     native.deadline,
                     native.now,
@@ -300,6 +302,7 @@ pub(in crate::manifold) fn finish_input<
             | Entry::Streaming(_)
             | Entry::Initial(..)
             | Entry::Chunk(..)
+            | Entry::FinalChunk(..)
             | Entry::Finishing
             | Entry::Response(_)
             | Entry::Closing(_)
@@ -343,7 +346,7 @@ pub(in crate::manifold) fn push_input<
 ) where
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    D: state::State<'d>,
+    D: deadline::State<'d>,
     B: Retain<'d>,
 {
     let bytes = data.as_ref().map_or(0, |data| data.len().get());
@@ -388,7 +391,10 @@ pub(in crate::manifold) fn push_input<
                 if let Err(rejected) = state.input.push(data, boundary) {
                     let (input, error) = match rejected {
                         PushError::Finished(input) => (input, Error::Body(InputFinished)),
-                        PushError::Buffer(rejected) => rejected.into_parts(),
+                        PushError::Buffer(rejected) => {
+                            let (input, cause) = rejected.into_parts();
+                            (input, Error::Segments(cause))
+                        }
                         PushError::Finish { input, error } => (input, Error::Duplex(error)),
                     };
                     drop(input);
@@ -435,7 +441,7 @@ pub(in crate::manifold) fn push_input<
                 }
                 if boundary == Boundary::End {
                     live.remove();
-                    if let Err(error) = finish::removed(
+                    if let Err(error) = retire::removed(
                         native.h3,
                         native.deadline,
                         native.now,

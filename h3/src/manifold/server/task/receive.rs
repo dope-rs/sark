@@ -19,7 +19,7 @@ use crate::{
     manifold::{
         self, requests,
         server::{
-            self, Session, deadline::state::State, failure, rotation, task::ingress::item::Item,
+            self, Session, deadline::State, failure, rotation, task::ingress::item::Item,
         },
     },
 };
@@ -72,7 +72,7 @@ where
         let received = if matches!(note.event, manifold::Event::Readable { .. })
             && let Some(local) = note.handle
             && let Some(ident) = requests::Identity::new(local.local())
-            && !schedule::Status::new(state.h3.h3()).rejected(local.id())
+            && !schedule::Status::new(state.h3.h3()).is_rejected(local.id())
         {
             let slot = match local.try_slot(conn) {
                 Ok(Some(slot)) => slot,
@@ -119,8 +119,7 @@ where
                         manifold::close_connection_scoped(conn, error.code());
                         break 'receive mux::Disposition::Accept;
                     }
-                    if let Err(error) = E::transition(
-                        &mut state.deadline,
+                    if let Err(error) = state.deadline.transition(
                         id,
                         timeline::Transition::AwaitingHead,
                         now,

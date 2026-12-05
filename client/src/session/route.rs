@@ -12,7 +12,7 @@ use crate::{
     config::report,
     dynamic::{channel, origin},
     exchange::{
-        net::{self, PoolTag},
+        net::{self, PoolTag, pools::Connection},
         protocol::Protocol,
         reuse,
     },
@@ -29,7 +29,7 @@ pub(crate) trait Route<'s, 'd, ID: Identity>:
         'd,
         ID,
         Tag: PoolTag<'d, ID>,
-        Failure: report::Policy<
+        Failure: report::raw::Policy<
             <Self as Kind<'d, ID>>::Error,
             State<'d> = <Self as Kind<'d, ID>>::State,
         >,
@@ -58,13 +58,13 @@ pub(crate) trait Route<'s, 'd, ID: Identity>:
 impl<'s, 'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w> Route<'s, 'd, ID>
     for Port<'w, 'd, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     type Receipt = ();
 
     fn can_wake(&self, region: &region::Token<region::Identity<'d>>) -> bool {
         let net = &self.protocol.transport;
-        net.pool.directory.ready.has_ready(region) && net.waiters.has_active()
+        net.pool.ready.has_ready(region) && net.waiters.has_active()
     }
 
     fn protocol(&self) -> &Protocol<'d, ID, (), terminal::Error<'w, W>, F> {
@@ -120,8 +120,8 @@ impl<'s, 'd: 's, ID: Identity + 's> Route<'s, 'd, ID> for channel::Port<'d, ID> 
         conn: conn::Id<'d, ID>,
         driver: &mut driver::Local<'d>,
     ) -> Result<(), Connect<'d, ID>> {
-        let transport = &self.protocol.transport;
-        let reserve = match transport.pool.try_connect(conn) {
+        let net = &self.protocol.transport;
+        let reserve = match Connection::reserve(&net.pool, conn, driver.region_token()) {
             Ok(reserve) => reserve,
             Err(error) => {
                 self.fail(&attempt, channel::Failure::Activation(error));
@@ -131,14 +131,9 @@ impl<'s, 'd: 's, ID: Identity + 's> Route<'s, 'd, ID> for channel::Port<'d, ID> 
         let (origin, waiter) = attempt
             .try_settle(channel::Outcome::Connected(conn))
             .map_err(|(cause, outcome)| Connect::Mailbox(cause, outcome))?;
-        transport.pool.connect(
-            reserve,
-            driver.region_token(),
-            origin,
-            reuse::Admission::Reserved,
-        );
-        transport.waiters.wake(origin);
-        transport.waiters.wake_io();
+        reserve.connect(origin, reuse::Admission::Reserved);
+        net.waiters.wake(origin);
+        net.waiters.wake_io();
         if let Some(waiter) = waiter {
             waiter.wake();
         }

@@ -1,14 +1,25 @@
 use std::cell::Cell;
 
-use sark_h1::wire::response::Context;
+use sark_h1::{
+    route,
+    wire::{output::Headers, response::Context},
+};
 use sark_http::{
     field,
-    h1::head::line::Version,
+    h1::head::{
+        line::Version,
+        response::{Date, Server},
+    },
     payload::response::{Method, headers},
 };
 
 pub const DATE: &[u8; 29] = b"Mon, 01 Jan 2026 00:00:00 GMT";
 pub const RESPONSE: Context = Context::new(Method::Other, Version::Eleven);
+pub const HEADERS: Headers<'static> = Headers {
+    policy: route::Policy::new(route::Mode::Plain, Date::Include, Server::Include),
+    value: Some(DATE),
+    response: RESPONSE,
+};
 pub const ENCODED_BODY: [u8; 256] = [b'x'; 256];
 
 pub const ENTRIES: [headers::Entry<'static>; 2] = [

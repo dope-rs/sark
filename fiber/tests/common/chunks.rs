@@ -1,6 +1,46 @@
-use std::{cell::Cell, collections::VecDeque, pin::Pin, rc::Rc, task::Poll};
+use std::{array::IntoIter, cell::Cell, collections::VecDeque, pin::Pin, rc::Rc, task::Poll};
 
 use dope::core::executor::task::{Stream, context::PollCall};
+use sark_http::payload::response::dispatch::{self, Source, chunk::Chunk};
+
+pub struct Counted<'d> {
+    length: u64,
+    chunks: IntoIter<Option<&'d [u8; 2]>, 3>,
+}
+
+impl Counted<'_> {
+    const HEAD_ONLY: u64 = u64::MAX;
+
+    pub(crate) fn reply(n: u64) -> dispatch::Stream<Self, (), true> {
+        dispatch::Stream::known((n != 0).then(|| Self {
+            length: n,
+            chunks: [Some(b"ab"), None, Some(b"cd")].into_iter(),
+        }))
+    }
+}
+
+impl Source for Counted<'_> {
+    fn length(&self) -> u64 {
+        self.length
+    }
+}
+
+impl<'d> Stream<'d> for Counted<'d> {
+    type Item = Chunk<'d>;
+
+    fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
+        let (source, cx) = call.into_parts();
+        let source = source.get_mut();
+        assert_ne!(source.length, Self::HEAD_ONLY, "HEAD source polled");
+        match source.chunks.next() {
+            Some(None) => {
+                cx.wake();
+                Poll::Pending
+            }
+            item => Poll::Ready(item.flatten().map(Chunk::from)),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Trace {
@@ -18,6 +58,7 @@ pub struct Chunks<T> {
     trace: Option<Rc<Trace>>,
     address: Option<usize>,
     park: bool,
+    final_item: bool,
 }
 
 impl<T> Chunks<T> {
@@ -28,11 +69,17 @@ impl<T> Chunks<T> {
             trace,
             address: None,
             park: false,
+            final_item: false,
         }
     }
 
     pub(crate) fn park(mut self, park: bool) -> Self {
         self.park = park;
+        self
+    }
+
+    pub(crate) fn end_on_last(mut self, known: bool) -> Self {
+        self.final_item = known;
         self
     }
 }
@@ -48,6 +95,11 @@ impl<T> PinnedDrop for Chunks<T> {
 
 impl<'d, T> Stream<'d> for Chunks<T> {
     type Item = T;
+
+    fn is_final(&self) -> bool {
+        self.final_item && !self.park && self.chunks.is_empty()
+    }
+
     fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
         let (self_, cx) = call.into_parts();
         let address = self_.as_ref().get_ref() as *const Self as usize;

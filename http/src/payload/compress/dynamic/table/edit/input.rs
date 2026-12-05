@@ -1,14 +1,9 @@
-use mode::records;
-use o3::{
-    depot,
-    depot::map::{compact, compact::Insert as _},
-};
 use table::{edit, state};
 
 use crate::{
     field::metadata::{block, map::record},
     payload::compress::dynamic::{
-        ENTRY_OVERHEAD, Field, Whole, field::NAME_LEN_MASK, hash, index::Key, mode, table,
+        ENTRY_OVERHEAD, Field, Whole, field::NAME_LEN_MASK, hash, mode, table,
     },
 };
 
@@ -75,79 +70,12 @@ impl<'a, 'field> Input<'a, 'field> {
     }
 
     pub(in crate::payload::compress::dynamic::table) fn insert(self) {
-        let mut next = loop {
-            let parts = self.table.storage.parts_mut();
-            match state::raw::Ready::admit(parts, self.size) {
-                state::Admission::Evict(oldest) => table::Remove::new(oldest).remove(),
-                state::Admission::Ready(next) => break next,
+        let mut storage = &mut self.table.storage;
+        loop {
+            match state::Ready::admit(storage, self.size) {
+                state::Admission::Evict(oldest) => storage = oldest.remove(),
+                state::Admission::Ready(ready) => return ready.insert(self.field, self.digest),
             }
-        };
-        let (slot, tail) = next.encode(self.field);
-        let next = next.finish(records::Direct::new(slot, self.digest), tail);
-        let exact = table::Insert::<0> { next }.insert();
-        exact.insert();
-    }
-}
-
-pub(in crate::payload::compress::dynamic::table) struct Insert<'a, const N: usize> {
-    pub(in crate::payload::compress::dynamic::table) next: state::raw::Push<'a, mode::Direct>,
-}
-
-unsafe impl<const N: usize> compact::raw::Read for Insert<'_, N> {
-    fn layout(&self) -> compact::Layout {
-        self.next
-            .parts()
-            .state
-            .layout
-            .index
-            .layout(Key::staged::<N>())
-    }
-
-    fn bytes(&self) -> &[u8] {
-        self.next.parts().index
-    }
-}
-
-unsafe impl<const N: usize> compact::raw::Source for Insert<'_, N> {
-    fn hash(value: compact::Value<'_, Self>) -> u64 {
-        let record = unsafe {
-            value
-                .owner()
-                .next
-                .parts()
-                .ledger
-                .get_unchecked(value.index())
-        };
-        Key::staged::<N>().of(record.digest())
-    }
-}
-
-unsafe impl<const N: usize> compact::raw::Write for Insert<'_, N> {
-    unsafe fn bytes_mut(&mut self) -> &mut [u8] {
-        unsafe { self.next.bytes_mut() }
-    }
-}
-
-unsafe impl<'a> compact::raw::Insert for Insert<'a, 0> {
-    type Output = Insert<'a, 1>;
-
-    fn input(&self) -> compact::Value<'_, Self> {
-        unsafe { compact::Value::new(depot::raw::Proof::new((self, self.next.raw()))) }
-    }
-
-    unsafe fn inserted(self) -> Self::Output {
-        Insert { next: self.next }
-    }
-}
-
-unsafe impl compact::raw::Insert for Insert<'_, 1> {
-    type Output = ();
-
-    fn input(&self) -> compact::Value<'_, Self> {
-        unsafe { compact::Value::new(depot::raw::Proof::new((self, self.next.raw()))) }
-    }
-
-    unsafe fn inserted(self) {
-        self.next.commit();
+        }
     }
 }

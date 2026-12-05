@@ -7,7 +7,7 @@ use crate::field::metadata::{
 };
 use o3::buffer::write::Sink as _;
 
-use crate::field::metadata::hpack::decode::{self, limit};
+use crate::field::metadata::hpack::decode::{self, Admission, limit};
 
 const MAX_LITERAL_LEN: usize = 1 << 24;
 
@@ -68,10 +68,10 @@ impl<'a> Encoded<'a> {
     {
         if matches!(self.encoding, strings::Encoding::Plain) {
             let name = match limit::Bound::new(cap).admit(self.payload.len()) {
-                limit::Admission::Admitted => Some(block::Named::from_span(
+                Admission::Admitted => Some(block::Named::from_span(
                     record::Span::from_slice(self.payload),
                 )),
-                limit::Admission::Exceeded => None,
+                Admission::Exceeded => None,
             };
             return Ok((self.payload.len(), name));
         }
@@ -129,10 +129,10 @@ impl<'a> Encoded<'a> {
     {
         if matches!(self.encoding, strings::Encoding::Plain) {
             let span = match limit::Bound::new(cap).admit(self.payload.len()) {
-                limit::Admission::Admitted => Some(block::Valued::from_span(
+                Admission::Admitted => Some(block::Valued::from_span(
                     record::Span::from_slice(self.payload),
                 )),
-                limit::Admission::Exceeded => None,
+                Admission::Exceeded => None,
             };
             return Ok((self.payload.len(), span));
         }

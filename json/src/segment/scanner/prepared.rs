@@ -2,6 +2,7 @@ use std::{num::NonZero, task::Poll};
 
 use crate::segment::{
     Document,
+    input::Position,
     scanner::{
         Scanning, Stream,
         plan::{Plan, Prepare},
@@ -32,7 +33,7 @@ impl<'d> Prepared<'d> {
         let mut left = budget;
         while let Some(budget) = NonZero::new(left) {
             if self.sweep {
-                let end = self.document.input.end();
+                let end = Position::end(&self.document.input);
                 if self
                     .stream
                     .reap(

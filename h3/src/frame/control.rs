@@ -48,13 +48,13 @@ impl<'a> Control<'a> {
             payload: Payload::Varint(value),
         }
     }
+
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.header.header_len + self.header.length.get() as usize
+    }
 }
 
 impl Wire for Control<'_> {
-    fn encoded_len(&self) -> usize {
-        self.header.header_len + self.header.length.get() as usize
-    }
-
     fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
         self.header.encode(out)?;
         match self.payload {

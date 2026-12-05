@@ -3,27 +3,16 @@ pub mod common;
 use std::cell::Cell;
 
 use common::fields::{
-    Counted, DATE, ENCODED_BODY, ENTRIES, GENERATED_IDENTITY, GROUP, GROUP_ENCODING, IDENTITY,
-    RESPONSE,
+    Counted, ENCODED_BODY, ENTRIES, GENERATED_IDENTITY, GROUP, GROUP_ENCODING, HEADERS, IDENTITY,
 };
 use o3::buffer::write::{self, Sink as _};
-use sark_h1::wire::{
-    output::Headers,
-    response::{
-        Error, Writer,
-        framing::{Framing as _, Length},
-    },
+use sark_h1::wire::response::{
+    Error, Writer,
+    framing::{Framing as _, Length},
 };
 use sark_http::{
     field,
-    h1::head::response::Server,
     payload::response::{headers, status::Code},
-};
-
-const HEADERS: Headers<'static> = Headers {
-    value: Some(DATE),
-    server: Server::Include,
-    response: RESPONSE,
 };
 
 #[test]

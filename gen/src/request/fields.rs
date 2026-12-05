@@ -242,7 +242,7 @@ impl Fields {
             let query = parse(&field.attrs, "query")?;
             let path = path(&field.attrs, &ident)?;
             let view = types::View::new(&field.ty);
-            if types::View::new(view.value()).is_named("AcceptEncoding")
+            if types::View::new(view.value()).is_named("Qualities")
                 && (!view.is_optional()
                     || header.as_ref().is_none_or(|header| {
                         !header.name.value().eq_ignore_ascii_case("accept-encoding")
@@ -251,7 +251,7 @@ impl Fields {
             {
                 return Err(syn::Error::new_spanned(
                     field,
-                    "AcceptEncoding requires Option and an accept-encoding header without default",
+                    "use Option<Qualities> on an accept-encoding header without a default",
                 ));
             }
             let raw = contains(&field.attrs, "raw_body");

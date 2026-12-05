@@ -1,16 +1,17 @@
+use o3::mem::slot;
+use std::{convert::Infallible, mem::MaybeUninit, num::NonZero};
 use std::{ops::ControlFlow, task::Poll};
-use std::num::NonZero;
 pub mod common;
-use o3::buffer::{resident, storage::Shared};
+use o3::buffer::{segments, storage::Shared};
 use sark_json::{
-    parsing::{Decode, Request},
+    parsing::{self, Decode, Request},
     segment,
 };
 
 use crate::common::decode::*;
 
 fn ready<T>(
-    progress: Poll<Result<ControlFlow<((), T), std::convert::Infallible>, sark_json::parsing::Error<'_>>>,
+    progress: Poll<Result<ControlFlow<((), T), Infallible>, parsing::Error<'_>>>,
 ) -> Option<T> {
     match progress {
         Poll::Pending => None,
@@ -48,9 +49,11 @@ fn generic_decode_paths() {
 
 #[test]
 fn field_span_ownership() {
-    let one = Shared::try_copy(br#"[{"text":"alpha"}]"#).expect("the literal segment must allocate");
+    let one =
+        Shared::try_copy(br#"[{"text":"alpha"}]"#).expect("the literal segment must allocate");
     let expected = one.as_ref()[10..].as_ptr();
-    let decoded = <Vec<Plain> as Decode>::decode(one).expect("the complete array must yield values");
+    let decoded =
+        <Vec<Plain> as Decode>::decode(one).expect("the complete array must yield values");
     let decoded = decoded.into_iter().next().expect("one root value");
     assert_eq!(decoded.text.as_slice(), b"alpha");
     assert_eq!(decoded.text.as_slice().as_ptr(), expected);
@@ -63,7 +66,10 @@ fn field_span_ownership() {
     let mut turns = 0;
     let decoded = loop {
         turns += 1;
-        if let Some(decoded) = ready(decoder.poll(NonZero::<usize>::MIN.saturating_add(1), ControlFlow::Break(()))) {
+        if let Some(decoded) = ready(decoder.poll(
+            NonZero::<usize>::MIN.saturating_add(1),
+            ControlFlow::Break(()),
+        )) {
             break decoded;
         }
     };
@@ -88,7 +94,7 @@ fn escaped_owner_join() {
 }
 
 #[test]
-fn skips_discarded_values_before_end() {
+fn skips_discarded_values() {
     for prefix in IGNORED_VALUES {
         let selected = Shared::try_copy(SELECTED_PREFIX).expect("selected owner");
         let ptr = selected.as_ref()[9..].as_ptr();
@@ -97,18 +103,28 @@ fn skips_discarded_values_before_end() {
         ignored.resize(32 * 1024, b'x');
         let ignored = Shared::try_from(&mut ignored).expect("ignored owner");
         let skipped = ignored.len();
-        let mut output = std::mem::MaybeUninit::uninit();
-        let mut decoder = segment::Decoder::<Selective>::try_feed((), o3::mem::slot::raw::Vacant::new(&mut output))
-            .expect("decoder");
+        let mut output = MaybeUninit::uninit();
+        let mut decoder =
+            segment::Decoder::<Selective>::try_feed((), slot::raw::Vacant::new(&mut output))
+                .expect("decoder");
         for owner in [selected, ignored] {
-            assert!(decoder.get_mut().try_push(Shared::<resident::State<'_>>::from(owner).into()).is_ok(), "input owner rejected");
+            assert!(
+                decoder
+                    .get_mut()
+                    .try_push(segments::raw::Data::<(), Infallible>::new(owner.into()))
+                    .is_ok(),
+                "input owner rejected"
+            );
         }
         let mut turns = 0;
         let mut released = 0;
         let mut chunks = 0;
         loop {
             turns += 1;
-            let progress = decoder.get_mut().poll(NonZero::<usize>::MIN.saturating_add(1023), ControlFlow::Continue(()));
+            let progress = decoder.get_mut().poll(
+                NonZero::<usize>::MIN.saturating_add(1023),
+                ControlFlow::Continue(()),
+            );
             released += decoder.get_mut().take_bytes();
             chunks += decoder.get_mut().take_chunks().into_raw();
             match progress {
@@ -123,10 +139,19 @@ fn skips_discarded_values_before_end() {
         assert_eq!(decoder.get_mut().take_chunks().into_raw(), 0);
         assert!(turns >= 32);
         let end = Shared::try_copy(VALUE_END).expect("closing owner");
-        assert!(decoder.get_mut().try_push(Shared::<resident::State<'_>>::from(end).into()).is_ok(), "closing owner rejected");
+        assert!(
+            decoder
+                .get_mut()
+                .try_push(segments::raw::Data::<(), Infallible>::new(end.into()))
+                .is_ok(),
+            "closing owner rejected"
+        );
         let mut decoder = segment::Decoder::<Selective>::close(decoder);
         let decoded = loop {
-            if let Some(decoded) = ready(decoder.get_mut().poll(NonZero::<usize>::MIN.saturating_add(1023), ControlFlow::Break(()))) {
+            if let Some(decoded) = ready(decoder.get_mut().poll(
+                NonZero::<usize>::MIN.saturating_add(1023),
+                ControlFlow::Break(()),
+            )) {
                 break decoded;
             }
         };

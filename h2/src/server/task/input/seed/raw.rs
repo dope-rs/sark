@@ -13,7 +13,7 @@ use dope::core::BranchError;
 use o3::mem::slot;
 use sark_core::{
     body::{self, admit, credit, flow},
-    decode::incoming,
+    decode,
     life::{self, exchange},
     manifold::schedule::Entry,
     request::{Projection, Read},
@@ -65,7 +65,6 @@ where
     Q: route::Own<'d, Infallible, Infallible, Codec = C>,
     Q::Head: Read<Q>,
     C: flow::raw::Codec<'d>,
-    C::SeedError: Into<BranchError<C::InitError, C::JoinError>>,
     G: Guard<S>,
     O: credit::Origin,
     F: rules::Policy,
@@ -140,7 +139,7 @@ where
     let metadata = root.as_mut_ptr().cast::<Entry<'row, stream::Key, I, 9>>();
     let base = unsafe { (*metadata.as_ptr()).as_mut_ptr() };
     let call = identify(owner, unsafe { (*metadata.as_ptr()).key() });
-    let previous = base.cast::<incoming::raw::Buffered<
+    let previous = base.cast::<decode::raw::Buffered<
         Tag,
         ParsedHead<Q>,
         flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible>,
@@ -154,7 +153,7 @@ where
             drop(head);
             let released = if FINISHED {
                 let loan = root.reborrow();
-                let previous = base.cast::<incoming::raw::Buffered<
+                let previous = base.cast::<decode::raw::Buffered<
                     Tag,
                     ParsedHead<Q>,
                     flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible, admit::Buffered>,
@@ -196,7 +195,7 @@ where
             let code = Q::reject(error).status();
             let released = if FINISHED {
                 let loan = root.reborrow();
-                let previous = base.cast::<incoming::raw::Buffered<
+                let previous = base.cast::<decode::raw::Buffered<
                     Tag,
                     ParsedHead<Q>,
                     flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible, admit::Buffered>,
@@ -257,7 +256,7 @@ where
             unsafe {
                 flow::raw::Receiver::<'d, C, Infallible, Infallible, admit::Finished>::seed_at(
                     &mut input,
-                    offset_of!(incoming::raw::Buffered<
+                    offset_of!(decode::raw::Buffered<
                         Tag, ParsedHead<Q>,
                         flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible, admit::Buffered>,
                         mem::MaybeUninit<response::Head<'d>>,
@@ -270,7 +269,7 @@ where
             unsafe {
                 flow::raw::Receiver::<'d, C, Infallible, Infallible, admit::Open>::seed_at(
                     &mut input,
-                    offset_of!(incoming::raw::Buffered<
+                    offset_of!(decode::raw::Buffered<
                         Tag, ParsedHead<Q>,
                         flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible>,
                         mem::MaybeUninit<response::Head<'d>>,

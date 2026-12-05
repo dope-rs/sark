@@ -59,9 +59,8 @@ impl Payload for [u8] {
         let mut wire = vec![0; plan.wire_len()];
         plan.bind(self, Some(mask))
             .map_err(Build::Bind)?
-            .bind(&mut wire)
-            .map_err(Build::Bind)?
-            .encode();
+            .encode(&mut wire)
+            .map_err(Build::Bind)?;
         Ok(wire)
     }
 

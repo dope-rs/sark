@@ -47,7 +47,7 @@ impl<'a> Entries<'a, true> {
         Some(Self::from_source(source, rest))
     }
 
-    pub(crate) fn target<S>(
+    pub fn target<S>(
         source: &'a pool::Span<owners::Plain<pool::Layout>, pool::Owned, S>,
         range: ops::Range<usize>,
     ) -> Option<Self> {

@@ -69,13 +69,13 @@ impl<'d> State<'d> {
                     return Err(Failure::Prepare(cause));
                 }
             };
-            match prepared.try_bind().map_err(Failure::Payload)? {
+            let ready = match prepared.try_bind().map_err(Failure::Payload)? {
                 Offer::Prefix(lease) => {
                     let (owner, value) = lease.into_parts();
                     match requests.admit_left(value) {
                         Ok(request::Admission::Ready(ready)) => {
                             owner.commit();
-                            ready.push();
+                            ready
                         }
                         Err(value) => {
                             owner.return_item(value);
@@ -97,7 +97,7 @@ impl<'d> State<'d> {
                     match requests.admit_right(value) {
                         Ok(request::Admission::Ready(ready)) => {
                             owner.commit();
-                            ready.push();
+                            ready
                         }
                         Err(value) => {
                             owner.return_item(value);
@@ -114,7 +114,8 @@ impl<'d> State<'d> {
                         }
                     }
                 }
-            }
+            };
+            ready.push();
         }
         self.drive(before, waiters).map_err(Failure::Drive)?;
         Ok(Flush::Written)

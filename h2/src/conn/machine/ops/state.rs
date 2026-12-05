@@ -50,7 +50,7 @@ impl<R: crate::Role> State<R> {
         &self.lifecycle
     }
 
-    pub fn streams(&self) -> &registry::raw::Store<R> {
+    pub fn streams(&self) -> &registry::Store<R> {
         &self.active_streams.store
     }
 
@@ -184,23 +184,8 @@ impl<R: crate::Role> State<R> {
     }
 
     pub(in crate::conn) fn flush_resets<T: outputs::Reset + ?Sized>(&mut self, outbound: &mut T) {
-        while let Some(reset) = registry::raw::Pending::new(&mut self.active_streams) {
-            let stream = reset.key();
-            match outbound.write(stream, reset.error()) {
-                Ok(()) => {}
-                Err(
-                    outputs::Full::Append(_)
-                    | outputs::Full::Barrier
-                    | outputs::Full::Payloads { .. }
-                    | outputs::Full::Bytes { .. },
-                ) => {
-                    outbound.set_barrier(outputs::Barrier::Blocked);
-                    return;
-                }
-            }
-            reset.commit();
-        }
-        outbound.set_barrier(outputs::Barrier::Open);
+        let barrier = self.active_streams.drain(outbound);
+        outbound.set_barrier(barrier);
     }
 
     pub(in crate::conn::machine) fn receive<'a, 'd, C, S, B, E, I>(
@@ -241,13 +226,13 @@ impl<R: crate::Role> State<R> {
         } = &mut *self;
 
         let (key, record) = match active.store.lookup(history, proof) {
-            registry::raw::Lookup::Active(key, record) => (key, record),
-            registry::raw::Lookup::Class(history::Past::Idle) => {
+            registry::Lookup::Active(key, record) => (key, record),
+            registry::Lookup::Class(history::Past::Idle) => {
                 return input
                     .prepare(total)?
                     .reject(conn::Error::Protocol(conn::Protocol::Idle(id)));
             }
-            registry::raw::Lookup::Class(history::Past::Closed) => {
+            registry::Lookup::Class(history::Past::Closed) => {
                 let receive = match flow::Endpoint::receive_data(recv, flow, target) {
                     Ok(receive) => receive,
                     Err(error) => {
@@ -347,7 +332,7 @@ impl<R: crate::Role> State<R> {
         record.state = next;
         record.remaining = left;
         if matches!(boundary, Boundary::End) && matches!(Endpoint::of::<R>(), Endpoint::Server) {
-            unsafe { record.queue_end() };
+            record.queue_end();
         }
         data.frame.commit();
         data.event.insert(event::Event::Data {

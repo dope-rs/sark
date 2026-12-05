@@ -156,8 +156,7 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
                 }
             }
         };
-        let requeue = context.take_requeue();
-        drop(context);
+        let requeue = context.into_requeue();
         let item = match output {
             Poll::Pending => {
                 return works::pending(selected, requeue, index, turn.owner, turn.mode);
@@ -353,23 +352,17 @@ pub(in crate::server) fn retire<'d, I, C: Copy, F, M, const N: usize>(
     }
 }
 
-pub(in crate::server) fn failure<'slot, 'reg, 'd, ID, T, M, P, Flat, Queue, const N: usize>(
-    vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
-    binding: registry::Entry<'reg, T>,
-    quota: [&mut u32; N],
-    key: stream::Key,
+pub(in crate::server) fn failure<C: Copy, M, P>(
+    turn: &mut Turn<'_, '_, '_, C, M, P>,
+    call: exchange::Id<C, stream::Key>,
     error: &crate::conn::Error,
-    turn: &mut Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
 ) -> numbers::ErrorCode
 where
-    ID: Identity + 'd,
-    M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-    P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-    Queue: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
+    M: life::Mode<C, stream::Key>,
+    P: Response<exchange::Id<C, stream::Key>>,
 {
     let code = error.code();
-    respond(turn.mode, identify(turn.owner, key), error, turn.report);
-    release::<ID, T, _, _, N>(vacant, binding, quota);
+    respond(turn.mode, call, error, turn.report);
     code
 }
 

@@ -2,14 +2,12 @@ use data::raw::Payload as _;
 use dope_net::link::egress::data;
 use o3::buffer::raw::Scatter as _;
 use sark_core::manifold::Content;
-use sark_http::payload::compress::{Compression as _, Gzip, Output};
+use sark_http::payload::compress::{Compression as _, Gzip};
 
 #[test]
 fn compressed_owner_returns() {
     let mut gzip = Gzip::try_new().expect("gzip allocation");
-    let Output::Compressed(owner) = gzip.encode(&[b'x'; 256]) else {
-        panic!("compressible frame");
-    };
+    let owner = gzip.encode(&[b'x'; 256]).expect("compressible frame");
     let pointer = owner.as_ref().as_ptr();
     let len = owner.len();
     let value: Content<'_> = Content::Frozen(owner);

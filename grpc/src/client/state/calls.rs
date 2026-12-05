@@ -78,23 +78,20 @@ impl<'d> Store<'d> {
         &mut self,
         stream: stream::Key,
         target: Target,
-    ) -> schedule::InsertResult<stream::Key, ()> {
+    ) -> Result<(), schedule::Insert<stream::Key, ()>> {
         let slot = self.records.try_vacant(stream)?;
-        let _ = slot.store(
-            Record {
-                response: Some(Response {
-                    target,
-                    http_status: None,
-                    grpc: false,
-                    metadata: metadata::Decoded::new(),
-                    deframer: message::Deframer::new(self.max_message_len),
-                    message: None,
-                }),
-                requests: fifo::Fifo::new(),
-                boundary: Boundary::More,
-            },
-            None,
-        );
+        slot.insert(Record {
+            response: Some(Response {
+                target,
+                http_status: None,
+                grpc: false,
+                metadata: metadata::Decoded::new(),
+                deframer: message::Deframer::new(self.max_message_len),
+                message: None,
+            }),
+            requests: fifo::Fifo::new(),
+            boundary: Boundary::More,
+        });
         Ok(())
     }
 

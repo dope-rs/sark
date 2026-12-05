@@ -1,5 +1,5 @@
 //! JSON sizing and encoding machinery.
-use std::mem;
+use std::fmt::NumBuffer;
 
 use escape::Split;
 use exact::Overflow;
@@ -49,13 +49,12 @@ pub trait Write: write::Sink {
     }
 
     fn put_u64(&mut self, value: u64) -> Result<(), Self::Error> {
-        let mut digits;
+        let mut digits = NumBuffer::new();
         let bytes = if value < 100 {
-            let pair = &numbers::raw::PAIRS[value as usize];
+            let pair = &numbers::PAIRS[value as usize];
             if value < 10 { &pair[1..] } else { pair }
         } else {
-            digits = [mem::MaybeUninit::uninit(); 20];
-            numbers::raw::decimal_uninit(value, &mut digits)
+            value.format_into(&mut digits).as_bytes()
         };
         self.write_slice(bytes)
     }
@@ -330,7 +329,7 @@ impl<T: TryEncode + TryMaxSize> Body<T> {
     }
 }
 
-impl<'req, 'd, Ranges: Copy + 'd, D, T: TryEncode> dispatch::Response<'req, 'd, D, Ranges>
+impl<'req, 'd, Ranges: Copy + 'd, D, T: TryEncode> dispatch::Emit<'req, 'd, D, Ranges>
     for Response<T>
 {
     type Kind = dispatch::Sync;

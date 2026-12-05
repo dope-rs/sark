@@ -38,7 +38,7 @@ unsafe impl<const N: usize> compact::raw::Source for Insert<'_, '_, N> {
 
 unsafe impl<const N: usize> compact::raw::Write for Insert<'_, '_, N> {
     unsafe fn bytes_mut(&mut self) -> &mut [u8] {
-        self.ready.storage.index_mut()
+        self.ready.storage.index_parts().1
     }
 }
 

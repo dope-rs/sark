@@ -1,12 +1,11 @@
 pub(in crate::field::metadata::hpack::decode) mod complete;
-mod kind;
 pub(in crate::field::metadata::hpack::decode) mod literal;
 pub(in crate::field::metadata::hpack::decode) mod lookup;
 pub(in crate::field::metadata::hpack::decode) mod payload;
 pub(in crate::field::metadata::hpack::decode) mod repr;
 
 use crate::{
-    field::metadata::{block::buffer, map::record},
+    field::metadata::{block::buffer, map::record, section::rules},
     payload::compress::dynamic,
 };
 use dynamic::{insert::stages, mode::Staged, plan, table};
@@ -123,18 +122,14 @@ impl Decoder {
     }
 
     pub fn discard(self, input: &[u8]) -> Result<Self, decode::Error> {
-        self.decode_to::<mode::Discard, crate::field::metadata::section::rules::RejectPush>(
-            input,
-            &mut limit::Budget::new(None),
-            &mut (),
-        )
+        self.decode_to::<(), rules::RejectPush>(input, &mut limit::Budget::new(None), &mut ())
     }
 
-    pub(super) fn decode_to<M: mode::Kind, A: crate::field::metadata::section::rules::Push>(
+    pub(super) fn decode_to<M: mode::Kind, A: rules::Push>(
         mut self,
         mut input: &[u8],
         budget: &mut limit::Budget,
-        sink: &mut M::Sink,
+        sink: &mut M,
     ) -> Result<Self, M::Error> {
         match complete::run::<M, A>(&mut self.core, self.dyn_table, &mut input, budget, sink) {
             complete::Outcome::Complete(table) => {
@@ -142,7 +137,9 @@ impl Decoder {
                 self.dyn_table = table;
                 Ok(self)
             }
-            complete::Outcome::NeedMore(_, _) => Err(decode::Error::NeedMore.into()),
+            complete::Outcome::Integer(..) | complete::Outcome::Literal(..) => {
+                Err(decode::Error::NeedMore.into())
+            }
             complete::Outcome::Failed(cause) => Err(cause),
         }
     }

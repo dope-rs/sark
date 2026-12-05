@@ -315,7 +315,7 @@ pub(super) fn build(
         #ctors
         #bindings
 
-        impl<#raw_defs> #h1::session::raw::Dispatch<'d, #identity, #wire, #mode>
+        impl<#raw_defs> #h1::session::Dispatch<'d, #identity, #wire, #mode>
             for #raw_ty where #bounds
         {
             type Request = #req_ty;

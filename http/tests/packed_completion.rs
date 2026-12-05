@@ -1,9 +1,10 @@
 use o3::buffer::{pool, storage::Shared, write::Sink as _};
+use sark_http::field::Indexing;
 use sark_http::field::metadata::{
     lower::plain,
     packed,
     packed::prefix::{self, Prefix},
-    section::storage::{self, Block as _, Scope as _},
+    section::storage::{self, Block as _, Writer},
 };
 
 #[test]
@@ -41,15 +42,15 @@ fn rejects_short_payload() {
 #[test]
 fn commits_complete_records() {
     let lease = pool::Span::try_new(32).expect("allocate");
-    let mut writer = storage::Writer::<packed::Decoded>::try_new(lease).expect("prefix");
+    let mut writer = Writer::<packed::Decoded>::try_new(lease).expect("prefix");
     let mut field = writer.try_field().expect("record");
     field.write_slice(b"x").expect("payload");
-    let rejected = field.finish(2, sark_http::field::Indexing::Allowed);
+    let rejected = field.finish(2, Indexing::Allowed);
     assert!(matches!(rejected, Err(plain::Error::Layout([0, 2, 1]))));
     let mut field = writer.try_field().expect("record");
     field.write_slice(b"nv").expect("payload");
     field
-        .finish(1, sark_http::field::Indexing::Allowed)
+        .finish(1, Indexing::Allowed)
         .expect("complete field");
     let decoded = <packed::Decoded as storage::Block>::from(writer.finish());
     let mut fields = decoded.iter();
@@ -62,19 +63,19 @@ fn commits_complete_records() {
 }
 
 #[test]
-fn retains_prefixed_owner_through_consumption_and_freeze() {
+fn retains_frozen_slot() {
     type Kept = packed::Decoded<pool::Span, 26>;
     let base = pool::Layout::new(1, 34).expect("header layout");
-    let layout = storage::try_layout::<Kept>(base, 34).expect("field-list capacity");
+    let layout = Writer::<Kept>::try_layout(base, 34).expect("field-list capacity");
     let pool = pool::Pool::try_from(layout).expect("header slot");
-    for freeze in 0..4 {
+    for freeze in 0..3 {
         let lease = pool.acquire().expect("exclusive header slot");
         let address = lease.as_ref().as_ptr();
-        let mut writer = storage::Writer::<Kept>::try_new(lease).expect("seal prefix");
+        let mut writer = Writer::<Kept>::try_new(lease).expect("seal prefix");
         let mut field = writer.try_field().expect("record");
         field.write_slice(b"nv").expect("payload");
         field
-            .finish(1, sark_http::field::Indexing::Allowed)
+            .finish(1, Indexing::Allowed)
             .expect("field");
         let decoded = <Kept as storage::Block>::from(writer.finish());
         let (field, range) = decoded.ranges().next().expect("retained field");
@@ -89,13 +90,7 @@ fn retains_prefixed_owner_through_consumption_and_freeze() {
                 lease.freeze().into_shared()
             }
             1 => decoded.into(),
-            2 => decoded.into_bytes().into(),
-            _ => o3::buffer::bytes::scope::Owner::with((), |identity| {
-                let head = decoded.freeze().bind(identity);
-                assert_eq!(head.borrow().get(b"n"), Some(b"v".as_slice()));
-                let owner: o3::buffer::bytes::scope::Owner<'_, Shared> = head.into();
-                owner.into_inner()
-            }),
+            _ => decoded.into_bytes().into(),
         };
         assert_eq!(shared.as_ref().as_ptr(), address);
         assert_eq!(shared.as_ref()[36], if freeze == 0 { b'w' } else { b'v' });

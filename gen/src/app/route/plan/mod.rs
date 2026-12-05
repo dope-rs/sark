@@ -3,14 +3,16 @@ use std::collections;
 use crate::runtime::paths::Paths;
 
 mod machine;
+mod mount;
 mod radix;
 
-use crate::app::{route, spec};
+use crate::app::{files, route, spec};
 
 /// Canonical route language and generated matcher plan.
 pub(in crate::app) struct Plan {
     routes: Vec<Route>,
     machine: machine::Machine,
+    pub(in crate::app) mounts: Vec<files::Mount>,
 }
 
 pub(super) struct Route {
@@ -29,20 +31,20 @@ struct Param {
 
 pub(super) enum Target {
     Path(Vec<route::Seg>),
+    Mount(Vec<route::Seg>),
     Asterisk,
 }
 
 enum Relation {
-    Disjoint,
+    Compatible,
     Same,
-    Ordered,
     Ambiguous,
 }
 
 impl Target {
     pub(super) fn path(&self) -> Option<&[route::Seg]> {
         match self {
-            Self::Path(segments) => Some(segments),
+            Self::Path(segments) | Self::Mount(segments) => Some(segments),
             Self::Asterisk => None,
         }
     }
@@ -51,14 +53,15 @@ impl Target {
         use route::Seg::{Literal, Param};
         let (left, right) = match (self, other) {
             (Self::Asterisk, Self::Asterisk) => return Relation::Same,
+            (Self::Mount(a), Self::Mount(b)) if a == b => return Relation::Same,
             (Self::Path(left), Self::Path(right)) if left.len() == right.len() => (left, right),
-            _ => return Relation::Disjoint,
+            _ => return Relation::Compatible,
         };
         let mut narrower = false;
         let mut wider = false;
         for segments in left.iter().zip(right) {
             match segments {
-                (Literal(a), Literal(b)) if a != b => return Relation::Disjoint,
+                (Literal(a), Literal(b)) if a != b => return Relation::Compatible,
                 (Literal(_), Param) => narrower = true,
                 (Param, Literal(_)) => wider = true,
                 _ => {}
@@ -67,13 +70,13 @@ impl Target {
         match (narrower, wider) {
             (false, false) => Relation::Same,
             (true, true) => Relation::Ambiguous,
-            _ => Relation::Ordered,
+            _ => Relation::Compatible,
         }
     }
 }
 
 impl Plan {
-    pub(in crate::app) fn new(entries: &[spec::Entry]) -> syn::Result<Self> {
+    pub(in crate::app) fn new(entries: &[spec::Entry], mounts: Vec<files::Mount>) -> syn::Result<Self> {
         let primary = entries.iter().enumerate().map(|(i, entry)| (i, entry, &entry.paths.0));
         let aliases = entries.iter().enumerate().flat_map(|(i, entry)| {
             entry.paths.1.iter().map(move |path| (i, entry, path))
@@ -105,12 +108,16 @@ impl Plan {
                             "a route pattern cannot contain a query or fragment",
                         ));
                     }
-                    let (segments, params) = route::Seg::parse(path, rest)?;
-                    let params = params
-                        .into_iter()
-                        .map(|(name, depth)| Param { name, depth })
-                        .collect();
-                    (Target::Path(segments), params)
+                    if mounts.iter().any(|mount| mount.routes.contains(&ordinal)) {
+                        mount::parse(path, rest)?
+                    } else {
+                        let (segments, params) = route::Seg::parse(path, rest)?;
+                        let params = params
+                            .into_iter()
+                            .map(|(name, depth)| Param { name, depth })
+                            .collect();
+                        (Target::Path(segments), params)
+                    }
                 };
                 Ok(Route {
                     ordinal,
@@ -128,6 +135,7 @@ impl Plan {
         let mut plan = Self {
             routes,
             machine: machine::Machine::default(),
+            mounts,
         };
         plan.validate()?;
         plan.machine = machine::Machine::build(&plan);
@@ -136,6 +144,10 @@ impl Plan {
 
     pub(in crate::app) fn has_params(&self, index: usize) -> bool {
         !self.route(index).params.is_empty()
+    }
+
+    pub(in crate::app) fn is_mount(&self, index: usize) -> bool {
+        matches!(self.route(index).target, Target::Mount(_))
     }
 
     pub(in crate::app) fn capture_type(
@@ -148,7 +160,7 @@ impl Plan {
             .route(index)
             .params
             .iter()
-            .map(|_| quote::quote!(#ns_core::route::raw::PathCapture));
+            .map(|_param| quote::quote!(#ns_core::route::raw::PathCapture));
         quote::quote!((#(#fields,)*))
     }
 
@@ -201,20 +213,15 @@ impl Plan {
         let [v_nstate, v_rtail] = generics.locals(["__next_state", "__route_tail"]);
         let [v_rstate, v_tail] = generics.locals(["__route_state", "__tail"]);
         let [v_byte] = generics.locals(["__byte"]);
-        let matched = |index: usize, captures: proc_macro2::TokenStream| {
-            let variant = variants[self.route(index).ordinal];
-            quote! {
-                return ::core::option::Option::Some(#choice::#variant {
-                    path_end: #v_pend,
-                    captures: #captures,
-                });
-            }
+        let matched = |index: usize, captures| {
+            Self::matched(choice, variants[self.route(index).ordinal], &v_pend, captures)
         };
 
         let machine = &self.machine;
         let depths = self
             .routes
             .iter()
+            .filter(|route| !matches!(route.target, Target::Mount(_)))
             .flat_map(|route| route.params.iter().map(|param| param.depth))
             .collect::<collections::BTreeSet<_>>();
         let slots = depths
@@ -310,6 +317,7 @@ impl Plan {
             })
             .collect::<Vec<_>>();
 
+        let mounts = mount::emit(self, paths, generics, choice, variants);
         let paths = if machine.states.is_empty() {
             proc_macro2::TokenStream::new()
         } else {
@@ -328,6 +336,7 @@ impl Plan {
                 #init
                 let mut #v_pend = 1usize;
 
+                '__sark_exact: {
                 if ::core::matches!(
                     #v_rtail.first(),
                     ::core::option::Option::Some(#v_byte) if *#v_byte != b'?'
@@ -339,7 +348,7 @@ impl Plan {
                             _ => ::core::option::Option::None,
                         };
                         let ::core::option::Option::Some(#v_nstate) = #v_nstate else {
-                            break '__sark_route_match;
+                            break '__sark_exact;
                         };
                         #v_rstate = #v_nstate;
                         let ::core::option::Option::Some((&b'/', #v_tail)) =
@@ -355,6 +364,8 @@ impl Plan {
                     #( #accepts, )*
                     _ => {}
                 }
+                }
+                #mounts
             }
         };
 
@@ -368,6 +379,20 @@ impl Plan {
 
     pub(super) fn route(&self, index: usize) -> &Route {
         &self.routes[index]
+    }
+
+    fn matched(
+        choice: &syn::Ident,
+        variant: &syn::Ident,
+        end: &syn::Ident,
+        captures: proc_macro2::TokenStream,
+    ) -> proc_macro2::TokenStream {
+        quote::quote! {
+            return ::core::option::Option::Some(#choice::#variant {
+                path_end: #end,
+                captures: #captures,
+            });
+        }
     }
 
     fn guard(&self, index: usize, protocol: &syn::Ident) -> proc_macro2::TokenStream {
@@ -425,7 +450,7 @@ impl Plan {
                             ),
                         ));
                     }
-                    Relation::Disjoint | Relation::Ordered => {}
+                    Relation::Compatible => {}
                 }
             }
         }

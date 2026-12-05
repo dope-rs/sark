@@ -1,6 +1,4 @@
-use std::{mem, num::NonZero, ops, ptr, str};
-
-use crate::h1::codec::numbers::Wire as _;
+use std::{mem, ops, ptr};
 
 /// # Safety
 /// The string's length must equal its capacity, retaining its exact global layout.
@@ -17,12 +15,6 @@ pub(super) unsafe fn boxed(value: String) -> Box<str> {
 pub(super) unsafe fn slice(value: &str, range: ops::Range<usize>) -> &str {
     // SAFETY: the caller carries the exact owner's admitted component boundaries.
     unsafe { value.get_unchecked(range) }
-}
-
-pub(super) fn decimal(port: NonZero<u16>, digits: &mut [mem::MaybeUninit<u8>; 20]) -> &str {
-    let bytes = usize::from(port.get()).decimal_uninit(digits);
-    // SAFETY: Wire::decimal_uninit emits only initialized ASCII decimal digits.
-    unsafe { str::from_utf8_unchecked(bytes) }
 }
 
 /// # Safety

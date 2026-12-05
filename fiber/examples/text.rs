@@ -1,7 +1,6 @@
 use crate::output::Output;
 use core::fmt::NumBuffer;
 use std::{
-    collections::TryReserveError,
     num::{IntErrorKind, ParseIntError},
     str::{self, Utf8Error},
 };
@@ -28,11 +27,14 @@ pub(super) struct Text<K, B: for<'a> Body<'a>> {
 }
 
 pub(super) fn key(bytes: Bytes<'_>) -> Result<Value<Bytes<'_>>, Text<&[u8], &[u8]>> {
-    Value::new(bytes).map_err(|_| Text {
-        status: Code::BAD_REQUEST,
-        key: EMPTY,
-        body: b"invalid PostgreSQL key\n" as &[u8],
-    })
+    match Value::new(bytes) {
+        Ok(key) => Ok(key),
+        Err(_) => Err(Text {
+            status: Code::BAD_REQUEST,
+            key: EMPTY,
+            body: b"invalid PostgreSQL key\n",
+        }),
+    }
 }
 
 pub(super) fn id<'d>(bytes: &[u8]) -> Result<i64, Error<'d>> {
@@ -48,7 +50,7 @@ pub(super) enum Error<'d> {
     Decode(cartel_pg::Error),
     Database(Pg<'d>),
     Rollback { operation: Pg<'d>, rollback: Pg<'d> },
-    Reserve(TryReserveError),
+    Reserve,
 }
 
 impl<'d> From<Pg<'d>> for Error<'d> {
@@ -65,13 +67,10 @@ impl From<cartel_pg::Error> for Error<'_> {
 
 pub(super) fn one<'d>(prefix: &str, row: UserView<'_>) -> Result<String, Error<'d>> {
     let mut text = String::new();
-    text.try_reserve_exact(
-        prefix
-            .len()
-            .saturating_add(row.name.len())
-            .saturating_add(23),
-    )
-    .map_err(Error::Reserve)?;
+    let bytes = prefix.len().saturating_add(row.name.len()).saturating_add(23);
+    if text.try_reserve_exact(bytes).is_err() {
+        return Err(Error::Reserve);
+    }
     text.push_str(prefix);
     line(&mut text, row);
     Ok(text)
@@ -84,11 +83,11 @@ pub(super) fn list<'d>(rows: &Collection<'_, 'd, User>) -> Result<String, Error<
         .bytes()
         .get()
         .saturating_add(usage.values().saturating_mul(5));
-    if let Err(error) = text.try_reserve_exact(max) {
+    if text.try_reserve_exact(max).is_err() {
         for row in rows.iter() {
             row?;
         }
-        return Err(Error::Reserve(error));
+        return Err(Error::Reserve);
     }
     for row in rows.iter() {
         line(&mut text, row?);
@@ -160,7 +159,7 @@ pub(super) fn reply<K>(
                 ),
             }
         }
-        Error::Reserve(_) => (Code::INTERNAL_SERVER_ERROR, b"cannot allocate response\n"),
+        Error::Reserve => (Code::INTERNAL_SERVER_ERROR, b"cannot allocate response\n"),
     };
     Err(Text {
         status,

@@ -2,8 +2,7 @@ use std::{mem, ops};
 
 use o3::{
     buffer::{
-        resident,
-        segments,
+        resident::{self, bound::Unbounded},
         storage::{self, range},
     },
     mem::Rejected,
@@ -72,11 +71,15 @@ impl<'d> Bytes<'d> {
 }
 
 impl<'d, Ranges: Copy + 'd> response::Body<'d, Ranges> for Bytes<'d> {
-    type Bound = resident::bound::Unbounded;
-    type Prepared = Option<(Id<'d>, storage::NonEmpty<storage::Shared<resident::State<'d>>>)>;
+    type Bound = Unbounded;
+    type Storage = (
+        Id<'d>,
+        storage::NonEmpty<storage::Shared<resident::State<'d>>>,
+    );
+    type Prepared = Option<Self::Storage>;
 
     fn len(&self) -> usize {
-        Bytes::len(self)
+        self.owner.len()
     }
     fn as_slice(&self) -> Option<&[u8]> {
         Some(self.owner.as_ref())
@@ -86,34 +89,8 @@ impl<'d, Ranges: Copy + 'd> response::Body<'d, Ranges> for Bytes<'d> {
         let Self { owner, id } = self;
         Ok(match storage::NonEmpty::try_new(owner) {
             Ok(owner) => Some((id, owner)),
-            Err(empty) => {
-                drop(empty);
-                None
-            }
+            Err(_) => None,
         })
-    }
-
-    fn store<
-        'place,
-        const DEFERRED_FIXED: bool,
-        S,
-        D: response::Destination<'place, 'd, S, Ranges>,
-    >(
-        body: Self::Prepared,
-        place: D::Place,
-        current: Option<Id<'d>>,
-    ) -> D::Stored {
-        match body {
-            Some((id, body)) => {
-                let body = segments::raw::Data::from(body);
-                if current == Some(id) {
-                    D::retained::<true>(place, body)
-                } else {
-                    D::retained::<false>(place, body)
-                }
-            }
-            None => D::empty(place),
-        }
     }
 }
 
@@ -121,6 +98,6 @@ const _: () = assert!(mem::size_of::<Bytes<'static>>() == 5 * mem::size_of::<usi
 
 impl AsRef<[u8]> for Bytes<'_> {
     fn as_ref(&self) -> &[u8] {
-        self.as_slice()
+        self.owner.as_ref()
     }
 }

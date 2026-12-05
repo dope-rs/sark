@@ -11,25 +11,18 @@ use std::{
 use dope::{
     core::{
         driver::{
-            life::creation::Cause,
             route::{KeyTag, table::conn},
             settings,
             settings::errors,
         },
         io::{socket, socket::option::Switch},
-        topology::lending,
     },
-    manifold::{
-        self,
-        app::env::quota::PerIp,
-        network::listener::{self, config::Prepared},
-    },
+    manifold::{app::env::quota::PerIp, network::listener::config::Prepared},
     net::tcp,
-    runtime::process::failure::bus::Fault,
 };
-use dope_test::{
-    harness::{scenario::run, server::Pair},
-    reclaim,
+use dope_test::harness::{
+    scenario::run,
+    server::{self, Pair},
 };
 use o3::buffer::{resident::bound, segments, storage::Shared};
 use sark_core::manifold::{Invoke, Route, stream::Boundary};
@@ -41,7 +34,7 @@ use sark_h2::{
         machine::{Connection, ready},
     },
     frame::{Ack, numbers},
-    server::{self, Config, runtime, service, service::Request},
+    server::{Config, ConfigError, runtime, service, service::Request},
     stream::Id,
 };
 use sark_http::{
@@ -49,12 +42,12 @@ use sark_http::{
         self,
         metadata::section::rules::{RejectPush, RetainRaw},
     },
-    payload::response::{Fixed, dispatch, headers, status::Code},
+    payload::response::{Output, dispatch, headers, status::Code},
     request::Source,
 };
 
 use crate::common::headers::{TEXT, entry};
-use crate::common::session::{Connect, Serve};
+use crate::common::session::{self, Connect};
 
 pub mod fairness;
 
@@ -68,122 +61,41 @@ pub const LIMITS: Config = Config {
     max_outbound_bytes: 64 << 10,
 };
 
-pub trait Configure {
-    fn try_plan(
-        self,
-        bind: net::SocketAddr,
-    ) -> Result<runtime::Plan<KeyTag<0>>, server::ConfigError>;
-
-    fn try_serve<F>(
-        self,
-        pair: Pair,
-        peer: impl FnOnce(&mut Connection<ClientRole>, &mut TcpStream),
-        finish: F,
-        check: impl FnOnce(Result<(), ReadError>) + Send,
-    ) -> Result<Result<(), ReadError>, run::Error<Infallible>>
-    where
-        F: for<'e> FnOnce(
-                Result<
-                    Result<
-                        Result<(), listener::ExecutionError>,
-                        lending::Error<
-                            manifold::BuildError<config::Error>,
-                            Result<(), listener::ExecutionError>,
-                            Fault,
-                        >,
-                    >,
-                    Cause<'e, &'e Infallible>,
-                >,
-            ) + Send;
+pub(crate) fn try_plan(
+    config: Config,
+    bind: net::SocketAddr,
+) -> Result<runtime::Plan<KeyTag<0>>, ConfigError> {
+    runtime::Plan::new(
+        Prepared {
+            bind,
+            connections: conn::Capacity::fixed::<4>(),
+            per_ip: Some(PerIp::fixed::<4>()),
+            direct_flights: Default::default(),
+            backlog: socket::Backlog::fixed::<16>(),
+            stream: tcp::StreamConfig {
+                no_delay: Some(Switch::On),
+                ..Default::default()
+            },
+            transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
+            egress: Default::default(),
+        },
+        settings::Receive::fixed::<2, { 64 << 10 }>(),
+        config,
+    )
 }
 
-impl Configure for Config {
-    fn try_plan(
-        self,
-        bind: net::SocketAddr,
-    ) -> Result<runtime::Plan<KeyTag<0>>, server::ConfigError> {
-        runtime::Plan::new(
-            Prepared {
-                bind,
-                connections: conn::Capacity::fixed::<4>(),
-                per_ip: Some(PerIp::fixed::<4>()),
-                direct_flights: Default::default(),
-                backlog: socket::Backlog::fixed::<16>(),
-                stream: tcp::StreamConfig {
-                    no_delay: Some(Switch::On),
-                    ..Default::default()
-                },
-                transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
-                egress: Default::default(),
-            },
-            settings::Receive::fixed::<2, { 64 << 10 }>(),
-            self,
-        )
-    }
-
-    fn try_serve<F>(
-        self,
-        pair: Pair,
-        peer: impl FnOnce(&mut Connection<ClientRole>, &mut TcpStream),
-        finish: F,
-        check: impl FnOnce(Result<(), ReadError>) + Send,
-    ) -> Result<Result<(), ReadError>, run::Error<Infallible>>
-    where
-        F: for<'e> FnOnce(
-                Result<
-                    Result<
-                        Result<(), listener::ExecutionError>,
-                        lending::Error<
-                            manifold::BuildError<config::Error>,
-                            Result<(), listener::ExecutionError>,
-                            Fault,
-                        >,
-                    >,
-                    Cause<'e, &'e Infallible>,
-                >,
-            ) + Send,
-    {
-        let bind = pair.addr();
-        pair.check(
-            move |context, listener| {
-                let reports = self
-                    .try_plan(bind)
-                    .map_err(ReadError::Plan)?
-                    .try_serve(
-                        service::Route::<_, bound::Unbounded>::new(Echo),
-                        context,
-                        listener,
-                        finish,
-                    )
-                    .map_err(ReadError::Claim)?;
-                let events = reports.into_events().map_err(ReadError::Reclaim)?;
-                if events.is_empty() {
-                    Ok(())
-                } else {
-                    Err(ReadError::Retired(events))
-                }
-            },
-            |address| {
-                let mut socket = address
-                    .try_connect(Duration::from_secs(3))
-                    .map_err(ReadError::Io)?;
-                let mut client = Connection::<ClientRole>::try_new().map_err(ReadError::Config)?;
-                peer(&mut client, &mut socket);
-                Ok(())
-            },
-            check,
-        )
-    }
+#[derive(Debug)]
+pub enum SetupError {
+    Plan(ConfigError),
+    Claim(errors::Claim),
 }
 
 #[derive(Debug)]
 pub enum ReadError {
+    Bind(server::Error),
+    Run(run::Error<SetupError>),
     Field(field::Error),
     Config(config::Error),
-    Plan(server::ConfigError),
-    Claim(errors::Claim),
-    Reclaim(reclaim::Error),
-    Retired(Vec<crate::common::Reported>),
     Io(io::Error),
     Protocol(Error),
     Closed,
@@ -379,6 +291,38 @@ impl<'d> Peer<'d> for Connection<'d, ClientRole> {
 
 pub struct Echo;
 
+impl Echo {
+    pub fn try_serve(
+        self,
+        config: Config,
+        peer: impl FnOnce(&mut Connection<ClientRole>, &mut TcpStream),
+    ) -> Result<(), ReadError> {
+        let pair = Pair::bind().map_err(ReadError::Bind)?;
+        let bind = pair.addr();
+        pair.run(
+            move |context, listener| {
+                let plan = try_plan(config, bind).map_err(SetupError::Plan)?;
+                session::try_serve(
+                    plan,
+                    service::Route::<_, bound::Unbounded>::new(self),
+                    context,
+                    listener,
+                )
+                .map_err(SetupError::Claim)
+            },
+            |address| {
+                let mut socket = address
+                    .try_connect(Duration::from_secs(3))
+                    .map_err(ReadError::Io)?;
+                let mut client = Connection::<ClientRole>::try_new().map_err(ReadError::Config)?;
+                peer(&mut client, &mut socket);
+                Ok::<(), ReadError>(())
+            },
+        )
+        .map_err(ReadError::Run)?
+    }
+}
+
 impl Route<Self> for Echo {
     type Request = Request;
     type Kind = dispatch::Sync;
@@ -395,7 +339,7 @@ impl<'d, 'value>
     > for Echo
 {
     type Response<'req>
-        = Fixed<
+        = Output<
         [headers::Entry<'req>; 1],
         &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
     >
@@ -416,6 +360,6 @@ impl<'d, 'value>
         'state: 'req,
         'd: 'req,
     {
-        Fixed::new(Code::OK, [TEXT], request.body)
+        Output::new(Code::OK, [TEXT], request.body)
     }
 }

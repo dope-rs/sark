@@ -66,6 +66,30 @@ fn owned_data_segments() {
 }
 
 #[test]
+fn inline_data_boundary() {
+    let body = [b'x'; INLINE_PREFIX_CAPACITY - 1];
+    for len in [body.len() - 1, body.len()] {
+        let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
+        let payload = Buffer::inline(&body[..len]).expect("inline body");
+        let charge = conn
+            .reply()
+            .send(Id::ZERO, payload, Boundary::End)
+            .map_err(|(error, _)| error)
+            .expect("DATA admission");
+        let write = conn.events().poll_write().expect("output").expect("DATA");
+        assert!(matches!(write.boundary(), Boundary::End));
+        assert_eq!(write.charge(), Some(charge));
+        assert_eq!(
+            matches!(&write.content, Content::Wire { payload: None, .. }),
+            len + 2 <= INLINE_PREFIX_CAPACITY
+        );
+        let wire = write.try_bytes().expect("wire bytes");
+        assert_eq!(wire[..2], [0, len as u8]);
+        assert_eq!(wire[2..], body[..len]);
+    }
+}
+
+#[test]
 fn small_fields_inline() {
     let stream = Id::ZERO;
     let mut sender =

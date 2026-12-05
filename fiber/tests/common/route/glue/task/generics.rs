@@ -2,7 +2,7 @@ use std::{cell::Cell, marker::PhantomData};
 
 use cartel_redis::client::settings;
 use dope_test::fibers::Yield;
-use sark_http::payload::response::{Exact, exact, status};
+use sark_http::payload::response::{Encoded, Output, exact, status};
 
 use crate::common::route::glue::task;
 
@@ -48,13 +48,15 @@ impl<'a, 'b, C> Source<2> for (C, task::State<'a, 'b>) {
 }
 
 #[sark::handler]
-pub async fn r#reply<C, const N: usize>(state: &State<C, N>) -> Exact<(), C::Body>
+pub(crate) async fn r#reply<C, const N: usize>(
+    state: &State<C, N>,
+) -> Output<(), C::Body, Encoded<true>>
 where
     C: Source<N>,
 {
     let body = state.source.body();
     Yield::new().await;
-    Exact::new(status::Code::OK, (), body)
+    Output::new(status::Code::OK, (), body)
 }
 
 pub struct Scoped<'config, 'driver, C, const N: usize> {
@@ -65,20 +67,20 @@ pub struct Scoped<'config, 'driver, C, const N: usize> {
 }
 
 #[sark::handler]
-pub async fn scoped<'config, C, const N: usize>(
+pub(crate) async fn scoped<'config, C, const N: usize>(
     state: &Scoped<'config, '_, C, N>,
-) -> Exact<(), C::Body>
+) -> Output<(), C::Body, Encoded<true>>
 where
     C: Source<N>,
 {
     let body = state.source.body();
     Yield::new().await;
     state.observed.set(Some(state.config.get()));
-    Exact::new(status::Code::OK, (), body)
+    Output::new(status::Code::OK, (), body)
 }
 
 sark::define_route! {
-    pub ScopedApp<'env, __P, const __E: usize>: Scoped<'env, '_, __P, __E>
+    pub(crate) ScopedApp<'env, __P, const __E: usize>: Scoped<'env, '_, __P, __E>
     where __P: Source<__E>
     => {
         GET "/" => async(capacity = 2, body = discarded) scoped,
@@ -86,7 +88,7 @@ sark::define_route! {
 }
 
 sark::define_route! {
-    pub r#App<__W, const PRODUCER: usize>: State<__W, PRODUCER>
+    pub(crate) r#App<__W, const PRODUCER: usize>: State<__W, PRODUCER>
     where __W: Source<PRODUCER>
     => {
         GET "/" => async(capacity = 2, body = discarded) reply,

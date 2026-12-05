@@ -46,7 +46,7 @@ impl Blocked {
     }
 
     pub(super) fn block(&mut self, id: Id, needed: qpack::Reference) -> Result<(), decoder::Error> {
-        use priority::Entry;
+        use map::Entry;
 
         match self.waits.try_entry(id) {
             Ok(Entry::Occupied(entry)) if *entry.priority() == needed => Ok(()),

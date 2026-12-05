@@ -24,7 +24,6 @@ use dope::{
     core::{
         driver::route::KeyTag,
         executor::{Build as _, session::Session},
-        io::Report as _,
     },
     manifold::network::wire,
     manifold::{network::listener, timing::interval::Interval},
@@ -55,9 +54,7 @@ fn pending_chunks_complete() {
             .as_ref()
             .map_err(|error| error.cause())
             .expect("server execution");
-            for event in reports.into_events().expect("native reclamation") {
-                client::Shutdown.report(event);
-            }
+            client::Shutdown.try_observe(reports).expect("native reclamation");
             Ok::<(), Infallible>(())
         },
         |bind| {
@@ -92,6 +89,51 @@ fn pending_chunks_complete() {
 }
 
 #[test]
+fn fixed_stream_pipeline() {
+    let (pair, plan) = Plan::isolated().expect("isolated listener");
+    pair.run(
+        |context, listener| {
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            StreamPendingDispatch::serve(
+                plan.with_bound(listener), context, (), Config::new(MAX_CONNECTIONS), &mut reports,
+            )
+            .as_ref()
+            .map_err(|error| error.cause())
+            .expect("serve");
+            client::Shutdown.try_observe(reports).expect("native reclamation");
+            Ok::<(), Infallible>(())
+        },
+        |bind| {
+            for (method, path, length, body, next) in [
+                ("GET", "count", 4, "abcd", true),
+                ("GET", "later-count", 4, "abcd", true),
+                ("GET", "count", 0, "", true),
+                ("HEAD", "count", 0, "", true),
+                ("HEAD", "count", u64::MAX, "", true),
+                ("GET", "count", 3, "ab", false),
+                ("GET", "later-count", 5, "abcd", false),
+            ] {
+                let request = format!("{method} /{path}?n={length} HTTP/1.1\r\nHost: x\r\n\r\nGET /pipeline HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+                let response = peer::request_to_eof(bind, request.as_bytes(), Duration::from_secs(3))
+                    .expect("native response");
+                let response = str::from_utf8(&response).expect("ASCII response");
+                let (headers, wire) = response.split_once("\r\n\r\n").expect("response headers");
+                assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.lines().any(|line| line == format!("content-length: {length}")), "{headers}");
+                assert!(!headers.contains("transfer-encoding"), "{headers}");
+                let rest = wire.strip_prefix(body).expect("raw body frames");
+                if next {
+                    assert!(rest.starts_with("HTTP/1.1 200 ") && rest.ends_with("\r\n\r\nok"), "{rest}");
+                } else {
+                    assert!(rest.is_empty(), "{rest}");
+                }
+            }
+        },
+    ).expect("H1 test server");
+}
+
+#[test]
 fn streams_response() {
     let (harness, server) = Plan::isolated().expect("isolated listener");
 
@@ -109,9 +151,7 @@ fn streams_response() {
                     .as_ref()
                     .map_err(|error| error.cause())
                     .expect("server execution");
-                    for event in reports.into_events().expect("native reclamation") {
-                        client::Shutdown.report(event);
-                    }
+                    client::Shutdown.try_observe(reports).expect("native reclamation");
                 Ok::<(), Infallible>(())
             },
             |bind| {
@@ -196,9 +236,7 @@ fn streams_response() {
                     .as_ref()
                     .map_err(|error| error.cause())
                     .expect("server execution");
-                    for event in reports.into_events().expect("native reclamation") {
-                        client::Shutdown.report(event);
-                    }
+                    client::Shutdown.try_observe(reports).expect("native reclamation");
             assert!(!invoked.get());
             Ok::<(), Infallible>(())
         },
@@ -275,9 +313,7 @@ fn late_failure_closes() {
                     &mut reports,
                 );
                 result.as_ref().map_err(|error| error.cause()).expect("retirement");
-                for event in reports.into_events().expect("native reclamation") {
-                    client::Shutdown.report(event);
-                }
+                client::Shutdown.try_observe(reports).expect("native reclamation");
                 assert_eq!(trace.polls.get(), if method == "HEAD" || version == "HTTP/1.0" { 0 } else { 4 });
                 assert_eq!(trace.drops.get(), 1);
                 assert!(!trace.moved.get());

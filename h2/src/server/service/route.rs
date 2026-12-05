@@ -25,15 +25,11 @@ use sark_core::{
     request::{BindError, Head},
 };
 use sark_http::{
-    field::{
-        metadata::{
-            packed,
-            section::{rules, state},
-        },
-        text::IntError,
+    field::metadata::{
+        packed,
+        section::{rules, state},
     },
     payload::response::dispatch,
-    request,
 };
 use std::{convert::Infallible, marker::PhantomData, ops::ControlFlow, pin::Pin, ptr, task::Poll};
 
@@ -66,43 +62,15 @@ where
         &self,
         head: state::RetainedHead<packed::Decoded, state::Selected<Self::Plan>>,
     ) -> Result<Self::Head, decode::HeadError> {
-        let mut path = None;
-        let mut path_len = None;
-        let mut pseudo = None;
-        let mut host = None;
-        for (field, range) in head.fields().ranges() {
-            match field.name {
-                b":path" => {
-                    path_len = if field.value == b"*" {
-                        None
-                    } else {
-                        Some(
-                            field
-                                .value
-                                .iter()
-                                .position(|byte| *byte == b'?')
-                                .unwrap_or(field.value.len()),
-                        )
-                    };
-                    path = Some(range);
-                }
-                b":authority" => pseudo = Some(range),
-                b"host" => host = Some(range),
-                _ => {}
-            }
-        }
         let length = head
             .control()
-            .content_length()
-            .map(usize::try_from)
-            .transpose()
-            .map_err(|_| decode::HeadError::ContentLength(IntError::Overflow))?;
-        // SAFETY: scan obtained every range from this exact native RetainRaw
-        // head's immutable field iteration. The original owner and control
-        // remain together until this conversion consumes them.
-        let bound = unsafe { request::raw::Bind::try_bind(head, path, path_len, pseudo, host) }
-            .map_err(|error| decode::HeadError::Bind(BindError::Layout(error)))?;
-        let head = Head::try_bound(bound).map_err(decode::HeadError::Bind)?;
+            .try_length()
+            .map_err(decode::HeadError::ContentLength)?;
+        let head = head
+            .try_into()
+            .map_err(BindError::Layout)
+            .and_then(Head::try_bound)
+            .map_err(decode::HeadError::Bind)?;
         Ok((head, length))
     }
 }
@@ -173,7 +141,6 @@ where
         M: life::Mode<Id<'d, ID>, stream::Key, Observer: timers::Transitions>,
         P: app::Diagnostic<Self::Failure, Id<'d, ID>>,
     {
-        let _reserve = work.share::<2>();
         let mut mode = Disabled;
         let mut turn = task::raw::Turn {
             owner,
@@ -217,9 +184,9 @@ where
             while let Some(mut ready) =
                 unsafe { input::raw::Source::next(source.as_deref_mut(), native, &mut parsed) }
             {
-                if events.permit().is_none() {
+                let Some(permit) = events.permit() else {
                     break;
-                }
+                };
                 match unsafe { ready.get_mut() } {
                     event::Event::Head {
                         stream_id: sid,
@@ -238,7 +205,7 @@ where
                             key,
                             boundary,
                             owner,
-                            work,
+                            permit,
                             limits,
                             turn.report,
                         )?;

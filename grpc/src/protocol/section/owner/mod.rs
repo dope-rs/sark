@@ -3,7 +3,7 @@ use sark_http::field::metadata::block;
 
 use crate::{
     details::Fault,
-    protocol::section::{self, Owner, Seal, seal},
+    protocol::section::{Owner, Seal, seal},
 };
 
 /// Response spans retain decoder-established UTF-8 through folding and freezing.
@@ -14,7 +14,8 @@ pub(crate) struct Valid {
 }
 
 mod check;
-pub(super) mod fold;
+pub(crate) mod fold;
+pub(crate) mod raw;
 
 impl Valid {
     pub(crate) fn try_from<C: block::Initial>(
@@ -48,7 +49,7 @@ impl Valid {
 
 impl PartialEq for Valid {
     fn eq(&self, other: &Self) -> bool {
-        section::Iter::from(self).eq(section::Iter::from(other))
+        raw::entries(Some(self)).eq(raw::entries(Some(other)))
     }
 }
 

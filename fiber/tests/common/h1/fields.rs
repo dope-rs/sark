@@ -1,3 +1,12 @@
+use core::convert::Infallible;
+use sark_http::{
+    h1::{
+        field::Cursor,
+        head::{self, line::Version, request::Fields},
+    },
+    request,
+};
+
 pub const EMPTY: &[u8; 18] = b"GET / HTTP/1.1\r\n\r\n";
 pub const DEFAULT: &[u8; 4] = b"none";
 pub const ENCODING_VALUE: &[u8] = b"br, gzip";
@@ -31,6 +40,12 @@ pub const MIXED_NAME: &[u8; 15] = b"X-ToKeN: ok\r\n\r\n";
 
 pub trait Headers {
     fn padded(&self, length: usize) -> Vec<u8>;
+
+    fn try_scan<R: request::Fields, const NEGOTIATE: bool>(
+        &self,
+        cursor: Cursor,
+        version: Version,
+    ) -> Result<Option<(R::RawHeaders, Fields)>, head::Error<R::Error, Infallible>>;
 }
 
 impl Headers for [u8] {
@@ -39,5 +54,25 @@ impl Headers for [u8] {
         field.resize(field.len() + length, b'a');
         field.extend_from_slice(TERMINATOR);
         field
+    }
+
+    fn try_scan<R: request::Fields, const NEGOTIATE: bool>(
+        &self,
+        mut cursor: Cursor,
+        version: Version,
+    ) -> Result<Option<(R::RawHeaders, Fields)>, head::Error<R::Error, Infallible>> {
+        let mut raw = R::RawHeaders::default();
+        let mut fields = Fields::default();
+        match cursor.scan::<R, (), NEGOTIATE>(
+            &mut raw,
+            &mut (),
+            &mut fields,
+            &mut Default::default(),
+            self,
+            version,
+        )? {
+            Some(_) => Ok(Some((raw, fields))),
+            None => Ok(None),
+        }
     }
 }

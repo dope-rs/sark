@@ -1,13 +1,12 @@
 use crate::manifold::{
     self,
-    schedule::{Block, Entry, Report, Runtime, Wait, WorkClass, policy::Policy},
+    schedule::{Block, Entry, Report, Runtime, WorkClass, policy::Policy},
 };
 use core::{cell, marker};
 use o3::depot::array::Index;
 
 enum Phase {
     Start,
-    FirstData,
     Control,
     Data,
 }
@@ -17,7 +16,6 @@ struct State<K> {
     remaining: usize,
     tail: Option<K>,
     first: Option<WorkClass>,
-    control: bool,
     activity: Option<WorkClass>,
     phase: Phase,
 }
@@ -40,15 +38,14 @@ impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize, const ONCE: bool>
     Round<'a, K, T, B, N, ONCE>
 {
     pub(super) fn new(runtime: &'a mut Runtime<K, T, B, N>) -> Self {
-        let remaining = runtime.len();
+        let budget = runtime.len();
         Self {
             runtime,
             state: State {
-                remaining,
+                remaining: budget,
                 report: Report::default(),
                 tail: None,
                 first: None,
-                control: false,
                 activity: None,
                 phase: Phase::Start,
             },
@@ -70,34 +67,28 @@ impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize, const ONCE: bool>
                     } else {
                         domain.back(Index::at::<1>())
                     };
-                    state.control = !domain.is_vacant(Index::at::<0>());
-                    if state.tail.is_none() && !state.control {
+                    let control = !domain.is_vacant(Index::at::<0>());
+                    let data = state.tail.is_some();
+                    if !control && !data {
                         return None;
                     }
-                    state.first = if state.tail.is_some() && state.control {
-                        Some(if policy.is_data_next() {
-                            WorkClass::Data
-                        } else {
-                            WorkClass::Control
-                        })
+                    let use_data = data && (!control || policy.is_data_next());
+                    let first = if use_data {
+                        WorkClass::Data
                     } else {
-                        None
+                        WorkClass::Control
                     };
-                    state.phase = if matches!(state.first, Some(WorkClass::Data)) {
-                        Phase::FirstData
-                    } else {
+                    state.first = (control && data).then_some(first);
+                    state.phase = if control && use_data {
                         Phase::Control
+                    } else {
+                        Phase::Data
                     };
-                }
-                Phase::FirstData => {
-                    state.phase = Phase::Control;
-                    break WorkClass::Data;
+                    break first;
                 }
                 Phase::Control => {
                     state.phase = Phase::Data;
-                    if state.control {
-                        break WorkClass::Control;
-                    }
+                    break WorkClass::Control;
                 }
                 Phase::Data => {
                     if state.tail.is_some() && !policy.is_blocked() {
@@ -184,14 +175,8 @@ impl<K: manifold::raw::Key, B: Block> Advance<'_, K, B> {
         block: B,
         activity: WorkClass,
     ) {
-        let wait = block.wait();
-        if matches!((wait, activity), (Wait::Egress, WorkClass::Data)) {
-            if slot.lane() != Some(Index::<N>::at::<1>()) {
-                slot.move_to_back(Index::<N>::at::<1>());
-            }
+        if activity.park(&mut slot, block.wait()) == WorkClass::Data.ready_lane() {
             self.policy.block_data();
-        } else {
-            slot.move_to_back(activity.blocked_lane(Some(wait)));
         }
         self.record(activity);
     }

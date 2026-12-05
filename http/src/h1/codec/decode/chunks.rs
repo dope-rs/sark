@@ -3,10 +3,7 @@ use std::num;
 use o3::{alloc, buffer::write::Sink as _};
 
 use crate::{
-    h1::{
-        chunk,
-        codec::decode::trailer,
-    },
+    h1::chunk::{self, trailer},
     payload::response::headers::{List, list},
 };
 

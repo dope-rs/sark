@@ -2,10 +2,10 @@ pub mod common;
 
 use common::requests;
 use sark_core::{
-    request::{field, frame::raw::Path, path},
+    request::{field, frame::raw::Path},
     route::raw::PathCapture,
 };
-use sark_http::field::text::IntError;
+use sark_http::{field::text::IntError, request::RangeError};
 
 #[test]
 fn capture_offsets() {
@@ -26,10 +26,9 @@ fn capture_offsets() {
 
 #[test]
 fn capture_bounds() {
-    let target = path::Target::new(b"/42");
     assert_eq!(
-        <usize as field::Path>::try_parse(&target, 1..4),
-        Err(field::Error::Path(path::Error::Bounds {
+        <usize as field::Value>::try_parse(b"/42", 1..4),
+        Err(field::Error::Path(RangeError::Bounds {
             start: 1,
             end: 4,
             capacity: 3,

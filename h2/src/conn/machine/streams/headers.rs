@@ -1,14 +1,15 @@
-use core::{
-    ops::ControlFlow,
-    ptr::{self, NonNull},
-};
+use core::ops::ControlFlow;
 
 use o3::buffer::{resident, storage};
 use sark_core::{life::session, manifold::stream::Boundary};
 use sark_http::{field, field::metadata::section::rules};
 
 use crate::{
-    conn::{self, event, machine, machine::ops::state, outputs, outputs::headers::Encoded},
+    conn::{
+        self, event, machine,
+        machine::streams::Writer,
+        outputs::{self, headers},
+    },
     stream,
 };
 
@@ -45,70 +46,50 @@ where
         id: stream::Id,
         source: S,
     ) -> Result<(), conn::Error> {
-        let stream = self
-            .conn
-            .status()
-            .streams()
-            .get(id)
-            .map(|(key, _)| key)
-            .ok_or(conn::Error::UnknownStream(id))?;
-        self.trail_key(stream, source)
+        Self::send(self.by_id(id)?, source, Boundary::End)
     }
 
     pub fn trail_key<S: field::Source>(
         &mut self,
-        stream: stream::Key,
+        key: stream::Key,
         source: S,
     ) -> Result<(), conn::Error> {
-        let result = self.try_send(stream, source, Boundary::End)?;
-        self.finish(stream, result)
+        let writer = Writer::try_from((&mut *self.conn, key))?;
+        Self::send(writer, source, Boundary::End)
+    }
+
+    fn by_id(&mut self, id: stream::Id) -> Result<Writer<'_, 'd, R, F, C, A, E>, conn::Error> {
+        let writer = self
+            .conn
+            .streams()
+            .by_id(id)
+            .ok_or(conn::Error::UnknownStream(id))?;
+        if !writer.conn.egress.headers.is_idle() {
+            return Err(conn::Error::HeaderBusy);
+        }
+        Ok(writer)
+    }
+
+    fn send<S: field::Source>(
+        writer: Writer<'_, 'd, R, F, C, A, E>,
+        source: S,
+        boundary: Boundary,
+    ) -> Result<(), conn::Error> {
+        let prepared = writer
+            .prepare::<false, _>(source, boundary)
+            .map_err(|failure| failure.1)?;
+        let (mut writer, result) = prepared.commit();
+        match result? {
+            ControlFlow::Continue(()) => writer.finish(),
+            ControlFlow::Break(full) => {
+                let _ = writer.clear();
+                Err(full.into())
+            }
+        }
     }
 
     pub(crate) fn is_ready(&self) -> bool {
         self.conn.egress.headers.is_idle()
-    }
-
-    /// # Safety
-    /// conn is exclusively borrowed by this Headers call. No selected
-    /// field exists until the returned pointer is issued.
-    unsafe fn prepared<S: field::Source>(
-        conn: *mut machine::Connection<'d, R, F, C, A, E>,
-        key: stream::Key,
-        source: S,
-        boundary: Boundary,
-    ) -> Result<NonNull<Encoded>, conn::Error> {
-        // SAFETY: no selected field loan exists on entry.
-        let conn = unsafe { &mut *conn };
-        if !conn.egress.headers.is_idle() {
-            return Err(conn::Error::HeaderBusy);
-        }
-        let machine::Connection {
-            egress,
-            state:
-                state::State {
-                    peer,
-                    active_streams: active,
-                    ..
-                },
-            ..
-        } = conn;
-        let send = {
-            let record = active
-                .store
-                .active_mut(key)
-                .ok_or(conn::Error::InactiveStream(key))?;
-            match stream::Sending::new(record.state, boundary) {
-                Ok(send) => send,
-                Err(error) => return Err(conn::Error::Transition(key.id(), error)),
-            }
-        };
-        egress.headers.prepare(
-            None,
-            source,
-            peer,
-            stream::raw::Marked::new(key, matches!(boundary, Boundary::End)),
-            send,
-        )
     }
 
     pub(crate) fn prepare<S: field::Source>(
@@ -117,98 +98,23 @@ where
         source: S,
         boundary: Boundary,
     ) -> Result<(), conn::Error> {
-        let root = ptr::from_mut(&mut *self.conn);
-        // SAFETY: this call owns the exclusive root. The returned loan ends
-        // here; its initialized value stays in the original prepared field.
-        unsafe { Self::prepared(root, key, source, boundary) }?;
-        Ok(())
-    }
-
-    pub(super) fn try_send<S: field::Source>(
-        &mut self,
-        key: stream::Key,
-        source: S,
-        boundary: Boundary,
-    ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
-        let root = ptr::from_mut(&mut *self.conn);
-        // SAFETY: the original root is exclusively borrowed for this call.
-        let selected = unsafe { Self::prepared(root, key, source, boundary) }?;
-        // SAFETY: no whole-root reference was recreated after selection.
-        unsafe { Self::publish(root, selected) }
-    }
-
-    /// # Safety
-    /// selected is conn's sole live prepared field loan. The original
-    /// root remains exclusively borrowed and is not reborrowed until return.
-    unsafe fn publish(
-        conn: *mut machine::Connection<'d, R, F, C, A, E>,
-        selected: NonNull<Encoded>,
-    ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
-        let key = unsafe { selected.as_ref() }.stream();
-        // SAFETY: state and outbound are disjoint from the selected field.
-        let state = unsafe { &mut *ptr::addr_of_mut!((*conn).state) };
-        let owner = unsafe { ptr::addr_of_mut!((*conn).egress.headers) };
-        let record = match state.active_streams.store.active_mut(key) {
-            Some(record) => record,
-            None => {
-                unsafe { Encoded::discard(owner, selected) };
-                return Err(conn::Error::InactiveStream(key));
-            }
-        };
-        let send = match unsafe {
-            Encoded::commit(
-                owner,
-                &mut *ptr::addr_of_mut!((*conn).egress.outbound),
-                selected,
-            )
-        }? {
-            ControlFlow::Continue(send) => send,
-            ControlFlow::Break(full) => return Ok(ControlFlow::Break(full)),
-        };
-        let next = send.apply(record.state);
-        record.state = next;
-        if next == stream::State::Closed {
-            state.active_streams.remove_key(key, false);
-        }
-        Ok(ControlFlow::Continue(()))
+        let writer = Writer::try_from((&mut *self.conn, key))?;
+        writer
+            .prepare::<false, _>(source, boundary)
+            .map(drop)
+            .map_err(|failure| failure.1)
     }
 
     pub fn try_commit(
         &mut self,
         key: stream::Key,
     ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
-        let root = ptr::from_mut(&mut *self.conn);
-        // SAFETY: this call owns the root before issuing a selected field loan.
-        let selected = unsafe { &mut *ptr::addr_of_mut!((*root).egress.headers) }.select(key);
-        match selected {
-            // SAFETY: the selected field belongs to this unchanged root.
-            Some(selected) => unsafe { Self::publish(root, selected) },
-            None if self
-                .conn
-                .state
-                .active_streams
-                .store
-                .active_mut(key)
-                .is_none() =>
-            {
-                Err(conn::Error::InactiveStream(key))
-            }
-            None => Err(conn::Error::HeaderBusy),
+        let (writer, result) = Writer::waiting(self.conn, key)?.commit();
+        let flow = result?;
+        if flow.is_continue() {
+            writer.finish()?;
         }
-    }
-
-    fn finish(
-        &mut self,
-        key: stream::Key,
-        result: ControlFlow<outputs::Full>,
-    ) -> Result<(), conn::Error> {
-        match result {
-            ControlFlow::Continue(()) => Ok(()),
-            ControlFlow::Break(full) => {
-                let _ = self.discard(key);
-                Err(full.into())
-            }
-        }
+        Ok(flow)
     }
 
     pub fn discard(&mut self, key: stream::Key) -> ControlFlow<()> {
@@ -270,7 +176,14 @@ where
             outbound,
             headers: encoder,
         } = &mut self.conn.egress;
-        let method = encoder.encode(outbound, key, source, boundary, &self.conn.state.peer)?;
+        let method = headers::raw::encode(
+            encoder,
+            outbound,
+            key,
+            source,
+            boundary,
+            &self.conn.state.peer,
+        )?;
         vacant.insert(
             stream::Lifecycle::open_local(boundary, method),
             send,
@@ -296,14 +209,7 @@ where
         source: S,
         boundary: Boundary,
     ) -> Result<(), conn::Error> {
-        let stream = self
-            .conn
-            .status()
-            .streams()
-            .get(id)
-            .map(|(key, _)| key)
-            .ok_or(conn::Error::UnknownStream(id))?;
-        self.respond_key(stream, source, boundary)
+        Self::send(self.by_id(id)?, source, boundary)
     }
 
     pub fn respond_key<S: field::Source>(
@@ -312,7 +218,7 @@ where
         source: S,
         boundary: Boundary,
     ) -> Result<(), conn::Error> {
-        let result = self.try_send(stream, source, boundary)?;
-        self.finish(stream, result)
+        let writer = Writer::try_from((&mut *self.conn, stream))?;
+        Self::send(writer, source, boundary)
     }
 }

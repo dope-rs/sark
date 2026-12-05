@@ -15,7 +15,7 @@ dope-runtime.workspace = true
 o3.workspace = true
 # Byte search used by the framing scanners.
 memchr = "=2.8.3"
-# Raw deflate codec; the gzip header and trailer are written in this crate.
+libdeflate-sys = "=1.27.0"
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]

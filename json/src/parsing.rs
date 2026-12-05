@@ -1,10 +1,13 @@
 //! JSON decoding contracts.
 
-use std::num::NonZero;
+use std::{mem::MaybeUninit, num::NonZero};
 
-use o3::buffer::storage;
+use o3::{buffer::storage, mem::slot};
 
-use crate::writing;
+use crate::{
+    segment::{self, Nested, Outcome},
+    writing,
+};
 
 /// Remaining containers below the current typed object; the root object is excluded.
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +43,21 @@ pub trait Decode: Sized {
     fn decode_ref<'a>(input: &'a [u8]) -> Result<Self, Error<'a>> {
         let input = storage::Shared::try_copy(input).map_err(crate::Error::from)?;
         Self::decode(input)
+    }
+}
+
+impl<T: segment::Decode> Decode for Vec<T> {
+    fn decode<'a>(input: storage::Shared) -> Result<Self, Error<'a>> {
+        let mut storage = MaybeUninit::uninit();
+        let mut decoder =
+            slot::raw::Vacant::new(&mut storage).insert(Nested::<T>::try_json(input)?);
+        loop {
+            match segment::raw::Materialize::step(decoder, NonZero::<usize>::MAX) {
+                Outcome::Pending(next) => decoder = next,
+                Outcome::Ready(values) => return Ok(values),
+                Outcome::Failed(error) => return Err(error),
+            }
+        }
     }
 }
 

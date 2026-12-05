@@ -44,7 +44,7 @@ use sark_http::{
     },
     request::Id,
 };
-use std::{convert::Infallible, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow};
+use std::{convert::Infallible, fmt::NumBuffer, marker::PhantomData, ops::ControlFlow};
 
 pub struct Encoder<
     'a,
@@ -189,7 +189,7 @@ where
         source: A,
     ) -> Result<(slot::Occupied<'out, Pending<'d, O::Retention>>, A::Owner), conn::Error>
     where
-        V: dispatch::Response<'d, 'd, D, Infallible>,
+        V: dispatch::Emit<'d, 'd, D, Infallible>,
         A: StreamSlot<V::Stream>,
     {
         let Self {
@@ -199,7 +199,7 @@ where
             output,
             ..
         } = self;
-        <V as dispatch::Response<'d, 'd, D, Infallible>>::consume(
+        <V as dispatch::Emit<'d, 'd, D, Infallible>>::consume(
             value,
             Encoder {
                 conn,
@@ -260,7 +260,7 @@ where
                         return Err(Ok(ErrorCode::Internal));
                     }
                 };
-            let result = <_ as dispatch::Response<'_, 'd, R, Infallible>>::consume(
+            let result = <_ as dispatch::Emit<'_, 'd, R, Infallible>>::consume(
                 <R as Invoke<'d, A, B, Infallible>>::invoke::<&[u8]>(request, app),
                 writer,
             );
@@ -297,7 +297,7 @@ where
                 match G::check::<Infallible>(check, app) {
                     ControlFlow::Continue(()) => drop(self),
                     ControlFlow::Break(reply) => {
-                        break 'guard <_ as dispatch::Response<'_, 'd, (), Infallible>>::consume(
+                        break 'guard <_ as dispatch::Emit<'_, 'd, (), Infallible>>::consume(
                             reply, self,
                         );
                     }
@@ -306,7 +306,7 @@ where
             return ControlFlow::Continue(raw);
         };
         drop(raw);
-        ControlFlow::Break(result.map(|(reply, _)| reply).map_err(Err))
+        ControlFlow::Break(result.map(|output| output.0).map_err(Err))
     }
 }
 
@@ -439,28 +439,15 @@ where
     {
         let (status, fields) = Status::fields(status, fields);
         let content = self.content(status)?;
-        if matches!(
-            content,
-            Content::Forbidden | Content::Suppressed | Content::Empty
-        ) {
-            return self.empty::<S, _>(fields);
+        let mut digits = NumBuffer::new();
+        let length = content
+            .length::<S, Kind>(status, source.as_ref())
+            .map(|length| field::Entry::content_length_in(length, &mut digits));
+        let fields = (fields, length);
+        if matches!(content, Content::Allowed | Content::Tunnel) && source.is_some() {
+            self.prepare(fields, fixed::Body::new(&[]), Boundary::More, source)
+        } else {
+            self.empty::<S, _>(fields)
         }
-        let Some(source) = source else {
-            return self.empty::<S, _>(fields);
-        };
-        if <S as dispatch::Source<Kind>>::KNOWN && matches!(content, Content::Allowed) {
-            let mut digits = [MaybeUninit::uninit(); 20];
-            let length = field::Entry::content_length_in(
-                <S as dispatch::Source<Kind>>::length(&source),
-                &mut digits,
-            );
-            return self.prepare(
-                (fields, [length]),
-                fixed::Body::new(&[]),
-                Boundary::More,
-                Some(source),
-            );
-        }
-        self.prepare(fields, fixed::Body::new(&[]), Boundary::More, Some(source))
     }
 }

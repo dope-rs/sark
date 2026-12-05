@@ -1,74 +1,30 @@
-use core::marker;
-
 use crate::{
-    conn::{
-        io::write::{Queues, budget},
-        {self},
-    },
+    conn::{self, io::write::budget},
     qpack::{
         self, decoder,
-        decoder::state::{Candidate, State},
+        decoder::state::{self, Candidate, State},
         stream,
     },
 };
 
-pub(in crate::conn) struct Feedback<'a, 'd> {
-    wire: &'a State,
-    session: &'a conn::SessionState,
-    queues: &'a Queues<'d>,
-}
-
-impl<'a, 'd> Feedback<'a, 'd> {
-    pub(in crate::conn) const fn new(
-        wire: &'a State,
-        session: &'a conn::SessionState,
-        queues: &'a Queues<'d>,
-    ) -> Self {
-        Self {
-            wire,
-            session,
-            queues,
-        }
-    }
-
-    pub(in crate::conn) fn limit(&self) -> usize {
-        let prefix = usize::from(self.session.qpack_decoder.is_none());
-        let inline = qpack::FEEDBACK_CAPACITY - prefix;
-        let used = self.wire.len().min(inline);
-        let available = self.queues.write_budget.wire_left().saturating_sub(prefix);
-        used + available.min(inline - used)
-    }
-
-    pub(in crate::conn) fn can_prepare(&self, inst: stream::Instruction) -> bool {
-        self.wire.can_prepare(inst, self.limit())
-    }
-}
-
 #[must_use = "prepared feedback must be committed after its protocol transition"]
-pub(in crate::conn) struct Prepared<'a, O> {
+pub(in crate::conn) struct Prepared<'a> {
     feedback: Candidate<'a>,
-    budget: budget::Change<'a>,
-    operation: marker::PhantomData<O>,
-    invariant: marker::PhantomData<fn(&mut O)>,
+    budget: &'a mut budget::WriteBudget,
 }
 
-impl<O> Prepared<'_, O> {
+impl Prepared<'_> {
     pub(in crate::conn) fn commit(self) {
-        self.feedback.commit();
-        self.budget.commit();
+        self.budget.record(self.feedback.commit());
     }
 }
 
-pub(in crate::conn) struct Section;
-
-pub(in crate::conn) struct Cancel;
-
-pub(in crate::conn) struct FeedbackMut<'a> {
+pub(in crate::conn) struct Feedback<'a> {
     wire: &'a mut State,
     budget: &'a mut budget::WriteBudget,
 }
 
-impl<'a> FeedbackMut<'a> {
+impl<'a> Feedback<'a> {
     pub(in crate::conn) const fn new(
         wire: &'a mut State,
         budget: &'a mut budget::WriteBudget,
@@ -76,39 +32,64 @@ impl<'a> FeedbackMut<'a> {
         Self { wire, budget }
     }
 
+    fn limit(wire: &State, budget: &budget::WriteBudget, prefix: usize) -> usize {
+        let inline = qpack::FEEDBACK_CAPACITY - prefix;
+        let used = wire.len().min(inline);
+        used + budget.wire_left().saturating_sub(prefix).min(inline - used)
+    }
+
+    fn available(&self, session: &conn::SessionState) -> usize {
+        Self::limit(
+            self.wire,
+            self.budget,
+            usize::from(session.qpack_decoder.is_none()),
+        )
+    }
+
+    pub(in crate::conn) fn can_prepare(
+        wire: &State,
+        budget: &budget::WriteBudget,
+        session: &conn::SessionState,
+        inst: stream::Instruction,
+    ) -> bool {
+        let limit = Self::limit(wire, budget, usize::from(session.qpack_decoder.is_none()));
+        wire.can_prepare(inst, limit)
+    }
+
     pub(in crate::conn) fn try_section(
         self,
         _: qpack::Reference,
         id: u64,
-        limit: usize,
-    ) -> Result<Prepared<'a, Section>, conn::Error> {
+        session: &conn::SessionState,
+    ) -> Result<Prepared<'a>, conn::Error> {
         self.prepare(
             stream::Instruction::SectionAcknowledgment { stream_id: id },
-            limit,
+            session,
         )
     }
 
     pub(in crate::conn) fn try_cancel(
         self,
         id: u64,
-        limit: usize,
-    ) -> Result<Prepared<'a, Cancel>, conn::Error> {
+        session: &conn::SessionState,
+    ) -> Result<Prepared<'a>, conn::Error> {
         self.prepare(
             stream::Instruction::StreamCancellation { stream_id: id },
-            limit,
+            session,
         )
     }
 
-    fn prepare<O>(
+    fn prepare(
         self,
         inst: stream::Instruction,
-        limit: usize,
-    ) -> Result<Prepared<'a, O>, conn::Error> {
+        session: &conn::SessionState,
+    ) -> Result<Prepared<'a>, conn::Error> {
+        let limit = self.available(session);
         let feedback = self
             .wire
             .try_prepare(inst, limit)
             .map_err(|error| match error {
-                decoder::state::Error::Capacity(capacity)
+                state::Error::Capacity(capacity)
                     if usize::from(capacity.additional) > self.budget.wire_limit() =>
                 {
                     conn::Error::BudgetWire {
@@ -119,12 +100,9 @@ impl<'a> FeedbackMut<'a> {
                 }
                 error => error.into(),
             })?;
-        let budget = self.budget.try_retain(feedback.growth())?;
         Ok(Prepared {
             feedback,
-            budget,
-            operation: marker::PhantomData,
-            invariant: marker::PhantomData,
+            budget: self.budget,
         })
     }
 
@@ -132,36 +110,28 @@ impl<'a> FeedbackMut<'a> {
         self,
         decoder: &mut decoder::Decoder,
         input: &[u8],
-        limit: usize,
+        session: &conn::SessionState,
     ) -> Result<qpack::Progress, conn::Error> {
-        let limit = limit.min(qpack::FEEDBACK_CAPACITY);
-        let permit = budget::Allowance::try_new(self.budget, self.wire.len(), limit)?;
+        let limit = self.available(session);
         let (result, growth) = decoder.ingest_limit(self.wire, input, limit);
-        permit.commit(growth);
+        self.budget.record(growth);
         result.map_err(conn::Error::QpackEncoderStream)
     }
 
     pub(in crate::conn) fn try_prepend(self, prefix: u8) -> Result<(), conn::Error> {
-        let used = self.wire.len().min(qpack::FEEDBACK_CAPACITY);
-        let limit = used + self.budget.wire_left().min(qpack::FEEDBACK_CAPACITY - used);
+        let limit = Self::limit(self.wire, self.budget, 0);
         let feedback = self.wire.try_prefix(prefix, limit)?;
-        let budget = self.budget.try_retain(feedback.growth())?;
-        feedback.commit();
-        budget.commit();
+        Prepared {
+            feedback,
+            budget: self.budget,
+        }
+        .commit();
         Ok(())
     }
 }
 
 const _: () = {
-    assert!(
-        core::mem::size_of::<Feedback<'static, 'static>>() == 3 * core::mem::size_of::<usize>()
-    );
-    assert!(
-        core::mem::size_of::<Option<Feedback<'static, 'static>>>()
-            == core::mem::size_of::<Feedback<'static, 'static>>()
-    );
-    assert!(
-        core::mem::size_of::<Prepared<'static, Section>>()
-            == core::mem::size_of::<Prepared<'static, Cancel>>()
-    );
+    assert!(size_of::<Feedback<'static>>() == 2 * size_of::<usize>());
+    assert!(size_of::<Option<Feedback<'static>>>() == size_of::<Feedback<'static>>());
+    assert!(size_of::<Prepared<'static>>() == size_of::<Candidate<'static>>() + size_of::<usize>());
 };

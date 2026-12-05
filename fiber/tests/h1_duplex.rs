@@ -11,7 +11,7 @@ use std::{
 };
 
 use common::{
-    client::runtime::sockets,
+    client::{self, runtime::sockets},
     h1::stacks,
     h1::{
         DUPLEX_STATE, MultiDuplexApplication, SingleDuplexApplication,
@@ -27,7 +27,7 @@ use common::{
 use dope::{
     core::io::socket::Listener,
     core::{
-        driver::route::KeyTag,
+        driver::route::{FrameworkTag, KeyTag, Tag, kind},
         executor::{Build as _, session::Session},
         topology::lending,
     },
@@ -40,6 +40,7 @@ use dope::{
 };
 use dope_test::{
     fibers,
+    reclaim::Reports,
     harness::{
         observe::VecCellExt as _,
         peer::{self, Peer, Stream},
@@ -71,6 +72,7 @@ fn serve(
     };
     let events = Cell::new(Vec::new());
     let audit = Cell::new(None);
+    let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     let built = ().try_build(layout);
     match built {
         Ok(exec) => {
@@ -131,12 +133,13 @@ fn serve(
                         assert!(watch.error().is_none(), "listener accept");
                     })
                 },
-                &mut (),
+                &mut reports,
             );
             result
                 .as_ref()
                 .map_err(|error| error.cause())
                 .expect("server");
+            client::Shutdown.try_observe(reports).expect("native reclamation");
         }
         Err(ref cause) => assert!(built.is_ok(), "driver creation: {:?}", cause.kind()),
     }
@@ -363,6 +366,7 @@ fn tls_finish_after_switch() {
                         finish_output_on_input: false,
                         hold_output_on_finish: false,
                     };
+                    let mut reports = Plan::try_reports(&plan).expect("retirement plan");
                     ConnectDispatch::serve_with(
                         plan.with_bound(listener),
                         endpoint::Config::from(
@@ -372,11 +376,12 @@ fn tls_finish_after_switch() {
                         state,
                         Config::new(server::MAX_CONNECTIONS)
                             .with_budget(Budget::new(Bound::new(4096), 0)),
-                        &mut (),
+                        &mut reports,
                     )
                         .as_ref()
                         .map_err(|error| error.cause())
                         .expect("server execution");
+                    client::Shutdown.try_observe(reports).expect("native reclamation");
                     assert_eq!(counters.snapshot().input_finished, 1);
                     assert!(counters.failures.take().is_empty());
                     assert!(counters.timer_failures.take().is_empty());
@@ -425,17 +430,19 @@ fn drain_stops_input() {
                     finish_output_on_input: false,
                     hold_output_on_finish: true,
                 };
+                let mut reports = Plan::try_reports(&plan).expect("retirement plan");
                 ConnectDispatch::serve(
                     plan.with_bound(listener),
                     context,
                     state,
                     Config::new(server::MAX_CONNECTIONS)
                         .with_budget(Budget::new(Bound::new(4096), 0)),
-                    &mut (),
+                    &mut reports,
                 )
                 .as_ref()
                 .map_err(|error| error.cause())
                 .expect("server execution");
+                client::Shutdown.try_observe(reports).expect("native reclamation");
                 let seen = counters.snapshot();
                 assert_eq!(seen.input_finished, 1);
                 assert_eq!(seen.after_finish, 0);
@@ -483,6 +490,7 @@ fn runs_scoped_duplex() {
             .run(
                 |context, listener| {
                     let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("server resources");
+                    let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                     let built = context.try_build(layout);
                     match built {
                         Ok(exec) => {
@@ -572,9 +580,10 @@ fn runs_scoped_duplex() {
                                         }
                                     }
                                 },
-                                &mut (),
+                                &mut reports,
                             );
                             result.as_ref().map_err(|error| error.cause()).expect("driver retirement");
+                            client::Shutdown.try_observe(reports).expect("native reclamation");
                         }
                         Err(ref cause) => assert!(built.is_ok(), "driver creation: {:?}", cause.kind()),
                     }

@@ -1,21 +1,41 @@
 use o3::depot::map::compact;
 
-/// Retains the complete owner while its two directory memberships are retired.
-pub(in crate::payload::compress::dynamic) struct Clear<O, const N: usize = 0>(pub O);
+use crate::payload::compress::dynamic::index::State;
 
-impl<O> Clear<O>
-where
-    Self: compact::raw::Write,
-    Clear<O, 1>: compact::raw::Write,
-{
-    /// # Safety
-    /// Retire both directories' indexed memberships before exposing the returned owner.
-    pub(in crate::payload::compress::dynamic) unsafe fn reset(mut self) -> O {
-        // SAFETY: this operation retains the owner until both directories are reset.
-        unsafe { compact::raw::Write::clear(&mut self) };
-        let mut exact = Clear::<O, 1>(self.0);
-        // SAFETY: the same exclusive owner retains its untouched exact directory.
-        unsafe { compact::raw::Write::clear(&mut exact) };
-        exact.0
+struct Directory<'a> {
+    layout: &'a compact::Layout,
+    bytes: &'a mut [u8],
+}
+
+/// # Safety
+/// `bytes` must be this state's initialized directory plane. Retire the indexed
+/// records before exposing the owner again.
+pub(in crate::payload::compress::dynamic) unsafe fn reset(index: &State, bytes: &mut [u8]) {
+    let mut plane = Directory {
+        layout: &index.name,
+        bytes,
+    };
+    // SAFETY: reset holds the exclusive plane across both directory writes.
+    unsafe { compact::raw::Write::clear(&mut plane) };
+    plane.layout = &index.exact;
+    // SAFETY: the exact directory occupies its own region of the same plane.
+    unsafe { compact::raw::Write::clear(&mut plane) };
+}
+
+// SAFETY: only reset pairs either admitted layout with its original plane.
+unsafe impl compact::raw::Read for Directory<'_> {
+    fn layout(&self) -> compact::Layout {
+        *self.layout
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
+// SAFETY: the exclusive borrow covers exactly the bytes returned by Read.
+unsafe impl compact::raw::Write for Directory<'_> {
+    unsafe fn bytes_mut(&mut self) -> &mut [u8] {
+        self.bytes
     }
 }

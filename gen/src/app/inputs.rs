@@ -13,6 +13,7 @@ pub(crate) struct Input {
 
 pub(super) enum Entry {
     Service(Box<Service>),
+    Files(syn::LitStr, syn::Ident),
     Scope {
         prefix: syn::LitStr,
         guards: Vec<syn::TypePath>,
@@ -222,6 +223,16 @@ fn parse_entry(input: parse::ParseStream<'_>) -> syn::Result<Entry> {
 fn parse_service(input: parse::ParseStream<'_>) -> syn::Result<Entry> {
     let (method, protocol) = parse_method(input)?;
     let path = input.parse::<syn::LitStr>()?;
+    if method == "FILES" {
+        if let Some(protocol) = protocol {
+            return Err(syn::Error::new_spanned(protocol, "FILES cannot name a protocol"));
+        }
+        if !path.value().starts_with('/') {
+            return Err(syn::Error::new_spanned(path, "FILES requires an absolute mount prefix"));
+        }
+        input.parse::<syn::Token![=>]>()?;
+        return Ok(Entry::Files(path, input.parse()?));
+    }
     let mut aliases = Vec::new();
     while input.peek(syn::Token![|]) {
         input.parse::<syn::Token![|]>()?;
@@ -285,7 +296,7 @@ impl parse::Parse for Route {
         let (kind, target) = match Word::Async.try_take(input)? {
             Some(keyword) => keyword.parse_with(input, |input| {
                 let stream = match Word::Stream.try_take(input)? {
-                    Some(word) => word.parse_with(input, |_| Ok(true))?,
+                    Some(word) => word.parse_with(input, |_rest| Ok(true))?,
                     None => false,
                 };
                 if !input.peek(Paren) {

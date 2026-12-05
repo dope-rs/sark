@@ -100,7 +100,7 @@ pub(in crate::app::serve::handle::task) fn build(
     let task = names.local("__task");
     let [call, observe] = names.locals(["__call", "__observe"]);
     let this = names.local("this");
-    let [f_tasks, f_quotas] = ["tasks", "quotas"].map(local);
+    let f_tasks = local("tasks");
     let active = context.exec.queued().next().is_some();
     let carrier = names.local("__connection");
     let [capacity, stream, owner, cause] =
@@ -126,11 +126,7 @@ pub(in crate::app::serve::handle::task) fn build(
                 proc_macro2::TokenStream::new(),
             )
         };
-    let quotas = if context.exec.queued().any(|task| task.capacity().is_some()) {
-        quote!(#this.#f_quotas)
-    } else {
-        quote!(&mut [])
-    };
+    let quotas = super::quotas(context.plan.quotas.len(), &this);
     let (drive, cancel) = if active {
         (
             quote! {

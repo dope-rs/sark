@@ -11,7 +11,7 @@ use stages::Write as _;
 
 use crate::field::metadata::hpack::{
     decode::{
-        self,
+        self, Admission,
         decoder::{Core, lookup},
         limit, mode,
         phase::State,
@@ -72,7 +72,7 @@ pub(in crate::field::metadata::hpack::decode) fn start<M: mode::Kind>(
     budget: &limit::Budget,
     index: usize,
     kind: mode::Index,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<State<M>, M::Error> {
     let context = context(&table, budget, kind);
     let Some(index) = NonZero::new(index) else {
@@ -86,12 +86,12 @@ pub(in crate::field::metadata::hpack::decode) fn start<M: mode::Kind>(
     };
     match kind {
         mode::Index::Plain | mode::Index::Never => {
-            let (len, retain) = retain_name(core, &table, index.get(), context.retention())?;
+            let (len, retain) = retain_name(core, &table, index.get(), context.retention::<M>())?;
             let (decoder, context) = name(core, table, context, len, retain, sink)?;
             Ok(State::ReadyValuePrefix(decoder, context))
         }
         mode::Index::Indexed => {
-            let (path, decoded) = indexed(core, table, index, context.retention())?;
+            let (path, decoded) = indexed(core, table, index, context.retention::<M>())?;
             let name = path.name(core, decoded.retention)?;
             let context = context.begin(sink, name, decoded.len)?;
             Ok(match path {
@@ -129,11 +129,11 @@ pub(in crate::field::metadata::hpack::decode) fn indexed(
     Ok((Path::Ready(table), strings::Decoded { len, retention }))
 }
 
-pub(in crate::field::metadata::hpack::decode) fn context<M: mode::Kind>(
+pub(in crate::field::metadata::hpack::decode) fn context(
     table: &stages::Ready,
     budget: &limit::Budget,
     index: mode::Index,
-) -> limit::Literal<M> {
+) -> limit::Literal {
     let limit = budget.retention();
     let limit = match index {
         mode::Index::Plain | mode::Index::Never => limit,
@@ -142,7 +142,7 @@ pub(in crate::field::metadata::hpack::decode) fn context<M: mode::Kind>(
             None => limit,
         },
     };
-    limit::Literal::new(index, limit)
+    limit::Literal { limit, index }
 }
 
 pub(in crate::field::metadata::hpack::decode) fn retain_name(
@@ -155,13 +155,13 @@ pub(in crate::field::metadata::hpack::decode) fn retain_name(
     let scratch = &mut core.name_scratch;
     scratch.clear();
     let retain = match limit.admit(field.name().span().len()) {
-        limit::Admission::Admitted => {
+        Admission::Admitted => {
             scratch
                 .copy_from(field.name())
                 .map_err(decode::Error::Allocation)?;
             strings::Retention::Retained
         }
-        limit::Admission::Exceeded => strings::Retention::Counted,
+        Admission::Exceeded => strings::Retention::Counted,
     };
     Ok((field.name().span().len(), retain))
 }
@@ -169,10 +169,10 @@ pub(in crate::field::metadata::hpack::decode) fn retain_name(
 pub(in crate::field::metadata::hpack::decode) fn name<M: mode::Kind>(
     core: &Core,
     table: stages::Ready,
-    context: limit::Literal<M>,
+    context: limit::Literal,
     len: usize,
     retain: strings::Retention,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<(stages::Ready, limit::Named<M>), M::Error> {
     let span = match retain {
         strings::Retention::Retained => Some(core.name_scratch.named()),
@@ -192,41 +192,28 @@ pub(in crate::field::metadata::hpack::decode) fn value<
     context: limit::Named<M>,
     len: usize,
     retain: strings::Retention,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<stages::Ready, M::Error> {
-    let retain = match (context.retention(), retain) {
-        (mode::NameRoute::Retain, strings::Retention::Retained) => strings::Retention::Retained,
-        (mode::NameRoute::Retain, strings::Retention::Counted) | (mode::NameRoute::Count, _) => {
-            strings::Retention::Counted
-        }
-    };
     match context.index() {
         mode::Index::Plain | mode::Index::Never => {}
         mode::Index::Indexed => {
             table.edit().reject();
         }
     }
-    let name = core.name_scratch.named();
-    let value = match retain {
-        strings::Retention::Retained => Some(core.value_scratch.valued()),
-        strings::Retention::Counted => None,
+    let record = match (context.name, retain) {
+        (strings::Retention::Retained, strings::Retention::Retained) => {
+            mode::Record::Retained(core.name_scratch.named(), core.value_scratch.valued())
+        }
+        _ => mode::Record::Counted(len),
     };
-    M::finish::<A>(
-        context.mode,
-        sink,
-        budget,
-        mode::Field {
-            name,
-            value: mode::Value::new(value, len),
-        },
-    )?;
+    M::finish::<A>(context.mode, sink, budget, record)?;
     Ok(table)
 }
 
 pub(in crate::field::metadata::hpack::decode) fn staged_name<M: mode::Kind>(
     table: stages::Name,
-    context: limit::Literal<M>,
-    sink: &mut M::Sink,
+    context: limit::Literal,
+    sink: &mut M,
 ) -> Result<(stages::Value, limit::Named<M>), M::Error> {
     let decoder = table
         .finish()
@@ -243,7 +230,7 @@ pub(in crate::field::metadata::hpack::decode) fn staged_value<
     table: stages::Value,
     budget: &mut limit::Budget,
     context: limit::Named<M>,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<stages::Ready, M::Error> {
     let name = table.named().map_err(decode::Error::from)?;
     let value = table.valued().map_err(decode::Error::from)?;
@@ -251,10 +238,7 @@ pub(in crate::field::metadata::hpack::decode) fn staged_value<
         context.mode,
         sink,
         budget,
-        mode::Field {
-            name,
-            value: mode::Value::Retained(value),
-        },
+        mode::Record::Retained(name, value),
     )?;
     Ok(table.commit())
 }

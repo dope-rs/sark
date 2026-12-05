@@ -111,7 +111,7 @@ impl Capture {
         stream: &mut Stream<'app, 'd, B, ID, E>,
     ) -> Result<Capture, Exchange<'d>>
     where
-        report::Never: report::Policy<E, Detail<'app> = Infallible>,
+        report::Never: report::raw::Policy<E, Detail<'app> = Infallible>,
     {
         let mut capture = Capture::default();
         while let Some(event) = runtime.drive(&mut *stream).map_err(Exchange::Drive)? {

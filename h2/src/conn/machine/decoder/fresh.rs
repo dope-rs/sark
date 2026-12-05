@@ -32,7 +32,7 @@ fn refuse<R: crate::Role>(
 }
 
 pub(super) fn fresh<'d, R: crate::Role, F: rules::Policy, E: event::Evidence>(
-    vacant: registry::raw::Vacant<'_>,
+    vacant: registry::Vacant<'_>,
     opening: history::Peer<'_, R>,
     decoded: (Final<F, R>, Admission),
     slot: mem::raw::Vacant<'_, event::Event<'d, R, Selected<F>, F::Block, E>>,
@@ -108,20 +108,20 @@ pub(super) fn commit_push<'d, R: crate::Role, F: rules::Policy, E: event::Eviden
         Some(limit) => limit as usize,
         None => usize::MAX,
     };
-    let (vacant, opening) = match registry::raw::Admission::new(
+    let (vacant, opening) = match registry::Admission::new(
         &mut streams.store,
         &mut streams.send_wakes,
         seen,
         promised,
         limit,
     ) {
-        registry::raw::Admission::Exhausted(id) => {
+        registry::Admission::Exhausted(id) => {
             drop(decoded);
             return Err(conn::Error::Admission(conn::Admission::IdentityExhausted(
                 id,
             )));
         }
-        registry::raw::Admission::Active(_) | registry::raw::Admission::Past(_) => {
+        registry::Admission::Active(_) | registry::Admission::Past(_) => {
             drop(decoded);
             return Err(conn::Error::Protocol(conn::Protocol::Peer {
                 actual: target,
@@ -129,7 +129,7 @@ pub(super) fn commit_push<'d, R: crate::Role, F: rules::Policy, E: event::Eviden
                 endpoint: Endpoint::of::<R>(),
             }));
         }
-        registry::raw::Admission::Full(opening) => {
+        registry::Admission::Full(opening) => {
             let error = if matches!(
                 &decoded,
                 (Final::Initial(..) | Final::Other(..), Admission::Admitted)
@@ -141,8 +141,8 @@ pub(super) fn commit_push<'d, R: crate::Role, F: rules::Policy, E: event::Eviden
             drop(decoded);
             return refuse(opening, outbound, target, error);
         }
-        registry::raw::Admission::Open(vacant, opening) if !goaway => (vacant, opening),
-        registry::raw::Admission::Open(_, opening) => {
+        registry::Admission::Open(vacant, opening) if !goaway => (vacant, opening),
+        registry::Admission::Open(_, opening) => {
             drop(decoded);
             return refuse(opening, outbound, target, numbers::ErrorCode::RefusedStream);
         }

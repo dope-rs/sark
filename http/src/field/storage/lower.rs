@@ -3,8 +3,8 @@ use std::{borrow::Cow, marker::PhantomData};
 use o3::alloc::{self, BoxSliceExt as _};
 
 use crate::{
-    field::{self as http, Error, Name, storage},
-    h1::field,
+    field::{self, Error, Name, storage},
+    h1,
     payload::response::headers,
 };
 
@@ -21,9 +21,9 @@ impl<T: Copy, Scope> Clone for Lower<T, Scope> {
     }
 }
 
-impl<T: storage::Bytes> http::Lower<T> {
+impl<T: storage::Bytes> field::Lower<T> {
     pub fn new(name: T) -> Result<Self, Error> {
-        http::Lower::try_bytes(name.as_bytes())?;
+        field::Lower::try_bytes(name.as_bytes())?;
         Ok(Self::admitted(name))
     }
 }
@@ -50,7 +50,7 @@ impl<T, Scope> Lower<T, Scope> {
     }
 }
 
-impl<T: storage::Bytes> http::raw::Admit<T> for http::Lower<T> {
+impl<T: storage::Bytes> field::raw::Admit<T> for field::Lower<T> {
     /// # Safety
     /// These exact immutable bytes must already prove a nonempty lowercase HTTP token.
     unsafe fn from_raw(owner: T) -> Self {
@@ -58,13 +58,13 @@ impl<T: storage::Bytes> http::raw::Admit<T> for http::Lower<T> {
     }
 }
 
-impl<T> http::Lower<T> {
+impl<T> field::Lower<T> {
     pub fn into_inner(self) -> T {
         self.0
     }
 }
 
-impl<'a> http::Lower<&'a [u8]> {
+impl<'a> field::Lower<&'a [u8]> {
     pub const fn try_bytes(name: &'a [u8]) -> Result<Self, Error> {
         if name.is_empty() {
             return Err(Error::Empty);
@@ -102,13 +102,13 @@ impl<'a, Scope> Lower<&'a [u8], Scope> {
     }
 }
 
-impl<'a> http::Lower<Cow<'a, [u8]>> {
-    pub const fn borrowed(name: http::Lower<&'a [u8]>) -> Self {
+impl<'a> field::Lower<Cow<'a, [u8]>> {
+    pub const fn borrowed(name: field::Lower<&'a [u8]>) -> Self {
         Self::admitted(Cow::Borrowed(name.0))
     }
 }
 
-impl<'a> TryFrom<Name<&'a [u8]>> for http::Lower<Cow<'a, [u8]>> {
+impl<'a> TryFrom<Name<&'a [u8]>> for field::Lower<Cow<'a, [u8]>> {
     type Error = alloc::Exhausted;
 
     fn try_from(name: Name<&'a [u8]>) -> Result<Self, Self::Error> {
@@ -123,15 +123,15 @@ impl<'a> TryFrom<Name<&'a [u8]>> for http::Lower<Cow<'a, [u8]>> {
 }
 
 impl<'a, Scope> Lower<Cow<'a, str>, Scope> {
-    pub const CONTENT_TYPE: Self = Self::admitted(Cow::Borrowed(http::head::known::CONTENT_TYPE));
+    pub const CONTENT_TYPE: Self = Self::admitted(Cow::Borrowed(field::head::known::CONTENT_TYPE));
 }
 
-impl<'a> http::Lower<Cow<'a, str>> {
+impl<'a> field::Lower<Cow<'a, str>> {
     pub fn try_name(name: Name<Cow<'a, str>>) -> Result<Self, alloc::Exhausted> {
         Ok(Self::admitted(name.try_lower()?.0))
     }
 
-    pub(crate) fn try_entry(entry: field::Entry<'_>) -> Result<Self, alloc::Exhausted> {
+    pub(crate) fn try_entry(entry: h1::field::Entry<'_>) -> Result<Self, alloc::Exhausted> {
         Ok(Self::admitted(Name::try_entry(entry)?.0))
     }
 
@@ -147,7 +147,7 @@ impl<T: storage::Bytes, Scope> AsRef<[u8]> for Lower<T, Scope> {
 }
 
 impl<T: storage::Bytes> headers::Name<T> {
-    pub fn new(name: http::Lower<T>) -> Result<Self, headers::Error> {
+    pub fn new(name: field::Lower<T>) -> Result<Self, headers::Error> {
         if name.borrow().is_managed() {
             return Err(headers::Error::Managed);
         }
@@ -162,14 +162,14 @@ impl<T: storage::Text> AsRef<str> for headers::Name<T> {
 }
 
 impl<T> headers::Name<T> {
-    pub fn into_inner(self) -> http::Lower<T> {
-        http::Lower::admitted(self.0)
+    pub fn into_inner(self) -> field::Lower<T> {
+        field::Lower::admitted(self.0)
     }
 }
 
 impl<'a> headers::Name<&'a [u8]> {
     pub const fn try_bytes(name: &'a [u8]) -> Result<Self, headers::Error> {
-        let name = match http::Lower::try_bytes(name) {
+        let name = match field::Lower::try_bytes(name) {
             Ok(name) => name,
             Err(error) => return Err(headers::Error::Syntax(error)),
         };

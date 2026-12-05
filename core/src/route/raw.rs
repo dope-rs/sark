@@ -1,6 +1,6 @@
 //! Trusted generated route dispatch.
 
-use std::mem;
+use std::{mem, ops};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PathCapture {
@@ -17,12 +17,8 @@ impl PathCapture {
         Self { start, end }
     }
 
-    pub const fn start(self) -> usize {
-        self.start
-    }
-
-    pub const fn end(self) -> usize {
-        self.end
+    pub(crate) const fn range(self) -> ops::Range<usize> {
+        self.start..self.end
     }
 
     #[doc(hidden)]

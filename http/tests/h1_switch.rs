@@ -40,9 +40,11 @@ fn upgrade_selection() {
 
 #[test]
 fn retention_length() {
-    let wire = b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: upgrade\r\nUpgrade: h2c, websocket\r\nUpgrade: chat/1\r\n\r\n";
+    let method = "M".repeat(257);
+    let target = format!("/{}", "p".repeat(4096));
+    let wire = format!("{method} {target} HTTP/1.1\r\nHost: example.test\r\nConnection: upgrade\r\nUpgrade: h2c, websocket\r\nUpgrade: chat/1\r\n\r\n");
     let mut seen = Vec::new();
-    let mut parser = scan::State::new(wire.as_slice(), head::Limit::DEFAULT);
+    let mut parser = scan::State::new(wire.as_bytes(), head::Limit::DEFAULT);
     while let Some(field) = parser.read_borrowed::<()>().expect("parser operation") {
         seen.push((field.name(), field.value()));
     }
@@ -76,7 +78,10 @@ fn retention_length() {
         .expect("buffered head")
         .seal();
     for meta in [compact, buffered] {
-        assert_eq!((meta.method(), meta.target()), ("GET", "/"));
+        assert_eq!(
+            (meta.method(), meta.target()),
+            (method.as_str(), target.as_str())
+        );
         assert!(meta.transition() == switch::Intent::Upgrade);
         assert!(meta.select(b"chat/1").expect("retained offer").is_some());
     }

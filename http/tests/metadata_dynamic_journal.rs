@@ -25,13 +25,17 @@ fn delta_searches_future() {
     assert!(base.edit().insert(b"b", b"2") == table::edit::Change::Inserted);
     let mut storage = (Storage::try_new(68, 2)).expect("test operation must succeed");
     let mut draft = delta::Draft::new(delta::Borrow::new(&mut base, &mut storage));
+    assert!(draft.is_newest(Entry::new(b"b", b"2")));
+    assert!(!draft.is_newest(Entry::new(b"b", b"1")));
 
     for (name, value) in [(b"c".as_slice(), b"3".as_slice()), (b"d", b"4")] {
         let mut query = draft.query(Entry::new(name, value));
         assert!(query.try_insert() == Ok(()));
     }
     for (name, value, relative) in [(b"d", b"4", 0), (b"c", b"3", 1)] {
-        let query = draft.query(Entry::new(name, value));
+        let field = Entry::new(name, value);
+        assert_eq!(draft.is_newest(field), relative == 0);
+        let query = draft.query(field);
         assert_eq!(query.exact_index(), Some(relative));
     }
     {

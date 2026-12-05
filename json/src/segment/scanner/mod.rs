@@ -1,16 +1,16 @@
-use std::{mem, num::NonZero, ops::ControlFlow, task::Poll};
+use std::{mem, num::NonZero, task::Poll};
 
 use o3::buffer::segments;
 
 use crate::segment::{
-    Document, input, is_overlap,
+    input, is_overlap,
     state::{Pin, Value},
 };
 mod plan;
 mod prepared;
 mod scan;
 pub(super) use prepared::Prepared;
-pub(super) use scan::{Scanning, Selection};
+pub(super) use scan::Scanning;
 
 pub(super) struct Released {
     pub(super) bytes: usize,
@@ -33,27 +33,23 @@ impl Released {
     }
 
     /// Reports disjoint owners from this decoder's admitted input table.
-    pub(super) fn add(&self, bytes: usize, chunks: segments::Count) -> (usize, segments::Count) {
-        (
-            bytes + self.bytes,
-            segments::Count::new(chunks.into_raw() + self.chunks.into_raw()),
-        )
+    pub(super) fn append(&mut self, other: Self) {
+        self.bytes += other.bytes;
+        self.chunks = segments::Count::new(self.chunks.into_raw() + other.chunks.into_raw());
     }
 }
 
 pub(super) struct Stream {
     release: input::Position,
     field: usize,
-    bytes: usize,
-    chunks: segments::Count,
+    released: Released,
 }
 impl Stream {
     pub(in crate::segment) fn new() -> Self {
         Self {
             release: input::Position::START,
             field: 0,
-            bytes: 0,
-            chunks: segments::Count::EMPTY,
+            released: Released::new(),
         }
     }
     fn advance(&mut self, next: input::Position) {
@@ -64,11 +60,7 @@ impl Stream {
         self.release = input::Position::START;
         self.field = 0;
     }
-    /// Each field comparison or empty owner advances within the same budget.
-    /// No parser or materializer mutates the fields while this walk is pending.
-    /// Records the bytes and the one chunk released by a segment. Released
-    /// bytes are a subset of the input length, which the input constructor
-    /// proved fits `usize`, and chunks are a subset of its table.
+    /// Charges each comparison and owner release to the same work budget.
     fn reap(
         &mut self,
         input: &mut input::Input<'_>,
@@ -81,7 +73,7 @@ impl Stream {
             if *budget == 0 {
                 return Poll::Pending;
             }
-            let Some(part) = input.entry(self.release) else {
+            let Some(part) = self.release.entry(input) else {
                 return Poll::Ready(());
             };
             let next = part.next;
@@ -114,60 +106,13 @@ impl Stream {
                 }
                 *budget -= 1;
                 part.clear();
-                self.bytes += bytes.get();
-                self.chunks = segments::Count::new(self.chunks.into_raw() + 1);
+                self.released.record(bytes.get());
             }
             self.advance(next);
         }
         Poll::Ready(())
     }
     pub(super) fn drain(&mut self) -> Released {
-        Released {
-            bytes: mem::take(&mut self.bytes),
-            chunks: mem::replace(&mut self.chunks, segments::Count::EMPTY),
-        }
-    }
-}
-impl<'d> Scanning<'d> {
-    pub(super) fn release(self) -> crate::segment::Release<'d> {
-        Document::new(self.input, self.selection.values).release()
-    }
-
-    pub(super) fn step<E, W>(
-        &mut self,
-        budget: NonZero<usize>,
-        boundary: ControlFlow<E, W>,
-    ) -> crate::Result<Poll<(ControlFlow<E, W>, usize)>> {
-        let mut left = budget.get();
-        while left != 0 {
-            let pin = self.state.pin(self.cursor.absolute);
-            let end = self.cursor.segment;
-            if self
-                .stream
-                .reap(&mut self.input, &self.selection.values, end, pin, &mut left)
-                .is_pending()
-            {
-                break;
-            }
-            if self.state.is_done() {
-                return Ok(Poll::Ready((boundary, left)));
-            }
-            if boundary.is_continue()
-                && self.cursor.absolute == self.input.len()
-                && self.state.can_wait()
-            {
-                return Ok(Poll::Ready((boundary, left)));
-            }
-            if left == 0 {
-                break;
-            }
-            let skipped = self.skip(left);
-            if skipped != 0 {
-                left -= skipped;
-            } else {
-                self.transition(&mut left)?;
-            }
-        }
-        Ok(Poll::Pending)
+        mem::replace(&mut self.released, Released::new())
     }
 }

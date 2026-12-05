@@ -1,4 +1,4 @@
-use std::{array, ops::ControlFlow};
+use std::{array, marker::PhantomData, ops::ControlFlow};
 
 use sark_http::field::metadata::integer;
 
@@ -95,18 +95,24 @@ impl<'a, I: Chunks<'a>> Cursor<'a, I> {
         if len > self.remaining {
             return None;
         }
-        let cursor = self.clone();
+        let mut cursor = self.clone();
         if self.advance(len) != len {
             return None;
         }
-        Some(Span { cursor, len })
+        cursor.remaining = len;
+        Some(cursor.span())
     }
 
-    pub(crate) fn into_span(self, len: usize) -> Option<Span<'a, I>> {
+    pub(crate) fn bounded(mut self, len: usize) -> Option<Self> {
         if len > self.remaining {
             return None;
         }
-        Some(Span { cursor: self, len })
+        self.remaining = len;
+        Some(self)
+    }
+
+    pub(crate) fn span(self) -> Span<'a, I> {
+        Span { cursor: self }
     }
 
     pub(crate) fn prefixed<const BITS: u8>(
@@ -142,59 +148,32 @@ impl<'a, I: Chunks<'a>> Cursor<'a, I> {
 #[derive(Clone)]
 pub(crate) struct Span<'a, I: Chunks<'a>> {
     cursor: Cursor<'a, I>,
-    len: usize,
 }
 
 impl<'a, I: Chunks<'a>> Span<'a, I> {
-    pub(crate) const fn len(&self) -> usize {
-        self.len
-    }
-
-    pub(crate) fn form(&self) -> Form<'a> {
-        let mut cursor = self.cursor.clone();
-        cursor.fill();
-        match cursor.current.get(..self.len) {
-            Some(bytes) => Form::Contiguous(bytes),
-            None => Form::Segmented,
-        }
-    }
-
-    #[inline(always)]
     pub(crate) fn as_slices(&self) -> Option<(&'a [u8], &'a [u8])> {
         let mut cursor = self.cursor.clone();
+        let len = cursor.remaining;
         cursor.fill();
         let first = cursor.current;
-        if let Some(bytes) = first.get(..self.len) {
+        if let Some(bytes) = first.get(..len) {
             return Some((bytes, &[]));
         }
         cursor.current = &[];
         cursor.remaining -= first.len();
         cursor.fill();
-        Some((first, cursor.current.get(..self.len - first.len())?))
-    }
-
-    pub(crate) fn chunks(&self) -> Bounded<'a, I> {
-        let mut cursor = self.cursor.clone();
-        cursor.remaining = self.len;
-        Bounded { cursor }
-    }
-
-    /// Retains the original span's admission proof for its complete immutable suffix.
-    pub(crate) fn suffix(self, offset: usize) -> Option<Self> {
-        let len = self.len.checked_sub(offset)?;
-        let mut cursor = self.cursor;
-        (cursor.advance(offset) == offset).then_some(())?;
-        Some(Self { cursor, len })
+        Some((first, cursor.current.get(..len - first.len())?))
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct Bounded<'a, I: Chunks<'a>> {
+pub(crate) struct Bounded<'view, 'a: 'view, I: Chunks<'a>> {
     cursor: Cursor<'a, I>,
+    view: PhantomData<&'view [u8]>,
 }
 
-impl<'a, I: Chunks<'a>> Iterator for Bounded<'a, I> {
-    type Item = &'a [u8];
+impl<'view, 'a: 'view, I: Chunks<'a>> Iterator for Bounded<'view, 'a, I> {
+    type Item = &'view [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.cursor.remaining == 0 {
@@ -229,6 +208,33 @@ pub(crate) trait Source {
 
     fn cursor(&self) -> Cursor<'_, Self::Chunks<'_>> {
         Cursor::new(self.chunks(), self.len())
+    }
+}
+
+impl<'a, I: Chunks<'a>> Source for Span<'a, I> {
+    type Chunks<'view>
+        = Bounded<'view, 'a, I>
+    where
+        Self: 'view;
+
+    fn len(&self) -> usize {
+        self.cursor.remaining
+    }
+
+    fn chunks(&self) -> Self::Chunks<'_> {
+        Bounded {
+            cursor: self.cursor.clone(),
+            view: PhantomData,
+        }
+    }
+
+    fn form(&self) -> Form<'_> {
+        let mut cursor = self.cursor.clone();
+        cursor.fill();
+        match cursor.current.get(..self.cursor.remaining) {
+            Some(bytes) => Form::Contiguous(bytes),
+            None => Form::Segmented,
+        }
     }
 }
 

@@ -1,5 +1,6 @@
-use std::time;
+use std::{ops::Add, time};
 
+use dope_core::driver::schedule::clock;
 use o3::base::time::{Positive, Zero};
 
 use crate::deadline;
@@ -7,7 +8,7 @@ use crate::deadline;
 /// Validated non-empty windows shared by every protocol adapter.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    windows: [Window; Self::COUNT],
+    windows: [Option<Window>; Self::COUNT],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,18 +16,24 @@ pub enum Error {
     ZeroWindow { source: Zero },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Window {
-    Disabled,
-    Finite(Positive),
+#[repr(transparent)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Window(pub Positive);
+
+impl<'d> Add<Window> for clock::Moment<'d> {
+    type Output = clock::Deadline<'d>;
+
+    fn add(self, window: Window) -> Self::Output {
+        self.clamp_add(window.0)
+    }
 }
 
 impl Config {
     const COUNT: usize = 5;
 
     pub const fn new(phase: deadline::Phase, window: Positive) -> Self {
-        let mut windows = [Window::Disabled; Self::COUNT];
-        windows[phase as usize] = Window::Finite(window);
+        let mut windows = [None; Self::COUNT];
+        windows[phase as usize] = Some(Window(window));
         Self { windows }
     }
 
@@ -36,7 +43,7 @@ impl Config {
     }
 
     pub const fn with(mut self, phase: deadline::Phase, window: Positive) -> Self {
-        self.windows[phase as usize] = Window::Finite(window);
+        self.windows[phase as usize] = Some(Window(window));
         self
     }
 
@@ -45,8 +52,8 @@ impl Config {
         Ok(self.with(phase, window))
     }
 
-    pub const fn window(&self, phase: deadline::Phase) -> Window {
-        self.windows[phase as usize]
+    pub fn deadline<I: Add<Window>>(&self, phase: deadline::Phase, now: I) -> Option<I::Output> {
+        Some(now + self.windows[phase as usize]?)
     }
 
     fn validate(window: time::Duration) -> Result<Positive, Error> {
@@ -58,8 +65,8 @@ impl Config {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Window>() == std::mem::size_of::<Positive>());
-    assert!(std::mem::align_of::<Window>() == std::mem::align_of::<Positive>());
+    assert!(std::mem::size_of::<Option<Window>>() == std::mem::size_of::<Positive>());
+    assert!(std::mem::align_of::<Option<Window>>() == std::mem::align_of::<Positive>());
     assert!(std::mem::size_of::<Config>() == 5 * std::mem::size_of::<Positive>());
     assert!(!std::mem::needs_drop::<Config>());
 };

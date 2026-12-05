@@ -8,7 +8,7 @@ use crate::{
 };
 use o3::buffer::write::Sink;
 
-use crate::field::metadata::hpack::decode::{self, decoder::Core, limit, mode, strings};
+use crate::field::metadata::hpack::decode::{self, Admission, limit, mode, strings};
 
 #[repr(u8)]
 pub(in crate::field::metadata::hpack::decode) enum Outcome {
@@ -18,21 +18,19 @@ pub(in crate::field::metadata::hpack::decode) enum Outcome {
 
 const _: () = assert!(std::mem::size_of::<Outcome>() == std::mem::size_of::<bool>());
 
-impl Outcome {
-    fn failed(
-        failure: decoder::Failure<insert::Writer<'_>, write::Error>,
-    ) -> Result<Self, decode::Error> {
-        let progress = failure.progress;
-        let cause = failure.cause;
-        failure.sink.rollback();
-        match cause {
-            decoder::DecodeError::InvalidEncoding(cause) => Err(decode::Error::encoding(
-                decoder::DecodeError::InvalidEncoding(cause),
-                progress,
-            )),
-            decoder::DecodeError::Sink(
-                write::Error::Capacity { .. } | write::Error::Length { .. },
-            ) => Ok(Self::Overflow),
+fn failed(
+    failure: decoder::Failure<insert::Writer<'_>, write::Error>,
+) -> Result<Outcome, decode::Error> {
+    let progress = failure.progress;
+    let cause = failure.cause;
+    failure.sink.rollback();
+    match cause {
+        decoder::DecodeError::InvalidEncoding(cause) => Err(decode::Error::encoding(
+            decoder::DecodeError::InvalidEncoding(cause),
+            progress,
+        )),
+        decoder::DecodeError::Sink(write::Error::Capacity { .. } | write::Error::Length { .. }) => {
+            Ok(Outcome::Overflow)
         }
     }
 }
@@ -44,7 +42,7 @@ pub(in crate::field::metadata::hpack::decode) fn feed<T: stages::Write>(
 ) -> Result<Outcome, decode::Error> {
     match string.string.feed_into(payload, stage.writer()) {
         Ok(_) => Ok(Outcome::Stored),
-        Err(failure) => Outcome::failed(failure),
+        Err(failure) => failed(failure),
     }
 }
 
@@ -55,7 +53,7 @@ pub(in crate::field::metadata::hpack::decode) fn store<T: stages::Write>(
     match encoded.encoding {
         Encoding::Huffman => {
             if let Err(failure) = source::Encoded::new(encoded.payload).write_to(stage.writer()) {
-                return Outcome::failed(failure);
+                return failed(failure);
             }
         }
         Encoding::Plain => {
@@ -72,118 +70,94 @@ pub(in crate::field::metadata::hpack::decode) fn store<T: stages::Write>(
     Ok(Outcome::Stored)
 }
 
-impl Core {
-    pub(in crate::field::metadata::hpack::decode) fn feed_name<M: mode::Kind>(
-        &mut self,
-        string: &mut limit::StringState,
-        context: &limit::Literal<M>,
-        payload: &[u8],
-    ) -> Result<(), decode::Error> {
-        if matches!(context.route(), mode::NameRoute::Count) {
-            return match context.index() {
-                mode::Index::Indexed => {
-                    Self::discard(string, context.limit(), &mut self.name_scratch, payload)
-                }
-                mode::Index::Plain | mode::Index::Never => Self::count(&mut string.string, payload),
-            };
+pub(in crate::field::metadata::hpack::decode) fn name<M: mode::Kind>(
+    buf: &mut buffer::Names,
+    string: &mut limit::StringState,
+    context: &limit::Literal,
+    payload: &[u8],
+) -> Result<(), decode::Error> {
+    match M::NAMES {
+        strings::Retention::Retained => retain(buf, string, context.limit, payload),
+        strings::Retention::Counted => discard(buf, string, context.index, context.limit, payload),
+    }
+}
+
+pub(in crate::field::metadata::hpack::decode) fn value<M: mode::Kind>(
+    buf: &mut buffer::Values,
+    string: &mut limit::StringState,
+    context: &mut limit::Named<M>,
+    payload: &[u8],
+    sink: &mut M,
+) -> Result<(), M::Error> {
+    let limit = context.limit();
+    let index = context.index();
+    match context.route() {
+        mode::Route::Retain => retain(buf, string, limit, payload).map_err(Into::into),
+        mode::Route::Count => discard(buf, string, index, limit, payload).map_err(Into::into),
+        mode::Route::Validate => {
+            let (_, valid) = string
+                .string
+                .feed_into(payload, string.validation)
+                .map_err(|failure| decode::Error::encoding(failure.cause, failure.progress))?;
+            string.validation = valid;
+            Ok(())
         }
-        if matches!(string.retention, strings::Retention::Counted) {
-            return Self::count(&mut string.string, payload);
-        }
-        Self::store(
-            &mut string.string,
-            &mut string.retention,
-            self.name_scratch.writer(context.limit().option()),
-            payload,
+        mode::Route::Direct(field) => M::string(field, sink, &mut string.string, payload),
+        mode::Route::Scratch(field) => M::scratch_string(field, &mut string.string, payload),
+    }
+}
+
+fn retain(
+    buf: &mut buffer::Buffer<impl buffer::Scanner>,
+    string: &mut limit::StringState,
+    limit: limit::Bound,
+    payload: &[u8],
+) -> Result<(), decode::Error> {
+    match string.retention {
+        strings::Retention::Counted => count(&mut string.string, payload),
+        strings::Retention::Retained => append(string, buf.writer(limit.option()), payload),
+    }
+}
+
+/// Preserves fragment errors while discarding decoded bytes.
+fn discard(
+    buf: &mut buffer::Buffer<impl buffer::Scanner>,
+    string: &mut limit::StringState,
+    index: mode::Index,
+    limit: limit::Bound,
+    payload: &[u8],
+) -> Result<(), decode::Error> {
+    if matches!(index, mode::Index::Indexed)
+        && matches!(
+            limit.admit(string.string.decoded_len()),
+            Admission::Admitted
         )
+    {
+        return append(string, buf.writer(Some(0)), payload);
     }
+    count(&mut string.string, payload)
+}
 
-    pub(in crate::field::metadata::hpack::decode) fn feed_value<M: mode::Kind>(
-        &mut self,
-        string: &mut limit::StringState,
-        context: &mut limit::Named<M>,
-        payload: &[u8],
-        sink: &mut M::Sink,
-    ) -> Result<(), M::Error> {
-        let limit = context.limit();
-        let index = context.index();
-        match context.route() {
-            mode::Route::Retain => {
-                if matches!(string.retention, strings::Retention::Counted) {
-                    return Self::count(&mut string.string, payload).map_err(Into::into);
-                }
-                Self::store(
-                    &mut string.string,
-                    &mut string.retention,
-                    self.value_scratch.writer(limit.option()),
-                    payload,
-                )?;
-                Ok(())
+fn count(string: &mut Cursor, payload: &[u8]) -> Result<(), decode::Error> {
+    string.feed_count(payload)?;
+    Ok(())
+}
+
+fn append(
+    string: &mut limit::StringState,
+    writer: buffer::Writer<'_, impl buffer::Scanner>,
+    payload: &[u8],
+) -> Result<(), decode::Error> {
+    match string.string.feed_into(payload, writer) {
+        Ok((_, writer)) => {
+            if !writer.is_retained() {
+                string.retention = strings::Retention::Counted;
             }
-            mode::Route::Count => {
-                match index {
-                    mode::Index::Indexed => {
-                        Self::discard(string, limit, &mut self.value_scratch, payload)?
-                    }
-                    mode::Index::Plain | mode::Index::Never => {
-                        Self::count(&mut string.string, payload)?
-                    }
-                }
-                Ok(())
-            }
-            mode::Route::Validate => {
-                let (_, valid) = string
-                    .string
-                    .feed_into(payload, string.validation)
-                    .map_err(|failure| decode::Error::encoding(failure.cause, failure.progress))?;
-                string.validation = valid;
-                Ok(())
-            }
-            mode::Route::Direct(field) => M::string(field, sink, &mut string.string, payload),
-            mode::Route::Scratch(field) => M::scratch_string(field, &mut string.string, payload),
+            Ok(())
         }
-    }
-
-    /// Preserves fragment errors while discarding decoded bytes.
-    fn discard(
-        string: &mut limit::StringState,
-        limit: limit::Bound,
-        buf: &mut buffer::Buffer<impl buffer::Scanner>,
-        payload: &[u8],
-    ) -> Result<(), decode::Error> {
-        match limit.admit(string.string.decoded_len()) {
-            limit::Admission::Admitted => Self::store(
-                &mut string.string,
-                &mut string.retention,
-                buf.writer(Some(0)),
-                payload,
-            ),
-            limit::Admission::Exceeded => Self::count(&mut string.string, payload),
-        }
-    }
-
-    fn count(string: &mut Cursor, payload: &[u8]) -> Result<(), decode::Error> {
-        string.feed_count(payload).map_err(decode::Error::from)?;
-        Ok(())
-    }
-
-    fn store(
-        string: &mut Cursor,
-        retain: &mut strings::Retention,
-        writer: buffer::Writer<'_, impl buffer::Scanner>,
-        payload: &[u8],
-    ) -> Result<(), decode::Error> {
-        match string.feed_into(payload, writer) {
-            Ok((_, writer)) => {
-                if !writer.is_retained() {
-                    *retain = strings::Retention::Counted;
-                }
-                Ok(())
-            }
-            Err(failure) => {
-                failure.sink.rollback();
-                Err(decode::Error::retention(failure.cause, failure.progress))
-            }
+        Err(failure) => {
+            failure.sink.rollback();
+            Err(decode::Error::retention(failure.cause, failure.progress))
         }
     }
 }

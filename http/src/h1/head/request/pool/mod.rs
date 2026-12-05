@@ -3,15 +3,36 @@ use o3::buffer::{
     pool::{CreateError, LayoutError},
 };
 
+use crate::h1::switch;
+
 mod buf;
-mod layout;
 mod meta;
 mod open;
 
 pub use buf::Buf;
-pub(in crate::h1::head::request) use layout::Layout;
 pub use meta::Meta;
 pub use open::Open;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(in crate::h1::head::request) struct Layout {
+    pub(in crate::h1::head::request) method: u16,
+    pub(in crate::h1::head::request) end: u16,
+    pub(in crate::h1::head::request) head: u16,
+    pub(in crate::h1::head::request) intent: switch::Intent,
+}
+
+impl Layout {
+    pub(in crate::h1::head::request) const BYTES: usize = size_of::<Self>();
+    const MAX: usize = (1 << 13) - 1;
+
+    pub(in crate::h1::head::request) fn encode(self) -> [u8; Self::BYTES] {
+        let [a, b] = self.method.to_ne_bytes();
+        let [c, d] = self.end.to_ne_bytes();
+        let [e, f] = self.head.to_ne_bytes();
+        [a, b, c, d, e, f, self.intent as u8, 0]
+    }
+}
 
 pub struct Pool {
     inner: pool::Pool,
@@ -40,4 +61,5 @@ impl Pool {
     }
 }
 
+const _: () = assert!(size_of::<Layout>() == 8);
 const _: () = assert!(size_of::<Pool>() == size_of::<usize>());

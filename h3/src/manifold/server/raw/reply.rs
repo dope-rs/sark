@@ -2,12 +2,14 @@ use crate::{
     frame::ErrorCode,
     manifold::{
         self,
-        encoder::{Encoder, Pending},
+        encoder::Pending,
         server::{
-            self,
-            deadline::state,
-            failure, rotation,
-            task::{flow, ingress::head, pending},
+            self, deadline, failure, rotation,
+            task::{
+                flow,
+                ingress::{self, head},
+                pending,
+            },
         },
     },
 };
@@ -27,7 +29,7 @@ use dope_quic::{
 use sark_core::{
     deadline::timeline::Transition,
     life::{self, Event, Outcome},
-    manifold::task::response::State::Complete,
+    manifold::task::{self, response::State::Complete},
 };
 use sark_http::{payload::response::dispatch, request::Id};
 use std::{convert::Infallible, ops::ControlFlow, ptr, task::Poll};
@@ -44,7 +46,7 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
             Case,
         >,
         driver: &mut driver::Local<'d>,
-        quota: [&mut u32; N],
+        quota: task::Quota<'_, N>,
         conns: router::Set<
             'scope,
             'd,
@@ -60,52 +62,37 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
     ) -> step::Flow
     where
         F: Fiber<'d, Output = V>,
-        V: dispatch::Response<'d, 'd, R, Infallible>,
+        V: dispatch::Emit<'d, 'd, R, Infallible>,
         Case: Copy
             + schedule::raw::Variant<Self::Queued, Value = schedule::raw::Future<Case, F, Id<'d>>>,
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
         O::Retention: release::Mode,
         L: rotation::Policy<'d>,
-        E: state::State<'d>,
+        E: deadline::State<'d>,
         B: Retain<'d>,
         Auth: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     {
-        const {
-            assert!(N <= 1);
-        }
         let (mut selected, mut context, permit) = selected.into_parts(driver);
-        let output = {
-            let mut value = selected.parts_mut().0.value();
-            let future = unsafe { value.as_mut().map_unchecked_mut(|value| &mut value.future) };
-            unsafe { context.admitted(permit).invoke(future).0 }
+        let mut future = selected.parts_mut().0.value();
+        let admitted = context.admitted(permit);
+        let Poll::Ready(value) = (unsafe { admitted.invoke(future.as_mut().fiber()).0 }) else {
+            let requeue = context.into_requeue();
+            return pending::<true, _, _, _, ID>(selected, requeue, life, build, parent);
         };
-        let value = match output {
-            Poll::Pending => {
-                let requeue = context.take_requeue();
-                drop(context);
-                return pending::<true, _, _, _, ID>(selected, requeue, life, build, parent);
-            }
-            Poll::Ready(value) => value,
-        };
-        let request = selected.parts_mut().0.value().as_ref().get_ref().id;
+        let request = future.as_ref().get_ref().id;
         let queue = selected.parts_mut().0.owners();
         let target = if STREAM {
             let mut state = selected.into_parts().0;
             let target = *state.target();
             let vacant = unsafe { state.clear() };
-            let _ = context.take_requeue();
-            drop(context);
-            drop(vacant.idle());
+            let _ = context.into_requeue();
+            quota.release(vacant.idle());
             target
         } else {
-            let _ = context.take_requeue();
-            drop(context);
-            selected.into_parts().0.discard()
+            let _ = context.into_requeue();
+            quota.discard(selected.into_parts().0)
         };
-        for rest in quota {
-            *rest += 1;
-        }
         if build {
             parent.wake();
         }
@@ -147,12 +134,7 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
                                     unsafe { server::raw::stop(entry) };
                                     drop(task);
                                     native.life.observe(Event::TaskPollReady(flow));
-                                    let cancel = native.h3.ingress().cancelled(
-                                        native.conn,
-                                        id.stream_id(),
-                                        native.life,
-                                        native.handle,
-                                    );
+                                    let cancel = ingress::cancelled(&mut native, id);
                                     if !matches!(cancel, Ok(false)) {
                                         break 'reply slot.finish(
                                             &mut native,
@@ -162,8 +144,7 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
                                             cancel.err(),
                                         );
                                     }
-                                    if let Err(error) = E::transition(
-                                        native.deadline,
+                                    if let Err(error) = native.deadline.transition(
                                         id,
                                         Transition::ResponseReady,
                                         native.now,
@@ -172,9 +153,8 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
                                     }
                                     let method = unsafe { ptr::addr_of!((*place).method).read() };
                                     let owner = unsafe { server::raw::vacant(entry.cast::<u8>()) };
-                                    let writer = Encoder::new::<O, id::Handle<id::Driver<'d>, ID>>(
-                                        native.h3.h3_mut(),
-                                        id.target(),
+                                    let writer = native.encoder(
+                                        id,
                                         method,
                                         owner,
                                         Complete(Outcome::Completed),
@@ -212,12 +192,7 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
                                     closing = true;
                                     unsafe { server::raw::stop(entry) };
                                     drop(value);
-                                    let cancel = native.h3.ingress().cancelled(
-                                        native.conn,
-                                        id.stream_id(),
-                                        native.life,
-                                        native.handle,
-                                    );
+                                    let cancel = ingress::cancelled(&mut native, id);
                                     if !matches!(cancel, Ok(false)) {
                                         break 'reply slot.finish(
                                             &mut native,

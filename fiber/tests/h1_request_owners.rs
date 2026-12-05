@@ -1,3 +1,4 @@
+use common::client::Shutdown;
 use sark_fiber::server::Serve as _;
 use std::convert::Infallible;
 pub mod common;
@@ -17,13 +18,15 @@ fn pipeline_keeps_bytes() {
     pair.run(
         |context, listener| {
 let failures = &Default::default();
+    let mut reports = Plan::try_reports(&plan).expect("retirement plan");
     EchoDispatch::serve(
         plan.with_bound(listener), context, retained::State(failures),
-        sark_fiber::Config::new(MAX_CONNECTIONS), &mut (),
+        sark_fiber::Config::new(MAX_CONNECTIONS), &mut reports,
     )
         .as_ref()
         .map_err(|error| error.cause())
         .expect("server execution");
+    Shutdown.try_observe(reports).expect("native reclamation");
     let failures = failures.take();
     assert!(failures.is_empty(), "retention: {failures:?}");
     Ok::<(), Infallible>(())
@@ -65,16 +68,18 @@ fn retains_request_parts() {
         pair.run(
             |context, listener| {
                 let failures = &Default::default();
+                let mut reports = Plan::try_reports(&plan).expect("retirement plan");
                 retained::EchoDispatch::serve(
                     plan.with_bound(listener),
                     context,
                     retained::State(failures),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
-                    &mut (),
+                    &mut reports,
                 )
                 .as_ref()
                 .map_err(|error| error.cause())
                 .expect("server execution");
+                Shutdown.try_observe(reports).expect("native reclamation");
                 let failures = failures.take();
                 assert!(failures.is_empty(), "retention: {failures:?}");
                 Ok::<(), Infallible>(())
@@ -125,16 +130,18 @@ fn body_transfer() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
             retained::EchoDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
+                &mut reports,
             )
             .as_ref()
             .map_err(|error| error.cause())
             .expect("server execution");
+            Shutdown.try_observe(reports).expect("native reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -162,13 +169,15 @@ fn listener_admission() {
     pair.run(
         |context, listener| {
 let failures = &Default::default();
+    let mut reports = Plan::try_reports(&plan).expect("retirement plan");
     retained::EchoDispatch::serve(
         plan.with_bound(listener), context, retained::State(failures),
-        sark_fiber::Config::new(TASKS), &mut (),
+        sark_fiber::Config::new(TASKS), &mut reports,
     )
         .as_ref()
         .map_err(|error| error.cause())
         .expect("server execution");
+    Shutdown.try_observe(reports).expect("native reclamation");
     let failures = failures.take();
     assert!(failures.is_empty(), "retention: {failures:?}");
     Ok::<(), Infallible>(())
@@ -202,16 +211,18 @@ fn json_transfer() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
             retained::EchoDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
+                &mut reports,
             )
             .as_ref()
             .map_err(|error| error.cause())
             .expect("server execution");
+            Shutdown.try_observe(reports).expect("native reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())

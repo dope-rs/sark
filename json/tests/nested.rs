@@ -26,7 +26,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn recursive_depth_decodes() {
-    let json = Node::json(NonZero::new(16).expect("recursive depth"));
+    let json = Node::json(NonZero::new(16).expect("recursive depth"), "");
     let decoded = <Node as Decode>::decode_ref(json.as_bytes()).expect("shallow recursive decodes");
     let mut node = &decoded;
     let mut levels = 1;
@@ -39,7 +39,7 @@ fn recursive_depth_decodes() {
 
 #[test]
 fn recursive_limit_errors() {
-    let json = Node::json(NonZero::new(5_000).expect("recursive depth"));
+    let json = Node::json(NonZero::new(5_000).expect("recursive depth"), "");
     let result = <Node as Decode>::decode_ref(json.as_bytes());
     assert!(
         result.is_err(),

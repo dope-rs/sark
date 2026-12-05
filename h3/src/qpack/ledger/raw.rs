@@ -1,75 +1,126 @@
-use core::cmp;
+use core::mem;
 
-use o3::depot::{self, heap};
+use o3::base::num::bounded;
 
-use crate::qpack::ledger::store::{Insert, Occupied, Resident, Retired, Section, Store};
+use crate::qpack::ledger::{
+    Advance,
+    store::{
+        self, NONE, Store,
+        layout::{Count, Node, Queue},
+    },
+};
 
-pub(in crate::qpack::ledger) fn push(insert: Insert<'_>) -> Occupied<'_> {
-    let Insert { owner, section, .. } = insert;
-    // SAFETY: Insert retains this absent section and the same Store's admitted free slot.
-    unsafe { heap::raw::Source::append(&mut *owner, section) };
-    Occupied { owner, section }
-}
+#[repr(transparent)]
+pub(super) struct Frontier([u32; u64::BITS as usize + 1]);
 
-pub(in crate::qpack::ledger) fn remove(resident: Resident<'_>) -> Retired<'_> {
-    let Resident {
-        owner,
-        section,
-        position,
-        ..
-    } = resident;
-    // SAFETY: Resident retains this initialized position and its reciprocal reverse map.
-    unsafe { heap::raw::Source::remove(&mut *owner, position.raw() as usize) };
-    Retired { owner, section }
-}
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct Bucket(bounded::raw::U32<0, { u64::BITS }>);
 
-// SAFETY: the heap engine retains this exclusive Store and stable SoA layout.
-// Every moved section remains live; heap_write restores its reverse position.
-unsafe impl heap::raw::Source for Store {
-    type Value = Section;
-
-    fn len(&self) -> u32 {
-        self.header().heap_len
+impl Bucket {
+    pub(super) fn after(frontier: u64, key: u64) -> Option<Self> {
+        if key > frontier {
+            Some(Self::new(frontier, key))
+        } else {
+            None
+        }
     }
 
-    unsafe fn len_mut(&mut self) -> &mut u32 {
-        &mut self.header_mut().heap_len
+    fn new(frontier: u64, key: u64) -> Self {
+        Self::from_raw(u64::BITS - (frontier ^ key).leading_zeros())
     }
-
-    unsafe fn compare(&self, position: usize, value: &Section) -> cmp::Ordering {
-        // SAFETY: the engine retains this initialized position and live replacement.
-        let other = unsafe { Store::heap_read(depot::raw::Proof::new((self, position))) };
-        unsafe { compare(self, *value, other) }
+    fn from_raw(raw: u32) -> Self {
+        Self(bounded::raw::U32::clamp(raw as usize))
     }
-
-    unsafe fn compare_at(&self, left: usize, right: usize) -> cmp::Ordering {
-        // SAFETY: both initialized positions belong to this unchanged ordering domain.
-        let left = unsafe { Store::heap_read(depot::raw::Proof::new((self, left))) };
-        let right = unsafe { Store::heap_read(depot::raw::Proof::new((self, right))) };
-        unsafe { compare(self, left, right) }
+    /// Only keys above the frontier are linked, so bucket zero stays empty.
+    fn iter(frontier: u64, key: u64) -> impl Iterator<Item = Self> {
+        (1..=Self::new(frontier, key).0.get()).map(Self::from_raw)
     }
-
-    unsafe fn read<const REMOVE: bool>(&mut self, position: usize) -> Section {
-        // SAFETY: the engine consumes this exact initialized position once.
-        unsafe { Store::heap_clear::<REMOVE>(depot::raw::Proof::new((self, position))) }
-    }
-
-    unsafe fn shift(&mut self, source: usize, target: usize) {
-        // SAFETY: the source is initialized and target is the same Store's current hole.
-        let section = unsafe { Store::heap_read(depot::raw::Proof::new((&*self, source))) };
-        unsafe { Store::heap_write(depot::raw::Proof::new((self, target, section))) };
-    }
-
-    unsafe fn write<const PLACE: bool>(&mut self, position: usize, section: Section) {
-        // SAFETY: the live held section fills this Store's final hole exactly once.
-        unsafe { Store::heap_write(depot::raw::Proof::new((self, position, section))) };
+    fn link(self) -> u32 {
+        NONE - 1 - self.0.get()
     }
 }
 
-/// # Safety
-/// Both sections remain live in this Store's retained ordering domain.
-unsafe fn compare(owner: &Store, left: Section, right: Section) -> cmp::Ordering {
-    let left = unsafe { Store::heap_counts(depot::raw::Proof::new((owner, left))) };
-    let right = unsafe { Store::heap_counts(depot::raw::Proof::new((owner, right))) };
-    (left.minimum(), left.required()).cmp(&(right.minimum(), right.required()))
+impl Frontier {
+    pub(super) const fn new() -> Self {
+        Self([NONE; _])
+    }
+    fn get_mut(&mut self, bucket: Bucket) -> &mut u32 {
+        // SAFETY: Bucket retains the inclusive 0..=u64::BITS bound of this array.
+        unsafe { self.0.get_unchecked_mut(bucket.0.into_usize()) }
+    }
+    /// # Safety
+    /// This live section owns the specified incoming frontier edge in this store.
+    pub(super) unsafe fn unlink(store: &mut Store, section: u32, previous: u32) {
+        let row = unsafe { store::raw::Row::new(&*store, section) };
+        let next = row.node(Node::BlockNext);
+        let stream = row.node(Node::Owner);
+        if previous < store.capacity_raw() {
+            // SAFETY: this member's incoming edge names its live predecessor in the same store.
+            unsafe { store::raw::Row::new(&mut *store, previous) }.node(Node::BlockNext, next);
+        } else {
+            let bucket = Bucket::from_raw(NONE - 1 - previous);
+            *store.header_mut().blocked_heads.get_mut(bucket) = next;
+        }
+        if next != NONE {
+            // SAFETY: this live successor inherits the removed member's incoming edge.
+            unsafe { store::raw::Row::new(&mut *store, next) }.node(Node::BlockPrevious, previous);
+        }
+        unsafe { Self::unblock(store, stream) };
+    }
+
+    /// Drain each affected chain under one owner loan, then relocate or retire
+    /// each membership without per-node predecessor splices.
+    pub(super) fn advance(store: &mut Store, advance: Advance) {
+        let Advance { previous, received } = advance;
+        if previous == received {
+            return;
+        }
+        for bucket in Bucket::iter(previous, received) {
+            let mut next = mem::replace(store.header_mut().blocked_heads.get_mut(bucket), NONE);
+            while next != NONE {
+                // SAFETY: the drained head and its initialized successor chain
+                // retain this owner. Each Next edge is consumed once; incoming
+                // edges are rebuilt when the corresponding section is relocated.
+                let section = next;
+                let mut row = unsafe { store::raw::Row::new(&mut *store, section) };
+                let required = row.view().count(Count::Required);
+                next = row.view().node(Node::BlockNext);
+                if required > received {
+                    unsafe { Self::link(store, section, Bucket::new(received, required)) };
+                } else {
+                    let stream = row.view().node(Node::Owner);
+                    row.node(Node::BlockPrevious, NONE);
+                    unsafe { Self::unblock(store, stream) };
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// The section is live in this store and detached from every bucket.
+    /// The bounded 60-byte row layout keeps its index below the bucket tags.
+    pub(super) unsafe fn link(store: &mut Store, section: u32, bucket: Bucket) {
+        let head = mem::replace(store.header_mut().blocked_heads.get_mut(bucket), section);
+        let mut row = unsafe { store::raw::Row::new(&mut *store, section) };
+        row.node(Node::BlockPrevious, bucket.link());
+        row.node(Node::BlockNext, head);
+        if head != NONE {
+            // SAFETY: the original bucket's live head retains the same owner;
+            // publication transfers its incoming edge to this new section.
+            unsafe { store::raw::Row::new(&mut *store, head) }.node(Node::BlockPrevious, section);
+        }
+    }
+
+    /// The consumed membership contributes one blocked section to this live stream.
+    unsafe fn unblock(store: &mut Store, stream: u32) {
+        let mut row = unsafe { store::raw::Row::new(&mut *store, stream) };
+        let blocking = row.view().queue(Queue::Blocking) - 1;
+        row.queue(Queue::Blocking, blocking);
+        if blocking == 0 {
+            store.header_mut().blocked_streams -= 1;
+        }
+    }
 }
+
+const _: () = assert!(core::mem::size_of::<Frontier>() == 65 * core::mem::size_of::<u32>());

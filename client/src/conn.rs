@@ -1,13 +1,16 @@
-use std::{convert::Infallible, mem, num::NonZero, ops};
+use std::{convert::Infallible, mem::size_of, num::NonZero, ops};
 
-use dope::core::Errno;
+use crate::{capacity, exchange::net};
+use dope::core::{Errno, driver::schedule::app};
 use dope::manifold::app::receive;
 use dope::manifold::client::{close, conn, deadline};
 use dope::manifold::network::conn::egress::reserve::exact;
 use dope::manifold::network::conn::event;
+use dope_fiber::reply::{self, usage::Footprint};
+use o3::base::cell::region;
 use o3::{
     depot::{arena::pool, queue::indexed::lanes::entry},
-    mem::{raw::Owner, rc},
+    mem::rc,
 };
 
 /// A connection cause whose owner can be retained without copying its payload.
@@ -18,12 +21,6 @@ pub trait Detail: Sized {
 impl Detail for Infallible {
     fn try_clone(&self) -> Result<Self, rc::Error> {
         match *self {}
-    }
-}
-
-impl<E> Detail for Owner<pool::raw::Counted<E>> {
-    fn try_clone(&self) -> Result<Self, rc::Error> {
-        Owner::try_clone(self)
     }
 }
 
@@ -91,19 +88,30 @@ pub enum Error<D = Infallible> {
 }
 
 impl<D> Error<D> {
+    pub(crate) fn retire<'d, T: Footprint, C, K>(
+        cause: Option<&Self>,
+        lane: reply::raw::Lane<'_, 'd, T, T::Amount, C, K>,
+        work: app::Work<'_, 'd>,
+        token: &mut region::Token<region::Identity<'d>>,
+        reason: close::Reason,
+    ) -> reply::Progress
+    where
+        C: for<'a> From<&'a Self> + for<'a> From<&'a capacity::Error>,
+    {
+        match cause {
+            Some(error) => lane.fail(work, token, error),
+            None => match net::Close::<D>::from(reason) {
+                net::Close::Capacity(cause) => lane.fail(work, token, &cause),
+                net::Close::Transport(error) => lane.fail(work, token, &error),
+            },
+        }
+    }
+
     #[doc(hidden)]
     pub const fn wire(detail: D) -> Self {
         Self::Wire {
             detail,
             receive: None,
-        }
-    }
-
-    #[doc(hidden)]
-    pub const fn wire_receive(detail: D, errno: Errno) -> Self {
-        Self::Wire {
-            detail,
-            receive: Some(errno),
         }
     }
 
@@ -118,33 +126,6 @@ impl<D> Error<D> {
             error,
             receive: None,
             wire: None,
-        }
-    }
-
-    /// Adds a receive failure without replacing an earlier failure.
-    #[doc(hidden)]
-    pub fn with_receive(mut self, errno: Errno) -> Self {
-        if let Self::Wire { receive, .. } | Self::Transmit { receive, .. } = &mut self {
-            receive.get_or_insert(errno);
-        }
-        self
-    }
-
-    /// Adds a send failure while retaining an earlier wire or receive cause.
-    #[doc(hidden)]
-    pub fn with_transmit(self, error: conn::Transmit) -> Self {
-        match self {
-            Self::Wire { detail, receive } => Self::Transmit {
-                error,
-                receive,
-                wire: Some(detail),
-            },
-            Self::Receive { errno } => Self::Transmit {
-                error,
-                receive: Some(errno),
-                wire: None,
-            },
-            _ => self,
         }
     }
 
@@ -228,10 +209,10 @@ impl<D: Detail> Error<D> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Cause<'static, ()>>() == mem::size_of::<usize>());
+    assert!(size_of::<Cause<'static, ()>>() == size_of::<usize>());
     assert!(
-        mem::size_of::<Error<usize>>() <= mem::size_of::<(receive::Failure, usize)>()
-            || mem::size_of::<Error<usize>>()
-                <= mem::size_of::<(conn::Transmit, Option<Errno>, Option<usize>, usize)>()
+        size_of::<Error<usize>>() <= size_of::<(receive::Failure, usize)>()
+            || size_of::<Error<usize>>()
+                <= size_of::<(conn::Transmit, Option<Errno>, Option<usize>, usize)>()
     );
 };

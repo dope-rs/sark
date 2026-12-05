@@ -49,7 +49,7 @@ fn fixed(
         "__turn",
         "__published",
     ]);
-    let (count, quota) = flat::quota(context.exec.queued_quota(task), quote!(#quotas));
+    let (count, quota) = flat::quota(task.quota(), quote!(#quotas));
     quote! {
         #project::#variant { .. } => {
             let #selected = #core::o3::mem::Lease::open(
@@ -119,7 +119,7 @@ fn stream(
         "__turn",
         "__published",
     ]);
-    let (count, quota) = flat::quota(context.exec.queued_quota(task), quote!(#quotas));
+    let (count, quota) = flat::quota(task.quota(), quote!(#quotas));
     quote! {
         #project::#future_v { .. } => {
             let #selected = #core::o3::mem::Lease::open(
@@ -184,7 +184,7 @@ fn body(
         "__turn",
         "__published",
     ]);
-    let (count, quota) = flat::quota(context.exec.queued_quota(task), quote!(#quotas));
+    let (count, quota) = flat::quota(task.quota(), quote!(#quotas));
     quote! {
         #project::#variant { .. } => {
             let #selected = #core::o3::mem::Lease::open(
@@ -220,11 +220,7 @@ pub(in crate::app::serve::handle) fn emit(
     let brand = names.lifetime("brand");
     let flat = &queued.ty;
     let account = names.local("__account");
-    let count = context
-        .exec
-        .queued()
-        .filter(|task| task.capacity().is_some())
-        .count();
+    let count = context.plan.quotas.len();
     let carrier = names.local("__connection");
     let [mode, report, fields] = names.idents(["__M", "__P", "__F"]);
     let [plane, call, turn, row, slot, reg] =
@@ -261,7 +257,7 @@ pub(in crate::app::serve::handle) fn emit(
     let target = quote!(#h2::server::Target<'d, #id>);
     let conn = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #id>);
     let task_id = quote!(#task_ns::storage::fixed::Id<#brand, 'd, #id, #core::o3::depot::arena::slab::external::Key<#core::o3::base::num::Epoch>>);
-    let done_t = if context.exec.fibers().iter().any(|(_, kind)| kind.stream) {
+    let done_t = if context.exec.fibers().iter().any(|fiber| fiber.1.stream) {
         let name = flat::completed(&queued.name);
         quote!(#name)
     } else {
@@ -301,7 +297,7 @@ pub(in crate::app::serve::handle) fn emit(
                     #body, <#route as #core::manifold::Route<#state>>::Stream<'d>,
                 >)
             };
-            let quota = flat::quota(context.exec.queued_quota(task), quote!(#quotas)).1;
+            let quota = flat::quota(task.quota(), quote!(#quotas)).1;
             let req_id = names.local("__completed_id");
             let done = names.local("__completed");
             let vacant = names.local("__completed_vacant");

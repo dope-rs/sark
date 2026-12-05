@@ -64,7 +64,6 @@ impl Plan {
                         && let ValueKind::String { escapes } = value.kind
                         && escapes != 0
                     {
-                        // The captured string includes both quotes and its admitted escape count.
                         let start = range.start + 1;
                         let end = range.end - 1;
                         let out_len = end - start - escapes;
@@ -74,10 +73,9 @@ impl Plan {
                         return Ok(Prepare::Pending(NonZero::<usize>::MIN));
                     }
                     if let Stored::Bytes(range) | Stored::Frame(range) = &value.stored
-                        && scan.input.needs_copy(range)?
+                        && let Some(cursor) = Cursor::try_copy(&scan.input, range)?
                     {
                         let len = range.len();
-                        let cursor = Cursor::at(&scan.input, range.start).ok_or(Error::Invalid)?;
                         let output = Vec::try_new(len).map_err(Error::Allocation)?;
                         *self = Self::copy(field, cursor, range.end, output, false);
                         return Ok(Prepare::Pending(NonZero::<usize>::MIN));

@@ -1,19 +1,13 @@
 pub mod common;
 
-use common::fields::{DATE, RESPONSE};
+use common::fields::HEADERS;
 use sark_h1::wire::{
     output::{Error, Headers},
     response::Context,
 };
 use sark_http::{
-    h1::head::{line::Version, response::Server},
+    h1::head::line::Version,
     payload::response::{Method, status::Code},
-};
-
-const HEADERS: Headers<'static> = Headers {
-    value: Some(DATE),
-    server: Server::Include,
-    response: RESPONSE,
 };
 
 #[test]
@@ -35,6 +29,6 @@ fn phase_error() {
             response: Context::new(method, Version::Eleven),
             ..HEADERS
         };
-        assert!(matches!(headers.omission(status), Err(actual) if actual == expected));
+        assert!(matches!(headers.content(status), Err(actual) if actual == expected));
     }
 }

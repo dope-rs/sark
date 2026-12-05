@@ -634,11 +634,14 @@ fn deferred_guard_resumes() {
                 let (mut socket, mut client) =
                     Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer");
                 let mut peer = Peer::new(&mut socket, &mut client);
-                let streams = [More, End, More, More].map(|boundary| {
-                    Request::new(b"/guarded/body")
-                        .try_start(peer.client, boundary)
-                        .expect("guarded request")
-                });
+                let body = b"/guarded/body".as_slice();
+                let task = b"/guarded/task/denied".as_slice();
+                let streams = [(body, More), (task, End), (body, More), (task, More)]
+                    .map(|(path, boundary)| {
+                        Request::new(path)
+                            .try_start(peer.client, boundary)
+                            .expect("guarded request")
+                    });
                 for stream in [streams[0], streams[2]] {
                     peer.client
                         .streams()

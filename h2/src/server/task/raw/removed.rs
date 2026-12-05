@@ -50,7 +50,7 @@ impl<'brand, 'd, ID: Identity + 'd> Removed<'_, fixed::Id<'brand, 'd, ID, extern
             let entry = unsafe {
                 depot::raw::Proof::<_, Initialized<()>>::new((
                     entries.as_mut(),
-                    self.task.position(),
+                    &self.task,
                 ))
             }
             .into();
@@ -58,7 +58,7 @@ impl<'brand, 'd, ID: Identity + 'd> Removed<'_, fixed::Id<'brand, 'd, ID, extern
             drop(self);
             target
         };
-        if target.unreported() {
+        if target.report.is_pending() {
             mode.observe(life::Event::TaskCancelled(call));
         }
     }

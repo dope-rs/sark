@@ -31,7 +31,7 @@ use crate::{
     message, metadata,
     protocol::{
         request::timeout,
-        section::{self, seal},
+        section::{owner::fold::Failure, seal},
     },
     status::repr::Repr,
 };
@@ -161,14 +161,14 @@ impl<'a> From<&'a Status> for Diagnostic<'a> {
             Repr::Budget(error) => Self::Budget(*error),
             Repr::Claim(error) => Self::Claim(error.into()),
             Repr::Section(error) => match error {
-                seal::Error::Fold(section::Failure::Binary { field, error }) => Self::Binary {
+                seal::Error::Fold(Failure::Binary { field, error }) => Self::Binary {
                     field: *field,
                     error,
                 },
-                seal::Error::Fold(section::Failure::Capacity) => Self::SectionCapacity,
-                seal::Error::Fold(section::Failure::Timeout(error)) => Self::Timeout(error),
-                seal::Error::Fold(section::Failure::Prefix(error)) => Self::FoldPrefix(error),
-                seal::Error::Fold(section::Failure::Message(error)) => match error {
+                seal::Error::Fold(Failure::Capacity) => Self::SectionCapacity,
+                seal::Error::Fold(Failure::Timeout(error)) => Self::Timeout(error),
+                seal::Error::Fold(Failure::Prefix(error)) => Self::FoldPrefix(error),
+                seal::Error::Fold(Failure::Message(error)) => match error {
                     decoder::Error::Bounds {
                         capacity,
                         source,

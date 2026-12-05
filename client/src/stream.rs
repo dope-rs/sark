@@ -34,16 +34,16 @@ pub struct Stream<
     B: ?Sized,
     ID: Identity,
     E: 'app = Infallible,
-    F: report::Policy<E> = report::Never,
+    F: report::raw::Policy<E> = report::Never,
 > {
     conn: conn::Id<'d, ID>,
     reply: Option<
         reply::raw::Receiver<
             &'app reply::raw::Arena<
                 'd,
-                net::Outcome<'d, <F as report::Policy<E>>::Stored>,
+                net::Outcome<'d, <F as report::raw::Policy<E>>::Stored>,
                 Usage,
-                net::Outcome<'d, <F as report::Policy<E>>::Stored>,
+                net::Outcome<'d, <F as report::raw::Policy<E>>::Stored>,
                 Kind,
             >,
         >,
@@ -62,7 +62,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
     ) -> Result<Stream<'app, 'd, B, ID, E, F>, Error<F::Detail<'app>>>
     where
         Tag: net::PoolTag<'d, ID>,
-        F: report::Policy<E>,
+        F: report::raw::Policy<E>,
     {
         match Self::try_submit(io, bound, &mut claim, req, check) {
             Ok(stream) => {
@@ -89,7 +89,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
     ) -> Result<Stream<'app, 'd, B, ID, E, F>, Error<F::Detail<'app>>>
     where
         Tag: net::PoolTag<'d, ID>,
-        F: report::Policy<E>,
+        F: report::raw::Policy<E>,
     {
         let conn = claim.connection();
         let lane = claim.lane();
@@ -143,7 +143,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
     }
 }
 
-impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>> Fiber<'d>
+impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::raw::Policy<E>> Fiber<'d>
     for &mut Stream<'app, 'd, B, ID, E, F>
 {
     type Output = Option<Result<response::Event<'d>, Failure<F::Detail<'app>>>>;
@@ -154,7 +154,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>> Fib
     }
 }
 
-impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>> phases::Events<'d>
+impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::raw::Policy<E>> phases::Events<'d>
     for Stream<'app, 'd, B, ID, E, F>
 {
     type Error = F::Detail<'app>;
@@ -187,7 +187,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>> pha
             net::Outcome::Terminal(error) => Error::Capacity(error),
             net::Outcome::Transport(error) => {
                 // SAFETY: this registration borrows its original Port for 'app.
-                Error::Transport(unsafe { report::raw::scope_error::<E, F>(error) })
+                Error::Transport(unsafe { F::scoped(error) })
             }
         };
         task::Poll::Ready(Some(Err(
@@ -196,7 +196,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity, E: 'app, F: report::Policy<E>> pha
     }
 }
 
-impl<B: ?Sized, ID: Identity, E, F: report::Policy<E>> Drop for Stream<'_, '_, B, ID, E, F> {
+impl<B: ?Sized, ID: Identity, E, F: report::raw::Policy<E>> Drop for Stream<'_, '_, B, ID, E, F> {
     fn drop(&mut self) {
         if let Some(reply) = self.reply.take() {
             use close::{Directive, LocalOrigin, Reason};

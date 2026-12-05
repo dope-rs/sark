@@ -14,10 +14,6 @@ pub struct Limit(NonZero<usize>);
 impl Limit {
     pub const MAX: Self = Self(NonZero::<usize>::MAX);
     pub const QUANTUM: Self = Self(NonZero::<usize>::MIN.saturating_add(64 * 1024 - 1));
-
-    const fn get(self) -> usize {
-        self.0.get()
-    }
 }
 
 const _: () = {

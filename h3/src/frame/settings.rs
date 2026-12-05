@@ -3,7 +3,7 @@ use o3::buffer::{storage::inline, write};
 use sark_http::field::metadata::block;
 
 use crate::{
-    frame::{self, ParseError, PayloadView},
+    frame::{self, ParseError},
     sources,
 };
 
@@ -108,11 +108,10 @@ impl Settings {
         Ok(decoder.settings)
     }
 
-    pub(crate) fn from_view<'a, I: sources::Chunks<'a>>(
-        payload: &PayloadView<'a, I>,
+    pub(crate) fn from_cursor<'a, I: sources::Chunks<'a>>(
+        mut cursor: sources::Cursor<'a, I>,
     ) -> Result<Self, ParseError> {
         let mut decoder = Decoder::new();
-        let mut cursor = crate::Source::cursor(payload);
         while cursor.remaining() != 0 {
             let id = frame::decode_payload_varint(&mut cursor)?;
             let value = frame::decode_payload_varint(&mut cursor)?;

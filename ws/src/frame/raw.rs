@@ -1,30 +1,25 @@
 use std::{mem::MaybeUninit, ptr};
 
-use o3::buffer::raw::Initializer;
+use o3::buffer;
 
-use super::{Frame, Writer};
+use crate::{frame::Frame, mask};
 
 // SAFETY: private constructors bind an immutable payload and mask to the exact
 // Plan. Header and payload initialize that stable wire length without overlap.
-unsafe impl Initializer for &Frame<'_> {
+unsafe impl buffer::raw::Initializer for &Frame<'_> {
     fn len(&self) -> usize {
-        self.plan.wire_len
+        self.wire_len()
     }
 
     unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
         let dst = target.as_mut_ptr().cast::<u8>();
-        let head = usize::from(self.plan.head);
-        let len = self.plan.payload_len;
-        let first = if self.plan.fin {
-            0x80 | self.plan.opcode
-        } else {
-            self.plan.opcode
-        };
-        let bit = if self.plan.masked { 0x80 } else { 0 };
-        // SAFETY: the exclusive target holds the admitted 2/4/10-byte header,
-        // optional mask and exact disjoint borrowed payload. Nothing reads output.
+        let head = usize::from(self.header.width);
+        let len = self.payload.len();
+        let bit = u8::from(self.mask.is_some()) << 7;
+        // SAFETY: the storage owner admitted the header, optional key and payload
+        // before lending this exclusive destination, disjoint from the payload.
         unsafe {
-            dst.write(first);
+            dst.write(self.header.first);
             if head == 2 {
                 dst.add(1).write(bit | len as u8);
             } else if head == 4 {
@@ -38,31 +33,19 @@ unsafe impl Initializer for &Frame<'_> {
                     .cast::<u64>()
                     .write_unaligned((len as u64).to_be());
             }
-            let payload = dst.add(head);
+            let body = dst.add(head);
             match self.mask {
-                Some(mask) => {
-                    payload.cast::<[u8; 4]>().write_unaligned(mask);
-                    crate::mask::Key::new(mask)
-                        .initializer(self.payload)
-                        .initialize(std::slice::from_raw_parts_mut(payload.add(4).cast(), len));
+                Some(bytes) => {
+                    body.cast::<[u8; 4]>().write(bytes);
+                    mask::raw::xor::<false>(
+                        mask::Key::new(bytes),
+                        body.add(4),
+                        self.payload.as_ptr(),
+                        len,
+                    );
                 }
-                None => ptr::copy_nonoverlapping(self.payload.as_ptr(), payload, len),
+                None => ptr::copy_nonoverlapping(self.payload.as_ptr(), body, len),
             }
         }
-    }
-}
-
-impl Writer<'_, '_> {
-    pub fn encode(self) -> usize {
-        let len = self.frame.plan.wire_len;
-        // SAFETY: bind retains this exact exclusive destination with room for
-        // the immutable frame; initialize writes only its admitted prefix.
-        unsafe {
-            self.frame.initialize(std::slice::from_raw_parts_mut(
-                self.dst.as_mut_ptr().cast(),
-                len,
-            ))
-        };
-        len
     }
 }

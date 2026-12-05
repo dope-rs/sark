@@ -1,10 +1,10 @@
 use core::marker;
 
-use o3::buffer::{self, pool, storage, write::SpareExt as _};
+use o3::buffer::{self, pool, storage, write::consume};
 
 use crate::{Reason, Status};
 
-pub mod raw;
+pub(crate) mod raw;
 
 pub trait Sink: Sized {
     type Output;
@@ -21,23 +21,6 @@ pub trait Sink: Sized {
             .map_err(|error| Status::capacity(Reason::MessageLarge, error))?;
         self.try_write(source)
     }
-}
-
-pub(crate) fn length(len: usize) -> Result<u32, buffer::write::consume::Error> {
-    buffer::write::consume::Error::check(len, u32::MAX as usize)?;
-    Ok(len as u32)
-}
-
-pub(crate) fn owned<M: prost::Message>(message: &M, len: u32) -> Result<storage::Shared, Status> {
-    let mut owner = storage::Owned::try_with(len as usize)?;
-    let mut spare = owner.spare();
-    // SAFETY: advance this disjoint staged count only by the initialized suffix below.
-    let (count, output) = unsafe { spare.spare_parts() };
-    // SAFETY: this same stage retains the admitted suffix; only written bytes are published.
-    let written = unsafe { raw::encode(message, output) };
-    *count = buffer::raw::Length::from_usize(written);
-    o3::buffer::write::Commit::commit(spare);
-    Ok(owner.freeze())
 }
 
 impl Sink for &mut storage::Shared {
@@ -58,11 +41,15 @@ impl Sink for &mut storage::Shared {
     }
 
     fn try_prost<M: prost::Message>(self, message: &M) -> Result<(), Status> {
-        let len = match length(message.encoded_len()) {
-            Ok(len) => len,
-            Err(error) => return Err(Status::capacity(Reason::MessageLarge, error)),
+        let mut owner = match storage::Owned::try_with(message.encoded_len()) {
+            Ok(owner) => owner,
+            Err(storage::AllocError::Capacity(error)) => {
+                return Err(Status::capacity(Reason::MessageLarge, error));
+            }
+            Err(error) => return Err(error.into()),
         };
-        *self = owned(message, len)?;
+        raw::replace(&mut owner, message);
+        *self = owner.freeze();
         Ok(())
     }
 }
@@ -85,20 +72,19 @@ impl Sink for pool::Span {
     }
 
     fn try_prost<M: prost::Message>(mut self, message: &M) -> Result<Self::Output, Status> {
-        let len = match length(message.encoded_len()) {
-            Ok(len) => len,
-            Err(error) => return Err(Status::capacity(Reason::MessageLarge, error)),
-        };
-        buffer::write::consume::Error::check(len as usize, self.capacity().get() as usize)
-            .map_err(|error| Status::capacity(Reason::RetainedCapacity, error))?;
-        self.truncate(0);
-        let mut spare = self.spare();
-        // SAFETY: the empty stage publishes only the initialized suffix below.
-        let (count, output) = unsafe { spare.spare_parts() };
-        // SAFETY: this stage retains its admitted pool slot and exclusive suffix.
-        let written = unsafe { raw::encode(message, output) };
-        *count = buffer::raw::Length::from_usize(written);
-        o3::buffer::write::Commit::commit(spare);
+        let len = message.encoded_len();
+        if let Err(error) = consume::Error::check(len, self.capacity().get() as usize) {
+            let (required, _) = error.into_parts();
+            return Err(if len > u32::MAX as usize {
+                Status::capacity(
+                    Reason::MessageLarge,
+                    consume::Error::new(required, u32::MAX as usize),
+                )
+            } else {
+                Status::capacity(Reason::RetainedCapacity, error)
+            });
+        }
+        raw::replace(&mut self, message);
         Ok(self.freeze().into_shared())
     }
 }

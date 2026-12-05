@@ -264,7 +264,7 @@ fn sender_cancel_progress() {
         grpc::native::{CancelSender, Peer, Sender, ZERO_WINDOW},
         messages::{Observed, Probe},
     };
-    use dope::core::executor::task::{self, PollFn, Race, batch};
+    use dope::core::executor::task::{PollFn, Race, batch};
     use dope::core::io::socket::Listener;
     use sark_h2::frame::payload::Payload;
 

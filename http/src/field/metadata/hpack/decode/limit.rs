@@ -6,7 +6,7 @@ use crate::{
     payload::compress::dynamic,
 };
 
-use crate::field::metadata::hpack::decode::{self, mode, strings};
+use crate::field::metadata::hpack::decode::{self, Admission, mode, strings};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,10 +37,8 @@ impl Bound {
     pub(super) fn after(self, amount: usize) -> Self {
         if self == Self::UNBOUNDED {
             self
-        } else if amount >= self.0 {
-            Self(0)
         } else {
-            Self(self.0 - amount)
+            Self(self.0.saturating_sub(amount))
         }
     }
 
@@ -54,13 +52,6 @@ pub(crate) struct Budget {
     pub(super) used: usize,
     pub(crate) admission: Admission,
     resize: Resize,
-}
-
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Admission {
-    Admitted,
-    Exceeded,
 }
 
 #[repr(u8)]
@@ -108,7 +99,8 @@ impl Budget {
     }
 
     pub(super) fn retention(&self) -> Bound {
-        self.max.after(self.used).after(dynamic::ENTRY_OVERHEAD)
+        self.max
+            .after(self.used.saturating_add(dynamic::ENTRY_OVERHEAD))
     }
 
     pub(super) fn admit(&mut self, name_len: usize, value: usize) -> Admission {
@@ -140,79 +132,51 @@ impl Budget {
     }
 }
 
-pub(crate) struct Literal<M> {
-    retain_limit: Bound,
-    mode: M,
-    index: mode::Index,
+pub(crate) struct Literal {
+    pub(super) limit: Bound,
+    pub(super) index: mode::Index,
 }
 
 pub(crate) struct Named<M: mode::Kind> {
-    retain_limit: Bound,
+    limit: Bound,
     pub(super) mode: M::Active,
-    retention: mode::NameRoute,
+    pub(super) name: strings::Retention,
 }
 
-impl<M: mode::Kind> Literal<M> {
-    pub(super) fn new(index: mode::Index, limit: Bound) -> Self {
-        Self {
-            retain_limit: limit,
-            mode: M::new(),
-            index,
-        }
-    }
-
-    pub(super) fn begin(
+impl Literal {
+    pub(super) fn begin<M: mode::Kind>(
         self,
-        sink: &mut M::Sink,
+        sink: &mut M,
         span: Option<block::Named<'_>>,
         len: usize,
     ) -> Result<Named<M>, M::Error> {
-        let Self {
-            retain_limit,
-            mode: _,
-            index,
-        } = self;
-        let retention = match &span {
-            Some(_) => mode::NameRoute::Retain,
-            None => mode::NameRoute::Count,
+        let name = match span {
+            Some(_) => strings::Retention::Retained,
+            None => strings::Retention::Counted,
         };
-        let mode = M::begin(
-            sink,
-            mode::Name {
-                span,
-                facts: mode::Facts { len, index },
-            },
-        )?;
+        let facts = mode::Facts {
+            len,
+            index: self.index,
+        };
+        let mode = M::begin(sink, span, facts)?;
         Ok(Named {
-            retain_limit,
+            limit: self.limit,
             mode,
-            retention,
+            name,
         })
     }
 
-    pub(super) fn retention(&self) -> Bound {
-        match self.route() {
-            mode::NameRoute::Retain => self.limit(),
-            mode::NameRoute::Count => Bound::new(Some(0)),
+    pub(super) fn retention<M: mode::Kind>(&self) -> Bound {
+        match M::NAMES {
+            strings::Retention::Retained => self.limit,
+            strings::Retention::Counted => Bound::new(Some(0)),
         }
-    }
-
-    pub(super) fn limit(&self) -> Bound {
-        self.retain_limit
-    }
-
-    pub(super) fn route(&self) -> mode::NameRoute {
-        self.mode.name()
-    }
-
-    pub(super) fn index(&self) -> mode::Index {
-        self.index
     }
 }
 
 impl<M: mode::Kind> Named<M> {
     pub(super) fn limit(&self) -> Bound {
-        self.retain_limit.after(M::facts(&self.mode).len)
+        self.limit.after(M::facts(&self.mode).len)
     }
 
     pub(super) fn route(&mut self) -> mode::Route<'_, M::Direct, M::Scratch> {
@@ -221,10 +185,6 @@ impl<M: mode::Kind> Named<M> {
 
     pub(super) fn index(&self) -> mode::Index {
         M::facts(&self.mode).index
-    }
-
-    pub(super) fn retention(&self) -> mode::NameRoute {
-        self.retention
     }
 }
 

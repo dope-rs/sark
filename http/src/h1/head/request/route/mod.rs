@@ -63,17 +63,13 @@ impl<S> Route<S> {
 
 impl<'d> Route<pool::Buf<'d>> {
     pub fn seal(self) -> pool::Meta<'d> {
-        let route = self.as_ref();
-        let target = &route.line.target;
-        let layout = pool::Layout::new(
-            [
-                route.method().len() as u16,
-                target.start() as u16,
-                target.end() as u16,
-                self.end.get() as u16,
-            ],
-            route.transition(),
-        );
+        let target = self.line.target;
+        let layout = pool::Layout {
+            method: self.line.method_end() as u16,
+            end: target.end() as u16,
+            head: self.end.get() as u16,
+            intent: self.transition(),
+        };
         let mut bytes = self.source.bytes;
         unsafe {
             bytes
@@ -125,7 +121,7 @@ impl<'a> Route<&'a [u8]> {
     }
 
     pub fn method(self) -> &'a str {
-        self.text(self.line.method())
+        self.text(span::Span::from_start(self.line.method_end()))
     }
 
     pub fn target(self) -> &'a str {

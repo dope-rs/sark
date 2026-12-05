@@ -51,7 +51,7 @@ impl<'req> Head<'req> {
 
 pub trait Guard<S> {
     type Egress<'d>: bound::Bound + 'd;
-    type Reply<'req, 'd, Ranges: Copy + 'd>: dispatch::Response<
+    type Reply<'req, 'd, Ranges: Copy + 'd>: dispatch::Emit<
             'req,
             'd,
             (),

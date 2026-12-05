@@ -4,7 +4,7 @@ use crate::{
         requests::{self, Error},
         server::{
             self,
-            deadline::state,
+            deadline,
             failure,
             task::ingress::head::{self, InputWork},
         },
@@ -22,7 +22,7 @@ use sark_core::{
         admit::{self, Start},
         credit, flow,
     },
-    decode::incoming::{self, Incoming as _},
+    decode,
     life::{self, Event},
     manifold::{Invoke, Route, stream::Boundary},
     request,
@@ -122,12 +122,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         Q::Body: flow::raw::Buffer<'d>,
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         let pointer = input.as_mut_ptr().cast::<A::Incoming>();
         match unsafe {
-            incoming::raw::Buffered::<
+            decode::raw::Buffered::<
                 T,
                 <Q::Head as request::Projection<Q>>::Data<Bytes>,
                 flow::raw::Receiver<'d, Q::Body, (), Infallible>,
@@ -135,7 +135,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         } {
             ControlFlow::Continue(body) => {
                 let place = pointer
-                    .cast::<incoming::raw::Buffered<
+                    .cast::<decode::raw::Buffered<
                         T,
                         <Q::Head as request::Projection<Q>>::Data<Bytes>,
                         flow::raw::Receiver<'d, Q::Body, (), Infallible>,
@@ -152,7 +152,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             ControlFlow::Break(body) => {
                 if STREAM {
                     let place = pointer
-                        .cast::<incoming::raw::Buffered<
+                        .cast::<decode::raw::Buffered<
                             T,
                             <Q::Head as request::Projection<Q>>::Data<Bytes>,
                             flow::raw::Receiver<'d, Q::Body, (), Infallible, admit::Buffered>,
@@ -201,7 +201,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         Q::Body: flow::raw::Buffer<'d>,
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Retain<'d>,
     {
         use flow::PushError;
@@ -280,12 +280,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         Q::Body: flow::raw::Buffer<'d>,
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         let mut input = input.into_uninit();
         if let Err(error) = unsafe {
-            incoming::raw::Buffered::<
+            decode::raw::Buffered::<
                 T,
                 <Q::Head as request::Projection<Q>>::Data<Bytes>,
                 flow::raw::Receiver<'d, Q::Body, (), Infallible>,
@@ -293,7 +293,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         } {
             return self.end_error(unsafe { input.assume_init() }, ledger, native, error);
         }
-        let pointer = input.as_mut_ptr().cast::<incoming::raw::Buffered<
+        let pointer = input.as_mut_ptr().cast::<decode::raw::Buffered<
             T,
             <Q::Head as request::Projection<Q>>::Data<Bytes>,
             flow::raw::Receiver<'d, Q::Body, (), Infallible, admit::Buffered>,
@@ -304,7 +304,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             let _ = self.wait::<true>(input, InputWork::PollRequired);
         } else {
             let input = unsafe { input.project(pointer) };
-            let (head, body) = incoming::raw::Buffered::take(input);
+            let (head, body) = decode::raw::Buffered::take(input);
             unsafe {
                 self.respond::<false, R, S, Q, L, D, B>(body, head, app, ledger, native);
             }
@@ -321,17 +321,14 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         use body::Error;
         use life::exchange::Id;
         let id = self.id();
         let flow = Id::new(native.handle, id.stream_id());
-        let released = match <A::Incoming>::release(input) {
-            Some(release) => release.try_abandon(ledger, native.life.body(flow)),
-            None => Ok(()),
-        };
+        let released = A::release(input).try_abandon(ledger, native.life.body(flow));
         let mut selected = self.live;
         selected.idle();
         let code = match released {
@@ -361,7 +358,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         use crate::manifold::server::raw::Entry;
@@ -378,10 +375,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             return;
         };
         let flow = Id::new(native.handle, id.stream_id());
-        let result = match <A::Incoming>::release(input) {
-            Some(release) => release.try_abandon(ledger, native.life.body(flow)),
-            None => Ok(()),
-        };
+        let result = A::release(input).try_abandon(ledger, native.life.body(flow));
         self.live.remove();
         match result {
             Ok(()) => native.rejected(id, resident, code),
@@ -398,16 +392,13 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         use life::exchange::Id;
         let id = self.id();
         let flow = Id::new(native.handle, id.stream_id());
-        let released = match <A::Incoming>::release(input) {
-            Some(release) => release.try_abandon(ledger, native.life.body(flow)),
-            None => Ok(()),
-        };
+        let released = A::release(input).try_abandon(ledger, native.life.body(flow));
         let mut selected = self.live;
         selected.idle();
         if let Err(release) = released {
@@ -446,7 +437,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         Q::Body: flow::raw::Buffer<'d>,
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         use crate::manifold::owners::Projection;

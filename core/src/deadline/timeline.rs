@@ -1,8 +1,9 @@
-use std::cmp;
+use std::{cmp, ops::Add};
 
-use o3::base::time::Positive;
-
-use crate::deadline::{self, config};
+use crate::deadline::{
+    self,
+    config::{Config, Window},
+};
 
 const PHASE_LANES: usize = 3;
 
@@ -75,19 +76,14 @@ impl<P: Copy + Ord> Timeline<P> {
         body_progress: None,
     };
 
-    pub fn transition<N, F>(
+    pub fn transition(
         &mut self,
-        config: &config::Config,
+        config: &Config,
         step: Transition,
-        now: N,
-        mut add: F,
-    ) -> deadline::Mutation
-    where
-        N: Copy,
-        F: FnMut(N, Positive) -> P,
-    {
+        now: impl Copy + Add<Window, Output = P>,
+    ) -> deadline::Mutation {
         let before = self.next();
-        let changed = self.apply(config, step, now, &mut add);
+        let changed = self.apply(config, step, now);
         if changed == Change::Unchanged {
             deadline::Mutation::Unchanged
         } else {
@@ -95,48 +91,40 @@ impl<P: Copy + Ord> Timeline<P> {
         }
     }
 
-    /// Applies phase mutations and releases its callback before returning.
-    /// Callers retaining callback ownership pass a mutable borrow.
-    pub(super) fn apply<N, F>(
+    pub(super) fn apply(
         &mut self,
-        config: &config::Config,
+        config: &Config,
         step: Transition,
-        now: N,
-        mut add: F,
-    ) -> Change
-    where
-        N: Copy,
-        F: FnMut(N, Positive) -> P,
-    {
+        now: impl Copy + Add<Window, Output = P>,
+    ) -> Change {
         match step {
             Transition::Open => {
                 if self.get(deadline::Phase::Total).is_some() {
                     return Change::Unchanged;
                 }
-                let total = Self::instant(config, deadline::Phase::Total, now, &mut add);
+                let total = config.deadline(deadline::Phase::Total, now);
                 self.insert_at(total, deadline::Phase::Total)
             }
             Transition::AwaitingHead => {
-                let total = Self::instant(config, deadline::Phase::Total, now, &mut add);
-                let head = Self::instant(config, deadline::Phase::Head, now, &mut add);
+                let total = config.deadline(deadline::Phase::Total, now);
+                let head = config.deadline(deadline::Phase::Head, now);
                 self.insert_at(total, deadline::Phase::Total)
                     .merge(self.insert_at(head, deadline::Phase::Head))
             }
             Transition::HeadAdmitted => {
-                let body = Self::instant(config, deadline::Phase::BodyIdle, now, &mut add);
+                let body = config.deadline(deadline::Phase::BodyIdle, now);
                 self.remove(deadline::Phase::Head)
                     .merge(self.insert_at(body, deadline::Phase::BodyIdle))
             }
             Transition::InputAdmitted => self.remove(deadline::Phase::Head),
-            Transition::BodyProgress => self.progress(config, now, add),
+            Transition::BodyProgress => self.progress(config, now),
             Transition::InputFinished => self.remove(deadline::Phase::BodyIdle),
             Transition::HandlerStarted => {
-                let handler = Self::instant(config, deadline::Phase::Handler, now, &mut add);
+                let handler = config.deadline(deadline::Phase::Handler, now);
                 self.insert_at(handler, deadline::Phase::Handler)
             }
             Transition::ResponseReady => {
-                let admit =
-                    Self::instant(config, deadline::Phase::ResponseAdmission, now, &mut add);
+                let admit = config.deadline(deadline::Phase::ResponseAdmission, now);
                 self.remove(deadline::Phase::Handler)
                     .merge(self.insert_at(admit, deadline::Phase::ResponseAdmission))
             }
@@ -212,15 +200,15 @@ impl<P: Copy + Ord> Timeline<P> {
     }
 
     /// Checks the active idle lane once before evaluating and retaining progress.
-    pub(super) fn progress<N, F>(&mut self, config: &config::Config, now: N, mut add: F) -> Change
-    where
-        N: Copy,
-        F: FnMut(N, Positive) -> P,
-    {
+    pub(super) fn progress(
+        &mut self,
+        config: &Config,
+        now: impl Copy + Add<Window, Output = P>,
+    ) -> Change {
         if self.get(deadline::Phase::BodyIdle).is_none() {
             return Change::Unchanged;
         }
-        let Some(at) = Self::instant(config, deadline::Phase::BodyIdle, now, &mut add) else {
+        let Some(at) = config.deadline(deadline::Phase::BodyIdle, now) else {
             return Change::Unchanged;
         };
         if self.body_progress.is_some_and(|idle| idle >= at) {
@@ -256,22 +244,6 @@ impl<P: Copy + Ord> Timeline<P> {
         match at {
             Some(at) => self.insert(at, phase),
             None => Change::Unchanged,
-        }
-    }
-
-    fn instant<N, F>(
-        config: &config::Config,
-        phase: deadline::Phase,
-        now: N,
-        add: &mut F,
-    ) -> Option<P>
-    where
-        N: Copy,
-        F: FnMut(N, Positive) -> P,
-    {
-        match config.window(phase) {
-            config::Window::Disabled => None,
-            config::Window::Finite(window) => Some(add(now, window)),
         }
     }
 }

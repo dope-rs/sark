@@ -159,9 +159,9 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
                 Err(error) => machine::Transaction::Violation(error),
                 Ok(Some(mut emission)) => {
                     let end = emission.end();
-                    let output = emission.output();
-                    let parent = ptr::NonNull::from(&mut *output);
-                    match output {
+                    let mut parent = ptr::NonNull::from(emission.output());
+                    // SAFETY: select the field and consume its parent through the same exclusive loan.
+                    match unsafe { parent.as_mut() } {
                         Some(data) => {
                             let data = ptr::NonNull::from(data);
                             let boundary = match end {
@@ -170,18 +170,14 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
                                     Boundary::End
                                 }
                             };
-                            let result = {
-                                match streams::Writer::new(carrier, key) {
-                                    Ok(mut writer) => unsafe {
-                                        writer.send_data(
-                                            data,
-                                            parent,
-                                            boundary,
-                                            &mut owners::Sink::new(mode, owner),
-                                        )
-                                    },
-                                    Err(error) => Err(error),
-                                }
+                            let result = unsafe {
+                                carrier.streams().duplex(
+                                    key,
+                                    data,
+                                    parent,
+                                    boundary,
+                                    &mut owners::Sink::new(mode, owner),
+                                )
                             };
                             match result {
                                 Ok(ControlFlow::Break(block)) => {

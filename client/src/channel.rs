@@ -8,7 +8,6 @@ use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, errors};
 use dope::manifold::app::creation;
-use dope::manifold::client::conn::open as opening;
 use dope::manifold::client::{conn, port, session};
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::conn::egress::metadata::arena;
@@ -96,16 +95,16 @@ pub struct Port<
     W: wire::Spec + 'w = wire::Identity,
     F: 'w = report::Never,
 > where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     pub(super) protocol: Protocol<'d, ID, (), terminal::Error<'w, W>, F>,
-    pub(super) exhausted: Cell<Option<opening::Exhaustion>>,
+    pub(super) exhausted: Cell<Option<conn::open::Exhaustion>>,
     target: Target,
 }
 
 impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w> Port<'w, 'd, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     /// Binds this channel's protocol storage without an open-failure sink.
     pub fn bind(&self) -> (ingress::Plan<ingress::Local>, Connector<'_, ID, Self>)
@@ -131,7 +130,7 @@ impl<'w, 'd, ID: Identity, W, F> end::Sink<'w, 'd, W, ID, failure::Possible>
     for Port<'w, 'd, ID, W, F>
 where
     W: wire::Spec<TerminalFailure = failure::Possible> + failure::Errors<failure::Terminal> + 'w,
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     fn fail(
         &self,
@@ -149,7 +148,7 @@ where
 impl<'life, 'w: 'life, 'd: 'life, ID: Identity + 'life, W: wire::Spec + 'w, F: 'w>
     client::Provider<'d> for &'life Port<'w, 'd, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     type Client<'app>
         = Handle<'app, 'w, 'd, Self, ID, W, F>
@@ -215,7 +214,7 @@ impl<ID: Identity, W: wire::Spec, F> settings::Resource for Plan<ID, W, F> {
 
 impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w> Port<'w, 'd, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>> + report::Class,
+    F: report::raw::Policy<terminal::Error<'w, W>> + report::Class,
 {
     pub fn capacity(&self) -> usize {
         self.protocol.io.capacity().count().get()
@@ -245,7 +244,7 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
     where
         Self: 'w,
         W: 'w,
-        F: report::Policy<terminal::Error<'w, W>> + report::Class + 'w,
+        F: report::raw::Policy<terminal::Error<'w, W>> + report::Class + 'w,
     {
         let Self {
             timers,
@@ -264,7 +263,7 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
         } = plan;
         let egress = arena::Store::try_lanes(staging.retained(), staging.capacity())
             .map_err(creation::Error::Allocation)?;
-        let reports = F::try_pool(net.reports()).map_err(creation::Error::Allocation)?;
+        let reports = F::try_pool(net.reports())?;
         let replies = reply::raw::Storage::try_new(net.arena(), driver.regions().0.proof())
             .and_then(reply::raw::Storage::try_arena)
             .map_err(creation::Error::Allocation)?;
@@ -300,7 +299,7 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
 impl<'s, 'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w, O> client::Provider<'d>
     for Connector<'s, ID, Port<'w, 'd, ID, W, F>, O>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     type Client<'app>
         = Handle<'app, 'w, 'd, Self, ID, W, F>

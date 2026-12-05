@@ -9,7 +9,7 @@ use dope_test::alloc::Tracker;
 use o3::buffer::{resident, storage};
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
-    conn::{Connection, event::io::Receive, options::Config},
+    conn::{Connection, io::Receive, options::Config},
     frame::{STREAM_TYPE_CONTROL, STREAM_TYPE_QPACK_DECODER, STREAM_TYPE_QPACK_ENCODER},
     qpack::decoder,
 };
@@ -74,20 +74,16 @@ fn cold_fragments_no_alloc() {
 fn cold_streams_no_alloc() {
     let mut conn = Connection::<_, _, block::Plan>::with_config(Config::default())
         .expect("fixed QPACK test contract must hold");
-    let mut control = Vec::with_capacity(1);
-    let mut encoder = Vec::with_capacity(1);
-    let mut decoder = Vec::with_capacity(1);
-    STREAM_TYPE_CONTROL.encode(&mut control).expect("varint");
-    STREAM_TYPE_QPACK_ENCODER
-        .encode(&mut encoder)
-        .expect("varint");
-    STREAM_TYPE_QPACK_DECODER
-        .encode(&mut decoder)
-        .expect("varint");
-    let [control, encoder, decoder] = [control, encoder, decoder].map(|mut wire| {
+    let [control, encoder, decoder] = [
+        STREAM_TYPE_CONTROL,
+        STREAM_TYPE_QPACK_ENCODER,
+        STREAM_TYPE_QPACK_DECODER,
+    ]
+    .map(|kind| {
+        let mut wire = kind.pack().as_ref().to_vec();
         storage::Shared::try_from(&mut wire)
             .map(storage::Shared::<resident::State<'_>>::from)
-            .expect("fixed QPACK test contract must hold")
+            .expect("stream type owner")
     });
 
     let (_, counts) = Tracker::usage(|| {

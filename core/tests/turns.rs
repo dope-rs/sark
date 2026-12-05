@@ -88,9 +88,8 @@ fn preserves_idle_owner() {
         let key = key::Handle::from_parts(key::Parts::new(0, key::Generation::MIN));
         let mut writer = Writer::default();
         let ((), allocs) = Tracker::count(|| {
-            run.try_vacant(key)
-                .expect("vacant owner")
-                .store(Stage::Body, ready);
+            run.try_insert(key, Stage::Body, schedule::Activation::ready(ready))
+                .expect("vacant owner");
             assert!(matches!(
                 writer.drive(&mut run),
                 schedule::Report {

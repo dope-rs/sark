@@ -1,0 +1,484 @@
+use std::{
+    convert::Infallible,
+    marker,
+    mem::{self, ManuallyDrop, MaybeUninit},
+    num::NonZero,
+    ops::ControlFlow,
+    ptr,
+    task::Poll,
+};
+
+use o3::{
+    alloc::{self, VecExt as _},
+    base::{Either, marker::ThreadBound},
+    buffer::{self, segments, storage},
+    mem::{Rejected, slot},
+};
+
+use crate::{
+    Error, parsing,
+    segment::{
+        self, Decode, Decoder, Document, Field, Order, Outcome, Page, PushError, Ready, Release,
+        input::{Input, Position, Split},
+        scanner::{self, Prepared, Released, Scanning},
+        state,
+    },
+};
+
+mod arrays;
+mod input;
+mod table;
+pub(super) use table::Table;
+
+/// # Safety
+/// Pending must return the exact initialized owner supplied to step.
+/// Ready and Failed must consume that owner and leave no surviving slot loan.
+pub unsafe trait Materialize<'d, T>: Sized {
+    fn step<'a>(
+        owner: slot::Occupied<'a, Self>,
+        budget: NonZero<usize>,
+    ) -> Outcome<'d, slot::Occupied<'a, Self>, T>;
+
+    /// Retains pending owners until their budgeted retirement is complete.
+    fn release(&mut self, budget: &mut usize) -> Poll<()>;
+}
+
+// SAFETY: Pending returns owner unchanged; terminal extraction consumes its exact fields.
+unsafe impl<'d, T> Materialize<'d, T> for Ready<'d, T> {
+    fn step<'a>(
+        mut owner: slot::Occupied<'a, Self>,
+        budget: NonZero<usize>,
+    ) -> Outcome<'d, slot::Occupied<'a, Self>, T> {
+        let mut left = budget.get();
+        if owner.get_mut().release.retire(&mut left).is_pending() {
+            return Outcome::Pending(owner);
+        }
+        let mut vacant = owner.into_uninit();
+        let ptr = vacant.get_mut().as_mut_ptr();
+        // SAFETY: Ready owns exactly these two fields, its release is complete.
+        let value = unsafe {
+            ptr::drop_in_place(ptr::addr_of_mut!((*ptr).release));
+            ptr::read(ptr::addr_of!((*ptr).value))
+        };
+        match value {
+            Ok(value) => Outcome::Ready(value),
+            Err(error) => Outcome::Failed(error),
+        }
+    }
+
+    fn release(&mut self, budget: &mut usize) -> Poll<()> {
+        self.release.retire(budget)
+    }
+}
+
+#[repr(u8)]
+pub(super) enum Phase<'d, S, E, Scan = Scanning<'d>> {
+    Empty = 0,
+    Scan(Scan) = 1,
+    Preparing(Prepared<'d>, E) = 2,
+    Start(Document<'d>, E) = 3,
+    Build(S, E) = 4,
+    Release {
+        release: Release<'d>,
+        error: Option<parsing::Error<'d>>,
+    } = 5,
+    ReleaseBuild(S, E) = 6,
+}
+
+impl<'d, S, E: Copy> Phase<'d, S, E> {
+    pub(super) fn release<T>(&mut self, budget: &mut usize) -> Poll<()>
+    where
+        S: Materialize<'d, T>,
+    {
+        let phase = ptr::from_mut(self);
+        loop {
+            let release = 'release: {
+                let state = match self {
+                    Phase::Empty => return Poll::Ready(()),
+                    Phase::Scan(scan) => {
+                        // SAFETY: scan is the sole active payload of this exact phase.
+                        break 'release unsafe { take(phase, scan) }.release();
+                    }
+                    Phase::Preparing(prepared, _) => {
+                        // SAFETY: prepared is the sole active payload of this exact phase.
+                        break 'release unsafe { take(phase, prepared) }.release();
+                    }
+                    Phase::Start(document, _) => {
+                        // SAFETY: document is the sole active payload of this exact phase.
+                        break 'release unsafe { take(phase, document) }.release();
+                    }
+                    Phase::Build(state, _) => {
+                        // SAFETY: only the tag changes; this exact S remains in place.
+                        unsafe { cancel(phase) };
+                        state
+                    }
+                    Phase::ReleaseBuild(state, _) => state,
+                    Phase::Release { release, .. } => {
+                        let done = release.retire(budget);
+                        if done.is_ready() {
+                            *self = Phase::Empty;
+                        }
+                        return done;
+                    }
+                };
+                let done = Materialize::release(state, budget);
+                if done.is_ready() {
+                    *self = Phase::Empty;
+                }
+                return done;
+            };
+            *self = Phase::Release {
+                release,
+                error: None,
+            };
+        }
+    }
+
+    pub(super) fn poll<T, C: Copy, W: Copy>(
+        &mut self,
+        budget: NonZero<usize>,
+        boundary: ControlFlow<E, W>,
+        context: C,
+        credit: &mut Released,
+    ) -> Poll<Result<ControlFlow<(E, T), W>, parsing::Error<'d>>>
+    where
+        T: Decode<C, State<'d> = S>,
+        S: Materialize<'d, T>,
+    {
+        let phase = ptr::from_mut(self);
+        let mut left = budget.get();
+        let mut work = budget;
+        loop {
+            let scan = match self {
+                Phase::Empty => return Poll::Pending,
+                Phase::ReleaseBuild(state, _) => {
+                    if Materialize::release(state, &mut left).is_ready() {
+                        *self = Phase::Empty;
+                    }
+                    return Poll::Pending;
+                }
+                Phase::Release { release, error } => {
+                    let (done, released) = release.drain(&mut left);
+                    credit.append(released);
+                    if done.is_pending() {
+                        return Poll::Pending;
+                    }
+                    let error = error.take();
+                    *self = Phase::Empty;
+                    return match error {
+                        Some(error) => Poll::Ready(Err(error)),
+                        None => Poll::Pending,
+                    };
+                }
+                Phase::Build(state, end) => {
+                    // SAFETY: state is the exact active payload; its owner survives Pending.
+                    return unsafe { materialize(phase, state, *end, work) };
+                }
+                Phase::Start(document, end) => {
+                    let end = *end;
+                    // SAFETY: document is the sole active payload of this exact phase.
+                    let document = unsafe { take(phase, document) };
+                    *self = Phase::Build(T::start(document, context), end);
+                    continue;
+                }
+                Phase::Preparing(prepared, end) => {
+                    let progress = prepared.step(left);
+                    credit.append(prepared.stream.drain());
+                    match progress {
+                        Ok(Poll::Pending) => return Poll::Pending,
+                        Err(error) => {
+                            // SAFETY: prepared is the active payload and is consumed once.
+                            let release = unsafe { take(phase, prepared) }.release();
+                            *self = Phase::Release {
+                                release,
+                                error: Some(error.into()),
+                            };
+                            return Poll::Pending;
+                        }
+                        Ok(Poll::Ready(rest)) => {
+                            let end = *end;
+                            // SAFETY: prepared is the active payload and is consumed once.
+                            let prepared = unsafe { take(phase, prepared) };
+                            let document = prepared.document;
+                            let Some(rest) = NonZero::new(rest) else {
+                                *self = Phase::Start(document, end);
+                                return Poll::Pending;
+                            };
+                            *self = Phase::Build(T::start(document, context), end);
+                            work = rest;
+                        }
+                    }
+                    continue;
+                }
+                Phase::Scan(scan) => scan,
+            };
+            match scan.step(budget, boundary) {
+                Ok(Poll::Ready((ControlFlow::Break(end), rest))) => {
+                    // SAFETY: scan is the active payload; only this transition consumes it.
+                    let prepared = Prepared::new(unsafe { take(phase, scan) });
+                    *self = Phase::Preparing(prepared, end);
+                    left = rest;
+                }
+                Ok(Poll::Pending) => {
+                    credit.append(scan.stream.drain());
+                    return Poll::Pending;
+                }
+                Ok(Poll::Ready((ControlFlow::Continue(wait), _))) => {
+                    credit.append(scan.stream.drain());
+                    return Poll::Ready(Ok(ControlFlow::Continue(wait)));
+                }
+                Err(error) => {
+                    let released = scan.stream.drain();
+                    // SAFETY: scan is the active payload; only this transition consumes it.
+                    let release = unsafe { take(phase, scan) }.release();
+                    credit.append(released);
+                    *self = Phase::Release {
+                        release,
+                        error: Some(error.into()),
+                    };
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
+const fn tag(phase: Phase<'_, (), (), ()>) -> u8 {
+    let phase = ManuallyDrop::new(phase);
+    // SAFETY: repr(u8) places the initialized discriminant in the first byte.
+    unsafe { *ptr::from_ref(&phase).cast::<u8>() }
+}
+
+#[repr(C)]
+struct Scan<'d> {
+    tag: u8,
+    value: scanner::Scanning<'d>,
+}
+
+pub(super) fn initialize<'a, 'd, T: Decode<C>, C: Copy, E, W>(
+    mut output: slot::raw::Vacant<'a, Decoder<'d, T, C, E, W>>,
+    input: Input<'d>,
+    fields: &'d [Field<'d>],
+    order: Order,
+    values: Vec<Option<state::Value>>,
+    context: C,
+) -> slot::Occupied<'a, Decoder<'d, T, C, E, W>> {
+    let decoder = output.get_mut().as_mut_ptr();
+    // SAFETY: Scan is the repr(u8) variant's C-layout payload. Publication follows initialization.
+    unsafe {
+        let phase = ptr::addr_of_mut!((*decoder).phase);
+        let scan = ptr::addr_of_mut!((*phase.cast::<Scan<'d>>()).value);
+        ptr::addr_of_mut!((*scan).input).write(input);
+        ptr::addr_of_mut!((*scan).cursor).write(segment::Cursor::new());
+        ptr::addr_of_mut!((*scan).state).write(state::State::Leading);
+        let table = ptr::addr_of_mut!((*scan).selection);
+        ptr::addr_of_mut!((*table).fields).write(fields);
+        ptr::addr_of_mut!((*table).order).write(order);
+        ptr::addr_of_mut!((*table).next).write(0);
+        ptr::addr_of_mut!((*table).values).write(values);
+        ptr::addr_of_mut!((*table).comma).write(false);
+        ptr::addr_of_mut!((*scan).stream).write(scanner::Stream::new());
+        phase.cast::<u8>().write(const { tag(Phase::Scan(())) });
+        ptr::addr_of_mut!((*decoder).context).write(context);
+        ptr::addr_of_mut!((*decoder).credit).write(Released::new());
+        ptr::addr_of_mut!((*decoder).marker).write(marker::PhantomData);
+        ptr::addr_of_mut!((*decoder).bound).write(ThreadBound::NEW);
+        output.assume_init()
+    }
+}
+
+pub(super) fn boxed<'d, T: Decode<C>, C: Copy>(
+    mut output: Box<MaybeUninit<Decoder<'d, T, C>>>,
+    input: Input<'d>,
+    fields: &'d [Field<'d>],
+    values: Vec<Option<state::Value>>,
+    context: C,
+) -> Box<Decoder<'d, T, C>> {
+    let entry = initialize(
+        slot::raw::Vacant::new(output.as_mut()),
+        input,
+        fields,
+        T::ORDER,
+        values,
+        context,
+    );
+    drop(entry.into_uninit());
+    // SAFETY: initialize wrote every field in this unchanged allocation.
+    unsafe { output.assume_init() }
+}
+
+pub(super) fn close<'a, 'd, T: Decode<C>, C: Copy>(
+    owner: slot::Occupied<'a, Decoder<'d, T, C, Infallible, ()>>,
+) -> slot::Occupied<'a, Decoder<'d, T, C>> {
+    const {
+        assert!(
+            mem::size_of::<Phase<'d, T::State<'d>, Infallible>>()
+                == mem::size_of::<Phase<'d, T::State<'d>, ()>>()
+        );
+        assert!(
+            mem::align_of::<Phase<'d, T::State<'d>, Infallible>>()
+                == mem::align_of::<Phase<'d, T::State<'d>, ()>>()
+        );
+    }
+    let mut vacant = ManuallyDrop::new(owner.into_uninit());
+    let value = vacant.get_mut().as_mut_ptr().cast::<Decoder<'d, T, C>>();
+    // SAFETY: both zero-sized tokens have alignment one. repr(C) Decoder and the
+    // repr(u8) variants have identical layouts. Open inhabits only Empty, Scan,
+    // or Release, which contain neither token and remain valid without writes.
+    unsafe {
+        slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<Decoder<'d, T, C>>>()).assume_init()
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<()>() == 0);
+    assert!(mem::size_of::<Infallible>() == 0);
+    assert!(mem::align_of::<()>() == 1);
+    assert!(mem::align_of::<Infallible>() == 1);
+};
+
+// SAFETY: value is the active payload of phase, borrowed by the matching arm.
+unsafe fn take<S, E, T>(phase: *mut Phase<'_, S, E>, value: &mut T) -> T {
+    let value = unsafe { ptr::read(value) };
+    unsafe { ptr::write(phase, Phase::Empty) };
+    value
+}
+
+// SAFETY: Build and ReleaseBuild carry the same ordered (S, E) fields.
+unsafe fn cancel<S, E>(phase: *mut Phase<'_, S, E>) {
+    unsafe {
+        phase
+            .cast::<u8>()
+            .write(const { tag(Phase::ReleaseBuild((), ())) })
+    };
+}
+
+// SAFETY: state is the exact Build payload; the parent is inaccessible during step.
+unsafe fn materialize<'d, S: Materialize<'d, T>, T, E, W>(
+    phase: *mut Phase<'d, S, E>,
+    state: &mut S,
+    end: E,
+    budget: NonZero<usize>,
+) -> Poll<Result<ControlFlow<(E, T), W>, parsing::Error<'d>>> {
+    let value = ptr::from_mut(state).cast::<MaybeUninit<S>>();
+    let owner = unsafe { slot::raw::Vacant::new(&mut *value).assume_init() };
+    let output = match S::step(owner, budget) {
+        Outcome::Pending(owner) => {
+            drop(owner.into_uninit());
+            return Poll::Pending;
+        }
+        Outcome::Ready(value) => Poll::Ready(Ok(ControlFlow::Break((end, value)))),
+        Outcome::Failed(error) => Poll::Ready(Err(error)),
+    };
+    unsafe { ptr::write(phase, Phase::Empty) };
+    output
+}
+
+pub(super) fn project<'d>(
+    owner: slot::Occupied<'_, segment::Project<'d>>,
+    input: Input<'d>,
+) -> (Document<'d>, segment::Admitted<'d>) {
+    let mut vacant = owner.into_uninit();
+    let owner = vacant.get_mut().as_mut_ptr();
+    // SAFETY: these are the two owning fields; error and field are non-owning values.
+    unsafe {
+        let document = ptr::read(ptr::addr_of!((*owner).doc));
+        ptr::drop_in_place(ptr::addr_of_mut!((*owner).parts));
+        (document, segment::Admitted { input })
+    }
+}
+
+pub(super) fn try_new<'d, I: Copy, R: Copy>(
+    source: segments::raw::Data<'d, I, R>,
+) -> Result<Input<'d>, alloc::Error> {
+    let parts = source.part_count().get() as usize;
+    let extra = source.count().get() as usize - parts;
+    let mut input = Input {
+        parts: Vec::try_new(parts)?,
+        extra: Vec::try_new(extra)?,
+        ..Input::empty()
+    };
+    input::extend(&mut input, Some(source));
+    Ok(input)
+}
+
+pub(super) fn push<'d, I: Copy, R: Copy>(
+    table: &mut Input<'d>,
+    source: Option<segments::raw::Data<'d, I, R>>,
+) -> Result<(), Rejected<Option<segments::raw::Data<'d, I, R>>, PushError>> {
+    let Some(source) = source else {
+        return Ok(());
+    };
+    if let Err(error) = input::reserve(table, source.len(), source.count(), source.part_count()) {
+        return Err(Rejected::new(Some(source), error));
+    }
+    input::extend(table, Some(source));
+    Ok(())
+}
+
+pub(super) fn push_page<'a, 'd, N: buffer::raw::Length>(
+    table: &mut Input<'d>,
+    input: Page<'a, 'd, N>,
+) -> Result<(), Rejected<Page<'a, 'd, N>, PushError>> {
+    let &(bytes, count, parts) = input.as_parts().1;
+    if let Err(error) = input::reserve(table, bytes, count, parts) {
+        return Err(Rejected::new(input, error));
+    }
+    let ((source, last), _) = input.into_parts();
+    input::extend(table, source);
+    match last {
+        Either::Left(owner) => input::plain(table, owner.into_storage()),
+        Either::Right(input) => {
+            let (owner, spans) = input.into_parts();
+            // SAFETY: Part::freeze gives this page a range group only for two or more entries.
+            let (first, rest) = unsafe { spans.split_at_unchecked(1) };
+            let extent = |&(start, end): &(N, N)| {
+                (
+                    start.into_usize() as u32,
+                    (end.into_usize() - start.into_usize()) as u32,
+                )
+            };
+            let start = table.len;
+            let spans = input::write_spans(table, extent(&first[0]), rest.iter().map(extent));
+            input::group(table, owner, spans, start);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn transfer<'d>(
+    split: &mut Split<'d>,
+    source: &Input<'d>,
+    budget: &mut usize,
+) -> crate::Result<bool> {
+    while split.next != split.end && *budget != 0 {
+        input::append(split, source)?;
+        *budget -= 1;
+    }
+    Ok(split.next == split.end)
+}
+
+pub(super) fn copy<'a>(
+    mut position: Position,
+    input: &'a Input<'_>,
+    mut bytes: &'a [u8],
+    len: NonZero<usize>,
+) -> crate::Result<storage::Shared> {
+    let mut output = Vec::try_new(len.get()).map_err(Error::Allocation)?;
+    let mut target = output.spare_capacity_mut();
+    loop {
+        let take = target.len().min(bytes.len());
+        let (head, tail) = target.split_at_mut(take);
+        head.write_copy_of_slice(&bytes[..take]);
+        if tail.is_empty() {
+            break;
+        }
+        target = tail;
+        let (view, last) = position.tail(input, 0).ok_or(Error::Invalid)?;
+        bytes = view.as_slice();
+        position = position.next(last);
+    }
+    // SAFETY: VecExt::try_new admitted an exact allocation; all of its bytes have been written.
+    unsafe { output.set_len(len.get()) };
+    storage::Shared::try_from(&mut output).map_err(Error::Exhausted)
+}

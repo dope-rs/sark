@@ -2,7 +2,10 @@ use std::{num::NonZero, task::Poll};
 
 use o3::mem::slot;
 
-use crate::segment::{Admitted, Document, Materialize, Outcome, input::Split};
+use crate::segment::{
+    self, Admitted, Document, Outcome,
+    input::{Input, Split},
+};
 
 /// Retains the source document until its admitted child transfer completes.
 pub struct Project<'d> {
@@ -31,10 +34,7 @@ impl<'d> Project<'d> {
         }
     }
 
-    fn try_step(
-        &mut self,
-        budget: &mut usize,
-    ) -> crate::Result<Option<super::super::input::Input<'d>>> {
+    fn try_step(&mut self, budget: &mut usize) -> crate::Result<Option<Input<'d>>> {
         if self.parts.is_none() {
             let value = self.doc.field(self.field)?.ok_or(crate::Error::Invalid)?;
             self.parts = Some(value.split()?);
@@ -47,7 +47,7 @@ impl<'d> Project<'d> {
 }
 
 // SAFETY: Pending returns the same owner; terminal projection consumes its exact fields.
-unsafe impl<'d> Materialize<'d, (Document<'d>, Admitted<'d>)> for Project<'d> {
+unsafe impl<'d> segment::raw::Materialize<'d, (Document<'d>, Admitted<'d>)> for Project<'d> {
     fn release(&mut self, budget: &mut usize) -> Poll<()> {
         self.error.get_or_insert(Ok(()));
         if let Some(parts) = &mut self.parts
@@ -59,12 +59,13 @@ unsafe impl<'d> Materialize<'d, (Document<'d>, Admitted<'d>)> for Project<'d> {
     }
 
     fn step<'a>(
-        mut owner: slot::Occupied<'a, Self>, budget: NonZero<usize>,
+        mut owner: slot::Occupied<'a, Self>,
+        budget: NonZero<usize>,
     ) -> Outcome<'d, slot::Occupied<'a, Self>, (Document<'d>, Admitted<'d>)> {
         let state = owner.get_mut();
         let mut left = budget.get();
         if state.error.is_some() {
-            if state.release(&mut left).is_pending() {
+            if segment::raw::Materialize::release(state, &mut left).is_pending() {
                 return Outcome::Pending(owner);
             }
             return match state.error.take() {
@@ -77,7 +78,7 @@ unsafe impl<'d> Materialize<'d, (Document<'d>, Admitted<'d>)> for Project<'d> {
         }
         match state.try_step(&mut left) {
             Ok(None) => Outcome::Pending(owner),
-            Ok(Some(input)) => Outcome::Ready(crate::segment::raw::project(owner, input)),
+            Ok(Some(input)) => Outcome::Ready(segment::raw::project(owner, input)),
             Err(error) => {
                 state.error = Some(Err(error.into()));
                 Outcome::Pending(owner)

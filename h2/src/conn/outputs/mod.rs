@@ -1,6 +1,7 @@
+use core::convert::Infallible;
 use dynamic::{hash, mode, plan};
 use o3::{
-    buffer::{bytes::window::reserve, pool, storage::inline, write::consume},
+    buffer::{bytes::window::reserve, pool, segments, storage::inline, write::consume},
     depot::{capacity::Count, queue::group::capacity},
 };
 use sark_http::{payload::compress::dynamic, preface::CLIENT_PREFACE};
@@ -11,13 +12,16 @@ pub mod headers;
 pub(crate) mod limits;
 pub(crate) mod modes;
 pub(crate) mod payloads;
-pub(crate) mod transfer;
+pub(in crate::conn) mod raw;
+pub mod transfer;
 mod wire;
 use crate::{
     Endpoint, flow,
     frame::{controls, layout, numbers, payload},
     stream,
 };
+
+type Payload<'d> = segments::raw::Data<'d, (), Infallible>;
 
 pub enum Full {
     Append(consume::Error),
@@ -106,7 +110,8 @@ impl<'d> Outbound<'d> {
     ) -> Result<Self, build::Outbound> {
         let (capacity, settings, target) = initial.into_parts();
         let mut outbound = Self {
-            bytes: reserve::raw::Ring::try_new(capacity.storage()).map_err(build::Outbound::Buffer)?,
+            bytes: reserve::raw::Ring::try_new(capacity.storage())
+                .map_err(build::Outbound::Buffer)?,
             payloads: payloads::Ledger::try_new(capacity::Count::new(payloads))
                 .map_err(build::Outbound::Payloads)?,
             head: payloads::Mark::ZERO,
@@ -118,8 +123,11 @@ impl<'d> Outbound<'d> {
         Ok(outbound)
     }
 
-    pub(crate) fn transfer(&mut self) -> transfer::Transfer<'_, 'd> {
-        transfer::Transfer::new(self)
+    pub(in crate::conn) fn drain(&mut self, bytes: usize) {
+        let limit = self.front_prefix();
+        let read = reserve::Prefix::new(&mut self.bytes, bytes.min(limit));
+        self.head = self.head.after(read.len());
+        read.commit();
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -141,6 +149,10 @@ impl<'d> Outbound<'d> {
             return None;
         }
         self.limit().checked_sub(self.len())
+    }
+
+    pub(in crate::conn) fn data_room<M: modes::Mode>(&self) -> Option<usize> {
+        self.room::<M>()?.checked_sub(crate::frame::HEADER_LEN)
     }
 
     fn full<M: modes::Mode>(&self, incoming: usize) -> Full {
@@ -295,7 +307,7 @@ impl<'d> Outbound<'d> {
 
 impl Reset for Outbound<'_> {
     fn write(&mut self, stream: stream::Key, error: numbers::ErrorCode) -> Result<(), Full> {
-        let wire = controls::RstStream::from_stream(stream.nonzero(), error).wire_bytes();
+        let wire = controls::RstStream::from_stream(stream.id, error).wire_bytes();
         self.append([&wire], self.bytes.capacity())
             .map_err(Full::Append)?
             .commit();

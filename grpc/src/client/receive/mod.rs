@@ -1,9 +1,7 @@
 //! Client response values and receive-side assembly.
-use std::{
-    mem::{align_of, replace, size_of},
-    ptr,
-};
+use std::mem::{align_of, replace, size_of};
 
+use dope::core::driver::schedule::ready::wake::table;
 use o3::depot::arena::slab::{self, key};
 use sark_h2::stream;
 
@@ -19,27 +17,19 @@ use crate::{
 mod assemble;
 pub(crate) mod budget;
 mod claims;
+mod sealed;
 
 pub(in crate::client) use assemble::Assembler;
 pub(crate) use claims::Error;
 pub(in crate::client) use claims::{Claims, Fault};
 use claims::{Completion, EventTag, Node, Stream, Tail};
+pub(in crate::client) use sealed::Progress;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub(in crate::client) struct Index(usize);
 
-/// The pending index is retained from the same checked claim as the poll.
-pub(in crate::client) enum Progress<T> {
-    Ready(T),
-    Pending(Index),
-}
-
 impl Index {
-    const fn new(index: usize) -> Self {
-        Self(index)
-    }
-
     pub(in crate::client) const fn index(self) -> usize {
         self.0
     }
@@ -118,7 +108,7 @@ pub struct UnaryKey(key::Handle<UnaryTag>);
 
 impl UnaryKey {
     pub(in crate::client) const fn slot(self) -> Index {
-        Index::new(self.0.index() as usize)
+        Index(self.0.index() as usize)
     }
 }
 
@@ -131,7 +121,7 @@ pub struct StreamKey(key::Handle<StreamTag>);
 
 impl StreamKey {
     pub(in crate::client) const fn slot(self, offset: usize) -> Index {
-        Index::new(offset + self.0.index() as usize)
+        Index(offset + self.0.index() as usize)
     }
 }
 
@@ -153,6 +143,10 @@ impl<'d> Ticket<'d> for UnaryKey {
     where
         'd: 'a;
 
+    fn consumed<const SEND: bool>() -> crate::Reason {
+        crate::Reason::UnaryConsumed
+    }
+
     fn reserve(claims: &mut Claims<'d>) -> Result<(Self, calls::Target), crate::Status> {
         let slot = slab::raw::Vacant::try_new(&mut claims.completions)
             .map_err(|cause| crate::Status::claim(Error::UnaryCapacity(cause)))?;
@@ -160,19 +154,22 @@ impl<'d> Ticket<'d> for UnaryKey {
         Ok((key, calls::Target::Unary(key)))
     }
 
-    fn poll<'a>(
+    fn poll<'a, 'wait>(
         self,
         claims: &'a mut Claims<'d>,
         fault: &mut Fault,
-    ) -> Result<Progress<Self::Ready<'a>>, crate::Status> {
+        waiters: &'wait table::Table<'d>,
+    ) -> Result<Progress<'wait, 'd, Self::Ready<'a>>, crate::Status> {
         let claim = slab::raw::Occupied::try_new(&mut claims.completions, self.0)
             .map_err(|cause| crate::Status::claim(Error::Completion(cause)))?;
         let ready = match claim.get() {
-            Completion::Pending => return Ok(Progress::Pending(self.slot())),
+            Completion::Pending => {
+                return Ok(Progress::Pending(sealed::slot(waiters, self.slot())));
+            }
             Completion::Ready(ready) => *ready,
         };
         let mut ready = slab::raw::Occupied::try_new(&mut claims.ready, ready)
-            .map_err(|_| crate::Status::claim(Error::Ready(ready.index() as usize)))?;
+            .map_err(|cause| crate::Status::claim(Error::Ready(cause.value().index() as usize)))?;
         claim.remove();
         fault.release(&mut claims.budget, ready.get_mut().charge.take());
         if let Some(error) = fault.take() {
@@ -188,14 +185,11 @@ impl<'d> Consume<'d> for UnaryKey {
     type Output = UnaryResult<'d>;
 
     fn consume(
-        mut ready: Self::Ready<'_>,
+        ready: Self::Ready<'_>,
         call: &mut Option<(stream::Key, Self)>,
         _: (),
     ) -> Result<Self::Output, crate::Status> {
-        // SAFETY: poll consumed the charge. The value is the only remaining
-        // owner; it transfers once before retiring the same exclusive slot.
-        let value = unsafe { ptr::read(&raw const ready.get_mut().value) };
-        unsafe { ready.release() };
+        let value = ready.remove().value;
         if value.is_ok() {
             *call = None;
         }
@@ -211,22 +205,15 @@ impl<'a, 'd, D: crate::Codec> Consume<'d, &'a mut D> for UnaryKey {
         call: &mut Option<(stream::Key, Self)>,
         codec: &'a mut D,
     ) -> Result<Self::Output, crate::Status> {
-        let value = match &mut ready.get_mut().value {
-            Ok(value) => value,
-            Err(status) => {
-                // SAFETY: this queued error is the refunded slot's sole owner.
-                let status = unsafe { ptr::read(status) };
-                unsafe { ready.release() };
-                return Err(status);
+        let frame = match &mut ready.get_mut().value {
+            Ok(value) => {
+                *call = None;
+                value.take_payload()
             }
+            Err(status) => Err(replace(status, crate::Status::ok())),
         };
-        *call = None;
-        let frame = value.take_payload();
         ready.discard();
-        match frame {
-            Ok(frame) => codec.decode_frame(frame),
-            Err(status) => Err(status),
-        }
+        codec.decode_frame(frame?)
     }
 }
 
@@ -236,6 +223,14 @@ impl<'d> Ticket<'d> for StreamKey {
     where
         'd: 'a;
 
+    fn consumed<const SEND: bool>() -> crate::Reason {
+        if SEND {
+            crate::Reason::BidiConsumed
+        } else {
+            crate::Reason::ResponseCancelled
+        }
+    }
+
     fn reserve(claims: &mut Claims<'d>) -> Result<(Self, calls::Target), crate::Status> {
         let slot = slab::raw::Vacant::try_new(&mut claims.streams)
             .map_err(|cause| crate::Status::claim(Error::StreamCapacity(cause)))?;
@@ -243,11 +238,12 @@ impl<'d> Ticket<'d> for StreamKey {
         Ok((key, calls::Target::Streaming(key)))
     }
 
-    fn poll<'a>(
+    fn poll<'a, 'wait>(
         self,
         claims: &'a mut Claims<'d>,
         fault: &mut Fault,
-    ) -> Result<Progress<Self::Ready<'a>>, crate::Status> {
+        waiters: &'wait table::Table<'d>,
+    ) -> Result<Progress<'wait, 'd, Self::Ready<'a>>, crate::Status> {
         let Claims {
             streams,
             events,
@@ -257,7 +253,9 @@ impl<'d> Ticket<'d> for StreamKey {
         let mut stream = slab::raw::Occupied::try_new(streams, self.0)
             .map_err(|cause| crate::Status::claim(Error::Stream(cause)))?;
         let (head, tail) = match stream.get() {
-            Stream::Empty => return Ok(Progress::Pending(self.slot(*offset))),
+            Stream::Empty => {
+                return Ok(Progress::Pending(sealed::slot(waiters, self.slot(*offset))));
+            }
             Stream::Open { head, tail } => (*head, *tail),
         };
         let mut node = slab::raw::Occupied::try_new(events, head)
@@ -283,14 +281,10 @@ impl<'d> Consume<'d> for StreamKey {
     type Output = Response<'d>;
 
     fn consume(
-        mut node: Self::Ready<'_>,
+        node: Self::Ready<'_>,
         _: &mut Option<(stream::Key, Self)>,
         _: (),
     ) -> Result<Self::Output, crate::Status> {
-        // SAFETY: poll consumed the charge and detached this node from its
-        // stream. Copy next owns nothing; value transfers before slot retirement.
-        let value = unsafe { ptr::read(&raw const node.get_mut().delivery.value) };
-        unsafe { node.release() };
-        value
+        node.remove().delivery.value
     }
 }

@@ -9,7 +9,7 @@ use crate::{
         head::line::Version,
         switch, target,
     },
-    payload::response::Method,
+    payload::response::{Content, Method},
     request::{self, span},
 };
 
@@ -177,7 +177,7 @@ impl Admission {
         self.expectation
     }
 
-    pub(in crate::h1) fn authority_span(
+    pub(in crate::h1) fn auth_span(
         self,
         host: Option<span::Span>,
     ) -> Result<span::Span, target::Error> {
@@ -188,13 +188,12 @@ impl Admission {
         }
     }
 
-    #[inline(always)]
     pub fn layout(
         self,
         target: span::Span,
         host: Option<span::Span>,
     ) -> Result<request::Layout, target::Error> {
-        let span = self.authority_span(host)?;
+        let span = self.auth_span(host)?;
         self.target.layout(target, span)
     }
 
@@ -206,7 +205,7 @@ impl Admission {
         version: Version,
         policy: target::Policy,
     ) -> Result<Self, RequestError> {
-        let authority = auth
+        let source = auth
             .finish(target, version, policy)
             .map_err(RequestError::Authority)?;
         let body = fields
@@ -221,7 +220,7 @@ impl Admission {
         };
         Ok(Self {
             target,
-            authority,
+            authority: source,
             body,
             expectation: decision,
         })
@@ -264,7 +263,7 @@ impl Control {
         peer: field::KeepAlive,
     ) -> Self {
         let (secs, reuse) = if status == 101
-            || !conn.is_persistent(version)
+            || !conn.can_persist(version)
             || conn.is_upgrade()
             || matches!(
                 body,
@@ -351,19 +350,17 @@ impl Message {
         })
     }
 
-    #[inline]
     pub const fn response(self, request: Method, status: u16) -> Result<ResponseBody, Error> {
-        self.for_content(crate::payload::response::Content::new(request, status))
+        self.for_content(Content::new(request, status))
     }
 
     pub(in crate::h1) const fn for_content(
         self,
-        content: crate::payload::response::Content,
+        content: Content,
     ) -> Result<ResponseBody, Error> {
         if self.content_length.is_some() && !matches!(self.transfer, Transfer::None) {
             return Err(Error::ContentLengthWithTransferEncoding);
         }
-        use crate::payload::response::Content;
         match content {
             Content::Forbidden => {
                 if !self.is_unframed() {

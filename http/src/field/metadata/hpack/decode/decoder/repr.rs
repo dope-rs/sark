@@ -1,4 +1,5 @@
 use crate::field::metadata::hpack::decode::{
+    Admission,
     decoder::{Core, literal, lookup},
     limit, mode,
     phase::State,
@@ -9,38 +10,13 @@ use crate::{
     payload::compress::dynamic::insert::stages,
 };
 
-pub(in crate::field::metadata::hpack::decode) fn start<M: mode::Kind, A: rules::Push>(
-    core: &mut Core,
-    table: stages::Ready,
-    budget: &mut limit::Budget,
-    first: u8,
-    mask: u8,
-    target: limit::Integer,
-    sink: &mut M::Sink,
-) -> Result<State<M>, M::Error> {
-    match target {
-        limit::Integer::Indexed | limit::Integer::LiteralName(_) => core.field(budget)?,
-        limit::Integer::DynamicSize => {}
-    }
-    let prefix = first & mask;
-    if prefix < mask {
-        apply::<M, A>(core, table, budget, u64::from(prefix), target, sink)
-    } else {
-        Ok(State::Integer(
-            table,
-            limit::Number::new(u64::from(mask)),
-            target,
-        ))
-    }
-}
-
 pub(in crate::field::metadata::hpack::decode) fn apply<M: mode::Kind, A: rules::Push>(
     core: &mut Core,
     mut table: stages::Ready,
     budget: &mut limit::Budget,
     value: u64,
     target: limit::Integer,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<State<M>, M::Error> {
     match target {
         limit::Integer::Indexed => {
@@ -61,9 +37,9 @@ pub(in crate::field::metadata::hpack::decode) fn apply<M: mode::Kind, A: rules::
 pub(in crate::field::metadata::hpack::decode) fn name_prefix<M: mode::Kind>(
     core: &mut Core,
     table: stages::Ready,
-    context: limit::Literal<M>,
+    context: limit::Literal,
     first: u8,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<State<M>, M::Error> {
     let (value, encoding) = strings::prefix(first);
     if value < 0x7f {
@@ -80,19 +56,19 @@ pub(in crate::field::metadata::hpack::decode) fn name_prefix<M: mode::Kind>(
 pub(in crate::field::metadata::hpack::decode) fn name_length<M: mode::Kind>(
     core: &mut Core,
     table: stages::Ready,
-    context: limit::Literal<M>,
+    context: limit::Literal,
     value: u64,
     encoding: Encoding,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<State<M>, M::Error> {
     let len = strings::length(value)?;
-    let retain = match (context.route(), encoding) {
-        (mode::NameRoute::Retain, Encoding::Huffman) => strings::Retention::Retained,
-        (mode::NameRoute::Retain, Encoding::Plain) => match context.limit().admit(len) {
-            limit::Admission::Admitted => strings::Retention::Retained,
-            limit::Admission::Exceeded => strings::Retention::Counted,
+    let retain = match (M::NAMES, encoding) {
+        (strings::Retention::Retained, Encoding::Huffman) => strings::Retention::Retained,
+        (strings::Retention::Retained, Encoding::Plain) => match context.limit.admit(len) {
+            Admission::Admitted => strings::Retention::Retained,
+            Admission::Exceeded => strings::Retention::Counted,
         },
-        (mode::NameRoute::Count, _) => strings::Retention::Counted,
+        (strings::Retention::Counted, _) => strings::Retention::Counted,
     };
     core.name_scratch.clear();
     let string = limit::StringState::new(len, encoding, retain);
@@ -109,7 +85,7 @@ pub(in crate::field::metadata::hpack::decode) fn value_prefix<M: mode::Kind, A: 
     budget: &mut limit::Budget,
     context: limit::Named<M>,
     first: u8,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<State<M>, M::Error> {
     let (value, encoding) = strings::prefix(first);
     if value < 0x7f {
@@ -138,7 +114,7 @@ pub(in crate::field::metadata::hpack::decode) fn value_length<M: mode::Kind, A: 
     mut context: limit::Named<M>,
     value: u64,
     encoding: Encoding,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<State<M>, M::Error> {
     let len = match strings::length(value) {
         Ok(len) => len,
@@ -148,8 +124,8 @@ pub(in crate::field::metadata::hpack::decode) fn value_length<M: mode::Kind, A: 
     let retain = match (context.route(), encoding) {
         (mode::Route::Retain, Encoding::Huffman) => strings::Retention::Retained,
         (mode::Route::Retain, Encoding::Plain) => match limit.admit(len) {
-            limit::Admission::Admitted => strings::Retention::Retained,
-            limit::Admission::Exceeded => strings::Retention::Counted,
+            Admission::Admitted => strings::Retention::Retained,
+            Admission::Exceeded => strings::Retention::Counted,
         },
         (
             mode::Route::Count
@@ -171,9 +147,9 @@ pub(in crate::field::metadata::hpack::decode) fn value_length<M: mode::Kind, A: 
 pub(in crate::field::metadata::hpack::decode) fn staged_name_prefix<M: mode::Kind>(
     core: &mut Core,
     table: stages::Name,
-    context: limit::Literal<M>,
+    context: limit::Literal,
     first: u8,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<State<M>, M::Error> {
     let (value, encoding) = strings::prefix(first);
     if value < 0x7f {
@@ -190,10 +166,10 @@ pub(in crate::field::metadata::hpack::decode) fn staged_name_prefix<M: mode::Kin
 pub(in crate::field::metadata::hpack::decode) fn staged_name_length<M: mode::Kind>(
     core: &mut Core,
     table: stages::Name,
-    context: limit::Literal<M>,
+    context: limit::Literal,
     value: u64,
     encoding: Encoding,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<State<M>, M::Error> {
     let len = strings::length(value)?;
     core.name_scratch.clear();
@@ -214,7 +190,7 @@ pub(in crate::field::metadata::hpack::decode) fn staged_value_prefix<
     budget: &mut limit::Budget,
     context: limit::Named<M>,
     first: u8,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<State<M>, M::Error> {
     let (value, encoding) = strings::prefix(first);
     if value < 0x7f {
@@ -246,7 +222,7 @@ pub(in crate::field::metadata::hpack::decode) fn staged_value_length<
     context: limit::Named<M>,
     value: u64,
     encoding: Encoding,
-    sink: &mut M::Sink,
+    sink: &mut M,
 ) -> Result<State<M>, M::Error> {
     let len = match strings::length(value) {
         Ok(len) => len,

@@ -8,7 +8,7 @@ use crate::{
     },
     stream,
 };
-use dope::core::driver::{route::Identity, schedule::app::Work};
+use dope::core::driver::{route::Identity, schedule::app::Permit};
 use dope::manifold::network::listener::conn::Id;
 use o3::buffer::resident::bound;
 use sark_core::{
@@ -18,23 +18,20 @@ use sark_core::{
     manifold::{self, stream::Boundary},
 };
 use sark_http::{
-    field::metadata::section::{self, state},
+    field::metadata::section::state::decode::Head,
     payload::response::dispatch,
 };
 use std::{convert::Infallible, ops::ControlFlow};
 
 pub(super) fn begin<'d, ID: Identity + 'd, H, B, P>(
     route: &Route<H, B>,
-    head: state::RetainedHead<
-        <<Route<H, B> as Decode<'d>>::Plan as section::Policy>::Block,
-        state::Selected<<Route<H, B> as Decode<'d>>::Plan>,
-    >,
+    head: Head<<Route<H, B> as Decode<'d>>::Plan>,
     requests: &mut task::raw::Requests<service::raw::Incoming<'d>, 7>,
     conn: &mut Connection<'d, <Route<H, B> as Decode<'d>>::Plan, event::Ignore>,
     key: stream::Key,
     boundary: Boundary,
     owner: Id<'d, ID>,
-    work: Work<'_, 'd>,
+    permit: Permit<'_, 'd>,
     limits: &server::Config,
     report: &mut P,
 ) -> Result<ControlFlow<numbers::ErrorCode>, conn::Error>
@@ -75,7 +72,7 @@ where
         }
     };
     let (rows, credit) = unsafe { requests.parts_mut() };
-    let work = (matches!(boundary, Boundary::End) && !rows.has_runnable()).then_some(work);
+    let direct = (matches!(boundary, Boundary::End) && !rows.has_runnable()).then_some(permit);
     unsafe {
         <Route<H, B> as task::raw::Select<'d, ID, 7, false>>::start::<
             service::raw::Phase,
@@ -97,7 +94,7 @@ where
             usize::MAX,
             boundary,
             [service::raw::Phase::Open, service::raw::Phase::Ready],
-            work,
+            direct,
             limits,
             conn,
             owner,

@@ -11,7 +11,7 @@ use crate::{
 use o3::{base::cell::region, mem::slot};
 use o3::{buffer, depot::index::set};
 use sark_core::manifold::{schedule, stream::Boundary};
-use sark_h2::{conn::DataBlock, server::response, stream::Key};
+use sark_h2::{server::response, stream::Key};
 use std::{
     convert::Infallible,
     mem::{self, MaybeUninit},
@@ -24,10 +24,7 @@ type Ready<'id, 'a> = region::Value<
     set::Entry<&'a set::State<Call, usize, 3>, Call, usize, 3>,
 >;
 type Io<'id, 'a, 'd> = region::Value<region::Identity<'id>, &'a mut state::raw::Io<'d>>;
-type Begin<'id, 'a, 'row, C> = region::Value<
-    region::Identity<'id>,
-    slot::Occupied<'a, schedule::Vacant<'row, Key, C, DataBlock, 7>>,
->;
+type Begin<'id, 'row, C> = region::Value<region::Identity<'id>, schedule::Vacancy<'row, Key, C>>;
 
 /// # Safety
 /// Publish only the selected call and return completed call payloads initialized.
@@ -37,7 +34,7 @@ pub unsafe trait Application<'d> {
     unsafe fn begin_call<'id>(
         head: request::Head,
         limits: &Limits,
-        call: Begin<'id, '_, '_, Self::Call>,
+        call: Begin<'id, '_, Self::Call>,
         ready: Ready<'id, '_>,
         boundary: Boundary,
     );
@@ -111,7 +108,7 @@ impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
     /// # Safety
     /// The vacancy and ready entry are the same original startup projection.
     pub unsafe fn begin<'id>(
-        call: Begin<'id, '_, '_, Self>,
+        call: Begin<'id, '_, Self>,
         route: R,
         limit: usize,
         boundary: Boundary,
@@ -119,7 +116,7 @@ impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
     ) where
         T: Default,
     {
-        let mut vacant = call.into_inner().into_inner();
+        let mut vacant = call.into_inner();
         let ready = ready.into_inner();
         let target = vacant.as_mut_ptr().cast::<InputVariant<'d, R, T>>();
         // SAFETY: the original repr(u8) input variant has this repr(C) field layout.
@@ -134,21 +131,18 @@ impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
         unsafe {
             ptr::addr_of_mut!((*target.as_ptr()).route).write(route);
             ptr::addr_of_mut!((*target.as_ptr()).tag).write(0);
-            let entry = vacant.assume_init(None);
-            if matches!(boundary, Boundary::End) {
-                ready.set(set::Id::at::<0>());
-            }
-            drop(entry);
+            vacant.assume_init();
+        }
+        if matches!(boundary, Boundary::End) {
+            ready.set(set::Id::at::<0>());
         }
     }
 
-    /// # Safety
-    /// The original selected vacancy has no initialized call payload.
-    pub unsafe fn reject(call: Begin<'_, '_, '_, Self>, code: Code) {
-        let mut vacant = call.into_inner().into_inner();
+    pub fn reject(mut vacant: schedule::Vacancy<'_, Key, Self>, code: Code) {
+        // SAFETY: this vacancy owns the unpublished payload. write_status initializes it in place.
         unsafe {
             Self::write_status(vacant.as_mut_ptr(), code, Phase::Head);
-            drop(vacant.assume_init(Some(schedule::WorkClass::Control)));
+            vacant.assume_init().move_to_back(schedule::WorkClass::Control.ready_lane());
         }
     }
 

@@ -4,7 +4,7 @@ use o3::depot::capacity::Count;
 use sark_client::{
     config::{
         Config,
-        report::{Class, Never, Policy},
+        report::{self, Class, Never},
     },
     dynamic,
 };
@@ -53,7 +53,7 @@ fn never_allocates_reports() {
     let capacity = <Never as Class>::capacity(usize::MAX, usize::MAX)
         .expect("disabled reporting requires no capacity");
     assert_eq!(capacity, Count::EMPTY);
-    let (pool, alloc) = Tracker::usage(|| <Never as Policy<Infallible>>::try_pool(capacity));
+    let (pool, alloc) = Tracker::usage(|| <Never as report::raw::Policy<Infallible>>::try_pool(capacity));
     pool.expect("disabled report pool");
     assert_eq!(alloc, (0, 0));
 }

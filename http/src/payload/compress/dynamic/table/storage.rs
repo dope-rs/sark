@@ -30,7 +30,8 @@ pub(in crate::payload::compress::dynamic) struct PartsMut<'a, M: mode::Kind> {
 impl PartsMut<'_, mode::Direct> {
     pub(in crate::payload::compress::dynamic) fn clear(self) {
         // SAFETY: the same exclusive owner retires all records before publication.
-        unsafe { index::raw::Clear(self).reset() }.state.clear();
+        unsafe { index::raw::reset(&self.state.layout.index, self.index) };
+        self.state.clear();
     }
 }
 

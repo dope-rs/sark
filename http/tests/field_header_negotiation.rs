@@ -1,7 +1,8 @@
 pub mod common;
 
+use common::framing::ENCODING_QUALITY;
 use sark_http::{
-    field::head::{self, Flags, headers::Known},
+    field::head::{self, Flags, Qualities, headers::Known},
     h1::head::{
         line::Version,
         request::{Coding, Fields},
@@ -46,19 +47,19 @@ fn admits_gzip_quality() {
         Known::AcceptEncoding
             .apply(&mut fields, &mut Flags::default(), raw, Version::Eleven)
             .expect("quality");
-        assert_eq!(fields.message.coding().gzip(), gzip);
+        assert_eq!(fields.message.coding().allows_gzip(), gzip);
         let line = [raw, b"\r\n"].concat();
         let mut fields = Fields::default();
         Known::AcceptEncoding
             .scan_line(&mut fields, &mut Flags::default(), &line, Version::Eleven)
             .expect("line")
             .expect("complete");
-        assert_eq!(fields.message.coding().gzip(), gzip);
+        assert_eq!(fields.message.coding().allows_gzip(), gzip);
     }
 }
 
 #[test]
-fn retains_identity_negotiation() {
+fn admits_identity() {
     assert!(Fields::default().message.coding() == Coding::Plain);
     for (values, expected) in [
         (
@@ -108,9 +109,9 @@ fn retains_line_exclusions() {
 
 #[test]
 fn retains_encoding_quality() {
-    let mut encoding = head::AcceptEncoding::default();
-    for (raw, expected) in common::framing::ENCODING_QUALITY {
-        encoding.append(head::AcceptEncoding::try_parse(raw).expect("encoding"));
+    let mut encoding = Qualities::default();
+    for (raw, expected) in ENCODING_QUALITY {
+        encoding.append(Qualities::try_parse(raw).expect("encoding"));
         assert_eq!(
             (encoding.br(), encoding.gzip(), encoding.identity()),
             expected

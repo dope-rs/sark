@@ -6,10 +6,11 @@ use o3::{
     alloc::VecExt as _,
     buffer::{
         storage,
-        write::{Sink as _, SpareExt as _},
+        write::{Commit, Sink as _, SpareExt as _},
     },
 };
 
+pub(crate) mod atom;
 pub(crate) mod outputs;
 pub(crate) mod string;
 
@@ -128,7 +129,7 @@ impl Source for &storage::Shared {
             out.write_byte(byte)
                 .map_err(|error| Error::from(storage::AllocError::Capacity(error)))?;
         }
-        o3::buffer::write::Commit::commit(out);
+        Commit::commit(out);
         let decoded = storage::Exact::try_from(decoded).map_err(Error::OutputLength)?;
         Ok(decoded.into_shared())
     }

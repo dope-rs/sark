@@ -67,10 +67,9 @@ impl<H: request::raw::Bind> Bind for H {}
 
 pub trait Compressed<R: route::Schema>: Projection<R> {
     type Query;
-    fn start() -> Option<Self::Query> {
+    fn query<const QUERY: bool>(_: &Entries<'_, true>, _: usize) -> Option<Self::Query> {
         None
     }
-    fn query<const QUERY: bool>(input: &mut Self::Query, target: &Entries<'_, true>, end: usize);
     fn from_query(input: Self::Query) -> Result<Self::Data<Bytes>, R::Error>;
 
     /// # Safety
@@ -90,10 +89,6 @@ pub trait Compressed<R: route::Schema>: Projection<R> {
 
 impl<R: route::Schema> Compressed<R> for Wire {
     type Query = Infallible;
-
-    fn query<const QUERY: bool>(input: &mut Infallible, _: &Entries<'_, true>, _: usize) {
-        match *input {}
-    }
 
     fn from_query(input: Self::Query) -> Result<Self::Data<Bytes>, R::Error> {
         match input {}
@@ -122,16 +117,9 @@ impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeade
 {
     type Query = Result<R::RawHeaders, R::Error>;
 
-    fn start() -> Option<Self::Query> {
-        Some(Ok(Default::default()))
-    }
-
-    fn query<const QUERY: bool>(input: &mut Self::Query, target: &Entries<'_, true>, end: usize) {
-        if let Ok(headers) = input
-            && let Err(cause) = query::<R, QUERY>(headers, Form::Path, target, end)
-        {
-            *input = Err(cause);
-        }
+    fn query<const QUERY: bool>(target: &Entries<'_, true>, end: usize) -> Option<Self::Query> {
+        let mut headers = R::RawHeaders::default();
+        Some(query::<R, QUERY>(&mut headers, Form::Path, target, end).map(|()| headers))
     }
 
     fn from_query(input: Self::Query) -> Result<T, R::Error> {

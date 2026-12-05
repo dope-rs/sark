@@ -56,16 +56,26 @@ pub(crate) fn sync_segments<'state, #[body] B>(
     request: SegmentedReq,
     state: &State<'state>,
 ) -> Borrowed<B> {
-    if request.payload.count() != segments::Count::TWO
-        || request.payload.segment(0) != Some(b"abc".as_slice())
-        || request.payload.segment(1) != Some(b"defg".as_slice())
-        || request.payload.as_slice().is_some()
+    let count = request.payload.count();
+    let first = request.payload.segment(0);
+    let second = request.payload.segment(1);
+    let whole = request.payload.as_slice();
+    let span = match (first, second) {
+        (Some(first), Some(second)) if first.as_ptr_range().end == second.as_ptr() => {
+            Some(first.as_ptr()..second.as_ptr_range().end)
+        }
+        _ => None,
+    };
+    if count != segments::Count::TWO
+        || first != Some(b"abc".as_slice())
+        || second != Some(b"defg".as_slice())
+        || whole.is_some_and(|bytes| Some(bytes.as_ptr_range()) != span)
     {
         state.0.push(Failure::Segments {
-            count: request.payload.count(),
-            first: request.payload.segment(0).map(<[u8]>::to_vec),
-            second: request.payload.segment(1).map(<[u8]>::to_vec),
-            contiguous: request.payload.as_slice().is_some(),
+            count,
+            first: first.map(<[u8]>::to_vec),
+            second: second.map(<[u8]>::to_vec),
+            contiguous: whole.is_some(),
         });
     }
     Borrowed {

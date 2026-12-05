@@ -54,18 +54,16 @@ pub(super) fn plan<M>(
             quote! {
                 if <#param as #core::route::Schema>::SCALAR_QUERY
                     && let ::core::option::Option::Some(target) = _target
-                    && let ::core::option::Option::Some(start) = #head::start()
+                    && (START_CHECKED || #http::request::Target::check_start(target.range().start).is_ok())
+                    && let ::core::option::Option::Some(input) = #head::query::<#query>(target, path_end)
                 {
-                    self.selected.target = #path::#name(::core::ops::ControlFlow::Break(start));
-                    if let #path::#name(::core::ops::ControlFlow::Break(input)) = &mut self.selected.target {
-                        #head::query::<#query>(input, target, path_end);
-                    }
+                    self.selected.target = #path::#name(::core::ops::ControlFlow::Break(input));
                     return #modes::Discard;
                 }
-                let input = ::core::ops::ControlFlow::Continue((path_end, captures, _range));
+                let input = ::core::ops::ControlFlow::Continue((path_end, captures, _target.map(|t| t.range())));
             }
         } else {
-            quote!(let input = (path_end, captures, _range);)
+            quote!(let input = (path_end, captures, _target.map(|t| t.range()));)
         };
         quote! {
             #choice::#name { path_end, captures } => {
@@ -76,8 +74,8 @@ pub(super) fn plan<M>(
         }
     });
     let select = quote! {
-        fn choose(
-            &mut self, route: #choice #args, _range: #span,
+        fn choose<const START_CHECKED: ::core::primitive::bool>(
+            &mut self, route: #choice #args,
             _target: ::core::option::Option<&#http::request::query::Entries<'_, true>>,
         ) -> #modes {
             match route { #(#bind)* }
@@ -90,11 +88,11 @@ pub(super) fn plan<M>(
             let ::core::option::Option::Some(method) = self.method else { return #modes::Retain; };
             if method == #http::method::Known::Connect { return #modes::Retain; }
             let ::core::option::Option::Some(path) = target.as_bytes().get(..end) else { return #modes::Retain; };
-            let ::core::option::Option::Some(route) = Self::select(method, path, ::core::option::Option::None) else {
+            let ::core::option::Option::Some(route) = Self::select::<true>(method, path, ::core::option::Option::None) else {
                 self.selected.target = #path::Missing;
                 return #modes::Discard;
             };
-            self.choose(route, ::core::option::Option::Some(target.range()), ::core::option::Option::Some(target))
+            self.choose::<true>(route, ::core::option::Option::Some(target))
         }
     };
     (ty, select, method)

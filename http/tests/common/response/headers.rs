@@ -167,13 +167,13 @@ impl Admit for Gate {
                 return (None, check);
             }
         }
-        block::Plan::finish(self).into_parts()
+        block::Plan::finish(&self).into_parts()
     }
 
     fn response(version: Version, status: Span<'_>) -> block::Outcome<block::Response> {
         let mut gate = Gate::<block::Response>::new(Kind::Initial, Connect::Disabled, version);
         gate.accept_name(head::Name::Status);
         gate.accept_value(head::Name::Status, status);
-        block::Response::finish(gate)
+        block::Response::finish(&gate)
     }
 }

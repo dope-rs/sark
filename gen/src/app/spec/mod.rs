@@ -2,7 +2,11 @@ use std::iter;
 
 use syn::{ext::IdentExt, visit::Visit};
 
-use crate::{app::{inputs, route}, runtime::paths::Paths, types};
+use crate::{
+    app::{files, inputs, route},
+    runtime::paths::Paths,
+    types,
+};
 
 mod entry;
 pub(in crate::app) use entry::{Entry, Inline, Kind, Mode};
@@ -90,9 +94,9 @@ impl Spec {
         }
         let params = self.constructors();
         let lives = &params.lifetimes;
-        let args = &params.arguments;
+        let args = params.arguments();
         let driver = matches!(self.driver, Driver::Present).then(|| quote!('d,));
-        quote!(#name<#driver #(#lives,)* #(#args,)*>)
+        quote!(#name<#driver #(#lives,)* #args>)
     }
 
     pub(super) fn is_inferred(&self) -> bool {
@@ -105,7 +109,7 @@ impl Spec {
     ) -> types::Generics {
         let entries = entries.collect::<Vec<_>>();
         let free = entries.iter().all(|entry| entry.inline.is_some())
-            && !self.state_generics.referenced_by(
+            && !self.state_generics.is_used_by(
                 entries
                     .iter()
                     .filter_map(|entry| entry.inline.as_ref().map(|inline| &inline.request)),
@@ -324,12 +328,22 @@ impl Spec {
             .retain(|lifetime| lifetime.ident.unraw() != "d");
         family.reserve().visit_type(state_ty);
         let mut routes = Vec::new();
-        Self::flatten("", &[], entries, &mut routes);
+        let mut mounts = Vec::new();
+        files::flatten("", &[], entries, &mut routes, &mut mounts, &family);
+        if !mounts.is_empty()
+            && !(matches!(scope, StateScope::Driver) && matches!(driver, Driver::Present))
+        {
+            return Err(syn::Error::new_spanned(&name, "FILES requires application state with the driver lifetime `'_`"));
+        }
+        let mut inline = false;
         for (service, guards) in &routes {
             let mut names = family.reserve();
             match &service.route.target {
                 inputs::Target::Named(path) => names.visit_type_path(path),
-                inputs::Target::Inline(closure) => names.visit_expr_closure(closure),
+                inputs::Target::Inline(closure) => {
+                    names.visit_expr_closure(closure);
+                    inline = true;
+                }
             }
             for guard in guards {
                 names.visit_type_path(guard);
@@ -349,41 +363,35 @@ impl Spec {
                 | inputs::Kind::Stream { capacity: None } => {}
             }
         }
-        let setup = (!matches!(scope, StateScope::Value)
-            && routes
-                .iter()
-                .any(|(service, _)| matches!(service.route.target, inputs::Target::Inline(_))))
-        .then(|| (state.ty().clone(), family.clone()));
+        let setup = (!matches!(scope, StateScope::Value) && inline)
+            .then(|| (state.ty().clone(), family.clone()));
         if matches!(scope, StateScope::Driver) && setup.is_none() {
             let old_ty = state.ty().clone();
             let mut original = family.clone();
             let inferred = family.ident("__State");
             let app = family.ident(&format!("__{}Application", name.unraw()));
-            let types = routes
-                .iter()
-                .flat_map(|(service, guards)| {
-                    let inputs::Target::Named(path) = &service.route.target else {
-                        return Vec::new();
-                    };
-                    iter::once(syn::Type::Path(path.clone()))
-                        .chain(guards.iter().cloned().map(syn::Type::Path))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-            let limits = routes
-                .iter()
-                .filter_map(|(service, _)| match &service.route.kind {
-                    inputs::Kind::Async { capacity, .. } | inputs::Kind::Stream { capacity } => {
-                        capacity.as_ref()
-                    }
-                    inputs::Kind::Sync => None,
-                })
-                .collect::<Vec<_>>();
-            let mut ctors = family.used_by(types.iter(), limits.iter().copied(), true);
+            let mut types = Vec::new();
+            let mut limits = Vec::new();
+            for (service, guards) in &routes {
+                if let inputs::Target::Named(path) = &service.route.target {
+                    types.push(syn::Type::Path(path.clone()));
+                    types.extend(guards.iter().cloned().map(syn::Type::Path));
+                }
+                if let inputs::Kind::Async {
+                    capacity: Some(cap),
+                    ..
+                }
+                | inputs::Kind::Stream {
+                    capacity: Some(cap),
+                } = &service.route.kind
+                {
+                    limits.push(cap);
+                }
+            }
+            let mut ctors = family.used_by(&types, limits, true);
             family = family.used_by(types.iter(), iter::empty(), false);
             for params in [&mut family, &mut ctors] {
                 params.parameters.push(syn::parse_quote!(#inferred));
-                params.arguments.push(syn::parse_quote!(#inferred));
             }
             if matches!(driver, Driver::Present) {
                 original.include([syn::parse_quote!('d)]);
@@ -399,7 +407,6 @@ impl Spec {
         if matches!(scope, StateScope::Value) || setup.is_some() {
             let inferred = family.ident("__State");
             family.parameters.push(syn::parse_quote!(#inferred));
-            family.arguments.push(syn::parse_quote!(#inferred));
             let ty = syn::parse_quote!(#inferred);
             state = match setup {
                 Some((source, generics)) => State::Setup {
@@ -430,7 +437,7 @@ impl Spec {
                 "an application route count must fit in u32",
             ));
         }
-        let plan = route::Plan::new(&specs)?;
+        let plan = route::Plan::new(&specs, mounts)?;
 
         Ok(Self {
             vis,
@@ -442,34 +449,5 @@ impl Spec {
             route_bounds: Vec::new(),
             route_plan: plan,
         })
-    }
-
-    fn flatten(
-        prefix: &str,
-        guards: &[syn::TypePath],
-        entries: Vec<inputs::Entry>,
-        out: &mut Vec<(inputs::Service, Vec<syn::TypePath>)>,
-    ) {
-        for entry in entries {
-            match entry {
-                inputs::Entry::Service(service) => {
-                    let mut service = *service;
-                    for path in iter::once(&mut service.paths.0).chain(&mut service.paths.1) {
-                        *path = syn::LitStr::new(&format!("{prefix}{}", path.value()), path.span());
-                    }
-                    out.push((service, guards.to_vec()));
-                }
-                inputs::Entry::Scope {
-                    prefix: path,
-                    guards: added,
-                    children,
-                } => {
-                    let path = format!("{prefix}{}", path.value());
-                    let mut guards = guards.to_vec();
-                    guards.extend(added);
-                    Self::flatten(&path, &guards, children, out);
-                }
-            }
-        }
     }
 }

@@ -12,7 +12,7 @@ use o3::{
     },
 };
 use sark_http::{
-    field::metadata::section::{rules, storage},
+    field::metadata::section::{rules, storage::Writer},
     payload::compress::dynamic::{hash, mode, plan},
 };
 
@@ -354,7 +354,7 @@ impl Config {
         let table = table::Table::try_new(streams.ready, streams.table)?;
         let blocked = blocked::Blocked::try_new(qpack.blocked)?;
         let field_pool =
-            storage::try_layout::<P::Block>(qpack.field_pool, qpack.max_field_section_bytes)
+            Writer::<P::Block>::try_layout(qpack.field_pool, qpack.max_field_section_bytes)
                 .map_err(|(capacity, error)| options::Error::Pool {
                     slots: qpack.field_pool.slots() as usize,
                     capacity,

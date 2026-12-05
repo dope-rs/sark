@@ -6,15 +6,15 @@ use o3::{
 use sark_h2::{ServerRole, conn::machine};
 use sark_http::field::metadata::section::rules;
 
-mod bank;
 pub mod call;
 pub mod config;
 pub mod input;
 pub mod output;
 pub mod runtime;
+mod sealed;
 
-pub use bank::Bank;
-pub(in crate::server) use bank::lease::Lease;
+pub(in crate::server) use sealed::Lease;
+pub use sealed::bank::Bank;
 
 type Marked = set::State<config::Call, usize, 3>;
 

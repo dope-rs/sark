@@ -3,7 +3,10 @@ mod seal;
 pub(crate) use seal::Seal;
 use std::num::NonZero;
 
-use crate::{field, payload::response::headers::Application};
+use crate::{
+    field,
+    payload::response::{dispatch, headers::Application},
+};
 
 /// An admitted three-digit HTTP response status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,6 +34,10 @@ pub trait Source: Seal {
 
 pub trait Constant {
     const CODE: Code;
+}
+
+impl<S: dispatch::Success> Constant for S {
+    const CODE: Code = S::STATUS;
 }
 
 impl<S: Constant> Source for S {

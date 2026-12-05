@@ -96,7 +96,7 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
 impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w> Backend<'app, 'd>
     for Handle<'app, 'w, 'd, B, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     type Cause = F::Detail<'app>;
     type Mailbox = convert::Infallible;
@@ -147,7 +147,7 @@ where
         let protocol = &self.port.protocol;
         let Some(claim) = net::Claim::try_acquire(&protocol.transport, driver, (), &protocol.io)?
         else {
-            if protocol.transport.pool.directory.len() == 0
+            if protocol.transport.pool.len() == 0
                 && let Some(cause) = self.port.exhausted.get()
             {
                 return Err(Error::Connect(cause.into()));

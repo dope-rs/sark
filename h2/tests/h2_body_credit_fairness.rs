@@ -25,7 +25,7 @@ use sark_h2::{
 };
 
 use crate::common::body::{
-    Configure, LIMITS, Peer,
+    self, LIMITS, Peer,
     fairness::{BURST, Fairness, Trace},
 };
 
@@ -66,8 +66,7 @@ fn yields_and_retains_owner() {
                     probe.set(Some((socket, peer, id)));
                 },
             };
-            let plan = LIMITS
-                .try_plan(bind)
+            let plan = body::try_plan(LIMITS, bind)
                 .expect("H2 server plan")
                 .with_bound(listener);
             let layout = Needs::from_tree(&plan)

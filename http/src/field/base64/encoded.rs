@@ -31,29 +31,18 @@ impl<'a> Encoded<'a> {
             Tail::Three => (shape.groups() * 4 + 2, 0x03, 1),
         };
         let blocks = checked / LANES;
-        self.0
-            .as_chunks::<LANES>()
-            .0
-            .iter()
-            .take(blocks)
-            .enumerate()
-            .try_for_each(|(block, bytes)| Self::check_chunk(bytes, block * LANES))?;
-        let index = blocks * LANES;
-        self.0
-            .iter()
-            .copied()
-            .enumerate()
-            .skip(index)
-            .take(checked - index + padding)
-            .try_for_each(|(index, byte)| {
-                if index < checked {
-                    return Self::check(byte, index);
-                }
-                if base64::value(byte, index)? & mask != 0 {
-                    return Err(Error::Padding { index, byte });
-                }
-                Ok(())
-            })?;
+        let (chunks, _) = self.0.as_chunks::<LANES>();
+        for (block, bytes) in chunks.iter().take(blocks).enumerate() {
+            Self::check_chunk(bytes, block * LANES)?;
+        }
+        let start = blocks * LANES;
+        let tail = self.0.iter().copied().enumerate().skip(start);
+        for (index, byte) in tail.take(checked - start + padding) {
+            let value = base64::value(byte, index)?;
+            if index == checked && value & mask != 0 {
+                return Err(Error::Padding { index, byte });
+            }
+        }
         Ok(shape)
     }
 
@@ -69,20 +58,9 @@ impl<'a> Encoded<'a> {
         if valid {
             return Ok(());
         }
-        bytes
-            .iter()
-            .copied()
-            .enumerate()
-            .try_for_each(|(offset, byte)| Self::check(byte, index + offset))
-    }
-
-    fn check(byte: u8, index: usize) -> Result<(), Error> {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => Ok(()),
-            invalid => Err(Error::Byte {
-                index,
-                byte: invalid,
-            }),
+        for (offset, &byte) in bytes.iter().enumerate() {
+            base64::value(byte, index + offset)?;
         }
+        Ok(())
     }
 }

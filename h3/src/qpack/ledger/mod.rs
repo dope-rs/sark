@@ -3,15 +3,49 @@ use o3::{
     depot::{capacity, map, map::compact},
 };
 
-mod frontier;
 mod raw;
 mod store;
 
-pub(in crate::qpack) use frontier::Advance;
-use store::{Counts, Store, layout::Node};
+use core::num::NonZero;
+use store::{Counts, Store};
 pub(crate) use store::{Occupied, Plan};
 
 use crate::qpack::{self, stream};
+
+/// One received-count advance, monotone because it is built only from its own
+/// exact increment step.
+#[derive(Clone, Copy)]
+pub(in crate::qpack) struct Advance {
+    previous: u64,
+    received: u64,
+}
+
+impl Advance {
+    /// Builds the advance one exact increment step proves. The single
+    /// `checked_add` bounds the step and establishes that the new count follows
+    /// the previous one, so no later stage re-checks that order.
+    pub(in crate::qpack) const fn from_step(previous: u64, step: u64) -> Option<Self> {
+        match previous.checked_add(step) {
+            Some(received) => Some(Self { previous, received }),
+            None => None,
+        }
+    }
+
+    /// The exact received count this advance establishes.
+    pub(in crate::qpack) const fn received(self) -> u64 {
+        self.received
+    }
+
+    /// Advances to at least `floor`, keeping the frontier when it already
+    /// reached it. The result is bounded by the larger of the two counts, so no
+    /// step here can overflow or fall below the frontier.
+    pub(in crate::qpack) const fn at_least(previous: u64, floor: u64) -> Self {
+        Self {
+            previous,
+            received: if floor > previous { floor } else { previous },
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
@@ -43,16 +77,16 @@ impl From<alloc::Overflow> for Error {
 /// Move-only proof that one section and its stream queue can be committed to
 /// this ledger generation without another capacity check or index lookup.
 pub(super) struct Admission<'a> {
-    slot: compact::Entry<store::Table<'a, store::Free>>,
+    slot: compact::Entry<store::raw::Table<'a, store::Free>>,
     received: u64,
-    selection: Selection,
+    mode: Mode,
+    range: Option<Range>,
 }
 
 pub(super) struct Tracked<'a> {
-    slot: compact::Entry<store::Table<'a, store::Free>>,
+    slot: compact::Entry<store::raw::Table<'a, store::Free>>,
     counts: Counts,
-    blocking: u32,
-    active: Option<u32>,
+    mode: Mode,
     received: u64,
 }
 
@@ -69,12 +103,10 @@ struct Range {
 }
 
 #[derive(Clone, Copy)]
-enum Selection {
-    Received,
-    ReceivedRange(Range),
-    Blocking,
-    BlockingRange(Range),
-    Blocked(Range),
+enum Mode {
+    Full,
+    Existing(NonZero<u32>),
+    Available(u32),
 }
 
 impl Range {
@@ -98,18 +130,15 @@ impl<'a> Admission<'a> {
     pub(super) fn select(
         &mut self,
         end: u64,
-        candidates: impl Iterator<Item = usize>,
+        entries: impl Iterator<Item = usize>,
     ) -> Option<qpack::Reference> {
         let mut best = None;
-        for relative in candidates {
-            let Some(required) = end.checked_sub(relative as u64)
-                .and_then(core::num::NonZero::new) else {
+        for relative in entries {
+            let Some(required) = end.checked_sub(relative as u64).and_then(NonZero::new) else {
                 continue;
             };
             let index = qpack::Reference::from_count(required);
-            if matches!(self.selection, Selection::Received | Selection::ReceivedRange(_))
-                && !index.is_received(self.received)
-            {
+            if matches!(self.mode, Mode::Full) && !index.is_received(self.received) {
                 continue;
             }
             best = Some(match best {
@@ -118,58 +147,26 @@ impl<'a> Admission<'a> {
             });
         }
         let index = best?;
-        self.selection = match self.selection {
-            Selection::Received => Selection::ReceivedRange(Range::new(index)),
-            Selection::ReceivedRange(range) => {
-                Selection::ReceivedRange(Range::extend(range, index))
-            }
-            Selection::Blocking => {
-                let range = Range::new(index);
-                if index.is_received(self.received) {
-                    Selection::BlockingRange(range)
-                } else {
-                    Selection::Blocked(range)
-                }
-            }
-            Selection::BlockingRange(range) => {
-                let range = Range::extend(range, index);
-                if index.is_received(self.received) {
-                    Selection::BlockingRange(range)
-                } else {
-                    Selection::Blocked(range)
-                }
-            }
-            Selection::Blocked(range) => Selection::Blocked(Range::extend(range, index)),
-        };
+        self.range = Some(match self.range {
+            None => Range::new(index),
+            Some(range) => Range::extend(range, index),
+        });
         Some(index)
     }
 
     pub(super) fn required(&self) -> u64 {
-        match self.selection {
-            Selection::ReceivedRange(range)
-            | Selection::BlockingRange(range)
-            | Selection::Blocked(range) => range.required.required().get(),
-            Selection::Received | Selection::Blocking => 0,
+        match self.range {
+            Some(range) => range.required.required().get(),
+            None => 0,
         }
     }
 
     pub(super) fn track(self) -> Option<Tracked<'a>> {
-        let (prior, _) = store::Table::state(&self.slot);
-        let (range, blocking, active) = match self.selection {
-            Selection::ReceivedRange(range) | Selection::BlockingRange(range) => {
-                (range, prior, None)
-            }
-            Selection::Blocked(range) => {
-                let (blocking, active) = store::Table::blocked(&self.slot);
-                (range, blocking, active)
-            }
-            Selection::Received | Selection::Blocking => return None,
-        };
+        let range = self.range?;
         Some(Tracked {
             slot: self.slot,
             counts: Counts::new(range.required, range.minimum),
-            blocking,
-            active,
+            mode: self.mode,
             received: self.received,
         })
     }
@@ -177,22 +174,25 @@ impl<'a> Admission<'a> {
 
 impl Tracked<'_> {
     /// `false` is reserved for the native response's sole initial section.
-    pub(super) fn apply(self, published: bool) {
-        let Self {
-            slot,
-            counts,
-            blocking,
-            active,
-            received,
-        } = self;
-        store::Table::apply(slot, counts, blocking, received, active, published);
+    pub(super) fn apply(self, visible: bool) {
+        let bucket = match self.mode {
+            Mode::Full => None,
+            _ => raw::Bucket::after(self.received, self.counts.required()),
+        };
+        let step = u32::from(bucket.is_some());
+        let (blocking, active) = match self.mode {
+            Mode::Existing(prior) => (prior.get() + step, None),
+            Mode::Available(total) if step != 0 => (1, Some(total + 1)),
+            Mode::Available(_) | Mode::Full => (0, None),
+        };
+        store::raw::Table::apply(self.slot, self.counts, blocking, bucket, active, visible);
     }
 }
 
 impl Ledger {
     pub(super) fn try_new(plan: Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
-            store: Store::try_new(plan)?,
+            store: store::raw::allocate(plan)?,
         })
     }
 
@@ -200,98 +200,54 @@ impl Ledger {
         let ledger = self;
         use compact::Access as _;
 
-        let slot = store::Table::vacant(ledger, id)?
+        let slot = store::raw::Table::vacant(ledger, id)?
             .entry(map::Hasher::hash(&qpack::StreamHash, &id), &id);
-        let (prior, blocked) = store::Table::state(&slot);
-        let mode = if prior != 0 || u64::from(blocked) < limit {
-            Selection::Blocking
+        let (prior, blocked) = store::raw::Table::state(&slot);
+        let mode = if let Some(count) = NonZero::new(prior) {
+            Mode::Existing(count)
+        } else if u64::from(blocked) < limit {
+            Mode::Available(blocked)
         } else {
-            Selection::Received
+            Mode::Full
         };
         Some(Admission {
             slot,
             received,
-            selection: mode,
+            mode,
+            range: None,
         })
     }
 
     pub(super) fn floor(&self) -> Option<u64> {
-        self.store.floor()
-    }
-
-    fn find(&mut self, id: u64) -> Option<compact::Found<store::Table<'_, ()>>> {
-        use compact::Access as _;
-
-        store::Table {
-            ledger: self,
-            input: (),
-        }
-        .find(map::Hasher::hash(&qpack::StreamHash, &id), &id)
+        store::raw::minimum(&self.store)
     }
 
     pub(super) fn initial(&mut self, id: u64) -> Option<Occupied<'_>> {
-        let mut occupied = self.find(id)?;
-        let section = store::Table::head(&mut occupied).section;
-        // Found returns the same exclusive ledger without mutating its live head.
-        let table = occupied.into_owner();
-        Some(Occupied {
-            owner: &mut table.ledger.store,
-            section,
-        })
+        store::raw::Table::lookup(self, id).map(store::raw::Table::initial)
     }
 
-    /// Discards the consumed native head's sole unpublished section;
-    /// static sections and prior peer cancellation have no remaining row.
-    pub(super) fn discard_initial(&mut self, id: u64) {
-        if let Some(mut occupied) = self.find(id) {
-            store::Table::release_head(&mut occupied);
-            occupied.remove();
-        }
-    }
-
-    /// Releases the oldest section on `stream_id` and returns the exact insert
-    /// count proven received by that acknowledgment.
     pub(super) fn acknowledge(&mut self, id: u64, received: u64) -> Result<u64, stream::Error> {
-        let mut occupied = self
-            .find(id)
+        let found = store::raw::Table::lookup(self, id)
             .ok_or(stream::Error::UnknownSection { stream_id: id })?;
-        if store::Table::head(&mut occupied).row().node(Node::Next) == store::UNPUBLISHED {
-            return Err(stream::Error::UnknownSection { stream_id: id });
-        }
-        let (required, has_next) = store::Table::release_head(&mut occupied);
-        let advance = frontier::Advance::at_least(received, required);
-        if has_next {
-            store::Table::advance(&mut occupied, advance);
-        } else {
-            occupied.remove().advance(advance);
-        }
-        Ok(required)
+        store::raw::Table::acknowledge(found, id, received)
     }
 
     pub(super) fn cancel(&mut self, id: u64) {
-        let Some(mut occupied) = self.find(id) else {
-            return;
-        };
-        loop {
-            let (_, has_next) = store::Table::release_head(&mut occupied);
-            if !has_next {
-                occupied.remove();
-                return;
-            }
+        if let Some(found) = store::raw::Table::lookup(self, id) {
+            store::raw::Table::cancel(found);
         }
     }
 
     /// Advances the frontier by one step the decoder already proved monotone.
     pub(super) fn advance(&mut self, advance: Advance) {
-        frontier::Frontier::new(&mut self.store).advance(advance);
+        raw::Frontier::advance(&mut self.store, advance);
     }
 }
 
 const _: () = {
     assert!(core::mem::size_of::<Admission<'static>>() == 64);
-    assert!(core::mem::size_of::<Tracked<'static>>() == 72);
-    assert!(core::mem::size_of::<Option<Tracked<'static>>>() == 72);
-    assert!(core::mem::size_of::<Selection>() <= 3 * core::mem::size_of::<u64>());
+    assert!(core::mem::size_of::<Tracked<'static>>() == 64);
+    assert!(core::mem::size_of::<Option<Tracked<'static>>>() == 64);
     assert!(
         core::mem::size_of::<Option<Admission<'static>>>()
             == core::mem::size_of::<Admission<'static>>()

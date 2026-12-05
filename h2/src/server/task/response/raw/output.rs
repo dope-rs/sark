@@ -356,7 +356,7 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const LIVE: bool>
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
         'd: 'row,
-        Reply: dispatch::Response<'d, 'd, Route, Infallible, Stream = dispatch::Never>,
+        Reply: dispatch::Emit<'d, 'd, Route, Infallible, Stream = dispatch::Never>,
     {
         if !carrier.streams().headers().is_ready() {
             return ControlTurn::blocked(DataBlock::Egress).apply(unsafe { row.assume_init() });
@@ -379,9 +379,9 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const LIVE: bool>
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
         F: rules::Policy,
-        Reply: dispatch::Response<'d, 'd, Route, Infallible, Stream = dispatch::Never>,
+        Reply: dispatch::Emit<'d, 'd, Route, Infallible, Stream = dispatch::Never>,
     {
-        use dispatch::Response;
+        use dispatch::Emit;
         use response::encode::raw::Encoder;
         let key = row.key();
         let call = identify(turn.owner, key);
@@ -394,7 +394,7 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const LIVE: bool>
                 (),
             )
         };
-        let (prepared, _) = match <Reply as Response<'d, 'd, Route, Infallible>>::consume(
+        let (prepared, _) = match <Reply as Emit<'d, 'd, Route, Infallible>>::consume(
             value, encoder,
         ) {
             Ok(Ok(parts)) => parts,

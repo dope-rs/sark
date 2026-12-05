@@ -5,10 +5,10 @@ use sark_http::{
 
 use crate::manifold::{
     Phase,
-    server::{deadline::state::State, failure::Build},
+    server::{deadline::State, failure::Build},
 };
 pub(super) mod egress;
-pub(in crate::manifold) mod finish;
+pub(in crate::manifold) mod retire;
 use std::pin;
 
 use dope::core::driver::schedule::clock;
@@ -21,7 +21,7 @@ use dope_quic::{
     stream::{self, release, send::admit::Cause},
     wire::stream::Id,
 };
-use finish::Retire;
+use retire::Retire;
 use flow::report::Report;
 use io::ingress::schedule;
 use o3::{buffer::hold::evidence, depot::arena::hash::errors::Create};
@@ -110,9 +110,9 @@ impl<
         })
     }
 
-    pub(super) fn deadline(&mut self) -> Option<clock::Deadline<'d>> {
+    pub(super) fn deadline(&self) -> Option<clock::Deadline<'d>> {
         let drain = rotation::State::deadline(&self.rotation);
-        let entry = E::deadline(&self.deadline);
+        let entry = self.deadline.deadline();
         match (drain, entry) {
             (Some(drain), Some(entry)) => Some(drain.min(entry)),
             (Some(drain), None) => Some(drain),
@@ -154,7 +154,7 @@ impl<
     where
         R: stream::Retain<'d>,
     {
-        let due = match E::poll_due(&mut self.deadline, now) {
+        let due = match self.deadline.poll_due(now) {
             Poll::Idle => return Ok(Drive::Idle),
             Poll::Renewed => return Ok(Drive::Progress),
             Poll::Expired(due) => due,
@@ -206,9 +206,9 @@ impl<
         id: requests::Id,
         now: clock::Moment<'d>,
     ) -> Result<(), Retire> {
-        finish::retained(&mut self.deadline, id, now)?;
+        retire::retained(&mut self.deadline, id, now)?;
         if !self.requests.entries.contains(id) {
-            finish::retire_slot(&mut self.h3, quic, id, false)?;
+            retire::slot(&mut self.h3, quic, id, false)?;
         }
         Ok(())
     }

@@ -4,12 +4,9 @@ use core::num::NonZero;
 
 use o3::base::num::bounded;
 use sark_core::manifold::stream::{Boundary, Section};
-use sark_http::payload::response::Method;
-
-pub(crate) use sark_http::field::metadata::block::Content;
+use sark_http::{field::metadata::block::Content, payload::response::Method};
 
 mod key;
-pub(crate) mod raw;
 
 pub use key::Key;
 
@@ -18,7 +15,10 @@ pub use key::Key;
 pub struct Id(NonZero<u32>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Nonzero(Id);
+pub(crate) struct Nonzero(NonZero<u32>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Report(NonZero<i32>);
 
 impl Id {
     pub const CONNECTION: Self = Self::encode(0);
@@ -56,10 +56,9 @@ impl Id {
     }
 
     pub(crate) const fn nonzero(self) -> Option<Nonzero> {
-        if self.is_zero() {
-            None
-        } else {
-            Some(Nonzero(self))
+        match NonZero::new(self.into_u32()) {
+            Some(id) => Some(Nonzero(id)),
+            None => None,
         }
     }
 
@@ -73,11 +72,29 @@ impl Id {
 }
 
 impl Nonzero {
-    pub(crate) const FIRST_CLIENT: Self = Self(Id::FIRST_CLIENT);
-    pub(crate) const FIRST_SERVER: Self = Self(Id::FIRST_SERVER);
+    pub(crate) const FIRST_CLIENT: Self = Self(NonZero::<u32>::MIN);
+    pub(crate) const FIRST_SERVER: Self = Self(NonZero::<u32>::MIN.saturating_add(1));
 
     pub(crate) const fn get(self) -> Id {
-        self.0
+        Id::encode(self.0.get())
+    }
+}
+
+impl Report {
+    pub(crate) fn new(id: Nonzero) -> Self {
+        Self(id.0.cast_signed())
+    }
+
+    pub(crate) fn stream(self) -> Nonzero {
+        Nonzero(self.0.unsigned_abs())
+    }
+
+    pub(crate) fn is_pending(self) -> bool {
+        self.0.is_positive()
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.0 = self.0.unsigned_abs().cast_signed().wrapping_neg();
     }
 }
 
@@ -128,6 +145,10 @@ impl Sending {
     pub(crate) fn new(state: State, boundary: Boundary) -> Result<Self, Error> {
         state.send(Event::Headers { boundary })?;
         Ok(Self(boundary))
+    }
+
+    pub(crate) const fn boundary(&self) -> Boundary {
+        self.0
     }
 
     /// The retained response owns the next local send until this commit.
@@ -324,6 +345,7 @@ impl Next<'_> {
     }
 
     pub(crate) fn commit(self) {
-        self.generator.next = Id::new(self.id.get().into_u32() + 2).map(Nonzero);
+        let next = self.id.0.saturating_add(2);
+        self.generator.next = (next.get() <= Id::MAX).then_some(Nonzero(next));
     }
 }

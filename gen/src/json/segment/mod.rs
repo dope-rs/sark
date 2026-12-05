@@ -1,50 +1,56 @@
+use proc_macro2::TokenStream;
+use syn::visit_mut::VisitMut;
+
 use crate::{
-    json::{field, plan, scalar},
-    macros::tokens,
+    json::{field, plan},
     runtime::paths::Paths,
     types,
 };
 
+mod compound;
 pub(super) mod task;
+mod value;
 
 pub(super) fn decode(
     paths: &Paths,
     name: &syn::Ident,
-    vis: &syn::Visibility,
     fields: &[plan::JsonField],
-    order: proc_macro2::TokenStream,
-    schema: Vec<proc_macro2::TokenStream>,
+    order: TokenStream,
+    schema: Vec<TokenStream>,
     marker: &syn::Ident,
-) -> syn::Result<proc_macro2::TokenStream> {
-    let owned = emit(paths, name, vis, fields, &order, &schema, None)?;
-    let request = emit(paths, name, vis, fields, &order, &schema, Some(marker))?;
-    Ok(quote::quote!(#owned #request))
+    imports: &mut types::Imports,
+) -> syn::Result<TokenStream> {
+    let ns_json = &paths.json;
+    let scoped = quote::format_ident!("{}Scoped", name);
+    let contract = quote::quote! {
+        const ORDER: #ns_json::segment::Order = #order;
+
+        fn fields<'d>() -> &'d [#ns_json::segment::Field<'d>] {
+            FIELDS
+        }
+    };
+    let owned = emit(paths, name, fields, &contract, None, imports)?;
+    let request = emit(paths, &scoped, fields, &contract, Some(marker), imports)?;
+    Ok(quote::quote! {
+        use super::{#name, #scoped};
+        const FIELDS: &[#ns_json::segment::Field<'_>] = &[#(#schema,)*];
+        #owned
+        #request
+    })
 }
 
 fn emit(
     paths: &Paths,
-    name: &syn::Ident,
-    vis: &syn::Visibility,
+    value: &syn::Ident,
     fields: &[plan::JsonField],
-    order: &proc_macro2::TokenStream,
-    schema: &[proc_macro2::TokenStream],
+    schema: &TokenStream,
     marker: Option<&syn::Ident>,
-) -> syn::Result<proc_macro2::TokenStream> {
+    imports: &mut types::Imports,
+) -> syn::Result<TokenStream> {
     let ns_json = &paths.json;
     let ns_http = &paths.http;
-    let [v_doc, v_ctx, v_budget] = ["__document", "__context", "__budget"].map(tokens::local);
-    let [v_left, v_prefix, v_state] = ["__remaining", "__prefix", "__state"].map(tokens::local);
-    let [v_proj, v_worker, v_input] = ["__project", "__worker", "__input"].map(tokens::local);
-    let [v_next, v_rel, v_error] = ["__next", "__release", "__error"].map(tokens::local);
-    let [v_owner, v_current, v_phase_ptr, v_input_ptr, v_child] = [
-        "__owner", "__materializer", "__phase_ptr", "__input_ptr", "__child",
-    ].map(tokens::local);
     let request = marker.is_some();
-    let value = if request {
-        quote::format_ident!("{}Scoped", name)
-    } else {
-        name.clone()
-    };
+
     let (imp, target, lives, context) = if request {
         (
             quote::quote!(<'req>),
@@ -61,37 +67,32 @@ fn emit(
         )
     };
     let marker = marker.map(|marker| quote::quote!(#marker: ::core::marker::PhantomData,));
-    if fields.is_empty() {
+    let Some(field) = fields.first() else {
         return Ok(quote::quote! {
             impl #imp #ns_json::segment::Decode<#context> for #target {
                 type State<'d> = #ns_json::segment::Ready<'d, Self>;
 
-                const ORDER: #ns_json::segment::Order = #order;
-
-                fn fields<'d>() -> &'d [#ns_json::segment::Field<'d>] {
-                    const FIELDS: &[#ns_json::segment::Field<'_>] = &[#(#schema,)*];
-                    FIELDS
-                }
+                #schema
 
                 fn start<'d>(
-                    #v_doc: #ns_json::segment::Document<'d>,
-                    #v_ctx: #context,
+                    document: #ns_json::segment::Document<'d>,
+                    _: #context,
                 ) -> Self::State<'d> {
                     #ns_json::segment::Ready::new(
                         Self { #marker },
-                        #v_doc,
+                        document,
                     )
                 }
 
                 fn release(
                     &mut self,
-                    #v_budget: &mut ::core::primitive::usize,
+                    _: &mut ::core::primitive::usize,
                 ) -> ::core::task::Poll<()> {
                     ::core::task::Poll::Ready(())
                 }
             }
         });
-    }
+    };
 
     let state = quote::format_ident!("__{}SegmentedState", value);
     let phase = quote::format_ident!("__{}SegmentedPhase", value);
@@ -102,25 +103,9 @@ fn emit(
     let admitted = fields
         .iter()
         .any(|field| field.mode.nested && !field.mode.seq);
-    let admitted_variant = admitted.then(|| {
+    let rejected = admitted.then(|| {
         quote::quote! {
             Admitted(#ns_json::segment::Document<'d>, #ns_json::segment::Admitted<'d>),
-        }
-    });
-    let released_pattern = if admitted {
-        quote::quote!(#v_state @ (#input::Released | #input::Admitted(..)))
-    } else {
-        quote::quote!(#v_state @ #input::Released)
-    };
-    let admitted_release = admitted.then(|| {
-        quote::quote! {
-            #input::Admitted(#v_doc, #v_input) => {
-                if #v_input.release(#v_budget).is_pending()
-                    || #v_doc.retire(#v_budget).is_pending()
-                {
-                    return ::core::task::Poll::Pending;
-                }
-            }
         }
     });
     let worker = compound.then(|| {
@@ -129,7 +114,7 @@ fn emit(
                 Document(#ns_json::segment::Document<'d>),
                 Project(#ns_json::segment::Project<'d>),
                 Worker(#ns_json::segment::Document<'d>, W),
-                #admitted_variant
+                #rejected
                 Released,
             }
         }
@@ -137,13 +122,11 @@ fn emit(
     let phases = (0..fields.len())
         .map(|index| quote::format_ident!("Field{index}"))
         .collect::<Vec<_>>();
-    let first = phases.first().ok_or_else(|| {
-        syn::Error::new_spanned(name, "segmented state requires one materialized field")
-    })?;
-    let start = if fields[0].mode.nested || fields[0].mode.seq {
-        quote::quote!(#phase::#first { input: #input::Document(#v_doc), prefix: () })
+    let first = quote::format_ident!("Field0");
+    let start = if field.mode.nested || field.mode.seq {
+        quote::quote!(#phase::#first(#input::Document(document)))
     } else {
-        quote::quote!(#phase::#first { input: #v_doc, prefix: () })
+        quote::quote!(#phase::#first(document))
     };
     let stored = fields
         .iter()
@@ -155,291 +138,94 @@ fn emit(
             } else {
                 field.ty.clone()
             };
-            field::proof_type(paths, &ty, field.mode)
+            let mut ty = field::proof_type(paths, &ty, field.mode)?;
+            imports.visit_type_mut(&mut ty);
+            Ok(ty)
         })
         .collect::<syn::Result<Vec<_>>>()?;
-    let scope = if compound
-        || stored.iter().any(|ty| {
-            types::Lifetimes::new(ty)
-                .named()
-                .iter()
-                .any(|lifetime| lifetime.ident == "req")
-        }) {
+    let scope = if compound {
         lives.clone()
     } else {
         quote::quote!(<'d>)
     };
-    let slots = fields.iter().map(|field| &field.bind).collect::<Vec<_>>();
-    let finals = fields.iter().map(|field| {
-        let ident = &field.ident;
-        let slot = &field.bind;
-        quote::quote!(#ident: #slot)
-    });
-
-    let mut variants = Vec::with_capacity(fields.len());
-    let mut steps = Vec::with_capacity(fields.len());
-    let mut releases = Vec::with_capacity(fields.len());
-    let mut prefix_releases = Vec::new();
-    let mut field_releases = Vec::new();
-    for (index, field) in fields.iter().enumerate() {
-        let current = &phases[index];
+    let slots = fields.iter().map(|f| &f.bind).collect::<Vec<_>>();
+    let names = fields.iter().map(|f| &f.ident);
+    let indices = (0..fields.len()).collect::<Vec<_>>();
+    let count = fields.len();
+    let mut variants = Vec::with_capacity(count);
+    let mut steps = Vec::with_capacity(count);
+    let mut releases = Vec::with_capacity(count);
+    let mut partial = Vec::new();
+    let mut complete = Vec::new();
+    let quota = if compound {
+        quote::quote!(budget)
+    } else {
+        quote::quote!(_)
+    };
+    let mut tail = phases.iter().zip(fields).skip(1);
+    for (index, ((field, ty), current)) in fields.iter().zip(&stored).zip(&phases).enumerate() {
         let stage = quote::quote!(#phase::#current);
-        let prefix = &stored[..index];
-        let kept = &slots[..index];
-        let values = &slots[..=index];
-        let next = match phases.get(index + 1) {
-            Some(next) if fields[index + 1].mode.nested || fields[index + 1].mode.seq => {
-                quote::quote!(#phase::#next { input: #input::Document(#v_doc), prefix: (#(#values,)*) })
+        let next = match tail.next() {
+            Some((next, field)) if field.mode.nested || field.mode.seq => {
+                quote::quote!(#phase::#next(#input::Document(document)))
             }
-            Some(next) => {
-                quote::quote!(#phase::#next { input: #v_doc, prefix: (#(#values,)*) })
-            }
-            None => {
-                quote::quote!(#phase::Done { input: #v_doc.release(), prefix: (#(#values,)*) })
-            }
+            Some((next, _)) => quote::quote!(#phase::#next(document)),
+            None => quote::quote!(#phase::Done(document.release())),
         };
-        let next = quote::quote!({
-            let (#(#kept,)*) = #v_prefix;
-            #next
-        });
         let slot = &field.bind;
-        let job = if field.mode.seq {
-            let elem = types::View::new(&field.ty).vector().ok_or_else(|| {
-                syn::Error::new_spanned(&field.ty, "#[field(seq)] requires a Vec<T> field")
-            })?;
-            Some(if field.mode.nested {
-                let ty = if request {
-                    quote::quote!(<#elem as #ns_json::segment::IntoRequest>::Request<'req>)
-                } else {
-                    quote::quote!(#elem)
-                };
-                (
-                    quote::quote!(#ns_json::segment::Nested<'d, #ty, #context>),
-                    quote::quote!(#ns_json::segment::Nested::admitted(#v_input, #v_current.__context)),
-                )
-            } else {
-                match scalar::Classified::of(elem)?.scalar {
-                    scalar::Scalar::Shared => {
-                        let proof = field::proof_name(field.mode);
-                        (
-                            quote::quote!(#ns_json::segment::frames::Frames<'d, #context, #ns_json::#proof<#ns_json::o3::buffer::storage::Shared>>),
-                            quote::quote!(#ns_json::segment::frames::Frames::admitted(#v_input, #v_current.__context)),
-                        )
-                    }
-                    scalar::Scalar::U64
-                    | scalar::Scalar::I64
-                    | scalar::Scalar::F64
-                    | scalar::Scalar::Bool
-                    | scalar::Scalar::String
-                    | scalar::Scalar::Borrowed
-                    | scalar::Scalar::Bytes
-                    | scalar::Scalar::Token => {
-                        return Err(syn::Error::new_spanned(
-                            elem,
-                            "unsupported JSON sequence field type",
-                        ));
-                    }
-                }
-            })
-        } else if field.mode.nested {
-            let ty = &field.ty;
-            let ty = if request {
-                quote::quote!(<#ty as #ns_json::segment::IntoRequest>::Request<'req>)
-            } else {
-                quote::quote!(#ty)
-            };
-            Some((
-                quote::quote!(::std::boxed::Box<#ns_json::segment::Decoder<'d, #ty, #context>>),
-                quote::quote!(#ns_json::segment::Decoder::try_admitted(&mut #v_input, #v_current.__context)),
-            ))
-        } else {
-            None
-        };
-        if let Some((job_ty, job_new)) = job {
-            variants.push(
-                quote::quote!(#current { input: #input<'d, #job_ty>, prefix: (#(#prefix,)*) }),
-            );
-            let name = &field.name;
-            let mutable = (!field.mode.seq).then(|| quote::quote!(mut));
-            let worker_release = if field.mode.seq {
-                quote::quote!(#ns_json::segment::Materialize::release(#v_worker, #v_budget))
-            } else {
-                quote::quote!(#v_worker.release(#v_budget))
-            };
-            let complete = quote::quote! {
-                let #v_doc = unsafe { ::core::ptr::read(#v_doc) };
-                let #v_prefix = unsafe { ::core::ptr::read(#v_prefix) };
-                unsafe { ::core::ptr::write(#v_phase_ptr, #next); }
-            };
-            let poll = if field.mode.seq {
-                quote::quote! {
-                    let #v_child = unsafe {
-                        #ns_http::o3::mem::slot::raw::Vacant::new(&mut *
-                            ::core::ptr::from_mut(#v_worker).cast::<::core::mem::MaybeUninit<#job_ty>>()
-                        ).assume_init()
-                    };
-                    match #ns_json::segment::Materialize::step(#v_child, #v_left) {
-                        #ns_json::segment::Outcome::Ready(#slot) => { #complete }
-                        #ns_json::segment::Outcome::Pending(#v_child) => {
-                            ::core::mem::drop(#v_child.into_uninit());
-                        }
-                        #ns_json::segment::Outcome::Failed(#v_error) => {
-                            let #v_doc = unsafe { ::core::ptr::read(#v_doc) };
-                            unsafe { ::core::ptr::write(#v_input_ptr, #input::Document(#v_doc)); }
-                            #v_current.__error = ::core::option::Option::Some(::core::result::Result::Err(#v_error));
-                        }
-                    }
-                }
-            } else {
-                quote::quote! {
-                    match #v_worker.poll(#v_left, ::core::ops::ControlFlow::Break(())) {
-                        ::core::task::Poll::Ready(::core::result::Result::Ok(
-                            ::core::ops::ControlFlow::Break(((), #slot)),
-                        )) => {
-                            let #v_worker = unsafe { ::core::ptr::read(#v_worker) };
-                            #complete
-                            ::core::mem::drop(#v_worker);
-                        }
-                        ::core::task::Poll::Pending => {}
-                        ::core::task::Poll::Ready(::core::result::Result::Ok(
-                            ::core::ops::ControlFlow::Continue(#v_error),
-                        )) => match #v_error {},
-                        ::core::task::Poll::Ready(::core::result::Result::Err(#v_error)) => {
-                            #v_current.__error = ::core::option::Option::Some(::core::result::Result::Err(#v_error));
-                        }
-                    }
-                }
-            };
-            let job_new = if field.mode.seq {
-                job_new
-            } else {
-                quote::quote! {
-                    match #job_new {
-                        ::core::result::Result::Ok(#v_worker) => #v_worker,
-                        ::core::result::Result::Err(#v_error) => {
-                            unsafe { ::core::ptr::write(#v_input_ptr, #input::Admitted(#v_doc, #v_input)); }
-                            #v_current.__error = ::core::option::Option::Some(::core::result::Result::Err(#v_error.into()));
-                            return #ns_json::segment::Outcome::Pending(#v_owner);
-                        }
-                    }
-                }
-            };
-            steps.push(quote::quote! {
-                #stage { prefix: #v_prefix, input: #v_state } => {
-                    let #v_input_ptr = ::core::ptr::from_mut(&mut *#v_state);
-                    loop {
-                        match #v_state {
-                            #input::Worker(#v_doc, #v_worker) => {
-                                #poll
-                                return #ns_json::segment::Outcome::Pending(#v_owner);
-                            }
-                            #input::Document(#v_doc) => {
-                                match #v_doc.project_at(#index) {
-                                    ::core::result::Result::Ok(::core::option::Option::Some(#v_proj)) => {
-                                        *#v_state = #input::Project(#v_proj);
-                                    }
-                                    ::core::result::Result::Ok(::core::option::Option::None) => {
-                                        #v_current.__error = ::core::option::Option::Some(::core::result::Result::Err(
-                                            #ns_json::parsing::Error::Missing(#name),
-                                        ));
-                                        return #ns_json::segment::Outcome::Pending(#v_owner);
-                                    }
-                                    ::core::result::Result::Err(#v_error) => {
-                                        #v_current.__error = ::core::option::Option::Some(::core::result::Result::Err(#v_error.into()));
-                                        return #ns_json::segment::Outcome::Pending(#v_owner);
-                                    }
-                                }
-                            }
-                            #input::Project(#v_proj) => {
-                                let #v_child = unsafe {
-                                    #ns_http::o3::mem::slot::raw::Vacant::new(&mut *
-                                        ::core::ptr::from_mut(#v_proj).cast::<::core::mem::MaybeUninit<#ns_json::segment::Project<'d>>>()
-                                    ).assume_init()
-                                };
-                                match #ns_json::segment::Materialize::step(#v_child, #v_left) {
-                                    #ns_json::segment::Outcome::Ready((#v_doc, #mutable #v_input)) => {
-                                        let #v_worker = #job_new;
-                                        unsafe { ::core::ptr::write(#v_input_ptr, #input::Worker(#v_doc, #v_worker)); }
-                                    }
-                                    #ns_json::segment::Outcome::Pending(#v_child) => {
-                                        ::core::mem::drop(#v_child.into_uninit());
-                                    }
-                                    #ns_json::segment::Outcome::Failed(#v_error) => {
-                                        unsafe { ::core::ptr::write(#v_input_ptr, #input::Released); }
-                                        #v_current.__error = ::core::option::Option::Some(::core::result::Result::Err(#v_error));
-                                    }
-                                }
-                                return #ns_json::segment::Outcome::Pending(#v_owner);
-                            }
-                            #released_pattern => return #ns_json::segment::Outcome::Pending(#v_owner),
-                        }
-                    }
-                }
-            });
-            releases.push(quote::quote! {
-                #stage { input: #v_state, prefix: #v_prefix } => {
-                    match #v_state {
-                        #input::Document(#v_doc) => {
-                            if #v_doc.retire(#v_budget).is_pending() {
-                                return ::core::task::Poll::Pending;
-                            }
-                        }
-                        #input::Project(#v_proj) => {
-                            if #ns_json::segment::Materialize::release(#v_proj, #v_budget).is_pending() {
-                                return ::core::task::Poll::Pending;
-                            }
-                        }
-                        #input::Worker(#v_doc, #v_worker) => {
-                            if #worker_release.is_pending() || #v_doc.retire(#v_budget).is_pending() {
-                                return ::core::task::Poll::Pending;
-                            }
-                        }
-                        #admitted_release
-                        #input::Released => {}
-                    }
-                    #(#prefix_releases)*
-                }
-            });
-            let index = syn::Index::from(index);
+        if field.mode.nested || field.mode.seq {
+            let child = compound::field(
+                paths, field, ty, index, &context, &input, &stage, &next, admitted,
+            )?;
+            let job = child.ty;
+            variants.push(quote::quote!(#current(#input<'d,#job>)));
+            steps.push(child.step);
+            releases.push(child.release);
             let ident = &field.ident;
-            let [prefix, member] = release_values(
+            let [prefix, member] = value::release(
                 paths,
                 field,
-                [quote::quote!(#v_prefix.#index), quote::quote!(self.#ident)],
-                request,
+                ty,
+                [
+                    quote::quote!(unsafe { self.#slot.assume_init_mut() }),
+                    quote::quote!(&mut self.#ident),
+                ],
                 &context,
             );
-            prefix_releases.push(prefix);
-            field_releases.push(member);
+            partial.push(quote::quote! { if initialized > #index { #prefix } });
+            complete.push(member);
         } else {
-            variants.push(quote::quote!(#current { input: #ns_json::segment::Document<'d>, prefix: (#(#prefix,)*) }));
-            let value = scalar_value(paths, field, index, request, quote::quote!(#v_current.__context))?;
+            variants.push(quote::quote!(#current(#ns_json::segment::Document<'d>)));
+            let value = value::scalar(
+                paths,
+                field,
+                index,
+                request,
+                quote::quote!(materializer.__context),
+            )?;
             steps.push(quote::quote! {
-                #stage { prefix: #v_prefix, input: #v_doc } => {
-                    let #slot = match (|| -> ::core::result::Result<_, #ns_json::parsing::Error<'d>> {
-                        ::core::result::Result::Ok(#value)
-                    })() {
-                        ::core::result::Result::Ok(#slot) => #slot,
-                        ::core::result::Result::Err(#v_error) => {
-                            #v_current.__error = ::core::option::Option::Some(::core::result::Result::Err(#v_error));
-                            return #ns_json::segment::Outcome::Pending(#v_owner);
+                #stage(document) => {
+                    let #slot = match #value {
+                        ::core::result::Result::Ok(value) => value,
+                        ::core::result::Result::Err(error) => {
+                            materializer.__error = ::core::option::Option::Some(::core::result::Result::Err(error));
+                            return #ns_json::segment::Outcome::Pending(owner);
                         }
                     };
-                    let #v_doc = unsafe { ::core::ptr::read(#v_doc) };
-                    let #v_prefix = unsafe { ::core::ptr::read(#v_prefix) };
-                    unsafe { ::core::ptr::write(#v_phase_ptr, #next); }
-                    let ::core::option::Option::Some(#v_next) = ::core::num::NonZero::new(#v_left.get() - 1) else {
-                        return #ns_json::segment::Outcome::Pending(#v_owner);
+                    materializer.#slot.write(#slot);
+                    let document = unsafe { ::core::ptr::read(document) };
+                    unsafe { ::core::ptr::write(phase_ptr, #next); }
+                    let ::core::option::Option::Some(next) = ::core::num::NonZero::new(remaining.get() - 1) else {
+                        return #ns_json::segment::Outcome::Pending(owner);
                     };
-                    #v_left = #v_next;
+                    remaining = next;
                 }
             });
             releases.push(quote::quote! {
-                #stage { input: #v_doc, prefix: #v_prefix } => {
-                    if #v_doc.retire(#v_budget).is_pending() {
+                #stage(document) => {
+                    if document.retire(budget).is_pending() {
                         return ::core::task::Poll::Pending;
                     }
-                    #(#prefix_releases)*
                 }
             });
         }
@@ -447,235 +233,135 @@ fn emit(
     Ok(quote::quote! {
         enum #phase #scope {
             #(#variants,)*
-            Done { input: #ns_json::segment::Release<'d>, prefix: (#(#stored,)*) },
+            Done(#ns_json::segment::Release<'d>),
             Released,
         }
 
         #worker
 
         #[doc(hidden)]
-        #vis struct #state #lives {
+        pub struct #state #lives {
             __context: #context,
             __stage: #phase #scope,
             __error: ::core::option::Option<::core::result::Result<(), #ns_json::parsing::Error<'d>>>,
+            #(#slots: ::core::mem::MaybeUninit<#stored>,)*
         }
+
+        impl #lives #state #lives {
+            fn initialized(&self) -> ::core::primitive::usize {
+                match &self.__stage {
+                    #(#phase::#phases(_) => #indices,)*
+                    #phase::Done(_) => #count,
+                    #phase::Released => 0,
+                }
+            }
+
+            fn discard(&mut self, initialized: ::core::primitive::usize) {
+                self.__stage = #phase::Released;
+                #(
+                    if initialized == #indices { return; }
+                    // SAFETY: retirement of the active input precedes destruction of its completed prefix.
+                    unsafe { self.#slots.assume_init_drop(); }
+                )*
+            }
+        }
+
+        impl #lives ::core::ops::Drop for #state #lives {
+            fn drop(&mut self) {
+                self.discard(self.initialized());
+            }
+        }
+
 
         // SAFETY: Pending returns this exact owner. Consuming transitions read
         // only the selected fields and replace their parent before it is observed.
-        unsafe impl #lives #ns_json::segment::Materialize<'d, #target> for #state #lives {
+        unsafe impl #lives #ns_json::segment::raw::Materialize<'d, #target> for #state #lives {
             fn step<'out>(
-                mut #v_owner: #ns_http::o3::mem::slot::Occupied<'out, Self>,
-                #v_budget: ::core::num::NonZero<::core::primitive::usize>,
+                mut owner: #ns_http::o3::mem::slot::Occupied<'out, Self>,
+                budget: ::core::num::NonZero<::core::primitive::usize>,
             ) -> #ns_json::segment::Outcome<'d,
                 #ns_http::o3::mem::slot::Occupied<'out, Self>, #target>
             {
-                let #v_current = #v_owner.get_mut();
-                if #v_current.__error.is_some() {
-                    let mut #v_left = #v_budget.get();
-                    if #ns_json::segment::Materialize::release(#v_current, &mut #v_left).is_pending() {
-                        return #ns_json::segment::Outcome::Pending(#v_owner);
+                let materializer = owner.get_mut();
+                if materializer.__error.is_some() {
+                    let mut remaining = budget.get();
+                    if #ns_json::segment::raw::Materialize::release(materializer, &mut remaining).is_pending() {
+                        return #ns_json::segment::Outcome::Pending(owner);
                     }
-                    return match #v_current.__error.take() {
-                        ::core::option::Option::Some(::core::result::Result::Err(#v_error)) =>
-                            #ns_json::segment::Outcome::Failed(#v_error),
-                        #v_error => {
-                            #v_current.__error = #v_error;
-                            #ns_json::segment::Outcome::Pending(#v_owner)
+                    return match materializer.__error.take() {
+                        ::core::option::Option::Some(::core::result::Result::Err(error)) =>
+                            #ns_json::segment::Outcome::Failed(error),
+                        error => {
+                            materializer.__error = error;
+                            #ns_json::segment::Outcome::Pending(owner)
                         }
                     };
                 }
-                let mut #v_left = #v_budget;
+                let mut remaining = budget;
                 loop {
-                    let #v_phase_ptr = ::core::ptr::addr_of_mut!(#v_current.__stage);
-                    match &mut #v_current.__stage {
+                    let phase_ptr = ::core::ptr::addr_of_mut!(materializer.__stage);
+                    match &mut materializer.__stage {
                         #(#steps,)*
-                        #phase::Done { prefix: #v_prefix, input: #v_rel } => {
-                            let mut #v_next = #v_left.get();
-                            if #v_rel.retire(&mut #v_next).is_pending() {
-                                return #ns_json::segment::Outcome::Pending(#v_owner);
+                        #phase::Done(release) => {
+                            let mut next = remaining.get();
+                            if release.retire(&mut next).is_pending() {
+                                return #ns_json::segment::Outcome::Pending(owner);
                             }
-                            // Release finishes before the completed value is exposed.
-                            unsafe { ::core::ptr::drop_in_place(#v_rel); }
-                            let (#(#slots,)*) = unsafe { ::core::ptr::read(#v_prefix) };
-                            unsafe { ::core::ptr::write(#v_phase_ptr, #phase::Released); }
-                            return #ns_json::segment::Outcome::Ready(
-                                #value { #(#finals,)* #marker }
-                            );
+                            materializer.__stage = #phase::Released;
+                            // SAFETY: Done followed the final successful field write. The
+                            // Released phase disarms field destruction before the transfer.
+                            return #ns_json::segment::Outcome::Ready(#value {
+                                #(#names: unsafe { materializer.#slots.assume_init_read() },)* #marker
+                            });
                         }
-                        #phase::Released => return #ns_json::segment::Outcome::Pending(#v_owner),
+                        #phase::Released => return #ns_json::segment::Outcome::Pending(owner),
                     }
                 }
             }
 
             fn release(
                 &mut self,
-                #v_budget: &mut ::core::primitive::usize,
+                budget: &mut ::core::primitive::usize,
             ) -> ::core::task::Poll<()> {
                 self.__error.get_or_insert(::core::result::Result::Ok(()));
                 match &mut self.__stage {
                     #(#releases,)*
-                    #phase::Done { input: #v_rel, prefix: #v_prefix } => {
-                        if #v_rel.retire(#v_budget).is_pending() {
+                    #phase::Done(release) => {
+                        if release.retire(budget).is_pending() {
                             return ::core::task::Poll::Pending;
                         }
-                        #(#prefix_releases)*
                     }
                     #phase::Released => return ::core::task::Poll::Ready(()),
                 }
-                if *#v_budget == 0 {
-                    return ::core::task::Poll::Pending;
-                }
-                *#v_budget -= 1;
-                self.__stage = #phase::Released;
+                let initialized = self.initialized();
+                #(#partial)*
+                if *budget == 0 { return ::core::task::Poll::Pending; }
+                *budget -= 1;
+                self.discard(initialized);
                 ::core::task::Poll::Ready(())
             }
         }
 
         impl #imp #ns_json::segment::Decode<#context> for #target {
             type State<'d> = #state #lives;
+            #schema
 
-            const ORDER: #ns_json::segment::Order = #order;
-
-            fn fields<'d>() -> &'d [#ns_json::segment::Field<'d>] {
-                const FIELDS: &[#ns_json::segment::Field<'_>] = &[#(#schema,)*];
-                FIELDS
-            }
-
-            fn start<'d>(
-                #v_doc: #ns_json::segment::Document<'d>,
-                #v_ctx: #context,
-            ) -> Self::State<'d> {
+            fn start<'d>(document: #ns_json::segment::Document<'d>, context: #context) -> Self::State<'d> {
                 #state {
-                    __context: #v_ctx,
+                    __context: context,
                     __stage: #start,
                     __error: ::core::option::Option::None,
+                    #(#slots: ::core::mem::MaybeUninit::<#stored>::uninit(),)*
                 }
             }
 
             fn release(
                 &mut self,
-                #v_budget: &mut ::core::primitive::usize,
+                #quota: &mut ::core::primitive::usize,
             ) -> ::core::task::Poll<()> {
-                #(#field_releases)*
+                #(#complete)*
                 ::core::task::Poll::Ready(())
             }
         }
     })
-}
-
-fn release_values(
-    paths: &Paths,
-    field: &plan::JsonField,
-    values: [proc_macro2::TokenStream; 2],
-    request: bool,
-    context: &proc_macro2::TokenStream,
-) -> [proc_macro2::TokenStream; 2] {
-    let ns_json = &paths.json;
-    let [v_budget, v_values] = ["__budget", "__values"].map(tokens::local);
-    if field.mode.seq && !field.mode.nested {
-        return values.map(|value| {
-            quote::quote! {
-                {
-                    let #v_values = &mut #value;
-                    while !#v_values.is_empty() {
-                        if *#v_budget == 0 {
-                            return ::core::task::Poll::Pending;
-                        }
-                        *#v_budget -= 1;
-                        #v_values.truncate(#v_values.len() - 1);
-                    }
-                }
-            }
-        });
-    }
-    let release = if field.mode.seq {
-        quote::quote!(#ns_json::segment::release::<_, #context>)
-    } else {
-        let ty = &field.ty;
-        if request {
-            quote::quote!(<<#ty as #ns_json::segment::IntoRequest>::Request<'req> as #ns_json::segment::Decode<#context>>::release)
-        } else {
-            quote::quote!(<#ty as #ns_json::segment::Decode<#context>>::release)
-        }
-    };
-    values.map(|value| {
-        quote::quote! {
-            if #release(&mut #value, #v_budget).is_pending() {
-                return ::core::task::Poll::Pending;
-            }
-        }
-    })
-}
-
-fn scalar_value(
-    paths: &Paths,
-    field: &plan::JsonField,
-    index: usize,
-    request: bool,
-    context: proc_macro2::TokenStream,
-) -> syn::Result<proc_macro2::TokenStream> {
-    let ns_json = &paths.json;
-    let [v_doc, v_value] = ["__document", "__value"].map(tokens::local);
-    let name = &field.name;
-    let class = scalar::Classified::of(&field.ty)?;
-    let decode = match class.scalar {
-        scalar::Scalar::U64 => quote::quote!(#v_value.u64()?),
-        scalar::Scalar::I64 => quote::quote!(#v_value.i64()?),
-        scalar::Scalar::Bool => quote::quote!(#v_value.boolean()?),
-        scalar::Scalar::Shared => {
-            if field.mode.raw {
-                quote::quote!(#v_value.raw()?)
-            } else if field.mode.plain {
-                quote::quote!(#v_value.plain()?)
-            } else {
-                quote::quote!(#v_value.frame()?)
-            }
-        }
-        scalar::Scalar::Token => {
-            if field.mode.plain && !field.mode.raw {
-                quote::quote!(#v_value.inline_plain()?)
-            } else {
-                quote::quote!(#v_value.inline_raw()?)
-            }
-        }
-        scalar::Scalar::F64
-        | scalar::Scalar::String
-        | scalar::Scalar::Borrowed
-        | scalar::Scalar::Bytes => {
-            return Err(syn::Error::new_spanned(
-                &field.ty,
-                "unsupported segmented JSON field type",
-            ));
-        }
-    };
-    let decode =
-        if matches!(class.scalar, scalar::Scalar::Token) && !field.mode.raw && !field.mode.plain {
-            quote::quote!((#decode).into())
-        } else {
-            decode
-        };
-    let decode = if request && matches!(class.scalar, scalar::Scalar::Shared) {
-        quote::quote!((#decode).into_request(#context))
-    } else {
-        decode
-    };
-    let value = if class.optional {
-        quote::quote! {
-            match #v_doc.field(#index)? {
-                ::core::option::Option::Some(#v_value) if !#v_value.is_null() => {
-                    ::core::option::Option::Some(#decode)
-                }
-                ::core::option::Option::Some(_)
-                | ::core::option::Option::None => ::core::option::Option::None,
-            }
-        }
-    } else {
-        quote::quote! {
-            let #v_value = #v_doc.field(#index)?.ok_or(
-                #ns_json::parsing::Error::Missing(#name),
-            )?;
-            #decode
-        }
-    };
-    Ok(quote::quote!({ #value }))
 }

@@ -104,10 +104,6 @@ pub enum Error {
         required: usize,
         error: collections::TryReserveError,
     },
-    PrefixOverflow {
-        len: usize,
-        additional: usize,
-    },
     PrefixWrite {
         expected: usize,
         written: usize,
@@ -208,14 +204,6 @@ pub enum Error {
         expected: usize,
         actual: usize,
     },
-    SectionLength {
-        leading: usize,
-        fields: usize,
-    },
-    SectionPrefix {
-        leading: usize,
-        fields: usize,
-    },
     ReceiveRange {
         start: usize,
         end: usize,
@@ -297,31 +285,6 @@ impl Error {
         }
     }
 
-    const fn segment(error: &segments::Error) -> ErrorCode {
-        match error {
-            segments::Error::SegmentCapacity(_)
-            | segments::Error::ChainCapacity(_)
-            | segments::Error::Retain(_)
-            | segments::Error::Count(_)
-            | segments::Error::Logical(_)
-            | segments::Error::Resident(_) => ErrorCode::ExcessiveLoad,
-            segments::Error::Boundary(_) => ErrorCode::Internal,
-        }
-    }
-
-    const fn overflow(error: &hold::Overflow) -> ErrorCode {
-        let full = match error {
-            hold::Overflow::Logical { left, right }
-            | hold::Overflow::Resident { left, right }
-            | hold::Overflow::Owners { left, right } => left.checked_add(*right).is_none(),
-        };
-        if full {
-            ErrorCode::ExcessiveLoad
-        } else {
-            ErrorCode::Internal
-        }
-    }
-
     /// Returns whether releasing retained work can admit this bounded demand.
     /// Overflow errors retain the failed operands and remain terminal.
     pub(crate) const fn is_pressure(&self) -> bool {
@@ -380,7 +343,6 @@ impl Error {
                 | push::Error::Allocation(_),
             ) => ErrorCode::ExcessiveLoad,
             Self::Push(push::Error::GoAway { .. }) | Self::GoAway(_) => ErrorCode::RequestRejected,
-            Self::Egress(_) => ErrorCode::ExcessiveLoad,
             Self::Parse(frame::ParseError::FrameTooLarge)
             | Self::Parse(frame::ParseError::PayloadInteger(_) | frame::ParseError::BadVarInt)
             | Self::Incomplete { .. }
@@ -399,10 +361,6 @@ impl Error {
                     Self::input_code::<RESPONSE>(ErrorCode::QpackDecompressionFailed)
                 }
             }
-            Self::Feedback(_) => ErrorCode::ExcessiveLoad,
-            Self::FeedbackIncrement { .. } => {
-                Self::input_code::<RESPONSE>(ErrorCode::QpackEncoderStream)
-            }
             Self::Encode(
                 encoder::Error::Allocation(_)
                 | encoder::Error::Huffman(_)
@@ -413,12 +371,16 @@ impl Error {
             ) => ErrorCode::ExcessiveLoad,
             Self::Encode(encoder::Error::ConnectDisabled) => ErrorCode::Message,
             Self::Encode(_) => ErrorCode::Internal,
-            Self::Request(_) | Self::Response(_) => ErrorCode::ExcessiveLoad,
-            Self::Retain(_) => ErrorCode::ExcessiveLoad,
-            Self::Retention(error) => Self::overflow(error),
-            Self::Size(_)
-            | Self::Build(storage::BuildError::Capacity(_) | storage::BuildError::Exhausted(_)) => {
-                ErrorCode::ExcessiveLoad
+            Self::Retention(
+                hold::Overflow::Logical { left, right }
+                | hold::Overflow::Resident { left, right }
+                | hold::Overflow::Owners { left, right },
+            ) => {
+                if left.checked_add(*right).is_none() {
+                    ErrorCode::ExcessiveLoad
+                } else {
+                    ErrorCode::Internal
+                }
             }
             Self::FrameUnexpected(_) | Self::Parse(frame::ParseError::ReservedFrame { .. }) => {
                 Self::input_code::<RESPONSE>(ErrorCode::FrameUnexpected)
@@ -430,13 +392,12 @@ impl Error {
             Self::PushStream { .. } | Self::RequestStream { .. } | Self::CriticalExists { .. } => {
                 Self::input_code::<RESPONSE>(ErrorCode::StreamCreation)
             }
-            Self::Target(_) | Self::Informational(_) => ErrorCode::Internal,
             Self::Identity { .. }
             | Self::VarInt { .. }
             | Self::GoAwayId(_)
             | Self::GoAwayOrder { .. }
             | Self::PushIdOrder { .. } => Self::input_code::<RESPONSE>(ErrorCode::Id),
-            Self::QpackEncoderStream(_) => {
+            Self::FeedbackIncrement { .. } | Self::QpackEncoderStream(_) => {
                 Self::input_code::<RESPONSE>(ErrorCode::QpackEncoderStream)
             }
             Self::QpackDecoderStream(_) => {
@@ -444,6 +405,8 @@ impl Error {
             }
             Self::ReceiveCapacity { .. } => Self::input_code::<RESPONSE>(ErrorCode::ExcessiveLoad),
             Self::Build(storage::BuildError::Build(_) | storage::BuildError::Length(_))
+            | Self::Target(_)
+            | Self::Informational(_)
             | Self::ReceiveRelease { .. }
             | Self::ReceiveCopy { .. }
             | Self::Bound { .. }
@@ -469,14 +432,28 @@ impl Error {
             | Self::CreditOpen { .. }
             | Self::StreamMissing { .. }
             | Self::StreamResidual { .. } => ErrorCode::Internal,
-            Self::SegmentPush(error) | Self::SegmentTake(error) => Self::segment(error),
+            Self::SegmentPush(error) | Self::SegmentTake(error) => match error {
+                segments::Error::SegmentCapacity(_)
+                | segments::Error::ChainCapacity(_)
+                | segments::Error::Retain(_)
+                | segments::Error::Count(_)
+                | segments::Error::Logical(_)
+                | segments::Error::Resident(_) => ErrorCode::ExcessiveLoad,
+                segments::Error::Boundary(_) => ErrorCode::Internal,
+            },
             Self::Wait(wait::Error::Present { .. }) => ErrorCode::GeneralProtocol,
             Self::Wait(wait::Error::Full { .. }) => ErrorCode::ExcessiveLoad,
             Self::Wait(
                 wait::Error::Slot(_) | wait::Error::Missing { .. } | wait::Error::Mismatch { .. },
             ) => ErrorCode::Internal,
-            Self::Prefix { .. }
-            | Self::PrefixOverflow { .. }
+            Self::Build(storage::BuildError::Capacity(_) | storage::BuildError::Exhausted(_))
+            | Self::Egress(_)
+            | Self::Feedback(_)
+            | Self::Request(_)
+            | Self::Response(_)
+            | Self::Retain(_)
+            | Self::Size(_)
+            | Self::Prefix { .. }
             | Self::Output(_)
             | Self::Reply(replies::Error::Output(_))
             | Self::BatchRegularWire { .. }
@@ -492,9 +469,7 @@ impl Error {
             | Self::CreditCapacity { .. }
             | Self::StreamCapacity { .. }
             | Self::StreamAdmission { .. }
-            | Self::CreditOverflow { .. }
-            | Self::SectionLength { .. }
-            | Self::SectionPrefix { .. } => ErrorCode::ExcessiveLoad,
+            | Self::CreditOverflow { .. } => ErrorCode::ExcessiveLoad,
             Self::PrefixWrite { .. } | Self::PrefixLength { .. } => ErrorCode::Internal,
             Self::MessageMissing { .. }
             | Self::Malformed { .. }
@@ -511,10 +486,10 @@ impl From<state::Error> for Error {
             state::Error::Capacity(capacity) => Self::Feedback(capacity),
             state::Error::Increment {
                 pending,
-                additional: added,
+                additional: more,
             } => Self::FeedbackIncrement {
                 pending,
-                additional: added,
+                additional: more,
             },
         }
     }

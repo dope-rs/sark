@@ -259,7 +259,8 @@ fn h3(
             &quote!(::core::convert::Infallible),
             false,
         );
-        let incoming = &body.h3;
+        let (incoming, release) = &body.h3;
+        let origin = names.ident("__Origin");
         let id = names.ident("__H3_ID");
         let [observer, rotation, deadline, bytes, auth] = names.idents([
             "__Observer",
@@ -291,19 +292,22 @@ fn h3(
         let push = route::h3_push(paths, context, h3);
         let poll = route::h3_poll(paths, context, h3, &h3_queue.name);
         let finish = route::h3_finish(paths, context, h3);
-        let conn = quote!(#h3::quic::conn::id::Handle<#h3::quic::conn::id::Driver<'d>, #id>);
+        let conn = quote!(#h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>);
         quote! {
             impl #params #h3::manifold::server::raw::Application<'d, #id> for #request
             where #actual_b {
                 type Task = #full<#brand, 'd, #fiber::dope::core::driver::route::KeyTag<#id>>;
                 type Incoming = #incoming;
                 type Queued = #queued;
+                fn release<#origin: #core::body::credit::Origin>(
+                    input: #core::body::credit::raw::Loan<#core::o3::mem::slot::Occupied<'_, Self::Incoming>, #origin>,
+                ) -> #core::body::credit::Release<#origin> { #release }
                 #controls
                 fn resume(
                     self: ::core::pin::Pin<&mut Self>,
                     #task: &Self::Task,
                 ) -> ::core::ops::ControlFlow<()> { #resume }
-                fn cancel(self: ::core::pin::Pin<&mut Self>, #task: Self::Task) { #cancel }
+                fn discard_task(self: ::core::pin::Pin<&mut Self>, #task: Self::Task) -> ::core::ops::ControlFlow<()> { #cancel }
                 #begin
                 #push
                 #poll
@@ -312,10 +316,10 @@ fn h3(
                     #scope, #turn, #observer, #rotation, #deadline, #bytes, #auth,
                 >(
                     #mutable self: ::core::pin::Pin<&mut Self>,
-                    #conns: #h3::quic::runtime::mux::router::Set<
+                    #conns: #h3::dope_quic::runtime::mux::router::Set<
                         #scope, 'd, #auth,
                         #h3::manifold::server::Session<
-                            'd, Self, #id, #rotation, #deadline::State, #observer::Retention,
+                            'd, Self, #id, #rotation, #deadline, #observer::Retention,
                         >,
                         #id, #bytes,
                     >,
@@ -328,14 +332,14 @@ fn h3(
                     #fiber::dope::core::driver::schedule::app::step::Flow,
                 >
                 where
-                    #observer: #core::life::Mode<#conn, #h3::quic::wire::stream::Id>
+                    #observer: #core::life::Mode<#conn, #h3::dope_quic::wire::stream::Id>
                         + #h3::manifold::server::failure::Sink<#conn>,
-                    #observer::Retention: #h3::quic::stream::release::Mode,
+                    #observer::Retention: #h3::dope_quic::stream::release::Mode,
                     #rotation: #h3::manifold::server::rotation::Policy<'d>,
-                    #deadline: #h3::manifold::server::deadline::Policy<'d>,
-                    #bytes: #h3::quic::stream::Retain<'d>,
-                    #auth: #h3::quic::runtime::mux::auth::Mode<
-                        'd, #id, Identity = #h3::quic::conn::id::Driver<'d>,
+                    #deadline: #h3::manifold::server::deadline::State<'d>,
+                    #bytes: #h3::dope_quic::stream::Retain<'d>,
+                    #auth: #h3::dope_quic::runtime::mux::auth::Mode<
+                        'd, #id, Identity = #h3::dope_quic::conn::id::Driver<'d>,
                     >,
                 { #drive }
             }

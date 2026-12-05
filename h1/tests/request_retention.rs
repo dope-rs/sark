@@ -11,7 +11,7 @@ use sark_h1::{
 };
 use sark_http::{
     h1::head::line,
-    request::{Form, Layout, Target},
+    request::{Form, Layout},
 };
 
 use common::head::Request;
@@ -53,11 +53,13 @@ fn retention_follows_window() {
             let origin = line::Request::parse_with(&mut cursor, u8::MAX)
                 .expect("valid request line")
                 .expect("complete request line");
-            let layout = Layout::new(
-                Target::from_span(Form::Path, origin.target_span()).expect("target"),
+            let layout = Layout::try_new(
+                Form::Path,
+                origin.target_span(),
                 None,
-                None,
-            );
+                Some(origin.plan().path_span()),
+            )
+            .expect("request target and route");
             Tracker::count(|| unsafe {
                 session::raw::ReadHead::<true, Request, Wire, line::Parts>::retained(
                     &origin,
@@ -81,7 +83,7 @@ fn retention_follows_window() {
 fn retains_fragmented_head() {
     let split = HEAD.len() - 2;
     let mut input = HEAD[..split].to_vec();
-    let request = line::Request::parse_with(&input, u8::MAX)
+    let request = line::Request::parse_with(input.as_slice(), u8::MAX)
         .expect("valid request line")
         .expect("complete request line");
     let (source, usage) = Tracker::activity(|| {
@@ -97,11 +99,13 @@ fn retains_fragmented_head() {
             .expect("head suffix");
     assert_eq!(appended, &HEAD[split..]);
     let pointer = source.as_ref().as_ptr();
-    let layout = Layout::new(
-        Target::from_span(Form::Path, source.target_span()).expect("target"),
+    let layout = Layout::try_new(
+        Form::Path,
+        source.target_span(),
         None,
-        None,
-    );
+        Some(source.plan().path_span()),
+    )
+    .expect("request target and route");
     let mut input = Buffer::default();
     let mut cursor = Cursor::Buffered(&mut input);
     let origin = (source, &mut cursor);

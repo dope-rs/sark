@@ -9,7 +9,7 @@ use common::{
         native::{Peer, UNIMPLEMENTED_RESPONSE, ZERO_WINDOW},
     },
 };
-use dope::core::executor::task::{self, PollFn, batch, context};
+use dope::core::executor::task::{PollFn, batch, context};
 use dope::core::io::socket::Listener;
 use dope_test::fibers;
 use sark_grpc::{client::manifold::Error, details::Diagnostic, metadata::Metadata};

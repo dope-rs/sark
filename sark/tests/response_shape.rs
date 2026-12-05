@@ -5,18 +5,18 @@ use sark::http::{
     payload,
     payload::{
         fixed,
-        response::{dispatch::Response, status::Code},
+        response::{dispatch::Emit, status::Code},
     },
 };
 
 #[test]
 fn fixed_shape_stays_exact() {
     assert!(matches!(
-        <StaticReply<'static> as Response<'static, 'static>>::BODY,
+        <StaticReply<'static> as Emit<'static, 'static>>::BODY,
         payload::Kind::Static
     ));
     let mut bytes = [0; 2];
-    let (status, len) = <_ as Response<'_, '_, ()>>::consume(
+    let (status, len) = <_ as Emit<'_, '_, ()>>::consume(
         StaticReply {
             status: Code::OK,
             body: fixed::Body::new(b"ok"),
@@ -30,7 +30,7 @@ fn fixed_shape_stays_exact() {
 #[test]
 fn view_shape_is_static() {
     assert!(matches!(
-        <View<'_, '_> as Response<'_, '_>>::BODY,
+        <View<'_, '_> as Emit<'_, '_>>::BODY,
         payload::Kind::Static
     ));
     let value = *b"v";
@@ -40,7 +40,7 @@ fn view_shape_is_static() {
         out: o3::buffer::write::Staged::try_new(&mut wire, expected.len()).expect("fields"),
     };
     let mut bytes = [0; 2];
-    let (status, len) = <_ as Response<'_, '_, ()>>::consume(
+    let (status, len) = <_ as Emit<'_, '_, ()>>::consume(
         View {
             status: Code::OK,
             body: fixed::Body::new(b"ok"),
@@ -65,7 +65,7 @@ fn bounded_skips_exact_size() {
         .map_err(|rejected| rejected.discard())
         .expect("upper bound");
     let mut bytes = [0; 4];
-    let (status, len) = <_ as Response<'_, '_, ()>>::consume(response, SliceSink(&mut bytes, None))
+    let (status, len) = <_ as Emit<'_, '_, ()>>::consume(response, SliceSink(&mut bytes, None))
         .expect("bounded body");
     assert_eq!((status, &bytes[..len]), (Code::OK, b"true".as_slice()));
     assert_eq!(

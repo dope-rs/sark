@@ -7,7 +7,18 @@ pub use output::Output;
 pub use terminal::Terminal;
 
 use crate::frame::numbers;
+use o3::mem::slot;
+use sark_core::manifold::task::Body;
 use std::convert::Infallible;
+
+pub struct Installed(());
+
+impl<Tag, S> From<slot::Occupied<'_, Body<Tag, S>>> for Installed {
+    fn from(body: slot::Occupied<'_, Body<Tag, S>>) -> Self {
+        drop(body.into_uninit());
+        Self(())
+    }
+}
 
 pub trait Stored<'d, C: Copy> {
     type Stream: End<'d, C>;

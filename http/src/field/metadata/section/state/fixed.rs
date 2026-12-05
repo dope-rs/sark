@@ -120,8 +120,8 @@ impl<C: block::Initial> Discard<C> {
         mut writer: storage::Writer<storage::Fields>,
         scratch: &mut storage::Scratch,
     ) -> Final<rules::Discard, C> {
-        let outcome = C::finish(self.core.control);
-        if !matches!(outcome, block::Outcome::Initial(control) if control.connect()) {
+        let outcome = C::finish(&self.core.control);
+        if !matches!(outcome, block::Outcome::Initial(control) if control.is_connect()) {
             writer.lease.truncate(0);
         }
         scratch.clear();

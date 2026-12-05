@@ -11,7 +11,7 @@ use crate::{
 use o3::{depot::array::Index, mem::slot};
 use sark_core::{
     body::{admit, credit, flow},
-    decode::incoming,
+    decode,
     life,
     manifold::schedule::{Entry, Vacancy},
     request,
@@ -90,7 +90,7 @@ where
             )
         }
     } else {
-        let product = pointer.cast::<incoming::raw::Buffered<Tag, ParsedHead<Q>, B, Prefix>>();
+        let product = pointer.cast::<decode::raw::Buffered<Tag, ParsedHead<Q>, B, Prefix>>();
         unsafe {
             (
                 NonNull::new_unchecked(ptr::addr_of_mut!((*product.as_ptr()).head)),
@@ -156,14 +156,14 @@ pub(in crate::server::task) unsafe fn initialize_buffered<
     C: flow::raw::Buffer<'d>,
     O: credit::Origin,
 {
-    let target = vacant.as_mut_ptr().cast::<incoming::raw::Buffered<
+    let target = vacant.as_mut_ptr().cast::<decode::raw::Buffered<
         Tag,
         H,
         flow::raw::Receiver<'d, C, Infallible, Infallible>,
         Prefix,
     >>();
     let tag = match unsafe {
-        incoming::raw::Buffered::<
+        decode::raw::Buffered::<
             Tag,
             H,
             flow::raw::Receiver<'d, C, Infallible, Infallible>,
@@ -284,21 +284,21 @@ where
 {
     const {
         assert!(
-            size_of::<I>() >= size_of::<incoming::raw::Buffered<Tag, RequestHead<Q>, B, Prefix>>()
+            size_of::<I>() >= size_of::<decode::raw::Buffered<Tag, RequestHead<Q>, B, Prefix>>()
         );
         assert!(
             align_of::<I>()
-                >= align_of::<incoming::raw::Buffered<Tag, RequestHead<Q>, B, Prefix>>()
+                >= align_of::<decode::raw::Buffered<Tag, RequestHead<Q>, B, Prefix>>()
         );
         assert!(
-            offset_of!(incoming::raw::Buffered<Tag,ParsedHead<Q>,B,Prefix>,prefix)
-                == offset_of!(incoming::raw::Buffered<Tag,RequestHead<Q>,B,Prefix>,prefix)
+            offset_of!(decode::raw::Buffered<Tag,ParsedHead<Q>,B,Prefix>,prefix)
+                == offset_of!(decode::raw::Buffered<Tag,RequestHead<Q>,B,Prefix>,prefix)
         );
     }
     let metadata = selected.as_mut_ptr();
     let pointer = unsafe { (*metadata.as_ptr()).as_mut_ptr() };
-    let old = pointer.cast::<incoming::raw::Buffered<Tag, ParsedHead<Q>, B, Prefix>>();
-    let target = pointer.cast::<incoming::raw::Buffered<Tag, RequestHead<Q>, B, Prefix>>();
+    let old = pointer.cast::<decode::raw::Buffered<Tag, ParsedHead<Q>, B, Prefix>>();
+    let target = pointer.cast::<decode::raw::Buffered<Tag, RequestHead<Q>, B, Prefix>>();
     let head = unsafe { ptr::addr_of!((*old.as_ptr()).head).read() };
     let head = <Q::Head as request::Read<Q>>::project(head);
     unsafe {

@@ -26,11 +26,12 @@ fn growth_keeps_admission() {
             .try_store(Owned::try_allocate(&budget, 4).expect("owner"))
             .ok()
             .expect("store");
-        let plan = state
+        let (plan, consumed) = state
             .prepare(b"\r\n\r\nNEXT")
             .ok()
-            .expect("admitted suffix");
-        let (plan, consumed) = plan.split().ok().expect("complete trailer");
+            .expect("admitted suffix")
+            .break_value()
+            .expect("complete trailer");
         let (mut plan, error) = plan.try_append().err().expect("capacity").into_parts();
         let (required, available) = error.into_parts();
         assert_eq!((required.get(), available), (4, 0));
@@ -41,11 +42,7 @@ fn growth_keeps_admission() {
         assert_eq!(plan.len(), 4);
         let owner = plan.try_append().ok().expect("retained admission").commit();
         assert_eq!(consumed.get(), 4);
-        assert_eq!(
-            owner.fields().collect::<Vec<_>>(),
-            [(b"X".as_slice(), b"a".as_slice())]
-        );
-        assert_eq!(owner.into_owner().as_ref(), b"X: a\r\n");
+        assert_eq!(owner.as_ref(), b"X: a\r\n");
     });
 }
 

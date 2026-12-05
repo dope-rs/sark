@@ -35,7 +35,7 @@ pub trait Kind<'d, ID: Identity> {
 impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w> Kind<'d, ID>
     for Port<'w, 'd, ID, W, F>
 where
-    F: report::Policy<terminal::Error<'w, W>>,
+    F: report::raw::Policy<terminal::Error<'w, W>>,
 {
     type Error = terminal::Error<'w, W>;
     type Failure = F;
@@ -62,7 +62,7 @@ impl<'d, ID: Identity> Kind<'d, ID>
 {
     type Error = Infallible;
     type Failure = report::Never;
-    type State = <report::Never as report::Policy<Infallible>>::State<'d>;
+    type State = <report::Never as report::raw::Policy<Infallible>>::State<'d>;
     type Tag = origin::Index<ID>;
 
     fn codec(&self) -> &Codec {

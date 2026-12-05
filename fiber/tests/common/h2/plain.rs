@@ -29,7 +29,7 @@ use sark_grpc::server::{
     runtime::{run::Failure, state},
 };
 use sark_h1::server::{listener::bind, run::prepare};
-use sark_h2::conn::{DataBlock, config};
+use sark_h2::conn::config;
 use sark_h2::frame::numbers::ErrorCode;
 use sark_h2::server::{
     self,
@@ -129,10 +129,7 @@ unsafe impl<'d> call::raw::Application<'d> for OwnedRpc {
     unsafe fn begin_call<'id>(
         head: request::Head,
         limits: &Limits,
-        call: region::Value<
-            region::Identity<'id>,
-            slot::Occupied<'_, schedule::Vacant<'_, Key, Self::Call, DataBlock, 7>>,
-        >,
+        call: region::Value<region::Identity<'id>, schedule::Vacancy<'_, Key, Self::Call>>,
         ready: region::Value<
             region::Identity<'id>,
             set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,

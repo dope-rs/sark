@@ -7,7 +7,7 @@ use sark_http::{
 
 use crate::{
     Reason, metadata,
-    protocol::{fields, section},
+    protocol::{fields, section, section::owner::Valid},
 };
 
 pub mod timeout;
@@ -102,7 +102,7 @@ impl field::Source for Fields<'_> {
 
 #[derive(PartialEq, Eq)]
 pub struct Head {
-    fields: section::Valid,
+    fields: Valid,
 }
 
 impl Head {
@@ -113,14 +113,14 @@ impl Head {
 
     pub(crate) fn from_owner(fields: section::Owner) -> Result<Self, section::seal::Error> {
         Ok(Self {
-            fields: section::Valid::try_from::<block::Plan>(fields, block::Kind::Initial)?,
+            fields: Valid::try_from::<block::Plan>(fields, block::Kind::Initial)?,
         })
     }
 
     pub(crate) fn trailers(
         fields: section::Owner,
     ) -> Result<metadata::Decoded, section::seal::Error> {
-        let fields = section::Valid::try_from::<block::Plan>(fields, block::Kind::Trailers)?;
+        let fields = Valid::try_from::<block::Plan>(fields, block::Kind::Trailers)?;
         Ok(metadata::Decoded::from(fields))
     }
 
@@ -134,19 +134,19 @@ impl Head {
 
     /// The admitted timeout; absence is unlimited and zero expires immediately.
     pub fn timeout(&self) -> Option<Duration> {
-        section::View::<section::Valid>::new(&self.fields).timeout()
+        section::View::<Valid>::new(&self.fields).timeout()
     }
 
     pub fn metadata(&self) -> metadata::View<'_> {
         metadata::View::from(&self.fields)
     }
 
-    pub(in crate::protocol) const fn owner(&self) -> &section::Valid {
+    pub(in crate::protocol) const fn owner(&self) -> &Valid {
         &self.fields
     }
 }
 
 const _: () = {
-    assert!(mem::size_of::<Head>() == mem::size_of::<section::Valid>());
+    assert!(mem::size_of::<Head>() == mem::size_of::<Valid>());
     assert!(mem::size_of::<Option<Head>>() == mem::size_of::<Head>());
 };

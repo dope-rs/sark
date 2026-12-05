@@ -69,7 +69,7 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
         value: record::Span<'_>,
         indexing: field::Indexing,
     ) -> Result<(), Self::Rejected> {
-        self.push::<A>(&mut writer.lease, scratch, rule, name, value, indexing)
+        lower::push::<P, A>(self, &mut writer.lease, scratch, rule, name, value, indexing)
     }
 
     fn finish(
@@ -77,7 +77,7 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
         writer: storage::Writer<P::Block>,
         scratch: &mut storage::Scratch,
     ) -> Result<Final<P, C>, lower::Error> {
-        self.finish_fields(writer, scratch)
+        self.finish_block(writer, scratch)
     }
 }
 
@@ -121,7 +121,7 @@ where
         scratch: &mut storage::Scratch,
     ) -> Result<Final<P, C>, Infallible> {
         scratch.clear();
-        let outcome = C::finish(self.core.control);
+        let outcome = C::finish(&self.core.control);
         let sealed = outcome.validation();
         Ok(Final::new(
             writer.finish(),

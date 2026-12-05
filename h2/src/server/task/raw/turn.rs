@@ -1,5 +1,5 @@
 use crate::{
-    conn::{DataBlock, Error, event},
+    conn::{Error, event},
     frame::numbers,
     server::{
         self, ParsedHead, RequestHead,
@@ -25,10 +25,10 @@ use dope::{
 };
 use o3::depot::array::Index;
 use sark_core::{
-    body::{credit, flow},
+    body::flow,
     life::{self, exchange},
     manifold::{
-        schedule::{Records, Runtime},
+        schedule::Records,
         stream::Boundary,
         task::{Storage,response::State},
     },
@@ -57,17 +57,17 @@ where
     M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
     P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
 {
-    pub fn direct<R: task::raw::Worker<'d, ID>>(
+    pub fn can_dispatch<R: task::raw::Worker<'d, ID>>(
         &self,
         app: Pin<&R>,
         book: &task::raw::Requests<R::Incoming, 9>,
         index: &R::Index,
         boundary: Boundary,
-    ) -> Option<Work<'work, 'd>> {
+    ) -> bool {
         use crate::server::task::works::raw::Schedule;
 
         if matches!(boundary, Boundary::More) {
-            return None;
+            return false;
         }
         let rows = &book.requests;
         let queued = !rows.is_empty()
@@ -75,7 +75,7 @@ where
                 || !rows.is_vacant(Index::at::<7>())
                 || (R::Work::GUARDED && !rows.is_vacant(Index::at::<8>())));
         let scope = owner::Scope::Exact(owner::Owner::from(self.owner));
-        (!queued && (R::task_count(index) == 0 || !app.has_work(scope))).then_some(self.work)
+        !queued && (R::task_count(index) == 0 || !app.has_work(scope))
     }
 
     pub unsafe fn start<
@@ -97,15 +97,13 @@ where
         const QUOTA: usize,
     >(
         &mut self,
-        requests: &mut Runtime<stream::Key, I, DataBlock, 9>,
-        account: &mut credit::raw::Account,
-        key: stream::Key,
+        book: &mut task::raw::Requests<I, 9>,
         head: RequestHead<Q>,
         length: Option<usize>,
         max_body: usize,
         boundary: Boundary,
         ids: &Seq<'d>,
-        [open_tag, done_tag, code_tag]: [Tag; 3],
+        tags: [Tag; 3],
         carrier: &mut Connection<'d, F>,
         storage: task::raw::Streams<'task, 'brand, 'd, Flat, ID, Case, &'task mut [u32; TOTAL]>,
         maker: &K,
@@ -125,7 +123,8 @@ where
         K: Copy + FnOnce((Q::Ready, &'env S, Timer<'d>)) -> Future,
         F: rules::Policy,
     {
-        account.scope(|mut ledger| {
+        let key = storage.key;
+        book.body_credit.scope(|mut ledger| {
             let start = match admit::head::<C::Buffer, _, true>(
                 identify(self.owner, key),
                 self.mode,
@@ -135,119 +134,29 @@ where
                 boundary,
             ) {
                 Ok(start) => start,
-                Err(code) => {
-                    drop(head);
-                    return Ok(ControlFlow::Break(code));
+                Err(code) => return Ok(ControlFlow::Break(code)),
+            };
+            let selected = Records::try_vacant(&mut book.requests, key, ());
+            let Ok(id) = ids.try_next() else {
+                return Ok(ControlFlow::Break(numbers::ErrorCode::RefusedStream));
+            };
+            let mut row = match selected {
+                Ok((row, ())) => row,
+                Err(failure) => {
+                    return admit::raw::rejected::<Q, C, _, _, _>(
+                        failure, head, id, start, &mut ledger, self.owner, key, self.mode,
+                    ).map(ControlFlow::Break);
                 }
             };
-            let selected = {
-                let requests: &mut Records<stream::Key, I, 9> = requests;
-                requests.try_vacant(key, ())
+            let mut target = row.as_mut_ptr().cast::<mem::MaybeUninit<I>>();
+            let vacant = unsafe { ledger.bind_mut(target.as_mut()).into_vacant() };
+            let turn = unsafe {
+                start::raw::launch::<_, _, Q, C, _, _, _, _, _, _, _, _, _, TOTAL, INDEX, QUOTA>(
+                    row, vacant, head, id, start, tags, &mut ledger, carrier, storage, maker, app,
+                    timer, self.mode, limits,
+                )
             };
-            let mut selected = mem::ManuallyDrop::new(selected);
-            let mut input = unsafe { ledger.bind_mut(&mut *selected).into_slot() };
-            let id = match ids.try_next() {
-                Ok(id) => id,
-                Err(_) => {
-                    drop(input);
-                    drop(head);
-                    return Ok(ControlFlow::Break(numbers::ErrorCode::RefusedStream));
-                }
-            };
-            let fields = match Q::fields(<Q::Head as request::Projection<Q>>::retain(head), id) {
-                Ok(fields) => fields,
-                Err(error) => {
-                    drop(input);
-                    let code = Q::reject(error).status();
-                    return Ok(
-                        match unsafe {
-                            response::raw::Status::<Tag>::queue::<
-                                _,
-                                conn::Id<'d, ID>,
-                                _,
-                                _,
-                                _,
-                                9,
-                                true,
-                            >(
-                                requests,
-                                carrier,
-                                key,
-                                limits.max_outbound_bytes,
-                                code,
-                                code_tag,
-                                self.mode,
-                            )
-                        } {
-                            Ok(()) => ControlFlow::Continue(()),
-                            Err(code) => ControlFlow::Break(code),
-                        },
-                    );
-                }
-            };
-            let turn = match unsafe { input.as_mut_ptr().as_ptr().read() } {
-                Ok((mut row, ())) => {
-                    let pointer = row.as_mut_ptr().cast::<mem::MaybeUninit<I>>();
-                    let vacant = unsafe { input.vacate(pointer) };
-                    let turn = unsafe {
-                        start::raw::launch::<
-                            ID,
-                            I,
-                            Q,
-                            C,
-                            Tag,
-                            _,
-                            Flat,
-                            Case,
-                            Future,
-                            S,
-                            K,
-                            F,
-                            M,
-                            TOTAL,
-                            INDEX,
-                            QUOTA,
-                        >(
-                            row,
-                            vacant,
-                            fields,
-                            id,
-                            start,
-                            [open_tag, done_tag, code_tag],
-                            &mut ledger,
-                            carrier,
-                            storage,
-                            maker,
-                            app,
-                            timer,
-                            self.mode,
-                            limits,
-                        )
-                    };
-                    turn
-                }
-                Err(slot) => {
-                    drop(input.into_uninit());
-                    return unsafe {
-                        use crate::server::task::input::admit::raw::rejected;
-                        rejected::<I, C, _, _, ID, _, _, _>(
-                            slot,
-                            fields,
-                            id,
-                            start,
-                            requests,
-                            carrier,
-                            &mut ledger,
-                            self.owner,
-                            key,
-                            code_tag,
-                            limits,
-                            self.mode,
-                        )
-                    };
-                }
-            };
-            requests.account(turn);
+            book.requests.account(turn);
             Ok(ControlFlow::Continue(()))
         })
     }
@@ -272,16 +181,14 @@ where
         const QUOTA: usize,
     >(
         &mut self,
-        requests: &mut Runtime<stream::Key, I, DataBlock, 9>,
-        account: &mut credit::raw::Account,
-        key: stream::Key,
+        book: &mut task::raw::Requests<I, 9>,
         head: ParsedHead<Q>,
         method: &Method,
         length: Option<usize>,
         max_body: usize,
         boundary: Boundary,
         ids: &Seq<'d>,
-        [open_tag, done_tag, code_tag]: [Tag; 3],
+        tags: [Tag; 3],
         [hold_tag, stop_tag]: [Tag; 2],
         carrier: &mut Connection<'d, F>,
         storage: task::raw::Streams<'task, 'brand, 'd, Flat, ID, Case, &'task mut [u32; TOTAL]>,
@@ -304,7 +211,8 @@ where
         K: Copy + FnOnce((Q::Ready, &'env S, Timer<'d>)) -> Future,
         F: rules::Policy,
     {
-        account.scope(|mut ledger| {
+        let key = storage.key;
+        book.body_credit.scope(|mut ledger| {
             let start = match admit::head::<C::Buffer, _, true>(
                 identify(self.owner, key),
                 self.mode,
@@ -314,24 +222,14 @@ where
                 boundary,
             ) {
                 Ok(start) => start,
-                Err(code) => {
-                    drop(head);
-                    return Ok(ControlFlow::Break(code));
-                }
+                Err(code) => return Ok(ControlFlow::Break(code)),
             };
-            let selected = {
-                let requests: &mut Records<stream::Key, I, 9> = requests;
-                requests.try_vacant(key, ())
-            };
-            let mut selected = mem::ManuallyDrop::new(selected);
-            let mut input = unsafe { ledger.bind_mut(&mut *selected).into_slot() };
+            let selected = Records::try_vacant(&mut book.requests, key, ());
             let writable = carrier.queued() < limits.max_outbound_bytes
                 && carrier.streams().headers().is_ready();
-            let mut row = match unsafe { input.as_mut_ptr().as_ptr().read() } {
+            let mut row = match selected {
                 Ok((row, ())) => row,
                 Err(error) => {
-                    drop(input.into_uninit());
-                    drop(head);
                     return if writable {
                         Ok(ControlFlow::Break(numbers::ErrorCode::EnhanceYourCalm))
                     } else {
@@ -339,8 +237,8 @@ where
                     };
                 }
             };
-            let target = row.as_mut_ptr().cast::<mem::MaybeUninit<I>>();
-            let vacant = unsafe { input.vacate(target) };
+            let mut target = row.as_mut_ptr().cast::<mem::MaybeUninit<I>>();
+            let vacant = unsafe { ledger.bind_mut(target.as_mut()).into_vacant() };
             if !writable {
                 unsafe {
                     guard::raw::initialize_buffered::<
@@ -392,83 +290,16 @@ where
                 Ok(request) => request,
                 Err(control) => return Ok(control),
             };
-            let id = match ids.try_next() {
-                Ok(id) => id,
-                Err(_) => {
-                    drop(vacant);
-                    drop(row);
-                    drop(head);
-                    return Ok(ControlFlow::Break(numbers::ErrorCode::RefusedStream));
-                }
-            };
-            let fields = match Q::fields(<Q::Head as request::Projection<Q>>::retain(head), id) {
-                Ok(fields) => fields,
-                Err(error) => {
-                    drop(vacant);
-                    drop(row);
-                    let code = Q::reject(error).status();
-                    return Ok(
-                        match unsafe {
-                            response::raw::Status::<Tag>::queue::<
-                                _,
-                                conn::Id<'d, ID>,
-                                _,
-                                _,
-                                _,
-                                9,
-                                true,
-                            >(
-                                requests,
-                                carrier,
-                                key,
-                                limits.max_outbound_bytes,
-                                code,
-                                code_tag,
-                                self.mode,
-                            )
-                        } {
-                            Ok(()) => ControlFlow::Continue(()),
-                            Err(code) => ControlFlow::Break(code),
-                        },
-                    );
-                }
+            let Ok(id) = ids.try_next() else {
+                return Ok(ControlFlow::Break(numbers::ErrorCode::RefusedStream));
             };
             let turn = unsafe {
-                start::raw::launch::<
-                    ID,
-                    I,
-                    Q,
-                    C,
-                    Tag,
-                    _,
-                    Flat,
-                    Case,
-                    Future,
-                    S,
-                    K,
-                    F,
-                    M,
-                    TOTAL,
-                    INDEX,
-                    QUOTA,
-                >(
-                    row,
-                    vacant,
-                    fields,
-                    id,
-                    start,
-                    [open_tag, done_tag, code_tag],
-                    &mut ledger,
-                    carrier,
-                    storage,
-                    maker,
-                    app,
-                    timer,
-                    self.mode,
-                    limits,
+                start::raw::launch::<_, _, Q, C, _, _, _, _, _, _, _, _, _, TOTAL, INDEX, QUOTA>(
+                    row, vacant, head, id, start, tags, &mut ledger, carrier, storage, maker, app,
+                    timer, self.mode, limits,
                 )
             };
-            requests.account(turn);
+            book.requests.account(turn);
             Ok(ControlFlow::Continue(()))
         })
     }

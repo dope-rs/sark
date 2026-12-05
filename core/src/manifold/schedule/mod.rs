@@ -1,24 +1,21 @@
 //! Allocation-free scheduling over carrier-owned stream records.
 
-mod drive;
+pub mod drive;
 mod occupied;
 mod policy;
 mod records;
 mod runtime;
-mod vacant;
 
-pub use drive::{Advance, Round};
-use o3::depot::{array::Index, map::direct, queue::indexed::lanes};
+use o3::depot::{array::Index, map::direct, queue::indexed::lanes::entry};
 pub use occupied::Occupied;
 pub use records::Records;
 pub use runtime::Runtime;
-pub use vacant::Vacant;
 
 use crate::manifold;
 
 pub const LANES: usize = 7;
-pub type Entry<'a, K, T, const N: usize = LANES> = lanes::entry::raw::Slot<'a, K, T, N, true>;
-pub type Vacancy<'a, K, T, const N: usize = LANES> = lanes::entry::raw::Slot<'a, K, T, N, false>;
+pub type Entry<'a, K, T, const N: usize = LANES> = entry::raw::Slot<'a, K, T, N, true>;
+pub type Vacancy<'a, K, T, const N: usize = LANES> = entry::raw::Slot<'a, K, T, N, false>;
 
 /// Physical resource that owns a blocked stream's next wakeup.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +97,18 @@ impl WorkClass {
             (Some(Wait::Stream), Self::Control) => Index::<N>::at::<6>(),
             (Some(Wait::Stream), Self::Data) => Index::<N>::at::<3>(),
         }
+    }
+
+    fn park<K: manifold::raw::Key, T, const N: usize>(
+        self,
+        slot: &mut Entry<'_, K, T, N>,
+        wait: Wait,
+    ) -> Index<N> {
+        let lane = self.blocked_lane(Some(wait));
+        if lane != Self::Data.ready_lane() || slot.lane() != Some(lane) {
+            slot.move_to_back(lane);
+        }
+        lane
     }
 }
 
@@ -183,12 +192,7 @@ impl<B: Block> ControlTurn<B> {
             Step::Idle => slot.unlink::<false>(),
             Step::Progress(next) => slot.move_to_back(next.ready_lane()),
             Step::Blocked(block) => {
-                let wait = block.wait();
-                if !matches!((wait, self.activity), (Wait::Egress, WorkClass::Data))
-                    || slot.lane() != Some(Index::<N>::at::<1>())
-                {
-                    slot.move_to_back(self.activity.blocked_lane(Some(wait)));
-                }
+                self.activity.park(&mut slot, block.wait());
             }
         }
         self
@@ -261,9 +265,6 @@ pub struct Report {
     pub turns: usize,
     pub completed: usize,
 }
-
-/// Admission commits the resident owner or returns its exact rejection.
-pub type InsertResult<K, T> = Result<(), Insert<K, T>>;
 
 /// Exact rejection from one bounded resident-domain insertion.
 #[must_use = "a rejected resident owner must be handled"]

@@ -1,7 +1,7 @@
 use sark_http::{
     h1::{
-        codec::decode::response::Error as DecodeError,
-        head::{Limit, ParseError, response},
+        codec::decode::response,
+        head::{Limit, ParseError, response::State},
     },
     payload::response::Method,
 };
@@ -44,7 +44,7 @@ pub const RETAINED_FIELDS: [(Option<&[u8]>, upgrade::Error); 3] = [
 ];
 
 pub enum Error {
-    Decode(DecodeError<upgrade::Error>),
+    Decode(response::Error<upgrade::Error>),
     Incomplete { actual: usize },
     Handshake(upgrade::Error),
 }
@@ -55,29 +55,25 @@ pub trait Admit {
 
 impl Admit for [u8] {
     fn try_admit(&self) -> Result<[u8; 28], Error> {
-        let mut parser = response::State::new(
-            self,
-            Method::Other,
-            Limit::RESPONSE.with_bytes(usize::MAX),
-        );
+        let mut parser = State::new(self, Method::Other, Limit::RESPONSE.with_bytes(usize::MAX));
         let mut fields = Admission::default();
         let mut progress = parser.progress();
         while let Some(field) = progress
             .read()
-            .map_err(DecodeError::Head)
+            .map_err(response::Error::Head)
             .map_err(Error::Decode)?
         {
             fields
                 .push(field.name(), field.value())
                 .map_err(ParseError::Sink)
-                .map_err(DecodeError::Head)
+                .map_err(response::Error::Head)
                 .map_err(Error::Decode)?;
         }
         let head = progress
             .parts()
             .ok_or(Error::Incomplete { actual: self.len() })?
             .admit()
-            .map_err(DecodeError::Framing)
+            .map_err(response::Error::Framing)
             .map_err(Error::Decode)?;
         fields
             .finish(head.version(), head.status(), head.control().connection())

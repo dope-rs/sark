@@ -5,7 +5,10 @@ use dope_quic::wire::{
     varint,
 };
 use o3::{
-    buffer::{hold, resident, segments, storage},
+    buffer::{
+        hold::{self, evidence},
+        resident, segments, storage,
+    },
     depot::capacity,
 };
 use sark_core::manifold::stream::Boundary;
@@ -22,9 +25,10 @@ use crate::{
         io::{
             Prepared, Stream,
             prepared::Section,
+            replies,
             write::{Entry, budget},
         },
-        push,
+        output, push,
     },
     frame,
     qpack::{encoder, identity::Identity},
@@ -77,7 +81,6 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
             &mut conn.qpack.qpack_encoder,
             conn.settings.peer_settings.as_ref(),
             fields,
-            boundary,
         )?;
         let method = if !H::REQUEST { method } else { None };
         let outgoing = match conn
@@ -97,7 +100,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
             &mut conn.qpack.pending_encoder,
             capacity,
         );
-        let retained = pending.commit(None, Boundary::More)?;
+        let retained = pending.commit(None, boundary)?;
         if let Some(outgoing) = outgoing {
             outgoing.commit();
         }
@@ -113,7 +116,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
         let conn = self.conn;
         let target = target.into();
         let data = frame::Data::new(data).map_err(conn::Error::Parse)?;
-        let prefix = frame::Prefix::try_encode(&data, frame::Wire::encoded_len(&data))?;
+        let prefix = frame::Prefix::try_encode(&data, data.encoded_len())?;
         conn.queues.enqueue(
             target,
             Entry::single(budget::WriteClass::Regular, prefix, boundary),
@@ -123,15 +126,22 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
     pub fn owned(
         self,
         target: impl Into<stream::Target>,
-        data: Vec<u8>,
+        data: impl output::Payload<'d>,
         boundary: Boundary,
     ) -> Result<(), conn::Error> {
-        let conn = self.conn;
         let target = target.into();
-        conn.reply()
-            .send(target, data, boundary)
-            .map_err(|(error, _)| error)?;
-        Ok(())
+        let plan = match replies::try_data(data) {
+            Ok(plan) => plan,
+            Err((error, _)) => return Err(error),
+        };
+        match self
+            .conn
+            .reply()
+            .send_with::<evidence::Off, _>(target, (plan, boundary))
+        {
+            Ok([]) => Ok(()),
+            Err((error, _)) => Err(error),
+        }
     }
 
     pub fn shared(
@@ -140,15 +150,11 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
         data: storage::Shared,
         boundary: Boundary,
     ) -> Result<(), conn::Error> {
-        let conn = self.conn;
-        let target = target.into();
+        let target: stream::Target = target.into();
         let mut data = segments::raw::Data::<'d, (), Infallible>::new(storage::Shared::<
             resident::State<'_>,
         >::from(data));
-        conn.reply()
-            .send(target, &mut data, boundary)
-            .map_err(|(error, _)| error)?;
-        Ok(())
+        self.owned(target, &mut data, boundary)
     }
 
     pub fn promise<S: field::Source>(
@@ -191,13 +197,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
             ),
         )
         .map_err(conn::Error::Encode)?;
-        let (fields, peer) = Section::prepared(
-            target,
-            TYPE_PUSH_PROMISE,
-            Some(push_id),
-            prepared,
-            Boundary::More,
-        )?;
+        let (fields, peer) = Section::prepared(target, TYPE_PUSH_PROMISE, Some(push_id), prepared)?;
         let ((identity, _), method) = peer.into_parts();
         let promise =
             match conn
@@ -282,7 +282,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
     fn control(self, control: frame::Control) -> Result<(), conn::Error> {
         let conn = self.conn;
         let stream = conn.session.control.ok_or(conn::Error::ControlMissing)?;
-        let prefix = frame::Prefix::try_encode(&control, frame::Wire::encoded_len(&control))?;
+        let prefix = frame::Prefix::try_encode(&control, control.encoded_len())?;
         conn.queues.enqueue(stream, prefix)
     }
 }

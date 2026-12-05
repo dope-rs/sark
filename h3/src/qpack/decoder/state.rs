@@ -1,7 +1,7 @@
 use o3::buffer::storage::inline;
 use sark_http::field::metadata::integer;
 
-use crate::qpack::stream;
+use crate::qpack::{self, stream};
 
 pub(crate) const CAPACITY: usize = inline::CAPACITY;
 
@@ -27,7 +27,6 @@ pub(crate) struct State {
 pub(crate) struct Candidate<'a> {
     owner: &'a mut State,
     next: State,
-    growth: usize,
 }
 
 struct Push {
@@ -88,23 +87,13 @@ impl State {
         }
     }
 
-    fn try_stage(
-        &mut self,
-        update: impl FnOnce(&mut Self) -> Result<(), Error>,
-    ) -> Result<Candidate<'_>, Error> {
-        let before = self.len();
-        let mut next = Self {
+    fn stage(&mut self) -> Candidate<'_> {
+        let next = Self {
             bytes: self.bytes,
             tail_start: self.tail_start,
             tail_increment: self.tail_increment,
         };
-        update(&mut next)?;
-        let growth = next.len() - before;
-        Ok(Candidate {
-            owner: self,
-            next,
-            growth,
-        })
+        Candidate { owner: self, next }
     }
 
     pub(crate) fn try_prepare(
@@ -112,7 +101,9 @@ impl State {
         inst: stream::Instruction,
         limit: usize,
     ) -> Result<Candidate<'_>, Error> {
-        self.try_stage(|next| next.try_push(inst, limit))
+        let mut staged = self.stage();
+        staged.next.try_push(inst, limit)?;
+        Ok(staged)
     }
 
     pub(crate) fn can_prepare(&self, inst: stream::Instruction, limit: usize) -> bool {
@@ -123,7 +114,9 @@ impl State {
     }
 
     pub(crate) fn try_prefix(&mut self, prefix: u8, limit: usize) -> Result<Candidate<'_>, Error> {
-        self.try_stage(|next| next.try_prepend(prefix, limit))
+        let mut staged = self.stage();
+        staged.next.try_prepend(prefix, limit)?;
+        Ok(staged)
     }
 
     pub(crate) fn try_push(
@@ -143,15 +136,17 @@ impl State {
                 integer::PrefixedInt::<6>::new(amount.get()).pack(0)
             }
         };
-        self.bytes
+        if self
+            .bytes
             .try_replace(usize::from(push.start), limit, [encoded.as_ref()])
-            .map_err(|_| {
-                Error::Capacity(stream::Capacity {
-                    len: push.start,
-                    additional: encoded.len() as u8,
-                    limit: limit.min(CAPACITY) as u8,
-                })
-            })?;
+            .is_err()
+        {
+            return Err(Error::Capacity(stream::Capacity {
+                len: push.start,
+                additional: encoded.len() as u8,
+                limit: limit.min(CAPACITY) as u8,
+            }));
+        }
         let (tail, amount) = match push.instruction {
             stream::Instruction::InsertCountIncrement { increment: amount } => {
                 (push.start, amount.get())
@@ -165,15 +160,16 @@ impl State {
 
     fn try_prepend(&mut self, prefix: u8, limit: usize) -> Result<(), Error> {
         let mut bytes = inline::Bytes::new();
-        bytes
+        if bytes
             .try_replace(0, limit, [&[prefix], self.bytes.as_ref()])
-            .map_err(|_| {
-                Error::Capacity(stream::Capacity {
-                    len: self.bytes.len() as u8,
-                    additional: 1,
-                    limit: limit.min(CAPACITY) as u8,
-                })
-            })?;
+            .is_err()
+        {
+            return Err(Error::Capacity(stream::Capacity {
+                len: self.bytes.len() as u8,
+                additional: 1,
+                limit: limit.min(CAPACITY) as u8,
+            }));
+        }
         let tail = if self.tail_start == Self::NO_TAIL {
             Self::NO_TAIL
         } else {
@@ -204,12 +200,10 @@ impl State {
 }
 
 impl Candidate<'_> {
-    pub(crate) const fn growth(&self) -> usize {
-        self.growth
-    }
-
-    pub(crate) fn commit(self) {
+    pub(crate) fn commit(self) -> qpack::Growth {
+        let growth = self.next.len() - self.owner.len();
         *self.owner = self.next;
+        qpack::Growth::new(growth)
     }
 }
 

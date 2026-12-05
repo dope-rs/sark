@@ -49,7 +49,7 @@ impl<P: section::Policy> AsRef<P::Selection> for Selected<P> {
 }
 
 impl<B, S, C> RetainedHead<B, S, C> {
-    pub fn split_selection(self) -> (RetainedHead<B, (), C>, S) {
+    pub fn split(self) -> (RetainedHead<B, (), C>, S) {
         (RetainedHead { fields: self.fields, pick: (), control: self.control }, self.pick)
     }
     pub fn fields(&self) -> &B {
@@ -264,7 +264,7 @@ impl<C: block::Initial> Core<C> {
 }
 
 impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
-    pub(super) fn finish_fields(
+    pub(super) fn finish_block(
         mut self,
         mut writer: storage::Writer<P::Block>,
         scratch: &mut storage::Scratch,
@@ -278,8 +278,8 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
                         scratch.clear();
                         break 'seal block::Outcome::Rejected(self.core.control.validation());
                     };
-                    let mut outcome = C::finish(self.core.control);
-                    if matches!(outcome, block::Outcome::Initial(control) if control.connect()) {
+                    let mut outcome = C::finish(&self.core.control);
+                    if matches!(outcome, block::Outcome::Initial(control) if control.is_connect()) {
                         let prefix = storage::Tag::AUTHORITY
                             .prefix_with(value.len(), scratch.indexing)
                             .ok_or(lower::Error::Prefix(storage::Tag::AUTHORITY, value.len()))?;
@@ -293,7 +293,7 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
                             &mut self.policy,
                             storage::Tag::AUTHORITY,
                             value.clone(),
-                            writer.lease.as_slice(),
+                            &writer.lease,
                         ));
                         self.core.value(status);
                         match Authority::retained(value) {
@@ -311,7 +311,7 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
                     break 'seal outcome;
                 }
             }
-            C::finish(self.core.control)
+            C::finish(&self.core.control)
         };
         Ok(decode::Final::new(
             writer.finish(),
@@ -321,27 +321,21 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
             self.core.control.framing(),
         ))
     }
-}
 
-impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
     pub(in crate::field::metadata) fn decide(
         &mut self,
         name: record::Span<'_>,
         proof: block::Name,
     ) -> rules::Decision<P::Inspect> {
         let known = proof.head();
-        let mut control = self.core.control;
-        let check = control.accept_name(known);
-        let decision = self.decision(name, known, control, check);
-        self.core.control = control;
-        decision
+        let check = self.core.control.accept_name(known);
+        self.decision(name, known, check)
     }
 
     fn decision(
         &mut self,
         name: record::Span<'_>,
         known: head::Name,
-        control: block::Gate<C>,
         check: block::Validation,
     ) -> rules::Decision<P::Inspect> {
         if check != block::Validation::Valid {
@@ -350,7 +344,7 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
         let action = P::disposition(rules::Candidate::new(&mut self.policy, name, known));
         match action {
             rules::Disposition::Discard
-                if control.is_request() && known == head::Name::Authority =>
+                if self.core.control.is_request() && known == head::Name::Authority =>
             {
                 rules::Decision::Scratch
             }
@@ -368,10 +362,12 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
         token: P::Inspect,
         known: head::Name,
         field: record::View<'_>,
-        retained: &[u8],
+        retained: &pool::Span,
         scratch: &[u8],
     ) {
-        if self.core.check::<A>(known, field, retained, scratch) == rules::Retention::Retain {
+        if self.core.check::<A>(known, field, retained.as_slice(), scratch)
+            == rules::Retention::Retain
+        {
             let status = P::inspect(
                 token,
                 rules::Observation::new(&mut self.policy, field, retained),
@@ -412,7 +408,7 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
         known: head::Name,
         store: rules::Store,
         range: ops::Range<usize>,
-        retained: &[u8],
+        retained: &pool::Span,
     ) {
         match store {
             rules::Store::Scratch => {

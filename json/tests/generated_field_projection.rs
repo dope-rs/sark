@@ -8,7 +8,7 @@ use common::{
     members::OwnedItem,
     nested::Node,
     schema::{
-        FIELD_VALUES, MISSING_FIELDS, NON_STRING_FIELDS, NULL_CHILDREN, NULL_FLAG, RenamedSequence,
+        FIELD_VALUES, MISSING_FIELDS, NON_STRING_FIELDS, NULL_CHILDREN, NULL_FLAG, Renamed,
         SIGNED_INVALID, SIGNED_VALUES, Scalars, Signed,
     },
 };
@@ -93,14 +93,14 @@ fn required_compound_errors() {
 }
 
 #[test]
-fn string_fields_reject_other_values() {
+fn rejects_non_strings() {
     for input in NON_STRING_FIELDS {
         assert!(matches!(
             <OwnedItem as Request>::decode(input),
             Err(parsing::Error::Parse(Error::Invalid)),
         ));
         assert!(matches!(
-            <RenamedSequence as Request>::decode(input),
+            <Renamed as Request>::decode(input),
             Err(parsing::Error::Parse(Error::Invalid)),
         ));
         assert!(matches!(
@@ -108,7 +108,7 @@ fn string_fields_reject_other_values() {
             Err(parsing::Error::Parse(Error::Invalid)),
         ));
         assert!(matches!(
-            <RenamedSequence as Decode>::decode(Shared::try_copy(input).expect("owner")),
+            <Renamed as Decode>::decode(Shared::try_copy(input).expect("owner")),
             Err(parsing::Error::Parse(Error::Invalid)),
         ));
     }

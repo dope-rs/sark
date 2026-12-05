@@ -34,7 +34,6 @@ pub struct Plan {
 pub(in crate::h1::head::request) struct Start {
     target: span::Span,
     plan: target::Target,
-    method: u32,
     version: line::Version,
     transition: Method,
     fields: u32,
@@ -65,7 +64,6 @@ impl Start {
         Ok(Self {
             target: line.target_span(),
             plan: line.plan(),
-            method: line.method().len() as u32,
             version: line.version(),
             transition: Method::from_bytes(line.method()),
             fields,
@@ -155,7 +153,7 @@ impl state::Kind for Kind {
             .map_err(ParseError::Semantic)?;
         Ok(Plan {
             admission: permit,
-            route: route::Line::new(request, start.method, auth, intent, permit.expectation()),
+            route: route::Line::new(request, auth, intent, permit.expectation()),
             connection: conn,
             upgrades,
             version: start.version,

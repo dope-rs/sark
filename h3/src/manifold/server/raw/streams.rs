@@ -4,7 +4,10 @@ use crate::{
         encoder::Pending,
         owners::Projection,
         requests,
-        server::{self, deadline::state, failure, task::ingress::head},
+        server::{
+            self, deadline, failure,
+            task::ingress::{self, head},
+        },
     },
 };
 use dope::core::{
@@ -34,7 +37,7 @@ use dope_quic::{
 use o3::{base::num::Epoch, depot::arena::slab::external, mem::slot};
 use sark_core::{
     body::{admit, credit, flow},
-    decode::incoming,
+    decode,
     life::{self, Event, Outcome},
     manifold::{
         Invoke, Route,
@@ -82,15 +85,12 @@ where
                 schedule::raw::Attached<'slot, 'd, server::Handle<'d, ID>>,
                 Case,
             >,
-            [&'slot mut u32; N],
+            task::Quota<'slot, N>,
         )>,
         queue::Error<server::Handle<'d, ID>>,
     >;
 
     fn insert(mut self, source: Option<S>) -> Self::Owner {
-        const {
-            assert!(N <= 1);
-        }
         let Some(source) = source else {
             return Ok(None);
         };
@@ -122,7 +122,7 @@ where
         for rest in self.quota.iter_mut() {
             **rest -= 1;
         }
-        Ok(Some((id, state.idle(), self.quota)))
+        Ok(Some((id, state.idle(), task::Quota::new(self.quota))))
     }
 }
 
@@ -149,7 +149,7 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
         input: credit::raw::Loan<
             slot::Occupied<
                 'a,
-                incoming::raw::Buffered<
+                decode::raw::Buffered<
                     T,
                     <Q::Head as request::Projection<Q>>::Data<Bytes>,
                     flow::raw::Receiver<'d, Q::Body, (), Infallible, admit::Buffered>,
@@ -190,13 +190,12 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
                 Queued = Flat,
                 Task = fixed::Id<'brand, 'd, KeyTag<ID>, external::Key<Epoch>>,
             >,
-        Flat: task::Storage<'d>,
         Case: schedule::raw::Variant<Flat, Value = task::Body<Case, R::Stream<'d>>>,
         Q: Schema,
         Q::Body: flow::raw::Buffer<'d>,
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: state::State<'d>,
+        D: deadline::State<'d>,
         B: Recv,
     {
         use life::exchange::Id;
@@ -210,7 +209,7 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
             parent,
             tag,
         };
-        let (head, body) = incoming::raw::Buffered::take(input);
+        let (head, body) = decode::raw::Buffered::take(input);
         let body = {
             let mut evidence = native.evidence(&bound);
             body.admit(ledger, &mut evidence)
@@ -233,14 +232,9 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
                         let flow = Id::new(native.handle, id.stream_id());
                         native.life.observe(Event::TaskAdmitted(flow));
                         native.life.observe(Event::TaskPollReady(flow));
-                        let cancel = native.h3.ingress().cancelled(
-                            native.conn,
-                            id.stream_id(),
-                            native.life,
-                            native.handle,
-                        );
+                        let cancel = ingress::cancelled(native, id);
                         if !matches!(cancel, Ok(false)) {
-                            let _ = task::Storage::discard(entry, quota);
+                            let _ = quota.discard(entry);
                             drop(task);
                             Pending::discard(reply, native.h3.h3_mut(), id);
                             let _ = bound.live.finish(

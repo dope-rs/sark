@@ -92,9 +92,7 @@ impl State {
             Notify::Blocked(capacity) => return Ok(Step::Blocked(capacity)),
         };
         apply(owner)?;
-        let growth = qpack::Growth::new(update.growth());
-        update.commit();
-        Ok(Step::Committed(growth))
+        Ok(Step::Committed(update.commit()))
     }
 
     fn partial(&mut self, input: &[u8]) -> Option<Result<strings::Progress, Error>> {
@@ -132,12 +130,16 @@ impl State {
     }
 
     fn finish_name(table: Loan<'_, stages::Name>, string: strings::Cursor) -> Result<(), Error> {
-        string.finish().map_err(|_| Error::NameEncoding)?;
+        string
+            .finish()
+            .map_err(|decoder::Error| Error::NameEncoding)?;
         table.finish(Value::Header).map_err(Error::TableInsert)
     }
 
     fn finish_value(table: Loan<'_, stages::Value>, string: strings::Cursor) -> Result<(), Error> {
-        string.finish().map_err(|_| Error::ValueEncoding)?;
+        string
+            .finish()
+            .map_err(|decoder::Error| Error::ValueEncoding)?;
         table.pending(Value::Commit);
         Ok(())
     }
