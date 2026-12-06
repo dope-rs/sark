@@ -7,10 +7,7 @@ use sark_http::{
         block::{self, Response},
         section::{
             rules,
-            state::{
-                Selected,
-                decode::{Final, Head},
-            },
+            state::decode::{Final, Head},
         },
     },
     payload::response::Method,
@@ -292,8 +289,7 @@ where
     H: block::Initial,
     C: block::Initial,
     S: crate::Source + ?Sized,
-    event::Event<'d, Selected<P>, P::Block, event::Token, Id, H>:
-        From<(K, Head<P, C>)> + From<(Head<P, ()>, K)>,
+    event::Queued<'d, P, H>: From<(K, Head<P, C>)> + From<(Head<P, ()>, K)>,
 {
     let decoded = match decoder::section::<P, A, H, C, S>(
         parts,

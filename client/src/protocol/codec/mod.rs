@@ -36,6 +36,12 @@ pub(crate) mod state;
 
 pub use limits::Limits;
 
+type ParsedHead<'a, 'd, R> = (
+    Consumed<'a, R>,
+    response::Parts,
+    Fields<storage::Shared<resident::State<'d>>>,
+);
+
 #[derive(Clone, Copy)]
 pub struct Codec {
     limits: Limits,
@@ -69,14 +75,7 @@ impl Codec {
         &self,
         storage: &'a mut Storage<R>,
         budget: &resident::Budget<'d>,
-    ) -> Result<
-        Option<(
-            Consumed<'a, R>,
-            response::Parts,
-            Fields<storage::Shared<resident::State<'d>>>,
-        )>,
-        Error,
-    >
+    ) -> Result<Option<ParsedHead<'a, 'd, R>>, Error>
     where
         R: hold::raw::Retain<'d> + buffer::raw::Consume,
     {

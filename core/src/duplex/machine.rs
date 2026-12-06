@@ -1,10 +1,7 @@
 //! Affine duplex transition machine.
 use std::{borrow::BorrowMut, convert::Infallible};
 
-use o3::buffer::{
-    segments,
-    write,
-};
+use o3::buffer::{segments, write};
 
 use crate::duplex;
 
@@ -188,6 +185,9 @@ pub struct Emission<'turn, 'out, 'd, D: duplex::Session<'d>, L> {
     end: End,
 }
 
+pub type Prepared<'turn, 'out, 'd, D, L> =
+    Result<Option<Emission<'turn, 'out, 'd, D, L>>, Violation>;
+
 impl<'d, D: duplex::Session<'d>, L: BorrowMut<usize>> Emission<'_, '_, 'd, D, L> {
     pub const fn end(&self) -> End {
         self.end
@@ -310,7 +310,7 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
         &'turn mut self,
         mut prefix: write::raw::Stage<'turn, 'out, L>,
         scratch: &mut Vec<u8>,
-    ) -> Result<Option<Emission<'turn, 'out, 'd, D, L>>, Violation> {
+    ) -> Prepared<'turn, 'out, 'd, D, L> {
         let Some(staged) = self.advance(prefix.body(), scratch) else {
             return Ok(None);
         };

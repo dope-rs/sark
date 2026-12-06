@@ -14,7 +14,7 @@ use sark_core::manifold::{schedule, stream::Boundary};
 use sark_h2::{server::response, stream::Key};
 use std::{
     convert::Infallible,
-    mem::{self, MaybeUninit},
+    mem::MaybeUninit,
     ptr::{self, NonNull},
 };
 
@@ -127,7 +127,7 @@ impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
             )
         };
         let input = Input::init(place, limit, boundary);
-        mem::forget(input.into_uninit());
+        input.into_uninit();
         unsafe {
             ptr::addr_of_mut!((*target.as_ptr()).route).write(route);
             ptr::addr_of_mut!((*target.as_ptr()).tag).write(0);
@@ -142,7 +142,9 @@ impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
         // SAFETY: this vacancy owns the unpublished payload. write_status initializes it in place.
         unsafe {
             Self::write_status(vacant.as_mut_ptr(), code, Phase::Head);
-            vacant.assume_init().move_to_back(schedule::WorkClass::Control.ready_lane());
+            vacant
+                .assume_init()
+                .move_to_back(schedule::WorkClass::Control.ready_lane());
         }
     }
 
@@ -200,7 +202,7 @@ impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
         let mut input = unsafe { Self::input_field(call) };
         unsafe { io.release(index, input.get_mut()) };
         let decoded = match unsafe { io.one(index) } {
-            Ok(front) => M::decode(front.get().cursor()).map_err(|_| Code::Internal),
+            Ok(front) => M::decode(front.get().cursor()).map_err(|_error| Code::Internal),
             Err(code) => Err(code),
         };
         drop(input);

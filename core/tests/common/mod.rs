@@ -46,6 +46,13 @@ pub union BodyStorage<'d, C: flow::raw::Codec<'d>> {
     buffered: ManuallyDrop<flow::raw::Receiver<'d, C::Buffer, (), Infallible, Buffered>>,
 }
 
+type BodyLoan<'a, 'd, C, O> =
+    credit::raw::Loan<slot::Occupied<'a, flow::raw::Receiver<'d, C, (), Infallible>>, O>;
+type SeedError<'d> = Either<
+    alloc::Error,
+    flow::PushError<Option<segments::raw::Data<'d, (), Infallible>>, segments::Error>,
+>;
+
 impl<'d, C> BodyStorage<'d, C>
 where
     C: flow::raw::Buffer<'d>,
@@ -54,21 +61,18 @@ where
         storage: &'a mut MaybeUninit<Self>,
         track: Track<Open>,
         ledger: &credit::raw::Ledger<'_, O>,
-    ) -> (
-        credit::raw::Loan<slot::Occupied<'a, flow::raw::Receiver<'d, C, (), Infallible>>, O>,
-        *mut MaybeUninit<flow::raw::Receiver<'d, C, (), Infallible, Finished>>,
-    ) {
-        let root = storage.as_mut_ptr();
-        let pointer = root.cast::<flow::raw::Receiver<'d, C, (), Infallible>>();
+    ) -> BodyLoan<'a, 'd, C, O> {
+        let pointer = storage
+            .as_mut_ptr()
+            .cast::<flow::raw::Receiver<'d, C, (), Infallible>>();
         // SAFETY: this one union owns both complete layouts at their common base.
         let vacant = unsafe { slot::raw::Vacant::new(&mut *pointer.cast()) };
         let owner =
             flow::raw::Receiver::<'d, C, (), Infallible>::start(vacant, Default::default(), track);
-        drop(owner.into_uninit());
+        owner.into_uninit();
         // SAFETY: fresh zero-credit input belongs only to this ledger; the old
         // occupied owner has relinquished destruction without moving its value.
-        let owner = unsafe { ledger.bind_mut(&mut *pointer).into_slot() };
-        (owner, root.cast())
+        unsafe { ledger.bind_mut(&mut *pointer).into_slot() }
     }
 }
 
@@ -80,20 +84,11 @@ impl<'d> BodyStorage<'d, Segmented> {
     /// # Safety
     /// The receiver is the fresh empty body returned by BodyStorage::start, with no data loans.
     pub unsafe fn seed<O: credit::Origin, E: credit::Evidence>(
-        state: &mut credit::raw::Loan<
-            slot::Occupied<'_, flow::raw::Receiver<'d, Segmented, (), Infallible>>,
-            O,
-        >,
+        state: &mut BodyLoan<'_, 'd, Segmented, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         source: storage::NonEmpty<Shared<resident::State<'d>>>,
-    ) -> Result<
-        (),
-        Either<
-            alloc::Error,
-            flow::PushError<Option<segments::raw::Data<'d, (), Infallible>>, segments::Error>,
-        >,
-    > {
+    ) -> Result<(), SeedError<'d>> {
         let root = segments::raw::Header::try_new(segments::Plan {
             segments: 1,
             chains: 0,

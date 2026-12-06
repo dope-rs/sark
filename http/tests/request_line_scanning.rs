@@ -69,13 +69,13 @@ fn checks_separator_lanes() {
         raw.extend(iter::repeat_n(b'a', len - 1));
         raw.extend_from_slice(b" HTTP/1.1\r\n");
 
-        let line = (Request::parse(&raw))
+        let line = (Request::parse(raw.as_slice()))
             .expect("complete request line must parse")
             .expect("complete request line must parse");
         assert_eq!(line.target(), &raw[start..start + len]);
 
         raw[start + len - 1] = b'\r';
-        assert!(Request::parse(&raw).is_err());
+        assert!(Request::parse(raw.as_slice()).is_err());
     }
 }
 
@@ -121,7 +121,7 @@ fn admits_rfc3986_bytes() {
             wide[65] = byte;
             for target in [short.as_slice(), wide.as_slice()] {
                 assert_eq!(
-                    matches!(Request::parse(&target.request()), Ok(Some(_))),
+                    matches!(Request::parse(target.request().as_slice()), Ok(Some(_))),
                     ordinary || byte == b'?',
                     "byte {byte:#04x}, context {context:#04x}, length {}",
                     target.len(),
@@ -138,14 +138,14 @@ fn scans_all_simd_lanes() {
         target.extend(iter::repeat_n(b'a', pad));
         target.extend_from_slice(b"%2f?q=%41??tail");
         let raw = target.request();
-        let line = (Request::parse(&raw))
+        let line = (Request::parse(raw.as_slice()))
             .expect("complete request line must parse")
             .expect("complete request line must parse");
         assert_eq!(line.target(), target);
 
         let percent = 1 + pad;
         target[percent + 2] = b'g';
-        assert!(Request::parse(&target.request()).is_err());
+        assert!(Request::parse(target.request().as_slice()).is_err());
     }
 }
 
@@ -171,7 +171,7 @@ fn keeps_first_path_error() {
         target[0] = b'/';
         target[at..at + 4].copy_from_slice(b"#%zz");
         assert_eq!(
-            Request::parse(&target.request()).err(),
+            Request::parse(target.request().as_slice()).err(),
             Some(error::Request::Target(target::Error::Path(
                 path::Error::Byte { at, byte: b'#' }
             ))),
@@ -179,7 +179,7 @@ fn keeps_first_path_error() {
 
         target[at..at + 4].copy_from_slice(b"%zz#");
         assert_eq!(
-            Request::parse(&target.request()).err(),
+            Request::parse(target.request().as_slice()).err(),
             Some(error::Request::Target(target::Error::Path(
                 path::Error::Escape {
                     at,

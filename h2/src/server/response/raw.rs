@@ -1,5 +1,5 @@
+use crate::block::Plan;
 use crate::{
-    ServerRole,
     conn::{event, machine, machine::streams},
     frame::numbers,
     server::{
@@ -106,7 +106,7 @@ impl<'d> Pending<'d> {
         input: credit::raw::Loan<slot::Occupied<'_, Self>, O>,
         conn: &mut machine::Connection<
             'd,
-            crate::ServerRole,
+            Plan,
             F,
             Shared<resident::State<'d>>,
             rules::RejectPush,
@@ -261,11 +261,10 @@ impl<Tag: Copy> Status<Tag> {
         const TASK: bool,
     >(
         mut root: Vacancy<'_, stream::Key, I, N>,
-        tag: Tag,
         code: Code,
         carrier: &machine::Connection<
             'd,
-            ServerRole,
+            Plan,
             F,
             Shared<resident::State<'d>>,
             rules::RejectPush,
@@ -274,6 +273,7 @@ impl<Tag: Copy> Status<Tag> {
         limit: usize,
         mode: &mut M,
     ) where
+        I: task::raw::Incoming<'d, HeadTag = Tag>,
         F: rules::Policy,
         E: event::Evidence,
         M: life::Mode<C, stream::Key, Observer: Transitions>,
@@ -291,7 +291,7 @@ impl<Tag: Copy> Status<Tag> {
                 .cast::<Code>()
                 .as_ptr()
                 .write(code);
-            pointer.cast::<Tag>().as_ptr().write(tag);
+            pointer.cast::<Tag>().as_ptr().write(I::STATUS);
         }
         let mut entry = unsafe { root.assume_init() };
         entry.move_to_back(if blocked {
@@ -299,10 +299,8 @@ impl<Tag: Copy> Status<Tag> {
         } else {
             Index::<N>::at::<0>()
         });
-        if TASK {
-            if let Some(observer) = mode.observer() {
-                Transitions::transition(observer, key, Transition::ResponseReady);
-            }
+        if TASK && let Some(observer) = mode.observer() {
+            Transitions::transition(observer, key, Transition::ResponseReady);
         }
     }
 
@@ -310,7 +308,7 @@ impl<Tag: Copy> Status<Tag> {
         requests: &mut Records<stream::Key, I, N>,
         carrier: &machine::Connection<
             'd,
-            ServerRole,
+            Plan,
             F,
             Shared<resident::State<'d>>,
             rules::RejectPush,
@@ -319,10 +317,10 @@ impl<Tag: Copy> Status<Tag> {
         key: stream::Key,
         limit: usize,
         code: Code,
-        tag: Tag,
         mode: &mut M,
     ) -> Result<(), numbers::ErrorCode>
     where
+        I: task::raw::Incoming<'d, HeadTag = Tag>,
         F: rules::Policy,
         E: event::Evidence,
         M: life::Mode<C, stream::Key, Observer: Transitions>,
@@ -330,7 +328,7 @@ impl<Tag: Copy> Status<Tag> {
         let (root, ()) = requests
             .try_vacant(key, ())
             .map_err(reject::raw::rejected)?;
-        unsafe { Self::install::<_, C, _, _, _, N, TASK>(root, tag, code, carrier, limit, mode) };
+        unsafe { Self::install::<_, C, _, _, _, N, TASK>(root, code, carrier, limit, mode) };
         Ok(())
     }
 
@@ -341,7 +339,7 @@ impl<Tag: Copy> Status<Tag> {
         code: Code,
         carrier: &mut machine::Connection<
             'd,
-            ServerRole,
+            Plan,
             F,
             Shared<resident::State<'d>>,
             rules::RejectPush,
@@ -366,7 +364,7 @@ impl<Tag: Copy> Status<Tag> {
         let writer = match streams::Writer::new(carrier, key) {
             Ok(writer) => writer,
             Err(error) => {
-                drop(row.into_uninit());
+                row.into_uninit();
                 let code = error.code();
                 let error = report.failure(mode, call, error);
                 reject::raw::close::<_, _, _, _, TASK>(carrier, call, code, mode);
@@ -381,7 +379,7 @@ impl<Tag: Copy> Status<Tag> {
                     return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
                 }
                 Err((writer, error)) => {
-                    drop(row.into_uninit());
+                    row.into_uninit();
                     let code = error.code();
                     let error = report.failure(mode, call, error);
                     report.retired(mode, owner, writer.reset::<E>(code));
@@ -423,14 +421,7 @@ pub(in crate::server) fn reported<
 }
 
 pub(in crate::server) fn retire<'d, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
-    conn: &mut machine::Connection<
-        'd,
-        crate::ServerRole,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-    >,
+    conn: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>, rules::RejectPush, E>,
     owner: C,
     key: stream::Key,
     mode: &mut M,
@@ -440,10 +431,11 @@ pub(in crate::server) fn retire<'d, C: Copy, F, E, M, const LOCAL: bool, const C
     E: event::Evidence,
     M: life::Mode<C, stream::Key>,
 {
-    if LOCAL && !CLOSED {
-        if let Some(write) = conn.streams().retire(key, code) {
-            write.release(mode, owner, cause::Staging::Reset);
-        }
+    if LOCAL
+        && !CLOSED
+        && let Some(write) = conn.streams().retire(key, code)
+    {
+        write.release(mode, owner, cause::Staging::Reset);
     }
 }
 
@@ -461,7 +453,7 @@ pub(in crate::server) unsafe fn entry<
 >(
     entry: schedule::Entry<'_, stream::Key, I, N>,
     credit: &mut credit::raw::Account,
-    conn: &mut machine::Connection<'d, crate::ServerRole, F, Shared<resident::State<'d>>>,
+    conn: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
     owner: C,
     key: stream::Key,
     mode: &mut M,
@@ -477,7 +469,7 @@ pub(in crate::server) unsafe fn entry<
         let payload = NonNull::from(unsafe { input.as_mut_ptr().as_mut() }.get_mut());
         let metadata = input.as_mut_ptr();
         let input = unsafe { input.project(payload) };
-        let vacant = unsafe { metadata.as_ptr().read() }.into_uninit();
+        unsafe { metadata.as_ptr().read() }.into_uninit();
         if let Err(error) = I::reset::<_, _, _, _, _, LOCAL, CLOSED>(
             input,
             &mut ledger,
@@ -495,6 +487,5 @@ pub(in crate::server) unsafe fn entry<
                 conn.streams().cancel(key, error.code());
             }
         }
-        drop(vacant);
     });
 }

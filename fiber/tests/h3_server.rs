@@ -121,8 +121,6 @@ fn sync_rejection() {
         let cause = Cell::new(None);
         let proof = Scenario::new("response-preparation-rejected", [request]).try_run_with(
             Network::plain,
-            Default::default(),
-            None,
             Disabled,
             deadline::Disabled,
             |error| assert!(cause.replace(Some(format!("{error:?}"))).is_none()),
@@ -461,8 +459,6 @@ fn stream_observation() {
     let request = Spec::new(b"/async/stream/resident", b"retained-input").serves(b"retained-");
     let proof = Scenario::new("custom-stream-observer", [request]).try_run_with(
         Network::plain,
-        Default::default(),
-        None,
         Disabled,
         deadline::Disabled,
         |_| {},
@@ -484,7 +480,7 @@ fn response_failure() {
     use o3::buffer::{storage, write::consume};
     use sark_http::payload::response::status::Code;
 
-    let length = consume::Error::check(2, 1).err().expect("invalid length");
+    let length = consume::Error::new(NonZero::new(2).expect("length"), 1);
     for (path, cause, polls, drops) in [
         (
             &b"/async/stream/fail"[..],
@@ -517,8 +513,6 @@ fn response_failure() {
         )
         .try_run_with(
             Network::plain,
-            Default::default(),
-            None,
             Disabled,
             deadline::Disabled,
             |cause| errors.push(format!("{cause:?}")),

@@ -26,7 +26,7 @@ const MISSING: &[u8] =
 
 #[test]
 fn follows_origin_redirects() {
-    let cases: &[(&[(&str, &[u8])], &[u8])] = &[
+    let cases: &[(&[peer::Route<'_>], &[u8])] = &[
         (&[
             ("/start", b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
             ("/final", b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\narrived"),
@@ -49,16 +49,11 @@ fn follows_origin_redirects() {
         let path = routes[0].0;
         peer::with_get(routes, MISSING, |addr| {
             for flavor in FLAVORS {
-                flavor
-                    .get(addr, path)
-                    .try_run(|result| {
-                        let response = result.expect("redirect response");
-                        assert_eq!(response.status(), status::Code::OK, "{path}");
-                        assert!(response.chunks().flatten().eq(expected), "{path}");
-                    })
-                    .unwrap_or_else(|cause| {
-                        panic!("{}: {:?}", "redirect request execution", cause.cause())
-                    });
+                flavor.get(addr, path).run(|result| {
+                    let response = result.expect("redirect response");
+                    assert_eq!(response.status(), status::Code::OK, "{path}");
+                    assert!(response.chunks().flatten().eq(expected), "{path}");
+                });
             }
         });
     }
@@ -69,19 +64,14 @@ fn redirect_loop_rejected() {
     let to_a = b"HTTP/1.1 302 Found\r\nLocation: /a\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
     peer::with_get(&[("/a", TO_B), ("/b", to_a)], MISSING, |addr| {
         for flavor in FLAVORS {
-            flavor
-                .get(addr, "/a")
-                .try_run(|outcome| {
-                    let failure = outcome.err().expect("redirect loop must be rejected");
-                    assert!(failure.safety() == Safety::PossiblyCommitted);
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Redirect(redirect::Error::Loop)
-                    ));
-                })
-                .unwrap_or_else(|cause| {
-                    panic!("{}: {:?}", "HTTP request execution", cause.cause())
-                });
+            flavor.get(addr, "/a").run(|outcome| {
+                let failure = outcome.err().expect("redirect loop must be rejected");
+                assert!(failure.safety() == Safety::PossiblyCommitted);
+                assert!(matches!(
+                    failure.cause(),
+                    Error::Redirect(redirect::Error::Loop)
+                ));
+            });
         }
     });
 }
@@ -89,19 +79,16 @@ fn redirect_loop_rejected() {
 #[test]
 fn rejects_cross_origin() {
     peer::with_get(&[("/start", CROSS_ORIGIN)], MISSING, |addr| {
-        Flavor::Fixed
-            .get(addr, "/start")
-            .try_run(|outcome| {
-                let failure = outcome
-                    .err()
-                    .expect("cross-origin redirect must be rejected");
-                assert!(failure.safety() == Safety::PossiblyCommitted);
-                assert!(matches!(
-                    failure.cause(),
-                    Error::Request(RequestError::CrossOrigin)
-                ));
-            })
-            .unwrap_or_else(|cause| panic!("{}: {:?}", "HTTP request execution", cause.cause()));
+        Flavor::Fixed.get(addr, "/start").run(|outcome| {
+            let failure = outcome
+                .err()
+                .expect("cross-origin redirect must be rejected");
+            assert!(failure.safety() == Safety::PossiblyCommitted);
+            assert!(matches!(
+                failure.cause(),
+                Error::Request(RequestError::CrossOrigin)
+            ));
+        });
     });
 }
 
@@ -113,17 +100,12 @@ fn accepts_terminal_304() {
         let addr = acceptor.local_addr().expect("listener address");
         let (served, ()) = thread::Join::scope(
             move || {
-                flavor
-                    .get(addr, "/start")
-                    .try_run(|result| {
-                        assert_eq!(
-                            result.expect("terminal response").status(),
-                            status::Code::NOT_MODIFIED
-                        );
-                    })
-                    .unwrap_or_else(|cause| {
-                        panic!("{}: {:?}", "terminal request execution", cause.cause())
-                    });
+                flavor.get(addr, "/start").run(|result| {
+                    assert_eq!(
+                        result.expect("terminal response").status(),
+                        status::Code::NOT_MODIFIED
+                    );
+                });
             },
             process::STACK,
             |join| {
@@ -180,11 +162,11 @@ fn preserves_method_policy() {
                     &headers,
                     b"payload",
                 )
-                .try_run(|result| assert_eq!(result.expect("redirect response").status(), status::Code::OK),
-).unwrap_or_else(|cause| panic!("{}: {:?}", "redirect policy execution", cause.cause()));
+                .run(|result| assert_eq!(result.expect("redirect response").status(), status::Code::OK),
+);
             }, process::STACK, |join| {
                 let result = (|| {
-                let first = format!("HTTP/1.1 {status} Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
+                let redirect = format!("HTTP/1.1 {status} Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
                 let mut count = 0;
                 loop {
                     let accepted = acceptor.accept_for(GUARD)?.expect("policy connection");
@@ -206,7 +188,7 @@ fn preserves_method_policy() {
                         assert_eq!(request.method(), method);
                         assert_eq!(request.body(), if first || retain { b"payload".as_slice() } else { &[] });
                         let (target, reply) = match count {
-                            0 => ("/start", first.as_bytes()),
+                            0 => ("/start", redirect.as_bytes()),
                             1 if !retain => ("/final", b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /after\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".as_slice()),
                             1 => ("/final", OK),
                             _ => ("/after", OK),

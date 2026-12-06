@@ -7,49 +7,38 @@ pub(crate) mod raw;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Key(u32);
 
-/// The four-byte masking phase carried across payload chunks.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Cursor(Key);
-
 impl Key {
     pub const fn new(bytes: [u8; 4]) -> Self {
         Self(u32::from_ne_bytes(bytes))
     }
 
-    pub const fn bytes(self) -> [u8; 4] {
-        self.0.to_ne_bytes()
-    }
-
-    pub const fn cursor(self) -> Cursor {
-        Cursor(self)
-    }
-
     pub const fn advanced(self, offset: usize) -> Self {
-        let word = u32::from_le_bytes(self.bytes());
-        Self::new(
-            word.rotate_right((offset as u32).wrapping_mul(8))
-                .to_le_bytes(),
-        )
+        let shift = (offset as u32).wrapping_mul(8);
+        Self(u32::from_le(self.0.to_le().rotate_right(shift)))
+    }
+
+    pub fn apply(self, buf: &mut [u8]) -> &mut [u8] {
+        raw::apply(self.0, buf);
+        buf
+    }
+
+    pub fn apply_next<'buf>(&mut self, buf: &'buf mut [u8]) -> &'buf mut [u8] {
+        raw::apply(self.0, buf);
+        *self = self.advanced(buf.len());
+        buf
+    }
+
+    /// Copies and unmasks the common prefix of both slices.
+    pub fn copy<'dst>(self, dst: &'dst mut [u8], src: &[u8]) -> &'dst mut [u8] {
+        raw::copy(self.0, dst, src)
     }
 
     pub(crate) fn initializer(self, source: &[u8]) -> raw::Init<'_> {
-        raw::Init::new(self, source)
-    }
-}
-
-impl Cursor {
-    pub const fn key(self) -> Key {
-        self.0
-    }
-
-    pub fn apply<'buf>(&mut self, buf: &'buf mut [u8]) -> &'buf mut [u8] {
-        let next = self.0.advanced(buf.len());
-        let output = self.0.apply(buf);
-        self.0 = next;
-        output
+        raw::Init {
+            word: self.0,
+            source,
+        }
     }
 }
 
 const _: () = assert!(mem::size_of::<Key>() == 4);
-const _: () = assert!(mem::size_of::<Cursor>() == 4);

@@ -105,8 +105,10 @@ unsafe fn finish(frames: &wire::Frames, bytes: &mut [u8], used: usize) {
 }
 
 fn apply(encoder: &mut encode::Encoder) {
+    use delta::raw::Source as _;
+
     // SAFETY: the same finished journal remains exclusive until publication.
-    unsafe { delta::raw::apply(encoder) };
+    unsafe { encoder.finished() }.apply();
     encoder.finish_block();
 }
 
@@ -190,15 +192,7 @@ pub(in crate::conn) unsafe fn commit(
     let slot = ptr::from_mut(&mut headers.prepared);
     let selected = unsafe { (&mut *slot).as_mut_slice().as_mut_ptr() };
     let block = unsafe { &raw mut (*selected).block };
-    match unsafe {
-        publish(
-            &mut headers.encoder,
-            &headers.blocks,
-            outbound,
-            key,
-            block,
-        )
-    } {
+    match unsafe { publish(&mut headers.encoder, &headers.blocks, outbound, key, block) } {
         Ok(ControlFlow::Break(full)) => Ok(ControlFlow::Break(full)),
         Ok(ControlFlow::Continue(())) => {
             let effect = unsafe { (&raw const (*selected).effect).read() };

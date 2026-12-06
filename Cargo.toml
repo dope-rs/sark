@@ -45,7 +45,6 @@ pin-project = "1"
 prost = { version = "=0.14.4", default-features = false, features = ["std"] }
 prost-build = "=0.14.4"
 sark-core = { path = "core", version = "0.40.0" }
-sark-fiber = { path = "fiber", version = "0.40.0" }
 sark-gen = { path = "gen", version = "0.40.0" }
 sark-h1 = { path = "h1", version = "0.40.0" }
 sark-ws = { path = "ws", version = "0.40.0" }

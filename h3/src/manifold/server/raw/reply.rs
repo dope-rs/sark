@@ -1,8 +1,9 @@
 use crate::{
+    conn::io::replies::Pending,
     frame::ErrorCode,
     manifold::{
         self,
-        encoder::Pending,
+        encoder::pending::Initial,
         server::{
             self, deadline, failure, rotation,
             task::{
@@ -16,7 +17,7 @@ use crate::{
 use dope::core::{
     driver::{
         self,
-        schedule::{app::step, clock, ready},
+        schedule::{app::step, ready},
     },
     executor::task::{Fiber, storage::fixed::schedule},
 };
@@ -56,9 +57,7 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
             B,
         >,
         life: &mut O,
-        build: bool,
-        parent: ready::Target<'d>,
-        now: clock::Moment<'d>,
+        parent: Option<ready::Target<'d>>,
     ) -> step::Flow
     where
         F: Fiber<'d, Output = V>,
@@ -73,12 +72,13 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
         B: Retain<'d>,
         Auth: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     {
+        let now = driver.driver_ref().clock().now();
         let (mut selected, mut context, permit) = selected.into_parts(driver);
         let mut future = selected.parts_mut().0.value();
         let admitted = context.admitted(permit);
         let Poll::Ready(value) = (unsafe { admitted.invoke(future.as_mut().fiber()).0 }) else {
             let requeue = context.into_requeue();
-            return pending::<true, _, _, _, ID>(selected, requeue, life, build, parent);
+            return pending::<true, _, _, _, ID>(selected, requeue, life, parent);
         };
         let request = future.as_ref().get_ref().id;
         let queue = selected.parts_mut().0.owners();
@@ -93,14 +93,14 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
             let _ = context.into_requeue();
             quota.discard(selected.into_parts().0)
         };
-        if build {
+        if let Some(parent) = parent {
             parent.wake();
         }
         match conns.run(target.connection(), |access| {
             let (state, mut conn) = match access {
                 Ok(access) => access,
                 Err(_) => {
-                    let flow = flow(queue, build);
+                    let flow = flow(queue, parent.is_some());
                     drop(value);
                     return Err(flow);
                 }
@@ -178,13 +178,17 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
                                     closing = matches!(current, server::raw::Entry::Closing(_));
                                     unsafe { server::raw::stop(entry) };
                                     let owner = unsafe {
-                                        server::raw::vacant::<Pending<'d, O::Retention>>(
+                                        server::raw::vacant::<Pending<'d, Initial<O::Retention>>>(
                                             entry.cast::<u8>(),
                                         )
                                         .assume_init()
                                     };
                                     drop(value);
-                                    Pending::discard(owner, native.h3.h3_mut(), id);
+                                    Pending::discard(
+                                        owner,
+                                        native.h3.h3_mut().reply(),
+                                        id.target(),
+                                    );
                                     Err(ErrorCode::Internal)
                                 }
                                 server::raw::Entry::Responding(code) => {
@@ -238,7 +242,7 @@ pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Applicati
             conn.set_deadline(due);
             Ok(())
         }) {
-            Ok(()) => flow(queue, build),
+            Ok(()) => flow(queue, parent.is_some()),
             Err(flow) => flow,
         }
     }

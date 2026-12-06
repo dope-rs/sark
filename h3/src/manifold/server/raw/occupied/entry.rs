@@ -1,8 +1,8 @@
 use crate::{
+    conn::io::replies::Pending,
     frame::ErrorCode,
     manifold::{
         self, Phase,
-        encoder::Pending,
         requests::{self, Error},
         server::{
             self, deadline, failure, rotation,
@@ -16,9 +16,7 @@ use dope_quic::{
     stream::{Retain, release},
     wire::stream,
 };
-use o3::{
-    mem::slot,
-};
+use o3::mem::slot;
 use sark_core::{
     body,
     life::{self, Event, Outcome, exchange},
@@ -160,7 +158,7 @@ impl Entry {
                             let initial = unsafe { server::raw::take_slot(root, initial) };
                             if !matches!(cancel, Ok(false)) {
                                 let _ = A::discard_task(app.as_mut(), task);
-                                Pending::discard(initial, native.h3.h3_mut(), id);
+                                Pending::discard(initial, native.h3.h3_mut().reply(), id.target());
                                 break 'poll live.finish(
                                     &mut native,
                                     id,
@@ -394,7 +392,6 @@ impl Entry {
             }
             native.flow()
         };
-        drop(native);
         if flush.is_continue() {
             state.flush_h3(life, conn, handle);
         }
@@ -409,7 +406,7 @@ impl Entry {
 
     pub(super) unsafe fn hold<const RESIDENT: bool, T>(tag: *mut u8, value: slot::Occupied<'_, T>) {
         if RESIDENT {
-            drop(value.into_uninit());
+            value.into_uninit();
         } else {
             unsafe { server::raw::vacant::<T>(tag) }
                 .get_mut()

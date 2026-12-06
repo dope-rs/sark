@@ -38,5 +38,8 @@ fn reports_construction() {
     )
     .expect("application admission");
     runtime::Build::App(alloc::Error::Overflow).rejected(Pin::new(&mut app));
-    assert_eq!(observed.take(), Some(runtime::Build::App(alloc::Error::Overflow)));
+    assert_eq!(
+        observed.take(),
+        Some(runtime::Build::App(alloc::Error::Overflow))
+    );
 }

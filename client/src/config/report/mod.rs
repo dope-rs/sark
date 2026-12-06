@@ -113,11 +113,14 @@ impl<E: Impossible> raw::Policy<E> for Never {
         token.bind(Native::default())
     }
 
-    unsafe fn arm<'d>(
-        _: &Self::Pool,
+    unsafe fn arm<'a, 'd>(
+        _: &'a Self::Pool,
         state: &Self::State<'d>,
         token: &mut region::Token<region::Identity<'d>>,
-    ) -> Arm<Self::Stored> {
+    ) -> Arm<Self::Detail<'a>>
+    where
+        E: 'a,
+    {
         match token.borrow(state).error() {
             None => Arm::Ready,
             Some(error) => Arm::Failed(error),

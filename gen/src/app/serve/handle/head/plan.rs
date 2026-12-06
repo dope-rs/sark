@@ -1,5 +1,15 @@
 use crate::{
-    app::{route, serve::{self, duplex, handle::{dispatch, head::{Head, Names, target}}}, spec},
+    app::{
+        route,
+        serve::{
+            self, duplex,
+            handle::{
+                dispatch,
+                head::{Head, Names, target},
+            },
+        },
+        spec,
+    },
     runtime::paths::Paths,
 };
 
@@ -30,9 +40,11 @@ pub(in crate::app::serve::handle) fn build<M>(
     let params: Vec<_> = (0..entries.len())
         .map(|index| symbols.ident(&format!("__HeadRequest{index}")))
         .collect();
-    let decls = (!params.is_empty()).then(|| quote!(<#(
+    let decls = (!params.is_empty()).then(|| {
+        quote!(<#(
         #params: #ns_core::route::Schema<Head: #ns_core::request::Read<#params>>,
-    )*>));
+    )*>)
+    });
     let args = (!params.is_empty()).then(|| quote!(<#( #params, )*>));
     let path = format_ident!("{}HeadPath", spec.name);
     let (path_ty, choose, project) = target::plan(paths, entries, &params, &choice, &path);
@@ -391,4 +403,4 @@ pub(in crate::app::serve::handle) fn build<M>(
         causes: quote!(#cause_ty),
         method: methods.head_method_key.clone(),
     }
- }
+}

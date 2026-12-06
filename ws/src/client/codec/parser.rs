@@ -93,12 +93,10 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
-        id: conn::Id<'d, ID>,
+        (id, _, sink): (conn::Id<'d, ID>, ready::Target<'d>, Queue<'_, 'd, Shared>),
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
-        _: ready::Target<'d>,
-        sink: Queue<'_, 'd, Shared>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, Failure> {
         if !conn.next(work, false)? {
@@ -282,12 +280,10 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
-        id: conn::Id<'d, ID>,
+        (id, _, sink): (conn::Id<'d, ID>, ready::Target<'d>, Queue<'_, 'd, Shared>),
         _: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        sink: Queue<'_, 'd, Shared>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, Failure> {
         if conn.admit(work).is_pending() {

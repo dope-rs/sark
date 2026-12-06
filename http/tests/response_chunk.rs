@@ -1,5 +1,5 @@
-use o3::buffer::storage::Shared;
 use o3::buffer::resident;
+use o3::buffer::storage::Shared;
 use sark_http::payload::response::dispatch::chunk::Chunk;
 
 #[test]

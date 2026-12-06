@@ -242,7 +242,7 @@ fn packed(masks: [u16; 4]) -> u64 {
 /// The mask carries one bit per byte, so its lowest set bit names the byte
 /// without a second search or a panic path.
 fn first(group: &[[u8; LANE]; 4], found: NonZero<u64>) -> (usize, u8) {
-    let ordinal = found.get().trailing_zeros() as usize;
+    let ordinal = found.trailing_zeros() as usize;
     (ordinal, group[ordinal / LANE][ordinal % LANE])
 }
 

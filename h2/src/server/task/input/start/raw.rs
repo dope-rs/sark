@@ -1,8 +1,13 @@
 use crate::{
     conn::event,
     server::{
-        self, RequestHead,
-        task::{self, Connection, Product, identify, input::finish, response, timers::Transitions},
+        RequestHead,
+        task::{
+            self, Connection, Product, identify,
+            input::{Buffered, finish},
+            response,
+            timers::Transitions,
+        },
     },
     stream,
 };
@@ -16,11 +21,10 @@ use dope::{
     },
     manifold::network::listener::conn,
 };
-use o3::{depot::array::Index, mem::slot};
+use o3::depot::array::Index;
 use sark_core::{
-    body::{self, admit, credit, flow},
+    body::{admit, credit, flow},
     deadline::timeline::Transition,
-    decode,
     life,
     manifold::{
         self,
@@ -32,9 +36,18 @@ use sark_core::{
 use sark_http::{field::metadata::section::rules, request::Id};
 use std::{convert::Infallible, mem::offset_of, ops::ControlFlow, ptr};
 
+type Fresh<'a, 'account, 'row, 'meta, 'work, 'd, I, O, F, E, Owner, M, P, const N: usize> =
+    task::raw::Input<
+        'a,
+        'account,
+        Vacancy<'row, stream::Key, I, N>,
+        O,
+        Connection<'d, F, E>,
+        task::raw::Turn<'meta, 'work, 'd, Owner, M, P>,
+    >;
+
 pub(in crate::server::task) unsafe fn buffered<
     'row,
-    'value,
     'turn,
     'd,
     I,
@@ -55,20 +68,18 @@ pub(in crate::server::task) unsafe fn buffered<
     const TASK: bool,
     const WRITABLE: bool,
 >(
-    row: Vacancy<'row, stream::Key, I, N>,
-    mut vacant: credit::raw::Loan<slot::raw::Vacant<'value, I>, O>,
+    task::raw::Input {
+        mut row,
+        ledger,
+        native: carrier,
+        turn,
+    }: Fresh<'_, '_, 'row, '_, '_, 'd, I, O, F, E, Owner, M, P, N>,
     head: RequestHead<Q>,
     start: admit::Start,
     [open_tag, ready]: [Tag; 2],
-    ledger: &mut credit::raw::Ledger<'_, O>,
     permit: Option<app::Permit<'turn, 'd>>,
-    limits: &server::Config,
-    carrier: &mut Connection<'d, F, E>,
-    owner: Owner,
     app: &S,
     storage: A,
-    mode: &mut M,
-    report: &mut P,
 ) -> ControlTurn<crate::conn::DataBlock>
 where
     I: task::raw::Incoming<'d>,
@@ -76,11 +87,6 @@ where
     C: flow::raw::Buffer<'d>,
     O: credit::Origin,
     Route: manifold::Route<S, Request = Q>,
-    for<'v> Q: route::Project<
-            'd,
-            &'v mut <C as flow::raw::Codec<'d>>::Output<Infallible, Infallible>,
-            Infallible,
-        >,
     for<'v> Route: manifold::Invoke<
             'd,
             S,
@@ -98,107 +104,91 @@ where
     const {
         assert!(
             size_of::<I>()
-                >= size_of::<
-                    decode::raw::Buffered<
-                        Tag,
-                        RequestHead<Q>,
-                        flow::raw::Receiver<
-                            'd,
-                            C,
-                            Infallible,
-                            Infallible,
-                            admit::Buffered,
-                            C::Parts,
-                        >,
-                        Prefix,
-                    >,
-                >()
+                >= size_of::<Buffered<'d, Tag, RequestHead<Q>, C, Prefix, admit::Buffered, C::Parts>>(
+                )
         );
         assert!(
             align_of::<I>()
                 >= align_of::<
-                    decode::raw::Buffered<
-                        Tag,
-                        RequestHead<Q>,
-                        flow::raw::Receiver<
-                            'd,
-                            C,
-                            Infallible,
-                            Infallible,
-                            admit::Buffered,
-                            C::Parts,
-                        >,
-                        Prefix,
-                    >,
+                    Buffered<'d, Tag, RequestHead<Q>, C, Prefix, admit::Buffered, C::Parts>,
                 >()
         );
         assert!(
-            offset_of!(decode::raw::Buffered<Tag,RequestHead<Q>,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered>,Prefix>,body)
-                == offset_of!(decode::raw::Buffered<Tag,RequestHead<Q>,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered,C::Parts>,Prefix>,body)
+            offset_of!(
+                Buffered<'d, Tag, RequestHead<Q>, C, Prefix, admit::Buffered>,
+                body
+            ) == offset_of!(
+                Buffered<'d, Tag, RequestHead<Q>, C, Prefix, admit::Buffered, C::Parts>,
+                body
+            )
         );
         if TASK {
             assert!(size_of::<Prefix>() == size_of::<response::Head<'d>>());
             assert!(align_of::<Prefix>() == align_of::<response::Head<'d>>());
             assert!(
-                offset_of!(decode::raw::Buffered<Tag,RequestHead<Q>,flow::raw::Receiver<'d,C,Infallible,Infallible>,Prefix>,prefix)
+                offset_of!(Buffered<'d, Tag, RequestHead<Q>, C, Prefix>, prefix)
                     == offset_of!(response::raw::HeadLayout<'d, I::HeadTag>, head)
             );
         } else {
             assert!(size_of::<Prefix>() == 0);
         }
     }
-    let target = vacant.as_mut_ptr().cast::<decode::raw::Buffered<
-        Tag,
-        RequestHead<Q>,
-        flow::raw::Receiver<'d, C, Infallible, Infallible>,
-        Prefix,
-    >>();
-    let body = match unsafe {
-        decode::raw::Buffered::<
-            Tag,
-            RequestHead<Q>,
-            flow::raw::Receiver<'d, C, Infallible, Infallible>,
-            Prefix,
-        >::start(vacant.reborrow(), start)
-    } {
+    let mut pointer = row.as_mut_ptr().cast::<std::mem::MaybeUninit<I>>();
+    let target = pointer.cast::<Buffered<'d, Tag, RequestHead<Q>, C, Prefix>>();
+    // SAFETY: this loan is the original request row in this ledger's store.
+    let input = unsafe { ledger.bind_mut(pointer.as_mut()) };
+    let body = match unsafe { Buffered::<'d, Tag, RequestHead<Q>, C, Prefix>::start(input, start) }
+    {
         ControlFlow::Continue(body) => {
-            drop(body.into_uninit());
+            body.into_uninit();
             unsafe {
                 ptr::addr_of_mut!((*target.as_ptr()).head).write(head);
                 ptr::addr_of_mut!((*target.as_ptr()).tag).write(open_tag);
             }
-            drop(unsafe { row.assume_init() });
+            unsafe { row.assume_init() };
             drop(storage);
             return ControlTurn::idle();
         }
         ControlFlow::Break(body) => body,
     };
-    let call = identify(owner, row.key());
-    let mut evidence = mode.body(call);
-    let body = body.admit(ledger, &mut evidence);
-    credit::Mutation::BuildReady.record(&mut evidence);
-    drop(evidence);
-    let room = WRITABLE || carrier.queued() < limits.max_outbound_bytes;
+    let call = identify(turn.owner, row.key());
+    let body = {
+        let mut evidence = turn.mode.body(call);
+        let body = body.admit(ledger, &mut evidence);
+        credit::Mutation::BuildReady.record(&mut evidence);
+        body
+    };
+    let room = WRITABLE || carrier.queued() < turn.limits.max_outbound_bytes;
     if room
         && let Some(_permit) = permit
         && (WRITABLE || carrier.streams().headers().is_ready())
     {
-        if let Some(observer) = mode.observer() {
+        if let Some(observer) = turn.mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::ResponseReady);
         }
         return unsafe {
             finish::raw::complete_buffered::<
-                I, Q, C, Route, S, _, F, E, Owner, M, P, A, N, false, TASK,
-            >(row, head, body, carrier, owner, app, storage, mode, report)
+                I,
+                Q,
+                C,
+                Route,
+                S,
+                _,
+                F,
+                E,
+                Owner,
+                M,
+                P,
+                A,
+                N,
+                false,
+                TASK,
+            >(row, head, body, carrier, app, storage, turn)
         };
     }
-    drop(body.into_uninit());
-    let target = target.cast::<decode::raw::Buffered<
-        Tag,
-        RequestHead<Q>,
-        flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered, C::Parts>,
-        Prefix,
-    >>();
+    body.into_uninit();
+    let target =
+        target.cast::<Buffered<'d, Tag, RequestHead<Q>, C, Prefix, admit::Buffered, C::Parts>>();
     unsafe {
         ptr::addr_of_mut!((*target.as_ptr()).head).write(head);
         ptr::addr_of_mut!((*target.as_ptr()).tag).write(ready);
@@ -209,7 +199,7 @@ where
     } else {
         Index::at::<4>()
     });
-    if let Some(observer) = mode.observer() {
+    if let Some(observer) = turn.mode.observer() {
         Transitions::transition(observer, call.stream(), Transition::ResponseReady);
     }
     drop(storage);
@@ -218,7 +208,6 @@ where
 
 pub(in crate::server::task) unsafe fn launch<
     'row,
-    'value,
     'task,
     'brand,
     'env,
@@ -240,20 +229,33 @@ pub(in crate::server::task) unsafe fn launch<
     const INDEX: usize,
     const QUOTA: usize,
 >(
-    row: Vacancy<'row, stream::Key, I, 9>,
-    mut vacant: credit::raw::Loan<slot::raw::Vacant<'value, I>, O>,
+    task::raw::Input {
+        mut row,
+        ledger,
+        native: carrier,
+        turn,
+    }: Fresh<
+        '_,
+        '_,
+        'row,
+        '_,
+        '_,
+        'd,
+        I,
+        O,
+        F,
+        event::Retirement,
+        conn::Id<'d, ID>,
+        M,
+        impl Sized,
+        9,
+    >,
     head: RequestHead<Q>,
     id: Id<'d>,
     start: admit::Start,
-    [open_tag, done_tag, code_tag]: [Tag; 3],
-    ledger: &mut credit::raw::Ledger<'_, O>,
-    carrier: &mut Connection<'d, F>,
+    [open_tag, done_tag]: [Tag; 2],
     storage: task::raw::Streams<'task, 'brand, 'd, Flat, ID, Case, &'task mut [u32; TOTAL]>,
-    maker: &K,
-    app: &&'env S,
-    timer: &Timer<'d>,
-    mode: &mut M,
-    limits: &server::Config,
+    handler: manifold::task::Handler<'_, 'env, 'd, K, S>,
 ) -> ControlTurn<crate::conn::DataBlock>
 where
     'd: 'env,
@@ -275,6 +277,9 @@ where
             Ok(fields) => fields,
             Err(code) => break 'initialize Err(code),
         };
+        let mut pointer = row.as_mut_ptr().cast::<std::mem::MaybeUninit<I>>();
+        // SAFETY: this admitted vacancy and ledger remain with their original request store.
+        let mut vacant = unsafe { ledger.bind_mut(pointer.as_mut()).into_vacant() };
         let result = unsafe {
             Product::<'d, Tag, Q, admit::Open>::initialize(
                 &mut vacant,
@@ -286,38 +291,30 @@ where
         };
         match result {
             Ok(ControlFlow::Continue(value)) => {
-                drop(value.into_uninit());
+                value.into_uninit();
                 Ok(())
             }
             Ok(ControlFlow::Break(value)) => {
                 return unsafe {
                     storage.finished::<I, Q, C, Tag, O, Future, S, K, F, M, INDEX, QUOTA, false>(
-                        row,
-                        value,
-                        ledger,
-                        body::DEFAULT_BUILD_STEP_BUDGET,
-                        carrier,
-                        maker,
-                        app,
-                        timer,
-                        mode,
+                        row, value, ledger, carrier, handler, turn.mode,
                     )
                 };
             }
             Err(error) => Err(error.status()),
         }
     };
-    drop(vacant);
     match result {
-        Ok(()) => drop(unsafe { row.assume_init() }),
+        Ok(()) => {
+            unsafe { row.assume_init() };
+        }
         Err(code) => unsafe {
-            response::raw::Status::<Tag>::install::<I, conn::Id<'d, ID>, _, _, _, 9, true>(
+            response::raw::Status::<I::HeadTag>::install::<I, conn::Id<'d, ID>, _, _, _, 9, true>(
                 row,
-                code_tag,
                 code,
                 carrier,
-                limits.max_outbound_bytes,
-                mode,
+                turn.limits.max_outbound_bytes,
+                turn.mode,
             )
         },
     }

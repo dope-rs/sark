@@ -28,7 +28,8 @@ impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
     }
 
     pub(in crate::qpack::encoder) fn exact(
-        &self, permit: &mut ledger::Admission<'_>,
+        &self,
+        permit: &mut ledger::Admission<'_>,
     ) -> Option<qpack::Reference> {
         match permit.select(*self.next, self.inner.staged_exact()) {
             Some(index) => Some(index),
@@ -37,7 +38,8 @@ impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
     }
 
     pub(in crate::qpack::encoder) fn name(
-        &self, permit: &mut ledger::Admission<'_>,
+        &self,
+        permit: &mut ledger::Admission<'_>,
     ) -> Option<qpack::Reference> {
         match permit.select(*self.next, self.inner.staged_name()) {
             Some(index) => Some(index),
@@ -86,16 +88,10 @@ impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
                 *self.next = index.required().get();
                 *self.wire_len = wire;
             }
-            Err(delta::Error::Fault(error)) => return Err(encoder::Error::Delta(error)),
-            Err(
-                delta::Error::Length { .. }
-                | delta::Error::Capacity { .. }
-                | delta::Error::Name { .. }
-                | delta::Error::Value { .. }
-                | delta::Error::Entries { .. }
-                | delta::Error::Bytes { .. }
-                | delta::Error::Eviction(_),
-            ) => {}
+            Err(delta::Error::Insert(delta::Failure::Fault(error))) => {
+                return Err(encoder::Error::Delta(error));
+            }
+            Err(delta::Error::Insert(_) | delta::Error::Eviction(_)) => {}
         }
         Ok(())
     }

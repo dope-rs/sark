@@ -1,15 +1,9 @@
 use crate::{
     pump,
-    server::deadline,
+    server::{date, deadline},
     session::{self, Completion, Empty, Flow, Full, Request, output, publish, reject, upgrade},
     switch,
-    wire::{
-        self, InputError,
-        head::Connection,
-        parsing::Rejection,
-        recv,
-        response::{self, Context},
-    },
+    wire::{self, InputError, head::Connection, parsing::Rejection, recv, response},
 };
 use core::{borrow::Borrow, str};
 use dope::{
@@ -33,7 +27,6 @@ use sark_core::{
 use sark_http::{
     h1::{
         codec::canned,
-        field,
         head::{self, line},
     },
     payload::fixed,
@@ -41,7 +34,9 @@ use sark_http::{
 };
 use sark_ws::server;
 
-pub struct Turn<'a, 'd, A, S, T: switch::Engine<'d>, C> {
+pub struct Turn<'a, 'd, A, S, T: switch::Engine<'d>, C, K> {
+    pub clock: &'a date::Clock,
+    pub id: K,
     pub receive: &'a mut session::raw::Receive,
     pub writer: session::Writer<'a, 'd, A, S, C>,
     pub transitions: &'a mut T,
@@ -58,7 +53,38 @@ unsafe fn header(bytes: &[u8], span: Option<Span>) -> Option<&[u8]> {
     Some(unsafe { bytes.get_unchecked(span.start()..span.end()) })
 }
 
-impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd, A, S, T, C> {
+impl<'d, Root: Request, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity, L>
+    session::raw::RequestScope<'_, Root, Turn<'_, 'd, A, S, T, C, conn::Id<'d, ID>>, L>
+{
+    /// # Safety
+    /// State is the original request; Source holds its only remaining field ownership.
+    pub unsafe fn reject<'out, 'n, 'w, W, B, K, M, Source>(
+        self,
+        input: &mut crate::Cursor<'_, '_>,
+        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
+        source: Source,
+        reason: Rejection<'d>,
+        mut native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
+    ) -> Completion
+    where
+        'd: 'n + 'w,
+        W: Spec + 'd,
+        B: data::raw::Payload<'d>,
+        fixed::Body<'d>: mem::raw::Convert<B>,
+        K: Copy + Default + 'd,
+        M: exec::Mode,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
+    {
+        let state = self.state;
+        let turn = unsafe { &mut *self.turn };
+        let life = self.life;
+        turn.receive.ranges.clear();
+        reject::<_, L, true>(life, exchange, reason, &mut turn.writer.output.reason);
+        drop(source);
+        turn.writer.rewind(&mut native);
+        unsafe { turn.idle(state, input, native, life) }
+    }
+
     /// # Safety
     /// The route owns `state`. Layout and header spans were admitted from this unchanged input.
     pub unsafe fn upgrade<
@@ -74,38 +100,33 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
         D,
         R,
         State,
-        ID,
         W,
-        L,
         O,
     >(
-        &mut self,
-        origin: O,
-        end: field::End,
-        mut fields: <R::Request as request::Fields>::RawHeaders,
-        params: <R::Request as Schema>::RawParams,
-        layout: request::Layout,
-        response: Context,
+        self,
+        parsed: session::raw::Parsed<
+            O,
+            <R::Request as request::Fields>::RawHeaders,
+            <R::Request as Schema>::RawParams,
+        >,
+        message: session::raw::Message<conn::Id<'d, ID>, ()>,
         protocol: ([u8; 28], Option<Span>, Option<Span>),
-        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        consumed: usize,
-        state: *mut D::Request,
-        life: &mut L,
-        id: conn::Id<'d, ID>,
         app: &'env State,
-        mut native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        mut native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
     ) -> Completion
     where
         'd: 'a + 'w + 'env,
-        ID: Identity,
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
         R: server::Upgrade<'env, State>,
-        D: session::Dispatch<'d, ID, W, L, Activity = A, Switch = T>
+        D: session::Dispatch<'d, ID, W, L, Request = Root, Activity = A, Switch = T>
             + duplex::Construct<server::Session<R::Handler>, FAMILY, Output: duplex::Session<'d>>,
         T: switch::Engine<
                 'd,
-                Raw = Machine<'d, <D as duplex::Construct<server::Session<R::Handler>, FAMILY>>::Output>,
+                Raw = Machine<
+                    'd,
+                    <D as duplex::Construct<server::Session<R::Handler>, FAMILY>>::Output,
+                >,
             >,
         R::Request: for<'value, 'frame> Project<
                 'd,
@@ -125,6 +146,20 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
     {
         use server::app::Sink;
 
+        let session::raw::Parsed {
+            origin,
+            end,
+            mut fields,
+            params,
+            layout,
+        } = parsed;
+        let consumed = if FRESH {
+            end.wire_len().get() as usize
+        } else {
+            0
+        };
+        let exchange = message.exchange;
+        let life = &mut *self.life;
         let request = Borrow::<line::Request<O::Wire>>::borrow(origin.head());
         let denied = 'head: {
             {
@@ -198,34 +233,35 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
                 drop(parsed);
                 let (input, source) = origin.into_parts();
                 return unsafe {
-                    upgrade::stage::<true, true, _, _, _, _, _, D::Frame, _, _, _>(
-                        state, self, input, life, id, exchange, response, consumed, source, raw,
-                        native,
+                    upgrade::stage::<true, true, D, ID, W, L, _>(
+                        self, message, input, consumed, source, raw, native,
                     )
                 };
             };
             drop(parsed);
             let (input, source) = origin.into_parts();
             drop(source);
-            return unsafe { self.reject(state, input, life, id, exchange, (), denied, native) };
+            return unsafe { self.reject(input, exchange, (), denied, native) };
         };
         let (input, source) = origin.into_parts();
-        unsafe { self.reject(state, input, life, id, exchange, source, denied, native) }
+        unsafe { self.reject(input, exchange, source, denied, native) }
     }
+}
 
+impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity>
+    Turn<'_, 'd, A, S, T, C, conn::Id<'d, ID>>
+{
     /// # Safety
     /// State is the original live request, with no outstanding selected-field owners.
-    pub unsafe fn pause_head<'out, 'n, 'w, ID, W, B, K, M, L, R: Request>(
+    pub unsafe fn pause_head<'out, 'n, 'w, W, B, K, M, L, R: Request>(
         &mut self,
         state: *const R,
         input: &mut crate::Cursor<'_, '_>,
         mut native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
         life: &mut L,
-        id: conn::Id<'d, ID>,
     ) -> Completion
     where
         'd: 'n + 'w,
-        ID: Identity,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         fixed::Body<'d>: mem::raw::Convert<B>,
@@ -236,23 +272,21 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
         input.consume_max(usize::MAX);
         native.get_mut().truncate(self.writer.checkpoint);
         self.progress.head = deadline::Head::Pending;
-        unsafe { self.idle(state, input, native, life, id) }
+        unsafe { self.idle(state, input, native, life) }
     }
 
     /// # Safety
     /// State is the original live request, with no outstanding selected-field owners.
-    pub unsafe fn reject_line<'out, 'n, 'w, ID, W, B, K, M, L, R: Request>(
+    pub unsafe fn reject_line<'out, 'n, 'w, W, B, K, M, L, R: Request>(
         &mut self,
-        state: *const R,
+        state: *mut R,
         input: &mut crate::Cursor<'_, '_>,
         reason: Rejection<'d>,
         native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
         life: &mut L,
-        id: conn::Id<'d, ID>,
     ) -> Completion
     where
         'd: 'n + 'w,
-        ID: Identity,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         fixed::Body<'d>: mem::raw::Convert<B>,
@@ -260,66 +294,42 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
         M: exec::Mode,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
     {
-        let exchange = life.open(&mut self.writer.output.session, id);
-        unsafe { self.reject(state, input, life, id, exchange, (), reason, native) }
+        let exchange = life.open(&mut self.writer.output.session, self.id);
+        unsafe {
+            session::raw::RequestScope::new(state, self, life).reject(
+                input,
+                exchange,
+                (),
+                reason,
+                native,
+            )
+        }
     }
 
     /// # Safety
     /// State, input and source belong to this rejected head on the current turn.
-    pub unsafe fn reject_head<'out, 'n, 'w, ID, W, F, M, L, E, Cause, Source>(
+    pub unsafe fn reject_head<'out, 'n, 'w, W, F, M, L, E, Cause, Source>(
         &mut self,
         state: *const impl Request,
         input: &mut crate::Cursor<'_, '_>,
         life: &mut L,
-        id: conn::Id<'d, ID>,
         source: Source,
         error: head::Error<E, Cause>,
         mut native: Empty<'out, 'n, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
     ) -> Completion
     where
         'd: 'n + 'w,
-        ID: Identity,
         W: Spec + 'd,
         F: data::raw::Payload<'d>,
         M: exec::Mode,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
         wire::Failure: From<Cause>,
     {
-        let exchange = life.open(&mut self.writer.output.session, id);
+        let exchange = life.open(&mut self.writer.output.session, self.id);
         reject::<_, L, true>(life, exchange, error.into(), &mut self.writer.output.reason);
         drop(source);
         self.writer.rewind(&mut native);
-        unsafe { self.idle(state, input, native, life, id) }
-    }
-
-    /// # Safety
-    /// State is the original request; Source holds its only remaining field ownership.
-    pub unsafe fn reject<'out, 'n, 'w, ID, W, B, K, M, L, Source, R: Request>(
-        &mut self,
-        state: *const R,
-        input: &mut crate::Cursor<'_, '_>,
-        life: &mut L,
-        id: conn::Id<'d, ID>,
-        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        source: Source,
-        reason: Rejection<'d>,
-        mut native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
-    ) -> Completion
-    where
-        'd: 'n + 'w,
-        ID: Identity,
-        W: Spec + 'd,
-        B: data::raw::Payload<'d>,
-        fixed::Body<'d>: mem::raw::Convert<B>,
-        K: Copy + Default + 'd,
-        M: exec::Mode,
-        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
-    {
-        self.receive.ranges.clear();
-        reject::<_, L, true>(life, exchange, reason, &mut self.writer.output.reason);
-        drop(source);
-        self.writer.rewind(&mut native);
-        unsafe { self.idle(state, input, native, life, id) }
+        unsafe { self.idle(state, input, native, life) }
     }
 
     pub(in crate::session) fn settle(
@@ -337,16 +347,14 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
         Ok(())
     }
 
-    pub fn complete<'out, 'n, 'w, ID, W, B, K, M, const MEASURED: bool, L>(
+    pub fn complete<'out, 'n, 'w, W, B, K, M, const MEASURED: bool, L>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
         native: Full<'out, 'n, 'w, 'd, ID, W, B, K, M, MEASURED>,
         life: &mut L,
-        id: conn::Id<'d, ID>,
     ) -> Completion
     where
         'd: 'n + 'w,
-        ID: Identity,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         K: Copy + Default + 'd,
@@ -358,7 +366,7 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
             native,
             life,
             &mut self.writer.output.session,
-            id,
+            self.id,
             self.writer.connection,
         )
         .map(|()| Flow::Continue))
@@ -366,17 +374,15 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
 
     /// # Safety
     /// State is the original live request, with no outstanding selected-field owners.
-    pub unsafe fn idle<'out, 'n, 'w, ID, W, B, K, M, L, R: Request>(
+    pub unsafe fn idle<'out, 'n, 'w, W, B, K, M, L, R: Request>(
         &mut self,
         state: *const R,
         input: &mut crate::Cursor<'_, '_>,
         native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
         life: &mut L,
-        id: conn::Id<'d, ID>,
     ) -> Completion
     where
         'd: 'n + 'w,
-        ID: Identity,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         fixed::Body<'d>: mem::raw::Convert<B>,
@@ -388,7 +394,7 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
         if self.writer.output.reason.is_some() {
             return self
                 .writer
-                .finish_fixed(native, fixed::Body::new(&[]), life, id);
+                .finish_fixed(native, fixed::Body::new(&[]), life, self.id);
         }
         let flow = if self.writer.output.active.is_active() {
             self.writer.connection = Connection::KeepAlive;
@@ -404,16 +410,14 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
         Ok(Ok(flow))
     }
 
-    pub fn interim<'out, 'n, 'w, ID, W, B, K, M, L>(
+    pub fn interim<'out, 'n, 'w, W, B, K, M, L>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
         native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
         life: &mut L,
-        id: conn::Id<'d, ID>,
     ) -> Completion
     where
         'd: 'n + 'w,
-        ID: Identity,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         fixed::Body<'d>: mem::raw::Convert<B>,
@@ -423,17 +427,16 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
     {
         self.settle(input, None)?;
         self.writer
-            .finish_fixed(native, crate::CONTINUE_100, life, id)
+            .finish_fixed(native, crate::CONTINUE_100, life, self.id)
     }
 
-    pub fn flush<'out, 'n, 'w, ID, W, B, K, M>(
+    pub fn flush<'out, 'n, 'w, W, B, K, M>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
         native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
     ) -> Completion
     where
         'd: 'n + 'w,
-        ID: Identity,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         K: Copy + 'd,
@@ -444,14 +447,13 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
         Ok(Ok(Flow::Continue))
     }
 
-    pub fn stream<'out, 'n, 'w, ID, W, B, K, M>(
+    pub fn stream<'out, 'n, 'w, W, B, K, M>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
         native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
     ) -> Completion
     where
         'd: 'n + 'w,
-        ID: Identity,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         K: Copy + 'd,
@@ -468,7 +470,7 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
         Ok(Ok(flow))
     }
 
-    pub fn switched<'out, 'n, 'w, ID, W, B, K, M>(
+    pub fn switched<'out, 'n, 'w, W, B, K, M>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
         native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
@@ -476,7 +478,6 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default> Turn<'_, 'd,
     ) -> Completion
     where
         'd: 'n + 'w,
-        ID: Identity,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         K: Copy + 'd,

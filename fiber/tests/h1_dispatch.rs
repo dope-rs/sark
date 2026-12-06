@@ -30,13 +30,13 @@ fn handler_return_scopes() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            HygieneRoutes::serve(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = HygieneRoutes::serve(
                 plan.with_bound(listener), context, (),
-                sark_fiber::Config::new(MAX_CONNECTIONS), &mut (),
-            )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("server execution");
+                sark_fiber::Config::new(MAX_CONNECTIONS), &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown.try_observe(reports).expect("native reclamation");
             Ok::<(), Infallible>(())
         },
         |bind| {
@@ -64,13 +64,13 @@ fn rejects_bad_authority() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            HelloDispatch::serve(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = HelloDispatch::serve(
                 plan.with_bound(listener), context, (),
-                sark_fiber::Config::new(MAX_CONNECTIONS), &mut (),
-            )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("server execution");
+                sark_fiber::Config::new(MAX_CONNECTIONS), &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown.try_observe(reports).expect("native reclamation");
             Ok::<(), Infallible>(())
         },
         |bind| {
@@ -162,16 +162,18 @@ fn guard_integration() {
         .run(
             |context, listener| {
                 let events = Cell::new(Vec::new());
-                GuardDispatch::serve(
+                let mut reports = Plan::try_reports(&server).expect("retirement plan");
+                let _done = GuardDispatch::serve(
                     server.with_bound(listener),
                     context,
                     State(&events),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
-                    &mut (),
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("server execution");
+                    &mut reports,
+                    crate::common::expect,
+                );
+                common::client::Shutdown
+                    .try_observe(reports)
+                    .expect("native reclamation");
                 assert_eq!(
                     events.into_inner(),
                     [
@@ -250,16 +252,18 @@ fn survives_bad_lengths() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            ClOverflowDispatch::serve(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = ClOverflowDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             Ok::<(), Infallible>(())
         },
         |bind| {

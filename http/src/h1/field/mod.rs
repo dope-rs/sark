@@ -154,8 +154,7 @@ impl Line {
             value,
             name_span: span::Span::from_range(start..self.raw as usize - 1)
                 .or(Err(syntax::Error::Invalid))?,
-            value_span: span::Span::checked(pos, value.len())
-                .or(Err(syntax::Error::Invalid))?,
+            value_span: span::Span::checked(pos, value.len()).or(Err(syntax::Error::Invalid))?,
             line_span: span::Span::from_range(start..self.end as usize + 2)
                 .or(Err(syntax::Error::Invalid))?,
         })

@@ -16,6 +16,8 @@ use crate::field::{
     },
 };
 
+type Begin<R, D, S> = Result<Mode<R, D, S>, lower::Error>;
+
 pub trait Sink<P: section::Policy, C: block::Initial>: complete::Sink<P, C> {
     type Direct;
     type Scratch;
@@ -27,7 +29,7 @@ pub trait Sink<P: section::Policy, C: block::Initial>: complete::Sink<P, C> {
         scratch: &mut storage::Scratch,
         name: block::Named<'_>,
         indexing: field::Indexing,
-    ) -> Result<Mode<Self::Rule, Self::Direct, Self::Scratch>, lower::Error>;
+    ) -> Begin<Self::Rule, Self::Direct, Self::Scratch>;
     fn string(
         field: &mut Self::Direct,
         writer: &mut storage::Writer<P::Block>,
@@ -77,7 +79,7 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
         scratch: &mut storage::Scratch,
         name: block::Named<'_>,
         indexing: field::Indexing,
-    ) -> Result<Mode<Self::Rule, Tagged, Scratch>, lower::Error> {
+    ) -> Begin<Self::Rule, Tagged, Scratch> {
         let known = name.proof().head();
         let names = self.core.control.next_name(known);
         let start = match self.decision(name.span(), known, names.check) {
@@ -161,7 +163,7 @@ where
         _: &mut storage::Scratch,
         name: block::Named<'_>,
         _: field::Indexing,
-    ) -> Result<Mode<head::Name, Infallible, Infallible>, lower::Error> {
+    ) -> Begin<head::Name, Infallible, Infallible> {
         Ok(if self.accept(name.proof()) == block::Validation::Valid {
             Mode::Buffered(name.proof().head())
         } else {
@@ -244,7 +246,7 @@ impl<C: block::Initial> Sink<rules::Discard, C> for fixed::Discard<C> {
         _: &mut storage::Scratch,
         name: block::Named<'_>,
         indexing: field::Indexing,
-    ) -> Result<Mode<fixed::Omit, Tagged, Infallible>, lower::Error> {
+    ) -> Begin<fixed::Omit, Tagged, Infallible> {
         let rule = self.route(name.proof());
         let names = self.core.control.next_name(name.proof().head());
         let start = match (names.check, rule) {

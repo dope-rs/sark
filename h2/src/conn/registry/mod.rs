@@ -3,13 +3,10 @@ use core::marker;
 use o3::{
     alloc,
     base::num::bounded,
-    depot::{
-        arena::slab,
-        map::{self, flat},
-        queue::indexed::keyed,
-    },
+    depot::{arena::slab, map, queue::indexed::keyed},
 };
 
+use crate::block::Initial;
 use crate::{
     conn::{
         self,
@@ -32,7 +29,7 @@ pub(crate) enum Lookup<'a> {
     Class(Past),
 }
 
-pub(in crate::conn) enum Admission<'s, 'h, R: crate::Role> {
+pub(in crate::conn) enum Admission<'s, 'h, R: Initial> {
     Active(raw::Transition<'s>),
     Past(Past),
     Open(Vacant<'s>, Peer<'h, R>),
@@ -42,7 +39,7 @@ pub(in crate::conn) enum Admission<'s, 'h, R: crate::Role> {
 
 pub(crate) struct Vacant<'a> {
     id: stream::Nonzero,
-    index: map::Vacancy<&'a mut flat::Table<stream::Key>, u64>,
+    index: map::Vacancy<&'a mut map::raw::Flat<stream::Key>, u64>,
     slot: slab::raw::Vacant<'a, Row>,
     count: &'a mut usize,
 }
@@ -53,7 +50,7 @@ struct Counts<R> {
     peer: usize,
 }
 
-impl<R: crate::Role> Counts<R> {
+impl<R: Initial> Counts<R> {
     fn for_id(&mut self, id: stream::Id) -> &mut usize {
         if History::<R>::is_local(id) {
             &mut self.local
@@ -63,16 +60,16 @@ impl<R: crate::Role> Counts<R> {
     }
 }
 
-pub struct Store<R: crate::Role> {
-    by_id: flat::Table<stream::Key>,
+pub struct Store<R: Initial> {
+    by_id: map::raw::Flat<stream::Key>,
     streams: slab::Store<Row>,
     counts: Counts<R>,
 }
 
-impl<R: crate::Role> Store<R> {
+impl<R: Initial> Store<R> {
     fn try_new(plan: map::Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
-            by_id: flat::Table::try_new(plan)?,
+            by_id: map::raw::Flat::try_new(plan)?,
             streams: slab::Store::try_new(plan.capacity())?,
             counts: Counts {
                 role: marker::PhantomData,
@@ -210,7 +207,7 @@ impl Vacant<'_> {
     }
 }
 
-impl<'s, 'h, R: crate::Role> Admission<'s, 'h, R> {
+impl<'s, 'h, R: Initial> Admission<'s, 'h, R> {
     pub(crate) fn new(
         store: &'s mut Store<R>,
         wakes: &'s mut keyed::Fifo<stream::Key, Send>,

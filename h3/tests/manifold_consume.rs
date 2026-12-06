@@ -1,4 +1,7 @@
-use std::{array, time::{Duration, Instant}};
+use std::{
+    array,
+    time::{Duration, Instant},
+};
 
 pub mod common;
 
@@ -8,7 +11,10 @@ use dope_quic::{
         stream::resident,
     },
     errors::Code,
-    wire::{stream::{Direction, Id}, varint::VarInt},
+    wire::{
+        stream::{Direction, Id},
+        varint::VarInt,
+    },
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
@@ -114,11 +120,15 @@ fn qpack_cancel_stops_send() {
         server.access(|mut scope| {
             let mut stopped = 0;
             loop {
-                match h3.ingress().consume(&mut scope, |event| {
-                    matches!(event, Event::Stopped { stream_id: stream, error_code: error, .. }
+                match h3
+                    .ingress()
+                    .consume(&mut scope, |event| {
+                        matches!(event, Event::Stopped { stream_id: stream, error_code: error, .. }
                         if *stream == id
                             && *error == Code::from_u16(ErrorCode::RequestCancelled.wire_code()))
-                }).expect("response cancellation") {
+                    })
+                    .expect("response cancellation")
+                {
                     Step::Item(matched) => {
                         assert!(matched);
                         stopped += 1;
@@ -355,14 +365,10 @@ fn reset_drains_last_credit() {
     Payload::encode(frame::TYPE_DATA, &[7; 64], &mut healthy).expect("DATA frame");
     let quantum = 32;
     for _ in 1..quantum {
-        Payload::encode(
-            VarInt::from_u8(0x21),
-            &[],
-            &mut response,
-        )
-        .expect("ignorable frame");
+        Payload::encode(VarInt::from_u8(0x21), &[], &mut response).expect("ignorable frame");
     }
-    Payload::encode(frame::TYPE_DATA, &[7], &mut response).expect("last DATA retains queued credit");
+    Payload::encode(frame::TYPE_DATA, &[7], &mut response)
+        .expect("last DATA retains queued credit");
     let mut config = options::Config::default();
     config.ingress.retained_bytes = healthy.len();
     let mut h3 = Session::<_, block::Response>::with_config(config).expect("H3 client");
@@ -477,8 +483,7 @@ fn reject_drains_inflight() {
     let mut invalid = headers.clone();
     Payload::encode(frame::TYPE_DATA, b"x", &mut invalid).expect("excess DATA");
     let mut inflight = Vec::new();
-    Payload::encode(frame::TYPE_DATA, b"inflight", &mut inflight)
-        .expect("inflight DATA");
+    Payload::encode(frame::TYPE_DATA, b"inflight", &mut inflight).expect("inflight DATA");
     let code = Code::from_u16(ErrorCode::Message.wire_code());
     for reset in [false, true] {
         let Pair {

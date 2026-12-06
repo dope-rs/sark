@@ -119,16 +119,16 @@ unsafe impl<'d, const CANCEL: bool> segment::raw::Materialize<'d, Projected<CANC
         };
         match segment::raw::Materialize::step(project, budget) {
             Outcome::Pending(project) => {
-                drop(project.into_uninit());
+                project.into_uninit();
                 owner.get_mut().pending = pending + 1;
                 Outcome::Pending(owner)
             }
             Outcome::Ready(_) => {
-                drop(owner.into_uninit());
+                owner.into_uninit();
                 Outcome::Ready(Projected { pending })
             }
             Outcome::Failed(error) => {
-                drop(owner.into_uninit());
+                owner.into_uninit();
                 Outcome::Failed(error)
             }
         }
@@ -190,15 +190,15 @@ unsafe impl<'d> segment::raw::Materialize<'d, Cancel> for CancelState<'d> {
         };
         match segment::raw::Materialize::step(state, budget) {
             Outcome::Pending(state) => {
-                drop(state.into_uninit());
+                state.into_uninit();
                 Outcome::Pending(owner)
             }
             Outcome::Ready(_) => {
-                drop(owner.into_uninit());
+                owner.into_uninit();
                 Outcome::Ready(Cancel)
             }
             Outcome::Failed(error) => {
-                drop(owner.into_uninit());
+                owner.into_uninit();
                 Outcome::Failed(error)
             }
         }

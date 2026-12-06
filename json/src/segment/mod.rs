@@ -102,6 +102,8 @@ pub trait IntoRequest: Decode {
     type Request<'d>: Decode<request::Id<'d>>;
 }
 
+pub type Progress<'d, E, T, W> = Result<ControlFlow<(E, T), W>, crate::parsing::Error<'d>>;
+
 pub enum Outcome<'d, S, T> {
     Pending(S),
     Ready(T),
@@ -291,7 +293,7 @@ impl<'d, T: Decode<C>, C: Copy, E: Copy, W: Copy> Decoder<'d, T, C, E, W> {
         &mut self,
         budget: NonZero<usize>,
         boundary: ControlFlow<E, W>,
-    ) -> Poll<Result<ControlFlow<(E, T), W>, crate::parsing::Error<'d>>> {
+    ) -> Poll<Progress<'d, E, T, W>> {
         self.phase
             .poll::<T, C, W>(budget, boundary, self.context, &mut self.credit)
     }

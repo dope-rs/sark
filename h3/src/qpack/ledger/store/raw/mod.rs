@@ -50,7 +50,7 @@ impl<'a> Row<&'a Store> {
     }
 
     fn read<T: Copy>(&self, plane: capacity::Count) -> T {
-        let bytes = tail::View::new(&self.owner.bytes).as_slice().as_ptr();
+        let bytes = tail::raw::View::new(&self.owner.bytes).as_slice().as_ptr();
         // SAFETY: each leaf pairs an admitted plane with its exact element type.
         unsafe { ptr::read_unaligned(bytes.add(self.offset::<T>(plane)).cast()) }
     }

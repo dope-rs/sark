@@ -1,6 +1,6 @@
+use common::server::Plan;
 use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use dope_test::reclaim::Events;
-use common::server::Plan;
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -17,7 +17,10 @@ use dope::{
         driver::route::KeyTag,
         io::socket::{Listener, option},
     },
-    manifold::{network::listener::handler, timing::{Policy as _, Throughput}},
+    manifold::{
+        network::listener::handler,
+        timing::{Policy as _, Throughput},
+    },
 };
 use dope_test::{
     alloc::Tracker,
@@ -83,7 +86,14 @@ fn absolute_open_deadline() {
                     &mut reports,
                     |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
                 );
-                assert!(reports.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)), "{:?}", reports.0);
+                assert!(
+                    reports
+                        .0
+                        .iter()
+                        .all(|event| matches!(event, Reclaimed::Shutdown)),
+                    "{:?}",
+                    reports.0
+                );
                 assert_eq!(failures.get(), 3);
                 assert_eq!(calls.get(), 1);
                 Ok(())
@@ -220,8 +230,9 @@ fn bounds_open_retention() {
                     held.write_all(OPENING).expect("held opening");
                     held.set_nonblocking(true).expect("nonblocking peer");
                     let mut head = Vec::new();
-                    let mut response = TcpStream::try_poll(app, &mut || held.try_upgrade(&mut head))
-                        .expect("held upgrade");
+                    let mut response =
+                        TcpStream::try_poll(app, &mut || held.try_upgrade(&mut head))
+                            .expect("held upgrade");
                     let mut socket = TcpStream::try_socket(bind).expect("opening connection");
                     socket.set_nonblocking(true).expect("nonblocking opening");
                     Backend::set(held.as_fd(), Kind::RecvBuffer, &Value::new(256 * 1024))
@@ -294,7 +305,14 @@ fn bounds_open_retention() {
                 &mut reports,
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
-            assert!(reports.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)), "{:?}", reports.0);
+            assert!(
+                reports
+                    .0
+                    .iter()
+                    .all(|event| matches!(event, Reclaimed::Shutdown)),
+                "{:?}",
+                reports.0
+            );
             assert_eq!(calls.get(), 1 + usize::from(accepted));
             assert_eq!(rejected.get(), !accepted);
         })

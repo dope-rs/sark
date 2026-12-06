@@ -4,7 +4,7 @@ use field::metadata::{
 };
 use sark_http::field;
 
-use crate::protocol::section::owner::{self, Valid};
+use crate::protocol::section::Valid;
 
 fn values<'a, I>(entries: I, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a
 where
@@ -222,7 +222,7 @@ impl<'a> View<'a> {
     }
 
     pub fn entries(self) -> impl Iterator<Item = Entry<'a>> + 'a {
-        owner::raw::entries(self.fields).filter(|field| Metadata::is_visible(field.name))
+        Valid::entries(self.fields).filter(|field| Metadata::is_visible(field.name))
     }
 
     pub fn values(self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {

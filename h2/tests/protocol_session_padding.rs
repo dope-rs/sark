@@ -6,12 +6,12 @@ use common::{
     },
 };
 use sark_h2::{conn::event::Event, frame::numbers::Limit};
+use sark_http::field::metadata::block::Plan;
 
 pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ServerRole,
     conn::{
         Error,
         config::{Config, Settings},
@@ -24,7 +24,7 @@ use sark_h2::{
 
 #[test]
 fn padding_debits_wire() {
-    let mut conn = (Connection::<ServerRole>::with_config(Config {
+    let mut conn = (Connection::<Plan>::with_config(Config {
         local_settings: Settings {
             initial_window_size: 4,
             ..Settings::DEFAULT
@@ -37,13 +37,9 @@ fn padding_debits_wire() {
         .try_prime()
         .expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = (conn.ingress().ingest(
-        &Frame::new(1, &block)
-            .try_headers(Boundary::More, Block::End)
-            .expect("protocol fixture"),
-    ))
-    .as_ref()
-    .expect("test operation must succeed");
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End))
+        .expect("test operation must succeed");
     assert!(
         Session::new(&mut conn)
             .try_event()
@@ -52,13 +48,9 @@ fn padding_debits_wire() {
     );
     conn.transfer().drain(usize::MAX);
     let conn_old = conn.status().flow().recv_window().value();
-    let _ = (conn.ingress().ingest(
-        &Frame::new(1, b"x")
-            .try_padded(Boundary::End, 2)
-            .expect("protocol fixture"),
-    ))
-    .as_ref()
-    .expect("test operation must succeed");
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, b"x").try_padded(Boundary::End, 2))
+        .expect("test operation must succeed");
 
     assert!(
         matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Data {
@@ -81,7 +73,7 @@ fn padding_debits_wire() {
 
 #[test]
 fn padding_resets_stream() {
-    let mut conn = (Connection::<ServerRole>::with_config(Config {
+    let mut conn = (Connection::<Plan>::with_config(Config {
         local_settings: Settings {
             initial_window_size: 3,
             ..Settings::DEFAULT
@@ -94,13 +86,9 @@ fn padding_resets_stream() {
         .try_prime()
         .expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = (conn.ingress().ingest(
-        &Frame::new(1, &block)
-            .try_headers(Boundary::More, Block::End)
-            .expect("protocol fixture"),
-    ))
-    .as_ref()
-    .expect("test operation must succeed");
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End))
+        .expect("test operation must succeed");
     assert!(
         Session::new(&mut conn)
             .try_event()
@@ -109,13 +97,9 @@ fn padding_resets_stream() {
     );
     conn.transfer().drain(usize::MAX);
     let conn_old = conn.status().flow().recv_window().value();
-    let _ = (conn.ingress().ingest(
-        &Frame::new(1, b"x")
-            .try_padded(Boundary::More, 2)
-            .expect("protocol fixture"),
-    ))
-    .as_ref()
-    .expect("test operation must succeed");
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, b"x").try_padded(Boundary::More, 2))
+        .expect("test operation must succeed");
 
     assert!(
         (Wire::new(conn.output().0)
@@ -139,12 +123,12 @@ fn padding_resets_stream() {
             .get(Id::new(1).expect("fixture domain"))
             .is_some()
     );
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }
 
 #[test]
 fn padding_overflows_conn() {
-    let mut conn = (Connection::<ServerRole>::with_config(Config {
+    let mut conn = (Connection::<Plan>::with_config(Config {
         local_settings: Settings {
             max_frame_size: Limit::MAX,
             ..Settings::DEFAULT
@@ -157,13 +141,9 @@ fn padding_overflows_conn() {
         .try_prime()
         .expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = (conn.ingress().ingest(
-        &Frame::new(1, &block)
-            .try_headers(Boundary::More, Block::End)
-            .expect("protocol fixture"),
-    ))
-    .as_ref()
-    .expect("test operation must succeed");
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End))
+        .expect("test operation must succeed");
     assert!(
         Session::new(&mut conn)
             .try_event()

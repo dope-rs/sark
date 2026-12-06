@@ -27,7 +27,7 @@ use crate::{
 ///
 /// Not `Copy`: the terminal arms must *move* the payload out of the admission flow so the
 /// store borrow it holds ends before the removal mutates that same store.
-pub(super) enum Outcome<'a, 'd, P: rules::Policy, E: event::Evidence, R: crate::Role> {
+pub(super) enum Outcome<'a, 'd, P: rules::Policy, E: event::Evidence, R: block::Initial> {
     Done,
     Reset(
         stream::Key,
@@ -36,7 +36,7 @@ pub(super) enum Outcome<'a, 'd, P: rules::Policy, E: event::Evidence, R: crate::
     ),
 }
 
-fn rejected<'a, 'd, R: crate::Role, F: rules::Policy, E: event::Evidence>(
+fn rejected<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Evidence>(
     entry: registry::raw::Transition<'_>,
     slot: mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
     check: Option<event::Rejected>,
@@ -74,7 +74,7 @@ enum Failure {
     Transition(stream::Error),
 }
 
-fn advance<R: crate::Role>(
+fn advance<R: block::Initial>(
     record: &mut Active,
     framing: block::Framing,
     control: Option<&R>,
@@ -119,7 +119,7 @@ fn advance<R: crate::Role>(
     Ok(next)
 }
 
-pub(super) fn complete<'a, 'd, R: crate::Role, F: rules::Policy, E: event::Evidence>(
+pub(super) fn complete<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Evidence>(
     mut entry: registry::raw::Transition<'_>,
     decoded: (Final<F, R>, Admission),
     slot: mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
@@ -142,7 +142,11 @@ pub(super) fn complete<'a, 'd, R: crate::Role, F: rules::Policy, E: event::Evide
                     Ok(next) => next,
                     Err(cause) => break 'apply cause,
                 };
-                slot.insert((key, boundary, fields).into());
+                slot.insert(event::Event::Head {
+                    stream_id: key,
+                    head: fields,
+                    boundary,
+                });
                 next
             }
             (Final::Other(fields, framing), Admission::Admitted) => {
@@ -150,7 +154,11 @@ pub(super) fn complete<'a, 'd, R: crate::Role, F: rules::Policy, E: event::Evide
                     Ok(next) => next,
                     Err(cause) => break 'apply cause,
                 };
-                slot.insert((key, boundary, fields).into());
+                slot.insert(event::Event::Trailers {
+                    stream_id: key,
+                    head: fields,
+                    boundary,
+                });
                 next
             }
             (fields, admit) => {

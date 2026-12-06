@@ -5,14 +5,8 @@ use o3::buffer;
 use crate::mask::Key;
 
 pub(crate) struct Init<'a> {
-    key: Key,
-    source: &'a [u8],
-}
-
-impl<'a> Init<'a> {
-    pub(super) fn new(key: Key, source: &'a [u8]) -> Self {
-        Self { key, source }
-    }
+    pub(super) word: u32,
+    pub(super) source: &'a [u8],
 }
 
 // SAFETY: the immutable source borrow retains its exact length and disjointness
@@ -27,7 +21,7 @@ unsafe impl buffer::raw::Initializer for &Init<'_> {
         // remains borrowed and the copy kernel never reads destination bytes.
         unsafe {
             xor::<false>(
-                self.key,
+                self.word,
                 target.as_mut_ptr().cast(),
                 self.source.as_ptr(),
                 self.source.len(),
@@ -40,35 +34,30 @@ const LANE: usize = 16;
 const BLOCK: usize = 4 * LANE;
 const ALIGN_MIN: usize = 384;
 
-impl Key {
-    pub fn apply(self, buf: &mut [u8]) -> &mut [u8] {
-        let pointer = buf.as_mut_ptr();
-        // SAFETY: the exclusive slice retains every initialized byte in place.
-        unsafe { xor::<true>(self, pointer, pointer, buf.len()) };
-        buf
-    }
+pub(super) fn apply(word: u32, buf: &mut [u8]) {
+    let pointer = buf.as_mut_ptr();
+    // SAFETY: the exclusive slice retains every initialized byte in place.
+    unsafe { xor::<true>(word, pointer, pointer, buf.len()) };
+}
 
-    /// Copies and unmasks the common prefix of both slices.
-    pub fn copy<'dst>(self, dst: &'dst mut [u8], src: &[u8]) -> &'dst mut [u8] {
-        let len = dst.len().min(src.len());
-        // SAFETY: both borrowed slices retain this prefix, and the exclusive
-        // destination cannot overlap the immutable source.
-        unsafe { xor::<false>(self, dst.as_mut_ptr(), src.as_ptr(), len) };
-        &mut dst[..len]
-    }
+pub(super) fn copy<'dst>(word: u32, dst: &'dst mut [u8], src: &[u8]) -> &'dst mut [u8] {
+    let len = dst.len().min(src.len());
+    // SAFETY: both borrowed slices retain this prefix, and the exclusive
+    // destination cannot overlap the immutable source.
+    unsafe { xor::<false>(word, dst.as_mut_ptr(), src.as_ptr(), len) };
+    &mut dst[..len]
 }
 
 /// # Safety
 /// `dst` is writable for `len` bytes. For in-place masking those bytes must be
 /// initialized. Otherwise `src` must provide `len` readable, disjoint bytes.
 pub(crate) unsafe fn xor<const IN_PLACE: bool>(
-    key: Key,
+    mut key: u32,
     mut dst: *mut u8,
     src: *const u8,
     mut len: usize,
 ) {
     let mut src = if IN_PLACE { dst.cast_const() } else { src };
-    let mut key = key.0;
     if len >= ALIGN_MIN {
         let prefix = dst.align_offset(LANE);
         if prefix != 0 {

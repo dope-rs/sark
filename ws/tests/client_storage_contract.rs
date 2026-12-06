@@ -3,9 +3,8 @@ use dope::net::link::egress;
 use dope_test::reclaim;
 use std::{mem, time};
 
-use dope::core::driver::settings;
-use dope::core::driver::{life::creation, route::KeyTag};
-use dope::core::io::Reclaimed;
+use dope::core::dope_sys::io::reactor::event::Reclaimed;
+use dope::core::driver::{route::KeyTag, settings};
 use dope::manifold::service::health;
 use dope::manifold::timing::Balanced;
 use sark_ws::client::{

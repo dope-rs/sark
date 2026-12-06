@@ -1,7 +1,4 @@
-use dope::{
-    core::driver::route::Identity,
-    manifold::timing::interval::Interval,
-};
+use dope::{core::driver::route::Identity, manifold::timing::interval::Interval};
 
 use crate::server::date;
 
@@ -19,11 +16,10 @@ pub struct Root<'w, 'd, Date: Identity, L> {
 }
 
 impl<'w, 'd, Date: Identity, L> Root<'w, 'd, Date, L> {
-    pub fn new(
-        listener: L,
-        clock: &'w date::Clock,
-        interval: Interval<'d, Date>,
-    ) -> Self {
-        Self { listener, date: date::Root::new(clock, interval) }
+    pub fn new(listener: L, clock: &'w date::Clock, interval: Interval<'d, Date>) -> Self {
+        Self {
+            listener,
+            date: date::Root::new(clock, interval),
+        }
     }
 }

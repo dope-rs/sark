@@ -45,14 +45,13 @@ impl Path {
 
 fn copy_name(table: stages::Name, index: NonZero<usize>) -> Result<Path, decode::Error> {
     let index = index.get();
-    let fixed = statics::TABLE.len();
-    let copied = if index <= fixed {
+    let copied = if index < statics::FIRST_DYNAMIC {
         let Some(field) = statics::TABLE.get(index) else {
             return Err(decode::Error::BadIndex);
         };
         table.set_name(field.name())
     } else {
-        table.copy(index - fixed - 1)
+        table.copy(index - statics::FIRST_DYNAMIC)
     };
     match copied {
         Ok(table) => Ok(Path::Staged(table)),

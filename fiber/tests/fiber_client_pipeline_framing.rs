@@ -1,4 +1,3 @@
-use std::convert::Infallible;
 pub mod common;
 
 use common::client::Shutdown;
@@ -14,7 +13,6 @@ use common::client::{
 use dope_test::harness::peer::AcceptScript;
 use o3::buffer::raw::Chunks as _;
 use sark_client::config::Config;
-use sark_http::method::Method;
 
 #[test]
 fn pipelined_request() {
@@ -38,13 +36,12 @@ fn pipelined_request() {
                 Ok::<_, Error>(())
             },
             |peer| {
-                let (head, get) = pipeline::Capture::try_run(
+                let (head, get) = pipeline::Capture::run(
                     flavor,
                     peer.addr(),
                     |result| result.expect("pipeline response"),
                     &mut Shutdown,
-                )
-                .unwrap_or_else(|cause| panic!("{}: {:?}", "pipeline execution", cause.cause()));
+                );
                 assert_eq!(
                     head.data + head.trailers,
                     0,
@@ -74,10 +71,7 @@ fn orders_informational() {
         &["/continue", "/continue-buffered"],
         framing::INFO,
         |addr| {
-            let observed = events::Capture::try_read(addr, "/continue", |result| {
-                result.expect("HTTP response")
-            })
-            .unwrap_or_else(|cause| panic!("{:?}", cause.cause()));
+            let observed = events::Capture::read(addr, "/continue");
             assert_eq!(observed.status, 200);
             assert_eq!(observed.body, b"ok");
             assert_eq!(observed.trailers, 0);
@@ -89,35 +83,26 @@ fn orders_informational() {
                 Config::try_new("127.0.0.1").expect("HTTP host allocation"),
                 "/continue-buffered",
             )
-            .try_run(|result| {
+            .run(|result| {
                 let response = result.expect("HTTP response");
                 assert_eq!(response.status().as_u16(), 200);
                 assert!(response.chunks().flatten().eq(b"ok"));
-            })
-            .unwrap_or_else(|cause| panic!("{}: {:?}", "fixed client scope", cause.cause()));
+            });
             origins::Plan::new(Config::new(addr.to_string()), 2, 1, 2)
                 .expect("dynamic client plan")
                 .enter(
                     (),
-                    |mut app| {
-                        Ok::<_, Infallible>({
-                            let response = app
-                                .app
-                                .drive(app.handle.send_with(
-                                    Method::GET,
-                                    "/continue-buffered",
-                                    &[],
-                                    &[],
-                                ))
-                                .expect("drive HTTP request")
-                                .expect("HTTP response");
-                            assert_eq!(response.status().as_u16(), 200);
-                            assert!(response.chunks().flatten().eq(b"ok"));
-                        })
+                    |app| {
+                        let response = app
+                            .app
+                            .drive(app.handle.get("/continue-buffered"))
+                            .expect("drive HTTP request")
+                            .expect("HTTP response");
+                        assert_eq!(response.status().as_u16(), 200);
+                        assert!(response.chunks().flatten().eq(b"ok"));
                     },
                     &mut Shutdown,
-                )
-                .unwrap_or_else(|cause| panic!("{}: {:?}", "client scope", cause.cause()));
+                );
         },
     );
 }

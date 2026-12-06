@@ -116,7 +116,6 @@ impl<
                 ptr::addr_of_mut!((*body).state).drop_in_place();
             }
         }
-        drop(vacant);
     }
 }
 
@@ -148,7 +147,7 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize, const LIVE: bool>
             State::Complete(outcome),
             response::Count::Pending,
         );
-        drop(target.into_uninit());
+        target.into_uninit();
         unsafe { Self::initialized(row) }
     }
 
@@ -345,6 +344,8 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize>
 impl<'row, 'd, I: task::raw::Incoming<'d>, const LIVE: bool>
     Output<'row, 'd, I, 9, LIVE, true, false>
 {
+    /// # Safety
+    /// The selected row contains the initialized Fixed record for this route and reply.
     pub unsafe fn fixed<ID, F, M, P, Route, Reply, Tag: Copy>(
         mut row: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
         carrier: &mut Connection<'d, F>,
@@ -453,7 +454,7 @@ impl<'row, 'd, I: task::raw::Incoming<'d>> Output<'row, 'd, I, 9, true, false, t
         let mut writer = match streams::Writer::new(carrier, key) {
             Ok(writer) => writer,
             Err(error) => {
-                drop(row.into_uninit());
+                row.into_uninit();
                 let code = error.code();
                 respond(mode, call, &error, report);
                 reject::raw::close::<_, _, _, _, true>(carrier, call, code, mode);
@@ -461,25 +462,22 @@ impl<'row, 'd, I: task::raw::Incoming<'d>> Output<'row, 'd, I, 9, true, false, t
             }
         };
         match writer.send_parts(&[], &[], Boundary::End, streams::Limit::QUANTUM) {
-            Ok(ControlFlow::Break(block)) => {
-                drop(writer);
-                ControlTurn::blocked(block).apply(row)
-            }
+            Ok(ControlFlow::Break(block)) => ControlTurn::blocked(block).apply(row),
             Ok(ControlFlow::Continue(_)) => match writer.finish() {
                 Ok(()) => {
                     call.retire(mode, life::Outcome::Completed);
-                    drop(row.into_uninit());
+                    row.into_uninit();
                     ControlTurn::complete()
                 }
                 Err(error) => {
-                    drop(row.into_uninit());
+                    row.into_uninit();
                     respond(mode, call, &error, report);
                     call.retire(mode, life::Outcome::Rejected);
                     ControlTurn::idle()
                 }
             },
             Err(error) => {
-                drop(row.into_uninit());
+                row.into_uninit();
                 let code = error.code();
                 respond(mode, call, &error, report);
                 if let Some(retired) = writer.reset::<event::Retirement>(code) {

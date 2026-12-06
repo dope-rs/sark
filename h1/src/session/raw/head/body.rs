@@ -9,12 +9,12 @@ use sark_core::{
     life::{self, exchange, sequence},
     route,
 };
-use sark_http::{h1::field, payload::fixed, request};
+use sark_http::payload::fixed;
 
 use crate::{
     server::deadline,
     session,
-    wire::{self, InputError, body::Payload, response::Context},
+    wire::{self, InputError, body::Payload},
 };
 
 pub(super) fn reject_decode<const HEAD: bool, const POLLED: bool, C: Copy, L: sequence::Mode<C>>(
@@ -34,6 +34,12 @@ pub(super) fn reject_decode<const HEAD: bool, const POLLED: bool, C: Copy, L: se
     }
     life.diagnostic(error);
     *reason = Some(wire::Failure::Route(route::Reject::Unavailable).body());
+}
+
+pub(super) struct Received<'ranges, 'pages, 'd, C: flow::raw::Buffer<'d>> {
+    pub payload: Payload<'ranges, 'pages, 'd, C>,
+    pub scan: <C as flow::raw::Buffer<'d>>::Scan,
+    pub consumed: usize,
 }
 
 /// # Safety
@@ -64,27 +70,12 @@ pub(super) unsafe fn dispatch<
     P,
     O,
 >(
-    origin: O,
-    end: field::End,
-    layout: request::Layout,
-    params: R::RawParams,
-    fields: R::RawHeaders,
-    received: Payload<'_, '_, 'd, R::Body>,
-    scan: <R::Body as flow::raw::Buffer<'d>>::Scan,
-    start: usize,
-    consumed: usize,
+    parsed: super::Parsed<O, R::RawHeaders, R::RawParams>,
+    received: Received<'_, '_, 'd, R::Body>,
     maximum: usize,
-    state: *mut D::Request,
-    turn_ptr: *mut super::Turn<'_, 'd, D, ID, W, L>,
-    life: &mut L,
-    id: conn::Id<'d, ID>,
-    exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-    response: Context,
-    app: &'env D::State,
-    date: D::Date<'_>,
-    gzip: Zip,
-    reserve: P,
-    quota: [&mut u32; Q],
+    scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+    message: session::raw::Message<conn::Id<'d, ID>, ()>,
+    resources: super::Resources<'env, '_, D::State, D::Date<'_>, Zip, P, Q>,
     mut native: super::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
 ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
 where
@@ -145,6 +136,27 @@ where
             P::Permit,
         >,
 {
+    let super::Parsed {
+        origin,
+        end,
+        layout,
+        params,
+        fields,
+    } = parsed;
+    let start = if FRESH {
+        end.wire_len().get() as usize
+    } else {
+        0
+    };
+    let Received {
+        payload: received,
+        scan,
+        consumed,
+    } = received;
+    let state = scope.state;
+    let turn_ptr = scope.turn;
+    let life = &mut *scope.life;
+    let exchange = message.exchange;
     let (input, source) = origin.into_parts();
     let cursor = ptr::from_mut(&mut *input);
     let view = unsafe { &*cursor }.view();
@@ -158,16 +170,7 @@ where
         let (owner, error) = rejected.into_parts();
         drop(received);
         return ControlFlow::Break(unsafe {
-            (*turn_ptr).reject(
-                state,
-                input,
-                life,
-                id,
-                exchange,
-                owner,
-                error.into(),
-                native,
-            )
+            scope.reject(input, exchange, owner, error.into(), native)
         });
     });
     let writer = unsafe { &mut (*turn_ptr).writer };
@@ -204,22 +207,13 @@ where
                 }
             }
         };
-        let target = match reserve.reserve(&quota) {
+        let target = match resources.stream.reserve(&resources.quota) {
             Ok(permit) => permit,
             Err(reason) => {
                 drop(received);
                 drop(source);
                 return ControlFlow::Break(unsafe {
-                    (*turn_ptr).reject(
-                        state,
-                        &mut *cursor,
-                        life,
-                        id,
-                        exchange,
-                        (),
-                        reason.into(),
-                        native,
-                    )
+                    scope.reject(&mut *cursor, exchange, (), reason.into(), native)
                 });
             }
         };
@@ -227,6 +221,19 @@ where
             view.as_slice()
         } else {
             &[]
+        };
+        let resources = super::Resources {
+            app: resources.app,
+            date: resources.date,
+            gzip: resources.gzip,
+            quota: resources.quota,
+            stream: target,
+        };
+        let advance = super::Consumption {
+            input: cursor,
+            wire: D::wire(wire),
+            consumed,
+            discard,
         };
         'decode: {
             match received {
@@ -273,24 +280,7 @@ where
                                     Zip,
                                     P::Permit,
                                 >>::execute::<true, FRESH, O::Backing<'_>, _, _>(
-                                    native,
-                                    source,
-                                    value,
-                                    cursor,
-                                    D::wire(wire),
-                                    state,
-                                    turn_ptr,
-                                    life,
-                                    id,
-                                    exchange,
-                                    response,
-                                    app,
-                                    date,
-                                    gzip,
-                                    quota,
-                                    target,
-                                    consumed,
-                                    discard,
+                                    native, source, value, advance, scope, message, resources,
                                 )
                             };
                         }
@@ -314,24 +304,7 @@ where
                                     Zip,
                                     P::Permit,
                                 >>::execute::<true, FRESH, O::Backing<'_>, _, _>(
-                                    native,
-                                    source,
-                                    value,
-                                    cursor,
-                                    D::wire(wire),
-                                    state,
-                                    turn_ptr,
-                                    life,
-                                    id,
-                                    exchange,
-                                    response,
-                                    app,
-                                    date,
-                                    gzip,
-                                    quota,
-                                    target,
-                                    consumed,
-                                    discard,
+                                    native, source, value, advance, scope, message, resources,
                                 )
                             };
                         }
@@ -379,24 +352,7 @@ where
                             Zip,
                             P::Permit,
                         >>::execute::<true, FRESH, O::Backing<'_>, _, _>(
-                            native,
-                            source,
-                            value,
-                            cursor,
-                            D::wire(wire),
-                            state,
-                            turn_ptr,
-                            life,
-                            id,
-                            exchange,
-                            response,
-                            app,
-                            date,
-                            gzip,
-                            quota,
-                            target,
-                            consumed,
-                            discard,
+                            native, source, value, advance, scope, message, resources,
                         )
                     };
                 }
@@ -425,44 +381,14 @@ where
                     Zip,
                     P::Permit,
                 >>::execute::<true, FRESH, O::Backing<'_>, _, _>(
-                    native,
-                    source,
-                    value,
-                    cursor,
-                    D::wire(wire),
-                    state,
-                    turn_ptr,
-                    life,
-                    id,
-                    exchange,
-                    response,
-                    app,
-                    date,
-                    gzip,
-                    quota,
-                    target,
-                    consumed,
-                    discard,
+                    native, source, value, advance, scope, message, resources,
                 )
             };
         }
         writer.rewind(&mut native);
-        drop(target);
-        return ControlFlow::Break(unsafe {
-            (*turn_ptr).idle(state, &mut *cursor, native, life, id)
-        });
+        drop(resources.stream);
+        return ControlFlow::Break(unsafe { (*turn_ptr).idle(state, &mut *cursor, native, life) });
     };
     let source = session::raw::Origin::<R, D::Storage, O::Backing<'_>>::release(source);
-    ControlFlow::Break(unsafe {
-        (*turn_ptr).reject(
-            state,
-            &mut *cursor,
-            life,
-            id,
-            exchange,
-            source,
-            denied,
-            native,
-        )
-    })
+    ControlFlow::Break(unsafe { scope.reject(&mut *cursor, exchange, source, denied, native) })
 }

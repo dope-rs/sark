@@ -2,14 +2,14 @@ pub mod common;
 
 use common::protocol::Session;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{config::Config, event::Event, machine::Connection},
     frame::{Ack, payload::Ping},
 };
+use sark_http::field::metadata::block::{Plan, Response};
 
 #[test]
 fn outbound_wrap_has_slices() {
-    let mut conn = Connection::<ServerRole>::with_config(Config {
+    let mut conn = Connection::<Plan>::with_config(Config {
         outbound_capacity: 64,
         ..Config::default()
     })
@@ -37,8 +37,8 @@ fn outbound_wrap_has_slices() {
 
 #[test]
 fn inbound_wrap_parses() {
-    let client = Connection::<ClientRole>::try_new().expect("construct the frame source client");
-    let mut server = Connection::<ServerRole>::with_config(Config {
+    let client = Connection::<Response>::try_new().expect("construct the frame source client");
+    let mut server = Connection::<Plan>::with_config(Config {
         inbound_capacity: 64,
         ..Config::default()
     })

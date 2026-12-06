@@ -27,7 +27,6 @@ use dope_test::harness::{
 use o3::buffer::{resident::bound, segments, storage::Shared};
 use sark_core::manifold::{Invoke, Route, stream::Boundary};
 use sark_h2::{
-    ClientRole,
     conn::{
         DataBlock, Error, config,
         event::{self, Event},
@@ -37,6 +36,7 @@ use sark_h2::{
     server::{Config, ConfigError, runtime, service, service::Request},
     stream::Id,
 };
+use sark_http::field::metadata::block;
 use sark_http::{
     field::{
         self,
@@ -116,7 +116,15 @@ pub trait Peer<'d> {
         socket: &mut TcpStream,
         input: &mut [u8],
     ) -> Result<
-        ready::raw::Incoming<'a, 'd, ClientRole, RetainRaw, Shared, RejectPush, event::Retirement>,
+        ready::raw::Incoming<
+            'a,
+            'd,
+            block::Response,
+            RetainRaw,
+            Shared,
+            RejectPush,
+            event::Retirement,
+        >,
         ReadError,
     >;
     fn try_ping(&mut self, socket: &mut TcpStream) -> Result<(), ReadError>;
@@ -128,7 +136,7 @@ pub trait Peer<'d> {
     ) -> Result<numbers::ErrorCode, ReadError>;
 }
 
-impl<'d> Peer<'d> for Connection<'d, ClientRole> {
+impl<'d> Peer<'d> for Connection<'d, block::Response> {
     fn try_request(
         &mut self,
         path: &[u8],
@@ -186,7 +194,15 @@ impl<'d> Peer<'d> for Connection<'d, ClientRole> {
         socket: &mut TcpStream,
         input: &mut [u8],
     ) -> Result<
-        ready::raw::Incoming<'a, 'd, ClientRole, RetainRaw, Shared, RejectPush, event::Retirement>,
+        ready::raw::Incoming<
+            'a,
+            'd,
+            block::Response,
+            RetainRaw,
+            Shared,
+            RejectPush,
+            event::Retirement,
+        >,
         ReadError,
     > {
         while !self.has_event() {
@@ -209,7 +225,7 @@ impl<'d> Peer<'d> for Connection<'d, ClientRole> {
                 }
             }
         }
-        match self.next() {
+        match self.next_event() {
             Some(event) => Ok(event),
             None => unreachable!("event"),
         }
@@ -295,7 +311,7 @@ impl Echo {
     pub fn try_serve(
         self,
         config: Config,
-        peer: impl FnOnce(&mut Connection<ClientRole>, &mut TcpStream),
+        peer: impl FnOnce(&mut Connection<block::Response>, &mut TcpStream),
     ) -> Result<(), ReadError> {
         let pair = Pair::bind().map_err(ReadError::Bind)?;
         let bind = pair.addr();
@@ -314,7 +330,8 @@ impl Echo {
                 let mut socket = address
                     .try_connect(Duration::from_secs(3))
                     .map_err(ReadError::Io)?;
-                let mut client = Connection::<ClientRole>::try_new().map_err(ReadError::Config)?;
+                let mut client =
+                    Connection::<block::Response>::try_new().map_err(ReadError::Config)?;
                 peer(&mut client, &mut socket);
                 Ok::<(), ReadError>(())
             },

@@ -238,8 +238,10 @@ impl Client<'_> {
                                     return Ok(None);
                                 };
                                 if let Some(data) = data {
-                                    proof.replies.bodies[slot]
-                                        .extend((&*data).into_iter().flatten().copied());
+                                    let body = &mut proof.replies.bodies[slot];
+                                    for segment in data {
+                                        body.extend_from_slice(segment);
+                                    }
                                 }
                                 break 'headers;
                             }
@@ -464,20 +466,17 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
         _: id::Handle<id::Driver<'d>, DIALER>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                let this = self.get_mut();
-                if let Err(error) = link
-                    .h3
-                    .egress()
-                    .start_scope(&mut conn)
-                    .map_err(Failure::Flush)
-                    .and_then(|_| link.try_send(&this.proof, &mut conn, Dispatch::Established))
-                {
-                    this.proof.fail(error);
-                }
+        if let Change::Established(_) = change {
+            let this = self.get_mut();
+            if let Err(error) = link
+                .h3
+                .egress()
+                .start_scope(&mut conn)
+                .map_err(Failure::Flush)
+                .and_then(|_| link.try_send(&this.proof, &mut conn, Dispatch::Established))
+            {
+                this.proof.fail(error);
             }
-            _ => {}
         }
         Disposition::Accept
     }
@@ -531,11 +530,8 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
 
 impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, DIALER>> for Pin<&mut Client<'_>> {
     fn observe(self, event: SocketEvent<'event, id::Driver<'d>, DIALER>) {
-        match event {
-            SocketEvent::Packet(_, _, _) => {
-                self.proof.reject();
-            }
-            _ => {}
+        if let SocketEvent::Packet(_, _, _) = event {
+            self.proof.reject();
         }
     }
 }

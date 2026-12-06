@@ -13,7 +13,6 @@ use o3::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{
         self,
         config::{Config, Settings, Validated},
@@ -24,6 +23,7 @@ use sark_h2::{
     hpack::encode::Encoder,
     stream::Id,
 };
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::field::metadata::{hpack::decode, section::rules};
 
 #[test]
@@ -31,7 +31,7 @@ fn initial_encoder_clamp() {
     use sark_h2::conn::config::capacity::Encoder;
 
     for table in [0, 128] {
-        let mut client = Connection::<ClientRole>::with_config(Config {
+        let mut client = Connection::<Response>::with_config(Config {
             hpack_encoder: Encoder {
                 table,
                 ..Default::default()
@@ -39,7 +39,7 @@ fn initial_encoder_clamp() {
             ..Config::default()
         })
         .expect("client");
-        let mut server = Connection::<ServerRole>::with_config(Config {
+        let mut server = Connection::<Plan>::with_config(Config {
             local_settings: Settings {
                 header_table_size: table,
                 ..Settings::DEFAULT
@@ -85,7 +85,7 @@ fn initial_encoder_clamp() {
 
 #[test]
 fn initial_until_ack() {
-    let mut server = Connection::<ServerRole>::with_config(Config {
+    let mut server = Connection::<Plan>::with_config(Config {
         local_settings: Settings {
             header_table_size: 64,
             ..Settings::DEFAULT
@@ -150,11 +150,8 @@ fn ack_requires_update() {
             ..Config::default()
         })
         .expect("server config");
-        let mut server: Connection<
-            ServerRole,
-            rules::RetainRaw,
-            storage::Shared<resident::State<'_>>,
-        > = plan.open().expect("server");
+        let mut server: Connection<Plan, rules::RetainRaw, storage::Shared<resident::State<'_>>> =
+            plan.open().expect("server");
         server.ingress().try_bind(budget).expect("bind receive");
         Session::new(&mut server).try_prime().expect("preface");
         let ack = Controls::new(Ack::Complete).try_settings(&[]).expect("ack");

@@ -254,10 +254,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
     pub(in crate::manifold) fn poll<'scope, const ID: u8, B, const TRACKED: usize>(
         &mut self,
         quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
-    ) -> Result<
-        io::Step<event::Event<'d, Selected<P>, P::Block, event::Token, Id, H>>,
-        manifold::Error,
-    >
+    ) -> Result<io::Step<event::Queued<'d, P, H>>, manifold::Error>
     where
         B: stream::Retain<'d>,
     {

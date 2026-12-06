@@ -164,8 +164,7 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
     match event {
         Event::Headers { head, .. } => {
             item.state.requests.begin(
-                owner,
-                slot,
+                (owner, slot),
                 boundary,
                 head,
                 item.app.as_ref().get_ref(),

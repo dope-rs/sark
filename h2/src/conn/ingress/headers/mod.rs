@@ -15,7 +15,11 @@ use sark_http::{
     field::metadata::{
         block,
         hpack::decode,
-        section::{rules, state::decode::Final, storage::{self, Writer}},
+        section::{
+            rules,
+            state::decode::Final,
+            storage::{self, Writer},
+        },
     },
     payload::compress::dynamic::{mode, plan},
 };
@@ -65,8 +69,9 @@ pub(crate) struct Pending {
 
 type Idle = (decode::Decoder, storage::Scratch);
 type Mode<P, K> = Either<Idle, Active<P, K>>;
+type Taken<'a, T, P, K> = (T, mem::raw::Vacant<'a, Mode<P, K>>);
 
-pub(crate) struct Blocks<P: rules::Policy, K: crate::Role> {
+pub(crate) struct Blocks<P: rules::Policy, K: block::Initial> {
     header_pool: pool::Growing,
     header_slots: usize,
     decoder: mem::raw::Storage<Mode<P, K>>,
@@ -78,9 +83,9 @@ fn fault(expected: HeaderPhase, actual: HeaderPhase) -> conn::Error {
     conn::Error::HeaderState(conn::HeaderState { expected, actual })
 }
 
-fn take_idle<P: rules::Policy, K: crate::Role>(
+fn take_idle<P: rules::Policy, K: block::Initial>(
     store: &mut mem::raw::Storage<Mode<P, K>>,
-) -> Result<(Idle, mem::raw::Vacant<'_, Mode<P, K>>), conn::Error> {
+) -> Result<Taken<'_, Idle, P, K>, conn::Error> {
     let (mode, slot) = store
         .occupied()
         .ok_or(fault(HeaderPhase::Idle, HeaderPhase::Failed))?
@@ -94,9 +99,9 @@ fn take_idle<P: rules::Policy, K: crate::Role>(
     }
 }
 
-fn take_active<P: rules::Policy, K: crate::Role>(
+fn take_active<P: rules::Policy, K: block::Initial>(
     store: &mut mem::raw::Storage<Mode<P, K>>,
-) -> Result<(Active<P, K>, mem::raw::Vacant<'_, Mode<P, K>>), conn::Error> {
+) -> Result<Taken<'_, Active<P, K>, P, K>, conn::Error> {
     let (mode, slot) = store
         .occupied()
         .ok_or(fault(HeaderPhase::Active, HeaderPhase::Failed))?
@@ -126,7 +131,7 @@ impl Continuation {
     }
 }
 
-impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
+impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
     pub(crate) fn acknowledge(&mut self, maximum: usize) -> Result<(), conn::Error> {
         match self.decoder.get_mut() {
             Some(Either::Left((decoder, _))) => {
@@ -168,7 +173,7 @@ impl<P: rules::Policy, K: crate::Role> Blocks<P, K> {
         connect: block::Connect,
     ) -> Result<Self, build::Ingress> {
         let plan = Writer::<P::Block>::try_layout(plan, cap)
-            .map_err(|(_, error)| build::Ingress::HeaderLayout(error))?;
+            .map_err(|failure| build::Ingress::HeaderLayout(failure.1))?;
         let mut dec = decode::Decoder::try_from(table, crate::hpack::INITIAL_TABLE_SIZE as usize)
             .map_err(build::Ingress::Decoder)?;
         dec.set_max_list(Some(cap));

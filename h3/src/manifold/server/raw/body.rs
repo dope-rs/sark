@@ -19,7 +19,7 @@ use crate::{
 use dope::core::{
     driver::{
         self,
-        schedule::{app::step, clock, ready},
+        schedule::{app::step, ready},
     },
     executor::task::{Stream, storage::fixed::schedule},
 };
@@ -101,9 +101,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
             B,
         >,
         life: &mut O,
-        build: bool,
-        parent: ready::Target<'d>,
-        now: clock::Moment<'d>,
+        parent: Option<ready::Target<'d>>,
     ) -> step::Flow
     where
         S: Stream<'d>,
@@ -120,16 +118,16 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
     {
         use crate::manifold::server::failure::Event::Response;
 
+        let now = driver.driver_ref().clock().now();
         let (mut selected, mut context, permit) = selected.into_parts(driver);
         let output = {
             let mut value = selected.parts_mut().0.value();
             let fields = unsafe { value.as_mut().get_unchecked_mut() };
-            let admit = context.admitted(permit);
             if fields.held {
-                drop(admit);
                 let requeue = context.into_requeue();
-                return pending::<false, _, _, _, ID>(selected, requeue, life, build, parent);
+                return pending::<false, _, _, _, ID>(selected, requeue, life, parent);
             }
+            let admit = context.admitted(permit);
             match unsafe { admit.advance(Pin::new_unchecked(&mut fields.stream)) } {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Some(item)) => {
@@ -149,7 +147,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
         let requeue = context.into_requeue();
         let item = match output {
             Poll::Pending => {
-                return pending::<true, _, _, _, ID>(selected, requeue, life, build, parent);
+                return pending::<true, _, _, _, ID>(selected, requeue, life, parent);
             }
             Poll::Ready(item) => item,
         };
@@ -157,7 +155,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
         if let Some(item) = item {
             let mut entry = selected.into_parts().0.idle();
             let target = *entry.target();
-            if build {
+            if let Some(parent) = parent {
                 parent.wake();
             }
             let (item, boundary) = match item {
@@ -173,7 +171,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                         let (state, mut conn) = match access {
                             Ok(access) => access,
                             Err(_) => {
-                                let flow = flow(queue, build);
+                                let flow = flow(queue, parent.is_some());
                                 quota.discard(entry);
                                 return Err(flow);
                             }
@@ -207,7 +205,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                         conn.set_deadline(state.deadline());
                         Ok(())
                     }) {
-                        Ok(()) => flow(queue, build),
+                        Ok(()) => flow(queue, parent.is_some()),
                         Err(flow) => flow,
                     };
                 }
@@ -216,7 +214,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                 let (state, mut conn) = match access {
                     Ok(access) => access,
                     Err(_) => {
-                        let flow = flow(queue, build);
+                        let flow = flow(queue, parent.is_some());
                         drop(item);
                         quota.discard(entry);
                         return Err(flow);
@@ -322,7 +320,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
             }
         } else {
             let target = quota.discard(selected.into_parts().0);
-            if build {
+            if let Some(parent) = parent {
                 parent.wake();
             }
             conns.run(target.connection(), |access| {
@@ -354,7 +352,7 @@ pub trait Body<'d, const ID: u8>: server::raw::Application<'d, ID> {
                 conn.set_deadline(state.deadline());
             });
         }
-        flow(queue, build)
+        flow(queue, parent.is_some())
     }
 }
 

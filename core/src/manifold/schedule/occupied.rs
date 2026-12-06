@@ -16,7 +16,10 @@ pub struct Occupied<'a, K: manifold::raw::Key, T, B: Block, const N: usize = LAN
 }
 
 impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize> Occupied<'a, K, T, B, N> {
-    pub(super) const fn new(slot: entry::raw::Slot<'a, K, T, N, true>, policy: &'a mut Policy) -> Self {
+    pub(super) const fn new(
+        slot: entry::raw::Slot<'a, K, T, N, true>,
+        policy: &'a mut Policy,
+    ) -> Self {
         Self {
             slot,
             policy,

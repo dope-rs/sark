@@ -1,11 +1,7 @@
-use crate::{
-    conn::io::write::plan::Plan,
-    manifold::{
-        Phase,
-        encoder::Pending,
-        requests::{self, Error, Tag},
-        server,
-    },
+use crate::manifold::{
+    Phase,
+    requests::{self, Error, Tag},
+    server,
 };
 use dope_quic::{stream::release, wire::stream};
 use o3::{
@@ -25,7 +21,7 @@ use sark_core::{
     body::credit::{self, Discard},
     life::{self, Event, Outcome},
 };
-use sark_http::payload::response::{Method, dispatch::chunk::Chunk, status::Code};
+use sark_http::payload::response::Method;
 use std::{
     marker::PhantomData,
     mem::{MaybeUninit, size_of},
@@ -58,14 +54,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
     pub(in crate::manifold) fn insert(
         &mut self,
         owner: requests::Identity,
-        entry: server::raw::Entry<
-            A::Incoming,
-            Code,
-            server::raw::Duplex<'d, A::Duplex>,
-            A::Task,
-            Pending<'d, M>,
-            Plan<Chunk<'d>>,
-        >,
+        entry: server::raw::occupied::RequestEntry<'d, A, M, ID>,
     ) -> Result<requests::Id, errors::Create<Tag>> {
         use requests::Id;
         let stream = owner.stream_id();
@@ -296,14 +285,7 @@ pub(in crate::manifold) struct Slot<
     pub(in crate::manifold::server::raw) finished: bool,
     pub(in crate::manifold::server::raw) method: Method,
     pub(in crate::manifold::server::raw) queue: Queue,
-    pub(in crate::manifold) entry: server::raw::Entry<
-        A::Incoming,
-        Code,
-        server::raw::Duplex<'d, A::Duplex>,
-        A::Task,
-        Pending<'d, M>,
-        Plan<Chunk<'d>>,
-    >,
+    pub(in crate::manifold) entry: server::raw::occupied::RequestEntry<'d, A, M, ID>,
     pub(in crate::manifold::server::raw) ready: links::Hook,
 }
 
@@ -311,14 +293,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Sl
     fn new(
         identity: requests::Identity,
         index: links::Index,
-        entry: server::raw::Entry<
-            A::Incoming,
-            Code,
-            server::raw::Duplex<'d, A::Duplex>,
-            A::Task,
-            Pending<'d, M>,
-            Plan<Chunk<'d>>,
-        >,
+        entry: server::raw::occupied::RequestEntry<'d, A, M, ID>,
     ) -> Self {
         Self {
             identity,
@@ -374,10 +349,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     pub(in crate::manifold) fn input<O: credit::Origin>(
         self,
         ledger: &credit::raw::Ledger<'_, O>,
-    ) -> (
-        server::raw::Input<'a, 'd, A, M, O, ID>,
-        credit::raw::Loan<&'a mut MaybeUninit<A::Incoming>, O>,
-    ) {
+    ) -> server::raw::Vacant<'a, 'd, A, M, O, ID> {
         let mut live = self.entry;
         let slot = ptr::from_mut(live.entry.get_mut());
         let place = unsafe { ptr::addr_of_mut!((*slot).entry) };
@@ -385,13 +357,13 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
             ptr::addr_of_mut!((*place.cast::<Payload<MaybeUninit<A::Incoming>>>()).value)
         };
         let input = unsafe { ledger.bind_mut(&mut *payload) };
-        (
-            server::raw::Input {
+        server::raw::Receiver {
+            root: server::raw::Input {
                 live,
                 slot,
                 origin: PhantomData,
             },
-            input,
-        )
+            body: input,
+        }
     }
 }

@@ -32,5 +32,4 @@ impl<K> Effect<K> {
     pub const fn change(&self) -> Change {
         self.change
     }
-
 }

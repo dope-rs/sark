@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 
+use crate::block::{Initial, Response};
 use o3::buffer::{pool, resident, segments, storage};
 use sark_core::{
     life::{self, session},
@@ -8,7 +9,6 @@ use sark_core::{
 use sark_http::field::metadata::section::rules;
 
 use crate::{
-    ClientRole,
     conn::{event, machine, outputs::transfer},
     stream,
 };
@@ -48,7 +48,7 @@ const _: () = {
 pub struct Transfer<
     'a,
     'd,
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy = rules::RetainRaw,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
@@ -59,7 +59,7 @@ pub struct Transfer<
 
 impl<'d, 'a, R, F, C, A, E> Transfer<'a, 'd, R, F, C, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> + 'a,
     A: rules::Push,
@@ -124,7 +124,7 @@ where
     }
 }
 
-impl<'d, 'a, F, C> Transfer<'a, 'd, ClientRole, F, C>
+impl<'d, 'a, F, C> Transfer<'a, 'd, Response, F, C>
 where
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> + 'a,
@@ -143,6 +143,6 @@ where
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Transfer<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Transfer<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Transfer<'static, 'static, Response>>() == size_of::<usize>());
+    assert!(align_of::<Transfer<'static, 'static, Response>>() == align_of::<usize>());
 };

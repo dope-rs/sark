@@ -10,9 +10,7 @@ use sark_json::{
 
 use crate::common::decode::*;
 
-fn ready<T>(
-    progress: Poll<Result<ControlFlow<((), T), Infallible>, parsing::Error<'_>>>,
-) -> Option<T> {
+fn ready<T>(progress: Poll<segment::Progress<'_, (), T, Infallible>>) -> Option<T> {
     match progress {
         Poll::Pending => None,
         Poll::Ready(Ok(ControlFlow::Break(((), value)))) => Some(value),
@@ -38,12 +36,12 @@ fn generic_decode_paths() {
     for source in [b"[{},]".as_slice(), b"[{}]x"] {
         assert!(matches!(
             <Vec<Selective> as Decode>::decode_ref(source),
-            Err(sark_json::parsing::Error::Parse(sark_json::Error::Invalid))
+            Err(parsing::Error::Parse(sark_json::Error::Invalid))
         ));
     }
     assert!(matches!(
         <Vec<Selective> as Decode>::decode_ref(b"[{}]"),
-        Err(sark_json::parsing::Error::Missing("text"))
+        Err(parsing::Error::Missing("text"))
     ));
 }
 

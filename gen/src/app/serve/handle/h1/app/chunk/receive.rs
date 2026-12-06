@@ -70,7 +70,6 @@ fn resume_selection(
 }
 
 fn buffered_inputs(
-    paths: &Paths,
     context: &Context<'_, '_, '_>,
     plan: &H1Plan<'_, '_>,
     direct: &Flat,
@@ -79,32 +78,21 @@ fn buffered_inputs(
     request: &TokenStream,
     task: Option<Task<'_, '_>>,
 ) -> TokenStream {
+    let paths = context.paths;
     let h1 = &paths.h1;
     let names = &context.plan.spec.state_generics;
     let root = names.local("__request_state");
     let state = &plan.state.name;
-    let limits = route::chunk_limit(paths, item);
     let tag = &plan.state.tag;
+    let limits = route::chunk_limit(paths, item);
     let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
     let env = names.lifetime("env");
     let head = quote!(<Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>);
-    let [
-        input,
-        turn,
-        life,
-        id,
-        native,
-        clock,
-        this,
-        selected,
-        progress,
-    ] = names.locals([
+    let [input, turn, life, native, this, selected, progress] = names.locals([
         "input",
         "turn",
         "lifecycle",
-        "id",
         "native",
-        "clock",
         "this",
         "__selected_input",
         "__progress",
@@ -113,15 +101,22 @@ fn buffered_inputs(
     let (_, _, proof) = plan.state.input_tags(index, item.is_bodyless());
     let (planargs, storage, output) = if let Mode::Duplex { family } = &item.mode {
         let family = family.index();
-        (quote!(true, 0, #family, true), TokenStream::new(), quote!((), #clock, (), []))
+        (
+            quote!(true, 0, #family, true),
+            TokenStream::new(),
+            quote!(#h1::session::raw::Resources { app: *#this.#f_state, date: (), gzip: (), stream: (), quota: [] }),
+        )
     } else {
         let (polled, reserve, quota, storage, gzip) = response_storage(context, direct, item, task);
-        (quote!(#polled, _, 0, false), storage, quote!(#gzip, #clock, #reserve, #quota))
+        (
+            quote!(#polled, _, 0, false),
+            storage,
+            quote!(#h1::session::raw::Resources { app: *#this.#f_state, date: (), gzip: #gzip, stream: #reserve, quota: #quota }),
+        )
     };
     let mutable = (!storage.is_empty()).then(|| quote!(mut));
     let call = quote!(#head::respond::<#planargs, _, _, _, _, _, _>(
-        #selected, #progress, #input, #root, #turn, #life, #id,
-        *#this.#f_state, #output, 0 as #tag, #native));
+        #selected, #progress, #input, #h1::session::raw::RequestScope::new(#root, #turn, #life), #output, #native));
     let arms = [true, false]
         .into_iter()
         .filter(|fixed| !fixed || !item.is_bodyless())
@@ -147,42 +142,38 @@ fn buffered_inputs(
 
 fn task_work(
     paths: &Paths,
-    names: &Generics,
-    state: &syn::Ident,
-    tag: &syn::Ident,
+    plan: &H1Plan<'_, '_>,
     variant: &syn::Ident,
     next_tag: &syn::Ident,
     schema: &TokenStream,
     fiber: &Fiber<'_>,
     fixed: bool,
 ) -> TokenStream {
+    let names = &plan.source.spec.state_generics;
+    let state = &plan.state.name;
+    let tag = &plan.state.tag;
     let root = names.local("__request_state");
-    let http = &paths.http;
-    let selected = names.local("__selected_input");
+    let h1 = &paths.h1;
     let layout = Stage::Receiving(Phase::Open)
-        .h1_product(paths, names, tag, schema, Some(&fiber.body), fixed)
+        .h1_product(paths, names, tag, schema, Some(fiber.body), fixed)
         .layout;
     let [input, turn, life, native] = names.locals(["input", "turn", "lifecycle", "native"]);
     quote! {
         #state::#variant { .. } => return unsafe {
-            let #selected = #http::o3::mem::slot::raw::Vacant::new(
-                &mut *#root.cast::<::core::mem::MaybeUninit<#layout>>(),
-            ).assume_init();
-            <#layout>::work(#selected, #input, #root, #turn, 0 as #tag, #next_tag, #life, #native)
+            <#layout>::work::<Self, _, _>(#input, #h1::session::raw::RequestScope::new(#root, #turn, #life), 0 as #tag, #next_tag, #native)
         },
     }
 }
 
 fn task_finish(
-    paths: &Paths,
     context: &Context<'_, '_, '_>,
     plan: &H1Plan<'_, '_>,
     index: usize,
     task: Task<'_, '_>,
     fiber: &Fiber<'_>,
-    state: &syn::Ident,
     buffered: bool,
 ) -> TokenStream {
+    let paths = context.paths;
     let names = &context.plan.spec.state_generics;
     let env = names.lifetime("env");
     let [identity, wire, mode] = names.idents(["__ID", "__W", "__M"]);
@@ -192,6 +183,7 @@ fn task_finish(
     let app = context.plan.spec.state.ty();
     let core = &paths.core;
     let schema = quote!(<#route as #core::manifold::Route<#app>>::Request);
+    let state = &plan.state.name;
     let tag = &plan.state.tag;
     let variant = if buffered {
         format_ident!("FinishBuffered{index:04}")
@@ -204,7 +196,7 @@ fn task_finish(
         Stage::Receiving(Phase::Finished)
     };
     let layout = stage
-        .h1_product(paths, names, tag, &schema, Some(&fiber.body), false)
+        .h1_product(paths, names, tag, &schema, Some(fiber.body), false)
         .layout;
     let [input, turn, life, native] = names.locals(["input", "turn", "lifecycle", "native"]);
     let state_ty = &plan.state.ty;
@@ -216,7 +208,7 @@ fn task_finish(
                     assert!(::core::mem::align_of::<#state_ty>() >= ::core::mem::align_of::<#layout>());
                 }
                 <Self as #h1::session::raw::Task<#env, 'd, #identity, #wire, #mode, #index>>::finish::<#buffered>(
-                    self, #input, #root, #turn, #life, 0 as #tag, #native,
+                    self, #input, #h1::session::raw::RequestScope::new(#root, #turn, #life), #native,
                 )
             }
         }
@@ -224,15 +216,14 @@ fn task_finish(
 }
 
 fn task_input(
-    paths: &Paths,
     context: &Context<'_, '_, '_>,
     plan: &H1Plan<'_, '_>,
     index: usize,
     task: Task<'_, '_>,
     fiber: &Fiber<'_>,
-    state: &syn::Ident,
     fixed: bool,
 ) -> TokenStream {
+    let paths = context.paths;
     let names = &context.plan.spec.state_generics;
     let env = names.lifetime("env");
     let [identity, wire, mode] = names.idents(["__ID", "__W", "__M"]);
@@ -240,6 +231,7 @@ fn task_input(
     let h1 = &paths.h1;
     let app = context.plan.spec.state.ty();
     let request = task.route.entry.schema(paths, app, &env);
+    let state = &plan.state.name;
     let tag = &plan.state.tag;
     let state_ty = &plan.state.ty;
     let phase = if fixed { "Fixed" } else { "Chunked" };
@@ -252,12 +244,12 @@ fn task_input(
         names,
         tag,
         &request,
-        Some(&fiber.body),
+        Some(fiber.body),
         fixed,
     );
     let layout = product.layout;
     let terminal = Stage::Receiving(Phase::Finished)
-        .h1_product(paths, names, tag, &request, Some(&fiber.body), false)
+        .h1_product(paths, names, tag, &request, Some(fiber.body), false)
         .layout;
     let [input, turn, life, native] = names.locals(["input", "turn", "lifecycle", "native"]);
     let method = if discard {
@@ -312,12 +304,12 @@ fn task_input(
             }
             unsafe {
                 #select
-                drop(#selected.into_uninit());
+                #selected.into_uninit();
                 <Self as #h1::session::raw::Task<#env, 'd, #identity, #wire, #mode, #index>>::#method::<
                     #build_a #extent, #frame, _,
                 >(
-                    self, #progress, #input, #root, #turn, #life,
-                    0 as #tag, #work #finished #native,
+                    self, #progress, #input, #h1::session::raw::RequestScope::new(#root, #turn, #life),
+                    #work #finished #native,
                 )
             }
         }
@@ -366,12 +358,11 @@ pub(super) fn arms(
         match &item.mode {
             Mode::Sync | Mode::Duplex { .. } => {
                 receive.extend(buffered_inputs(
-                    paths, context, plan, direct, index, item, &request, None,
+                    context, plan, direct, index, item, &request, None,
                 ));
             }
             Mode::Stream { task } => {
                 receive.extend(buffered_inputs(
-                    paths,
                     context,
                     plan,
                     direct,
@@ -389,13 +380,11 @@ pub(super) fn arms(
                         Stage::Receiving(Phase::Finished) | Stage::BufferedFinish
                     ) {
                         receive.extend(task_finish(
-                            paths,
                             context,
                             plan,
                             index,
                             task,
                             fiber,
-                            state,
                             stage == Stage::BufferedFinish,
                         ));
                     } else if phase == "WorkFixed" || phase == "WorkChunked" {
@@ -403,12 +392,10 @@ pub(super) fn arms(
                         let phase_in = if fixed { "InputFixed" } else { "InputChunked" };
                         let next_tag = format_ident!("{tag}{phase_in}{index:04}");
                         receive.extend(task_work(
-                            paths, names, state, tag, &variant, &next_tag, &request, fiber, fixed,
+                            paths, plan, &variant, &next_tag, &request, fiber, fixed,
                         ));
                     } else {
-                        receive.extend(task_input(
-                            paths, context, plan, index, task, fiber, state, fixed,
-                        ));
+                        receive.extend(task_input(context, plan, index, task, fiber, fixed));
                     }
                 }
             }

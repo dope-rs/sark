@@ -3,7 +3,8 @@ pub mod common;
 
 use common::protocol::session::Frame;
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{ServerRole, conn::Error, frame::Block};
+use sark_h2::{conn::Error, frame::Block};
+use sark_http::field::metadata::block::Plan;
 use sark_http::field::metadata::hpack::decode;
 use sark_http::field::metadata::integer::PrefixedInt;
 
@@ -27,7 +28,7 @@ fn rejects_huge_lengths() {
                 .is_ok()
         );
         bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-        let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+        let mut conn = Session::<Plan>::try_connect().expect("connection");
         let frame = Frame::new(1, &bytes)
             .try_headers(Boundary::End, Block::End)
             .expect("HEADERS");
@@ -36,7 +37,7 @@ fn rejects_huge_lengths() {
             res.is_err(),
             "len={len:#x} must be a clean error, not a panic"
         );
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }
 
@@ -49,7 +50,7 @@ fn rejects_large_length() {
             .is_ok()
     );
     bytes.extend_from_slice(&[0u8; 16]);
-    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+    let mut conn = Session::<Plan>::try_connect().expect("connection");
     let frame = Frame::new(1, &bytes)
         .try_headers(Boundary::End, Block::End)
         .expect("HEADERS");
@@ -58,5 +59,5 @@ fn rejects_large_length() {
         result,
         Err(Error::Hpack(decode::Error::BadString))
     ));
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }

@@ -23,6 +23,9 @@ use tasks::Tasks;
 
 use crate::{conn::config::Config, server};
 
+type Network<W> = env::Bundle<tcp::Tcp, W, timing::Throughput>;
+type Install<'w, ID, W, B> = listener::Install<'w, ID, Network<W>, B>;
+
 /// HTTP/2 listener inputs whose protocol is admitted before connections open.
 ///
 /// A prepared listener cannot be retagged onto another driver route.
@@ -82,13 +85,7 @@ impl<ID: Identity> Plan<ID> {
     }
 
     #[doc(hidden)]
-    pub fn into_install<'w, W: Spec, B>(
-        self,
-        wire: B,
-    ) -> (
-        listener::Install<'w, ID, env::Bundle<tcp::Tcp, W, timing::Throughput>, B>,
-        server::Plan,
-    ) {
+    pub fn into_install<'w, W: Spec, B>(self, wire: B) -> (Install<'w, ID, W, B>, server::Plan) {
         let Self {
             listener,
             connection: protocol,

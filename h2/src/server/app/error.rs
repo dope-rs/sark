@@ -29,4 +29,3 @@ impl<A> From<&Error<A>> for numbers::ErrorCode {
     }
 }
 use crate::frame::numbers;
-

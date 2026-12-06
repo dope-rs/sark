@@ -45,7 +45,7 @@ fn derives_settings() {
 }
 
 #[test]
-fn prefixed_response_fits_field_limit() {
+fn prefixed_field_limit() {
     use common::{conn::build::Fields as _, field::entry, message::promise::Authority};
     use dope_quic::wire::stream::Id;
     use sark_core::manifold::stream::Boundary;
@@ -63,7 +63,7 @@ fn prefixed_response_fits_field_limit() {
         ..Config::default()
     })
     .expect("field limit")
-    .build::<RetainRaw<26>, Authority>(Role::Client)
+    .build::<RetainRaw<26>, Authority, block::Response>()
     .expect("prefixed storage");
     Send::new(&mut conn)
         .headers(Id::ZERO, Authority, Boundary::End)
@@ -99,7 +99,7 @@ fn zst_authority_layout() {
 }
 
 #[test]
-fn peer_field_limit_counts_uncompressed_and_generated_fields() {
+fn peer_field_accounting() {
     use common::{conn::build::Settings as _, field::entry, qpack::NeverValue};
     use dope_quic::wire::{stream::Id, varint::VarInt};
     use sark_core::manifold::stream::Boundary;
@@ -114,7 +114,7 @@ fn peer_field_limit_counts_uncompressed_and_generated_fields() {
     use sark_http::field::{Lower, Value, literal, metadata::block::Connect};
 
     for limit in [41, 42] {
-        for generated in [false, true] {
+        for implicit in [false, true] {
             let mut conn = Connection::<_, _, block::Plan>::new().expect("server");
             let peer = Settings::new(
                 VarInt::ZERO,
@@ -129,7 +129,7 @@ fn peer_field_limit_counts_uncompressed_and_generated_fields() {
                     Boundary::More,
                 )
                 .expect("peer SETTINGS");
-            let result = if generated {
+            let result = if implicit {
                 Send::new(&mut conn).headers(
                     Id::ZERO,
                     NeverValue(
@@ -148,7 +148,7 @@ fn peer_field_limit_counts_uncompressed_and_generated_fields() {
             if limit == 42 {
                 assert!(result.is_ok());
             } else {
-                let (name, value) = if generated { (1, 9) } else { (7, 3) };
+                let (name, value) = if implicit { (1, 9) } else { (7, 3) };
                 assert_eq!(
                     result,
                     Err(Error::Encode(encoder::Error::FieldSection {
@@ -170,7 +170,7 @@ fn peer_field_limit_counts_uncompressed_and_generated_fields() {
 }
 
 #[test]
-fn peer_field_rejection_rolls_back_push_and_dynamic_table() {
+fn reject_keeps_push_table() {
     use common::{conn::build::Settings as _, field::entry, stream::Stream as _};
     use dope_quic::wire::{stream::Id, varint::VarInt};
     use sark_core::manifold::stream::Boundary;

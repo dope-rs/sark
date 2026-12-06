@@ -1,4 +1,7 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{
+    Build as _,
+    session::{Observed, Session},
+};
 pub mod common;
 
 use std::{convert::Infallible, env, fs, num::NonZero, os::unix::fs::symlink};
@@ -72,7 +75,8 @@ fn selects_specific_route() {
                 (),
                 &mut retired,
                 |(), _, core| {
-                    let (port, budget) = files.install(&mut core.driver()).expect("file port");
+                    let driver = core.driver();
+                    let (port, budget) = files.install(driver).expect("file port");
                     let state = Site {
                         assets: files::Directory::new(outer)
                             .install(&port, budget)
@@ -83,31 +87,31 @@ fn selects_specific_route() {
                     };
                     let clock = date::Clock::new().expect("date");
                     let (prepared, deadline) = plan
-                        .prepare_in(wire::Identity, &clock, &mut core.driver())
+                        .prepare_in(wire::Identity, &clock, driver)
                         .expect("listener storage");
                     Token::scope(|brand| {
+                        let driver = core.driver();
                         let app = Routes::try_new::<wire::Identity, KeyTag<0>, _, _>(
                             brand,
                             &state,
                             Config::new(MAX_CONNECTIONS),
                             Disabled,
-                            prepared.binding(core.driver_ref()),
+                            prepared.binding(driver.driver_ref()),
                             deadline,
                             &clock,
                         )
                         .expect("routes");
                         let mut watch = Watch::new();
                         let (effect, wait) = watch.split();
-                        let network = prepared
-                            .build(app, effect, &mut core.driver())
-                            .expect("network");
-                        let reader =
-                            read::Reader::try_new(&port, &mut core.driver()).expect("reader");
+                        let network = prepared.build(app, effect, driver).expect("network");
+                        let reader = read::Reader::try_new(&port, driver).expect("reader");
                         let server = files::Server::<_, 12> { network, reader };
-                        let result = Session::run_for(core, server, scenario::TIMEOUT, |app| {
+                        let result = Observed::run_for(core, server, scenario::TIMEOUT, |app| {
                             app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                         });
-                        watch.finish(result).expect("shutdown").expect("listener");
+                        let (drive, shutdown) = watch.finish(result).expect("session");
+                        assert!(shutdown.is_none(), "{shutdown:?}");
+                        drive.expect("listener");
                     });
                 },
                 |result| result.expect("driver"),
@@ -151,9 +155,10 @@ fn confines_file_reads() {
             (),
             &mut retired,
             |(), _, core| {
-                let (port, budget) = layout.install(&mut core.driver()).expect("file resources");
-                let reader = read::Reader::<KeyTag<12>>::try_new(&port, &mut core.driver())
-                    .expect("file reader");
+                let driver = core.driver();
+                let (port, budget) = layout.install(driver).expect("file resources");
+                let reader =
+                    read::Reader::<KeyTag<12>>::try_new(&port, driver).expect("file reader");
                 let root = files::Directory::new(dir.path())
                     .install(&port, budget)
                     .expect("file root");

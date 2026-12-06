@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::Observed};
 use dope_test::reclaim::Events;
 pub mod common;
 
@@ -106,25 +106,24 @@ fn native_routes() {
                         &mut reports,
                         |(), _, core| {
                             let mut watch = listener::Watch::new();
-                            let hash =
-                                HashState::new(&core.driver(), listener::Domain::for_listener(0));
+                            let driver = core.driver();
+                            let hash = HashState::new(driver, listener::Domain::for_listener(0));
                             let (pending, prepared) = plan
                                 .tasks(1)
-                                .prepare_in(Identity, hash, &mut core.driver())
+                                .prepare_in(Identity, hash, driver)
                                 .expect("H2 storage");
                             let app = AgnApp::try_h2(
                                 EmptyState::REF,
                                 Config::new(1),
                                 pending,
-                                prepared.binding(core.driver().driver_ref()),
+                                prepared.binding(driver.driver_ref()),
                             )
                             .expect("H2 application");
                             let result = {
                                 let (watch, wait) = watch.split();
-                                let listener = prepared
-                                    .build(app, watch, &mut core.driver())
-                                    .expect("H2 listener");
-                                Session::run_for(core, listener, Duration::from_secs(2), |app| {
+                                let listener =
+                                    prepared.build(app, watch, driver).expect("H2 listener");
+                                Observed::run_for(core, listener, Duration::from_secs(2), |app| {
                                     app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                                 })
                             };
@@ -132,11 +131,9 @@ fn native_routes() {
                         },
                         |native| native.expect("native lifecycle"),
                     );
-                    result
-                        .as_ref()
-                        .expect("H2 session")
-                        .as_ref()
-                        .expect("H2 execution");
+                    let (drive, shutdown) = result.expect("H2 session");
+                    assert!(shutdown.is_none(), "{shutdown:?}");
+                    drive.expect("H2 execution");
                 }
                 assert!(reports.into_events().expect("H2 reclamation").is_empty());
                 Ok::<(), Infallible>(())

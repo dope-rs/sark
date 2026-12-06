@@ -42,7 +42,7 @@ impl Flat {
         let (_, quota) = quota(task.quota(), quote!(app.#quotas));
         quote! {
             let mut app = self.project();
-            let mut pool = app.#tasks.as_mut().scope();
+            let mut pool = app.#tasks.as_mut().reborrow();
             let quota = #quota;
             let (admitted, ()) = #h1::session::raw::Reserve::reserve((&mut pool, ()), &quota)?;
             let (key, _) = admitted.insert(#flat::#future {

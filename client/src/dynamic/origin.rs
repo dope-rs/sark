@@ -7,14 +7,17 @@ use dope::core::driver::{
 };
 use o3::{
     alloc::{self, StrExt as _, array},
-    depot::{self, capacity, queue::resident::Fixed},
+    depot::{
+        self, capacity,
+        queue::{links, resident::Fixed},
+    },
 };
 use sark_http::uri::{self, target};
 
 use crate::{
     dynamic,
     exchange::{
-        net::{PoolTag, Tagged},
+        net::PoolTag,
         request::{Admitted, Encoded, Headers, Request},
     },
 };
@@ -22,6 +25,7 @@ use crate::{
 const MAX_AUTHORITY_LEN: usize = 1024;
 
 pub(super) struct Registered<ID: Identity> {
+    ready: links::raw::Chain,
     hash: u32,
     index: Index<ID>,
     next: Option<Index<ID>>,
@@ -60,9 +64,13 @@ impl<ID: Identity> Key<'_, ID> {
 }
 
 impl<'d, ID: Identity> PoolTag<'d, ID> for Index<ID> {
-    type Ready = Tagged<'d, ID>;
+    type Origins = Registry<ID>;
     type Lanes = NonZero<usize>;
     type Connections = [queue::Queue<'d, Fixed<1>>; 0];
+
+    fn head(self, origins: &Self::Origins) -> &links::raw::Chain {
+        &origins.key(self).entry.ready
+    }
 
     fn wake(self, queue: &queue::Queue<'d, Self::Lanes>) {
         // SAFETY: only this Port's registered indices enter its private queues.
@@ -155,10 +163,11 @@ impl Origin {
         }
         let host = uri.host_raw();
         let host_len = host.len() as u16;
-        let port = match uri.parts().try_port_u16().map_err(OriginError::Port)? {
-            Some(port) => port,
-            None => 80,
-        };
+        let port = uri
+            .parts()
+            .try_port_u16()
+            .map_err(OriginError::Port)?
+            .unwrap_or(80);
         Ok(Parsed {
             authority: auth,
             host,
@@ -279,6 +288,7 @@ impl<ID: Identity> Registry<ID> {
                     dynamic::raw::initialize(
                         entry,
                         Registered {
+                            ready: links::raw::Chain::new(),
                             hash,
                             index,
                             next: bucket.get(),

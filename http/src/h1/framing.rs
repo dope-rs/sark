@@ -354,10 +354,7 @@ impl Message {
         self.for_content(Content::new(request, status))
     }
 
-    pub(in crate::h1) const fn for_content(
-        self,
-        content: Content,
-    ) -> Result<ResponseBody, Error> {
+    pub(in crate::h1) const fn for_content(self, content: Content) -> Result<ResponseBody, Error> {
         if self.content_length.is_some() && !matches!(self.transfer, Transfer::None) {
             return Err(Error::ContentLengthWithTransferEncoding);
         }

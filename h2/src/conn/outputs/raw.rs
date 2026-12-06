@@ -87,7 +87,7 @@ impl<'d> Entry<'_, 'd> {
     }
 }
 
-pub(super) fn release<const RESET: bool, R: crate::Role>(
+pub(super) fn release<const RESET: bool, R: crate::block::Initial>(
     payload: Occupied<'_, Shared<'_>>,
     state: &mut state::State<R>,
     observed: Option<&mut Option<event::Retirement>>,

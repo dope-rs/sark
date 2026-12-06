@@ -76,12 +76,20 @@ impl Target {
 }
 
 impl Plan {
-    pub(in crate::app) fn new(entries: &[spec::Entry], mounts: Vec<files::Mount>) -> syn::Result<Self> {
-        let primary = entries.iter().enumerate().map(|(i, entry)| (i, entry, &entry.paths.0));
-        let aliases = entries.iter().enumerate().flat_map(|(i, entry)| {
-            entry.paths.1.iter().map(move |path| (i, entry, path))
-        });
-        let routes = primary.chain(aliases)
+    pub(in crate::app) fn new(
+        entries: &[spec::Entry],
+        mounts: Vec<files::Mount>,
+    ) -> syn::Result<Self> {
+        let primary = entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| (i, entry, &entry.paths.0));
+        let aliases = entries
+            .iter()
+            .enumerate()
+            .flat_map(|(i, entry)| entry.paths.1.iter().map(move |path| (i, entry, path)));
+        let routes = primary
+            .chain(aliases)
             .map(|(ordinal, entry, path)| {
                 let raw = path.value();
                 let (target, params) = if raw == "*" {
@@ -173,26 +181,23 @@ impl Plan {
         let ns_core = &paths.core;
         let state = spec.state.ty();
         let env = spec.state_generics.lifetime("env");
-        let checks = self
-            .routes
-            .iter()
-            .map(|route| {
-                let entry = &spec.route_specs[route.ordinal];
-                let schema = entry.schema(paths, state, &env);
-                let names = route
-                    .params
-                    .iter()
-                    .map(|param| syn::LitByteStr::new(&param.name, route.path.span()));
-                quote! {
-                    const {
-                        ::core::assert!(#ns_core::route::raw::PathCapture::is_schema(
-                            &[ #( #names, )* ],
-                            <<#schema as #ns_core::route::Schema>::RawParams
-                                as #ns_core::route::RawParams>::PATH_NAMES,
-                        ), "path schema");
-                    };
-                }
-            });
+        let checks = self.routes.iter().map(|route| {
+            let entry = &spec.route_specs[route.ordinal];
+            let schema = entry.schema(paths, state, &env);
+            let names = route
+                .params
+                .iter()
+                .map(|param| syn::LitByteStr::new(&param.name, route.path.span()));
+            quote! {
+                const {
+                    ::core::assert!(#ns_core::route::raw::PathCapture::is_schema(
+                        &[ #( #names, )* ],
+                        <<#schema as #ns_core::route::Schema>::RawParams
+                            as #ns_core::route::RawParams>::PATH_NAMES,
+                    ), "path schema");
+                };
+            }
+        });
         quote!( #( #checks )* )
     }
 
@@ -214,7 +219,12 @@ impl Plan {
         let [v_rstate, v_tail] = generics.locals(["__route_state", "__tail"]);
         let [v_byte] = generics.locals(["__byte"]);
         let matched = |index: usize, captures| {
-            Self::matched(choice, variants[self.route(index).ordinal], &v_pend, captures)
+            Self::matched(
+                choice,
+                variants[self.route(index).ordinal],
+                &v_pend,
+                captures,
+            )
         };
 
         let machine = &self.machine;

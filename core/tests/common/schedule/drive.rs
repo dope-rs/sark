@@ -23,7 +23,7 @@ impl Driver {
         run: &mut schedule::Runtime<key::Handle, usize, Block>,
     ) -> schedule::Report {
         let mut round = run.round::<false>();
-        while let Some((entry, advance)) = round.next() {
+        while let Some((entry, advance)) = round.next_entry() {
             let Some(permit) = self.permit() else {
                 break;
             };

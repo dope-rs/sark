@@ -2,6 +2,7 @@
 use core::{convert::Infallible, mem};
 use o3::buffer::storage::Shared;
 
+use crate::block::Plan;
 use dope::core::driver::schedule::clock;
 use o3::{
     buffer::resident,
@@ -106,14 +107,7 @@ pub struct Controller<'d> {
 impl<'d> Controller<'d> {
     pub(in crate::server) fn observe_head<F, E: event::Evidence>(
         &mut self,
-        conn: &machine::Connection<
-            'd,
-            crate::ServerRole,
-            F,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            E,
-        >,
+        conn: &machine::Connection<'d, Plan, F, Shared<resident::State<'d>>, rules::RejectPush, E>,
         now: clock::Moment<'d>,
     ) -> Result<Change, deadline::Error<stream::Key>>
     where

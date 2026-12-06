@@ -226,14 +226,12 @@ fn zero_rejects_dynamic() {
     assert_eq!(decoder.insert_count(), 1);
 
     assert_eq!(
-        decoder
-            .decode(&[0x00, 0x00, 0x10])
-            .err()
-            .expect("dynamic reference requires a nonzero insertion count"),
-        decoder::Error::DynamicDisabled {
+        decoder.decode(&[0x00, 0x00, 0x10]).err(),
+        Some(decoder::Error::DynamicDisabled {
             byte: 0x10,
             index: 0,
-        }
+        }),
+        "dynamic reference requires a nonzero insertion count"
     );
 }
 

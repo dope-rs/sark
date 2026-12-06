@@ -10,6 +10,7 @@ use dope::manifold::network::{
 };
 use dope::net::link::egress::data;
 
+use crate::block::Plan;
 use o3::buffer::resident;
 use sark_core::{
     deadline::{self, timeline::Transition},
@@ -80,14 +81,7 @@ where
 
     pub(crate) fn observe_head<F, E: event::Evidence>(
         &mut self,
-        conn: &machine::Connection<
-            'd,
-            crate::ServerRole,
-            F,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            E,
-        >,
+        conn: &machine::Connection<'d, Plan, F, Shared<resident::State<'d>>, rules::RejectPush, E>,
     ) where
         F: rules::Policy,
     {

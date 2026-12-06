@@ -66,7 +66,7 @@ impl<'a> Headers<'a> {
         body: impl Encode,
         len: usize,
     ) -> Result<Option<storage::Exact>, Error> {
-        let base = out.len();
+        let base = out.written();
         if base.checked_add(len).is_none() {
             return Err(Error::Overflow { base, added: len });
         }
@@ -132,7 +132,7 @@ impl<'a> Headers<'a> {
         out: &'writer mut Writer<'out>,
         len: usize,
     ) -> Result<write::raw::Stage<'writer, 'out, &'out mut usize>, Error> {
-        let base = out.len();
+        let base = out.written();
         let mut tail = out.stage();
         if let Err(error) = self.tail(&mut Writer::exact(tail.body()), len) {
             return Err(match error {

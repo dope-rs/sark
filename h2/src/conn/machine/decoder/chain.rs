@@ -1,9 +1,9 @@
 use core::{ops, ops::ControlFlow};
-use o3::mem;
 
+use crate::block::Initial;
 use o3::buffer::{resident, storage, write::consume::Consume as _};
 use sark_core::life::session;
-use sark_http::field::metadata::section::{rules, state::Selected};
+use sark_http::field::metadata::section::rules;
 
 use crate::{
     Endpoint, conn,
@@ -44,7 +44,7 @@ pub(super) fn try_feed<'d, R, F, C, A, T: AsRef<[u8]>>(
     source: T,
 ) -> Result<Feed<T>, conn::Error>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -78,15 +78,12 @@ pub(super) fn run<'a, 'd, R, F, C, A, E>(
     headers: &mut headers::Blocks<F, R>,
     state: &mut state::State<R>,
     egress: &mut outputs::Egress<'d>,
-    event: mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
+    event: super::Slot<'a, 'd, R, F, E>,
     max: numbers::Limit,
     source: &mut impl Iterator<Item = C>,
-) -> Result<
-    ControlFlow<mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>>,
-    conn::Error,
->
+) -> super::Progress<'a, 'd, R, F, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,

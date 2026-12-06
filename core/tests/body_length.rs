@@ -48,13 +48,13 @@ fn declared_underrun_first() {
             .expect("declared input must remain open");
         open.advance(3).expect("admitted discarded prefix");
         let mut storage = MaybeUninit::uninit();
-        let (body, finished) = BodyStorage::<()>::start(&mut storage, open, &ledger);
-        drop(body.into_uninit());
-        // SAFETY: BodyStorage::start returned the complete root and the narrow loan has ended.
+        let body = BodyStorage::<()>::start(&mut storage, open, &ledger);
+        body.into_uninit();
+        let finished = storage.as_mut_ptr();
+        // SAFETY: The original union owns both layouts and its narrow loan has ended.
         let error =
             unsafe { flow::raw::Receiver::<'_, (), (), Infallible>::close_at(finished.cast()) }
-                .err()
-                .expect("declared underrun must reject completion");
+                .expect_err("declared underrun must reject completion");
         let body = unsafe {
             ledger
                 .bind_mut(&mut *finished.cast::<flow::raw::Receiver<'_, (), (), Infallible>>())

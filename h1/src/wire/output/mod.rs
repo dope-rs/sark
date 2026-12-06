@@ -96,6 +96,14 @@ type Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G, const FULL: bool = false> = slot:
     >,
 >;
 
+pub(crate) type Encoded<'out, 'a, 'w, 'd, ID, W, P, K, M, I, G = <M as exec::Mode>::Bound> =
+    Written<
+        'd,
+        Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>,
+        Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G, true>,
+        I,
+    >;
+
 impl<
     'e,
     'req,
@@ -229,7 +237,8 @@ where
                     } else {
                         body
                     };
-                    return self.resident::<Status, _, Counted<S, Kind>, _, _>(status, &fields, body);
+                    return self
+                        .resident::<Status, _, Counted<S, Kind>, _, _>(status, &fields, body);
                 }
             };
             let len = match encoded::write::<false, _, _>(body, split.body()) {

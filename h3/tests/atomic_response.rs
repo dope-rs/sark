@@ -181,9 +181,11 @@ fn keeps_body_on_pressure() {
                 .data(stream, b"busy", Boundary::More)
                 .expect("regular write fills queue");
         }
-        let body = segments::raw::Data::<'_, (), Infallible>::new(storage::Shared::<resident::State<'_>>::from(BODY.as_slice()))
-            .expect("nonempty body");
-        let pointer = body.front().into_inner().as_ptr();
+        let body = segments::raw::Data::<'_, (), Infallible>::new(storage::Shared::<
+            resident::State<'_>,
+        >::from(BODY.as_slice()))
+        .expect("nonempty body");
+        let pointer = body.front().as_ptr();
 
         let (error, body) = conn
             .reply()
@@ -205,7 +207,7 @@ fn keeps_body_on_pressure() {
                 }
             );
         }
-        assert_eq!(body.front().into_inner().as_ptr(), pointer);
+        assert_eq!(body.front().as_ptr(), pointer);
         for expected in if critical { &[3, 7][..] } else { &[0][..] } {
             let released = conn
                 .events()
@@ -231,7 +233,7 @@ fn keeps_body_on_pressure() {
             "retry preserves the single physical owner"
         );
         if let Some(Buffer::Retained(body)) = payload {
-            assert_eq!(body.front().into_inner().as_ptr(), pointer);
+            assert_eq!(body.front().as_ptr(), pointer);
         }
     }
 }
@@ -244,8 +246,10 @@ fn static_owner_is_free() {
     let mut conn = Setup::new(2, 1024, 2)
         .try_build()
         .expect("egress configuration");
-    let body = segments::raw::Data::<'_, (), Infallible>::new(storage::Shared::<resident::State<'_>>::from(BODY.as_slice()))
-        .expect("nonempty body");
+    let body = segments::raw::Data::<'_, (), Infallible>::new(
+        storage::Shared::<resident::State<'_>>::from(BODY.as_slice()),
+    )
+    .expect("nonempty body");
     assert!(
         conn.reply().send(stream, body, Boundary::More).is_ok(),
         "static owner fits write budget",

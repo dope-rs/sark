@@ -19,10 +19,10 @@ use sark_h3::{
     frame::TYPE_DATA,
     link::{Handoff, Status},
 };
-use sark_http::{field::literal, payload::response::Body as _};
+use sark_http::field::literal;
 
 #[test]
-fn queued_payload_holds_budget_until_polled() {
+fn poll_releases_budget() {
     let mut config = Config::default();
     config.protocol.max_frame_bytes = 8;
     config.ingress.retained_bytes = 10;
@@ -57,12 +57,14 @@ fn queued_payload_holds_budget_until_polled() {
     let data = match next_event(&mut conn).expect("DATA event") {
         Some(Event::Data { data, .. }) => data,
         _ => None,
-    }.expect("payload");
+    }
+    .expect("payload");
     Receive::new(&mut conn)
         .borrowed(Id::ZERO, &frame, Boundary::More)
         .expect("queue budget released");
     assert!(
-        (&data).into_iter()
+        (&data)
+            .into_iter()
             .flatten()
             .copied()
             .eq(b"12345678".iter().copied())
@@ -70,7 +72,7 @@ fn queued_payload_holds_budget_until_polled() {
 }
 
 #[test]
-fn reset_reclaims_queued_open_budget() {
+fn reset_releases_budget() {
     let mut config = Config::default();
     config.protocol.max_frame_bytes = 8;
     config.ingress.retained_bytes = 10;
@@ -91,7 +93,9 @@ fn reset_reclaims_queued_open_budget() {
             )
             .expect("headers");
         let _ = next_event(&mut conn).expect("headers");
-        let data = storage::Shared::<resident::State<'_>>::from(storage::Shared::try_copy(&frame).expect("frame"));
+        let data = storage::Shared::<resident::State<'_>>::from(
+            storage::Shared::try_copy(&frame).expect("frame"),
+        );
         assert!(matches!(
             Receive::new(&mut conn).hold(id, data, Boundary::End),
             Handoff::Accepted(Ok(Status::Open))
@@ -128,7 +132,9 @@ fn reuses_uncredited_budget() {
             limit: 2
         }),
     );
-    let tail = storage::Shared::<resident::State<'_>>::from(storage::Shared::try_copy(&[0x21]).expect("tail"));
+    let tail = storage::Shared::<resident::State<'_>>::from(
+        storage::Shared::try_copy(&[0x21]).expect("tail"),
+    );
     Receive::new(&mut conn)
         .shared(id, tail, Boundary::More)
         .expect("unknown type completed");
@@ -144,7 +150,9 @@ fn refunds_without_credit() {
     config.ingress.retained_bytes = 2;
     let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
     let id = Id::new(2).expect("unidirectional stream");
-    let first = storage::Shared::<resident::State<'_>>::from(storage::Shared::try_copy(&[0x40]).expect("first"));
+    let first = storage::Shared::<resident::State<'_>>::from(
+        storage::Shared::try_copy(&[0x40]).expect("first"),
+    );
     assert!(matches!(
         Receive::new(&mut conn).hold(id, first, Boundary::More),
         Handoff::Accepted(Ok(Status::Open))
@@ -156,7 +164,9 @@ fn refunds_without_credit() {
             held: CreditMode::Held
         }),
     );
-    let tail = storage::Shared::<resident::State<'_>>::from(storage::Shared::try_copy(&[0x21]).expect("tail"));
+    let tail = storage::Shared::<resident::State<'_>>::from(
+        storage::Shared::try_copy(&[0x21]).expect("tail"),
+    );
     assert!(matches!(
         Receive::new(&mut conn).hold(id, tail, Boundary::More),
         Handoff::Accepted(Ok(Status::Open))

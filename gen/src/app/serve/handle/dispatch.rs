@@ -131,7 +131,8 @@ impl Shape {
         let outputs = context.exec.outputs().map(|inline| &inline.output);
         let bounds = context.exec.outputs().map(|inline| &inline.bound);
         let has_d = !context.exec.tasks().is_empty()
-            || (!matches!(spec.state, spec::State::Declared { .. }) && matches!(spec.driver, spec::Driver::Present));
+            || (!matches!(spec.state, spec::State::Declared { .. })
+                && matches!(spec.driver, spec::Driver::Present));
         let core_d = has_d.then(|| quote!('d,));
         let args = CoreArgs {
             inputs: quote!(#g_brand, #l_env, #( #lives, )* #core_d #values),

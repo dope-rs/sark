@@ -1,6 +1,6 @@
+use common::server::Plan;
 use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use dope_test::reclaim::Events;
-use common::server::Plan;
 use std::{
     cell::Cell,
     io::{Read as _, Write as _},
@@ -88,8 +88,9 @@ fn opening_survives_eof() {
                     held.write_all(OPENING).expect("held opening");
                     held.set_nonblocking(true).expect("nonblocking peer");
                     let mut head = Vec::new();
-                    let mut response = TcpStream::try_poll(app, &mut || held.try_upgrade(&mut head))
-                        .expect("held upgrade");
+                    let mut response =
+                        TcpStream::try_poll(app, &mut || held.try_upgrade(&mut head))
+                            .expect("held upgrade");
                     let mut socket = TcpStream::try_socket(bind).expect("opening connection");
                     socket.set_nonblocking(true).expect("nonblocking opening");
                     Backend::set(held.as_fd(), Kind::RecvBuffer, &Value::new(256 * 1024))
@@ -138,7 +139,14 @@ fn opening_survives_eof() {
                 &mut reports,
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
-            assert!(reports.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)), "{:?}", reports.0);
+            assert!(
+                reports
+                    .0
+                    .iter()
+                    .all(|event| matches!(event, Reclaimed::Shutdown)),
+                "{:?}",
+                reports.0
+            );
             assert_eq!(calls.get(), 1);
             assert_eq!(errors.get(), usize::from(reject));
             let failure = failure.take();

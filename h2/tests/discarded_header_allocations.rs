@@ -11,7 +11,6 @@ use dope_test::alloc::Tracker;
 use o3::buffer::storage::Shared;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ServerRole,
     conn::{
         Error,
         config::{Config, Settings},
@@ -20,6 +19,7 @@ use sark_h2::{
     frame::numbers::ErrorCode,
     stream::Id,
 };
+use sark_http::field::metadata::block::Plan;
 use sark_http::field::metadata::{hpack::decode, integer::PrefixedInt, strings::Encoding};
 
 #[global_allocator]
@@ -46,7 +46,7 @@ fn refusal_avoids_scratch() {
                     (block.len(), 16),
                     (16, usize::MAX),
                 ] {
-                    let mut server = Connection::<ServerRole>::with_config(Config {
+                    let mut server = Connection::<Plan>::with_config(Config {
                         local_settings: Settings {
                             max_concurrent_streams: Some(0),
                             max_header_list_size: Some(match encoding {
@@ -71,7 +71,7 @@ fn refusal_avoids_scratch() {
                     let (result, count) = Tracker::count(|| {
                         owners
                             .into_iter()
-                            .try_for_each(|owner| server.ingress().ingest_owned(owner))
+                            .try_for_each(|owner| server.ingress().ingest_owned(owner).map(|_| ()))
                     });
                     result.expect("discard oversized indexed literal");
                     assert_eq!(count, 0);
@@ -107,7 +107,7 @@ fn refusal_keeps_table() {
         );
         block.extend_from_slice(suffix);
         for chunk in [block.len(), 16] {
-            let mut server = Connection::<ServerRole>::with_config(Config {
+            let mut server = Connection::<Plan>::with_config(Config {
                 local_settings: Settings {
                     max_concurrent_streams: Some(0),
                     ..Settings::DEFAULT
@@ -121,7 +121,7 @@ fn refusal_keeps_table() {
                 .expect("frames");
             let result = frames
                 .iter()
-                .try_for_each(|frame| server.ingress().ingest(frame));
+                .try_for_each(|frame| server.ingress().ingest(frame).map(|_| ()));
             assert_eq!(result, Err(Error::Hpack(expected)));
         }
     }
@@ -160,7 +160,7 @@ fn refusal_checks_huffman() {
         ),
         (Some(256), 16, decode::Error::BadString),
     ] {
-        let mut server = Connection::<ServerRole>::with_config(Config {
+        let mut server = Connection::<Plan>::with_config(Config {
             local_settings: Settings {
                 max_concurrent_streams: Some(0),
                 max_header_list_size: limit,
@@ -175,7 +175,7 @@ fn refusal_checks_huffman() {
             .expect("frames");
         let result = frames
             .iter()
-            .try_for_each(|frame| server.ingress().ingest(frame));
+            .try_for_each(|frame| server.ingress().ingest(frame).map(|_| ()));
         assert_eq!(result, Err(Error::Hpack(expected)));
     }
 }

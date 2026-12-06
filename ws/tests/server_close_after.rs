@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use dope_test::harness::server::Pair;
+use dope_test::{harness::server::Pair, reclaim::Events};
 
 pub mod common;
 
@@ -40,9 +40,9 @@ fn reply_precedes_eof() {
                         bound,
                         context,
                         |app, wait| {
-                            app.drive_until(wait).expect("server drive");
+                            assert!(app.drive_until(wait).expect("server drive").is_continue());
                         },
-                        &mut (),
+                        &mut Events::default(),
                         |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
                     );
                     assert_eq!(calls.get(), 1);

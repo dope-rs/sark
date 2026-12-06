@@ -2,12 +2,10 @@ use core::{convert::Infallible, ops};
 
 use o3::{buffer, buffer::storage};
 
-use crate::h1::{
-    head::{
-        Limit, ParseError,
-        request::{Kind, Plan, Route, trace},
-        state,
-    },
+use crate::h1::head::{
+    Limit, ParseError,
+    request::{Kind, Plan, Route, trace},
+    state,
 };
 
 /// Parsed head with a nonempty effective authority and the exact input that produced it.

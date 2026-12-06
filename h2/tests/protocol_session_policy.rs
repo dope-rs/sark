@@ -1,4 +1,5 @@
 use o3::buffer::storage::Shared;
+use sark_http::field::metadata::block::Response;
 use sark_http::field::metadata::section::rules;
 
 use common::{
@@ -15,7 +16,6 @@ pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{Association, Error, Protocol, config, config::Config, machine::Connection},
     frame,
     frame::numbers::ErrorCode,
@@ -28,7 +28,7 @@ use crate::common::protocol::session::Authority;
 
 #[test]
 fn rejects_early_followup() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
 
     assert!(matches!(
@@ -43,25 +43,23 @@ fn rejects_early_followup() {
             .get(Id::new(2).expect("fixture domain"))
             .is_some()
     );
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }
 
 #[test]
 fn rejects_nested_push() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(
                 1,
                 &Fields::new(&GET).try_encode().expect("protocol fixture"),
             )
-            .try_push(2, frame::Block::End)
-            .expect("protocol fixture"),
+            .try_push(2, frame::Block::End),
         )
         .expect("protocol scenario precondition");
     assert!(
@@ -74,13 +72,8 @@ fn rejects_nested_push() {
     let response = Fields::new(&[Entry::new(b":status", b"200")])
         .try_encode()
         .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(2, &response)
-                .try_headers(Boundary::More, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(2, &response).try_headers(Boundary::More, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -114,7 +107,7 @@ fn rejects_nested_push() {
 
 #[test]
 fn rejects_after_remote() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     conn.streams()
         .headers()
         .request([field::literal!(entry(b":method", b"GET"))], Boundary::More)
@@ -123,13 +116,8 @@ fn rejects_after_remote() {
     let response = Fields::new(&[Entry::new(b":status", b"200")])
         .try_encode()
         .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &response)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &response).try_headers(Boundary::End, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -166,20 +154,15 @@ fn rejects_after_remote() {
 
 #[test]
 fn accepts_push_after_close() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
     let response = Fields::new(&[Entry::new(b":status", b"200")])
         .try_encode()
         .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &response)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &response).try_headers(Boundary::End, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -196,15 +179,13 @@ fn accepts_push_after_close() {
             .is_some()
     );
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(
                 1,
                 &Fields::new(&GET).try_encode().expect("protocol fixture"),
             )
-            .try_push(2, frame::Block::End)
-            .expect("protocol fixture"),
+            .try_push(2, frame::Block::End),
         )
         .expect("closed parent admits a new promised stream");
     assert!(
@@ -225,7 +206,7 @@ fn accepts_push_after_close() {
 
 #[test]
 fn push_after_resets() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     for _ in 0..257 {
         let id = conn
             .streams()
@@ -285,7 +266,7 @@ fn push_after_resets() {
 
 #[test]
 fn rejects_reused_promise() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
@@ -296,15 +277,10 @@ fn rejects_reused_promise() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &invalid)
-                .try_push(2, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &invalid).try_push(2, frame::Block::End))
         .expect("protocol scenario precondition");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()
@@ -332,33 +308,30 @@ fn rejects_reused_promise() {
             .get(Id::new(2).expect("fixture domain"))
             .is_some()
     );
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }
 
 #[test]
 fn refused_push_drains_head() {
-    let mut conn = Connection::<ClientRole, rules::RetainRaw, Shared, Authority>::with_config(
-        config::Config {
+    let mut conn =
+        Connection::<Response, rules::RetainRaw, Shared, Authority>::with_config(config::Config {
             stream_capacity: 1,
             ..Config::default()
-        },
-    )
-    .expect("protocol scenario precondition");
+        })
+        .expect("protocol scenario precondition");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(
                 1,
                 &Fields::new(&GET).try_encode().expect("protocol fixture"),
             )
-            .try_push(2, frame::Block::End)
-            .expect("protocol fixture"),
+            .try_push(2, frame::Block::End),
         )
         .expect("protocol scenario precondition");
     assert!(
@@ -375,16 +348,11 @@ fn refused_push_drains_head() {
         .try_encode()
         .expect("protocol fixture");
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(2, &response)
-                .try_headers(Boundary::More, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(2, &response).try_headers(Boundary::More, frame::Block::End))
         .expect("protocol scenario precondition");
 
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()

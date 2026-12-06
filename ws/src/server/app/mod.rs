@@ -328,11 +328,12 @@ impl<H: Sink> App<H> {
                 Ok(native) => native,
                 Err(cause) => break 'admit cause,
             };
+            if let Err(error) = native
+                .get_mut()
+                .header()
+                .write_slice(server::Response::REJECTION)
             {
-                let mut out = server::Response::new(native.get_mut().header());
-                if let Err(error) = out.put_raw(server::Response::REJECTION) {
-                    self.user.failed(server::Error::Capacity(error));
-                }
+                self.user.failed(server::Error::Capacity(error));
             }
             state.phase = Phase::Closed;
             write::raw::Output::finish(native, write::End::Close);

@@ -65,7 +65,10 @@ impl<'d, R: route::Schema> Path<'_, request::raw::Parsed<request::Parts<'d, R::F
 
     fn static_path(self, path: &'d [u8], range: ops::Range<usize>) -> Bytes<'d> {
         let frame = unsafe { path.get_unchecked(range) };
-        Bytes::new(self.req.owner().id, Shared::<resident::State<'_>>::from(frame))
+        Bytes::new(
+            self.req.owner().id,
+            Shared::<resident::State<'_>>::from(frame),
+        )
     }
 }
 

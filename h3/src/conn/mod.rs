@@ -15,10 +15,7 @@ use o3::{
     depot::{array::Index, map, queue::ring},
     mem,
 };
-use sark_http::field::metadata::{
-    block,
-    section::{rules, state::Selected},
-};
+use sark_http::field::metadata::{block, section::rules};
 
 use self::{
     io::{
@@ -288,8 +285,7 @@ pub struct Connection<
     pub(super) qpack: QpackState,
     pub(super) session: SessionState,
     streams: table::Table<'d>,
-    pub(super) ingress:
-        IngressState<'d, event::Event<'d, Selected<P>, P::Block, event::Token, Id, H>>,
+    pub(super) ingress: IngressState<'d, event::Queued<'d, P, H>>,
     pub(super) queues: write::Queues<'d>,
     pub(super) validation: marker::PhantomData<fn() -> (P, A)>,
 }

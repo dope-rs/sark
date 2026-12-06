@@ -46,18 +46,12 @@ pub(in crate::h1::head) struct Start {
 
 impl Start {
     pub(super) fn from(line: line::Response<'_>, request: Method) -> Result<Self, Boundary> {
-        let end = line.end();
-        if end > u32::MAX as usize {
-            return Err(Boundary::TooLarge {
-                actual: end,
-                limit: u32::MAX as usize,
-            });
-        }
+        let fields = Boundary::fields(line.end())?;
         Ok(Self {
             content: Content::new(request, line.status().as_u16()),
             version: line.version(),
             status: line.status(),
-            fields: end as u32,
+            fields,
         })
     }
 }
@@ -115,8 +109,11 @@ impl state::Kind for Method {
     type Fields = Fields;
     type Parts = Parts;
 
-    fn start<E>(self, bytes: &[u8]) -> Result<line::Progress<Start>, ParseError<E>> {
-        let progress = match line::Response::progress(bytes) {
+    fn start<const CLOSED: bool, E>(
+        self,
+        bytes: &[u8],
+    ) -> Result<line::Progress<Start>, ParseError<E>> {
+        let progress = match line::Response::progress::<CLOSED>(bytes) {
             Ok(progress) => progress,
             Err(error::Response::Syntax) => return Err(ParseError::invalid()),
             Err(error::Response::Status(cause)) => {

@@ -1,5 +1,5 @@
-use sark_ws::server::Session;
 use dope_test::alloc::Tracker;
+use sark_ws::server::Session;
 pub mod common;
 
 use o3::buffer::{resident, segments, storage, write};
@@ -17,13 +17,62 @@ use crate::common::{
 };
 
 #[test]
+fn keeps_admitted_prefix() {
+    use common::app::Limited;
+    use sark_core::duplex::{Directive, Session as _};
+    use sark_ws::server::Error;
+    use write::Sink as _;
+
+    for room in [0, 160] {
+        let mut session = Session::new(Limited(Cell::new(None)), 32, 32);
+        let wire = b"x".try_masked(1, true).expect("frame");
+        let input = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
+            storage::Shared::try_copy(&wire).expect("owner"),
+        ))
+        .expect("nonempty frame");
+        let mut bytes = [0; 161];
+        let mut writer = write::raw::Slice::new(&mut bytes[..1 + room]);
+        writer.write_byte(b'!').expect("previous output");
+        let mut pending = None;
+        let end = session.receive(input, writer.reborrow(), &mut Vec::new(), &mut pending);
+        assert!(matches!(end, Directive::FinishSession));
+        assert!(matches!(
+            session.handler().0.take(),
+            Some(Error::Capacity(error))
+                if matches!(error.into_parts(), (need, 0) if need.get() == 3)
+        ));
+        assert_eq!(pending.is_some(), room == 0);
+        let mut output = writer.into_mut().to_vec();
+        if let Some(owner) = pending {
+            for chunk in &owner {
+                output.extend_from_slice(chunk);
+            }
+        }
+        assert_eq!(output, b"!\x81\x02ok");
+    }
+}
+
+#[test]
+fn rejects_short_opening() {
+    use sark_ws::server::Response;
+    use write::Sink as _;
+
+    let mut bytes = [0xa5; 129];
+    let mut writer = write::raw::Slice::new(&mut bytes);
+    writer.write_byte(b'!').expect("previous output");
+    let error = Response::upgrade_into(writer.reborrow(), &[b'x'; 28]).expect_err("one byte short");
+    let (required, room) = error.into_parts();
+    assert_eq!((required.get(), room), (129, 128));
+    assert_eq!(writer.into_mut(), b"!");
+    assert_eq!(bytes[1..], [0xa5; 128]);
+}
+
+#[test]
 fn retains_tail_and_output() {
     assert_eq!(
         size_of::<sark_ws::server::ConnState>(),
         size_of::<sark_ws::server::ConnState<()>>()
-            + size_of::<
-                Option<dope::manifold::network::conn::egress::NonEmpty<storage::Shared>>,
-            >()
+            + size_of::<Option<dope::manifold::network::conn::egress::NonEmpty<storage::Shared>>>()
     );
     for eof in [false, true] {
         let calls = Cell::new(0);

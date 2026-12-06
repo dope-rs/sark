@@ -2,8 +2,8 @@ use std::mem;
 
 use crate::{macros::tokens::local, runtime::paths::Paths};
 
-pub(super) mod inputs;
 mod files;
+pub(super) mod inputs;
 pub(crate) mod route;
 mod scope;
 mod serve;

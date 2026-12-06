@@ -1,9 +1,17 @@
+use crate::block::Plan;
 use crate::{
     conn::{self, event, machine::ready},
     server::{
-        self,
         app::Response,
-        task::{self, Connection, timers::Transitions, works::events::Stream},
+        response,
+        task::{
+            self,
+            timers::Transitions,
+            works::{
+                self,
+                events::{Opening, Stream},
+            },
+        },
     },
     stream::Key,
 };
@@ -11,10 +19,13 @@ use dope::{
     core::driver::{route::Identity, schedule::app::Permit},
     manifold::network::listener::conn::Id,
 };
-use o3::buffer::{resident, storage::Shared};
+use o3::{
+    buffer::{resident, storage::Shared},
+    depot::array::Index,
+};
 use sark_core::{
     life::{self, exchange},
-    manifold::{server::drain::Events, stream::Boundary},
+    manifold::{schedule::Occupied, server::drain::Events, stream::Boundary},
 };
 use sark_http::{
     field::metadata::section::{rules, state::decode::Head},
@@ -23,7 +34,6 @@ use sark_http::{
 use std::{
     convert::Infallible,
     ops::ControlFlow,
-    pin::Pin,
     ptr::{self, NonNull},
 };
 
@@ -44,16 +54,20 @@ where
     fn head(
         self,
         head: Head<Self::Fields>,
-        key: Key,
-        boundary: Boundary,
+        opening: &mut Opening<
+            '_,
+            '_,
+            '_,
+            'd,
+            R::Incoming,
+            Self::Fields,
+            event::Retirement,
+            Id<'d, ID>,
+            M,
+            P,
+        >,
         permit: Permit<'_, 'd>,
-        native: &mut Connection<'d, Self::Fields>,
-        core: Pin<&mut R>,
-        book: &mut task::raw::Requests<R::Incoming, 9>,
-        registry: &mut R::Registry,
-        index: &mut R::Index,
-        limits: &server::Config,
-        turn: &mut task::raw::Turn<'_, '_, 'd, Id<'d, ID>, M, P>,
+        router: &mut works::Router<'_, R, R::Registry, R::Index>,
     ) -> Result<Self::Open, Self::Error>;
 
     /// # Safety
@@ -63,7 +77,7 @@ where
         mut ready: ready::raw::Incoming<
             '_,
             'd,
-            crate::ServerRole,
+            Plan,
             Self::Fields,
             Shared<resident::State<'d>>,
             rules::RejectPush,
@@ -71,10 +85,7 @@ where
         >,
         events: &mut Events<'_, 'd>,
         book: &mut task::raw::Requests<R::Incoming, 9>,
-        core: Pin<&mut R>,
-        registry: &mut R::Registry,
-        index: &mut R::Index,
-        limits: &server::Config,
+        router: &mut works::Router<'_, R, R::Registry, R::Index>,
         turn: &mut task::raw::Turn<'_, '_, 'd, Id<'d, ID>, M, P>,
     ) -> Result<ControlFlow<(), Self::Open>, Self::Error>
     where
@@ -89,23 +100,39 @@ where
                 boundary,
             } => {
                 let (key, data, boundary) = (*sid, NonNull::from(data), *boundary);
-                if let Some(row) = self.stream(key) {
-                    if events.permit().is_none() {
-                        return Ok(ControlFlow::Break(()));
+                let route = match self.stream(key) {
+                    Some(row) => ControlFlow::Break(row),
+                    None => {
+                        let row = book.requests.entry(key).map(Occupied::into_inner);
+                        if row
+                            .as_ref()
+                            .is_some_and(|row| row.lane() == Some(Index::<9>::at::<7>()))
+                        {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                        ControlFlow::Continue(row)
                     }
-                    let data = unsafe { data.as_ptr().read() };
-                    let native = unsafe {
-                        ready.finish::<false>((boundary == Boundary::End).then_some(key))
-                    };
-                    row.data(native, data, boundary);
-                } else if unsafe {
-                    book.data_ready(
-                        ready, key, data, boundary, events, core, registry, index, limits, turn,
-                    )
-                }
-                .is_break()
-                {
+                };
+                if events.permit().is_none() {
                     return Ok(ControlFlow::Break(()));
+                }
+                let data = unsafe { data.as_ptr().read() };
+                let native =
+                    unsafe { ready.finish::<false>((boundary == Boundary::End).then_some(key)) };
+                match route {
+                    ControlFlow::Break(row) => row.data(native, data, boundary),
+                    ControlFlow::Continue(Some(row)) => {
+                        let control = router.receive::<_, _, _, _, 9, 1, true>(
+                            row,
+                            &mut book.body_credit,
+                            native,
+                            [data],
+                            boundary,
+                            turn,
+                        );
+                        book.requests.account(control);
+                    }
+                    ControlFlow::Continue(None) => data.discard(),
                 }
             }
             event::Event::Head {
@@ -121,8 +148,10 @@ where
                     unsafe { ready.finish::<false>((boundary == Boundary::End).then_some(key)) };
                 return self
                     .head(
-                        head, key, boundary, permit, native, core, book, registry, index, limits,
-                        turn,
+                        head,
+                        &mut Opening::new(book, native, turn, key, boundary),
+                        permit,
+                        router,
                     )
                     .map(ControlFlow::Continue);
             }
@@ -138,7 +167,23 @@ where
                 if let Some(row) = self.stream(key) {
                     row.trailers(native, head, boundary);
                 } else {
-                    book.trailers(native, key, boundary, core, registry, index, limits, turn);
+                    if matches!(boundary, Boundary::End)
+                        && let Some(row) = book.requests.entry(key)
+                    {
+                        turn.mode
+                            .observe(life::Event::InputFinished(exchange::Id::new(
+                                turn.owner, key,
+                            )));
+                        let control = router.receive::<_, _, _, _, 9, 0, true>(
+                            row.into_inner(),
+                            &mut book.body_credit,
+                            native,
+                            [],
+                            boundary,
+                            turn,
+                        );
+                        book.requests.account(control);
+                    }
                     drop(head);
                 }
             }
@@ -154,40 +199,60 @@ where
                     turn.mode.diagnostic(cause);
                 }
                 let (key, code, retired) = (*sid, *error, *retired);
-                let native = unsafe { ready.finish::<true>(Some(key)) };
-                if let Some(row) = self.stream(key) {
-                    if let Some(write) = retired {
-                        write.release(turn.mode, turn.owner, cause::Staging::PeerRetired);
-                    }
+                let native = ready.discard();
+                let row = self.stream(key);
+                if row.is_none()
+                    && let Some(observer) = turn.mode.observer()
+                {
+                    observer.cancel(key);
+                }
+                if let Some(write) = retired {
+                    write.release(turn.mode, turn.owner, cause::Staging::PeerRetired);
+                }
+                if let Some(row) = row {
                     row.reset(native);
                 } else {
-                    book.peer_reset(
-                        native, key, code, retired, core, registry, index, turn.owner, turn.mode,
-                    );
+                    let call = exchange::Id::new(turn.owner, key);
+                    let mut active = false;
+                    if let Some(row) = book.requests.entry(key) {
+                        unsafe {
+                            response::raw::entry::<_, _, _, _, 9, false, false>(
+                                row.into_inner(),
+                                &mut book.body_credit,
+                                native,
+                                turn.owner,
+                                key,
+                                turn.mode,
+                                code,
+                            );
+                        }
+                        active = true;
+                    }
+                    if let Some(task) = R::take_task(router.registry, router.index, key) {
+                        router.core.as_mut().cancel(task, call, turn.mode);
+                        active = true;
+                    }
+                    if active {
+                        call.retire(turn.mode, life::Outcome::Cancelled);
+                    }
                 }
             }
             event::Event::EgressRetired { write } => {
                 let write = *write;
-                unsafe { ready.finish::<false>(None) };
+                ready.discard();
                 write.release(turn.mode, turn.owner, cause::Staging::PeerRetired);
             }
             event::Event::PrefaceComplete => {
-                unsafe { ready.finish::<false>(None) };
+                ready.discard();
                 turn.mode
                     .observe(life::Event::SessionEstablished(turn.owner));
             }
-            event::Event::GoAway { debug, .. } => unsafe {
-                ptr::drop_in_place(debug);
-                ready.finish::<false>(None);
-            },
-            event::Event::PushPromise { head, .. } => unsafe {
-                ptr::drop_in_place(head);
-                ready.finish::<false>(None);
-            },
-            event::Event::SettingsApplied
+            event::Event::GoAway { .. }
+            | event::Event::PushPromise { .. }
+            | event::Event::SettingsApplied
             | event::Event::SettingsAck
             | event::Event::Ping { .. } => {
-                unsafe { ready.finish::<false>(None) };
+                ready.discard();
             }
         }
         Ok(ControlFlow::Continue(Self::Open::default()))
@@ -212,27 +277,33 @@ where
     fn head(
         self,
         head: Head<R::Plan>,
-        key: Key,
-        boundary: Boundary,
+        opening: &mut Opening<
+            '_,
+            '_,
+            '_,
+            'd,
+            R::Incoming,
+            R::Plan,
+            event::Retirement,
+            Id<'d, ID>,
+            M,
+            P,
+        >,
         permit: Permit<'_, 'd>,
-        native: &mut Connection<'d, R::Plan>,
-        mut core: Pin<&mut R>,
-        book: &mut task::raw::Requests<R::Incoming, 9>,
-        registry: &mut R::Registry,
-        index: &mut R::Index,
-        limits: &server::Config,
-        turn: &mut task::raw::Turn<'_, '_, 'd, Id<'d, ID>, M, P>,
+        router: &mut works::Router<'_, R, R::Registry, R::Index>,
     ) -> Result<(), conn::Error> {
-        turn.mode
+        let key = opening.key();
+        opening
+            .turn
+            .mode
             .observe(life::Event::ExchangeOpened(exchange::Id::new(
-                turn.owner, key,
+                opening.turn.owner,
+                key,
             )));
-        if let ControlFlow::Break(code) = core.as_mut().begin(
-            head, book, native, key, boundary, permit, registry, index, limits, turn,
-        )? {
-            book.rejected(
-                native, core, registry, index, turn.owner, key, code, turn.mode,
-            );
+        if let ControlFlow::Break(code) = R::begin(router, head, opening, permit)? {
+            opening
+                .book
+                .rejected(opening.native, router, key, code, opening.turn);
         }
         Ok(())
     }

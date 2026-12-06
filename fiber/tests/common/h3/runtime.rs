@@ -18,7 +18,7 @@ use sark_h3::{frame, manifold::server::startup::Plan};
 
 use crate::common::h3::{
     Client,
-    apps::{cancel_stream, stop_stream},
+    apps::{StoragePlan, cancel_stream, stop_stream},
     proof::{CancelAction, DIALER, Dispatch, Failure, LISTENER, Metric, Shared, connection_key},
 };
 
@@ -140,12 +140,13 @@ where
 
                         let mut wire = Vec::new();
                         let decoder = if dec_open {
-                            conn.registry().resolve_send(
-                                Id::new(6)
-                                    .ok_or(stream::Error::InvalidStream)
-                                    .map_err(Failure::Stream)?,
-                            )
-                            .map_err(Failure::Stream)?
+                            conn.registry()
+                                .resolve_send(
+                                    Id::new(6)
+                                        .ok_or(stream::Error::InvalidStream)
+                                        .map_err(Failure::Stream)?,
+                                )
+                                .map_err(Failure::Stream)?
                         } else {
                             wire.push(frame::STREAM_TYPE_QPACK_DECODER.get() as u8);
                             conn.sender().open_uni().map_err(Failure::Stream)?
@@ -236,6 +237,7 @@ where
 
 pub(crate) struct RunPlan<'g, 'a, Q: routing::LocalRoute, P> {
     pub(crate) plan: Plan<'g, LISTENER, receive::Retained, Q>,
+    pub(crate) storage: StoragePlan,
     pub(crate) proof: Rc<Shared<'a>>,
     pub(crate) client: client::Plan<DIALER>,
     pub(crate) reservation: P,

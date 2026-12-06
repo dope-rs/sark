@@ -15,6 +15,11 @@ use crate::{Request, Stream, channel, config::report, exchange::Call};
 pub type Handle<'app, 'w, 'd, B, ID = KeyTag<0>, W = wire::Identity, F = report::Never> =
     super::Handle<'app, 'd, B, channel::Port<'w, 'd, ID, W, F>>;
 
+type StreamResult<'app, 'w, 'd, B, ID, W, F> = Result<
+    Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>,
+    Failure<<F as report::raw::Policy<terminal::Error<'w, W>>>::Detail<'app>>,
+>;
+
 impl<'app, 'w: 'app, 'd: 'app, B: ?Sized, ID: Identity, W: wire::Spec + 'w, F: 'w> crate::Host<'app>
     for Handle<'app, 'w, 'd, B, ID, W, F>
 where
@@ -133,13 +138,7 @@ where
         method: Method,
         path: &'r str,
         body: &'r [u8],
-    ) -> impl Fiber<
-        'd,
-        Output = Result<
-            Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>,
-            Failure<F::Detail<'app>>,
-        >,
-    > + 'r {
+    ) -> impl Fiber<'d, Output = StreamResult<'app, 'w, 'd, B, ID, W, F>> + 'r {
         self.stream_with(method, path, &[], body)
     }
 
@@ -149,13 +148,7 @@ where
         path: &'r str,
         headers: &'r [(&'r str, &'r str)],
         body: &'r [u8],
-    ) -> impl Fiber<
-        'd,
-        Output = Result<
-            Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>,
-            Failure<F::Detail<'app>>,
-        >,
-    > + 'r {
+    ) -> impl Fiber<'d, Output = StreamResult<'app, 'w, 'd, B, ID, W, F>> + 'r {
         Call::new(*self, method, path, headers, body).stream()
     }
 
@@ -164,13 +157,7 @@ where
     pub fn stream_get<'r>(
         &'r self,
         path: &'r str,
-    ) -> impl Fiber<
-        'd,
-        Output = Result<
-            Stream<'app, 'd, B, ID, terminal::Error<'w, W>, F>,
-            Failure<F::Detail<'app>>,
-        >,
-    > + 'r {
+    ) -> impl Fiber<'d, Output = StreamResult<'app, 'w, 'd, B, ID, W, F>> + 'r {
         self.stream(Method::GET, path, &[])
     }
 }

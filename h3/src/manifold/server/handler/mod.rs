@@ -12,11 +12,11 @@ use dope::{
 use dope_quic::{
     conn::{id, scope, stream::BoundEvent, wire::ingress::events},
     errors::detail::Diagnostic,
-    rustls,
     runtime::{
         mux,
         mux::handler::{self, Observe, writable},
     },
+    rustls,
     stream::{Retain, release, send::admit},
     wire::stream::Id,
 };
@@ -409,7 +409,7 @@ where
     }
 }
 
-impl<'peer, 'd, R, O, L, E> events::Packet<&'peer SocketAddr> for Pin<&mut Handler<'d, R, O, L, E>>
+impl<'d, R, O, L, E> events::Packet<&SocketAddr> for Pin<&mut Handler<'d, R, O, L, E>>
 where
     R: Spec<'d>,
     O: failure::Packet,

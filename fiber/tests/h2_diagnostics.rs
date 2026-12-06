@@ -65,18 +65,17 @@ fn construction_owns_alloc() {
                         &mut reports,
                         |(), _, session| {
                             Token::scope(|brand| {
+                                let driver = session.driver();
                                 {
                                     let watch = listener::Watch::new();
-                                    let hash = HashState::new(
-                                        &session.driver(),
-                                        listener::Domain::for_listener(0),
-                                    );
+                                    let hash =
+                                        HashState::new(driver, listener::Domain::for_listener(0));
                                     let (pending, prepared) = plan
                                         .tasks(1)
                                         .observe(Log(&events, |cause: &dyn fmt::Debug| {
                                             causes.push(format!("{cause:?}"));
                                         }))
-                                        .prepare_in(wire::Identity, hash, &mut session.driver())
+                                        .prepare_in(wire::Identity, hash, driver)
                                         .expect("H2 storage");
 
                                     let factory = H2TaskApp::try_h2(
@@ -84,18 +83,14 @@ fn construction_owns_alloc() {
                                         &server.state,
                                         sark_fiber::Config::new(1),
                                         pending,
-                                        prepared.binding(session.driver().driver_ref()),
+                                        prepared.binding(driver.driver_ref()),
                                     )
                                     .expect("H2 application");
                                     let listener = prepared
-                                        .build(factory, &watch, &mut session.driver())
+                                        .build(factory, &watch, driver)
                                         .expect("H2 listener");
 
-                                    let seed = session
-                                        .driver()
-                                        .driver_ref()
-                                        .random_seed()
-                                        .map(|words| words);
+                                    let seed = driver.driver_ref().random_seed().map(|words| words);
                                     Session::run_for(
                                         session,
                                         listener,
@@ -129,7 +124,7 @@ fn construction_owns_alloc() {
                         },
                         |native| native.expect("native lifecycle"),
                     );
-                    assert!(reports.events().expect("reclaimed resources").is_empty());
+                    reports.assert_empty();
                     assert_eq!(causes, [expected]);
                     Ok::<_, Infallible>(())
                 },
@@ -180,16 +175,15 @@ fn stream_failure_isolated() {
                     &mut reports,
                     |(), _, session| {
                         Token::scope(|brand| {
+                            let driver = session.driver();
                             {
                                 let watch = listener::Watch::new();
-                                let hash = HashState::new(
-                                    &session.driver(),
-                                    listener::Domain::for_listener(0),
-                                );
+                                let hash =
+                                    HashState::new(driver, listener::Domain::for_listener(0));
                                 let (pending, prepared) = plan
                                     .tasks(2)
                                     .report(Faults(&mut causes))
-                                    .prepare_in(wire::Identity, hash, &mut session.driver())
+                                    .prepare_in(wire::Identity, hash, driver)
                                     .expect("H2 storage");
 
                                 let router = StreamFailureDispatch::try_h2(
@@ -197,12 +191,11 @@ fn stream_failure_isolated() {
                                     &state,
                                     sark_fiber::Config::new(2),
                                     pending,
-                                    prepared.binding(session.driver().driver_ref()),
+                                    prepared.binding(driver.driver_ref()),
                                 )
                                 .expect("H2 application");
-                                let listener = prepared
-                                    .build(router, &watch, &mut session.driver())
-                                    .expect("H2 listener");
+                                let listener =
+                                    prepared.build(router, &watch, driver).expect("H2 listener");
 
                                 Session::run_for(session, listener, Duration::from_secs(2), |app| {
                                     app.run(()).map(|_| ())
@@ -214,7 +207,7 @@ fn stream_failure_isolated() {
                     },
                     |native| native.expect("native lifecycle"),
                 );
-                assert!(reports.events().expect("reclaimed resources").is_empty());
+                reports.assert_empty();
                 assert_eq!(causes, [format!("{cause:?}")]);
                 assert_eq!(trace.polls.get(), 4);
                 assert_eq!(trace.drops.get(), 2);
@@ -377,19 +370,20 @@ fn response_cause_once() {
                         &mut reports,
                         |(), storage, session| {
                             Token::scope(|brand| {
+                                let driver = session.driver();
                                 let wire = wire::Identity;
                                 if mixed {
                                     let bank = storage.pinned().get_ref();
                                     {
                                         let watch = listener::Watch::new();
                                         let hash = HashState::new(
-                                            &session.driver(),
+                                            driver,
                                             listener::Domain::for_listener(0),
                                         );
                                         let (pending, prepared) = plan
                                             .tasks(2)
                                             .report(Faults(&mut causes))
-                                            .prepare_in(wire, hash, &mut session.driver())
+                                            .prepare_in(wire, hash, driver)
                                             .expect("prepare");
 
                                         let router = H2TaskApp::try_h2_grpc(
@@ -397,12 +391,12 @@ fn response_cause_once() {
                                             &server.state,
                                             sark_fiber::Config::new(2),
                                             pending,
-                                            prepared.binding(session.driver().driver_ref()),
+                                            prepared.binding(driver.driver_ref()),
                                             bank,
                                         )
                                         .expect("H2 application");
                                         let listener = prepared
-                                            .build(router, &watch, &mut session.driver())
+                                            .build(router, &watch, driver)
                                             .expect("mixed listener");
                                         Session::run_for(
                                             session,
@@ -417,7 +411,7 @@ fn response_cause_once() {
                                     {
                                         let watch = listener::Watch::new();
                                         let hash = HashState::new(
-                                            &session.driver(),
+                                            driver,
                                             listener::Domain::for_listener(0),
                                         );
                                         let (pending, prepared) = plan
@@ -429,7 +423,7 @@ fn response_cause_once() {
                                                 state: &credit,
                                             })
                                             .report(Faults(&mut stray))
-                                            .prepare_in(wire, hash, &mut session.driver())
+                                            .prepare_in(wire, hash, driver)
                                             .expect("H2 storage");
 
                                         let router = H2TaskApp::try_h2(
@@ -437,11 +431,11 @@ fn response_cause_once() {
                                             &server.state,
                                             sark_fiber::Config::new(2),
                                             pending,
-                                            prepared.binding(session.driver().driver_ref()),
+                                            prepared.binding(driver.driver_ref()),
                                         )
                                         .expect("H2 application");
                                         let listener = prepared
-                                            .build(router, &watch, &mut session.driver())
+                                            .build(router, &watch, driver)
                                             .expect("H2 listener");
 
                                         Session::run_for(
@@ -458,7 +452,7 @@ fn response_cause_once() {
                         },
                         |native| native.expect("native lifecycle"),
                     );
-                    assert!(reports.events().expect("reclaimed resources").is_empty());
+                    reports.assert_empty();
                     assert!(stray.is_empty(), "{stray:?}");
                     assert_eq!(server.state.stream.polls.get(), 0);
                     assert_eq!(server.state.stream.drops.get(), 1);
@@ -593,7 +587,6 @@ fn preserves_preface_cause() {
                         Observed::new(Log(&events, |cause: &dyn fmt::Debug| {
                             causes.push(format!("{cause:?}"));
                         })),
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                     )
                     .expect("H2 setup");
                 assert_eq!(
@@ -637,7 +630,6 @@ fn keeps_queued_rejection() {
                         Observed::new(Log(&events, |cause: &dyn fmt::Debug| {
                             causes.push(format!("{cause:?}"));
                         })),
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                     )
                     .expect("H2 setup");
                 let mut expected = [
@@ -709,7 +701,6 @@ fn json_fails_before_data() {
                             }),
                             state: &credit,
                         }),
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                     )
                     .expect("H2 setup");
                 let credit = credit.into_inner();

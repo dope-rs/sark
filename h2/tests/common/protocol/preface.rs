@@ -1,8 +1,6 @@
-use sark_http::preface::CLIENT_PREFACE;
-use sark_h2::{
-    ClientRole, ServerRole,
-    conn::{self, event::Event, machine::Connection},
-};
+use sark_h2::conn::{self, event::Event, machine::Connection};
+use sark_http::field::metadata::block::{Plan, Response};
+use sark_http::preface::CLIENT;
 
 use crate::common::protocol::Session;
 
@@ -19,9 +17,9 @@ impl<'a> Preface<'a> {
     pub fn new(settings: &'a [u8]) -> Self {
         Self(settings)
     }
-    pub fn try_server(self, conn: &mut Connection<ServerRole>) -> Result<(), Error> {
+    pub fn try_server(self, conn: &mut Connection<Plan>) -> Result<(), Error> {
         conn.transfer().drain(usize::MAX);
-        let mut preface = CLIENT_PREFACE.to_vec();
+        let mut preface = CLIENT.to_vec();
         preface.extend_from_slice(self.0);
         let _ = conn.ingress().ingest(&preface).map_err(Error::Transfer)?;
         match Session::new(&mut *conn)
@@ -42,7 +40,7 @@ impl<'a> Preface<'a> {
         Ok(())
     }
 
-    pub fn try_client(self, conn: &mut Connection<ClientRole>) -> Result<(), Error> {
+    pub fn try_client(self, conn: &mut Connection<Response>) -> Result<(), Error> {
         match Session::new(&mut *conn)
             .try_event()
             .map_err(Error::Transfer)?

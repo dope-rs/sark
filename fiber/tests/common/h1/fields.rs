@@ -30,49 +30,35 @@ pub const SHORT: &[u8; 12] = b"x: \tok\t \r\n\r\n";
 pub const NAME: &[u8; 7] = b"x-token";
 pub const NAME_FIRST: &[u8; 4] = b"x-to";
 pub const NAME_LAST: &[u8; 3] = b"ken";
-const TERMINATOR: &[u8; 4] = b"\r\n\r\n";
 pub const BLANK: &[u8; 2] = b"\r\n";
 pub const HOST_LINE: &[u8; 21] = b"Host: example.com\r\n\r\n";
-pub const LONG: &[u8; 8] = b"X-Long: ";
 pub const CR_NAME: &[u8; 15] = b"x\rtoken: ok\r\n\r\n";
 pub const FOLD_NAME: &[u8; 15] = b"x-token\x1a ok\r\n\r\n";
 pub const MIXED_NAME: &[u8; 15] = b"X-ToKeN: ok\r\n\r\n";
 
-pub trait Headers {
-    fn padded(&self, length: usize) -> Vec<u8>;
-
-    fn try_scan<R: request::Fields, const NEGOTIATE: bool>(
-        &self,
-        cursor: Cursor,
-        version: Version,
-    ) -> Result<Option<(R::RawHeaders, Fields)>, head::Error<R::Error, Infallible>>;
+pub fn long(length: usize) -> Vec<u8> {
+    let mut field = b"X-Long: ".to_vec();
+    field.resize(field.len() + length, b'a');
+    field.extend_from_slice(b"\r\n\r\n");
+    field
 }
 
-impl Headers for [u8] {
-    fn padded(&self, length: usize) -> Vec<u8> {
-        let mut field = Vec::from(self);
-        field.resize(field.len() + length, b'a');
-        field.extend_from_slice(TERMINATOR);
-        field
-    }
+type Scanned<H, E> = Result<Option<(H, Fields)>, head::Error<E, Infallible>>;
 
-    fn try_scan<R: request::Fields, const NEGOTIATE: bool>(
-        &self,
-        mut cursor: Cursor,
-        version: Version,
-    ) -> Result<Option<(R::RawHeaders, Fields)>, head::Error<R::Error, Infallible>> {
-        let mut raw = R::RawHeaders::default();
-        let mut fields = Fields::default();
-        match cursor.scan::<R, (), NEGOTIATE>(
-            &mut raw,
-            &mut (),
-            &mut fields,
-            &mut Default::default(),
-            self,
-            version,
-        )? {
-            Some(_) => Ok(Some((raw, fields))),
-            None => Ok(None),
-        }
-    }
+pub fn try_scan<R: request::Fields, const NEGOTIATE: bool>(
+    input: &[u8],
+    mut cursor: Cursor,
+    version: Version,
+) -> Scanned<R::RawHeaders, R::Error> {
+    let mut raw = R::RawHeaders::default();
+    let mut fields = Fields::default();
+    let end = cursor.scan::<R, (), NEGOTIATE>(
+        &mut raw,
+        &mut (),
+        &mut fields,
+        &mut Default::default(),
+        input,
+        version,
+    )?;
+    Ok(end.map(|_| (raw, fields)))
 }

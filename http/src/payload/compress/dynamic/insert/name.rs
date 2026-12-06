@@ -97,11 +97,7 @@ impl<'a> Name<'a> {
     ) {
         self.apply(slot.start(), Length::from_size(size));
         let current = self.0.table.storage.state();
-        let copied = Slot::pack(
-            current.entries.tail(),
-            slot.name_len(),
-            slot.validation(),
-        );
+        let copied = Slot::pack(current.entries.tail(), slot.name_len(), slot.validation());
         let tail = current.insert.tail;
         self.0.table.edit().publish(copied, size, tail);
     }

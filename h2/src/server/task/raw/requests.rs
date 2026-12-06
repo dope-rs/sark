@@ -1,17 +1,13 @@
 use crate::server::task::response::Deadline;
 use crate::{
-    ServerRole,
-    conn::{DataBlock, event, machine::ready},
+    conn::{DataBlock, event},
     frame::numbers,
     server::{
-        self,
-        app::Response,
         response,
         state::Projection,
         task::{
             self, Connection, identify,
             timers::{self, Due, Transitions},
-            works,
         },
     },
     stream,
@@ -19,7 +15,6 @@ use crate::{
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use o3::{
     alloc,
-    buffer::{resident, storage::Shared},
     depot::{array::Index, capacity},
 };
 use sark_core::{
@@ -27,13 +22,12 @@ use sark_core::{
     deadline,
     life::{self, Mode, Observer, audit, exchange},
     manifold::{
-        schedule::{Occupied, Runtime},
-        server::drain::Events,
+        schedule::{Runtime, Wake},
         stream::Boundary,
     },
 };
 use sark_http::{field::metadata::section::rules, owner::cause, payload::response::status::Code};
-use std::{ops::ControlFlow, pin::Pin, ptr::NonNull};
+use std::pin::Pin;
 
 pub struct Requests<I, const N: usize> {
     pub(in crate::server) requests: Runtime<stream::Key, I, DataBlock, N>,
@@ -57,24 +51,16 @@ impl<I, const N: usize> Requests<I, N> {
         })
     }
 
-    pub fn parts(
-        &self,
-    ) -> (
-        &Runtime<stream::Key, I, DataBlock, N>,
-        &credit::raw::Account,
-    ) {
-        (&self.requests, &self.body_credit)
+    pub fn is_empty(&self) -> bool {
+        self.requests.is_empty()
     }
 
-    /// # Safety
-    /// Keep the original row store and credit authority paired.
-    pub unsafe fn parts_mut(
-        &mut self,
-    ) -> (
-        &mut Runtime<stream::Key, I, DataBlock, N>,
-        &mut credit::raw::Account,
-    ) {
-        (&mut self.requests, &mut self.body_credit)
+    pub fn wake(&mut self, wake: Wake<stream::Key>) -> usize {
+        self.requests.wake(wake)
+    }
+
+    pub fn wake_egress(&mut self) {
+        self.requests.wake_egress()
     }
 
     pub fn close<'d, ID: Identity + 'd, F, M>(
@@ -87,7 +73,7 @@ impl<I, const N: usize> Requests<I, N> {
         F: rules::Policy,
         M: Mode<conn::Id<'d, ID>, stream::Key>,
     {
-        if let Some(ready) = carrier.next() {
+        if let Some(ready) = carrier.next_event() {
             let write = match ready.get() {
                 event::Event::EgressRetired { write } => Some(*write),
                 event::Event::StreamReset {
@@ -172,19 +158,14 @@ impl<I> Requests<I, 9> {
         Observer::observe(observer, life::Event::SessionClosed(owner));
     }
 
-    pub fn reject_head<'d, ID, R, Tag: Copy, F, M>(
+    pub fn reject_head<'d, ID, R, F, M>(
         &mut self,
-        router: Pin<&mut R>,
+        router: &mut task::works::Router<'_, R, R::Registry, R::Index>,
         conn: &mut Connection<'d, F, event::Retirement>,
-        tasks: &mut R::Registry,
-        index: &mut R::Index,
-        owner: conn::Id<'d, ID>,
         key: stream::Key,
         boundary: Boundary,
         code: Code,
-        tag: Tag,
-        limits: &server::Config,
-        mode: &mut M,
+        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, impl Sized>,
     ) where
         ID: Identity + 'd,
         I: task::raw::Incoming<'d>,
@@ -193,24 +174,24 @@ impl<I> Requests<I, 9> {
         M: Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
     {
         if matches!(boundary, Boundary::End) {
-            mode.observe(life::Event::InputFinished(exchange::Id::new(owner, key)));
+            turn.mode
+                .observe(life::Event::InputFinished(identify(turn.owner, key)));
         }
         if let Err(code) = unsafe {
-            response::raw::Status::<Tag>::queue::<_, conn::Id<'d, ID>, _, _, _, 9, true>(
+            response::raw::Status::<I::HeadTag>::queue::<_, conn::Id<'d, ID>, _, _, _, 9, true>(
                 &mut self.requests,
                 conn,
                 key,
-                limits.max_outbound_bytes,
+                turn.limits.max_outbound_bytes,
                 code,
-                tag,
-                mode,
+                turn.mode,
             )
         } {
-            self.rejected(conn, router, tasks, index, owner, key, code, mode);
+            self.rejected(conn, router, key, code, turn);
         }
     }
 
-    pub fn expire<'d, ID: Identity + 'd, R, M, D, F>(
+    pub fn expire<'d, ID, R, M, D, F>(
         &mut self,
         router: Pin<&mut R>,
         tasks: &mut R::Registry,
@@ -282,168 +263,42 @@ impl<I> Requests<I, 9> {
         }
     }
 
-    /// # Safety
-    /// The key, pointer and boundary came from this unchanged ready loan.
-    pub unsafe fn data_ready<'d, ID, R, F, M, P>(
-        &mut self,
-        ready: ready::raw::Incoming<
-            '_,
-            'd,
-            ServerRole,
-            F,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            event::Retirement,
-        >,
-        key: stream::Key,
-        data: NonNull<event::raw::DataPayload<'d>>,
-        boundary: Boundary,
-        events: &mut Events<'_, 'd>,
-        core: Pin<&mut R>,
-        registry: &mut R::Registry,
-        index: &mut R::Index,
-        limits: &server::Config,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-    ) -> ControlFlow<()>
-    where
-        ID: Identity + 'd,
-        I: task::raw::Incoming<'d>,
-        R: task::raw::Worker<'d, ID, Incoming = I>,
-        F: rules::Policy,
-        M: Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-    {
-        let row = self.requests.entry(key).map(Occupied::into_inner);
-        if row
-            .as_ref()
-            .is_some_and(|row| row.lane() == Some(Index::<9>::at::<7>()))
-            || events.permit().is_none()
-        {
-            return ControlFlow::Break(());
-        }
-        let data = unsafe { data.as_ptr().read() };
-        let native =
-            unsafe { ready.finish::<false>(matches!(boundary, Boundary::End).then_some(key)) };
-        if let Some(row) = row {
-            let control = works::receive::<_, _, _, _, _, 9, 1, true>(
-                row,
-                &mut self.body_credit,
-                native,
-                [data],
-                boundary,
-                core,
-                registry,
-                index,
-                limits,
-                turn,
-            );
-            self.requests.account(control);
-        } else {
-            data.discard();
-        }
-        ControlFlow::Continue(())
-    }
-
-    pub fn trailers<'d, ID, R, F, M, P>(
+    pub(in crate::server) fn retire<'d, C: Copy, F, M>(
         &mut self,
         native: &mut Connection<'d, F>,
         key: stream::Key,
-        boundary: Boundary,
-        core: Pin<&mut R>,
-        registry: &mut R::Registry,
-        index: &mut R::Index,
-        limits: &server::Config,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-    ) where
-        ID: Identity + 'd,
-        I: task::raw::Incoming<'d>,
-        R: task::raw::Worker<'d, ID, Incoming = I>,
-        F: rules::Policy,
-        M: Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-    {
-        if matches!(boundary, Boundary::End)
-            && let Some(row) = self.requests.entry(key)
-        {
-            turn.mode
-                .observe(life::Event::InputFinished(exchange::Id::new(
-                    turn.owner, key,
-                )));
-            let control = works::receive::<_, _, _, _, _, 9, 0, true>(
-                row.into_inner(),
-                &mut self.body_credit,
-                native,
-                [],
-                Boundary::End,
-                core,
-                registry,
-                index,
-                limits,
-                turn,
-            );
-            self.requests.account(control);
-        }
-    }
-
-    pub fn peer_reset<'d, ID, R, F, M>(
-        &mut self,
-        native: &mut Connection<'d, F>,
-        key: stream::Key,
+        turn: &mut task::raw::Turn<'_, '_, 'd, C, M, impl Sized>,
         code: numbers::ErrorCode,
-        retired: Option<event::Retirement>,
-        mut core: Pin<&mut R>,
-        registry: &mut R::Registry,
-        index: &mut R::Index,
-        owner: conn::Id<'d, ID>,
-        mode: &mut M,
     ) where
-        ID: Identity + 'd,
         I: task::raw::Incoming<'d>,
-        R: task::raw::Worker<'d, ID, Incoming = I>,
         F: rules::Policy,
-        M: Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+        M: Mode<C, stream::Key>,
     {
-        if let Some(observer) = mode.observer() {
-            observer.cancel(key);
-        }
-        if let Some(write) = retired {
-            write.release(mode, owner, cause::Staging::PeerRetired);
-        }
-        let call = exchange::Id::new(owner, key);
-        let mut active = false;
-        if let Some(row) = self.requests.entry(key) {
-            unsafe {
-                response::raw::entry::<_, _, _, _, 9, false, false>(
-                    row.into_inner(),
+        match self.requests.entry(key) {
+            Some(entry) => unsafe {
+                response::raw::entry::<_, _, _, _, 9, true, false>(
+                    entry.into_inner(),
                     &mut self.body_credit,
                     native,
-                    owner,
+                    turn.owner,
                     key,
-                    mode,
+                    turn.mode,
                     code,
-                );
-            }
-            active = true;
-        }
-        if let Some(task) = R::take_task(registry, index, key) {
-            core.as_mut().cancel(task, call, mode);
-            active = true;
-        }
-        if active {
-            call.retire(mode, life::Outcome::Cancelled);
+                )
+            },
+            None => response::raw::retire::<_, _, _, _, true, false>(
+                native, turn.owner, key, turn.mode, code,
+            ),
         }
     }
 
     pub fn rejected<'d, ID, R, F, M>(
         &mut self,
         native: &mut Connection<'d, F>,
-        mut core: Pin<&mut R>,
-        registry: &mut R::Registry,
-        index: &mut R::Index,
-        owner: conn::Id<'d, ID>,
+        router: &mut task::works::Router<'_, R, R::Registry, R::Index>,
         key: stream::Key,
         code: numbers::ErrorCode,
-        mode: &mut M,
+        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, impl Sized>,
     ) where
         ID: Identity + 'd,
         I: task::raw::Incoming<'d>,
@@ -451,19 +306,7 @@ impl<I> Requests<I, 9> {
         F: rules::Policy,
         M: Mode<conn::Id<'d, ID>, stream::Key>,
     {
-        task::raw::retire(
-            &mut self.requests,
-            &mut self.body_credit,
-            native,
-            owner,
-            key,
-            mode,
-            code,
-        );
-        let call = exchange::Id::new(owner, key);
-        if let Some(task) = R::take_task(registry, index, key) {
-            core.as_mut().cancel(task, call, mode);
-        }
-        call.retire(mode, life::Outcome::Rejected);
+        self.retire(native, key, turn, code);
+        R::reject(router, identify(turn.owner, key), turn.mode);
     }
 }

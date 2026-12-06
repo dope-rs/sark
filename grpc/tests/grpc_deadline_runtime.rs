@@ -35,9 +35,7 @@ fn expiry() {
             move |context, listener| {
                 let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
                 let retired = settings
-                    .try_serve(&bank, context, listener, failures::Close, |native| {
-                        assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
-                    })
+                    .try_serve(&bank, context, listener, failures::Close)
                     .expect("server resources");
                 assert!(retired.is_empty(), "deadline cleanup: {retired:?}");
                 Ok::<_, alloc::Error>(())
@@ -54,7 +52,7 @@ fn expiry() {
                     .client
                     .streams()
                     .headers()
-                    .request(&fields, Boundary::More)
+                    .request(fields.as_slice(), Boundary::More)
                     .expect("request");
                 if partial {
                     let mut body = Vec::new();

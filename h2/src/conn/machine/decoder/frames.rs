@@ -1,12 +1,8 @@
 use core::ops::ControlFlow;
-use o3::mem;
 
 use o3::buffer::{resident, storage, write::consume::Consume as _};
 use sark_core::{life::session, manifold::stream::Boundary};
-use sark_http::field::metadata::{
-    block,
-    section::{rules, state::Selected},
-};
+use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
     Endpoint, conn,
@@ -24,21 +20,18 @@ use crate::{
     stream,
 };
 
-use crate::conn::machine::decoder::{admit, chain, fresh, settings};
+use crate::conn::machine::decoder::{admit, chain, control, fresh, settings};
 
 pub(super) fn step<'a, 'd, R, F, C, A, E>(
     input: &mut input::FrameInput<'d, C>,
     headers: &mut headers::Blocks<F, R>,
     state: &mut state::State<R>,
     egress: &mut outputs::Egress<'d>,
-    mut event: mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
+    mut event: super::Slot<'a, 'd, R, F, E>,
     source: &mut impl Iterator<Item = C>,
-) -> Result<
-    ControlFlow<mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>>,
-    conn::Error,
->
+) -> super::Progress<'a, 'd, R, F, E>
 where
-    R: crate::Role,
+    R: block::Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -77,7 +70,8 @@ where
                 ack: frame::Ack::Required,
             }));
         }
-        settings::apply::<R, F, C, E>(input, state, egress, event, header)?;
+        settings::apply(input, state, egress, header)?;
+        event.insert(event::Event::SettingsApplied);
         input.establish();
         return Ok(ControlFlow::Continue(()));
     }
@@ -97,51 +91,21 @@ where
         };
         let total = frame::HEADER_LEN + header.length.into_usize();
         match header.kind {
-            Type::Settings => match frame::Ack::from(header.flags) {
-                frame::Ack::Complete => acknowledge::<R, F, C, E>(headers, state, event, header)?,
-                frame::Ack::Required => {
-                    header.check_conn().map_err(conn::Error::ParseError)?;
-                    if !header.length.into_u32().is_multiple_of(6) {
-                        return Err(conn::Error::ParseError(ParseError::SettingsSize {
-                            actual: header.length.into_usize(),
-                            ack: frame::Ack::Required,
-                        }));
-                    }
-                    settings::apply::<R, F, C, E>(input, state, egress, event, header)?;
-                    return Ok(ControlFlow::Continue(()));
-                }
-            },
+            Type::Settings => {
+                let ack = control::settings(input, headers, state, egress, header)?;
+                event.insert(match ack {
+                    frame::Ack::Required => event::Event::SettingsApplied,
+                    frame::Ack::Complete => event::Event::SettingsAck,
+                });
+                return Ok(ControlFlow::Continue(()));
+            }
             Type::Ping => {
-                let mut bytes = [0; 8];
-                input.copy_frame(header, &mut bytes)?;
-                let parsed =
-                    payload::Ping::parse(header, &bytes).map_err(conn::Error::ParseError)?;
-                match parsed.ack {
-                    frame::Ack::Required => {
-                        let pong = payload::Ping {
-                            ack: frame::Ack::Complete,
-                            opaque: parsed.opaque,
-                        };
-                        let wire = pong.wire_bytes();
-                        let append = egress.outbound.try_append([&wire])?;
-                        input
-                            .bytes
-                            .try_consume(total)
-                            .map_err(conn::Error::Consume)?;
-                        append.commit();
-                        event.insert(event::Event::Ping {
-                            ack: frame::Ack::Required,
-                            opaque: parsed.opaque,
-                        });
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                    frame::Ack::Complete => {
-                        event.insert(event::Event::Ping {
-                            ack: frame::Ack::Complete,
-                            opaque: parsed.opaque,
-                        });
-                    }
-                }
+                let ping = control::ping(input, egress, header)?;
+                event.insert(event::Event::Ping {
+                    ack: ping.ack,
+                    opaque: ping.opaque,
+                });
+                return Ok(ControlFlow::Continue(()));
             }
             Type::GoAway => {
                 if header.length.into_u32() < 8 {
@@ -165,40 +129,7 @@ where
                 });
             }
             Type::WindowUpdate => {
-                use payload::WindowUpdate;
-                let mut bytes = [0; 4];
-                input.copy_frame(header, &mut bytes)?;
-                let parsed =
-                    WindowUpdate::parse(header, &bytes).map_err(conn::Error::ParseError)?;
-                input
-                    .bytes
-                    .try_consume(total)
-                    .map_err(conn::Error::Consume)?;
-                let Some(proof) = parsed.stream_id.nonzero() else {
-                    let blocked = state.flow.send_window.available() == 0;
-                    state
-                        .flow
-                        .send_window
-                        .increase(parsed.increment)
-                        .map_err(conn::Error::Increase)?;
-                    if blocked && state.flow.send_window.available() != 0 {
-                        state.flow.mark_open();
-                    }
-                    continue;
-                };
-                let id = proof.get();
-                let state::State {
-                    active_streams: active,
-                    stream_history: history,
-                    ..
-                } = &mut *state;
-                match active.add_send(history, proof, parsed.increment)? {
-                    registry::raw::Update::Applied => Ok(()),
-                    registry::raw::Update::Past(history::Past::Idle) => {
-                        Err(conn::Error::Protocol(conn::Protocol::Idle(id)))
-                    }
-                    registry::raw::Update::Past(history::Past::Closed) => Ok(()),
-                }?;
+                control::window(input, state, header)?;
                 continue;
             }
             Type::Headers => {
@@ -362,14 +293,7 @@ where
                 continue;
             }
             Type::Priority => {
-                use controls::Priority;
-                let mut bytes = [0; 5];
-                input.copy_frame(header, &mut bytes)?;
-                Priority::read(header, &bytes).map_err(conn::Error::ParseError)?;
-                input
-                    .bytes
-                    .try_consume(total)
-                    .map_err(conn::Error::Consume)?;
+                control::priority(input, header)?;
                 continue;
             }
         }
@@ -379,29 +303,4 @@ where
             .map_err(conn::Error::Consume)?;
         return Ok(ControlFlow::Continue(()));
     }
-}
-
-pub(super) fn acknowledge<'a, 'd, R, F, C, E>(
-    headers: &mut headers::Blocks<F, R>,
-    state: &mut state::State<R>,
-    event: mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
-    header: layout::Header,
-) -> Result<(), conn::Error>
-where
-    R: crate::Role,
-    F: rules::Policy,
-    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    E: event::Evidence,
-{
-    header.check_conn().map_err(conn::Error::ParseError)?;
-    if header.length != numbers::Length::ZERO {
-        return Err(conn::Error::ParseError(numbers::ParseError::SettingsSize {
-            actual: header.length.into_usize(),
-            ack: frame::Ack::Complete,
-        }));
-    }
-    headers.acknowledge(state.local.header_table_size as usize)?;
-    event.insert(event::Event::SettingsAck);
-    state.lifecycle.mark_acked();
-    Ok(())
 }

@@ -1,29 +1,14 @@
 use std::{
-    mem::{ManuallyDrop, MaybeUninit, align_of, size_of},
-    ptr,
+    convert::Infallible,
+    mem::{align_of, size_of},
 };
 
-use o3::{
-    buffer::{
-        self, resident, segments,
-        storage::{NonEmpty, Shared},
-    },
-    depot::arena::linked,
-    mem,
-};
+use o3::buffer::{segments, storage::inline};
 use prost::bytes::Buf;
-use sark_h2::conn::event;
 
-use crate::Reason;
-
-mod deframer;
-
-pub use deframer::Deframer;
+pub(crate) mod raw;
 
 pub const HEADER_LEN: usize = 5;
-
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub struct Plain;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 #[repr(u8)]
@@ -36,25 +21,17 @@ pub enum Compression {
 const _: () = assert!(size_of::<Compression>() == size_of::<bool>());
 const _: () = assert!(align_of::<Compression>() == align_of::<bool>());
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Wire {
-    compression: Compression,
+pub struct Frame<'d> {
+    bytes: segments::raw::Retained<'d>,
 }
 
-pub struct Frame<'d, S = Plain> {
-    root:
-        MaybeUninit<mem::raw::Owner<segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>>>,
-    key: segments::raw::Key,
-    state: S,
-}
-
-impl<S: PartialEq> PartialEq for Frame<'_, S> {
+impl PartialEq for Frame<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.state == other.state && Cursor::new(self).is_equal(&mut Cursor::new(other))
+        self.cursor().is_equal(&mut other.cursor())
     }
 }
 
-impl<S: Eq> Eq for Frame<'_, S> {}
+impl Eq for Frame<'_> {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -84,40 +61,21 @@ impl Error {
     }
 }
 
-impl<'d, S> Frame<'d, S> {
-    fn empty(state: S) -> Self {
-        Self {
-            root: MaybeUninit::uninit(),
-            key: segments::raw::Key::EMPTY,
-            state,
-        }
-    }
-
+impl<'d> Frame<'d> {
     pub fn cursor(&self) -> Cursor<'_, 'd> {
-        Cursor::new(self)
+        Cursor(self.bytes.chunks())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.key.is_empty()
+        self.bytes.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        if self.key.is_empty() {
-            return 0;
-        }
-        // SAFETY: only a successful first write installs this root and key together.
-        unsafe { self.root.assume_init_ref().get().len(&self.key) }
+        self.bytes.len()
     }
 
     pub(crate) fn usage(&self) -> segments::Plan {
-        if self.key.is_empty() {
-            return segments::Plan {
-                segments: 0,
-                chains: 0,
-            };
-        }
-        // SAFETY: the same frame owns this root's sole partition.
-        unsafe { self.root.assume_init_ref().get().usage(&self.key) }
+        self.bytes.usage()
     }
 }
 
@@ -139,34 +97,9 @@ impl Frame<'_> {
     }
 }
 
-pub struct Cursor<'a, 'd> {
-    parts: Option<linked::Iter<'a, NonEmpty<Shared<resident::State<'d>>>>>,
-    current: &'a [u8],
-    remaining: usize,
-}
+pub struct Cursor<'a, 'd>(segments::raw::Cursor<'a, 'd, Infallible>);
 
-impl<'a, 'd> Cursor<'a, 'd> {
-    pub fn new<S>(frame: &'a Frame<'d, S>) -> Self {
-        if frame.key.is_empty() {
-            return Self {
-                parts: None,
-                current: &[],
-                remaining: 0,
-            };
-        }
-        // SAFETY: this immutable frame loan keeps its original root and key live.
-        let (left, mut parts) = unsafe { frame.root.assume_init_ref().get().runs(&frame.key) };
-        let current = match parts.next() {
-            Some(owner) => owner.as_ref(),
-            None => &[],
-        };
-        Self {
-            parts: Some(parts),
-            current,
-            remaining: left,
-        }
-    }
-
+impl Cursor<'_, '_> {
     fn is_equal(&mut self, other: &mut Self) -> bool {
         if self.remaining() != other.remaining() {
             return false;
@@ -187,101 +120,97 @@ impl<'a, 'd> Cursor<'a, 'd> {
 
 impl Buf for Cursor<'_, '_> {
     fn remaining(&self) -> usize {
-        self.remaining
+        self.0.remaining()
     }
 
     fn chunk(&self) -> &[u8] {
-        self.current
+        self.0.chunk()
     }
 
     fn advance(&mut self, count: usize) {
-        let mut left = count.min(self.remaining);
-        while left != 0 {
-            let len = left.min(self.current.len());
-            self.remaining -= len;
-            left -= len;
-            self.current = &self.current[len..];
-            if self.current.is_empty() {
-                self.current = match self.parts.as_mut() {
-                    Some(parts) => match parts.next() {
-                        Some(owner) => owner.as_ref(),
-                        None => &[],
-                    },
-                    None => &[],
-                };
-            }
+        self.0.advance(count);
+    }
+}
+
+/// A complete header whose compression and length passed admission once.
+#[derive(Clone, Copy)]
+struct Header {
+    len: u32,
+    compression: Compression,
+}
+
+#[derive(Clone, Copy)]
+enum Failure {
+    Compression(u8),
+    Length(u32),
+}
+
+impl Failure {
+    fn error(self, max: usize) -> Error {
+        match self {
+            Self::Compression(flag) => Error::BadCompressionFlag(flag),
+            Self::Length(len) => Error::MessageTooLarge {
+                len: len as usize,
+                max,
+            },
         }
     }
 }
 
-impl<S> Drop for Frame<'_, S> {
-    fn drop(&mut self) {
-        if !self.key.is_empty() {
-            // SAFETY: the nonempty key retains this exact root and its sole partition.
-            unsafe {
-                self.key.clear(self.root.assume_init_ref().get());
-                self.root.assume_init_drop();
-            }
+impl Header {
+    fn try_new(bytes: &[u8; HEADER_LEN], max: usize) -> Result<Self, Failure> {
+        let [flag, length @ ..] = bytes;
+        let mode = match flag {
+            0 => Compression::Plain,
+            1 => Compression::Compressed,
+            other => return Err(Failure::Compression(*other)),
+        };
+        let len = u32::from_be_bytes(*length);
+        if len as usize > max {
+            return Err(Failure::Length(len));
         }
+        Ok(Self {
+            len,
+            compression: mode,
+        })
     }
 }
 
-impl<'d> Frame<'d, Wire> {
-    pub fn into_plain(self) -> Result<Frame<'d>, Reason> {
-        match self.state.compression {
-            Compression::Plain => {
-                let value = ManuallyDrop::new(self);
-                // SAFETY: Wire is Copy metadata; the original root and key move once.
-                Ok(unsafe {
-                    Frame {
-                        root: ptr::read(&value.root),
-                        key: ptr::read(&value.key),
-                        state: Plain,
-                    }
-                })
-            }
-            Compression::Compressed => Err(Reason::Compression),
-        }
-    }
-
-    fn append(
-        &mut self,
-        input: &mut event::raw::DataPayload<'d>,
-        target: &segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>,
-        limit: usize,
-    ) -> Result<usize, segments::Error> {
-        if self.key.is_empty() {
-            // SAFETY: this frame's uninitialized final root and empty key belong together.
-            // The native input root and connection's destination were allocated separately.
-            unsafe { input.move_prefix::<1>(target, &mut self.key, [&mut self.root], limit) }
-        } else {
-            // SAFETY: later writes use the already retained original destination root.
-            let target = unsafe { self.root.assume_init_ref().get() };
-            unsafe { input.move_prefix::<0>(target, &mut self.key, [], limit) }
-        }
-    }
+struct Body<'d> {
+    header: Header,
+    bytes: segments::raw::Retained<'d>,
 }
 
-// SAFETY: the immutable frame keeps exactly its admitted byte partition live.
-unsafe impl buffer::raw::Initializer for &Frame<'_> {
-    fn len(&self) -> usize {
-        Frame::len(self)
+enum State<'d> {
+    Header(inline::Bytes<HEADER_LEN>),
+    Body(Body<'d>),
+    Failed(Failure),
+}
+
+pub struct Deframer<'d> {
+    max_message_len: usize,
+    state: State<'d>,
+}
+
+impl<'d> Deframer<'d> {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max_message_len: max,
+            state: State::Header(inline::Bytes::new()),
+        }
     }
 
-    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
-        if target.is_empty() {
-            return;
-        }
-        // SAFETY: the same source length is positive, so its original root is initialized.
-        let (_, parts) = unsafe { self.root.assume_init_ref().get().runs(&self.key) };
-        let mut target = target.as_mut_ptr().cast::<u8>();
-        for part in parts {
-            let bytes: &[u8] = part.as_ref();
-            // SAFETY: these disjoint ordered runs exactly cover the admitted target.
-            unsafe {
-                target.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-                target = target.add(bytes.len());
-            }
+    pub fn is_idle(&self) -> bool {
+        matches!(&self.state, State::Header(header) if header.is_empty())
+    }
+
+    pub(crate) fn usage(&self) -> segments::Plan {
+        match &self.state {
+            State::Body(body) => body.bytes.usage(),
+            State::Header(_) | State::Failed(_) => segments::Plan {
+                segments: 0,
+                chains: 0,
+            },
         }
     }
 }

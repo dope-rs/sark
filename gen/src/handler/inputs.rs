@@ -4,13 +4,13 @@ use syn::{
     visit::{self, Visit},
 };
 
-use crate::{handler::Mode, runtime::paths::Paths, types::Lifetimes};
+use crate::{handler::Mode, runtime::paths::Paths};
 
 pub(super) struct Inputs {
     pub(super) schema: Type,
     pub(super) request: Request,
     pub(super) state: State,
-    timer: bool,
+    pub(super) timer: bool,
 }
 
 pub(super) enum Request {
@@ -40,7 +40,12 @@ impl Inputs {
         }
     }
 
-    pub(super) fn parse(fun: &mut ItemFn, declared: Option<Type>, mode: Mode) -> syn::Result<Self> {
+    pub(super) fn parse(
+        fun: &mut ItemFn,
+        declared: Option<Type>,
+        mode: Mode,
+        paths: &Paths,
+    ) -> syn::Result<Self> {
         let mut args = fun.sig.inputs.iter_mut().peekable();
         let implicit = !matches!(mode, Mode::Duplex)
             && args.peek().is_none_or(|argument| match argument {
@@ -89,7 +94,8 @@ impl Inputs {
         };
         let timer = match timer {
             Some(argument) if matches!(mode, Mode::Task) => {
-                *argument.ty = Lifetimes::new(&argument.ty).anonymous("d");
+                let fiber = &paths.fiber;
+                *argument.ty = syn::parse_quote!(#fiber::driver::schedule::clock::timer::Timer<'d>);
                 true
             }
             Some(_) => {
@@ -114,20 +120,19 @@ impl Inputs {
         })
     }
 
-    pub(super) fn arguments<T>(&self, request: T, state: T, timer: T) -> [Option<T>; 3] {
+    pub(super) fn arguments<T>(&self, request: T, state: T) -> [Option<T>; 2] {
         [
             matches!(self.request, Request::Argument).then_some(request),
             matches!(self.state, State::Argument { .. }).then_some(state),
-            self.timer.then_some(timer),
         ]
     }
 
-    pub(super) fn bind(&self, fun: &mut ItemFn, request: Type, state: Type, timer: Type) {
+    pub(super) fn bind(&self, fun: &mut ItemFn, request: Type, state: Type) {
         for (argument, ty) in fun
             .sig
             .inputs
             .iter_mut()
-            .zip(self.arguments(request, state, timer).into_iter().flatten())
+            .zip(self.arguments(request, state).into_iter().flatten())
         {
             if let FnArg::Typed(argument) = argument {
                 *argument.ty = ty;
@@ -251,24 +256,23 @@ impl Body {
                 #lifetime, #lifetime, #marker,
             >>::Bound);
         }
-        if let syn::Type::Path(path) = value {
-            if let Some(segment) = path.path.segments.last() {
-                let result = segment.ident == "Result";
-                if result || segment.ident == "Either" {
-                    if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
-                        let mut types = args.args.iter().filter_map(|argument| match argument {
-                            syn::GenericArgument::Type(ty) => Some(ty),
-                            _ => None,
-                        });
-                        if let (Some(left), Some(right), None) =
-                            (types.next(), types.next(), types.next())
-                        {
-                            let left = self.bound(paths, left, lifetime, marker);
-                            let error = if result { quote!(()) } else { marker.clone() };
-                            let right = self.bound(paths, right, lifetime, &error);
-                            return quote!(#http::o3::buffer::resident::bound::Max<#left, #right>);
-                        }
-                    }
+        if let syn::Type::Path(path) = value
+            && let Some(segment) = path.path.segments.last()
+        {
+            let result = segment.ident == "Result";
+            if (result || segment.ident == "Either")
+                && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+            {
+                let mut types = args.args.iter().filter_map(|argument| match argument {
+                    syn::GenericArgument::Type(ty) => Some(ty),
+                    _ => None,
+                });
+                if let (Some(left), Some(right), None) = (types.next(), types.next(), types.next())
+                {
+                    let left = self.bound(paths, left, lifetime, marker);
+                    let error = if result { quote!(()) } else { marker.clone() };
+                    let right = self.bound(paths, right, lifetime, &error);
+                    return quote!(#http::o3::buffer::resident::bound::Max<#left, #right>);
                 }
             }
         }

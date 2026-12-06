@@ -6,17 +6,17 @@ use std::{
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{config, event, machine::Connection},
     frame::numbers::ErrorCode,
 };
+use sark_http::field::metadata::block::Response;
 use sark_http::field::{self, Entry, Lower, Pseudo, Value};
 
 use crate::common::grpc::wire::Failure;
 
 pub struct Peer<'d> {
     pub socket: TcpStream,
-    pub client: Connection<'d, ClientRole>,
+    pub client: Connection<'d, Response>,
     input: [u8; 4096],
 }
 
@@ -32,7 +32,7 @@ impl<'d> Peer<'d> {
             .map_err(Failure::Io)?;
         Ok(Self {
             socket,
-            client: Connection::<ClientRole>::with_config(config).map_err(Failure::Config)?,
+            client: Connection::<Response>::with_config(config).map_err(Failure::Config)?,
             input: [0; 4096],
         })
     }
@@ -63,7 +63,7 @@ impl<'d> Peer<'d> {
             peer.try_flush()?;
             *code = 'reset: loop {
                 peer.try_read()?;
-                while let Some(item) = peer.client.next() {
+                while let Some(item) = peer.client.next_event() {
                     let code = match item.get() {
                         event::Event::StreamReset {
                             stream_id: id,

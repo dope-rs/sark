@@ -103,9 +103,10 @@ pub(super) fn build(
             None,
         )
     };
+    let mode = (!inferred).then(|| quote!(#disabled,));
     let build = quote! {
         let #v_app = match #factory(
-            #claim #state, #v_config, #disabled, #v_prep.binding(#v_driver.driver_ref()),
+            #claim #state, #v_config, #mode #v_prep.binding(#v_driver.driver_ref()),
             #n_until, #clock, #makers
         ) {
             ::core::result::Result::Ok(#v_app) => #v_app,
@@ -161,14 +162,7 @@ pub(super) fn build(
                         #v_plan: #ns_h1::server::run::Plan<#g_id, #g_date, #profile, Self::Input, #g_d>,
                         #v_wire: #g_prep, #n_clock: &#g_clock #ns_h1::server::date::Clock,
                         #v_core: &mut #ns_drive::life::Core<#l_core, 'd, #g_start, #g_report>,
-                    ) -> ::core::result::Result<
-                        ::core::result::Result<#ns_exec::Requested<#g_start>, #ns_list::ExecutionError>,
-                        #ns_lend::Error<
-                            #ns_build<#g_error>,
-                            ::core::result::Result<#ns_exec::Requested<#g_start>, #ns_list::ExecutionError>,
-                            #g_start::Error,
-                        >,
-                    >
+                    ) -> #ns_fiber::server::Run<#g_start, #g_error>
                     where #g_wire: #ns_fiber::dope::manifold::network::wire::Spec + 'd,
                         #g_id: #ns_fiber::Identity + 'd, #g_date: #ns_fiber::Identity,
                         #profile: #ns_drive::settings::Profile + #ns_fiber::dope::manifold::timing::Policy,
@@ -195,7 +189,7 @@ pub(super) fn build(
                                 ::every_second(&mut #v_driver).map_err(#build_e::Create)?;
                             let #v_native = #ns_h1::server::run::Root::new(#v_native, #n_clock, #v_date);
                             ::core::result::Result::Ok(
-                                #ns_exec::session::Session::run(#v_core, #v_native, |#v_app| #v_app.drive_until(#v_wait)),
+                                #ns_exec::session::Observed::run(#v_core, #v_native, |#v_app| #v_app.drive_until(#v_wait)),
                             )
                         }).map_err(|#v_error| #ns_lend::Error::Build(#ns_build::Listener(#v_error)))?;
                         #v_watch.finish(#v_result).map_err(#ns_lend::Error::Run)
@@ -207,6 +201,7 @@ pub(super) fn build(
     }
     let ns_prov = quote!(#ns_fiber::dope::core::client::provider);
     let l_serve = symbols.lifetime("__serve");
+    let [v_finish, v_place] = symbols.locals(["__finish", "__place"]);
     let [v_ctx, v_prov, v_report, v_layout, v_head] =
         symbols.locals(["__context", "__provider", "__report", "__layout", "__head"]);
     let [v_store, v_port, v_pend, v_output] =
@@ -220,23 +215,30 @@ pub(super) fn build(
             report,
             ..
         }) => [plan, context, provider, config, report].map(ToTokens::to_token_stream),
-        None => [&v_plan, &v_ctx, &v_prov, &v_config, &v_report].map(ToTokens::to_token_stream),
+        None => [
+            quote!(#v_plan),
+            quote!(#v_ctx),
+            quote!(#v_prov),
+            quote!(#v_config),
+            quote!((#v_report, #v_finish)),
+        ],
     };
     let body = quote!({
         let #v_plan = (#plan_v) #select;
         let #v_ctx = #context;
         let #v_prov = #provider;
         let #v_config = #config_v;
-        let #v_report = #report;
+        let (#v_report, #v_finish) = #report;
         #l_serve: {
             let #n_clock = match #ns_h1::server::date::Clock::new() {
                 ::core::result::Result::Ok(#n_clock) => #n_clock,
                 ::core::result::Result::Err(#v_error) => {
-                    break #l_serve ::core::result::Result::Err(#ns_prov::Error::build(
-                        #ns_build::Prepare(#ns_fiber::dope::core::BranchError::First(
+                    ::core::mem::drop((#v_config, #v_prov, #v_ctx, #v_plan));
+                    break #l_serve #v_finish(#v_report, ::core::result::Result::Err(#ns_prov::Diagnostic::build(
+                        &#ns_build::Prepare(#ns_fiber::dope::core::BranchError::First(
                             #ns_h1::server::run::prepare::Error::Date(#v_error),
                         )),
-                    ));
+                    )));
                 }
             };
             let #v_layout = match #ns_drive::settings::claim::Needs::from_tree(
@@ -244,21 +246,21 @@ pub(super) fn build(
             ).and_then(|#v_layout| #v_layout.apply_to(#v_plan.config())) {
                 ::core::result::Result::Ok(#v_layout) => #v_layout,
                 ::core::result::Result::Err(#v_error) => {
-                    break #l_serve ::core::result::Result::Err(#ns_prov::Error::build(
-                        #ns_build::Prepare(#ns_fiber::dope::core::BranchError::Second(#v_error)),
-                    ));
+                    ::core::mem::drop((#v_config, #v_prov, #v_ctx, #v_plan));
+                    break #l_serve #v_finish(#v_report, ::core::result::Result::Err(#ns_prov::Diagnostic::build(
+                        &#ns_build::Prepare(#ns_fiber::dope::core::BranchError::Second(#v_error)),
+                    )));
                 }
             };
-            let #v_native = match #ns_exec::Build::try_build(#v_ctx, #v_layout) {
+            let mut #v_place = #ns_drive::life::domain::Place::default();
+            let #v_native = match #ns_exec::Build::try_build(#v_ctx, #v_layout, &mut #v_place) {
                 ::core::result::Result::Ok(#v_native) => #v_native,
                 ::core::result::Result::Err(#v_error) => {
-                    break #l_serve ::core::result::Result::Err(#ns_prov::Error::Create {
-                        operation: (#v_prov, #v_plan, #n_clock, #v_config),
-                        cause: #v_error,
-                    });
+                    ::core::mem::drop((#v_config, #v_prov, #v_plan));
+                    break #l_serve #v_finish(#v_report, ::core::result::Result::Err(#ns_prov::Diagnostic::create(&#v_error)));
                 }
             };
-            #ns_prov::Error::completed(#v_native.run(
+            #v_native.observe(
                 (), (#v_prov, #v_plan, #n_clock, #v_config),
                 |(#v_prov, #v_plan, #n_clock, #v_config), _, #v_core| {
                     let mut #v_store = ::core::default::Default::default();
@@ -273,7 +275,7 @@ pub(super) fn build(
                         #ns_build::Wire(#ns_prov::Build::Native(#v_error)),
                     ))?;
                     let mut #v_watch = #ns_list::Watch::new();
-                    let (#v_result, ()) = #ns_exec::session::Session::lend(#v_core, #v_native, |#v_core, #v_head| {
+                    let (#v_result, ()) = #ns_exec::session::Observed::lend(#v_core, #v_native, |#v_core, #v_head| {
                         let #v_value = #v_head.root_client();
                         let #v_output = #ns_fiber::o3::base::cell::region::Token::scope(|#token| {
                             let (#v_prep, #n_until) = match #v_plan.prepare_in(
@@ -308,7 +310,8 @@ pub(super) fn build(
                     #v_watch.finish(#v_result).map_err(#ns_lend::Error::Run)
                 },
                 #v_report,
-            ))
+                |#v_report, #v_result| #ns_prov::finish(#v_report, #v_result, #v_finish),
+            )
         }
     });
     let State::Setup {
@@ -323,32 +326,24 @@ pub(super) fn build(
     let lives = &family.lifetimes;
     let params = &family.parameters;
     let preds = &family.predicates;
-    let context = symbols.ident("__CONTEXT");
+    let [context, finished] = symbols.idents(["__CONTEXT", "__FINISHED"]);
     let method = quote! {
         impl #api {
             #vis fn serve<
-                #(#lives,)* #(#params,)* #g_id, #g_date, #profile, #context, #g_report,
+                #(#lives,)* #(#params,)* #g_id, #g_date, #profile, #context, #g_report, #finished,
             >(
                 #v_plan: #ns_h1::server::run::Plan<#g_id, #g_date, #profile>,
                 #v_ctx: #context,
                 #v_prov: #provider,
                 #v_config: #config,
                 #v_report: &mut #g_report,
-            ) -> ::core::result::Result<
-                #ns_exec::Requested<#context::Shutdown>,
-                #ns_prov::Error<
-                    (#provider,
-                     #ns_h1::server::run::Plan<#g_id, #g_date, #profile, #input>,
-                     #ns_h1::server::date::Clock, #config),
-                    #ns_build<#ns_prov::Build<
+                #v_finish: impl ::core::ops::FnOnce(&mut #g_report, #ns_fiber::server::Served<
+                    '_, #context::Shutdown, #ns_prov::Build<
                         <#provider as #ns_prov::Setup>::Error,
                         <#provider as #ns_prov::Setup>::NativeError,
-                    >>,
-                    #ns_exec::Requested<#context::Shutdown>,
-                    #ns_list::ExecutionError,
-                    #context::Shutdown,
-                >,
-            >
+                    >,
+                >) -> #finished,
+            ) -> #finished
             where #(#preds,)*
                 #provider: #ns_prov::Setup,
                 #g_id: #ns_fiber::Identity,

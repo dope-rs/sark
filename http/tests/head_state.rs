@@ -3,9 +3,7 @@ use sark_http::payload::response::Method;
 use dope_test::alloc::Tracker;
 use o3::buffer::write::CopyError;
 use request::scan;
-use sark_http::h1::{
-    head::{Boundary, Limit, ParseError, request, response},
-};
+use sark_http::h1::head::{Boundary, Limit, ParseError, request, response};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -41,7 +39,8 @@ fn request_splits() {
                 };
             }
             None
-        }.expect("complete head");
+        }
+        .expect("complete head");
         assert_eq!(parts.wire_len().get() as usize, head_len, "split {split}");
         assert_eq!(
             parts.as_ref().line(),
@@ -61,11 +60,8 @@ fn response_splits() {
         (b"Content-Length".as_slice(), b"0".as_slice()),
     ];
     for split in 0..=head_len {
-        let mut source = response::State::new(
-            wire[..split].to_vec(),
-            Method::Other,
-            Limit::DEFAULT,
-        );
+        let mut source =
+            response::State::new(wire[..split].to_vec(), Method::Other, Limit::DEFAULT);
         let mut seen = 0;
         for turn in 0..2 {
             if turn != 0 {
@@ -159,7 +155,6 @@ fn request_grammar() {
     }
 }
 
-
 #[test]
 fn response_borrows_owner() {
     let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
@@ -185,14 +180,20 @@ fn start_line_limit() {
     let limit = Limit::DEFAULT.with_bytes(5);
     assert!(matches!(
         request::Parts::scan(wire, limit),
-        Err(ParseError::Boundary(Boundary::TooLarge { actual: 7, limit: 5 }))
+        Err(ParseError::Boundary(Boundary::TooLarge {
+            actual: 7,
+            limit: 5
+        }))
     ));
     let mut state = scan::State::new(wire[..5].to_vec(), limit);
     assert!(state.read::<()>().expect("partial line").is_none());
     state.try_extend(&wire[5..]).expect("remaining line");
     assert!(matches!(
         state.read::<()>(),
-        Err(ParseError::Boundary(Boundary::TooLarge { actual: 7, limit: 5 }))
+        Err(ParseError::Boundary(Boundary::TooLarge {
+            actual: 7,
+            limit: 5
+        }))
     ));
     assert_eq!(state.as_ref(), wire);
 }
@@ -234,7 +235,9 @@ fn copy_preserves_progress() {
     assert_eq!(activity, [0; 4]);
     let mut state = result.expect("empty target accepts exact prefix");
     assert_eq!(state.as_ref(), prefix);
-    state.try_extend(b"Connection: close\r\n\r\n").expect("remaining head");
+    state
+        .try_extend(b"Connection: close\r\n\r\n")
+        .expect("remaining head");
     while let Some(field) = state.read::<()>().expect("copied head") {
         assert_eq!(field.name(), b"Connection");
         fields += 1;

@@ -54,7 +54,7 @@ fn retires_before_pressure() {
         ));
         server.transfer().drain(usize::MAX);
         let _ = server.ingress().resume().expect("resume after reset");
-        assert!(server.next().is_none());
+        assert!(server.next_event().is_none());
     }
 }
 
@@ -103,6 +103,6 @@ fn retires_output_once() {
         .expect("retained output retirement");
         assert_eq!(retired.charge.logical_bytes, RETAINED_BODY.len());
         assert!(server.status().flow().send_window() == credit);
-        assert!(server.next().is_none());
+        assert!(server.next_event().is_none());
     }
 }

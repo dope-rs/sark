@@ -2,7 +2,7 @@ use dope::core::dope_sys::io::reactor::event;
 use std::convert::Infallible;
 
 use dope::core::BranchError;
-use dope::core::client::provider;
+use dope::core::client::provider::{self, Diagnostic};
 use dope::core::driver::{life, route::Identity, settings, settings::errors, storage};
 use dope::core::executor::{self, Requested};
 
@@ -27,6 +27,21 @@ pub enum Build<P> {
     Listener(manifold::BuildError<bind::Error>),
 }
 
+pub type Run<Q, E> = provider::Run<
+    Build<E>,
+    Requested<Q>,
+    listener::ExecutionError,
+    <Q as executor::Startup>::Error,
+>;
+
+pub type Served<'a, Q, E = Infallible> = provider::Finished<
+    'a,
+    Build<E>,
+    Requested<Q>,
+    listener::ExecutionError,
+    <Q as executor::Startup>::Error,
+>;
+
 pub trait Serve<S>: Sized {
     type Config;
     type Input: receive::Resources;
@@ -42,10 +57,7 @@ pub trait Serve<S>: Sized {
         wire: Wire,
         clock: &'c date::Clock,
         core: &mut life::Core<'env, 'd, Q, Report>,
-    ) -> Result<
-        Result<Requested<Q>, listener::ExecutionError>,
-        lending::Error<Build<E>, Result<Requested<Q>, listener::ExecutionError>, Q::Error>,
-    >
+    ) -> Run<Q, E>
     where
         W: wire::Spec + 'd,
         ID: Identity + 'd,
@@ -57,29 +69,14 @@ pub trait Serve<S>: Sized {
         Report: event::Report<Event = crate::Reported>,
         S: failure::Policy<W>;
 
-    fn serve<ID, Date, P, C, Report>(
+    fn serve<ID, Date, P, C, Report, R>(
         plan: Plan<ID, Date, P>,
         context: C,
         state: S,
         config: Self::Config,
         report: &mut Report,
-    ) -> Result<
-        Requested<C::Shutdown>,
-        provider::Error<
-            (
-                (),
-                S,
-                Self::Config,
-                wire::Identity,
-                Plan<ID, Date, P, Self::Input>,
-                date::Clock,
-            ),
-            Build<Infallible>,
-            Requested<C::Shutdown>,
-            listener::ExecutionError,
-            C::Shutdown,
-        >,
-    >
+        finish: impl FnOnce(&mut Report, Served<'_, C::Shutdown>) -> R,
+    ) -> R
     where
         ID: Identity,
         Date: Identity,
@@ -87,19 +84,22 @@ pub trait Serve<S>: Sized {
         C: executor::Build,
         Report: event::Report<Event = crate::Reported>,
     {
-        let (plan, clock, layout) = Self::plan(plan)
-            .prepare()
-            .map_err(|cause| provider::Error::build(Build::Prepare(cause)))?;
-        let native = match context.try_build(layout) {
-            Ok(native) => native,
+        let (plan, clock, layout) = match Self::plan(plan).prepare() {
+            Ok(prepared) => prepared,
             Err(cause) => {
-                return Err(provider::Error::Create {
-                    operation: ((), state, config, wire::Identity, plan, clock),
-                    cause,
-                });
+                drop((config, state, context));
+                return finish(report, Err(Diagnostic::build(&Build::Prepare(cause))));
             }
         };
-        provider::Error::completed(native.run(
+        let mut place = life::domain::Place::default();
+        let native = match context.try_build(layout, &mut place) {
+            Ok(native) => native,
+            Err(cause) => {
+                drop((plan, config, state));
+                return finish(report, Err(Diagnostic::create(&cause)));
+            }
+        };
+        native.observe(
             (),
             (state, config, wire::Identity, plan, clock),
             |(state, config, wire, plan, clock), _, core| {
@@ -108,33 +108,19 @@ pub trait Serve<S>: Sized {
                 )
             },
             report,
-        ))
+            |report, outcome| provider::finish(report, outcome, finish),
+        )
     }
 
-    fn serve_with<W, B, ID, Date, P, C, Report>(
+    fn serve_with<W, B, ID, Date, P, C, Report, R>(
         plan: Plan<ID, Date, P>,
         wire: B,
         context: C,
         state: S,
         config: Self::Config,
         report: &mut Report,
-    ) -> Result<
-        Requested<C::Shutdown>,
-        provider::Error<
-            (
-                storage::Value<domain::Owner<W, ID>>,
-                S,
-                Self::Config,
-                B,
-                Plan<ID, Date, P, Self::Input>,
-                date::Clock,
-            ),
-            Build<B::Error>,
-            Requested<C::Shutdown>,
-            listener::ExecutionError,
-            C::Shutdown,
-        >,
-    >
+        finish: impl FnOnce(&mut Report, Served<'_, C::Shutdown, B::Error>) -> R,
+    ) -> R
     where
         W: wire::Spec,
         W::Bootstrap: domain::Allocate<W> + domain::Bootstrap<W>,
@@ -147,25 +133,31 @@ pub trait Serve<S>: Sized {
         S: failure::Policy<W>,
     {
         let plan = Self::plan(plan);
-        let owner = plan.owner::<W>().map_err(|cause| {
-            provider::Error::build(Build::Prepare(BranchError::First(
-                prepare::Error::Resource(cause),
-            )))
-        })?;
-        let (plan, clock, layout) = plan
-            .prepare()
-            .map_err(|cause| provider::Error::build(Build::Prepare(cause)))?;
-        let store = storage::Value::new(owner);
-        let native = match context.try_build(layout) {
-            Ok(native) => native,
+        let owner = match plan.owner::<W>() {
+            Ok(owner) => owner,
             Err(cause) => {
-                return Err(provider::Error::Create {
-                    operation: (store, state, config, wire, plan, clock),
-                    cause,
-                });
+                drop((plan, config, state, context, wire));
+                let cause = Build::Prepare(BranchError::First(prepare::Error::Resource(cause)));
+                return finish(report, Err(Diagnostic::build(&cause)));
             }
         };
-        provider::Error::completed(native.run(
+        let (plan, clock, layout) = match plan.prepare() {
+            Ok(prepared) => prepared,
+            Err(cause) => {
+                drop((owner, config, state, context, wire));
+                return finish(report, Err(Diagnostic::build(&Build::Prepare(cause))));
+            }
+        };
+        let store = storage::Value::new(owner);
+        let mut place = life::domain::Place::default();
+        let native = match context.try_build(layout, &mut place) {
+            Ok(native) => native,
+            Err(cause) => {
+                drop((store, plan, config, state, wire));
+                return finish(report, Err(Diagnostic::create(&cause)));
+            }
+        };
+        native.observe(
             store,
             (state, config, wire, plan, clock),
             |(state, config, wire, plan, clock), store, core| {
@@ -179,6 +171,7 @@ pub trait Serve<S>: Sized {
                 )
             },
             report,
-        ))
+            |report, outcome| provider::finish(report, outcome, finish),
+        )
     }
 }

@@ -4,7 +4,11 @@ use quote::quote;
 use crate::{
     app::serve::{
         flat,
-        handle::{self, decode, dispatch, head, task::{body::Body, h2}, tasks::h2::emit},
+        handle::{
+            self, decode, dispatch, head,
+            task::{body::Body, h2},
+            tasks::h2::emit,
+        },
     },
     macros::tokens::local,
     runtime::paths::Paths,
@@ -34,8 +38,12 @@ pub(in crate::app::serve::handle::task) fn build(
     let full = &context.exec.fiber;
     let [id, wire, mode, report, fields] = names.idents(["__ID", "__W", "__M", "__P", "__F"]);
     let turn = names.lifetime("__turn");
-    let [native, driver, requests, registry, index, limits] = names.locals([
-        "__native", "__driver", "__requests", "__registry", "__index", "__limits",
+    let [native, driver, requests, registry, index] = names.locals([
+        "__native",
+        "__driver",
+        "__requests",
+        "__registry",
+        "__index",
     ]);
     let mutable = context.exec.queued().next().is_some().then(|| quote!(mut));
     let (task_b, prod_b) = context.exec.task_bounds(
@@ -106,40 +114,39 @@ pub(in crate::app::serve::handle::task) fn build(
     let [capacity, stream, owner, cause] =
         names.locals(["__capacity", "__stream", "__owner", "__cause"]);
     let removed = names.lifetime("__removed");
-    let (idx_type, reg_type, new_idx, count, take, close) =
-        if active {
-            (
-                quote!(#core::o3::depot::map::direct::Table<#h2::stream::Key, #full<#brand, 'd, #id>>),
-                quote!(#h2::server::task::registry::Table),
-                quote!(#core::o3::depot::map::direct::Table::try_new(#capacity)),
-                quote!(#index.len()),
-                quote!(#registry.take_stream(#index, #stream)),
-                quote!(#registry.close(self.as_mut(), #index, #requests, #owner, #observe);),
-            )
-        } else {
-            (
-                quote!(()),
-                quote!(()),
-                quote!(::core::result::Result::Ok(())),
-                quote!(0),
-                quote!(::core::option::Option::None),
-                proc_macro2::TokenStream::new(),
-            )
-        };
+    let (idx_type, reg_type, new_idx, count, take, close) = if active {
+        (
+            quote!(#core::o3::depot::map::direct::Table<#h2::stream::Key, #full<#brand, 'd, #id>>),
+            quote!(#h2::server::task::registry::Table),
+            quote!(#core::o3::depot::map::direct::Table::try_new(#capacity)),
+            quote!(#index.len()),
+            quote!(#registry.take_stream(#index, #stream)),
+            quote!(#registry.close(self.as_mut(), #index, #requests, #owner, #observe);),
+        )
+    } else {
+        (
+            quote!(()),
+            quote!(()),
+            quote!(::core::result::Result::Ok(())),
+            quote!(0),
+            quote!(::core::option::Option::None),
+            proc_macro2::TokenStream::new(),
+        )
+    };
     let quotas = super::quotas(context.plan.quotas.len(), &this);
     let (drive, cancel) = if active {
         (
             quote! {
                 let #this = self.project();
                 <#queue_t as #h2::server::task::raw::Queued<'d, #id, Self>>::drive(
-                    #native, #this.#f_tasks, #quotas, #requests, #registry, #index,
-                    #driver, #carrier, #limits,
+                    &mut #h2::server::task::raw::Batch { book: #requests, native: #carrier, turn: #native, table: #registry, index: #index, sent: false },
+                    #this.#f_tasks, #quotas, #driver,
                 )
             },
             quote! {
                 let #this = self.project();
                 unsafe {
-                    #task.cancel(#this.#f_tasks.scope(), #quotas, #call, #observe)
+                    #task.cancel(#this.#f_tasks.reborrow(), #quotas, #call, #observe)
                 }
             },
         )
@@ -151,7 +158,9 @@ pub(in crate::app::serve::handle::task) fn build(
     };
     let plan = &parser.names.head_plan;
     let egress = decode::egress(
-        paths, context.plan.spec, &context.plan.entries,
+        paths,
+        context.plan.spec,
+        &context.plan.entries,
         &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
     );
     let target = quote!(#h2::server::Target<'d, #id>);
@@ -168,7 +177,10 @@ pub(in crate::app::serve::handle::task) fn build(
             quote!(#fiber::dope::core::executor::task::storage::fixed::schedule::queue::RetireCause),
         )
     } else {
-        (quote!(::core::convert::Infallible), quote!(::core::convert::Infallible))
+        (
+            quote!(::core::convert::Infallible),
+            quote!(::core::convert::Infallible),
+        )
     };
     let [register, retire] = [quote!(register), quote!(try_retire)].map(|method| {
         if active {
@@ -184,7 +196,7 @@ pub(in crate::app::serve::handle::task) fn build(
                 #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Ready
                 | #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Pending => true,
             }),
-            quote!(self.project().#f_tasks.as_mut().scope().as_mut().try_wake(#scope)),
+            quote!(self.project().#f_tasks.as_mut().reborrow().as_mut().try_wake(#scope)),
         )
     } else {
         (
@@ -271,13 +283,12 @@ pub(in crate::app::serve::handle::task) fn build(
                     #mode, #report,
                 >,
                 #carrier: &mut #h2::conn::machine::Connection<
-                    'd, #h2::ServerRole, #fields,
+                    'd, #http::field::metadata::block::Plan, #fields,
                     #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                 >,
                 #requests: &mut #h2::server::task::raw::Requests<Self::Incoming, 9>,
                 #registry: &mut Self::Registry,
                 #index: &mut Self::Index,
-                #limits: &#h2::server::Config,
                 #driver: &mut #fiber::dope::core::driver::Local<'d>,
             ) -> (#core::manifold::server::drain::Progress, bool)
             where

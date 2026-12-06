@@ -1,5 +1,6 @@
 use core::ptr::{self, NonNull};
 
+use crate::block::{Initial, Plan};
 use o3::{
     buffer::{resident, storage},
     mem,
@@ -8,7 +9,6 @@ use sark_core::life::session;
 use sark_http::field::metadata::section::{rules, state::Selected};
 
 use crate::{
-    ServerRole,
     conn::{event, machine, registry::record::Notice},
     stream,
 };
@@ -17,7 +17,7 @@ use crate::{
 #[must_use]
 pub struct Incoming<'a, 'd, R, F, C, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -29,7 +29,7 @@ where
 
 impl<'d, 'a, R, F, C, A, E> Incoming<'a, 'd, R, F, C, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -93,7 +93,7 @@ where
 
     /// # Safety
     /// Consume every owned field once and end its loans before this call and app cleanup before reentry.
-    /// ServerRole key/RESET must name the decoded terminal notice; other roles pass None/false.
+    /// Plan key/RESET must name the decoded terminal notice; other roles pass None/false.
     pub unsafe fn finish<const RESET: bool>(
         self,
         key: Option<stream::Key>,
@@ -118,7 +118,7 @@ const _: () = assert!(
         Incoming<
             'static,
             'static,
-            ServerRole,
+            Plan,
             rules::RetainRaw,
             storage::Shared,
             rules::RejectPush,

@@ -7,7 +7,7 @@ use o3::{
 };
 use sark_core::request::Values;
 use sark_http::{
-    field::head::MAX_HEADER_LINE_BYTES,
+    field::head::{Flags, MAX_HEADER_LINE_BYTES},
     h1::{
         field::{self, syntax},
         head::{self, line, request::Fields},
@@ -47,24 +47,23 @@ impl From<Connection> for End {
 
 const _: () = assert!(size_of::<Connection>() == size_of::<bool>());
 
-pub struct Header<S, T, H, A, P, F> {
+pub struct Header<S, T, H, A, P> {
     pub source: S,
     pub token: T,
     pub raw: H,
     pub admission: A,
     pub canonical: Fields,
-    pub flags: F,
+    pub flags: Flags,
     pub cursor: field::Cursor,
     pub params: P,
 }
 
-impl<S, T, H, A, P, F> Header<S, T, H, A, P, F>
+impl<S, T, H, A, P> Header<S, T, H, A, P>
 where
     S: From<line::Request<recv::Buffer>>,
     T: Default,
     H: Default,
     A: head::Admission,
-    F: Default,
 {
     pub fn try_start<'slot>(
         place: slot::raw::Vacant<'slot, Self>,
@@ -82,7 +81,7 @@ where
             raw: H::default(),
             admission: A::default(),
             canonical: Fields::default(),
-            flags: F::default(),
+            flags: Flags::default(),
             cursor,
             params,
         }))
@@ -153,7 +152,7 @@ impl Cold {
         if request.end() > head::MAX_BYTES {
             return Err(head::Error::Length { len: request.end() });
         }
-        let parts = *request.metadata();
+        let parts = **request;
         let method = Method::from_bytes(request.method());
         let cursor = field::Cursor::after(request, 128).map_err(head::Error::Syntax)?;
         Ok(Self {

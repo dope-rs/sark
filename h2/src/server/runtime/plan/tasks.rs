@@ -2,20 +2,27 @@ use dope::core::driver::{
     self,
     route::{Identity, KeyTag},
 };
-use dope::manifold::app::{creation, env};
+use dope::manifold::app::creation;
 use dope::manifold::network::listener::handler::{self, failures};
 use dope::manifold::network::{
     conn::{egress::exec, pool::change},
     listener,
     wire::Spec,
 };
-use dope::manifold::timing;
-use dope::net::{link::egress::data, tcp};
+use dope::net::link::egress::data;
 use dope::runtime::random::HashState;
 use sark_core::life::{mode, session};
 use std::mem;
 
 use crate::server::{self, runtime::Plan};
+
+type Preparation<'w, 'd, ID, W, B, E, K, X, M, P> = Result<
+    (
+        Tasks<server::Plan, M, P>,
+        listener::Prepared<'w, 'd, ID, super::Network<W>, B, E, K, X>,
+    ),
+    creation::Error,
+>;
 
 #[must_use]
 pub struct Tasks<C, M = mode::Disabled, P = failures::Close> {
@@ -71,22 +78,7 @@ impl<ID: Identity, M, P> Tasks<Plan<ID>, M, P> {
         wire: B,
         hash: HashState<'d>,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        (
-            Tasks<server::Plan, M, P>,
-            listener::Prepared<
-                'w,
-                'd,
-                ID,
-                env::Bundle<tcp::Tcp, W, timing::Throughput>,
-                B,
-                E,
-                K,
-                X,
-            >,
-        ),
-        creation::Error,
-    >
+    ) -> Preparation<'w, 'd, ID, W, B, E, K, X, M, P>
     where
         ID: 'd,
         W: Spec + 'd,

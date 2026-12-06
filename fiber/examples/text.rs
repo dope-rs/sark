@@ -37,46 +37,95 @@ pub(super) fn key(bytes: Bytes<'_>) -> Result<Value<Bytes<'_>>, Text<&[u8], &[u8
     }
 }
 
-pub(super) fn id<'d>(bytes: &[u8]) -> Result<i64, Error<'d>> {
-    str::from_utf8(bytes)
-        .map_err(Error::Text)?
-        .parse()
-        .map_err(Error::Integer)
-}
+pub(super) struct Error(Code, &'static [u8]);
 
-pub(super) enum Error<'d> {
-    Text(Utf8Error),
-    Integer(ParseIntError),
-    Decode(cartel_pg::Error),
-    Database(Pg<'d>),
-    Rollback { operation: Pg<'d>, rollback: Pg<'d> },
-    Reserve,
-}
+impl Error {
+    const RESERVE: Self = Self(Code::INTERNAL_SERVER_ERROR, b"cannot allocate response\n");
 
-impl<'d> From<Pg<'d>> for Error<'d> {
-    fn from(error: Pg<'d>) -> Self {
-        Self::Database(error)
+    pub(super) fn rollback(op: &Pg<'_>, rollback: &Pg<'_>) -> Self {
+        let details = format_args!(
+            "transaction: {:?}, rollback: {:?}",
+            op.kind(),
+            rollback.kind()
+        );
+        Self(
+            Code::BAD_GATEWAY,
+            match Output::try_write(details) {
+                Ok(()) => b"PostgreSQL operation and rollback failed\n",
+                Err(_) => b"PostgreSQL operation, rollback and diagnostic output failed\n",
+            },
+        )
     }
 }
 
-impl From<cartel_pg::Error> for Error<'_> {
+impl From<Utf8Error> for Error {
+    fn from(error: Utf8Error) -> Self {
+        Self(
+            Code::BAD_REQUEST,
+            match error.error_len() {
+                None => b"incomplete UTF-8\n",
+                Some(_) => b"invalid UTF-8\n",
+            },
+        )
+    }
+}
+
+impl From<ParseIntError> for Error {
+    fn from(error: ParseIntError) -> Self {
+        Self(
+            Code::BAD_REQUEST,
+            match error.kind() {
+                IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
+                    b"id exceeds bigint range\n"
+                }
+                _ => b"expected a signed integer id\n",
+            },
+        )
+    }
+}
+
+impl From<Pg<'_>> for Error {
+    fn from(error: Pg<'_>) -> Self {
+        match error.as_driver() {
+            Some(cartel_pg::Error::NotFound) => Self(Code::NOT_FOUND, b"user not found\n"),
+            _ => Self(Code::BAD_GATEWAY, b"PostgreSQL request failed\n"),
+        }
+    }
+}
+
+impl From<cartel_pg::Error> for Error {
     fn from(error: cartel_pg::Error) -> Self {
-        Self::Decode(error)
+        Self(
+            Code::BAD_GATEWAY,
+            match error {
+                cartel_pg::Error::Protocol(Reason::TextUtf8 { .. }) => {
+                    b"invalid PostgreSQL row UTF-8\n"
+                }
+                _ => b"invalid PostgreSQL row\n",
+            },
+        )
     }
 }
 
-pub(super) fn one<'d>(prefix: &str, row: UserView<'_>) -> Result<String, Error<'d>> {
+pub(super) fn id(bytes: &[u8]) -> Result<i64, Error> {
+    Ok(str::from_utf8(bytes)?.parse()?)
+}
+
+pub(super) fn one(prefix: &str, row: UserView<'_>) -> Result<String, Error> {
     let mut text = String::new();
-    let bytes = prefix.len().saturating_add(row.name.len()).saturating_add(23);
+    let bytes = prefix
+        .len()
+        .saturating_add(row.name.len())
+        .saturating_add(23);
     if text.try_reserve_exact(bytes).is_err() {
-        return Err(Error::Reserve);
+        return Err(Error::RESERVE);
     }
     text.push_str(prefix);
     line(&mut text, row);
     Ok(text)
 }
 
-pub(super) fn list<'d>(rows: &Collection<'_, 'd, User>) -> Result<String, Error<'d>> {
+pub(super) fn list(rows: &Collection<'_, '_, User>) -> Result<String, Error> {
     let mut text = String::new();
     let usage = rows.usage();
     let max = usage
@@ -87,7 +136,7 @@ pub(super) fn list<'d>(rows: &Collection<'_, 'd, User>) -> Result<String, Error<
         for row in rows.iter() {
             row?;
         }
-        return Err(Error::Reserve);
+        return Err(Error::RESERVE);
     }
     for row in rows.iter() {
         line(&mut text, row?);
@@ -106,64 +155,14 @@ fn line(text: &mut String, row: UserView<'_>) {
 
 pub(super) fn reply<K>(
     key: Value<K>,
-    result: Result<String, Error<'_>>,
-) -> Result<Text<K, String>, Text<K, &[u8]>> {
-    let error = match result {
-        Ok(body) => {
-            return Ok(Text {
-                status: Code::OK,
-                key,
-                body,
-            });
-        }
-        Err(error) => error,
-    };
-    let (status, message): (_, &[u8]) = match &error {
-        Error::Text(error) if error.error_len().is_none() => {
-            (Code::BAD_REQUEST, b"incomplete UTF-8\n")
-        }
-        Error::Text(_) => (Code::BAD_REQUEST, b"invalid UTF-8\n"),
-        Error::Integer(error) => match error.kind() {
-            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
-                (Code::BAD_REQUEST, b"id exceeds bigint range\n")
-            }
-            _ => (Code::BAD_REQUEST, b"expected a signed integer id\n"),
-        },
-        Error::Database(error) => match error.as_driver() {
-            Some(cartel_pg::Error::NotFound) => (Code::NOT_FOUND, b"user not found\n"),
-            _ => (Code::BAD_GATEWAY, b"PostgreSQL request failed\n"),
-        },
-        Error::Decode(error) => match error {
-            cartel_pg::Error::Protocol(Reason::TextUtf8 { .. }) => {
-                (Code::BAD_GATEWAY, b"invalid PostgreSQL row UTF-8\n")
-            }
-            _ => (Code::BAD_GATEWAY, b"invalid PostgreSQL row\n"),
-        },
-        Error::Rollback {
-            operation: op,
-            rollback,
-        } => {
-            let details = format_args!(
-                "transaction: {:?}, rollback: {:?}",
-                op.kind(),
-                rollback.kind()
-            );
-            match Output::try_write(details) {
-                Ok(()) => (
-                    Code::BAD_GATEWAY,
-                    b"PostgreSQL operation and rollback failed\n",
-                ),
-                Err(_) => (
-                    Code::BAD_GATEWAY,
-                    b"PostgreSQL operation, rollback and diagnostic output failed\n",
-                ),
-            }
-        }
-        Error::Reserve => (Code::INTERNAL_SERVER_ERROR, b"cannot allocate response\n"),
-    };
-    Err(Text {
-        status,
-        key,
-        body: message,
-    })
+    result: Result<String, Error>,
+) -> Result<Text<K, String>, Text<K, &'static [u8]>> {
+    match result {
+        Ok(body) => Ok(Text {
+            status: Code::OK,
+            key,
+            body,
+        }),
+        Err(Error(status, body)) => Err(Text { status, key, body }),
+    }
 }

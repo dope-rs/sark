@@ -3,15 +3,15 @@ pub mod common;
 
 use common::protocol::conn::Controls;
 use sark_h2::{
-    ClientRole,
     conn::{Error, config::Push, event::Event, machine::Connection},
     frame::{Ack, numbers::SettingId},
 };
+use sark_http::field::metadata::block::Response;
 
 #[test]
 fn accepts_only_zero() {
     for value in [0, 1, 2] {
-        let mut conn = Connection::<ClientRole>::try_new().expect("client fixture");
+        let mut conn = Connection::<Response>::try_new().expect("client fixture");
         assert!(matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::PrefaceComplete)
@@ -43,7 +43,7 @@ fn accepts_only_zero() {
                 }) if actual == value
             ));
             assert!(conn.output().0.is_empty());
-            assert!(conn.next().is_none());
+            assert!(conn.next_event().is_none());
         }
     }
 }

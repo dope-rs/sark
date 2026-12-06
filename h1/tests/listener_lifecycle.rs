@@ -84,9 +84,9 @@ fn finishes_outputs() {
             |(), storage: Loan<'_, '_, '_, Value<(&[u8], &Facts)>>, session| {
                 let &(reason, facts) = storage.pinned().get_ref();
                 let install = Install::<KeyTag<0>, Env, _>::new(config, Identity);
-                let hash = HashState::new(&session.driver(), Domain::for_listener(0));
+                let hash = HashState::new(session.driver(), Domain::for_listener(0));
                 let prepared = install
-                    .prepare(hash, &mut session.driver())
+                    .prepare(hash, session.driver())
                     .expect("listener preparation");
                 let watch = Watch::new();
                 let native = prepared
@@ -97,7 +97,7 @@ fn finishes_outputs() {
                             close_early: early,
                         },
                         &watch,
-                        &mut session.driver(),
+                        session.driver(),
                     )
                     .expect("listener build");
                 let result = Session::run_for(session, native, GUARD, |app| {
@@ -158,10 +158,7 @@ fn finishes_outputs() {
         assert_eq!(facts.output.get().is_some(), !bound);
         assert_eq!([closed, retired], [peers; 2]);
         assert_eq!([reject, measured, failed], [usize::from(bound) * peers; 3]);
-        assert!(
-            reports.events().expect("valid reclamation").is_empty(),
-            "{reports:?}"
-        );
+        reports.assert_empty();
     }
 }
 
@@ -203,9 +200,9 @@ fn switch_moves_tail_once() {
         |(), storage: Loan<'_, '_, '_, Value<&handoffs::Facts>>, session| {
             let facts = *storage.pinned().get_ref();
             let install = Install::<KeyTag<0>, Env, _>::new(config, Identity);
-            let hash = HashState::new(&session.driver(), Domain::for_listener(0));
+            let hash = HashState::new(session.driver(), Domain::for_listener(0));
             let prepared = install
-                .prepare(hash, &mut session.driver())
+                .prepare(hash, session.driver())
                 .expect("listener preparation");
             let watch = Watch::new();
             let native = prepared
@@ -217,7 +214,7 @@ fn switch_moves_tail_once() {
                         facts,
                     },
                     &watch,
-                    &mut session.driver(),
+                    session.driver(),
                 )
                 .expect("listener build");
             let result = Session::run_for(session, native, GUARD, |app| {
@@ -280,9 +277,6 @@ fn switch_moves_tail_once() {
     .as_ref()
     .map_err(|error| error.cause())
     .expect("driver retirement");
-    assert!(
-        reports.events().expect("valid reclamation").is_empty(),
-        "unexpected reclaimed server operations: {reports:?}"
-    );
+    reports.assert_empty();
     assert_eq!((sent.hits(), moved.hits(), closed.hits()), (1, 1, 1));
 }

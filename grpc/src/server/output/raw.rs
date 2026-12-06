@@ -145,7 +145,7 @@ pub(in crate::server) unsafe fn egress<
     let mut released = false;
     let (rows, _) = {
         let mut round = rows.round::<false>();
-        'round: while let Some((mut entry, advance)) = round.next() {
+        'round: while let Some((mut entry, advance)) = round.next_entry() {
             let class = advance.class();
             let key = entry.key();
             let ready = unsafe {
@@ -198,7 +198,6 @@ pub(in crate::server) unsafe fn egress<
                                 };
                             match result {
                                 Ok(ControlFlow::Break(block)) => {
-                                    drop(writer);
                                     advance.blocked(entry, block, class);
                                     continue 'round;
                                 }
@@ -212,7 +211,6 @@ pub(in crate::server) unsafe fn egress<
                                 }
                                 break 'terminal;
                             }
-                            drop(writer);
                             match unsafe { entry.get_mut().output() } {
                                 call::raw::State::Unary { phase, .. } => {
                                     *phase = Phase::Body;
@@ -261,7 +259,6 @@ pub(in crate::server) unsafe fn egress<
                             ) {
                                 Ok(ControlFlow::Continue(amount)) => amount,
                                 Ok(ControlFlow::Break(block)) => {
-                                    drop(writer);
                                     advance.blocked(entry, block, class);
                                     continue 'round;
                                 }
@@ -274,7 +271,6 @@ pub(in crate::server) unsafe fn egress<
                             } else {
                                 Phase::Partial(())
                             };
-                            drop(writer);
                             if !complete {
                                 advance.progress(entry, schedule::WorkClass::Data, class);
                                 continue 'round;

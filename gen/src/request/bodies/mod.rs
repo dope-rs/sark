@@ -5,7 +5,7 @@ pub(super) mod task;
 pub(super) enum Source {
     Discarded,
     Raw { ident: syn::Ident, segmented: bool },
-    Json(syn::Type),
+    Json(proc_macro2::TokenStream),
     AsciiU64(syn::Ident),
 }
 
@@ -24,7 +24,7 @@ impl Plan {
         };
         let name = quote::format_ident!("__{}Json", request);
         let decl = quote::quote!(type #name = #ty;);
-        *ty = syn::parse_quote!(#name);
+        *ty = quote::quote!(#name);
         Some((name, decl))
     }
 
@@ -36,7 +36,9 @@ impl Plan {
         param: &syn::Ident,
     ) -> Option<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
         match &self.source {
-            Source::Raw { segmented: split, .. } => {
+            Source::Raw {
+                segmented: split, ..
+            } => {
                 let http = &paths.http;
                 let owned = if *split {
                     quote::quote!(::core::option::Option<#http::o3::buffer::segments::raw::Data<'d>>)
@@ -69,7 +71,9 @@ impl Plan {
                     ));
                     return Err(error);
                 }
-                json = Some(attr.parse_args::<syn::Type>()?);
+                json = Some(quote::ToTokens::into_token_stream(
+                    attr.parse_args::<syn::Type>()?,
+                ));
             }
         }
         Ok(Self {
@@ -95,7 +99,10 @@ impl Plan {
                     ));
                 }
                 *ty = syn::parse_quote!(#param);
-                Source::Raw { ident, segmented: split }
+                Source::Raw {
+                    ident,
+                    segmented: split,
+                }
             }
             Source::Raw { ident: first, .. } => {
                 let mut error = syn::Error::new_spanned(ty, "duplicate #[raw_body]");
@@ -218,9 +225,7 @@ impl Plan {
         paths: &Paths,
         path_err: &proc_macro2::TokenStream,
         input: &syn::Ident,
-        body: &syn::Ident,
-        value: &syn::Ident,
-        ranges: &syn::Ident,
+        [body, value, ranges]: [&syn::Ident; 3],
         loan: &syn::Lifetime,
         fields: &mut Vec<proc_macro2::TokenStream>,
     ) -> (

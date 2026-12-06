@@ -21,40 +21,38 @@ use quote::{format_ident, quote};
 pub(super) fn response_storage<'spec>(
     context: &handle::Context<'_, '_, '_>,
     item: &serve::RouteSpec<'spec, serve::Mode<'spec>>,
-    h2: &Path,
     key: &syn::Ident,
-    registry: &syn::Ident,
-    index: &syn::Ident,
     app: &syn::Ident,
     storage: &syn::Ident,
 ) -> TokenStream {
+    let h2 = &context.paths.h2;
     let spec = context.plan.spec;
     let names = &spec.state_generics;
-    let turn = names.local("__turn");
+    let [router, turn] = names.locals(["__http_router", "__turn"]);
     let this = names.local("__response_source");
     let [f_state, f_tasks, f_quotas] = ["state", "tasks", "quotas"].map(local);
     if let serve::Mode::Stream { task } = &item.mode {
         let task = serve::Task::new(item, task);
         if item.entry.method == Method::Head {
             return quote! {
-                let #app = *self.as_ref().project_ref().#f_state;
+                let #app = *#router.core.as_ref().project_ref().#f_state;
                 let #storage = ();
             };
         }
         let case = flat::case(&flat::name(spec, true), &task.phase("Body"));
         let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
         quote! {
-            let mut #this = self.as_mut().project();
+            let mut #this = #router.core.as_mut().project();
             let #app = *#this.#f_state;
             let #storage = #h2::server::task::raw::Streams {
-                scope: #this.#f_tasks.as_mut().scope(), table: #registry, index: #index,
+                scope: #this.#f_tasks.as_mut().reborrow(), table: #router.registry, index: #router.index,
                 quota: #quota,
                 connection: #turn.owner, key: #key, parent: #turn.wake.into(), tag: #case::Value,
             };
         }
     } else {
         quote! {
-            let #app = *self.as_ref().project_ref().#f_state;
+            let #app = *#router.core.as_ref().project_ref().#f_state;
             let #storage = ();
         }
     }
@@ -69,28 +67,25 @@ pub(super) fn task_begin(
 ) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
-    let [turn, permit] = names.locals(["__turn", "__permit"]);
+    let [router, turn, permit, opening, start] = names.locals([
+        "__http_router",
+        "__turn",
+        "__permit",
+        "__opening",
+        "__start",
+    ]);
+    let core = &paths.core;
     let state = spec.state.ty();
     let phase = format_ident!("{}H2IncomingPhase", spec.name);
-    let [head, length, boundary, book, conn, key, code, this] = names.locals([
+    let [head, length, boundary, key, code, this] = names.locals([
         "__head",
         "__content_length",
         "__boundary",
-        "__book",
-        "__connection",
         "__key",
         "__head_status",
         "this",
     ]);
-    let [tasks, index, limits, requests, account, app_v, storage] = names.locals([
-        "__registry",
-        "__index",
-        "__limits",
-        "__requests",
-        "__account",
-        "__app",
-        "__storage",
-    ]);
+    let [app_v, storage] = names.locals(["__app", "__storage"]);
     let f_state = local("state");
     let identity = names.ident("__ID");
     let total = context.plan.quotas.len();
@@ -104,29 +99,45 @@ pub(super) fn task_begin(
         let g_open = format_ident!("{}GuardedOpen", item.prepared);
         let g_finish = format_ident!("{}GuardedClosed", item.prepared);
         let guarded = quote!([#phase::#g_open, #phase::#g_finish]);
-        let (call, guard_t, guard_a, guard_k) = match &guard {
-            Some(guard) => (quote!(guarded), quote!(#guard,), quote!(&#method,), quote!(#guarded,)),
-            None => (quote!(start), TokenStream::new(), TokenStream::new(), TokenStream::new()),
+        let tags = |open: &syn::Ident, done: &syn::Ident| {
+            let admitted = quote!([#phase::#open, #phase::#done]);
+            if guard.is_some() {
+                quote!(&const { #h2::server::task::raw::Guarded {
+                    method: &#method, waiting: #guarded, admitted: #admitted,
+                } })
+            } else {
+                admitted
+            }
         };
         let execute = match &item.mode {
             serve::Mode::Sync | serve::Mode::Stream { .. } => {
                 let open = format_ident!("{}Open", item.prepared);
                 let ready = format_ident!("{}Ready", item.prepared);
-                let src_slot =
-                    response_storage(context, item, h2, &key, &tasks, &index, &app_v, &storage);
+                let src_slot = response_storage(context, item, &key, &app_v, &storage);
                 let direct = names.local("__direct");
+                let codec = quote!(<#schema as #core::route::Schema>::Body);
+                let tags = tags(&open, &ready);
+                let dispatch = if let Some(guard) = &guard {
+                    quote!(#opening.guarded_buffered::<#schema, _, #route, #guard, #state, #phase, _>(
+                        #head, #start, #tags, #direct, #app_v, #storage,
+                    ))
+                } else {
+                    quote!(<Self as #h2::server::task::raw::Select<'d, #identity, 9>>::start::<
+                        #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>,
+                        #schema, _, #route, #state, _, _, _, _,
+                    >(#opening, #head, #start, #tags, #direct, #app_v, #storage))
+                };
                 quote! {
-                    let #direct = #turn.can_dispatch(self.as_ref(), #book, #index, #boundary)
+                    let #direct = #opening.turn.can_dispatch(#router, #opening.book, #opening.boundary())
                         .then_some(#permit);
+                    let #start = match #opening.body::<#codec,true>(#length, <#route>::MAX_BODY) {
+                        Ok(start) => start,
+                        Err(code) => return Ok(::core::ops::ControlFlow::Break(code)),
+                    };
+                    let #key = #opening.key();
+                    let #turn = &*#opening.turn;
                     #src_slot
-                    let (#requests, #account) = unsafe { #book.parts_mut() };
-                    unsafe { <Self as #h2::server::task::raw::Select<'d, #identity, 9>>::#call::<#phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, #schema, _, #route, #guard_t #state, _, _, _, _>(
-                        #requests, #account, #key, #head, #guard_a #length,
-                        <#route>::MAX_BODY, #boundary,
-                        [#phase::#open,#phase::#ready], #guard_k
-                        #direct, #limits, #conn, #turn.owner, #app_v, #storage,
-                        #turn.mode, #turn.report,
-                    ) }
+                    unsafe { #dispatch }
                 }
             }
             serve::Mode::Fiber {
@@ -136,24 +147,29 @@ pub(super) fn task_begin(
                 let task = serve::Task::new(item, task);
                 let case = flat::case(&flat::name(spec, true), &task.phase("Future"));
                 let quota = task.quota_args();
-                let maker = syn::Index::from(producer.slot);
-                let [f_ids, f_tasks, f_makers, f_timer] =
-                    ["ids", "tasks", "task_producers", "timer"].map(local);
+                let handler = super::super::handler(paths, &this, producer.slot);
+                let [f_ids, f_tasks] = ["ids", "tasks"].map(local);
                 let open = format_ident!("{}Open", item.prepared);
                 let finished = format_ident!("{}Build", item.prepared);
-                let status = format_ident!("Status");
+                let codec = quote!(<<#schema as #core::route::Own<'d, ::core::convert::Infallible, ::core::convert::Infallible>>::Codec as #core::body::flow::raw::Codec<'d>>::Buffer);
+                let tags = tags(&open, &finished);
+                let (call, guard_t) = match &guard {
+                    Some(guard) => (quote!(guarded), quote!(#guard,)),
+                    None => (quote!(start), TokenStream::new()),
+                };
                 quote! {
-                    let #this = self.as_mut().project();
-                    let #storage = #h2::server::task::raw::Streams {
-                        scope: #this.#f_tasks.scope(), table: #tasks, index: #index,
-                        quota: #quotas, connection: #turn.owner, key: #key,
-                        parent: #turn.wake.into(), tag: #case::Value,
+                    let #start = match #opening.body::<#codec,true>(#length, <#route>::MAX_BODY) {
+                        Ok(start) => start,
+                        Err(code) => return Ok(::core::ops::ControlFlow::Break(code)),
                     };
-                    unsafe { #turn.#call::<Self::Incoming, #schema, _, #guard_t #phase, _, #case, _, #state, _, _, #total, #quota>(
-                        #book, #head, #guard_a #length,
-                        <#route>::MAX_BODY, #boundary, #this.#f_ids,
-                        [#phase::#open, #phase::#finished, #phase::#status], #guard_k
-                        #conn, #storage, &#this.#f_makers.#maker, #this.#f_state, #this.#f_timer, #limits,
+                    let #this = #router.core.as_mut().project();
+                    let #storage = #h2::server::task::raw::Streams {
+                        scope: #this.#f_tasks.reborrow(), table: #router.registry, index: #router.index,
+                        quota: #quotas, connection: #opening.turn.owner, key: #opening.key(),
+                        parent: #opening.turn.wake.into(), tag: #case::Value,
+                    };
+                    unsafe { #opening.#call::<#schema, _, #guard_t #phase, _, #case, _, #state, _, #total, #quota>(
+                        #head, #start, #this.#f_ids, #tags, #storage, #handler,
                     ) }
                 }
             }
@@ -162,19 +178,16 @@ pub(super) fn task_begin(
                 let finished = format_ident!("{}Closed", item.prepared);
                 match guard {
                     Some(guard) => quote! {
-                        let #this = *self.as_ref().project_ref().#f_state;
-                        let (#requests, #account) = unsafe { #book.parts_mut() };
-                        unsafe { #h2::server::response::opening::raw::Duplex::<'d, #phase, _, #h2::conn::event::Buf<'d>>::guarded::<Self::Incoming, #guard, #state, _, _, _, _>(
-                            #requests, #account, #key, #head, &#method, #length, #boundary,
-                            [#phase::#open, #phase::#finished], #guarded, #this, #conn,
-                            #turn.owner, #limits, #turn.mode, #turn.report,
+                        let #this = *#router.core.as_ref().project_ref().#f_state;
+                        unsafe { #opening.guarded_duplex::<#schema,#guard,#state,#phase>(
+                            #head, &#method, #length,
+                            [#phase::#open, #phase::#finished], #guarded, #this,
                         ) }
                     },
                     None => quote! {
-                        let (#requests, _) = unsafe { #book.parts_mut() };
-                        unsafe { #h2::server::response::opening::raw::Duplex::<'d,#phase,_,#h2::conn::event::Buf<'d>>::start::<Self::Incoming,_,_,_>(
-                            #requests, #key, #head, #length, #boundary,
-                            [#phase::#open, #phase::#finished], #conn, #turn.owner, #limits, #turn.mode,
+                        unsafe { #opening.duplex(
+                            #head, #length,
+                            [#phase::#open, #phase::#finished],
                         ) }
                     },
                 }
@@ -183,9 +196,10 @@ pub(super) fn task_begin(
         leaves.push(execute);
     }
     let reject = quote! {
-        #book.reject_head::<#identity,Self,_,_,_>(
-            self,#conn,#tasks,#index,#turn.owner,#key,#boundary,
-            #code,#phase::Status,#limits,#turn.mode,
+        let #key = #opening.key();
+        let #boundary = #opening.boundary();
+        #opening.book.reject_head::<#identity,Self,_,_>(
+            #router,#opening.native,#key,#boundary,#code,#opening.turn,
         );
         ::core::result::Result::Ok(::core::ops::ControlFlow::Continue(()))
     };
@@ -204,7 +218,7 @@ pub(super) fn task_poll(
 ) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
-    let turn = names.local("__turn");
+    let [router, turn] = names.locals(["__http_router", "__turn"]);
     let core = &paths.core;
     let h2 = &paths.h2;
     let identity = names.ident("__ID");
@@ -214,9 +228,8 @@ pub(super) fn task_poll(
     let (def, _) = task_input(paths, context)?;
     let [input, build, ledger, this] = names.locals(["__input", "__build", "__ledger", "this"]);
     let [row, value] = names.locals(["__selected_row", "__selected_value"]);
-    let [conn, registry, index] = names.locals(["__connection", "__registry", "__index"]);
-    let [f_tasks, f_makers, f_state, f_timer] =
-        ["tasks", "task_producers", "state", "timer"].map(local);
+    let conn = names.local("__connection");
+    let f_tasks = local("tasks");
     let quotas = super::quotas(context.plan.quotas.len(), &this);
     let mut arms = TokenStream::new();
     for item in &context.plan.entries {
@@ -230,7 +243,7 @@ pub(super) fn task_poll(
         let task = serve::Task::new(item, task);
         let case = flat::case(&flat::name(spec, true), &task.phase("Future"));
         let quota = task.quota_args();
-        let maker = syn::Index::from(producer.slot);
+        let handler = super::super::handler(paths, &this, producer.slot);
         let schema = item
             .entry
             .schema(paths, spec.state.ty(), &names.lifetime("env"));
@@ -244,27 +257,27 @@ pub(super) fn task_poll(
         arms.extend(quote!{
             #build_t::#open=>{
                 #open_i
-                let #this=self.as_mut().project();
+                let #this=#router.core.as_mut().project();
                 let #storage = #h2::server::task::raw::Streams {
-                        scope: #this.#f_tasks.scope(), table: #registry, index: #index,
+                        scope: #this.#f_tasks.reborrow(), table: #router.registry, index: #router.index,
                         quota: #quotas, connection: #turn.owner, key: #row.key(),
                         parent: #turn.wake.into(), tag: #case::Value,
                     };
                 unsafe{<Self as #h2::server::task::raw::Worker<'d,#identity>>::open::<_,#schema,#codec,#phase,_,_,_,#case,true>(
-                    #row,#value,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,#storage,#turn.mode)};
+                    #row,#value,#ledger,#conn,#storage,#turn.mode)};
                 #core::manifold::schedule::ControlTurn::idle()
             }
             #build_t::#finished=>{
                 #done_i
-                let #this=self.as_mut().project();
+                let #this=#router.core.as_mut().project();
                 let #storage = #h2::server::task::raw::Streams {
-                        scope: #this.#f_tasks.scope(), table: #registry, index: #index,
+                        scope: #this.#f_tasks.reborrow(), table: #router.registry, index: #router.index,
                         quota: #quotas, connection: #turn.owner, key: #row.key(),
                         parent: #turn.wake.into(), tag: #case::Value,
                     };
                 unsafe{#storage.finished::<Self::Incoming,#schema,#codec,#phase,_,_,_,_,_,_,#quota,true>(
-                    #row,#value,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,
-                    &#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#turn.mode)}
+                    #row,#value,#ledger,#conn,
+                    #handler,#turn.mode)}
             }
         });
     }
@@ -283,18 +296,20 @@ pub(super) fn task_guard(
 ) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
-    let turn = names.local("__turn");
+    let [router, current] = names.locals(["__http_router", "__current"]);
+    let turn = quote!(#current.turn);
     let core = &paths.core;
     let identity = names.ident("__ID");
     let storage = names.local("__storage");
     let state = spec.state.ty();
     let phase = format_ident!("{}H2IncomingPhase", spec.name);
     let guard_ty = format_ident!("{}H2IncomingGuarded", spec.name);
-    let [input, guarded, ledger, this] = names.locals(["__input", "__guarded", "__ledger", "this"]);
-    let [conn, registry, index, limits] =
-        names.locals(["__connection", "__registry", "__index", "__limits"]);
-    let [f_state, f_ids, f_tasks, f_makers, f_timer] =
-        ["state", "ids", "tasks", "task_producers", "timer"].map(local);
+    let [guarded, this] = names.locals(["__guarded", "this"]);
+    let input = quote!(#current.row);
+    let ledger = quote!(#current.ledger);
+    let conn = quote!(#current.native);
+    let loan = quote!(#h2::server::task::raw::Input { native: &mut *#conn, turn: &mut *#turn, ..#current });
+    let [f_state, f_ids, f_tasks] = ["state", "ids", "tasks"].map(local);
     let total = context.plan.quotas.len();
     let quotas = super::quotas(total, &this);
     let mut arms = TokenStream::new();
@@ -330,24 +345,22 @@ pub(super) fn task_guard(
                         let task = serve::Task::new(item, task);
                         let case = flat::case(&flat::name(spec, true), &task.phase("Future"));
                         let quota = task.quota_args();
-                        let maker = syn::Index::from(producer.slot);
+                        let handler = super::super::handler(paths, &this, producer.slot);
                         quote! {
-                                let #this=self.as_mut().project();
+                                let #this=#router.core.as_mut().project();
                                 let #storage = #h2::server::task::raw::Streams {
-                            scope: #this.#f_tasks.scope(), table: #registry, index: #index,
+                            scope: #this.#f_tasks.reborrow(), table: #router.registry, index: #router.index,
                             quota: #quotas, connection: #turn.owner, key: #input.key(),
                             parent: #turn.wake.into(), tag: #case::Value,
                         };
                                 unsafe{<Self as #h2::server::task::raw::Worker<'d,#identity>>::guard_end::<#schema,#owner_c,#guard,#phase,_,_,#case,_,#state,_,_,_,_,#total,#quota>(
-                                    #input,&#method,#this.#f_ids,#phase::#receive,#phase::Status,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,
-                                    #conn,#storage,&#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#limits,#turn)}
+                                    #loan,&#method,#this.#f_ids,#phase::#receive,#storage,#handler)}
                             }
                     } else {
                         quote! {
-                            let #this=self.as_ref().project_ref();
+                            let #this=#router.core.as_ref().project_ref();
                             (unsafe{<Self as #h2::server::task::raw::Worker<'d,#identity>>::guard_open::<#schema,#owner_c,#guard,#state,#phase,_,_,_,_>(
-                                #input,&#method,#this.#f_state,&#this.#f_ids,#phase::#receive,#phase::Status,#ledger,
-                                #conn,#limits,#turn)},#core::manifold::schedule::ControlTurn::idle())
+                                #loan,&#method,#this.#f_state,&#this.#f_ids,#phase::#receive)},#core::manifold::schedule::ControlTurn::idle())
                         }
                     }
                 }
@@ -356,20 +369,20 @@ pub(super) fn task_guard(
                         format_ident!("{}{}", item.prepared, if done { "Ready" } else { "Open" });
                     let call = if done {
                         quote! {unsafe{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::guard_end::<#schema, #codec, #guard, #state, #phase, _, _, _, _, _>(
-                        #input,&#method,#phase::#next,#this,#ledger,#conn,#turn.owner,#limits,#turn.mode,#turn.report)}}
+                        #input,&#method,#phase::#next,#this,#ledger,#conn,#turn)}}
                     } else {
-                        quote! {(unsafe{<#core::body::flow::raw::Receiver<'d, #codec, ::core::convert::Infallible, ::core::convert::Infallible> as #h2::server::response::guard::raw::Guarded>::guard_open::<Self::Incoming, #schema, #guard, #state, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, _, _, _, _, _, _, 9, true, false>(
-                        #input,&#method,#phase::#next,#this,#ledger,#conn,#turn.owner,#limits,#turn.mode,#turn.report)},
+                        quote! {(unsafe{<#core::body::flow::raw::Receiver<'d, #codec, ::core::convert::Infallible, ::core::convert::Infallible> as #h2::server::response::guard::raw::Guarded>::guard_open::<Self::Incoming, #schema, #guard, #state, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, _, _, _, _, _, _>(
+                        #input,&#method,#phase::#next,#this,#ledger,#conn,#turn)},
                         #core::manifold::schedule::ControlTurn::idle())}
                     };
-                    quote! {let #this=*self.as_ref().project_ref().#f_state;#call}
+                    quote! {let #this=*#router.core.as_ref().project_ref().#f_state;#call}
                 }
                 serve::Mode::Duplex { .. } => {
                     let next =
                         format_ident!("{}{}", item.prepared, if done { "Closed" } else { "Open" });
-                    quote! {let #this=*self.as_ref().project_ref().#f_state;
-                    (unsafe{<#h2::conn::event::Buf<'d> as #h2::server::response::guard::raw::Guarded>::check_duplex::<Self::Incoming, #schema, #guard, #state, #phase, _, _, _, _, _>(
-                        #input,&#method,#this,#phase::#next,#ledger,#conn,#turn.owner,#limits,#turn.mode,#turn.report)},
+                    quote! {let #this=*#router.core.as_ref().project_ref().#f_state;
+                    (unsafe{<#h2::conn::event::raw::Buf<'d> as #h2::server::response::guard::raw::Guarded>::check_duplex::<Self::Incoming, #schema, #guard, #state, #phase, _, _, _, _, _>(
+                        #input,&#method,#this,#phase::#next,#ledger,#conn,#turn)},
                         #core::manifold::schedule::ControlTurn::idle())}
                 }
             };

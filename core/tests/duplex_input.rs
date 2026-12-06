@@ -143,7 +143,8 @@ fn fin_preempts_reactivation_and_waits_for_admission() {
             Ok(Some(mut emit)) => {
                 assert!(matches!(emit.end(), machine::End::FinishOutput));
                 if emit.output().is_none() {
-                    machine::Transaction::Rejected(emit.reject(()))
+                    emit.reject(());
+                    machine::Transaction::Rejected(())
                 } else if pending {
                     emit.pending::<(), ()>(())
                 } else {
@@ -221,7 +222,8 @@ fn late_input_finish_does_not_repeat_output_fin() {
                                 after: emit.commit(),
                             }
                         } else {
-                            machine::Transaction::Rejected(emit.reject(()))
+                            emit.reject(());
+                            machine::Transaction::Rejected(())
                         }
                     }
                     Ok(None) => machine::Transaction::Idle,
@@ -253,8 +255,10 @@ fn rejects_output_after_finish_before_admission() {
         panic!("vacant input");
     };
     input.commit(
-        o3::buffer::segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"input".as_slice()))
-            .expect("nonempty input"),
+        o3::buffer::segments::raw::Data::new(Shared::<resident::State<'_>>::from(
+            b"input".as_slice(),
+        ))
+        .expect("nonempty input"),
     );
     let mut bytes = [0; 2];
     let mut output = write::raw::Slice::new(&mut bytes);
@@ -286,8 +290,10 @@ fn prefix_cannot_be_pending_or_blocked() {
             panic!("vacant input");
         };
         input.commit(
-            o3::buffer::segments::raw::Data::new(Shared::<resident::State<'_>>::from(b"input".as_slice()))
-                .expect("nonempty input"),
+            o3::buffer::segments::raw::Data::new(Shared::<resident::State<'_>>::from(
+                b"input".as_slice(),
+            ))
+            .expect("nonempty input"),
         );
         machine.finish(()).expect("input finish").0.commit();
         let mut bytes = [0];

@@ -35,4 +35,3 @@ fn capture_bounds() {
         })),
     );
 }
-

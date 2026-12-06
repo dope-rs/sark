@@ -96,10 +96,8 @@ fn visits_length_once() {
         bytes: b"{}",
         ..Counted::default()
     };
-    let response = CountedReply {
-        status: Code::OK,
-        body: &counts,
-    };
+    let state = std::cell::Cell::new(&counts);
+    let response = borrowed(&state);
     assert_eq!(counts.sizes.get(), 0);
 
     let mut out = [0u8; 16];

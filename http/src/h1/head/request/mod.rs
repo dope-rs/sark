@@ -13,7 +13,6 @@ pub(in crate::h1::head::request) use plan::Kind;
 pub use plan::Plan;
 pub use route::Route;
 
-use core::convert::Infallible;
 use crate::{
     field::head::Name,
     h1::{
@@ -25,6 +24,7 @@ use crate::{
     payload::response::Method,
     request::{self, span},
 };
+use core::convert::Infallible;
 
 #[derive(Clone, Copy, Default)]
 pub struct Fields {
@@ -33,7 +33,11 @@ pub struct Fields {
 }
 
 impl Fields {
-    pub fn apply(mut self, field: &field::Entry<'_>, version: line::Version) -> Result<Self, Semantic> {
+    pub fn apply(
+        mut self,
+        field: &field::Entry<'_>,
+        version: line::Version,
+    ) -> Result<Self, Semantic> {
         let value = field.value();
         match field.kind() {
             Name::ContentLength => {

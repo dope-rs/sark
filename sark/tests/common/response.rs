@@ -233,12 +233,6 @@ pub fn borrowed<'a>(state: &Cell<&'a Counted>) -> CountedReply<'a> {
 }
 
 #[sark::response(raw)]
-pub struct Plain {
-    pub status: Code,
-    pub body: &'static [u8],
-}
-
-#[sark::response(raw)]
 pub struct StaticReply<'field> {
     pub status: Code,
     pub body: fixed::Body<'field>,

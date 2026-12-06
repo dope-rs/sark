@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::Observed};
 use std::convert::Infallible;
 use std::net::TcpStream;
 
@@ -23,12 +23,30 @@ use dope::{
 };
 use dope_test::{harness::server::Pair, reclaim};
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{ClientRole, conn::machine::Connection, server};
+use sark_h2::{conn::machine::Connection, server};
 use sark_http::field;
+use sark_http::field::metadata::block::Response;
+use sark_http::payload::{fixed, response::status::Code};
 
-pub mod common;
+#[sark::response(raw)]
+pub struct Fixed<'d> {
+    pub status: Code,
+    pub body: fixed::Body<'d>,
+}
 
-use crate::common::sync::StaticRouter;
+#[sark::handler]
+fn static_only() -> Fixed<'d> {
+    Fixed {
+        status: Code::OK,
+        body: fixed::Body::new(b"static-only"),
+    }
+}
+
+sark::define_task_route! {
+    pub StaticRouter: sark::EmptyState => {
+        GET "/static" => static_only,
+    }
+}
 
 #[test]
 fn static_uses_zero_flights() {
@@ -62,7 +80,7 @@ fn static_uses_zero_flights() {
         },
     )
     .expect("static router plan");
-    let mut client = Connection::<ClientRole>::try_new().expect("client fixture");
+    let mut client = Connection::<Response>::try_new().expect("client fixture");
     client
         .streams()
         .headers()
@@ -108,42 +126,40 @@ fn static_uses_zero_flights() {
                     plan,
                     &mut reports,
                     |plan, _, core| {
-                        let hash =
-                            HashState::new(&core.driver(), listener::Domain::for_listener(0));
+                        let driver = core.driver();
+                        let hash = HashState::new(driver, listener::Domain::for_listener(0));
                         let (pending, prepared) = plan
                             .tasks(1)
-                            .prepare_in(wire::Identity, hash, &mut core.driver())
+                            .prepare_in(wire::Identity, hash, driver)
                             .map_err(manifold::BuildError::Create)?;
                         let app = StaticRouter::try_h2(
                             sark::EmptyState::REF,
                             sark_fiber::Config::new(0),
                             pending,
-                            prepared.binding(core.driver().driver_ref()),
+                            prepared.binding(driver.driver_ref()),
                         )
                         .map_err(manifold::BuildError::Factory)?;
                         let mut watch = listener::Watch::new();
                         let result = {
                             let (watch, wait) = watch.split();
                             let native = prepared
-                                .build(app, watch, &mut core.driver())
+                                .build(app, watch, driver)
                                 .map_err(manifold::BuildError::Create)?;
-                            Session::run(core, native, |app| app.drive_until(wait))
+                            Observed::run(core, native, |app| app.drive_until(wait))
                         };
                         Ok::<_, manifold::BuildError<_>>(watch.finish(result))
                     },
                     |native| native.expect("native lifecycle"),
                 );
                 let result = outcome.as_ref().expect("H2 installation");
-                let result = result
+                let (result, shutdown) = result
                     .as_ref()
                     .map_err(|cause| cause.cause())
                     .expect("H2 session");
+                assert!(shutdown.is_none(), "{shutdown:?}");
                 result.as_ref().expect("H2 server shutdown");
                 drop(outcome);
-                assert!(
-                    reports.events().expect("H2 retirement").is_empty(),
-                    "unexpected reclaimed server operations: {reports:?}"
-                );
+                reports.assert_empty();
                 Ok::<_, Infallible>(())
             },
             |address| {

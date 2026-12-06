@@ -2,8 +2,8 @@ use crate::{
     conn::Error,
     frame::numbers::ErrorCode,
     server::{
-        RequestHead, payload,
-        task::{self, Connection, identify, input::reject, timers::Transitions},
+        RequestHead,
+        task::{self, Connection, input::reject, timers::Transitions},
     },
     stream,
 };
@@ -14,11 +14,9 @@ use o3::{
 };
 use sark_core::{
     body::{self, admit, credit, flow},
-    life, route,
-    manifold::{
-        schedule::Insert,
-        task::Storage,
-    },
+    life::{self, exchange},
+    manifold::{schedule::Insert, task::Storage},
+    route,
 };
 use sark_http::{field::metadata::section::rules, request::Id};
 use std::{convert::Infallible, mem, task::Poll};
@@ -58,24 +56,20 @@ pub(in crate::server) unsafe fn opened<
 {
     match progress {
         Poll::Pending => {
-            drop(value.into_uninit());
+            value.into_uninit();
             let mut row = unsafe { row.assume_init() };
             row.move_to_back(Index::at::<7>());
         }
         Poll::Ready(Ok(())) => {
-            drop(value.into_uninit());
+            value.into_uninit();
             unsafe { row.assume_init() }.unlink::<false>();
         }
         Poll::Ready(Err(error)) => {
             let key = row.key();
             M::diagnostic(mode, &error);
             let code = ErrorCode::from(C::reject(&error));
-            let code = match unsafe {
-                task::raw::release_request(row, value, ledger, storage.connection, mode)
-            } {
-                Ok(()) => code,
-                Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
-            };
+            let call = task::identify(storage.connection, key);
+            let code = unsafe { task::raw::release_request(row, value, ledger, call, mode, code) };
             storage.reset(carrier, key, code, mode);
             drop(error);
         }
@@ -88,8 +82,7 @@ pub(in crate::server::task) fn rejected<'d, Q, C, O, ID, M>(
     id: Id<'d>,
     start: admit::Start,
     ledger: &mut credit::raw::Ledger<'_, O>,
-    owner: conn::Id<'d, ID>,
-    key: stream::Key,
+    call: exchange::Id<conn::Id<'d, ID>, stream::Key>,
     mode: &mut M,
 ) -> Result<ErrorCode, Error>
 where
@@ -146,6 +139,6 @@ where
         drop(fields);
         return Ok(reject::raw::rejected(failure));
     };
-    let released = released.try_abandon(ledger, &mut mode.body(identify(owner, key)));
+    let released = released.try_abandon(ledger, &mut mode.body(call));
     Err(Error::incoming(failure, released))
 }

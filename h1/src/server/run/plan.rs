@@ -5,16 +5,16 @@ use dope::core::driver::route::Identity;
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, errors};
 use dope::core::io::socket::Listener;
-use dope::manifold::app::{creation, env, receive};
+use dope::manifold::app::{creation, receive};
 use dope::manifold::network::conn::egress::exec;
 use dope::manifold::network::conn::pool::change;
 use dope::manifold::network::conn::pool::recv::input;
+use dope::manifold::network::listener::Domain;
+use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
-use dope::manifold::network::{listener, wire};
 use dope::manifold::timing;
 use dope::manifold::timing::interval;
 use dope::net::link::egress::data;
-use dope::net::tcp;
 use dope::runtime::random::HashState;
 use dope::{core, net};
 use sark_core::life::session;
@@ -22,9 +22,18 @@ use sark_core::life::session;
 use crate::server::{
     date,
     deadline::policies,
-    listener::Config,
+    listener::{self, Config},
     run::{Prepared, prepare},
 };
+
+type Preparation<'w, 'd, ID, Date, W, P, R, B, K, M, I, D> = Result<
+    (
+        Prepared<'w, 'd, ID, Date, listener::Environment<W, P>, R, B, K, M, I>,
+        D,
+    ),
+    creation::Error,
+>;
+
 /// Complete HTTP/1 server topology for one listener and Date clock.
 pub struct Plan<
     ListenerId: Identity,
@@ -111,10 +120,7 @@ where
     pub fn into_install<'w, 'd, W, R>(
         self,
         wire: R,
-    ) -> (
-        listener::Install<'w, ListenerId, env::Bundle<tcp::Tcp, W, P>, R>,
-        D,
-    )
+    ) -> (listener::Install<'w, ListenerId, W, P, R>, D)
     where
         W: wire::Spec,
         D: policies::Policy<'d, ListenerId>,
@@ -131,13 +137,7 @@ where
         wire: R,
         clock: &'w date::Clock,
         driver: &mut driver::Local<'d>,
-    ) -> Result<
-        (
-            Prepared<'w, 'd, ListenerId, DateId, env::Bundle<tcp::Tcp, W, P>, R, B, K, M, I>,
-            D,
-        ),
-        creation::Error,
-    >
+    ) -> Preparation<'w, 'd, ListenerId, DateId, W, P, R, B, K, M, I, D>
     where
         ListenerId: 'd,
         W: wire::Spec + 'd,
@@ -146,7 +146,7 @@ where
         D: policies::Policy<'d, ListenerId>,
         I: input::Mode<W>,
     {
-        let hash = HashState::new(driver, listener::Domain::for_listener(ListenerId::ID.raw()));
+        let hash = HashState::new(driver, Domain::for_listener(ListenerId::ID.raw()));
         let (install, deadline) = self.into_install(wire);
         let listener = install.prepare(hash, driver)?;
         let date = interval::Interval::<DateId>::every_second(driver)?;
@@ -178,12 +178,7 @@ where
     }
 
     pub fn gated_scoped(self) -> Plan<ListenerId, DateId, P, receive::Scoped<true>, D> {
-        Plan {
-            listener: self.listener,
-            bound: self.bound,
-            input: marker::PhantomData,
-            deadline: self.deadline,
-        }
+        self.scoped()
     }
 }
 

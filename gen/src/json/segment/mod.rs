@@ -162,6 +162,12 @@ fn emit(
     } else {
         quote::quote!(_)
     };
+    let nested = compound::Input {
+        paths,
+        context: &context,
+        name: &input,
+        admitted,
+    };
     let mut tail = phases.iter().zip(fields).skip(1);
     for (index, ((field, ty), current)) in fields.iter().zip(&stored).zip(&phases).enumerate() {
         let stage = quote::quote!(#phase::#current);
@@ -174,9 +180,7 @@ fn emit(
         };
         let slot = &field.bind;
         if field.mode.nested || field.mode.seq {
-            let child = compound::field(
-                paths, field, ty, index, &context, &input, &stage, &next, admitted,
-            )?;
+            let child = nested.field(field, ty, index, &stage, &next)?;
             let job = child.ty;
             variants.push(quote::quote!(#current(#input<'d,#job>)));
             steps.push(child.step);

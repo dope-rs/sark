@@ -113,7 +113,7 @@ fn retains_encoding_quality() {
     for (raw, expected) in ENCODING_QUALITY {
         encoding.append(Qualities::try_parse(raw).expect("encoding"));
         assert_eq!(
-            (encoding.br(), encoding.gzip(), encoding.identity()),
+            [encoding.br(), encoding.gzip(), encoding.identity()],
             expected
         );
     }

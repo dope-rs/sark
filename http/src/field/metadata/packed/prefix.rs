@@ -64,12 +64,10 @@ impl Prefix {
     }
 
     pub(super) fn decode(prefix: &[u8; Self::LEN], indexing: Indexing) -> Self {
-        // SAFETY: the admitted nine-byte prefix contains both native-endian u32
-        // lengths. Reading them unaligned preserves every possible bit pattern.
-        let [name_len, vlen] = unsafe { prefix.as_ptr().cast::<[u32; 2]>().read_unaligned() };
+        let [n0, n1, n2, n3, v0, v1, v2, v3, _] = *prefix;
         Self {
-            name_len,
-            value_len: vlen,
+            name_len: u32::from_ne_bytes([n0, n1, n2, n3]),
+            value_len: u32::from_ne_bytes([v0, v1, v2, v3]),
             indexing,
         }
     }

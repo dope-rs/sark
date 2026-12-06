@@ -43,7 +43,7 @@ fn release_follows_drop() {
             .expect("input fits")
             .expect("vacant slot");
         let mut storage = MaybeUninit::uninit();
-        let (mut body, _) = BodyStorage::<Segmented>::start(
+        let mut body = BodyStorage::<Segmented>::start(
             &mut storage,
             BodyStorage::retained(3).expect("admitted body"),
             &ledger,

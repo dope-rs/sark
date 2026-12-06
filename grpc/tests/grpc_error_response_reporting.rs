@@ -26,9 +26,7 @@ fn reports_write_failure() {
             };
             let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
             let retired = settings
-                .try_serve(&bank, context, listener, report, |native| {
-                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
-                })
+                .try_serve(&bank, context, listener, report)
                 .expect("server");
             assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
             assert_eq!(reports.get(), 2);

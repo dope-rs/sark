@@ -1,9 +1,9 @@
 use crate::{
     pump,
     server::deadline,
-    session::{self, Empty, output},
+    session,
     switch::{self, Engine},
-    wire::{parsing::Rejection, response::Context},
+    wire::parsing::Rejection,
 };
 use dope::{
     core::driver::{self, route::Identity},
@@ -29,7 +29,7 @@ use dope::{
 use o3::buffer::{self, View, hold, resident, segments, storage, write::Sink};
 use sark_core::{
     duplex::{self, machine},
-    life::{self, exchange, sequence},
+    life::{self, sequence},
     manifold::Content,
     request::Projection,
     route::{Project, Schema},
@@ -58,20 +58,12 @@ pub(super) unsafe fn connect<
     Source,
 >(
     outcome: Result<<D::Route as duplex::Route<'env, D::State>>::Session, crate::wire::Failure>,
-    state: *mut D::Request,
-    turn: &mut session::raw::Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
-    input: &mut crate::Cursor<'_, '_>,
-    life: &mut L,
-    id: conn::Id<'d, ID>,
-    exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-    response: Context,
-    consumed: usize,
+    scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+    message: session::raw::Message<conn::Id<'d, ID>, ()>,
+    position: session::raw::head::Consumption<'_, '_, impl Sized>,
     source: Source,
-    mut native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-) -> ControlFlow<
-    session::Completion,
-    Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
->
+    mut native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
 where
     'd: 'a + 'w,
     ID: Identity,
@@ -93,22 +85,18 @@ where
             >,
         >,
 {
+    let state = scope.state;
+    let turn = unsafe { &mut *scope.turn };
+    let input = unsafe { &mut *position.input };
+    let life = &mut *scope.life;
+    let exchange = message.exchange;
     let raw = match outcome {
         Ok(session) => machine::Machine::new(D::construct(session)),
         Err(error) => {
             drop(source);
             if HEAD {
                 return ControlFlow::Break(unsafe {
-                    turn.reject(
-                        state,
-                        input,
-                        life,
-                        id,
-                        exchange,
-                        (),
-                        Rejection::Failed(error),
-                        native,
-                    )
+                    scope.reject(input, exchange, (), Rejection::Failed(error), native)
                 });
             }
             session::reject::<_, _, false>(
@@ -118,12 +106,18 @@ where
                 &mut turn.writer.output.reason,
             );
             turn.writer.rewind(&mut native);
-            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
+            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
         }
     };
     ControlFlow::Break(unsafe {
-        stage::<HEAD, false, D::Request, D::Activity, D::Switch, ID, W, D::Frame, D::Mode, L, _>(
-            state, turn, input, life, id, exchange, response, consumed, source, raw, native,
+        stage::<HEAD, false, D, ID, W, L, _>(
+            scope,
+            message,
+            position.input,
+            position.consumed,
+            source,
+            raw,
+            native,
         )
     })
 }
@@ -135,38 +129,32 @@ pub(super) unsafe fn stage<
     'd: 'a + 'w,
     const HEAD: bool,
     const UPGRADE: bool,
-    Root,
-    Activity,
-    Switch,
+    D,
     ID,
     W,
-    F,
-    M,
     L,
     S,
 >(
-    state: *mut Root,
-    turn: &mut session::raw::Turn<'_, 'd, Activity, L::Session, Switch, L::Response>,
-    input: &mut crate::Cursor<'_, '_>,
-    life: &mut L,
-    id: conn::Id<'d, ID>,
-    exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-    response: Context,
+    scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+    message: session::raw::Message<conn::Id<'d, ID>, ()>,
+    cursor: *mut crate::Cursor<'_, '_>,
     consumed: usize,
     source: S,
-    raw: Switch::Raw,
-    mut native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
+    raw: <D::Switch as switch::Engine<'d>>::Raw,
+    mut native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
 ) -> session::Completion
 where
     ID: Identity,
     W: wire::Spec + 'w + 'd,
-    F: data::raw::Payload<'d>,
-    M: exec::Mode,
-    Root: session::Request,
-    Activity: output::Activity,
-    Switch: switch::Engine<'d>,
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
+    D: session::Dispatch<'d, ID, W, L>,
 {
+    let state = scope.state;
+    let turn = unsafe { &mut *scope.turn };
+    let input = unsafe { &mut *cursor };
+    let life = scope.life;
+    let exchange = message.exchange;
+    let response = message.response;
     drop(source);
     if HEAD {
         life.observe(life::Event::InputFinished(exchange));
@@ -186,7 +174,7 @@ where
         turn.writer.output.reason = Some(error.body());
         drop(raw);
         turn.writer.rewind(&mut native);
-        return unsafe { turn.idle(state, input, native, life, id) };
+        return unsafe { turn.idle(state, input, native, life) };
     }
     let kind = if UPGRADE {
         Kind::Upgrade
@@ -218,7 +206,7 @@ where
                 native,
                 life,
                 &mut turn.writer.output.session,
-                id,
+                turn.id,
                 turn.writer.connection,
             )
             .map(|()| session::Flow::Continue));
@@ -369,7 +357,6 @@ where
                             let output: Content<'d, B> = Content::Retained(source.into());
                             let tag = K::default();
                             let after = emission.commit();
-                            drop(writer);
                             let native = write::raw::Output::stage(native, output);
                             if let Err(cause) = write::raw::Output::try_publish(native, tag, end) {
                                 break 'admit cause;

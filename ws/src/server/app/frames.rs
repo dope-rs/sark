@@ -42,7 +42,11 @@ impl<'a, H: Sink> Frames<'a, H> {
         }
     }
 
-    pub(in crate::server) fn pump<P>(&self, state: &mut server::ConnState<P>, out: &mut Output<'_>) {
+    pub(in crate::server) fn pump<P>(
+        &self,
+        state: &mut server::ConnState<P>,
+        out: &mut Output<'_>,
+    ) {
         match state.phase {
             server::Phase::Active => self.drive(state, out),
             server::Phase::Rejected(code) if out.response.close_code(code as u16).is_ok() => {
@@ -58,7 +62,11 @@ impl<'a, H: Sink> Frames<'a, H> {
         }
     }
 
-    pub(in crate::server) fn drive<P>(&self, state: &mut server::ConnState<P>, out: &mut Output<'_>) {
+    pub(in crate::server) fn drive<P>(
+        &self,
+        state: &mut server::ConnState<P>,
+        out: &mut Output<'_>,
+    ) {
         let mut bytes = match state.acc.try_as_mut() {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -98,7 +106,6 @@ impl<'a, H: Sink> Frames<'a, H> {
         input: &mut inbound::Inbound<inbound::ClientPeer>,
         out: &mut Output<'_>,
     ) -> server::Phase {
-        out.response.reserve();
         let mut phase = server::Phase::Active;
         loop {
             if out.body.is_some() {
@@ -153,10 +160,7 @@ impl<'a, H: Sink> Frames<'a, H> {
             inbound::Prepared::Message(message) => {
                 let result = match self.user.capacity(message.len()) {
                     Ok(capacity) => out.try_message(capacity, message, self.user),
-                    Err(error) => {
-                        drop(message);
-                        Err(error)
-                    }
+                    Err(error) => Err(error),
                 };
                 match result {
                     Ok(Some(next)) => sources::Mask::Commit(next),
@@ -176,7 +180,7 @@ impl<'a, H: Sink> Frames<'a, H> {
                 sources::Mask::Commit(server::Phase::Active)
             }
             inbound::Prepared::Required(need) => {
-                let next = match need.try_reply(&mut out.response) {
+                let next = match out.response.try_reply(need) {
                     Ok(inbound::Event::Close(_)) => server::Phase::Closed,
                     Ok(inbound::Event::Ping(_)) => server::Phase::Active,
                     Err(_) => return sources::Mask::Restore(server::Phase::Active),

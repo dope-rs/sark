@@ -9,7 +9,6 @@ use crate::{
         spec::{Driver, State},
     },
     macros::tokens::local,
-    runtime::paths::Paths,
 };
 
 #[derive(Default)]
@@ -22,17 +21,18 @@ pub(super) struct Extras {
 }
 
 pub(super) fn extras<'source, 'spec>(
-    paths: &Paths,
+    context: &handle::Context<'_, 'source, 'spec>,
     plan: &handle::H1Plan<'source, 'spec>,
-    source: &'source serve::ProtocolPlan<'spec>,
-    exec: &serve::Execution<'source, 'spec>,
-    core: &syn::Ident,
-    inner: &syn::Ident,
     prep: &proc_macro2::TokenStream,
     task_f: &proc_macro2::TokenStream,
     entry: Option<&Serving>,
 ) -> Extras {
     use quote::quote;
+    let paths = context.paths;
+    let source = context.plan;
+    let exec = context.exec;
+    let core = &context.core_ident;
+    let inner = &context.name;
     let [f_gzip, f_time, f_life, f_state, f_mark, f_core, f_stamp] = [
         "gzip",
         "timer",
@@ -165,8 +165,16 @@ pub(super) fn extras<'source, 'spec>(
             syn::GenericParam::Lifetime(_) => None,
         })
         .collect::<Vec<_>>();
+    let mode_param = (!infer).then(|| quote!(#g_mode,));
+    let mode_input = (!infer).then(|| quote!(#v_mode:#g_mode,));
+    let (mode_ty, mode) = if infer {
+        let disabled = quote!(#ns_core::life::mode::Disabled);
+        (disabled.clone(), disabled)
+    } else {
+        (quote!(#g_mode), quote!(#v_mode))
+    };
     let tag = quote!(
-        <#g_mode as #ns_core::life::sequence::Mode<
+        <#mode_ty as #ns_core::life::sequence::Mode<
             #ns_fiber::dope::manifold::network::listener::conn::Id<'d,#g_id>
         >>::TransportTag
     );
@@ -191,7 +199,7 @@ pub(super) fn extras<'source, 'spec>(
             + #ns_core::duplex::Application<'d>
             #http1
             + use<#l_wire,#g_brand,#l_env,#g_clock,#(#lives,)*'d,
-                #(#captures,)*#g_wire,#g_id,#g_d,#g_mode, #prod_p>,
+                #(#captures,)*#g_wire,#g_id,#g_d,#mode_param #prod_p>,
             #ns_h1::server::listener::bind::Error,
         >
     };
@@ -208,6 +216,14 @@ pub(super) fn extras<'source, 'spec>(
         let slab_b = &exec.slab_bounds;
         quote!(#prod_b #(#slab_b)*)
     });
+    let mode_b = (!infer).then(|| {
+        quote! {
+            #g_mode: #ns_core::life::sequence::Mode<
+                #ns_fiber::dope::manifold::network::listener::conn::Id<'d,#g_id>,
+                TransportTag: 'd,
+            > + #l_env,
+        }
+    });
     let bounds = quote! {
         'd: #l_wire + #l_env + #g_clock, #(#lives: #l_env,)*
         #invoke_b
@@ -219,10 +235,7 @@ pub(super) fn extras<'source, 'spec>(
         #(#item_b)*
         #state_ty: #ns_h1::server::listener::failure::Policy<#g_wire>,
         #g_d: #ns_h1::server::deadline::policies::Policy<'d,#g_id>,
-        #g_mode: #ns_core::life::sequence::Mode<
-            #ns_fiber::dope::manifold::network::listener::conn::Id<'d,#g_id>,
-            TransportTag: 'd,
-        > + #l_env,
+        #mode_b
     };
     let time_i = (!exec.fibers().is_empty()).then(|| quote!(#f_time: #n_bind.timer(),));
     let out_mark = if infer {
@@ -237,7 +250,7 @@ pub(super) fn extras<'source, 'spec>(
         #startup
         #prep
         let #v_life = #ns_h1::server::deadline::policies::Policy::bind(
-            #n_until, #v_mode, #n_bind.owners(),
+            #n_until, #mode, #n_bind.owners(),
         ).map_err(#ns_h1::server::listener::bind::Error::Deadline)?;
         #gzip
         ::core::result::Result::Ok(#inner {
@@ -261,10 +274,10 @@ pub(super) fn extras<'source, 'spec>(
             #l_wire,#g_brand:#l_env,#l_env,#g_clock,#fn_lives
             #fn_drv #fn_types
             #g_wire:#ns_fiber::dope::manifold::network::wire::Spec+'d,
-            #g_id:#ns_fiber::Identity+#l_env,#g_d,#g_mode, #prod_p
+            #g_id:#ns_fiber::Identity+#l_env,#g_d,#mode_param #prod_p
         >(
             #brand
-            #v_state:&#l_env #state_ty,#v_config:#config,#v_mode:#g_mode,
+            #v_state:&#l_env #state_ty,#v_config:#config,#mode_input
             #n_bind:#ns_fiber::dope::core::driver::Binding<'d>,
             #n_until:#g_d,#n_clock:&#g_clock #ns_h1::server::date::Clock,
             #prod_arg

@@ -6,7 +6,6 @@ use std::{marker, mem, num};
 use dope::core::client::{Context, Provider};
 use dope::core::dope_sys::thread::Thread as _;
 use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::driver::schedule::ready;
 use dope::core::{Backend, Errno, driver};
 use dope::manifold::client::app::connect::Full;
 use dope::manifold::client::app::failure::Observed;
@@ -201,8 +200,6 @@ where
         _: conn::Id<'d, ID>,
         state: &mut Self::ConnState,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         _: &mut driver::Local<'d>,
     ) {
         state.close(close, CloseReason::Io(error));

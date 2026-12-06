@@ -17,7 +17,9 @@ pub(super) struct Tree<K: manifold::raw::Key, V, R = (), X = ()> {
     block: Block<K, V, R, X>,
 }
 
+pub(super) type Resident<K, V, R> = Tree<K, V, R, NonNull<R>>;
 type Entry<'a, K, V, R, X> = map::Entry<Row<'a, K, V, R, X, usize>, Row<'a, K, V, R, X, ()>>;
+type Due<'a, K, V, R, X> = (Row<'a, K, V, R, X, usize>, V);
 
 impl<K: manifold::raw::Key, V> Tree<K, V> {
     pub(super) fn try_new(capacity: capacity::Count) -> Result<Self, heap::Error> {
@@ -27,7 +29,7 @@ impl<K: manifold::raw::Key, V> Tree<K, V> {
     }
 }
 
-impl<K: manifold::raw::Key, V, R: Copy> Tree<K, V, R, NonNull<R>> {
+impl<K: manifold::raw::Key, V, R: Copy> Resident<K, V, R> {
     pub(super) fn repeat(capacity: capacity::Count, value: R) -> Result<Self, heap::Error> {
         Ok(Self {
             block: heap::raw::Capacity::try_new(capacity)?.repeat(value)?,
@@ -87,13 +89,7 @@ impl<K: manifold::raw::Key, V: Copy + Ord, R, X> Tree<K, V, R, X> {
 impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord, R, X>
     Tree<K, deadline::Scheduled<P, W>, R, X>
 {
-    pub(super) fn due(
-        &mut self,
-        now: P,
-    ) -> Option<(
-        Row<'_, K, deadline::Scheduled<P, W>, R, X, usize>,
-        deadline::Scheduled<P, W>,
-    )> {
+    pub(super) fn due(&mut self, now: P) -> Option<Due<'_, K, deadline::Scheduled<P, W>, R, X>> {
         let (key, item) = self.first()?;
         if item.at > now {
             return None;

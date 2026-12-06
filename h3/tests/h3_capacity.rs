@@ -60,15 +60,12 @@ fn reuses_bounded_queues() {
     (Send::new(&mut writes).data(Id::new(0).expect("stream ID"), b"a", Boundary::More))
         .expect("capacity fixture satisfies its declared invariants");
     assert!(
-        Send::new(&mut writes).data(
-            Id::new(0).expect("stream ID"),
-            b"b",
-            Boundary::More
-        ) == Err(Error::QueueRegular {
-            queued: 1,
-            additional: 1,
-            limit: 1,
-        })
+        Send::new(&mut writes).data(Id::new(0).expect("stream ID"), b"b", Boundary::More)
+            == Err(Error::QueueRegular {
+                queued: 1,
+                additional: 1,
+                limit: 1,
+            })
     );
     assert!(
         (writes.events().poll_write())

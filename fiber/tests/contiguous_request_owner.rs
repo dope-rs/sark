@@ -1,9 +1,6 @@
 use dope::core::executor::Build as _;
 use dope_test::reclaim::Events;
-use sark_core::body::flow::{
-    self,
-    raw::{Buffer, Codec},
-};
+use sark_core::body::flow::{self, raw::Buffer};
 pub mod common;
 
 use common::{
@@ -21,11 +18,13 @@ use sark_core::{
         admit::{Finished, Length, Plan, Retention},
         ingress,
     },
-    request::Read,
-    route::{Own, Schema},
+    route::Own,
 };
 use sark_h1::{View, wire};
-use sark_http::{h1::chunk::Limit, request::Seq};
+use sark_http::{
+    h1::chunk::Limit,
+    request::{Fields, Seq},
+};
 use std::{mem::MaybeUninit, num::NonZero, task::Poll};
 
 type Whole<'d> = <WholeReq<'static> as Own<'d>>::Codec;
@@ -49,6 +48,7 @@ fn bounded_owner_transfer() {
                 owner::Capacity::new(NonZero::<u32>::MIN),
             );
             let ids = Seq::new(binding.sequence());
+            let headers = <WholeReq<'static> as Fields>::RawHeaders::default();
             let packed = [b'a'; ingress::PAGE_BYTES];
             for (len, cancel) in [(ingress::PAGE_BYTES, false), (3, false), (3, true)] {
                 let mut tail = format!("{:x}\r\n", len - 1).into_bytes();
@@ -56,13 +56,9 @@ fn bounded_owner_transfer() {
                 tail.extend_from_slice(b"\r\n0\r\n\r\n");
                 let (outcome, activity) = Tracker::activity(|| {
                     let mut storage = MaybeUninit::uninit();
-                    let head =
-                        <<WholeReq<'static> as Schema>::Head as Read<WholeReq<'static>>>::read::<
-                            storage::Shared,
-                        >(Default::default());
                     let id = ids.try_next().expect("request identity");
-                    let fields =
-                        <WholeReq<'static> as Own<'_>>::fields(head, id).expect("request fields");
+                    let fields = <WholeReq<'static> as Own<'_>>::fields(headers.into(), id)
+                        .expect("request fields");
                     let mut pages = MaybeUninit::uninit();
                     let mut root = (
                         wire::raw::Chunked::default(),
@@ -76,7 +72,6 @@ fn bounded_owner_transfer() {
                         root.0.decode::<Whole<'_>>(
                             View::Borrowed(b"1\r\na\r\n"),
                             0,
-                            len,
                             &limits,
                             &mut root.3,
                             root.1.get_mut(),
@@ -123,9 +118,7 @@ fn bounded_owner_transfer() {
                             Finished,
                             <Whole<'_> as Buffer<'_>>::Parts,
                         >::buffered(
-                            slot::raw::Vacant::new(&mut storage),
-                            id,
-                            input,
+                            slot::raw::Vacant::new(&mut storage), id, input
                         )
                     });
                     assert_eq!(allocs, 0);
@@ -148,12 +141,10 @@ fn bounded_owner_transfer() {
                                 step = body.get_mut().poll(NonZero::<usize>::MIN);
                             }
                             Poll::Ready(Ok(part)) => {
-                                let len = body.len();
-                                let output = <Whole<'_> as Codec<'_>>::finish(body, part);
-                                assert_eq!(output.resident(), len);
                                 let request =
-                                    <WholeReq<'static> as Own<'_>>::finish(fields, output, len, id);
+                                    <WholeReq<'static> as Own<'_>>::finish(fields, body, part, id);
                                 assert_eq!(request.payload.as_slice(), &packed[..len]);
+                                assert_eq!(request.payload.into_inner().resident(), len);
                                 break;
                             }
                             Poll::Ready(Err(error)) => return Err(error),
@@ -170,12 +161,9 @@ fn bounded_owner_transfer() {
                     let owner = storage::Shared::try_copy(chunked::SINGLE).expect("body owner");
                     let pointer = owner.as_ref().as_ptr();
                     let mut storage = MaybeUninit::uninit();
-                    let head = <<SegmentedReq<'static> as Schema>::Head as Read<
-                        SegmentedReq<'static>,
-                    >>::read::<storage::Shared>(Default::default());
                     let id = ids.try_next().expect("request identity");
-                    let fields = <SegmentedReq<'static> as Own<'_>>::fields(head, id)
-                        .expect("request fields");
+                    let fields =
+                        <SegmentedReq<'static> as Own<'_>>::fields((), id).expect("request fields");
                     let len = chunked::SINGLE.len();
                     let source = segments::raw::Data::new(
                         storage::Shared::<resident::State<'_>>::from(owner),
@@ -202,9 +190,7 @@ fn bounded_owner_transfer() {
                         Tracker::count(|| body.get_mut().poll(NonZero::<usize>::MIN));
                     assert!(matches!(step, Poll::Ready(Ok(()))));
                     assert_eq!(allocs, 0);
-                    let output = <Segmented<'_> as Codec<'_>>::finish(body, ());
-                    let request =
-                        <SegmentedReq<'static> as Own<'_>>::finish(fields, output, len, id);
+                    let request = <SegmentedReq<'static> as Own<'_>>::finish(fields, body, (), id);
                     assert_eq!(request.len.len(), len);
                     let mut segments = request.payload.iter().flat_map(IntoIterator::into_iter);
                     let first = segments.next().expect("retained segment");
@@ -218,11 +204,9 @@ fn bounded_owner_transfer() {
             let owner = storage::Shared::try_copy(chunked::SINGLE).expect("single owner");
             let pointer = owner.as_ref().as_ptr();
             let mut storage = MaybeUninit::uninit();
-            let head = <<WholeReq<'static> as Schema>::Head as Read<WholeReq<'static>>>::read::<
-                storage::Shared,
-            >(Default::default());
             let id = ids.try_next().expect("request identity");
-            let fields = <WholeReq<'static> as Own<'_>>::fields(head, id).expect("request fields");
+            let fields =
+                <WholeReq<'static> as Own<'_>>::fields(headers.into(), id).expect("request fields");
             let len = chunked::SINGLE.len();
             let source =
                 segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(owner))
@@ -239,11 +223,7 @@ fn bounded_owner_transfer() {
                 (),
                 Finished,
                 <Whole<'_> as Buffer<'_>>::Parts,
-            >::buffered(
-                slot::raw::Vacant::new(&mut storage),
-                id,
-                input,
-            )
+            >::buffered(slot::raw::Vacant::new(&mut storage), id, input)
             .expect("single owner transfer");
             let (step, allocs) = Tracker::count(|| body.get_mut().poll(NonZero::<usize>::MIN));
             let part = match step {
@@ -253,8 +233,7 @@ fn bounded_owner_transfer() {
             .expect("single owner needs no copy")
             .expect("single owner conversion");
             assert_eq!(allocs, 0);
-            let output = <Whole<'_> as Codec<'_>>::finish(body, part);
-            let request = <WholeReq<'static> as Own<'_>>::finish(fields, output, len, id);
+            let request = <WholeReq<'static> as Own<'_>>::finish(fields, body, part, id);
             assert_eq!(request.payload.as_slice().as_ptr(), pointer);
         },
         |native| native.expect("native lifecycle"),

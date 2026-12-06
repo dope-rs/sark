@@ -1,7 +1,7 @@
 use crate::{
     Cursor,
     server::deadline,
-    session::{self, Completion, Empty, Full},
+    session::{self, Completion, Full},
     switch,
     wire::{self, head::Connection, parsing::Rejection},
 };
@@ -25,7 +25,7 @@ use sark_core::{
 use sark_http::payload::{fixed, response::dispatch};
 
 fn advance<'d, const HEAD: bool, const COMMITTED: bool, K: Copy, A, S, T: switch::Engine<'d>, C>(
-    turn: &mut session::raw::Turn<'_, 'd, A, S, T, C>,
+    turn: &mut session::raw::Turn<'_, 'd, A, S, T, C, K>,
     life: &mut impl sequence::Mode<K>,
     exchange: exchange::Id<K, u64>,
     input: &mut Cursor<'_, '_>,
@@ -33,16 +33,16 @@ fn advance<'d, const HEAD: bool, const COMMITTED: bool, K: Copy, A, S, T: switch
     discard: usize,
     next: Connection,
 ) -> ControlFlow<()> {
-    match turn.receive.advance::<HEAD, _, _>(
-        life,
-        exchange,
-        input,
-        &mut turn.writer.connection,
-        consumed,
-        discard,
-        next,
-    ) {
-        Ok(()) => ControlFlow::Continue(()),
+    match turn
+        .receive
+        .advance(input, &mut turn.writer.connection, consumed, discard, next)
+    {
+        Ok(()) => {
+            if HEAD {
+                life.observe(life::Event::InputFinished(exchange));
+            }
+            ControlFlow::Continue(())
+        }
         Err(error) => {
             let cause = wire::Failure::Input(error);
             if COMMITTED {
@@ -71,7 +71,7 @@ pub(super) fn poll<
     T: switch::Engine<'d>,
     C,
 >(
-    turn: &mut session::raw::Turn<'_, 'd, A, L::Session, T, C>,
+    turn: &mut session::raw::Turn<'_, 'd, A, L::Session, T, C, K>,
     life: &mut L,
     exchange: exchange::Id<K, u64>,
     input: &mut Cursor<'_, '_>,
@@ -108,8 +108,6 @@ pub(super) fn reject<'d, const HEAD: bool, const POLLED: bool, K: Copy, Source>(
     } else {
         if HEAD {
             session::reject::<_, _, HEAD>(life, exchange, Rejection::Failed(cause), reason);
-        } else {
-            drop(cause);
         }
         drop(source);
     }
@@ -130,28 +128,27 @@ pub(super) unsafe fn immediate<
     D,
     S,
 >(
-    mut native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+    mut native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
     fixed: [fixed::Body<'d>; N],
     source: S,
-    state: *mut D::Request,
-    turn: &mut session::raw::Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
-    input: &mut Cursor<'_, '_>,
-    life: &mut L,
-    id: conn::Id<'d, ID>,
-    exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-    next: Connection,
-    consumed: usize,
-    discard: usize,
-) -> ControlFlow<
-    Completion,
-    Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
->
+    scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+    message: session::raw::Message<conn::Id<'d, ID>, ()>,
+    position: super::super::Consumption<'_, '_, impl Sized>,
+) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
 where
     ID: Identity,
     W: Spec + 'd,
     L: deadline::Mode<'d, ID, TransportTag: 'd>,
     D: session::Dispatch<'d, ID, W, L>,
 {
+    let state = scope.state;
+    let turn = unsafe { &mut *scope.turn };
+    let input = unsafe { &mut *position.input };
+    let life = scope.life;
+    let exchange = message.exchange;
+    let next = message.response.connection();
+    let consumed = position.consumed;
+    let discard = position.discard;
     const {
         assert!(N <= 1);
     }
@@ -160,7 +157,7 @@ where
     {
         drop(source);
         turn.writer.rewind(&mut native);
-        return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
+        return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
     }
     match fixed.first() {
         None => session::commit_inline(
@@ -185,7 +182,6 @@ where
             input,
             write::raw::Output::stage(native, *body),
             life,
-            id,
         ));
     }
     if discard == 0 || turn.receive.discard == 0 {
@@ -200,15 +196,9 @@ where
 pub(super) unsafe fn external<'out, 'a, 'w, 'd: 'a + 'w, const HEAD: bool, ID, W, L, D, S>(
     native: Full<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
     source: S,
-    state: *mut D::Request,
-    turn: &mut session::raw::Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
-    input: &mut Cursor<'_, '_>,
-    life: &mut L,
-    id: conn::Id<'d, ID>,
-    exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-    next: Connection,
-    consumed: usize,
-    discard: usize,
+    scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+    message: session::raw::Message<conn::Id<'d, ID>, ()>,
+    position: super::super::Consumption<'_, '_, impl Sized>,
 ) -> Completion
 where
     ID: Identity,
@@ -216,13 +206,21 @@ where
     L: deadline::Mode<'d, ID, TransportTag: 'd>,
     D: session::Dispatch<'d, ID, W, L>,
 {
+    let state = scope.state;
+    let turn = unsafe { &mut *scope.turn };
+    let input = unsafe { &mut *position.input };
+    let life = scope.life;
+    let exchange = message.exchange;
+    let next = message.response.connection();
+    let consumed = position.consumed;
+    let discard = position.discard;
     if advance::<HEAD, false, _, _, _, _, _>(turn, life, exchange, input, consumed, discard, next)
         .is_break()
     {
         drop(source);
         let mut native = write::raw::Output::clear(native);
         turn.writer.rewind(&mut native);
-        return unsafe { turn.idle(state, input, native, life, id) };
+        return unsafe { turn.idle(state, input, native, life) };
     }
     if let Some(record) = <L::Response as Capture<dispatch::Sync>>::record(&mut turn.writer.capture)
     {
@@ -241,25 +239,20 @@ where
             linked,
         );
         session::retire(life, exchange, &mut turn.writer.capture, source);
-        return turn.complete(input, native, life, id);
+        return turn.complete(input, native, life);
     }
     session::retire(life, exchange, &mut turn.writer.capture, source);
-    turn.complete(input, native, life, id)
+    turn.complete(input, native, life)
 }
 
 /// # Safety
 /// The stream key has been admitted and the request root is available to idle.
 pub(super) unsafe fn stream<'out, 'a, 'w, 'd: 'a + 'w, const HEAD: bool, ID, W, L, D, Member>(
-    mut native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+    mut native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
     member: Member,
-    state: *mut D::Request,
-    turn: &mut session::raw::Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
-    input: &mut Cursor<'_, '_>,
-    life: &mut L,
-    id: conn::Id<'d, ID>,
-    exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-    next: Connection,
-    consumed: usize,
+    scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+    message: session::raw::Message<conn::Id<'d, ID>, ()>,
+    position: super::super::Consumption<'_, '_, impl Sized>,
 ) -> Completion
 where
     ID: Identity,
@@ -267,10 +260,17 @@ where
     L: deadline::Mode<'d, ID, TransportTag: 'd>,
     D: session::Dispatch<'d, ID, W, L>,
 {
+    let state = scope.state;
+    let turn = unsafe { &mut *scope.turn };
+    let input = unsafe { &mut *position.input };
+    let life = scope.life;
+    let exchange = message.exchange;
+    let next = message.response.connection();
+    let consumed = position.consumed;
     if poll::<HEAD, true, _, _, _, _, _>(turn, life, exchange, input, consumed, next).is_break() {
         turn.writer.rewind(&mut native);
         drop(member);
-        return unsafe { turn.idle(state, input, native, life, id) };
+        return unsafe { turn.idle(state, input, native, life) };
     }
     turn.writer.capture = Default::default();
     drop(member);

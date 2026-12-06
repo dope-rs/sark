@@ -3,7 +3,6 @@
 use dope::core::client;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::manifold::app::env;
-use dope::manifold::client::attempt::queue;
 use dope::manifold::client::conn::engine;
 use dope::manifold::network::wire;
 use dope::manifold::timing;
@@ -23,7 +22,7 @@ pub type Connector<'s, 'd, ID = KeyTag<0>> = engine::Machine<
     'd,
     ID,
     session::Connector<'s, ID, channel::Port<'d, ID>>,
-    &'s queue::mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, channel::Outcome<'d, ID>, ID>,
+    &'s channel::Pending<'d, ID>,
     env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>,
 >;
 

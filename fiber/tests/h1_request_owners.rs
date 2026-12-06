@@ -19,13 +19,11 @@ fn pipeline_keeps_bytes() {
         |context, listener| {
 let failures = &Default::default();
     let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-    EchoDispatch::serve(
+    let _done = EchoDispatch::serve(
         plan.with_bound(listener), context, retained::State(failures),
         sark_fiber::Config::new(MAX_CONNECTIONS), &mut reports,
-    )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("server execution");
+        crate::common::expect,
+    );
     Shutdown.try_observe(reports).expect("native reclamation");
     let failures = failures.take();
     assert!(failures.is_empty(), "retention: {failures:?}");
@@ -69,16 +67,14 @@ fn retains_request_parts() {
             |context, listener| {
                 let failures = &Default::default();
                 let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-                retained::EchoDispatch::serve(
+                let _done = retained::EchoDispatch::serve(
                     plan.with_bound(listener),
                     context,
                     retained::State(failures),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
                     &mut reports,
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("server execution");
+                    crate::common::expect,
+                );
                 Shutdown.try_observe(reports).expect("native reclamation");
                 let failures = failures.take();
                 assert!(failures.is_empty(), "retention: {failures:?}");
@@ -131,16 +127,14 @@ fn body_transfer() {
         |context, listener| {
             let failures = &Default::default();
             let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            retained::EchoDispatch::serve(
+            let _done = retained::EchoDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
                 &mut reports,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                crate::common::expect,
+            );
             Shutdown.try_observe(reports).expect("native reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
@@ -170,13 +164,11 @@ fn listener_admission() {
         |context, listener| {
 let failures = &Default::default();
     let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-    retained::EchoDispatch::serve(
+    let _done = retained::EchoDispatch::serve(
         plan.with_bound(listener), context, retained::State(failures),
         sark_fiber::Config::new(TASKS), &mut reports,
-    )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("server execution");
+        crate::common::expect,
+    );
     Shutdown.try_observe(reports).expect("native reclamation");
     let failures = failures.take();
     assert!(failures.is_empty(), "retention: {failures:?}");
@@ -212,16 +204,14 @@ fn json_transfer() {
         |context, listener| {
             let failures = &Default::default();
             let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            retained::EchoDispatch::serve(
+            let _done = retained::EchoDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
                 &mut reports,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                crate::common::expect,
+            );
             Shutdown.try_observe(reports).expect("native reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");

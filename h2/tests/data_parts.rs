@@ -2,7 +2,6 @@ use std::ops::ControlFlow;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{config::Config, machine::Connection},
     frame::{
         HEADER_LEN,
@@ -10,10 +9,11 @@ use sark_h2::{
         numbers::{Flags, Length, Type},
     },
 };
+use sark_http::field::metadata::block::Response;
 
 #[test]
 fn emits_one_frame() {
-    let mut conn = Connection::<ClientRole>::try_new().expect("client allocation");
+    let mut conn = Connection::<Response>::try_new().expect("client allocation");
     conn.transfer().drain(usize::MAX);
     let stream = conn.streams().headers().request([], Boundary::More);
     let stream = stream.expect("request head");
@@ -61,7 +61,7 @@ fn keeps_admitted_prefix() {
         (b"".as_slice(), b"abc".as_slice(), b"abc".as_slice(), true),
         (b"".as_slice(), b"".as_slice(), b"".as_slice(), true),
     ] {
-        let mut conn = Connection::<ClientRole>::with_config(Config {
+        let mut conn = Connection::<Response>::with_config(Config {
             outbound_capacity: 82,
             ..Config::default()
         })

@@ -3,7 +3,6 @@ use std::num::NonZero;
 use o3::alloc;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{
         self, config,
         config::{Config, capacity},
@@ -18,9 +17,10 @@ use sark_h2::{
     hpack::encode::{self, Encoder},
     stream::Id,
 };
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::{
     field::{self, metadata::map::record::Entry},
-    preface::CLIENT_PREFACE,
+    preface::CLIENT,
 };
 
 use crate::common::{headers::entry, hpack, protocol::Session};
@@ -50,18 +50,17 @@ impl Upload {
 
     pub fn try_connect<'d>(
         self,
-    ) -> Result<(Connection<'d, ClientRole>, Connection<'d, ServerRole>, Id), Build> {
-        let mut client = Connection::<ClientRole>::try_new().map_err(Build::Config)?;
+    ) -> Result<(Connection<'d, Response>, Connection<'d, Plan>, Id), Build> {
+        let mut client = Connection::<Response>::try_new().map_err(Build::Config)?;
         let id = client
             .streams()
             .headers()
             .request(POST, Boundary::More)
             .map_err(Build::Connection)?;
-        let mut server =
-            Connection::<ServerRole>::with_config(self.config).map_err(Build::Config)?;
+        let mut server = Connection::<Plan>::with_config(self.config).map_err(Build::Config)?;
         let outbound = client.output().0;
-        let settings = Header::parse(&outbound[CLIENT_PREFACE.len()..]).map_err(Build::Parse)?;
-        let head_end = CLIENT_PREFACE.len() + frame::HEADER_LEN + settings.length.into_usize();
+        let settings = Header::parse(&outbound[CLIENT.len()..]).map_err(Build::Parse)?;
+        let head_end = CLIENT.len() + frame::HEADER_LEN + settings.length.into_usize();
         let _ = server
             .ingress()
             .ingest(&outbound[..head_end])

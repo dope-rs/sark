@@ -40,9 +40,7 @@ fn body_allocation_failures() {
 
 #[test]
 fn header_allocation_failures() {
-    use sark_http::{
-        payload::response::headers::{List, list},
-    };
+    use sark_http::payload::response::headers::{List, list};
 
     let mut list = List::new();
     assert!(matches!(
@@ -144,9 +142,13 @@ fn coding_fragments() {
             assert!(head.is_none());
             source.try_extend(&wire[end..=end]).expect("append byte");
         }
-        let admitted = source.progress().scan().expect("response head")
-            .expect("complete head").admit().expect("response framing");
+        let admitted = source
+            .progress()
+            .scan()
+            .expect("response head")
+            .expect("complete head")
+            .admit()
+            .expect("response framing");
         assert_eq!(admitted.coding(), expected);
     }
 }
-

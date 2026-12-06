@@ -70,7 +70,6 @@ pub(super) fn build(
     let id_type = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #identity>);
     let session = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::Session);
     let tag = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::TransportTag);
-    let capture = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::Response);
     let bound = &plan.egress_bound;
     let output = plan.output(paths);
     let frame = plan.frame(paths);
@@ -174,7 +173,7 @@ pub(super) fn build(
             let #this = self.as_mut().project();
             let #date = #this.#f_stamp;
             #state.notify::<#activate, #slots, #identity, #wire, _, _>(
-                #this.#f_core, #this.#f_life, #clockref, &mut #ctx, #driver, #scratch,
+                &mut #h1::session::Worker { app: #this.#f_core, life: #this.#f_life, clock: #clockref }, &mut #ctx, #driver, #scratch,
             );
         }
     };
@@ -225,33 +224,14 @@ pub(super) fn build(
         "__native",
         "__native_wire",
     ]);
-    let [turn, life, clock, native_v, input, line] =
-        names.locals(["turn", "lifecycle", "clock", "native", "input", "line"]);
-    let empty = quote!(#http::o3::mem::slot::Occupied<
-        #out_lt,
-        #fiber::dope::manifold::network::listener::conn::write::raw::Output<
-            #ctx_lt, #ctx_wire, 'd, #identity, #wire, #output, #tag, #exec,
-            #fiber::dope::manifold::network::conn::egress::reserve::Capacity<{
-                #fiber::dope::manifold::network::listener::conn::write::HEADER_CAPACITY
-            }>,
-            <#exec as #fiber::dope::manifold::network::conn::egress::exec::Mode>::Bound,
-        >,
-    >);
-    let result = quote!(::core::ops::ControlFlow<
-        ::core::result::Result<
-            ::core::result::Result<#h1::session::Flow,
-                #fiber::dope::manifold::network::conn::egress::Failure>,
-            #h1::pump::Reject,
-        >, #empty,
-    >);
+    let [turn, life, native_v, input, line] =
+        names.locals(["turn", "lifecycle", "native", "input", "line"]);
+    let empty = quote!(#h1::session::Native<#out_lt, #ctx_lt, #ctx_wire, 'd, Self, #identity, #wire, #mode>);
+    let result = quote!(#h1::session::Step<#empty>);
     let arguments = quote! {
         #req: &mut #req_ty,
-        #turn: &mut #h1::session::raw::Turn<
-            '_, 'd, #activity, #session, #switch, #capture,
-        >,
+        #turn: &mut #h1::session::Turn<'_, 'd, Self, #identity, #wire, #mode>,
         #life: &mut #mode,
-        #clock: &#h1::server::date::Clock,
-        #id: #id_type,
         #native_v: #empty,
     };
     let routes = quote! {
@@ -290,9 +270,8 @@ pub(super) fn build(
             '_, #wire_lt, 'd, #identity, #wire, #output, #tag, #exec
         >
     );
-    let (recv_api, recv_def) = input::receive(
-        paths, context, plan, &app_defs, &app_ty, &bounds, &native, &tag,
-    );
+    let (recv_api, recv_def) =
+        input::receive(context, plan, &app_defs, &app_ty, &bounds, &native, &tag);
     let new_defs = &dispatch.shape.core_generic_def;
     let new_req = spec.requests(paths, spec.route_specs.iter());
     let futures = &context.exec.slab_bounds;

@@ -1,4 +1,7 @@
-use crate::payload::compress::dynamic::{Field, table::delta};
+use crate::payload::compress::dynamic::{
+    Field,
+    table::{self, delta},
+};
 
 /// Retains the original transaction owner until commit or rollback.
 pub struct Commit<T: delta::raw::Source> {
@@ -9,12 +12,20 @@ const _: () = assert!(size_of::<Commit<delta::Borrow<'_>>>() == 2 * size_of::<us
 
 impl<T: delta::raw::Source> Commit<T> {
     pub fn fields(&self) -> impl DoubleEndedIterator<Item = Field<'_>> {
-        self.owner.parts().1.iter().map(|item| item.0)
+        delta::raw::iter(self.owner.parts().1).map(|item| item.0)
     }
 
     pub fn apply(mut self) -> T {
-        // SAFETY: finish retained this exact pair, excluding intervening access.
-        unsafe { delta::raw::apply(&mut self.owner) };
+        let (table, pending) = self.owner.parts_mut();
+        for (field, digest, size) in delta::raw::iter(pending) {
+            table::Input {
+                table,
+                field,
+                digest,
+                size,
+            }
+            .insert();
+        }
         self.owner
     }
 

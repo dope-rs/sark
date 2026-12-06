@@ -6,19 +6,21 @@ use o3::buffer::{
 use sark_core::duplex::Directive;
 
 use crate::{
-    fragment, inbound,
+    fragment, frame, inbound,
     server::{ConnState, Error, Message, Phase, Response, app::Sink},
 };
 
 pub(super) struct Output<'a> {
     pub(super) response: Response<'a>,
     pub(super) body: Option<NonEmpty<Shared>>,
+    start: usize,
 }
 
 impl<'a> Output<'a> {
-    pub(super) fn new(buffer: write::raw::Slice<'a, &'a mut usize>) -> Self {
+    pub(super) fn new(write: write::raw::Slice<'a, &'a mut usize>) -> Self {
         Self {
-            response: Response::new(buffer),
+            start: write.len(),
+            response: Response { write },
             body: None,
         }
     }
@@ -29,20 +31,28 @@ impl<'a> Output<'a> {
         message: inbound::Message<'_, '_, inbound::ClientPeer>,
         user: &H,
     ) -> Result<Option<Phase>, Error> {
-        if required <= self.response.user {
-            let room = self.response.user;
-            let before = self.response.written;
-            self.response.user = required;
-            let result = Self::dispatch(user, message.commit(), &mut self.response);
-            self.response.user = room - (self.response.written - before);
-            return result.map(Some);
+        if let Ok(write) = self
+            .response
+            .write
+            .reborrow()
+            .try_limit(required, frame::MAX_SERVER_CONTROL_WIRE)
+        {
+            return Self::dispatch(user, message.commit(), &mut Response { write }).map(Some);
         }
-        if self.response.written != 0 {
+        if self.response.write.len() != self.start {
             return Ok(None);
         }
         let mut owner = storage::Owned::try_with(required).map_err(Error::Allocate)?;
-        let mut response = Response::owned(&mut owner);
-        let result = Self::dispatch(user, message.commit(), &mut response);
+        let mut write = write::raw::Slice::from(&mut owner);
+        let mut stage = write.stage();
+        let result = Self::dispatch(
+            user,
+            message.commit(),
+            &mut Response {
+                write: stage.body(),
+            },
+        );
+        stage.commit();
         if let Ok(owner) = NonEmpty::try_new(owner) {
             self.body = Some(owner.into());
         }

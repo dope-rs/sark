@@ -7,6 +7,7 @@ use sark_h2::{
     stream::State,
 };
 use sark_http::field;
+use sark_http::field::metadata::block::{Plan, Response};
 
 use crate::common::headers::{self, entry};
 
@@ -14,7 +15,6 @@ pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{
         Error,
         config::{Config, Settings},
@@ -31,7 +31,7 @@ use crate::common::{
 
 #[test]
 fn large_block_grows_output() {
-    let mut client = Connection::<ClientRole>::try_new().expect("construct the default client");
+    let mut client = Connection::<Response>::try_new().expect("construct the default client");
     let before = client.queued();
     let stream = client
         .streams()
@@ -81,8 +81,8 @@ fn continuation_retries() {
             outbound_capacity: 65_536,
             ..Config::default()
         };
-        let mut client = Connection::<ClientRole>::with_config(config).expect("request client");
-        let mut server = Connection::<ServerRole>::with_config(config).expect("request peer");
+        let mut client = Connection::<Response>::with_config(config).expect("request client");
+        let mut server = Connection::<Plan>::with_config(config).expect("request peer");
         let value = vec![b'~'; length];
         let id = client
             .streams()
@@ -105,9 +105,7 @@ fn continuation_retries() {
             .prepare(prefixes.cursor().expect("prefix slot"))
             .ok()
             .expect("prepare retained headers");
-        let offered = prepared.try_bind().expect("bind retained headers");
-        assert!(matches!(&offered, io::Offer::Body(_)));
-        drop(offered);
+        drop(prepared);
         assert_eq!(prefixes.available(), 1);
         assert_eq!(client.queued(), queued);
 
@@ -191,7 +189,7 @@ fn continuation_retries() {
 
 #[test]
 fn request_reuses_id() {
-    let mut client = Connection::<ClientRole>::with_config(Config {
+    let mut client = Connection::<Response>::with_config(Config {
         outbound_capacity: 128,
         ..Config::default()
     })
@@ -285,7 +283,7 @@ fn headers_ignore_headroom() {
 fn peer_limit_is_atomic() {
     let mut settings = Settings::DEFAULT;
     settings.max_header_list_size = Some(48);
-    let mut client = Connection::<ClientRole>::with_config(Config {
+    let mut client = Connection::<Response>::with_config(Config {
         local_settings: settings,
         recv_window_target: 65_535,
         ..Config::default()
@@ -296,7 +294,7 @@ fn peer_limit_is_atomic() {
         .headers()
         .request(POST, Boundary::More)
         .expect("capacity fixture");
-    let mut server = Connection::<ServerRole>::try_new().expect("construct the response server");
+    let mut server = Connection::<Plan>::try_new().expect("construct the response server");
     let _ = server
         .ingress()
         .ingest(client.output().0)
@@ -357,13 +355,13 @@ fn peer_limit_is_atomic() {
 
 #[test]
 fn local_limit_is_atomic() {
-    let mut client = Connection::<ClientRole>::try_new().expect("construct the response client");
+    let mut client = Connection::<Response>::try_new().expect("construct the response client");
     let id = client
         .streams()
         .headers()
         .request(POST, Boundary::More)
         .expect("capacity fixture");
-    let mut server = Connection::<ServerRole>::with_config(Config {
+    let mut server = Connection::<Plan>::with_config(Config {
         outbound_capacity: 64,
         hpack_encoder: capacity::Encoder {
             header_list: 48,

@@ -1,7 +1,7 @@
 use crate::{
+    conn::io::replies::Pending,
     frame::ErrorCode,
     manifold::{
-        encoder::Pending,
         owners::Projection,
         requests,
         server::{
@@ -43,30 +43,46 @@ use sark_core::{
         Invoke, Route,
         task::{self, Body, response::StreamSlot},
     },
-    request,
     route::Schema,
 };
-use sark_http::field::metadata::section::storage::Bytes;
 use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, ops::ControlFlow, pin::Pin, ptr};
 
-/// The original final task storage for a response that actually supplies a Stream.
-pub struct Streams<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize> {
-    scope: Scope<
-        'brand,
-        Pin<
-            &'slot mut schedule::Pool<
-                'd,
-                Flat,
-                KeyTag<ID>,
-                server::Handle<'d, ID>,
-                server::Handle<'d, ID>,
-            >,
-        >,
+pub(super) type Installed<'slot, 'quota, 'd, Task, Flat, Case, const ID: u8, const N: usize> = (
+    Task,
+    schedule::raw::Record<
+        'slot,
+        'd,
+        Flat,
+        server::Handle<'d, ID>,
+        schedule::raw::Attached<'slot, 'd, server::Handle<'d, ID>>,
+        Case,
     >,
-    quota: [&'slot mut u32; N],
+    task::Quota<'quota, N>,
+);
+
+type Pool<'d, Flat, const ID: u8> =
+    schedule::Pool<'d, Flat, KeyTag<ID>, server::Handle<'d, ID>, server::Handle<'d, ID>>;
+
+type Admission<'slot, 'brand, 'd, Flat, const ID: u8> = schedule::raw::Admission<
+    'slot,
+    'brand,
+    'd,
+    Flat,
+    KeyTag<ID>,
+    server::Handle<'d, ID>,
+    server::Handle<'d, ID>,
+>;
+
+pub struct Tasks<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize> {
+    pub scope: Scope<'brand, Pin<&'slot mut Pool<'d, Flat, ID>>>,
+    pub quota: [&'slot mut u32; N],
+    pub parent: RootWaker<'d>,
+    pub tag: Case,
+}
+
+struct Streams<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize> {
+    tasks: Tasks<'slot, 'brand, 'd, Flat, Case, ID, N>,
     target: server::Handle<'d, ID>,
-    parent: RootWaker<'d>,
-    tag: Case,
 }
 
 impl<'slot, 'brand, 'd, Flat, Case, S, const ID: u8, const N: usize> StreamSlot<S>
@@ -75,36 +91,32 @@ where
     Case: schedule::raw::Variant<Flat, Value = Body<Case, S>>,
 {
     type Owner = Result<
-        Option<(
-            fixed::Id<'brand, 'd, KeyTag<ID>, external::Key<Epoch>>,
-            schedule::raw::Record<
+        Option<
+            Installed<
+                'slot,
                 'slot,
                 'd,
+                fixed::Id<'brand, 'd, KeyTag<ID>, external::Key<Epoch>>,
                 Flat,
-                server::Handle<'d, ID>,
-                schedule::raw::Attached<'slot, 'd, server::Handle<'d, ID>>,
                 Case,
+                ID,
+                N,
             >,
-            task::Quota<'slot, N>,
-        )>,
+        >,
         queue::Error<server::Handle<'d, ID>>,
     >;
 
-    fn insert(mut self, source: Option<S>) -> Self::Owner {
+    fn insert(self, source: Option<S>) -> Self::Owner {
         let Some(source) = source else {
             return Ok(None);
         };
-        if self.quota.first().is_some_and(|rest| **rest == 0) {
-            drop(source);
-            return Err(Task(Error::Capacity {
-                requested: NonZero::<usize>::MIN,
-                available: 0,
-            }));
-        }
-        let admit = match self
-            .scope
-            .into_admit(Owner::from(self.target.connection()), self.parent)
-        {
+        let Tasks {
+            scope,
+            mut quota,
+            parent,
+            tag,
+        } = self.tasks;
+        let admit = match Tasks::<_, Case, ID, N>::admit(scope, &quota, parent, self.target) {
             Ok(admit) => admit,
             Err(error) => {
                 drop(source);
@@ -113,22 +125,40 @@ where
         };
         let (id, state) = admit.install::<Case>(
             Body {
-                tag: self.tag,
+                tag,
                 held: true,
                 stream: source,
             },
             self.target,
         );
-        for rest in self.quota.iter_mut() {
+        for rest in quota.iter_mut() {
             **rest -= 1;
         }
-        Ok(Some((id, state.idle(), task::Quota::new(self.quota))))
+        Ok(Some((id, state.idle(), task::Quota::new(quota))))
     }
 }
 
 impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
-    Streams<'slot, 'brand, 'd, Flat, Case, ID, N>
+    Tasks<'slot, 'brand, 'd, Flat, Case, ID, N>
 {
+    pub(super) fn admit(
+        scope: Scope<'brand, Pin<&'slot mut Pool<'d, Flat, ID>>>,
+        quota: &[&mut u32; N],
+        parent: RootWaker<'d>,
+        target: server::Handle<'d, ID>,
+    ) -> Result<Admission<'slot, 'brand, 'd, Flat, ID>, queue::Error<server::Handle<'d, ID>>> {
+        const {
+            assert!(N <= 1);
+        }
+        if quota.first().is_some_and(|left| **left == 0) {
+            return Err(Task(Error::Capacity {
+                requested: NonZero::<usize>::MIN,
+                available: 0,
+            }));
+        }
+        scope.into_admit(Owner::from(target.connection()), parent)
+    }
+
     /// # Safety
     /// The product is this root's initialized Ready variant and uses the supplied task scope.
     pub unsafe fn open<
@@ -141,38 +171,17 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
         L,
         D,
         B,
-        A: server::raw::Application<'d, ID>,
+        A,
         M: release::Mode,
         O: credit::Origin,
     >(
+        self,
         bound: server::raw::Input<'a, 'd, A, M, O, ID>,
         input: credit::raw::Loan<
-            slot::Occupied<
-                'a,
-                decode::raw::Buffered<
-                    T,
-                    <Q::Head as request::Projection<Q>>::Data<Bytes>,
-                    flow::raw::Receiver<'d, Q::Body, (), Infallible, admit::Buffered>,
-                >,
-            >,
+            slot::Occupied<'a, super::input::Buffered<'d, T, Q, admit::Buffered>>,
             O,
         >,
         app: &S,
-        scope: Scope<
-            'brand,
-            Pin<
-                &'slot mut schedule::Pool<
-                    'd,
-                    Flat,
-                    KeyTag<ID>,
-                    server::Handle<'d, ID>,
-                    server::Handle<'d, ID>,
-                >,
-            >,
-        >,
-        quota: [&'slot mut u32; N],
-        parent: RootWaker<'d>,
-        tag: Case,
         ledger: &mut credit::raw::Ledger<'_, O>,
         native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
     ) -> ControlFlow<(), Option<requests::Id>>
@@ -202,12 +211,9 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
         use server::Handle;
         use task::Error::Admission;
         let id = bound.id();
-        let storage = Self {
-            scope,
-            quota,
+        let storage = Streams {
+            tasks: self,
             target: Handle::from_request(native.handle, id),
-            parent,
-            tag,
         };
         let (head, body) = decode::raw::Buffered::take(input);
         let body = {
@@ -218,8 +224,7 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
         let response = native.dispatch::<R, S, Q, _>(
             id,
             bound.method(),
-            body,
-            head,
+            (head, body),
             app,
             storage,
             slot::raw::Vacant::new(&mut output),
@@ -228,15 +233,16 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
         let error = match response {
             Ok((reply, stored)) => {
                 match stored.map_err(|error| ErrorCode::from(Admission(error).rejection())) {
-                    Ok(Some((task, entry, quota))) => {
+                    Ok(Some(installed)) => {
                         let flow = Id::new(native.handle, id.stream_id());
                         native.life.observe(Event::TaskAdmitted(flow));
                         native.life.observe(Event::TaskPollReady(flow));
                         let cancel = ingress::cancelled(native, id);
                         if !matches!(cancel, Ok(false)) {
+                            let (task, entry, quota) = installed;
                             let _ = quota.discard(entry);
                             drop(task);
-                            Pending::discard(reply, native.h3.h3_mut(), id);
+                            Pending::discard(reply, native.h3.h3_mut().reply(), id.target());
                             let _ = bound.live.finish(
                                 native,
                                 id,
@@ -248,7 +254,7 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
                         }
                         unsafe {
                             let _ = bound.live.stream::<false, _, _, _, _, _, N>(
-                                place, id, reply, task, entry, quota, native,
+                                place, id, reply, installed, native,
                             );
                         }
                         return ControlFlow::Break(());

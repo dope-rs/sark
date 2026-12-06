@@ -64,7 +64,6 @@ impl Handler {
         use syn::ReturnType;
 
         let ns_core = &paths.core;
-        let ns_fiber = &paths.fiber;
         let Self {
             mut fun,
             entry,
@@ -146,7 +145,7 @@ impl Handler {
             Mode::Native | Mode::Duplex => output,
         };
         let life = Lifetimes::new(&output);
-        let input = Inputs::parse(&mut fun, request, mode)?;
+        let input = Inputs::parse(&mut fun, request, mode, paths)?;
         let state_lt = match (mode, &input.request, &input.state) {
             (Mode::Duplex, Request::Argument, State::Argument { lifetime, .. }) => {
                 lifetime.as_ref()
@@ -321,7 +320,6 @@ impl Handler {
                         'req, 'd, #source, #body_ty
                     >),
                 syn::parse_quote!(&#env #state),
-                syn::parse_quote!(#ns_fiber::driver::schedule::clock::timer::Timer<'d>),
             );
             if matches!(mode, Mode::Native) {
                 let request = matches!(input.request, Request::Argument);
@@ -341,8 +339,10 @@ impl Handler {
                 let req_arg = request.then(|| quote::quote!(#v_rqst,));
                 let env_arg =
                     matches!(input.state, State::Argument { .. }).then(|| quote::quote!(#v_state,));
-                let discard = matches!(input.request, Request::Declared)
-                    .then(|| quote::quote!(::core::mem::drop(#v_rqst);));
+                let discard = matches!(input.request, Request::Declared).then(|| {
+                    let declared = generics.local("__sark_declared_request");
+                    quote::quote!({ let #declared = #v_rqst; })
+                });
                 let raw_args = (request || body.is_some())
                     .then(|| quote::quote!(#body_ty, #ranges: Copy + 'd,));
                 let src_arg =

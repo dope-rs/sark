@@ -1,5 +1,5 @@
-use std::{ops::ControlFlow, task::Poll};
 use std::num::NonZero;
+use std::{ops::ControlFlow, task::Poll};
 pub mod common;
 
 use common::{
@@ -7,10 +7,7 @@ use common::{
     segment::{Projected, RawField},
 };
 use dope_test::alloc::Tracker;
-use sark_json::{
-    Error, parsing,
-    segment::{Decoder},
-};
+use sark_json::{Error, parsing, segment::Decoder};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -62,7 +59,11 @@ fn split_budget() {
 fn projection_capacity() {
     let mut decoder = Decoder::<Projected>::new(br#"{"value":{}}"#.try_split(9).expect("segments"))
         .expect("decoder");
-    let (result, (allocs, _)) = Tracker::usage(|| decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())));
-    assert!(matches!(result, Poll::Ready(Ok(ControlFlow::Break(((), _))))));
+    let (result, (allocs, _)) =
+        Tracker::usage(|| decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())));
+    assert!(matches!(
+        result,
+        Poll::Ready(Ok(ControlFlow::Break(((), _))))
+    ));
     assert_eq!(allocs, 1);
 }

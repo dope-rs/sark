@@ -15,7 +15,7 @@ use dope::core::driver::route::table::conn;
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors::Claim;
-use dope::core::executor::{self, Build as _, session::Session};
+use dope::core::executor::{self, Build as _, session::Observed};
 use dope::core::io::socket;
 use dope::core::io::socket::option;
 use dope::core::platform::affinity::Cpu;
@@ -121,7 +121,8 @@ fn serve<'run>(
         .and_then(|needs| needs.apply_to(settings::Config::for_profile::<timing::Throughput>()))
         .map_err(|cause| Failure::First(Admission::Second(cause)))?;
     let mut output = Output { error: None };
-    let native = match context.try_build(layout) {
+    let mut place = Default::default();
+    let native = match context.try_build(layout, &mut place) {
         Ok(native) => native,
         Err(cause) => {
             output.write(format_args!(
@@ -131,7 +132,7 @@ fn serve<'run>(
             return Err(Failure::Second(Execution::First(output.error)));
         }
     };
-    let result = native.run(
+    native.observe(
         (),
         plan,
         |plan, _storage, core| {
@@ -152,32 +153,43 @@ fn serve<'run>(
                     .build(app, watch, core.driver())
                     .map_err(manifold::BuildError::Create)
                     .map_err(lending::Error::Build)?;
-                Session::run(core, native, |app| app.drive_until(wait))
+                Observed::run(core, native, |app| app.drive_until(wait))
             };
             watch.finish(done).map_err(lending::Error::Run)
         },
         &mut output,
-    );
-    match result {
-        Ok(Ok(Ok(done))) => {
-            return match output.error {
-                Some(error) => Err(Failure::Second(Execution::Second(error))),
-                None => Ok(done),
-            };
-        }
-        Ok(Ok(Err(cause))) => output.write(format_args!("echo_server: execution: {cause:?}")),
-        Ok(Err(lending::Error::Build(cause))) => {
-            output.write(format_args!("echo_server: construction: {cause:?}"));
-        }
-        Ok(Err(lending::Error::Run(cause))) => {
-            output.write(format_args!("echo_server: session: {:?}", cause.cause()));
-        }
-        Err(cause) => output.write(format_args!(
-            "echo_server: native retirement: {:?}",
-            cause.cause()
-        )),
-    }
-    Err(Failure::Second(Execution::First(output.error)))
+        |output, result| {
+            match result {
+                Ok(Ok((Ok(done), None))) => {
+                    return match output.error.take() {
+                        Some(error) => Err(Failure::Second(Execution::Second(error))),
+                        None => Ok(done),
+                    };
+                }
+                Ok(Ok((_, Some(cause)))) => output.write(format_args!(
+                    "echo_server: session: {:?}",
+                    cause.cause::<Infallible>()
+                )),
+                Ok(Ok((Err(cause), None))) => {
+                    output.write(format_args!("echo_server: execution: {cause:?}"))
+                }
+                Ok(Err(lending::Error::Build(cause))) => {
+                    output.write(format_args!("echo_server: construction: {cause:?}"));
+                }
+                Ok(Err(lending::Error::Run(cause))) => {
+                    output.write(format_args!("echo_server: session: {:?}", cause.cause()));
+                }
+                Err((failure, _prior)) => output.write(format_args!(
+                    "echo_server: native retirement: {:?}",
+                    dope::core::driver::life::domain::Cause::<&Infallible>::Close {
+                        storage: None,
+                        failure
+                    }
+                )),
+            }
+            Err(Failure::Second(Execution::First(output.error.take())))
+        },
+    )
 }
 
 struct Output {

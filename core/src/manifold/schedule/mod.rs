@@ -172,13 +172,13 @@ impl<B: Copy> ControlTurn<B> {
 
 impl<B: Block> ControlTurn<B> {
     fn account(&self, policy: &mut policy::Policy) {
-        if let Step::Blocked(block) = self.step {
-            if matches!(
+        if let Step::Blocked(block) = self.step
+            && matches!(
                 (block.wait(), self.activity),
                 (Wait::Egress, WorkClass::Data)
-            ) {
-                policy.block_data();
-            }
+            )
+        {
+            policy.block_data();
         }
     }
 

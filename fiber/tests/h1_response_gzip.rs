@@ -15,15 +15,12 @@ fn frames_compressed() {
     harness.run(|context, listener| {
         let events = Cell::new(Vec::new());
         let audits = Cell::new(None);
-        server::Plan::try_run(
+        server::Plan::run(
             plan,
             context,
             listener,
             encoding::Observer(Log(&events, &audits), Cell::from_mut(&mut errors)),
-        )
-        .as_ref()
-        .map_err(|cause| cause.cause())
-        .expect("observed H1 server");
+        );
         assert_eq!(audits.get(), None);
         Ok::<_, Infallible>(())
     }, |bind| {

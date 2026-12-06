@@ -213,7 +213,7 @@ unsafe impl<I> compact::raw::Read for Table<'_, I> {
         self.ledger.store.layout().index()
     }
     fn bytes(&self) -> &[u8] {
-        tail::View::new(&self.ledger.store.bytes).as_slice()
+        tail::raw::View::new(&self.ledger.store.bytes).as_slice()
     }
 }
 

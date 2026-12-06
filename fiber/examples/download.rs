@@ -62,7 +62,7 @@ impl<'d> task::Stream<'d> for Chunks {
 
 #[sark::handler]
 fn download(request: Request) -> Stream<Chunks, [Entry<'d>; 1]> {
-    let count = str::from_utf8(request.n.as_ref())
+    let count = str::from_utf8(request.n)
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(10);

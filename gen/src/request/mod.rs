@@ -109,6 +109,12 @@ pub(super) fn build(
         views.push(quote!(#ident: #v_auth));
         types::retained(ty, paths)
     });
+    let declaration = fields::Declaration {
+        paths,
+        vis: &vis,
+        schema: &name,
+        symbols: &symbols,
+    };
     let binding::Binding {
         declaration: headdecl,
         code: headcode,
@@ -119,7 +125,12 @@ pub(super) fn build(
         wire,
         capture,
     } = binding::build(
-        paths, &vis, &name, &headers, &raw_head, &fields, ordered, &symbols, &mut views,
+        &declaration,
+        &headers,
+        &raw_head,
+        &fields,
+        ordered,
+        &mut views,
     )?;
     let head_ref = wire.then(|| {
         quote! {
@@ -208,39 +219,11 @@ pub(super) fn build(
     };
 
     let (hkind, slot_dec, slot_def, himpl) = if head.is_empty() {
-        let v_slot = local("slot");
         (
             quote!(#ns_http::request::Discard),
             proc_macro2::TokenStream::new(),
             proc_macro2::TokenStream::new(),
-            quote! {
-                fn prefix(
-                    _: &[::core::primitive::u8],
-                ) -> #ns_http::request::Prefix<Self::Header> {
-                    #ns_http::request::Prefix::Miss(0)
-                }
-
-                fn slice(
-                    _: &[::core::primitive::u8],
-                ) -> ::core::option::Option<Self::Header> {
-                    ::core::option::Option::None
-                }
-
-                fn span(
-                    _: #ns_http::field::metadata::map::record::Span<'_>,
-                ) -> ::core::option::Option<Self::Header> {
-                    ::core::option::Option::None
-                }
-
-                fn set(
-                    _: &mut Self::RawHeaders,
-                    #v_slot: Self::Header,
-                    _: &[::core::primitive::u8],
-                    _: #ns_http::request::span::Span,
-                ) -> ::core::result::Result<(), Self::Error> {
-                    match #v_slot {}
-                }
-            },
+            scan::discard(paths),
         )
     } else {
         imports.push(slot.clone());
@@ -298,9 +281,8 @@ pub(super) fn build(
             },
         )
     };
-    let expand = params::Expansion::try_new(
-        paths, &captures, &vis, &name, &params, &raw_path, &symbols, &mut views,
-    )?;
+    let expand =
+        params::Expansion::try_new(&declaration, &captures, &params, &raw_path, &mut views)?;
     if !captures.is_empty() {
         imports.extend([params.clone(), raw_path.clone()]);
     }
@@ -359,7 +341,12 @@ pub(super) fn build(
     });
     own_init.push(quote!(#marker: ::core::marker::PhantomData));
     let (in_err, body_v, params_t, input_t, bounds) = body.project(
-        paths, path_err, &v_body, &body_id, &value_id, &range_id, &loan, &mut views,
+        paths,
+        path_err,
+        &v_body,
+        [&body_id, &value_id, &range_id],
+        &loan,
+        &mut views,
     );
     let body_ty = body.task(paths);
 

@@ -100,7 +100,7 @@ pub(crate) struct Plan {
 }
 
 pub(super) struct Store {
-    bytes: tail::Block<State, u8>,
+    bytes: tail::raw::Block<State, u8>,
 }
 
 impl Plan {
@@ -117,7 +117,7 @@ impl Plan {
 
 impl Store {
     pub(super) fn header(&self) -> &State {
-        tail::View::new(&self.bytes).header()
+        tail::raw::View::new(&self.bytes).header()
     }
     pub(super) fn header_mut(&mut self) -> &mut State {
         self.bytes.header_mut()

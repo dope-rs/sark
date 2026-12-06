@@ -1,75 +1,46 @@
-use dope::core::BranchError;
 use o3::mem::slot;
-use std::mem::MaybeUninit;
-pub mod chunks;
-
 use sark_core::body::{
-    self,
-    admit::{Finished, Length, Plan, Track},
+    admit::{Length, Plan},
     flow, ingress,
 };
-use sark_h1::{
-    View,
-    wire::{self, body::Decode},
-};
+use sark_h1::{View, wire};
 use sark_http::h1::chunk::Limit;
+use std::mem::MaybeUninit;
 
-pub struct Stream {
-    wire: Vec<u8>,
-    len: usize,
-}
+pub mod chunks;
 
-impl Stream {
-    pub fn new() -> Self {
-        let len = ingress::MAX_CHUNK_PAYLOAD_RANGES + ingress::PAGE_BYTES;
-        let mut wire = b"1\r\na\r\n".repeat(ingress::MAX_CHUNK_PAYLOAD_RANGES);
-        wire.extend_from_slice(format!("{:x}\r\n", ingress::PAGE_BYTES).as_bytes());
-        wire.extend_from_slice(&[b'a'; ingress::PAGE_BYTES]);
-        wire.extend_from_slice(b"\r\n0\r\n\r\n");
-        Self { wire, len }
+pub fn streamed<'s, 'd, C: flow::raw::Buffer<'d>>(
+    storage: &'s mut MaybeUninit<C::Ingress>,
+    ranges: &mut ingress::Ranges,
+) -> (slot::Occupied<'s, C::Ingress>, usize) {
+    let len = ingress::MAX_CHUNK_PAYLOAD_RANGES + ingress::PAGE_BYTES;
+    let mut wire = b"1\r\na\r\n".repeat(ingress::MAX_CHUNK_PAYLOAD_RANGES);
+    wire.extend_from_slice(format!("{:x}\r\n", ingress::PAGE_BYTES).as_bytes());
+    wire.extend_from_slice(&[b'a'; ingress::PAGE_BYTES]);
+    wire.extend_from_slice(b"\r\n0\r\n\r\n");
+    // SAFETY: storage and ranges belong to this request until the completed pages are returned.
+    let parsed = unsafe {
+        wire::raw::Chunked::default().decode::<C>(
+            View::Borrowed(&wire),
+            0,
+            &Limit::with_body(len),
+            &mut Default::default(),
+            storage,
+            ranges,
+        )
     }
-
-    pub fn decode<'d, C: flow::raw::Buffer<'d>>(
-        self,
-        pages: &mut MaybeUninit<C::Ingress>,
-        ranges: &mut ingress::Ranges,
-    ) -> Result<
-        Option<(usize, usize, wire::raw::Flow, Track<Finished>)>,
-        BranchError<Decode, body::Error>,
-    > {
-        let mut parser = wire::raw::Chunked::default();
-        // SAFETY: the caller keeps pages and ranges in the same exclusive request root.
-        let parsed = unsafe {
-            parser.decode::<C>(
-                View::Borrowed(&self.wire),
-                0,
-                self.len,
-                &Limit::with_body(self.len),
-                &mut Default::default(),
-                pages,
-                ranges,
-            )
-        }
-        .map_err(BranchError::First)?;
-        // SAFETY: successful decode initialized this same backing and relinquished its destructor.
-        let mut pages = unsafe { slot::raw::Vacant::new(pages).assume_init() };
-        let result = match parsed {
-            Some((used, flow)) => {
-                // SAFETY: these are the unchanged original fields consumed by decode above.
-                unsafe { flow::raw::Ingress::<'d, C>::flush(pages.get_mut(), ranges) }
-                    .map_err(Decode::Ingress)
-                    .map_err(BranchError::First)?;
-                let track = Plan::new(C::INTAKE.retention(), self.len, Length::Unknown)
-                    .try_admit(
-                        self.len,
-                        <C::Ingress as flow::raw::Ingress<'d, C>>::retained_len(pages.get_mut()),
-                    )
-                    .map_err(BranchError::Second)?;
-                Some((used, self.wire.len(), flow, track))
-            }
-            None => None,
-        };
-        drop(pages.into_uninit());
-        Ok(result)
-    }
+    .expect("valid chunked body");
+    // SAFETY: a successful decode initialized the original slot.
+    let mut pages = unsafe { slot::raw::Vacant::new(storage).assume_init() };
+    let (used, flow) = parsed.expect("complete body");
+    assert_eq!(used, wire.len());
+    assert!(matches!(flow, wire::raw::Flow::Streamed));
+    // SAFETY: the parser completed this exact pair of pages and ranges.
+    unsafe { flow::raw::Ingress::<'d, C>::flush(pages.get_mut(), ranges) }.expect("flush body");
+    let retained = flow::raw::Ingress::<'d, C>::retained_len(&*pages);
+    let track = Plan::new(C::INTAKE.retention(), len, Length::Unknown)
+        .try_admit(len, retained)
+        .expect("admitted chunked body");
+    assert_eq!(track.len(), len);
+    (pages, len)
 }

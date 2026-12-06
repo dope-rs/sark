@@ -12,7 +12,7 @@ use dope_quic::{
     stream::{Recv, Retain, release},
     wire::stream,
 };
-use o3::buffer::{resident, segments, storage, write};
+use o3::buffer::{segments, write};
 use sark_core::{
     body::{credit, flow},
     duplex::{
@@ -30,11 +30,7 @@ use sark_http::{
     owner::{Change, Effect, cause::Acquire},
     payload::response::status::Code,
 };
-use std::{
-    convert::Infallible,
-    mem::{self, MaybeUninit},
-    ops::ControlFlow,
-};
+use std::{convert::Infallible, mem, ops::ControlFlow};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Response {
@@ -69,19 +65,18 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
         D,
         B,
         const FAMILY: usize,
-        A: server::raw::Application<'d, ID>,
+        A,
         M: release::Mode,
         O: credit::Origin,
         const ID: u8,
     >(
-        bound: server::raw::Input<'a, 'd, A, M, O, ID>,
-        vacant: credit::raw::Loan<&'a mut MaybeUninit<A::Incoming>, O>,
+        entry: server::raw::Vacant<'a, 'd, A, M, O, ID>,
         head: <Q::Head as request::Projection<Q>>::Data<Bytes>,
         length: Option<usize>,
         boundary: Boundary,
         app: &'env S,
         native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
-        segments: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+        buffers: &server::raw::Buffers<'d>,
     ) where
         'd: 'env,
         R: duplex::Route<'env, S, Request = Q>,
@@ -101,6 +96,7 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
     {
         use crate::manifold::server::raw::Entry;
         use segments::Error::Retain;
+        let (bound, vacant) = entry.into_parts();
         if matches!(length, Some(1..)) {
             drop(head);
             return bound
@@ -134,7 +130,7 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
         match session {
             Ok(session) => {
                 let session = <A as Construct<R::Session, FAMILY>>::construct(session);
-                let buffer = match segments.try_hold() {
+                let buffer = match buffers.segments.get().try_hold() {
                     Ok(buffer) => buffer,
                     Err(error) => {
                         drop(session);
@@ -217,7 +213,6 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                     });
                 }
                 Err(error) if native.h3.h3().queues.is_pressure(&error) => {
-                    drop(error);
                     live.queue::<true, false>();
                     return ControlFlow::Continue(());
                 }
@@ -231,17 +226,7 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                         error: &error,
                     });
                     let code = error.code::<false>();
-                    drop(error);
-                    return retire::duplex(
-                        Err(code),
-                        native.h3,
-                        native.deadline,
-                        native.life,
-                        native.conn,
-                        native.handle,
-                        native.now,
-                        id,
-                    );
+                    return retire::duplex(native, id, Err(code));
                 }
             }
         }
@@ -329,8 +314,6 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
             && let Err(error) = native.h3.ingress().release(native.conn, stream, bytes)
         {
             manifold::close_connection_scoped(native.conn, error.code());
-            drop(error);
-            drop(step);
             live.idle();
             return ControlFlow::Break(());
         }
@@ -338,8 +321,6 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
             && let Err(error) = native.h3.ingress().resume(native.conn, stream)
         {
             manifold::close_connection_scoped(native.conn, error.code());
-            drop(error);
-            drop(step);
             live.idle();
             return ControlFlow::Break(());
         }
@@ -365,17 +346,7 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                     error: &error,
                 });
                 let code = error.code::<false>();
-                drop(error);
-                retire::duplex(
-                    Err(code),
-                    native.h3,
-                    native.deadline,
-                    native.life,
-                    native.conn,
-                    native.handle,
-                    native.now,
-                    id,
-                )
+                retire::duplex(native, id, Err(code))
             }
             Transaction::Violation(error) => {
                 live.entry.get_mut().entry = Entry::Stopped;
@@ -383,16 +354,7 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                 let code = match error {
                     Violation::OutputAfterFinish | Violation::PrefixPending => ErrorCode::Internal,
                 };
-                retire::duplex(
-                    Err(code),
-                    native.h3,
-                    native.deadline,
-                    native.life,
-                    native.conn,
-                    native.handle,
-                    native.now,
-                    id,
-                )
+                retire::duplex(native, id, Err(code))
             }
             Transaction::Committed {
                 after: After::Finished,
@@ -400,16 +362,7 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
             } => {
                 live.entry.get_mut().entry = Entry::Stopped;
                 live.remove();
-                retire::duplex(
-                    Ok(()),
-                    native.h3,
-                    native.deadline,
-                    native.life,
-                    native.conn,
-                    native.handle,
-                    native.now,
-                    id,
-                )
+                retire::duplex(native, id, Ok(()))
             }
             Transaction::Committed {
                 after: After::Turn, ..

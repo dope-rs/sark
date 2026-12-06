@@ -46,7 +46,7 @@ pub(super) struct Config {
 
 pub(super) struct Ingress<
     'd,
-    K: crate::Role,
+    K: block::Initial,
     P: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
     E: event::Evidence = event::Retirement,
@@ -64,7 +64,7 @@ impl<
     P: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     E: event::Evidence,
-    K: crate::Role,
+    K: block::Initial,
 > Ingress<'d, K, P, C, E>
 {
     pub(super) fn try_new(config: Config) -> Result<Self, build::Ingress> {
@@ -94,7 +94,7 @@ impl<
 }
 
 impl PrefacePhase {
-    pub(super) fn for_role<R: crate::Role>() -> Self {
+    pub(super) fn for_role<R: block::Initial>() -> Self {
         match crate::Endpoint::of::<R>() {
             Endpoint::Client => Self::InitialSettings,
             Endpoint::Server => Self::Magic,

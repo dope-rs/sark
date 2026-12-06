@@ -14,7 +14,6 @@ pub mod common;
 use o3::buffer::storage::Shared;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{
         Error, config,
         config::{Config, Settings, Validated, capacity},
@@ -27,20 +26,21 @@ use sark_h2::{
         numbers::{Flags, SettingId},
     },
 };
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::{
     field::{self, metadata::section::rules},
-    preface::CLIENT_PREFACE,
+    preface::CLIENT,
 };
 
 use crate::common::protocol::conn::Authority;
 
 #[test]
 fn applies_peer_settings() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
     let _ = conn
         .ingress()
-        .ingest(CLIENT_PREFACE)
+        .ingest(CLIENT)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -70,7 +70,7 @@ fn applies_peer_settings() {
 
 #[test]
 fn emits_settings_ack() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_server(&mut conn)
         .expect("connection preface");
@@ -91,11 +91,11 @@ fn emits_settings_ack() {
 
 #[test]
 fn rejects_small_frame_size() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
     let _ = conn
         .ingress()
-        .ingest(CLIENT_PREFACE)
+        .ingest(CLIENT)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -116,11 +116,11 @@ fn rejects_small_frame_size() {
 
 #[test]
 fn rejects_bad_push() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
     let _ = conn
         .ingress()
-        .ingest(CLIENT_PREFACE)
+        .ingest(CLIENT)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -141,11 +141,11 @@ fn rejects_bad_push() {
 
 #[test]
 fn rejects_settings_size() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
     let _ = conn
         .ingress()
-        .ingest(CLIENT_PREFACE)
+        .ingest(CLIENT)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -172,7 +172,7 @@ fn rejects_settings_size() {
 
 #[test]
 fn rejects_ack_payload() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_server(&mut conn)
         .expect("connection preface");
@@ -197,7 +197,7 @@ fn rejects_ack_payload() {
 
 #[test]
 fn client_applies_settings() {
-    let mut conn = Connection::<ClientRole>::try_new().expect("client fixture");
+    let mut conn = Connection::<Response>::try_new().expect("client fixture");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PrefaceComplete)
@@ -226,7 +226,7 @@ fn client_applies_settings() {
 
 #[test]
 fn default_hpack_foot() {
-    let valid = Validated::<ClientRole>::new(Config::default())
+    let valid = Validated::<Response>::new(Config::default())
         .expect("default H2 configuration must be valid");
     let foot = valid.hpack_foot();
     assert_eq!(foot.arena_bytes(), 12_192);
@@ -240,8 +240,8 @@ fn default_hpack_foot() {
 #[test]
 fn zst_authority_stays_free() {
     assert_eq!(
-        mem::size_of::<Connection<ClientRole>>(),
-        mem::size_of::<Connection<ClientRole, rules::RetainRaw, Shared, Authority>>(),
+        mem::size_of::<Connection<Response>>(),
+        mem::size_of::<Connection<Response, rules::RetainRaw, Shared, Authority>>(),
     );
 }
 
@@ -251,7 +251,7 @@ fn peer_table_sets_limit() {
         header_table_size: 64,
         ..Settings::DEFAULT
     };
-    let valid = Validated::<ClientRole>::new(Config {
+    let valid = Validated::<Response>::new(Config {
         local_settings: local,
         hpack_encoder: capacity::Encoder {
             table: 8192,
@@ -261,7 +261,7 @@ fn peer_table_sets_limit() {
     })
     .expect("valid protocol fixture must be accepted");
     let foot = valid.hpack_foot();
-    let initial = Validated::<ClientRole>::new(Config {
+    let initial = Validated::<Response>::new(Config {
         hpack_encoder: capacity::Encoder {
             table: 8192,
             ..Default::default()
@@ -272,7 +272,7 @@ fn peer_table_sets_limit() {
     assert!(foot == initial.hpack_foot());
     assert_eq!(foot.allocations(), 2);
 
-    let mut conn: Connection<ClientRole> = valid
+    let mut conn: Connection<Response> = valid
         .open()
         .expect("valid protocol fixture must be accepted");
     assert_eq!(conn.status().local().header_table_size, 64);
@@ -325,7 +325,7 @@ fn peer_table_sets_limit() {
 
 #[test]
 fn duplicate_keeps_shrink() {
-    let mut conn = Connection::<ClientRole>::try_new().expect("client fixture");
+    let mut conn = Connection::<Response>::try_new().expect("client fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_client(&mut conn)
         .expect("connection preface");
@@ -349,7 +349,7 @@ fn duplicate_keeps_shrink() {
 
 #[test]
 fn invalid_keeps_encoder() {
-    let mut conn = Connection::<ClientRole>::try_new().expect("client fixture");
+    let mut conn = Connection::<Response>::try_new().expect("client fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_client(&mut conn)
         .expect("connection preface");
@@ -417,11 +417,11 @@ fn rejects_large_window() {
 
 #[test]
 fn ignores_unknown_setting() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
     let _ = conn
         .ingress()
-        .ingest(CLIENT_PREFACE)
+        .ingest(CLIENT)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),

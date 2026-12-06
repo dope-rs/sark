@@ -5,7 +5,10 @@ use o3::{
 };
 use sark_core::manifold;
 
-use crate::{conn::registry, stream::{Id, Nonzero}};
+use crate::{
+    conn::registry,
+    stream::{Id, Nonzero},
+};
 
 /// ABA-safe active stream identity in one machine word.
 /// The high word is the never-reused wire id; the low word is its stable

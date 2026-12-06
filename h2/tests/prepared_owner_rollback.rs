@@ -1,15 +1,15 @@
 use sark_core::manifold::client::io::{self, Reject};
 use sark_h2::conn::machine::{Connection, streams::Writer};
+use sark_http::field::metadata::block::Response;
 use std::ops::ControlFlow;
 
 #[test]
 fn prepared_owner_rollback() {
     use o3::buffer::{pool, storage};
     use sark_core::manifold::stream::Boundary;
-    use sark_h2::ClientRole;
     use sark_http::field::{self, Entry, Pseudo, Value};
 
-    let mut client = Connection::<ClientRole>::try_new().expect("H2 client allocation");
+    let mut client = Connection::<Response>::try_new().expect("H2 client allocation");
     client.transfer().drain(usize::MAX);
     let stream = client
         .streams()
@@ -45,16 +45,6 @@ fn prepared_owner_rollback() {
             .ok()
             .expect("queued request must retain its prefix owner");
         drop(prepared);
-        assert_eq!(cursors.available(), 1);
-        assert_eq!(client.queued(), before);
-        let prefix = cursors.cursor().expect("the cancelled prefix was returned");
-        let prepared = client.transfer().prepare(prefix);
-        let prepared = prepared
-            .ok()
-            .expect("queued request must retain its prefix owner");
-        let offered = prepared.try_bind();
-        let offered = offered.expect("the prefix binds its rollback owner");
-        drop(offered);
         assert_eq!(cursors.available(), 1);
         assert_eq!(client.queued(), before);
     }

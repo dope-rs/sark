@@ -28,16 +28,14 @@ fn resumes_partial_pipeline() {
     pair.run(
         |context, listener| {
             let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            SkipDispatch::serve(
+            let _done = SkipDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
                 &mut reports,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                crate::common::expect,
+            );
             reports.events().expect("retirement");
             Ok::<(), Infallible>(())
         },
@@ -54,7 +52,7 @@ fn resumes_partial_pipeline() {
             let mut replies = [0; 33 * 117];
             peer.read_exact(&mut replies)
                 .expect("all complete replies across the turn limit");
-            for reply in replies.chunks_exact(117) {
+            for reply in replies.as_chunks::<117>().0 {
                 assert!(reply.starts_with(FULL_HEAD_PREFIX) && reply.ends_with(b"\r\n\r\nok"));
             }
             let mut lean = [0; 2 * LEAN_RESPONSE.len()];
@@ -79,16 +77,14 @@ fn selects_requested_fields() {
     pair.run(
         |context, listener| {
             let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            SelectiveDispatch::serve(
+            let _done = SelectiveDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
                 &mut reports,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                crate::common::expect,
+            );
             reports.events().expect("retirement");
             Ok::<(), Infallible>(())
         },
@@ -177,16 +173,14 @@ fn skip_shapes_headers() {
     pair.run(
         |context, listener| {
             let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            SkipDispatch::serve(
+            let _done = SkipDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
                 &mut reports,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                crate::common::expect,
+            );
             reports.events().expect("retirement");
             Ok::<(), Infallible>(())
         },

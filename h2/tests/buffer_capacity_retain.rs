@@ -10,7 +10,6 @@ use o3::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{
         Error,
         config::{Config, Validated},
@@ -19,9 +18,10 @@ use sark_h2::{
     frame::numbers::ErrorCode,
     hpack::encode::Encoder,
 };
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::{
     field::metadata::{map::record::Entry, section::rules},
-    preface::CLIENT_PREFACE,
+    preface::CLIENT,
 };
 
 use crate::common::{
@@ -36,20 +36,16 @@ fn resident_append() {
     region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
         let budget = domain
             .get_mut()
-            .try_budget(CLIENT_PREFACE.len(), token.proof())
+            .try_budget(CLIENT.len(), token.proof())
             .expect("preface budget");
         let plan = Validated::new(Config::default()).expect("server config");
-        let mut server: Connection<
-            ServerRole,
-            rules::RetainRaw,
-            storage::Shared<resident::State<'_>>,
-        > = plan.open().expect("server");
+        let mut server: Connection<Plan, rules::RetainRaw, storage::Shared<resident::State<'_>>> =
+            plan.open().expect("server");
         let _ = server.ingress().ingest(&[]).expect("empty unbound resume");
         let error = server
             .ingress()
-            .ingest(&CLIENT_PREFACE[..4])
-            .err()
-            .expect("unbound copy");
+            .ingest(&CLIENT[..4])
+            .expect_err("unbound copy");
         assert_eq!(error, Error::Authority(resident::BindError::Unbound));
         assert!(!error.is_pressure());
         server
@@ -58,19 +54,18 @@ fn resident_append() {
             .expect("bind copy authority");
         let _ = server
             .ingress()
-            .ingest(&CLIENT_PREFACE[..4])
+            .ingest(&CLIENT[..4])
             .expect("partial preface");
         assert_eq!(budget.resident(), 4);
         let _ = server
             .ingress()
-            .ingest(&CLIENT_PREFACE[4..])
+            .ingest(&CLIENT[4..])
             .expect("complete preface");
         assert_eq!(budget.resident(), 0);
         let error = server
             .ingress()
             .ingest(&[0; 25])
-            .err()
-            .expect("append budget");
+            .expect_err("append budget");
         assert!(!error.is_pressure());
         let cause = match error {
             Error::Resident(resident::AllocError::Budget(cause)) => Some(cause),
@@ -78,7 +73,7 @@ fn resident_append() {
         }
         .expect("exact append budget failure");
         let (required, left) = cause.into_parts();
-        assert_eq!((required.get(), left), (25, CLIENT_PREFACE.len()));
+        assert_eq!((required.get(), left), (25, CLIENT.len()));
         assert_eq!(budget.resident(), 0);
     });
 }
@@ -91,18 +86,15 @@ fn projection_retries() {
             .get_mut()
             .try_budget(16_384 + 512, token.proof())
             .expect("copy headroom");
-        let mut client = Connection::<ClientRole>::try_new().expect("client");
+        let mut client = Connection::<Response>::try_new().expect("client");
         let stream = client
             .streams()
             .headers()
             .request(POST, Boundary::More)
             .expect("request");
         let plan = Validated::new(Config::default()).expect("server config");
-        let mut server: Connection<
-            ServerRole,
-            rules::RetainRaw,
-            storage::Shared<resident::State<'_>>,
-        > = plan.open().expect("server");
+        let mut server: Connection<Plan, rules::RetainRaw, storage::Shared<resident::State<'_>>> =
+            plan.open().expect("server");
         server.ingress().try_bind(budget).expect("bind authority");
         let _ = server
             .ingress()
@@ -116,8 +108,7 @@ fn projection_retries() {
         let error = server
             .ingress()
             .ingest_owned(input)
-            .err()
-            .expect("copy budget is occupied");
+            .expect_err("copy budget is occupied");
         assert!(!error.is_pressure());
         let cause = match error {
             Error::Resident(resident::AllocError::Budget(cause)) => Some(cause),
@@ -126,7 +117,7 @@ fn projection_retries() {
         .expect("exact projected copy budget failure");
         let (required, left) = cause.into_parts();
         assert_eq!((required.get(), left), (512, 0));
-        assert!(server.next().is_none());
+        assert!(server.next_event().is_none());
         assert_eq!(budget.resident(), 16_384 + 512);
         drop(blocker);
 
@@ -154,7 +145,7 @@ fn projection_retries() {
             .try_drain()
             .expect("discard record extension");
         assert_eq!(data.contiguous(), Some([b'x'; 512].as_slice()));
-        assert!(server.next().is_none());
+        assert!(server.next_event().is_none());
         assert_eq!(budget.resident(), 512);
         drop(data);
         assert_eq!(budget.resident(), 0);
@@ -169,7 +160,7 @@ fn scoped_copy_retries() {
             .get_mut()
             .try_budget(8, token.proof())
             .expect("final DATA budget");
-        let mut client = Connection::<ClientRole>::try_new().expect("client");
+        let mut client = Connection::<Response>::try_new().expect("client");
         let stream = client
             .streams()
             .headers()
@@ -180,11 +171,9 @@ fn scoped_copy_retries() {
             ..Config::default()
         })
         .expect("server config");
-        let mut server: Connection<
-            ServerRole,
-            rules::RetainRaw,
-            storage::Shared<resident::State<'_>>,
-        > = plan.open().expect("server");
+        let mut server: Connection<Plan, rules::RetainRaw, storage::Shared<resident::State<'_>>> =
+            plan.open().expect("server");
+        server.ingress().try_bind(budget).expect("bind DATA budget");
         let _ = server
             .ingress()
             .ingest_owned(storage::Shared::<resident::State<'_>>::from(
@@ -216,11 +205,13 @@ fn scoped_copy_retries() {
             active.map(|(_, value)| value.state()),
         );
         let mut consumed = 0;
-        let error = server
-            .ingress()
-            .borrow_scope(&owner, &budget, &mut consumed)
-            .err()
-            .expect("final copy exceeds occupied budget");
+        // SAFETY: this server is bound to budget and owner stays live on both attempts.
+        let error = unsafe {
+            server
+                .ingress()
+                .borrow_scope(&owner, &budget, &mut consumed)
+        }
+        .expect_err("final copy exceeds occupied budget");
         assert!(!error.is_pressure());
         let cause = match error {
             Error::Hold(hold::Error::Resident(resident::AllocError::Budget(cause))) => Some(cause),
@@ -230,7 +221,7 @@ fn scoped_copy_retries() {
         let (required, left) = cause.into_parts();
         assert_eq!((required.get(), left), (8, 0));
         assert_eq!(consumed, 0);
-        assert!(server.next().is_none());
+        assert!(server.next_event().is_none());
         let active = server.status().streams().get(stream);
         assert_eq!(
             (
@@ -247,10 +238,12 @@ fn scoped_copy_retries() {
         drop(blocker);
         assert_eq!(budget.resident(), 0);
 
-        let _ = server
-            .ingress()
-            .borrow_scope(&owner, &budget, &mut consumed)
-            .expect("retry with the same source and restored reservations");
+        let _ = unsafe {
+            server
+                .ingress()
+                .borrow_scope(&owner, &budget, &mut consumed)
+        }
+        .expect("retry with the same source and restored reservations");
         assert_eq!(consumed, wire.len());
         drop(owner);
         assert_eq!(pool.available(), 1);
@@ -271,7 +264,7 @@ fn scoped_copy_retries() {
             event.finish::<false>(Some(key));
         }
         assert_eq!(data.contiguous(), Some(payload));
-        assert!(server.next().is_none());
+        assert!(server.next_event().is_none());
         assert_eq!(server.status().flow().recv_window().value(), before.0 - 8);
         assert_eq!(
             server
@@ -347,7 +340,7 @@ fn fragments_keep_capacity() {
 
 #[test]
 fn data_retries_once() {
-    let mut client = Connection::<ClientRole>::try_new().expect("construct the data client");
+    let mut client = Connection::<Response>::try_new().expect("construct the data client");
     let id = client
         .streams()
         .headers()
@@ -362,7 +355,7 @@ fn data_retries_once() {
         Ok(ControlFlow::Continue(3))
     ));
 
-    let mut server = Connection::<ServerRole>::with_config(Config {
+    let mut server = Connection::<Plan>::with_config(Config {
         payload_capacity: capacity::Payload::new(1, capacity::Payload::default().headers())
             .expect("configure one retained data payload"),
         ..Config::default()
@@ -420,7 +413,7 @@ fn data_retries_once() {
 
 #[test]
 fn header_pool_reuses_slots() {
-    let mut client = Connection::<ClientRole>::try_new().expect("construct the header client");
+    let mut client = Connection::<Response>::try_new().expect("construct the header client");
     for _ in 0..3 {
         client
             .streams()
@@ -428,7 +421,7 @@ fn header_pool_reuses_slots() {
             .request(POST, Boundary::More)
             .expect("capacity fixture");
     }
-    let mut server = Connection::<ServerRole>::with_config(Config {
+    let mut server = Connection::<Plan>::with_config(Config {
         payload_capacity: capacity::Payload::new(capacity::Payload::default().data(), 2)
             .expect("configure two retained header payloads"),
         ..Config::default()

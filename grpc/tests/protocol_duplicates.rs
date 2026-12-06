@@ -6,23 +6,21 @@ use sark_grpc::{
     details::{Diagnostic, Fault},
     protocol::{request, response},
 };
+use sark_http::field::metadata::block;
 use sark_http::field::metadata::map::Owned;
 
 #[test]
 fn routes_mixed_media() {
     use sark_core::manifold::stream::Boundary;
     use sark_grpc::protocol::section::{Destination, Plan};
-    use sark_h2::{
-        ClientRole, ServerRole,
-        conn::{event::Event, machine::Connection},
-    };
+    use sark_h2::conn::{event::Event, machine::Connection};
     use sark_http::field::{self, Entry, Pseudo, Value};
 
     let [_, scheme, path, host, grpc, te] = Peer::try_headers(b"/svc/M").expect("request fields");
     let method = Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET")));
     let http = headers::field(b"content-type", b"application/grpcweb");
-    let mut client = Connection::<ClientRole>::try_new().expect("client");
-    let mut server = Connection::<ServerRole, Plan<Destination>>::try_new().expect("server");
+    let mut client = Connection::<block::Response>::try_new().expect("client");
+    let mut server = Connection::<block::Plan, Plan<Destination>>::try_new().expect("server");
     for (first, last, selected) in [(http, grpc, true), (grpc, http, true), (http, http, false)] {
         client
             .streams()
@@ -39,11 +37,20 @@ fn routes_mixed_media() {
         }
         loop {
             while !server.has_event() {
-                assert!(server.ingress().resume().expect("receive headers").is_ready());
+                assert!(
+                    server
+                        .ingress()
+                        .resume()
+                        .expect("receive headers")
+                        .is_ready()
+                );
             }
-            let event = server.next().expect("published event");
+            let event = server.next_event().expect("published event");
             if let Event::Head { head, .. } = event.get() {
-                assert_eq!(matches!(head.selection().as_ref(), Destination::Grpc), selected);
+                assert_eq!(
+                    matches!(head.selection().as_ref(), Destination::Grpc),
+                    selected
+                );
                 event.discard();
                 break;
             }

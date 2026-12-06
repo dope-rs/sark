@@ -1,15 +1,16 @@
+use crate::uri::target;
 use o3::alloc::{self, array};
 
 /// # Safety
 /// The segments and one preceding slash each must emit exactly `path_len` bytes.
 /// The plan extent must equal the prefix, measured path, and query lengths combined.
-pub(super) unsafe fn normalize<'a>(
+pub(in crate::uri::target) unsafe fn normalize<'a>(
     plan: array::Plan<u8, usize>,
     prefix: &str,
     path_len: usize,
     segments: impl Iterator<Item = &'a str>,
     query: &str,
-) -> Result<String, alloc::Exhausted> {
+) -> Result<Box<str>, alloc::Exhausted> {
     let len = *plan.extent();
     let mut bytes = plan.try_vec()?;
     let out = bytes.as_mut_ptr();
@@ -29,6 +30,6 @@ pub(super) unsafe fn normalize<'a>(
             out.add(end).write(b'/');
         }
         bytes.set_len(len);
-        Ok(String::from_utf8_unchecked(bytes))
+        Ok(target::raw::boxed(String::from_utf8_unchecked(bytes)))
     }
 }

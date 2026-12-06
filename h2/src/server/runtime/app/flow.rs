@@ -12,7 +12,7 @@ use crate::{
             output::{self, End},
         },
         state::{Projection, try_sync},
-        task::{Transport, response::Deadline, timers},
+        task::{self, Transport, response::Deadline, timers},
     },
 };
 use dope::{
@@ -153,7 +153,18 @@ where
         // SAFETY: both calls drive this connection with its bound input or no input.
         unsafe {
             router.drive::<W, _, _>(
-                app, native, source, this.execution, cfg, work, id, wake, driver, view, fault,
+                app,
+                (native, source),
+                this.execution,
+                task::raw::Turn {
+                    owner: id,
+                    work,
+                    wake,
+                    mode: view,
+                    report: fault,
+                    limits: cfg,
+                },
+                driver,
                 egress,
             )
         }
@@ -173,8 +184,14 @@ where
                 break 'drive Err(cause.into());
             }
             drive(
-                this.app.as_mut(), app, native, source.as_deref_mut(), driver, &mut view,
-                this.fault, egress,
+                this.app.as_mut(),
+                app,
+                native,
+                source.as_deref_mut(),
+                driver,
+                &mut view,
+                this.fault,
+                egress,
             )
         }
     } else {
@@ -218,7 +235,13 @@ where
                 continue;
             }
             match drive(
-                this.app.as_mut(), app, native, None, driver, &mut view, this.fault,
+                this.app.as_mut(),
+                app,
+                native,
+                None,
+                driver,
+                &mut view,
+                this.fault,
                 schedule::Egress::Released,
             ) {
                 Ok(progress) => {

@@ -95,6 +95,11 @@ pub struct Plan<'input, 'd, P = ()> {
 #[must_use]
 pub struct Append<'input, 'd>(Plan<'input, 'd>);
 
+type Prepared<'input, 'd> = ControlFlow<
+    (Plan<'input, 'd>, NonZero<usize>),
+    (Plan<'input, 'd, Cursor>, Option<NonZero<usize>>),
+>;
+
 #[derive(Debug)]
 pub enum StoreError {
     Prefix(NonZero<usize>),
@@ -143,13 +148,7 @@ impl<'d> State<'d> {
     pub fn prepare<'input>(
         self,
         input: &'input [u8],
-    ) -> Result<
-        ControlFlow<
-            (Plan<'input, 'd>, NonZero<usize>),
-            (Plan<'input, 'd, Cursor>, Option<NonZero<usize>>),
-        >,
-        Rejected<Self, Error>,
-    > {
+    ) -> Result<Prepared<'input, 'd>, Rejected<Self, Error>> {
         let (next, bytes) = match self.parser.scan(input, &Framing::DEFAULT) {
             Ok(next) => next,
             Err(error) => return Err(Rejected::new(self, error)),

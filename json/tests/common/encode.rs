@@ -8,8 +8,6 @@ pub const ADJACENT: (&str, &[u8]) = (
     r#""\u0000\b\f\n\r\t\"\\\u001fé""#.as_bytes(),
 );
 
-pub struct Length<const N: usize>;
-
 pub struct Quoted {
     pub input: String,
     pub output: Vec<u8>,
@@ -42,18 +40,6 @@ impl Quoted {
         output.extend(iter::repeat_n(b'a', suffix));
         output.push(b'"');
         Some(Self { input, output })
-    }
-}
-
-impl<const N: usize> Size for Length<N> {
-    fn json_size(&self) -> usize {
-        N
-    }
-}
-
-impl<const N: usize> TryEncode for Length<N> {
-    fn try_write<W: Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
-        writer.write_slice(b"x")
     }
 }
 

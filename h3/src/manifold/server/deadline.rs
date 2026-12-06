@@ -7,7 +7,7 @@ use o3::depot::{
 };
 use sark_core::deadline::{self, config, timeline};
 
-use crate::{frame, manifold, manifold::requests};
+use crate::{frame, manifold::requests};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -26,14 +26,6 @@ impl Error {
 pub struct Due {
     pub(in crate::manifold) key: key::Handle<runtime::Domain<requests::Tag>>,
     pub(in crate::manifold) phase: deadline::Phase,
-}
-
-pub(super) enum Expire {
-    Target(manifold::Error),
-    Credit(manifold::Error),
-    Stop(manifold::Error),
-    Request(requests::Error),
-    Schedule(Error),
 }
 
 /// Connection-local request deadline state for the finite policy.

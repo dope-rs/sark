@@ -1,12 +1,13 @@
-use std::{convert::Infallible, net::SocketAddr};
+use std::net::SocketAddr;
 
 use sark_client::{config::Config, protocol::response::Event};
 
 use crate::common::client::{
     Shutdown,
-    runtime::{Error, Failure, cases::stream::Exchange, pools},
+    runtime::{cases::stream::Exchange, pools},
 };
 
+#[derive(Debug)]
 pub struct Capture {
     pub status: u16,
     pub body: Vec<u8>,
@@ -15,19 +16,14 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn try_read<R>(
-        addr: SocketAddr,
-        path: &str,
-        check: impl for<'d> FnOnce(Result<Self, Exchange<'d>>) -> R,
-    ) -> Result<R, Error<R>> {
-        let config =
-            Config::try_new("127.0.0.1").map_err(|error| Error::build(Failure::Host(error)))?;
+    pub fn read(addr: SocketAddr, path: &str) -> Self {
+        let config = Config::try_new("127.0.0.1").expect("HTTP host");
         pools::Plan::new(addr, config, 1, 1)
-            .map_err(|error| Error::build(Failure::Plan(error)))?
+            .expect("HTTP client plan")
             .enter(
                 (),
                 |mut app| {
-                    let result = (|| {
+                    let result: Result<Self, Exchange<'_>> = (|| {
                         app.wait().map_err(Exchange::Wait)?;
                         let mut stream = app
                             .app
@@ -61,7 +57,7 @@ impl Capture {
                             info,
                         })
                     })();
-                    Ok::<R, Infallible>(check(result))
+                    result.expect("HTTP response")
                 },
                 &mut Shutdown,
             )

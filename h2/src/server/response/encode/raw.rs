@@ -1,5 +1,5 @@
+use crate::block::Plan;
 use crate::{
-    ServerRole,
     conn::{self, event, machine, machine::streams},
     server::response::{self, Head},
     stream,
@@ -26,11 +26,13 @@ use sark_http::{
 use std::{convert::Infallible, fmt::NumBuffer, marker::PhantomData};
 
 type Native<'a, 'd, F, B, E> = (
-    &'a mut machine::Connection<'d, ServerRole, F, B, rules::RejectPush, E>,
+    &'a mut machine::Connection<'d, Plan, F, B, rules::RejectPush, E>,
     stream::Key,
 );
 type Writer<'a, 'd, F, B, E, const PREPARED: bool = false> =
-    streams::Writer<'a, 'd, ServerRole, F, B, rules::RejectPush, E, PREPARED>;
+    streams::Writer<'a, 'd, Plan, F, B, rules::RejectPush, E, PREPARED>;
+type Prepared<'a, 'd, F, B, E, S> =
+    Result<(Writer<'a, 'd, F, B, E, true>, S), (Writer<'a, 'd, F, B, E>, conn::Error)>;
 
 #[doc(hidden)]
 pub struct Encoder<'head, 'd, W, M, A, C, const READY: bool = false> {
@@ -91,19 +93,15 @@ where
         storage: A,
         fields: H,
         value: V,
-        end: Boundary,
         source: Option<S>,
-    ) -> Result<
-        (Writer<'connection, 'd, F, B, E, true>, A::Owner),
-        (Writer<'connection, 'd, F, B, E>, conn::Error),
-    >
+    ) -> Prepared<'connection, 'd, F, B, E, A::Owner>
     where
         H: field::Source,
         V: Body<'d, Infallible>,
         A: StreamSlot<S>,
     {
-        let boundary = if value.is_empty() {
-            end
+        let boundary = if value.is_empty() && source.is_none() {
+            Boundary::End
         } else {
             Boundary::More
         };
@@ -134,13 +132,7 @@ where
     M: life::Mode<C, stream::Key>,
     A: StreamSlot<S>,
 {
-    type Done = Result<
-        Result<
-            (Writer<'connection, 'd, F, B, E, true>, A::Owner),
-            (Writer<'connection, 'd, F, B, E>, conn::Error),
-        >,
-        conn::Error,
-    >;
+    type Done = Result<Prepared<'connection, 'd, F, B, E, A::Owner>, conn::Error>;
 
     fn fixed<
         Status: status::Source,
@@ -172,18 +164,10 @@ where
                 storage,
                 fields,
                 fixed::Body::new(&[]),
-                Boundary::End,
                 None::<S>,
             )),
             Ok(Content::Allowed | Content::Tunnel) => Ok(Self::prepare(
-                native,
-                target,
-                id,
-                storage,
-                fields,
-                body,
-                Boundary::End,
-                None::<S>,
+                native, target, id, storage, fields, body, None::<S>,
             )),
             Err(error) => Ok(Err((native, error))),
         }
@@ -227,7 +211,6 @@ where
             storage,
             (fields, length),
             fixed::Body::new(bytes),
-            Boundary::End,
             None::<S>,
         ))
     }
@@ -259,7 +242,6 @@ where
                     storage,
                     fields,
                     fixed::Body::new(&[]),
-                    Boundary::End,
                     None::<S>,
                 ));
             }
@@ -356,11 +338,6 @@ where
             Content::Allowed | Content::Tunnel => source,
             Content::Forbidden | Content::Suppressed | Content::Empty => None,
         };
-        let boundary = if stream.is_some() {
-            Boundary::More
-        } else {
-            Boundary::End
-        };
         Ok(Self::prepare(
             native,
             target,
@@ -368,7 +345,6 @@ where
             storage,
             (fields, length),
             fixed::Body::new(&[]),
-            boundary,
             stream,
         ))
     }

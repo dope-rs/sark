@@ -19,15 +19,14 @@ impl Version {
         }
     }
 
-    pub const fn as_bytes(&self) -> &'static [u8] {
+    pub const fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Ten => b"HTTP/1.0",
             Self::Eleven => b"HTTP/1.1",
         }
     }
 
-    pub(in crate::h1::head::line) fn parse(bytes: &[u8]) -> Option<Self> {
-        let bytes = bytes.first_chunk::<8>()?;
+    pub(in crate::h1::head::line) fn parse(bytes: &[u8; 8]) -> Option<Self> {
         let word = u64::from_ne_bytes(*bytes);
         if ((word ^ BASE) & MASK) != 0 {
             return None;

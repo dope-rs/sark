@@ -22,7 +22,11 @@ fn unclassified_fin() {
         let bytes = storage::Shared::try_copy(bytes).expect("owner");
         let length = bytes.len();
         assert!(matches!(
-            Receive::new(&mut conn).hold(id, storage::Shared::<resident::State<'_>>::from(bytes), Boundary::End),
+            Receive::new(&mut conn).hold(
+                id,
+                storage::Shared::<resident::State<'_>>::from(bytes),
+                Boundary::End
+            ),
             Handoff::Accepted(Ok(Status::Open))
         ));
         let credit = conn.events().poll_credit().expect("credit");

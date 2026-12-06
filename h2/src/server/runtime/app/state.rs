@@ -1,5 +1,5 @@
+use crate::block;
 use crate::{
-    ServerRole,
     conn::{config, ingress::PrefacePhase, machine::ops::Drain},
     server::{
         Plan,
@@ -21,7 +21,7 @@ pub struct State<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, D: timers::Po
 impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, D: timers::Policy<'d>> State<'d, ID, A, D> {
     pub(super) fn try_new(
         app: &A,
-        plan: &Plan<Budget, A::Config, config::Validated<ServerRole>>,
+        plan: &Plan<Budget, A::Config, config::Validated<block::Plan>>,
         timers: &D,
         seed: hash::Seed,
         preface: PrefacePhase,

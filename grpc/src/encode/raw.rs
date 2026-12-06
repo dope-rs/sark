@@ -1,5 +1,6 @@
 use crate::message;
-use o3::buffer::{self, write};
+use o3::buffer;
+use std::{mem::MaybeUninit, slice};
 
 pub(super) fn replace(target: &mut impl buffer::raw::Target, message: &impl prost::Message) {
     target.truncate(0);
@@ -13,15 +14,20 @@ pub(super) fn replace(target: &mut impl buffer::raw::Target, message: &impl pros
 }
 
 /// # Safety
-/// The empty body was reserved for this initializer's exact length, which fits u32.
+/// The exclusive target holds a header followed by exactly `len` bytes for this initializer.
 pub(crate) unsafe fn frame(
     value: impl buffer::raw::Initializer,
-    mut target: write::raw::Slice<'_, &mut u32, u32>,
-) -> [u8; message::HEADER_LEN] {
-    // SAFETY: only this initializer's bytes are published through the writer's count.
-    let (count, body) = unsafe { target.spare_parts() };
-    // SAFETY: the caller retained the initializer's complete disjoint output.
-    unsafe { value.initialize(body) };
-    *count = body.len() as u32;
-    message::Frame::header(message::Compression::Plain, *count)
+    target: *mut MaybeUninit<u8>,
+    len: u32,
+) {
+    // SAFETY: admission retained disjoint header and body storage for this exact source.
+    unsafe {
+        value.initialize(slice::from_raw_parts_mut(
+            target.add(message::HEADER_LEN),
+            len as usize,
+        ));
+        target
+            .cast::<[u8; message::HEADER_LEN]>()
+            .write(message::Frame::header(message::Compression::Plain, len));
+    }
 }

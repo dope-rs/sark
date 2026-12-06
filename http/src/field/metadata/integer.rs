@@ -165,7 +165,13 @@ where
         const { assert!(PrefixedInt::<BITS>::new(u64::MAX).encoded_len().get() <= CAP) }
         let mut bytes = inline::Bytes::new();
         let mut append = bytes.fit(self.encoded_len().get());
-        self.encode(prefix, &mut Cursor { output: append.as_mut(), written: 0 });
+        self.encode(
+            prefix,
+            &mut Cursor {
+                output: append.as_mut(),
+                written: 0,
+            },
+        );
         append.commit();
         bytes
     }

@@ -8,6 +8,8 @@ use crate::{
 
 pub struct Table<'a>(table::Table<'a, 61>);
 
+pub const FIRST_DYNAMIC: usize = ENTRIES.len() + 1;
+
 const ENTRIES: [(&[u8], &[u8]); 61] = [
     (b":authority", b""),
     (b":method", b"GET"),
@@ -73,10 +75,6 @@ const ENTRIES: [(&[u8], &[u8]); 61] = [
 ];
 
 impl<'a> Table<'a> {
-    pub const fn len(&self) -> usize {
-        self.0.len()
-    }
-
     pub(in crate::field::metadata) fn get(&self, index: usize) -> Option<Field<'a>> {
         let offset = index.checked_sub(1)?;
         self.0.get(offset).map(Field::from)

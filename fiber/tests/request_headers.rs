@@ -1,4 +1,4 @@
-use crate::common::h1::{fields, fields::Headers as _};
+use crate::common::h1::fields::{self, try_scan};
 pub mod common;
 
 use sark_core::{
@@ -30,14 +30,13 @@ fn defaults_header() {
         let source = Request::parse(wire)
             .expect("request line syntax")
             .expect("complete request line");
-        let block = wire
-            .try_scan::<HdrReq, false>(
-                Cursor::after(&source, 16).expect("field cursor"),
-                source.version(),
-            )
-            .ok()
-            .expect("header block syntax")
-            .expect("complete absent-header block");
+        let block = try_scan::<HdrReq, false>(
+            wire,
+            Cursor::after(&source, 16).expect("field cursor"),
+            source.version(),
+        )
+        .expect("header block syntax")
+        .expect("complete absent-header block");
         assert_eq!(
             block.1.message.coding() == Coding::Gzip,
             expected.is_some_and(|value| value.gzip() != 0),
@@ -56,7 +55,7 @@ fn defaults_header() {
         assert_eq!(parsed.encoding, expected);
     }
     assert!(matches!(
-        fields::BAD_ENCODING.try_scan::<HdrReq, false>(Cursor::fields(16), Version::Eleven),
+        try_scan::<HdrReq, false>(fields::BAD_ENCODING, Cursor::fields(16), Version::Eleven),
         Err(head::Error::Field {
             cause: Error::Value,
             ..
@@ -67,7 +66,7 @@ fn defaults_header() {
 #[test]
 fn captures_gzip() {
     let input: &[u8] = fields::GZIP;
-    let parsed = match input.try_scan::<EncodingReq, false>(Cursor::fields(16), Version::Eleven) {
+    let parsed = match try_scan::<EncodingReq, false>(input, Cursor::fields(16), Version::Eleven) {
         Ok(Some(parsed)) => Some(parsed),
         _ => None,
     }
@@ -86,18 +85,18 @@ fn captures_gzip() {
 fn scans_optional_headers() {
     let input = fields::GZIP;
     let version = Version::Eleven;
-    let strict = input.try_scan::<Minimal, true>(Cursor::fields(16), version);
-    let plain = input.try_scan::<Minimal, false>(Cursor::fields(16), version);
+    let strict = try_scan::<Minimal, true>(input, Cursor::fields(16), version);
+    let plain = try_scan::<Minimal, false>(input, Cursor::fields(16), version);
     assert!(matches!(strict, Ok(Some(head)) if head.1.message.coding() == Coding::Gzip));
     assert!(matches!(plain, Ok(Some(head)) if head.1.message.coding() == Coding::Plain));
 
     let invalid = b"Accept-Encoding: gzip;q=2\r\n\r\n";
     assert!(matches!(
-        invalid.try_scan::<Minimal, false>(Cursor::fields(16), version),
+        try_scan::<Minimal, false>(invalid, Cursor::fields(16), version),
         Ok(Some(_))
     ));
     assert!(matches!(
-        invalid.try_scan::<Minimal, true>(Cursor::fields(16), version),
+        try_scan::<Minimal, true>(invalid, Cursor::fields(16), version),
         Err(head::Error::Field {
             cause: Error::Value,
             ..
@@ -105,11 +104,11 @@ fn scans_optional_headers() {
     ));
     let dupe = fields::DUPLICATE_EXPECT;
     assert!(matches!(
-        dupe.try_scan::<Minimal, false>(Cursor::fields(16), Version::Eleven),
+        try_scan::<Minimal, false>(dupe, Cursor::fields(16), Version::Eleven),
         Ok(Some(_))
     ));
     assert!(matches!(
-        dupe.try_scan::<Full, false>(Cursor::fields(16), Version::Eleven),
+        try_scan::<Full, false>(dupe, Cursor::fields(16), Version::Eleven),
         Ok(Some(_))
     ));
 }
@@ -119,7 +118,7 @@ fn validates_header_value() {
     let input: &[u8] = fields::BARE_LF;
     assert!(
         matches!(
-            input.try_scan::<HdrReq, false>(Cursor::fields(16), Version::Eleven),
+            try_scan::<HdrReq, false>(input, Cursor::fields(16), Version::Eleven),
             Err(head::Error::Value {
                 offset: 13,
                 actual: b'\n',
@@ -132,7 +131,7 @@ fn validates_header_value() {
 #[test]
 fn accepts_short_name() {
     let input: &[u8] = fields::SHORT;
-    let parsed = match input.try_scan::<ShortHdrReq, false>(Cursor::fields(16), Version::Eleven) {
+    let parsed = match try_scan::<ShortHdrReq, false>(input, Cursor::fields(16), Version::Eleven) {
         Ok(Some(parsed)) => Some(parsed),
         _ => None,
     }
@@ -161,11 +160,11 @@ fn dispatches_split_name() {
 #[test]
 fn enforces_header_count() {
     assert!(matches!(
-        fields::BLANK.try_scan::<Minimal, false>(Cursor::fields(0), Version::Eleven),
+        try_scan::<Minimal, false>(fields::BLANK, Cursor::fields(0), Version::Eleven),
         Ok(Some(_))
     ));
     assert!(matches!(
-        fields::HOST_LINE.try_scan::<Minimal, false>(Cursor::fields(0), Version::Eleven),
+        try_scan::<Minimal, false>(fields::HOST_LINE, Cursor::fields(0), Version::Eleven),
         Err(head::Error::Fields {
             actual: 1,
             limit: 0,
@@ -175,9 +174,9 @@ fn enforces_header_count() {
 
 #[test]
 fn enforces_line_limit() {
-    let block = fields::LONG.padded(MAX_HEADER_LINE_BYTES + 16);
+    let block = fields::long(MAX_HEADER_LINE_BYTES + 16);
     assert!(
-        matches!(block.try_scan::<Minimal, false>(Cursor::fields(16), Version::Eleven), Err(head::Error::Limit {
+        matches!(try_scan::<Minimal, false>(&block, Cursor::fields(16), Version::Eleven), Err(head::Error::Limit {
             observed,
             limit: MAX_HEADER_LINE_BYTES,
         }) if observed == block.len())
@@ -187,14 +186,10 @@ fn enforces_line_limit() {
 #[test]
 fn rejects_fold_aliases() {
     for input in [fields::CR_NAME.as_slice(), fields::FOLD_NAME] {
-        assert!(
-            input
-                .try_scan::<HdrReq, false>(Cursor::fields(16), Version::Eleven)
-                .is_err()
-        );
+        assert!(try_scan::<HdrReq, false>(input, Cursor::fields(16), Version::Eleven).is_err());
     }
     assert!(matches!(
-        fields::MIXED_NAME.try_scan::<HdrReq, false>(Cursor::fields(16), Version::Eleven),
+        try_scan::<HdrReq, false>(fields::MIXED_NAME, Cursor::fields(16), Version::Eleven),
         Ok(Some(_))
     ));
 }

@@ -6,7 +6,7 @@ use ready::install;
 
 use crate::{
     server::deadline,
-    session::{self, Empty},
+    session,
     wire::{
         self,
         body::{Complete, Payload},
@@ -21,15 +21,10 @@ use dope::{
 };
 use sark_core::{
     body::{admit, flow, ingress},
-    life::{self, exchange, sequence},
-    manifold::Content,
+    life::{self, sequence},
     route,
 };
-use sark_http::{
-    h1::{chunk, field, framing},
-    payload::fixed,
-    request,
-};
+use sark_http::{h1::framing, payload::fixed, request};
 
 /// # Safety
 /// On success the matching final task slot is initialized, published and parked exactly once.
@@ -42,6 +37,15 @@ where
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
     Self::Schema: route::Own<'d>,
 {
+    type Buffer: super::Buffering<
+            'd,
+            Self::Schema,
+            Codec = <Self::Schema as route::Own<'d>>::Codec,
+            Id = request::Id<'d>,
+        >;
+    const WORK: [<Self::Buffer as super::Buffering<'d, Self::Schema>>::Work<Self::Tag>; 2];
+    const BUFFERED_FINISH: Self::Tag;
+
     fn try_start(
         self: Pin<&mut Self>,
         request: <Self::Schema as route::Own<'d>>::Ready,
@@ -62,172 +66,102 @@ where
         const FRESH: bool,
         const EMPTY: bool,
         const BUILD: bool,
-        B,
         O,
     >(
         self: Pin<&mut Self>,
-        origin: O,
-        end: field::End,
-        mut fields: <Self::Schema as request::Fields>::RawHeaders,
-        params: <Self::Schema as route::Schema>::RawParams,
-        framing: framing::Admission,
-        layout: request::Layout,
-        response: Context,
-        req_id: request::Id<'d>,
-        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        start: usize,
-        state: *mut Self::Request,
-        turn: &mut super::Turn<'_, 'd, Self::Activity, L::Session, Self::Switch, L::Response>,
-        life: &mut L,
-        id: conn::Id<'d, ID>,
-        maximum: usize,
-        limits: &chunk::Limit,
-        empty: Self::Tag,
-        tag_fix: Self::Tag,
-        tag_dyn: Self::Tag,
-        work_fix: B::Work<Self::Tag>,
-        work_dyn: B::Work<Self::Tag>,
-        done_tag: Self::Tag,
-        mut native: Empty<
-            'out,
-            'a,
-            'w,
-            'd,
-            ID,
-            W,
-            Content<'d, Self::Frame>,
-            L::TransportTag,
-            Self::Mode,
+        mut head: super::Parsed<
+            O,
+            <Self::Schema as request::Fields>::RawHeaders,
+            <Self::Schema as route::Schema>::RawParams,
         >,
-    ) -> ControlFlow<
-        session::Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
-    >
+        framing: framing::Admission,
+        scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
+        message: super::Message<conn::Id<'d, ID>, request::Id<'d>>,
+        maximum: usize,
+        mut native: session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
         'd: 'a + 'w,
         L: deadline::Mode<'d, ID, TransportTag: 'd>,
         Self::Schema: route::Schema<Head = Self::Storage>,
-        B: super::Buffering<
-                'd,
-                Self::Schema,
-                Codec = <Self::Schema as route::Own<'d>>::Codec,
-                Id = request::Id<'d>,
-            >,
         O: super::ReadHead<'input, 'cursor, 'fresh, FRESH, Self::Schema, Self::Storage, Self::Line>,
         O::Head: Borrow<super::QueryInput<Self::Schema, O::Wire>>,
     {
+        let state = scope.state;
+        let turn = unsafe { &mut *scope.turn };
+        let life = &mut *scope.life;
+        let exchange = message.exchange;
         let denied = 'body: {
             let mut proof = life.body(exchange);
             let frame_in = match super::admit_head::<EMPTY, Self::Schema, O::Wire>(
                 framing.body(),
                 maximum,
-                &mut fields,
-                origin.head(),
+                &mut head.fields,
+                head.origin.head(),
                 &mut proof,
             ) {
                 Ok(body) => body,
                 Err(reason) => break 'body reason,
             };
             let mut scan = Default::default();
-            let (used, received) = if EMPTY {
+            let complete = if EMPTY {
+                let start = if FRESH {
+                    head.end.wire_len().get() as usize
+                } else {
+                    0
+                };
                 (start, Payload::Empty)
             } else {
                 match unsafe {
-                    turn.receive
-                        .buffered::<FRESH, true, BUILD, _, _, Self::Schema, B, Self::Line, _, _, _>(
-                            &mut *state,
-                            &origin,
-                            end.wire_len(),
-                            layout,
-                            params,
-                            fields,
-                            response,
-                            exchange,
-                            req_id,
-                            start,
-                            frame_in,
-                            maximum,
-                            limits,
-                            &mut scan,
-                            empty,
-                            tag_fix,
-                            tag_dyn,
-                            work_fix,
-                            work_dyn,
-                            &mut proof,
-                        )
+                    turn.receive.buffered::<FRESH, true, BUILD, _, _, Self::Schema, Self::Buffer, Self::Line, _, _, _>(
+                        &mut *state, &head, message, super::Decode { frame: frame_in, scan: &mut scan },
+                        Self::input_route(Self::WORK[0], Self::WORK[1]), &mut proof,
+                    )
                 } {
                     Err(error) => break 'body error,
                     Ok(Some(complete)) => complete,
                     Ok(None) => {
                         drop(proof);
-                        let (input, source) = origin.into_parts();
+                        let (input, source) = head.origin.into_parts();
                         input.consume_max(usize::MAX);
                         drop(source);
                         turn.writer.capture = Default::default();
                         return ControlFlow::Break(if framing.expectation().is_continue() {
                             native.get_mut().truncate(turn.writer.checkpoint);
-                            turn.interim(input, native, life, id)
+                            turn.interim(input, native, life)
                         } else {
-                            unsafe { turn.idle(state, input, native, life, id) }
+                            unsafe { turn.idle(state, input, native, life) }
                         });
                     }
                 }
             };
             drop(proof);
             life.observe(life::Event::InputFinished(exchange));
-            let keep =
-                <<<Self::Schema as route::Own<'d>>::Codec as flow::raw::Codec<'d>>::Buffer as flow::raw::Buffer<'d>>::INTAKE
-                    .retention();
-            let outcome = match &received {
-                Payload::Inline(bound) => unsafe {
-                    super::buffer_task::<FRESH, _, _, Self::Schema, Self::Line, _>(
-                        state,
-                        response,
-                        exchange,
-                        empty,
-                        done_tag,
-                        &origin,
-                        end.wire_len(),
-                        layout,
-                        params,
-                        fields,
-                        req_id,
-                        start,
-                        used,
-                        admit::Track::fixed(bound, keep),
-                        received,
-                        scan,
-                    )
-                },
-                _ => {
+            let keep = <super::BodyBuffer<'d, <Self::Schema as route::Own<'d>>::Codec> as flow::raw::Buffer<'d>>::INTAKE.retention();
+            let used = complete.0;
+            let tags = [Self::EMPTY_TAG, Self::BUFFERED_FINISH];
+            let outcome = match &complete.1 {
+                Payload::Inline(bound) => {
+                    let track = admit::Track::fixed(bound, keep);
+                    unsafe {
+                        super::buffer_task::<FRESH, _, _, Self::Schema, Self::Line, _, _>(
+                            state, &head, message, tags, complete, scan, track,
+                        )
+                    }
+                }
+                received => {
                     let track = match admit::Plan::new(keep, maximum, received.length())
                         .try_admit(maximum, received.len())
                     {
                         Ok(track) => track,
                         Err(error) => {
-                            drop(received);
+                            drop(complete);
                             break 'body Rejection::Failed(wire::Failure::Admission(error));
                         }
                     };
                     unsafe {
-                        super::buffer_task::<FRESH, _, _, Self::Schema, Self::Line, _>(
-                            state,
-                            response,
-                            exchange,
-                            empty,
-                            done_tag,
-                            &origin,
-                            end.wire_len(),
-                            layout,
-                            params,
-                            fields,
-                            req_id,
-                            start,
-                            used,
-                            track,
-                            received,
-                            scan,
+                        super::buffer_task::<FRESH, _, _, Self::Schema, Self::Line, _, _>(
+                            state, &head, message, tags, complete, scan, track,
                         )
                     }
                 }
@@ -235,30 +169,25 @@ where
             match outcome {
                 Err(error) => break 'body error,
                 Ok(Poll::Pending) => {
-                    let (input, source) = origin.into_parts();
+                    let (input, source) = head.origin.into_parts();
                     input.consume_max(used);
                     drop(source);
                     turn.receive.ranges.clear();
                     turn.writer.capture = Default::default();
-                    return ControlFlow::Break(unsafe {
-                        turn.idle(state, input, native, life, id)
-                    });
+                    return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
                 }
                 Ok(Poll::Ready(request)) => {
-                    let (input, source) = origin.into_parts();
-                    return unsafe {
-                        install::<OP, true, Self, ID, W, L, _>(
-                            self, state, turn, input, life, source, exchange, req_id, response,
-                            used, request, native,
-                        )
-                    };
+                    let (input, source) = head.origin.into_parts();
+                    install::<OP, true, Self, ID, W, L>(
+                        self, turn, life, input, message, used, request,
+                    );
+                    drop(source);
+                    return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
                 }
             }
         };
-        let (input, source) = origin.into_parts();
-        ControlFlow::Break(unsafe {
-            turn.reject(state, input, life, id, exchange, source, denied, native)
-        })
+        let (input, source) = head.origin.into_parts();
+        ControlFlow::Break(unsafe { scope.reject(input, exchange, source, denied, native) })
     }
 
     /// # Safety
@@ -266,72 +195,49 @@ where
     unsafe fn finish<'out, 'a, 'w, const BUFFERED: bool>(
         self: Pin<&mut Self>,
         input: &mut crate::Cursor<'_, '_>,
-        state: *mut Self::Request,
-        turn: &mut super::Turn<'_, 'd, Self::Activity, L::Session, Self::Switch, L::Response>,
-        life: &mut L,
-        empty: Self::Tag,
-        native: Empty<
-            'out,
-            'a,
-            'w,
-            'd,
-            ID,
-            W,
-            Content<'d, Self::Frame>,
-            L::TransportTag,
-            Self::Mode,
-        >,
-    ) -> ControlFlow<
-        session::Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
-    >
+        scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
+        native: session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
         'd: 'a + 'w,
     {
-        let (exchange, id, response, outcome) = if BUFFERED {
+        let super::RequestScope { state, turn, life } = scope;
+        let turn = unsafe { &mut *turn };
+        let empty = Self::EMPTY_TAG;
+        let (message, outcome) = if BUFFERED {
             let selected =
                 state.cast::<super::TaskBuffered<'d, Self::Tag, Self::Schema, conn::Id<'d, ID>>>();
-            let (exchange, id, response) = unsafe { ready::coordinates(selected) };
+            let message = unsafe { ready::coordinates(selected) };
             let outcome =
                 unsafe { super::poll_buffered::<Self::Tag, Self::Schema, _>(selected, empty) }
                     .map_err(|error| wire::Failure::Route(error).body());
-            (exchange, id, response, outcome)
+            (message, outcome)
         } else {
             let selected =
                 state.cast::<super::TaskFinished<'d, Self::Tag, Self::Schema, conn::Id<'d, ID>>>();
-            let (exchange, id, response) = unsafe { ready::coordinates(selected) };
+            let message = unsafe { ready::coordinates(selected) };
             let outcome = unsafe {
-                finish::poll::<Self::Tag, Self::Schema, ID, L>(selected, empty, life, exchange)
+                finish::poll::<Self::Tag, Self::Schema, ID, L>(
+                    selected,
+                    empty,
+                    life,
+                    message.exchange,
+                )
             };
-            (exchange, id, response, outcome)
+            (message, outcome)
         };
         match outcome {
             Err(reason) => {
-                exchange.retire(life, life::Outcome::Rejected);
+                message.exchange.retire(life, life::Outcome::Rejected);
                 turn.writer.capture = Default::default();
                 turn.writer.output.reason = Some(reason);
             }
             Ok(Poll::Pending) => {}
             Ok(Poll::Ready(request)) => {
-                return unsafe {
-                    install::<OP, false, Self, ID, W, L, _>(
-                        self,
-                        state,
-                        turn,
-                        input,
-                        life,
-                        (),
-                        exchange,
-                        id,
-                        response,
-                        0,
-                        request,
-                        native,
-                    )
-                };
+                install::<OP, false, Self, ID, W, L>(self, turn, life, input, message, 0, request);
             }
         }
-        ControlFlow::Break(unsafe { turn.idle(state, input, native, life, exchange.connection()) })
+        ControlFlow::Break(unsafe { turn.idle(state, input, native, life) })
     }
 
     /// # Safety
@@ -340,67 +246,47 @@ where
         self: Pin<&mut Self>,
         progress: Result<Option<Complete>, E>,
         input: &mut crate::Cursor<'_, '_>,
-        state: *mut Self::Request,
-        turn: &mut super::Turn<'_, 'd, Self::Activity, L::Session, Self::Switch, L::Response>,
-        life: &mut L,
-        empty: Self::Tag,
+        mut scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
         work_tag: Self::Tag,
         done_tag: Self::Tag,
-        native: Empty<
-            'out,
-            'a,
-            'w,
-            'd,
-            ID,
-            W,
-            Content<'d, Self::Frame>,
-            L::TransportTag,
-            Self::Mode,
-        >,
-    ) -> ControlFlow<
-        session::Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
-    >
+        native: session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
         'd: 'a + 'w,
         E: From<ingress::Error>,
         wire::Failure: From<E>,
     {
         let selected =
-            state
+            scope
+                .state
                 .cast::<super::TaskInput<'d, Self::Tag, Self::Schema, conn::Id<'d, ID>, B, Frame>>(
                 );
-        let (exchange, id, response) = unsafe { ready::coordinates(selected) };
+        let message = unsafe { ready::coordinates(selected) };
         let outcome = unsafe {
-            resume::poll::<BUILD, Self::Schema, Self::Tag, ID, B, Frame, E, _, _, L>(
-                progress, input, selected, turn, life, exchange, empty, work_tag, done_tag,
+            resume::poll::<BUILD, Self::Schema, Self::Tag, ID, B, Frame, E, Self, W, L>(
+                progress,
+                input,
+                &mut scope,
+                message.exchange,
+                Self::EMPTY_TAG,
+                work_tag,
+                done_tag,
             )
         };
+        let super::RequestScope { state, turn, life } = scope;
+        let turn = unsafe { &mut *turn };
         match outcome {
             Err(reason) => {
                 turn.writer.output.reason = Some(reason);
             }
             Ok(Poll::Pending) => {}
             Ok(Poll::Ready((consumed, request))) => {
-                return unsafe {
-                    install::<OP, true, Self, ID, W, L, _>(
-                        self,
-                        state,
-                        turn,
-                        input,
-                        life,
-                        (),
-                        exchange,
-                        id,
-                        response,
-                        consumed,
-                        request,
-                        native,
-                    )
-                };
+                install::<OP, true, Self, ID, W, L>(
+                    self, turn, life, input, message, consumed, request,
+                );
             }
         }
-        ControlFlow::Break(unsafe { turn.idle(state, input, native, life, exchange.connection()) })
+        ControlFlow::Break(unsafe { turn.idle(state, input, native, life) })
     }
 
     /// # Safety
@@ -409,30 +295,17 @@ where
         self: Pin<&mut Self>,
         progress: Result<Option<Complete>, E>,
         input: &mut crate::Cursor<'_, '_>,
-        state: *mut Self::Request,
-        turn: &mut super::Turn<'_, 'd, Self::Activity, L::Session, Self::Switch, L::Response>,
-        life: &mut L,
-        empty: Self::Tag,
-        native: Empty<
-            'out,
-            'a,
-            'w,
-            'd,
-            ID,
-            W,
-            Content<'d, Self::Frame>,
-            L::TransportTag,
-            Self::Mode,
-        >,
-    ) -> ControlFlow<
-        session::Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, Self::Frame>, L::TransportTag, Self::Mode>,
-    >
+        scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
+        native: session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
         'd: 'a + 'w,
         wire::Failure: From<E>,
         Self::Schema: route::Own<'d, Codec = ()>,
     {
+        let state = scope.state;
+        let turn = unsafe { &mut *scope.turn };
+        let life = &mut *scope.life;
         let selected = state.cast::<super::DiscardedTaskInput<
             'd,
             Self::Tag,
@@ -447,15 +320,16 @@ where
                 let error = wire::Failure::from(error);
                 unsafe {
                     discard::cancel::<Self::Schema, _, B, Frame, ID, L>(
-                        selected, empty, life, exchange,
+                        selected,
+                        Self::EMPTY_TAG,
+                        life,
+                        exchange,
                     );
                 }
                 turn.receive.ranges.clear();
                 life.diagnostic(&error);
                 turn.writer.output.reason = Some(error.body());
-                return ControlFlow::Break(unsafe {
-                    turn.idle(state, input, native, life, exchange.connection())
-                });
+                return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
             }
             Ok(complete) => complete,
         };
@@ -465,13 +339,11 @@ where
         }
         drop(life.body(exchange));
         let Some(complete) = complete else {
-            return ControlFlow::Break(unsafe {
-                turn.idle(state, input, native, life, exchange.connection())
-            });
+            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
         };
         unsafe {
             discard::finish::<OP, Self, ID, W, L, B, Frame>(
-                self, selected, state, turn, input, life, exchange, complete, empty, native,
+                self, scope, input, exchange, complete, native,
             )
         }
     }

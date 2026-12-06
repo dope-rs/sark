@@ -1,4 +1,4 @@
-use crate::wire::output::{Error, Headers, Mode, Slot, Written};
+use crate::wire::output::{Encoded, Error, Headers, Mode, Slot, Written};
 use crate::wire::response::{Writer, framing::Empty};
 use dope::{
     core::driver::route::Identity,
@@ -66,12 +66,7 @@ where
         required: bool,
         zipped: compress::Frozen,
         read: usize,
-    ) -> Written<
-        'd,
-        Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>,
-        Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G, true>,
-        I,
-    > {
+    ) -> Encoded<'out, 'a, 'w, 'd, ID, W, P, K, M, I, G> {
         super::copied::<POLLED>(capture, read, zipped.len(), evidence::Cause::Compressed);
         if required
             && native
@@ -112,7 +107,7 @@ where
                     if B::INLINE
                         && let Some(raw) = body.as_slice()
                     {
-                        let head = out.len();
+                        let head = out.written();
                         if head.checked_add(raw.len()).is_none() {
                             break 'write Error::Overflow {
                                 base: head,
@@ -215,12 +210,7 @@ where
         fields: &impl field::Source<Application>,
         body: impl Encode,
         len: usize,
-    ) -> Written<
-        'd,
-        Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>,
-        Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G, true>,
-        I,
-    > {
+    ) -> Encoded<'out, 'a, 'w, 'd, ID, W, P, K, M, I, G> {
         let mut out = Writer::exact(self.native.get_mut().header());
         let error = 'write: {
             let stored = 'stored: {
@@ -237,7 +227,7 @@ where
                             Ok(count) => count,
                             Err(error) => break 'write Error::Wire(error),
                         };
-                        let base = out.len();
+                        let base = out.written();
                         let mut tail = match self.date.negotiated(&mut out, len, count) {
                             Ok(tail) => tail,
                             Err(error) => break 'write error,
@@ -361,12 +351,7 @@ where
     A: StreamSlot<S, Owner = Option<(Key, Member)>>,
 {
     type Place = (Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>, &'e mut E);
-    type Stored = Written<
-        'd,
-        Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>,
-        Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G, true>,
-        (Key, Member),
-    >;
+    type Stored = Encoded<'out, 'a, 'w, 'd, ID, W, P, K, M, (Key, Member), G>;
 
     fn empty((native, _): Self::Place) -> Self::Stored {
         Written::Inline(native)

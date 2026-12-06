@@ -1,22 +1,28 @@
-use std::{
-    convert,
-    mem::{ManuallyDrop, MaybeUninit},
-    num::NonZero,
-    ptr,
-};
+use std::{convert, ops::Deref};
 
 use o3::{
     buffer::{self, pool, pool::owners, resident, segments, storage, storage::inline},
     mem,
 };
 
-use crate::conn::event;
+use sark_core::duplex::input;
+
+#[derive(Debug)]
+pub struct Buf<'d>(segments::raw::Retained<'d>);
+
+impl Buf<'_> {
+    pub(crate) const fn new() -> Self {
+        Self(segments::raw::Retained::new())
+    }
+}
+
+type Data<'d> = segments::raw::Data<'d, convert::Infallible, convert::Infallible>;
+type Permit = pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>;
 
 #[derive(Debug)]
 pub struct DataPayload<'d> {
-    pub(in crate::conn) bytes: event::Buf<'d>,
-    pub(in crate::conn) permit:
-        pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>,
+    pub(in crate::conn) bytes: segments::raw::Retained<'d>,
+    pub(in crate::conn) permit: Permit,
 }
 
 impl<'d> DataPayload<'d> {
@@ -24,53 +30,8 @@ impl<'d> DataPayload<'d> {
         drop(self);
     }
 
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Option<segments::raw::Data<'d, convert::Infallible, convert::Infallible>>,
-        pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>,
-    ) {
-        let mut this = ManuallyDrop::new(self);
-        let source = unsafe { this.bytes.data::<false>() };
-        let permit = unsafe { ptr::read(&this.permit) };
-        (source, permit)
-    }
-
-    /// # Safety
-    /// This payload and target were issued by the same native connection segments::raw::Header.
-    pub(crate) unsafe fn try_append(
-        mut self,
-        target: &mut event::Buf<'d>,
-    ) -> Result<(), mem::Rejected<Self, segments::Error>> {
-        match unsafe { target.append(&mut self.bytes) } {
-            Ok(()) => Ok(()),
-            Err(error) => Err(mem::Rejected::new(self, error)),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-    pub fn count(&self) -> segments::Count {
-        self.bytes.count()
-    }
-    pub fn contiguous(&self) -> Option<&[u8]> {
-        self.bytes.contiguous()
-    }
-
-    pub fn chunks(&self) -> segments::raw::Cursor<'_, 'd, convert::Infallible> {
-        let bytes = &self.bytes;
-        if bytes.key.is_empty() {
-            segments::raw::Cursor::empty()
-        } else {
-            // SAFETY: this live key and its retained root remain borrowed from the payload.
-            unsafe {
-                segments::raw::Cursor::from_key(bytes.root.assume_init_ref().get(), &bytes.key)
-            }
-        }
+    pub(crate) fn into_parts(mut self) -> (Option<Data<'d>>, Permit) {
+        (self.bytes.take(), self.permit)
     }
 
     pub fn copy_prefix<const CAP: usize, L: buffer::raw::Length>(
@@ -79,38 +40,58 @@ impl<'d> DataPayload<'d> {
     ) {
         self.bytes.copy_prefix(bytes);
     }
+
     /// # Safety
-    /// The destination key owns its exact live partition of a distinct root.
-    /// EDGE=0 retains that root; EDGE=1 supplies its uninitialized final root field.
-    pub unsafe fn move_prefix<const EDGE: usize>(
+    /// The target's pool is distinct from the input's native connection pool.
+    pub unsafe fn move_prefix(
         &mut self,
-        target: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-        key: &mut segments::raw::Key,
-        root: [&mut MaybeUninit<
-            mem::raw::Owner<
-                segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-            >,
-        >; EDGE],
+        target: &mut segments::raw::Retained<'d>,
+        first: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
         limit: usize,
     ) -> Result<usize, segments::Error> {
-        let input = &mut self.bytes;
-        let whole = input.len();
-        let Some(amount) = NonZero::new(limit.min(whole)) else {
-            return Ok(0);
-        };
-        unsafe {
-            key.try_move::<EDGE>(
-                target,
-                input.root.assume_init_ref().get(),
-                &mut input.key,
-                amount,
-                whole,
-                root,
-            )?;
-            if amount.get() == whole {
-                input.root.assume_init_drop();
-            }
+        unsafe { self.bytes.try_move(target, first, limit) }
+    }
+}
+
+impl<'d> Deref for DataPayload<'d> {
+    type Target = segments::raw::Retained<'d>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}
+
+impl<'d> input::Buf<'d> for Buf<'d> {
+    type Input = DataPayload<'d>;
+    type Error = segments::Error;
+    type Receipt = ();
+
+    fn state(&self) -> input::Buffer {
+        if self.0.is_empty() {
+            input::Buffer::Empty
+        } else {
+            input::Buffer::Queued
         }
-        Ok(amount.get())
+    }
+
+    fn push(
+        &mut self,
+        mut input: Self::Input,
+    ) -> Result<(), mem::Rejected<Self::Input, Self::Error>> {
+        // SAFETY: the private generated row receives only DATA from its original H2 connection.
+        match unsafe { self.0.try_join(&mut input.bytes) } {
+            Ok(()) => Ok(()),
+            Err(error) => Err(mem::Rejected::new(input, error)),
+        }
+    }
+
+    fn take(&mut self) -> input::Take<'d, Self::Receipt> {
+        match self.0.take() {
+            None => input::Take::Empty,
+            Some(input) => input::Take::Item {
+                input: input.into_inline(),
+                receipt: (),
+            },
+        }
     }
 }

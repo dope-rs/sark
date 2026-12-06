@@ -1,12 +1,15 @@
 use syn::punctuated::Punctuated;
 
-use std::iter;
 use crate::{
-    app::{inputs, route, spec::{Spec, StateScope}},
+    app::{
+        inputs, route,
+        spec::{Spec, StateScope},
+    },
     handler::configs::{self, Attrs},
     runtime::{H1, paths::Paths},
     types,
 };
+use std::iter;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum Kind {
@@ -128,10 +131,10 @@ impl Inline {
                 #fiber::dope::core::driver::schedule::clock::timer::Timer<#driver>,
             ))),
         })]);
-        closure.body = Box::new(syn::parse_quote!({
+        *closure.body = syn::parse_quote!({
             #(#bindings)*
             #body
-        }));
+        });
         let business = match context {
             Some(context) => quote!((#context, #closure)),
             None => quote!(#closure),
@@ -249,11 +252,7 @@ pub(super) fn build_head_bound(
     }
 }
 
-fn task_bound(
-    paths: &Paths,
-    entry: &Entry,
-    state: &syn::Type,
-) -> proc_macro2::TokenStream {
+fn task_bound(paths: &Paths, entry: &Entry, state: &syn::Type) -> proc_macro2::TokenStream {
     let route = &entry.route;
     let core = &paths.core;
     let fiber = &paths.fiber;

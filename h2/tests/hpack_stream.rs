@@ -3,14 +3,15 @@ pub mod common;
 
 use common::protocol::session::Frame;
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{ServerRole, conn::Error, frame::Block};
+use sark_h2::{conn::Error, frame::Block};
+use sark_http::field::metadata::block::Plan;
 use sark_http::field::metadata::{hpack::decode, integer::Overflow};
 
 #[test]
 fn rejects_split_huffman() {
     let encoded = [0x00, 0x01, b'x', 0x84, 0xff, 0xff, 0xff, 0xff];
     for split in 0..=encoded.len() {
-        let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+        let mut conn = Session::<Plan>::try_connect().expect("connection");
         let first = Frame::new(1, &encoded[..split])
             .try_headers(Boundary::End, Block::More)
             .expect("HEADERS");
@@ -33,7 +34,7 @@ fn rejects_split_huffman() {
             })),
             "split at {split}"
         );
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }
 
@@ -47,7 +48,7 @@ fn rejects_incomplete() {
         &[0x40, 0x01, b'a', 0x03, b'b'][..],
         &[0x40, 0x01, b'a', 0x81][..],
     ] {
-        let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+        let mut conn = Session::<Plan>::try_connect().expect("connection");
         let frame = Frame::new(1, encoded)
             .try_headers(Boundary::End, Block::End)
             .expect("HEADERS");
@@ -58,7 +59,7 @@ fn rejects_incomplete() {
             ),
             "{encoded:02x?}"
         );
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }
 
@@ -68,7 +69,7 @@ fn rejects_split_overflow() {
     encoded[0] = 0x3f;
     encoded[10] = 0x02;
     for split in 0..=encoded.len() {
-        let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+        let mut conn = Session::<Plan>::try_connect().expect("connection");
         let first = Frame::new(1, &encoded[..split])
             .try_headers(Boundary::End, Block::More)
             .expect("HEADERS");
@@ -90,6 +91,6 @@ fn rejects_split_overflow() {
             ),
             "split at {split}"
         );
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }

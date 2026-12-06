@@ -31,7 +31,7 @@ impl Tasks {
         let n_scope = symbols.local("__scope");
         let n_task = symbols.local("__task");
         let v_never = symbols.local("never");
-        let [n_build, n_parent] = symbols.locals(["__build", "__parent"]);
+        let n_parent = symbols.local("__parent");
 
         let ns_fiber = &paths.fiber;
         let core = &paths.core;
@@ -46,7 +46,7 @@ impl Tasks {
             return Self {
                 h3_drive_body: match paths.h3() {
                     Some(_) => quote! {
-                        if #n_build { #n_parent.wake(); }
+                        if let ::core::option::Option::Some(#n_parent) = #n_parent { #n_parent.wake(); }
                         #core::o3::mem::quota::Admission::Empty
                     },
                     None => TokenStream::new(),
@@ -97,20 +97,8 @@ impl Tasks {
         let fiber = &paths.fiber;
         let h3 = &paths.h3;
         let id = names.ident("__H3_ID");
-        let [
-            this,
-            build,
-            parent,
-            work,
-            driver,
-            tasks,
-            item,
-            conns,
-            life,
-            now,
-        ] = names.locals([
-            "this", "__build", "__parent", "__work", "__driver", "__tasks", "__item", "__conns",
-            "__life", "__now",
+        let [this, parent, work, driver, tasks, item, conns, life] = names.locals([
+            "this", "__parent", "__work", "__driver", "__tasks", "__item", "__conns", "__life",
         ]);
         let [f_core, f_tasks, f_quotas] = ["core", "tasks", "quotas"].map(local);
         let phase = &queued.name;
@@ -136,7 +124,7 @@ impl Tasks {
                 poll.extend(quote! {
                     #view::#future { .. } => <Self as #h3::manifold::server::raw::#action>::poll(
                         unsafe { #item.project::<#case>() }, #driver, #tag #quota,
-                        #conns, #life, #build, #parent, #now,
+                        #conns, #life, #parent,
                     ),
                 });
             }
@@ -144,7 +132,7 @@ impl Tasks {
                 poll.extend(quote! {
                     #view::#body { .. } => <Self as #h3::manifold::server::raw::Body<'d, #id>>::poll(
                         unsafe { #item.project::<#body_key>() }, #driver, #quota,
-                        #conns, #life, #build, #parent, #now,
+                        #conns, #life, #parent,
                     ),
                 });
             }
@@ -153,15 +141,14 @@ impl Tasks {
         let ready = quote!(#fiber::dope::core::driver::schedule::ready);
         quote! {
             let #this = self.project().#f_core.project();
-            let #now = #driver.driver_ref().clock().now();
-            let mut #tasks = #this.#f_tasks.scope();
+            let mut #tasks = #this.#f_tasks.reborrow();
             let mut #item = match #tasks.as_mut().select(#ready::task::owner::Scope::Any, #work) {
                 #schedule::result::Selection::Idle => {
-                    if #build { #parent.wake(); }
+                    if let ::core::option::Option::Some(#parent) = #parent { #parent.wake(); }
                     return #core::o3::mem::quota::Admission::Empty;
                 }
                 #schedule::result::Selection::Yielded => {
-                    if #build { #parent.wake(); }
+                    if let ::core::option::Option::Some(#parent) = #parent { #parent.wake(); }
                     return #core::o3::mem::quota::Admission::Exhausted;
                 }
                 #schedule::result::Selection::Ready(#item) => #item,
@@ -227,7 +214,7 @@ impl Tasks {
         };
         quote! {
             let #this = self.project().#f_core.project();
-            let mut #scope = #this.#f_tasks.scope();
+            let mut #scope = #this.#f_tasks.reborrow();
             #method
         }
     }

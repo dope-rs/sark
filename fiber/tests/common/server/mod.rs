@@ -8,7 +8,7 @@ use dope::{
             route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn},
             settings::{self, claim::Needs, errors},
         },
-        executor::{self, session::Session},
+        executor::{self, session::Observed},
         io::socket::{
             self, Listener,
             option::{Buffer, Switch},
@@ -17,7 +17,7 @@ use dope::{
     },
     manifold::{
         self,
-        network::listener::{Domain, ExecutionError, Watch, config},
+        network::listener::{Domain, Watch, config},
         timing::interval::Interval,
     },
     net::tcp,
@@ -32,7 +32,7 @@ use dope_test::{
 };
 use sark_core::life::{self, mode};
 use sark_fiber::{Config, Throughput, server::Build};
-use sark_h1::server::{date, listener, run};
+use sark_h1::server::{listener, run};
 
 use crate::common::{client::Shutdown, route::keep::KeepAliveDispatch};
 
@@ -53,53 +53,35 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn try_run<C, O>(
+    pub fn run<C, O>(
         plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
         context: C,
         listener: Listener,
         observer: O,
-    ) -> Result<
-        (),
-        provider::Error<
-            (
-                O,
-                run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
-                date::Clock,
-            ),
-            Build<Infallible>,
-            executor::Requested<C::Shutdown>,
-            ExecutionError,
-            C::Shutdown,
-        >,
-    >
-    where
+    ) where
         C: executor::Build,
+        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
         O: for<'d> life::Observer<Id<'d, KeyTag<HTTP_LISTENER_ID>>, u64>,
     {
         let (plan, clock, layout) = plan
             .with_bound(listener)
             .prepare()
-            .map_err(|cause| provider::Error::build(Build::Prepare(cause)))?;
-        let exec = match context.try_build(layout) {
-            Ok(exec) => exec,
-            Err(cause) => {
-                return Err(provider::Error::Create {
-                    operation: (observer, plan, clock),
-                    cause,
-                });
-            }
-        };
-        let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let _done = provider::Error::completed(exec.run(
+            .expect("prepare listener");
+        let mut place = Default::default();
+        let exec = context
+            .try_build(layout, &mut place)
+            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
+        let mut reports = Self::reports(layout);
+        let _done = exec.observe(
             (),
             (observer, plan, clock),
             |(observer, plan, clock), _, session| {
                 let (install, deadline) = plan.into_install(wire::Identity);
-                let hash = HashState::new(&session.driver(), Domain::for_listener(0));
+                let hash = HashState::new(session.driver(), Domain::for_listener(0));
                 let prepared = install
-                    .prepare(hash, &mut session.driver())
+                    .prepare(hash, session.driver())
                     .map_err(manifold::BuildError::Create)
-                    .map_err(Build::Listener)
+                    .map_err(Build::<Infallible>::Listener)
                     .map_err(lending::Error::Build)?;
                 let binding = prepared.binding(session.driver().driver_ref());
                 let app = KeepAliveDispatch::try_new(
@@ -115,25 +97,25 @@ impl Plan {
                 .map_err(lending::Error::Build)?;
                 let watch = Watch::new();
                 let listener = prepared
-                    .build(app, &watch, &mut session.driver())
+                    .build(app, &watch, session.driver())
                     .map_err(manifold::BuildError::Create)
                     .map_err(Build::Listener)
                     .map_err(lending::Error::Build)?;
-                let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(&mut session.driver())
+                let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(session.driver())
                     .map_err(manifold::BuildError::Create)
                     .map_err(Build::Listener)
                     .map_err(lending::Error::Build)?;
                 let root = run::Root::new(listener, &clock, date);
                 let outcome =
-                    Session::run_for(session, root, time::Duration::from_secs(2), |app| {
+                    Observed::run_for(session, root, time::Duration::from_secs(2), |app| {
                         app.run(()).map(ControlFlow::Continue)
                     });
                 watch.finish(outcome).map_err(lending::Error::Run)
             },
             &mut reports,
-        ))?;
+            |reports, outcome| provider::finish(reports, outcome, crate::common::expect),
+        );
         std::assert_matches!(Shutdown.try_observe(reports), Ok(()), "native reclamation");
-        Ok(())
     }
 
     pub fn isolated() -> Result<
@@ -150,10 +132,13 @@ impl Plan {
 
     /// Observes retirement against this server's resolved descriptor allocation.
     pub fn try_reports(plan: &impl settings::Resource) -> Result<Reports<1>, errors::Claim> {
-        Ok(Reports::new(
-            Needs::from_tree(plan)?.resolve::<sark_fiber::Throughput>()?,
-            [<FrameworkTag<kind::Any> as Tag>::ROUTE],
+        Ok(Self::reports(
+            Needs::from_tree(plan)?.resolve::<Throughput>()?,
         ))
+    }
+
+    pub fn reports(layout: settings::Config) -> Reports<1> {
+        Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE])
     }
     /// Defines a server bound to `bind` with the given request-head deadline.
     #[must_use]

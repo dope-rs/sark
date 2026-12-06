@@ -1,6 +1,10 @@
 use core::{iter, ops::ControlFlow, task::Poll};
 
-use o3::buffer::{hold, resident, storage};
+use crate::block::{Initial, Response};
+use o3::{
+    buffer::{self, hold, resident, storage},
+    mem::slot,
+};
 use sark_core::{life::session, manifold::stream::Boundary};
 use sark_http::field::metadata::section::rules;
 
@@ -10,16 +14,30 @@ use crate::{
         event, ingress,
         ingress::{header, input},
         machine,
-        machine::decoder::{Complete, admit, chain, finish, frames, prepare, scope},
+        machine::decoder::{Complete, admit, chain, control, finish, frames, prepare, scope},
     },
     frame::{self, layout, numbers},
 };
+
+pub(super) fn retain<'a, 'd, S: hold::raw::Retain<'d>>(
+    view: buffer::View<'_, S>,
+    budget: &resident::Budget<'d>,
+    mut place: slot::raw::Vacant<'a, storage::Shared<resident::State<'d>>>,
+) -> Result<slot::Occupied<'a, storage::Shared<resident::State<'d>>>, hold::Error> {
+    if crate::INGRESS_RETENTION.can_share(view.len(), &view) {
+        S::try_retain(view, budget, place.get_mut())?;
+    } else {
+        S::try_copy(view, budget, place.get_mut())?;
+    }
+    // SAFETY: each successful initializer wrote this exact exclusive slot.
+    Ok(unsafe { place.assume_init() })
+}
 
 #[repr(transparent)]
 pub struct Ingress<
     'a,
     'd,
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy = rules::RetainRaw,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
@@ -31,17 +49,26 @@ pub struct Ingress<
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Ingress<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Ingress<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Ingress<'static, 'static, Response>>() == size_of::<usize>());
+    assert!(align_of::<Ingress<'static, 'static, Response>>() == align_of::<usize>());
 };
 
 impl<'d, R, F, A, E> Ingress<'_, 'd, R, F, storage::Shared<resident::State<'d>>, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     A: rules::Push,
     E: event::Evidence,
 {
+    pub fn hold<'a, S: hold::raw::Retain<'d>>(
+        &self,
+        view: buffer::View<'_, S>,
+        budget: &resident::Budget<'d>,
+        place: slot::raw::Vacant<'a, storage::Shared<resident::State<'d>>>,
+    ) -> Result<slot::Occupied<'a, storage::Shared<resident::State<'d>>>, hold::Error> {
+        retain(view, budget, place)
+    }
+
     pub fn try_bind(&mut self, budget: resident::Budget<'d>) -> Result<(), conn::Error> {
         self.conn
             .ingress
@@ -78,7 +105,13 @@ where
         };
         prepare(state, egress, blocked)?;
         let result = scope::<R, F, A, E, S>(
-            input, headers, state, egress, event, source, budget, consumed,
+            input,
+            headers,
+            state,
+            egress,
+            event,
+            (source, budget),
+            consumed,
         );
         finish(egress, blocked, result)
     }
@@ -86,7 +119,7 @@ where
 
 impl<'d, R, F, C, A, E> Ingress<'_, 'd, R, F, C, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -150,7 +183,7 @@ where
             if consumed != 0 {
                 *bytes = tail;
             }
-            return finish(egress, blocked, result.map(|_| Poll::Ready(())));
+            finish(egress, blocked, result.and(Ok(Poll::Ready(()))))
         }
     }
 
@@ -279,6 +312,45 @@ where
 
     pub fn resume(&mut self) -> Result<Poll<()>, conn::Error> {
         self.ingest_from(&mut iter::empty())
+    }
+
+    /// While delivery waits, keep the next stream event in place and process connection controls.
+    /// Ready accepts more input; Pending waits for the parked event's consumer.
+    pub fn controls(
+        &mut self,
+        source: &mut impl Iterator<Item = C>,
+    ) -> Result<Poll<()>, conn::Error> {
+        loop {
+            if self.ingest_from(source)?.is_pending() {
+                return Ok(Poll::Ready(()));
+            }
+            let Some(incoming) = self.conn.next_event() else {
+                continue;
+            };
+            match incoming.get() {
+                event::Event::Ping { .. }
+                | event::Event::PrefaceComplete
+                | event::Event::SettingsAck
+                | event::Event::SettingsApplied => {
+                    incoming.discard();
+                }
+                _ => break,
+            }
+        }
+        let machine::Connection {
+            ingress,
+            state,
+            egress,
+            ..
+        } = &mut *self.conn;
+        let result = control::progress(
+            &mut ingress.input,
+            &mut ingress.headers,
+            state,
+            egress,
+            source,
+        );
+        finish(egress, &mut ingress.decoder_blocked, result)
     }
 
     fn flush_with(&mut self, full: input::Full<C>) -> Result<(), conn::Error> {

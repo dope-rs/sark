@@ -2,16 +2,14 @@ pub mod common;
 
 use common::{
     framing::{EXPECT_VERSIONS, NO_AUTHORITY},
-    head::{
-        budget::{LIMIT, REQUEST, RESPONSE},
-    },
+    head::budget::{LIMIT, REQUEST, RESPONSE},
     wire::version,
 };
 use sark_http::{
     h1::{
         self,
         codec::decode::response::Decoder,
-        field::{self, expect::Decision},
+        field::expect::Decision,
         framing::{self, ResponseBody},
         head::{
             Boundary, Limit, ParseError, Semantic,
@@ -57,7 +55,8 @@ fn head_lends_fields() {
     let wire = b"GET /socket HTTP/1.1\r\nHost: origin.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\nframe";
     let mut parser = scan::State::new(wire.as_slice(), Limit::DEFAULT.with_bytes(wire.len()));
     let mut fields = Vec::new();
-    while let Some(field) = parser.read_borrowed::<core::convert::Infallible>()
+    while let Some(field) = parser
+        .read_borrowed::<core::convert::Infallible>()
         .expect("request field")
     {
         fields.push((field.name(), field.value()));
@@ -99,7 +98,10 @@ fn bad_head_is_rejected() {
 #[test]
 fn partial_is_incomplete() {
     let request = b"GET / HTTP/1.1\r\nHost: x\r\n";
-    assert!(matches!(request::Parts::scan(request, Limit::DEFAULT.with_bytes(request.len())), Ok(None)));
+    assert!(matches!(
+        request::Parts::scan(request, Limit::DEFAULT.with_bytes(request.len())),
+        Ok(None)
+    ));
 }
 
 #[test]
@@ -124,7 +126,10 @@ fn bound_ends_at_head() {
         .map(|offset| offset + 4))
     .expect("request fixture must contain a complete head");
 
-    assert!(matches!(request::Parts::scan(request, Limit::DEFAULT.with_bytes(head_len)), Ok(Some(_))));
+    assert!(matches!(
+        request::Parts::scan(request, Limit::DEFAULT.with_bytes(head_len)),
+        Ok(Some(_))
+    ));
     assert!(request::Parts::scan(request, Limit::DEFAULT.with_bytes(head_len - 1)).is_err());
 }
 
@@ -134,12 +139,17 @@ fn lends_fields() {
     let mut source = response::State::new(wire.as_slice(), Method::Other, Limit::RESPONSE);
     let mut parser = source.progress();
     let mut fields = Vec::new();
-    while let Some(field) = parser.read::<core::convert::Infallible>()
+    while let Some(field) = parser
+        .read::<core::convert::Infallible>()
         .expect("response field")
     {
         fields.push((field.name(), field.value()));
     }
-    let head = parser.parts().expect("complete head").admit().expect("framing");
+    let head = parser
+        .parts()
+        .expect("complete head")
+        .admit()
+        .expect("framing");
     assert_eq!(head.version(), Version::Eleven);
     assert!(head.status() == Code::OK);
     assert!(matches!(head.body(), ResponseBody::Fixed(0)));
@@ -168,11 +178,7 @@ fn shares_framing() {
 #[test]
 fn rejects_malformed() {
     let nul = b"HTTP/1.1 101 Switching Protocols\r\nX-Probe: safe\0shadow\r\n\r\n";
-    assert!(
-        Decoder::new(Method::Other)
-            .scan(nul, nul.len())
-            .is_err()
-    );
+    assert!(Decoder::new(Method::Other).scan(nul, nul.len()).is_err());
 
     let obs_text = b"HTTP/1.1 101 opaque\r\nX-Probe: \xff\r\n\r\n";
     assert!(matches!(
@@ -262,7 +268,8 @@ fn bounds_head() {
 #[test]
 fn request_bounds() {
     for split in 0..=LIMIT {
-        let mut state = scan::State::new(REQUEST[..split].to_vec(), Limit::DEFAULT.with_bytes(LIMIT));
+        let mut state =
+            scan::State::new(REQUEST[..split].to_vec(), Limit::DEFAULT.with_bytes(LIMIT));
         let mut emitted = 0;
         while state.read::<()>().expect("prefix").is_some() {
             emitted += 1;
@@ -329,15 +336,17 @@ fn ends_head_205() {
 fn connect_ignores_framing_before_admission() {
     for wire in common::head::CONNECT_RESPONSES {
         for split in [10, wire.len() - 6] {
-            let mut source = response::State::new(
-                wire[..split].to_vec(),
-                Method::Connect,
-                Limit::RESPONSE,
-            );
+            let mut source =
+                response::State::new(wire[..split].to_vec(), Method::Connect, Limit::RESPONSE);
             let parts = source.progress().scan().expect("partial CONNECT head");
             assert!(parts.is_none());
-            source.try_extend(&wire[split..]).expect("append exact suffix");
-            let parts = source.progress().scan().expect("ignored CONNECT framing")
+            source
+                .try_extend(&wire[split..])
+                .expect("append exact suffix");
+            let parts = source
+                .progress()
+                .scan()
+                .expect("ignored CONNECT framing")
                 .expect("complete head");
             assert_eq!(parts.wire_len().get() as usize, wire.len() - 3);
             assert!(matches!(

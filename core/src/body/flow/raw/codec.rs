@@ -1,3 +1,4 @@
+use super::{Loan, Segments, Transition};
 use crate::body::{
     self, AsciiU64, Seal, Segmented, admit,
     credit::{self, Balance},
@@ -18,11 +19,14 @@ use dope_core::BranchError;
 use o3::{
     alloc,
     buffer::{hold, resident, segments, storage},
-    mem::{self, Rejected, slot},
+    mem::{self, slot},
 };
 use sark_http::request::Id;
 use sark_json::{parsing, segment};
 use segments::assembly;
+
+type OpenReceiver<'d, C, I, R, A, B> = flow::raw::Receiver<'d, C, I, R, admit::Open, A, B>;
+type Installed<'a, T, E> = Result<slot::Occupied<'a, T>, E>;
 
 pub trait Codec<'d>: Seal + Sized {
     type Buffer: flow::raw::Buffer<'d>;
@@ -36,60 +40,36 @@ pub trait Codec<'d>: Seal + Sized {
     type InitError: super::Failure;
     type SeedError: Debug + Into<BranchError<Self::InitError, Self::JoinError>>;
     fn start<'a, I: Copy, R: Copy, A: Default, B: admit::Extent>(
-        output: slot::raw::Vacant<'a, flow::raw::Receiver<'d, Self, I, R, admit::Open, A, B>>,
+        output: slot::raw::Vacant<'a, OpenReceiver<'d, Self, I, R, A, B>>,
         id: Id<'d>,
         scan: <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
         track: admit::Track<admit::Open, B>,
-    ) -> Result<
-        slot::Occupied<'a, flow::raw::Receiver<'d, Self, I, R, admit::Open, A, B>>,
-        Self::InitError,
-    >;
+    ) -> Installed<'a, OpenReceiver<'d, Self, I, R, A, B>, Self::InitError>;
     fn buffered<'a, I: Copy, R: Copy>(
         output: slot::raw::Vacant<'a, Self::Finished<I, R>>,
         context: Id<'d>,
         source: <Self::Buffer as flow::raw::Buffer<'d>>::Storage<I, R>,
         scan: &mut <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
-    ) -> Result<slot::Occupied<'a, Self::Finished<I, R>>, Self::InitError>;
+    ) -> Installed<'a, Self::Finished<I, R>, Self::InitError>;
     fn seed<'a, I: Copy, R: Copy>(
         output: slot::raw::Vacant<'a, Self::Open<I, R>>,
         context: Id<'d>,
         source: <Self::Buffer as flow::raw::Buffer<'d>>::Storage<I, R>,
         scan: &mut <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
-    ) -> Result<slot::Occupied<'a, Self::Open<I, R>>, Self::SeedError>;
+    ) -> Installed<'a, Self::Open<I, R>, Self::SeedError>;
     /// # Safety
     /// This vacancy owns both codec layouts and contains the sole initialized Open value.
     unsafe fn close_at<'a, I: Copy, R: Copy>(
         output: slot::raw::Vacant<'a, Self::Finished<I, R>>,
     ) -> slot::Occupied<'a, Self::Finished<I, R>>;
     fn poll_open<I: Copy, R: Copy, B: admit::Extent, O: credit::Origin, E: credit::Evidence>(
-        loan: credit::raw::Loan<
-            &mut flow::raw::Receiver<
-                'd,
-                Self,
-                I,
-                R,
-                admit::Open,
-                <Self::Buffer as flow::raw::Buffer<'d>>::Credit,
-                B,
-            >,
-            O,
-        >,
+        loan: Loan<'_, 'd, Self, I, R, admit::Open, O, B>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         budget: NonZero<usize>,
     ) -> Poll<Result<(), Self::Error>>;
     fn step_closed<I: Copy, R: Copy, O: credit::Origin, E: credit::Evidence>(
-        loan: credit::raw::Loan<
-            &mut flow::raw::Receiver<
-                'd,
-                Self,
-                I,
-                R,
-                admit::Finished,
-                <Self::Buffer as flow::raw::Buffer<'d>>::Credit,
-            >,
-            O,
-        >,
+        loan: Loan<'_, 'd, Self, I, R, admit::Finished, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         budget: NonZero<usize>,
@@ -106,31 +86,20 @@ pub trait Codec<'d>: Seal + Sized {
     fn push(
         state: &mut Self::Open<(), ()>,
         scan: &mut <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
-        source: Option<segments::raw::Data<'d>>,
-    ) -> Result<(), Rejected<Option<segments::raw::Data<'d>>, Self::PushError>>;
+        source: Segments<'d>,
+    ) -> Transition<(), Segments<'d>, Self::PushError>;
     /// # Safety
     /// Source and destination belong to the supplied original native root.
     unsafe fn join<I: Copy + mem::raw::Convert<()>>(
         state: &mut Self::Open<I, Infallible>,
         scan: &mut <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
-        source: Option<segments::raw::Data<'d, I, Infallible>>,
+        source: Segments<'d, I, Infallible>,
         root: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Result<(), Rejected<Option<segments::raw::Data<'d, I, Infallible>>, Self::JoinError>>;
+    ) -> Transition<(), Segments<'d, I, Infallible>, Self::JoinError>;
     /// # Safety
     /// The completed parser lends the unchanged ingress and ranges of this root.
     unsafe fn flush<B: admit::Extent, O: credit::Origin, E: credit::Evidence>(
-        loan: &mut credit::raw::Loan<
-            &mut flow::raw::Receiver<
-                'd,
-                Self,
-                (),
-                (),
-                admit::Open,
-                <Self::Buffer as flow::raw::Buffer<'d>>::Credit,
-                B,
-            >,
-            O,
-        >,
+        loan: &mut Loan<'_, 'd, Self, (), (), admit::Open, O, B>,
         pages: &mut <Self::Buffer as flow::raw::Buffer<'d>>::Ingress,
         ranges: &mut ingress::Ranges,
         ledger: &mut credit::raw::Ledger<'_, O>,
@@ -169,14 +138,11 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
     type InitError = Infallible;
     type SeedError = Infallible;
     fn start<'a, I: Copy, R: Copy, A: Default, N: admit::Extent>(
-        output: slot::raw::Vacant<'a, flow::raw::Receiver<'d, Self, I, R, admit::Open, A, N>>,
+        output: slot::raw::Vacant<'a, OpenReceiver<'d, Self, I, R, A, N>>,
         _: Id<'d>,
         scan: B::Scan,
         track: admit::Track<admit::Open, N>,
-    ) -> Result<
-        slot::Occupied<'a, flow::raw::Receiver<'d, Self, I, R, admit::Open, A, N>>,
-        Infallible,
-    > {
+    ) -> Installed<'a, OpenReceiver<'d, Self, I, R, A, N>, Infallible> {
         Ok(flow::raw::Receiver::start(output, scan, track))
     }
     fn buffered<'a, I: Copy, R: Copy>(
@@ -184,7 +150,7 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
         _: Id<'d>,
         source: B::Storage<I, R>,
         _: &mut B::Scan,
-    ) -> Result<slot::Occupied<'a, Self::Finished<I, R>>, Infallible> {
+    ) -> Installed<'a, Self::Finished<I, R>, Infallible> {
         Ok(output.insert(source.into()))
     }
     fn seed<'a, I: Copy, R: Copy>(
@@ -192,7 +158,7 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
         _: Id<'d>,
         source: B::Storage<I, R>,
         _: &mut B::Scan,
-    ) -> Result<slot::Occupied<'a, Self::Open<I, R>>, Infallible> {
+    ) -> Installed<'a, Self::Open<I, R>, Infallible> {
         Ok(output.insert(source))
     }
     unsafe fn close_at<'a, I: Copy, R: Copy>(
@@ -213,10 +179,7 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
         output.insert(source.into())
     }
     fn poll_open<I: Copy, R: Copy, N: admit::Extent, O: credit::Origin, E: credit::Evidence>(
-        _: credit::raw::Loan<
-            &mut flow::raw::Receiver<'d, Self, I, R, admit::Open, B::Credit, N>,
-            O,
-        >,
+        _: Loan<'_, 'd, Self, I, R, admit::Open, O, N>,
         _: &mut credit::raw::Ledger<'_, O>,
         _: &mut E,
         _: NonZero<usize>,
@@ -224,10 +187,7 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
         Poll::Ready(Ok(()))
     }
     fn step_closed<I: Copy, R: Copy, O: credit::Origin, E: credit::Evidence>(
-        loan: credit::raw::Loan<
-            &mut flow::raw::Receiver<'d, Self, I, R, admit::Finished, B::Credit>,
-            O,
-        >,
+        loan: Loan<'_, 'd, Self, I, R, admit::Finished, O>,
         _: &mut credit::raw::Ledger<'_, O>,
         _: &mut E,
         budget: NonZero<usize>,
@@ -253,19 +213,16 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
     fn push(
         state: &mut Self::Open<(), ()>,
         scan: &mut B::Scan,
-        source: Option<segments::raw::Data<'d>>,
-    ) -> Result<(), Rejected<Option<segments::raw::Data<'d>>, Self::PushError>> {
+        source: Segments<'d>,
+    ) -> Transition<(), Segments<'d>, Self::PushError> {
         <Self as flow::raw::Buffer<'d>>::push(state, scan, source)
     }
     unsafe fn join<I: Copy + mem::raw::Convert<()>>(
         state: &mut Self::Open<I, Infallible>,
         scan: &mut B::Scan,
-        source: Option<segments::raw::Data<'d, I, Infallible>>,
+        source: Segments<'d, I, Infallible>,
         root: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Result<
-        (),
-        Rejected<Option<segments::raw::Data<'d, I, Infallible>>, <Self as Codec<'d>>::JoinError>,
-    > {
+    ) -> Transition<(), Segments<'d, I, Infallible>, <Self as Codec<'d>>::JoinError> {
         unsafe { <Self as flow::raw::Buffer<'d>>::join(state, scan, source, root) }
     }
 }
@@ -283,14 +240,11 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
     type SeedError = BranchError<Self::InitError, Self::JoinError>;
 
     fn start<'a, I: Copy, R: Copy, A: Default, N: admit::Extent>(
-        mut output: slot::raw::Vacant<'a, flow::raw::Receiver<'d, Self, I, R, admit::Open, A, N>>,
+        mut output: slot::raw::Vacant<'a, OpenReceiver<'d, Self, I, R, A, N>>,
         id: Id<'d>,
         scan: <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
         track: admit::Track<admit::Open, N>,
-    ) -> Result<
-        slot::Occupied<'a, flow::raw::Receiver<'d, Self, I, R, admit::Open, A, N>>,
-        Self::InitError,
-    > {
+    ) -> Installed<'a, OpenReceiver<'d, Self, I, R, A, N>, Self::InitError> {
         let credit = A::default();
         let pointer = output.get_mut().as_mut_ptr();
         // SAFETY: this vacancy owns the whole receiver; the decoder is one disjoint field.
@@ -304,25 +258,24 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
         unsafe {
             flow::raw::Receiver::write_tail(pointer, track, scan, credit);
         }
-        drop(codec.into_uninit());
+        codec.into_uninit();
         // SAFETY: every field is initialized in this original final destination.
         Ok(unsafe { output.assume_init() })
     }
     fn buffered<'a, I: Copy, R: Copy>(
         output: slot::raw::Vacant<'a, Self>,
         context: Id<'d>,
-        source: Option<segments::raw::Data<'d, I, R>>,
+        source: Segments<'d, I, R>,
         _: &mut [AsciiU64; 0],
-    ) -> Result<slot::Occupied<'a, Self>, Self::InitError> {
+    ) -> Installed<'a, Self, Self::InitError> {
         Self::try_scoped(source, context, output)
     }
     fn seed<'a, I: Copy, R: Copy>(
         output: slot::raw::Vacant<'a, Self::Open<I, R>>,
         context: Id<'d>,
-        source: Option<segments::raw::Data<'d, I, R>>,
+        source: Segments<'d, I, R>,
         _: &mut [AsciiU64; 0],
-    ) -> Result<slot::Occupied<'a, Self::Open<I, R>>, BranchError<Self::InitError, Self::JoinError>>
-    {
+    ) -> Installed<'a, Self::Open<I, R>, BranchError<Self::InitError, Self::JoinError>> {
         let mut owner = match Self::try_feed(context, output) {
             Ok(owner) => owner,
             Err(error) => {
@@ -356,16 +309,13 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
             .assume_init()
         };
         let owner = Self::close(owner);
-        drop(owner.into_uninit());
+        owner.into_uninit();
         // SAFETY: closing the decoder preserves every initialized field of this final layout.
         unsafe { output.assume_init() }
     }
 
     fn poll_open<I: Copy, R: Copy, B: admit::Extent, O: credit::Origin, E: credit::Evidence>(
-        loan: credit::raw::Loan<
-            &mut flow::raw::Receiver<'d, Self, I, R, admit::Open, credit::Amount, B>,
-            O,
-        >,
+        loan: Loan<'_, 'd, Self, I, R, admit::Open, O, B>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         budget: NonZero<usize>,
@@ -381,10 +331,7 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
         progress
     }
     fn step_closed<I: Copy, R: Copy, O: credit::Origin, E: credit::Evidence>(
-        loan: credit::raw::Loan<
-            &mut flow::raw::Receiver<'d, Self, I, R, admit::Finished, credit::Amount>,
-            O,
-        >,
+        loan: Loan<'_, 'd, Self, I, R, admit::Finished, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         budget: NonZero<usize>,
@@ -420,15 +367,12 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
     fn push(
         state: &mut segment::Decoder<'d, T, Id<'d>, Infallible, ()>,
         _: &mut [AsciiU64; 0],
-        source: Option<segments::raw::Data<'d>>,
-    ) -> Result<(), Rejected<Option<segments::raw::Data<'d>>, segment::PushError>> {
+        source: Segments<'d>,
+    ) -> Transition<(), Segments<'d>, segment::PushError> {
         state.try_push(source)
     }
     unsafe fn flush<B: admit::Extent, O: credit::Origin, E: credit::Evidence>(
-        loan: &mut credit::raw::Loan<
-            &mut flow::raw::Receiver<'d, Self, (), (), admit::Open, credit::Amount, B>,
-            O,
-        >,
+        loan: &mut Loan<'_, 'd, Self, (), (), admit::Open, O, B>,
         pages: &mut flow::raw::Pages<'d, Segmented, ()>,
         ranges: &mut ingress::Ranges,
         ledger: &mut credit::raw::Ledger<'_, O>,
@@ -490,10 +434,9 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
     unsafe fn join<I: Copy + mem::raw::Convert<()>>(
         state: &mut segment::Decoder<'d, T, Id<'d>, Infallible, ()>,
         _: &mut [AsciiU64; 0],
-        source: Option<segments::raw::Data<'d, I, Infallible>>,
+        source: Segments<'d, I, Infallible>,
         _: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Result<(), Rejected<Option<segments::raw::Data<'d, I, Infallible>>, segment::PushError>>
-    {
+    ) -> Transition<(), Segments<'d, I, Infallible>, segment::PushError> {
         state.try_push(source)
     }
 }

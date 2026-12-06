@@ -21,7 +21,10 @@ pub struct Observed;
 
 impl Codec for Observed {
     type Encode = Probe;
-    type Decode<'a, 'd> = Vec<u8> where 'd: 'a;
+    type Decode<'a, 'd>
+        = Vec<u8>
+    where
+        'd: 'a;
     type Owned<'d> = Vec<u8>;
 
     fn encode<S: encode::Sink>(&mut self, item: &Probe, sink: S) -> Result<S::Output, Status> {
@@ -36,10 +39,7 @@ impl Codec for Observed {
         super::codec::Bytes.decode(input)
     }
 
-    fn decode_frame<'d>(
-        &mut self,
-        frame: message::Frame<'d>,
-    ) -> Result<Self::Owned<'d>, Status> {
+    fn decode_frame<'d>(&mut self, frame: message::Frame<'d>) -> Result<Self::Owned<'d>, Status> {
         super::codec::Bytes.decode_frame(frame)
     }
 }

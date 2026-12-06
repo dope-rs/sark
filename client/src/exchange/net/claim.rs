@@ -12,10 +12,7 @@ use dope_fiber::reply::recv::attach;
 use net::pools;
 use o3::{base::cell::region, buffer::pool};
 
-use crate::{
-    config::report,
-    exchange::net,
-};
+use crate::{config::report, exchange::net};
 
 pub(super) enum Acquire<T, D> {
     Ready(T),
@@ -58,7 +55,7 @@ where
         tag: Tag,
         io: &port::Port<'d, pool::Cursor, ID>,
     ) -> Result<Option<Self>, Error<F::Detail<'s>>> {
-        match owner.pool.acquire(driver, tag, io) {
+        match pools::Bound::acquire(&owner.pool, driver, tag, io) {
             Acquire::Ready(current) => Ok(Some(Self {
                 driver,
                 current,
@@ -66,9 +63,7 @@ where
             })),
             Acquire::Pending => Ok(None),
             Acquire::FailureReport => Err(Error::Capacity(capacity::Error::FailureReport)),
-            Acquire::Failed(error) => Err(Error::Transport(unsafe {
-                F::scoped(error)
-            })),
+            Acquire::Failed(error) => Err(Error::Transport(error)),
             Acquire::Reply(error) => {
                 owner.waiters.begin_drain();
                 Err(Error::Reply(error))
@@ -97,9 +92,7 @@ where
                 .release();
                 Err(Error::Capacity(capacity::Error::FailureReport))
             }
-            Arm::Failed(error) => Err(Error::Transport(unsafe {
-                F::scoped(error)
-            })),
+            Arm::Failed(error) => Err(Error::Transport(error)),
             Arm::Reply(error) => {
                 owner.waiters.begin_drain();
                 Err(Error::Reply(error))
@@ -125,8 +118,7 @@ where
             current,
             owner,
         } = self;
-        if let Some(tag) = current.submit(driver.region_token(), owner.idle_policy)
-        {
+        if let Some(tag) = current.submit(driver.region_token(), owner.idle_policy) {
             owner.waiters.wake(tag);
         }
     }

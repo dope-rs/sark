@@ -49,10 +49,10 @@ fn erases_disabled_tag() {
 
     let mode = Disabled;
     let exchange = exchange::Id::new(7, 11);
-    sequence::Mode::tag(&mode, exchange, hold::Charge::from_owner(41, 64));
+    let tag = sequence::Mode::tag(&mode, exchange, hold::Charge::from_owner(41, 64));
     assert_eq!(mem::size_of::<Tag>(), 0);
     assert_eq!(mem::size_of::<Session>(), 0);
-    assert!(sequence::Mode::transport(&mode, exchange.connection(), ()).is_none());
+    assert!(sequence::Mode::transport(&mode, exchange.connection(), tag).is_none());
 }
 
 #[test]

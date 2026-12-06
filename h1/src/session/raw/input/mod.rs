@@ -1,19 +1,16 @@
 use crate::{
-    session::{self, Empty, output},
-    switch,
+    session,
     wire::{self, body::Payload, parsing::Rejection, response::Context},
 };
 use core::{
     mem::{align_of, size_of},
-    num::NonZero,
     ops::ControlFlow,
     ptr,
     task::Poll,
 };
 use dope::{
     core::driver::route::Identity,
-    manifold::network::{conn::egress::exec, listener::conn, wire::Spec},
-    net::link::egress::data,
+    manifold::network::{listener::conn, wire::Spec},
 };
 use o3::{
     buffer::{hold, resident, segments, storage},
@@ -23,13 +20,13 @@ use sark_core::{
     body::{self, admit, credit, flow},
     decode,
     life::{self, exchange, sequence},
-    manifold::Content,
     request::BindError,
     route,
 };
 use sark_http::{payload::fixed, request};
 
 mod buffer;
+pub use buffer::{InputRoute, Message, Partial};
 
 #[repr(C)]
 pub struct Input<T, P, E, A, Request, G, F> {
@@ -40,51 +37,6 @@ pub struct Input<T, P, E, A, Request, G, F> {
     pub request: Request,
     pub ingress: G,
     pub frame: F,
-}
-
-impl<Tag: Copy, K: Copy, A, H, R, I: Copy, G, F>
-    Input<Tag, Context, exchange::Id<K, u64>, A, decode::raw::Buffered<(), H, R, I>, G, F>
-{
-    /// # Safety
-    /// The initialized head and the two field owners occupy the same vacant request root.
-    unsafe fn publish(
-        selected: *mut Self,
-        receiver: slot::Occupied<'_, R>,
-        pages: slot::Occupied<'_, G>,
-        response: Context,
-        exchange: exchange::Id<K, u64>,
-        id: I,
-        account: A,
-        frame: F,
-        tag: Tag,
-    ) {
-        receiver.into_uninit();
-        pages.into_uninit();
-        unsafe {
-            ptr::addr_of_mut!((*selected).response).write(response);
-            ptr::addr_of_mut!((*selected).exchange).write(exchange);
-            ptr::addr_of_mut!((*selected).request.tag).write(());
-            ptr::addr_of_mut!((*selected).request.prefix).write(id);
-            ptr::addr_of_mut!((*selected).account).write(account);
-            ptr::addr_of_mut!((*selected).frame).write(frame);
-            ptr::addr_of_mut!((*selected).tag).write(tag);
-        }
-    }
-
-    /// # Safety
-    /// The selected request's head and receiver have already surrendered their destruction rights.
-    unsafe fn retire<L: sequence::Mode<K>>(
-        selected: *mut Self,
-        exchange: exchange::Id<K, u64>,
-        life: &mut L,
-    ) {
-        exchange.retire(life, life::Outcome::Cancelled);
-        unsafe {
-            ptr::drop_in_place(ptr::addr_of_mut!((*selected).ingress));
-            ptr::drop_in_place(ptr::addr_of_mut!((*selected).account));
-            ptr::drop_in_place(ptr::addr_of_mut!((*selected).frame));
-        }
-    }
 }
 
 impl<'d, Tag: Copy, H, C: flow::raw::Buffer<'d>, P, B: admit::Extent, G, F, K: Copy>
@@ -237,32 +189,22 @@ impl<'d, Tag: Copy, H, C: flow::raw::Codec<'d>, B: admit::Extent, Frame, ID: Ide
     >
 {
     /// # Safety
-    /// `selected` occupies `state` and `next_tag` identifies this input after its build step.
-    pub unsafe fn work<'out, 'a, 'w, Root, Activity, Switch, W, F, M, L>(
-        selected: slot::Occupied<'_, Self>,
+    /// The request root holds this input and `next_tag` identifies it after its build step.
+    pub unsafe fn work<'out, 'a, 'w, D, W, L>(
         input: &mut crate::Cursor<'_, '_>,
-        state: *mut Root,
-        turn: &mut session::raw::Turn<'_, 'd, Activity, L::Session, Switch, L::Response>,
+        scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         empty: Tag,
         next_tag: Tag,
-        life: &mut L,
-        native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
-    ) -> ControlFlow<
-        session::Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
-    >
+        native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
         'd: 'a + 'w,
-        W: Spec + 'w + 'd,
-        F: data::raw::Payload<'d>,
-        M: exec::Mode,
-        Switch: switch::Engine<'d>,
-        Root: session::Request,
-        Activity: output::Activity,
+        W: Spec + 'd,
+        D: session::Dispatch<'d, ID, W, L>,
         L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
     {
-        let mut selected = selected.into_uninit();
-        let selected = selected.get_mut().as_mut_ptr();
+        let session::raw::RequestScope { state, turn, life } = scope;
+        let turn = unsafe { &mut *turn };
         let Input {
             tag,
             request: decode::raw::Buffered {
@@ -272,7 +214,7 @@ impl<'d, Tag: Copy, H, C: flow::raw::Codec<'d>, B: admit::Extent, Frame, ID: Ide
             exchange,
             ingress,
             ..
-        } = unsafe { &mut *selected };
+        } = unsafe { &mut *state.cast::<Self>() };
         let exchange = *exchange;
         let outcome = account.scope(|mut ledger| {
             let mut event = life.body(exchange);
@@ -310,26 +252,21 @@ impl<'d, Tag: Copy, H, C: flow::raw::Codec<'d>, B: admit::Extent, Frame, ID: Ide
             Err(reason) => turn.writer.output.reason = Some(reason),
             _ => {}
         }
-        ControlFlow::Break(unsafe { turn.idle(state, input, native, life, exchange.connection()) })
+        ControlFlow::Break(unsafe { turn.idle(state, input, native, life) })
     }
 }
 
 /// # Safety
 /// `fields` is the initialized head owned by this loan and event, and must be dropped exactly once.
-pub(super) unsafe fn abandon_task<'d, C, P, B, H, O, E>(
+pub(super) unsafe fn abandon_task<'d, T, H, O, E>(
     fields: *mut H,
-    loan: credit::raw::Loan<
-        slot::Occupied<'_, session::raw::Body<'d, C, P, session::raw::Credit<'d, C>, B>>,
-        O,
-    >,
+    loan: credit::raw::Loan<slot::Occupied<'_, T>, O>,
     ledger: &mut credit::raw::Ledger<'_, O>,
     event: E,
     reason: fixed::Body<'d>,
 ) -> fixed::Body<'d>
 where
-    C: flow::raw::Codec<'d>,
-    P: admit::Phase,
-    B: admit::Extent,
+    T: body::Release,
     O: credit::Origin,
     E: credit::Evidence,
 {
@@ -358,37 +295,36 @@ pub(super) unsafe fn buffer_task<
     R,
     Line,
     K: Copy,
+    O,
 >(
     state: *mut Root,
-    response: Context,
-    exchange: exchange::Id<K, u64>,
-    empty: Tag,
-    finished: Tag,
-    origin: &impl session::raw::ReadHead<'input, 'cursor, 'fresh, FRESH, R, R::Head, Line>,
-    head_len: NonZero<u32>,
-    layout: request::Layout,
-    params: R::RawParams,
-    raw: R::RawHeaders,
-    id: request::Id<'d>,
-    start: usize,
-    consumed: usize,
-    track: admit::Track<admit::Finished, impl admit::Extent>,
-    received: Payload<'ranges, 'pages, 'd, R::Codec>,
+    head: &session::raw::Parsed<O, R::RawHeaders, R::RawParams>,
+    message: Message<K, request::Id<'d>>,
+    tags: [Tag; 2],
+    complete: session::raw::receive::Received<'ranges, 'pages, 'd, R::Codec>,
     scan: session::raw::Scan<'d, R::Codec>,
+    track: admit::Track<admit::Finished, impl admit::Extent>,
 ) -> Result<Poll<R::Ready>, Rejection<'d>>
 where
     R: route::Own<'d>,
+    O: session::raw::ReadHead<'input, 'cursor, 'fresh, FRESH, R, R::Head, Line>,
     R::Head: wire::raw::Storage<R, Line>,
 {
-    let input = origin.input();
-    let len = received.len();
+    let (consumed, received) = complete;
+    let [empty, finished] = tags;
+    let head_len = head.end.wire_len();
+    let input = head.origin.input();
+    let len = track.len();
     if matches!(
         received,
         Payload::Empty | Payload::Inline(_) | Payload::Chunked(_) | Payload::Discarded(_)
     ) && (len == 0 || track.retention() == admit::Retention::Discarded)
         && let Some(ready) = R::empty_task()
     {
-        unsafe { origin.borrowed(head_len, layout, params, raw) }?;
+        unsafe {
+            head.origin
+                .borrowed(head_len, head.layout, head.params, head.fields)
+        }?;
         return Ok(Poll::Ready(ready));
     }
     let (head, body) = 'buffer: {
@@ -396,15 +332,22 @@ where
             (Payload::Inline(_), admit::Retention::Retained) => {
                 if FRESH {
                     let (owner, body) = <R::Head as wire::raw::Storage<R, Line>>::retain_pair(
-                        input, start, consumed,
+                        input,
+                        head_len.get() as usize,
+                        consumed,
                     )?;
                     let head = unsafe {
-                        <R::Head as wire::raw::Storage<R, Line>>::owned(owner, layout, params, raw)
+                        <R::Head as wire::raw::Storage<R, Line>>::owned(
+                            owner,
+                            head.layout,
+                            head.params,
+                            head.fields,
+                        )
                     }?;
                     (head, body)
                 } else {
                     let hold = input.try_prefix(consumed).map_err(wire::Failure::Input)?;
-                    let head = unsafe { origin.retained(head_len, layout, params, raw) }?;
+                    let head = unsafe { head.retained::<FRESH, R, Line>() }?;
                     (
                         head,
                         segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
@@ -421,15 +364,20 @@ where
                 let head = if FRESH {
                     let owner = <R::Head as wire::raw::Storage<R, Line>>::shared(&hold, head_len)?;
                     unsafe {
-                        <R::Head as wire::raw::Storage<R, Line>>::owned(owner, layout, params, raw)
+                        <R::Head as wire::raw::Storage<R, Line>>::owned(
+                            owner,
+                            head.layout,
+                            head.params,
+                            head.fields,
+                        )
                     }
                 } else {
-                    unsafe { origin.retained(head_len, layout, params, raw) }
+                    unsafe { head.retained::<FRESH, R, Line>() }
                 }?;
                 (head, source)
             }
             (Payload::Streamed(pages), _) => {
-                let head = unsafe { origin.retained(head_len, layout, params, raw) }?;
+                let head = unsafe { head.retained::<FRESH, R, Line>() }?;
                 let body = match unsafe {
                     flow::raw::Ingress::<'d, session::raw::BodyBuffer<'d, R::Codec>>::into_body(
                         pages, track, scan,
@@ -451,7 +399,7 @@ where
                 Payload::Empty | Payload::Inline(_) | Payload::Chunked(_) | Payload::Discarded(_),
                 _,
             ) => {
-                let head = unsafe { origin.retained(head_len, layout, params, raw) }?;
+                let head = unsafe { head.retained::<FRESH, R, Line>() }?;
                 (head, None)
             }
         };
@@ -466,7 +414,7 @@ where
         .map_err(|error| wire::Failure::Bind(BindError::Body(error)))?;
         (head, body)
     };
-    let fields = R::fields(head, id)
+    let fields = R::fields(head, message.id)
         .map_err(|error| Rejection::Close(wire::Failure::Route(R::reject(error)).body()))?;
     const {
         assert!(size_of::<Root>() >= size_of::<session::raw::TaskBuffered<'d, Tag, R, K>>());
@@ -477,12 +425,12 @@ where
         '_,
         session::raw::TaskRequest<'d, R, session::raw::Parts<'d, R::Codec>>,
     > = unsafe { slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request).cast()) };
-    let request = decode::raw::Buffered::buffered(output, fields, id, body, ())
+    let request = decode::raw::Buffered::try_from_body(output, fields, message.id, body, ())
         .map_err(|error| Rejection::Close(wire::Failure::Route(error).body()))?;
     request.into_uninit();
     unsafe {
-        ptr::addr_of_mut!((*selected).response).write(response);
-        ptr::addr_of_mut!((*selected).exchange).write(exchange);
+        ptr::addr_of_mut!((*selected).response).write(message.response);
+        ptr::addr_of_mut!((*selected).exchange).write(message.exchange);
         ptr::addr_of_mut!((*selected).account).write(());
         ptr::addr_of_mut!((*selected).ingress).write(());
         ptr::addr_of_mut!((*selected).frame).write(());

@@ -2,16 +2,18 @@ use std::num::NonZero;
 
 use dope::core::driver::settings;
 use dope::manifold::app::receive::limits::Budget;
+use o3::buffer::{resident, storage::Shared};
 use sark_core::{
     body::{self, credit::Limits},
     request, route,
 };
+use sark_http::field::metadata::section::rules::RejectPush;
 use sark_http::field::metadata::{block, section::storage};
 #[doc(hidden)]
 pub use target::Target;
 
 use crate::{
-    conn::{config, outputs::limits},
+    conn::{config, event, machine, outputs::limits},
     frame,
 };
 
@@ -26,6 +28,8 @@ pub mod state;
 mod target;
 pub mod task;
 
+type Connection<'d, F, E = event::Retirement> =
+    machine::Connection<'d, block::Plan, F, Shared<resident::State<'d>>, RejectPush, E>;
 type RequestHead<Q> = <<Q as route::Schema>::Head as request::Projection<Q>>::Data<storage::Bytes>;
 type ParsedHead<Q> =
     request::raw::Parsed<request::Head<storage::Bytes, <Q as route::Schema>::Frame>, Q>;
@@ -156,7 +160,7 @@ impl Plan {
 impl Plan<Budget> {
     pub fn try_connect<const CONNECT: bool>(
         mut self,
-    ) -> Result<Plan<Budget, Config, config::Validated<crate::ServerRole>>, config::Error> {
+    ) -> Result<Plan<Budget, Config, config::Validated<block::Plan>>, config::Error> {
         self.protocol.local_settings.enable_connect_protocol = if CONNECT {
             block::Connect::Enabled
         } else {

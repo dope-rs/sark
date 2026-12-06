@@ -52,7 +52,7 @@ impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize, const ONCE: bool>
         }
     }
 
-    pub fn next(&mut self) -> Option<(Entry<'_, K, T, N>, Advance<'_, K, B>)> {
+    pub fn next_entry(&mut self) -> Option<(Entry<'_, K, T, N>, Advance<'_, K, B>)> {
         let domain = &mut self.runtime.records.slots;
         let policy = &mut self.runtime.policy;
         let state = &mut self.state;

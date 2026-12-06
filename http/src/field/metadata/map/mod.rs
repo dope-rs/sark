@@ -2,7 +2,7 @@
 
 use std::mem;
 
-use metadata::packed::{RangeIter, prefix::Prefix, sealed::Iter};
+use metadata::packed::{self, RangeIter, prefix::Prefix};
 use o3::{
     alloc,
     alloc::{BoxSliceExt as _, VecExt as _},
@@ -108,10 +108,10 @@ impl From<usize> for Error {
 }
 
 impl metadata::Metadata for Fields {
-    type Iter<'a> = Iter<'a>;
+    type Iter<'a> = packed::raw::Iter<'a>;
 
     fn fields(&self) -> Self::Iter<'_> {
-        Iter::new(self)
+        self.iter()
     }
 }
 
@@ -159,8 +159,8 @@ impl Fields {
         })
     }
 
-    pub fn iter(&self) -> Iter<'_> {
-        Iter::new(self)
+    pub fn iter(&self) -> packed::raw::Iter<'_> {
+        packed::raw::Iter::new(self)
     }
 
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {

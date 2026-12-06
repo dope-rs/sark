@@ -43,4 +43,3 @@ const _: () = {
     assert!(mem::align_of::<Target<'static, route::KeyTag<0>>>() == mem::align_of::<u64>());
     assert!(mem::size_of::<Option<Target<'static, route::KeyTag<0>>>>() == mem::size_of::<u64>());
 };
-

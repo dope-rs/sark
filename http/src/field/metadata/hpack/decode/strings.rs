@@ -68,9 +68,9 @@ impl<'a> Encoded<'a> {
     {
         if matches!(self.encoding, strings::Encoding::Plain) {
             let name = match limit::Bound::new(cap).admit(self.payload.len()) {
-                Admission::Admitted => Some(block::Named::from_span(
-                    record::Span::from_slice(self.payload),
-                )),
+                Admission::Admitted => Some(block::Named::from_span(record::Span::from_slice(
+                    self.payload,
+                ))),
                 Admission::Exceeded => None,
             };
             return Ok((self.payload.len(), name));
@@ -129,9 +129,9 @@ impl<'a> Encoded<'a> {
     {
         if matches!(self.encoding, strings::Encoding::Plain) {
             let span = match limit::Bound::new(cap).admit(self.payload.len()) {
-                Admission::Admitted => Some(block::Valued::from_span(
-                    record::Span::from_slice(self.payload),
-                )),
+                Admission::Admitted => Some(block::Valued::from_span(record::Span::from_slice(
+                    self.payload,
+                ))),
                 Admission::Exceeded => None,
             };
             return Ok((self.payload.len(), span));

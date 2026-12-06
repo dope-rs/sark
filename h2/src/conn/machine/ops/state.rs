@@ -10,6 +10,7 @@ use sark_core::{
     },
 };
 
+use crate::block::{Initial, Plan};
 use crate::{
     Endpoint,
     conn::{
@@ -24,7 +25,7 @@ use crate::{
     stream,
 };
 
-pub struct State<R: crate::Role> {
+pub struct State<R: Initial> {
     pub(in crate::conn::machine) local: config::Settings,
     pub(in crate::conn::machine) peer: config::Settings,
     pub(in crate::conn::machine) flow: Flow,
@@ -33,7 +34,7 @@ pub struct State<R: crate::Role> {
     pub(in crate::conn::machine) stream_history: history::History<R>,
 }
 
-impl<R: crate::Role> State<R> {
+impl<R: Initial> State<R> {
     pub fn local(&self) -> &config::Settings {
         &self.local
     }
@@ -381,7 +382,7 @@ impl Flow {
     }
 }
 
-pub struct Lifecycle<R: crate::Role> {
+pub struct Lifecycle<R: Initial> {
     role: marker::PhantomData<R>,
     phase: Phase,
     acked: bool,
@@ -415,7 +416,7 @@ impl Reset {
     }
 }
 
-impl<R: crate::Role> Lifecycle<R> {
+impl<R: Initial> Lifecycle<R> {
     pub fn goaway(&self) -> Option<numbers::ErrorCode> {
         self.goaway_received
     }
@@ -458,5 +459,5 @@ impl<R: crate::Role> Lifecycle<R> {
 
 const _: () = {
     assert!(size_of::<Phase>() == size_of::<bool>());
-    assert!(size_of::<Lifecycle<crate::ServerRole>>() == 3 * size_of::<u32>());
+    assert!(size_of::<Lifecycle<Plan>>() == 3 * size_of::<u32>());
 };

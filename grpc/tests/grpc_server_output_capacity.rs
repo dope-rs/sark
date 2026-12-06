@@ -40,9 +40,7 @@ fn impossible_capacity() {
             let bank =
                 Bank::try_new(settings.connections.count(), settings.limits).expect("server bank");
             let retired = settings
-                .try_serve(&bank, context, listener, failures::Close, |native| {
-                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
-                })
+                .try_serve(&bank, context, listener, failures::Close)
                 .expect("server");
             assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
             Ok::<_, Infallible>(())
@@ -98,9 +96,7 @@ fn released_waiters() {
             move |context, listener| {
                 let bank = Bank::try_new(settings.connections.count(), settings.limits)
                     .expect("server bank");
-                let retired = settings.try_serve(&bank, context, listener, failures::Close, |native| {
-                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
-                }).expect("server");
+                let retired = settings.try_serve(&bank, context, listener, failures::Close).expect("server");
                 assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
                 Ok::<_, Infallible>(())
             },
@@ -130,7 +126,7 @@ fn released_waiters() {
                 let mut heads = [false; 2];
                 while !heads.into_iter().all(|seen| seen) {
                     peer.try_read().expect("response headers");
-                    while let Some(event) = peer.client.next() {
+                    while let Some(event) = peer.client.next_event() {
                         match event.get() {
                             Event::Head { stream_id: stream, .. } => {
                                 let index = ids.iter().position(|id| id.id() == stream.id())
@@ -155,7 +151,7 @@ fn released_waiters() {
                 let mut done = [cancel, false];
                 while !done.into_iter().all(|seen| seen) {
                     peer.try_read().expect("resumed output");
-                    while let Some(event) = peer.client.next() {
+                    while let Some(event) = peer.client.next_event() {
                         match event.get() {
                             Event::Data { stream_id: stream, data, .. } => {
                                 let index = ids.iter().position(|id| id.id() == stream.id())

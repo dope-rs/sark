@@ -2,13 +2,9 @@ use core::convert::Infallible;
 use std::net::IpAddr;
 use std::{fmt, marker, pin};
 
+use crate::block::Plan;
 use crate::{
-    ServerRole,
-    conn::{
-        config,
-        ingress::PrefacePhase,
-        machine::{self, ops},
-    },
+    conn::{config, ingress::PrefacePhase, machine::ops},
     server::{
         self,
         app::{self, Fault},
@@ -34,17 +30,14 @@ use dope::manifold::network::{
 };
 use handler::{Application, events, failures};
 use o3::{
-    buffer::{bytes, resident, segments, storage::Shared},
+    buffer::{bytes, segments},
     mem::slot,
 };
 use sark_core::{
     life::{exchange, mode, owners},
     manifold::schedule,
 };
-use sark_http::{
-    field::metadata::section::rules, owner::Effect, payload::compress::dynamic::hash,
-    preface::Prefix,
-};
+use sark_http::{owner::Effect, payload::compress::dynamic::hash, preface::Prefix};
 
 mod flow;
 pub mod modes;
@@ -52,12 +45,11 @@ mod state;
 
 pub use state::State;
 
-type Carrier<'d, ID, A> = machine::Connection<
+type Wire<'d, W, ID> = marker::PhantomData<fn() -> (W, ID, &'d ())>;
+
+type Carrier<'d, ID, A> = server::Connection<
     'd,
-    ServerRole,
     <A as app::raw::Spec<'d, ID>>::Fields,
-    Shared<resident::State<'d>>,
-    rules::RejectPush,
     <A as app::raw::Spec<'d, ID>>::Evidence,
 >;
 
@@ -76,12 +68,12 @@ type Context<'a, 'w, 'd, ID, A, W, B, M> = Ctx<
 pub struct App<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, W, P, M, D: timers::Policy<'d>> {
     #[pin]
     pub(in crate::server) app: A,
-    pub(in crate::server) plan: server::Plan<Budget, A::Config, config::Validated<ServerRole>>,
+    pub(in crate::server) plan: server::Plan<Budget, A::Config, config::Validated<Plan>>,
     pub(in crate::server) execution: A::Work,
     pub(in crate::server) mode: M,
     pub(in crate::server) deadlines: D,
     pub(in crate::server) fault: P,
-    wire: marker::PhantomData<fn() -> (W, ID, &'d ())>,
+    wire: Wire<'d, W, ID>,
 }
 
 impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, W, P, M, D: timers::Policy<'d>>
@@ -89,7 +81,7 @@ impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, W, P, M, D: timers::Polic
 {
     pub fn new(
         app: A,
-        plan: server::Plan<Budget, A::Config, config::Validated<ServerRole>>,
+        plan: server::Plan<Budget, A::Config, config::Validated<Plan>>,
         mode: M,
         timer: D,
         fault: P,

@@ -52,22 +52,16 @@ fn retires_body() {
     let balance = Cell::new(None);
     let ready = LocalGate::new();
     let closed = LocalGate::new();
-    let built = ().try_build(layout);
-    let exec = match built {
-        Ok(exec) => exec,
-        Err(ref cause) => {
-            assert!(built.is_ok(), "driver creation: {:?}", cause.kind());
-            return;
-        }
-    };
-    let result = exec.run(
+    ().run(
+        layout,
         (),
         (),
+        &mut reports,
         |(), _, session| {
             let (install, deadline) = plan.into_install(wire::Identity);
-            let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+            let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
             let prepared = install
-                .prepare(hash, &mut session.driver())
+                .prepare(hash, session.driver())
                 .expect("listener preparation");
             let binding = prepared.binding(session.driver().driver_ref());
             let router = KeepAliveDispatch::try_new(
@@ -86,10 +80,10 @@ fn retires_body() {
             .expect("observed app");
             let watch = listener::Watch::new();
             let listener = prepared
-                .build(router, &watch, &mut session.driver())
+                .build(router, &watch, session.driver())
                 .expect("listener build");
             let date =
-                Interval::<KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
+                Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
             let root = run::Root::new(listener, &clock, date);
             Session::run_for(session, root, Duration::from_secs(3), |app| {
                 let mut socket = TcpStream::connect(address).expect("connect");
@@ -119,13 +113,11 @@ fn retires_body() {
             .expect("runtime");
             assert!(watch.error().is_none(), "listener accept");
         },
-        &mut reports,
+        |native| native.expect("server teardown"),
     );
-    result
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("server teardown");
-    client::Shutdown.try_observe(reports).expect("native reclamation");
+    client::Shutdown
+        .try_observe(reports)
+        .expect("native reclamation");
     assert_eq!(audits.get(), None);
     assert_eq!(balance.get(), None);
     let events = events.into_inner();
@@ -156,17 +148,17 @@ fn retires_idle_generation() {
         .run(
             |context, listener| {
                 let mut reports = Plan::try_reports(&server).expect("retirement plan");
-                ClOverflowDispatch::serve(
+                let _done = ClOverflowDispatch::serve(
                     server.with_bound(listener),
                     context,
                     (),
                     sark_fiber::Config::new(server::MAX_CONNECTIONS),
                     &mut reports,
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("server execution");
-                client::Shutdown.try_observe(reports).expect("native reclamation");
+                    crate::common::expect,
+                );
+                client::Shutdown
+                    .try_observe(reports)
+                    .expect("native reclamation");
                 Ok::<(), Infallible>(())
             },
             |bind| {
@@ -214,15 +206,12 @@ fn completes_in_order() {
                 invalid: Cell::new(false), sleep: Cell::new(None),
             };
             let plan = Plan::new(address, Duration::from_secs(10)).build();
-            state.try_run(
+            state.run(
                 plan,
                 context,
                 listener,
                 Probe(&log, &audits, diagnose_h1),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("observed H1 server");
+            );
             assert!(!state.invalid.get());
             assert_eq!(state.sleep.get(), None);
             assert_eq!(audits.get(), None);
@@ -274,22 +263,13 @@ fn deadline_after_eof() {
         invalid: Cell::new(false),
         sleep: Cell::new(None),
     };
-    let built = ().try_build(layout);
-    let exec = match built {
-        Ok(exec) => exec,
-        Err(ref cause) => {
-            assert!(built.is_ok(), "driver creation: {:?}", cause.kind());
-            return;
-        }
-    };
-    let result = exec.run(
-        (), (),
+    ().run(layout, (), (), &mut reports,
         |(), _, session| {
             Token::scope(|brand| {
                 let (install, deadline) = plan.into_install(wire::Identity);
-                let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                 let prepared = install
-                    .prepare(hash, &mut session.driver())
+                    .prepare(hash, session.driver())
                     .expect("listener preparation");
                 let binding = prepared.binding(session.driver().driver_ref());
                 let router = stacks::Routes::try_new(
@@ -304,10 +284,10 @@ fn deadline_after_eof() {
                 .expect("observed app");
                 let watch = listener::Watch::new();
                 let listener = prepared
-                    .build(router, &watch, &mut session.driver())
+                    .build(router, &watch, session.driver())
                     .expect("listener build");
                 let date = Interval::<KeyTag<1>>::every_second(
-                    &mut session.driver(),
+                    session.driver(),
                 )
                 .expect("Date interval");
                 let root = run::Root::new(listener, &clock, date);
@@ -331,13 +311,11 @@ fn deadline_after_eof() {
                 assert!(watch.error().is_none(), "listener accept");
             })
         },
-        &mut reports,
-    );
-    result
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("server teardown");
-    client::Shutdown.try_observe(reports).expect("native reclamation");
+        |native| native.expect("server teardown"),
+        );
+    client::Shutdown
+        .try_observe(reports)
+        .expect("native reclamation");
     assert!(!state.invalid.get());
     assert_eq!(state.sleep.get(), None);
     assert_eq!(audits.get(), None);
@@ -380,15 +358,12 @@ fn resume_failure() {
                     sleep: Cell::new(None),
                 };
                 let plan = Plan::new(bind, Duration::from_secs(10)).build();
-                state.try_run(
+                state.run(
                     plan,
                     context,
                     listener,
                     Log(&log, &audits),
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("observed H1 server");
+                );
                 assert!(!state.invalid.get());
                 assert_eq!(state.sleep.get(), None);
                 assert_eq!(audits.get(), None);

@@ -1,12 +1,14 @@
 use std::num::NonZero;
 
 use sark_h2::{conn::event::Event, frame::numbers::ErrorCode};
-use sark_http::field::metadata::{block::Validation, hpack::decode::Admission};
+use sark_http::field::metadata::{
+    block::{Plan, Response, Validation},
+    hpack::decode::Admission,
+};
 pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{config::Config, machine::Connection},
     frame::{Ack, Block, layout::Headers, payload::Continuation},
     hpack::encode::Encoder,
@@ -17,11 +19,11 @@ use crate::common::{capacity, protocol::Session};
 
 #[test]
 fn events_are_not_replayed() {
-    let mut client = Connection::<ClientRole>::try_new().expect("client");
+    let mut client = Connection::<Response>::try_new().expect("client");
     Session::new(&mut client)
         .try_prime()
         .expect("peer settings");
-    let mut server = Connection::<ServerRole>::try_new().expect("construct the ping server");
+    let mut server = Connection::<Plan>::try_new().expect("construct the ping server");
     server.control().ping([1; 8]).expect("queue the first ping");
     server
         .control()
@@ -48,7 +50,7 @@ fn events_are_not_replayed() {
             .expect("preserve pending event")
             .is_ready()
     );
-    let ready = client.next().expect("same pending event");
+    let ready = client.next_event().expect("same pending event");
     assert!(matches!(ready.get(), Event::SettingsApplied));
     ready.discard();
     assert!(client.ingress().resume().expect("next ping").is_ready());
@@ -81,7 +83,7 @@ fn events_are_not_replayed() {
             .expect("input exhausted")
             .is_pending()
     );
-    assert!(client.next().is_none());
+    assert!(client.next_event().is_none());
 }
 
 #[test]
@@ -211,7 +213,7 @@ fn cancelled_headers_resume() {
     Session::new(&mut server)
         .try_drain()
         .expect("finish cancelled headers");
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
     assert!(!server.status().streams().get(id).is_some());
 }
 
@@ -280,7 +282,7 @@ fn reset_resumes_once() {
         check.is_none(),
         "boundary rejection precedes header validation"
     );
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
     assert!(!server.status().streams().get(id).is_some());
 }
 
@@ -321,6 +323,6 @@ fn malformed_cause() {
     assert!(matches!(check.admit, Admission::Admitted), "{check:?}");
     assert!(matches!(check.sealed, Validation::Valid), "{check:?}");
     assert!(matches!(check.finished, Validation::Malformed), "{check:?}");
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
     assert!(!server.status().streams().get(id).is_some());
 }

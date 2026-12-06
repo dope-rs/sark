@@ -1,16 +1,18 @@
-mod pending;
+pub mod pending;
 
-use pending::{Initial, Output};
-pub use pending::Pending;
+use pending::Initial;
 
-use crate::{conn, frame::ErrorCode, stream::Target};
+use crate::{
+    conn::{self, io::replies::Pending},
+    frame::ErrorCode,
+    stream::Target,
+};
 use dope_quic::{
     stream::{release, send::Buffer},
     wire::stream,
 };
 use o3::{
     buffer::{
-        hold,
         storage::{self, inline},
         write::{self, consume},
     },
@@ -46,6 +48,12 @@ use sark_http::{
 };
 use std::{convert::Infallible, fmt::NumBuffer, marker::PhantomData, ops::ControlFlow};
 
+pub(in crate::manifold) type Reply<'s, 'd, M> = slot::Occupied<'s, Pending<'d, Initial<M>>>;
+pub(in crate::manifold) type Output<'s, 'd, M, S, E = conn::Error> =
+    Result<(Reply<'s, 'd, M>, S), E>;
+pub(in crate::manifold) type DispatchError = Result<ErrorCode, conn::Error>;
+type Parsed<Q> = <request::Wire as request::Projection<Q>>::Data<Bytes>;
+
 pub struct Encoder<
     'a,
     'out,
@@ -58,7 +66,8 @@ pub struct Encoder<
     conn: &'a mut conn::Connection<'d, P, rules::RejectPush, Plan>,
     target: Target,
     method: Method,
-    output: Output<'out, 'd, O::Retention>,
+    output: slot::raw::Vacant<'out, Pending<'d, Initial<O::Retention>>>,
+    state: response::State,
     id: Option<Id<'d>>,
     storage: A,
     mode: PhantomData<(O, C)>,
@@ -69,7 +78,7 @@ impl<'a, 'out, 'd, P: rules::Policy> Encoder<'a, 'out, 'd, P> {
         conn: &'a mut conn::Connection<'d, P, rules::RejectPush, Plan>,
         target: Target,
         method: Method,
-        output: slot::raw::Vacant<'out, Pending<'d, O::Retention>>,
+        output: slot::raw::Vacant<'out, Pending<'d, Initial<O::Retention>>>,
         state: response::State,
     ) -> Encoder<'a, 'out, 'd, P, (), O, C>
     where
@@ -79,7 +88,8 @@ impl<'a, 'out, 'd, P: rules::Policy> Encoder<'a, 'out, 'd, P> {
             conn,
             target,
             method,
-            output: Output::new(output, state),
+            output,
+            state,
             id: None,
             storage: (),
             mode: PhantomData,
@@ -105,29 +115,20 @@ where
         ))
     }
 
-    fn empty<S, H: field::Source>(
-        self,
-        fields: H,
-    ) -> Result<
-        (
-            slot::Occupied<'out, Pending<'d, O::Retention>>,
-            <A as StreamSlot<S>>::Owner,
-        ),
-        conn::Error,
-    >
+    fn empty<S, H: field::Source>(self, fields: H) -> Output<'out, 'd, O::Retention, A::Owner>
     where
         A: StreamSlot<S>,
     {
         let Self {
             conn,
             target,
-            mut output,
+            output,
+            state,
             storage,
             ..
         } = self;
         let prepared = conn.reply().prepare(target, fields)?;
-        output.initial().body_bytes = 0;
-        let reply = output.finish(prepared, None, Boundary::End)?;
+        let reply = prepared.defer(output, Initial::new(0, state), None, Boundary::End)?;
         Ok((reply, <A as StreamSlot<S>>::insert(storage, None)))
     }
 
@@ -137,13 +138,7 @@ where
         body: V,
         boundary: Boundary,
         source: Option<S>,
-    ) -> Result<
-        (
-            slot::Occupied<'out, Pending<'d, O::Retention>>,
-            <A as StreamSlot<S>>::Owner,
-        ),
-        conn::Error,
-    >
+    ) -> Output<'out, 'd, O::Retention, A::Owner>
     where
         A: StreamSlot<S>,
     {
@@ -152,19 +147,21 @@ where
         let Self {
             conn,
             target,
-            mut output,
+            output,
+            state,
             id,
             storage,
             ..
         } = self;
         let prepared = conn.reply().prepare(target, fields)?;
-        let initial = output.initial();
-        initial.body_bytes = bytes;
-        if source.is_some() {
-            initial.state = response::State::Streaming;
-        }
-        let body = V::store::<false, S, Initial<O::Retention>>(body, initial, id);
-        let output = output.finish(prepared, body, boundary)?;
+        let state = if source.is_some() {
+            response::State::Streaming
+        } else {
+            state
+        };
+        let mut initial = Initial::new(bytes, state);
+        let body = V::store::<false, S, Initial<O::Retention>>(body, &mut initial, id);
+        let output = prepared.defer(output, initial, body, boundary)?;
         Ok((output, <A as StreamSlot<S>>::insert(storage, source)))
     }
 }
@@ -176,7 +173,7 @@ where
     pub(in crate::manifold) fn status(
         self,
         status: Code,
-    ) -> Result<slot::Occupied<'out, Pending<'d, O::Retention>>, conn::Error> {
+    ) -> Result<Reply<'out, 'd, O::Retention>, conn::Error> {
         self.content(status)?;
         let (reply, _) = self.empty::<dispatch::Never, _>(Response::new(status, ()))?;
         Ok(reply)
@@ -187,7 +184,7 @@ where
         id: Id<'d>,
         value: V,
         source: A,
-    ) -> Result<(slot::Occupied<'out, Pending<'d, O::Retention>>, A::Owner), conn::Error>
+    ) -> Output<'out, 'd, O::Retention, A::Owner>
     where
         V: dispatch::Emit<'d, 'd, D, Infallible>,
         A: StreamSlot<V::Stream>,
@@ -197,6 +194,7 @@ where
             target,
             method,
             output,
+            state,
             ..
         } = self;
         <V as dispatch::Emit<'d, 'd, D, Infallible>>::consume(
@@ -206,6 +204,7 @@ where
                 target,
                 method,
                 output,
+                state,
                 id: Some(id),
                 storage: source,
                 mode: PhantomData::<(O, C)>,
@@ -219,13 +218,7 @@ where
         body: B,
         app: &A,
         storage: Storage,
-    ) -> Result<
-        (
-            slot::Occupied<'out, Pending<'d, O::Retention>>,
-            Storage::Owner,
-        ),
-        Result<ErrorCode, conn::Error>,
-    >
+    ) -> Output<'out, 'd, O::Retention, Storage::Owner, DispatchError>
     where
         R: manifold::Route<A> + Invoke<'d, A, B, Infallible>,
         Storage: StreamSlot<R::Stream<'d>>,
@@ -235,6 +228,7 @@ where
             target,
             method,
             output,
+            state,
             id,
             ..
         } = self;
@@ -243,6 +237,7 @@ where
             target,
             method,
             output,
+            state,
             id,
             storage,
             mode: PhantomData::<(O, C)>,
@@ -274,13 +269,10 @@ where
 
     pub fn admit<Q, G, A>(
         self,
-        raw: request::raw::Parsed<request::Head<Bytes, Q::Frame>, Q>,
+        raw: Parsed<Q>,
         method: &method::Method,
         app: &A,
-    ) -> ControlFlow<
-        Result<slot::Occupied<'out, Pending<'d, O::Retention>>, Result<ErrorCode, conn::Error>>,
-        request::raw::Parsed<request::Head<Bytes, Q::Frame>, Q>,
-    >
+    ) -> ControlFlow<Result<Reply<'out, 'd, O::Retention>, DispatchError>, Parsed<Q>>
     where
         Q: Schema,
         G: guard::Guard<A>,
@@ -294,14 +286,11 @@ where
                     Some(head.path()),
                     head.authority(),
                 );
-                match G::check::<Infallible>(check, app) {
-                    ControlFlow::Continue(()) => drop(self),
-                    ControlFlow::Break(reply) => {
-                        break 'guard <_ as dispatch::Emit<'_, 'd, (), Infallible>>::consume(
-                            reply, self,
-                        );
-                    }
-                };
+                if let ControlFlow::Break(reply) = G::check::<Infallible>(check, app) {
+                    break 'guard <_ as dispatch::Emit<'_, 'd, (), Infallible>>::consume(
+                        reply, self,
+                    );
+                }
             }
             return ControlFlow::Continue(raw);
         };
@@ -335,13 +324,7 @@ impl<'a, 'out, 'response, 'd: 'response, P: rules::Policy, A: StreamSlot<S>, O, 
 where
     O: life::Mode<C, stream::Id, Retention: release::Mode>,
 {
-    type Done = Result<
-        (
-            slot::Occupied<'out, Pending<'d, O::Retention>>,
-            <A as StreamSlot<S>>::Owner,
-        ),
-        conn::Error,
-    >;
+    type Done = Output<'out, 'd, O::Retention, A::Owner>;
 
     fn fixed<
         Status: status::Source,
@@ -415,16 +398,13 @@ where
         let Self {
             conn,
             target,
-            mut output,
+            output,
+            state,
             storage,
             ..
         } = self;
         let prepared = conn.reply().prepare(target, fields)?;
-        output.initial().body_bytes = bytes;
-        if O::ENABLED && payload.is_some() {
-            output.initial().linked = hold::Charge::default().into();
-        }
-        let output = output.finish(prepared, payload, Boundary::End)?;
+        let output = prepared.defer(output, Initial::new(bytes, state), payload, Boundary::End)?;
         Ok((output, <A as StreamSlot<S>>::insert(storage, None)))
     }
 

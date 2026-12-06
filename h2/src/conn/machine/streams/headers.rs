@@ -1,5 +1,6 @@
 use core::ops::ControlFlow;
 
+use crate::block::{Initial, Plan, Response};
 use o3::buffer::{resident, storage};
 use sark_core::{life::session, manifold::stream::Boundary};
 use sark_http::{field, field::metadata::section::rules};
@@ -17,7 +18,7 @@ use crate::{
 pub struct Headers<
     'a,
     'd,
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy = rules::RetainRaw,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
@@ -29,13 +30,13 @@ pub struct Headers<
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Headers<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Headers<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Headers<'static, 'static, Response>>() == size_of::<usize>());
+    assert!(align_of::<Headers<'static, 'static, Response>>() == align_of::<usize>());
 };
 
 impl<'d, R, F, C, A, E> Headers<'_, 'd, R, F, C, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -122,7 +123,7 @@ where
     }
 }
 
-impl<'d, F, C, A, E> Headers<'_, 'd, crate::ClientRole, F, C, A, E>
+impl<'d, F, C, A, E> Headers<'_, 'd, Response, F, C, A, E>
 where
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
@@ -196,7 +197,7 @@ where
     }
 }
 
-impl<'d, 'a, F, C, A, E> Headers<'a, 'd, crate::ServerRole, F, C, A, E>
+impl<'d, 'a, F, C, A, E> Headers<'a, 'd, Plan, F, C, A, E>
 where
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,

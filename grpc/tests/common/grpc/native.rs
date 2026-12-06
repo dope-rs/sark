@@ -11,7 +11,7 @@ use dope_fiber::net::{self, server};
 use o3::buffer::write::consume::Consume as _;
 use sark_grpc::client::manifold;
 use sark_h2::frame::{Ack, controls::Settings, numbers::ParseError, payload::Payload};
-use sark_http::preface::CLIENT_PREFACE;
+use sark_http::preface::CLIENT;
 
 pub const ZERO_WINDOW: &[u8] = &[
     0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0,
@@ -28,6 +28,15 @@ pub const CANCELLATION_RESPONSES: &[u8] = b"\
 \0\0\x07\0\0\0\0\0\x05\0\0\0\0\x02ok\
 \0\0\x0f\x01\x05\0\0\0\x05\0\x0bgrpc-status\x010\
 \0\0\x08\x06\0\0\0\0\0cancels!";
+
+pub const SIBLING_PREFIX: &[u8] = b"\
+\0\0\x14\x01\x04\0\0\0\x07\x88\x0f\x10\x10application/grpc\
+\0\0\x06\0\0\0\0\0\x07\0\0\0\0\x02z\
+\0\0\x01\0\0\0\0\0\x07y\
+\0\0\x08\x06\0\0\0\0\0siblings";
+
+pub const SIBLING_END: &[u8] = b"\
+\0\0\x0f\x01\x05\0\0\0\x07\0\x0bgrpc-status\x010";
 
 /// stream 3 trailers-only error with request half open
 pub const UNIMPLEMENTED_RESPONSE: &[u8] = b"\
@@ -60,11 +69,11 @@ impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
                 server::accept::Error::Listener(cause) => panic!("native accept: {cause:?}"),
             });
             let mut peer = Self { io, input: Vec::new() };
-            while peer.input.len() < CLIENT_PREFACE.len() {
+            while peer.input.len() < CLIENT.len() {
                 peer.read().await;
             }
-            assert_eq!(&peer.input[..CLIENT_PREFACE.len()], CLIENT_PREFACE);
-            peer.input.drain(..CLIENT_PREFACE.len());
+            assert_eq!(&peer.input[..CLIENT.len()], CLIENT);
+            peer.input.drain(..CLIENT.len());
             let ack = Settings::new(Ack::Complete, &[]);
             loop {
                 match peer.next(|frame| match frame {
@@ -118,9 +127,11 @@ impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
 
     fn read(&mut self) -> impl task::Fiber<'d, Output = ()> + '_ {
         dope_fiber::fiber!('_ => async move {
-            let mut input = self.io.read().await.unwrap_or_else(|error| {
-                panic!("client read: {:?}", error.map_ref(terminal::Error::causes))
-            }).expect("client EOF");
+            let mut input = match self.io.read().await {
+                Ok(Some(input)) => input,
+                Ok(None) => panic!("peer reached EOF"),
+                Err(error) => panic!("client read: {:?}", error.map_ref(terminal::Error::causes)),
+            };
             while !input.is_empty() {
                 let bytes = input.as_ref();
                 self.input.extend_from_slice(bytes);

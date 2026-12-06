@@ -37,11 +37,13 @@ pub trait Policy<E>: config::Guard {
     fn vacant<'d>(token: &region::Token<region::Identity<'d>>) -> Self::State<'d>;
     /// # Safety
     /// This pool owns the state and outlives it and all of its published edges.
-    unsafe fn arm<'d>(
-        pool: &Self::Pool,
+    unsafe fn arm<'a, 'd>(
+        pool: &'a Self::Pool,
         state: &Self::State<'d>,
         token: &mut region::Token<region::Identity<'d>>,
-    ) -> Arm<Self::Stored>;
+    ) -> Arm<Self::Detail<'a>>
+    where
+        E: 'a;
     fn disarm<'d>(
         state: &Self::State<'d>,
         token: &mut region::Token<region::Identity<'d>>,
@@ -132,16 +134,19 @@ impl<E> Policy<E> for Retain {
         State(token.bind(Record::Vacant))
     }
 
-    unsafe fn arm<'d>(
-        pool: &Self::Pool,
+    unsafe fn arm<'a, 'd>(
+        pool: &'a Self::Pool,
         state: &Self::State<'d>,
         token: &mut region::Token<region::Identity<'d>>,
-    ) -> Arm<Self::Stored> {
+    ) -> Arm<Self::Detail<'a>>
+    where
+        E: 'a,
+    {
         let report = token.borrow_mut(&state.0);
         match report {
             Record::Armed(..) => Arm::Ready,
             Record::Detailed(error) => Arm::Failed(match error.try_clone() {
-                Ok(error) => error,
+                Ok(error) => unsafe { <Self as Policy<E>>::scoped(error) },
                 Err(error) => Error::Retain(error),
             }),
             Record::Vacant => match pool.take() {
@@ -269,7 +274,6 @@ impl<E> Policy<E> for Retain {
         match error {
             Error::Classified(kind) => Error::Classified(kind),
             Error::Park(error) => Error::Park(error),
-            Error::Ready(error) => Error::Ready(error),
             Error::Retain(error) => Error::Retain(error),
             Error::Ingress(error) => Error::Ingress(error),
             Error::Egress(error) => Error::Egress(error),
@@ -285,10 +289,7 @@ impl<E> Policy<E> for Retain {
             } => Error::Transmit {
                 error,
                 receive,
-                wire: match wire {
-                    Some(detail) => Some(unsafe { detail.scope() }),
-                    None => None,
-                },
+                wire: wire.map(|detail| unsafe { detail.scope() }),
             },
         }
     }

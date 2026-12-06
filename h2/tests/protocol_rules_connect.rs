@@ -3,11 +3,12 @@ use common::{
     hpack::Fields,
     protocol::{rules::Settings, session::Frame},
 };
-use sark_h2::{ServerRole, conn::machine::Connection};
+use sark_h2::conn::machine::Connection;
 pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::frame::Block;
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::field::metadata::map::record::Entry;
 
 #[test]
@@ -21,14 +22,9 @@ fn uses_local_policy() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &standard)
-                .try_headers(Boundary::More, Block::End)
-                .expect("protocol wire fixture"),
-        )
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &standard).try_headers(Boundary::More, Block::End))
         .expect("standard CONNECT HEADERS frame fits ingress");
     let control = match Session::new(&mut conn)
         .try_event()
@@ -50,27 +46,17 @@ fn uses_local_policy() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    let mut disabled = Session::<ServerRole>::try_connect().expect("protocol fixture");
-    let _ = disabled
-        .ingress()
-        .ingest(
-            &Frame::new(1, &extended)
-                .try_headers(Boundary::More, Block::End)
-                .expect("protocol wire fixture"),
-        )
+    let mut disabled = Session::<Plan>::try_connect().expect("protocol fixture");
+    Session::new(&mut disabled)
+        .try_feed(Frame::new(1, &extended).try_headers(Boundary::More, Block::End))
         .expect("disabled extended CONNECT frame fits ingress");
-    assert!(disabled.next().is_none());
+    assert!(disabled.next_event().is_none());
 
-    let mut enabled: Connection<ServerRole> = Settings::extended()
+    let mut enabled: Connection<Plan> = Settings::extended()
         .try_connect()
         .expect("protocol fixture");
-    let _ = enabled
-        .ingress()
-        .ingest(
-            &Frame::new(1, &extended)
-                .try_headers(Boundary::More, Block::End)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut enabled)
+        .try_feed(Frame::new(1, &extended).try_headers(Boundary::More, Block::End))
         .expect("enabled extended CONNECT frame fits ingress");
     let control = match Session::new(&mut enabled)
         .try_event()
@@ -91,7 +77,6 @@ fn connect_requires_opt_in() {
         protocol::{conn::Controls, preface::Preface},
     };
     use sark_h2::{
-        ClientRole,
         conn::Error,
         frame::{Ack, numbers::SettingId},
         hpack::encode,
@@ -110,7 +95,7 @@ fn connect_requires_opt_in() {
         literal!(entry(b":path", b"/chat")),
     ];
     for enabled in [None, Some(0), Some(1)] {
-        let mut conn = Connection::<ClientRole>::try_new().expect("client");
+        let mut conn = Connection::<Response>::try_new().expect("client");
         if let Some(enabled) = enabled {
             let settings = Controls::new(Ack::Required)
                 .try_settings(&[(SettingId::EnableConnectProtocol as u16, enabled)])

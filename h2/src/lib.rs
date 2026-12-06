@@ -22,7 +22,7 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    pub const fn of<R: Role>() -> Self {
+    pub const fn of<R: block::Initial>() -> Self {
         if R::REQUEST {
             Self::Server
         } else {
@@ -30,13 +30,6 @@ impl Endpoint {
         }
     }
 }
-
-pub trait Role: block::Initial {}
-
-impl Role for block::Plan {}
-impl Role for block::Response {}
-
-pub use block::{Plan as ServerRole, Response as ClientRole};
 
 const _: () = {
     assert!(core::mem::size_of::<Endpoint>() == core::mem::size_of::<bool>());

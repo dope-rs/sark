@@ -5,7 +5,7 @@ use std::{
     os::fd::AsFd as _,
 };
 
-use dope::core::{BranchError, client::provider, dope_sys::io::reactor::event::Report, executor};
+use dope::core::{BranchError, client::provider, dope_sys::io::reactor::event::Report};
 
 /// Native failure with its first output error, or output failure after a successful run.
 type Error = BranchError<Option<io::Error>, io::Error>;
@@ -27,20 +27,17 @@ impl Report for Output {
 }
 
 impl Output {
-    pub(super) fn finish<O, B: fmt::Debug, T, E: fmt::Debug, Q: executor::Startup>(
-        mut self,
-        result: Result<T, provider::Error<O, B, T, E, Q>>,
-    ) -> Result<T, Error>
-    where
-        Q::Error: fmt::Debug,
-    {
+    pub(super) fn finish<B: fmt::Debug, T, E: fmt::Debug, X: fmt::Debug>(
+        &mut self,
+        result: provider::Finished<'_, B, T, E, X>,
+    ) -> Result<T, Error> {
         match result {
-            Ok(value) => match self.error {
+            Ok(value) => match self.error.take() {
                 Some(error) => Err(BranchError::Second(error)),
                 None => Ok(value),
             },
             Err(error) => {
-                let cause = error.cause();
+                let cause = error.cause;
                 self.write(format_args!("worker failure: {cause:?}"));
                 match cause {
                     provider::Cause::Session(_)
@@ -48,13 +45,13 @@ impl Output {
                         retained: Err(BranchError::Second(_)),
                         ..
                     } => {
-                        if let Some(Err(cause)) = error.output() {
+                        if let Some(Err(cause)) = error.output {
                             self.write(format_args!("worker execution: {cause:?}"));
                         }
                     }
                     _ => {}
                 }
-                Err(BranchError::First(self.error))
+                Err(BranchError::First(self.error.take()))
             }
         }
     }

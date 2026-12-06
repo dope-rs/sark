@@ -29,15 +29,12 @@ fn rejects_one_exchange() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            server::Plan::try_run(
+            server::Plan::run(
                 plan,
                 context,
                 listener,
                 Log(Cell::from_mut(&mut events), &audits),
-            )
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("observed H1 server");
+            );
             assert_eq!(audits.get(), None);
             Ok::<_, Infallible>(())
         },
@@ -92,15 +89,12 @@ fn keeps_connection_open() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            server::Plan::try_run(
+            server::Plan::run(
                 plan,
                 context,
                 listener,
                 Log(Cell::from_mut(&mut events), &audits),
-            )
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("observed H1 server");
+            );
             assert_eq!(audits.get(), None);
             Ok::<_, Infallible>(())
         },
@@ -211,15 +205,12 @@ fn orders_owner_release() {
         .run(
             |context, listener| {
                 let audits = Cell::new(None);
-                server::Plan::try_run(
+                server::Plan::run(
                     server,
                     context,
                     listener,
                     IdentityLog(Cell::from_mut(&mut events), &audits),
-                )
-                .as_ref()
-                .map_err(|cause| cause.cause())
-                .expect("observed H1 server");
+                );
                 assert_eq!(audits.get(), None);
                 Ok::<_, Infallible>(())
             },
@@ -276,15 +267,12 @@ fn static_stays_borrowed() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            server::Plan::try_run(
+            server::Plan::run(
                 plan,
                 context,
                 listener,
                 Log(Cell::from_mut(&mut events), &audits),
-            )
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("observed H1 server");
+            );
             assert_eq!(audits.get(), None);
             Ok::<_, Infallible>(())
         },
@@ -339,15 +327,12 @@ fn suspended_body_owns() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            server::Plan::try_run(
+            server::Plan::run(
                 plan,
                 context,
                 listener,
                 Log(Cell::from_mut(&mut events), &audits),
-            )
-            .as_ref()
-            .map_err(|cause| cause.cause())
-            .expect("observed H1 server");
+            );
             assert_eq!(audits.get(), None);
             Ok::<_, Infallible>(())
         },

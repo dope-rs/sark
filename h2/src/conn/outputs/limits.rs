@@ -1,13 +1,10 @@
 use std::{marker, num};
 
+use crate::block;
 use o3::buffer::{bytes::window::reserve, storage::inline};
-use sark_http::preface::CLIENT_PREFACE;
+use sark_http::preface::CLIENT;
 
-use crate::{
-    Endpoint,
-    conn::config,
-    flow, frame,
-};
+use crate::{Endpoint, conn::config, flow, frame};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Capacity {
@@ -24,7 +21,7 @@ pub(crate) struct Block {
 pub(crate) struct Wire(num::NonZero<usize>);
 
 #[derive(Clone, Copy)]
-pub(crate) struct Initial<R: crate::Role> {
+pub(crate) struct Initial<R: block::Initial> {
     capacity: Capacity,
     settings: inline::Bytes<42>,
     target: flow::Target,
@@ -100,7 +97,7 @@ impl Wire {
     }
 }
 
-impl<R: crate::Role> Initial<R> {
+impl<R: block::Initial> Initial<R> {
     pub(crate) fn new(
         capacity: Capacity,
         settings: inline::Bytes<42>,
@@ -129,7 +126,7 @@ impl<R: crate::Role> Initial<R> {
         frame::HEADER_LEN
             + settings.len()
             + match crate::Endpoint::of::<R>() {
-                Endpoint::Client => CLIENT_PREFACE.len(),
+                Endpoint::Client => CLIENT.len(),
                 Endpoint::Server => 0,
             }
             + if target.increment().is_some() {

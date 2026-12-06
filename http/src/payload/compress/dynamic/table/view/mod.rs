@@ -1,11 +1,10 @@
-use mode::Private as _;
 use crate::field::metadata::map::record;
+use mode::Private as _;
 use o3::depot::map::compact;
 use table::ring;
 
 use crate::payload::compress::dynamic::{
-    Field,
-    hash,
+    Field, hash,
     index::{self, Key},
     mode, table,
     table::{
@@ -99,19 +98,29 @@ impl<'a> View<'a, mode::Direct> {
     }
 
     pub(in crate::payload::compress::dynamic::table) fn exact<'field>(
-        self, probe: hash::Probe<'field>, retained: usize,
+        self,
+        probe: hash::Probe<'field>,
+        retained: usize,
     ) -> impl Iterator<Item = usize> + use<'a, 'field> {
         let field = probe.field();
-        index::Search::new(self.lookup(Key::Exact), probe.digest().exact(),
-            [field.name, field.value], retained)
+        index::Search::new(
+            self.lookup(Key::Exact),
+            probe.digest().exact(),
+            [field.name, field.value],
+            retained,
+        )
     }
 
     pub(in crate::payload::compress::dynamic::table) fn needle<'field>(
-        self, needle: hash::Needle<'field>, retained: usize,
+        self,
+        needle: hash::Needle<'field>,
+        retained: usize,
     ) -> impl Iterator<Item = usize> + use<'a, 'field> {
         index::Search::new(
-            self.lookup(Key::Name), needle.hash(),
-            [needle.name()], retained,
+            self.lookup(Key::Name),
+            needle.hash(),
+            [needle.name()],
+            retained,
         )
     }
 

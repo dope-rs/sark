@@ -1,3 +1,4 @@
+use crate::block::Initial;
 use core::{
     convert::Infallible,
     num::NonZero,
@@ -44,7 +45,7 @@ pub(in crate::conn::machine::streams) struct Target<'a, 'd> {
 
 impl<'a, 'd, R, F, C, A, E> From<&'a mut super::Writer<'_, 'd, R, F, C, A, E>> for Target<'a, 'd>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -79,7 +80,7 @@ pub(super) fn pending<'d, const STAGED: bool, K: Copy, M, R, F, C, A, E>(
 ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error>
 where
     M: life::Mode<K, stream::Key>,
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<Shared<resident::State<'d>>>,
     A: rules::Push,

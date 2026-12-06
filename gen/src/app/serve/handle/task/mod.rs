@@ -2,10 +2,13 @@ use crate::{
     app::serve::{
         duplex::Connect,
         flat,
-        handle::{self, decode, dispatch, head, task::{body::Body, h2::worker}, tasks},
+        handle::{
+            self, decode, dispatch, head,
+            task::{body::Body, h2::worker},
+            tasks,
+        },
     },
     macros::tokens::local,
-    runtime::paths::Paths,
 };
 
 pub(super) mod body;
@@ -13,8 +16,18 @@ pub(super) mod h2;
 mod ingress;
 mod route;
 
+fn handler(
+    paths: &crate::runtime::paths::Paths,
+    core: &syn::Ident,
+    slot: usize,
+) -> proc_macro2::TokenStream {
+    let runtime = &paths.core;
+    let [makers, state, timer] = ["task_producers", "state", "timer"].map(local);
+    let slot = syn::Index::from(slot);
+    quote::quote!(#runtime::manifold::task::Handler { make: &#core.#makers.#slot, state: #core.#state, timer: #core.#timer })
+}
+
 pub(super) fn build(
-    paths: &Paths,
     ctx: &handle::Context<'_, '_, '_>,
     disp: &dispatch::Dispatch,
     parser: &head::Head,
@@ -23,6 +36,7 @@ pub(super) fn build(
     h2_queue: &flat::Flat,
     h3_queue: &flat::Flat,
 ) -> syn::Result<proc_macro2::TokenStream> {
+    let paths = ctx.paths;
     let [f_core, f_tasks] = ["core", "tasks"].map(local);
     let symbols = &ctx.plan.spec.state_generics;
     let n_error = symbols.local("__error");
@@ -180,7 +194,7 @@ pub(super) fn build(
 
     };
     let native = worker::build(paths, ctx, disp, parser, body, h2_queue)?;
-    let quic = h3(paths, ctx, disp, parser, tasks, body, &controls, h3_queue);
+    let quic = h3(ctx, disp, parser, tasks, body, &controls, h3_queue);
     Ok(quote! {
         #bdef
         #plan_def
@@ -215,7 +229,6 @@ pub(super) fn build(
 }
 
 fn h3(
-    paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
     dispatch: &dispatch::Dispatch,
     parser: &head::Head,
@@ -225,6 +238,7 @@ fn h3(
     h3_queue: &flat::Flat,
 ) -> proc_macro2::TokenStream {
     use quote::quote;
+    let paths = context.paths;
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let fiber = &paths.fiber;
@@ -235,9 +249,8 @@ fn h3(
     let brand = names.lifetime("brand");
     let full = &context.exec.fiber;
     let turn = names.lifetime("__turn");
-    let [work, driver, conns, life, build, parent] = names.locals([
-        "__work", "__driver", "__conns", "__life", "__build", "__parent",
-    ]);
+    let [work, driver, conns, life, parent] =
+        names.locals(["__work", "__driver", "__conns", "__life", "__parent"]);
     let mutable = context.exec.queued().next().is_some().then(|| quote!(mut));
 
     let h3 = paths.h3().map(|h3| {
@@ -324,8 +337,7 @@ fn h3(
                         #id, #bytes,
                     >,
                     #life: &mut #observer,
-                    #build: bool,
-                    #parent: #fiber::dope::core::driver::schedule::ready::Target<'d>,
+                    #parent: ::core::option::Option<#fiber::dope::core::driver::schedule::ready::Target<'d>>,
                     #work: #fiber::dope::core::driver::schedule::app::Work<#turn, 'd>,
                     #driver: &mut #fiber::dope::core::driver::Local<'d>,
                 ) -> #core::o3::mem::quota::Admission<

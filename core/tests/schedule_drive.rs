@@ -34,9 +34,9 @@ fn retains_blocked_work() {
                 .expect("test operation must succeed");
         }
         let mut round = runtime.round::<false>();
-        drop(round.next().expect("first selection"));
-        drop(round.next().expect("second bounded selection"));
-        assert!(round.next().is_none());
+        drop(round.next_entry().expect("first selection"));
+        drop(round.next_entry().expect("second bounded selection"));
+        assert!(round.next_entry().is_none());
         assert_eq!(round.finish().1.turns, 0);
         *runtime
             .entry(keys[0])
@@ -97,4 +97,3 @@ fn alternates_one_permit() {
         );
     }
 }
-

@@ -133,7 +133,6 @@ pub enum Reason {
     BidiSendConsumed,
     BidiConsumed,
     Compression,
-    DataUnknown,
     EventUnknown,
     HeaderCapacity,
     HeaderBounds,

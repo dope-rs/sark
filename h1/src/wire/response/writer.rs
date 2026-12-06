@@ -140,18 +140,18 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub fn written(&self) -> usize {
         self.out.len() - self.start
     }
 
     pub(in crate::wire) fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.out
             .write_slice(bytes)
-            .map_err(|error| Self::failure(self.len(), error))
+            .map_err(|error| Self::failure(self.written(), error))
     }
 
     pub(super) fn put_parts<const N: usize>(&mut self, parts: [&[u8]; N]) -> Result<(), Error> {
-        let base = self.len();
+        let base = self.written();
         let mut stage = self.out.stage();
         let mut dst = stage.body();
         let result = 'line: {

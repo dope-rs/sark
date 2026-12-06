@@ -30,7 +30,6 @@ pub(in crate::app::serve) struct H1Plan<'source, 'spec> {
 
 pub(in crate::app::serve) struct State {
     pub(super) name: syn::Ident,
-    pub(super) header: TokenStream,
     pub(super) tag: syn::Ident,
     pub(super) active: TokenStream,
     pub(in crate::app::serve) definition: TokenStream,
@@ -52,11 +51,12 @@ impl State {
             symbols.lives(["__query_input", "__query_cursor", "__query_fresh"]);
         let id = symbols.ident("__ID");
         let name = format_ident!("__{}H1State", spec.name);
-        let header = quote!(#h1::wire::head::Header);
         let tag = format_ident!("__{}H1Tag", spec.name);
         let active = quote!(#h1::session::output::raw::Active);
         let selected = plan.entries.iter().enumerate();
-        let bodies = selected.clone().filter(|(_, item)| !item.entry.mode.is_upgrade());
+        let bodies = selected
+            .clone()
+            .filter(|(_, item)| !item.entry.mode.is_upgrade());
         let mut input_v = Vec::new();
         let mut work_v = Vec::new();
         let has_body = bodies.clone().next().is_some();
@@ -136,8 +136,7 @@ impl State {
                         >,
                     }
                 });
-                let finished = (!matches!(item.mode, serve::Mode::Fiber { .. }))
-                .then(|| {
+                let finished = (!matches!(item.mode, serve::Mode::Fiber { .. })).then(|| {
                     quote! {
                         <#project as #core::request::Projection<#request>>::Data<
                             #core::o3::buffer::storage::Shared
@@ -166,7 +165,7 @@ impl State {
                 });
             }
             params.push(quote!(#param));
-            args.push(route::ty(paths, &header, &request, &storage, &admit));
+            args.push(quote!(#h1::wire::raw::RouteHeader<#request, #project, #line, #admit>));
             let head_tag = format_ident!("{tag}Head{index:04}");
             let discr = syn::LitInt::new(&variants.len().to_string(), tag.span());
             tags.push(quote!(const #head_tag: #tag = #discr;));
@@ -282,7 +281,6 @@ impl State {
         let bounds = quote!(#(#own_b)* #(#bounds)*);
         Self {
             name,
-            header,
             tag,
             active,
             definition: def,
@@ -323,7 +321,10 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
         plan: &'source serve::ProtocolPlan<'spec>,
         clear: Option<&'source TokenStream>,
     ) -> Self {
-        let upgrade = plan.entries.iter().any(|route| route.entry.mode.is_upgrade());
+        let upgrade = plan
+            .entries
+            .iter()
+            .any(|route| route.entry.mode.is_upgrade());
         let duplex = plan.duplex.state();
         let clock = plan.spec.state_generics.lifetime("clock");
         let h1 = &paths.h1;

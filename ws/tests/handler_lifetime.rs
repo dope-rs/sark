@@ -4,9 +4,19 @@ use std::{
 };
 
 use dope::{
-    core::{driver::{route::KeyTag, settings::{self, claim::Needs}}, io::socket::Backlog},
+    core::{
+        driver::{
+            route::KeyTag,
+            settings::{self, claim::Needs},
+        },
+        io::socket::Backlog,
+    },
     manifold,
-    manifold::{app::{env::quota, receive}, network::listener::topology::Layout, timing},
+    manifold::{
+        app::{env::quota, receive},
+        network::listener::topology::Layout,
+        timing,
+    },
 };
 use dope_test::alloc::Tracker;
 use sark_ws::server::Config;
@@ -43,9 +53,11 @@ fn plan_borrows_handler() {
         });
         assert_eq!(allocs, (0, 0));
         let (config, _app) = root.expect("nonzero connection capacity");
-        let layout = Needs::from_tree(&Layout::<KeyTag<0>, receive::Coupled>::new(config.connections()))
-            .and_then(|needs| needs.resolve::<timing::Throughput>())
-            .expect("listener resources fit the throughput profile");
+        let layout = Needs::from_tree(&Layout::<KeyTag<0>, receive::Coupled>::new(
+            config.connections(),
+        ))
+        .and_then(|needs| needs.resolve::<timing::Throughput>())
+        .expect("listener resources fit the throughput profile");
         assert_eq!(count.get(), 0);
         layout
     };

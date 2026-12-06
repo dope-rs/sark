@@ -39,7 +39,6 @@ pub(super) fn bindings(
     let core = &paths.core;
     let http = &paths.http;
     let h1 = &paths.h1;
-    let fiber = &paths.fiber;
     let env = names.lifetime("env");
     let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
     let [fresh, origin, in_wire] = names.idents(["__H1_FRESH", "__H1_ORIGIN", "__H1_INPUT"]);
@@ -55,21 +54,8 @@ pub(super) fn bindings(
     let app = context.plan.spec.state.ty();
     let tag = &plan.state.tag;
     let this = names.local("this");
-    let id_type = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #identity>);
-    let session = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::Session);
-    let tag_ty = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::TransportTag);
-    let capture = quote!(<#mode as #core::life::sequence::Mode<#id_type>>::Response);
-    let native = quote!(#http::o3::mem::slot::Occupied<
-        #out,
-        #fiber::dope::manifold::network::listener::conn::write::raw::Output<
-            #owner, #l_wire, 'd, #identity, #wire,
-            #core::manifold::Content<'d, Self::Frame>, #tag_ty, Self::Mode,
-            #fiber::dope::manifold::network::conn::egress::reserve::Capacity<{
-                #fiber::dope::manifold::network::listener::conn::write::HEADER_CAPACITY
-            }>,
-            <Self::Mode as #fiber::dope::manifold::network::conn::egress::exec::Mode>::Bound,
-        >,
-    >);
+    let native =
+        quote!(#h1::session::Native<#out, #owner, #l_wire, 'd, Self, #identity, #wire, #mode>);
     let impls = plan.heads().map(|(index, item)| {
         let route = &item.entry.route;
         let schema = item.entry.schema(paths, app, &env);
@@ -83,6 +69,12 @@ pub(super) fn bindings(
         };
         let empty = item.is_bodyless();
         let (fixed, chunked, proof) = plan.state.input_tags(index, empty);
+        let chunked = if item.entry.mode.is_upgrade() {
+            quote!(0 as #tag)
+        } else {
+            chunked
+        };
+        let limit = route::chunk_limit(paths, item);
         let query = if item.entry.mode.is_upgrade() {
             quote!(#http::h1::head::line::Request<#in_wire>)
         } else {
@@ -102,7 +94,7 @@ pub(super) fn bindings(
         let mut accept = quote!(());
         let mut date = quote!(());
         let mut wire_out = quote!(());
-        let mut date_v = quote!(());
+        let mut date_v = TokenStream::new();
         let mut has_date = quote!(false);
         let mut task_def = TokenStream::new();
         let execute = match &item.mode {
@@ -131,9 +123,10 @@ pub(super) fn bindings(
                     paths, item,
                     quote!(#selected::run),
                     &fresh, quote!(#polled, #repeat, #count, 0, false, _, _, _, _),
-                    quote!(origin, end, fields, params, framing, layout, response, date,
-                        exchange, start, state, turn, lifecycle, id, application, #gzip, #reserve, #quota),
-                    quote!(0 as #tag, #fixed, #chunked),
+                    quote!(#h1::session::raw::Parsed { origin, end, fields, params, layout }, framing,
+                        #h1::session::raw::RequestScope::new(state, turn, lifecycle),
+                        #h1::session::raw::Message { response, exchange, id: () },
+                        #h1::session::raw::Resources { app: application, date, gzip: #gzip, stream: #reserve, quota: #quota }),
                 );
                 quote! {
                     #proof
@@ -145,6 +138,25 @@ pub(super) fn bindings(
             Mode::Fiber { task, fiber: producer } => {
                 let task = Task::new(item, task);
                 let start = direct.start(paths, task, producer.slot);
+                let build = matches!(producer.body, inputs::Body::Json);
+                let buffer = Stage::Receiving(Phase::Open)
+                    .h1_product(paths, names, tag, &schema, Some(producer.body), false).layout;
+                let finished = format_ident!("{tag}FinishBuffered{index:04}");
+                let root = &plan.state.ty;
+                let work = if matches!(producer.body, inputs::Body::Discarded) {
+                    quote!(const WORK: [(); 2] = [(); 2];)
+                } else if build {
+                    let fixed = if empty {
+                        quote!(0 as #tag)
+                    } else {
+                        let fixed = format_ident!("{tag}WorkFixed{index:04}");
+                        quote!(#fixed)
+                    };
+                    let chunked = format_ident!("{tag}WorkChunked{index:04}");
+                    quote!(const WORK: [#tag; 2] = [#fixed, #chunked];)
+                } else {
+                    quote!(const WORK: [#tag; 2] = [0; 2];)
+                };
                 task_def = quote! {
                     // SAFETY: admission precedes construction, and the published key parks this task.
                     unsafe impl<#params>
@@ -152,6 +164,10 @@ pub(super) fn bindings(
                         for #core_ty
                     where #bounds
                     {
+                        type Buffer = #buffer;
+                        #work
+                        const BUFFERED_FINISH: #tag = #finished;
+
                         fn try_start(
                             self: ::core::pin::Pin<&mut Self>,
                             request: <#schema as #core::route::Own<'d>>::Ready,
@@ -163,33 +179,13 @@ pub(super) fn bindings(
                         }
                     }
                 };
-                let build = matches!(producer.body, inputs::Body::Json);
-                let buffer = Stage::Receiving(Phase::Open)
-                    .h1_product(paths, names, tag, &schema, Some(&producer.body), false).layout;
-                let finished = format_ident!("{tag}FinishBuffered{index:04}");
-                let root = &plan.state.ty;
-                let work = if matches!(producer.body, inputs::Body::Discarded) {
-                    quote!((), ())
-                } else if build {
-                    let fixed = if empty {
-                        quote!(0 as #tag)
-                    } else {
-                        let fixed = format_ident!("{tag}WorkFixed{index:04}");
-                        quote!(#fixed)
-                    };
-                    let chunked = format_ident!("{tag}WorkChunked{index:04}");
-                    quote!(#fixed, #chunked)
-                } else {
-                    quote!(0 as #tag, 0 as #tag)
-                };
                 let call = body_call(
                     paths, item,
                     quote!(<Self as #h1::session::raw::Task<#env, 'd, #identity, #wire, #mode, #index>>::receive),
-                    &fresh,
-                    quote!(#build, #buffer, _),
-                    quote!(self, origin, end, fields, params, framing, layout, response, request_id,
-                        exchange, start, state, turn, lifecycle, id),
-                    quote!(0 as #tag, #fixed, #chunked, #work, #finished),
+                    &fresh, quote!(#build, _),
+                    quote!(self, #h1::session::raw::Parsed { origin, end, layout, params, fields },
+                        framing, #h1::session::raw::RequestScope::new(state, turn, lifecycle),
+                        #h1::session::raw::Message { response, exchange, id: request_id }),
                 );
                 quote! {
                     const { <#root>::__INPUT_LAYOUT };
@@ -200,10 +196,13 @@ pub(super) fn bindings(
                 let family = family.index();
                 accept = quote!(#h1::sark_ws::upgrade::request::Admission);
                 quote! {
-                    ::core::ops::ControlFlow::Break(unsafe { turn.upgrade::<
-                        #fresh, #family, Self, #route, _, #identity, #wire, #mode, _,
-                    >(origin, end, fields, params, layout, response, protocol,
-                        exchange, start, state, lifecycle, id, application, native) })
+                    ::core::ops::ControlFlow::Break(unsafe {
+                        #h1::session::raw::RequestScope::new(state, turn, lifecycle).upgrade::<
+                            #fresh, #family, Self, #route, _, #wire, _,
+                        >(#h1::session::raw::Parsed { origin, end, fields, params, layout },
+                          #h1::session::raw::Message { exchange, response, id: () },
+                          protocol, application, native)
+                    })
                 }
             }
             Mode::Duplex { family } => {
@@ -212,11 +211,11 @@ pub(super) fn bindings(
                     #proof
                     unsafe { #selected::run::<
                         #fresh, false, true, false, 0, #family, true, _, (), (), _,
-                    >(origin, end, fields, params, framing, layout, response, (),
-                        exchange, start, state, turn, lifecycle, id, application,
-                        (), (), [], <#route>::MAX_BODY,
-                        &const { #http::h1::chunk::Limit::with_body(<#route>::MAX_BODY) },
-                        0 as #tag, #fixed, #chunked, native) }
+                    >(#h1::session::raw::Parsed { origin, end, fields, params, layout }, framing,
+                        #h1::session::raw::RequestScope::new(state, turn, lifecycle),
+                        #h1::session::raw::Message { response, exchange, id: () },
+                        #h1::session::raw::Resources { app: application, date: (), gzip: (), stream: (), quota: [] },
+                        <#route>::MAX_BODY, native) }
                 }
             }
         };
@@ -226,13 +225,10 @@ pub(super) fn bindings(
         } else {
             quote!(_)
         };
-        let app_arg = if matches!(item.mode, Mode::Fiber { .. }) && item.entry.guards.is_empty() {
-            quote!(_)
-        } else { quote!(application) };
+        let f_state = crate::macros::tokens::local("state");
+        let application = (!matches!(item.mode, Mode::Fiber { .. }) || !item.entry.guards.is_empty())
+            .then(|| quote!(let application = *self.as_ref().project_ref().#f_state;));
         let permit = if item.entry.mode.is_upgrade() { quote!(admission) } else { quote!(_) };
-        let clock = if matches!(item.mode, Mode::Sync | Mode::Stream { .. }) || !item.entry.guards.is_empty() {
-            quote!(clock)
-        } else { quote!(_) };
         let complete = admission(paths, item, &selected, &origin, &fresh);
         quote! {
             #task_def
@@ -255,6 +251,11 @@ pub(super) fn bindings(
                 type Date<#stamp> = #date;
                 type Input<#in_wire: #core::o3::buffer::raw::Source> = #query;
                 const WANT_DATE: bool = #has_date;
+                const EMPTY_TAG: Self::Tag = 0 as #tag;
+                const FIXED_TAG: Self::Tag = #fixed;
+                const CHUNKED_TAG: Self::Tag = #chunked;
+                const LIMIT: &'static #http::h1::chunk::Limit = #limit;
+
 
                 fn wire(#date_arg: *const [u8]) -> Self::Wire { #date_v }
                 fn date<#stamp>(#date_arg: Option<&#stamp [u8; 29]>) -> Self::Date<#stamp> { #date_v }
@@ -263,27 +264,20 @@ pub(super) fn bindings(
                     const #fresh: bool, #origin>(
                     self: ::core::pin::Pin<&mut Self>,
                     origin: #origin,
-                    end: #http::h1::field::End,
-                    fields: <Self::Schema as #http::request::Fields>::RawHeaders,
-                    #permit: Self::Admission,
-                    canonical: #http::h1::head::request::Fields,
-                    params: <Self::Schema as #core::route::Schema>::RawParams,
+                    scanned: #h1::session::raw::Scanned<
+                        <Self::Schema as #http::request::Fields>::RawHeaders,
+                        <Self::Schema as #core::route::Schema>::RawParams, Self::Admission>,
                     state: *mut Self::Request,
-                    turn: &mut #h1::session::raw::Turn<'_, 'd, Self::Activity,
-                        #session, Self::Switch, #capture>,
+                    turn: &mut #h1::session::Turn<'_, 'd, Self, #identity, #wire, #mode>,
                     lifecycle: &mut #mode,
-                    #clock: &#h1::server::date::Clock,
-                    id: #id_type,
-                    #app_arg: &#env Self::State,
                     native: #native,
-                ) -> ::core::ops::ControlFlow<::core::result::Result<
-                    ::core::result::Result<#h1::session::Flow,
-                        #fiber::dope::manifold::network::conn::egress::Failure>,
-                    #h1::pump::Reject,
-                >, #native>
+                ) -> #h1::session::Step<#native>
                 where 'd: #owner + #l_wire,
                     #origin_b
-                { #complete #execute }
+                {
+                    let #h1::session::raw::Scanned { end, fields, params, permit: #permit, canonical } = scanned;
+                    #application #complete #execute
+                }
             }
         }
     });
@@ -363,8 +357,7 @@ pub(super) fn build(
     let state = &plan.state.name;
     let state_ty = &plan.state.ty;
     let tag = &plan.state.tag;
-    let [input, turn, life, clock, id, native] =
-        names.locals(["input", "turn", "lifecycle", "clock", "id", "native"]);
+    let [input, turn, life, native] = names.locals(["input", "turn", "lifecycle", "native"]);
     let [fresh, retained, stored, receive] = receive::arms(paths, context, plan, select, direct);
     let prefix = plan.cleartext.is_some().then(|| {
         let layout = quote!(#h1::session::raw::Value<#tag, #http::preface::Prefix>);
@@ -375,7 +368,7 @@ pub(super) fn build(
                     assert!(::core::mem::align_of::<#state_ty>() >= ::core::mem::align_of::<#layout>());
                 }
                 unsafe { <#layout>::resume(
-                    self, 0 as #tag, #input, #root, #turn, #life, #clock, #id, #native,
+                    self, 0 as #tag, #input, #h1::session::raw::RequestScope::new(#root, #turn, #life), #native,
                 ) }
             },
         }
@@ -385,7 +378,7 @@ pub(super) fn build(
     let dispatch = quote! {
         match unsafe { &mut *#root } {
             #state::Empty => #h1::session::Request::begin::<_, _, _, Self>(
-                unsafe { &mut *#root }, self, #input, #turn, #life, #clock, #id, #native,
+                unsafe { &mut *#root }, self, #input, #turn, #life, #native,
             ),
             #state::Line { .. } => {
                 const {
@@ -393,16 +386,16 @@ pub(super) fn build(
                     assert!(::core::mem::align_of::<#state_ty>() >= ::core::mem::align_of::<#line_raw>());
                 }
                 unsafe { <#line_raw>::resume(
-                    self, 0 as #tag, #input, #root, #turn, #life, #clock, #id, #native,
+                    self, 0 as #tag, #input, #h1::session::raw::RequestScope::new(#root, #turn, #life), #native,
                 ) }
             },
             #state::Unrouted { header } => {
                 ::core::ops::ControlFlow::Break(match header.rejection::<false>(#input.as_ref()) {
                     Some(reason) => unsafe {
                         *#root = #state::Empty;
-                        #turn.reject_line(#root, #input, reason, #native, #life, #id)
+                        #turn.reject_line(#root, #input, reason, #native, #life)
                     },
-                    None => unsafe { #turn.pause_head(#root, #input, #native, #life, #id) },
+                    None => unsafe { #turn.pause_head(#root, #input, #native, #life) },
                 })
             },
             #prefix

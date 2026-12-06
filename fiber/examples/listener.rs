@@ -31,7 +31,12 @@ where
     C: executor::Build,
     <C::Shutdown as Startup>::Error: fmt::Debug,
 {
-    let mut output = Output::default();
-    let result = A::serve(plan, context, (), Config::new(tasks), &mut output);
-    output.finish(result)
+    A::serve(
+        plan,
+        context,
+        (),
+        Config::new(tasks),
+        &mut Output::default(),
+        Output::finish,
+    )
 }

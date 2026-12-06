@@ -7,7 +7,10 @@ use sark_http::{
 
 use crate::{
     Reason, metadata,
-    protocol::{fields, section, section::owner::Valid},
+    protocol::{
+        fields,
+        section::{self, Valid, seal},
+    },
 };
 
 pub mod timeout;
@@ -111,38 +114,32 @@ impl Head {
         Ok(Self::from_owner(fields)?)
     }
 
-    pub(crate) fn from_owner(fields: section::Owner) -> Result<Self, section::seal::Error> {
+    pub(crate) fn from_owner(fields: section::Owner) -> Result<Self, seal::Error> {
         Ok(Self {
-            fields: Valid::try_from::<block::Plan>(fields, block::Kind::Initial)?,
+            fields: Valid::admit::<block::Plan>(fields, block::Kind::Initial)?,
         })
     }
 
-    pub(crate) fn trailers(
-        fields: section::Owner,
-    ) -> Result<metadata::Decoded, section::seal::Error> {
-        let fields = Valid::try_from::<block::Plan>(fields, block::Kind::Trailers)?;
+    pub(crate) fn trailers(fields: section::Owner) -> Result<metadata::Decoded, seal::Error> {
+        let fields = Valid::admit::<block::Plan>(fields, block::Kind::Trailers)?;
         Ok(metadata::Decoded::from(fields))
     }
 
     pub fn path(&self) -> &[u8] {
-        section::View::<Head>::new(self).required()
+        self.fields.first()
     }
 
     pub fn authority(&self) -> Option<&[u8]> {
-        section::View::<Head>::new(self).authority()
+        self.fields.present::<false>()
     }
 
     /// The admitted timeout; absence is unlimited and zero expires immediately.
     pub fn timeout(&self) -> Option<Duration> {
-        section::View::<Valid>::new(&self.fields).timeout()
+        self.fields.header().timeout()
     }
 
     pub fn metadata(&self) -> metadata::View<'_> {
         metadata::View::from(&self.fields)
-    }
-
-    pub(in crate::protocol) const fn owner(&self) -> &Valid {
-        &self.fields
     }
 }
 

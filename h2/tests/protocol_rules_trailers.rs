@@ -7,7 +7,6 @@ use common::{
     },
 };
 use sark_h2::{
-    ServerRole,
     conn::{config, event::Event, machine::Connection},
     frame::payload::Continuation,
     stream::Id,
@@ -16,6 +15,7 @@ pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{frame, frame::numbers::ErrorCode};
+use sark_http::field::metadata::block::Plan;
 use sark_http::field::metadata::{map::record::Entry, section::rules};
 
 #[test]
@@ -29,29 +29,19 @@ fn accepts_trailers() {
             ..config::Config::default()
         })
         .expect("header limits");
-        let mut conn: Connection<ServerRole, rules::RetainRaw<26>> =
+        let mut conn: Connection<Plan, rules::RetainRaw<26>> =
             plan.open().expect("prefixed header storage");
         Session::new(&mut conn).try_prime().expect("preface");
         let initial = Request::new(&[]).try_encode().expect("request head");
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(1, &initial)
-                    .try_headers(Boundary::More, frame::Block::End)
-                    .expect("request frame"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &initial).try_headers(Boundary::More, frame::Block::End))
             .expect("request admission");
         assert!(matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::Head { .. })
         ));
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(1, b"x")
-                    .try_data(Boundary::More)
-                    .expect("request DATA frame"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, b"x").try_data(Boundary::More))
             .expect("request DATA admission");
         assert!(matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
@@ -60,13 +50,8 @@ fn accepts_trailers() {
         conn.transfer().drain(usize::MAX);
         let value = vec![b'a'; len];
         let fields = Fields::new(&[Entry::new(b"x", &value)]).encode_never();
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(1, &fields)
-                    .try_headers(Boundary::End, frame::Block::End)
-                    .expect("trailer frame"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &fields).try_headers(Boundary::End, frame::Block::End))
             .expect("trailer admission");
         let event = Session::new(&mut conn).try_event().expect("decode input");
         if len == 991 {
@@ -104,7 +89,7 @@ fn rejects_pseudo_trailer() {
         Entry::new(b"te", b"trailers"),
         Entry::new(b"content-length", b"0"),
     ] {
-        let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+        let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
         let initial = Frame::new(
             1,
             &Request::new(&[]).try_encode().expect("protocol fixture"),
@@ -119,13 +104,8 @@ fn rejects_pseudo_trailer() {
             Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::Head { .. })
         ));
-        let _ = conn
-            .ingress()
-            .ingest(
-                &session::Frame::new(1, b"x")
-                    .try_data(Boundary::More)
-                    .expect("protocol wire fixture"),
-            )
+        Session::new(&mut conn)
+            .try_feed(session::Frame::new(1, b"x").try_data(Boundary::More))
             .expect("request DATA frame fits ingress");
         assert!(matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
@@ -165,7 +145,7 @@ fn rejects_pseudo_trailer() {
 
 #[test]
 fn validates_continuation() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let block = Fields::new(&[
         Entry::new(b":scheme", b"http"),
         Entry::new(b":path", b"/"),
@@ -174,15 +154,10 @@ fn validates_continuation() {
     .try_encode()
     .expect("protocol fixture");
     let split = block.len() / 2;
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block[..split])
-                .try_headers(Boundary::End, frame::Block::More)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block[..split]).try_headers(Boundary::End, frame::Block::More))
         .expect("partial request HEADERS frame fits ingress");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let _ = conn
         .ingress()
         .ingest(&{
@@ -198,7 +173,7 @@ fn validates_continuation() {
             out
         })
         .expect("request CONTINUATION frame fits ingress");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let rst = Wire::new(conn.output().0)
         .try_reset()
         .expect("protocol wire fixture")
@@ -215,20 +190,15 @@ fn validates_continuation() {
 #[test]
 fn rejects_split_limit() {
     let max = Request::new(&[]).size() - 1;
-    let mut conn: Connection<ServerRole> = Settings::limited(max)
+    let mut conn: Connection<Plan> = Settings::limited(max)
         .try_connect()
         .expect("header limit fixture");
     let block = Request::new(&[]).try_encode().expect("protocol fixture");
     let split = block.len() / 2;
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block[..split])
-                .try_headers(Boundary::End, frame::Block::More)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block[..split]).try_headers(Boundary::End, frame::Block::More))
         .expect("partial oversized HEADERS frame fits ingress");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let _ = conn
         .ingress()
         .ingest(&{
@@ -244,7 +214,7 @@ fn rejects_split_limit() {
             out
         })
         .expect("oversized CONTINUATION frame fits ingress");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let rst = Wire::new(conn.output().0)
         .try_reset()
         .expect("protocol wire fixture")

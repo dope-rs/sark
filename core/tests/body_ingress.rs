@@ -26,7 +26,7 @@ fn failed_join_keeps_credit() {
             Default::default(),
             BodyStorage::retained(6).expect("unfinished body"),
         );
-        drop(body.into_uninit());
+        body.into_uninit();
         // SAFETY: the old destructor ended; this account alone owns the initialized body.
         let mut body = unsafe { ledger.bind_mut(storage.assume_init_mut()).into_slot() };
         let mut trace = Trace::default();
@@ -72,7 +72,7 @@ fn abandon_then_reset() {
     let mut account = Account::new();
     account.scope(|mut ledger| {
         let mut storage = MaybeUninit::uninit();
-        let (mut body, _) = BodyStorage::<Segmented>::start(
+        let mut body = BodyStorage::<Segmented>::start(
             &mut storage,
             BodyStorage::retained(3).expect("unfinished body fixture"),
             &ledger,
@@ -110,7 +110,7 @@ fn completion_keeps_owners() {
                 .expect("vacant slot");
             let pointer = source.as_ref().as_ptr();
             let mut storage = MaybeUninit::uninit();
-            let (mut body, finished) = BodyStorage::<Segmented>::start(
+            let mut body = BodyStorage::<Segmented>::start(
                 &mut storage,
                 BodyStorage::retained(declared).expect("unfinished body fixture"),
                 &ledger,
@@ -134,7 +134,8 @@ fn completion_keeps_owners() {
             );
             assert_eq!(ledger.retained(), CREDIT);
             assert_eq!(pool.available(), 0);
-            drop(body.into_uninit());
+            body.into_uninit();
+            let finished = storage.as_mut_ptr();
             // SAFETY: the union retains both layouts and no body loan crosses the transition.
             let (result, count) = Tracker::count(|| unsafe {
                 flow::raw::Receiver::<'_, Segmented, (), Infallible>::into_body_at(finished.cast())

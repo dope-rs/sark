@@ -12,19 +12,20 @@ use o3::{
     buffer::{hold, write::Sink},
     depot::arena::slab,
 };
-use sark_core::{
-    life::{
-        self, exchange,
-        response::{Capture, Record},
-        sequence,
-    },
-    manifold::Content,
+use sark_core::life::{
+    self, exchange,
+    response::{Capture, Record},
+    sequence,
 };
 use sark_http::payload::response::dispatch;
 
 use crate::{
-    session::{self, Empty, Full, output},
-    wire::{self, head::Connection, output::Written},
+    session::{self, output},
+    wire::{
+        self,
+        head::Connection,
+        output::{Encoded, Written},
+    },
 };
 
 /// # Safety
@@ -49,21 +50,13 @@ pub(super) unsafe fn complete<
     const N: usize,
     const Q: usize,
 >(
-    result: Written<
-        'd,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, B>, L::TransportTag, M>,
-        Full<'out, 'a, 'w, 'd, ID, W, Content<'d, B>, L::TransportTag, M>,
-        (Key, Member),
-    >,
+    result: Encoded<'out, 'a, 'w, 'd, ID, W, B, L::TransportTag, M, (Key, Member)>,
+    response: &mut super::Response<'d, Activity, L::Session>,
     life: &mut L,
-    session: &mut L::Session,
     exchange: exchange::Id<conn::Id<'d, ID>, u64>,
     capture: &mut L::Response,
-    connect: &mut Connection,
     mark: usize,
-    members: [slab::raw::Anchored<'_, Flat, Domain>; N],
-    active: &mut Activity,
-    quota: [&mut u32; Q],
+    release: ([slab::raw::Anchored<'_, Flat, Domain>; N], [&mut u32; Q]),
 ) -> Result<(), Failure>
 where
     ID: Identity,
@@ -73,6 +66,13 @@ where
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
     Activity: Default,
 {
+    let super::Response {
+        active,
+        session,
+        connection: connect,
+        ..
+    } = response;
+    let (members, quota) = release;
     let native = 'external: {
         let (native, fixed) = match result {
             Written::Inline(native) => (native, None),

@@ -88,8 +88,12 @@ fn segments_remain_distinct() {
     ];
     let mut body: Option<segments::raw::Data<'_>> =
         segments::raw::Data::new(Shared::<resident::State<'_>>::from(first));
-    segments::raw::Data::try_extend(&mut body, segments::raw::Data::new(Shared::<resident::State<'_>>::from(second)).expect("second segment is nonempty"))
-        .expect("the second segment must append");
+    segments::raw::Data::try_extend(
+        &mut body,
+        segments::raw::Data::new(Shared::<resident::State<'_>>::from(second))
+            .expect("second segment is nonempty"),
+    )
+    .expect("the second segment must append");
     let response = Output::<_, _>::new(Code::OK, (), body.expect("nonempty body"));
 
     assert_eq!(response.body().len().get(), 11);
@@ -133,8 +137,8 @@ fn result_keeps_bound() {
     }
 
     let selected: Result<Vec<u8>, Output<(), Body<'_>>> = Ok(Vec::from(&bytes[..1]));
-    let capture = Emit::<'_, '_, Success>::consume(selected, Capture::default())
-        .expect("declared success");
+    let capture =
+        Emit::<'_, '_, Success>::consume(selected, Capture::default()).expect("declared success");
     assert_eq!(capture.status(), Some(Code::CREATED));
     assert_eq!(
         capture.fields(),
@@ -326,7 +330,7 @@ fn admits_status_extensions() {
     assert_eq!(last.reason(), None);
     assert_eq!(Code::OK.reason(), Some(status::OK_REASON));
     for invalid in [status::SHORT, status::LONG] {
-        let error = Code::from_u16(invalid).err().expect("outside status range");
+        let error = Code::from_u16(invalid).expect_err("outside status range");
         assert_eq!(error.actual(), invalid);
     }
 }

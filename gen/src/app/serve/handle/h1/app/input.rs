@@ -15,7 +15,6 @@ use crate::{
 };
 
 pub(super) fn receive(
-    paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
     plan: &handle::H1Plan<'_, '_>,
     defs: &TokenStream,
@@ -24,6 +23,7 @@ pub(super) fn receive(
     native: &TokenStream,
     tag: &TokenStream,
 ) -> (TokenStream, TokenStream) {
+    let paths = context.paths;
     let names = &context.plan.spec.state_generics;
     let state_ty = context.plan.spec.state.ty();
     let h1 = &paths.h1;
@@ -67,6 +67,7 @@ pub(super) fn receive(
     } else {
         quote!(&*#date)
     };
+    let worker = quote!(&mut #h1::session::Worker { app: #this.#f_core, life: #this.#f_life, clock: #clockref });
     let scratch = if plan.upgrade {
         quote!([&mut #date.2])
     } else if enabled {
@@ -93,7 +94,7 @@ pub(super) fn receive(
                 };
                 #storage
                 #state.receive_head(
-                    #this.#f_core, #this.#f_life, #clockref, #ctx, #head, #driver, #scratch,
+                    #worker, #ctx, #head, #driver, #scratch,
                 )
             }
         }
@@ -110,7 +111,7 @@ pub(super) fn receive(
                 let #bytes = #input.as_ref();
                 let mut #tail = #h1::pump::Tail::Empty;
                 let #flow = #state.receive(
-                    #this.#f_core, #this.#f_life, *#clockref, &mut #ctx, #bytes,
+                    #worker, &mut #ctx, #bytes,
                     #driver, &mut #tail,
                 );
                 match (#flow, #tail) {
@@ -153,7 +154,7 @@ pub(super) fn receive(
                     let #date = #this.#f_stamp;
                     #storage
                     #state.receive_head(
-                        #this.#f_core, #this.#f_life, #clockref, #ctx, #head, #driver, #scratch,
+                        #worker, #ctx, #head, #driver, #scratch,
                     )
                 }
             }

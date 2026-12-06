@@ -31,8 +31,7 @@ pub(super) fn pending<'plane, 'd, const POLLED: bool, Q, P, O, const ID: u8>(
     >,
     requeue: context::Requeue,
     life: &mut O,
-    build: bool,
-    parent: ready::Target<'d>,
+    parent: Option<ready::Target<'d>>,
 ) -> Flow
 where
     P: schedule::raw::Variant<Q>,
@@ -50,12 +49,12 @@ where
             target.stream(),
         )));
     }
-    if build {
+    if let Some(parent) = parent {
         parent.wake();
     }
     let active =
         requeue == context::Requeue::Requested || !matches!(entry.try_wake(Any), Wake::Idle,);
-    if build || active {
+    if parent.is_some() || active {
         Flow::Batch
     } else {
         Flow::Yield

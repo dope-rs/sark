@@ -9,15 +9,13 @@ use common::{
 use sark_h2::conn::event::Event;
 pub mod common;
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{
-    ClientRole,
-    frame::{Block, numbers::ErrorCode},
-};
+use sark_h2::frame::{Block, numbers::ErrorCode};
+use sark_http::field::metadata::block::Response;
 use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn accepts_status() {
-    let mut conn = Session::<ClientRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response>::try_connect().expect("protocol fixture");
     let id = Session::new(&mut conn)
         .try_open()
         .expect("protocol fixture");
@@ -86,7 +84,7 @@ fn rejects_missing_status() {
         ]
         .as_slice(),
     ] {
-        let mut conn = Session::<ClientRole>::try_connect().expect("protocol fixture");
+        let mut conn = Session::<Response>::try_connect().expect("protocol fixture");
         let id = Session::new(&mut conn)
             .try_open()
             .expect("protocol fixture");

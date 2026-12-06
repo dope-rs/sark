@@ -10,7 +10,7 @@ use std::mem::MaybeUninit;
 fn releases_are_independent() {
     Account::new().scope(|mut first| {
         let mut slot_a = MaybeUninit::uninit();
-        let (mut left, _) = BodyStorage::<Segmented>::start(
+        let mut left = BodyStorage::<Segmented>::start(
             &mut slot_a,
             BodyStorage::retained(3).expect("body"),
             &first,
@@ -22,7 +22,7 @@ fn releases_are_independent() {
             .is_ok()
         );
         let mut slot_b = MaybeUninit::uninit();
-        let (mut later, _) = BodyStorage::<Segmented>::start(
+        let mut later = BodyStorage::<Segmented>::start(
             &mut slot_b,
             BodyStorage::retained(3).expect("body"),
             &first,
@@ -35,7 +35,7 @@ fn releases_are_independent() {
         );
         Account::new().scope(|mut second| {
             let mut slot_c = MaybeUninit::uninit();
-            let (mut right, _) = BodyStorage::<Segmented>::start(
+            let mut right = BodyStorage::<Segmented>::start(
                 &mut slot_c,
                 BodyStorage::retained(3).expect("body"),
                 &second,

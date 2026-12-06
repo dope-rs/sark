@@ -5,7 +5,6 @@ use core::{convert::Infallible, ops};
 use o3::buffer::pool;
 use state::{decode, fixed};
 
-use crate::request::query::Entries;
 use crate::field::{
     head,
     metadata::{
@@ -15,6 +14,7 @@ use crate::field::{
         section::{state, storage},
     },
 };
+use crate::request::query::Entries;
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,7 +119,11 @@ impl<'a, P: ?Sized> Candidate<'a, P> {
 }
 
 impl<'a, P: ?Sized> Observation<'a, P> {
-    pub(super) fn new(policy: &'a mut P, field: record::View<'a>, retained: &'a pool::Span) -> Self {
+    pub(super) fn new(
+        policy: &'a mut P,
+        field: record::View<'a>,
+        retained: &'a pool::Span,
+    ) -> Self {
         Self {
             policy,
             field,

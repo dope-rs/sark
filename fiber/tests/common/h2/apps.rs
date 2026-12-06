@@ -18,8 +18,8 @@ use sark_http::{
     request,
 };
 
-use crate::common::{chunks::Chunks, h1};
 use crate::common::h2::{facts::*, *};
+use crate::common::{chunks::Chunks, h1};
 
 #[sark_json::json(ordered)]
 pub struct Item {
@@ -232,10 +232,7 @@ pub(crate) fn guarded(state: &State) -> StaticReply<'d> {
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn guarded_task(
-    _request: h1::Request,
-    state: &State,
-) -> StaticReply<'d> {
+pub(crate) async fn guarded_task(_request: h1::Request, state: &State) -> StaticReply<'d> {
     guarded(state)
 }
 

@@ -35,19 +35,17 @@ mod outcome;
 mod output;
 pub(crate) mod pools;
 mod queues;
-mod tagged;
 pub(crate) mod waiters;
 
 pub(crate) use claim::Claim;
 use claim::{Acquire, Arm};
 pub(crate) use outcome::Outcome;
-pub(crate) use output::publish;
-pub(crate) use pools::Pool;
-pub(crate) use queues::{PoolTag, ReadyQueue};
-pub(crate) use tagged::Tagged;
+pub(crate) use queues::PoolTag;
 
-type Lane<'s, 'd, D> = reply::raw::Lane<'s, 'd, Outcome<'d, D>, Usage, Outcome<'d, D>, request::Kind>;
-type Responses<'d, D> = reply::raw::Arena<'d, Outcome<'d, D>, Usage, Outcome<'d, D>, request::Kind>;
+type Lane<'s, 'd, D> =
+    reply::raw::Lane<'s, 'd, Outcome<'d, D>, Usage, Outcome<'d, D>, request::Kind>;
+pub(crate) type Responses<'d, D> =
+    reply::raw::Arena<'d, Outcome<'d, D>, Usage, Outcome<'d, D>, request::Kind>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Open {
@@ -166,7 +164,6 @@ where
             self.waiters.wake(tag);
         }
     }
-
 }
 
 impl<'d, ID: Identity, E, F> Transport<'d, ID, (), E, F>
@@ -194,12 +191,12 @@ where
     pub(crate) fn new(
         pool: pools::Pool<'d, ID, Tag, E, F>,
         active: queue::Queue<'d, Tag::Lanes>,
-        connections: Tag::Connections,
+        conns: Tag::Connections,
         plan: Plan,
     ) -> Self {
         Self {
             pool,
-            waiters: waiters::Waiters::new(active, connections),
+            waiters: waiters::Waiters::new(active, conns),
             idle_policy: plan.idle_policy,
         }
     }
@@ -216,14 +213,12 @@ where
         context: &storage::Context<'_, 'd>,
         replies: Responses<'d, F::Stored>,
     ) -> Result<Self, creation::Error> {
-        let ready = queues::FixedReady::try_new(plan.pool.capacity(), context.region())
-            .map_err(creation::Error::Allocation)?;
         let active = queue::Queue::try_new(context.driver(), waiters, Fixed::<1>)
             .map_err(creation::Error::Wake)?;
-        let pool = pools::Pool::try_new(ready, reports, context.region(), replies)
+        let pool = pools::Pool::try_new(Default::default(), reports, context.region(), replies)
             .map_err(creation::Error::Allocation)?;
-        let connections = [queue::Queue::try_new(context.driver(), waiters, Fixed::<1>)
+        let conns = [queue::Queue::try_new(context.driver(), waiters, Fixed::<1>)
             .map_err(creation::Error::Wake)?];
-        Ok(Self::new(pool, active, connections, plan))
+        Ok(Self::new(pool, active, conns, plan))
     }
 }

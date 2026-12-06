@@ -5,12 +5,12 @@ use o3::alloc::{self, tail};
 use crate::payload::compress::dynamic::{index, mode, plan, table::state};
 
 pub(in crate::payload::compress::dynamic) struct Storage<M: mode::Kind> {
-    block: tail::Block<state::State<M>, u8>,
+    block: tail::raw::Block<state::State<M>, u8>,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::payload::compress::dynamic) struct Memory<'a, M: mode::Kind> {
-    block: tail::View<'a, state::State<M>, u8>,
+    block: tail::raw::View<'a, state::State<M>, u8>,
 }
 
 pub(in crate::payload::compress::dynamic) struct Parts<'a, M: mode::Kind> {
@@ -67,7 +67,7 @@ impl Storage<mode::Staged> {
 
 impl<M: mode::Kind> Storage<M> {
     pub(in crate::payload::compress::dynamic) fn state(&self) -> &state::State<M> {
-        tail::View::new(&self.block).header()
+        tail::raw::View::new(&self.block).header()
     }
 
     pub(in crate::payload::compress::dynamic) fn state_mut(&mut self) -> &mut state::State<M> {
@@ -76,7 +76,7 @@ impl<M: mode::Kind> Storage<M> {
 
     pub(in crate::payload::compress::dynamic) fn memory(&self) -> Memory<'_, M> {
         Memory {
-            block: tail::View::new(&self.block),
+            block: tail::raw::View::new(&self.block),
         }
     }
 

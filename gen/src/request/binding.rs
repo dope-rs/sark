@@ -58,7 +58,9 @@ where
     T: FromStr + Display,
     T::Err: Display,
 {
-    let value = default.value().parse::<T>()
+    let value = default
+        .value()
+        .parse::<T>()
         .map_err(|error| syn::Error::new_spanned(default, error))?;
     let literal = syn::LitInt::new(&format!("{value}{suffix}"), default.span());
     Ok(quote!(#literal))
@@ -139,17 +141,20 @@ pub(super) struct Binding {
     pub(super) capture: TokenStream,
 }
 
-pub(super) fn build<'a>(
-    paths: &Paths,
-    vis: &'a syn::Visibility,
-    schema: &'a syn::Ident,
-    inner: &'a syn::Ident,
-    raw: &'a syn::Ident,
-    fields: &'a fields::Fields,
+pub(super) fn build(
+    declaration: &fields::Declaration<'_>,
+    inner: &syn::Ident,
+    raw: &syn::Ident,
+    fields: &fields::Fields,
     ordered: bool,
-    symbols: &types::Generics,
     members: &mut Vec<TokenStream>,
 ) -> syn::Result<Binding> {
+    let fields::Declaration {
+        paths,
+        vis,
+        schema,
+        symbols,
+    } = *declaration;
     let ordered = ordered && !fields.queries.is_empty();
     let entries = fields.headers.iter().chain(&fields.queries);
     let ns_core = &paths.core;
@@ -208,16 +213,21 @@ pub(super) fn build<'a>(
             .zip(&locals)
             .map(|(name, value)| quote::quote!(#name: #value)),
     );
-    let bytes = kinds.iter().any(|kind| matches!(kind, types::ValueKind::Bytes));
+    let bytes = kinds
+        .iter()
+        .any(|kind| matches!(kind, types::ValueKind::Bytes));
     let wire = head || bytes;
     let (early, scalar) = if !wire && fields.headers.is_empty() {
         let values = tys.iter().map(|ty| types::View::new(ty).value());
-        (quote! {
-            impl #raw {
-                const SCALAR_QUERY: ::core::primitive::bool = true
-                    #(&& <#values as #ns_core::request::field::Value>::EARLY_QUERY)*;
-            }
-        }, quote!(#raw::SCALAR_QUERY))
+        (
+            quote! {
+                impl #raw {
+                    const SCALAR_QUERY: ::core::primitive::bool = true
+                        #(&& <#values as #ns_core::request::field::Value>::EARLY_QUERY)*;
+                }
+            },
+            quote!(#raw::SCALAR_QUERY),
+        )
     } else {
         (TokenStream::new(), quote!(false))
     };
@@ -268,7 +278,11 @@ pub(super) fn build<'a>(
         code,
         view,
         kinds,
-        projection: if wire { quote!(Wire) } else { quote!(Values<#inner<'static>>) },
+        projection: if wire {
+            quote!(Wire)
+        } else {
+            quote!(Values<#inner<'static>>)
+        },
         scalar,
         capture,
         wire,

@@ -96,10 +96,7 @@ impl From<Length<NonZero<usize>>> for Length {
 }
 
 impl Limit {
-    pub(crate) fn take_nonzero(
-        self,
-        left: NonZero<usize>,
-    ) -> Length<NonZero<usize>> {
+    pub(crate) fn take_nonzero(self, left: NonZero<usize>) -> Length<NonZero<usize>> {
         Length(
             NonZero::<usize>::MIN
                 .saturating_add(self.into_usize() - 1)

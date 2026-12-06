@@ -1,6 +1,6 @@
 use std::{cell::Cell, convert::Infallible, fmt, ops::ControlFlow, time::Duration};
 
-use dope::core::executor::{session::Session, task::time::sleep};
+use dope::core::executor::{session::Observed as ObservedSession, task::time::sleep};
 use dope::{
     core::{
         client::provider,
@@ -29,7 +29,7 @@ use sark_core::{
     life::{self, audit, mode::Observed},
 };
 use sark_fiber::{Config, Throughput, server::Build};
-use sark_h1::server::{date, run};
+use sark_h1::server::run;
 use sark_http::payload::response::status;
 
 use crate::common::{
@@ -103,55 +103,37 @@ sark_fiber::define_route! {
 }
 
 impl State {
-    pub fn try_run<C, O>(
+    pub fn run<C, O>(
         &self,
         plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
         context: C,
         listener: Listener,
         probe: O,
-    ) -> Result<
-        executor::Requested<C::Shutdown>,
-        provider::Error<
-            (
-                O,
-                run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
-                date::Clock,
-            ),
-            Build<Infallible>,
-            executor::Requested<C::Shutdown>,
-            listener::ExecutionError,
-            C::Shutdown,
-        >,
-    >
-    where
+    ) where
         C: executor::Build,
+        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
         for<'d> O: life::Observer<conn::Id<'d, KeyTag<HTTP_LISTENER_ID>>, u64>,
     {
         let (plan, clock, layout) = plan
             .with_bound(listener)
             .prepare()
-            .map_err(|cause| provider::Error::build(Build::Prepare(cause)))?;
-        let exec = match context.try_build(layout) {
-            Ok(exec) => exec,
-            Err(cause) => {
-                return Err(provider::Error::Create {
-                    operation: (probe, plan, clock),
-                    cause,
-                });
-            }
-        };
+            .expect("prepare listener");
+        let mut place = Default::default();
+        let exec = context
+            .try_build(layout, &mut place)
+            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
         let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let result = provider::Error::completed(exec.run(
+        let _done = exec.observe(
             (),
             (probe, plan, clock),
             |(probe, plan, clock), _, session| {
                 Token::scope(|brand| {
                     let (install, deadline) = plan.into_install(wire::Identity);
-                    let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                    let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                     let prepared = install
-                        .prepare(hash, &mut session.driver())
+                        .prepare(hash, session.driver())
                         .map_err(manifold::BuildError::Create)
-                        .map_err(Build::Listener)
+                        .map_err(Build::<Infallible>::Listener)
                         .map_err(lending::Error::Build)?;
                     let binding = prepared.binding(session.driver().driver_ref());
                     let app = Routes::try_new(
@@ -168,26 +150,26 @@ impl State {
                     .map_err(lending::Error::Build)?;
                     let watch = listener::Watch::new();
                     let listener = prepared
-                        .build(app, &watch, &mut session.driver())
+                        .build(app, &watch, session.driver())
                         .map_err(manifold::BuildError::Create)
                         .map_err(Build::Listener)
                         .map_err(lending::Error::Build)?;
-                    let date =
-                        Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(&mut session.driver())
-                            .map_err(manifold::BuildError::Create)
-                            .map_err(Build::Listener)
-                            .map_err(lending::Error::Build)?;
+                    let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(session.driver())
+                        .map_err(manifold::BuildError::Create)
+                        .map_err(Build::Listener)
+                        .map_err(lending::Error::Build)?;
                     let root = run::Root::new(listener, &clock, date);
-                    let outcome = Session::run_for(session, root, Duration::from_secs(2), |app| {
-                        app.run(()).map(ControlFlow::Continue)
-                    });
+                    let outcome =
+                        ObservedSession::run_for(session, root, Duration::from_secs(2), |app| {
+                            app.run(()).map(ControlFlow::Continue)
+                        });
                     watch.finish(outcome).map_err(lending::Error::Run)
                 })
             },
             &mut reports,
-        ))?;
+            |reports, outcome| provider::finish(reports, outcome, crate::common::expect),
+        );
         std::assert_matches!(Shutdown.try_observe(reports), Ok(()), "native reclamation");
-        Ok(result)
     }
 }
 

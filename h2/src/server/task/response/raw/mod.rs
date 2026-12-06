@@ -15,7 +15,7 @@ pub struct Installed(());
 
 impl<Tag, S> From<slot::Occupied<'_, Body<Tag, S>>> for Installed {
     fn from(body: slot::Occupied<'_, Body<Tag, S>>) -> Self {
-        drop(body.into_uninit());
+        body.into_uninit();
         Self(())
     }
 }

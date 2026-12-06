@@ -49,14 +49,14 @@ fn cursor_keeps_phase() {
     for first in 0..=input.len() {
         for second in first..=input.len() {
             let mut actual = input.clone();
-            let mut cursor = mask::Key::new(mask).cursor();
+            let mut key = mask::Key::new(mask);
             let (a, rest) = actual.split_at_mut(first);
             let (b, c) = rest.split_at_mut(second - first);
-            assert_eq!(cursor.apply(a), &want[..first]);
-            assert_eq!(cursor.apply(b), &want[first..second]);
-            assert_eq!(cursor.apply(c), &want[second..]);
+            assert_eq!(key.apply_next(a), &want[..first]);
+            assert_eq!(key.apply_next(b), &want[first..second]);
+            assert_eq!(key.apply_next(c), &want[second..]);
             assert_eq!(actual, want, "splits=({first}, {second})");
-            assert!(cursor.key() == mask::Key::new(mask).advanced(input.len()));
+            assert!(key == mask::Key::new(mask).advanced(input.len()));
         }
     }
 }

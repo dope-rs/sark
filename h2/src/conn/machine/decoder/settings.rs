@@ -1,27 +1,24 @@
+use crate::block::Initial;
 use o3::buffer::{resident, segments::queue, storage, write::consume::Consume as _};
-use o3::mem;
 use sark_core::life::session;
-use sark_http::field::metadata::section::{rules, state::Selected};
+use sark_http::field::metadata::section::rules;
 
 use crate::{
     Endpoint,
-    conn::{self, event, ingress::input, machine::ops::state, outputs},
+    conn::{self, ingress::headers, ingress::input, machine::ops::state, outputs},
     frame::{self, layout, numbers},
     stream,
 };
 
-pub(super) fn apply<'a, 'd, R, F, C, E>(
+pub(super) fn apply<'d, R, C>(
     input: &mut input::FrameInput<'d, C>,
     state: &mut state::State<R>,
     egress: &mut outputs::Egress<'d>,
-    event: mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
     header: layout::Header,
 ) -> Result<(), conn::Error>
 where
-    R: crate::Role,
-    F: rules::Policy,
+    R: Initial,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    E: event::Evidence,
 {
     let idle = egress.headers.idle().ok_or(conn::Error::HeaderBusy)?;
     let ack = layout::Header {
@@ -96,6 +93,22 @@ where
         .try_consume(total)
         .map_err(conn::Error::Consume)?;
     append.commit();
-    event.insert(event::Event::SettingsApplied);
+    Ok(())
+}
+
+pub(super) fn acknowledge<R: Initial, F: rules::Policy>(
+    headers: &mut headers::Blocks<F, R>,
+    state: &mut state::State<R>,
+    header: layout::Header,
+) -> Result<(), conn::Error> {
+    header.check_conn().map_err(conn::Error::ParseError)?;
+    if header.length != numbers::Length::ZERO {
+        return Err(conn::Error::ParseError(numbers::ParseError::SettingsSize {
+            actual: header.length.into_usize(),
+            ack: frame::Ack::Complete,
+        }));
+    }
+    headers.acknowledge(state.local.header_table_size as usize)?;
+    state.lifecycle.mark_acked();
     Ok(())
 }

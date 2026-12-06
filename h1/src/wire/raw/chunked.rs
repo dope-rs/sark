@@ -48,7 +48,6 @@ impl Chunked {
         &mut self,
         input: crate::View<'_>,
         head: usize,
-        max: usize,
         limits: &chunk::Limit,
         scan: &mut <C::Buffer as flow::raw::Buffer<'d>>::Scan,
         pages: &mut mem::MaybeUninit<<C::Buffer as flow::raw::Buffer<'d>>::Ingress>,
@@ -63,7 +62,7 @@ impl Chunked {
         self.ranges.clear();
         if <C::Buffer as flow::raw::Buffer<'d>>::INTAKE == Intake::Retain {
             self.ranges
-                .try_reserve_exact(max.min(crate::MAX_CHUNK_PAYLOAD_RANGES))
+                .try_reserve_exact(limits.body_bytes().min(crate::MAX_CHUNK_PAYLOAD_RANGES))
                 .map_err(Decode::Reserve)?;
         }
         let mut pages = flow::raw::Ingress::<'d, C::Buffer>::start(

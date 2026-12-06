@@ -38,10 +38,7 @@ fn settle_control_failure() {
         assert_eq!(allocs, 0);
         assert_eq!(driver.calls, 1);
         assert!(driver.live);
-        assert!(matches!(
-            driver.settled,
-            Some((7, 1, Err(13), true))
-        ));
+        assert!(matches!(driver.settled, Some((7, 1, Err(13), true))));
         assert!(!driver.repeat);
         assert!(!driver.data);
         assert_eq!(report.turns, 1);

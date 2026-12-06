@@ -1,6 +1,9 @@
 use crate::{
     Code, metadata,
-    protocol::section::{self, Destination, Plan},
+    protocol::{
+        request,
+        section::{self, Destination, Plan},
+    },
     server::{
         Connection, Lease, Marked, call,
         config::Limits,
@@ -17,25 +20,30 @@ use dope::{
     },
     manifold::network::listener::conn::Id,
 };
-use o3::buffer::{self, resident, storage::Shared};
+use o3::{
+    base::{cell::region, time::Positive},
+    buffer::{self, resident, storage::Shared},
+    depot::index,
+};
 use sark_core::{
     life::{self, exchange},
-    manifold::{schedule, stream::Boundary},
+    manifold::{self, schedule, stream::Boundary},
 };
 use sark_h2::{
-    ServerRole,
     conn::{self, event, machine::ready},
+    frame::numbers::ErrorCode,
     server::{
-        self, app,
+        app,
         task::{self, timers, works::events},
     },
     stream::Key,
 };
+use sark_http::field::metadata::block;
 use sark_http::field::metadata::section::{
     rules::{RawSelection, RejectPush},
     state::decode::Head,
 };
-use std::{ops::ControlFlow, pin::Pin, ptr};
+use std::{ops::ControlFlow, ptr};
 
 pub(in crate::server) trait Storage<'a, 'd, R, P: Iterator, T>: Sized {
     type Open: Default;
@@ -109,11 +117,78 @@ where
     ) -> Result<S::Open, Failure> {
         let (marked, limits) = self.lease.parts();
         let store = self.storage.open(limits).map_err(Failure::Build)?;
-        unsafe {
-            store.initial::<G, _, _, _>(
-                marked, native, limits, self.now, key, boundary, head, owner, report,
-            )
-        }?;
+        'admit: {
+            let ready = match marked.try_entry(index::Ordinal::new(manifold::raw::Key::slot(key))) {
+                Ok(ready) => ready,
+                Err(cause) => return Err(Failure::Readiness { key, cause }),
+            };
+            let head = request::Head::from_owner(head);
+            let active = store.rows.len();
+            let limit = store.rows.capacity();
+            let full = active >= limit;
+            let selected = match store.rows.select(key) {
+                Ok(selected) => selected,
+                Err(schedule::Insert::Occupied { .. }) => {
+                    native.streams().cancel(key, ErrorCode::InternalError);
+                    break 'admit;
+                }
+                Err(schedule::Insert::Excluded { .. } | schedule::Insert::Full { .. }) => {
+                    native.streams().cancel(key, ErrorCode::InternalError);
+                    let failure = if full {
+                        Failure::Capacity {
+                            stream: key,
+                            active,
+                            limit,
+                        }
+                    } else {
+                        Failure::Occupied { stream: key }
+                    };
+                    report.diagnostic(owner, app::Error::Application(failure));
+                    break 'admit;
+                }
+            };
+            let vacant = match selected {
+                ControlFlow::Break(entry) => {
+                    let code = match head {
+                        Err(error) => error.code(),
+                        Ok(_) if full => Code::ResourceExhausted,
+                        Ok(_) => Code::Internal,
+                    };
+                    state::raw::Store::fail(&mut store.io, entry, ready, native, code);
+                    break 'admit;
+                }
+                ControlFlow::Continue(vacant) => vacant,
+            };
+            let head = match head {
+                Ok(head) => head,
+                Err(error) => {
+                    call::raw::State::reject(vacant, error.code());
+                    break 'admit;
+                }
+            };
+            let deadline = match head.timeout() {
+                Some(timeout) => match Positive::try_new(timeout) {
+                    Ok(timeout) => store.io.try_deadline(key, self.now, timeout),
+                    Err(_) => Err(Code::DeadlineExceeded),
+                },
+                None => Ok(()),
+            };
+            if let Err(code) = deadline {
+                call::raw::State::reject(vacant, code);
+                break 'admit;
+            }
+            region::Token::scope(|token| {
+                unsafe {
+                    G::begin_call(
+                        head,
+                        limits,
+                        token.bind(vacant),
+                        token.bind(ready),
+                        boundary,
+                    )
+                };
+            });
+        }
         Ok(S::opened(store))
     }
 
@@ -124,7 +199,7 @@ where
         mut ready: ready::raw::Incoming<
             '_,
             'd,
-            ServerRole,
+            block::Plan,
             Plan,
             Shared<resident::State<'d>>,
             RejectPush,
@@ -290,38 +365,45 @@ where
     fn head(
         self,
         head: Head<Plan<Destination>>,
-        key: Key,
-        boundary: Boundary,
+        opening: &mut events::Opening<
+            '_,
+            '_,
+            '_,
+            'd,
+            C::Incoming,
+            Plan<Destination>,
+            event::Retirement,
+            Id<'d, ID>,
+            M,
+            D,
+        >,
         permit: Permit<'_, 'd>,
-        native: &mut Connection<'d, event::Retirement, Destination>,
-        mut core: Pin<&mut C>,
-        book: &mut task::raw::Requests<C::Incoming, 9>,
-        registry: &mut C::Registry,
-        index: &mut C::Index,
-        limits: &server::Config,
-        turn: &mut task::raw::Turn<'_, '_, 'd, Id<'d, ID>, M, D>,
+        router: &mut task::works::Router<'_, C, C::Registry, C::Index>,
     ) -> Result<Self::Open, Self::Error> {
+        let key = opening.key();
         if matches!(head.selection().as_ref(), Destination::Grpc) {
+            let boundary = opening.boundary();
             self.begin(
-                native,
+                opening.native,
                 key,
                 boundary,
                 head.into_parts().0,
-                turn.owner,
-                turn.report,
+                opening.turn.owner,
+                opening.turn.report,
             )
             .map_err(app::Error::Application)
         } else {
-            turn.mode
+            opening
+                .turn
+                .mode
                 .observe(life::Event::ExchangeOpened(exchange::Id::new(
-                    turn.owner, key,
+                    opening.turn.owner,
+                    key,
                 )));
-            if let ControlFlow::Break(code) = core.as_mut().begin_prefix(
-                head, book, native, key, boundary, permit, registry, index, limits, turn,
-            )? {
-                book.rejected(
-                    native, core, registry, index, turn.owner, key, code, turn.mode,
-                );
+            if let ControlFlow::Break(code) = C::begin_prefix(router, head, opening, permit)? {
+                opening
+                    .book
+                    .rejected(opening.native, router, key, code, opening.turn);
             }
             Ok(S::Open::default())
         }

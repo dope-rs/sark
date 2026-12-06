@@ -5,8 +5,7 @@ use o3::buffer::write;
 use sark_http::{
     self,
     field::{
-        self,
-        Origin,
+        self, Origin,
         metadata::{
             block::Connect,
             hpack::statics,
@@ -199,9 +198,7 @@ impl Encoder {
         }
         let fixed = statics::TABLE.lookup::<F>(header.name, header.value);
         let exact = match fixed.as_ref().and_then(|found| found.exact) {
-            None if F::FIELD.is_some() && draft.is_newest(header) => {
-                Some(statics::TABLE.len() + 1)
-            }
+            None if F::FIELD.is_some() && draft.is_newest(header) => Some(statics::FIRST_DYNAMIC),
             exact => exact,
         };
         if let Some(index) = exact {
@@ -220,7 +217,7 @@ impl Encoder {
             None => Match::none(),
         };
         if let Some(index) = dynamic.exact {
-            let absolute = statics::TABLE.len() + 1 + index;
+            let absolute = statics::FIRST_DYNAMIC + index;
             integer::PrefixedInt::<7>::new(absolute as u64)
                 .try_encode(0x80, out)
                 .map_err(Error::Write)?;
@@ -228,20 +225,12 @@ impl Encoder {
         }
         let name_id = match fixed {
             Some(found) => Some(found.name),
-            None => dynamic.name.map(|index| statics::TABLE.len() + 1 + index),
+            None => dynamic.name.map(|index| statics::FIRST_DYNAMIC + index),
         };
         let indexed = match query.as_mut().map(|query| query.try_insert()) {
             Some(Ok(())) => true,
-            None
-            | Some(Err(
-                delta::Failure::Length { .. }
-                | delta::Failure::Capacity { .. }
-                | delta::Failure::Name { .. }
-                | delta::Failure::Value { .. }
-                | delta::Failure::Entries { .. }
-                | delta::Failure::Bytes { .. },
-            )) => false,
             Some(Err(delta::Failure::Fault(cause))) => return Err(Error::Dynamic(cause)),
+            None | Some(Err(_)) => false,
         };
         match name_id {
             Some(index) => {
@@ -279,7 +268,7 @@ impl Encoder {
             None if draft.max_size() == 0 => None,
             None => draft
                 .needle_index(name)
-                .map(|index| statics::TABLE.len() + 1 + index),
+                .map(|index| statics::FIRST_DYNAMIC + index),
         };
         let prefix = match indexing {
             field::Indexing::Allowed => 0,

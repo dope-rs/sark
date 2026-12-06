@@ -1,3 +1,4 @@
+use crate::block::Initial;
 use core::ops::ControlFlow;
 use o3::buffer::{self, resident, storage::Shared};
 use sark_core::{
@@ -19,9 +20,12 @@ use crate::{
 
 pub(crate) mod raw;
 
+type Admission<W, H> = Result<H, (W, conn::Error)>;
+type Publication<W> = (W, Result<ControlFlow<outputs::Full>, conn::Error>);
+
 pub struct Writer<'a, 'd, R, F, C, A, E, const PREPARED: bool = false>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -33,7 +37,7 @@ where
 
 impl<'a, 'd, R, F, C, A, E> Writer<'a, 'd, R, F, C, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -66,7 +70,7 @@ where
         mut self,
         source: S,
         boundary: Boundary,
-    ) -> Result<Writer<'a, 'd, R, F, C, A, E, true>, (Self, conn::Error)> {
+    ) -> Admission<Self, Writer<'a, 'd, R, F, C, A, E, true>> {
         let state = raw::Target::from(&mut self).record.state;
         let send = match stream::Sending::new(state, boundary) {
             Ok(send) => send,
@@ -202,7 +206,7 @@ where
 
 impl<'a, 'd, R, F, C, A, E> Writer<'a, 'd, R, F, C, A, E, true>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -234,12 +238,7 @@ where
         Err(conn::Error::HeaderBusy)
     }
 
-    pub(crate) fn commit(
-        mut self,
-    ) -> (
-        Writer<'a, 'd, R, F, C, A, E>,
-        Result<ControlFlow<outputs::Full>, conn::Error>,
-    ) {
+    pub(crate) fn commit(mut self) -> Publication<Writer<'a, 'd, R, F, C, A, E>> {
         let result = streams::raw::publish(&mut self);
         let mut writer = Writer {
             conn: self.conn,
@@ -266,7 +265,7 @@ where
 impl<'a, 'd, R, F, C, A, E> TryFrom<(&'a mut machine::Connection<'d, R, F, C, A, E>, stream::Key)>
     for Writer<'a, 'd, R, F, C, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<Shared<resident::State<'d>>>,
     A: rules::Push,

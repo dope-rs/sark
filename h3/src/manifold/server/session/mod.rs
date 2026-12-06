@@ -21,7 +21,6 @@ use dope_quic::{
     stream::{self, release, send::admit::Cause},
     wire::stream::Id,
 };
-use retire::Retire;
 use flow::report::Report;
 use io::ingress::schedule;
 use o3::{buffer::hold::evidence, depot::arena::hash::errors::Create};
@@ -150,7 +149,7 @@ impl<
         conn: &mut scope::Access<'_, 'd, ID, R>,
         handle: id::Handle<id::Driver<'d>, ID>,
         now: clock::Moment<'d>,
-    ) -> Result<Drive, deadline::Expire>
+    ) -> Result<Drive, frame::ErrorCode>
     where
         R: stream::Retain<'d>,
     {
@@ -167,9 +166,9 @@ impl<
         let resident = self
             .h3
             .bind(conn, id.local())
-            .map_err(deadline::Expire::Target)?;
+            .map_err(|error| error.code())?;
         discard_response(&mut self.h3, life, handle, id.stream_id())
-            .map_err(|error| deadline::Expire::Credit(error.into()))?;
+            .map_err(|error| error.code::<false>())?;
         let held = match self.requests.entries.entry(id) {
             Ok(entry) if entry.entry.get().entry.phase() == Phase::Reserved => Some(entry),
             _ => None,
@@ -177,24 +176,21 @@ impl<
         self.h3
             .ingress()
             .reject(conn, id.stream_id())
-            .map_err(deadline::Expire::Credit)?;
+            .map_err(|error| error.code())?;
         let code = frame::ErrorCode::RequestCancelled;
         let reason = errors::Code::from_u16(code.wire_code());
-        conn.sender().try_stop(resident, reason)
-            .map_err(|error| deadline::Expire::Stop(error.into()))?;
+        conn.sender()
+            .try_stop(resident, reason)
+            .map_err(|error| manifold::Error::from(error).code())?;
         Projection::new(life, handle).reset_bound(conn, resident, code);
         match held {
             Some(entry) => entry.entry.discard(),
             None => {
-                self.requests
-                    .stop::<_, _, false>(id, &mut self.h3, app.as_mut(), life, conn, resident, flow)
-                    .map_err(deadline::Expire::Request)?;
+                self.stop::<_, _, false>(id, app.as_mut(), life, conn, resident, flow)
+                    .map_err(|error| error.code())?;
             }
         }
-        let retired = self.release(conn, id, now).map_err(|error| match error {
-            Retire::Target(error) => deadline::Expire::Target(error),
-            Retire::Schedule(error) => deadline::Expire::Schedule(error),
-        });
+        let retired = self.release(conn, id, now);
         expiry.finish(life);
         retired?;
         Ok(Drive::Progress)
@@ -205,7 +201,7 @@ impl<
         quic: &mut scope::Access<'_, 'd, ID, R>,
         id: requests::Id,
         now: clock::Moment<'d>,
-    ) -> Result<(), Retire> {
+    ) -> Result<(), frame::ErrorCode> {
         retire::retained(&mut self.deadline, id, now)?;
         if !self.requests.entries.contains(id) {
             retire::slot(&mut self.h3, quic, id, false)?;
@@ -221,7 +217,7 @@ impl<
         flow: exchange::Id<id::Handle<id::Driver<'d>, ID>, Id>,
         outcome: life::Outcome,
         now: clock::Moment<'d>,
-    ) -> Result<(), Retire>
+    ) -> Result<(), frame::ErrorCode>
     where
         R: stream::Recv,
         O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>,

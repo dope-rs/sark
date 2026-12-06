@@ -22,11 +22,16 @@ use dope::{
 use sark_core::{life::sequence, manifold::Content};
 use std::{mem::MaybeUninit, ops::ControlFlow, pin::Pin};
 
+pub struct Worker<'a, D, L> {
+    pub app: Pin<&'a mut D>,
+    pub life: &'a mut L,
+    pub clock: &'a date::Clock,
+}
+
 pub(super) fn run<'w, 'd: 'w, ID, W, L, D>(
     session: &mut Conn<'d, D::Request, D::Activity, L::Session, D::Switch>,
-    mut app: Pin<&mut D>,
-    life: &mut L,
-    clock: &date::Clock,
+    worker: &mut Worker<'_, D, L>,
+    id: conn::Id<'d, ID>,
     ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
     mut fresh: &[u8],
     driver: &mut driver::Local<'d>,
@@ -40,15 +45,16 @@ where
     for<'mode> reserve::Capacity<HEADER_CAPACITY>:
         TryFrom<&'mode <D::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
 {
+    let app = &mut worker.app;
+    let life = &mut *worker.life;
+    let clock = worker.clock;
     *tail = pump::Tail::Empty;
     'ready: {
         let error = 'buffer: {
             let op = match session.transitions.mode() {
                 switch::Mode::Switching(kind) => pump::Operation::Switch(kind),
                 switch::Mode::Raw(kind) => break 'buffer pump::Reject::Raw(kind),
-                switch::Mode::Http
-                    if output::Activity::is_active(&session.response.active) =>
-                {
+                switch::Mode::Http if output::Activity::is_active(&session.response.active) => {
                     pump::Operation::Task
                 }
                 switch::Mode::Http => {
@@ -89,7 +95,6 @@ where
         ctx.close_after();
         return (Flow::Closed, Progress::default());
     }
-    let id = ctx.id();
     let cause = 'admit: {
         let mut backing = MaybeUninit::uninit();
         let mut native = match write::raw::Output::try_new(ctx, driver, &mut backing) {
@@ -108,6 +113,8 @@ where
             Cursor::Buffered(&mut session.recv)
         };
         let mut turn = session::raw::Turn {
+            clock,
+            id,
             receive: &mut session.receive,
             writer: session::Writer {
                 capture: L::Response::default(),
@@ -133,20 +140,15 @@ where
                 turn.remaining -= 1;
                 turn.progress.head = Head::Ready;
                 turn.writer.checkpoint = written.into_usize();
-                match app.as_mut().dispatch(
-                    &mut input,
-                    &mut session.state,
-                    &mut turn,
-                    life,
-                    clock,
-                    id,
-                    native,
-                ) {
+                match app
+                    .as_mut()
+                    .dispatch(&mut input, &mut session.state, &mut turn, life, native)
+                {
                     ControlFlow::Continue(next) => native = next,
                     ControlFlow::Break(result) => break 'dispatch result,
                 }
             }
-            unsafe { turn.idle(&session.state, &mut input, native, life, id) }
+            unsafe { turn.idle(&session.state, &mut input, native, life) }
         };
         let session::raw::Turn {
             receive,
@@ -211,9 +213,7 @@ where
 
 pub(super) fn activate<'w, 'd: 'w, ID, W, L, D>(
     response: &mut output::raw::Response<'d, D::Activity, L::Session>,
-    app: Pin<&mut D>,
-    life: &mut L,
-    clock: &date::Clock,
+    worker: &mut Worker<'_, D, L>,
     ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
     driver: &mut driver::Local<'d>,
     polling: bool,
@@ -228,14 +228,22 @@ pub(super) fn activate<'w, 'd: 'w, ID, W, L, D>(
     {
         return;
     }
-    let _ = app.poll::<true>(response, life, clock, ctx, driver, polling);
+    let _ = worker.app.as_mut().poll::<true>(
+        response,
+        &mut output::raw::Turn {
+            life: worker.life,
+            clock: worker.clock,
+            ctx,
+            driver,
+            polling,
+        },
+    );
 }
 
 pub(super) fn send<'w, 'd: 'w, ID, W, L, D>(
     session: &mut Conn<'d, D::Request, D::Activity, L::Session, D::Switch>,
-    mut app: Pin<&mut D>,
-    life: &mut L,
-    clock: &date::Clock,
+    worker: &mut Worker<'_, D, L>,
+    id: conn::Id<'d, ID>,
     ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
     driver: &mut driver::Local<'d>,
     polling: bool,
@@ -249,9 +257,19 @@ where
         TryFrom<&'mode <D::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
 {
     if output::Activity::is_active(&session.response.active)
-        && app
+        && worker
+            .app
             .as_mut()
-            .poll::<false>(&mut session.response, life, clock, ctx, driver, polling)
+            .poll::<false>(
+                &mut session.response,
+                &mut output::raw::Turn {
+                    life: worker.life,
+                    clock: worker.clock,
+                    ctx,
+                    driver,
+                    polling,
+                },
+            )
             .is_break()
     {
         return Progress::default();
@@ -264,29 +282,12 @@ where
         return Progress::default();
     }
     let mut tail = pump::Tail::Empty;
-    let (flow, progress) = run(
-        session,
-        app.as_mut(),
-        life,
-        clock,
-        ctx,
-        &[],
-        driver,
-        &mut tail,
-    );
+    let (flow, progress) = run(session, worker, id, ctx, &[], driver, &mut tail);
     let polling = match flow {
         Flow::Continue => polling,
         Flow::Admitted => true,
         Flow::Closed => return progress,
     };
-    activate(
-        &mut session.response,
-        app,
-        life,
-        clock,
-        ctx,
-        driver,
-        polling,
-    );
+    activate(&mut session.response, worker, ctx, driver, polling);
     progress
 }

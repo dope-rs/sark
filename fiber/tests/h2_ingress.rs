@@ -43,95 +43,95 @@ fn ingress_yields() {
         .expect("resources");
     let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
     let facts = Cell::new(Vec::new());
-    ().try_run(layout, (), (), &mut reports, |(), _, session| {
-        Token::scope(|brand| {
-            let wire = wire::Identity;
-            {
-                let watch = listener::Watch::new();
-                let hash = HashState::new(&session.driver(), listener::Domain::for_listener(ROUTE));
-                let (pending, prepared) = plan
-                    .tasks(8)
-                    .observe(Log(&facts, |cause: &dyn fmt::Debug| {
-                        eprintln!("lifecycle diagnostic: {cause:?}");
-                    }))
-                    .prepare_in(wire, hash, &mut session.driver())
-                    .expect("H2 storage");
+    ().run(
+        layout,
+        (),
+        (),
+        &mut reports,
+        |(), _, session| {
+            Token::scope(|brand| {
+                let wire = wire::Identity;
+                {
+                    let watch = listener::Watch::new();
+                    let driver = session.driver();
+                    let hash = HashState::new(driver, listener::Domain::for_listener(ROUTE));
+                    let (pending, prepared) = plan
+                        .tasks(8)
+                        .observe(Log(&facts, |cause: &dyn fmt::Debug| {
+                            eprintln!("lifecycle diagnostic: {cause:?}");
+                        }))
+                        .prepare_in(wire, hash, driver)
+                        .expect("H2 storage");
 
-                let router = H2TaskApp::try_h2(
-                    brand,
-                    &server.state,
-                    sark_fiber::Config::new(8),
-                    pending,
-                    prepared.binding(session.driver().driver_ref()),
-                )
-                .expect("H2 application");
-                let listener = prepared
-                    .build(router, &watch, &mut session.driver())
-                    .expect("H2 listener");
+                    let router = H2TaskApp::try_h2(
+                        brand,
+                        &server.state,
+                        sark_fiber::Config::new(8),
+                        pending,
+                        prepared.binding(driver.driver_ref()),
+                    )
+                    .expect("H2 application");
+                    let listener = prepared.build(router, &watch, driver).expect("H2 listener");
 
-                Session::run_for(session, listener, Duration::from_secs(5), |app| {
-                    let (mut flood_io, mut flood) =
-                        Peer::try_connect(address, Duration::from_secs(5))
-                            .expect("H2 peer connection");
-                    let (mut probe_io, mut probe) =
-                        Peer::try_connect(address, Duration::from_secs(5))
-                            .expect("H2 peer connection");
-                    for io in [&flood_io, &probe_io] {
-                        io.set_write_timeout(Some(Duration::from_secs(5)))
-                            .expect("peer write bound");
-                    }
-                    for _ in 0..BURST {
-                        let stream = Request::new(b"/ingress-flood")
-                            .try_start(&mut flood, Boundary::More)
-                            .expect("flood request");
+                    Session::run_for(session, listener, Duration::from_secs(5), |app| {
+                        let (mut flood_io, mut flood) =
+                            Peer::try_connect(address, Duration::from_secs(5))
+                                .expect("H2 peer connection");
+                        let (mut probe_io, mut probe) =
+                            Peer::try_connect(address, Duration::from_secs(5))
+                                .expect("H2 peer connection");
+                        for io in [&flood_io, &probe_io] {
+                            io.set_write_timeout(Some(Duration::from_secs(5)))
+                                .expect("peer write bound");
+                        }
+                        for _ in 0..BURST {
+                            let stream = Request::new(b"/ingress-flood")
+                                .try_start(&mut flood, Boundary::More)
+                                .expect("flood request");
+                            Peer::new(&mut flood_io, &mut flood)
+                                .try_send(stream, b"flood", Boundary::End)
+                                .expect("H2 peer send");
+                        }
+                        Request::new(b"/ingress-probe")
+                            .try_start(&mut probe, Boundary::End)
+                            .expect("probe request");
                         Peer::new(&mut flood_io, &mut flood)
-                            .try_send(stream, b"flood", Boundary::End)
-                            .expect("H2 peer send");
-                    }
-                    Request::new(b"/ingress-probe")
-                        .try_start(&mut probe, Boundary::End)
-                        .expect("probe request");
-                    Peer::new(&mut flood_io, &mut flood)
-                        .try_flush()
-                        .expect("H2 peer flush");
-                    Peer::new(&mut probe_io, &mut probe)
-                        .try_flush()
-                        .expect("H2 peer flush");
-                    fibers::TEST
-                        .try_wait(
-                            app,
-                            &Count {
-                                facts: &facts,
-                                event: "response-committed",
-                            },
-                            (BURST + 1) as u32,
-                        )
-                        .expect("H2 ingress progress");
-                    drop((flood_io, probe_io));
-                    fibers::TEST
-                        .try_wait(
-                            app,
-                            &Count {
-                                facts: &facts,
-                                event: "session-closed",
-                            },
-                            2,
-                        )
-                        .expect("H2 retirement");
-                    let ingress = server.state.ingress.as_ref().expect("ingress fixture");
-                    assert!(ingress.probe_seen_at.get() < BURST);
-                    assert_eq!(ingress.flood_started.get(), BURST);
-                })
-                .expect("runtime");
-            };
-        })
-    })
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("H2 topology");
-    assert_eq!(server.state.observed(), (false, None));
-    assert!(
-        reports.events().expect("H2 reclaim ownership").is_empty(),
-        "retirement: {reports:?}"
+                            .try_flush()
+                            .expect("H2 peer flush");
+                        Peer::new(&mut probe_io, &mut probe)
+                            .try_flush()
+                            .expect("H2 peer flush");
+                        fibers::TEST
+                            .try_wait(
+                                app,
+                                &Count {
+                                    facts: &facts,
+                                    event: "response-committed",
+                                },
+                                (BURST + 1) as u32,
+                            )
+                            .expect("H2 ingress progress");
+                        drop((flood_io, probe_io));
+                        fibers::TEST
+                            .try_wait(
+                                app,
+                                &Count {
+                                    facts: &facts,
+                                    event: "session-closed",
+                                },
+                                2,
+                            )
+                            .expect("H2 retirement");
+                        let ingress = server.state.ingress.as_ref().expect("ingress fixture");
+                        assert!(ingress.probe_seen_at.get() < BURST);
+                        assert_eq!(ingress.flood_started.get(), BURST);
+                    })
+                    .expect("runtime");
+                };
+            })
+        },
+        |result| result.expect("H2 topology"),
     );
+    assert_eq!(server.state.observed(), (false, None));
+    reports.assert_empty();
 }

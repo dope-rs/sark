@@ -3,13 +3,7 @@ use crate::{
     manifold::{
         self, Phase,
         requests::{self, Error},
-        server::{
-            self,
-            deadline,
-            failure, rotation,
-            session::retire,
-            task::ingress::head,
-        },
+        server::{self, deadline, failure, rotation, session::retire, task::ingress::head},
     },
 };
 use dope::core::driver::{
@@ -26,7 +20,7 @@ use dope_quic::{
     wire::stream::Id,
 };
 use o3::{
-    buffer::{resident, segments, storage},
+    buffer::segments,
     mem::{quota, slot},
 };
 use sark_core::{
@@ -64,13 +58,18 @@ mod streams;
 pub use body::Body;
 pub use duplex::Duplex;
 pub use input::Input;
-pub use occupied::Occupied;
 pub(in crate::manifold) use occupied::{Book, Entry};
+pub use occupied::{Buffers, Occupied};
 use occupied::{Payload, Queue, Reserved, Slot};
-pub use receiver::Receiver;
+pub use receiver::{Receiver, Vacant};
 pub use reply::Reply;
 pub use stream::Stream;
-pub use streams::Streams;
+pub use streams::Tasks;
+
+pub struct Data<'d> {
+    pub source: Option<segments::raw::Data<'d, (), Infallible>>,
+    pub boundary: Boundary,
+}
 
 pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID>> {
     type Task;
@@ -107,12 +106,10 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
             Selected<Self::Plan>,
             block::Plan,
         >,
-        root: server::raw::Input<'a, 'd, Self, O::Retention, G, ID>,
-        input: credit::raw::Loan<&'a mut MaybeUninit<Self::Incoming>, G>,
+        root: Vacant<'a, 'd, Self, O::Retention, G, ID>,
         ledger: &mut credit::raw::Ledger<'_, G>,
-        segments: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+        buffers: &Buffers<'d>,
         native: &mut head::Head<'_, 'scope, 'd, Self, O, D, B, ID>,
-        limit: usize,
         boundary: Boundary,
     ) where
         Self: 'a,
@@ -128,11 +125,8 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
         input: Receiver<'a, 'd, Self, O::Retention, G, ID>,
         ledger: &mut credit::raw::Ledger<'_, G>,
         native: &mut head::Head<'_, 'scope, 'd, Self, O, D, B, ID>,
-        source: Option<segments::raw::Data<'d, (), Infallible>>,
-        bytes: usize,
-        boundary: Boundary,
-        request: credit::Limits,
-        total: credit::Limits,
+        data: Data<'d>,
+        buffers: &Buffers<'d>,
     ) where
         Self: 'a,
         G: credit::Origin,
@@ -175,17 +169,9 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
 
     fn drive_tasks<'scope, 'turn, O, L, E, B, A>(
         self: Pin<&mut Self>,
-        conns: router::Set<
-            'scope,
-            'd,
-            A,
-            server::Session<'d, Self, ID, L, E, O::Retention>,
-            ID,
-            B,
-        >,
+        conns: router::Set<'scope, 'd, A, server::Session<'d, Self, ID, L, E, O::Retention>, ID, B>,
         life: &mut O,
-        build: bool,
-        parent: ready::Target<'d>,
+        parent: Option<ready::Target<'d>>,
         work: app::Work<'turn, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> quota::Admission<step::Flow>
@@ -268,7 +254,10 @@ pub(in crate::manifold) fn finish_input<
         return failure::unbound(native.life, native.conn, owner, index);
     };
     let id = live.id();
-    if let Err(error) = native.deadline.transition(id, Transition::InputFinished, native.now) {
+    if let Err(error) = native
+        .deadline
+        .transition(id, Transition::InputFinished, native.now)
+    {
         return native.close(error.code());
     }
     book.body_credit.scope(|mut ledger| {
@@ -294,8 +283,8 @@ pub(in crate::manifold) fn finish_input<
                 if phase == Phase::Reserved {
                     flow.retire(native.life, Outcome::Cancelled);
                 }
-                if let Err(error) = retired {
-                    native.close(error.code());
+                if let Err(code) = retired {
+                    native.close(code);
                 }
             }
             Entry::Active(_)
@@ -349,7 +338,6 @@ pub(in crate::manifold) fn push_input<
     D: deadline::State<'d>,
     B: Retain<'d>,
 {
-    let bytes = data.as_ref().map_or(0, |data| data.len().get());
     let Some(mut live) = book
         .entries
         .resolve(owner, index, boundary == Boundary::End)
@@ -380,14 +368,15 @@ pub(in crate::manifold) fn push_input<
                     },
                     &mut ledger,
                     native,
-                    data,
-                    bytes,
-                    boundary,
-                    book.request,
-                    book.connection,
+                    Data {
+                        source: data,
+                        boundary,
+                    },
+                    &book.buffers,
                 );
             }
             Entry::Duplex(state) => {
+                let bytes = data.as_ref().map_or(0, |data| data.len().get());
                 if let Err(rejected) = state.input.push(data, boundary) {
                     let (input, error) = match rejected {
                         PushError::Finished(input) => (input, Error::Body(InputFinished)),
@@ -412,6 +401,7 @@ pub(in crate::manifold) fn push_input<
                 }
             }
             Entry::Responding(_) | Entry::Response(_) | Entry::Closing(_) => {
+                let bytes = data.as_ref().map_or(0, |data| data.len().get());
                 drop(data);
                 if let Err(error) = native
                     .h3
@@ -431,6 +421,7 @@ pub(in crate::manifold) fn push_input<
                 }
             }
             Entry::Stopped => {
+                let bytes = data.as_ref().map_or(0, |data| data.len().get());
                 drop(data);
                 if let Err(error) = native
                     .h3
@@ -441,7 +432,7 @@ pub(in crate::manifold) fn push_input<
                 }
                 if boundary == Boundary::End {
                     live.remove();
-                    if let Err(error) = retire::removed(
+                    if let Err(code) = retire::removed(
                         native.h3,
                         native.deadline,
                         native.now,
@@ -449,7 +440,7 @@ pub(in crate::manifold) fn push_input<
                         id,
                         false,
                     ) {
-                        native.close(error.code());
+                        native.close(code);
                     }
                 }
             }

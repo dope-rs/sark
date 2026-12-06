@@ -1,9 +1,5 @@
 use crate::{
-    app::{
-        route::Method,
-        serve,
-        spec,
-    },
+    app::{route::Method, serve, spec},
     runtime::paths::Paths,
 };
 
@@ -42,22 +38,9 @@ impl Head {
             "__authority_range",
             "__host_range",
         ]);
-        let [iter, first, field, range] = symbols.locals([
-            "__field_iter",
-            "__first_regular",
-            "__field",
-            "__range",
-        ]);
-        let [
-            raw,
-            headers,
-            length,
-            path_end,
-            captures,
-            error,
-            code,
-            outcome,
-        ] = symbols.locals([
+        let [iter, first, field, range] =
+            symbols.locals(["__field_iter", "__first_regular", "__field", "__range"]);
+        let [raw, headers, length, path_end, captures, error, code] = symbols.locals([
             "__raw",
             "__raw_headers",
             "__content_length",
@@ -65,7 +48,6 @@ impl Head {
             "__captures",
             "__error",
             "__head_status",
-            "__head_outcome",
         ]);
         let [
             method_b,
@@ -134,9 +116,7 @@ impl Head {
                 let #error = #label: { #body };
                 #release
                 let #code = #http::payload::response::status::Code::BAD_REQUEST;
-                let #outcome = { #reject };
-                ::core::mem::drop(#error);
-                return #outcome;
+                return { #reject };
             }
         };
         let target_s = quote! {
@@ -169,9 +149,11 @@ impl Head {
                 };
             }
         });
-        let split = planned.then(|| quote! {
-            let (#head, #select) = #head.split();
-            let #select = #select.into_inner();
+        let split = planned.then(|| {
+            quote! {
+                let (#head, #select) = #head.split();
+                let #select = #select.into_inner();
+            }
         });
         let arms = entries.iter().enumerate().map(|(index, item)| {
             let request = item.entry.schema(paths, spec.state.ty(), &env);

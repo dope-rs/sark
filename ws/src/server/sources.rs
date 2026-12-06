@@ -1,6 +1,6 @@
 use std::mem;
 
-use o3::buffer::write::{Init as _, Sink as _, Staged};
+use o3::buffer::write::{Append, Init as _, Sink as _};
 
 use crate::{
     inbound::{self, ClientPeer},
@@ -19,9 +19,9 @@ pub(super) enum Mask {
 pub(super) trait Frame {
     fn bytes(&self) -> &[u8];
 
-    fn read<'state, H: Sink>(
+    fn read<H: Sink>(
         &mut self,
-        input: &'state mut inbound::Inbound<ClientPeer>,
+        input: &mut inbound::Inbound<ClientPeer>,
         limit: usize,
         frames: &Frames<'_, H>,
         out: &mut Output<'_>,
@@ -123,10 +123,9 @@ impl Frame for Borrowed<'_> {
         // complete frame; the exclusive source borrow prevents replacement.
         let payload = unsafe { source.chunk.get_unchecked(frame.range()) };
         source.scratch.clear();
-        let mut stage =
-            Staged::try_reserve(source.scratch, payload.len() as u32).map_err(Error::Reserve)?;
-        stage.try_init(&crate::mask::Key::new(frame.mask()).initializer(payload))?;
-        stage.commit();
+        Append::new(source.scratch)
+            .try_init(&crate::mask::Key::new(frame.mask()).initializer(payload))
+            .map_err(Error::Reserve)?;
         let result = frames.consume(frame.prepare(source.scratch).map_err(Error::Frame)?, out);
         if matches!(&result, Mask::Commit(_)) {
             // SAFETY: the same source retained above is still unchanged, and

@@ -93,7 +93,7 @@ impl<'s, 'turn, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::
         bound.lane().activate(self.token);
         entry.admission.set(access);
         if access.can_queue() {
-            bound.enqueue(self.token);
+            bound.enqueue();
         }
     }
 }

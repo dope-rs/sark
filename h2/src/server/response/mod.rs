@@ -47,12 +47,6 @@ impl<'d> Head<'d> {
         }
     }
 
-    pub(in crate::server) fn take(head: slot::Occupied<'_, Self>) -> raw::Pending<'d> {
-        let mut vacant = head.into_uninit();
-        // SAFETY: Pending is initialized; the other Head fields have no destructor.
-        unsafe { ptr::addr_of!((*vacant.get_mut().as_mut_ptr()).pending).read() }
-    }
-
     pub(in crate::server) fn observe<C: Copy, M>(
         &self,
         mode: &mut M,

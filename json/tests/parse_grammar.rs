@@ -1,5 +1,5 @@
-use std::{ops::ControlFlow, task::Poll};
 use std::num::NonZero;
+use std::{ops::ControlFlow, task::Poll};
 pub mod common;
 
 use common::{
@@ -9,7 +9,7 @@ use common::{
 use sark_json::{
     Error,
     parsing::{self, Request},
-    segment::{Decoder},
+    segment::Decoder,
 };
 
 #[test]

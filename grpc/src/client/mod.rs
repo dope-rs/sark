@@ -1,9 +1,15 @@
 use crate::protocol::section;
-use o3::buffer::{resident, storage::Shared};
-use sark_h2::{ClientRole, conn::machine};
+use dope::manifold::client::app::request;
+use dope::manifold::network::conn::egress::pair;
+use o3::base::Either;
+use o3::buffer::{pool, resident, segments, storage::Shared};
+use sark_h2::conn::machine;
+use sark_http::field::metadata::block::Response;
+use std::convert::Infallible;
 
-type Connection<'d> =
-    machine::Connection<'d, ClientRole, section::Plan, Shared<resident::State<'d>>>;
+type Output<'d> = Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>;
+type Requests<'a, 't, 'd, ID> = request::Requests<'a, 't, 'd, Output<'d>, ID>;
+type Connection<'d> = machine::Connection<'d, Response, section::Plan, Shared<resident::State<'d>>>;
 
 pub(crate) mod state;
 

@@ -23,7 +23,7 @@ fn scoped_field_budget() {
                 bytes.as_slice(),
             )])
             .expect("decoder");
-        for _ in 0..(bytes.len() + COPIED.len() - 1) / budget.get() {
+        for _ in 0..(bytes.len() + COPIED.len() - 1) / budget {
             assert!(matches!(
                 decoder.poll(budget, ControlFlow::Break(())),
                 Poll::Pending
@@ -41,7 +41,7 @@ fn scoped_field_budget() {
 fn check_replay(frames: Frames<'_>, charged: usize, budget: NonZero<usize>, expected: &[u8]) {
     let mut place = MaybeUninit::uninit();
     let mut frames = Vacant::new(&mut place).insert(frames);
-    for _ in 0..(charged - 1) / budget.get() {
+    for _ in 0..(charged - 1) / budget {
         frames = match Materialize::step(frames, budget) {
             Outcome::Pending(next) => Some(next),
             _ => None,

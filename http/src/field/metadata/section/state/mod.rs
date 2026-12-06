@@ -50,7 +50,14 @@ impl<P: section::Policy> AsRef<P::Selection> for Selected<P> {
 
 impl<B, S, C> RetainedHead<B, S, C> {
     pub fn split(self) -> (RetainedHead<B, (), C>, S) {
-        (RetainedHead { fields: self.fields, pick: (), control: self.control }, self.pick)
+        (
+            RetainedHead {
+                fields: self.fields,
+                pick: (),
+                control: self.control,
+            },
+            self.pick,
+        )
     }
     pub fn fields(&self) -> &B {
         &self.fields
@@ -365,7 +372,9 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
         retained: &pool::Span,
         scratch: &[u8],
     ) {
-        if self.core.check::<A>(known, field, retained.as_slice(), scratch)
+        if self
+            .core
+            .check::<A>(known, field, retained.as_slice(), scratch)
             == rules::Retention::Retain
         {
             let status = P::inspect(
@@ -387,7 +396,9 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
     }
 
     pub(in crate::field::metadata) fn path(
-        &mut self, value: record::Span<'_>, start: usize,
+        &mut self,
+        value: record::Span<'_>,
+        start: usize,
     ) -> rules::Retention {
         if self.core.control.validation() != block::Validation::Valid {
             return rules::Retention::Discard;

@@ -1,16 +1,11 @@
 use std::pin::Pin;
 
-use dope::core::driver::{
-    self,
-    route::Identity,
-    schedule::{app::Work, clock, ready},
-};
+use dope::core::driver::{self, route::Identity, schedule::clock};
 use dope::manifold::{
     app::receive,
     network::{listener::conn::Id, wire},
 };
-use o3::buffer::{resident, storage::Shared};
-use resident::bound;
+use o3::buffer::resident::bound;
 use sark_core::{
     life,
     manifold::{schedule, server::drain},
@@ -18,16 +13,21 @@ use sark_core::{
 use sark_http::field::metadata::section::rules;
 
 use crate::{
-    ServerRole,
-    conn::{event, machine},
+    conn::event,
     server::{
+        Connection,
         app::{Capacity, Diagnostic, Error, Layout},
         runtime::input,
         state::Projection,
-        task::{response::Deadline, timers},
+        task::{self, response::Deadline, timers},
     },
     stream,
 };
+
+pub type Ingress<'a, 's, 'w, 'd, F, E, W> = (
+    &'a mut Connection<'d, F, E>,
+    Option<&'a mut input::raw::Source<'s, 'w, 'd, W>>,
+);
 
 /// Header plan and resource layout known before a carrier is constructed.
 pub trait Spec<'d, ID: Identity + 'd>: Sized {
@@ -58,14 +58,7 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
     fn expire<M, D>(
         self: Pin<&mut Self>,
         state: &mut Self::State,
-        native: &mut machine::Connection<
-            'd,
-            ServerRole,
-            Self::Fields,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            Self::Evidence,
-        >,
+        native: &mut Connection<'d, Self::Fields, Self::Evidence>,
         owner: Id<'d, ID>,
         mode: &mut Projection<'_, 'd, M, D>,
         egress: &mut schedule::Egress,
@@ -79,23 +72,10 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
     unsafe fn drive<'s, 'w, 'work, W, M, P>(
         self: Pin<&mut Self>,
         state: &mut Self::State,
-        native: &mut machine::Connection<
-            'd,
-            ServerRole,
-            Self::Fields,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            Self::Evidence,
-        >,
-        source: Option<&mut input::raw::Source<'s, 'w, 'd, W>>,
+        input: Ingress<'_, 's, 'w, 'd, Self::Fields, Self::Evidence, W>,
         workload: &mut Self::Work,
-        limits: &Self::Config,
-        work: Work<'work, 'd>,
-        owner: Id<'d, ID>,
-        wake: ready::Target<'d>,
+        turn: task::raw::Turn<'_, 'work, 'd, Id<'d, ID>, M, P, Self::Config>,
         driver: &mut driver::Local<'d>,
-        mode: &mut M,
-        report: &mut P,
         egress: schedule::Egress,
     ) -> Result<drain::Progress, Error<Self::Failure>>
     where
@@ -107,14 +87,7 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
     fn has_work(
         self: Pin<&Self>,
         _state: &Self::State,
-        _native: &mut machine::Connection<
-            'd,
-            ServerRole,
-            Self::Fields,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            Self::Evidence,
-        >,
+        _native: &mut Connection<'d, Self::Fields, Self::Evidence>,
         _limits: &Self::Config,
     ) -> bool {
         false
@@ -127,14 +100,7 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
     fn closing<M>(
         self: Pin<&mut Self>,
         state: &mut Self::State,
-        native: &mut machine::Connection<
-            'd,
-            ServerRole,
-            Self::Fields,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            Self::Evidence,
-        >,
+        native: &mut Connection<'d, Self::Fields, Self::Evidence>,
         owner: Id<'d, ID>,
         mode: &mut M,
     ) where
@@ -143,14 +109,7 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
     fn retired<M>(
         self: Pin<&Self>,
         _state: &Self::State,
-        _native: &machine::Connection<
-            'd,
-            ServerRole,
-            Self::Fields,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            Self::Evidence,
-        >,
+        _native: &Connection<'d, Self::Fields, Self::Evidence>,
         owner: Id<'d, ID>,
         mode: &mut M,
     ) where

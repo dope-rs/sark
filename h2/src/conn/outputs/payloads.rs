@@ -1,3 +1,4 @@
+use crate::block::Initial;
 use core::mem::{align_of, size_of};
 use sark_core::life;
 use sark_http::owner::cause;
@@ -227,7 +228,7 @@ impl<'d> Ledger<'d> {
         conn: I,
         mode: &mut M,
     ) where
-        R: crate::Role,
+        R: Initial,
         I: Copy,
         M: life::Mode<I, stream::Key>,
     {
@@ -242,7 +243,7 @@ impl<'d> Ledger<'d> {
         self.resident = 0;
     }
 
-    pub(in crate::conn) fn retire<R: crate::Role, E: event::Evidence>(
+    pub(in crate::conn) fn retire<R: Initial, E: event::Evidence>(
         &mut self,
         id: stream::Id,
         state: &mut state::State<R>,

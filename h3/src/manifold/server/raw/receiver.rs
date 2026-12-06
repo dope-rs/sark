@@ -3,24 +3,16 @@ use crate::{
     manifold::{
         requests,
         server::{
-            self,
-            deadline,
-            failure,
+            self, deadline, failure,
             task::ingress::head::{self, InputWork},
         },
     },
 };
 use dope::core::{
-    driver::{
-        route::KeyTag,
-        schedule::{clock::timer::Timer, ready},
-    },
-    executor::task::storage::{
-        Scope,
-        fixed::{
-            self,
-            schedule::{self, queue},
-        },
+    driver::{route::KeyTag, schedule::clock::timer::Timer},
+    executor::task::storage::fixed::{
+        self,
+        schedule::{self, queue},
     },
 };
 use dope_quic::{
@@ -30,12 +22,11 @@ use dope_quic::{
 };
 use o3::{
     base::num::Epoch,
-    buffer::segments,
     depot::arena::slab::external,
     mem::{Return, slot},
 };
 use sark_core::{
-    body::{admit, credit, flow},
+    body::{credit, flow},
     deadline::timeline::Transition,
     decode,
     life::{self, Event, exchange},
@@ -45,9 +36,9 @@ use sark_core::{
 use sark_http::request::Id;
 use std::{
     convert::Infallible,
+    mem::MaybeUninit,
     num::NonZero,
     ops::ControlFlow,
-    pin::Pin,
     ptr::{self, NonNull},
     task::Poll,
 };
@@ -59,10 +50,49 @@ pub struct Receiver<
     M: release::Mode,
     O: credit::Origin,
     const ID: u8,
+    T = slot::Occupied<'a, <A as server::raw::Application<'d, ID>>::Incoming>,
 > {
     pub(in crate::manifold::server::raw) root: server::raw::Input<'a, 'd, A, M, O, ID>,
-    pub(in crate::manifold::server::raw) body:
-        credit::raw::Loan<slot::Occupied<'a, A::Incoming>, O>,
+    pub(in crate::manifold::server::raw) body: credit::raw::Loan<T, O>,
+}
+
+pub type Vacant<'a, 'd, A, M, O, const ID: u8> = Receiver<
+    'a,
+    'd,
+    A,
+    M,
+    O,
+    ID,
+    &'a mut MaybeUninit<<A as server::raw::Application<'d, ID>>::Incoming>,
+>;
+
+type Parts<'a, 'd, A, M, O, const ID: u8, T> = (
+    server::raw::Input<'a, 'd, A, M, O, ID>,
+    credit::raw::Loan<T, O>,
+);
+
+type Finished<'d, T, R> = decode::raw::Finished<
+    'd,
+    T,
+    <R as Own<'d, (), Infallible>>::Fields,
+    <R as Own<'d, (), Infallible>>::Codec,
+    (),
+    Infallible,
+>;
+
+impl<
+    'a,
+    'd,
+    A: server::raw::Application<'d, ID>,
+    M: release::Mode,
+    O: credit::Origin,
+    const ID: u8,
+    T,
+> Receiver<'a, 'd, A, M, O, ID, T>
+{
+    pub fn into_parts(self) -> Parts<'a, 'd, A, M, O, ID, T> {
+        (self.root, self.body)
+    }
 }
 
 impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::Origin, const ID: u8>
@@ -72,15 +102,6 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         self.body.as_mut_ptr()
     }
 
-    pub fn into_parts(
-        self,
-    ) -> (
-        server::raw::Input<'a, 'd, A, M, O, ID>,
-        credit::raw::Loan<slot::Occupied<'a, A::Incoming>, O>,
-    ) {
-        (self.root, self.body)
-    }
-
     /// # Safety
     /// The selected fields and tags belong to this exact generated task receiver.
     pub unsafe fn push_task<'scope, C: flow::raw::Codec<'d> + 'a, T: Copy, H, L, D, B>(
@@ -88,11 +109,8 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         tag: T,
         ledger: &mut credit::raw::Ledger<'_, O>,
         native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
-        source: Option<segments::raw::Data<'d, (), Infallible>>,
-        bytes: usize,
-        boundary: Boundary,
-        request: credit::Limits,
-        total: credit::Limits,
+        super::Data { source, boundary }: super::Data<'d>,
+        buffers: &server::raw::Buffers<'d>,
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
             + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
@@ -100,6 +118,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         B: Recv,
     {
         use flow::PushError;
+        let bytes = source.as_ref().map_or(0, |data| data.len().get());
         let (bound, mut input) = self.into_parts();
         let pointer = input.as_mut_ptr().cast::<decode::raw::Buffered<
             T,
@@ -120,8 +139,8 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                     &mut event,
                     source,
                     root,
-                    request,
-                    total,
+                    buffers.request,
+                    buffers.connection,
                 )
             }
         };
@@ -236,29 +255,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         const N: usize,
     >(
         self,
-        product: NonNull<
-            decode::raw::Buffered<
-                T,
-                R::Fields,
-                flow::raw::Receiver<'d, R::Codec, (), Infallible, admit::Finished>,
-                Id<'d>,
-            >,
-        >,
+        product: NonNull<Finished<'d, T, R>>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
         budget: NonZero<usize>,
-        parent: ready::Target<'d>,
-        tasks: Pin<
-            &mut Scope<
-                'brand,
-                schedule::Pool<'d, F, KeyTag<ID>, server::Handle<'d, ID>, server::Handle<'d, ID>>,
-            >,
-        >,
-        quota: [&mut u32; N],
-        case: Case,
-        maker: &K,
-        state: &&'env S,
-        timer: &Timer<'d>,
+        tasks: super::Tasks<'_, 'brand, 'd, F, Case, ID, N>,
+        handler: task::Handler<'_, 'env, 'd, K, S>,
     ) -> ControlFlow<(), Option<requests::Id>>
     where
         'd: 'env,
@@ -277,14 +279,8 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         B: Recv,
     {
         use crate::manifold::server::raw::Entry;
-        use dope::core::driver::schedule::ready::task::owner::Owner;
-        use queue::Error::Task;
-        use ready::task::Error::Capacity;
         use server::Handle;
         use task::Error::Admission;
-        const {
-            assert!(N <= 1);
-        }
         let (bound, mut input) = self.into_parts();
         let mut evidence = native.evidence(&bound);
         let part = match flow::raw::Codec::step_closed(
@@ -306,12 +302,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             Poll::Ready(Ok(part)) => part,
         };
         let mut vacant = input.into_uninit();
-        let product = vacant.as_mut_ptr().cast::<decode::raw::Buffered<
-            T,
-            R::Fields,
-            flow::raw::Receiver<'d, R::Codec, (), Infallible, admit::Finished>,
-            Id<'d>,
-        >>();
+        let product = vacant.as_mut_ptr().cast::<Finished<'d, T, R>>();
         let id = unsafe { ptr::addr_of!((*product.as_ptr()).prefix).read() };
         let request = decode::raw::Buffered::request::<R, O, _>(
             unsafe { vacant.reborrow().project(product).into_slot() },
@@ -321,19 +312,15 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         );
         drop(evidence);
         let target = Handle::from_request(native.handle, bound.id());
-        let owner = Owner::from(native.handle);
-        if quota.first().is_some_and(|rest| **rest == 0) {
-            drop(request);
-            let error = Admission(Task(Capacity {
-                requested: NonZero::<usize>::MIN,
-                available: 0,
-            }));
-            bound.vacant(vacant).reject(error, native);
-            return ControlFlow::Break(());
-        }
         let token = {
-            let mut scope = tasks.scope();
-            let permit = match scope.try_admit(owner, parent.into()) {
+            let super::Tasks {
+                scope,
+                quota,
+                parent,
+                tag,
+            } = tasks;
+            let permit = match super::Tasks::<_, Case, ID, N>::admit(scope, &quota, parent, target)
+            {
                 Ok(permit) => permit,
                 Err(error) => {
                     drop(request);
@@ -341,7 +328,13 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                     return ControlFlow::Break(());
                 }
             };
-            let (token, queued) = permit.start(case, *maker, (request, *state, *timer), id, target);
+            let (token, queued) = permit.start(
+                tag,
+                *handler.make,
+                (request, *handler.state, *handler.timer),
+                id,
+                target,
+            );
             Return::return_item(queued, ());
             for rest in quota {
                 *rest -= 1;
@@ -359,7 +352,9 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                 .life
                 .observe(Event::TaskAdmitted(Id::new(native.handle, id.stream_id())));
             if let Err(error) =
-                native.deadline.transition(id, Transition::HandlerStarted, native.now)
+                native
+                    .deadline
+                    .transition(id, Transition::HandlerStarted, native.now)
             {
                 native.close(error.code());
             }

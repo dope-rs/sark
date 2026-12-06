@@ -10,7 +10,7 @@ use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::Observed};
 use dope::core::io::socket;
 use dope::core::io::socket::option::Switch;
 use dope::core::topology::lending;
@@ -28,7 +28,6 @@ use dope_tls::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{config::Config, event::Event, machine::Connection},
     frame::{Ack, layout::Data, numbers::ErrorCode, payload::Ping},
     server::{
@@ -37,6 +36,7 @@ use sark_h2::{
         service,
     },
 };
+use sark_http::field::metadata::block::Response;
 
 #[test]
 fn retains_across_records() {
@@ -103,21 +103,20 @@ fn retains_across_records() {
                                     .map_err(BranchError::First)
                                     .map_err(lending::Error::Build)?;
                                 let (install, protocol) = plan.into_install(wire);
-                                let app =
-                                    app::App::try_sync(
-                                        service::Route::<_, bound::Unbounded>::new(handler),
-                                        protocol,
-                                        fault,
-                                    )
-                                    .map_err(manifold::BuildError::Factory)
-                                    .map_err(BranchError::Second)
-                                    .map_err(lending::Error::Build)?;
+                                let app = app::App::try_sync(
+                                    service::Route::<_, bound::Unbounded>::new(handler),
+                                    protocol,
+                                    fault,
+                                )
+                                .map_err(manifold::BuildError::Factory)
+                                .map_err(BranchError::Second)
+                                .map_err(lending::Error::Build)?;
                                 let hash = HashState::new(
-                                    &session.driver(),
+                                    session.driver(),
                                     listener::Domain::for_listener(0),
                                 );
                                 let prepared = install
-                                    .prepare(hash, &mut session.driver())
+                                    .prepare(hash, session.driver())
                                     .map_err(manifold::BuildError::Create)
                                     .map_err(BranchError::Second)
                                     .map_err(lending::Error::Build)?;
@@ -125,16 +124,17 @@ fn retains_across_records() {
                                 let result = {
                                     let (watch, wait) = watch.split();
                                     let native = prepared
-                                        .build(app, watch, &mut session.driver())
+                                        .build(app, watch, session.driver())
                                         .map_err(manifold::BuildError::Create)
                                         .map_err(BranchError::Second)
                                         .map_err(lending::Error::Build)?;
-                                    Session::run(session, native, |app| app.drive_until(wait))
+                                    Observed::run(session, native, |app| app.drive_until(wait))
                                 };
                                 watch.finish(result).map_err(lending::Error::Run)
                             },
                             |native| match native.expect("H2 TLS retirement") {
-                                Ok(result) => {
+                                Ok((result, shutdown)) => {
+                                    assert!(shutdown.is_none(), "{shutdown:?}");
                                     result.as_ref().expect("H2 TLS execution");
                                 }
                                 Err(lending::Error::Build(cause)) => {
@@ -145,13 +145,7 @@ fn retains_across_records() {
                                 }
                             },
                         );
-                        assert!(
-                            reports
-                                .events()
-                                .expect("H2 TLS reclaim ownership")
-                                .is_empty(),
-                            "unexpected H2 TLS retirement: {reports:?}"
-                        );
+                        reports.assert_empty();
                         assert_eq!(reported.get()?, usize::from(reject), "H2 TLS diagnostic");
                         Ok::<_, tls::Unexpected>(done.get())
                     }
@@ -170,7 +164,7 @@ fn retains_across_records() {
                     let mut config = Config::default();
                     config.local_settings.max_header_list_size = reject.then_some(1);
                     let mut client =
-                        Connection::<ClientRole>::with_config(config).expect("H2 client");
+                        Connection::<Response>::with_config(config).expect("H2 client");
                     let stream = client
                         .try_request(b"/retained", b"33280", Boundary::More)
                         .expect("H2 request stream");
@@ -200,7 +194,10 @@ fn retains_across_records() {
                             .ingress()
                             .ingest(&input[..read])
                             .expect("H2 control response");
-                        while let Some(event) = protocol::Session::new(&mut client).try_event().expect("decode input") {
+                        while let Some(event) = protocol::Session::new(&mut client)
+                            .try_event()
+                            .expect("decode input")
+                        {
                             match event {
                                 Event::Ping {
                                     ack: Ack::Complete,
@@ -245,7 +242,10 @@ fn retains_across_records() {
                             .ingress()
                             .ingest(&input[..read])
                             .expect("H2 response");
-                        while let Some(event) = protocol::Session::new(&mut client).try_event().expect("decode input") {
+                        while let Some(event) = protocol::Session::new(&mut client)
+                            .try_event()
+                            .expect("decode input")
+                        {
                             match event {
                                 Event::Head {
                                     stream_id: id,

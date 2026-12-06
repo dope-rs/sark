@@ -68,12 +68,12 @@ fn preserves_pressure_input() {
                 .is_ready()
         );
         assert_eq!(rest.len(), before);
-        let ready = server.next().expect("one head");
+        let ready = server.next_event().expect("one head");
         assert!(matches!(ready.get(), Event::Head { .. }));
         ready.discard();
         assert_eq!(rest.is_empty(), index == 2);
     }
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
 }
 
 #[test]

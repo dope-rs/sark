@@ -10,7 +10,7 @@ use sark_http::{
     field::metadata::{
         block, packed,
         section::{
-            rules,
+            self, rules,
             state::{RetainedHead, Selected},
         },
     },
@@ -91,6 +91,9 @@ pub enum Event<
         id: u64,
     },
 }
+
+pub(crate) type Queued<'d, P, H> =
+    Event<'d, Selected<P>, <P as section::Policy>::Block, Token, Id, H>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {

@@ -8,7 +8,7 @@ use common::session::Connect;
 use dope::core::driver::route::{FrameworkTag, Tag, kind};
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::Observed};
 use dope::core::topology::lending;
 use dope::manifold;
 use dope::manifold::{
@@ -19,10 +19,10 @@ use dope::runtime::random::HashState;
 use dope_test::{harness::server::Pair, reclaim::Reports};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{event::Event, machine::Connection},
     server::{runtime::app::App, service},
 };
+use sark_http::field::metadata::block::Response;
 
 use crate::common::body::{
     self, LIMITS, Peer,
@@ -46,7 +46,7 @@ fn yields_and_retains_owner() {
                 .set_write_timeout(Some(Duration::from_secs(3)))
                 .expect("probe write deadline");
             let mut peer =
-                Connection::<ClientRole>::try_new().expect("default H2 client plan is valid");
+                Connection::<Response>::try_new().expect("default H2 client plan is valid");
             let id = peer
                 .try_request(b"/ingress-probe", b"5", Boundary::More)
                 .expect("start ingress probe request");
@@ -87,18 +87,18 @@ fn yields_and_retains_owner() {
                     )
                     .map_err(manifold::BuildError::Factory)
                     .map_err(lending::Error::Build)?;
-                    let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
+                    let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                     let prepared = install
-                        .prepare(hash, &mut session.driver())
+                        .prepare(hash, session.driver())
                         .map_err(manifold::BuildError::Create)
                         .map_err(lending::Error::Build)?;
                     let watch = listener::Watch::new();
                     let result = {
                         let native = prepared
-                            .build(app, &watch, &mut session.driver())
+                            .build(app, &watch, session.driver())
                             .map_err(manifold::BuildError::Create)
                             .map_err(lending::Error::Build)?;
-                        Session::run(session, native, |app| {
+                        Observed::run(session, native, |app| {
                             app.run(Duration::from_secs(3)).inspect(|_| {
                                 let at = trace.seen.get().expect("probe dispatched");
                                 assert!(at < BURST,
@@ -110,7 +110,8 @@ fn yields_and_retains_owner() {
                     watch.finish(result).map_err(lending::Error::Run)
                 },
                 |native| match native.expect("H2 native retirement") {
-                    Ok(result) => {
+                    Ok((result, shutdown)) => {
+                        assert!(shutdown.is_none(), "{shutdown:?}");
                         result.as_ref().expect("H2 execution");
                     }
                     Err(lending::Error::Build(cause)) => panic!("H2 construction: {cause:?}"),
@@ -122,10 +123,7 @@ fn yields_and_retains_owner() {
                 peer.try_read(&mut socket, id).expect("H2 response body"),
                 b"probe"
             );
-            assert!(
-                reports.events().expect("H2 retirement").is_empty(),
-                "retirement: {reports:?}"
-            );
+            reports.assert_empty();
             assert_eq!(
                 trace.mismatch.get(),
                 None,
@@ -138,7 +136,7 @@ fn yields_and_retains_owner() {
                 .try_connect(Duration::from_secs(5))
                 .expect("H2 peer connection");
             let mut bulk =
-                Connection::<ClientRole>::try_new().expect("default H2 client plan is valid");
+                Connection::<Response>::try_new().expect("default H2 client plan is valid");
             let mut streams = Vec::with_capacity(BURST);
             for _ in 0..BURST {
                 let stream = bulk
