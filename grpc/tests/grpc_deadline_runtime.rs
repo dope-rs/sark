@@ -3,9 +3,9 @@ pub mod common;
 use std::ops::ControlFlow;
 
 use common::{
-    codec::Bytes,
+    codec::Frames as _,
     grpc::{
-        call::egress::{capacity::try_window, reply::Reply},
+        call::egress::reply::Reply,
         session::{SumReply, SumRequest},
         settings::Settings,
         wire::{Peer, deadline::Response},
@@ -44,34 +44,32 @@ fn expiry() {
                 let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
                 if partial {
                     peer.try_flush().expect("client settings");
-                    try_window(&mut peer.socket, 1).expect("one byte window");
+                    peer.try_window(1).expect("one byte window");
                 }
                 let fields = Peer::try_deadline(b"/benchmark.BenchmarkService/GetSum", timeout)
                     .expect("fields");
                 let stream = peer
                     .client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request(fields.as_slice(), Boundary::More)
                     .expect("request");
                 if partial {
                     let mut body = Vec::new();
-                    Bytes::try_frame(
+                    body.try_frame(
                         Compression::Plain,
                         &SumRequest { a: 1, b: 0 }.encode_to_vec(),
-                        &mut body,
                     )
                     .expect("frame");
                     let sent = peer
                         .client
-                        .streams()
+                        .egress()
                         .try_send(stream, &body, Boundary::End)
                         .expect("complete input");
                     assert_eq!(sent, ControlFlow::Continue(body.len()));
                 } else {
                     let sent = peer
                         .client
-                        .streams()
+                        .egress()
                         .try_send(stream, &[0; 3], Boundary::More)
                         .expect("partial prefix");
                     assert_eq!(sent, ControlFlow::Continue(3));
@@ -81,14 +79,14 @@ fn expiry() {
                     assert_eq!(reply.body.len(), 1);
                     assert_eq!(reply.code, None);
                     assert_eq!(reply.reset, Some(ErrorCode::InternalError));
-                    try_window(&mut peer.socket, 64).expect("restore window");
+                    peer.try_window(64).expect("restore window");
                 } else {
                     assert!(reply.body.is_empty());
                     assert_eq!(reply.code, Some(Code::DeadlineExceeded));
                     assert_eq!(reply.reset, None);
                     let end = peer
                         .client
-                        .streams()
+                        .egress()
                         .try_send(stream, &[], Boundary::End)
                         .expect("finish expired upload");
                     assert_eq!(end, ControlFlow::Continue(0));

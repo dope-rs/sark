@@ -6,20 +6,16 @@ use dope::manifold::network::wire;
 use dope::manifold::network::wire::terminal;
 
 use crate::{
-    channel::Port,
+    channel::{Port, Protocol, dynamic},
     config::report,
-    dynamic::channel,
-    exchange::{
-        net::{self, PoolTag, pools::Connection},
-        protocol::Protocol,
-        reuse,
-    },
+    conn::connect,
+    exchange::net::PoolTag,
     session::Kind,
 };
 
 pub(crate) enum Connect<'d, ID: Identity> {
-    Open(net::Open),
-    Mailbox(mailbox::Error<'d, ID>, channel::Outcome<'d, ID>),
+    Open(connect::Open),
+    Mailbox(mailbox::Error<'d, ID>, dynamic::Outcome<'d, ID>),
 }
 
 pub(crate) trait Route<'s, 'd, ID: Identity>:
@@ -42,7 +38,7 @@ pub(crate) trait Route<'s, 'd, ID: Identity>:
     fn reject(
         &self,
         attempt: &attempt::Completion<'_, 'd, ID, Self::Receipt>,
-        error: net::Open,
+        error: connect::Open,
     ) -> app::Admission;
 
     fn try_connect(
@@ -72,7 +68,7 @@ where
     fn reject(
         &self,
         _: &attempt::Completion<'_, 'd, ID, Self::Receipt>,
-        error: net::Open,
+        error: connect::Open,
     ) -> app::Admission {
         app::Admission::Rejected(error.close())
     }
@@ -87,53 +83,5 @@ where
             .transport
             .note_connect(driver, conn)
             .map_err(Connect::Open)
-    }
-}
-
-impl<'s, 'd: 's, ID: Identity + 's> Route<'s, 'd, ID> for channel::Port<'d, ID> {
-    type Receipt = &'s channel::Pending<'d, ID>;
-
-    fn can_wake(&self) -> bool {
-        let source = &self.pending;
-        (source.has_room() || source.is_exhausted()) && self.protocol.transport.waiters.has_active()
-    }
-
-    fn protocol(&self) -> &Protocol<'d, ID, Self::Tag> {
-        &self.protocol
-    }
-
-    fn reject(
-        &self,
-        attempt: &attempt::Completion<'_, 'd, ID, Self::Receipt>,
-        error: net::Open,
-    ) -> app::Admission {
-        self.fail(attempt, channel::Failure::Activation(error));
-        app::Admission::Rejected(error.close())
-    }
-
-    fn try_connect(
-        &self,
-        attempt: attempt::Completion<'_, 'd, ID, Self::Receipt>,
-        conn: conn::Id<'d, ID>,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<(), Connect<'d, ID>> {
-        let net = &self.protocol.transport;
-        let reserve = match Connection::reserve(&net.pool, conn, driver.region_token()) {
-            Ok(reserve) => reserve,
-            Err(error) => {
-                self.fail(&attempt, channel::Failure::Activation(error));
-                return Err(Connect::Open(error));
-            }
-        };
-        let (origin, waiter) = attempt
-            .try_settle(channel::Outcome::Connected(conn))
-            .map_err(|(cause, outcome)| Connect::Mailbox(cause, outcome))?;
-        reserve.connect(origin, reuse::Admission::Reserved);
-        net.waiters.wake(origin);
-        net.waiters.wake_io();
-        if let Some(waiter) = waiter {
-            waiter.wake();
-        }
-        Ok(())
     }
 }

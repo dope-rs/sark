@@ -8,7 +8,7 @@ use common::client::{
     config::FLAVORS,
     routes::*,
     runtime::{
-        cases::{Flavor, request::Request},
+        cases::{Flavor, Request},
         peer,
     },
 };
@@ -25,8 +25,8 @@ const MISSING: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
 
 #[test]
-fn follows_origin_redirects() {
-    let cases: &[(&[peer::Route<'_>], &[u8])] = &[
+fn follows_origin_redirects() -> Result<(), peer::Run> {
+    let cases: &[(&[(&str, &[u8])], &[u8])] = &[
         (&[
             ("/start", b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
             ("/final", b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\narrived"),
@@ -47,49 +47,59 @@ fn follows_origin_redirects() {
     ];
     for &(routes, expected) in cases {
         let path = routes[0].0;
-        peer::with_get(routes, MISSING, |addr| {
+        peer::Reply::Get(routes, MISSING).run(|addr| {
             for flavor in FLAVORS {
-                flavor.get(addr, path).run(|result| {
-                    let response = result.expect("redirect response");
-                    assert_eq!(response.status(), status::Code::OK, "{path}");
-                    assert!(response.chunks().flatten().eq(expected), "{path}");
-                });
+                flavor
+                    .get(addr, path)
+                    .run(|result| {
+                        let response = result.expect("redirect response");
+                        assert_eq!(response.status(), status::Code::OK, "{path}");
+                        assert!(response.chunks().flatten().eq(expected), "{path}");
+                    })
+                    .expect("drive request fixture");
             }
-        });
+        })?;
     }
+    Ok(())
 }
 
 #[test]
-fn redirect_loop_rejected() {
+fn redirect_loop_rejected() -> Result<(), peer::Run> {
     let to_a = b"HTTP/1.1 302 Found\r\nLocation: /a\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
-    peer::with_get(&[("/a", TO_B), ("/b", to_a)], MISSING, |addr| {
+    peer::Reply::Get(&[("/a", TO_B), ("/b", to_a)], MISSING).run(|addr| {
         for flavor in FLAVORS {
-            flavor.get(addr, "/a").run(|outcome| {
-                let failure = outcome.err().expect("redirect loop must be rejected");
+            flavor
+                .get(addr, "/a")
+                .run(|outcome| {
+                    let failure = outcome.err().expect("redirect loop must be rejected");
+                    assert!(failure.safety() == Safety::PossiblyCommitted);
+                    assert!(matches!(
+                        failure.cause(),
+                        Error::Redirect(redirect::Error::Loop)
+                    ));
+                })
+                .expect("drive request fixture");
+        }
+    })
+}
+
+#[test]
+fn rejects_cross_origin() -> Result<(), peer::Run> {
+    peer::Reply::Get(&[("/start", CROSS_ORIGIN)], MISSING).run(|addr| {
+        Flavor::Fixed
+            .get(addr, "/start")
+            .run(|outcome| {
+                let failure = outcome
+                    .err()
+                    .expect("cross-origin redirect must be rejected");
                 assert!(failure.safety() == Safety::PossiblyCommitted);
                 assert!(matches!(
                     failure.cause(),
-                    Error::Redirect(redirect::Error::Loop)
+                    Error::Request(RequestError::CrossOrigin)
                 ));
-            });
-        }
-    });
-}
-
-#[test]
-fn rejects_cross_origin() {
-    peer::with_get(&[("/start", CROSS_ORIGIN)], MISSING, |addr| {
-        Flavor::Fixed.get(addr, "/start").run(|outcome| {
-            let failure = outcome
-                .err()
-                .expect("cross-origin redirect must be rejected");
-            assert!(failure.safety() == Safety::PossiblyCommitted);
-            assert!(matches!(
-                failure.cause(),
-                Error::Request(RequestError::CrossOrigin)
-            ));
-        });
-    });
+            })
+            .expect("drive request fixture");
+    })
 }
 
 #[test]
@@ -100,12 +110,15 @@ fn accepts_terminal_304() {
         let addr = acceptor.local_addr().expect("listener address");
         let (served, ()) = thread::Join::scope(
             move || {
-                flavor.get(addr, "/start").run(|result| {
-                    assert_eq!(
-                        result.expect("terminal response").status(),
-                        status::Code::NOT_MODIFIED
-                    );
-                });
+                flavor
+                    .get(addr, "/start")
+                    .run(|result| {
+                        assert_eq!(
+                            result.expect("terminal response").status(),
+                            status::Code::NOT_MODIFIED
+                        );
+                    })
+                    .expect("drive request fixture");
             },
             process::STACK,
             |join| {
@@ -118,14 +131,14 @@ fn accepts_terminal_304() {
                     let request = conn.try_request()?.expect("terminal request");
                     assert_eq!(request.target(), "/start");
                     conn.write_all(TERMINAL)?;
-                    peer::closed(&mut conn)
+                    conn.closed()
                 })();
                 (result, join.finish())
             },
         )
         .expect("client worker");
         served.expect("terminal connection closes");
-        peer::empty(&mut acceptor).expect("304 must not trigger another request");
+        peer::Conn::empty(&mut acceptor).expect("304 must not trigger another request");
     }
 }
 
@@ -163,7 +176,7 @@ fn preserves_method_policy() {
                     b"payload",
                 )
                 .run(|result| assert_eq!(result.expect("redirect response").status(), status::Code::OK),
-);
+).expect("drive request fixture");
             }, process::STACK, |join| {
                 let result = (|| {
                 let redirect = format!("HTTP/1.1 {status} Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
@@ -197,7 +210,7 @@ fn preserves_method_policy() {
                         conn.write_all(reply)?;
                         count += 1;
                         if count == if retain { 2 } else { 3 } {
-                            return peer::closed(&mut conn);
+                            return conn.closed();
                         }
                     }
                 }
@@ -206,7 +219,7 @@ fn preserves_method_policy() {
             })
             .expect("client worker");
             served.expect("redirect policy must finish");
-            peer::empty(&mut acceptor).expect("no extra redirect requests");
+            peer::Conn::empty(&mut acceptor).expect("no extra redirect requests");
         }
     }
 }

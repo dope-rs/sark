@@ -7,12 +7,6 @@ use crate::{
     runtime::paths::Paths,
 };
 
-pub(in crate::request) struct Names<'tokens> {
-    pub(in crate::request) request: &'tokens syn::Ident,
-    pub(in crate::request) params: &'tokens proc_macro2::TokenStream,
-    pub(in crate::request) headers: &'tokens proc_macro2::TokenStream,
-}
-
 pub(in crate::request) struct Output {
     pub(in crate::request) own: proc_macro2::TokenStream,
     pub(in crate::request) reject: proc_macro2::TokenStream,
@@ -20,7 +14,9 @@ pub(in crate::request) struct Output {
 }
 
 pub(in crate::request) struct Task<'a> {
-    pub(in crate::request) names: Names<'a>,
+    pub(in crate::request) request: &'a syn::Ident,
+    pub(in crate::request) captures: &'a proc_macro2::TokenStream,
+    pub(in crate::request) headers: &'a proc_macro2::TokenStream,
     pub(in crate::request) authority: Option<&'a syn::Type>,
     pub(in crate::request) params: &'a params::Expansion,
     pub(in crate::request) body: &'a Plan,
@@ -39,9 +35,9 @@ impl Task<'_> {
         let ns_http = &paths.http;
         let ns_json = &paths.json;
         let source = &self.body.source;
-        let request = self.names.request;
-        let param_ty = self.names.params;
-        let heads_ty = self.names.headers;
+        let request = self.request;
+        let param_ty = self.captures;
+        let heads_ty = self.headers;
         let error_ty = &self.params.error;
         let on_error = &self.params.reject;
         let head = self.head;
@@ -59,8 +55,10 @@ impl Task<'_> {
         ]
         .map(local);
         let [owner, part, account] = ["__sark_body", "__sark_part", "__SarkAccount"].map(local);
-        let auth_ty = self.authority.map(|ty| quote::quote!(#ty,));
-        let auth_val = self.authority.map(|_| quote::quote!(#auth,));
+        let (auth_ty, auth_val) = self
+            .authority
+            .map(|ty| (quote::quote!(#ty,), quote::quote!(#auth,)))
+            .unzip();
         let (codec, reject) = match source {
             Source::Discarded => (quote::quote!(()), quote::quote!(match #error {})),
             Source::Raw {

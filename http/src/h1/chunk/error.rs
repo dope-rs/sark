@@ -1,6 +1,6 @@
 use core::mem;
 
-use crate::h1::chunk::{axis::Axis, ban, syntax::Syntax};
+use crate::h1::chunk::{Axis, ban, syntax::Syntax};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {

@@ -19,42 +19,41 @@ members = [
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.40.0"
-description = "the L7 layer for dope"
+version = "0.41.0"
 repository = "https://github.com/dope-rs/sark"
 readme = "README.md"
 license = "MIT"
 authors = ["inq <gofiri@gmail.com>"]
 
 [workspace.dependencies]
-dope-manifold = { path = "../dope/layer1/manifold", version = "0.76.0" }
-clap = { version = "4.6.6", default-features = false, features = ["std", "help", "usage", "error-context", "env"] }
-cartel-pg = { path = "../cartel/pg", version = "0.46.0" }
-cartel-redis = { path = "../cartel/redis", version = "0.46.0" }
-dope = { path = "../dope/layer1/dope", version = "0.76.0" }
-dope-core = { path = "../dope/layer0/core", version = "0.76.0" }
-dope-fiber = { path = "../dope/layer2/fiber", version = "0.76.0" }
-dope-gen = { path = "../dope/layer1/gen", version = "0.76.0" }
-dope-net = { path = "../dope/layer1/net", version = "0.76.0" }
-dope-runtime = { path = "../dope/layer1/runtime", version = "0.76.0" }
-dope-tls = { path = "../dope/layer2/tls", version = "0.76.0" }
-dope-quic = { path = "../dope/layer2/quic", version = "0.77.0" }
-o3 = { path = "../o3", version = "0.62.0" }
-dope-test = { path = "../dope/layer2/test", version = "0.76.0" }
+dope-manifold = { path = "../dope/layer1/manifold", version = "0.77.0" }
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+cartel-pg = { path = "../cartel/pg", version = "0.47.0" }
+cartel-redis = { path = "../cartel/redis", version = "0.47.0" }
+dope = { path = "../dope/layer1/dope", version = "0.77.0" }
+dope-core = { path = "../dope/layer0/core", version = "0.77.0" }
+dope-fiber = { path = "../dope/layer2/fiber", version = "0.77.0" }
+dope-gen = { path = "../dope/layer1/gen", version = "0.77.0" }
+dope-net = { path = "../dope/layer1/net", version = "0.77.0" }
+dope-runtime = { path = "../dope/layer1/runtime", version = "0.77.0" }
+dope-tls = { path = "../dope/layer2/tls", version = "0.77.0" }
+dope-quic = { path = "../dope/layer2/quic", version = "0.78.0" }
+o3 = { path = "../o3", version = "0.63.0" }
+dope-test = { path = "../dope/layer2/test", version = "0.77.0" }
 pin-project = "1"
 prost = { version = "=0.14.4", default-features = false, features = ["std"] }
 prost-build = "=0.14.4"
-sark-core = { path = "core", version = "0.40.0" }
-sark-gen = { path = "gen", version = "0.40.0" }
-sark-h1 = { path = "h1", version = "0.40.0" }
-sark-ws = { path = "ws", version = "0.40.0" }
-sark-h2 = { path = "h2", version = "0.40.0" }
-sark-h3 = { path = "h3", version = "0.40.0" }
-sark-http = { path = "http", version = "0.40.0" }
-sark-grpc = { path = "grpc", version = "0.40.0" }
-sark-json = { path = "json", version = "0.40.0" }
-sark = { path = "sark", version = "0.40.0" }
-sark-client = { path = "client", version = "0.40.0" }
+sark-core = { path = "core", version = "0.41.0" }
+sark-gen = { path = "gen", version = "0.41.0" }
+sark-h1 = { path = "h1", version = "0.41.0" }
+sark-ws = { path = "ws", version = "0.41.0" }
+sark-h2 = { path = "h2", version = "0.41.0" }
+sark-h3 = { path = "h3", version = "0.41.0" }
+sark-http = { path = "http", version = "0.41.0" }
+sark-grpc = { path = "grpc", version = "0.41.0" }
+sark-json = { path = "json", version = "0.41.0" }
+sark = { path = "sark", version = "0.41.0" }
+sark-client = { path = "client", version = "0.41.0" }
 
 [profile.release]
 lto = "fat"

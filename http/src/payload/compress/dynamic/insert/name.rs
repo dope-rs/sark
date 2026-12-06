@@ -2,11 +2,7 @@ use core::ops;
 
 use insert::{Draft, Value, state::Length, write};
 use o3::mem;
-use table::{
-    ring::{Buf, Cursor},
-    slot::Slot,
-    state,
-};
+use table::state;
 
 use crate::{
     field::metadata::block,
@@ -51,17 +47,11 @@ impl<'a> Name<'a> {
     }
 
     pub(super) fn copy_name(&mut self, index: usize) -> Result<(), insert::Error> {
-        let len = self.0.table.entry_count();
-        let slot = match self.0.table.view().slot(index) {
-            Some(slot) => slot,
-            None => return Err(insert::Error::Index { index, len }),
-        };
-        // The live slot's name fits its entry and the table's current limit.
-        let length = Length::from_size(state::Size::from_data(slot.name_len() as u32));
-        let state = self.0.table.storage.state_mut();
-        state.insert.tail = state.entries.tail();
-        self.apply(slot.start(), length);
-        self.0.table.storage.state_mut().insert.finish_copy(slot);
+        let (slot, size, tail) = self.0.table.storage.copy::<true>(index)?;
+        let insert = &mut self.0.table.storage.state_mut().insert;
+        insert.tail = tail;
+        insert.len = Length::from_size(size);
+        insert.finish_copy(slot);
         Ok(())
     }
 
@@ -73,7 +63,6 @@ impl<'a> Name<'a> {
                 limit: NAME_LEN_MASK as usize,
             });
         }
-        // NAME_LEN_MASK leaves room for the entry overhead on supported targets.
         let required = bytes.len() + ENTRY_OVERHEAD;
         let limit = self.0.table.max_size();
         if required > limit {
@@ -82,32 +71,12 @@ impl<'a> Name<'a> {
         let start = self.0.table.storage.state().entries.tail();
         let parts = self.0.table.storage.parts_mut();
         let (first, second) = bytes.parts();
-        let mut arena = Buf::new(parts.arena);
+        let mut arena = table::raw::Buf::new(parts.arena);
         let tail = arena.write(start, first);
         parts.state.insert.tail = arena.write(tail, second);
         parts.state.insert.len = Length::from_size(state::Size::from_data(bytes.len() as u32));
         parts.state.insert.admit(name.proof());
         Ok(())
-    }
-
-    pub(in crate::payload::compress::dynamic) fn duplicate(
-        mut self,
-        slot: Slot,
-        size: state::Size,
-    ) {
-        self.apply(slot.start(), Length::from_size(size));
-        let current = self.0.table.storage.state();
-        let copied = Slot::pack(current.entries.tail(), slot.name_len(), slot.validation());
-        let tail = current.insert.tail;
-        self.0.table.edit().publish(copied, size, tail);
-    }
-
-    fn apply(&mut self, source: Cursor, length: Length) {
-        let parts = self.0.table.storage.parts_mut();
-        let target = parts.state.insert.tail;
-        let tail = Buf::new(parts.arena).copy(source, target, length.get() as usize);
-        parts.state.insert.tail = tail;
-        parts.state.insert.len = length;
     }
 }
 

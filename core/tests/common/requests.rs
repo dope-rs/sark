@@ -2,12 +2,12 @@ use std::{convert::Infallible, ops::Range};
 
 use sark_core::{
     body::admit::{self, Length, Retention},
-    request::{self, BindError, Head, frame::proof},
+    request::{self, BindError, frame::proof},
     route,
     route::field::query,
 };
 use sark_http::{
-    field::metadata::map::record,
+    field::{head::Qualities, metadata::map::record},
     method::Method,
     request::{Discard, Error, Fields, Form, Layout, Prefix, Source, Target, span},
 };
@@ -54,7 +54,13 @@ impl Fields for Schema {
         None
     }
 
-    fn set(_: &mut (), slot: Self::Header, _: &[u8], _: span::Span) -> Result<(), Infallible> {
+    fn set(
+        _: &mut (),
+        slot: Self::Header,
+        _: &[u8],
+        _: span::Span,
+        _: Option<Qualities>,
+    ) -> Result<(), Infallible> {
         match slot {}
     }
 }
@@ -85,10 +91,13 @@ impl Schema {
         Ok(Layout::new(target, None, Some(span)))
     }
 
-    pub fn try_parse(bytes: &[u8]) -> Result<request::raw::Parsed<Head<&[u8]>, Self>, Build> {
+    pub fn try_parse(
+        bytes: &[u8],
+    ) -> Result<request::raw::Parsed<request::raw::Head<&[u8]>, Self>, Build> {
         let span = span::Span::checked(0, bytes.len()).map_err(Build::Span)?;
         let target = Target::from_span(Form::Path, span).map_err(Build::Target)?;
-        let head = Head::bind(bytes, Layout::new(target, None, Some(span))).map_err(Build::Head)?;
+        let head = request::raw::Head::bind(bytes, Layout::new(target, None, Some(span)))
+            .map_err(Build::Head)?;
         // SAFETY: this schema has no raw fields to associate with another head.
         Ok(unsafe { request::raw::Parsed::new(head, (), ()) })
     }

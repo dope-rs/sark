@@ -71,7 +71,7 @@ pub struct Plan<
     pub config: Setup,
 }
 
-impl<const ID: u8> Plan<'static, ID> {
+impl<const ID: u8> Plan<'_, ID> {
     pub fn try_new(
         bind: SocketAddr,
         tls: ServerConfig,

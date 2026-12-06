@@ -7,7 +7,7 @@ use o3::{
     buffer::{pool, write::consume},
 };
 use sark_http::{
-    field::metadata::{block::buffer, integer, lower, lower::plain, packed, section::storage},
+    field::metadata::{integer, lower, lower::plain, packed, section::storage},
     payload::compress::dynamic,
 };
 
@@ -149,8 +149,7 @@ pub struct Decoder {
     pub(crate) max_field_section_size: usize,
     pub(crate) encoder_stream: ingress::State,
     pub(crate) field_pool: pool::Growing,
-    pub(crate) name_scratch: buffer::Names,
-    pub(crate) value_scratch: buffer::Values,
+    pub(crate) literals: fields::Scratch,
     pub(crate) head_scratch: storage::Scratch,
 }
 
@@ -205,8 +204,7 @@ impl Decoder {
             max_field_section_size: limit,
             encoder_stream: ingress::State::new(table),
             field_pool: blocks,
-            name_scratch: buffer::Names::new(),
-            value_scratch: buffer::Values::new(),
+            literals: fields::Scratch::default(),
             head_scratch: storage::Scratch::default(),
         }
     }

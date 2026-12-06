@@ -3,7 +3,6 @@ use dope::net::link::egress;
 use dope_test::reclaim;
 use std::{mem, time};
 
-use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use dope::core::driver::{route::KeyTag, settings};
 use dope::manifold::service::health;
 use dope::manifold::timing::Balanced;
@@ -69,13 +68,7 @@ fn ws_storage_layout() {
             |native| native.expect("WebSocket storage lifecycle"),
         );
     };
-    let retired = retired.0;
-    assert!(
-        retired
-            .iter()
-            .all(|event| matches!(event, Reclaimed::Shutdown)),
-        "unexpected reports client completion: {retired:?}"
-    );
+    retired.assert_stops();
 }
 
 #[test]

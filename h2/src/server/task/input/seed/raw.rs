@@ -1,7 +1,7 @@
 use crate::{
     frame::numbers::{self, ErrorCode},
     server::{
-        ParsedHead, payload, response,
+        ParsedHead, Selected, payload, response,
         task::{self, Connection, Product, identify, input::admit::fields, timers::Transitions},
     },
     stream,
@@ -35,13 +35,13 @@ pub(in crate::server::task) unsafe fn request<
     P,
     const FINISHED: bool,
 >(
-    mut selected: task::raw::Selected<'row, 'value, I, O, 9>,
+    mut selected: Selected<'row, 'value, I, O, 9>,
     ids: &Seq<'d>,
     recv: Tag,
     ledger: &mut credit::raw::Ledger<'_, O>,
     carrier: &mut Connection<'d, F>,
     turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
-) -> Result<Option<task::raw::Selected<'row, 'value, I, O, 9>>, numbers::ErrorCode>
+) -> Result<Option<Selected<'row, 'value, I, O, 9>>, numbers::ErrorCode>
 where
     I: task::raw::Incoming<'d>,
     Q: route::Own<'d, Infallible, Infallible, Codec = C>,
@@ -132,11 +132,10 @@ where
                     freed
                         .map_err(|error| payload::Error::Body(body::Error::Credit(error)).code())?;
                     unsafe {
-                        response::raw::Status::<I::HeadTag>::install::<I, Owner, _, _, _, 9, true>(
+                        response::raw::Status::<I::HeadTag>::install::<I, Owner, _, 9, true>(
                             row,
                             code,
-                            carrier,
-                            turn.limits.max_outbound_bytes,
+                            carrier.protocol().queued() >= turn.limits.max_outbound_bytes,
                             mode,
                         )
                     };
@@ -191,11 +190,10 @@ where
         return Err(ErrorCode::RefusedStream);
     };
     unsafe {
-        response::raw::Status::<I::HeadTag>::install::<I, Owner, _, _, _, 9, true>(
+        response::raw::Status::<I::HeadTag>::install::<I, Owner, _, 9, true>(
             row,
             code,
-            carrier,
-            turn.limits.max_outbound_bytes,
+            carrier.protocol().queued() >= turn.limits.max_outbound_bytes,
             mode,
         )
     };

@@ -1,6 +1,5 @@
 use dope::core::{Backend, dope_sys::io::socket::option::Source as _};
 use dope_test::harness::peer::Error;
-use sark_fiber::server::Serve as _;
 use std::convert::Infallible;
 pub mod common;
 
@@ -26,18 +25,13 @@ fn heterogeneous_routes() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = MixedStorageApp::serve(
+            Plan::try_serve::<MixedStorageApp, _>(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
-            common::client::Shutdown
-                .try_observe(reports)
-                .expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -70,18 +64,13 @@ fn quota_is_reusable() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = GlobalBudgetApp::serve(
+            Plan::try_serve::<GlobalBudgetApp, _>(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(1),
-                &mut reports,
-                crate::common::expect,
-            );
-            common::client::Shutdown
-                .try_observe(reports)
-                .expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())

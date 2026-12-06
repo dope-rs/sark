@@ -23,7 +23,7 @@ pub struct ParamReq {
 }
 
 #[sark::handler]
-pub fn probe<#[body] B>(req: EchoRequest) -> EchoResponse<B> {
+pub(crate) fn probe<#[body] B>(req: EchoRequest) -> EchoResponse<B> {
     EchoResponse {
         status: Code::OK,
         body: req.payload,
@@ -31,7 +31,7 @@ pub fn probe<#[body] B>(req: EchoRequest) -> EchoResponse<B> {
 }
 
 sark::define_router! {
-    pub ProbeRouter => {
+    pub(crate) ProbeRouter => {
         POST "/probe" => request(query) probe,
     }
 }

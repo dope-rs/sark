@@ -62,9 +62,9 @@ pub(super) fn build<'source, 'spec>(
     let exec = context.exec;
     let [f_tasks, f_makers, f_ids] = ["tasks", "task_producers", "ids"].map(local);
     let symbols = &source.spec.state_generics;
-    let [n_bind, v_brand, v_ids] = symbols.locals(["__binding", "brand", "ids"]);
-    let v_config = symbols.local("config");
-    let v_tasks = symbols.local("tasks");
+    let [n_bind, v_brand, v_ids] = symbols.idents(["__binding", "brand", "ids"]);
+    let v_config = symbols.ident("config");
+    let v_tasks = symbols.ident("tasks");
     let [l_env, g_brand] = symbols.lives(["env", "brand"]);
     let [g_id, g_mode, g_store, g_stamp, g_wire] =
         symbols.idents(["__ID", "__M", "__P", "__S", "__W"]);
@@ -77,7 +77,7 @@ pub(super) fn build<'source, 'spec>(
     use quote::quote;
     let spec = source.spec;
     let infer = spec.is_inferred();
-    let v_makers = symbols.local("__makers");
+    let v_makers = symbols.ident("__makers");
     let schema = spec.route_plan.check_schema(paths, spec);
     let vis = &spec.vis;
     let api = &spec.name;
@@ -123,7 +123,7 @@ pub(super) fn build<'source, 'spec>(
     let qty = &g_queued;
     let count = source.quotas.len();
     let f_quotas = local("quotas");
-    let v_quotas = symbols.local("quotas");
+    let v_quotas = symbols.ident("quotas");
     let quota_f = (count != 0).then(|| quote!(#f_quotas: [u32; #count],));
     let quota_mv = (count != 0).then(|| quote!(#f_quotas: #v_quotas,));
     let core_def = &shape.core_generic_def;
@@ -269,7 +269,7 @@ pub(super) fn build<'source, 'spec>(
     let out_tys = exec.outputs().map(|inline| &inline.output);
     let bound_ts = exec.outputs().map(|inline| &inline.bound);
     let out_mark = quote!(fn() -> (),);
-    let v_state = generics.local("state");
+    let v_state = generics.ident("state");
     let ddef = &dflat.definition;
     let h2def = &h2flat.definition;
     let h3def = &h3flat.definition;
@@ -312,7 +312,7 @@ pub(super) fn build<'source, 'spec>(
     } else {
         (paths.h2(), paths.h3())
     };
-    let prepared_core =
+    let prepare =
         |id: &TokenStream, wire: &TokenStream, target: &TokenStream, inline: &TokenStream| {
             let fields = queued_f(inline);
             quote! {
@@ -335,7 +335,7 @@ pub(super) fn build<'source, 'spec>(
             &target,
             Some(&quote!(#h2::server::runtime::startup::Failure::Router)),
         );
-        let core = prepared_core(
+        let core = prepare(
             &id,
             &quote!(#g_wire),
             &target,
@@ -357,7 +357,7 @@ pub(super) fn build<'source, 'spec>(
         let target = quote!(#h3::manifold::server::Handle<'d, #h3_id>);
         let unit = quote!(());
         let never = quote!(::core::convert::Infallible);
-        let core = prepared_core(&id, &quote!(#ns_fiber::dope::manifold::network::wire::Identity), &target, &unit);
+        let core = prepare(&id, &quote!(#ns_fiber::dope::manifold::network::wire::Identity), &target, &unit);
         let bind = bind(&h3flat.inferred, &id, &target, None);
         let (task_b, _) = exec.task_bounds(paths, spec, &unit, &never);
         let invoke_b = spec.invocations(

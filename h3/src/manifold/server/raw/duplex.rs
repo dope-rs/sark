@@ -1,5 +1,5 @@
 use crate::{
-    conn::io::ingress,
+    conn::io,
     frame::ErrorCode,
     manifold::{
         self,
@@ -40,14 +40,14 @@ enum Response {
 }
 
 pub struct Duplex<'d, D: Session<'d>> {
-    pub(in crate::manifold) input: input::State<'d, D, ingress::raw::Buf<'d, true>>,
+    pub(in crate::manifold) input: input::State<'d, D, io::raw::Buf<'d, true>>,
     response: Response,
 }
 
 const _: () = {
     assert!(
-        mem::size_of::<input::State<'static, duplex::Never, ingress::raw::Buf<'static, true>>>()
-            <= mem::size_of::<ingress::raw::Buf<'static, true>>()
+        mem::size_of::<input::State<'static, duplex::Never, io::raw::Buf<'static, true>>>()
+            <= mem::size_of::<io::raw::Buf<'static, true>>()
                 + mem::size_of::<machine::Machine<'static, duplex::Never>>()
                 + 16
     );
@@ -70,7 +70,7 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
         O: credit::Origin,
         const ID: u8,
     >(
-        entry: server::raw::Vacant<'a, 'd, A, M, O, ID>,
+        entry: server::raw::Input<'a, 'd, A, M, O, ID, true>,
         head: <Q::Head as request::Projection<Q>>::Data<Bytes>,
         length: Option<usize>,
         boundary: Boundary,
@@ -96,12 +96,10 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
     {
         use crate::manifold::server::raw::Entry;
         use segments::Error::Retain;
-        let (bound, vacant) = entry.into_parts();
+        let mut selected = entry.vacant();
         if matches!(length, Some(1..)) {
             drop(head);
-            return bound
-                .vacant(vacant.into_vacant())
-                .status(Code::BAD_REQUEST, native);
+            return selected.status(Code::BAD_REQUEST, native);
         }
         let session = {
             let view = <Q::Head as request::Projection<Q>>::borrow(&head);
@@ -134,7 +132,6 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                     Ok(buffer) => buffer,
                     Err(error) => {
                         drop(session);
-                        let mut selected = bound.vacant(vacant.into_vacant());
                         selected.reserve();
                         let error = Error::Segments(Retain(error));
                         native.life.diagnostic(&error);
@@ -144,13 +141,12 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                 let mut state = {
                     use input::State;
                     // SAFETY: Book owns a separate header from the connection parser supplying DATA.
-                    State::open(session, unsafe { ingress::raw::Buf::duplex(buffer) })
+                    State::open(session, unsafe { io::raw::Buf::duplex(buffer) })
                 };
                 let finished = match boundary {
                     Boundary::More => Ok(()),
                     Boundary::End => state.finish(),
                 };
-                let mut selected = bound.vacant(vacant.into_vacant());
                 selected.entry.get_mut().entry = Entry::Duplex(Self {
                     input: state,
                     response: Response::Pending,
@@ -165,9 +161,7 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                     }
                 }
             }
-            Err(error) => bound
-                .vacant(vacant.into_vacant())
-                .status(error.status(), native),
+            Err(error) => selected.status(error.status(), native),
         }
     }
 

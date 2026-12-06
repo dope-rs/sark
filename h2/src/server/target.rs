@@ -21,7 +21,7 @@ impl<'d, ID: route::Identity> owner::Source for Target<'d, ID> {
     type Identity = conn::Id<'d, ID>;
 }
 
-impl<'d, ID: route::Identity> Target<'d, ID> {
+impl<ID: route::Identity> Target<'_, ID> {
     pub(super) fn new(key: Key) -> Self {
         Self {
             report: Report::new(key.id),

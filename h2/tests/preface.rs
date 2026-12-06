@@ -33,8 +33,8 @@ fn exchanges_role_settings() {
                     Connection::<Response>::with_config(plan).expect("client configuration");
                 let mut server =
                     Connection::<Plan>::with_config(plan).expect("server configuration");
-                let request = settings(&client.output().0[CLIENT.len()..]);
-                let reply = settings(server.output().0);
+                let request = settings(&client.protocol().output().0[CLIENT.len()..]);
+                let reply = settings(server.protocol().output().0);
                 for (sent, count) in [(&request, 6), (&reply, 5)] {
                     assert_eq!(
                         sent.iter().count(),
@@ -63,11 +63,17 @@ fn exchanges_role_settings() {
                         .all(|(id, _)| id != Some(SettingId::EnablePush))
                 );
                 assert!(
-                    server.ingress().ingest(client.output().0).is_ok(),
+                    server
+                        .ingress()
+                        .ingest(client.protocol().output().0)
+                        .is_ok(),
                     "client preface"
                 );
                 assert!(
-                    client.ingress().ingest(server.output().0).is_ok(),
+                    client
+                        .ingress()
+                        .ingest(server.protocol().output().0)
+                        .is_ok(),
                     "server preface"
                 );
             }

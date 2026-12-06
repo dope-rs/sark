@@ -7,7 +7,7 @@ pub mod common;
 
 use std::time::Duration;
 
-use common::retry::aggressive;
+use common::retry::AGGRESSIVE;
 use dope::core::Errno;
 use dope::core::executor::task::time::budget;
 use dope::manifold::client::attempt;
@@ -15,10 +15,12 @@ use dope::manifold::client::close::LocalOrigin;
 use dope::manifold::client::conn::open::Exhaustion;
 use dope::manifold::network::conn::event;
 use dope_test::alloc::Tracker;
+use sark_client::channel::dynamic;
 use sark_client::{
-    Error, Failure, Safety, conn, connect,
+    Error, Failure, Safety, conn,
+    conn::connect,
+    exchange::timeout,
     protocol::retry::{Policy, State},
-    timeout,
 };
 
 #[global_allocator]
@@ -44,7 +46,7 @@ fn attempt_failures_final() {
                 Error::Connect(connect::Error::Attempt(cause)),
                 Safety::BeforeSubmit,
             );
-            let retry = State::new(aggressive(), &Method::GET);
+            let retry = State::new(AGGRESSIVE, &Method::GET);
             let retry = retry.retry_after(&failure).err().expect("terminal failure");
             retry.finish(failure)
         });
@@ -70,7 +72,7 @@ fn attempt_failures_final() {
 fn budget_is_final() {
     let cause = timeout::Phase::Head.expire(budget::Elapsed::Budget);
     let failure: Failure = Failure::new(Error::Timeout(cause), Safety::PossiblyCommitted);
-    let retry = State::new(aggressive(), &Method::GET);
+    let retry = State::new(AGGRESSIVE, &Method::GET);
     let retry = retry
         .retry_after(&failure)
         .err()
@@ -93,9 +95,9 @@ fn reply_domain_is_final() {
             Error::Connect(connect::Error::Reply(cause)),
             Safety::BeforeSubmit,
         );
-        let retry = State::new(aggressive(), &method);
+        let retry = State::new(AGGRESSIVE, &method);
         let retry = retry.retry_after(&failure).err().expect("terminal failure");
-        let failure = retry.finish(failure).generalize::<Errno>();
+        let failure: Failure<Errno> = retry.finish(failure).generalize();
         assert!(matches!(failure.cause(),
             Error::Connect(connect::Error::Reply(observed)) if *observed == cause
         ));
@@ -132,7 +134,7 @@ fn connect_before_only() {
             Error::Connect(connect::Error::Attempt(cause)),
             Safety::PossiblyCommitted,
         );
-        let retry = State::new(aggressive(), &Method::POST);
+        let retry = State::new(AGGRESSIVE, &Method::POST);
         let retry = retry.retry_after(&after).err().expect("terminal failure");
         let terminal = retry.finish(after);
         assert!(terminal.safety() == Safety::PossiblyCommitted);
@@ -204,7 +206,7 @@ fn permanent_is_not_retried() {
         Error::Request(RequestError::CrossOrigin),
         Safety::PossiblyCommitted,
     );
-    let retry = State::new(aggressive(), &Method::GET);
+    let retry = State::new(AGGRESSIVE, &Method::GET);
 
     let retry = retry.retry_after(&failure).err().expect("terminal failure");
     assert!(matches!(
@@ -215,16 +217,17 @@ fn permanent_is_not_retried() {
 
 #[test]
 fn identity_is_terminal() {
-    use sark_client::capacity;
+    use sark_client::exchange::capacity;
 
     let failure: Failure = Failure::new(
         Error::Capacity(capacity::Error::IdentityExhausted),
         Safety::PossiblyCommitted,
     );
-    let retry = State::new(aggressive(), &Method::GET);
+    let retry = State::new(AGGRESSIVE, &Method::GET);
     let retry = retry.retry_after(&failure).err().expect("terminal failure");
+    let failure: Failure<Errno> = retry.finish(failure).generalize();
     assert!(matches!(
-        retry.finish(failure).generalize::<Errno>().cause(),
+        failure.cause(),
         Error::Capacity(capacity::Error::IdentityExhausted)
     ));
 }
@@ -235,14 +238,14 @@ fn connect_ids_are_final() {
 
     for method in [Method::GET, Method::POST] {
         for cause in [
-            Exhaustion::Identity.into(),
-            connect::Error::Activation(Open::Exhausted),
+            dynamic::Failure::Exhausted(Exhaustion::Identity),
+            dynamic::Failure::Activation(connect::Open::Transport(Open::Exhausted)),
         ] {
-            let active = matches!(cause, connect::Error::Activation(_));
-            let failure: Failure = Failure::new(Error::Connect(cause), Safety::BeforeSubmit);
-            let retry = State::new(aggressive(), &method);
+            let active = matches!(cause, dynamic::Failure::Activation(_));
+            let failure: Failure = Failure::new(Error::Connect(cause.into()), Safety::BeforeSubmit);
+            let retry = State::new(AGGRESSIVE, &method);
             let retry = retry.retry_after(&failure).err().expect("terminal failure");
-            let failure = retry.finish(failure).generalize::<Errno>();
+            let failure: Failure<Errno> = retry.finish(failure).generalize();
             assert!(if active {
                 matches!(
                     failure.cause(),
@@ -272,17 +275,17 @@ fn submit_cause_is_kept() {
             Error::Transport(conn::Error::transmit(Transmit::Rejected(
                 event::SendFailure::Queued(error),
             ))),
-            Error::Connect(Exhaustion::Submission(error).into()),
+            Error::Connect(dynamic::Failure::Exhausted(Exhaustion::Submission(error)).into()),
         ] {
             let failure: Failure = Failure::new(error, Safety::BeforeSubmit);
-            let retry = State::new(aggressive(), &Method::GET);
+            let retry = State::new(AGGRESSIVE, &Method::GET);
             let result = retry.retry_after(&failure);
             assert_eq!(result.is_ok(), cause == SubmitCause::Full);
-            let failure = match result {
+            let failure: Failure<Errno> = match result {
                 Ok(backoff) => backoff.finish(failure),
                 Err(retry) => retry.finish(failure),
             }
-            .generalize::<Errno>();
+            .generalize();
             let actual = match failure.cause() {
                 Error::Transport(conn::Error::Park(event::ParkError::Submit(error)))
                 | Error::Transport(conn::Error::Transmit {
@@ -311,7 +314,7 @@ fn policy_cannot_replay() {
         Method::PATCH,
         Method::from_bytes(b"CUSTOM-EXTENSION-METHOD").expect("extension method"),
     ] {
-        let retry = State::new(aggressive(), &method);
+        let retry = State::new(AGGRESSIVE, &method);
         assert!(retry.retry_after(&failure).is_err());
     }
 }
@@ -327,7 +330,7 @@ fn local_stop_is_not_stale() {
             Error::Transport(conn::Error::Classified(conn::Kind::Local(local))),
             Safety::PossiblyCommitted,
         );
-        let retry = State::new(aggressive(), &Method::GET);
+        let retry = State::new(AGGRESSIVE, &Method::GET);
         assert!(retry.retry_after(&failure).is_err());
     }
 }
@@ -393,22 +396,19 @@ fn state_accumulates_safety() {
 
 #[test]
 fn mailbox_preserves_cause() {
-    use std::convert::Infallible;
-
     use dope::manifold::client::attempt::queue::mailbox;
     use o3::depot::arena::slab::Vacancy;
 
-    let cause: mailbox::Error<'_> = mailbox::Error::Queue(Vacancy::Full);
+    let cause: mailbox::Error<'_> = mailbox::Error::Queue(Vacancy::IdentityExhausted);
     for method in [Method::GET, Method::POST] {
         let (failure, cost) = Tracker::usage(|| {
-            Failure::<Infallible, _>::new(
+            Failure::<Errno, _>::new(
                 Error::Connect(connect::Error::Mailbox(cause)),
                 Safety::BeforeSubmit,
             )
-            .generalize::<Errno>()
         });
         assert_eq!(cost, (0, 0));
-        let retry = State::new(aggressive(), &method);
+        let retry = State::new(AGGRESSIVE, &method);
         let retry = retry.retry_after(&failure).err().expect("terminal failure");
         let (error, safety) = retry.finish(failure).into_parts();
         assert!(safety == Safety::BeforeSubmit);

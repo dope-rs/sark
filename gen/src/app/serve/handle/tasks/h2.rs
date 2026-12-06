@@ -23,7 +23,7 @@ fn fixed(
     let case = flat::case(&queued.name, &variant);
     let route = task.route();
     let [selected, driver, quotas, batch] =
-        names.locals(["__selected", "__driver", "__quotas", "__batch"]);
+        names.idents(["__selected", "__driver", "__quotas", "__batch"]);
     let (count, quota) = flat::quota(task.quota(), quote!(#quotas));
     quote! {
         #project::#variant { .. } => {
@@ -66,7 +66,7 @@ fn stream(
         >)
     };
     let [selected, driver, quotas, batch] =
-        names.locals(["__selected", "__driver", "__quotas", "__batch"]);
+        names.idents(["__selected", "__driver", "__quotas", "__batch"]);
     let (count, quota) = flat::quota(task.quota(), quote!(#quotas));
     quote! {
         #project::#future_v { .. } => {
@@ -104,7 +104,7 @@ fn body(
     let actual = quote!(<#route as #core::manifold::Route<#state>>::Stream<'d>);
     let phase = quote::format_ident!("{}H2IncomingPhase", context.plan.spec.name);
     let [selected, driver, quotas, batch] =
-        names.locals(["__selected", "__driver", "__quotas", "__batch"]);
+        names.idents(["__selected", "__driver", "__quotas", "__batch"]);
     let (count, quota) = flat::quota(task.quota(), quote!(#quotas));
     quote! {
         #project::#variant { .. } => {
@@ -137,11 +137,11 @@ pub(in crate::app::serve::handle) fn emit(
     let brand = names.lifetime("brand");
     let flat = &queued.ty;
     let count = context.plan.quotas.len();
-    let carrier = names.local("__connection");
+    let carrier = names.ident("__connection");
     let [mode, report, fields] = names.idents(["__M", "__P", "__F"]);
     let [plane, call, turn, row, slot, reg] =
         names.lives(["__plane", "__call", "__turn", "__row", "__slot", "__reg"]);
-    let [selected, driver, batch, quotas, native, value, entry] = names.locals([
+    let [selected, driver, batch, quotas, native, value, entry] = names.idents([
         "__selected",
         "__driver",
         "__batch",
@@ -161,7 +161,7 @@ pub(in crate::app::serve::handle) fn emit(
     } else {
         quote!(::core::convert::Infallible)
     };
-    let [done_p, reg_task, incoming] = names.locals(["__completed_phase", "__task", "__incoming"]);
+    let [done_p, reg_task, incoming] = names.idents(["__completed_phase", "__task", "__incoming"]);
     let mut consume = proc_macro2::TokenStream::new();
     let mut arms = proc_macro2::TokenStream::new();
     for task in context.exec.queued() {
@@ -196,8 +196,8 @@ pub(in crate::app::serve::handle) fn emit(
                 >)
             };
             let quota = flat::quota(task.quota(), quote!(#quotas)).1;
-            let done = names.local("__completed");
-            let vacant = names.local("__completed_vacant");
+            let done = names.ident("__completed");
+            let vacant = names.ident("__completed_vacant");
             consume.extend(quote! {
                 #done_t::#head_v => unsafe {
                     let (#done, #vacant) = #entry.project::<#head_c>().take();
@@ -213,7 +213,7 @@ pub(in crate::app::serve::handle) fn emit(
     }
     quote! {
         fn poll<#plane, #call, #turn, #mode, #report, #fields>(
-            mut #selected: #h2::server::task::raw::Ready<#plane, #turn, 'd, #flat, #id>,
+            mut #selected: #schedule::raw::Item<#plane, #turn, 'd, #flat, #target>,
             #driver: &#call mut #fiber::dope::core::driver::Local<'d>,
             #quotas: &mut [u32; #count],
             #batch: &mut #h2::server::task::raw::Batch<'_, '_, '_, 'd, #request, #id, #fields, #mode, #report, #task_id>,

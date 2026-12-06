@@ -1,5 +1,7 @@
 use core::{num::NonZero, ops};
 
+use crate::request::Target;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Order {
@@ -29,18 +31,15 @@ pub struct Span {
 }
 
 impl Span {
-    pub(crate) const fn from_target(target: super::Target) -> Self {
-        Self::pack(target.start(), target.len())
+    pub(crate) const fn from_target(target: Target) -> Self {
+        Self::pack(target.start(), target.len)
     }
 
     pub fn checked(start: usize, len: usize) -> Result<Self, Error> {
         let Some(end) = start.checked_add(len) else {
             return Err(Error::Overflow { start, len });
         };
-        if start >= u32::MAX as usize || end > u32::MAX as usize {
-            return Err(Error::Bounds { start, len });
-        }
-        Ok(Self::pack(start, len))
+        Self::from_bounds(start..end, len)
     }
 
     /// Retains a range that begins at the start of its block.
@@ -48,7 +47,7 @@ impl Span {
     /// The request line measures its method before every target it admits, so
     /// the method range is the block prefix and its start needs no proof.
     pub(crate) const fn from_start(len: u32) -> Self {
-        Self::pack(0, len as usize)
+        Self::pack(0, len)
     }
 
     pub fn from_range(range: ops::Range<usize>) -> Result<Self, Error> {
@@ -58,13 +57,17 @@ impl Span {
                 end: range.end,
             });
         };
+        Self::from_bounds(range, len)
+    }
+
+    fn from_bounds(range: ops::Range<usize>, len: usize) -> Result<Self, Error> {
         if range.start >= u32::MAX as usize || range.end > u32::MAX as usize {
             return Err(Error::Bounds {
                 start: range.start,
                 len,
             });
         }
-        Ok(Self::pack(range.start, len))
+        Ok(Self::pack(range.start, len as u32))
     }
 
     pub const fn start(self) -> usize {
@@ -101,23 +104,20 @@ impl Span {
     pub fn shifted(self, base: usize) -> Result<Self, Error> {
         let start = self.start();
         let len = self.len();
-        let Some(shifted) = base.checked_add(start) else {
-            return Err(Error::Shift { start, len, base });
-        };
-        let Some(end) = shifted.checked_add(len) else {
-            return Err(Error::Shift { start, len, base });
-        };
-        if shifted >= u32::MAX as usize || end > u32::MAX as usize {
-            return Err(Error::Shift { start, len, base });
+        if let Some(shifted) = base.checked_add(start)
+            && let Ok(span) = Self::checked(shifted, len)
+        {
+            Ok(span)
+        } else {
+            Err(Error::Shift { start, len, base })
         }
-        Ok(Self::pack(shifted, len))
     }
 
     /// Stores the bounds admitted by the caller without another failure path.
-    pub(super) const fn pack(start: usize, len: usize) -> Self {
+    pub(super) const fn pack(start: usize, len: u32) -> Self {
         Self {
             start_plus_one: NonZero::<u32>::MIN.saturating_add(start as u32),
-            len: len as u32,
+            len,
         }
     }
 }

@@ -2,7 +2,6 @@ use core::{convert::Infallible, mem};
 
 use crate::field::metadata::map::record;
 
-mod fixed;
 pub mod plain;
 pub(in crate::field::metadata) mod scratch;
 pub(in crate::field::metadata) mod tagged;
@@ -17,8 +16,9 @@ use crate::field::{
     Indexing, head,
     metadata::{
         block,
-        huffman::decoder,
+        hpack::huffman::decoder,
         section::{rules, state::Decoder, storage},
+        strings::Cursor,
     },
 };
 
@@ -64,6 +64,41 @@ pub enum StringError {
         progress: decoder::Progress,
     },
     Store(Error),
+}
+
+pub trait Payload: Sized {
+    fn feed(
+        &mut self,
+        lease: &mut pool::Span,
+        cursor: &mut Cursor,
+        input: &[u8],
+    ) -> Result<(), StringError>;
+    fn cancel(self, lease: &mut pool::Span, scratch: &mut storage::Scratch);
+}
+
+pub trait Commit<S>: Payload {
+    fn commit<A: rules::Push>(
+        self,
+        state: &mut S,
+        lease: &mut pool::Span,
+        scratch: &mut storage::Scratch,
+    );
+}
+
+impl Payload for Infallible {
+    fn feed(&mut self, _: &mut pool::Span, _: &mut Cursor, _: &[u8]) -> Result<(), StringError> {
+        match *self {}
+    }
+
+    fn cancel(self, _: &mut pool::Span, _: &mut storage::Scratch) {
+        match self {}
+    }
+}
+
+impl<S> Commit<S> for Infallible {
+    fn commit<A: rules::Push>(self, _: &mut S, _: &mut pool::Span, _: &mut storage::Scratch) {
+        match self {}
+    }
 }
 
 const _: () = assert!(mem::size_of::<Result<(), Error>>() == mem::size_of::<Error>());
@@ -136,4 +171,27 @@ pub(super) fn push<P: rules::Plan, A: rules::Push>(
         }
     }
     Ok(())
+}
+
+struct Writer<'a, W> {
+    bytes: W,
+    scan: &'a mut block::Value,
+}
+
+impl<W: write::Sink> write::Sink for Writer<'_, W> {
+    type Error = W::Error;
+
+    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.bytes.write_slice(bytes)?;
+        self.scan.extend(bytes);
+        Ok(())
+    }
+
+    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
+        self.bytes.write_slices(slices)?;
+        for bytes in slices {
+            self.scan.extend(bytes);
+        }
+        Ok(())
+    }
 }

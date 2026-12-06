@@ -1,17 +1,23 @@
 use dope::core::dope_sys::io::reactor::event::Report;
-use std::{convert::Infallible, time::Duration};
+use std::{convert::Infallible, fmt::Debug, time::Duration};
 
 use dope::core::BranchError;
 use dope::core::driver::life::Core;
-use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::{self, errors};
 use dope::core::executor::task::time::sleep;
-use dope::core::executor::{self, session::Observed};
+use dope::core::executor::{
+    self,
+    session::{self, OBSERVE},
+};
 use dope::core::io::socket;
 use dope::core::io::socket::Listener;
 use dope::core::io::socket::option::Switch;
-use dope::core::topology::lending::Error::{Build, Run};
+use dope::core::topology::lending::{
+    self,
+    Error::{Build, Run},
+};
 use dope::manifold::BuildError;
 use dope::manifold::app::env::quota::PerIp;
 use dope::manifold::network::listener::config::Prepared;
@@ -40,6 +46,7 @@ use sark_h2::{
 };
 use sark_http::field::metadata::block::Response;
 use sark_http::field::{self, Lower, Value};
+use sark_http::literal;
 
 use crate::common::h2::{apps::*, facts::*, peer::Peer, *};
 
@@ -153,7 +160,10 @@ pub trait RunMode: Sized {
         session: &mut Core<'env, 'd, Q, R>,
         state: &State,
         task_cap: usize,
-    ) -> executor::session::LoanResult<Install, Result<(), ExecutionError>, Q::Error> {
+    ) -> Result<
+        (Result<(), ExecutionError>, Option<session::Shutdown>),
+        lending::Error<Install, Infallible, Q::Error>,
+    > {
         let (plan, timers) = self.into_parts(plan, task_cap);
         Token::scope(|brand| {
             let fiber = sark_fiber::Config::new(task_cap);
@@ -177,7 +187,7 @@ pub trait RunMode: Sized {
                 let listener = prepared
                     .build(router, watch, driver)
                     .map_err(|cause| Build(BuildError::Create(cause)))?;
-                Observed::run_for(session, listener, Duration::from_secs(2), |app| {
+                OBSERVE.run_for(session, listener, Duration::from_secs(2), |app| {
                     app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                 })
             };
@@ -239,8 +249,10 @@ impl Server {
         mode: impl RunMode,
     ) -> Result<(), Failure>
     where
-        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
+        <C::Shutdown as executor::Startup>::Error: Debug,
     {
+        use crate::common::server::Plan;
+
         let plan = self
             .try_plan(listener.local_addr())
             .map_err(Failure::Config)?
@@ -251,16 +263,18 @@ impl Server {
         let Self {
             state, task_cap, ..
         } = self;
-        let mut reports =
-            reclaim::Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+        let mut reports = Plan::reports(layout);
         context.run(
             layout,
             (),
             (),
             &mut reports,
             |(), _, session| mode.run(plan, session, state, *task_cap),
-            |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
-        );
+            |native| match native {
+                Ok(Ok((Ok(()), None))) => Ok(()),
+                failure => Err(Failure::Native(format!("{failure:?}"))),
+            },
+        )?;
         let (invalid, timer) = state.observed();
         if invalid || timer.is_some() {
             return Err(Failure::Handler { invalid, timer });
@@ -289,21 +303,17 @@ impl<'a> Request<'a> {
     ) -> Result<stream::Id, BranchError<field::Error, conn::Error>> {
         let fields = self.try_headers().map_err(BranchError::First)?;
         client
-            .streams()
-            .headers()
+            .egress()
             .request(fields, boundary)
             .map_err(BranchError::Second)
     }
 
     pub fn try_headers(self) -> Result<[Entry<'a>; 4], field::Error> {
         Ok([
-            Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"POST"))),
-            Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"http"))),
+            Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"POST"))),
+            Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"http"))),
             Entry::pseudo(Pseudo::Path, Value::try_bytes(self.path)?),
-            Entry::pseudo(
-                Pseudo::Authority,
-                field::literal!(Value::try_bytes(b"localhost")),
-            ),
+            Entry::pseudo(Pseudo::Authority, literal!(Value::try_bytes(b"localhost"))),
         ])
     }
 
@@ -315,7 +325,7 @@ impl<'a> Request<'a> {
             path,
             host,
             Entry::new(
-                field::literal!(Lower::try_bytes(b"content-length")),
+                literal!(Lower::try_bytes(b"content-length")),
                 Value::try_bytes(length)?,
             ),
         ])
@@ -329,7 +339,7 @@ impl<'a> Request<'a> {
             path,
             host,
             Entry::new(
-                field::literal!(Lower::try_bytes(b"x-name")),
+                literal!(Lower::try_bytes(b"x-name")),
                 Value::try_bytes(name)?,
             ),
         ])
@@ -337,38 +347,29 @@ impl<'a> Request<'a> {
 }
 
 pub const CONNECT: [Entry<'static>; 3] = [
-    Entry::pseudo(
-        Pseudo::Method,
-        field::literal!(Value::try_bytes(b"CONNECT")),
-    ),
+    Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"CONNECT"))),
     Entry::pseudo(
         Pseudo::Authority,
-        field::literal!(Value::try_bytes(b"duplex.example:443")),
+        literal!(Value::try_bytes(b"duplex.example:443")),
     ),
     Entry::new(
-        field::literal!(Lower::try_bytes(b"x-duplex-header")),
-        field::literal!(Value::try_bytes(b"retained-after-pseudo-fields")),
+        literal!(Lower::try_bytes(b"x-duplex-header")),
+        literal!(Value::try_bytes(b"retained-after-pseudo-fields")),
     ),
 ];
 
 pub const EXTENDED: [Entry<'static>; 6] = [
-    Entry::pseudo(
-        Pseudo::Method,
-        field::literal!(Value::try_bytes(b"CONNECT")),
-    ),
-    Entry::pseudo(
-        Pseudo::Protocol,
-        field::literal!(Value::try_bytes(b"sark-echo")),
-    ),
-    Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"http"))),
+    Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"CONNECT"))),
+    Entry::pseudo(Pseudo::Protocol, literal!(Value::try_bytes(b"sark-echo"))),
+    Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"http"))),
     Entry::pseudo(
         Pseudo::Authority,
-        field::literal!(Value::try_bytes(b"duplex.example")),
+        literal!(Value::try_bytes(b"duplex.example")),
     ),
-    Entry::pseudo(Pseudo::Path, field::literal!(Value::try_bytes(b"/duplex"))),
+    Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/duplex"))),
     Entry::new(
-        field::literal!(Lower::try_bytes(b"x-duplex-header")),
-        field::literal!(Value::try_bytes(b"retained-after-pseudo-fields")),
+        literal!(Lower::try_bytes(b"x-duplex-header")),
+        literal!(Value::try_bytes(b"retained-after-pseudo-fields")),
     ),
 ];
 
@@ -379,6 +380,7 @@ use sark_h2::server::runtime::startup;
 pub enum Failure {
     Config(server::ConfigError),
     Layout(errors::Claim),
+    Native(String),
     Handler {
         invalid: bool,
         timer: Option<sleep::Error>,

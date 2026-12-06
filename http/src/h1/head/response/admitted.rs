@@ -1,7 +1,7 @@
 use std::num::NonZero;
 
 use crate::{
-    h1::{framing, head::line::Version},
+    h1::{framing, head::line},
     payload::response::status::Code,
     request::span,
 };
@@ -14,8 +14,7 @@ pub struct Admitted {
     pub(super) body: framing::ResponseBody,
     pub(super) control: framing::Control,
     pub(super) wire: NonZero<u32>,
-    pub(super) status: Code,
-    pub(super) version: Version,
+    pub(super) status: line::Status,
 }
 
 impl Admitted {
@@ -40,11 +39,11 @@ impl Admitted {
     }
 
     pub const fn status(self) -> Code {
-        self.status
+        self.status.code
     }
 
-    pub const fn version(self) -> Version {
-        self.version
+    pub const fn version(self) -> line::Version {
+        self.status.version
     }
 }
 

@@ -2,7 +2,7 @@ use dope::core::{
     Errno,
     dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
     driver::route::{KeyTag, Route, Tag},
-    executor::{Build as _, session::Session},
+    executor::{Build as _, session::PROPAGATE},
     io::event::net::accept,
 };
 use dope_test::reclaim::Reports;
@@ -13,12 +13,11 @@ use sark_fiber::server::Serve as _;
 use std::{cell::Cell, convert::Infallible, time::Duration};
 
 use common::{
-    client,
     h1::terminal::{__W, App, CASES},
     server::{
         self, HTTP_LISTENER_ID, Plan,
         accept::{Listener as _, Listeners},
-        peer::request_to_eof,
+        peer::Endpoint as _,
     },
 };
 
@@ -41,18 +40,13 @@ fn terminal_stops_pipeline() {
     pair.run(
         |context, listener| {
             let calls = Cell::new(0);
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = App::serve(
+            Plan::try_serve::<App, _>(
                 plan.with_bound(listener),
                 context,
                 __W(&calls),
                 sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
-            client::Shutdown
-                .try_observe(reports)
-                .expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             assert_eq!(
                 calls.get(),
                 1,
@@ -62,7 +56,8 @@ fn terminal_stops_pipeline() {
         },
         |address| {
             for (request, status, count) in CASES {
-                let response = request_to_eof(address, request, Duration::from_secs(3))
+                let response = address
+                    .try_eof(request, Duration::from_secs(3))
                     .expect("closed pipeline response");
                 assert!(response.starts_with(status), "{response:?}");
                 assert_eq!(
@@ -163,7 +158,6 @@ fn observes_both_listeners() {
         socket::{How, Socket as _},
     };
     use dope::core::driver::route::{FrameworkTag, kind};
-    use dope::core::driver::settings::claim::Needs;
     use dope::core::executor::task::{PollFn, Race};
 
     use dope::core::Backend;
@@ -176,8 +170,9 @@ fn observes_both_listeners() {
     use dope_test::harness::{GUARD, scenario::process::Deadline};
     use o3::base::cell::region::Token;
     use sark_core::life::mode::Disabled;
-    use sark_h1::server::{date, run::Root};
+    use sark_h1::server::run::Root;
     use sark_h2::server::runtime;
+    use sark_http::field::date;
 
     assert_eq!(std::env::consts::OS, "linux");
     for selected in 0..2 {
@@ -209,11 +204,9 @@ fn observes_both_listeners() {
             )
             .map(|plan| plan.with_bound(second))
             .expect("H2 plan");
-            let profile = first.config();
+
             let clock = date::Clock::new().expect("Date clock");
-            let layout = Needs::from_tree(&(&first, &second))
-                .and_then(|needs| needs.apply_to(profile))
-                .expect("combined claims");
+            let layout = first.layout(&(&first, &second)).expect("combined claims");
             let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
             let calls = Cell::new(0);
             let state = __W(&calls);
@@ -277,7 +270,7 @@ fn observes_both_listeners() {
                                 result
                             });
                             let done =
-                                Session::run(session, Listeners::new(first, second), |app| {
+                                PROPAGATE.run(session, Listeners::new(first, second), |app| {
                                     app.drive_until(Race::new(h1_wait, h2_wait))
                                 });
                             let result = done

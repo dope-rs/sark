@@ -17,13 +17,14 @@ use common::client::{
 use dope::{core::platform::thread, runtime::process};
 use dope_test::{fibers, harness::GUARD};
 use dope_tls::tls::endpoint;
+use sark_client::Client as _;
 use sark_client::{Ready as _, config};
 use sark_client::{conn::Kind, protocol::response};
 use sark_http::method::Method;
 
 #[test]
 fn recycles_failures() {
-    use sark_client::{Error, Safety, capacity};
+    use sark_client::{Error, Safety, exchange::capacity};
 
     const PATHS: [&str; 3] = ["/retain-first", "/retain-second", "/after-release"];
 

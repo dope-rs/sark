@@ -1,7 +1,7 @@
 use core::convert::Infallible;
 
 use crate::{
-    field::metadata::{huffman::decoder, integer},
+    field::metadata::{hpack::huffman::decoder, integer},
     payload::compress::dynamic::insert,
 };
 use o3::alloc;

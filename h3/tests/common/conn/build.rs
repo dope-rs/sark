@@ -57,7 +57,7 @@ pub trait Fields: field::Source + Sized {
         let actual = write.charge();
         let bytes = write.try_bytes().map_err(Delivery::Bytes)?;
         Receive::new(receiver)
-            .owned(stream, bytes, Boundary::More)
+            .append(stream, bytes, Boundary::More)
             .map_err(Delivery::Receive)?;
         let headers = matches!(
             next_event(receiver).map_err(Delivery::PollEvent)?,

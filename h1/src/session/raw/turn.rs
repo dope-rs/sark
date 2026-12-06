@@ -1,9 +1,9 @@
 use crate::{
     pump,
-    server::{date, deadline},
-    session::{self, Completion, Empty, Flow, Full, Request, output, publish, reject, upgrade},
+    server::deadline,
+    session::{self, Completion, Flow, Request, Slot, output, publish, reject, upgrade},
     switch,
-    wire::{self, InputError, head::Connection, parsing::Rejection, recv, response},
+    wire::{self, InputError, head::Connection, parsing::Rejection, recv::BODY_CAPACITY, response},
 };
 use core::{borrow::Borrow, str};
 use dope::{
@@ -15,6 +15,7 @@ use dope::{
     },
     net::link::egress::data,
 };
+use o3::buffer::bytes::window::Snapshot;
 use o3::mem;
 use sark_core::{
     body::{admit, credit, flow},
@@ -24,6 +25,7 @@ use sark_core::{
     request::{Read, Wire},
     route::{Project, Schema, field::query},
 };
+use sark_http::field::date;
 use sark_http::{
     h1::{
         codec::canned,
@@ -42,7 +44,6 @@ pub struct Turn<'a, 'd, A, S, T: switch::Engine<'d>, C, K> {
     pub transitions: &'a mut T,
     pub tail: &'a mut pump::Tail<T::Staged>,
     pub origin: usize,
-    pub remaining: u32,
     pub progress: deadline::Progress,
 }
 
@@ -58,22 +59,20 @@ impl<'d, Root: Request, A: output::Activity, S, T: switch::Engine<'d>, C: Defaul
 {
     /// # Safety
     /// State is the original request; Source holds its only remaining field ownership.
-    pub unsafe fn reject<'out, 'n, 'w, W, B, K, M, Source>(
+    pub unsafe fn reject<W, B, M, Source>(
         self,
         input: &mut crate::Cursor<'_, '_>,
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
         source: Source,
         reason: Rejection<'d>,
-        mut native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
+        mut native: Slot<'_, '_, '_, 'd, ID, W, B, L::TransportTag, M>,
     ) -> Completion
     where
-        'd: 'n + 'w,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         fixed::Body<'d>: mem::raw::Convert<B>,
-        K: Copy + Default + 'd,
         M: exec::Mode,
-        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
     {
         let state = self.state;
         let turn = unsafe { &mut *self.turn };
@@ -82,7 +81,7 @@ impl<'d, Root: Request, A: output::Activity, S, T: switch::Engine<'d>, C: Defaul
         reject::<_, L, true>(life, exchange, reason, &mut turn.writer.output.reason);
         drop(source);
         turn.writer.rewind(&mut native);
-        unsafe { turn.idle(state, input, native, life) }
+        turn.idle(unsafe { &*state }, input, native, life)
     }
 
     /// # Safety
@@ -91,9 +90,6 @@ impl<'d, Root: Request, A: output::Activity, S, T: switch::Engine<'d>, C: Defaul
         'input,
         'cursor: 'input,
         'fresh: 'input,
-        'out,
-        'a,
-        'w,
         'env,
         const FRESH: bool,
         const FAMILY: usize,
@@ -112,10 +108,10 @@ impl<'d, Root: Request, A: output::Activity, S, T: switch::Engine<'d>, C: Defaul
         message: session::raw::Message<conn::Id<'d, ID>, ()>,
         protocol: ([u8; 28], Option<Span>, Option<Span>),
         app: &'env State,
-        mut native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+        mut native: session::Native<'_, '_, '_, 'd, D, ID, W, L>,
     ) -> Completion
     where
-        'd: 'a + 'w + 'env,
+        'd: 'env,
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
         R: server::Upgrade<'env, State>,
@@ -140,7 +136,7 @@ impl<'d, Root: Request, A: output::Activity, S, T: switch::Engine<'d>, C: Defaul
                 FRESH,
                 R::Request,
                 Wire,
-                line::Request<recv::Buffer>,
+                line::Request<Snapshot<BODY_CAPACITY>>,
             >,
         O::Head: Borrow<line::Request<O::Wire>>,
     {
@@ -233,7 +229,7 @@ impl<'d, Root: Request, A: output::Activity, S, T: switch::Engine<'d>, C: Defaul
                 drop(parsed);
                 let (input, source) = origin.into_parts();
                 return unsafe {
-                    upgrade::stage::<true, true, D, ID, W, L, _>(
+                    upgrade::raw::stage::<true, true, D, ID, W, L, _>(
                         self, message, input, consumed, source, raw, native,
                     )
                 };
@@ -251,48 +247,40 @@ impl<'d, Root: Request, A: output::Activity, S, T: switch::Engine<'d>, C: Defaul
 impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity>
     Turn<'_, 'd, A, S, T, C, conn::Id<'d, ID>>
 {
-    /// # Safety
-    /// State is the original live request, with no outstanding selected-field owners.
-    pub unsafe fn pause_head<'out, 'n, 'w, W, B, K, M, L, R: Request>(
+    pub fn pause_head<W, B, M, L, R: Request>(
         &mut self,
-        state: *const R,
+        state: &R,
         input: &mut crate::Cursor<'_, '_>,
-        mut native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
+        mut native: Slot<'_, '_, '_, 'd, ID, W, B, L::TransportTag, M>,
         life: &mut L,
     ) -> Completion
     where
-        'd: 'n + 'w,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         fixed::Body<'d>: mem::raw::Convert<B>,
-        K: Copy + Default + 'd,
         M: exec::Mode,
-        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
     {
         input.consume_max(usize::MAX);
         native.get_mut().truncate(self.writer.checkpoint);
         self.progress.head = deadline::Head::Pending;
-        unsafe { self.idle(state, input, native, life) }
+        self.idle(state, input, native, life)
     }
 
-    /// # Safety
-    /// State is the original live request, with no outstanding selected-field owners.
-    pub unsafe fn reject_line<'out, 'n, 'w, W, B, K, M, L, R: Request>(
+    pub fn reject_line<W, B, M, L, R: Request>(
         &mut self,
-        state: *mut R,
+        state: &mut R,
         input: &mut crate::Cursor<'_, '_>,
         reason: Rejection<'d>,
-        native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
+        native: Slot<'_, '_, '_, 'd, ID, W, B, L::TransportTag, M>,
         life: &mut L,
     ) -> Completion
     where
-        'd: 'n + 'w,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         fixed::Body<'d>: mem::raw::Convert<B>,
-        K: Copy + Default + 'd,
         M: exec::Mode,
-        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
     {
         let exchange = life.open(&mut self.writer.output.session, self.id);
         unsafe {
@@ -308,17 +296,16 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
 
     /// # Safety
     /// State, input and source belong to this rejected head on the current turn.
-    pub unsafe fn reject_head<'out, 'n, 'w, W, F, M, L, E, Cause, Source>(
+    pub unsafe fn reject_head<W, F, M, L, E, Cause, Source>(
         &mut self,
         state: *const impl Request,
         input: &mut crate::Cursor<'_, '_>,
         life: &mut L,
         source: Source,
         error: head::Error<E, Cause>,
-        mut native: Empty<'out, 'n, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
+        mut native: Slot<'_, '_, '_, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
     ) -> Completion
     where
-        'd: 'n + 'w,
         W: Spec + 'd,
         F: data::raw::Payload<'d>,
         M: exec::Mode,
@@ -329,7 +316,7 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         reject::<_, L, true>(life, exchange, error.into(), &mut self.writer.output.reason);
         drop(source);
         self.writer.rewind(&mut native);
-        unsafe { self.idle(state, input, native, life) }
+        self.idle(unsafe { &*state }, input, native, life)
     }
 
     pub(in crate::session) fn settle(
@@ -347,19 +334,17 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         Ok(())
     }
 
-    pub fn complete<'out, 'n, 'w, W, B, K, M, const MEASURED: bool, L>(
+    pub fn complete<W, B, M, const MEASURED: bool, L>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
-        native: Full<'out, 'n, 'w, 'd, ID, W, B, K, M, MEASURED>,
+        native: Slot<'_, '_, '_, 'd, ID, W, B, L::TransportTag, M, true, MEASURED>,
         life: &mut L,
     ) -> Completion
     where
-        'd: 'n + 'w,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
-        K: Copy + Default + 'd,
         M: exec::Mode,
-        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
     {
         self.settle(input, None)?;
         Ok(publish(
@@ -372,23 +357,19 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         .map(|()| Flow::Continue))
     }
 
-    /// # Safety
-    /// State is the original live request, with no outstanding selected-field owners.
-    pub unsafe fn idle<'out, 'n, 'w, W, B, K, M, L, R: Request>(
+    pub fn idle<W, B, M, L, R: Request>(
         &mut self,
-        state: *const R,
+        state: &R,
         input: &mut crate::Cursor<'_, '_>,
-        native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
+        native: Slot<'_, '_, '_, 'd, ID, W, B, L::TransportTag, M>,
         life: &mut L,
     ) -> Completion
     where
-        'd: 'n + 'w,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         fixed::Body<'d>: mem::raw::Convert<B>,
-        K: Copy + Default + 'd,
         M: exec::Mode,
-        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
     {
         self.settle(input, None)?;
         if self.writer.output.reason.is_some() {
@@ -402,7 +383,7 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         } else {
             Flow::Continue
         };
-        if unsafe { &*state }.has_work() && self.writer.checkpoint == 0 {
+        if state.has_work() && self.writer.checkpoint == 0 {
             write::raw::Output::finish_wake(native, self.writer.connection.into());
         } else {
             write::raw::Output::finish(native, self.writer.connection.into());
@@ -410,33 +391,30 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         Ok(Ok(flow))
     }
 
-    pub fn interim<'out, 'n, 'w, W, B, K, M, L>(
+    pub fn interim<W, B, M, L>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
-        native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
+        native: Slot<'_, '_, '_, 'd, ID, W, B, L::TransportTag, M>,
         life: &mut L,
     ) -> Completion
     where
-        'd: 'n + 'w,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         fixed::Body<'d>: mem::raw::Convert<B>,
-        K: Copy + Default + 'd,
         M: exec::Mode,
-        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
     {
         self.settle(input, None)?;
         self.writer
             .finish_fixed(native, crate::CONTINUE_100, life, self.id)
     }
 
-    pub fn flush<'out, 'n, 'w, W, B, K, M>(
+    pub fn flush<W, B, K, M>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
-        native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
+        native: Slot<'_, '_, '_, 'd, ID, W, B, K, M>,
     ) -> Completion
     where
-        'd: 'n + 'w,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         K: Copy + 'd,
@@ -447,13 +425,12 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         Ok(Ok(Flow::Continue))
     }
 
-    pub fn stream<'out, 'n, 'w, W, B, K, M>(
+    pub fn stream<W, B, K, M>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
-        native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
+        native: Slot<'_, '_, '_, 'd, ID, W, B, K, M>,
     ) -> Completion
     where
-        'd: 'n + 'w,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         K: Copy + 'd,
@@ -470,14 +447,13 @@ impl<'d, A: output::Activity, S, T: switch::Engine<'d>, C: Default, ID: Identity
         Ok(Ok(flow))
     }
 
-    pub fn switched<'out, 'n, 'w, W, B, K, M>(
+    pub fn switched<W, B, K, M>(
         &mut self,
         input: &mut crate::Cursor<'_, '_>,
-        native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
+        native: Slot<'_, '_, '_, 'd, ID, W, B, K, M>,
         staged: Result<T::Staged, pump::Reject>,
     ) -> Completion
     where
-        'd: 'n + 'w,
         W: Spec + 'd,
         B: data::raw::Payload<'d>,
         K: Copy + 'd,

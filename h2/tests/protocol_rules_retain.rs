@@ -66,8 +66,7 @@ fn survives_table_churn() {
         return;
     };
 
-    let (headers, selected, _) = head.into_parts();
-    let (path_at, name_at) = selected.into_inner();
+    let (headers, (path_at, name_at), _) = head.into_parts();
 
     for index in 1..96u32 {
         let path = format!("/churn/{index:03}/{}", "p".repeat(32));
@@ -162,7 +161,8 @@ fn survives_direct_splits() {
         Entry::new(b":path", b"/fragmented/direct/value"),
         Entry::new(b"x-name", b"stable-fragment-owner"),
     ])
-    .encode_never();
+    .try_never()
+    .expect("never-indexed literal block");
 
     for split in 1..block.len() {
         let mut conn: Connection<block::Plan, Stable> = Validated::new(Config::default())
@@ -369,7 +369,7 @@ fn validates_push_method() {
 
     assert!(conn.next_event().is_none());
     assert!(
-        (Wire::new(conn.output().0)
+        (Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol wire fixture"))
             == (Some((
@@ -407,7 +407,7 @@ fn validates_push_authority() {
 
     assert!(conn.next_event().is_none());
     assert!(
-        (Wire::new(conn.output().0)
+        (Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol wire fixture"))
             == (Some((
@@ -417,7 +417,7 @@ fn validates_push_authority() {
     );
     assert!(
         !conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(2).expect("fixture domain"))
             .is_some()

@@ -2,17 +2,14 @@ pub mod common;
 
 use std::{cell::Cell, task::Poll};
 
-use common::{
-    codec::Bytes,
-    grpc::{
-        clients,
-        native::{Peer, UNIMPLEMENTED_RESPONSE, ZERO_WINDOW},
-    },
+use common::grpc::{
+    clients,
+    native::{Peer, UNIMPLEMENTED_RESPONSE, ZERO_WINDOW},
 };
 use dope::core::executor::task::{PollFn, batch, context};
 use dope::core::io::socket::Listener;
 use dope_test::fibers;
-use sark_grpc::{client::manifold::Error, details::Diagnostic, metadata::Metadata};
+use sark_grpc::{client::manifold::Error, details::Diagnostic, encode::Bytes, metadata::Metadata};
 use sark_h2::{
     conn,
     frame::{numbers::ErrorCode, payload::Payload},
@@ -57,7 +54,7 @@ fn finish_wakes_sender() {
                     .expect("request drive")
                     .expect("request admission");
                 fibers::TEST
-                    .try_run(app, request.send(Bytes, &b"queued".to_vec()))
+                    .try_run(app, request.send(Bytes, b"queued"))
                     .expect("send drive")
                     .expect("occupy sole request owner");
                 let mut second = fibers::TEST
@@ -126,7 +123,7 @@ fn finish_wakes_sender() {
                     batch::Join::from_map(&mut pool, tasks, |(request, send)| {
                         dope_fiber::fiber!('_ => async move {
                             if let Some(send) = send {
-                                send.send(Bytes, &b"waiting".to_vec()).await
+                                send.send(Bytes, b"waiting").await
                                     .expect("released request owner wakes sender");
                                 assert!(seen.get(), "sender waits until finish releases the owner");
                             }

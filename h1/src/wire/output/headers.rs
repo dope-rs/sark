@@ -8,13 +8,14 @@ use o3::buffer::{
 };
 use sark_core::life::response::Capture;
 use sark_http::{
-    field,
+    field::{self, storage::Lower},
     h1::head::{line::Version, response::Server},
+    literal,
     owner::evidence,
     payload::{
         compress::{self, Compression},
         response::{
-            Content, Encode, dispatch, encoded, exact,
+            Content, Encode, Encoded, dispatch, encoded, exact,
             headers::{self, Application},
             status::{self, Source as _},
         },
@@ -23,11 +24,11 @@ use sark_http::{
 
 use crate::wire::output::{Error, Mode};
 
-const ENTRIES: [headers::Entry<'_>; 1] = [headers::Entry::new(
-    field::literal!(headers::Name::try_bytes(b"content-encoding")),
-    field::literal!(field::Value::try_bytes(b"gzip")),
+const ENTRIES: [field::Entry<'_, Application>; 1] = [field::Entry::new(
+    literal!(Lower::try_header(b"content-encoding")),
+    literal!(field::Value::try_bytes(b"gzip")),
 )];
-const FIELDS: headers::Group<'_> = field::literal!(headers::Group::try_new(
+const FIELDS: headers::Group<'_> = literal!(headers::Group::try_new(
     &ENTRIES,
     b"content-encoding: gzip\r\n",
 ));
@@ -39,7 +40,7 @@ pub struct Headers<'a> {
     pub response: Context,
 }
 
-impl<'a> Headers<'a> {
+impl Headers<'_> {
     pub(crate) fn exact<R: exact::Reply>(
         self,
         bytes: write::raw::Slice<'_, &mut usize>,
@@ -66,27 +67,23 @@ impl<'a> Headers<'a> {
         body: impl Encode,
         len: usize,
     ) -> Result<Option<storage::Exact>, Error> {
-        let base = out.written();
-        if base.checked_add(len).is_none() {
-            return Err(Error::Overflow { base, added: len });
-        }
         let mut stage = out.stage();
         if let Ok(target) = stage.body().try_limit(len, 0) {
-            encoded::write::<true, _, _>(body, target)?;
+            Encoded::<true>.write(body, target)?;
             stage.commit();
             return Ok(None);
         }
-        Ok(Some(encoded::build(body, len)?))
+        super::external(out.written(), len, body).map(Some)
     }
 
     pub fn fields<Status: status::Source>(
         self,
         out: &mut Writer<'_>,
         status: Status::Value,
-        fields: &impl field::Source<headers::Application>,
+        fields: &impl field::Source<Application>,
     ) -> Result<usize, response::Error> {
         out.put_status::<Status>(self.response.version(), status)?;
-        out.fields(fields)
+        out.fields(fields, 0)
     }
 
     fn tail(self, out: &mut Writer<'_>, len: usize) -> Result<(), response::Error> {
@@ -94,11 +91,7 @@ impl<'a> Headers<'a> {
         out.end_head(self.response, self.value, self.policy)
     }
 
-    pub fn head<
-        Status: status::Source,
-        H: field::Source<headers::Application>,
-        C: response::Count,
-    >(
+    pub fn head<Status: status::Source, H: field::Source<Application>, C: response::Count>(
         self,
         out: &mut Writer<'_>,
         status: Status::Value,
@@ -110,7 +103,7 @@ impl<'a> Headers<'a> {
 
     pub(super) fn framed<
         Status: status::Source,
-        H: field::Source<headers::Application>,
+        H: field::Source<Application>,
         F: framing::Framing,
         C: response::Count,
     >(
@@ -121,7 +114,7 @@ impl<'a> Headers<'a> {
         frame: F,
     ) -> Result<C, response::Error> {
         out.put_status::<Status>(self.response.version(), status)?;
-        let count = out.fields(fields)?;
+        let count = out.fields(fields, C::default())?;
         frame.write(out)?;
         out.end_head(self.response, self.value, self.policy)?;
         Ok(count)
@@ -227,12 +220,12 @@ impl<'a> Headers<'a> {
     }
 
     pub fn compressed(self, out: &mut Writer<'_>, len: usize) -> Result<(), Error> {
-        out.group(&FIELDS, ())?;
+        out.fields(&FIELDS, ())?;
         self.tail(out, len)?;
         Ok(())
     }
 
-    pub(super) fn gzip<Status: status::Source, H: field::Source<headers::Application>>(
+    pub(super) fn gzip<Status: status::Source, H: field::Source<Application>>(
         self,
         out: &mut Writer<'_>,
         status: Status::Value,
@@ -240,7 +233,7 @@ impl<'a> Headers<'a> {
         len: usize,
     ) -> Result<(), Error> {
         let count = self.fields::<Status>(out, status, fields)?;
-        let count = out.group(&FIELDS, count)?;
+        let count = out.fields(&FIELDS, count)?;
         self.tail(out, len)?;
         if count != 1 {
             return Err(Error::Encoding { actual: count });
@@ -265,7 +258,7 @@ impl<'a> Headers<'a> {
         out.write_slices([
             self.response.version().as_bytes(),
             prefix,
-            self.response.connection_field(),
+            self.response.persistence(),
             self.policy.vary(),
             server,
             name,

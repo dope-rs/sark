@@ -1,6 +1,6 @@
 use sark_h3::qpack::encoder::Encoder;
-use sark_http::field::literal;
 use sark_http::field::metadata::block;
+use sark_http::literal;
 
 use crate::common::{conn::bridge::Pair, field::entry};
 

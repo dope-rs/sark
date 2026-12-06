@@ -31,14 +31,12 @@ use crate::{
 };
 
 mod blocked;
-mod discard;
 mod error;
 pub mod event;
 pub mod io;
 pub mod options;
 pub mod output;
 pub mod push;
-pub use discard::Discard;
 pub use error::Error;
 
 #[repr(u8)]
@@ -285,7 +283,7 @@ pub struct Connection<
     pub(super) qpack: QpackState,
     pub(super) session: SessionState,
     streams: table::Table<'d>,
-    pub(super) ingress: IngressState<'d, event::Queued<'d, P, H>>,
+    pub(super) ingress: IngressState<'d, event::Event<'d, event::Token, P, H>>,
     pub(super) queues: write::Queues<'d>,
     pub(super) validation: marker::PhantomData<fn() -> (P, A)>,
 }

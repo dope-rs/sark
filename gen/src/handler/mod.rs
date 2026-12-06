@@ -58,7 +58,11 @@ impl Handler {
         Ok(Self { fun, entry, args })
     }
 
-    pub(super) fn expand(self, paths: &Paths, h1: crate::runtime::H1) -> syn::Result<TokenStream> {
+    pub(super) fn expand(
+        self,
+        paths: &Paths,
+        h1: crate::runtime::H1<'_>,
+    ) -> syn::Result<TokenStream> {
         use crate::types::{Generics, Lifetimes};
         use inputs::{Body, Request, State};
         use syn::ReturnType;
@@ -184,7 +188,7 @@ impl Handler {
         let state = match mode {
             Mode::Task => {
                 let lives = Lifetimes::new(declared);
-                if lives.driver(true)? {
+                if lives.driver()? {
                     lives.anonymous("d")
                 } else {
                     declared.clone()
@@ -301,7 +305,7 @@ impl Handler {
         let outer = if matches!(mode, Mode::Task) {
             task::expand(paths, &mut fun, &input, &generics, &name, &state, &output)
         } else {
-            let [v_state, v_rqst] = generics.locals(["__sark_state", "__sark_request"]);
+            let [v_state, v_rqst] = generics.idents(["__sark_state", "__sark_request"]);
             let source = generics.ident("__SarkSource");
             let ranges = generics.ident("__SarkRanges");
             let body_ty = body
@@ -340,7 +344,7 @@ impl Handler {
                 let env_arg =
                     matches!(input.state, State::Argument { .. }).then(|| quote::quote!(#v_state,));
                 let discard = matches!(input.request, Request::Declared).then(|| {
-                    let declared = generics.local("__sark_declared_request");
+                    let declared = generics.ident("__sark_declared_request");
                     quote::quote!({ let #declared = #v_rqst; })
                 });
                 let raw_args = (request || body.is_some())

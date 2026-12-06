@@ -6,19 +6,19 @@ use dope::{
 };
 use dope_fiber::reply::{self, order::Depth, recv::attach};
 use o3::{
-    base::cell::region,
+    base::{cell::region, time::Positive},
     buffer::pool,
     depot::{self, arena::slab, queue::links},
 };
 
 use crate::{
-    capacity,
     config::report,
+    exchange::capacity,
+    exchange::net::reuse,
     exchange::net::{
         self, Lane,
         pools::{Entry, Pool, State, sealed::row},
     },
-    exchange::reuse,
 };
 
 pub(crate) struct Bound<
@@ -167,7 +167,7 @@ impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<
     pub(in crate::exchange::net) fn complete(
         &self,
         driver: &mut driver::Local<'d>,
-        budget: reuse::Budget,
+        budget: Option<Positive>,
         cause: Option<capacity::Error>,
     ) -> Option<Tag> {
         let entry = self.entry();

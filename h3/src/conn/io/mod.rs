@@ -3,15 +3,27 @@ mod events;
 pub mod ingress;
 mod prepared;
 pub use prepared::Prepared;
+pub(crate) mod raw;
 pub mod replies;
 mod send;
-mod step;
 pub(crate) mod write;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Resume {
     Idle,
     Ready,
+}
+
+/// Result of one bounded protocol step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[must_use = "pending protocol work must be driven again"]
+pub enum Step<T> {
+    /// One semantic item was transferred to the caller.
+    Item(T),
+    /// Work progressed or remains queued, but no item is available yet.
+    More,
+    /// Neither an item nor resumable protocol work remains.
+    Idle,
 }
 
 pub use control::Control;
@@ -25,7 +37,6 @@ use sark_http::{
     field::metadata::{block, section::rules},
 };
 pub use send::Send;
-pub use step::Step;
 
 use crate::{conn, stream};
 
@@ -41,7 +52,7 @@ pub struct Stream<
     target: stream::Target,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Stream<'a, 'd, P, A, H> {
+impl<P: rules::Policy, A: rules::Push, H: block::Initial> Stream<'_, '_, P, A, H> {
     pub const fn stream_id(&self) -> Id {
         self.target.stream_id()
     }

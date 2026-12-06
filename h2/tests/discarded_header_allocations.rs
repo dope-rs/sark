@@ -36,11 +36,7 @@ fn refusal_avoids_scratch() {
                         .try_encode(0x20, &mut block)
                         .is_ok()
                 );
-                block.extend(
-                    Literal::new(field.name, field.value)
-                        .try_with(true, encoding)
-                        .expect("literal"),
-                );
+                block.extend(Literal(field).try_encode(true, encoding).expect("literal"));
                 for (split, chunks) in [
                     (block.len(), usize::MAX),
                     (block.len(), 16),
@@ -71,12 +67,14 @@ fn refusal_avoids_scratch() {
                     let (result, count) = Tracker::count(|| {
                         owners
                             .into_iter()
-                            .try_for_each(|owner| server.ingress().ingest_owned(owner).map(|_| ()))
+                            .try_for_each(|owner| server.ingress().ingest(owner).map(|_| ()))
                     });
                     result.expect("discard oversized indexed literal");
                     assert_eq!(count, 0);
                     assert_eq!(
-                        Wire::new(server.output().0).try_reset().expect("reset"),
+                        Wire::new(server.protocol().output().0)
+                            .try_reset()
+                            .expect("reset"),
                         Some((Id::FIRST_CLIENT, ErrorCode::RefusedStream)),
                     );
                 }
@@ -97,12 +95,16 @@ fn refusal_keeps_table() {
                 .try_encode(0x20, &mut block)
                 .is_ok()
         );
-        block.extend(Literal::new(GET[3].name, GET[3].value).encode_plain(true));
+        block.extend(
+            Literal(GET[3])
+                .try_encode(true, Encoding::Plain)
+                .expect("plain literal"),
+        );
         block.extend_from_slice(FIRST_DYNAMIC);
         let field = OVERSIZED_INDEXED[1];
         block.extend(
-            Literal::new(field.name, field.value)
-                .try_encode(true)
+            Literal(field)
+                .try_encode(true, Encoding::Huffman)
                 .expect("literal"),
         );
         block.extend_from_slice(suffix);
@@ -136,11 +138,7 @@ fn refusal_checks_huffman() {
             .is_ok()
     );
     let field = OVERSIZED_INDEXED[1];
-    block.extend(
-        Literal::new(field.name, field.value)
-            .try_bad_tail()
-            .expect("literal"),
-    );
+    block.extend(Literal(field).try_bad_tail().expect("literal"));
     for (limit, chunk, expected) in [
         (
             None,

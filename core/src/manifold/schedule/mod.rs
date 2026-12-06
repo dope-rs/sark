@@ -14,8 +14,6 @@ pub use runtime::Runtime;
 use crate::manifold;
 
 pub const LANES: usize = 7;
-pub type Entry<'a, K, T, const N: usize = LANES> = entry::raw::Slot<'a, K, T, N, true>;
-pub type Vacancy<'a, K, T, const N: usize = LANES> = entry::raw::Slot<'a, K, T, N, false>;
 
 /// Physical resource that owns a blocked stream's next wakeup.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,16 +60,6 @@ const _: () = {
     assert!(core::mem::align_of::<Egress>() == core::mem::align_of::<bool>());
 };
 
-/// Result of one bounded egress turn.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[must_use]
-pub enum Turn<B> {
-    Complete,
-    Progress,
-    Blocked(B),
-    Idle,
-}
-
 /// The statically selected kind of a stream quantum.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WorkClass {
@@ -101,7 +89,7 @@ impl WorkClass {
 
     fn park<K: manifold::raw::Key, T, const N: usize>(
         self,
-        slot: &mut Entry<'_, K, T, N>,
+        slot: &mut entry::raw::Slot<'_, K, T, N, true>,
         wait: Wait,
     ) -> Index<N> {
         let lane = self.blocked_lane(Some(wait));
@@ -115,7 +103,7 @@ impl WorkClass {
 /// One control quantum and its complete scheduling continuation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ControlTurn<B> {
-    step: Step<B>,
+    step: DataTurn<B>,
     activity: WorkClass,
 }
 
@@ -124,55 +112,22 @@ impl<B> ControlTurn<B> {
         Self { step, activity }
     }
 
-    pub const fn progress(next: WorkClass) -> Self {
-        Self {
-            step: Step::Progress(next),
-            activity: WorkClass::Control,
-        }
-    }
-
     pub const fn blocked(block: B) -> Self {
-        Self {
-            step: Step::Blocked(block),
-            activity: WorkClass::Control,
-        }
+        Self::from_step(DataTurn::Blocked(block), WorkClass::Control)
     }
 
     pub const fn complete() -> Self {
-        Self {
-            step: Step::Complete,
-            activity: WorkClass::Control,
-        }
+        Self::from_step(DataTurn::Complete, WorkClass::Control)
     }
 
     pub const fn idle() -> Self {
-        Self {
-            step: Step::Idle,
-            activity: WorkClass::Control,
-        }
-    }
-}
-
-impl<B: Copy> ControlTurn<B> {
-    pub const fn new(egress: Turn<B>, next: WorkClass) -> Self {
-        Self::from_turn(egress, next, WorkClass::Control)
-    }
-
-    pub const fn fused(egress: Turn<B>, next: WorkClass) -> Self {
-        Self::from_turn(egress, next, WorkClass::Data)
-    }
-
-    const fn from_turn(egress: Turn<B>, next: WorkClass, activity: WorkClass) -> Self {
-        Self {
-            step: DataTurn::new(egress, next),
-            activity,
-        }
+        Self::from_step(DataTurn::Idle, WorkClass::Control)
     }
 }
 
 impl<B: Block> ControlTurn<B> {
     fn account(&self, policy: &mut policy::Policy) {
-        if let Step::Blocked(block) = self.step
+        if let DataTurn::Blocked(block) = self.step
             && matches!(
                 (block.wait(), self.activity),
                 (Wait::Egress, WorkClass::Data)
@@ -185,13 +140,13 @@ impl<B: Block> ControlTurn<B> {
     /// Applies the selected turn to the same resident slot.
     pub fn apply<K: manifold::raw::Key, T, const N: usize>(
         self,
-        mut slot: Entry<'_, K, T, N>,
+        mut slot: entry::raw::Slot<'_, K, T, N, true>,
     ) -> Self {
         match self.step {
-            Step::Complete => slot.unlink::<true>(),
-            Step::Idle => slot.unlink::<false>(),
-            Step::Progress(next) => slot.move_to_back(next.ready_lane()),
-            Step::Blocked(block) => {
+            DataTurn::Complete => slot.unlink::<true>(),
+            DataTurn::Idle => slot.unlink::<false>(),
+            DataTurn::Progress(next) => slot.move_to_back(next.ready_lane()),
+            DataTurn::Blocked(block) => {
                 self.activity.park(&mut slot, block.wait());
             }
         }
@@ -207,20 +162,6 @@ pub enum DataTurn<B> {
     Blocked(B),
     Idle,
 }
-
-impl<B: Copy> DataTurn<B> {
-    pub const fn new(egress: Turn<B>, next: WorkClass) -> Self {
-        match egress {
-            Turn::Complete => Self::Complete,
-            Turn::Progress => Self::Progress(next),
-            Turn::Blocked(block) => Self::Blocked(block),
-            Turn::Idle => Self::Idle,
-        }
-    }
-}
-
-/// The same scheduling steps as [`DataTurn`], named for the control quantum.
-type Step<B> = DataTurn<B>;
 
 /// Whether a successful record transaction also makes it runnable.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

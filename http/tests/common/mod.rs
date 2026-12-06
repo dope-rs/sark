@@ -2,7 +2,6 @@ pub mod wire;
 
 pub mod framing;
 
-pub mod request;
 pub mod response;
 
 pub mod head;

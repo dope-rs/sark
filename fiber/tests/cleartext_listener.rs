@@ -1,15 +1,19 @@
 pub mod common;
 
 use std::{
-    convert::Infallible,
+    cell::Cell,
     io::{ErrorKind, Read, Write},
     net::Shutdown,
     time::Duration,
 };
 
 use common::{
-    h2::{peer::Peer, plain::OwnedRpc, tls::UNARY},
-    route::body::tunnels::{WEBSOCKET_FRAMES, WEBSOCKET_OPENING, WEBSOCKET_REPLY},
+    h2::{
+        peer::Peer,
+        plain::{self, OwnedRpc},
+        tls::UNARY,
+    },
+    route::body::tunnels::{Duplex, State, WEBSOCKET_FRAMES, WEBSOCKET_OPENING, WEBSOCKET_REPLY},
     server::peer::{Endpoint as _, Receive as _, Response as _},
 };
 use dope_test::harness::server::Pair;
@@ -21,16 +25,24 @@ const GRPC_REPLY: &[u8] = b"\0\0\0\0\x18\x08\x01\x12\x14abcdefghijklmnopqrst";
 fn selects_protocol_owners() {
     Pair::bind()
         .expect("listener")
-        .run(
+        .check(
             |context, listener| {
-                let (snapshot, failed, reports) = OwnedRpc::run(context, listener);
-                assert_eq!(failed.as_ref().expect("construction"), &1);
+                let counters = Duplex::default();
+                let state = State {
+                    counters: &counters,
+                    finish_output_on_input: false,
+                    hold_output_on_finish: false,
+                };
+                let failed = Cell::new(Ok(0));
+                let reports = OwnedRpc::try_run(context, listener, Some((&state, &failed)))?;
+                let snapshot = counters.snapshot();
+                assert_eq!(failed.into_inner().expect("construction"), 1);
                 reports.assert_empty();
                 assert_eq!(snapshot.capability, 1);
                 assert_eq!(snapshot.after_finish, 1);
                 assert_eq!(snapshot.dropped, 1);
                 assert!(snapshot.websocket_failures.is_empty(), "{snapshot:?}");
-                Ok::<_, Infallible>(())
+                Ok::<_, plain::Error>(())
             },
             |address| {
                 let (mut wire, mut client) =
@@ -91,17 +103,18 @@ fn selects_protocol_owners() {
                 assert!(output.is_empty());
                 assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
             },
+            |result| result.expect("cleartext server"),
         )
         .expect("shared cleartext listener");
 }
 
 #[test]
 fn selects_plain_protocols() {
-    Pair::bind().expect("plain listener").run(
+    Pair::bind().expect("plain listener").check(
         |context, listener| {
-            let reports = OwnedRpc::run_plain(context, listener);
+            let reports = OwnedRpc::try_run(context, listener, None)?;
             reports.assert_empty();
-            Ok::<_, Infallible>(())
+            Ok::<_, plain::Error>(())
         },
         |address| {
             let response = address.try_get("/hello").expect("plain HTTP");
@@ -151,5 +164,6 @@ fn selects_plain_protocols() {
             wire.shutdown(Shutdown::Write).expect("H2 EOF");
             wire.read_to_end(&mut Vec::new()).expect("H2 retirement");
         },
+        |result| result.expect("cleartext server"),
     ).expect("plain cleartext listener");
 }

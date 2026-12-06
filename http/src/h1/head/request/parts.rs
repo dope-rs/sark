@@ -4,7 +4,7 @@ use o3::{buffer, buffer::storage};
 
 use crate::h1::head::{
     Limit, ParseError,
-    request::{Kind, Plan, Route, trace},
+    request::{Plan, Route, trace},
     state,
 };
 
@@ -25,7 +25,7 @@ impl Clone for Parts<&[u8]> {
 
 impl<'owner> Parts<&'owner [u8]> {
     pub fn scan(bytes: &'owner [u8], limit: Limit) -> Result<Option<Self>, ParseError<Infallible>> {
-        let (_, output) = state::State::new(Kind, limit).scan(bytes)?;
+        let output = state::State::<Plan>::new((), limit).scan(bytes)?;
         Ok(output.map(|head| Self::new(bytes, head)))
     }
 
@@ -78,7 +78,7 @@ impl Parts<storage::Owned, trace::Fields> {
         limit: Limit,
     ) -> Result<Option<Self>, ParseError<trace::Error>> {
         let mut fields = trace::Fields::default();
-        let mut parser = state::State::new(Kind, limit);
+        let mut parser = state::State::<Plan>::new((), limit);
         while let Some(field) = parser.read(source.as_ref())? {
             fields.observe(field).map_err(ParseError::Sink)?;
         }
@@ -98,7 +98,7 @@ impl Parts<storage::Owned, trace::Fields> {
                 self.head.upgrades(),
             ),
             context: self.trace.context,
-            line: self.trace.line.map(trace::Line::from_span),
+            line: self.trace.line,
         }
     }
 }

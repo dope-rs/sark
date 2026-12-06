@@ -1,11 +1,11 @@
 use dope::{core::driver::route, manifold::network::datagram::send};
-use dope_quic::{conn::id, wire::stream::Id};
+use dope_quic::{conn::id, stream::release, wire::stream::Id};
 use sark_core::life::{self, endpoint, mode};
 
 use crate::manifold::server::failure;
 
 pub trait Mode<'d, const ID: u8>:
-    life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: dope_quic::stream::release::Mode>
+    life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: release::Mode>
     + endpoint::Mode<id::Domain<id::Driver<'d>, ID>, send::Owner<'d, route::KeyTag<ID>>>
     + failure::Sink<id::Handle<id::Driver<'d>, ID>>
     + failure::Packet

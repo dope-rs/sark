@@ -68,7 +68,7 @@ pub(crate) fn build(
     output: Option<&syn::Type>,
     retained: bool,
     attrs: &Attrs,
-    h1: H1,
+    h1: H1<'_>,
 ) -> proc_macro2::TokenStream {
     use quote::quote;
     let ns_http = &paths.http;

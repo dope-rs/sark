@@ -19,8 +19,8 @@ pub(crate) mod budget;
 mod claims;
 mod sealed;
 
+pub(in crate::client) use claims::Claims;
 pub(crate) use claims::Error;
-pub(in crate::client) use claims::{Claims, Fault};
 use claims::{Completion, EventTag, Node, Stream, Tail};
 pub(in crate::client) use sealed::Progress;
 
@@ -62,10 +62,10 @@ impl<'d> UnaryResult<'d> {
     pub fn into_decoded<D: crate::Codec>(
         mut self,
         codec: &mut D,
-    ) -> Result<D::Owned<'d>, crate::Status> {
+    ) -> Result<D::Decode<'d>, crate::Status> {
         let frame = self.take_payload()?;
         drop(self);
-        codec.decode_frame(frame)
+        codec.decode(frame)
     }
 }
 
@@ -82,11 +82,11 @@ impl<'d> Decoded<message::Frame<'d>> {
     pub fn into_decoded<D: crate::Codec>(
         self,
         codec: &mut D,
-    ) -> Result<Decoded<D::Owned<'d>>, crate::Status> {
+    ) -> Result<Decoded<D::Decode<'d>>, crate::Status> {
         Ok(match self {
             Self::Headers { metadata } => Decoded::Headers { metadata },
             Self::Message { message } => Decoded::Message {
-                message: codec.decode_frame(message)?,
+                message: codec.decode(message)?,
             },
             Self::Trailers { status } => {
                 if status.code() != crate::Code::Ok {
@@ -149,30 +149,42 @@ impl<'d> Ticket<'d> for UnaryKey {
     fn reserve(claims: &mut Claims<'d>) -> Result<(Self, calls::Target), crate::Status> {
         let slot = slab::raw::Vacant::try_new(&mut claims.completions)
             .map_err(|cause| crate::Status::claim(Error::UnaryCapacity(cause)))?;
-        let key = Self(slot.insert(Completion::Pending));
+        let key = Self(slot.insert(Completion::Pending(None)));
         Ok((key, calls::Target::Unary(key)))
     }
 
-    fn poll<'a, 'wait>(
+    fn poll<'a, 'wait, const LIVE: bool>(
         self,
-        claims: &'a mut Claims<'d>,
-        fault: &mut Fault,
+        input: &'a mut assemble::Assembler<'d>,
         waiters: &'wait table::Table<'d>,
     ) -> Result<Progress<'wait, 'd, Self::Ready<'a>>, crate::Status> {
-        let claim = slab::raw::Occupied::try_new(&mut claims.completions, self.0)
-            .map_err(|cause| crate::Status::claim(Error::Completion(cause)))?;
+        let claims = &mut input.claims;
+        let fault = &mut input.fault;
+        let claim = match slab::raw::Occupied::try_new(&mut claims.completions, self.0) {
+            Ok(claim) => claim,
+            Err(_) if !LIVE => return Ok(Progress::Missing),
+            Err(cause) => return Err(crate::Status::claim(Error::Completion(cause))),
+        };
         let ready = match claim.get() {
-            Completion::Pending => {
-                return Ok(Progress::Pending(sealed::slot(waiters, self.slot())));
+            Completion::Pending(None) if LIVE => {
+                return sealed::pending(waiters, self.slot(), fault);
+            }
+            Completion::Pending(None) => {
+                claim.discard();
+                return Ok(Progress::Disconnected);
+            }
+            Completion::Pending(Some(reason)) => {
+                let reason = *reason;
+                claim.discard();
+                return Err(sealed::shutdown::<LIVE>(reason, fault));
             }
             Completion::Ready(ready) => *ready,
         };
         let mut ready = slab::raw::Occupied::try_new(&mut claims.ready, ready)
             .map_err(|cause| crate::Status::claim(Error::Ready(cause.value().index() as usize)))?;
         claim.remove();
-        fault.release(&mut claims.budget, ready.get_mut().charge.take());
-        if let Some(error) = fault.take() {
-            let status = error.take().0;
+        if let Err(status) = fault.settle::<LIVE>(&mut claims.budget, ready.get_mut().charge.take())
+        {
             ready.discard();
             return Err(status);
         }
@@ -197,7 +209,7 @@ impl<'d> Consume<'d> for UnaryKey {
 }
 
 impl<'a, 'd, D: crate::Codec> Consume<'d, &'a mut D> for UnaryKey {
-    type Output = D::Owned<'d>;
+    type Output = D::Decode<'d>;
 
     fn consume(
         mut ready: Self::Ready<'_>,
@@ -212,7 +224,7 @@ impl<'a, 'd, D: crate::Codec> Consume<'d, &'a mut D> for UnaryKey {
             Err(status) => Err(replace(status, crate::Status::ok())),
         };
         ready.discard();
-        codec.decode_frame(frame?)
+        codec.decode(frame?)
     }
 }
 
@@ -233,27 +245,40 @@ impl<'d> Ticket<'d> for StreamKey {
     fn reserve(claims: &mut Claims<'d>) -> Result<(Self, calls::Target), crate::Status> {
         let slot = slab::raw::Vacant::try_new(&mut claims.streams)
             .map_err(|cause| crate::Status::claim(Error::StreamCapacity(cause)))?;
-        let key = Self(slot.insert(Stream::Empty));
+        let key = Self(slot.insert(Stream::Empty(None)));
         Ok((key, calls::Target::Streaming(key)))
     }
 
-    fn poll<'a, 'wait>(
+    fn poll<'a, 'wait, const LIVE: bool>(
         self,
-        claims: &'a mut Claims<'d>,
-        fault: &mut Fault,
+        input: &'a mut assemble::Assembler<'d>,
         waiters: &'wait table::Table<'d>,
     ) -> Result<Progress<'wait, 'd, Self::Ready<'a>>, crate::Status> {
+        let claims = &mut input.claims;
+        let fault = &mut input.fault;
         let Claims {
             streams,
             events,
             offset,
             ..
         } = claims;
-        let mut stream = slab::raw::Occupied::try_new(streams, self.0)
-            .map_err(|cause| crate::Status::claim(Error::Stream(cause)))?;
+        let mut stream = match slab::raw::Occupied::try_new(streams, self.0) {
+            Ok(stream) => stream,
+            Err(_) if !LIVE => return Ok(Progress::Missing),
+            Err(cause) => return Err(crate::Status::claim(Error::Stream(cause))),
+        };
         let (head, tail) = match stream.get() {
-            Stream::Empty => {
-                return Ok(Progress::Pending(sealed::slot(waiters, self.slot(*offset))));
+            Stream::Empty(None) if LIVE => {
+                return sealed::pending(waiters, self.slot(*offset), fault);
+            }
+            Stream::Empty(None) => {
+                stream.discard();
+                return Ok(Progress::Disconnected);
+            }
+            Stream::Empty(Some(reason)) => {
+                let reason = *reason;
+                stream.discard();
+                return Err(sealed::shutdown::<LIVE>(reason, fault));
             }
             Stream::Open { head, tail } => (*head, *tail),
         };
@@ -261,14 +286,15 @@ impl<'d> Ticket<'d> for StreamKey {
             .map_err(|cause| crate::Status::claim(Error::Event(cause)))?;
         match (node.get().next, tail) {
             (Some(head), tail) => *stream.get_mut() = Stream::Open { head, tail },
-            (None, Tail::Open(_)) => *stream.get_mut() = Stream::Empty,
-            (None, Tail::Closed) => {
+            (None, Tail::Open(_)) => *stream.get_mut() = Stream::Empty(None),
+            (None, Tail::Closed(Some(reason))) => *stream.get_mut() = Stream::Empty(Some(reason)),
+            (None, Tail::Closed(None)) => {
                 stream.remove();
             }
         }
-        fault.release(&mut claims.budget, node.get_mut().delivery.charge.take());
-        if let Some(error) = fault.take() {
-            let status = error.take().0;
+        if let Err(status) =
+            fault.settle::<LIVE>(&mut claims.budget, node.get_mut().delivery.charge.take())
+        {
             node.discard();
             return Err(status);
         }

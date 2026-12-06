@@ -1,10 +1,11 @@
 use std::borrow::Cow;
 
-use o3::alloc::{self, StrExt as _};
+use o3::alloc;
 
-use crate::{
-    field::{self, Error, head::known, storage},
-    h1::field::Entry,
+use crate::field::{
+    self, Error,
+    head::known,
+    storage::{self, sealed},
 };
 
 /// An owned or borrowed HTTP field name validated before storage.
@@ -56,46 +57,20 @@ impl<'a> Name<&'a [u8]> {
     }
 }
 
-impl<'field> Name<Cow<'field, str>> {
+impl Name<Cow<'_, str>> {
     pub const CONTENT_TYPE: Self = Self(Cow::Borrowed(known::CONTENT_TYPE));
 
     pub fn try_copy(name: &[u8]) -> Result<Self, storage::Error> {
-        if let Some(known) = known::from_bytes(name) {
+        if let Some(known) = known::NAMES.get(name) {
             return Ok(Self(Cow::Borrowed(known)));
         }
         let name = Name::try_bytes(name).map_err(storage::Error::Syntax)?;
-        Self::try_lowered(name).map_err(storage::Error::Allocation)
-    }
-
-    pub(crate) fn try_entry(field: Entry<'_>) -> Result<Self, alloc::Exhausted> {
-        let name = field.name();
-        match known::from_bytes(name) {
-            Some(known) => Ok(Self(Cow::Borrowed(known))),
-            None => Self::try_lowered(Name(name)),
-        }
-    }
-
-    fn try_lowered(name: Name<&[u8]>) -> Result<Self, alloc::Exhausted> {
-        let mut name = name.as_str().try_to_owned()?;
-        name.make_ascii_lowercase();
-        Ok(Self(Cow::Owned(name)))
+        Ok(Self(Cow::Owned(
+            sealed::lower(name).map_err(storage::Error::Allocation)?,
+        )))
     }
 
     pub fn try_owned(self) -> Result<Name<String>, alloc::Exhausted> {
         Ok(Name(storage::try_own(self.0)?))
-    }
-
-    pub(crate) fn try_lower(mut self) -> Result<Self, alloc::Exhausted> {
-        if self.0.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            match known::from_bytes(self.0.as_bytes()) {
-                Some(known) => self.0 = Cow::Borrowed(known),
-                None => {
-                    let mut name = storage::try_own(self.0)?;
-                    name.make_ascii_lowercase();
-                    self.0 = Cow::Owned(name);
-                }
-            }
-        }
-        Ok(self)
     }
 }

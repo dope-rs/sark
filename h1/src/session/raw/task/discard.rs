@@ -59,7 +59,6 @@ pub(super) unsafe fn finish<'env, 'd, 'out, 'a, 'w, const OP: usize, D, ID, W, L
     native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
 ) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
 where
-    'd: 'a + 'w,
     ID: Identity,
     W: Spec + 'd,
     B: admit::Extent,
@@ -122,7 +121,7 @@ where
             exchange.retire(life, life::Outcome::Rejected);
             turn.writer.capture = Default::default();
             turn.writer.output.reason = Some(reason);
-            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
+            return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
         }
     };
     let fields = unsafe { ptr::read(fields) };
@@ -144,5 +143,5 @@ where
         complete.consumed,
         request,
     );
-    ControlFlow::Break(unsafe { turn.idle(state, input, native, life) })
+    ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life))
 }

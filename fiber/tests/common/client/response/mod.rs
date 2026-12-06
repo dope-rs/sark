@@ -2,7 +2,7 @@ use std::{convert::Infallible, task::Poll};
 
 use dope::core::executor::task::{Fiber, context::PollCall};
 use dope::manifold::client::attempt::queue::mailbox;
-use sark_client::{Error, Failure, Safety, capacity, reply};
+use sark_client::{Error, Failure, Safety, exchange::capacity, reply};
 
 pub struct Pending;
 
@@ -32,6 +32,5 @@ impl<'d> Fiber<'d> for Pending {
 }
 
 pub mod head;
-pub mod owners;
 
 pub mod framing;

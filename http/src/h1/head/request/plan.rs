@@ -32,16 +32,13 @@ pub struct Plan {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::h1::head::request) struct Start {
+pub(in crate::h1::head) struct Start {
     target: span::Span,
     plan: target::Target,
     version: line::Version,
     transition: Method,
     fields: u32,
 }
-
-#[derive(Clone, Copy)]
-pub(in crate::h1::head::request) struct Kind;
 
 impl Start {
     pub(super) fn try_new<S: buffer::raw::Source, P: Borrow<line::Parts>>(
@@ -102,13 +99,13 @@ impl Plan {
     }
 }
 
-impl state::Kind for Kind {
+impl state::Kind for Plan {
+    type Input = ();
     type Start = Start;
     type Fields = Fields;
-    type Parts = Plan;
 
     fn start<const CLOSED: bool, E>(
-        self,
+        (): (),
         bytes: &[u8],
     ) -> Result<line::Progress<Start>, ParseError<E>> {
         let progress = match line::Request::progress::<CLOSED>(bytes) {
@@ -121,16 +118,15 @@ impl state::Kind for Kind {
                 return Err(ParseError::Boundary(Boundary::Span(cause)));
             }
         };
-        match progress {
-            line::Progress::Complete(line) => match Start::from(line) {
-                Ok(start) => Ok(line::Progress::Complete(start)),
-                Err(cause) => Err(ParseError::Boundary(cause)),
-            },
-            line::Progress::Partial(cursor) => Ok(line::Progress::Partial(cursor)),
-        }
+        Ok(match progress {
+            line::Progress::Complete(line) => {
+                line::Progress::Complete(Start::from(line).map_err(ParseError::Boundary)?)
+            }
+            line::Progress::Partial(cursor) => line::Progress::Partial(cursor),
+        })
     }
 
-    fn fields(start: Start) -> u32 {
+    fn fields(start: &Start) -> u32 {
         start.fields
     }
 

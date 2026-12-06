@@ -10,25 +10,22 @@ fn initial_and_stalled() {
     assert_eq!(Window::MAX, 0x7fff_ffff);
     assert!(Window::default() == Window::new());
     assert_eq!(Window::new().value(), 65_535);
-    for (value, available, stalled) in [(65_535, 65_535, false), (0, 0, true), (-5, 0, true)] {
+    for (value, free, stalled) in [(65_535, 65_535, false), (0, 0, true), (-5, 0, true)] {
         let window = Window::with(value);
-        assert_eq!(
-            (window.available(), window.is_stalled()),
-            (available, stalled)
-        );
+        assert_eq!((window.available(), window.is_stalled()), (free, stalled));
     }
 }
 
 #[test]
 fn increase_credit() {
-    for (value, increment, expected) in [
+    for (value, inc, expected) in [
         (65_535, 1000, 66_535),
         (0, Window::MAX as u32, Window::MAX),
         (-50_000, 60_000, 10_000),
     ] {
         let mut window = Window::with(value);
         window
-            .increase(Increment::new(increment).expect("increment"))
+            .increase(Increment::new(inc).expect("increment"))
             .expect("credit");
         assert_eq!(window.value(), expected);
         assert!(!window.is_stalled());
@@ -47,7 +44,7 @@ fn increase_credit() {
 
 #[test]
 fn adjust_credit() {
-    for (delta, value, available, stalled) in [
+    for (delta, value, free, stalled) in [
         (10_000, 75_535, 75_535, false),
         (-100_000, -34_465, 0, true),
     ] {
@@ -55,7 +52,7 @@ fn adjust_credit() {
         window.adjust(delta).expect("credit");
         assert_eq!(
             (window.value(), window.available(), window.is_stalled()),
-            (value, available, stalled)
+            (value, free, stalled)
         );
     }
     for (value, delta) in [(Window::MAX, 1), (i32::MIN + 1, -2)] {
@@ -74,23 +71,21 @@ fn adjust_credit() {
 
 #[test]
 fn adjust_then_recovers() {
-    let mut w = Window::new();
-    w.adjust(-200_000)
+    let mut window = Window::new();
+    window
+        .adjust(-200_000)
         .expect("the adjusted window remains in the i32 range");
-    assert!(w.is_stalled());
-    (w.increase(Increment::new(50_000).expect("positive increment")))
-        .as_ref()
-        .expect("the first update remains below the window maximum");
-    assert_eq!(w.value(), 65_535 - 200_000 + 50_000);
-    assert!(w.is_stalled());
-    (w.increase(Increment::new(200_000).expect("positive increment")))
-        .as_ref()
-        .expect("the second update remains below the window maximum");
-    assert!(!w.is_stalled());
+    assert!(window.is_stalled());
+    for (inc, value) in [(50_000, -84_465), (200_000, 115_535)] {
+        window
+            .increase(Increment::new(inc).expect("positive increment"))
+            .expect("update below the window maximum");
+        assert_eq!((window.value(), window.is_stalled()), (value, value <= 0));
+    }
 }
 
 #[test]
-fn pair_uses_available_minimum() {
+fn pair_available_minimum() {
     for (conn, stream, expected) in [(100, 200, 100), (0, 100, 0), (100, -50, 0)] {
         let mut conn = Window::with(conn);
         let mut stream = Window::with(stream);

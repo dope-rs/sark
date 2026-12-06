@@ -16,9 +16,9 @@ impl Key {
             .iter_mut()
             .zip(nonce.as_chunks::<3>().0)
         {
-            *target = base64::encode(*source);
+            *target = base64::Encoder::quantum(*source);
         }
-        let [a, b, _, _] = base64::encode([nonce[15], 0, 0]);
+        let [a, b, _, _] = base64::Encoder::quantum([nonce[15], 0, 0]);
         bytes[20] = a;
         bytes[21] = b;
         Self(bytes)
@@ -50,9 +50,9 @@ impl Key {
             .iter_mut()
             .zip(digest.as_chunks::<3>().0)
         {
-            *target = base64::encode(*source);
+            *target = base64::Encoder::quantum(*source);
         }
-        let [a, b, c, _] = base64::encode([digest[18], digest[19], 0]);
+        let [a, b, c, _] = base64::Encoder::quantum([digest[18], digest[19], 0]);
         accept[24] = a;
         accept[25] = b;
         accept[26] = c;

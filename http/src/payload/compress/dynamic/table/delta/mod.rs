@@ -170,8 +170,9 @@ impl Change {
             let relative = count - base - 1;
             let position = Position::Base(relative);
             let entry = table
-                .view()
-                .try_entry(relative)
+                .storage
+                .memory()
+                .get(relative)
                 .ok_or(Fault::Missing(position))
                 .map_err(Failure::Fault)?;
             (position, entry.size().get(), self.base)

@@ -2,23 +2,24 @@ use dope::core::dope_sys::io::reactor::event;
 use std::convert::Infallible;
 
 use dope::core::BranchError;
-use dope::core::client::provider::{self, Diagnostic};
+use dope::core::client::provider::Diagnostic;
+use dope::core::driver::life::domain::Place;
 use dope::core::driver::{life, route::Identity, settings, settings::errors, storage};
-use dope::core::executor::{self, Requested};
+use dope::core::executor::{self, Requested, Startup, session::Shutdown};
 
 use dope::core::topology::lending;
 use dope::manifold;
 use dope::manifold::app::receive;
 use dope::manifold::network::conn::pool::change;
-use dope::manifold::network::listener;
+use dope::manifold::network::listener::ExecutionError;
 use dope::manifold::network::wire::{self, domain};
 use dope::manifold::timing;
 use sark_h1::server::{
-    date,
     deadline::policies,
     listener::{bind, failure},
     run::{Plan, prepare},
 };
+use sark_http::field::date;
 
 #[derive(Debug)]
 pub enum Build<P> {
@@ -27,19 +28,14 @@ pub enum Build<P> {
     Listener(manifold::BuildError<bind::Error>),
 }
 
-pub type Run<Q, E> = provider::Run<
-    Build<E>,
+type Served<'a, Q, E = Infallible> = Result<
     Requested<Q>,
-    listener::ExecutionError,
-    <Q as executor::Startup>::Error,
+    Diagnostic<'a, Build<E>, Requested<Q>, ExecutionError, <Q as Startup>::Error>,
 >;
 
-pub type Served<'a, Q, E = Infallible> = provider::Finished<
-    'a,
-    Build<E>,
-    Requested<Q>,
-    listener::ExecutionError,
-    <Q as executor::Startup>::Error,
+type Execution<Q, E> = Result<
+    (Result<Requested<Q>, ExecutionError>, Option<Shutdown>),
+    lending::Error<Build<E>, Infallible, <Q as Startup>::Error>,
 >;
 
 pub trait Serve<S>: Sized {
@@ -57,7 +53,7 @@ pub trait Serve<S>: Sized {
         wire: Wire,
         clock: &'c date::Clock,
         core: &mut life::Core<'env, 'd, Q, Report>,
-    ) -> Run<Q, E>
+    ) -> Execution<Q, E>
     where
         W: wire::Spec + 'd,
         ID: Identity + 'd,
@@ -65,7 +61,7 @@ pub trait Serve<S>: Sized {
         P: settings::Profile + timing::Policy,
         Wire: change::Prepare<'w, 'd, ID, W>,
         D: policies::Policy<'d, ID>,
-        Q: executor::Startup,
+        Q: Startup,
         Report: event::Report<Event = crate::Reported>,
         S: failure::Policy<W>;
 
@@ -91,7 +87,7 @@ pub trait Serve<S>: Sized {
                 return finish(report, Err(Diagnostic::build(&Build::Prepare(cause))));
             }
         };
-        let mut place = life::domain::Place::default();
+        let mut place = Place::default();
         let native = match context.try_build(layout, &mut place) {
             Ok(native) => native,
             Err(cause) => {
@@ -101,14 +97,12 @@ pub trait Serve<S>: Sized {
         };
         native.observe(
             (),
-            (state, config, wire::Identity, plan, clock),
-            |(state, config, wire, plan, clock), _, core| {
-                Self::run::<wire::Identity, ID, Date, P, _, _, _, _, Infallible>(
-                    &state, config, plan, wire, &clock, core,
-                )
+            (state, config, plan),
+            |(state, config, plan), _storage, core| {
+                Self::run(&state, config, plan, wire::Identity, &clock, core)
             },
             report,
-            |report, outcome| provider::finish(report, outcome, finish),
+            |report, result| Diagnostic::finish(report, result, finish),
         )
     }
 
@@ -149,7 +143,7 @@ pub trait Serve<S>: Sized {
             }
         };
         let store = storage::Value::new(owner);
-        let mut place = life::domain::Place::default();
+        let mut place = Place::default();
         let native = match context.try_build(layout, &mut place) {
             Ok(native) => native,
             Err(cause) => {
@@ -159,19 +153,17 @@ pub trait Serve<S>: Sized {
         };
         native.observe(
             store,
-            (state, config, wire, plan, clock),
-            |(state, config, wire, plan, clock), store, core| {
+            (state, config, wire, plan),
+            |(state, config, wire, plan), store, core| {
                 let wire = store
                     .pinned()
                     .get_ref()
                     .bind(wire)
                     .map_err(|cause| lending::Error::Build(Build::Wire(cause)))?;
-                Self::run::<W, ID, Date, P, _, _, _, _, B::Error>(
-                    &state, config, plan, wire, &clock, core,
-                )
+                Self::run(&state, config, plan, wire, &clock, core)
             },
             report,
-            |report, outcome| provider::finish(report, outcome, finish),
+            |report, result| Diagnostic::finish(report, result, finish),
         )
     }
 }

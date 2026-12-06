@@ -41,6 +41,7 @@ const _: () = assert!(size_of::<Drain>() == size_of::<u8>());
 
 pub(in crate::client) fn ingest<'d, I>(
     state: &mut session::State<'d>,
+    input: &mut Assembler<'d>,
     source: &mut I,
     waiters: &table::Table<'d>,
 ) -> Result<Poll<()>, crate::Status>
@@ -48,7 +49,6 @@ where
     I: Iterator<Item = Shared<resident::State<'d>>>,
 {
     let session::State {
-        ingress: input,
         calls,
         connection: conn,
         ..
@@ -102,11 +102,6 @@ where
                     let grant = input.admission(calls, stream, Reason::ResetUnknown)?;
                     input.reset(grant, conn, waiters, status)
                 }
-                Pending::GoAway {
-                    boundary,
-                    shutdown,
-                    next,
-                } => input.goaway(calls, conn, waiters, boundary, shutdown, next),
             }?;
             if blocked {
                 drain = Drain::Blocked;
@@ -131,7 +126,7 @@ where
                 break;
             };
             let front = if waiting {
-                let Some(stream) = input.pending.as_ref().and_then(Pending::stream) else {
+                let Some(stream) = input.pending.as_ref().map(Pending::stream) else {
                     break;
                 };
                 Some(stream)
@@ -156,8 +151,7 @@ where
                     }
                     let head = unsafe { ptr::read(head) };
                     let conn = unsafe { event.finish::<false>(None) };
-                    let (fields, select, _) = head.into_parts();
-                    let () = select.into_inner();
+                    let (fields, (), _) = head.into_parts();
                     head::ingest::<false>(input, grant, conn, waiters, fields, boundary)?
                 }
                 Event::Trailers {
@@ -187,8 +181,7 @@ where
                     };
                     let head = unsafe { ptr::read(head) };
                     let conn = unsafe { event.finish::<false>(None) };
-                    let (fields, select, ()) = head.into_parts();
-                    let () = select.into_inner();
+                    let (fields, (), ()) = head.into_parts();
                     let Some(grant) = grant else {
                         input.pending = Some(Pending::Trailers { stream, fields });
                         continue;
@@ -260,7 +253,7 @@ where
                     let (last, error) = (*last, *error);
                     let debug = unsafe { ptr::read(debug) };
                     let conn = unsafe { event.finish::<false>(None) };
-                    let blocked = input.goaway(
+                    let shutdown = input.goaway(
                         calls,
                         conn,
                         waiters,
@@ -269,10 +262,10 @@ where
                             ErrorCode::NoError => Shutdown::Clean,
                             _ => Shutdown::Failed,
                         },
-                        0,
                     );
                     drop(debug);
-                    blocked?
+                    shutdown?;
+                    false
                 }
                 _ => {
                     event.discard();
@@ -380,7 +373,7 @@ fn deframe<'d, const N: usize>(
         let charge = match input.claims.budget.admit(message.len()) {
             Ok(budget::Admit::Ready(charge)) => charge,
             Ok(budget::Admit::Blocked(status)) => {
-                if input.pending.is_some() || input.claims.budget.can_release(calls.charges()) {
+                if input.pending.is_some() || input.claims.budget.can_release(calls) {
                     return Ok(Poll::Pending);
                 }
                 return Err(Failure::Reject(status));

@@ -30,10 +30,7 @@ use dope::{
     manifold::network::datagram::RejectCause,
 };
 use dope_quic::conn::life::options::Options;
-use dope_quic::runtime::{
-    endpoint::{config::Config, server::Plan},
-    routing,
-};
+use dope_quic::runtime::endpoint::{config::Config, server::Plan};
 use dope_quic::rustls::ServerConfig;
 use dope_quic::{
     conn::{id, life::tls::clients::Authority, output::transmit, stream},
@@ -333,7 +330,7 @@ impl Network {
         tls: ServerConfig,
         options: Options,
         endpoint: Config,
-    ) -> sessions::Planned<'g, routing::Plain, net::UdpSocket> {
+    ) -> Result<(Plan<'g, LISTENER>, net::UdpSocket), sessions::Error<'g>> {
         use sessions::Error;
         let plan = Plan::new(address, tls, options, endpoint).map_err(Error::Endpoint)?;
         Ok((plan, port))

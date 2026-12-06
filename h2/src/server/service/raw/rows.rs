@@ -1,10 +1,11 @@
+use crate::server::SelectedInput;
 use crate::{
     conn::{self, event},
     frame::numbers,
     server::{
         response,
         service::{self, BytesBody, Fields, Product, Ready, Request, Route},
-        task::{self, timers},
+        task::{self, timers, works::Router},
     },
     stream,
 };
@@ -36,8 +37,8 @@ where
     }
 
     fn data<O: credit::Origin, F, M, P, const DATA: usize>(
-        _: &mut task::works::Router<'_, Self, (), ()>,
-        current: task::raw::Current<
+        _: &mut Router<'_, Self, (), ()>,
+        current: SelectedInput<
             '_,
             '_,
             '_,
@@ -111,8 +112,7 @@ where
                     let row = unsafe { metadata.as_ptr().read() };
                     row.into_uninit();
                     drop(value);
-                    conn.streams()
-                        .cancel(key, numbers::ErrorCode::ProtocolError);
+                    conn.egress().cancel(key, numbers::ErrorCode::ProtocolError);
                 }
             }
             service::raw::Phase::Status | service::raw::Phase::Head | service::raw::Phase::Body => {
@@ -125,8 +125,8 @@ where
     }
 
     unsafe fn select<O: credit::Origin, F, M, P, const LANE: usize>(
-        router: &mut task::works::Router<'_, Self, (), ()>,
-        current: task::raw::Current<
+        router: &mut Router<'_, Self, (), ()>,
+        current: SelectedInput<
             '_,
             '_,
             '_,
@@ -197,14 +197,15 @@ where
                 unsafe {
                     response::raw::Status::<service::raw::Phase>::respond::<
                         service::raw::Incoming<'d>,
-                        _,
-                        _,
+                        Self::Evidence,
                         _,
                         _,
                         _,
                         7,
                         false,
-                    >(row, code, conn, turn.owner, turn.mode, turn.report)
+                    >(
+                        row, code, conn.egress(), turn.owner, turn.mode, turn.report
+                    )
                 }
             }
             service::raw::Phase::Head => {
@@ -212,13 +213,13 @@ where
                 let row = unsafe { metadata.as_mut_ptr().as_mut().assume_init_read() };
                 unsafe {
                     Output::<service::raw::Incoming<'d>, 7, true, true, true>::selected(row)
-                        .write::<_, _, _, _, _, _, false>(
-                            conn,
-                            turn.owner,
-                            ControlFlow::<_, Infallible>::Break(life::Outcome::Completed),
-                            turn.mode,
-                            turn.report,
-                        )
+                        .write::<Self::Evidence, _, _, _, _, false>(
+                        conn.egress(),
+                        turn.owner,
+                        ControlFlow::<_, Infallible>::Break(life::Outcome::Completed),
+                        turn.mode,
+                        turn.report,
+                    )
                 }
             }
             service::raw::Phase::Body => {
@@ -226,13 +227,13 @@ where
                 let row = unsafe { metadata.as_mut_ptr().as_mut().assume_init_read() };
                 unsafe {
                     Output::<service::raw::Incoming<'d>, 7, true, false, true>::selected(row)
-                        .write::<_, _, _, _, _, _, false>(
-                            conn,
-                            turn.owner,
-                            ControlFlow::<_, Infallible>::Break(life::Outcome::Completed),
-                            turn.mode,
-                            turn.report,
-                        )
+                        .write::<Self::Evidence, _, _, _, _, false>(
+                        conn.egress(),
+                        turn.owner,
+                        ControlFlow::<_, Infallible>::Break(life::Outcome::Completed),
+                        turn.mode,
+                        turn.report,
+                    )
                 }
             }
         }

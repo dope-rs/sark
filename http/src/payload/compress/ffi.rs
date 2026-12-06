@@ -1,15 +1,9 @@
 use std::{num, ptr::NonNull};
 
-use o3::{
-    alloc,
-    buffer::{
-        self,
-        pool::{self, state},
-    },
-};
+use o3::{alloc, buffer};
 
 use crate::payload::{
-    compress::{Backing, Error, Frozen},
+    compress::{Error, Frozen, Gzip},
     crc32::Hasher,
 };
 
@@ -43,39 +37,35 @@ impl Codec {
             checksum: Hasher::new(),
         })
     }
+}
 
-    pub(super) fn encode(
-        &mut self,
-        pool: &mut pool::Pool<state::Initialized, Backing>,
-        src: &[u8],
-        maximum: usize,
-    ) -> Result<Frozen, Error> {
-        let mut lease = pool.acquire().ok_or(Error::Exhausted)?;
-        let mut output: buffer::raw::Output<'_, _> = (&mut lease).into();
-        let (header, body) = output.as_mut_slice()[..maximum].split_at_mut(HEADER.len());
-        // SAFETY: this worker owns the compressor and the input and output are disjoint.
-        // Both callers reserve the trailer inside this fixed slot.
-        let wrote = unsafe {
-            libdeflate_sys::libdeflate_deflate_compress(
-                self.compressor.as_ptr(),
-                src.as_ptr().cast(),
-                src.len(),
-                body.as_mut_ptr().cast(),
-                body.len() - TRAILER,
-            )
-        };
-        let wrote = num::NonZero::new(wrote).ok_or(Error::Output { capacity: maximum })?;
-        header.copy_from_slice(&HEADER);
-        let mut checksum = self.checksum.clone();
-        checksum.update(src);
-        // SAFETY: a nonzero native result fits the supplied room, leaving eight bytes.
-        let trailer = unsafe { body.get_unchecked_mut(wrote.get()..wrote.get() + TRAILER) };
-        trailer[..4].copy_from_slice(&checksum.finalize().to_le_bytes());
-        trailer[4..].copy_from_slice(&(src.len() as u32).to_le_bytes());
-        // SAFETY: header, native output and trailer are initialized in this slot.
-        unsafe { output.complete(num::NonZero::new_unchecked(wrote.get() + FRAMING)) };
-        Ok(Frozen(lease.freeze()))
-    }
+pub(super) fn encode(gzip: &mut Gzip, src: &[u8], maximum: usize) -> Result<Frozen, Error> {
+    let mut lease = gzip.pool.acquire().ok_or(Error::Exhausted)?;
+    // SAFETY: the new lease exclusively owns the entire unpublished slot.
+    let output = unsafe { buffer::raw::Target::spare(&mut lease) };
+    let (header, body) = output[..maximum].split_at_mut(HEADER.len());
+    // SAFETY: this worker owns the compressor and the input and output are disjoint.
+    // Both callers reserve the trailer inside this fixed slot.
+    let wrote = unsafe {
+        libdeflate_sys::libdeflate_deflate_compress(
+            gzip.codec.compressor.as_ptr(),
+            src.as_ptr().cast(),
+            src.len(),
+            body.as_mut_ptr().cast(),
+            body.len() - TRAILER,
+        )
+    };
+    let wrote = num::NonZero::new(wrote).ok_or(Error::Output { capacity: maximum })?;
+    header.write_copy_of_slice(&HEADER);
+    let mut checksum = gzip.codec.checksum.clone();
+    checksum.update(src);
+    // SAFETY: a nonzero native result fits the supplied room, leaving eight bytes.
+    let trailer = unsafe { body.get_unchecked_mut(wrote.get()..wrote.get() + TRAILER) };
+    trailer[..4].write_copy_of_slice(&checksum.finalize().to_le_bytes());
+    trailer[4..].write_copy_of_slice(&(src.len() as u32).to_le_bytes());
+    // SAFETY: header, native output and trailer are initialized in this slot.
+    unsafe { buffer::raw::Target::complete(&mut lease, wrote.get() + FRAMING) };
+    Ok(Frozen(lease.freeze()))
 }
 
 impl Drop for Codec {

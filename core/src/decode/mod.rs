@@ -1,22 +1,15 @@
 //! Request decoding plans and response encoding contracts.
 use core::convert::Infallible;
 
-use o3::buffer::{pool, resident::bound};
+use o3::buffer::resident::bound;
 use sark_http::{
     field::{
-        metadata::{
-            packed,
-            section::{
-                self, rules,
-                state::{RetainedHead, Selected},
-                storage::Fault,
-            },
-        },
+        metadata::section::{rules, state::decode::Head, storage::Fault},
         text,
     },
     method,
     payload::response::status::Code,
-    request::Tag,
+    request::{Tag, span},
 };
 
 pub mod raw;
@@ -26,6 +19,7 @@ pub enum FieldError<E> {
     BadRequest,
     Storage(Fault),
     Slot(Tag),
+    Span(span::Error),
     Schema(E),
 }
 
@@ -40,6 +34,7 @@ pub enum HeadError<C = Infallible> {
     Bind(crate::request::BindError),
     Storage(Fault),
     Slot(Tag),
+    Span(span::Error),
     NotFound,
     Schema(C),
 }
@@ -53,6 +48,7 @@ impl<C> HeadError<C> {
             | Self::Bind(_)
             | Self::Storage(_)
             | Self::Slot(_)
+            | Self::Span(_)
             | Self::Schema(_) => Code::BAD_REQUEST,
             Self::NotFound => Code::NOT_FOUND,
             Self::Method(method::Error::Allocation(_)) => Code::INTERNAL_SERVER_ERROR,
@@ -68,16 +64,13 @@ pub trait Decode<'d> {
     /// Response backing bound; executable adapters require it to outlive their driver.
     type Egress: bound::Bound;
 
-    fn try_head(
-        &self,
-        head: RetainedHead<<Self::Plan as section::Policy>::Block, Selected<Self::Plan>>,
-    ) -> Result<Self::Head, HeadError<Self::Cause>>;
+    fn try_head(&self, head: Head<Self::Plan>) -> Result<Self::Head, HeadError<Self::Cause>>;
 }
 
 /// Routes a native raw head while preserving its compile-time storage prefix.
 pub trait Full<'d>: Decode<'d> {
     fn try_prefixed<const PREFIX: usize>(
         &self,
-        head: RetainedHead<packed::Decoded<pool::Span, PREFIX>, Selected<rules::RetainRaw<PREFIX>>>,
+        head: Head<rules::RetainRaw<PREFIX>>,
     ) -> Result<Self::Head, HeadError<Self::Cause>>;
 }

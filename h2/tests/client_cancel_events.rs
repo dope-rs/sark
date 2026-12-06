@@ -25,7 +25,7 @@ fn preserves_reset_reasons() {
         let mut conn = Connection::<Response>::try_new().expect("client");
         Session::new(&mut conn).try_prime().expect("primed client");
         let id = Session::new(&mut conn).try_open().expect("request");
-        let (key, _) = conn.status().streams().get(id).expect("request stream");
+        let (key, _) = conn.state().streams().get(id).expect("request stream");
         Session::new(&mut conn)
             .try_feed(Control::new(id.into_u32()).try_reset(error))
             .expect("ingest reset");
@@ -35,10 +35,12 @@ fn preserves_reset_reasons() {
         );
 
         let id = Session::new(&mut conn).try_open().expect("next request");
-        let (key, _) = conn.status().streams().get(id).expect("next stream");
-        conn.streams().try_cancel(key, error).expect("local reset");
+        let (key, _) = conn.state().streams().get(id).expect("next stream");
+        conn.egress().try_cancel(key, error).expect("local reset");
         assert_eq!(
-            Wire::new(conn.output().0).try_reset().expect("reset frame"),
+            Wire::new(conn.protocol().output().0)
+                .try_reset()
+                .expect("reset frame"),
             Some((id, error))
         );
     }
@@ -55,7 +57,7 @@ fn cancels_closed_events() {
         .expect("client");
         Session::new(&mut conn).try_prime().expect("primed client");
         let id = Session::new(&mut conn).try_open().expect("first request");
-        let (old, _) = conn.status().streams().get(id).expect("first stream");
+        let (old, _) = conn.state().streams().get(id).expect("first stream");
         Session::new(&mut conn)
             .try_feed(
                 Frame::new(id.into_u32(), OK_RESPONSE).try_headers(Boundary::More, Block::End),
@@ -86,12 +88,12 @@ fn cancels_closed_events() {
                 Some(Event::StreamReset { .. })
             ) == reset
         );
-        assert!(!conn.status().streams().record_at(old).is_some());
+        assert!(!conn.state().streams().record_at(old).is_some());
 
         let id = Session::new(&mut conn)
             .try_open()
             .expect("reused stream slot");
-        let (current, _) = conn.status().streams().get(id).expect("second stream");
+        let (current, _) = conn.state().streams().get(id).expect("second stream");
         Session::new(&mut conn)
             .try_feed(Controls::new(Ack::Complete).try_settings(&[]))
             .expect("queue connection event");
@@ -100,9 +102,9 @@ fn cancels_closed_events() {
                 Frame::new(id.into_u32(), OK_RESPONSE).try_headers(Boundary::More, Block::End),
             )
             .expect("queue unaffected response");
-        assert_eq!(conn.streams().try_cancel(old, ErrorCode::Cancel), Err(old));
+        assert_eq!(conn.egress().try_cancel(old, ErrorCode::Cancel), Err(old));
         conn.cancel(old, ErrorCode::Cancel);
-        assert!(conn.status().streams().record_at(current).is_some());
+        assert!(conn.state().streams().record_at(current).is_some());
         Session::new(&mut conn)
             .try_feed(Frame::new(id.into_u32(), &RETAINED_BODY).try_data(Boundary::More))
             .expect("cancelled DATA permit is reusable");

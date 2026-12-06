@@ -6,23 +6,20 @@ use core::{
     ptr::{self, NonNull},
 };
 use o3::buffer::{
-    self, Residency,
+    self, Residency, bytes,
     hold::Charge,
     resident, segments,
     storage::{self, Shared},
 };
 use sark_core::{
-    life::{self, owners, session},
+    life::{self, owners},
     manifold::stream::Boundary,
 };
-use sark_http::{
-    field::metadata::section::rules,
-    owner::{self, cause, evidence},
-};
+use sark_http::owner::{self, cause, evidence};
 
 use crate::{
     conn::{
-        self, event,
+        self,
         machine::streams,
         outputs::{self, modes, payloads},
         registry::{self, record},
@@ -36,22 +33,18 @@ use crate::{
 type Body<'d> = segments::raw::Data<'d, (), Infallible>;
 
 pub(in crate::conn::machine::streams) struct Target<'a, 'd> {
-    pub(super) key: stream::Key,
-    pub(super) record: &'a mut record::Active,
-    pub(super) window: &'a mut flow::Window,
+    pub(in crate::conn::machine::streams) key: stream::Key,
+    pub(in crate::conn::machine::streams) record: &'a mut record::Active,
+    pub(in crate::conn::machine::streams) window: &'a mut flow::Window,
     pub(super) frame: numbers::Limit,
-    pub(super) output: &'a mut outputs::Outbound<'d>,
+    pub(in crate::conn::machine::streams) output: &'a mut outputs::Outbound<'d>,
 }
 
-impl<'a, 'd, R, F, C, A, E> From<&'a mut super::Writer<'_, 'd, R, F, C, A, E>> for Target<'a, 'd>
+impl<'a, 'd, R> From<&'a mut super::Writer<'_, 'd, R>> for Target<'a, 'd>
 where
     R: Initial,
-    F: rules::Policy,
-    C: session::Storage + Into<Shared<resident::State<'d>>>,
-    A: rules::Push,
-    E: event::Evidence,
 {
-    fn from(writer: &'a mut super::Writer<'_, 'd, R, F, C, A, E>) -> Self {
+    fn from(writer: &'a mut super::Writer<'_, 'd, R>) -> Self {
         let conn = &mut *writer.conn;
         let streams = &mut conn.state.active_streams;
         // SAFETY: the writer admitted this active key and exclusively holds the connection.
@@ -72,8 +65,48 @@ where
     }
 }
 
-pub(super) fn pending<'d, const STAGED: bool, K: Copy, M, R, F, C, A, E>(
-    writer: &mut super::Writer<'_, 'd, R, F, C, A, E>,
+impl Target<'_, '_> {
+    pub(super) fn publish(
+        self,
+        source: layout::Parts<'_>,
+        boundary: Boundary,
+        max: streams::Limit,
+    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
+        let len = source.first.len() + source.second.len();
+        let Self {
+            key,
+            record,
+            window,
+            frame,
+            output,
+        } = self;
+        let debit = (flow::Pair {
+            conn: window,
+            stream: &mut record.send_window,
+        })
+        .debit_up_to(
+            key,
+            frame,
+            len,
+            output.data_room::<modes::Buffered>(),
+            max.0,
+        );
+        let debit = match debit {
+            ControlFlow::Break(block) => return Ok(ControlFlow::Break(block)),
+            ControlFlow::Continue(debit) => debit,
+        };
+        let written = debit.length().into_usize();
+        let boundary = debit.boundary(len, boundary);
+        let next = next(key, record.state, boundary)?;
+        // SAFETY: the debit covers these disjoint source slices and the output room.
+        unsafe { buffered(output, boundary, debit, source) };
+        record.state = next;
+        Ok(ControlFlow::Continue(written))
+    }
+}
+
+pub(super) fn pending<'d, const STAGED: bool, K: Copy, M, R>(
+    writer: &mut super::Writer<'_, 'd, R>,
     pending: &mut response::raw::Pending<'d>,
     boundary: Boundary,
     owner: &mut owners::Sink<'_, K, M>,
@@ -81,10 +114,6 @@ pub(super) fn pending<'d, const STAGED: bool, K: Copy, M, R, F, C, A, E>(
 where
     M: life::Mode<K, stream::Key>,
     R: Initial,
-    F: rules::Policy,
-    C: session::Storage + Into<Shared<resident::State<'d>>>,
-    A: rules::Push,
-    E: event::Evidence,
 {
     use crate::server::response::raw::Pending;
 
@@ -104,7 +133,8 @@ where
         Pending::Inline(body) => {
             let key = writer.key;
             let bytes = layout::Parts::new(body.as_slice(), &[]);
-            let outcome = parts(writer.into(), bytes, boundary, streams::Limit::QUANTUM)?;
+            let outcome =
+                Target::from(&mut *writer).publish(bytes, boundary, streams::Limit::QUANTUM)?;
             if let ControlFlow::Continue(written) = outcome {
                 body.advance(written);
                 if M::ENABLED {
@@ -164,70 +194,6 @@ fn next(
         .map_err(|error| conn::Error::Transition(key.id(), error))
 }
 
-/// # Safety
-/// This unchanged output supplied the debit's buffered room, and the
-/// admitted length is within these two original source slices.
-unsafe fn buffered<T: Copy>(
-    output: &mut outputs::Outbound<'_>,
-    boundary: Boundary,
-    debit: flow::Debit<'_, T>,
-    parts: layout::Parts<'_>,
-) where
-    numbers::Length<T>: Into<numbers::Length>,
-{
-    let header = debit.header(boundary);
-    let written = Into::<numbers::Length>::into(debit.length()).into_usize();
-    let split = written.min(parts.first.len());
-    // SAFETY: the debit covers no more than the two admitted slices.
-    let (first, second) = unsafe {
-        (
-            parts.first.get_unchecked(..split),
-            parts.second.get_unchecked(..written - split),
-        )
-    };
-    // SAFETY: the debit retained room for this header and payload outside both
-    // reservations. The source slices do not alias the ring on either side of wrap.
-    unsafe { output.bytes.extend([&header, first, second]) };
-    debit.commit();
-}
-
-pub(super) fn parts(
-    target: Target<'_, '_>,
-    parts: layout::Parts<'_>,
-    boundary: Boundary,
-    max: streams::Limit,
-) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-    let len = parts.first.len() + parts.second.len();
-    let Target {
-        key,
-        record,
-        window,
-        frame,
-        output,
-    } = target;
-    let debit = match (flow::Pair {
-        conn: window,
-        stream: &mut record.send_window,
-    })
-    .debit_up_to(
-        key,
-        frame,
-        len,
-        output.data_room::<modes::Buffered>(),
-        max.0,
-    ) {
-        ControlFlow::Break(block) => return Ok(ControlFlow::Break(block)),
-        ControlFlow::Continue(debit) => debit,
-    };
-    let written = debit.length().into_usize();
-    let boundary = debit.boundary(len, boundary);
-    let next = next(key, record.state, boundary)?;
-    // SAFETY: this debit bounded both source slices and the exact output.
-    unsafe { buffered(output, boundary, debit, parts) };
-    record.state = next;
-    Ok(ControlFlow::Continue(written))
-}
-
 pub(super) fn prefixed(
     target: Target<'_, '_>,
     prefix: &[u8],
@@ -270,7 +236,7 @@ pub(super) fn prefixed(
     let mark = output.head.after(output.bytes.len());
     let mut slot = output.payloads.reserve_data(key, resident)?;
     let header = debit.header(boundary);
-    let inline = payloads::Inline::prefix(prefix, head);
+    let inline = bytes::Prefix::new(&prefix[..head]);
     match body.try_prefix(used).map_err(conn::Error::Retain)? {
         Some(body) => {
             let body_len = body.len();
@@ -453,7 +419,7 @@ fn write<
         slot.publish_data(
             mark,
             header,
-            payloads::Inline::EMPTY,
+            bytes::Prefix::new(&[]),
             credit,
             [(amount, resident)],
         )
@@ -471,4 +437,31 @@ fn write<
         ));
     }
     Ok(ControlFlow::Continue(written))
+}
+
+/// # Safety
+/// This unchanged output supplied the debit's buffered room, and the
+/// admitted length is within these two original source slices.
+pub(super) unsafe fn buffered<T: Copy>(
+    output: &mut outputs::Outbound<'_>,
+    boundary: Boundary,
+    debit: flow::Debit<'_, T>,
+    parts: layout::Parts<'_>,
+) where
+    numbers::Length<T>: Into<numbers::Length>,
+{
+    let header = debit.header(boundary);
+    let written = Into::<numbers::Length>::into(debit.length()).into_usize();
+    let split = written.min(parts.first.len());
+    // SAFETY: the debit covers no more than the two admitted slices.
+    let (first, second) = unsafe {
+        (
+            parts.first.get_unchecked(..split),
+            parts.second.get_unchecked(..written - split),
+        )
+    };
+    // SAFETY: the debit retained room for this header and payload outside both
+    // reservations. The source slices do not alias the ring on either side of wrap.
+    unsafe { output.bytes.extend([&header, first, second]) };
+    debit.commit();
 }

@@ -52,7 +52,7 @@ impl<'a> Value<&'a [u8]> {
     }
 }
 
-impl<'field> Value<Cow<'field, [u8]>> {
+impl Value<Cow<'_, [u8]>> {
     pub fn try_copy(value: &[u8]) -> Result<Self, storage::Error> {
         Error::value(value).map_err(storage::Error::Syntax)?;
         Ok(Self(Cow::Owned(

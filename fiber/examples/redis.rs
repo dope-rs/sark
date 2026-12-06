@@ -1,6 +1,6 @@
 use std::process::{ExitCode, Termination};
 
-use cartel_redis::value::{Bytes, reply};
+use cartel_redis::{Bytes, value::reply};
 use o3::buffer::write::{Sink, consume};
 use sark_http::payload::response::{Encode, exact, status::Code};
 use sark_json::writing::{Size, Write as _};

@@ -131,39 +131,46 @@ impl<'d, ID: Identity> Shared<'d, ID> {
         &self,
         state: &mut State<'d, ID>,
     ) -> cancels::Empty<'_, 'd, ID> {
-        let mut changed = None;
+        let mut changed = false;
         let idle = loop {
             let (conn, key, stream) = match sealed::pop(&self.cancels) {
                 Ok(call) => call,
                 Err(idle) => break idle,
             };
-            if let Some(session) = state.get_mut(conn) {
-                if session.cancel(stream, &self.completion_waiters).is_none() {
-                    match key {
-                        cancels::Key::Unary(key) => {
-                            session
-                                .ingress
-                                .claims
-                                .cancel_unary(key, &mut session.ingress.fault);
-                        }
-                        cancels::Key::Stream(key) => {
-                            session
-                                .ingress
-                                .claims
-                                .cancel_feed(key, &mut session.ingress.fault);
-                        }
-                        cancels::Key::Call(_) => {}
+            let target = if let Some(active) = state.phase.get_mut(conn) {
+                changed = true;
+                active
+                    .session
+                    .cancel(&mut state.input, stream, &self.completion_waiters)
+            } else {
+                None
+            };
+            if target.is_none() {
+                match key {
+                    cancels::Key::Unary(key) => {
+                        changed |= matches!(
+                            state.input.claims.cancel_unary(key, &mut state.input.fault),
+                            crate::client::receive::Cancel::Complete(_)
+                        );
                     }
+                    cancels::Key::Stream(key) => {
+                        changed |= matches!(
+                            state.input.claims.cancel_feed(key, &mut state.input.fault),
+                            crate::client::receive::Cancel::Complete(_)
+                        );
+                    }
+                    cancels::Key::Call(_) => {}
                 }
-                changed = Some(conn);
             }
         };
-        if let Some(conn) = changed {
-            if let Some(session) = state.get_mut(conn) {
-                session.refill(&self.completion_waiters);
+        if changed {
+            if let Some((_, active)) = state.phase.parser() {
+                active
+                    .session
+                    .refill(&mut state.input, &self.completion_waiters);
+                active.ready.wake();
             }
             self.wake_space(state);
-            state.signal(conn);
         }
         idle
     }

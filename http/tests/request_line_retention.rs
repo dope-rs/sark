@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{num::NonZero, ops::ControlFlow};
+use std::num::NonZero;
 
 use common::head::{self, budget};
 use dope_test::alloc::Tracker;
@@ -85,7 +85,7 @@ fn retains_scanned_fields() {
 }
 
 #[test]
-fn snapshot_rejects_before_allocation() {
+fn rejects_large_snapshot() {
     let request = Request::parse(budget::REQUEST)
         .expect("line")
         .expect("complete");
@@ -97,15 +97,11 @@ fn snapshot_rejects_before_allocation() {
         ]
     });
     assert_eq!(allocs, 0);
-    for error in errors {
-        assert_eq!(
-            error,
-            Some(AllocError::Capacity(consume::Error::new(
-                NonZero::new(budget::REQUEST.len()).expect("request"),
-                8,
-            ))),
-        );
-    }
+    let size = NonZero::new(budget::REQUEST.len()).expect("request");
+    assert_eq!(
+        errors,
+        [Some(AllocError::Capacity(consume::Error::new(size, 8))); 2]
+    );
 }
 
 #[test]
@@ -118,14 +114,11 @@ fn continues_owned_line() {
         let mut source = Snapshot::<256>::new();
         source.write_slices([input, input]).expect("input");
         let pointer = source.as_ref().as_ptr();
-        let source = match line::Request::try_parse(source, methods)
+        let source = line::Request::try_parse(source, methods)
             .ok()
             .expect("line")
-        {
-            ControlFlow::Continue(source) => Some(source),
-            ControlFlow::Break(_) => None,
-        }
-        .expect("complete");
+            .continue_value()
+            .expect("complete");
         assert!(source.request().matched() == matched);
         assert_eq!(source.request().method().as_ptr(), pointer);
         let end = source.request().end();
@@ -168,14 +161,11 @@ fn continues_owned_fields() {
         .write_slice(&input[..input.len() - 2])
         .expect("prefix");
     let pointer = source.as_ref().as_ptr();
-    let source = match line::Request::try_parse(source, Known::ALL)
+    let source = line::Request::try_parse(source, Known::ALL)
         .ok()
         .expect("line")
-    {
-        ControlFlow::Continue(source) => Some(source),
-        ControlFlow::Break(_) => None,
-    }
-    .expect("complete");
+        .continue_value()
+        .expect("complete");
     let mut state = scan::State::try_line(source, Limit::DEFAULT)
         .ok()
         .expect("fields");
@@ -205,14 +195,11 @@ fn returns_unparsed_owner() {
         .expect("input");
     let pointer = source.as_ref().as_ptr();
     assert!(matches!(Request::parse(source.as_ref()), Ok(None)));
-    let source = match line::Request::try_parse(source, Known::ALL)
+    let source = line::Request::try_parse(source, Known::ALL)
         .ok()
         .expect("partial")
-    {
-        ControlFlow::Break(source) => Some(source),
-        ControlFlow::Continue(_) => None,
-    }
-    .expect("partial");
+        .break_value()
+        .expect("partial");
     assert_eq!(source.as_ref().as_ptr(), pointer);
 
     let mut source = Snapshot::<256>::new();

@@ -1,7 +1,7 @@
 use crate::common::nested::Empty;
 pub mod common;
 use o3::buffer::{storage, write};
-use sark_http::payload::response::encoded;
+use sark_http::payload::response::{Encoded, encoded};
 use sark_json::{
     parsing,
     writing::{Body, TrySize, Write as _},
@@ -21,11 +21,14 @@ fn escapes_adjacent() {
 
 #[test]
 fn rejects_overflow() {
-    let error = encoded::write::<true, _, _>(Body::new(0u64), write::raw::Slice::new(&mut []))
-        .expect_err("one digit requires one byte");
     assert_eq!(
-        error,
-        storage::BuildError::Build(write::consume::Error::new(NonZero::<usize>::MIN, 0))
+        Encoded::<true>
+            .write(Body::new(0u64), write::raw::Slice::new(&mut []))
+            .err(),
+        Some(storage::BuildError::Build(write::consume::Error::new(
+            NonZero::<usize>::MIN,
+            0
+        )))
     );
 }
 
@@ -35,7 +38,8 @@ fn empty_view_exact() {
     let body = Body::new(value);
     assert_eq!(encoded::Source::<true>::try_limit(&body).expect("size"), 2);
     let mut bytes = [0; 2];
-    encoded::write::<true, _, _>(body, write::raw::Slice::new(&mut bytes))
+    Encoded::<true>
+        .write(body, write::raw::Slice::new(&mut bytes))
         .expect("write exact empty JSON object");
     assert_eq!(&bytes, b"{}");
 }

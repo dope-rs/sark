@@ -22,17 +22,19 @@ use dope::{
     },
     manifold::network::listener::conn,
 };
-use o3::depot::{array::Index, map::direct};
+use o3::{
+    depot::{array::Index, map::direct},
+    mem::{Lease, lease},
+};
 use sark_core::{
-    body::credit,
-    life,
+    life::{self, mode::Disabled},
     manifold::{
-        schedule::{ControlTurn, Entry, Report},
+        schedule::{ControlTurn, Report},
         stream::Boundary,
     },
 };
 use sark_http::field::metadata::section::rules;
-use std::{mem, pin::Pin};
+use std::pin::Pin;
 
 #[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
 #[repr(u8)]
@@ -64,67 +66,29 @@ pub struct Router<'a, R, S, X> {
 }
 
 impl<R, S, X> Router<'_, R, S, X> {
-    pub(in crate::server) fn receive<
-        'd,
-        ID: Identity + 'd,
-        F,
-        M,
-        P,
-        const N: usize,
-        const DATA: usize,
-        const TASK: bool,
-    >(
+    pub(in crate::server) fn receive<'d, ID: Identity + 'd, P, const DATA: usize>(
         &mut self,
-        selected: Entry<'_, stream::Key, R::Incoming, N>,
-        account: &mut credit::raw::Account,
-        conn: &mut Connection<'d, F, R::Evidence>,
+        book: &mut task::raw::Requests<R::Incoming, 7>,
+        key: stream::Key,
+        conn: &mut Connection<'d, impl rules::Policy, R::Evidence>,
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-    ) -> ControlTurn<crate::conn::DataBlock>
-    where
-        F: rules::Policy,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: task::raw::Diagnostics<conn::Id<'d, ID>, M, R::Evidence, TASK>,
-        R: task::raw::Select<'d, ID, N, TASK, Registry = S, Index = X>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, Disabled, P>,
+    ) where
+        R: task::raw::Select<'d, ID, 7, false, Registry = S, Index = X>,
+        P: task::raw::Diagnostics<conn::Id<'d, ID>, Disabled, R::Evidence, false>,
     {
-        account.scope(|mut ledger| {
-            let mut selected = mem::ManuallyDrop::new(selected);
-            let row = unsafe { ledger.bind_mut(&mut *selected).into_slot() };
-            let input = task::raw::Input {
-                row,
-                ledger: &mut ledger,
-                native: conn,
+        if let Some(row) = book.requests.entry(key) {
+            let control = raw::dispatch::<_, _, _, _, 7, 0, false, DATA, 1>(
+                self,
+                row.into_inner(),
+                &mut book.body_credit,
+                conn,
                 turn,
-            };
-            R::data(self, input, data, boundary)
-        })
-    }
-
-    fn select<'d, ID: Identity + 'd, F, M, P, const N: usize, const LANE: usize, const TASK: bool>(
-        &mut self,
-        selected: Entry<'_, stream::Key, R::Incoming, N>,
-        account: &mut credit::raw::Account,
-        conn: &mut Connection<'d, F, R::Evidence>,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-    ) -> ControlTurn<crate::conn::DataBlock>
-    where
-        F: rules::Policy,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: task::raw::Diagnostics<conn::Id<'d, ID>, M, R::Evidence, TASK>,
-        R: task::raw::Select<'d, ID, N, TASK, Registry = S, Index = X>,
-    {
-        account.scope(|mut ledger| {
-            let mut selected = mem::ManuallyDrop::new(selected);
-            let row = unsafe { ledger.bind_mut(&mut *selected).into_slot() };
-            let input = task::raw::Input {
-                row,
-                ledger: &mut ledger,
-                native: conn,
-                turn,
-            };
-            unsafe { R::select::<_, _, _, _, LANE>(self, input) }
-        })
+                [(data, boundary)],
+            );
+            book.requests.account(control);
+        }
     }
 
     pub(in crate::server) fn pump<
@@ -150,14 +114,20 @@ impl<R, S, X> Router<'_, R, S, X> {
     {
         let mut round = book.requests.round::<ROUND>();
         while let Some((entry, advance)) = round.next_entry() {
-            if conn.queued() >= turn.limits.max_outbound_bytes {
+            if conn.protocol().queued() >= turn.limits.max_outbound_bytes {
                 break;
             }
             let Some(_permit) = turn.work.permit() else {
                 break;
             };
-            let turn =
-                self.select::<_, _, _, _, N, 0, TASK>(entry, &mut book.body_credit, conn, turn);
+            let turn = raw::dispatch::<_, _, _, _, N, 0, TASK, 0, 0>(
+                self,
+                entry,
+                &mut book.body_credit,
+                conn,
+                turn,
+                [],
+            );
             advance.account(turn);
         }
         round.finish().1
@@ -186,8 +156,14 @@ impl<R, S, X> Router<'_, R, S, X> {
         let Some(selected) = book.requests.front(Index::<N>::at::<LANE>()) else {
             return;
         };
-        let turn =
-            self.select::<_, _, _, _, N, LANE, TASK>(selected, &mut book.body_credit, conn, turn);
+        let turn = raw::dispatch::<_, _, _, _, N, LANE, TASK, 0, 0>(
+            self,
+            selected,
+            &mut book.body_credit,
+            conn,
+            turn,
+            [],
+        );
         book.requests.account(turn);
     }
 }
@@ -209,6 +185,8 @@ pub(in crate::server::task) fn queued_flow<'d, ID: Identity + 'd>(
     }
 }
 
+type Dequeued<'p, 'd, F, T, V> = schedule::raw::Record<'p, 'd, F, T, owned::Dequeued<'p, 'd, T>, V>;
+
 pub(in crate::server::task) fn pending<
     'plane,
     'd,
@@ -218,7 +196,7 @@ pub(in crate::server::task) fn pending<
     V: schedule::raw::Variant<Flat>,
     T,
 >(
-    mut selected: task::raw::Dequeued<'plane, 'd, Flat, ID, V>,
+    mut selected: Lease<Dequeued<'plane, 'd, Flat, server::Target<'d, ID>, V>, lease::Open>,
     requeue: context::Requeue,
     index: &direct::Table<stream::Key, T>,
     owner: conn::Id<'d, ID>,

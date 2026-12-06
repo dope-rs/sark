@@ -28,13 +28,13 @@ sark-gen.workspace = true
 sark-h1.workspace = true
 sark-http.workspace = true
 dope.workspace = true
-dope-fiber.workspace = true
 dope-gen.workspace = true
 o3.workspace = true
 pin-project.workspace = true
 
 [dev-dependencies]
-clap.workspace = true
+dope-fiber.workspace = true
+clap = { workspace = true, features = ["env"] }
 sark-client.workspace = true
 sark-grpc.workspace = true
 sark-h2.workspace = true

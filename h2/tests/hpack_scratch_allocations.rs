@@ -1,4 +1,5 @@
 use crate::common::protocol::Session;
+use sark_http::field::metadata::strings::Encoding;
 pub mod common;
 
 use common::hpack::{GET, INDEXED_AUTHORITY, MISSING_INDEXED_NAME, bound::Literal};
@@ -61,8 +62,8 @@ fn encoder_alloc_rollback() {
 #[test]
 fn huffman_allocation_error() {
     let field = GET[3];
-    let wire = Literal::new(field.name, field.value)
-        .try_encode(false)
+    let wire = Literal(field)
+        .try_encode(false, Encoding::Huffman)
         .expect("literal");
     let mut conn = Session::<Plan>::try_connect().expect("connection");
     let first = Frame::new(1, &[])
@@ -74,7 +75,7 @@ fn huffman_allocation_error() {
         .try_continue(Block::End)
         .expect("CONTINUATION");
     let owner = Shared::try_copy(&last).expect("input owner");
-    let result = Tracker::fail_after(0, || conn.ingress().ingest_owned(owner));
+    let result = Tracker::fail_after(0, || conn.ingress().ingest(owner));
     assert!(matches!(
         result,
         Err(Error::Hpack(decode::Error::Allocation(
@@ -86,7 +87,9 @@ fn huffman_allocation_error() {
 #[test]
 fn fragment_alloc_error() {
     let field = GET[3];
-    let wire = Literal::new(field.name, field.value).encode_plain(false);
+    let wire = Literal(field)
+        .try_encode(false, Encoding::Plain)
+        .expect("plain literal");
     let mut conn = Session::<Plan>::try_connect().expect("connection");
     let first = Frame::new(1, &[])
         .try_headers(Boundary::End, Block::More)
@@ -97,7 +100,7 @@ fn fragment_alloc_error() {
         .try_continue(Block::More)
         .expect("CONTINUATION");
     let owner = Shared::try_copy(&part).expect("input owner");
-    let result = Tracker::fail_after(0, || conn.ingress().ingest_owned(owner));
+    let result = Tracker::fail_after(0, || conn.ingress().ingest(owner));
     assert!(matches!(
         result,
         Err(Error::Hpack(decode::Error::Allocation(
@@ -134,7 +137,7 @@ fn index_alloc_error() {
                 .try_continue(chain)
                 .expect("CONTINUATION");
             let owner = Shared::try_copy(&part).expect("input owner");
-            let result = Tracker::fail_after(0, || conn.ingress().ingest_owned(owner));
+            let result = Tracker::fail_after(0, || conn.ingress().ingest(owner));
             assert!(matches!(
                 result,
                 Err(Error::Hpack(decode::Error::Allocation(
@@ -162,7 +165,7 @@ fn rejects_missing_name() {
             .try_continue(chain)
             .expect("CONTINUATION");
         let owner = Shared::try_copy(&part).expect("input owner");
-        let result = Tracker::fail_after(0, || conn.ingress().ingest_owned(owner));
+        let result = Tracker::fail_after(0, || conn.ingress().ingest(owner));
         assert!(matches!(result, Err(Error::Hpack(decode::Error::BadIndex))));
     }
 }

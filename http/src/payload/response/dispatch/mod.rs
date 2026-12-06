@@ -97,6 +97,11 @@ pub trait Transaction<'req, 'd, S, Ranges: Copy + 'd = (), Kind = Sync>: Sized {
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done;
 
+    fn exact<R: exact::Reply>(self, value: R) -> Self::Done {
+        let (status, fields, body) = value.into_parts();
+        self.encoded::<true, R::Status>(status, fields, body)
+    }
+
     fn stream<Status: status::Source>(
         self,
         status: Status::Value,
@@ -113,10 +118,10 @@ pub trait Emit<'req, 'd, D = (), Ranges: Copy + 'd = ()>: Sized {
     type Bound: bound::Bound + 'd;
 
     const BODY: payload::Kind;
-    const DECLARED: Option<declared::Head<Self>> = None;
+    const DECLARED: Option<declared::Head<'d, Self>> = None;
 
     fn into_exact(self) -> Result<impl exact::Reply, Self> {
-        Err::<(Code, (), Infallible), _>(self)
+        Err::<(Code, PhantomData<()>, Infallible), _>(self)
     }
 
     fn consume<W: Transaction<'req, 'd, Self::Stream, Ranges, Self::Kind>>(

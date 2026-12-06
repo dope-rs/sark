@@ -5,9 +5,7 @@ use dope::core::driver::route::table::conn;
 use dope::core::driver::settings;
 use dope::core::io::socket;
 use dope::core::io::socket::option::Switch;
-use dope::manifold::network::listener;
 use dope::manifold::network::listener::{config, handler};
-use dope::manifold::network::wire::Spec;
 use dope::manifold::timing;
 use dope::net::tcp;
 use sark_core::life::session;
@@ -18,9 +16,9 @@ use crate::server::{deadline::policies, run::Plan};
 #[must_use]
 pub struct Config<ListenerId: Identity, P> {
     pub(in crate::server) listener: config::Prepared<tcp::Tcp>,
-    pub(super) head_timeout: time::Duration,
-    lifetime: handler::Lifetime,
-    pub(super) profile: marker::PhantomData<(P, ListenerId)>,
+    pub(in crate::server) head_timeout: time::Duration,
+    pub(in crate::server) lifetime: handler::Lifetime,
+    profile: marker::PhantomData<(P, ListenerId)>,
 }
 
 impl<ListenerId: Identity, P> Config<ListenerId, P>
@@ -62,22 +60,6 @@ where
     pub fn with_age(mut self, config: session::Config) -> Self {
         self.lifetime = handler::Lifetime::graceful(config.age(), config.drain());
         self
-    }
-
-    pub(in crate::server) fn into_install<'w, 'd, W: Spec, R>(
-        self,
-        bound: Option<socket::Listener>,
-        wire: R,
-        deadline: impl policies::Policy<'d, ListenerId>,
-    ) -> super::Install<'w, ListenerId, W, P, R> {
-        let timing = match deadline.timeout(self.head_timeout) {
-            Some(timeout) => handler::Timing::Timeout(timeout),
-            None => handler::Timing::Managed,
-        };
-        listener::Install::new(self.listener, wire)
-            .with_bound(bound)
-            .with_life(self.lifetime)
-            .with_timing(timing)
     }
 
     /// Uses the configured window for the complete request input, without renewal on progress.

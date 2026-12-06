@@ -2,14 +2,11 @@ pub mod common;
 
 use std::{cell::Cell, io::Read as _, time::Duration};
 
-use common::{
-    h2::{
-        events::{Log, PoolLog},
-        facts::State,
-        peer::Peer,
-        server::{CONFIG, Request, Server},
-    },
-    route::keep::events::diagnose,
+use common::h2::{
+    events::{Log, PoolLog},
+    facts::State,
+    peer::Peer,
+    server::{CONFIG, Request, Server},
 };
 use dope::manifold::network::listener::handler;
 use dope_test::harness::server::Pair;
@@ -263,21 +260,26 @@ fn releases_before_notify() {
                     let state = State::default();
                     state.body.set(Some(body));
                     let log = Cell::new(Vec::new());
+                    let mut faults = Vec::new();
                     let released = Cell::new(None);
                     Server::new(CONFIG, 1, state)
                         .try_run(
                             context,
                             listener,
                             mode::Observed::new(PoolLog {
-                                log: Log(&log, diagnose),
+                                log: Log(&log, &mut faults),
                                 pool: &pool,
                                 released: &released,
                             }),
                         )
-                        .map(|()| (log.into_inner(), released.get()))
+                        .map(|()| (log.into_inner(), released.get(), faults))
                 }
-                .map(|(facts, released)| {
-                    assert_eq!(released, Some((hold::Charge::from_owner(8, 16), 1)));
+                .map(|(facts, released, faults)| {
+                    assert_eq!(
+                        released,
+                        Some((hold::Charge::from_owner(8, 16), 1)),
+                        "{faults:?}"
+                    );
                     let events = facts
                         .iter()
                         .filter_map(|&(kind, _)| {

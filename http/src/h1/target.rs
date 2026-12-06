@@ -162,7 +162,7 @@ impl Target {
             };
         }
         if method == Some(Known::Connect) {
-            return if uri::Authority::has_nonempty_port(target) == Ok(true) {
+            return if uri::Authority::check(target) == Ok(true) {
                 Ok(Self {
                     ranges: Ranges::default(),
                     shape: Shape {
@@ -193,7 +193,7 @@ impl Target {
             let auth = if value.is_empty() {
                 None
             } else {
-                uri::Authority::validate(value).map_err(Error::Authority)?;
+                uri::Authority::check(value).map_err(Error::Authority)?;
                 Some(Operation::Authority.check(span_at, value.len())?)
             };
             (auth, span_at + value.len(), suffix)
@@ -348,14 +348,14 @@ impl Request {
 
 impl Host {
     pub fn parse(value: &[u8]) -> Result<Self, uri::Error> {
-        Self::parse_trimmed(field::Error::trim_ows(value))
+        Self::trimmed(field::Error::trim_ows(value))
     }
 
-    pub(crate) fn parse_trimmed(value: &[u8]) -> Result<Self, uri::Error> {
+    pub(crate) fn trimmed(value: &[u8]) -> Result<Self, uri::Error> {
         if value.is_empty() {
             return Ok(Self::Empty);
         }
-        uri::Authority::validate(value)?;
+        uri::Authority::check(value)?;
         Ok(Self::Authority)
     }
 }

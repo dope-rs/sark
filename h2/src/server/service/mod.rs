@@ -5,19 +5,17 @@ use o3::buffer::segments;
 use sark_core::{
     body::{self, admit, flow},
     decode,
-    request::Head,
 };
-use sark_http::field::metadata::{packed, section::storage::Bytes};
 use std::convert::Infallible;
 
 pub mod raw;
 mod request;
-mod route;
+mod sealed;
 
 pub use request::Request;
-pub use route::Route;
+pub use sealed::route::Route;
 
-type Fields = Head<packed::Decoded<Bytes>>;
+type Fields = super::RequestHead<Request>;
 type BytesBody<'d> = segments::raw::Data<'d, Infallible, Infallible>;
 type Open<'d> = flow::raw::Receiver<'d, body::Segmented, Infallible, Infallible>;
 type Ready<'d> = flow::raw::Receiver<

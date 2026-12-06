@@ -1,4 +1,3 @@
-mod sealed;
 mod section;
 
 use dope_quic::stream::send::Buffer;
@@ -13,7 +12,7 @@ pub(in crate::conn) use section::Section;
 
 use crate::{
     conn::io::{
-        replies,
+        self, replies,
         write::{self, Entry, Stage as _, budget},
     },
     conn::{self, output::WriteCharge},
@@ -21,11 +20,11 @@ use crate::{
 };
 
 pub struct Prepared<'a, 'd> {
-    fields: Section<'a, 'd>,
+    pub(super) fields: Section<'a, 'd>,
     queues: &'a mut write::Queues<'d>,
     qpack: Option<stream::Target>,
-    pending: &'a mut Option<ring::Fifo<(frame::Prefix, u64)>>,
-    capacity: capacity::Count,
+    pub(super) pending: &'a mut Option<ring::Fifo<(frame::Prefix, u64)>>,
+    pub(super) capacity: capacity::Count,
 }
 
 impl<'a, 'd> Prepared<'a, 'd> {
@@ -131,7 +130,7 @@ impl<'a, 'd> Prepared<'a, 'd> {
         }
         let Section { content, qpack, .. } = self.fields;
         qpack.defer();
-        Ok(sealed::write(
+        Ok(io::raw::write(
             output, initial, content, charge, body, boundary,
         ))
     }
@@ -191,7 +190,7 @@ impl<'a, 'd> Prepared<'a, 'd> {
         self.queues
             .write_budget
             .check(prefix.charge(), budget::WriteClass::Critical)?;
-        sealed::queue_encoder(self, prefix)
+        io::raw::enqueue(self, prefix)
     }
 }
 

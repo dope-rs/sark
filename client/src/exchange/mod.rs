@@ -1,14 +1,20 @@
 //! Shared HTTP request exchange state machine.
 
-mod call;
-pub(crate) mod dispatch;
+use dope_fiber::reply::{self, usage::Usage};
+use net::Outcome;
+use request::Kind;
+
+pub(crate) mod backend;
+pub mod capacity;
+mod handle;
 pub(crate) mod net;
-pub(crate) mod protocol;
 pub(crate) mod request;
 pub(crate) mod response;
-pub(crate) mod reuse;
+mod sealed;
+pub mod timeout;
 
-pub(crate) use call::Call;
-pub(crate) use reuse::Reuse;
+pub use handle::Handle;
+pub(crate) use sealed::Dispatch;
+pub use sealed::stream::Stream;
 
-pub(crate) type Result<T, E, M> = std::result::Result<T, crate::Failure<E, M>>;
+type Responses<'d, D> = reply::raw::Arena<'d, Outcome<'d, D>, Usage, Outcome<'d, D>, Kind>;

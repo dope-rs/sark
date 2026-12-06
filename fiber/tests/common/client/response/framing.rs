@@ -1,52 +1,27 @@
-use dope_test::harness::peer::{Error, Stream};
-use sark::client::protocol::codec::output;
-
-pub const SEGMENT: usize = output::DATA_LIMIT;
 pub const CHUNK: usize = 16 * 1024;
 pub const CHUNKS: usize = 160;
 pub const BODY: usize = 16 * 1024 * 1024;
+pub const CLOSE: &str =
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+pub const PERSISTENT: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
 
 pub const CHUNKED: &[u8] =
     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
      5\r\nhello\r\n7\r\n, world\r\n0\r\n\r\n";
 
-pub fn segmented(stream: &mut &Stream<'_>) -> Result<(), Error> {
-    let mut response = Vec::with_capacity(SEGMENT * 2 + 128);
-    response.extend_from_slice(
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-    );
-    response.extend_from_slice(format!("{SEGMENT:x}\r\n").as_bytes());
-    response.resize(response.len() + SEGMENT, b'a');
-    response.extend_from_slice(b"\r\n");
-    response.extend_from_slice(format!("{SEGMENT:x}\r\n").as_bytes());
-    response.resize(response.len() + SEGMENT, b'b');
-    response.extend_from_slice(b"\r\n0\r\n\r\n");
-    stream.write_all(&response)
-}
-
-pub fn large(stream: &mut &Stream<'_>) -> Result<(), Error> {
-    let mut resp = Vec::with_capacity(CHUNK * CHUNKS + 4096);
-    resp.extend_from_slice(
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-    );
-    let payload = vec![b'x'; CHUNK];
-    for _ in 0..CHUNKS {
-        resp.extend_from_slice(format!("{CHUNK:x}\r\n").as_bytes());
-        resp.extend_from_slice(&payload);
-        resp.extend_from_slice(b"\r\n");
+pub(crate) fn chunks(head: &str, size: usize, fill: &[u8], tail: &[u8]) -> Vec<u8> {
+    let prefix = format!("{size:x}\r\n");
+    let mut wire =
+        Vec::with_capacity(head.len() + fill.len() * (prefix.len() + size + 2) + 3 + tail.len());
+    wire.extend_from_slice(head.as_bytes());
+    for &byte in fill {
+        wire.extend_from_slice(prefix.as_bytes());
+        wire.resize(wire.len() + size, byte);
+        wire.extend_from_slice(b"\r\n");
     }
-    resp.extend_from_slice(b"0\r\n\r\n");
-    stream.write_all(&resp)
-}
-
-pub fn single(stream: &mut &Stream<'_>) -> Result<(), Error> {
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{BODY:x}\r\n"
-    );
-    stream.write_all(head.as_bytes())?;
-    let payload = vec![b'z'; BODY];
-    stream.write_all(&payload)?;
-    stream.write_all(b"\r\n0\r\n\r\n")
+    wire.extend_from_slice(b"0\r\n");
+    wire.extend_from_slice(tail);
+    wire
 }
 
 pub const TRAILERS: &[u8] =

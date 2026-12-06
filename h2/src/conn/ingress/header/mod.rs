@@ -1,3 +1,8 @@
+use crate::{
+    conn,
+    frame::{self, layout, numbers},
+    stream,
+};
 use sark_core::manifold::stream::Section;
 use sark_http::field::metadata::block;
 
@@ -10,4 +15,29 @@ pub(crate) const fn kind(section: Section) -> block::Kind {
         Section::Initial => block::Kind::Initial,
         Section::Trailing => block::Kind::Trailers,
     }
+}
+
+pub(in crate::conn) fn continuation(
+    header: layout::Header,
+    stream: stream::Nonzero,
+) -> Result<frame::Block, conn::Continuation> {
+    use numbers::Type;
+
+    let id = stream.get();
+
+    if header.kind != Type::Continuation {
+        return Err(conn::Continuation::Type(header.kind as u8));
+    }
+    if header.stream_id != id {
+        return Err(conn::Continuation::Stream {
+            expected: id,
+            actual: header.stream_id,
+        });
+    }
+    let len = header.length.into_usize();
+    let chain = frame::Block::from_flags(header.flags);
+    if len == 0 && matches!(chain, frame::Block::More) {
+        return Err(conn::Continuation::Empty(header.stream_id));
+    }
+    Ok(chain)
 }

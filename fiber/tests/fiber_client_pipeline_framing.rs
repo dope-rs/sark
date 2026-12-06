@@ -5,7 +5,7 @@ use common::client::{
     config::FLAVORS,
     response::{framing, head::PIPELINED_RESPONSES},
     runtime::{
-        cases::{Flavor, events, pipeline, request::Request},
+        cases::{Flavor, Request, events, pipeline},
         origins,
         peer::{self, Conn},
     },
@@ -36,12 +36,8 @@ fn pipelined_request() {
                 Ok::<_, Error>(())
             },
             |peer| {
-                let (head, get) = pipeline::Capture::run(
-                    flavor,
-                    peer.addr(),
-                    |result| result.expect("pipeline response"),
-                    &mut Shutdown,
-                );
+                let (head, get) = pipeline::Capture::run(flavor, peer.addr(), &mut Shutdown)
+                    .expect("HTTP client execution");
                 assert_eq!(
                     head.data + head.trailers,
                     0,
@@ -66,43 +62,41 @@ fn pipelined_request() {
 }
 
 #[test]
-fn orders_informational() {
-    peer::with_wire(
-        &["/continue", "/continue-buffered"],
-        framing::INFO,
-        |addr| {
-            let observed = events::Capture::read(addr, "/continue");
-            assert_eq!(observed.status, 200);
-            assert_eq!(observed.body, b"ok");
-            assert_eq!(observed.trailers, 0);
-            assert_eq!(observed.info, 1);
+fn orders_informational() -> Result<(), peer::Run> {
+    peer::Reply::Wire(&["/continue", "/continue-buffered"], framing::INFO).run(|addr| {
+        let observed = events::Capture::read(addr, "/continue").expect("HTTP client execution");
+        assert_eq!(observed.status, 200);
+        assert_eq!(observed.body, b"ok");
+        assert_eq!(observed.trailers, 0);
+        assert_eq!(observed.info, 1);
 
-            Request::get(
-                Flavor::Fixed,
-                addr,
-                Config::try_new("127.0.0.1").expect("HTTP host allocation"),
-                "/continue-buffered",
+        Request::get(
+            Flavor::Fixed,
+            addr,
+            Config::try_new("127.0.0.1").expect("HTTP host allocation"),
+            "/continue-buffered",
+        )
+        .run(|result| {
+            let response = result.expect("HTTP response");
+            assert_eq!(response.status().as_u16(), 200);
+            assert!(response.chunks().flatten().eq(b"ok"));
+        })
+        .expect("drive request fixture");
+        origins::Plan::new(Config::new(addr.to_string()), 2, 1, 2)
+            .expect("dynamic client plan")
+            .enter(
+                (),
+                |app| {
+                    let response = app
+                        .app
+                        .drive(app.handle.get("/continue-buffered"))
+                        .expect("drive HTTP request")
+                        .expect("HTTP response");
+                    assert_eq!(response.status().as_u16(), 200);
+                    assert!(response.chunks().flatten().eq(b"ok"));
+                },
+                &mut Shutdown,
             )
-            .run(|result| {
-                let response = result.expect("HTTP response");
-                assert_eq!(response.status().as_u16(), 200);
-                assert!(response.chunks().flatten().eq(b"ok"));
-            });
-            origins::Plan::new(Config::new(addr.to_string()), 2, 1, 2)
-                .expect("dynamic client plan")
-                .enter(
-                    (),
-                    |app| {
-                        let response = app
-                            .app
-                            .drive(app.handle.get("/continue-buffered"))
-                            .expect("drive HTTP request")
-                            .expect("HTTP response");
-                        assert_eq!(response.status().as_u16(), 200);
-                        assert!(response.chunks().flatten().eq(b"ok"));
-                    },
-                    &mut Shutdown,
-                );
-        },
-    );
+            .expect("HTTP client execution");
+    })
 }

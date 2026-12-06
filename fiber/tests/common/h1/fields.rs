@@ -1,12 +1,3 @@
-use core::convert::Infallible;
-use sark_http::{
-    h1::{
-        field::Cursor,
-        head::{self, line::Version, request::Fields},
-    },
-    request,
-};
-
 pub const EMPTY: &[u8; 18] = b"GET / HTTP/1.1\r\n\r\n";
 pub const DEFAULT: &[u8; 4] = b"none";
 pub const ENCODING_VALUE: &[u8] = b"br, gzip";
@@ -35,30 +26,3 @@ pub const HOST_LINE: &[u8; 21] = b"Host: example.com\r\n\r\n";
 pub const CR_NAME: &[u8; 15] = b"x\rtoken: ok\r\n\r\n";
 pub const FOLD_NAME: &[u8; 15] = b"x-token\x1a ok\r\n\r\n";
 pub const MIXED_NAME: &[u8; 15] = b"X-ToKeN: ok\r\n\r\n";
-
-pub fn long(length: usize) -> Vec<u8> {
-    let mut field = b"X-Long: ".to_vec();
-    field.resize(field.len() + length, b'a');
-    field.extend_from_slice(b"\r\n\r\n");
-    field
-}
-
-type Scanned<H, E> = Result<Option<(H, Fields)>, head::Error<E, Infallible>>;
-
-pub fn try_scan<R: request::Fields, const NEGOTIATE: bool>(
-    input: &[u8],
-    mut cursor: Cursor,
-    version: Version,
-) -> Scanned<R::RawHeaders, R::Error> {
-    let mut raw = R::RawHeaders::default();
-    let mut fields = Fields::default();
-    let end = cursor.scan::<R, (), NEGOTIATE>(
-        &mut raw,
-        &mut (),
-        &mut fields,
-        &mut Default::default(),
-        input,
-        version,
-    )?;
-    Ok(end.map(|_| (raw, fields)))
-}

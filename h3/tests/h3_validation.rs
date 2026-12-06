@@ -1,10 +1,10 @@
-use sark_http::field::literal;
 use sark_http::field::metadata::block;
+use sark_http::literal;
 
 use crate::common::{
     conn::{Connection as _, build::Fields as _, next_event},
-    field::entry,
-    message::validate::{self, UPPERCASE},
+    field::{CONNECT, EXTENDED, INVALID_PATH, REQUEST, UPPERCASE, entry},
+    stream::Stream as _,
 };
 
 pub mod common;
@@ -15,43 +15,40 @@ use sark_h3::conn::{Connection, Error, event::Event, io::Receive};
 use sark_http::field::metadata::block::Connect;
 
 #[test]
-fn isolates_malformed_requests() {
-    let method = literal!(entry(b":method", b"GET"));
-    let scheme = literal!(entry(b":scheme", b"https"));
-    let authority = literal!(entry(b":authority", b"example.test"));
-    let path = literal!(entry(b":path", b"/"));
-    let bad_path = entry(b":path", validate::INVALID_PATH).expect("field bytes");
+fn isolates_bad_requests() {
+    let [method, scheme, host, path] = REQUEST;
+    let bad_path = entry(b":path", INVALID_PATH).expect("field bytes");
     let regular = literal!(entry(b"x-regular", b"1"));
     let mut conn =
         Connection::<_, _, block::Plan>::try_validate(Connect::Disabled).expect("connection");
     for (stream, fields) in [
-        (0, &[method, scheme, authority, bad_path][..]),
+        (0, &[method, scheme, host, bad_path][..]),
         (4, &[method, path][..]),
-        (8, &[method, scheme, path, regular, authority][..]),
+        (8, &[method, scheme, path, regular, host][..]),
     ] {
         let id = Id::new(stream).expect("request stream");
         let wire = fields.try_headers().expect("request fields");
         Receive::new(&mut conn)
-            .owned(id, wire, Boundary::More)
+            .append(id, wire, Boundary::More)
             .expect("request framing");
-        validate::expect_malformed(&mut conn, id);
+        assert!(conn.malformed(id).expect("poll request"));
     }
-    let uppercase = Id::new(12).expect("request stream");
+    let upper = Id::new(12).expect("request stream");
     Receive::new(&mut conn)
-        .borrowed(uppercase, UPPERCASE, Boundary::More)
+        .append(upper, UPPERCASE, Boundary::More)
         .expect("request framing");
-    validate::expect_malformed(&mut conn, uppercase);
+    assert!(conn.malformed(upper).expect("poll request"));
 
     let next = Id::new(16).expect("request stream");
     let valid = [
         method,
         scheme,
-        authority,
+        host,
         path,
         literal!(entry(b"te", b"trailers")),
     ];
     Receive::new(&mut conn)
-        .owned(
+        .append(
             next,
             valid.try_headers().expect("request fields"),
             Boundary::More,
@@ -67,16 +64,11 @@ fn isolates_malformed_requests() {
 fn gates_connect_by_setting() {
     use sark_http::field::metadata::block::Form;
 
-    let standard = [
-        literal!(entry(b":method", b"CONNECT")),
-        literal!(entry(b":authority", b"origin.example:443")),
-    ]
-    .try_headers()
-    .expect("validation fields");
+    let standard = CONNECT.try_headers().expect("CONNECT fields");
     let mut conn = Connection::<_, _, block::Plan>::try_validate(Connect::Disabled)
         .expect("validation connection");
     Receive::new(&mut conn)
-        .owned(Id::ZERO, standard, Boundary::More)
+        .append(Id::ZERO, standard, Boundary::More)
         .expect("standard CONNECT request must be admitted");
     let control = next_event(&mut conn)
         .expect("standard CONNECT event polling must succeed")
@@ -87,26 +79,18 @@ fn gates_connect_by_setting() {
         .expect("standard CONNECT must produce headers with control metadata");
     assert!(control.form() == Form::Connect);
 
-    let extended = [
-        literal!(entry(b":method", b"CONNECT")),
-        literal!(entry(b":protocol", b"websocket")),
-        literal!(entry(b":scheme", b"https")),
-        literal!(entry(b":authority", b"origin.example")),
-        literal!(entry(b":path", b"/chat")),
-    ]
-    .try_headers()
-    .expect("validation fields");
+    let extended = EXTENDED.try_headers().expect("extended CONNECT fields");
     let mut disabled = Connection::<_, _, block::Plan>::try_validate(Connect::Disabled)
         .expect("validation connection");
     Receive::new(&mut disabled)
-        .owned(Id::ZERO, extended.clone(), Boundary::More)
+        .append(Id::ZERO, &extended, Boundary::More)
         .expect("Extended CONNECT framing");
-    validate::expect_malformed(&mut disabled, Id::ZERO);
+    assert!(disabled.malformed(Id::ZERO).expect("poll request"));
 
     let mut enabled = Connection::<_, _, block::Plan>::try_validate(Connect::Enabled)
         .expect("validation connection");
     Receive::new(&mut enabled)
-        .owned(Id::ZERO, extended, Boundary::More)
+        .append(Id::ZERO, extended, Boundary::More)
         .expect("enabled Extended CONNECT request must be admitted");
     let control = next_event(&mut enabled)
         .expect("Extended CONNECT event polling must succeed")
@@ -119,7 +103,7 @@ fn gates_connect_by_setting() {
 }
 
 #[test]
-fn sends_extended_connect_only_after_peer_opt_in() {
+fn gates_outbound_connect() {
     use common::conn::build::Settings as _;
     use dope_quic::wire::varint::VarInt;
     use sark_h3::{
@@ -131,17 +115,6 @@ fn sends_extended_connect_only_after_peer_opt_in() {
         qpack::encoder,
     };
 
-    let standard = [
-        literal!(entry(b":method", b"CONNECT")),
-        literal!(entry(b":authority", b"origin.example:443")),
-    ];
-    let extended = [
-        standard[0],
-        literal!(entry(b":protocol", b"websocket")),
-        literal!(entry(b":scheme", b"https")),
-        literal!(entry(b":authority", b"origin.example")),
-        literal!(entry(b":path", b"/chat")),
-    ];
     for enabled in [None, Some(Connect::Disabled), Some(Connect::Enabled)] {
         let mut conn = Connection::<_, _, block::Response>::with_config(Config {
             protocol: Protocol {
@@ -154,21 +127,21 @@ fn sends_extended_connect_only_after_peer_opt_in() {
         if let Some(enabled) = enabled {
             let peer = Settings::new(VarInt::ZERO, None, VarInt::ZERO, enabled);
             Receive::new(&mut conn)
-                .owned(
+                .append(
                     Id::new(3).expect("control stream"),
                     peer.try_wire().expect("SETTINGS"),
                     Boundary::More,
                 )
                 .expect("peer SETTINGS");
         }
-        let result = Send::new(&mut conn).headers(Id::ZERO, extended, Boundary::More);
+        let result = Send::new(&mut conn).headers(Id::ZERO, EXTENDED, Boundary::More);
         if enabled == Some(Connect::Enabled) {
             assert!(result.is_ok());
         } else {
             assert_eq!(result, Err(Error::Encode(encoder::Error::ConnectDisabled)));
             assert_eq!((conn.wire_len(), conn.resident_len()), (0, 0));
             Send::new(&mut conn)
-                .headers(Id::ZERO, standard, Boundary::More)
+                .headers(Id::ZERO, CONNECT, Boundary::More)
                 .expect("ordinary CONNECT remains valid after rejected extended CONNECT");
         }
     }

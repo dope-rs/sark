@@ -11,7 +11,7 @@ pub mod raw;
 pub trait Origin: Seal + Copy {}
 
 impl Origin for raw::Stored {}
-impl<'id> Origin for region::Identity<'id> {}
+impl Origin for region::Identity<'_> {}
 
 pub trait Balance: Seal + Copy + Default + Into<Amount> {
     type Prepared<'a>: Into<Amount>

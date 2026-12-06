@@ -4,9 +4,9 @@ use core::{mem, num::NonZero};
 
 const LANE: usize = 16;
 
-mod raw;
+mod sealed;
 
-/// One actual forward-search match retained on its exact immutable source.
+/// One forward-search match retained with its immutable source.
 #[derive(Clone, Copy)]
 pub struct Match<'a> {
     bytes: &'a [u8],
@@ -15,15 +15,27 @@ pub struct Match<'a> {
 
 impl<'a> Match<'a> {
     pub fn find(byte: u8, bytes: &'a [u8]) -> Option<Self> {
-        let index = memchr::memchr(byte, bytes)?;
-        // SAFETY: memchr returned this byte's position inside the exact retained source.
-        Some(unsafe { raw::found(bytes, index) })
+        let at = memchr::memchr(byte, bytes)?;
+        Some(Self::found(bytes, at))
     }
 
     pub fn find2(first: u8, second: u8, bytes: &'a [u8]) -> Option<Self> {
-        let index = memchr::memchr2(first, second, bytes)?;
-        // SAFETY: memchr2 returned a matched position inside the exact retained source.
-        Some(unsafe { raw::found(bytes, index) })
+        let at = memchr::memchr2(first, second, bytes)?;
+        Some(Self::found(bytes, at))
+    }
+
+    fn token(bytes: &'a [u8]) -> Option<Self> {
+        let at = bytes
+            .iter()
+            .position(|&byte| !super::Error::is_name_byte(byte))?;
+        Some(Self::found(bytes, at))
+    }
+
+    fn found(bytes: &'a [u8], at: usize) -> Self {
+        Self {
+            bytes,
+            end: NonZero::<usize>::MIN.saturating_add(at),
+        }
     }
 
     pub const fn start(self) -> usize {
@@ -35,36 +47,31 @@ impl<'a> Match<'a> {
     }
 
     pub fn byte(self) -> u8 {
-        raw::byte(self)
+        *sealed::byte(self)
     }
 
     pub fn prefix(self) -> &'a [u8] {
-        raw::before::<false>(self)
+        sealed::split::<false>(self).0
     }
 
     pub fn through(self) -> &'a [u8] {
-        raw::before::<true>(self)
+        sealed::split::<true>(self).0
     }
 
     pub fn tail(self) -> &'a [u8] {
-        raw::after::<true>(self)
+        sealed::split::<false>(self).1
     }
 
     pub fn suffix(self) -> &'a [u8] {
-        raw::after::<false>(self)
+        sealed::split::<true>(self).1
     }
 }
 
 pub(crate) fn split_token(bytes: &[u8]) -> (&[u8], &[u8]) {
-    let Some(index) = bytes
-        .iter()
-        .position(|&byte| !super::Error::is_name_byte(byte))
-    else {
-        return (bytes, &[]);
-    };
-    // SAFETY: position found the delimiter in these same immutable bytes.
-    let end = unsafe { raw::found(bytes, index) };
-    (end.prefix(), end.tail())
+    match Match::token(bytes) {
+        Some(end) => sealed::split::<false>(end),
+        None => (bytes, &[]),
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -87,136 +94,88 @@ impl<'a> Bytes<'a> {
         let Some(rest) = self.0.get(start..) else {
             return Outcome::Partial;
         };
-        let (prefix, rest) = rest.split_at(rest.len().min(LANE));
-        let outcome = name_tail(prefix, start);
-        if !matches!(outcome, Outcome::Partial) {
-            return outcome;
+        match locate::<true>(rest) {
+            Some((at, byte)) => name_at(start + at, byte),
+            None => Outcome::Partial,
         }
-        if rest.is_empty() {
-            return Outcome::Partial;
-        }
-        let index = start + prefix.len();
-        if rest.len() < LANE {
-            return name_tail(rest, index);
-        }
-        name_simd(rest, index)
     }
 
     pub fn value(&self, start: usize) -> Outcome<usize> {
         let Some(rest) = self.0.get(start..) else {
             return Outcome::Partial;
         };
-        value_simd(rest, start)
-    }
-}
-
-fn name_simd(bytes: &[u8], mut index: usize) -> Outcome<(usize, u8)> {
-    let (lanes, tail) = bytes.as_chunks::<LANE>();
-    let (groups, lanes) = lanes.as_chunks::<4>();
-    for group in groups {
-        let [a, b, c, d] = group;
-        let masks = [
-            mask::<true>(*a),
-            mask::<true>(*b),
-            mask::<true>(*c),
-            mask::<true>(*d),
-        ];
-        let Some(found) = NonZero::new(packed(masks)) else {
-            index += 4 * LANE;
-            continue;
-        };
-        let (offset, byte) = first(group, found);
-        return name_at(index + offset, byte);
-    }
-    for lane in lanes {
-        let bits = mask::<true>(*lane);
-        if bits != 0 {
-            let (offset, byte) = in_lane(lane, bits);
-            return name_at(index + offset, byte);
+        match locate::<false>(rest) {
+            Some((at, byte)) => value_at(rest, at, start + at, byte),
+            None => Outcome::Partial,
         }
-        index += LANE;
     }
-    if tail.is_empty() {
-        Outcome::Partial
-    } else {
-        name_tail(tail, index)
+
+    pub(in crate::field) fn line(&self) -> Outcome<&'a [u8]> {
+        match self.value(0) {
+            Outcome::Found(cr) => Outcome::Found(Match::found(self.0, cr).prefix()),
+            Outcome::Invalid { offset, actual } => Outcome::Invalid { offset, actual },
+            Outcome::Partial => Outcome::Partial,
+        }
     }
 }
 
-fn value_simd(bytes: &[u8], mut index: usize) -> Outcome<usize> {
-    let Some((lane, rest)) = bytes.split_first_chunk::<LANE>() else {
-        return value_tail(bytes, index);
+fn locate<const NAME: bool>(bytes: &[u8]) -> Option<(usize, u8)> {
+    let Some((head, rest)) = bytes.split_first_chunk::<LANE>() else {
+        return scalar::<NAME>(bytes);
     };
-    let bits = mask::<false>(*lane);
-    if bits != 0 {
-        let (offset, byte) = in_lane(lane, bits);
-        return value_at(bytes, offset, index + offset, byte);
+    if NAME {
+        if let Some(found) = scalar::<true>(head) {
+            return Some(found);
+        }
+    } else {
+        let bits = mask::<false>(*head);
+        if bits != 0 {
+            return Some(in_lane(head, bits));
+        }
     }
-    index += LANE;
     let (lanes, tail) = rest.as_chunks::<LANE>();
     let (groups, lanes) = lanes.as_chunks::<4>();
-    let mut consumed = LANE;
+    let mut at = LANE;
     for group in groups {
         let [a, b, c, d] = group;
         let masks = [
-            mask::<false>(*a),
-            mask::<false>(*b),
-            mask::<false>(*c),
-            mask::<false>(*d),
+            mask::<NAME>(*a),
+            mask::<NAME>(*b),
+            mask::<NAME>(*c),
+            mask::<NAME>(*d),
         ];
-        let Some(found) = NonZero::new(packed(masks)) else {
-            index += 4 * LANE;
-            consumed += 4 * LANE;
-            continue;
-        };
-        let (offset, byte) = first(group, found);
-        return value_at(bytes, consumed + offset, index + offset, byte);
+        if let Some(bits) = NonZero::new(packed(masks)) {
+            let (offset, byte) = first(group, bits);
+            return Some((at + offset, byte));
+        }
+        at += 4 * LANE;
     }
     for lane in lanes {
-        let bits = mask::<false>(*lane);
+        let bits = mask::<NAME>(*lane);
         if bits != 0 {
             let (offset, byte) = in_lane(lane, bits);
-            return value_at(bytes, consumed + offset, index + offset, byte);
+            return Some((at + offset, byte));
         }
-        index += LANE;
-        consumed += LANE;
+        at += LANE;
     }
-    if tail.is_empty() {
-        Outcome::Partial
+    let (offset, byte) = scalar::<NAME>(tail)?;
+    Some((at + offset, byte))
+}
+
+fn is_invalid<const NAME: bool>(byte: u8) -> bool {
+    if NAME {
+        !super::Error::is_name_byte(byte)
     } else {
-        value_tail(tail, index)
+        !super::Error::is_text(byte)
     }
 }
 
-fn name_tail(bytes: &[u8], index: usize) -> Outcome<(usize, u8)> {
-    for (offset, &byte) in bytes.iter().enumerate() {
-        let pos = index + offset;
-        if byte == b':' || byte == b'\r' {
-            return Outcome::Found((pos, byte));
-        }
-        if !crate::field::Error::is_name_byte(byte) {
-            return Outcome::Invalid {
-                offset: pos,
-                actual: byte,
-            };
-        }
-    }
-    Outcome::Partial
-}
-
-fn value_tail(bytes: &[u8], index: usize) -> Outcome<usize> {
-    for (offset, &byte) in bytes.iter().enumerate() {
-        if byte == b'\r' {
-            return value_at(bytes, offset, index + offset, byte);
-        }
-        if !crate::field::Error::is_text(byte) {
-            return Outcome::Invalid {
-                offset: index + offset,
-                actual: byte,
-            };
-        }
-    }
-    Outcome::Partial
+fn scalar<const NAME: bool>(bytes: &[u8]) -> Option<(usize, u8)> {
+    bytes
+        .iter()
+        .copied()
+        .enumerate()
+        .find(|&(_at, byte)| is_invalid::<NAME>(byte))
 }
 
 /// Lowest byte one nonzero lane mask selects inside that lane.
@@ -247,16 +206,8 @@ fn first(group: &[[u8; LANE]; 4], found: NonZero<u64>) -> (usize, u8) {
 }
 
 fn mask<const NAME: bool>(lane: [u8; LANE]) -> u16 {
-    let flags = lane.map(|byte| {
-        let invalid = if NAME {
-            !crate::field::Error::is_name_byte(byte)
-        } else {
-            !crate::field::Error::is_text(byte)
-        };
-        u8::from(invalid) << 7
-    });
+    let flags = lane.map(|byte| u8::from(is_invalid::<NAME>(byte)) << 7);
     let mut bits = 0;
-    // Each byte is 0 or 0x80; packing preserves byte order without cross-byte carries.
     for (index, chunk) in flags.as_chunks::<8>().0.iter().enumerate() {
         let word = u64::from_le_bytes(*chunk);
         bits |= ((word.wrapping_mul(0x0002_0408_1020_4081) >> 56) as u16) << (index * 8);

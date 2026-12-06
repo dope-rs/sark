@@ -294,7 +294,7 @@ impl Spec {
         let (mut state, mut driver) = match state_ty {
             Some(state_ty) => {
                 let lives = types::Lifetimes::new(&state_ty);
-                if lives.driver(matches!(scope, StateScope::Driver | StateScope::Value))? {
+                if lives.driver()? && matches!(scope, StateScope::Driver | StateScope::Value) {
                     (State::Bound(lives.anonymous("d")), Driver::Present)
                 } else {
                     let ty = match scope {

@@ -10,27 +10,27 @@ use write::CopyError;
 use crate::h1::head::{
     Limit, ParseError, field,
     line::Request,
-    request::{Kind, Parts, plan::Start, scan},
+    request::{Parts, Plan, plan::Start, scan},
     state,
 };
 
 /// Append-only input and progress toward a head with a nonempty effective authority.
 pub struct State<S> {
     source: S,
-    inner: state::State<Kind>,
+    inner: state::State<Plan>,
 }
 
 impl<S> State<S> {
     pub const fn new(source: S, limit: Limit) -> Self {
         Self {
             source,
-            inner: state::State::new(Kind, limit),
+            inner: state::State::new((), limit),
         }
     }
 }
 
 impl<'a> State<&'a [u8]> {
-    pub fn read_borrowed<E>(&mut self) -> Result<Option<field::Entry<'a>>, ParseError<E>> {
+    pub fn field<E>(&mut self) -> Result<Option<field::Entry<'a>>, ParseError<E>> {
         self.inner.read(self.source)
     }
 

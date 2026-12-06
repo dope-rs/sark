@@ -102,7 +102,7 @@ pub trait IntoRequest: Decode {
     type Request<'d>: Decode<request::Id<'d>>;
 }
 
-pub type Progress<'d, E, T, W> = Result<ControlFlow<(E, T), W>, crate::parsing::Error<'d>>;
+type Progress<'d, E, T, W> = Result<ControlFlow<(E, T), W>, crate::parsing::Error<'d>>;
 
 pub enum Outcome<'d, S, T> {
     Pending(S),
@@ -169,11 +169,10 @@ pub struct Decoder<'d, T: Decode<C>, C: Copy = (), E = (), W = Infallible> {
 }
 
 impl<'d, T: Decode> Decoder<'d, T> {
-    pub fn new<I, O>(owners: I) -> crate::Result<Self>
+    pub fn new<I>(owners: I) -> crate::Result<Self>
     where
-        I: IntoIterator<Item = O>,
-        I::IntoIter: ExactSizeIterator,
-        Shared<resident::State<'d>>: From<O>,
+        I: IntoIterator<IntoIter: ExactSizeIterator>,
+        Shared<resident::State<'d>>: From<I::Item>,
     {
         let fields = T::fields();
         let input = input::Input::new(owners)?;

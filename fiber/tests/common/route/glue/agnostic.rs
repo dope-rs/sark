@@ -1,5 +1,6 @@
 use sark_http::{
-    field::head,
+    field::{Entry, Lower, Pseudo, Value, head},
+    literal,
     payload::{fixed, response::status},
 };
 
@@ -11,7 +12,7 @@ pub struct Reply<'d> {
 }
 
 #[sark_fiber::handler]
-pub fn plain_h() -> Reply<'d> {
+pub(crate) fn plain_h() -> Reply<'d> {
     Reply {
         status: status::Code::OK,
         body: fixed::Body::new(b"ok"),
@@ -30,7 +31,7 @@ pub struct PairReq {
 }
 
 #[sark_fiber::handler]
-pub fn pair_h(req: PairReq) -> Reply<'d> {
+pub(crate) fn pair_h(req: PairReq) -> Reply<'d> {
     Reply {
         status: if req.__sark_m == b"alpha" && req.req == b"beta" {
             status::Code::IM_A_TEAPOT
@@ -42,29 +43,36 @@ pub fn pair_h(req: PairReq) -> Reply<'d> {
 }
 
 sark_fiber::define_route! {
-    pub AgnApp: sark_fiber::EmptyState => {
+    pub(crate) AgnApp: sark_fiber::EmptyState => {
         GET "/json" => plain_h,
         GET "/users/:req/teams/:__sark_m" => request(path, header) pair_h,
         OPTIONS "*" => plain_h,
     }
 }
 
-use sark_http::field::metadata::map::record::Entry;
-
 pub const FIELDS: [Entry<'static>; 3] = [
-    Entry::new(b":method", b"GET"),
-    Entry::new(b":scheme", b"https"),
-    Entry::new(b":path", b"/users/beta/teams/alpha"),
+    Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET"))),
+    HTTPS,
+    Entry::pseudo(
+        Pseudo::Path,
+        literal!(Value::try_bytes(b"/users/beta/teams/alpha")),
+    ),
 ];
 
+const HTTPS: Entry<'_> = Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https")));
+const ENCODING: Lower<&[u8]> = literal!(Lower::try_bytes(b"accept-encoding"));
+
 pub const BAD_ENCODING: [Entry<'static>; 2] = [
-    Entry::new(b"accept-encoding", b"gzip"),
-    Entry::new(b"accept-encoding", b"gzip;q=2"),
+    Entry::new(ENCODING, literal!(Value::try_bytes(b"gzip"))),
+    Entry::new(ENCODING, literal!(Value::try_bytes(b"gzip;q=2"))),
 ];
 
 pub const ASTERISK: [Entry<'static>; 4] = [
-    Entry::new(b":method", b"OPTIONS"),
-    Entry::new(b":scheme", b"https"),
-    Entry::new(b":authority", b"example.test"),
-    Entry::new(b":path", b"*"),
+    Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"OPTIONS"))),
+    HTTPS,
+    Entry::pseudo(
+        Pseudo::Authority,
+        literal!(Value::try_bytes(b"example.test")),
+    ),
+    Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"*"))),
 ];

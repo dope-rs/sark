@@ -5,7 +5,7 @@ pub mod headers;
 use headers::Reply;
 
 #[sark_fiber::handler]
-pub async fn use_std(request: headers::Request) -> Reply<'d> {
+pub(crate) async fn use_std(request: headers::Request) -> Reply<'d> {
     let values: Vec<usize> = vec![1, 2, 3];
     let text: String = format!("{}", 7);
     let matched: bool = matches!(values.as_slice(), [1, 2, 3]);
@@ -29,7 +29,7 @@ pub async fn use_std(request: headers::Request) -> Reply<'d> {
 }
 
 #[sark_fiber::handler]
-pub async fn keep_nested() -> Reply<'d> {
+pub(crate) async fn keep_nested() -> Reply<'d> {
     let nested = |body: &[u8]| {
         if body == b"early" {
             return status::Code::OK;
@@ -50,7 +50,7 @@ pub async fn keep_nested() -> Reply<'d> {
 }
 
 sark_fiber::define_route! {
-    pub HygieneRoutes: () => {
+    pub(crate) HygieneRoutes: () => {
         GET "/standard" => request(header) async(capacity = 1, body = discarded) use_std,
         GET "/early" => async(capacity = 1, body = discarded) keep_nested,
     }

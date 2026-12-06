@@ -65,8 +65,8 @@ pub(super) fn build(
     let range_id = symbols.ident("__SarkRanges");
     let inline = symbols.ident("__SarkInline");
     let loan = symbols.lifetime("__value");
-    let v_req = symbols.local("req");
-    let v_body = symbols.local("__sark_request_body");
+    let v_req = symbols.ident("req");
+    let v_body = symbols.ident("__sark_request_body");
     let mut views = Vec::new();
     let Fields::Named(named) = &mut st.fields else {
         use proc_macro2::Span;
@@ -88,7 +88,7 @@ pub(super) fn build(
         Some(quote! {
             use #ns_core::request::frame::raw::Bound;
             let #v_auth = Bound::<#ns_core::request::raw::Parsed<
-                #ns_core::request::Head<&'req [::core::primitive::u8], #frame>, Self,
+                #ns_core::request::raw::Head<&'req [::core::primitive::u8], #frame>, Self,
             >>::required(#v_req).get();
         })
     } else {
@@ -109,7 +109,7 @@ pub(super) fn build(
         views.push(quote!(#ident: #v_auth));
         types::retained(ty, paths)
     });
-    let declaration = fields::Declaration {
+    let decl = fields::Declaration {
         paths,
         vis: &vis,
         schema: &name,
@@ -124,14 +124,7 @@ pub(super) fn build(
         scalar,
         wire,
         capture,
-    } = binding::build(
-        &declaration,
-        &headers,
-        &raw_head,
-        &fields,
-        ordered,
-        &mut views,
-    )?;
+    } = binding::build(&decl, &headers, &raw_head, &fields, ordered, &mut views)?;
     let head_ref = wire.then(|| {
         quote! {
             let #v_req = &#v_req.borrow();
@@ -172,7 +165,7 @@ pub(super) fn build(
         let name = syn::LitByteStr::new(field.name.value().as_bytes(), field.name.span());
         quote::quote_spanned! {name.span()=>
             const _: #ns_http::field::Name<&'static [::core::primitive::u8]> =
-                #ns_http::field::literal!(#ns_http::field::Name::try_bytes(#name));
+                #ns_http::literal!(#ns_http::field::Name::try_bytes(#name));
         }
     });
     let qplan = FieldPlan::collect(
@@ -227,9 +220,9 @@ pub(super) fn build(
         )
     } else {
         imports.push(slot.clone());
-        let (decl, def, get, spans, set, encoding) = headplan.slots(paths, &vis, &slot, &identity);
+        let (decl, def, get, spans, set) = headplan.slots(paths, &vis, &slot, &identity);
         let prefix = prefixes::build(paths, &headplan, &slot)?;
-        let methods = scan::build(paths, &get, &spans, &set);
+        let methods = scan::build(paths, &get, &spans);
         (
             quote!(#slot),
             decl,
@@ -237,7 +230,7 @@ pub(super) fn build(
             quote! {
                 #prefix
                 #methods
-                #encoding
+                #set
             },
         )
     };
@@ -281,8 +274,7 @@ pub(super) fn build(
             },
         )
     };
-    let expand =
-        params::Expansion::try_new(&declaration, &captures, &params, &raw_path, &mut views)?;
+    let expand = params::Expansion::try_new(&decl, &captures, &params, &raw_path, &mut views)?;
     if !captures.is_empty() {
         imports.extend([params.clone(), raw_path.clone()]);
     }
@@ -371,11 +363,9 @@ pub(super) fn build(
         }
     };
     let task = task::Task {
-        names: task::Names {
-            request: &name,
-            params: &own_path,
-            headers: &own_head,
-        },
+        request: &name,
+        captures: &own_path,
+        headers: &own_head,
         authority: peer_ty.as_ref(),
         params: &expand,
         body: &body,

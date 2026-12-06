@@ -1,4 +1,3 @@
-use core::convert::Infallible;
 use std::num::NonZero;
 
 use line::error;
@@ -9,7 +8,7 @@ use crate::{
         field::{self, Connection, KeepAlive},
         framing,
         head::{
-            Boundary, Limit, ParseError, Semantic, line,
+            Boundary, ParseError, Semantic, line,
             response::{
                 Admitted,
                 fields::{Fields, Flags},
@@ -31,47 +30,36 @@ pub struct Parts {
     pub connection: Connection,
     pub keep_alive: KeepAlive,
     pub upgrade: Option<span::Span>,
-    version: line::Version,
-    status: Code,
+    status: line::Status,
     tail: Tail,
 }
 
 #[derive(Clone, Copy)]
 pub(in crate::h1::head) struct Start {
     content: Content,
-    version: line::Version,
-    status: Code,
+    status: line::Status,
     fields: u32,
 }
 
 impl Start {
     pub(super) fn from(line: line::Response<'_>, request: Method) -> Result<Self, Boundary> {
         let fields = Boundary::fields(line.end())?;
+        let status = line.status;
         Ok(Self {
-            content: Content::new(request, line.status().as_u16()),
-            version: line.version(),
-            status: line.status(),
+            content: Content::new(request, status.code.as_u16()),
+            status,
             fields,
         })
     }
 }
 
 impl Parts {
-    pub fn scan(
-        bytes: &[u8],
-        request: Method,
-        limit: Limit,
-    ) -> Result<Option<Self>, ParseError<Infallible>> {
-        let (_, parts) = state::State::new(request, limit).scan(bytes)?;
-        Ok(parts)
-    }
-
     pub const fn version(self) -> line::Version {
-        self.version
+        self.status.version
     }
 
     pub const fn status(self) -> Code {
-        self.status
+        self.status.code
     }
 
     pub const fn fields(self) -> span::Span {
@@ -91,26 +79,25 @@ impl Parts {
             fields: self.fields(),
             body,
             control: framing::Control::new(
-                self.version,
-                self.status.as_u16(),
+                self.status.version,
+                self.status.code.as_u16(),
                 body,
                 self.connection,
                 self.keep_alive,
             ),
             wire: self.wire_len(),
             status: self.status,
-            version: self.version,
         })
     }
 }
 
-impl state::Kind for Method {
+impl state::Kind for Parts {
+    type Input = Method;
     type Start = Start;
     type Fields = Fields;
-    type Parts = Parts;
 
     fn start<const CLOSED: bool, E>(
-        self,
+        method: Method,
         bytes: &[u8],
     ) -> Result<line::Progress<Start>, ParseError<E>> {
         let progress = match line::Response::progress::<CLOSED>(bytes) {
@@ -120,16 +107,15 @@ impl state::Kind for Method {
                 return Err(ParseError::Semantic(Semantic::Status(cause)));
             }
         };
-        match progress {
-            line::Progress::Complete(line) => match Start::from(line, self) {
-                Ok(start) => Ok(line::Progress::Complete(start)),
-                Err(cause) => Err(ParseError::Boundary(cause)),
-            },
-            line::Progress::Partial(cursor) => Ok(line::Progress::Partial(cursor)),
-        }
+        Ok(match progress {
+            line::Progress::Complete(line) => {
+                line::Progress::Complete(Start::from(line, method).map_err(ParseError::Boundary)?)
+            }
+            line::Progress::Partial(cursor) => line::Progress::Partial(cursor),
+        })
     }
 
-    fn fields(start: Start) -> u32 {
+    fn fields(start: &Start) -> u32 {
         start.fields
     }
 
@@ -205,7 +191,7 @@ impl state::Kind for Method {
         let framing = fields
             .framing
             .finish()
-            .try_version(start.version)
+            .try_version(start.status.version)
             .map_err(|cause| ParseError::Semantic(Semantic::Framing(cause)))?;
         Ok(Parts {
             content: start.content,
@@ -214,7 +200,6 @@ impl state::Kind for Method {
             connection: fields.connection,
             keep_alive: KeepAlive::new(fields.timeout()),
             upgrade: fields.upgrade,
-            version: start.version,
             status: start.status,
             tail,
         })

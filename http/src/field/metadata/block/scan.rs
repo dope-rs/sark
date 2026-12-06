@@ -40,6 +40,14 @@ impl Default for Scan {
     }
 }
 
+impl<'a> Extend<&'a u8> for Scan {
+    fn extend<I: IntoIterator<Item = &'a u8>>(&mut self, bytes: I) {
+        for &byte in bytes {
+            self.push(byte);
+        }
+    }
+}
+
 impl Scan {
     pub const fn new() -> Self {
         Self {

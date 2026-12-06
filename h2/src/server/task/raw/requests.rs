@@ -8,6 +8,7 @@ use crate::{
         task::{
             self, Connection, identify,
             timers::{self, Due, Transitions},
+            works::Router,
         },
     },
     stream,
@@ -113,7 +114,7 @@ impl<I, const N: usize> Requests<I, N> {
                 exchange::Id::new(owner, key).retire(mode, life::Outcome::Cancelled);
             }
         }
-        carrier.transfer().discard(owner, mode);
+        carrier.egress().clear(owner, mode);
     }
 }
 
@@ -137,7 +138,7 @@ impl<I> Requests<I, 9> {
         let held = self.body_credit.retained();
         let empty = self.requests.is_empty();
         let req_ok = empty && count == 0;
-        let res_ok = empty && carrier.queued() == 0;
+        let res_ok = empty && carrier.protocol().queued() == 0;
         Observer::audit(
             observer,
             owner,
@@ -160,7 +161,7 @@ impl<I> Requests<I, 9> {
 
     pub fn reject_head<'d, ID, R, F, M>(
         &mut self,
-        router: &mut task::works::Router<'_, R, R::Registry, R::Index>,
+        router: &mut Router<'_, R, R::Registry, R::Index>,
         conn: &mut Connection<'d, F, event::Retirement>,
         key: stream::Key,
         boundary: Boundary,
@@ -178,9 +179,9 @@ impl<I> Requests<I, 9> {
                 .observe(life::Event::InputFinished(identify(turn.owner, key)));
         }
         if let Err(code) = unsafe {
-            response::raw::Status::<I::HeadTag>::queue::<_, conn::Id<'d, ID>, _, _, _, 9, true>(
+            response::raw::Status::<I::HeadTag>::queue::<_, conn::Id<'d, ID>, _, 9, true>(
                 &mut self.requests,
-                conn,
+                conn.egress(),
                 key,
                 turn.limits.max_outbound_bytes,
                 code,
@@ -240,14 +241,12 @@ impl<I> Requests<I, 9> {
                     }
                     None => {
                         let done = if expiry.is_some() {
-                            carrier.streams().retire(key, numbers::ErrorCode::Cancel)
+                            carrier.egress().retire(key, numbers::ErrorCode::Cancel)
                         } else {
                             if let Some(observer) = mode.observer() {
                                 Transitions::cancel(observer, key);
                             }
-                            carrier
-                                .streams()
-                                .cancel_input(key, numbers::ErrorCode::Cancel)
+                            carrier.cancel_input(key, numbers::ErrorCode::Cancel)
                         };
                         if let Some(write) = done {
                             write.release(mode, conn, cause::Staging::Reset);
@@ -286,8 +285,12 @@ impl<I> Requests<I, 9> {
                     code,
                 )
             },
-            None => response::raw::retire::<_, _, _, _, true, false>(
-                native, turn.owner, key, turn.mode, code,
+            None => response::raw::retire::<_, _, true, false>(
+                native.egress(),
+                turn.owner,
+                key,
+                turn.mode,
+                code,
             ),
         }
     }
@@ -295,7 +298,7 @@ impl<I> Requests<I, 9> {
     pub fn rejected<'d, ID, R, F, M>(
         &mut self,
         native: &mut Connection<'d, F>,
-        router: &mut task::works::Router<'_, R, R::Registry, R::Index>,
+        router: &mut Router<'_, R, R::Registry, R::Index>,
         key: stream::Key,
         code: numbers::ErrorCode,
         turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, impl Sized>,

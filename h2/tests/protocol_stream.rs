@@ -6,11 +6,11 @@ use sark_h2::{
 
 #[test]
 fn stream_id_classification() {
-    let connection = Id::new(0).expect("connection ID");
-    assert_eq!(connection, Id::CONNECTION);
-    assert!(connection.is_zero());
-    assert!(!connection.is_client());
-    assert!(!connection.is_server());
+    let conn = Id::new(0).expect("connection ID");
+    assert_eq!(conn, Id::CONNECTION);
+    assert!(conn.is_zero());
+    assert!(!conn.is_client());
+    assert!(!conn.is_server());
     for (raw, client) in [(1, true), (2, false), (3, true), (4, false)] {
         let id = Id::new(raw).expect("stream ID");
         assert!(!id.is_zero());
@@ -30,64 +30,53 @@ fn stream_transitions() {
     let headers = Headers {
         boundary: Boundary::More,
     };
-    let end_headers = Headers {
+    let fin_head = Headers {
         boundary: Boundary::End,
     };
     let data = Data {
         boundary: Boundary::More,
     };
-    let end_data = Data {
+    let fin_data = Data {
         boundary: Boundary::End,
     };
-    for (state, side, event, expected) in [
-        (Idle, Local, headers, Open),
-        (Idle, Local, end_headers, HalfClosedLocal),
-        (Idle, Remote, headers, Open),
-        (Idle, Remote, end_headers, HalfClosedRemote),
-        (Open, Local, end_data, HalfClosedLocal),
-        (Open, Remote, end_data, HalfClosedRemote),
-        (Open, Local, end_headers, HalfClosedLocal),
-        (Open, Remote, end_headers, HalfClosedRemote),
-        (Open, Local, data, Open),
-        (Open, Remote, data, Open),
-        (HalfClosedLocal, Remote, end_data, Closed),
-        (HalfClosedLocal, Remote, end_headers, Closed),
-        (HalfClosedRemote, Local, end_data, Closed),
-        (HalfClosedRemote, Local, end_headers, Closed),
-        (ReservedLocal, Local, headers, HalfClosedRemote),
-        (ReservedLocal, Local, end_headers, Closed),
-        (ReservedRemote, Remote, headers, HalfClosedLocal),
-        (ReservedRemote, Remote, end_headers, Closed),
+    for (local, remote, event, sent, received) in [
+        (Idle, Idle, headers, Open, Open),
+        (Idle, Idle, fin_head, HalfClosedLocal, HalfClosedRemote),
+        (Open, Open, fin_data, HalfClosedLocal, HalfClosedRemote),
+        (Open, Open, fin_head, HalfClosedLocal, HalfClosedRemote),
+        (Open, Open, data, Open, Open),
+        (HalfClosedRemote, HalfClosedLocal, fin_data, Closed, Closed),
+        (HalfClosedRemote, HalfClosedLocal, fin_head, Closed, Closed),
+        (
+            ReservedLocal,
+            ReservedRemote,
+            headers,
+            HalfClosedRemote,
+            HalfClosedLocal,
+        ),
+        (ReservedLocal, ReservedRemote, fin_head, Closed, Closed),
     ] {
-        let next = match side {
-            Local => state.send(event),
-            Remote => state.recv(event),
-        };
-        assert_eq!(next, Ok(expected), "{state:?} {side:?} {event:?}");
+        assert_eq!(
+            (local.send(event), remote.recv(event)),
+            (Ok(sent), Ok(received)),
+            "{local:?} / {remote:?} {event:?}"
+        );
     }
 
-    let protocol_errors = [
-        (Idle, Local, data),
-        (Idle, Remote, data),
-        (ReservedLocal, Remote, headers),
-        (ReservedRemote, Local, headers),
-    ];
-    let closed_streams = [
-        (HalfClosedLocal, Local, data),
-        (HalfClosedRemote, Remote, data),
-        (Closed, Local, headers),
-        (Closed, Remote, headers),
-    ];
-    for (protocol, cases) in [(true, protocol_errors), (false, closed_streams)] {
-        for (state, side, event) in cases {
-            let error = if protocol {
-                Error::Protocol { state, side, event }
-            } else {
+    for (local, remote, event, closed) in [
+        (Idle, Idle, data, false),
+        (ReservedRemote, ReservedLocal, headers, false),
+        (HalfClosedLocal, HalfClosedRemote, data, true),
+        (Closed, Closed, headers, true),
+    ] {
+        for (state, side, next) in [
+            (local, Local, local.send(event)),
+            (remote, Remote, remote.recv(event)),
+        ] {
+            let error = if closed {
                 Error::StreamClosed { state, side, event }
-            };
-            let next = match side {
-                Local => state.send(event),
-                Remote => state.recv(event),
+            } else {
+                Error::Protocol { state, side, event }
             };
             assert_eq!(next, Err(error));
         }

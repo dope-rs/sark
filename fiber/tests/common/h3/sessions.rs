@@ -15,7 +15,7 @@ use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::{demands, errors};
 use dope::core::executor::{
     self, Build as _,
-    session::{self, Session},
+    session::{self, PROPAGATE},
     task::storage::fixed::schedule::queue,
 };
 
@@ -72,11 +72,10 @@ use crate::common::h3::{
 };
 
 type Result<'a, T> = result::Result<T, Error<'a>>;
-pub(super) type Planned<'g, Q, P> = Result<'g, (Plan<'g, LISTENER, receive::Retained, Q>, P)>;
+type Planned<'g, Q, P> = Result<'g, (Plan<'g, LISTENER, receive::Retained, Q>, P)>;
 type Run = result::Result<(), fibers::Run>;
-type SessionResult = result::Result<Run, session::Error<Run>>;
 
-fn finished(session: &SessionResult) -> Result<'_, ()> {
+fn finished(session: &result::Result<Run, session::Error<Run>>) -> Result<'_, ()> {
     session
         .as_ref()
         .map_err(Error::Session)?
@@ -105,7 +104,7 @@ pub enum Error<'a> {
     Create(executor::Kind<'a>),
     Enter {
         cause: domain::Unmap,
-        output: &'a Result<'a, SessionResult>,
+        output: &'a Result<'a, result::Result<Run, session::Error<Run>>>,
     },
     Reclaim(&'a reclaim::Error),
     Reclaimed(&'a [Reported]),
@@ -477,7 +476,7 @@ impl<'a> Scenario<'a> {
                             delivered: false,
                         }
                     };
-                    Ok(Session::run_for(core, runtime, GUARD, |app| {
+                    Ok(PROPAGATE.run_for(core, runtime, GUARD, |app| {
                         let result = proof.failures.try_wait(app);
                         assert!(
                             app.inspect().get_ref().delivered,
@@ -696,58 +695,58 @@ impl<'a> Scenario<'a> {
             topology.storage,
             topology.proof,
             |active, storage, core| {
-                let session = region::Token::scope(|token| {
-                    drop(topology.reservation);
-                    let runtime = {
-                        let driver = core.driver();
-                        let seed = hash::Seed::new(driver.driver_ref().random_seed());
-                        let deadline = driver
-                            .driver_ref()
-                            .clock()
-                            .deadline_at(active.read().map_err(Error::Proof)?.network.deadline);
-                        let observer =
-                            observe(Probe(Rc::clone(&active), diagnose)).map_err(Error::Proof)?;
-                        let startup::Plan { endpoint, config } = topology.plan;
-                        let binding = endpoint.binding(driver.driver_ref());
-                        let socket = endpoint
-                            .prepare::<server::Handler<'_, _, O, L, _>>(driver)
-                            .map_err(startup::BindError::Endpoint)
+                let session =
+                    region::Token::scope(|token| {
+                        drop(topology.reservation);
+                        let runtime = {
+                            let driver = core.driver();
+                            let seed = hash::Seed::new(driver.driver_ref().random_seed());
+                            let deadline = driver
+                                .driver_ref()
+                                .clock()
+                                .deadline_at(active.read().map_err(Error::Proof)?.network.deadline);
+                            let observer = observe(Probe(Rc::clone(&active), diagnose))
+                                .map_err(Error::Proof)?;
+                            let startup::Plan { endpoint, config } = topology.plan;
+                            let binding = endpoint.binding(driver.driver_ref());
+                            let socket = endpoint
+                                .prepare::<server::Handler<'_, _, O, L, _>>(driver)
+                                .map_err(startup::BindError::Endpoint)
+                                .map_err(Error::Bind)?;
+                            let router = SrvApp::try_h3::<LISTENER>(
+                                token,
+                                storage.pinned().get_ref(),
+                                sark_fiber::Config::new(topology.task_capacity.count().get()),
+                                binding,
+                            )
+                            .map_err(startup::BindError::Application)
                             .map_err(Error::Bind)?;
-                        let router = SrvApp::try_h3::<LISTENER>(
-                            token,
-                            storage.pinned().get_ref(),
-                            sark_fiber::Config::new(topology.task_capacity.count().get()),
-                            binding,
-                        )
-                        .map_err(startup::BindError::Application)
-                        .map_err(Error::Bind)?;
-                        let handler = server::Handler::new(
-                            router,
-                            config,
-                            observer,
-                            lifetime,
-                            policy,
-                            seed.clone(),
-                        );
-                        let server = endpoint::Endpoint::new(
-                            socket,
-                            handler,
-                            endpoint::Run::new(server::Tasks::new()),
-                        );
-                        let client = topology
-                            .client
-                            .bind(Client::new(seed, Rc::clone(&active)), driver)
-                            .map_err(Error::Dialer)?;
-                        AsyncRuntime {
-                            server,
-                            client,
-                            deadline,
-                        }
-                    };
-                    Ok(Session::run_for(core, runtime, GUARD, |app| {
-                        active.failures.try_wait(app)
-                    }))
-                });
+                            let handler = server::Handler::new(
+                                router,
+                                config,
+                                observer,
+                                lifetime,
+                                policy,
+                                seed.clone(),
+                            );
+                            let server = endpoint::Endpoint::new(
+                                socket,
+                                handler,
+                                endpoint::Run::new(server::Tasks::new()),
+                            );
+                            let client = topology
+                                .client
+                                .bind(Client::new(seed, Rc::clone(&active)), driver)
+                                .map_err(Error::Dialer)?;
+                            AsyncRuntime {
+                                server,
+                                client,
+                                deadline,
+                            }
+                        };
+                        Ok(PROPAGATE
+                            .run_for(core, runtime, GUARD, |app| active.failures.try_wait(app)))
+                    });
                 (active, session)
             },
             &mut reclaim,

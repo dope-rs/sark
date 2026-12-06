@@ -38,10 +38,10 @@ pub enum Mode<R, D, S> {
     Scratch(S),
 }
 
-pub(super) enum Route<'a, D, S> {
+pub(super) enum Route<'a, D, S, C> {
     Retain,
     Count,
-    Validate,
+    Validate(C),
     Direct(&'a mut D),
     Scratch(&'a mut S),
 }
@@ -60,16 +60,27 @@ impl Record<'_> {
     }
 }
 
-pub(super) trait Kind {
+pub(super) trait Output<M: Kind> {
+    fn write(&mut self, sink: &mut M, cursor: &mut Cursor, bytes: &[u8]) -> Result<(), M::Error>;
+}
+
+impl Output<()> for Infallible {
+    fn write(&mut self, _: &mut (), _: &mut Cursor, _: &[u8]) -> Result<(), decode::Error> {
+        match *self {}
+    }
+}
+
+pub(super) trait Kind: Sized {
     type Active;
-    type Direct;
-    type Scratch;
+    type Direct: Output<Self>;
+    type Scratch: Output<Self>;
+    type Check;
     type Error: From<decode::Error>;
 
     const NAMES: Retention;
     fn facts(active: &Self::Active) -> Facts;
-    fn route(active: &mut Self::Active) -> Route<'_, Self::Direct, Self::Scratch>;
-    fn validate(sink: &mut Self, value: block::Validation);
+    fn route(active: &mut Self::Active) -> Route<'_, Self::Direct, Self::Scratch, Self::Check>;
+    fn validate(sink: &mut Self, check: Self::Check, value: block::Validation);
     fn begin(
         sink: &mut Self,
         span: Option<block::Named<'_>>,
@@ -87,26 +98,14 @@ pub(super) trait Kind {
         budget: &mut limit::Budget,
         record: Record<'_>,
     ) -> Result<(), Self::Error>;
-    fn string(
-        field: &mut Self::Direct,
-        sink: &mut Self,
-        string: &mut Cursor,
-        input: &[u8],
-    ) -> Result<(), Self::Error>;
-    fn scratch_string(
-        field: &mut Self::Scratch,
-        string: &mut Cursor,
-        input: &[u8],
-    ) -> Result<(), Self::Error>;
-    fn rollback(active: Self::Active, sink: &mut Self);
+    fn discard<T>(table: T, active: Self::Active, sink: &mut Self);
     fn failed<T>(
         table: T,
         active: Self::Active,
         sink: &mut Self,
         error: Self::Error,
     ) -> Self::Error {
-        drop(table);
-        Self::rollback(active, sink);
+        Self::discard(table, active, sink);
         error
     }
 }
@@ -115,16 +114,19 @@ impl Kind for () {
     type Active = Facts;
     type Direct = Infallible;
     type Scratch = Infallible;
+    type Check = Infallible;
     type Error = decode::Error;
 
     const NAMES: Retention = Retention::Counted;
     fn facts(active: &Facts) -> Facts {
         *active
     }
-    fn route(_: &mut Facts) -> Route<'_, Infallible, Infallible> {
+    fn route(_: &mut Facts) -> Route<'_, Infallible, Infallible, Infallible> {
         Route::Count
     }
-    fn validate(_: &mut (), _: block::Validation) {}
+    fn validate(_: &mut (), check: Infallible, _: block::Validation) {
+        match check {}
+    }
     fn begin(
         _: &mut (),
         _: Option<block::Named<'_>>,
@@ -150,20 +152,7 @@ impl Kind for () {
         budget.admit(active.len, record.len());
         Ok(())
     }
-    fn string(
-        field: &mut Infallible,
-        _: &mut (),
-        _: &mut Cursor,
-        _: &[u8],
-    ) -> Result<(), decode::Error> {
-        match *field {}
+    fn discard<T>(table: T, _: Facts, _: &mut ()) {
+        drop(table);
     }
-    fn scratch_string(
-        field: &mut Infallible,
-        _: &mut Cursor,
-        _: &[u8],
-    ) -> Result<(), decode::Error> {
-        match *field {}
-    }
-    fn rollback(_: Facts, _: &mut ()) {}
 }

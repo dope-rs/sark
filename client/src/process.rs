@@ -54,13 +54,13 @@ pub trait Process<'app, 'd: 'app, ID: Identity = KeyTag<0>>: Request<'app, 'd, I
         T: 'r,
         E: 'r,
     {
-        self.process_observed(method, path, headers, body, |_| {}, process)
+        self.observed(method, path, headers, body, |_failure| {}, process)
     }
 
     /// Borrows each failed attempt once after retry admission, before backoff.
     /// The failure carries its exact cause, safety, and 1-based attempt within its redirect hop.
     /// Terminal failures remain in the result. Observation cannot change retry admission.
-    fn process_observed<'r, T, E, F, O>(
+    fn observed<'r, T, E, F, O>(
         &'r self,
         method: Method,
         path: &'r str,

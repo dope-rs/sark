@@ -3,7 +3,7 @@ use sark_http::field::metadata::block;
 
 use dope_quic::errors::Code;
 use sark_h3::{conn::io::Resume, frame::TYPE_HEADERS};
-use sark_http::field::literal;
+use sark_http::literal;
 
 use crate::common::{
     conn::{Connection as _, next_event, payload::Write as _},
@@ -51,7 +51,7 @@ fn cancel_partial_headers() {
         .open_encoder(Id::new(7).expect("encoder"))
         .expect("wire budget full");
     Receive::new(&mut receiver)
-        .owned(Id::ZERO, wire, Boundary::More)
+        .append(Id::ZERO, wire, Boundary::More)
         .expect("partial headers");
     let error = Receive::new(&mut receiver).reset(Id::ZERO, None, Code::from_u16(42));
     assert!(matches!(error, Err((Error::Feedback(_), _))));
@@ -124,7 +124,7 @@ fn reset_unblocks_next() {
     })
     .expect("fixed H3 QPACK scenario must succeed");
     Receive::new(&mut receiver)
-        .owned(
+        .append(
             Id::new(0).expect("stream id"),
             blocked
                 .into_wire()
@@ -208,7 +208,7 @@ fn reset_unblocks_next() {
 
     let input = code.try_wire().expect("encoder stream instructions");
     Receive::new(&mut receiver)
-        .owned(Id::new(2).expect("stream id"), input, Boundary::More)
+        .append(Id::new(2).expect("stream id"), input, Boundary::More)
         .expect("fixed H3 QPACK scenario must succeed");
     let output = receiver
         .events()
@@ -244,7 +244,7 @@ fn reset_unblocks_next() {
         .expect("fixed H3 QPACK scenario must succeed");
     assert!(next.is_dynamic());
     Receive::new(&mut receiver)
-        .owned(
+        .append(
             Id::new(4).expect("stream id"),
             next.into_wire()
                 .try_frame(TYPE_HEADERS)
@@ -312,7 +312,7 @@ fn feedback_resumes_commit() {
         .try_encode(&mut input)
         .expect("QPACK fixture");
     Receive::new(&mut receiver)
-        .owned(Id::new(3).expect("stream id"), input, Boundary::More)
+        .append(Id::new(3).expect("stream id"), input, Boundary::More)
         .expect("fixed H3 QPACK scenario must succeed");
     assert!(Receive::new(&mut receiver).is_blocked(Id::new(3).expect("stream id")));
 
@@ -407,7 +407,7 @@ fn credit_waits_for_unblock() {
 
     let mut input = Vec::new();
     Receive::new(&mut receiver)
-        .borrowed(
+        .append(
             Id::new(2).expect("stream id"),
             &[0xc0, 0, 0, 0],
             Boundary::More,
@@ -416,7 +416,7 @@ fn credit_waits_for_unblock() {
     input.extend_from_slice(&[0, 0, 0, 2]);
     input.extend_from_slice(&code);
     Receive::new(&mut receiver)
-        .owned(Id::new(2).expect("stream id"), input, Boundary::More)
+        .append(Id::new(2).expect("stream id"), input, Boundary::More)
         .expect("fixed H3 QPACK scenario must succeed");
     assert!(
         receiver

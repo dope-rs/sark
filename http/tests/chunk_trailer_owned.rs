@@ -33,8 +33,8 @@ fn growth_keeps_admission() {
             .break_value()
             .expect("complete trailer");
         let (mut plan, error) = plan.try_append().err().expect("capacity").into_parts();
-        let (required, available) = error.into_parts();
-        assert_eq!((required.get(), available), (4, 0));
+        let (required, room) = error.into_parts();
+        assert_eq!((required.get(), room), (4, 0));
         assert_eq!(plan.len(), 4);
         plan.try_grow(Owned::try_allocate(&budget, 8).expect("larger owner"))
             .expect("same prefix");

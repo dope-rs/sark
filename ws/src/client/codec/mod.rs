@@ -11,14 +11,13 @@ use dope::manifold::client::app::connect::Full;
 use dope::manifold::client::app::failure::Observed;
 use dope::manifold::client::app::{request, resume};
 use dope::manifold::client::session::codec::staging::Buffered;
-use dope::manifold::client::session::codec::storage;
+use dope::manifold::client::session::codec::storage::{self, Access as _};
 use dope::manifold::client::session::{self, codec};
 use dope::manifold::client::{app, attempt, close, conn, conn::open, port};
 use dope::manifold::network::{conn::egress, wire};
 use o3::{
     base::cell::region,
     buffer::{
-        self,
         resident::{self, staging},
         storage::Shared,
     },
@@ -37,8 +36,7 @@ use crate::{
 };
 
 pub mod inputs;
-mod opening;
-mod parser;
+mod sealed;
 mod status;
 
 use inputs::{State, Storage};
@@ -76,21 +74,13 @@ impl codec::Codec for Codec {
         (Storage::new(source), state)
     }
 
-    fn source<S: buffer::raw::Source>(storage: &Storage<S>) -> &S {
-        &storage.source
-    }
-
-    fn edit<S>(storage: &mut Storage<S>) -> storage::Edit<'_, S> {
-        storage::Edit::new(&mut storage.source)
-    }
-
     fn restart<'a, 'd, S>(
         &self,
         storage: &'a mut Storage<S>,
         state: &State,
     ) -> storage::Edit<'a, S> {
         storage.restart(state);
-        Self::edit(storage)
+        storage.edit()
     }
 }
 
@@ -150,7 +140,7 @@ impl<'s, 'd, H, M, ID: Identity> Logic<'s, 'd, H, M, ID> {
     }
 }
 
-impl<'s, 'd, ID: Identity + 'd, H, M> SendEvents<'d, Shared, ID> for &mut Logic<'s, 'd, H, M, ID>
+impl<'d, ID: Identity + 'd, H, M> SendEvents<'d, Shared, ID> for &mut Logic<'_, 'd, H, M, ID>
 where
     M: Event<'d, H, ID>,
 {
@@ -173,8 +163,8 @@ where
     }
 }
 
-impl<'s, 'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Application<'w, 'd, W, ID>
-    for Logic<'s, 'd, H, M, ID>
+impl<'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Application<'w, 'd, W, ID>
+    for Logic<'_, 'd, H, M, ID>
 where
     M: Event<'d, H, ID>,
     W: wire::Spec + 'd,
@@ -235,8 +225,8 @@ where
     }
 }
 
-impl<'s, 'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Connected<'w, 'd, W, ID>
-    for Logic<'s, 'd, H, M, ID>
+impl<'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Connected<'w, 'd, W, ID>
+    for Logic<'_, 'd, H, M, ID>
 where
     M: Event<'d, H, ID>,
     W: wire::Spec + 'd,
@@ -274,8 +264,8 @@ where
     }
 }
 
-impl<'s, 'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Requests<'w, 'd, W, ID>
-    for Logic<'s, 'd, H, M, ID>
+impl<'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Requests<'w, 'd, W, ID>
+    for Logic<'_, 'd, H, M, ID>
 where
     M: Event<'d, H, ID>,
     W: wire::Spec + 'd,
@@ -298,8 +288,7 @@ where
     }
 }
 
-impl<'s, 'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Failed<'w, 'd, W, ID>
-    for Logic<'s, 'd, H, M, ID>
+impl<'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Failed<'w, 'd, W, ID> for Logic<'_, 'd, H, M, ID>
 where
     M: Event<'d, H, ID>,
     W: wire::Spec + 'd,
@@ -314,8 +303,8 @@ where
     }
 }
 
-impl<'s, 'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Exhausted<'w, 'd, W, ID>
-    for Logic<'s, 'd, H, M, ID>
+impl<'w, 'd: 'w, ID: Identity + 'd, H, M, W> app::Exhausted<'w, 'd, W, ID>
+    for Logic<'_, 'd, H, M, ID>
 where
     M: Event<'d, H, ID>,
     W: wire::Spec + 'd,

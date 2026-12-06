@@ -3,7 +3,7 @@ use std::{cell::Cell, convert::Infallible, fmt, net};
 use crate::common::grpc::session::App;
 use dope::core::driver::route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn};
 use dope::core::driver::settings::{self, claim::Needs, errors};
-use dope::core::executor::{self, session::Observed};
+use dope::core::executor::{self, session::OBSERVE};
 use dope::core::io::socket::{self, Listener, option};
 use dope::manifold;
 use dope::manifold::app::env::quota;
@@ -122,7 +122,7 @@ impl Settings {
                     let native = prepared
                         .build(app, watch, core.driver())
                         .map_err(manifold::BuildError::Create)?;
-                    Observed::run(core, native, |app| {
+                    OBSERVE.run(core, native, |app| {
                         app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                     })
                 };

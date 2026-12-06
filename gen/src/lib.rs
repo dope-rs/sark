@@ -11,7 +11,6 @@ mod response;
 mod runtime;
 mod types;
 
-use macros::fibers;
 use runtime::paths;
 
 /// Produces a statically validated direct response header name.
@@ -36,20 +35,9 @@ fn emit(
     }
 }
 
-/// Lowers an `async move` block through the consuming crate's `sark-fiber` facade.
-#[proc_macro]
-pub fn fiber(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let input = syn::parse_macro_input!(input as fibers::Body);
-    emit(
-        |paths| Ok(input.expand(paths)),
-        runtime::Requirement::Fiber(false),
-    )
-}
-
-/// Defines statically dispatched routes at module scope; constructors infer state type and const parameters.
-/// `'_` selects the driver lifetime; scoped constructors retain state and route bounds.
-/// Capacity expressions and type/const arguments cannot contain macros, local bindings, or item declarations.
-/// The current pin-project expansion rejects const parameters named `core` (including `r#core`); use another name.
+/// Defines static module routes. Constructors infer state types and const parameters while retaining scoped state and route bounds.
+/// Write `'_` for the driver lifetime. Capacity expressions and type/const arguments accept no macros, local bindings, or item declarations.
+/// Choose a const parameter name other than `core` or `r#core` for pin-project.
 #[proc_macro]
 pub fn define_route(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     use self::app::App;
@@ -78,12 +66,19 @@ pub fn serve(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 
 #[proc_macro]
 pub fn define_cleartext_route(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    use proc_macro2::Span;
+    use syn::Error;
     let input = syn::parse_macro_input!(input as app::inputs::Input);
     let need = input.requirement();
     emit(
         |paths| {
             paths.h1.require()?;
-            let h2 = runtime::require("sark-h2", "define_cleartext_route")?;
+            let paths::Path::Found(h2) = &paths.h2 else {
+                return Err(Error::new(
+                    Span::call_site(),
+                    "define_cleartext_route requires sark-h2 as a direct dependency",
+                ));
+            };
             app::App::new(paths, input)
                 .and_then(|app| app.expand(paths, runtime::H1::Available(Some(h2))))
         },
@@ -235,7 +230,7 @@ pub fn static_response(
     item: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
     use response::declared;
-    let args = syn::parse_macro_input!(attr as declared::Args);
+    let args = syn::parse_macro_input!(attr with declared::args);
     let st = syn::parse_macro_input!(item as syn::ItemStruct);
     emit(
         |paths| declared::build(paths, args, st),

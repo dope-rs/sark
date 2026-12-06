@@ -47,16 +47,15 @@ fn scoped_ack_pressure() {
                 .is_ready()
         );
         let mut client = Connection::<Response>::try_new().expect("client");
-        client.transfer().drain(usize::MAX);
+        client.consume(usize::MAX);
         let stream = client
-            .streams()
-            .headers()
+            .egress()
             .request(POST, Boundary::More)
             .expect("request");
         let mut wire = Controls::new(Ack::Complete)
             .try_settings(&[])
             .expect("SETTINGS ACK");
-        wire.extend_from_slice(client.output().0);
+        wire.extend_from_slice(client.protocol().output().0);
         let pool = Pool::try_new(1, 16_384).expect("receive pool");
         let mut owner = pool
             .try_copy(&wire)

@@ -17,7 +17,7 @@ pub mod writing;
 
 pub use bytes::{
     Bytes,
-    proofs::{Backing, Plain, PlainError, Raw, Text, TextValue},
+    sealed::proofs::{Backing, Plain, PlainError, Raw, Text, TextValue},
 };
 pub(crate) use nesting::Nesting;
 #[doc(hidden)]

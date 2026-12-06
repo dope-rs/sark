@@ -1,7 +1,7 @@
 use std::num::NonZero;
 
-use o3::depot::arena::slab::key;
-use sark_core::manifold::schedule::{self, drive::Advance};
+use o3::depot::{arena::slab::key, queue::indexed::lanes::entry};
+use sark_core::manifold::schedule::{self, LANES, drive::Advance};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Block {}
@@ -41,7 +41,7 @@ impl Driver {
     fn turn(
         &mut self,
         permit: NonZero<usize>,
-        mut slot: schedule::Entry<'_, key::Handle, usize>,
+        mut slot: entry::raw::Slot<'_, key::Handle, usize, LANES, true>,
         advance: Advance<'_, key::Handle, Block>,
     ) {
         let class = advance.class();

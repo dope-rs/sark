@@ -3,9 +3,12 @@ use std::ops::ControlFlow;
 
 use o3::{
     buffer::storage,
-    depot::{self, arena::linked::fifo},
+    depot::{self, arena::linked::fifo, queue::indexed::lanes::entry},
 };
-use sark_core::manifold::{schedule, stream::Boundary};
+use sark_core::manifold::{
+    schedule::{self, LANES},
+    stream::Boundary,
+};
 use sark_h2::{
     conn::{self, machine::streams},
     frame::numbers::ErrorCode,
@@ -62,7 +65,7 @@ pub(in crate::client) struct Response<'d> {
 }
 
 pub(in crate::client) fn cancel<'d>(
-    entry: schedule::Entry<'_, stream::Key, Record<'d>>,
+    entry: entry::raw::Slot<'_, stream::Key, Record<'d>, LANES, true>,
     requests: &depot::raw::Arena<Pending>,
     conn: &mut Connection<'d>,
 ) -> Option<Response<'d>> {
@@ -73,7 +76,7 @@ pub(in crate::client) fn cancel<'d>(
 }
 
 pub(in crate::client) fn finish<'d>(
-    mut entry: schedule::Entry<'_, stream::Key, Record<'d>>,
+    mut entry: entry::raw::Slot<'_, stream::Key, Record<'d>, LANES, true>,
 ) -> Option<Response<'d>> {
     let record = entry.get_mut();
     let reply = record.response.take()?;
@@ -111,16 +114,10 @@ impl<'d> Store<'d> {
         Ok(())
     }
 
-    pub(in crate::client) fn charges(&self) -> impl Iterator<Item = &budget::Charge> {
-        self.responses()
-            .filter_map(|response| Some(&response.message.as_ref()?.charge))
-    }
-
     pub(in crate::client) fn responses(&self) -> impl Iterator<Item = &Response<'d>> {
-        (0..self.records.capacity()).filter_map(|index| {
-            let stream = self.records.key_at(index)?;
-            self.records.get(stream)?.response.as_ref()
-        })
+        self.records
+            .values()
+            .filter_map(|row| row.response.as_ref())
     }
 
     pub(in crate::client) fn drive(
@@ -174,7 +171,7 @@ impl<'d> Store<'d> {
                 }
                 Err(terminal) => {
                     sealed::clear(record, &self.requests);
-                    let failure = match conn.streams().try_cancel(key, ErrorCode::InternalError) {
+                    let failure = match conn.egress().try_cancel(key, ErrorCode::InternalError) {
                         Ok(()) => {
                             let record = current.into_inner().remove();
                             input
@@ -273,7 +270,8 @@ impl<'d> Store<'d> {
         let (used, wait) = if queued {
             (0, None)
         } else {
-            match streams::Writer::try_parts(conn, stream, &header, &mut body, 0, boundary) {
+            match streams::Writer::try_parts(conn.egress(), stream, &header, &mut body, 0, boundary)
+            {
                 Ok(ControlFlow::Continue(used)) if used == total => {
                     record.boundary = boundary;
                     if record.response.is_none() && matches!(boundary, Boundary::End) {
@@ -334,7 +332,7 @@ impl Pending {
         conn: &mut Connection<'d>,
         key: stream::Key,
     ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-        let mut writer = streams::Writer::new(conn, key)?;
+        let mut writer = streams::Writer::new(conn.egress(), key)?;
         let sent = writer.send_parts(&[], &[], Boundary::End, streams::Limit::QUANTUM)?;
         if matches!(sent, ControlFlow::Continue(_)) {
             writer.finish()?;
@@ -359,7 +357,7 @@ impl Pending {
                     Some(prefix) => (prefix, 0),
                     None => (&[][..], *pos - header.len()),
                 };
-                streams::Writer::try_parts(conn, key, prefix, body, offset, *boundary)?
+                streams::Writer::try_parts(conn.egress(), key, prefix, body, offset, *boundary)?
             }
             Self::End => Self::end(conn, key)?,
         };

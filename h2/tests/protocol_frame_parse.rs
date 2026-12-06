@@ -1,6 +1,6 @@
 pub mod common;
 
-use common::protocol::session::header;
+use common::protocol::session::Frame;
 use sark_h2::{
     frame,
     frame::{
@@ -14,7 +14,7 @@ use sark_h2::{
 
 #[test]
 fn ping_size_beats_protocol() {
-    let h = header(7, Type::Ping, 0, 1);
+    let h = Frame::try_header(7, Type::Ping, 0, 1).expect("frame header");
     assert!(
         Ping::parse(h, &[0u8; 7])
             == Err(ParseError::FrameSize {
@@ -27,7 +27,7 @@ fn ping_size_beats_protocol() {
 
 #[test]
 fn priority_checks_size() {
-    let h = header(4, Type::Priority, 0, 0);
+    let h = Frame::try_header(4, Type::Priority, 0, 0).expect("frame header");
     assert!(
         Priority::parse(h, &[0, 0, 0, 0])
             == Err(ParseError::FrameSize {
@@ -40,7 +40,7 @@ fn priority_checks_size() {
 
 #[test]
 fn rst_size_beats_protocol() {
-    let h = header(3, Type::RstStream, 0, 0);
+    let h = Frame::try_header(3, Type::RstStream, 0, 0).expect("frame header");
     assert!(
         RstStream::parse(h, &[0, 0, 0])
             == Err(ParseError::FrameSize {
@@ -53,7 +53,7 @@ fn rst_size_beats_protocol() {
 
 #[test]
 fn settings_checks_size() {
-    let h = header(5, Type::Settings, 0, 3);
+    let h = Frame::try_header(5, Type::Settings, 0, 3).expect("frame header");
     assert!(
         Settings::parse(h, &[0u8; 5])
             == Err(ParseError::SettingsSize {
@@ -65,7 +65,7 @@ fn settings_checks_size() {
 
 #[test]
 fn window_r_bit() {
-    let h = header(4, Type::WindowUpdate, 0, 1);
+    let h = Frame::try_header(4, Type::WindowUpdate, 0, 1).expect("frame header");
     let result = WindowUpdate::parse(h, &[0xff, 0xff, 0xff, 0xff]);
     let w = result.expect("valid frame fixture must parse");
     assert_eq!(w.increment.get(), 0x7fff_ffff);
@@ -73,7 +73,7 @@ fn window_r_bit() {
 
 #[test]
 fn cont_zero_stream() {
-    let h = header(0, Type::Continuation, 0, 0);
+    let h = Frame::try_header(0, Type::Continuation, 0, 0).expect("frame header");
     assert!(
         Continuation::parse(h, &[])
             == Err(ParseError::Stream {

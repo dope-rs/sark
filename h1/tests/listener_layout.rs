@@ -13,7 +13,10 @@ use sark_h1::server::{date, listener};
 fn date_keeps_two_owners() {
     assert_eq!(
         alloc::Layout::new::<date::Root<'static, 'static, KeyTag<0>>>(),
-        alloc::Layout::new::<(interval::Interval<'static, KeyTag<0>>, &'static date::Clock)>(),
+        alloc::Layout::new::<(
+            interval::Interval<'static, KeyTag<0>>,
+            &'static sark_http::field::date::Clock
+        )>(),
     );
 }
 
@@ -26,7 +29,7 @@ fn plan_resolves_domain() {
         Duration::from_secs(10),
     )
     .plan::<KeyTag<1>>();
-    let baseline = server.config();
+    let baseline = settings::Config::for_profile::<Throughput>();
     let needs = Needs::from_tree(&server).expect("listener claims");
     let (_, _, layout) = server.prepare().expect("H1 receive plan");
 

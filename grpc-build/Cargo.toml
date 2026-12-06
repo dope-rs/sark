@@ -10,4 +10,5 @@ readme.workspace = true
 license.workspace = true
 
 [dependencies]
+clap.workspace = true
 prost-build.workspace = true

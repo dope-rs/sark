@@ -1,31 +1,30 @@
 use dope::core::dope_sys::io::reactor::event;
-use std::time;
+use std::{fmt::Debug, time};
 
 use dope::{
     core::{
+        client::provider::Bind,
         driver::{
-            route::KeyTag,
             schedule::clock,
             settings::{self, claim::Needs},
         },
         executor::{
-            self, Build as _,
-            session::{self, Session},
+            self,
+            session::{self, PROPAGATE},
         },
         topology::lending,
     },
     manifold::timing,
 };
 use dope_test::harness::GUARD;
-use dynamic::channel;
-use sark_client::{config, dynamic, session::Connector};
+use sark_client::{channel::dynamic, config};
 
-use crate::common::client::runtime::Failure;
+use crate::common::client::runtime::{Failure, Handle};
 
-type Handle<'app, 's, 'd> = dynamic::Handle<'app, 'd, Connector<'s, KeyTag<0>, channel::Port<'d>>>;
+type Root<'s, 'd> = <dynamic::Port<'d> as Bind<'d, ()>>::Root<'s>;
 
 pub struct Plan {
-    http: channel::Plan,
+    http: dynamic::Plan,
     layout: settings::Config,
 }
 
@@ -35,15 +34,15 @@ impl Plan {
         capacity: usize,
         timers: usize,
         origins: usize,
-    ) -> Result<Self, channel::CreateError> {
-        let plan = channel::Plan::new(config, capacity, timers, origins)?;
+    ) -> Result<Self, dynamic::CreateError> {
+        let plan = dynamic::Plan::new(config, capacity, timers, origins)?;
         let layout = Needs::from_tree(&plan)?.resolve::<timing::Balanced>()?;
         Ok(Self { http: plan, layout })
     }
 
     pub fn enter<
         C: executor::Build,
-        R: std::fmt::Debug,
+        R: Debug,
         Report: event::Report<Event = crate::common::Reported>,
     >(
         self,
@@ -52,16 +51,12 @@ impl Plan {
             Scope<'borrow, 'app, 'life, 's, 'd, Report, C::Shutdown>,
         ) -> R,
         report: &mut Report,
-    ) -> R
+    ) -> Result<R, String>
     where
-        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
+        <C::Shutdown as executor::Startup>::Error: Debug,
     {
         let Self { http, layout } = self;
-        let mut place = Default::default();
-        let exec = context
-            .try_build(layout, &mut place)
-            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
-        exec.observe(
+        super::executor(context, layout, &mut Default::default())?.observe(
             (),
             (),
             |(), _, session| {
@@ -69,33 +64,30 @@ impl Plan {
                     .try_build(session.driver())
                     .map_err(|error| lending::Error::Build(Failure::DynamicPort(error)))?;
                 let client = port
-                    .try_bind(session.driver())
+                    .bind((), session.driver())
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
-                Session::run_for(session, client, GUARD, |app| {
-                    let handle = app.root_client();
-                    run(Scope { app, handle })
-                })
-                .map_err(lending::Error::Run)
+                PROPAGATE
+                    .run_for(session, client, GUARD, |app| {
+                        let handle = app.root_client();
+                        run(Scope { app, handle })
+                    })
+                    .map_err(lending::Error::Run)
             },
             report,
             super::completed,
         )
     }
 
-    pub fn enter_at<R: std::fmt::Debug, Report: event::Report<Event = crate::common::Reported>>(
+    pub fn enter_at<R: Debug, Report: event::Report<Event = crate::common::Reported>>(
         self,
         offset: time::Duration,
         run: impl for<'borrow, 'app, 'life, 's, 'd> FnOnce(
             Clock<'borrow, 'app, 'life, 's, 'd, Report>,
         ) -> R,
         report: &mut Report,
-    ) -> R {
+    ) -> Result<R, String> {
         let Self { http, layout } = self;
-        let mut place = Default::default();
-        let exec = ()
-            .try_build(layout, &mut place)
-            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
-        exec.observe(
+        super::executor((), layout, &mut Default::default())?.observe(
             (),
             (),
             |(), _, session| {
@@ -103,7 +95,7 @@ impl Plan {
                     .try_build(session.driver())
                     .map_err(|error| lending::Error::Build(Failure::DynamicPort(error)))?;
                 let client = port
-                    .try_bind(session.driver())
+                    .bind((), session.driver())
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
                 let start = session
                     .driver()
@@ -112,11 +104,12 @@ impl Plan {
                     .now()
                     .try_add(offset)
                     .map_err(|error| lending::Error::Build(Failure::Clock(error)))?;
-                Session::run_at(session, client, start, GUARD, |app| {
-                    let handle = app.root_client();
-                    run(Clock { app, handle, start })
-                })
-                .map_err(lending::Error::Run)
+                PROPAGATE
+                    .run_at(session, client, start, GUARD, |app| {
+                        let handle = app.root_client();
+                        run(Clock { app, handle, start })
+                    })
+                    .map_err(lending::Error::Run)
             },
             report,
             super::completed,
@@ -129,13 +122,13 @@ pub struct Scope<
     'borrow,
     'app: 'borrow,
     'life: 'd,
-    's,
-    'd: 'app,
+    's: 'app,
+    'd: 's,
     Report: event::Report<Event = crate::common::Reported>,
     Q = (),
 > {
-    pub app: &'borrow mut session::App<'app, 'life, 'd, dynamic::Connector<'s, 'd>, Report, Q>,
-    pub handle: Handle<'app, 's, 'd>,
+    pub app: &'borrow mut session::App<'app, 'life, 'd, Root<'s, 'd>, Report, Q>,
+    pub handle: Handle<'app, 'd, <Root<'s, 'd> as lending::Root<'d>>::Provider>,
 }
 
 /// Logical-clock on-demand client bound to one application lifetime.
@@ -143,11 +136,11 @@ pub struct Clock<
     'borrow,
     'app: 'borrow,
     'life: 'd,
-    's,
-    'd: 'app,
+    's: 'app,
+    'd: 's,
     Report: event::Report<Event = crate::common::Reported>,
 > {
-    pub app: &'borrow mut session::App<'app, 'life, 'd, dynamic::Connector<'s, 'd>, Report>,
-    pub handle: Handle<'app, 's, 'd>,
+    pub app: &'borrow mut session::App<'app, 'life, 'd, Root<'s, 'd>, Report>,
+    pub handle: Handle<'app, 'd, <Root<'s, 'd> as lending::Root<'d>>::Provider>,
     pub start: clock::Deadline<'d>,
 }

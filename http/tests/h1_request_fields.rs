@@ -1,21 +1,20 @@
 pub mod common;
 
 use common::framing::*;
+use core::num::NonZero;
 use dope_test::alloc::Tracker;
 use sark_http::{
     field::{
         head::{self, Flags, headers::Known},
-        metadata::map::record::Entry,
         text::IntError,
     },
     h1::{
         codec::decode::response::Decoder,
-        framing::RequestBody,
+        framing::{Admission, RequestBody},
         head::{
             line::Version,
             request::{Coding, Fields},
         },
-        target::Policy::Require,
     },
     payload::response::Method,
 };
@@ -25,65 +24,42 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn empty() {
-    let headers: &[Entry<'_>] = &[];
-    let scan = try_scan(headers).expect("valid request fields");
-    assert_eq!(scan.message.length(), None);
-    assert!(!scan.message.has_coding());
-    assert!(!scan.message.is_chunked());
-    assert_eq!(try_body(scan, Require), Ok(RequestBody::Empty));
+    let fields = Fields::from_headers(&[HOST]).expect("host");
+    assert_eq!(fields.message.length(), None);
+    assert!(!fields.message.has_coding());
+    assert!(!fields.message.is_chunked());
+    assert_eq!(
+        fields.admit(b"GET", b"/").map(Admission::body),
+        Ok(RequestBody::Empty)
+    );
 }
 
 #[test]
-fn length() {
+fn content_lengths() {
     for (value, length) in [
         (b"42".as_slice(), 42),
         (b"  42  ", 42),
         (b"0", 0),
         (b"0042", 42),
     ] {
-        let headers = &[Entry::new(b"Content-Length", value)];
-        let scan = try_scan(headers).expect("valid request fields");
-        assert_eq!(scan.message.length(), Some(length));
+        let fields = Fields::from_headers(&[HOST, (b"Content-Length", value)]).expect("length");
+        assert_eq!(fields.message.length(), Some(length));
+        let body = NonZero::new(length).map_or(RequestBody::Empty, RequestBody::Fixed);
+        assert_eq!(fields.admit(b"GET", b"/").map(Admission::body), Ok(body));
     }
 }
 
 #[test]
-fn duplicate_length() {
+fn rejects_invalid_lengths() {
+    use sark_http::h1::field::Error::DuplicateContentLength;
+
+    let repeated = head::Error::Message(DuplicateContentLength);
     for value in [b"42", b"99"] {
-        let headers = &[
-            Entry::new(b"Content-Length", b"42"),
-            Entry::new(b"Content-Length", value),
-        ];
-        assert!(try_scan(headers).is_err());
+        assert_eq!(
+            Fields::from_headers(&[(b"Content-Length", b"42"), (b"Content-Length", value)]).err(),
+            Some(repeated)
+        );
     }
-}
-
-#[test]
-fn transfer_coding() {
-    for (value, chunked) in [(b"chunked".as_slice(), true), (b"gzip", false)] {
-        let headers = [Entry::new(b"Transfer-Encoding", value)];
-        let scan = try_scan(&headers).expect("valid request fields");
-        assert!(scan.message.has_coding());
-        assert_eq!(scan.message.is_chunked(), chunked);
-    }
-}
-
-#[test]
-fn continue_expectation() {
-    let headers = &[Entry::new(b"Expect", b"100-continue")];
-    let scan = try_scan(headers).expect("valid request fields");
-    assert_eq!(try_body(scan, Require), Ok(RequestBody::Empty));
-}
-
-#[test]
-fn other_expectation() {
-    let headers = &[Entry::new(b"Expect", b"some-other")];
-    let scan = try_scan(headers).expect("valid request fields");
-    assert!(try_body(scan, Require).is_err());
-}
-
-#[test]
-fn invalid_lengths() {
     for value in [
         &[0xff, 0xfe][..],
         b"abc",
@@ -92,90 +68,89 @@ fn invalid_lengths() {
         b"",
         b"   ",
     ] {
-        let headers = &[Entry::new(b"Content-Length", value)];
-        assert!(try_scan(headers).is_err(), "accepted {value:?}");
+        assert!(
+            matches!(
+                Fields::from_headers(&[(b"Content-Length", value)]),
+                Err(head::Error::ContentLength(_))
+            ),
+            "accepted {value:?}"
+        );
     }
 }
 
 #[test]
-fn empty_name() {
-    let headers = &[
-        Entry::new(b"", b"ignored"),
-        Entry::new(b"Content-Length", b"5"),
-    ];
-    let scan = try_scan(headers).expect("valid request fields");
-    assert_eq!(scan.message.length(), Some(5));
+fn expectation_without_body() {
+    use sark_http::h1::{field::expect, framing::RequestError, head::Semantic};
+    for (value, expected) in [
+        (b"100-continue".as_slice(), Ok(expect::Decision::None)),
+        (
+            b"some-other",
+            Err(Semantic::Admission(RequestError::Expectation(
+                expect::Error::Unsupported,
+            ))),
+        ),
+    ] {
+        let fields = Fields::from_headers(&[HOST, (b"Expect", value)]).expect("expect field");
+        assert_eq!(
+            fields.admit(b"GET", b"/").map(Admission::expectation),
+            expected
+        );
+    }
 }
 
 #[test]
-fn case_insensitive() {
-    let headers = &[
-        Entry::new(b"TRANSFER-ENCODING", b"CHUNKED"),
-        Entry::new(b"EXPECT", b"100-Continue"),
-    ];
-    let fields = try_scan(headers).expect("valid request fields");
-    assert!(fields.message.has_coding());
-    assert!(fields.message.is_chunked());
-    assert_eq!(try_body(fields, Require), Ok(RequestBody::Chunked));
-
-    let headers = &[Entry::new(b"CONTENT-LENGTH", b"42")];
-    let fields = try_scan(headers).expect("valid request fields");
-    assert_eq!(fields.message.length(), Some(42));
+fn recognizes_header_names() {
+    for ignored in [b"".as_slice(), b"X-Custom"] {
+        let fields = Fields::from_headers(&[(ignored, b"ignored"), (b"CONTENT-LENGTH", b"42")])
+            .expect("length after unknown name");
+        assert_eq!(fields.message.length(), Some(42));
+    }
+    let fields = Fields::from_headers(&[
+        HOST,
+        (b"TRANSFER-ENCODING", b"CHUNKED"),
+        (b"EXPECT", b"100-Continue"),
+    ])
+    .expect("mixed-case fields");
+    let admit = fields.admit(b"GET", b"/").expect("chunked request");
+    assert_eq!(admit.body(), RequestBody::Chunked);
+    assert!(admit.expectation().is_continue());
 }
 
 #[test]
-fn other_field() {
-    let headers = &[
-        Entry::new(b"X-Custom", b"123"),
-        Entry::new(b"Content-Length", b"77"),
-    ];
-    let scan = try_scan(headers).expect("valid request fields");
-    assert_eq!(scan.message.length(), Some(77));
-}
-
-#[test]
-fn transfer_encoding_framing() {
+fn transfer_codings() {
     use sark_http::h1::{field::value, framing, head::Semantic};
 
-    let encoding = Known::TransferEncoding;
-    let chunked = (encoding, b"chunked".as_slice());
-    let gzip = (encoding, b"gzip".as_slice());
-    let combined = (encoding, b"gzip, chunked".as_slice());
-    for headers in [&[chunked][..], &[combined], &[gzip, chunked]] {
-        assert_eq!(try_headers(headers), Ok(RequestBody::Chunked));
+    let name = b"Transfer-Encoding".as_slice();
+    let chunked = (name, b"chunked".as_slice());
+    let gzip = (name, b"gzip".as_slice());
+    let combined = (name, b"gzip, chunked".as_slice());
+    for headers in [
+        &[HOST, chunked][..],
+        &[HOST, combined],
+        &[HOST, gzip, chunked],
+    ] {
+        let fields = Fields::from_headers(headers).expect("chunked coding");
+        assert!(fields.message.has_coding());
+        assert!(fields.message.is_chunked());
+        assert_eq!(
+            fields.admit(b"GET", b"/").map(Admission::body),
+            Ok(RequestBody::Chunked)
+        );
     }
-    let order = head::Error::TransferEncoding(value::Error::InvalidOrdering);
     for invalid in [b"chunked, gzip".as_slice(), b"chunked, chunked"] {
         assert_eq!(
-            try_headers(&[(encoding, invalid)]),
-            Err(Failure::Field(order))
+            Fields::from_headers(&[(name, invalid)]).err(),
+            Some(head::Error::TransferEncoding(value::Error::InvalidOrdering))
         );
     }
-    let framing = framing::RequestError::Framing(framing::Error::UnframedRequestTransferEncoding);
+    let fields = Fields::from_headers(&[HOST, gzip]).expect("gzip field");
+    assert!(fields.message.has_coding());
+    assert!(!fields.message.is_chunked());
+    let cause = framing::RequestError::Framing(framing::Error::UnframedRequestTransferEncoding);
     assert_eq!(
-        try_headers(&[gzip]),
-        Err(Failure::Semantic(Semantic::Admission(framing)))
+        fields.admit(b"GET", b"/").err(),
+        Some(Semantic::Admission(cause))
     );
-}
-
-#[test]
-fn content_length_framing() {
-    use sark_http::h1::field;
-
-    let length = (Known::ContentLength, b"5".as_slice());
-    assert_eq!(
-        try_headers(&[length]),
-        Ok(RequestBody::Fixed(
-            core::num::NonZero::new(5).expect("positive")
-        ))
-    );
-    let duplicate = head::Error::Message(field::Error::DuplicateContentLength);
-    for value in [b"7", b"5"] {
-        assert_eq!(
-            try_headers(&[length, (Known::ContentLength, value)]),
-            Err(Failure::Field(duplicate))
-        );
-    }
 }
 
 #[test]
@@ -327,25 +302,29 @@ fn accumulates_connection() {
 fn admits_generated_upgrade() {
     use sark_http::h1::{head::Semantic, switch};
 
-    let host = (Known::Host, b"origin.example".as_slice());
-    let connection = (Known::Connection, b"Upgrade".as_slice());
-    let upgrade = (Known::Upgrade, b"websocket".as_slice());
-    let incomplete = Semantic::Transition(switch::Error::IncompleteUpgradeRequest);
-    for field in [connection, upgrade] {
+    let conn = (b"Connection".as_slice(), b"Upgrade".as_slice());
+    let upgrade = (b"Upgrade".as_slice(), b"websocket".as_slice());
+    let partial = Semantic::Transition(switch::Error::IncompleteUpgradeRequest);
+    for field in [conn, upgrade] {
+        let fields = Fields::from_headers(&[HOST, field]).expect("field");
         assert_eq!(
-            try_request(b"GET", b"/", &[host, field]),
-            Err(Failure::Semantic(incomplete))
+            fields.transition(Method::Other, Version::Eleven),
+            Err(partial)
         );
     }
+    let fields = Fields::from_headers(&[HOST, conn, upgrade]).expect("upgrade fields");
     assert_eq!(
-        try_request(b"GET", b"/", &[host, connection, upgrade]),
+        fields.admit(b"GET", b"/").map(Admission::body),
         Ok(RequestBody::Empty)
+    );
+    assert_eq!(
+        fields.transition(Method::Other, Version::Eleven),
+        Ok(switch::Intent::Upgrade)
     );
 }
 
 #[test]
 fn rejects_bad_authority() {
-    use Known::Host;
     use sark_http::{
         h1::{
             framing::RequestError,
@@ -356,21 +335,24 @@ fn rejects_bad_authority() {
     };
 
     let missing = Semantic::Admission(RequestError::Authority(MissingHost));
-    assert_eq!(
-        try_request(b"GET", b"/", &[]),
-        Err(Failure::Semantic(missing))
-    );
-    let duplicate = [(Host, b"one".as_slice()), (Host, b"two")];
-    let user = [(Host, b"user@origin".as_slice())];
-    let port = [(Host, b"origin:http".as_slice())];
+    assert_eq!(Fields::default().admit(b"GET", b"/").err(), Some(missing));
     for (headers, cause) in [
-        (duplicate.as_slice(), HostError::Duplicate),
-        (&user, HostError::Authority(uri::Error::InvalidHost)),
-        (&port, HostError::Authority(uri::Error::InvalidPort)),
+        (
+            &[HOST, (b"Host", b"second.example")][..],
+            HostError::Duplicate,
+        ),
+        (
+            &[(b"Host".as_slice(), b"user@origin".as_slice())],
+            HostError::Authority(uri::Error::InvalidHost),
+        ),
+        (
+            &[(b"Host".as_slice(), b"origin:http".as_slice())],
+            HostError::Authority(uri::Error::InvalidPort),
+        ),
     ] {
         assert_eq!(
-            try_request(b"GET", b"/", headers),
-            Err(Failure::Field(head::Error::Host(cause)))
+            Fields::from_headers(headers).err(),
+            Some(head::Error::Host(cause))
         );
     }
 }
@@ -379,19 +361,24 @@ fn rejects_bad_authority() {
 fn uses_target_authority() {
     use sark_http::h1::{head::Semantic, target};
 
-    let absolute = b"https://origin.example/items";
-    let empty = [(Known::Host, b"".as_slice())];
-    let origin = [(Known::Host, b"origin.example".as_slice())];
-    for (method, target, headers) in [
-        (b"GET".as_slice(), absolute.as_slice(), &empty),
-        (b"OPTIONS", b"*", &origin),
+    for (method, target, host) in [
+        (
+            b"GET".as_slice(),
+            b"https://origin.example/items".as_slice(),
+            b"".as_slice(),
+        ),
+        (b"OPTIONS", b"*", b"origin.example"),
     ] {
-        assert_eq!(try_request(method, target, headers), Ok(RequestBody::Empty));
+        let fields = Fields::from_headers(&[(b"Host", host)]).expect("host");
+        assert_eq!(
+            fields.admit(method, target).map(Admission::body),
+            Ok(RequestBody::Empty)
+        );
     }
-    let invalid = Semantic::Authority(target::Error::InvalidTarget);
+    let fields = Fields::from_headers(&[HOST]).expect("host");
     assert_eq!(
-        try_request(b"GET", b"*", &origin),
-        Err(Failure::Semantic(invalid))
+        fields.admit(b"GET", b"*").err(),
+        Some(Semantic::Authority(target::Error::InvalidTarget))
     );
 }
 

@@ -21,17 +21,17 @@ pub(super) fn chunk_limit(paths: &Paths, item: &RouteSpec<'_, Mode<'_>>) -> Toke
 
 pub(super) fn line_type(paths: &Paths, request: &TokenStream, entry: &Entry) -> TokenStream {
     let core = &paths.core;
-    let h1 = &paths.h1;
+    let wire = line_owner(paths);
     let http = &paths.http;
     if entry.mode.is_upgrade() || !entry.guards.is_empty() {
-        quote!(#http::h1::head::line::Request<#h1::wire::recv::Buffer>)
+        quote!(#http::h1::head::line::Request<#wire>)
     } else if !entry.request.query {
         quote!(#http::h1::head::line::Parts)
     } else {
         quote!(
             <<#request as #core::route::Schema>::Query
                 as #core::route::field::query::Fields<#request>>::Input<
-                    #http::h1::head::line::Request<#h1::wire::recv::Buffer>,
+                    #http::h1::head::line::Request<#wire>,
                     #http::h1::head::line::Parts
                 >
         )

@@ -4,10 +4,13 @@ use crate::{
     protocol::{codec::Codec, retry},
     reply,
 };
-use dope::manifold::client::port;
+use dope::{
+    manifold::client::{port, session::ingress},
+    net::link::egress,
+};
 use o3::{
     alloc::{self, StrExt as _},
-    buffer::pool,
+    buffer::{pool, segments},
     depot::capacity,
 };
 use reply::decode::Policy;
@@ -36,7 +39,7 @@ const DEFAULT_HEAD_TIMEOUT: time::Duration = time::Duration::from_secs(5);
 
 pub struct Config {
     host: String,
-    decode: decode::Decode,
+    decode: Decode,
     request: request::Policy,
     limits: limits::Limits,
     response: response::Response,
@@ -47,18 +50,17 @@ pub struct Config {
 pub(super) struct Plan {
     pub(super) codec: Codec,
     pub(super) decode: Decode,
-    pub(super) response_resident_capacity: usize,
+    pub(super) ingress: ingress::Plan<ingress::Local>,
     pub(super) staging: port::Plan<pool::Cursor>,
     pub(super) requests: request::Plan,
     pub(super) transport: net::Plan,
-    pub(super) response_segments: capacity::Count,
 }
 
 impl Config {
     pub fn new(host: String) -> Self {
         Self {
             host,
-            decode: decode::Decode::default(),
+            decode: Decode::default(),
             request: request::Policy {
                 max_redirects: 10,
                 retry: retry::Policy::default(),
@@ -164,6 +166,14 @@ impl Config {
 }
 
 impl Plan {
+    pub(super) const SEGMENTS: segments::Plan = {
+        let segments = response::SEGMENTS.get() as usize;
+        segments::Plan {
+            segments,
+            chains: segments / 2,
+        }
+    };
+
     pub(super) fn from_config<F: report::Class>(
         config: Config,
         lanes: usize,
@@ -188,24 +198,26 @@ impl Plan {
             limits.idle_timeout,
             reports,
         )?;
-        let segments = capacity::Count::new(response::SEGMENTS.get());
         if slots == 0 {
             return Err(Error::RequestSlots);
         }
         let buffers =
             pool::Layout::new(slots as usize, cap as usize).map_err(Error::RequestLayout)?;
-        let resident = slots
-            .checked_mul(cap)
-            .ok_or(Error::RequestResidentCapacity)?;
-        let egress = dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::new(
-            dope::net::link::egress::Entries::new(slots),
-            dope::net::link::egress::Resident::new(resident),
+        let Ok(resident) = u32::try_from(buffers.bytes()) else {
+            return Err(Error::RequestResidentCapacity);
+        };
+        let egress = egress::Config::shared(egress::Credit::new(
+            egress::Entries::new(buffers.slots()),
+            egress::Resident::new(resident),
         ));
         let staging = port::Plan::new(lanes, egress).map_err(Error::ConnectorCapacity)?;
         Ok(Plan {
             codec,
             decode,
-            response_resident_capacity: response.resident_capacity,
+            ingress: ingress::Plan::local(
+                ingress::Bytes::new(response.resident_capacity),
+                capacity::Count::new(response::SEGMENTS.get()),
+            ),
             staging,
             requests: request::Plan {
                 buffers,
@@ -213,7 +225,6 @@ impl Plan {
                 policy: request,
             },
             transport: network,
-            response_segments: segments,
         })
     }
 }

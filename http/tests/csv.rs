@@ -1,11 +1,12 @@
 pub mod common;
 
-use common::framing::{INVALID_CONNECTION_LINE, expectation};
+use common::framing::{Framing, INVALID_CONNECTION_LINE, POST_FIELDS};
 use dope_test::alloc::Tracker;
 use sark_http::{
     field::head::{self, Flags, headers::Known},
     h1::{
         field::{self, expect::Decision},
+        framing::Admission,
         head::{
             line::Version,
             request::{Coding, Fields},
@@ -28,7 +29,7 @@ fn retains_empty_members() {
             (b" ,\t,, ", b" ,\t, ", 1),
         ] {
             let raw = [prefix, value, suffix, b"\r\n"].concat();
-            let mut scan = Fields::default();
+            let mut scan = Fields::from_headers(POST_FIELDS).expect("framed POST");
             let mut flags = Flags::default();
             assert!(
                 (known
@@ -52,7 +53,9 @@ fn retains_empty_members() {
                 known == Known::AcceptEncoding
             );
             assert_eq!(
-                expectation(scan).map(Decision::is_continue),
+                scan.admit(b"POST", b"/")
+                    .map(Admission::expectation)
+                    .map(Decision::is_continue),
                 Ok(known == Known::Expect)
             );
         }
@@ -67,7 +70,7 @@ fn waits_for_complete_line() {
         (Known::AcceptEncoding, b" , gzip, br, \r\n".as_slice()),
     ] {
         for end in 0..raw.len() {
-            let mut scan = Fields::default();
+            let mut scan = Fields::from_headers(POST_FIELDS).expect("framed POST");
             let mut flags = Flags::default();
             assert!(
                 (known.scan_line(&mut scan, &mut flags, &raw[..end], Version::Eleven))
@@ -78,7 +81,10 @@ fn waits_for_complete_line() {
             assert!((scan.message.coding()) == (Coding::Plain));
             assert!(!scan.routing.connection().is_close());
             assert!(!scan.routing.connection().is_keep());
-            assert_eq!(expectation(scan), Ok(Decision::None));
+            assert_eq!(
+                scan.admit(b"POST", b"/").map(Admission::expectation),
+                Ok(Decision::None)
+            );
         }
     }
 }
@@ -92,7 +98,7 @@ fn rejects_bad_line_endings() {
     ] {
         for suffix in [b"\n".as_slice(), b"\rX".as_slice(), b"\r\r\n".as_slice()] {
             let raw = [value, suffix].concat();
-            let mut scan = Fields::default();
+            let mut scan = Fields::from_headers(POST_FIELDS).expect("framed POST");
             let mut flags = Flags::default();
             assert!(
                 (known.scan_line(&mut scan, &mut flags, &raw, Version::Eleven))
@@ -103,7 +109,10 @@ fn rejects_bad_line_endings() {
             assert!((scan.message.coding()) == (Coding::Plain));
             assert!(!scan.routing.connection().is_close());
             assert!(!scan.routing.connection().is_keep());
-            assert_eq!(expectation(scan), Ok(Decision::None));
+            assert_eq!(
+                scan.admit(b"POST", b"/").map(Admission::expectation),
+                Ok(Decision::None)
+            );
         }
     }
 }
@@ -115,7 +124,7 @@ fn retains_empty_list() {
             (b"\r\n".as_slice(), 0, 0),
             (b" \t,, ,\t \r\n".as_slice(), 2, 6),
         ] {
-            let mut scan = Fields::default();
+            let mut scan = Fields::from_headers(POST_FIELDS).expect("framed POST");
             let mut flags = Flags::default();
             assert!(
                 (known
@@ -130,13 +139,16 @@ fn retains_empty_list() {
             assert!((scan.message.coding()) == (Coding::Plain));
             assert!(!scan.routing.connection().is_close());
             assert!(!scan.routing.connection().is_keep());
-            assert_eq!(expectation(scan), Ok(Decision::None));
+            assert_eq!(
+                scan.admit(b"POST", b"/").map(Admission::expectation),
+                Ok(Decision::None)
+            );
         }
     }
 }
 
 #[test]
-fn retains_connection_error_offset() {
+fn retains_error_offset() {
     let mut scan = Fields::default();
     let mut flags = Flags::default();
     let expected = Some(head::Error::Connection(field::TokenError {

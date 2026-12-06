@@ -1,5 +1,7 @@
 use std::{convert::Infallible, time::Duration};
-use {dope::core::dope_sys::io::reactor::event::Report, o3::base::num::Epoch};
+
+use dope::core::dope_sys::io::reactor::event::Report;
+use o3::base::num::Epoch;
 
 use dope::{
     core::{
@@ -10,16 +12,36 @@ use dope::{
             route::{self, KeyTag, indices::SlotIndex},
         },
         executor::{
-            self,
             drive::{self, clock},
-            session::Session,
+            session::{PROPAGATE, Session},
         },
         topology::lending,
     },
-    manifold::{app::creation, timing::interval},
-    runtime::process::Shutdown,
+    manifold::{
+        BuildError,
+        app::creation,
+        network::{conn::pool::change, listener, wire},
+        timing::interval,
+    },
+    runtime::{process::Shutdown, random::HashState},
 };
+use sark_core::life::mode::Disabled;
+use sark_fiber::{Config, Throughput};
+use sark_h1::server::{
+    listener::{bind, failure},
+    run,
+};
+use sark_http::field::date;
+
+use crate::common::{
+    Reported,
+    server::{self, DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS},
+    support::Routes,
+};
+
 type ID = KeyTag<2>;
+type Listener = KeyTag<HTTP_LISTENER_ID>;
+type Date = KeyTag<DATE_UPDATER_ID>;
 
 #[pin_project::pin_project]
 #[derive(dope_gen::Application)]
@@ -65,13 +87,47 @@ impl<'d> Tick<'d> {
         })
     }
 
-    pub fn serve(
+    pub fn try_serve<'w, 's, W, P>(
         self,
-        app: impl executor::raw::App<'d>,
-        core: &mut Core<'_, 'd, Shutdown<'_>, impl Report<Event = crate::common::Reported>>,
-    ) {
+        plan: run::Plan<Listener, Date, Throughput>,
+        wire: P,
+        state: &server::State<'s>,
+        clock: &date::Clock,
+        core: &mut Core<'_, 'd, Shutdown<'_>, impl Report<Event = Reported>>,
+    ) -> Result<(), BuildError<bind::Error>>
+    where
+        'd: 'w,
+        W: wire::Spec + 'd,
+        P: change::Prepare<'w, 'd, Listener, W>,
+        server::State<'s>: failure::Policy<W>,
+    {
+        let (install, deadline) = plan.into_install::<W, _>(wire);
+        let hash = HashState::new(
+            core.driver(),
+            listener::Domain::for_listener(HTTP_LISTENER_ID),
+        );
+        let prepared = install
+            .prepare(hash, core.driver())
+            .map_err(BuildError::Create)?;
+        let binding = prepared.binding(core.driver().driver_ref());
+        let app = Routes::try_new(
+            state,
+            Config::new(MAX_CONNECTIONS),
+            Disabled,
+            binding,
+            deadline,
+            clock,
+        )
+        .map_err(BuildError::Factory)?;
+        let watch = listener::Watch::new();
+        let listener = prepared
+            .build(app, &watch, core.driver())
+            .map_err(BuildError::Create)?;
+        let date =
+            interval::Interval::<Date>::every_second(core.driver()).map_err(BuildError::Create)?;
+        let app = run::Root::new(listener, clock, date);
         let target = self.target;
-        let (result, matched) = Session::lend(core, self, |core, head| {
+        let (result, matched) = PROPAGATE.lend(core, self, |core, head| {
             let matched = *head.root_client() == target;
             let done = match Session::admit(core, head, None) {
                 Ok(session) => session
@@ -85,8 +141,8 @@ impl<'d> Tick<'d> {
             (done, matched)
         });
         assert!(matched, "client must retain the installed interval route");
-        result
-            .expect("provider session")
-            .expect("HTTP listener drive");
+        std::assert_matches!(result, Ok(Ok(())));
+        assert!(watch.error().is_none(), "listener accept");
+        Ok(())
     }
 }

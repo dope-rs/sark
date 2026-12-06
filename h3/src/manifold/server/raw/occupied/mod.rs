@@ -1,10 +1,9 @@
 use crate::{
     conn::io::replies::Pending,
-    conn::io::write::plan::Plan,
     frame::ErrorCode,
     manifold::{
         self,
-        encoder::{self, pending::Initial},
+        encoder::pending::Initial,
         owners::Projection,
         requests::{self, Tag},
         server::{
@@ -20,10 +19,13 @@ use dope_quic::{
     stream::{Recv, Retain, release},
     wire::stream,
 };
-use o3::depot::{
-    self,
-    arena::hash::{self, runtime::entry::Live},
-    queue::links,
+use o3::{
+    depot::{
+        self,
+        arena::hash::{self, runtime::entry::Live},
+        queue::links,
+    },
+    mem::slot,
 };
 use sark_core::{
     deadline::timeline::Transition,
@@ -33,24 +35,15 @@ use sark_core::{
         response::{self, State::Complete},
     },
 };
-use sark_http::payload::response::{dispatch::chunk::Chunk, status::Code};
+use sark_http::payload::response::status::Code;
 use std::{ops::ControlFlow, ptr};
 
 mod book;
 mod entry;
 pub(in crate::manifold) use book::Book;
-pub use book::Buffers;
-pub(super) use book::{Payload, Queue, Reserved, Slot};
+use book::Queue;
+pub(super) use book::{Payload, Reserved, Slot};
 pub(in crate::manifold) use entry::Entry;
-
-pub(in crate::manifold) type RequestEntry<'d, A, M, const ID: u8> = Entry<
-    <A as server::raw::Application<'d, ID>>::Incoming,
-    Code,
-    server::raw::Duplex<'d, <A as sark_core::duplex::Application<'d>>::Duplex>,
-    <A as server::raw::Application<'d, ID>>::Task,
-    Pending<'d, Initial<M>>,
-    Plan<Chunk<'d>>,
->;
 
 pub struct Occupied<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> {
     pub(in crate::manifold) entry: Live<'a, Slot<'d, A, M, ID>, Tag>,
@@ -58,8 +51,8 @@ pub struct Occupied<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mod
     pub(super) blocked: &'a mut links::raw::Chain,
 }
 
-impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
-    Occupied<'a, 'd, A, M, ID>
+impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
+    Occupied<'_, 'd, A, M, ID>
 {
     pub(in crate::manifold) fn id(&self) -> requests::Id {
         use requests::Id;
@@ -67,23 +60,17 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     }
 
     pub(super) fn idle(&mut self) {
-        use crate::manifold::server::raw::Queue;
-        let index = self.entry.slot_index();
         let slot = self.entry.as_ptr();
-        match unsafe { ptr::addr_of!((*slot).queue).read() } {
-            Queue::Ready => {
-                unsafe { depot::raw::Hooks::chain_unlink(&*self, self.ready, index) }.idle();
-            }
-            Queue::Blocked => {
-                unsafe { depot::raw::Hooks::chain_unlink(&*self, self.blocked, index) }.idle();
-            }
-            Queue::Idle => return,
-        }
+        let current = unsafe { ptr::addr_of!((*slot).queue).read() };
+        let Some(source) = current.chain(self.ready, self.blocked) else {
+            return;
+        };
+        let index = self.entry.slot_index();
+        unsafe { depot::raw::Hooks::chain_unlink(&*self, source, index) }.idle();
         unsafe { ptr::addr_of_mut!((*slot).queue).write(Queue::Idle) };
     }
 
     pub(super) fn queue<const WAIT: bool, const ROTATE: bool>(&mut self) {
-        use crate::manifold::server::raw::Queue;
         let next = if WAIT { Queue::Blocked } else { Queue::Ready };
         let index = self.entry.slot_index();
         let target = if WAIT { &*self.blocked } else { &*self.ready };
@@ -94,24 +81,16 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
             }
             return;
         }
-        unsafe {
-            match current {
-                Queue::Ready => {
-                    let detached = depot::raw::Hooks::chain_unlink(&*self, self.ready, index);
-                    depot::raw::Hooks::push(&*self, detached, target);
-                }
-                Queue::Blocked => {
-                    let detached = depot::raw::Hooks::chain_unlink(&*self, self.blocked, index);
-                    depot::raw::Hooks::push(&*self, detached, target);
-                }
-                Queue::Idle => depot::raw::Hooks::chain_push(&*self, target, index),
-            }
+        if let Some(source) = current.chain(self.ready, self.blocked) {
+            let detached = unsafe { depot::raw::Hooks::chain_unlink(&*self, source, index) };
+            unsafe { depot::raw::Hooks::push(&*self, detached, target) };
+        } else {
+            unsafe { depot::raw::Hooks::chain_push(&*self, target, index) };
         }
         self.entry.get_mut().queue = next;
     }
 
     pub(super) fn wake_if_idle(mut self) {
-        use crate::manifold::server::raw::Queue;
         if self.entry.get().queue == Queue::Idle {
             self.queue::<false, false>();
         }
@@ -141,7 +120,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         mut self,
         tag: *mut u8,
         id: requests::Id,
-        owner: encoder::Reply<'pending, 'd, M>,
+        owner: slot::Occupied<'pending, Pending<'d, Initial<M>>>,
         closing: bool,
         native: &mut head::Head<'_, '_, 'd, A, L, E, B, ID>,
     ) -> ControlFlow<()>
@@ -176,10 +155,10 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     /// A resident response already occupies the root payload.
     pub(super) unsafe fn stream<'plane, const RESIDENT: bool, T, S, L, D, B, const N: usize>(
         mut self,
-        root: *mut RequestEntry<'d, A, M, ID>,
+        slot: *mut Slot<'d, A, M, ID>,
         id: requests::Id,
-        owner: encoder::Reply<'_, 'd, M>,
-        installed: super::streams::Installed<'plane, '_, 'd, A::Task, A::Queued, T, ID, N>,
+        owner: slot::Occupied<'_, Pending<'d, Initial<M>>>,
+        stored: server::raw::Installed<'plane, '_, 'd, A::Task, A::Queued, T, ID, N>,
         native: &mut head::Head<'_, '_, 'd, A, L, D, B, ID>,
     ) -> ControlFlow<()>
     where
@@ -189,7 +168,8 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         D: deadline::State<'d>,
         B: Recv,
     {
-        let (task, mut entry, quota) = installed;
+        let root = unsafe { ptr::addr_of_mut!((*slot).entry) };
+        let (task, mut entry, quota) = stored;
         let outcome = match native.send(owner, id) {
             Ok(ControlFlow::Break(owner)) => {
                 unsafe {
@@ -225,7 +205,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         self,
         tag: *mut u8,
         id: requests::Id,
-        reply: encoder::Reply<'_, 'd, M>,
+        reply: slot::Occupied<'_, Pending<'d, Initial<M>>>,
         closing: bool,
         native: &mut head::Head<'_, '_, 'd, A, L, D, B, ID>,
     ) -> ControlFlow<()>
@@ -267,7 +247,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
 
     pub fn guarded<'scope, L, D, B>(
         mut self,
-        reply: encoder::Reply<'_, 'd, M>,
+        reply: slot::Occupied<'_, Pending<'d, Initial<M>>>,
         native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
@@ -329,7 +309,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         use crate::manifold::owners::Projection;
         use sark_core::route::Reject;
 
-        let code = match A::rejection(&error) {
+        let code = match Reject::from(error) {
             Reject::Unavailable | Reject::PayloadTooLarge => ErrorCode::ExcessiveLoad,
             Reject::BadRequest => ErrorCode::Message,
             Reject::Internal => ErrorCode::Internal,

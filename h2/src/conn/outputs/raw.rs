@@ -1,21 +1,107 @@
 use core::{
     mem::{MaybeUninit, size_of},
     num::NonZero,
-    ptr,
+    ops::ControlFlow,
+    ptr, slice,
 };
-use o3::{buffer::hold, depot::queue::group, mem::slot::Occupied};
+use dope::{
+    core::{
+        driver::{self, route::Identity},
+        io::transfer,
+    },
+    manifold::network::{
+        conn::egress::{self, exec},
+        listener::conn::{self, write},
+        wire,
+    },
+    net::link::egress::{Geometry, Resident, data, load},
+};
+use o3::{
+    buffer::{
+        self,
+        bytes::{self, window::reserve},
+        hold,
+        resident::bound::Bound,
+        write::Init as _,
+    },
+    depot::queue::group,
+    mem::{self, slot::Occupied},
+};
+use sark_core::{
+    life::{exchange, owners},
+    manifold::client::io,
+};
+use sark_http::owner::{self, cause};
 
 use crate::{
+    block::Plan,
     conn::{
         event,
-        machine::ops::state,
+        machine::{Protocol, ops::state},
         outputs::{
-            Payload,
-            payloads::{Data, DataSlot, Inline, Mark, Shared, WireSlot},
+            self, Payload, limits,
+            payloads::{self, Data, DataSlot, Mark, Shared, WireSlot},
+            transfer::{Selected, Tail},
         },
     },
-    flow, frame, stream,
+    flow, frame,
+    server::{
+        runtime::output::{Failure, Progress},
+        task::Transport,
+    },
+    stream,
 };
+
+#[repr(C)]
+pub(super) struct Frame {
+    bytes: [MaybeUninit<u8>; frame::HEADER_LEN + payloads::INLINE_PREFIX],
+    len: u8,
+}
+
+impl AsRef<[u8]> for Frame {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: publish_data initializes exactly this prefix before publishing the record.
+        unsafe { slice::from_raw_parts(self.bytes.as_ptr().cast(), usize::from(self.len)) }
+    }
+}
+
+pub(super) struct Prefix<'s, 'a> {
+    ring: &'s reserve::Prefix<'a, { limits::Capacity::TERMINAL_SLACK }>,
+    frame: &'s [u8],
+    len: usize,
+}
+
+impl<'s, 'a> Prefix<'s, 'a> {
+    pub(super) fn new(
+        ring: &'s reserve::Prefix<'a, { limits::Capacity::TERMINAL_SLACK }>,
+        data: Option<&'s Data>,
+    ) -> Self {
+        let frame = data.map_or(&[][..], |data| data.header.as_ref());
+        Self {
+            ring,
+            frame,
+            len: ring.len() + frame.len(),
+        }
+    }
+}
+
+// SAFETY: the ring and frame remain immutable until their exact byte count has been copied.
+unsafe impl buffer::raw::Initializer for Prefix<'_, '_> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
+        use buffer::raw::IteratorExt;
+
+        let (first, second) = self.ring.as_slices();
+        let parts = [first, second, self.frame]
+            .into_iter()
+            .filter(|part| !part.is_empty());
+        // SAFETY: the initializer contract admits their combined length in a disjoint target.
+        unsafe { parts.copy_to(target.as_mut_ptr().cast()) };
+    }
+}
 
 /// One admitted destination and the byte account of that exact ledger.
 pub(in crate::conn) struct Entry<'a, 'd> {
@@ -44,12 +130,15 @@ impl<'d> Entry<'_, 'd> {
         mut self,
         mark: Mark,
         header: [u8; frame::HEADER_LEN],
-        inline: Inline,
+        inline: bytes::Prefix<'_, { payloads::INLINE_PREFIX }>,
         credit: flow::Reserved,
         body: [(NonZero<usize>, usize); N],
     ) {
         const { assert!(N <= 1) };
-        let mut len = inline.wire_len().into_raw();
+        const { assert!(frame::HEADER_LEN + payloads::INLINE_PREFIX <= u8::MAX as usize) };
+        let inline = inline.as_slice();
+        let head_len = frame::HEADER_LEN + inline.len();
+        let mut len = head_len;
         for (body_len, resident) in body {
             len += body_len.get();
             *self.resident += resident;
@@ -57,12 +146,22 @@ impl<'d> Entry<'_, 'd> {
         *self.bytes += len;
         let value = unsafe { self.slot.value_ptr(0) }.cast::<DataSlot<'d>>();
         unsafe {
-            ptr::addr_of_mut!((*value.as_ptr()).data).write(Data {
-                credit,
-                mark,
-                header,
-                inline,
-            });
+            let data = (&mut *ptr::addr_of_mut!((*value.as_ptr()).data)
+                .cast::<MaybeUninit<Data>>())
+                .write(Data {
+                    credit,
+                    mark,
+                    header: Frame {
+                        bytes: [MaybeUninit::uninit(); _],
+                        len: head_len as u8,
+                    },
+                });
+            let (fixed, rest) = data.header.bytes.split_at_mut(frame::HEADER_LEN);
+            fixed.write_copy_of_slice(&header);
+            if !inline.is_empty() {
+                // SAFETY: the bounded prefix fits the remainder of this exclusive DATA slot.
+                ptr::copy_nonoverlapping(inline.as_ptr(), rest.as_mut_ptr().cast(), inline.len());
+            }
             ptr::addr_of_mut!((*value.as_ptr()).tag).write(N as u8);
             self.slot.assume_init();
         }
@@ -136,6 +235,147 @@ pub(super) fn release<const RESET: bool, R: crate::block::Initial>(
         }
         state.cancel_flow(credit);
     }
+}
+
+pub(super) fn send<'d, ID: Identity, W, B, G, M>(
+    protocol: &mut Protocol<'d, Plan>,
+    conn: &mut conn::Ctx<'_, '_, 'd, ID, W, B, M::Tag, exec::Guaranteed<G>>,
+    driver: &mut driver::Local<'d>,
+    owner: conn::Id<'d, ID>,
+    close: bool,
+    mode: &mut M,
+    progress: &mut Progress,
+) -> Result<ControlFlow<()>, Failure>
+where
+    W: wire::Spec + 'd,
+    B: data::raw::Payload<'d>,
+    outputs::Payload<'d>: mem::raw::Convert<B>,
+    G: Bound,
+    M: Transport<'d, ID>,
+{
+    use buffer::raw::Initializer;
+    use write::error::Admission;
+
+    let mut storage = MaybeUninit::uninit();
+    let mut native = match write::raw::Output::try_new(conn, driver, &mut storage) {
+        Ok(native) => native,
+        Err(Admission::Deferred(_) | Admission::Closed) => return Ok(ControlFlow::Break(())),
+        Err(Admission::Rejected(cause)) => return Err(Failure::Capacity(cause)),
+    };
+    let selected = Selected::new(
+        &mut protocol.egress.outbound,
+        transfer::Len::fixed::<{ write::HEADER_CAPACITY }>(),
+    );
+    let (data, source) = match selected.bound.slot.as_ref().map(group::Front::get) {
+        Some(payloads::Shared::Prefix(data)) => (Some(data), None),
+        Some(payloads::Shared::Data { data, body }) => {
+            (Some(data), Some((data.credit.stream(), body)))
+        }
+        Some(payloads::Shared::Wire { stream, body, .. }) => (None, Some((*stream, body))),
+        None => (None, None),
+    };
+    let header = Prefix::new(&selected.bytes, data);
+    let prefix = transfer::Len::prefix(header.len(), transfer::Len::MAX);
+    let (total, held, source) = match source {
+        Some((stream, body)) => {
+            let wire = transfer::NonZero::try_from(body.len())
+                .map_err(|cause| Failure::Input(io::Error::Body(load::Error::Transfer(cause))))?;
+            let held = Resident::try_from(data::raw::Payload::retained(body))
+                .map_err(|cause| Failure::Input(io::Error::Body(load::Error::Resident(cause))))?;
+            let total = wire
+                .checked_add(prefix)
+                .map_err(|cause| Failure::Input(io::Error::Overflow(cause)))?;
+            (
+                total,
+                if data.is_some() { held.into_raw() } else { 0 },
+                Some((stream, body, Geometry::new(wire, held))),
+            )
+        }
+        None => match prefix.nonzero() {
+            Some(total) => (total, 0, None),
+            None => {
+                write::raw::Output::finish(native, write::End::Open);
+                return Ok(ControlFlow::Break(()));
+            }
+        },
+    };
+    let sent = total.widen().get();
+    let end = if close && selected.bytes.total() + *selected.bound.bytes == sent {
+        write::End::Close
+    } else {
+        write::End::Open
+    };
+    native
+        .get_mut()
+        .header()
+        .try_init(header)
+        .map_err(Failure::Prefix)?;
+
+    let observe = M::ENABLED && data.is_some();
+    // SAFETY: the selected front now transfers its credit once and will be forgotten.
+    let credit = match data {
+        Some(data) => Some(unsafe { ptr::read(&data.credit) }),
+        None => None,
+    };
+    if selected.bound.slot.is_some() {
+        payloads::Taken {
+            bytes: &mut *selected.bound.bytes,
+            resident: selected.bound.resident,
+            charge: sent - selected.bytes.len(),
+            retained: held,
+        }
+        .commit();
+    }
+    protocol.state.commit_write((
+        credit,
+        Tail::commit(
+            selected.bytes,
+            selected.head,
+            selected.bound.bytes,
+            selected.barrier,
+        ),
+    ));
+    *progress = Progress::Committed;
+    let Some((stream, body, geometry)) = source else {
+        if let Some(front) = selected.bound.slot {
+            front.unlink().forget();
+        }
+        write::raw::Output::finish(native, end);
+        return Ok(ControlFlow::Continue(()));
+    };
+    let charge = if observe {
+        body.charge()
+    } else {
+        hold::Charge::default()
+    };
+    // SAFETY: this physical front exclusively owns the body until the native slot takes it.
+    let native = write::raw::Output::stage(native, unsafe { ptr::read(body) });
+    if let Some(front) = selected.bound.slot {
+        front.unlink().forget();
+    }
+    // SAFETY: both extents were admitted on this same body and the written prefix.
+    let result =
+        unsafe { write::raw::Output::try_commit(native, geometry, total, stream.into(), end) };
+    if observe {
+        let change = match result {
+            Ok(()) => owner::Change::Handoff,
+            Err(_) => owner::Change::StagingReleased(cause::Staging::Closed),
+        };
+        owners::Projection::new(mode).apply(owner::Effect::new(
+            exchange::Id::new(owner, stream),
+            charge,
+            change,
+        ));
+    }
+    let Err(cause) = result else {
+        return Ok(ControlFlow::Continue(()));
+    };
+
+    match cause {
+        egress::Failure::Mismatch(cause) => return Err(Failure::Mismatch(cause)),
+        cause => conn.reject(conn::Failure::Write(cause)),
+    }
+    Ok(ControlFlow::Break(()))
 }
 
 const _: () = {

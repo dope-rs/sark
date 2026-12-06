@@ -45,7 +45,7 @@ fn resets_bad_length() {
         let mut conn = Connection::<Response>::try_new().expect("client connection");
         Session::new(&mut conn).try_prime().expect("peer preface");
         let id = Session::new(&mut conn).try_open().expect("request");
-        let (key, _) = conn.status().streams().get(id).expect("request stream");
+        let (key, _) = conn.state().streams().get(id).expect("request stream");
         let block = Fields::new(&[
             Entry::new(b":status", b"200"),
             Entry::new(b"content-length", length),
@@ -73,7 +73,9 @@ fn resets_bad_length() {
                ) if stream == key && error == ErrorCode::ProtocolError)
             );
             assert_eq!(
-                Wire::new(conn.output().0).try_reset().expect("reset frame"),
+                Wire::new(conn.protocol().output().0)
+                    .try_reset()
+                    .expect("reset frame"),
                 Some((id, ErrorCode::ProtocolError))
             );
         }

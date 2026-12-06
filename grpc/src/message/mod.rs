@@ -192,7 +192,7 @@ pub struct Deframer<'d> {
     state: State<'d>,
 }
 
-impl<'d> Deframer<'d> {
+impl Deframer<'_> {
     pub fn new(max: usize) -> Self {
         Self {
             max_message_len: max,

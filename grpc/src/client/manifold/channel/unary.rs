@@ -15,7 +15,7 @@ use crate::{
     metadata,
 };
 
-enum Phase<'target, 'app, 'life, 'd: 'app, P: ?Sized + 'app, M, ID: Identity> {
+enum Phase<'target, 'app, 'life, 'd: 'app, P: ?Sized + 'app, M: ?Sized, ID: Identity> {
     Starting {
         handle: Handle<'app, 'life, 'd, P, ID>,
         path: &'target [u8],
@@ -41,10 +41,8 @@ where
 }
 
 #[pin_project::pinned_drop]
-impl<'target, 'app, 'life, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> PinnedDrop
-    for Unary<'target, 'app, 'life, 'd, P, D, ID>
-where
-    'd: 'app + 'target,
+impl<'app, P: ?Sized + 'app, D: crate::Codec, ID: Identity> PinnedDrop
+    for Unary<'_, 'app, '_, '_, P, D, ID>
 {
     fn drop(self: pin::Pin<&mut Self>) {
         if let Phase::Starting { handle, lease, .. } = self.project().phase {
@@ -55,8 +53,6 @@ where
 
 impl<'target, 'app, 'life, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity>
     Unary<'target, 'app, 'life, 'd, P, D, ID>
-where
-    'd: 'app + 'target,
 {
     pub(super) fn new(
         handle: Handle<'app, 'life, 'd, P, ID>,
@@ -80,12 +76,10 @@ where
     }
 }
 
-impl<'target, 'app, 'life, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> Fiber<'d>
-    for Unary<'target, 'app, 'life, 'd, P, D, ID>
-where
-    'd: 'app + 'target,
+impl<'app, 'd, P: ?Sized + 'app, D: crate::Codec, ID: Identity> Fiber<'d>
+    for Unary<'_, 'app, '_, 'd, P, D, ID>
 {
-    type Output = Result<handle::Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>;
+    type Output = Result<handle::Delivery<'app, 'd, P, D::Decode<'d>>, error::Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, context) = call.into_parts();

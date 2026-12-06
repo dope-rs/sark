@@ -7,20 +7,21 @@ use std::{
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{config, event, machine::Connection},
-    frame::numbers::ErrorCode,
+    frame::{Ack, controls, numbers::ErrorCode},
 };
 use sark_http::field::metadata::block::Response;
 use sark_http::field::{self, Entry, Lower, Pseudo, Value};
+use sark_http::literal;
 
 use crate::common::grpc::wire::Failure;
 
 pub struct Peer<'d> {
-    pub socket: TcpStream,
+    socket: TcpStream,
     pub client: Connection<'d, Response>,
     input: [u8; 4096],
 }
 
-impl<'d> Peer<'d> {
+impl Peer<'_> {
     pub fn try_config(addr: SocketAddr, config: config::Config) -> Result<Self, Failure> {
         let socket =
             TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(Failure::Io)?;
@@ -56,8 +57,7 @@ impl<'d> Peer<'d> {
         for code in &mut codes {
             let stream = peer
                 .client
-                .streams()
-                .headers()
+                .egress()
                 .request(Self::try_headers(path).map_err(Failure::Field)?, boundary)
                 .map_err(Failure::Protocol)?;
             peer.try_flush()?;
@@ -84,14 +84,22 @@ impl<'d> Peer<'d> {
 
     pub fn try_flush(&mut self) -> Result<(), Failure> {
         loop {
-            let bytes = self.client.output().0;
+            let bytes = self.client.protocol().output().0;
             if bytes.is_empty() {
                 return Ok(());
             }
             let len = bytes.len();
             self.socket.write_all(bytes).map_err(Failure::Io)?;
-            self.client.transfer().drain(len);
+            self.client.consume(len);
         }
+    }
+
+    pub fn try_window(&mut self, value: u8) -> Result<(), Failure> {
+        let params = [0, 4, 0, 0, 0, value];
+        let frame = controls::Settings::new(Ack::Required, &params).ok_or(Failure::Settings)?;
+        let mut wire = Vec::new();
+        frame.encode(&mut wire).map_err(Failure::Encode)?;
+        self.socket.write_all(&wire).map_err(Failure::Io)
     }
 
     pub fn try_read(&mut self) -> Result<(), Failure> {
@@ -124,7 +132,7 @@ impl<'d> Peer<'d> {
     ) -> Result<[Entry<'a>; 7], field::Error> {
         let [method, scheme, path, host, kind, te] = Self::try_headers(path)?;
         let timeout = Entry::new(
-            field::literal!(Lower::try_bytes(b"grpc-timeout")),
+            literal!(Lower::try_bytes(b"grpc-timeout")),
             Value::try_bytes(timeout)?,
         );
         Ok([method, scheme, path, host, kind, te, timeout])
@@ -132,20 +140,17 @@ impl<'d> Peer<'d> {
 
     pub fn try_headers(path: &[u8]) -> Result<[Entry<'_>; 6], field::Error> {
         Ok([
-            Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"POST"))),
-            Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"http"))),
+            Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"POST"))),
+            Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"http"))),
             Entry::pseudo(Pseudo::Path, Value::try_bytes(path)?),
-            Entry::pseudo(
-                Pseudo::Authority,
-                field::literal!(Value::try_bytes(b"localhost")),
+            Entry::pseudo(Pseudo::Authority, literal!(Value::try_bytes(b"localhost"))),
+            Entry::new(
+                literal!(Lower::try_bytes(b"content-type")),
+                literal!(Value::try_bytes(b"application/grpc+proto")),
             ),
             Entry::new(
-                field::literal!(Lower::try_bytes(b"content-type")),
-                field::literal!(Value::try_bytes(b"application/grpc+proto")),
-            ),
-            Entry::new(
-                field::literal!(Lower::try_bytes(b"te")),
-                field::literal!(Value::try_bytes(b"trailers")),
+                literal!(Lower::try_bytes(b"te")),
+                literal!(Value::try_bytes(b"trailers")),
             ),
         ])
     }

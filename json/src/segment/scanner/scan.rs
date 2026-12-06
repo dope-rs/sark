@@ -18,7 +18,7 @@ pub(in crate::segment) struct Scanning<'d> {
     pub(in crate::segment) stream: super::Stream,
 }
 
-impl<'d> Scanning<'d> {
+impl Scanning<'_> {
     pub(super) fn skip(&mut self, budget: usize) -> usize {
         let Some(chunk) = self.cursor.chunk(&self.input) else {
             return 0;

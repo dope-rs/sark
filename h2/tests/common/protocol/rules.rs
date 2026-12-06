@@ -2,7 +2,11 @@ use core::{convert::Infallible, ops};
 
 use o3::{alloc, buffer::storage::Shared};
 use sark_h2::{
-    conn::{config, config::Config, machine::Connection},
+    conn::{
+        config,
+        config::{Config, capacity::Payload},
+        machine::Connection,
+    },
     frame::{self, numbers::ParseError},
     stream::Id,
 };
@@ -26,6 +30,7 @@ pub enum Build {
     Encode(alloc::Error),
     Parse(ParseError),
     Increment(u32),
+    HeaderLength(usize),
     Settings {
         ack: frame::Ack,
         bytes: usize,
@@ -169,6 +174,20 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn try_trailers<'d>() -> Result<Connection<'d, block::Plan>, ReplyError> {
+        let payload = Payload::new(1, 1)
+            .map_err(config::Error::PayloadCapacity)
+            .map_err(ReplyError::Config)?;
+        Self {
+            config: Config {
+                stream_capacity: 4,
+                payload_capacity: payload,
+                ..Config::default()
+            },
+        }
+        .try_connect()
+    }
+
     pub fn limited(max: u32) -> Self {
         Self {
             config: Config {

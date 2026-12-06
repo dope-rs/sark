@@ -5,30 +5,33 @@ use dope::core::driver::route::Identity;
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, errors};
 use dope::core::io::socket::Listener;
-use dope::manifold::app::{creation, receive};
+use dope::manifold::app::{creation, env, receive};
 use dope::manifold::network::conn::egress::exec;
 use dope::manifold::network::conn::pool::change;
 use dope::manifold::network::conn::pool::recv::input;
-use dope::manifold::network::listener::Domain;
+use dope::manifold::network::listener::{Domain, Install, handler};
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
 use dope::manifold::timing;
 use dope::manifold::timing::interval;
 use dope::net::link::egress::data;
+use dope::net::tcp::Tcp;
 use dope::runtime::random::HashState;
 use dope::{core, net};
 use sark_core::life::session;
 
 use crate::server::{
-    date,
     deadline::policies,
-    listener::{self, Config},
+    listener::Config,
     run::{Prepared, prepare},
 };
+use sark_http::field::date;
+
+type Installation<'w, ID, W, P, R, D> = (Install<'w, ID, env::Bundle<Tcp, W, P>, R>, D);
 
 type Preparation<'w, 'd, ID, Date, W, P, R, B, K, M, I, D> = Result<
     (
-        Prepared<'w, 'd, ID, Date, listener::Environment<W, P>, R, B, K, M, I>,
+        Prepared<'w, 'd, ID, Date, env::Bundle<Tcp, W, P>, R, B, K, M, I>,
         D,
     ),
     creation::Error,
@@ -105,34 +108,37 @@ where
     > {
         let clock = date::Clock::new()
             .map_err(|cause| core::BranchError::First(prepare::Error::Date(cause)))?;
-        let needs = claim::Needs::from_tree(&self).map_err(core::BranchError::Second)?;
-        let config = needs
-            .apply_to(self.config())
-            .map_err(core::BranchError::Second)?;
+        let config = self.layout(&self).map_err(core::BranchError::Second)?;
         Ok((self, clock, config))
     }
 
-    /// Materializes this server's resource profile before topology composition.
-    pub const fn config(&self) -> settings::Config {
-        settings::Config::for_profile::<P>()
+    pub fn layout(
+        &self,
+        tree: &impl settings::Resource,
+    ) -> Result<settings::Config, errors::Claim> {
+        claim::Needs::from_tree(tree)?.resolve::<P>()
     }
 
-    pub fn into_install<'w, 'd, W, R>(
-        self,
-        wire: R,
-    ) -> (listener::Install<'w, ListenerId, W, P, R>, D)
+    pub fn into_install<'w, 'd, W, R>(self, wire: R) -> Installation<'w, ListenerId, W, P, R, D>
     where
         W: wire::Spec,
         D: policies::Policy<'d, ListenerId>,
     {
-        let deadline = self.deadline;
+        let config = self.listener;
+        let timing = match self.deadline.timeout(config.head_timeout) {
+            Some(timeout) => handler::Timing::Timeout(timeout),
+            None => handler::Timing::Managed,
+        };
         (
-            self.listener.into_install(self.bound, wire, deadline),
-            deadline,
+            Install::new(config.listener, wire)
+                .with_bound(self.bound)
+                .with_life(config.lifetime)
+                .with_timing(timing),
+            self.deadline,
         )
     }
 
-    pub fn prepare_in<'w, 'd: 'w, W, R, B, K: Copy + 'd, M: exec::Mode>(
+    pub fn prepare_in<'w, 'd, W, R, B, K: Copy, M: exec::Mode>(
         self,
         wire: R,
         clock: &'w date::Clock,
@@ -142,7 +148,7 @@ where
         ListenerId: 'd,
         W: wire::Spec + 'd,
         R: change::Prepare<'w, 'd, ListenerId, W>,
-        B: data::raw::Payload<'d> + 'd,
+        B: data::raw::Payload<'d>,
         D: policies::Policy<'d, ListenerId>,
         I: input::Mode<W>,
     {
@@ -166,19 +172,13 @@ impl<ListenerId: Identity, DateId: Identity, P, D> Plan<ListenerId, DateId, P, r
 where
     P: settings::Profile + timing::Policy,
 {
-    pub fn scoped<const GATED: bool>(
-        self,
-    ) -> Plan<ListenerId, DateId, P, receive::Scoped<GATED>, D> {
+    pub fn gated_scoped(self) -> Plan<ListenerId, DateId, P, receive::Scoped<true>, D> {
         Plan {
             listener: self.listener,
             bound: self.bound,
             input: marker::PhantomData,
             deadline: self.deadline,
         }
-    }
-
-    pub fn gated_scoped(self) -> Plan<ListenerId, DateId, P, receive::Scoped<true>, D> {
-        self.scoped()
     }
 }
 

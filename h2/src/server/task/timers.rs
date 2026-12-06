@@ -123,7 +123,7 @@ impl<'d> Controller<'d> {
         }
         if let Some(previous) = self.header.take()
             && let Some(key) = previous.observed.exchange
-            && !conn.status().streams().has_owner(key)
+            && !conn.state().streams().has_owner(key)
         {
             deadline::Book::cancel(&mut self.book, key);
         }

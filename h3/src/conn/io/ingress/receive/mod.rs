@@ -1,5 +1,5 @@
 use dope_quic::{errors, wire::stream::Id};
-use o3::buffer::storage::{self, Shared};
+use o3::buffer::storage::Shared;
 use o3::buffer::{hold, resident};
 use sark_core::manifold::stream::Boundary;
 use sark_http::field::metadata::{block, section::rules};
@@ -8,10 +8,12 @@ mod recv;
 
 use ingress::schedule::Credit;
 pub(in crate::conn) use recv::Recv;
+use recv::Segment;
 
 use crate::{
     conn::{
-        self, event,
+        self,
+        event::{self, Event},
         io::{
             Resume, ingress,
             ingress::stream::{self, table},
@@ -19,31 +21,6 @@ use crate::{
     },
     link::Handoff,
 };
-
-trait Segment<'d>: AsRef<[u8]> {
-    fn retain(self) -> Result<Shared<resident::State<'d>>, conn::Error>;
-}
-
-impl<'d> Segment<'d> for &[u8] {
-    fn retain(self) -> Result<Shared<resident::State<'d>>, conn::Error> {
-        let owner = Shared::try_copy(self).map_err(|error| conn::Error::Build(error.into()))?;
-        Ok(Shared::from(owner))
-    }
-}
-
-impl<'d> Segment<'d> for Vec<u8> {
-    fn retain(mut self) -> Result<Shared<resident::State<'d>>, conn::Error> {
-        let owner = Shared::try_from(&mut self)
-            .map_err(|error| conn::Error::Build(storage::BuildError::Exhausted(error)))?;
-        Ok(Shared::from(owner))
-    }
-}
-
-impl<'d> Segment<'d> for Shared<resident::State<'d>> {
-    fn retain(self) -> Result<Self, conn::Error> {
-        Ok(self)
-    }
-}
 
 fn is_blocked<P: rules::Policy, A: rules::Push, H: block::Initial>(
     state: &conn::Connection<'_, P, A, H>,
@@ -142,38 +119,17 @@ where
         Handoff::Accepted(state)
     }
 
-    pub fn borrowed(self, id: Id, bytes: &[u8], boundary: Boundary) -> Result<(), conn::Error> {
-        self.input(
-            id,
-            Some(id.into()),
-            Some(bytes),
-            conn::CreditMode::Open,
-            boundary,
-        )
-        .into_result()
-    }
-
-    pub fn owned(self, id: Id, bytes: Vec<u8>, boundary: Boundary) -> Result<(), conn::Error> {
-        self.input(
-            id,
-            Some(id.into()),
-            Some(bytes),
-            conn::CreditMode::Open,
-            boundary,
-        )
-        .into_result()
-    }
-
-    pub fn shared(
+    /// Retains accepted bytes by copying a slice or adopting a vector or resident buffer.
+    pub fn append(
         self,
         id: Id,
-        bytes: Shared<resident::State<'d>>,
+        bytes: impl Segment<'d>,
         boundary: Boundary,
     ) -> Result<(), conn::Error> {
         self.input(
             id,
             Some(id.into()),
-            Some(bytes),
+            Some(bytes.into_segment()),
             conn::CreditMode::Open,
             boundary,
         )
@@ -254,8 +210,7 @@ where
                 Some(token) => (token, event::Origin::Transport),
                 None => (id.into(), event::Origin::Wire),
             };
-            let (queued, prior) =
-                conn::Discard::new(&mut conn.ingress.events).try_input(token, origin)?;
+            let (queued, prior) = Event::select::<true>(&mut conn.ingress.events, token, origin)?;
             conn.ingress.budget.release(queued)?;
             released = conn::try_add_credit(released, prior)?;
             if conn.ingress.data_credit == conn::CreditMode::Held {

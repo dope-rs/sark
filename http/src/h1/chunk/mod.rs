@@ -1,17 +1,21 @@
-use core::{marker, mem, num, ops::ControlFlow, ptr, slice};
+use core::{
+    marker, mem,
+    num::{self, NonZero},
+    ops::ControlFlow,
+    ptr,
+};
 
-use scan::state;
+use scan::{Mode, state};
 
-mod axis;
 pub mod ban;
 mod error;
 mod limit;
 pub(in crate::h1) mod scan;
+mod sealed;
 mod size;
 mod syntax;
 pub mod trailer;
 
-pub use axis::Axis;
 pub use error::Error;
 pub(in crate::h1) use limit::Framing;
 pub use limit::Limit;
@@ -83,7 +87,7 @@ impl Framer {
     }
 
     /// Completed trailer bytes including the final CRLF. This count does not bind an input source.
-    pub fn trailer_bytes(&self) -> Option<num::NonZero<u32>> {
+    pub fn trailers(&self) -> Option<num::NonZero<u32>> {
         self.phase.break_value()
     }
 
@@ -190,17 +194,18 @@ impl Framer {
                             trailer::Progress::More { next, consumed } => {
                                 wire = next.wire;
                                 *resident = Active::Trailer(next.state);
-                                break 'scan match consumed {
-                                    Some(consumed) => M::trailer(
-                                        input,
-                                        trailer::Pending {
-                                            bytes,
-                                            consumed: consumed.saturating_add(pos),
-                                            cursor: next,
-                                        },
-                                    ),
-                                    None => M::pending(input, pos),
-                                };
+                                if let Some(step) = consumed {
+                                    let consumed = step.saturating_add(pos);
+                                    if let Some(output) = M::trailer(trailer::Pending {
+                                        bytes,
+                                        consumed,
+                                        cursor: next,
+                                    }) {
+                                        break 'scan output;
+                                    }
+                                    pos = consumed.get();
+                                }
+                                break 'scan M::pending(input, pos);
                             }
                             trailer::Progress::Complete {
                                 wire: end,
@@ -296,6 +301,20 @@ const _: () = {
     assert!(!mem::needs_drop::<Framer>());
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+#[derive(Debug)]
+pub enum Axis {
+    Body,
+    Wire,
+    Line,
+    Trailer,
+    Fields,
+    Name,
+    Size,
+    ForbiddenContent,
+}
+
 #[must_use]
 pub struct Run<'input> {
     source: ptr::NonNull<u8>,
@@ -306,36 +325,20 @@ pub struct Run<'input> {
 impl<'input> Run<'input> {
     const COMPLETE: usize = 1 << (usize::BITS - 1);
 
-    /// A scan that stopped before the input ran out, having consumed the
-    /// `scanned` bytes of `input` the scan loop read.
-    pub(in crate::h1::chunk) fn pending(input: &'input [u8], scanned: usize) -> Self {
-        Self {
-            source: ptr::NonNull::from(input).cast(),
-            state: scanned,
-            borrow: marker::PhantomData,
-        }
-    }
-
     /// A scan that consumed the whole chunk framing: the `scanned` bytes of
     /// `input` the scan loop read.
-    pub(in crate::h1::chunk) fn complete(input: &'input [u8], scanned: usize) -> Self {
-        Self {
-            source: ptr::NonNull::from(input).cast(),
-            state: scanned | Self::COMPLETE,
-            borrow: marker::PhantomData,
-        }
+    fn closed(input: &'input [u8], scanned: usize) -> Self {
+        let mut run = Self::pending(input, scanned);
+        run.state |= Self::COMPLETE;
+        run
     }
 
     pub const fn is_complete(&self) -> bool {
-        self.state & Self::COMPLETE != 0
+        sealed::parts(self).1
     }
 
     pub const fn into_slice(self) -> &'input [u8] {
-        let len = self.state & !Self::COMPLETE;
-        // SAFETY: constructors retain the full input's provenance and borrow;
-        // the scan proves this prefix fits. Slice lengths are at most isize::MAX,
-        // so their scanned count cannot set COMPLETE.
-        unsafe { slice::from_raw_parts(self.source.as_ptr(), len) }
+        sealed::parts(&self).0
     }
 }
 
@@ -344,3 +347,29 @@ const _: () = {
     assert!(mem::align_of::<Run<'static>>() == mem::align_of::<usize>());
     assert!(!mem::needs_drop::<Run<'static>>());
 };
+
+impl<'input> Mode<'input> for Run<'input> {
+    fn data(_: NonZero<usize>, _: &'input [u8], _: Boundary) -> Option<Self> {
+        None
+    }
+
+    fn pending(input: &'input [u8], consumed: usize) -> Self {
+        Self {
+            source: ptr::NonNull::from(input).cast(),
+            state: consumed,
+            borrow: marker::PhantomData,
+        }
+    }
+
+    fn trailer(_: trailer::Pending<'input>) -> Option<Self> {
+        None
+    }
+
+    fn complete(input: &'input [u8], consumed: NonZero<usize>, _: &'input [u8]) -> Self {
+        Self::closed(input, consumed.get())
+    }
+
+    fn finished(input: &'input [u8]) -> Self {
+        Self::closed(input, 0)
+    }
+}

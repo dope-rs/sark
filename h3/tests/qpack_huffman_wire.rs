@@ -1,6 +1,7 @@
 use dope_test::alloc::Tracker;
 use sark_h3::qpack::encoder::Encoder;
-use sark_http::field::{literal, metadata::strings::Encoding};
+use sark_http::field::metadata::strings::Encoding;
+use sark_http::literal;
 
 use crate::common::field::entry;
 

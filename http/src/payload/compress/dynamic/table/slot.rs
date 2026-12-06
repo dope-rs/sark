@@ -1,11 +1,11 @@
 use crate::{
     field::metadata::block,
-    payload::compress::dynamic::{Whole, field, table::ring::Cursor},
+    payload::compress::dynamic::{Whole, field, table},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Slot {
-    start: Cursor,
+    start: table::raw::Cursor,
     packed_name: Packed,
 }
 
@@ -16,7 +16,7 @@ struct Packed(u32);
 impl Slot {
     pub(in crate::payload::compress::dynamic) const BYTES: usize = 8;
     pub(in crate::payload::compress::dynamic) const fn pack(
-        start: Cursor,
+        start: table::raw::Cursor,
         name_len: usize,
         check: Whole,
     ) -> Self {
@@ -26,7 +26,11 @@ impl Slot {
         }
     }
 
-    pub(in crate::payload::compress::dynamic) const fn start(self) -> Cursor {
+    pub(in crate::payload::compress::dynamic) const fn at(self, start: table::raw::Cursor) -> Self {
+        Self { start, ..self }
+    }
+
+    pub(in crate::payload::compress::dynamic) const fn start(self) -> table::raw::Cursor {
         self.start
     }
 

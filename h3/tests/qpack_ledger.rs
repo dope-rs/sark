@@ -1,6 +1,6 @@
 use core::num::NonZero;
 
-use sark_http::field::literal;
+use sark_http::literal;
 
 use crate::common::{field::entry, ledger::Encoder as _};
 pub mod common;
@@ -215,43 +215,31 @@ fn ledger_churn_is_stable() {
 }
 
 #[test]
-fn flat_sections_keep_stream_identity() {
+fn keeps_flat_stream_ids() {
     let field = literal!(entry(b"x-shared", b"value"));
     let mut harness = Encoder::try_dynamic(1024, 4, 2).expect("QPACK encoder");
     assert!(!harness.take_wire().is_empty());
     let mut output = Vec::new();
-    harness
-        .encode(400, [field], &mut output)
-        .expect("seed insertion");
-    assert_eq!(output[0], 0);
-    for stream in [4, 8, 4, 8] {
-        output.clear();
-        harness
-            .encode(stream, [field], &mut output)
-            .expect("test section encodes");
-        assert_ne!(output[0], 0);
+    let cancel = Instruction::StreamCancellation { stream_id: 4 };
+    let ack = Instruction::SectionAcknowledgment { stream_id: 8 };
+    for (feedback, streams, dynamic) in [
+        (&[][..], &[400][..], false),
+        (&[], &[4, 8, 4, 8], true),
+        (&[cancel, ack, ack], &[12, 16, 12, 16], true),
+        (&[], &[20], false),
+    ] {
+        for &step in feedback {
+            harness.try_feedback(step).expect("QPACK feedback");
+        }
+        for &stream in streams {
+            output.clear();
+            harness
+                .encode(stream, [field], &mut output)
+                .expect("field section");
+            let prefix = output.first().expect("field section prefix");
+            assert_eq!(*prefix != 0, dynamic, "stream {stream}");
+        }
     }
-    harness
-        .try_feedback(Instruction::StreamCancellation { stream_id: 4 })
-        .expect("QPACK feedback");
-    harness
-        .try_feedback(Instruction::SectionAcknowledgment { stream_id: 8 })
-        .expect("QPACK feedback");
-    harness
-        .try_feedback(Instruction::SectionAcknowledgment { stream_id: 8 })
-        .expect("QPACK feedback");
-    for stream in [12, 16, 12, 16] {
-        output.clear();
-        harness
-            .encode(stream, [field], &mut output)
-            .expect("test section encodes");
-        assert_ne!(output[0], 0);
-    }
-    output.clear();
-    harness
-        .encode(20, [field], &mut output)
-        .expect("test section encodes");
-    assert_eq!(output[0], 0);
 }
 
 #[test]

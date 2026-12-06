@@ -19,7 +19,7 @@ pub mod task;
 #[doc(hidden)]
 pub enum Content<'d, S = Infallible> {
     Owned(storage::NonEmpty<Vec<u8>>),
-    Allocated(storage::Owned),
+    Allocated(storage::NonEmpty<storage::Owned>),
     Complete(storage::Exact),
     Retained(segments::raw::Data<'d>),
     Frozen(compress::Frozen),

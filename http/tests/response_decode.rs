@@ -1,6 +1,9 @@
 pub mod common;
 
-use common::response::{coding, headers};
+use common::{
+    head::CONNECT_RESPONSES,
+    response::{coding, headers},
+};
 use dope_test::alloc::Tracker;
 use sark_http::{
     field::Value,
@@ -15,10 +18,10 @@ use sark_http::{
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn connect_transition_stays_typed() {
+fn typed_connect_transition() {
     use sark_http::h1::{codec::decode::response::Error, framing};
 
-    let wire = common::head::CONNECT_RESPONSES[1];
+    let wire = CONNECT_RESPONSES[1];
     assert!(matches!(
         Decoder::new(Method::Connect).scan(wire, wire.len()),
         Err(Error::Framing(
@@ -39,8 +42,8 @@ fn body_allocation_failures() {
 }
 
 #[test]
-fn header_allocation_failures() {
-    use sark_http::payload::response::headers::{List, list};
+fn header_allocation_fails() {
+    use sark_http::payload::response::headers::list::{self, List};
 
     let mut list = List::new();
     assert!(matches!(
@@ -138,12 +141,11 @@ fn coding_fragments() {
     for (wire, expected) in coding::CASES {
         let mut source = State::new(Vec::new(), Method::Other, Limit::RESPONSE);
         for end in 0..wire.len() {
-            let head = source.progress().scan().expect("partial head");
+            let head = source.scan().expect("partial head");
             assert!(head.is_none());
             source.try_extend(&wire[end..=end]).expect("append byte");
         }
         let admitted = source
-            .progress()
             .scan()
             .expect("response head")
             .expect("complete head")

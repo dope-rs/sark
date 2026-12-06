@@ -26,19 +26,17 @@ fn push_requires_policy() {
         .try_start()
         .expect("protocol scenario precondition");
 
-    Session::new(&mut conn)
-        .try_feed(
-            Frame::new(
-                1,
-                &Fields::new(&GET).try_encode().expect("protocol fixture"),
-            )
-            .try_push(2, frame::Block::End),
+    Session::new(&mut conn).assert_feed(
+        Frame::new(
+            1,
+            &Fields::new(&GET).try_encode().expect("protocol fixture"),
         )
-        .expect("protocol scenario precondition");
+        .try_push(2, frame::Block::End),
+    );
 
     assert!(conn.next_event().is_none());
     assert!(
-        (Wire::new(conn.output().0)
+        (Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((
@@ -48,7 +46,7 @@ fn push_requires_policy() {
     );
     assert!(
         !conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(2).expect("fixture domain"))
             .is_some()
@@ -95,11 +93,13 @@ fn rejects_invalid_promises() {
 
         assert!(conn.next_event().is_none(), "{case}");
         assert_eq!(
-            Wire::new(conn.output().0).try_reset().expect(case),
+            Wire::new(conn.protocol().output().0)
+                .try_reset()
+                .expect(case),
             Some((promised, ErrorCode::ProtocolError)),
             "{case}"
         );
-        assert!(!conn.status().streams().get(promised).is_some(), "{case}");
+        assert!(!conn.state().streams().get(promised).is_some(), "{case}");
     }
 }
 
@@ -114,7 +114,7 @@ fn rejects_push_on_idle() {
     ));
     assert!(
         !conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(2).expect("fixture domain"))
             .is_some()

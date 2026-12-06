@@ -3,14 +3,13 @@ use std::{mem, time::Duration};
 use sark_http::{
     field,
     field::metadata::{Metadata, block},
+    literal,
 };
 
 use crate::{
-    Reason, metadata,
-    protocol::{
-        fields,
-        section::{self, Valid, seal},
-    },
+    Reason, Retained,
+    metadata::{self, sealed},
+    protocol::section::{self, Valid, seal},
 };
 
 pub mod timeout;
@@ -78,28 +77,25 @@ impl field::Source for Fields<'_> {
             const {
                 field::Entry::pseudo(
                     field::Pseudo::Method,
-                    field::literal!(field::Value::try_bytes(b"POST")),
+                    literal!(field::Value::try_bytes(b"POST")),
                 )
             },
         )?;
         let scheme = match self.scheme {
-            Scheme::Http => field::literal!(field::Value::try_bytes(b"http")),
-            Scheme::Https => field::literal!(field::Value::try_bytes(b"https")),
+            Scheme::Http => literal!(field::Value::try_bytes(b"http")),
+            Scheme::Https => literal!(field::Value::try_bytes(b"https")),
         };
         sink = sink.entry(field::Entry::pseudo(field::Pseudo::Scheme, scheme))?;
         sink = sink.entry(field::Entry::pseudo(field::Pseudo::Path, self.path))?;
         if let Some(host) = self.authority {
             sink = sink.entry(field::Entry::pseudo(field::Pseudo::Authority, host))?;
         }
+        sink = sink.constant::<super::ContentType>()?;
         sink = sink.field(
-            field::literal!(field::Lower::try_bytes(b"content-type")),
-            field::literal!(field::Value::try_bytes(b"application/grpc+proto")),
+            literal!(field::Lower::try_bytes(b"te")),
+            literal!(field::Value::try_bytes(b"trailers")),
         )?;
-        sink = sink.field(
-            field::literal!(field::Lower::try_bytes(b"te")),
-            field::literal!(field::Value::try_bytes(b"trailers")),
-        )?;
-        fields::emit(self.metadata, sink)
+        sealed::emit(self.metadata, sink)
     }
 }
 
@@ -114,13 +110,13 @@ impl Head {
         Ok(Self::from_owner(fields)?)
     }
 
-    pub(crate) fn from_owner(fields: section::Owner) -> Result<Self, seal::Error> {
+    pub(crate) fn from_owner(fields: Retained) -> Result<Self, seal::Error> {
         Ok(Self {
             fields: Valid::admit::<block::Plan>(fields, block::Kind::Initial)?,
         })
     }
 
-    pub(crate) fn trailers(fields: section::Owner) -> Result<metadata::Decoded, seal::Error> {
+    pub(crate) fn trailers(fields: Retained) -> Result<metadata::Decoded, seal::Error> {
         let fields = Valid::admit::<block::Plan>(fields, block::Kind::Trailers)?;
         Ok(metadata::Decoded::from(fields))
     }

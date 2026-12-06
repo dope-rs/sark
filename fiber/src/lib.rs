@@ -1,11 +1,6 @@
 //! Fiber application, transport, and scheduling over Sark protocol crates.
 
-#[doc(hidden)]
 pub use dope;
-#[doc(hidden)]
-pub use dope_fiber;
-#[doc(hidden)]
-pub use dope_gen;
 #[doc(hidden)]
 pub use o3;
 #[doc(hidden)]
@@ -34,8 +29,9 @@ pub use dope::{
     manifold::timing::{Balanced, Policy, Throughput},
     net::{tcp, tcp::Tcp},
 };
+pub use dope_gen::fiber;
 pub use sark_gen::{
-    define_cleartext_route, define_route, define_router, define_task_route, duplex, fiber, handler,
+    define_cleartext_route, define_route, define_router, define_task_route, duplex, handler,
     header_name, request, response, serve, static_response,
 };
 

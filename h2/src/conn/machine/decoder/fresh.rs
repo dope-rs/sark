@@ -139,7 +139,7 @@ pub(super) fn commit_push<'d, R: block::Initial, F: rules::Policy, E: event::Evi
         }
     };
     let (head, framing) = match decoded {
-        (Final::Initial(head, framing), Admission::Admitted) => (head.discard_control(), framing),
+        (Final::Initial(head, framing), Admission::Admitted) => (head.drop_control(), framing),
         (Final::Other(head, framing), Admission::Admitted) => (head, framing),
         (head, _) => {
             drop(head);

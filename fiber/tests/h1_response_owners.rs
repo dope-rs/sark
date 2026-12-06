@@ -16,7 +16,7 @@ use common::{
         chunked::peer::Peer,
         keep::{
             LARGE_STATIC_BODY,
-            events::{Identity, IdentityLog, Log},
+            events::{Identity, Log},
         },
     },
     server,
@@ -29,13 +29,20 @@ fn rejects_one_exchange() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            server::Plan::run(
+            let mut faults = Vec::new();
+            server::Plan::try_run(
                 plan,
                 context,
                 listener,
-                Log(Cell::from_mut(&mut events), &audits),
-            );
+                Log::<&str>(
+                    Cell::from_mut(&mut events),
+                    &audits,
+                    Cell::from_mut(&mut faults),
+                ),
+            )
+            .expect("prepare listener");
             assert_eq!(audits.get(), None);
+            assert!(faults.is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },
         |bind| {
@@ -89,13 +96,20 @@ fn keeps_connection_open() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            server::Plan::run(
+            let mut faults = Vec::new();
+            server::Plan::try_run(
                 plan,
                 context,
                 listener,
-                Log(Cell::from_mut(&mut events), &audits),
-            );
+                Log::<&str>(
+                    Cell::from_mut(&mut events),
+                    &audits,
+                    Cell::from_mut(&mut faults),
+                ),
+            )
+            .expect("prepare listener");
             assert_eq!(audits.get(), None);
+            assert!(faults.is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },
         |bind| {
@@ -205,13 +219,20 @@ fn orders_owner_release() {
         .run(
             |context, listener| {
                 let audits = Cell::new(None);
-                server::Plan::run(
+                let mut faults = Vec::new();
+                server::Plan::try_run(
                     server,
                     context,
                     listener,
-                    IdentityLog(Cell::from_mut(&mut events), &audits),
-                );
+                    Log::<Identity>(
+                        Cell::from_mut(&mut events),
+                        &audits,
+                        Cell::from_mut(&mut faults),
+                    ),
+                )
+                .expect("prepare listener");
                 assert_eq!(audits.get(), None);
+                assert!(faults.is_empty(), "{faults:?}");
                 Ok::<_, Infallible>(())
             },
             |bind| {
@@ -267,13 +288,16 @@ fn static_stays_borrowed() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            server::Plan::run(
+            let mut faults = Vec::new();
+            server::Plan::try_run(
                 plan,
                 context,
                 listener,
-                Log(Cell::from_mut(&mut events), &audits),
-            );
+                Log::<&str>(Cell::from_mut(&mut events), &audits, Cell::from_mut(&mut faults)),
+            )
+            .expect("prepare listener");
             assert_eq!(audits.get(), None);
+            assert!(faults.is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },
         |bind| {
@@ -327,13 +351,20 @@ fn suspended_body_owns() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            server::Plan::run(
+            let mut faults = Vec::new();
+            server::Plan::try_run(
                 plan,
                 context,
                 listener,
-                Log(Cell::from_mut(&mut events), &audits),
-            );
+                Log::<&str>(
+                    Cell::from_mut(&mut events),
+                    &audits,
+                    Cell::from_mut(&mut faults),
+                ),
+            )
+            .expect("prepare listener");
             assert_eq!(audits.get(), None);
+            assert!(faults.is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },
         |bind| {

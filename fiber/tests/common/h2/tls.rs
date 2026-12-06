@@ -31,12 +31,8 @@ use o3::{
     alloc,
     base::cell::region,
     depot::{capacity, heap, index::set},
-    mem::slot,
 };
-use sark_core::{
-    deadline::config::Config,
-    manifold::{schedule, stream::Boundary},
-};
+use sark_core::deadline::config::Config;
 use sark_grpc::{
     Code, metadata,
     protocol::request,
@@ -60,7 +56,8 @@ use sark_h2::{
     stream::Key,
 };
 use sark_http::{
-    field::{self, Entry, Pseudo, Value},
+    field::{Entry, Pseudo, Value},
+    literal,
     payload::{fixed, response::status},
 };
 
@@ -73,13 +70,10 @@ pub const RESPONSE: &[u8] = b"shared async route";
 pub const UNARY: &[u8] = b"/benchmark.BenchmarkService/GetSum";
 pub const STREAM: &[u8] = b"/benchmark.BenchmarkService/StreamSum";
 pub const HEADERS: [Entry<'static>; 4] = [
-    Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET"))),
-    Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https"))),
-    Entry::pseudo(Pseudo::Path, field::literal!(Value::try_bytes(b"/shared"))),
-    Entry::pseudo(
-        Pseudo::Authority,
-        field::literal!(Value::try_bytes(b"localhost")),
-    ),
+    Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET"))),
+    Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))),
+    Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/shared"))),
+    Entry::pseudo(Pseudo::Authority, literal!(Value::try_bytes(b"localhost"))),
 ];
 
 pub struct State(pub Cell<usize>, pub bool);
@@ -368,35 +362,25 @@ sark_fiber::define_route! {
     }
 }
 
-pub struct Rpc;
+#[repr(transparent)]
+pub struct Rpc(request::Head);
 
 // SAFETY: the native issuer pairs each selected call with its ready entry and IO root;
 // respond consumes the original Input and returns the selected output initialized.
 unsafe impl<'d> call::raw::Application<'d> for Rpc {
-    type Call =
-        call::raw::State<'d, request::Head, iter::RepeatN<[u8; 0]>, Code, metadata::Decoded>;
+    type Producer = iter::RepeatN<[u8; 0]>;
+    type Trailers = metadata::Decoded;
 
-    unsafe fn begin_call<'id>(
-        head: request::Head,
-        limits: &Limits,
-        call: region::Value<region::Identity<'id>, schedule::Vacancy<'_, Key, Self::Call>>,
-        ready: region::Value<
-            region::Identity<'id>,
-            set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,
-        >,
-        boundary: Boundary,
-    ) {
-        if head.path() != UNARY && head.path() != STREAM {
-            drop(head);
-            Self::Call::reject(call.into_inner(), Code::Unimplemented);
-            return;
+    fn route(head: request::Head) -> Result<Self, Code> {
+        if matches!(head.path(), UNARY | STREAM) {
+            Ok(Self(head))
+        } else {
+            Err(Code::Unimplemented)
         }
-        // SAFETY: retain this Head and initialize Input in the original call.
-        unsafe { Self::Call::begin(call, head, limits.bytes(), boundary, ready) };
     }
 
     unsafe fn respond_call<'id>(
-        mut call: region::Value<region::Identity<'id>, slot::raw::Vacant<'_, Self::Call>>,
+        mut call: call::raw::Reply<'id, '_, 'd, Self>,
         mut ready: region::Value<
             region::Identity<'id>,
             set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,
@@ -404,8 +388,8 @@ unsafe impl<'d> call::raw::Application<'d> for Rpc {
         mut io: region::Value<region::Identity<'id>, &'_ mut state::raw::Io<'d>>,
         limits: &Limits,
     ) {
-        let head = unsafe { Self::Call::route(&mut call) };
-        let trailers = mem::take(unsafe { Self::Call::trailers(&mut call) });
+        let Self(head) = unsafe { call.route() };
+        let trailers = mem::take(unsafe { call.trailers() });
         assert_eq!(
             head.metadata().values(b"x-request").next(),
             Some(b"request-only".as_slice())
@@ -416,12 +400,12 @@ unsafe impl<'d> call::raw::Application<'d> for Rpc {
             trailers.values(b"x-request-tail").next(),
             Some(b"tail-only".as_slice())
         );
-        let result = match unsafe { Self::Call::complete::<()>(&mut call, &mut ready, &mut io) } {
+        let result = match unsafe { call.complete::<()>(&mut ready, &mut io) } {
             Ok(()) => {
                 if head.path() == UNARY {
                     drop(head);
                     drop(trailers);
-                    unsafe { Self::Call::unary(&mut call, &mut io, &[0u8; 0], limits) }
+                    unsafe { call.unary(&mut io, &[0u8; 0], limits) }
                 } else {
                     let (count, code) = match head.metadata().values(b"x-count").next() {
                         Some(b"3") => (3, Code::Ok),
@@ -434,7 +418,7 @@ unsafe impl<'d> call::raw::Application<'d> for Rpc {
                     match code {
                         Code::Ok => {
                             // SAFETY: Input is consumed; the same row and ready own the producer.
-                            unsafe { Self::Call::stream(&mut call, messages, ready) };
+                            unsafe { call.stream(messages, ready) };
                             Ok(())
                         }
                         code => Err(code),
@@ -449,7 +433,7 @@ unsafe impl<'d> call::raw::Application<'d> for Rpc {
         };
         if let Err(code) = result {
             // SAFETY: Input is consumed; failed encoding owns no initialized output bytes.
-            unsafe { Self::Call::status(&mut call, code) };
+            unsafe { call.status(code) };
         }
     }
 }

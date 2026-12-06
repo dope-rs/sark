@@ -1,6 +1,7 @@
 //! Fiber-free manifold integration for HTTP/3 over dope-quic.
 use std::{marker, mem, num};
 
+use crate::conn::io::replies::Pending;
 use conn::{
     scope, stream,
     stream::resident::{Attach, Foreign, Handle, Key, Local, Origin, Owner, Stale},
@@ -12,6 +13,8 @@ use dope_quic::{
     stream::{Recv, Retain},
     wire::stream::{Direction, Id, Kind},
 };
+use encoder::pending::Initial;
+use o3::mem::slot;
 use sark_core::life;
 use sark_http::{
     field::metadata::{block, section::rules},
@@ -39,6 +42,9 @@ mod session;
 
 pub use error::Error;
 pub use session::Session;
+
+type Staged<'out, 'd, M> = slot::Occupied<'out, Pending<'d, Initial<M>>>;
+type Dispatched<T> = Result<T, Result<frame::ErrorCode, crate::conn::Error>>;
 
 #[derive(Debug)]
 pub enum Credit {

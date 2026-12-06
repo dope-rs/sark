@@ -12,6 +12,7 @@ use sark_h2::{
 };
 use sark_http::field::metadata::block::Plan;
 use sark_http::field::metadata::lower::Error::SinkProgress;
+use sark_http::field::metadata::strings::Encoding;
 use std::num::NonZero;
 pub mod common;
 use sark_core::manifold::stream::Boundary;
@@ -33,13 +34,12 @@ fn rejects_invalid_name() {
     let block = Fields::new(&[method, scheme, path, Entry::new(b":foo", b"bar")])
         .try_encode()
         .expect("protocol fixture");
-    let frame = Frame::new(1, &block)
-        .try_headers(Boundary::End, Block::End)
-        .expect("protocol wire fixture");
-    let _ = conn.ingress().ingest(&frame).expect("request ingress");
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
+        .expect("request ingress");
     assert!(conn.next_event().is_none());
     assert_eq!(
-        Wire::new(conn.output().0)
+        Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol wire fixture"),
         Some((Id::new(1).expect("stream"), ErrorCode::ProtocolError)),
@@ -53,18 +53,14 @@ fn rejects_missing_path() {
     let block = Fields::new(&[method, scheme, host])
         .try_encode()
         .expect("protocol fixture");
-    let frame = Frame::new(1, &block)
-        .try_headers(Boundary::End, Block::End)
-        .expect("protocol wire fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&frame)
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
         .expect("missing-path HEADERS frame fits ingress");
     let stream = Id::new(1).expect("fixture domain");
-    assert!(!conn.status().streams().get(stream).is_some());
+    assert!(!conn.state().streams().get(stream).is_some());
     assert!(conn.next_event().is_none());
     assert_eq!(
-        Wire::new(conn.output().0)
+        Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol wire fixture"),
         Some((stream, ErrorCode::ProtocolError)),
@@ -86,12 +82,11 @@ fn request_field_policy() {
     ] {
         let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
         let block = Request::new(extra).try_encode().expect("protocol fixture");
-        let frame = Frame::new(1, &block)
-            .try_headers(Boundary::End, Block::End)
-            .expect("protocol wire fixture");
-        let _ = conn.ingress().ingest(&frame).expect("request ingress");
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
+            .expect("request ingress");
         let event = Session::new(&mut conn).try_event().expect("decode input");
-        let reset = Wire::new(conn.output().0)
+        let reset = Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol wire fixture");
         if accepted {
@@ -100,7 +95,7 @@ fn request_field_policy() {
         } else {
             assert!(event.is_none(), "{extra:?}");
             assert_eq!(reset, Some((Id::FIRST_CLIENT, ErrorCode::ProtocolError)));
-            assert!(!conn.status().streams().get(Id::FIRST_CLIENT).is_some());
+            assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
         }
     }
 }
@@ -114,17 +109,16 @@ fn retains_declared_fields() {
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
-    let frame = Frame::new(
-        1,
-        &Request::new(&[(b"x-ignored", b"discard-me"), (b"x-name", b"alice")])
-            .try_encode()
-            .expect("protocol fixture"),
-    )
-    .try_headers(Boundary::End, Block::End)
-    .expect("protocol wire fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&frame)
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(
+                1,
+                &Request::new(&[(b"x-ignored", b"discard-me"), (b"x-name", b"alice")])
+                    .try_encode()
+                    .expect("protocol fixture"),
+            )
+            .try_headers(Boundary::End, Block::End),
+        )
         .expect("declared-field HEADERS frame fits ingress");
     let event = Session::new(&mut conn)
         .try_event()
@@ -132,7 +126,6 @@ fn retains_declared_fields() {
         .expect("Headers event");
     if let Event::Head { head, .. } = event {
         let (headers, selected, _) = head.into_parts();
-        let selected = selected.into_inner();
         assert_eq!(selected, 14);
         let retained = Retained::new(&headers)
             .try_collect()
@@ -163,17 +156,16 @@ fn rejects_tagged_value() {
         Entry::new(b":authority", b"x"),
         Entry::new(b"x-name", b"\0"),
     ])
-    .encode_never();
-    let frame = Frame::new(1, &block)
-        .try_headers(Boundary::End, Block::End)
-        .expect("HEADERS frame");
-    let _ = conn
-        .ingress()
-        .ingest(&frame)
+    .try_never()
+    .expect("never-indexed literal block");
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
         .expect("malformed request rejected");
     assert!(conn.next_event().is_none());
     assert_eq!(
-        Wire::new(conn.output().0).try_reset().expect("wire"),
+        Wire::new(conn.protocol().output().0)
+            .try_reset()
+            .expect("wire"),
         Some((Id::new(1).expect("stream"), ErrorCode::ProtocolError)),
     );
     drop(conn);
@@ -202,23 +194,15 @@ fn rejects_tagged_value() {
     let last = Frame::new(1, &block[59..])
         .try_continue(Block::End)
         .expect("last path byte");
-    let error = conn
-        .ingress()
-        .ingest(&last)
-        .expect_err("tagged capacity failure");
-    let Header(SinkProgress {
-        cause,
-        stored,
-        remaining: left,
-        input,
-    }) = error
-    else {
-        panic!("tagged storage");
-    };
-    assert_eq!(stored, [64; 2]);
-    assert_eq!(left, 1);
-    assert_eq!(input, [1, 0, 0]);
-    assert_eq!(cause.into_parts(), (NonZero::<usize>::MIN, 0));
+    assert!(matches!(
+        conn.ingress().ingest(&last),
+        Err(Header(SinkProgress {
+            cause,
+            stored: [64, 64],
+            remaining: 1,
+            input: [1, 0, 0],
+        })) if cause.into_parts() == (NonZero::<usize>::MIN, 0)
+    ));
     assert!(conn.next_event().is_none());
 }
 
@@ -228,15 +212,14 @@ fn accepts_header_limit() {
     let mut conn: Connection<Plan> = Settings::limited(max)
         .try_connect()
         .expect("header limit fixture");
-    let frame = Frame::new(
-        1,
-        &Request::new(&[]).try_encode().expect("protocol fixture"),
-    )
-    .try_headers(Boundary::End, Block::End)
-    .expect("protocol wire fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&frame)
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(
+                1,
+                &Request::new(&[]).try_encode().expect("protocol fixture"),
+            )
+            .try_headers(Boundary::End, Block::End),
+        )
         .expect("limit-sized HEADERS frame fits ingress");
     let ev = Session::new(&mut conn)
         .try_event()
@@ -244,7 +227,7 @@ fn accepts_header_limit() {
         .expect("Headers event");
     assert!(matches!(ev, Event::Head { .. }));
     assert!(
-        Wire::new(conn.output().0)
+        Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol wire fixture")
             .is_none()
@@ -262,19 +245,15 @@ fn rejects_header_limit() {
         .try_encode()
         .expect("request fields");
     block.extend(
-        Literal::new(extra[0].0, extra[0].1)
-            .try_encode(true)
+        Literal(Entry::new(extra[0].0, extra[0].1))
+            .try_encode(true, Encoding::Huffman)
             .expect("indexed field"),
     );
-    let frame = Frame::new(1, &block)
-        .try_headers(Boundary::End, Block::End)
-        .expect("protocol wire fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&frame)
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
         .expect("oversized HEADERS frame fits ingress");
     assert!(conn.next_event().is_none());
-    let rst = Wire::new(conn.output().0)
+    let rst = Wire::new(conn.protocol().output().0)
         .try_reset()
         .expect("protocol wire fixture")
         .expect("RST_STREAM emitted");
@@ -287,12 +266,12 @@ fn rejects_header_limit() {
     );
     assert!(
         !conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .is_some()
     );
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
     let frame = Frame::new(3, &[0x82, 0x86, 0x84, 0xbe])
         .try_headers(Boundary::End, Block::End)
         .expect("indexed request");

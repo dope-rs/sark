@@ -81,7 +81,6 @@ where
         mut native: session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
     ) -> session::Step<session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
-        'd: 'a + 'w,
         L: deadline::Mode<'d, ID, TransportTag: 'd>,
         Self::Schema: route::Schema<Head = Self::Storage>,
         O: super::ReadHead<'input, 'cursor, 'fresh, FRESH, Self::Schema, Self::Storage, Self::Line>,
@@ -130,7 +129,7 @@ where
                             native.get_mut().truncate(turn.writer.checkpoint);
                             turn.interim(input, native, life)
                         } else {
-                            unsafe { turn.idle(state, input, native, life) }
+                            turn.idle(unsafe { &*state }, input, native, life)
                         });
                     }
                 }
@@ -174,7 +173,7 @@ where
                     drop(source);
                     turn.receive.ranges.clear();
                     turn.writer.capture = Default::default();
-                    return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
+                    return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
                 }
                 Ok(Poll::Ready(request)) => {
                     let (input, source) = head.origin.into_parts();
@@ -182,7 +181,7 @@ where
                         self, turn, life, input, message, used, request,
                     );
                     drop(source);
-                    return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
+                    return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
                 }
             }
         };
@@ -197,10 +196,7 @@ where
         input: &mut crate::Cursor<'_, '_>,
         scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
         native: session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
-    where
-        'd: 'a + 'w,
-    {
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>> {
         let super::RequestScope { state, turn, life } = scope;
         let turn = unsafe { &mut *turn };
         let empty = Self::EMPTY_TAG;
@@ -237,7 +233,7 @@ where
                 install::<OP, false, Self, ID, W, L>(self, turn, life, input, message, 0, request);
             }
         }
-        ControlFlow::Break(unsafe { turn.idle(state, input, native, life) })
+        ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life))
     }
 
     /// # Safety
@@ -252,7 +248,6 @@ where
         native: session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
     ) -> session::Step<session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
-        'd: 'a + 'w,
         E: From<ingress::Error>,
         wire::Failure: From<E>,
     {
@@ -286,7 +281,7 @@ where
                 );
             }
         }
-        ControlFlow::Break(unsafe { turn.idle(state, input, native, life) })
+        ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life))
     }
 
     /// # Safety
@@ -299,7 +294,6 @@ where
         native: session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
     ) -> session::Step<session::Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
-        'd: 'a + 'w,
         wire::Failure: From<E>,
         Self::Schema: route::Own<'d, Codec = ()>,
     {
@@ -329,7 +323,7 @@ where
                 turn.receive.ranges.clear();
                 life.diagnostic(&error);
                 turn.writer.output.reason = Some(error.body());
-                return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
+                return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
             }
             Ok(complete) => complete,
         };
@@ -339,7 +333,7 @@ where
         }
         drop(life.body(exchange));
         let Some(complete) = complete else {
-            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
+            return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
         };
         unsafe {
             discard::finish::<OP, Self, ID, W, L, B, Frame>(

@@ -9,6 +9,7 @@ use crate::{
         },
     },
     macros::tokens::local,
+    runtime::paths::Paths,
 };
 
 pub(super) mod body;
@@ -16,11 +17,7 @@ pub(super) mod h2;
 mod ingress;
 mod route;
 
-fn handler(
-    paths: &crate::runtime::paths::Paths,
-    core: &syn::Ident,
-    slot: usize,
-) -> proc_macro2::TokenStream {
+fn handler(paths: &Paths, core: &syn::Ident, slot: usize) -> proc_macro2::TokenStream {
     let runtime = &paths.core;
     let [makers, state, timer] = ["task_producers", "state", "timer"].map(local);
     let slot = syn::Index::from(slot);
@@ -39,10 +36,9 @@ pub(super) fn build(
     let paths = ctx.paths;
     let [f_core, f_tasks] = ["core", "tasks"].map(local);
     let symbols = &ctx.plan.spec.state_generics;
-    let n_error = symbols.local("__error");
-    let n_owner = symbols.local("__owner");
-    let n_scope = symbols.local("__scope");
-    let v_error = symbols.local("error");
+    let n_owner = symbols.ident("__owner");
+    let n_scope = symbols.ident("__scope");
+    let v_error = symbols.ident("error");
     let g_target = ctx.plan.spec.state_generics.ident("__C");
     use quote::quote;
 
@@ -91,25 +87,6 @@ pub(super) fn build(
     } else {
         quote!(#never)
     };
-    let reject = if fibers {
-        quote! {
-            match #n_error {
-                #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::Error::Task(
-                    #ns_fiber::dope::core::driver::schedule::ready::task::Error::Capacity { .. },
-                ) => #ns_core::route::Reject::Unavailable,
-                #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::Error::Task(
-                    #ns_fiber::dope::core::driver::schedule::ready::task::Error::ParentStale
-                    | #ns_fiber::dope::core::driver::schedule::ready::task::Error::WakeHopCeiling { .. },
-                )
-                | #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::Error::Owner(
-                    #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::OwnerError::Foreign { .. }
-                    | #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::OwnerError::Stale { .. },
-                ) => #ns_core::route::Reject::Internal,
-            }
-        }
-    } else {
-        quote!(match *#n_error {})
-    };
     let plan_def = &parser.plan;
     let plan = &parser.names.head_plan;
     let egress = decode::egress(
@@ -151,20 +128,6 @@ pub(super) fn build(
         (quote!(_), quote!(_))
     };
     let controls = quote! {
-            fn rejection(
-                #n_error: &#ns_core::manifold::task::Error<Self::Admission>,
-            ) -> #ns_core::route::Reject {
-                match #n_error {
-                    #ns_core::manifold::task::Error::Admission(#n_error) => { #reject }
-                    #ns_core::manifold::task::Error::Sequence(_) => {
-                        #ns_core::route::Reject::Unavailable
-                    }
-                    #ns_core::manifold::task::Error::Unsupported => {
-                        #ns_core::route::Reject::Internal
-                    }
-                }
-            }
-
             fn register(
                 self: ::core::pin::Pin<&Self>,
                 #oarg: #ns_fiber::dope::core::driver::schedule::ready::task::owner::Owner<
@@ -193,9 +156,10 @@ pub(super) fn build(
             }
 
     };
-    let native = worker::build(paths, ctx, disp, parser, body, h2_queue)?;
+    let (h2_def, native) = worker::build(paths, ctx, disp, parser, h2_queue)?;
     let quic = h3(ctx, disp, parser, tasks, body, &controls, h3_queue);
     Ok(quote! {
+        #h2_def
         #bdef
         #plan_def
 
@@ -245,14 +209,12 @@ fn h3(
     let name = &context.name;
     let core_id = &context.core_ident;
     let shape = &dispatch.shape;
-    let bounds = &shape.base_bounds;
+    let base = &shape.base_bounds;
     let brand = names.lifetime("brand");
     let full = &context.exec.fiber;
     let turn = names.lifetime("__turn");
     let [work, driver, conns, life, parent] =
-        names.locals(["__work", "__driver", "__conns", "__life", "__parent"]);
-    let mutable = context.exec.queued().next().is_some().then(|| quote!(mut));
-
+        names.idents(["__work", "__driver", "__conns", "__life", "__parent"]);
     let h3 = paths.h3().map(|h3| {
         let (task_b, prod_b) = context.exec.task_bounds(
             paths,
@@ -273,16 +235,16 @@ fn h3(
             false,
         );
         let (incoming, release) = &body.h3;
-        let origin = names.ident("__Origin");
-        let id = names.ident("__H3_ID");
-        let [observer, rotation, deadline, bytes, auth] = names.idents([
+        let [origin, id, observer, rotation, deadline, bytes, auth] = names.idents([
+            "__Origin",
+            "__H3_ID",
             "__Observer",
             "__Lifetime",
             "__Deadline",
             "__Buffer",
             "__Auth",
         ]);
-        let scope = names.lifetime("__scope");
+        let [loan, scope] = names.lives(["__loan", "__scope"]);
         let params = shape.parameters(quote!(const #id: u8,));
         let call_a = shape.core.with_native(
             quote!(#fiber::manifold::runtime::Prepared<#h3::manifold::server::Handle<'d, #id>>),
@@ -291,21 +253,44 @@ fn h3(
             &h3_queue.ty,
         );
         let request = quote!(#name<#core_id #call_a, #core::life::mode::Disabled, ()>);
-        let actual_b = quote!(#bounds #task_b #prod_b #invoke_b);
+        let actual_b = quote!(#base #task_b #prod_b #invoke_b);
         let drive = &tasks.h3_drive_body;
-        let queued = if context.exec.queued().next().is_some() {
-            h3_queue.ty.clone()
+        let (queued, mutable) = if context.exec.queued().next().is_some() {
+            (h3_queue.ty.clone(), Some(quote!(mut)))
         } else {
-            quote!(::core::convert::Infallible)
+            (quote!(::core::convert::Infallible), None)
         };
         let resume = &tasks.resume_body;
         let cancel = &tasks.cancel_one_body;
-        let task = names.local("__task");
+        let task = names.ident("__task");
         let begin = ingress::build(paths, context, parser, h3);
         let push = route::h3_push(paths, context, h3);
         let poll = route::h3_poll(paths, context, h3, &h3_queue.name);
         let finish = route::h3_finish(paths, context, h3);
         let conn = quote!(#h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>);
+        let http = &paths.http;
+        let [root, ledger, buffers, native, head, boundary, source, budget] = names.idents([
+            "__root", "__ledger", "__buffers", "__native", "__head", "__boundary", "__source",
+            "__budget",
+        ]);
+        let inputs = quote!(#loan, #scope, #origin, #observer, #deadline, #bytes);
+        let bounds = quote! {
+            Self: #loan,
+            #origin: #core::body::credit::Origin,
+            #observer: #core::life::Mode<#conn, #h3::dope_quic::wire::stream::Id,>
+                + #h3::manifold::server::failure::Sink<#conn,>,
+            #observer::Retention: #h3::dope_quic::stream::release::Mode,
+            #deadline: #h3::manifold::server::deadline::State<'d>,
+        };
+        let recv = quote!(#bounds #bytes: #h3::dope_quic::stream::Recv,);
+        let receiver = quote!(mut #root: #h3::manifold::server::raw::Receiver<
+            #loan, 'd, Self, #observer::Retention, #origin, #id
+        >);
+        let ledger = quote!(#ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>);
+        let buffers = quote!(#buffers: &#h3::manifold::server::raw::Buffers<'d>);
+        let native = quote!(#native: &mut #h3::manifold::server::task::ingress::head::Head<
+            '_, #scope, 'd, Self, #observer, #deadline, #bytes, #id,
+        >);
         quote! {
             impl #params #h3::manifold::server::raw::Application<'d, #id> for #request
             where #actual_b {
@@ -321,10 +306,40 @@ fn h3(
                     #task: &Self::Task,
                 ) -> ::core::ops::ControlFlow<()> { #resume }
                 fn discard_task(self: ::core::pin::Pin<&mut Self>, #task: Self::Task) -> ::core::ops::ControlFlow<()> { #cancel }
-                #begin
-                #push
-                #poll
-                #finish
+                fn h3_begin<#inputs>(
+                    &self,
+                    #head: #http::field::metadata::section::state::decode::Head<Self::Plan>,
+                    #root: #h3::manifold::server::raw::Input<
+                        #loan, 'd, Self, #observer::Retention, #origin, #id, true,
+                    >,
+                    #ledger,
+                    #buffers,
+                    #native,
+                    #boundary: #core::manifold::stream::Boundary,
+                ) where #recv { #begin }
+                fn push_input<#inputs,>(
+                    &self,
+                    #receiver,
+                    #ledger,
+                    #native,
+                    #source: #h3::manifold::server::raw::Data<'d>,
+                    #buffers,
+                ) where #bounds #bytes: #h3::dope_quic::stream::Retain<'d>, { #push }
+                fn poll_input<#inputs,>(
+                    #mutable self: ::core::pin::Pin<&mut Self>,
+                    #receiver,
+                    #ledger,
+                    #native,
+                    #budget: ::core::num::NonZero<usize>,
+                    #parent: #fiber::dope::core::driver::schedule::ready::Target<'d>,
+                ) -> ::core::ops::ControlFlow<(), Option<#h3::manifold::requests::Id>>
+                where #recv { #poll }
+                fn finish_input<#inputs,>(
+                    &self,
+                    #receiver,
+                    #ledger,
+                    #native,
+                ) where #recv { #finish }
                 fn drive_tasks<
                     #scope, #turn, #observer, #rotation, #deadline, #bytes, #auth,
                 >(

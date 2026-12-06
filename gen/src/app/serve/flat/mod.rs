@@ -109,7 +109,7 @@ pub(super) fn counts(
 ) -> TokenStream {
     let ns = &paths.fiber;
     let spec = plan.spec;
-    let [tasks, quotas, total] = spec.state_generics.locals(["tasks", "quotas", "__total"]);
+    let [tasks, quotas, total] = spec.state_generics.idents(["tasks", "quotas", "__total"]);
     let caps = &plan.quotas;
     if caps.is_empty() {
         return TokenStream::new();

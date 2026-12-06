@@ -24,7 +24,8 @@ use sark_h2::{
     stream::Id,
 };
 use sark_http::field::metadata::block::{Plan, Response};
-use sark_http::field::{self, metadata::map::record::Entry};
+use sark_http::field::metadata::map::record::Entry;
+use sark_http::literal;
 
 use crate::common::{
     capacity,
@@ -40,8 +41,7 @@ use crate::common::{
 fn rejection_keeps_hpack() {
     let mut client = Connection::<Response>::try_new().expect("construct the HPACK client");
     let id = client
-        .streams()
-        .headers()
+        .egress()
         .request(POST, Boundary::More)
         .expect("capacity fixture");
     let mut server = Connection::<Plan>::with_config(Config {
@@ -51,33 +51,30 @@ fn rejection_keeps_hpack() {
     .expect("construct the constrained HPACK server");
     let _ = client
         .ingress()
-        .ingest(server.output().0)
+        .ingest(server.protocol().output().0)
         .expect("ingest the server SETTINGS frame");
     Session::new(&mut client).try_drain().expect("drain input");
-    server.transfer().drain(usize::MAX);
+    server.consume(usize::MAX);
     let _ = server
         .ingress()
-        .ingest(client.output().0)
+        .ingest(client.protocol().output().0)
         .expect("ingest the request HEADERS frame");
     Session::new(&mut server).try_drain().expect("drain input");
     let _ = client
         .ingress()
-        .ingest(server.output().0)
+        .ingest(server.protocol().output().0)
         .expect("ingest the server SETTINGS acknowledgement");
     Session::new(&mut client).try_drain().expect("drain input");
-    server.transfer().drain(usize::MAX);
+    server.consume(usize::MAX);
 
-    server.control().ping([1; 8]).expect("queue ping one");
-    server.control().ping([2; 8]).expect("queue ping two");
-    server.control().ping([3; 8]).expect("queue ping three");
+    server.ping([1; 8]).expect("queue ping one");
+    server.ping([2; 8]).expect("queue ping two");
+    server.ping([3; 8]).expect("queue ping three");
     let headers = [
-        field::literal!(entry(b":status", b"200")),
-        field::literal!(entry(b"x-backpressure", b"retained")),
+        literal!(entry(b":status", b"200")),
+        literal!(entry(b"x-backpressure", b"retained")),
     ];
-    let error = server
-        .streams()
-        .headers()
-        .respond(id, headers, Boundary::More);
+    let error = server.egress().respond(id, headers, Boundary::More);
     assert!(
         error.as_ref().is_err_and(|error| matches!(error,
             Error::OutputAppend(cause)
@@ -86,13 +83,12 @@ fn rejection_keeps_hpack() {
         "response output admission must fail"
     );
 
-    server.transfer().drain(usize::MAX);
+    server.consume(usize::MAX);
     server
-        .streams()
-        .headers()
+        .egress()
         .respond(id, headers, Boundary::More)
         .expect("encode the response after releasing output capacity");
-    let wire = server.output().0;
+    let wire = server.protocol().output().0;
     let frame = Header::parse(wire).expect("parse the accepted response HEADERS frame");
     assert!((frame.kind) == (Type::Headers));
     assert_ne!(wire[frame::HEADER_LEN] & 0xe0, 0x20);
@@ -115,7 +111,7 @@ fn rejection_keeps_hpack() {
 
 #[test]
 fn prepared_header_owner() {
-    for discard in [false, true] {
+    for (discard, reset) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut client, mut server, id) = capacity::Upload::new(Config {
             outbound_capacity: 64,
             ..Config::default()
@@ -124,32 +120,31 @@ fn prepared_header_owner() {
         .expect("capacity fixture");
         Session::new(&mut client).try_prime().expect("peer preface");
         let other = client
-            .streams()
-            .headers()
+            .egress()
             .request(POST, Boundary::More)
             .expect("second request");
         let _ = server
             .ingress()
-            .ingest(client.output().0)
+            .ingest(client.protocol().output().0)
             .expect("second request headers");
         Session::new(&mut server).try_drain().expect("drain input");
-        let streams = server.status().streams();
+        let streams = server.state().streams();
         let key = streams.get(id).map(|(key, _)| key).expect("first stream");
         let next = streams
             .get(other)
             .map(|(key, _)| key)
             .expect("second stream");
         for opaque in 0..3 {
-            server.control().ping([opaque; 8]).expect("fill output");
+            server.ping([opaque; 8]).expect("fill output");
         }
         let headers = [
-            field::literal!(entry(b":status", b"200")),
-            field::literal!(entry(b"x-backpressure", b"retained")),
+            literal!(entry(b":status", b"200")),
+            literal!(entry(b"x-backpressure", b"retained")),
         ];
         let calls = Cell::new(0);
         let emits = Cell::new(0);
         let (writer, result) = Writer::headers(
-            &mut server,
+            server.egress(),
             key,
             Counted {
                 calls: &calls,
@@ -163,7 +158,7 @@ fn prepared_header_owner() {
         assert!(matches!(result, Ok(ControlFlow::Break(DataBlock::Egress))));
         assert!(matches!(
             Writer::headers(
-                &mut server,
+                server.egress(),
                 next,
                 Counted {
                     calls: &emits,
@@ -174,12 +169,12 @@ fn prepared_header_owner() {
             ),
             Err(Error::HeaderBusy)
         ));
-        let mut writer = Writer::new(&mut server, next).expect("second stream");
+        let mut writer = Writer::new(server.egress(), next).expect("second stream");
         let _ = writer.clear();
         writer.finish().expect("finish the admitted stream");
         for _ in 0..2 {
             assert!(matches!(
-                server.streams().headers().try_commit(key),
+                server.egress().try_commit(key),
                 Ok(ControlFlow::Break(_))
             ));
         }
@@ -191,17 +186,23 @@ fn prepared_header_owner() {
             server.ingress().ingest(&settings),
             Err(Error::HeaderBusy)
         ));
-        assert_eq!(server.status().peer().header_table_size, 4096);
-        if discard {
-            let mut writer = Writer::new(&mut server, key).expect("first stream");
+        assert_eq!(server.state().peer().header_table_size, 4096);
+        if reset {
+            let target = if discard { key } else { next };
+            server
+                .egress()
+                .try_cancel(target, ErrorCode::Cancel)
+                .expect("cancel the active stream");
+        } else if discard {
+            let mut writer = Writer::new(server.egress(), key).expect("first stream");
             let _ = writer.clear();
             writer.finish().expect("finish the admitted stream");
         }
-        server.transfer().drain(usize::MAX);
+        server.consume(usize::MAX);
         let expected = if discard {
             let _ = server.ingress().resume().expect("settings after discard");
             let (writer, result) = Writer::headers(
-                &mut server,
+                server.egress(),
                 next,
                 Counted {
                     calls: &emits,
@@ -216,15 +217,15 @@ fn prepared_header_owner() {
             other
         } else {
             assert!(matches!(
-                server.streams().headers().try_commit(key),
+                server.egress().try_commit(key),
                 Ok(ControlFlow::Continue(()))
             ));
             let _ = server.ingress().resume().expect("settings after commit");
             id
         };
-        assert_eq!(server.encoder().max_size(), 2048);
+        assert_eq!(server.protocol().encoder().max_size(), 2048);
         assert_eq!((calls.get(), emits.get()), (1, usize::from(discard)));
-        let (first, second) = server.output();
+        let (first, second) = server.protocol().output();
         for wire in [first, second] {
             let _ = client
                 .ingress()
@@ -279,24 +280,22 @@ fn section_hint() {
         Session::new(&mut client)
             .try_prime()
             .expect("peer settings");
-        let key = server.status().streams().get(id).expect("live stream").0;
+        let key = server.state().streams().get(id).expect("live stream").0;
         let calls = Cell::new(0);
         let fields = Counted {
             calls: &calls,
             source: [
-                field::literal!(entry(b":status", b"200")),
+                literal!(entry(b":status", b"200")),
                 entry(b"x-value", value).expect("header value"),
             ],
         };
-        let (writer, result) = Writer::headers(&mut server, key, fields, Boundary::End, &mut false)
-            .expect("admitted stream");
+        let (writer, result) =
+            Writer::headers(server.egress(), key, fields, Boundary::End, &mut false)
+                .expect("admitted stream");
         assert!(matches!(result, Ok(ControlFlow::Continue(()))));
         writer.finish().expect("finish stream");
         let mut buf = [0; 512];
-        let wire = server
-            .transfer()
-            .take_write(&mut buf)
-            .expect("published response");
+        let wire = server.take_write(&mut buf).expect("published response");
         let bytes = match &wire {
             Output::Buffered(len) => {
                 assert!(!retained);
@@ -327,13 +326,13 @@ fn oversize_keeps_encoder() {
     use sark_h2::conn::config::capacity::Encoder;
 
     let headers = [
-        field::literal!(entry(b":status", b"200")),
-        field::literal!(entry(b"x-backpressure", b"retained")),
+        literal!(entry(b":status", b"200")),
+        literal!(entry(b"x-backpressure", b"retained")),
     ];
     let large = [
         headers[0],
         headers[1],
-        field::literal!(entry(b"x-large", &[0xff; 256])),
+        literal!(entry(b"x-large", &[0xff; 256])),
     ];
     for limit in [400, 16_384] {
         let (mut client, mut server, id) = capacity::Upload::new(Config {
@@ -348,14 +347,14 @@ fn oversize_keeps_encoder() {
         .expect("capacity fixture");
         Session::new(&mut client).try_prime().expect("peer preface");
         let key = server
-            .status()
+            .state()
             .streams()
             .get(id)
             .map(|(key, _)| key)
             .expect("request stream");
         let calls = Cell::new(0);
         let (writer, result) = Writer::headers(
-            &mut server,
+            server.egress(),
             key,
             Counted {
                 calls: &calls,
@@ -366,22 +365,25 @@ fn oversize_keeps_encoder() {
         )
         .expect("request stream");
         writer.finish().expect("finish the admitted stream");
-        let error = result.expect_err("an oversized block cannot become temporary pressure");
-        assert!(!error.is_pressure());
-        let Error::HeaderWire(cause) = error else {
-            panic!("expected exact wire capacity error: {error:?}");
+        let Err(error) = result else {
+            panic!("an oversized block cannot become temporary pressure")
         };
-        let (required, room) = cause.into_parts();
+        assert!(!error.is_pressure());
+        let (required, room) = match error {
+            Error::HeaderWire(cause) => Some(cause.into_parts()),
+            _ => None,
+        }
+        .expect("exact wire capacity error");
         assert!((256..400).contains(&required.get()));
         assert_eq!(room, 64);
         assert_eq!(calls.get(), 1);
-        assert!(server.queued() == 0);
+        assert!(server.protocol().queued() == 0);
         let (writer, result) =
-            Writer::headers(&mut server, key, headers, Boundary::End, &mut false)
+            Writer::headers(server.egress(), key, headers, Boundary::End, &mut false)
                 .expect("request stream");
         writer.finish().expect("finish the admitted stream");
         assert!(matches!(result, Ok(ControlFlow::Continue(()))));
-        let (first, second) = server.output();
+        let (first, second) = server.protocol().output();
         for wire in [first, second] {
             let _ = client
                 .ingress()
@@ -424,11 +426,10 @@ fn reset_commits_hpack_once() {
         .expect("client preface and settings");
     for opaque in 0..3 {
         server
-            .control()
             .ping([opaque; 8])
             .expect("reserve output with a ping");
     }
-    assert_eq!(server.queued(), 51);
+    assert_eq!(server.protocol().queued(), 51);
 
     let mut encoder = Encoder::try_new(4096).expect("HPACK encoder capacity");
     let valid = [
@@ -454,19 +455,19 @@ fn reset_commits_hpack_once() {
             limit: 60,
         })
     );
-    assert_eq!(server.queued(), 64);
+    assert_eq!(server.protocol().queued(), 64);
     assert_eq!(
-        capacity::Wire::new(server.output().0)
+        capacity::Wire::new(server.protocol().output().0)
             .try_count(Type::RstStream)
             .expect("capacity fixture"),
         1
     );
-    server.transfer().drain(usize::MAX);
+    server.consume(usize::MAX);
     let _ = server
         .ingress()
         .resume()
         .expect("resume after emitting the stream reset");
-    assert_eq!(server.queued(), 0);
+    assert_eq!(server.protocol().queued(), 0);
 
     let next = capacity::Fields::new(Id::new(5).expect("construct stream five"), &valid)
         .try_encode(&mut encoder)
@@ -540,11 +541,13 @@ fn refusal_advances_hpack() {
         .ingest(&input)
         .expect("decode and refuse the excess stream");
     assert_eq!(
-        Wire::new(server.output().0).try_reset().expect("reset"),
+        Wire::new(server.protocol().output().0)
+            .try_reset()
+            .expect("reset"),
         Some((id, ErrorCode::RefusedStream))
     );
     assert_eq!(
-        capacity::Wire::new(server.output().0)
+        capacity::Wire::new(server.protocol().output().0)
             .try_count(Type::RstStream)
             .expect("capacity fixture"),
         1
@@ -554,27 +557,28 @@ fn refusal_advances_hpack() {
         Some(Event::Ping { ack: Ack::Required, opaque }) if opaque == *b"refused!"
     ));
     assert!(server.next_event().is_none());
-    server.transfer().drain(usize::MAX);
+    server.consume(usize::MAX);
     Session::new(&mut server)
         .try_feed(Frame::new(id.into_u32(), b"in flight").try_data(Boundary::More))
         .expect("discard late refused DATA");
     assert!(server.next_event().is_none());
     assert_eq!(
-        Wire::new(server.output().0).try_reset().expect("reset"),
+        Wire::new(server.protocol().output().0)
+            .try_reset()
+            .expect("reset"),
         Some((id, ErrorCode::StreamClosed))
     );
-    server.transfer().drain(usize::MAX);
+    server.consume(usize::MAX);
 
     server
-        .streams()
-        .headers()
+        .egress()
         .respond(
             Id::FIRST_CLIENT,
-            [field::literal!(entry(b":status", b"204"))],
+            [literal!(entry(b":status", b"204"))],
             Boundary::End,
         )
         .expect("finish the admitted stream");
-    server.transfer().drain(usize::MAX);
+    server.consume(usize::MAX);
 
     Session::new(&mut server)
         .try_feed(
@@ -641,13 +645,13 @@ fn fragments_precede_reset() {
         .ingress()
         .ingest(&first)
         .expect("ingest the first refused header fragment");
-    assert_eq!(server.queued(), 0);
+    assert_eq!(server.protocol().queued(), 0);
     let _ = server
         .ingress()
         .ingest(&last)
         .expect("finish the refused header block");
     assert_eq!(
-        capacity::Wire::new(server.output().0)
+        capacity::Wire::new(server.protocol().output().0)
             .try_count(Type::RstStream)
             .expect("capacity fixture"),
         1

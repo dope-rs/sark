@@ -18,10 +18,7 @@ fn rejects_second_owner() -> Result<(), body::ReadError> {
         client
             .try_send_all(stream, b"a", false)
             .expect("H2 request DATA");
-        client
-            .control()
-            .ping(PROBE)
-            .expect("queue first-owner probe");
+        client.ping(PROBE).expect("queue first-owner probe");
         client.try_flush(socket).expect("H2 peer flush");
         client.try_ping(socket).expect("H2 peer progress");
 
@@ -48,24 +45,21 @@ fn reset_returns_credit() -> Result<(), body::ReadError> {
         client
             .try_send_all(old, b"a", false)
             .expect("H2 request DATA");
-        client
-            .control()
-            .ping(PROBE)
-            .expect("queue retained-owner probe");
+        client.ping(PROBE).expect("queue retained-owner probe");
         client.try_flush(socket).expect("H2 peer flush");
         client.try_ping(socket).expect("H2 peer progress");
 
         let key = client
-            .status()
+            .state()
             .streams()
             .get(old)
             .map(|(key, _)| key)
             .expect("active request stream");
         client
-            .streams()
+            .egress()
             .try_cancel(key, ErrorCode::Cancel)
             .expect("reset retained request");
-        client.control().ping(PROBE).expect("queue reset probe");
+        client.ping(PROBE).expect("queue reset probe");
         client.try_flush(socket).expect("H2 peer flush");
         client.try_ping(socket).expect("H2 peer progress");
 
@@ -95,7 +89,7 @@ fn rejects_atomically() -> Result<(), body::ReadError> {
         client
             .try_send_all(owner, b"a", false)
             .expect("H2 request DATA");
-        client.control().ping(PROBE).expect("queue owner probe");
+        client.ping(PROBE).expect("queue owner probe");
         client.try_flush(socket).expect("H2 peer flush");
         client.try_ping(socket).expect("H2 peer progress");
 
@@ -113,7 +107,7 @@ fn rejects_atomically() -> Result<(), body::ReadError> {
 
         assert_eq!(
             client
-                .streams()
+                .egress()
                 .try_send(owner, b"", Boundary::End)
                 .expect("owner stream remains writable after peer rejection"),
             ControlFlow::Continue(0),
@@ -137,7 +131,7 @@ fn empty_fin_uses_no_credit() -> Result<(), body::ReadError> {
             .expect("start empty request");
         assert_eq!(
             client
-                .streams()
+                .egress()
                 .try_send(stream, b"", Boundary::End)
                 .expect("empty FIN fits zero chunk credit"),
             ControlFlow::Continue(0),

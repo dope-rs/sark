@@ -1,12 +1,15 @@
+use core::ops::ControlFlow;
+
 use crate::{
     field::metadata::{section::rules, strings::Completion},
     payload::compress::dynamic::insert::stages,
 };
 
+use crate::field::metadata::hpack::decode::decoder::literal::{Literal, Named};
 use crate::field::metadata::hpack::decode::{
     self, Admission,
     decoder::{Core, complete, literal, payload, repr},
-    limit::{self, Integer, LengthState, Literal, Named, Number, StringState},
+    limit::{self, Integer, LengthState, Number, StringState},
     mode, strings,
 };
 
@@ -79,14 +82,12 @@ impl<M: mode::Kind> State<M> {
             Self::ReadyValuePrefix(table, context)
             | Self::ReadyValueLength(table, context, _)
             | Self::ReadyValueString(table, context, _) => {
-                drop(table);
-                M::rollback(context.mode, sink);
+                M::discard(table, context.mode, sink);
             }
             Self::StagedValuePrefix(table, context)
             | Self::StagedValueLength(table, context, _)
             | Self::StagedValueString(table, context, _) => {
-                drop(table);
-                M::rollback(context.mode, sink);
+                M::discard(table, context.mode, sink);
             }
             Self::Representation(_)
             | Self::Integer(..)
@@ -133,84 +134,94 @@ impl<M: mode::Kind> State<M> {
                 },
                 State::ReadyNamePrefix(decoder, context) => {
                     input = rest;
-                    repr::name_prefix(core, decoder, context, first, sink)?
+                    match LengthState::prefix(first) {
+                        ControlFlow::Break(parsed) => {
+                            repr::name_length(core, decoder, context, parsed, sink)?
+                        }
+                        ControlFlow::Continue(length) => {
+                            State::ReadyNameLength(decoder, context, length)
+                        }
+                    }
+                }
+                State::ReadyNameLength(decoder, context, mut length) => {
+                    if matches!(length.number.feed(&mut input)?, limit::Progress::Pending) {
+                        return Ok(State::ReadyNameLength(decoder, context, length));
+                    }
+                    repr::name_length(core, decoder, context, length.finish()?, sink)?
                 }
                 State::StagedNamePrefix(decoder, context) => {
                     input = rest;
-                    repr::staged_name_prefix(core, decoder, context, first, sink)?
+                    match LengthState::prefix(first) {
+                        ControlFlow::Break(parsed) => {
+                            repr::staged_name_length(core, decoder, context, parsed, sink)?
+                        }
+                        ControlFlow::Continue(length) => {
+                            State::StagedNameLength(decoder, context, length)
+                        }
+                    }
+                }
+                State::StagedNameLength(decoder, context, mut length) => {
+                    if matches!(length.number.feed(&mut input)?, limit::Progress::Pending) {
+                        return Ok(State::StagedNameLength(decoder, context, length));
+                    }
+                    repr::staged_name_length(core, decoder, context, length.finish()?, sink)?
                 }
                 State::ReadyValuePrefix(decoder, context) => {
                     input = rest;
-                    repr::value_prefix::<M, A>(core, decoder, budget, context, first, sink)?
+                    match LengthState::prefix(first) {
+                        ControlFlow::Break(parsed) => repr::value_length::<M, A>(
+                            core, decoder, budget, context, parsed, sink,
+                        )?,
+                        ControlFlow::Continue(length) => {
+                            State::ReadyValueLength(decoder, context, length)
+                        }
+                    }
+                }
+                State::ReadyValueLength(decoder, context, mut length) => {
+                    let parsed = match length.number.feed(&mut input) {
+                        Ok(limit::Progress::Pending) => {
+                            return Ok(State::ReadyValueLength(decoder, context, length));
+                        }
+                        Ok(limit::Progress::Complete) => length.finish(),
+                        Err(error) => Err(error),
+                    };
+                    match parsed {
+                        Ok(parsed) => repr::value_length::<M, A>(
+                            core, decoder, budget, context, parsed, sink,
+                        )?,
+                        Err(error) => {
+                            return Err(M::failed(decoder, context.mode, sink, error.into()));
+                        }
+                    }
                 }
                 State::StagedValuePrefix(decoder, context) => {
                     input = rest;
-                    repr::staged_value_prefix::<M, A>(core, decoder, budget, context, first, sink)?
+                    match LengthState::prefix(first) {
+                        ControlFlow::Break(parsed) => repr::staged_value_length::<M, A>(
+                            core, decoder, budget, context, parsed, sink,
+                        )?,
+                        ControlFlow::Continue(length) => {
+                            State::StagedValueLength(decoder, context, length)
+                        }
+                    }
                 }
-                State::ReadyNameLength(decoder, context, mut length) => match length
-                    .number
-                    .feed(&mut input)?
-                {
-                    limit::Progress::Complete => repr::name_length(
-                        core,
-                        decoder,
-                        context,
-                        length.number.value(),
-                        length.encoding,
-                        sink,
-                    )?,
-                    limit::Progress::Pending => State::ReadyNameLength(decoder, context, length),
-                },
-                State::StagedNameLength(decoder, context, mut length) => match length
-                    .number
-                    .feed(&mut input)?
-                {
-                    limit::Progress::Complete => repr::staged_name_length(
-                        core,
-                        decoder,
-                        context,
-                        length.number.value(),
-                        length.encoding,
-                        sink,
-                    )?,
-                    limit::Progress::Pending => State::StagedNameLength(decoder, context, length),
-                },
-                State::ReadyValueLength(decoder, context, mut length) => match length
-                    .number
-                    .feed(&mut input)
-                {
-                    Ok(limit::Progress::Complete) => repr::value_length::<M, A>(
-                        core,
-                        decoder,
-                        budget,
-                        context,
-                        length.number.value(),
-                        length.encoding,
-                        sink,
-                    )?,
-                    Ok(limit::Progress::Pending) => {
-                        State::ReadyValueLength(decoder, context, length)
+                State::StagedValueLength(decoder, context, mut length) => {
+                    let parsed = match length.number.feed(&mut input) {
+                        Ok(limit::Progress::Pending) => {
+                            return Ok(State::StagedValueLength(decoder, context, length));
+                        }
+                        Ok(limit::Progress::Complete) => length.finish(),
+                        Err(error) => Err(error),
+                    };
+                    match parsed {
+                        Ok(parsed) => repr::staged_value_length::<M, A>(
+                            core, decoder, budget, context, parsed, sink,
+                        )?,
+                        Err(error) => {
+                            return Err(M::failed(decoder, context.mode, sink, error.into()));
+                        }
                     }
-                    Err(error) => return Err(M::failed(decoder, context.mode, sink, error.into())),
-                },
-                State::StagedValueLength(decoder, context, mut length) => match length
-                    .number
-                    .feed(&mut input)
-                {
-                    Ok(limit::Progress::Complete) => repr::staged_value_length::<M, A>(
-                        core,
-                        decoder,
-                        budget,
-                        context,
-                        length.number.value(),
-                        length.encoding,
-                        sink,
-                    )?,
-                    Ok(limit::Progress::Pending) => {
-                        State::StagedValueLength(decoder, context, length)
-                    }
-                    Err(error) => return Err(M::failed(decoder, context.mode, sink, error.into())),
-                },
+                }
                 State::ReadyNameString(decoder, context, mut string) => {
                     let amount = input.len().min(string.string.remaining());
                     let bytes = &input[..amount];
@@ -294,7 +305,7 @@ impl<M: mode::Kind> State<M> {
                                     }
                                 }
                                 mode::Route::Count
-                                | mode::Route::Validate
+                                | mode::Route::Validate(_)
                                 | mode::Route::Direct(_)
                                 | mode::Route::Scratch(_) => strings::Retention::Counted,
                             };
@@ -333,7 +344,7 @@ impl<M: mode::Kind> State<M> {
     fn ready_name(
         core: &mut Core,
         decoder: stages::Ready,
-        context: limit::Literal,
+        context: Literal,
         string: limit::StringState,
         sink: &mut M,
     ) -> Result<State<M>, M::Error> {
@@ -342,15 +353,14 @@ impl<M: mode::Kind> State<M> {
             Completion::Complete => {}
         }
         let len = string.string.finish().map_err(decode::Error::from)?;
-        let (decoder, context) =
-            literal::name(core, decoder, context, len, string.retention, sink)?;
+        let context = context.saved(core, len, string.retention, sink)?;
         Ok(State::ReadyValuePrefix(decoder, context))
     }
 
     fn ready_value<A: rules::Push>(
         core: &mut Core,
         decoder: stages::Ready,
-        mut context: limit::Named<M>,
+        mut context: Named<M>,
         string: limit::StringState,
         budget: &mut limit::Budget,
         sink: &mut M,
@@ -363,8 +373,8 @@ impl<M: mode::Kind> State<M> {
             Ok(len) => len,
             Err(error) => return Err(M::failed(decoder, context.mode, sink, error.into())),
         };
-        if matches!(context.route(), mode::Route::Validate) {
-            M::validate(sink, string.validation.finish());
+        if let mode::Route::Validate(check) = context.route() {
+            M::validate(sink, check, string.validation.finish());
         }
         let decoder =
             literal::value::<M, A>(core, decoder, budget, context, len, string.retention, sink)?;
@@ -373,7 +383,7 @@ impl<M: mode::Kind> State<M> {
 
     fn staged_name(
         decoder: stages::Name,
-        context: limit::Literal,
+        context: Literal,
         string: limit::StringState,
         sink: &mut M,
     ) -> Result<State<M>, M::Error> {
@@ -388,7 +398,7 @@ impl<M: mode::Kind> State<M> {
 
     fn staged_value<A: rules::Push>(
         decoder: stages::Value,
-        context: limit::Named<M>,
+        context: Named<M>,
         string: limit::StringState,
         budget: &mut limit::Budget,
         sink: &mut M,

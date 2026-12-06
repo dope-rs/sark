@@ -10,44 +10,43 @@ use sark_h3::{
     frame::{self, Payload, TYPE_HEADERS},
     qpack::encoder::{self, Encoder},
 };
-use sark_http::field::metadata::block;
+use sark_http::field::metadata::{
+    block,
+    section::{rules::RejectPush, storage::Block},
+};
 use sark_http::{
-    field::{self, Entry, Pseudo, Value, metadata::section::storage::Block},
+    field::{self, Entry, Pseudo, Value},
+    literal,
     payload::{fixed, response::status::Code},
 };
 
 pub trait Routing<'d>: Decode<'d> + Sized {
     fn try_conn(
         &self,
-    ) -> Result<
-        Connection<
-            'd,
-            Self::Plan,
-            sark_http::field::metadata::section::rules::RejectPush,
-            block::Plan,
-        >,
-        options::Error,
-    > {
+    ) -> Result<Connection<'d, Self::Plan, RejectPush, block::Plan>, options::Error> {
         plan::Config::new(Default::default())?.build::<_, _, block::Plan>()
     }
 
     fn try_retained(&self) -> Result<Option<usize>, Build> {
         let mut qpack = Encoder::new();
-        let wire = qpack.try_frame(Id::ZERO, [
-            const { Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET"))) },
-            const { Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https"))) },
-            const { Entry::pseudo(Pseudo::Authority, field::literal!(Value::try_bytes(b"x"))) },
-            const { Entry::pseudo(Pseudo::Path, field::literal!(Value::try_bytes(b"/json"))) },
-            const {
-                Entry::new(
-                    field::literal!(field::Lower::try_bytes(b"x-name")),
-                    field::literal!(Value::try_bytes(b"alice")),
-                )
-            },
-        ])?;
+        let wire = qpack.try_frame(
+            Id::ZERO,
+            [
+                const { Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET"))) },
+                const { Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))) },
+                const { Entry::pseudo(Pseudo::Authority, literal!(Value::try_bytes(b"x"))) },
+                const { Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/json"))) },
+                const {
+                    Entry::new(
+                        literal!(field::Lower::try_bytes(b"x-name")),
+                        literal!(Value::try_bytes(b"alice")),
+                    )
+                },
+            ],
+        )?;
         let mut server = self.try_conn().map_err(Build::Config)?;
         Receive::new(&mut server)
-            .owned(Id::ZERO, wire, Boundary::End)
+            .append(Id::ZERO, wire, Boundary::End)
             .map_err(Build::Connection)?;
         loop {
             match server.events().poll_token().map_err(Build::Connection)? {
@@ -96,7 +95,7 @@ pub struct PlainReq {
 }
 
 #[sark::handler]
-pub fn json_h(req: JsonReq) -> Reply<'d> {
+pub(crate) fn json_h(req: JsonReq) -> Reply<'d> {
     Reply {
         status: Code::OK,
         body: if req.name == b"alice" && req.authority == b"x" && req.length == Some(0) {
@@ -108,7 +107,7 @@ pub fn json_h(req: JsonReq) -> Reply<'d> {
 }
 
 #[sark::handler]
-pub fn json_no_authority_h(req: PlainReq) -> Reply<'d> {
+pub(crate) fn json_no_authority_h(req: PlainReq) -> Reply<'d> {
     Reply {
         status: Code::OK,
         body: if req.name == b"alice" {
@@ -120,13 +119,13 @@ pub fn json_no_authority_h(req: PlainReq) -> Reply<'d> {
 }
 
 sark::define_router! {
-    pub H3PlainRouter => {
+    pub(crate) H3PlainRouter => {
         GET "/json" => request(header) json_no_authority_h,
     }
 }
 
 sark::define_router! {
-    pub H3Router => {
+    pub(crate) H3Router => {
         GET "/json" => request(header) json_h,
     }
 }

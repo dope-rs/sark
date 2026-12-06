@@ -23,7 +23,7 @@ impl<'a, 'field> Input<'a, 'field> {
         let size = match Self::try_size(table, name.len(), value.len()) {
             Ok(size) => size,
             Err(error) => {
-                table.storage.parts_mut().clear();
+                table.storage.clear();
                 return Err(error);
             }
         };

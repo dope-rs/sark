@@ -1,9 +1,11 @@
 mod known;
-
-use std::{num::NonZero, str};
+mod sealed;
 
 pub use known::Known;
-use o3::alloc::{self, BoxSliceExt as _};
+use o3::{
+    alloc::{self, BoxSliceExt as _},
+    buffer::storage::inline,
+};
 
 use crate::field;
 
@@ -16,7 +18,7 @@ enum Kind {
     Known(Known),
     Trace,
     Query,
-    Inline { bytes: [u8; 15], len: NonZero<u8> },
+    Inline(inline::Bytes<15>),
     Owned(Box<[u8]>),
 }
 
@@ -43,49 +45,24 @@ impl Method {
             return Ok(Self::QUERY);
         }
         field::Error::name(bytes).map_err(Error::Syntax)?;
-        if bytes.len() <= 15 {
-            let mut inline = [0; 15];
-            inline[..bytes.len()].copy_from_slice(bytes);
-            Ok(Self(Kind::Inline {
-                bytes: inline,
-                len: NonZero::<u8>::MIN.saturating_add(bytes.len() as u8 - 1),
-            }))
-        } else {
-            Ok(Self(Kind::Owned(
-                Box::try_copy(bytes).map_err(Error::Allocation)?,
-            )))
-        }
+        Ok(Self(match inline::Bytes::from_slice(bytes) {
+            Ok(short) => Kind::Inline(short),
+            Err(_) => Kind::Owned(Box::try_copy(bytes).map_err(Error::Allocation)?),
+        }))
     }
 
     pub fn as_str(&self) -> &str {
-        // SAFETY: canonical variants are static ASCII and extension admission
-        // retains the exact immutable bytes covered by its token contract.
-        unsafe { str::from_utf8_unchecked(self.as_bytes()) }
+        sealed::text(&self.0)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        match &self.0 {
-            Kind::Known(known) => known.as_str().as_bytes(),
-            Kind::Trace => b"TRACE",
-            Kind::Query => b"QUERY",
-            Kind::Inline { bytes, len } => {
-                // SAFETY: the sole inline constructor admits 1..=15 immutable bytes.
-                unsafe { bytes.get_unchecked(..usize::from(len.get())) }
-            }
-            Kind::Owned(bytes) => bytes,
-        }
+        self.as_str().as_bytes()
     }
 }
 
 impl Default for Method {
     fn default() -> Self {
         Self::GET
-    }
-}
-
-impl AsRef<str> for Method {
-    fn as_ref(&self) -> &str {
-        self.as_str()
     }
 }
 

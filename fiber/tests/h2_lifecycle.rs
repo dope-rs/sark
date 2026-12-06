@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, fmt, io::Write as _, time::Duration};
+use std::{cell::Cell, time::Duration};
 
 use common::h2::{
     events::{Credit, CreditLog, Log},
@@ -18,10 +18,11 @@ use sark_core::{
     manifold::stream::Boundary,
 };
 use sark_h2::{
-    conn::config,
-    frame::{controls::RstStream, numbers::ErrorCode, payload::Payload},
+    conn::{config, event::Event},
+    frame::numbers::{ErrorCode, Increment},
 };
-use sark_http::field::{self, Entry, Pseudo, Value};
+use sark_http::field::{Entry, Pseudo, Value};
+use sark_http::literal;
 
 #[test]
 fn records_exchange_life() {
@@ -33,8 +34,10 @@ fn records_exchange_life() {
         .check(
             |context, listener| {
                 let log = Cell::new(Vec::new());
+                let mut causes = Vec::new();
                 Server::new(config, 8, State::default())
-                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
+                    .try_run(context, listener, Observed::new(Log(&log, &mut causes)))
+                    .map_err(|error| (error, causes))
                     .map(|()| facts = log.into_inner())
             },
             |address| {
@@ -146,16 +149,18 @@ fn close_pending_in_order() {
         .check(
             |context, listener| {
                 let log = Cell::new(Vec::new());
+                let mut causes = Vec::new();
                 let observed = Cell::new(Credit::default());
                 Server::new(CONFIG, 8, State::default())
                     .try_run(
                         context,
                         listener,
                         Observed::new(CreditLog {
-                            log: Log(&log, diagnose),
+                            log: Log(&log, &mut causes),
                             state: &observed,
                         }),
                     )
+                    .map_err(|error| (error, causes))
                     .map(|()| (facts, credit) = (log.into_inner(), observed.into_inner()))
             },
             |address| {
@@ -172,12 +177,10 @@ fn close_pending_in_order() {
                 let mut fields = Request::new(b"/pipeline")
                     .try_headers()
                     .expect("GET headers");
-                fields[0] =
-                    Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET")));
+                fields[0] = Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET")));
                 let direct = peer
                     .client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request(fields, Boundary::End)
                     .expect("synchronous request");
                 let fence = Request::new(b"/quick")
@@ -250,6 +253,7 @@ fn reset_pending_owner() {
         .check(
             |context, listener| {
                 let log = Cell::new(Vec::new());
+                let mut causes = Vec::new();
                 let observed = Cell::new(Credit::default());
                 let mut state = State::try_body().expect("owned guard body");
                 state.guard = Some(GuardProbe::default());
@@ -263,10 +267,11 @@ fn reset_pending_owner() {
                         context,
                         listener,
                         Observed::new(CreditLog {
-                            log: Log(&log, diagnose),
+                            log: Log(&log, &mut causes),
                             state: &observed,
                         }),
                     )
+                    .map_err(|error| (error, causes))
                     .map(|()| {
                         assert!(server.state.body.take().is_none(), "guard consumed owner");
                         (facts, credit) = (log.into_inner(), observed.into_inner())
@@ -275,41 +280,45 @@ fn reset_pending_owner() {
             |address| {
                 let (mut socket, mut client) =
                     Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer connection");
-                let stream = client
-                    .streams()
-                    .headers()
-                    .request(
+                let mut peer = Peer::new(&mut socket, &mut client);
+                peer.try_flush().expect("send connection preface");
+                peer.try_pause().expect("withhold guard DATA credit");
+                let key = peer
+                    .client
+                    .egress()
+                    .request_key(
                         Request::new(b"/guarded/body")
                             .try_headers()
                             .expect("guard request fields"),
                         Boundary::End,
                     )
                     .expect("guard stream");
-                let mut wire = client.output().0.to_vec();
-                client.transfer().drain(wire.len());
-                Payload::RstStream(
-                    RstStream::new(stream, ErrorCode::Cancel).expect("nonzero stream"),
-                )
-                .encode(&mut wire)
-                .expect("reset frame");
-                let fence = client
-                    .streams()
-                    .headers()
-                    .request(
-                        Request::new(b"/quick")
-                            .try_headers()
-                            .expect("fence request fields"),
-                        Boundary::End,
-                    )
+                let mut input = [0; 4096];
+                loop {
+                    if let Event::Head {
+                        stream_id: id,
+                        head,
+                        boundary,
+                    } = peer.try_next(&mut input).expect("guard response")
+                        && id == key
+                    {
+                        assert!(matches!(boundary, Boundary::More));
+                        assert!(
+                            head.fields()
+                                .iter()
+                                .any(|field| field.name == b":status" && field.value == b"401")
+                        );
+                        break;
+                    }
+                }
+                peer.client.cancel(key, ErrorCode::Cancel);
+                let fence = Request::new(b"/quick")
+                    .try_start(peer.client, Boundary::End)
                     .expect("fence stream");
-                let output = client.output().0;
-                wire.extend_from_slice(output);
-                let len = output.len();
-                client.transfer().drain(len);
-                socket.write_all(&wire).expect("headers and reset batch");
-                let (_, reply) = Peer::new(&mut socket, &mut client)
-                    .try_response(fence)
-                    .expect("fence response");
+                peer.try_flush().expect("send reset and fence");
+                peer.try_credit(fence, Increment::new(5).expect("five bytes"))
+                    .expect("grant fence DATA credit");
+                let (_, reply) = peer.try_response(fence).expect("fence response");
                 assert_eq!(reply, b"quick");
             },
             |result| result.expect("H2 server"),
@@ -363,8 +372,7 @@ fn rejects_oversized_body() {
                 let mut peer = Peer::new(&mut socket, &mut client);
                 let stream = peer
                     .client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request(
                         Request::new(b"/guarded/body")
                             .try_length(b"2")
@@ -405,8 +413,7 @@ fn rejects_finished_body() {
                 let mut peer = Peer::new(&mut socket, &mut client);
                 let stream = peer
                     .client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request(
                         Request::new(b"/guarded/body")
                             .try_length(b"1")
@@ -424,8 +431,4 @@ fn rejects_finished_body() {
             |result| result.expect("H2 server"),
         )
         .expect("finished guarded H2 runtime");
-}
-
-fn diagnose(cause: &dyn fmt::Debug) {
-    eprintln!("lifecycle diagnostic: {cause:?}");
 }

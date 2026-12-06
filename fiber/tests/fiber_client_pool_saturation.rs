@@ -25,6 +25,7 @@ use dope_test::{
         peer::{AcceptScript, Error},
     },
 };
+use sark_client::Client as _;
 use sark_client::{Ready, config::Config};
 
 pub mod common;
@@ -93,7 +94,7 @@ fn saturates_each_lane() {
                     .try_line()?;
                 conn.write_all(SATURATION_LAST_RESPONSE)?;
                 for conn in &mut conns {
-                    peer::closed(conn)?;
+                    conn.closed()?;
                 }
                 Ok(())
             },
@@ -173,7 +174,8 @@ fn saturates_each_lane() {
                         );
                     },
                     &mut Shutdown,
-                );
+                )
+                .expect("HTTP client execution");
 
                 server
                     .finish()

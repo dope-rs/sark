@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 
-use sark_core::manifold::stream::Boundary;
+use sark_core::manifold::{client::io::Output, stream::Boundary};
 use sark_h2::{
     conn::{config::Config, machine::Connection},
     frame::{
@@ -14,8 +14,8 @@ use sark_http::field::metadata::block::Response;
 #[test]
 fn emits_one_frame() {
     let mut conn = Connection::<Response>::try_new().expect("client allocation");
-    conn.transfer().drain(usize::MAX);
-    let stream = conn.streams().headers().request([], Boundary::More);
+    conn.consume(usize::MAX);
+    let stream = conn.egress().request([], Boundary::More);
     let stream = stream.expect("request head");
     let empty = Header {
         length: Length::ZERO,
@@ -23,15 +23,15 @@ fn emits_one_frame() {
         flags: Flags(Flags::END_HEADERS),
         stream_id: stream,
     };
-    assert_eq!(conn.output().0, empty.wire_bytes());
-    conn.transfer().drain(usize::MAX);
+    assert_eq!(conn.protocol().output().0, empty.wire_bytes());
+    conn.consume(usize::MAX);
 
     let written = conn
-        .streams()
+        .egress()
         .try_parts(stream, b"header", b"payload", Boundary::End);
     assert!(matches!(written, Ok(ControlFlow::Continue(13))));
 
-    let out = conn.output().0;
+    let out = conn.protocol().output().0;
     let header = Header::parse(out).expect("encoded frame header");
     assert!((header.kind) == (Type::Data));
     assert_eq!(header.length.into_u32(), 13);
@@ -39,8 +39,8 @@ fn emits_one_frame() {
     assert_eq!(&out[HEADER_LEN..], b"headerpayload");
 
     let tail = out[5..].to_vec();
-    conn.transfer().drain(5);
-    assert_eq!(conn.output().0, tail);
+    conn.consume(5);
+    assert_eq!(conn.protocol().output().0, tail);
 }
 
 #[test]
@@ -66,35 +66,35 @@ fn keeps_admitted_prefix() {
             ..Config::default()
         })
         .expect("client allocation");
-        conn.transfer().drain(usize::MAX);
+        conn.consume(usize::MAX);
         let stream = conn
-            .streams()
-            .headers()
+            .egress()
             .request([], Boundary::More)
             .expect("request head");
-        conn.transfer().drain(usize::MAX);
+        conn.consume(usize::MAX);
         for _ in 0..4 {
-            conn.control().ping([0; 8]).expect("reserve output");
+            conn.ping([0; 8]).expect("reserve output");
         }
-        let credit = conn.status().flow().send_window().value();
+        let credit = conn.state().flow().send_window().value();
         let outcome = conn
-            .streams()
+            .egress()
             .try_parts(stream, first, second, Boundary::End)
             .expect("bounded DATA");
         assert_eq!(outcome, ControlFlow::Continue(expected.len()));
-        conn.transfer().drain(68);
+        conn.consume(68);
         let mut wire = [0; HEADER_LEN + 5];
-        let written = conn.transfer().drain_into(&mut wire);
+        let written = HEADER_LEN + expected.len();
+        assert!(matches!(conn.take_write(&mut wire), Ok(Output::Buffered(n)) if n == written));
         let header = Header::parse(&wire[..written]).expect("DATA header");
         assert_eq!(header.length.into_usize(), expected.len());
         assert_eq!(header.flags.contains(Flags::END_STREAM), end);
         assert_eq!(&wire[HEADER_LEN..written], expected);
         assert_eq!(
-            conn.status().flow().send_window().value(),
+            conn.state().flow().send_window().value(),
             credit - expected.len() as i32
         );
         assert_eq!(
-            conn.status()
+            conn.state()
                 .streams()
                 .get(stream)
                 .map(|(_, value)| value.send_window())

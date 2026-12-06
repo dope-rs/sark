@@ -4,10 +4,11 @@ use o3::mem::slice::Ext as _;
 
 use crate::{
     Error,
+    bytes::sealed::escape,
     input::is_whitespace,
     source::{
         atom::Atom,
-        string::{Checked, String},
+        string::{Admitted, Checked, String},
     },
 };
 
@@ -54,17 +55,12 @@ impl<const UTF8: bool> Nesting<UTF8> {
                 if *escaped {
                     return &chunk[..0];
                 }
-                let len = chunk
-                    .iter()
-                    .position(|byte| {
-                        if *quoted {
-                            matches!(byte, b'"' | b'\\')
-                        } else {
-                            matches!(byte, b'"' | b'{' | b'[' | b'}' | b']')
-                        }
-                    })
-                    .unwrap_or(chunk.len());
-                &chunk[..len]
+                if *quoted {
+                    return escape::split_plain::<Admitted>(chunk).0;
+                }
+                chunk
+                    .split_while(|byte| !matches!(byte, b'"' | b'{' | b'[' | b'}' | b']'))
+                    .0
             }
         }
     }

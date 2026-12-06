@@ -22,7 +22,7 @@ pub(super) fn token(value: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 
 pub(super) fn item(value: &[u8]) -> Result<&[u8], Error> {
     let Some((b'"', tail)) = value.split_first() else {
-        return token(value).map(|(_, tail)| tail);
+        return token(value).map(|item| item.1);
     };
     let mut bytes = tail.iter();
     while let Some(&byte) = bytes.next() {

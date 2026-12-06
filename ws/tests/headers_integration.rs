@@ -5,7 +5,6 @@ use dope_test::reclaim;
 use std::{io::Read, net::TcpListener, str};
 
 use common::{app, client::Probe, upgrade::OWNED_HEADERS};
-use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use sark_http::field;
 use sark_ws::{client, client::headers};
 
@@ -155,11 +154,5 @@ fn owned_headers_are_unique() {
             1
         );
     };
-    let retired = retired.0;
-    assert!(
-        retired
-            .iter()
-            .all(|event| matches!(event, Reclaimed::Shutdown)),
-        "unexpected reports WebSocket client completion: {retired:?}"
-    );
+    retired.assert_stops();
 }

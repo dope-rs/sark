@@ -10,8 +10,8 @@ use sark_h3::{
         encoder::{Encoder, Error},
     },
 };
-use sark_http::field::literal;
 use sark_http::field::metadata::block;
+use sark_http::literal;
 
 use crate::common::{conn::next_event, field::entry};
 pub mod common;
@@ -511,7 +511,7 @@ fn retains_literal_heads() {
                         continue;
                     }
                     Receive::new(&mut conn)
-                        .borrowed(
+                        .append(
                             stream,
                             bytes,
                             if part == 2 {
@@ -588,11 +588,11 @@ fn split_literal_capacity() {
         .expect("bounded connection");
         for bytes in [&wire[..name], &wire[name..value]] {
             Receive::new(&mut conn)
-                .borrowed(Id::ZERO, bytes, Boundary::More)
+                .append(Id::ZERO, bytes, Boundary::More)
                 .expect("partial header");
         }
         let error = Receive::new(&mut conn)
-            .borrowed(Id::ZERO, &wire[value..], Boundary::End)
+            .append(Id::ZERO, &wire[value..], Boundary::End)
             .and_then(|()| next_event(&mut conn))
             .err();
         assert_eq!(

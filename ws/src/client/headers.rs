@@ -4,10 +4,11 @@ use o3::{
     alloc,
     buffer::{
         storage::{BuildError, Owned, Shared},
-        write::{Sink as _, SpareExt as _, consume},
+        write::{Commit, Sink as _, SpareExt as _, consume},
     },
 };
 use sark_http::field::{self, storage};
+use sark_http::literal;
 
 use crate::client;
 
@@ -206,7 +207,7 @@ impl<N: storage::Text, V: storage::Text, R: storage::Text> Plan<'_, '_, N, V, R>
                 .map_err(BuildError::Build)
                 .map_err(Error::Build)?;
         }
-        o3::buffer::write::Commit::commit(out);
+        Commit::commit(out);
         Ok(Encoded {
             bytes: bytes.freeze(),
         })
@@ -228,7 +229,7 @@ impl<N: storage::Text, V: storage::Text, R: storage::Text> Plan<'_, '_, N, V, R>
     }
 
     fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-        let default = field::literal!(field::Value::try_bytes(b"sark-ws/0.1")).get();
+        let default = literal!(field::Value::try_bytes(b"sark-ws/0.1")).get();
         let prefix: [&[u8]; 10] = [
             b"GET ",
             self.request.config.path().as_bytes(),

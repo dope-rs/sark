@@ -1,7 +1,10 @@
 use core::num::NonZero;
 
 use crate::{
-    field::metadata::{block::buffer, section::rules, strings::Cursor},
+    field::metadata::{
+        block::{self, buffer},
+        section::rules,
+    },
     payload::compress::dynamic::insert::stages,
 };
 
@@ -9,7 +12,7 @@ use crate::field::metadata::hpack::decode::{
     self, Admission,
     decoder::{
         Core,
-        literal::{self, Path},
+        literal::{self, Literal, Named, Path},
         lookup, payload,
     },
     limit, mode, strings,
@@ -139,7 +142,7 @@ fn read_plain<M: mode::Kind, A: rules::Push>(
     budget: &mut limit::Budget,
     sink: &mut M,
 ) -> Result<stages::Ready, M::Error> {
-    let context: limit::Literal = literal::context(&table, budget, index);
+    let context = Literal::new(&table, budget, index);
     let (len, name) = match name {
         Name::Literal(encoded) => {
             encoded.decode_named(&mut core.name_scratch, context.retention::<M>().option())?
@@ -163,35 +166,15 @@ fn read_plain<M: mode::Kind, A: rules::Push>(
             .decoded_len()
             .map(|decoded| (decoded.len, None))
             .map_err(M::Error::from),
-        mode::Route::Validate => match value.validate() {
+        mode::Route::Validate(check) => match value.validate() {
             Ok((decoded, valid)) => {
-                M::validate(sink, valid);
+                M::validate(sink, check, valid);
                 Ok((decoded.len, None))
             }
             Err(cause) => Err(cause.into()),
         },
-        mode::Route::Direct(field) => {
-            let mut string = Cursor::new(value.payload.len(), value.encoding);
-            match M::string(field, sink, &mut string, value.payload) {
-                Ok(()) => string
-                    .finish()
-                    .map(|len| (len, None))
-                    .map_err(decode::Error::from)
-                    .map_err(M::Error::from),
-                Err(error) => Err(error),
-            }
-        }
-        mode::Route::Scratch(field) => {
-            let mut string = Cursor::new(value.payload.len(), value.encoding);
-            match M::scratch_string(field, &mut string, value.payload) {
-                Ok(()) => string
-                    .finish()
-                    .map(|len| (len, None))
-                    .map_err(decode::Error::from)
-                    .map_err(M::Error::from),
-                Err(error) => Err(error),
-            }
-        }
+        mode::Route::Direct(field) => value.emit(sink, field).map(|value| (value.len, None)),
+        mode::Route::Scratch(field) => value.emit(sink, field).map(|value| (value.len, None)),
     };
     let (len, value) = match result {
         Ok(value) => value,
@@ -213,7 +196,7 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
     budget: &mut limit::Budget,
     sink: &mut M,
 ) -> Result<stages::Ready, M::Error> {
-    let context: limit::Literal = literal::context(&table, budget, mode::Index::Indexed);
+    let context = Literal::new(&table, budget, mode::Index::Indexed);
     let (path, mut context) = match name {
         Name::Literal(encoded) => {
             let insert = match table.begin() {
@@ -231,24 +214,12 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
                 stages::Begin::Omitted(decoder) => {
                     let decoded = encoded
                         .decode_into(&mut core.name_scratch, context.retention::<M>().option())?;
-                    let (decoder, next) = literal::name(
-                        core,
-                        decoder,
-                        context,
-                        decoded.len,
-                        decoded.retention,
-                        sink,
-                    )?;
+                    let next = context.saved(core, decoded.len, decoded.retention, sink)?;
                     (Path::Ready(decoder), next)
                 }
             }
         }
-        Name::Indexed(index) => {
-            let (path, decoded) = literal::indexed(core, table, index, context.retention::<M>())?;
-            let name = path.name(core, decoded.retention)?;
-            let context = context.begin(sink, name, decoded.len)?;
-            (path, context)
-        }
+        Name::Indexed(index) => context.indexed(core, table, index, sink)?,
     };
     let decoder = match path {
         Path::Ready(decoder) => decoder,
@@ -284,10 +255,10 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
 }
 
 fn read_value<M: mode::Kind>(
-    context: &mut limit::Named<M>,
+    context: &mut Named<M>,
     sink: &mut M,
     input: strings::Encoded<'_>,
-    buf: &mut buffer::Values,
+    buf: &mut buffer::Buffer<block::Value>,
 ) -> Result<strings::Decoded, M::Error> {
     let limit = context.limit();
     match context.route() {
@@ -295,29 +266,13 @@ fn read_value<M: mode::Kind>(
             .decode_into(buf, limit.option())
             .map_err(M::Error::from),
         mode::Route::Count => input.decode_into(buf, Some(0)).map_err(M::Error::from),
-        mode::Route::Validate => {
+        mode::Route::Validate(check) => {
             let (decoded, valid) = input.validate()?;
-            M::validate(sink, valid);
+            M::validate(sink, check, valid);
             Ok(decoded)
         }
-        mode::Route::Direct(field) => {
-            let mut string = Cursor::new(input.payload.len(), input.encoding);
-            M::string(field, sink, &mut string, input.payload)?;
-            let len = string.finish().map_err(decode::Error::from)?;
-            Ok(strings::Decoded {
-                len,
-                retention: strings::Retention::Counted,
-            })
-        }
-        mode::Route::Scratch(field) => {
-            let mut string = Cursor::new(input.payload.len(), input.encoding);
-            M::scratch_string(field, &mut string, input.payload)?;
-            let len = string.finish().map_err(decode::Error::from)?;
-            Ok(strings::Decoded {
-                len,
-                retention: strings::Retention::Counted,
-            })
-        }
+        mode::Route::Direct(field) => input.emit(sink, field),
+        mode::Route::Scratch(field) => input.emit(sink, field),
     }
 }
 

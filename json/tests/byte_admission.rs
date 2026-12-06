@@ -18,9 +18,10 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn text_rejects_with_owner() {
     let owner = INVALID_TEXT.to_vec();
     let ptr = owner.as_ptr();
-    let (owner, error) = Text::try_new(owner)
-        .expect_err("invalid UTF-8")
-        .into_parts();
+    let Err(rejected) = Text::try_new(owner) else {
+        panic!("invalid UTF-8");
+    };
+    let (owner, error) = rejected.into_parts();
     assert_eq!(error.valid_up_to(), 0);
     assert_eq!((owner.as_ptr(), owner.as_slice()), (ptr, INVALID_TEXT));
 }
@@ -29,9 +30,10 @@ fn text_rejects_with_owner() {
 fn plain_rejects_with_owner() {
     let owner = INVALID_PLAIN.to_vec();
     let ptr = owner.as_ptr();
-    let (owner, error) = Plain::try_new(owner)
-        .expect_err("escape required")
-        .into_parts();
+    let Err(rejected) = Plain::try_new(owner) else {
+        panic!("escape required");
+    };
+    let (owner, error) = rejected.into_parts();
     assert_eq!(
         error,
         PlainError::Escape {
@@ -46,9 +48,10 @@ fn plain_rejects_with_owner() {
 fn raw_rejects_with_owner() {
     let owner = INVALID_RAW.to_vec();
     let ptr = owner.as_ptr();
-    let (owner, error) = Raw::try_new(owner)
-        .expect_err("invalid grammar")
-        .into_parts();
+    let Err(rejected) = Raw::try_new(owner) else {
+        panic!("invalid grammar");
+    };
+    let (owner, error) = rejected.into_parts();
     assert!(matches!(error, sark_json::Error::Invalid));
     assert_eq!((owner.as_ptr(), owner.as_slice()), (ptr, INVALID_RAW));
 }
@@ -70,12 +73,18 @@ fn raw_from_text() {
     {
         let (owner, error) = match str::from_utf8(input) {
             Ok(text) => {
-                let (owner, error) = Raw::try_from(Text::from(text))
-                    .expect_err("invalid grammar")
-                    .into_parts();
+                let Err(rejected) = Raw::try_from(Text::from(text)) else {
+                    panic!("invalid grammar");
+                };
+                let (owner, error) = rejected.into_parts();
                 (owner.into_inner(), error)
             }
-            Err(_) => Raw::try_new(input).expect_err("invalid UTF-8").into_parts(),
+            Err(_) => {
+                let Err(rejected) = Raw::try_new(input) else {
+                    panic!("invalid UTF-8");
+                };
+                rejected.into_parts()
+            }
         };
         assert!(matches!(error, sark_json::Error::Invalid));
         assert_eq!((owner.as_ptr(), owner), (input.as_ptr(), input));
@@ -83,7 +92,10 @@ fn raw_from_text() {
 
     let text = Text::from(Node::json(NonZero::new(65).expect("depth"), ""));
     let original = (text.as_ptr(), text.len());
-    let (text, error) = Raw::try_from(text).expect_err("depth limit").into_parts();
+    let Err(rejected) = Raw::try_from(text) else {
+        panic!("depth limit");
+    };
+    let (text, error) = rejected.into_parts();
     assert!(matches!(error, sark_json::Error::Depth));
     assert_eq!((text.as_ptr(), text.len()), original);
 }

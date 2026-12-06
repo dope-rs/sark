@@ -2,11 +2,9 @@ use crate::message;
 use o3::{
     alloc,
     depot::{capacity::Count, queue::pool},
-    mem::slot,
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::conn::event;
-use std::ptr;
 
 pub(in crate::server) struct Store<'d> {
     pub(in crate::server) data: pool::Lanes<event::raw::DataPayload<'d>>,
@@ -14,7 +12,7 @@ pub(in crate::server) struct Store<'d> {
     pub(in crate::server) used: usize,
 }
 
-impl<'d> Store<'d> {
+impl Store<'_> {
     pub(in crate::server) fn try_new(
         calls: Count,
         chunks: Count,
@@ -39,23 +37,6 @@ pub struct Input<'d, T = ()> {
     pub(in crate::server) charge: usize,
     pub(in crate::server) boundary: Boundary,
     pub trailers: T,
-}
-
-impl<'d, T: Default> Input<'d, T> {
-    pub fn init<'a>(
-        mut place: slot::raw::Vacant<'a, Self>,
-        limit: usize,
-        boundary: Boundary,
-    ) -> slot::Occupied<'a, Self> {
-        let target = place.get_mut().as_mut_ptr();
-        unsafe {
-            ptr::addr_of_mut!((*target).deframer).write(message::Deframer::new(limit));
-            ptr::addr_of_mut!((*target).charge).write(0);
-            ptr::addr_of_mut!((*target).boundary).write(boundary);
-            ptr::addr_of_mut!((*target).trailers).write(T::default());
-            place.assume_init()
-        }
-    }
 }
 
 pub enum Turn {

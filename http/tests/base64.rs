@@ -2,7 +2,7 @@ pub mod common;
 
 use std::ops;
 
-use common::wire::base64::{VECTORS, encode, try_decode};
+use common::wire::base64::VECTORS;
 use o3::buffer::write::Staged;
 use sark_http::field::{
     Encode as _,
@@ -12,8 +12,6 @@ use sark_http::field::{
 #[test]
 fn accepts_padding_forms() {
     for &(raw, plain, padded) in VECTORS {
-        assert_eq!(encode(raw, false), plain);
-        assert_eq!(encode(raw, true), padded);
         for (value, expected) in [(Encoder::new(raw), plain), (Encoder::padded(raw), padded)] {
             let len = value.encoded_len();
             let mut out = Vec::with_capacity(len);
@@ -21,19 +19,11 @@ fn accepts_padding_forms() {
             value.try_write(&mut writer).expect("field emission");
             writer.try_complete().expect("exact field length").commit();
             assert_eq!(out, expected);
+            let decoded = Decoder::new(&mut out)
+                .decode(0..len, 0)
+                .expect("valid vector");
+            assert_eq!(&out[..decoded], raw);
         }
-        assert!(try_decode(plain).as_deref() == Ok(raw));
-        assert!(try_decode(padded).as_deref() == Ok(raw));
-    }
-}
-
-#[test]
-fn every_octet_round_trips() {
-    let raw = (0..=u8::MAX).collect::<Vec<_>>();
-    for padded in [false, true] {
-        let encoded = encode(&raw, padded);
-        assert!(Encoded::new(&encoded).decoded_len() == Ok(raw.len()));
-        assert!(try_decode(&encoded) == Ok(raw.clone()));
     }
 }
 
@@ -46,34 +36,28 @@ fn decodes_overlaps_safely() {
         assert!(Decoder::new(&mut owner).decode(8..16, dst) == Ok(6));
         assert_eq!(&owner[dst..dst + 6], &[1, 2, 3, 4, 5, 6]);
     }
-
-    let raw = (0..96).collect::<Vec<_>>();
-    let encoded = encode(&raw, false);
-    let mut owner = vec![0xa5; encoded.len() + 32];
-    owner[32..].copy_from_slice(&encoded);
-    let end = owner.len();
-    assert!(Decoder::new(&mut owner).decode(32..end, 0) == Ok(raw.len()));
-    assert_eq!(&owner[..raw.len()], raw);
 }
 
 #[test]
 fn matches_all_overlaps() {
-    for raw_len in 0..=96 {
+    for raw_len in (0..=96).chain([256]) {
         let raw = (0..raw_len)
             .map(|index| (index * 37 % 256) as u8)
             .collect::<Vec<_>>();
-        for padded in [false, true] {
-            let encoded = encode(&raw, padded);
-            let source = 17;
-            let dests = [
-                0,
-                source - 1,
-                source,
-                source + 1,
-                source + encoded.len() / 2,
-                source + encoded.len() + 1,
+        for encoder in [Encoder::new(&raw), Encoder::padded(&raw)] {
+            let mut encoded = Vec::with_capacity(encoder.encoded_len());
+            encoder.try_write(&mut encoded).expect("field emission");
+            assert_eq!(Encoded::new(&encoded).decoded_len(), Ok(raw.len()));
+            let ranges = [
+                (32, 0),
+                (17, 0),
+                (17, 16),
+                (17, 17),
+                (17, 18),
+                (17, 17 + encoded.len() / 2),
+                (17, 18 + encoded.len()),
             ];
-            for dst in dests {
+            for (source, dst) in ranges {
                 let src_end = source + encoded.len();
                 let dst_end = dst + raw.len();
                 let mut owner = vec![0xa5; src_end.max(dst_end) + 17];
@@ -86,7 +70,7 @@ fn matches_all_overlaps() {
 }
 
 #[test]
-fn validates_octets_and_offsets() {
+fn validates_octet_offsets() {
     for byte in 0..=u8::MAX {
         for index in 0..64 {
             let mut encoded = [b'A'; 68];
@@ -103,59 +87,44 @@ fn validates_octets_and_offsets() {
 
 #[test]
 fn rejects_malformed_text() {
-    assert!(try_decode(b"A") == Err(Error::Length { actual: 1 }));
-    assert!(
-        try_decode(b"A===")
-            == Err(Error::Padding {
-                index: 1,
-                byte: b'=',
-            })
+    assert_eq!(
+        Encoded::new(b"A").validate(),
+        Err(Error::Length { actual: 1 })
     );
-    assert!(
-        try_decode(b"AA=A")
-            == Err(Error::Byte {
-                index: 2,
-                byte: b'=',
-            })
-    );
-    assert!(
-        try_decode(b"AB")
-            == Err(Error::Padding {
-                index: 1,
-                byte: b'B',
-            })
-    );
-    assert!(
-        try_decode(b"AA?A")
-            == Err(Error::Byte {
-                index: 2,
-                byte: b'?',
-            })
-    );
-    assert!(
-        Encoded::new(b"dGhlIHNhbXBsZSBub25jZR==").validate()
-            == Err(Error::Padding {
-                index: 21,
-                byte: b'R',
-            })
-    );
-    assert!(
-        Encoded::new(b"dGhlIHNhbXBsZSBub25jZQ=A").validate()
-            == Err(Error::Byte {
-                index: 22,
-                byte: b'=',
-            })
-    );
+    for (text, index) in [
+        (b"A===".as_slice(), 1),
+        (b"AB", 1),
+        (b"dGhlIHNhbXBsZSBub25jZR==", 21),
+    ] {
+        let byte = text[index];
+        assert_eq!(
+            Encoded::new(text).validate(),
+            Err(Error::Padding { index, byte })
+        );
+    }
+    for (text, index) in [
+        (b"AA=A".as_slice(), 2),
+        (b"AA?A", 2),
+        (b"dGhlIHNhbXBsZSBub25jZQ=A", 22),
+    ] {
+        let byte = text[index];
+        assert_eq!(
+            Encoded::new(text).validate(),
+            Err(Error::Byte { index, byte })
+        );
+    }
 
-    let mut lane = *b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut lane = [b'A'; 32];
     lane[17] = b'?';
-    assert!(
-        try_decode(&lane)
-            == Err(Error::Byte {
-                index: 17,
-                byte: b'?'
-            })
+    let before = lane;
+    assert_eq!(
+        Decoder::new(&mut lane).decode(0..32, 0),
+        Err(Error::Byte {
+            index: 17,
+            byte: b'?'
+        })
     );
+    assert_eq!(lane, before);
 }
 
 #[test]

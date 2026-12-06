@@ -33,7 +33,8 @@ use sark_h3::{
     link::{Handoff, Status},
     manifold::Session,
 };
-use sark_http::field::{literal, metadata::block::ContentError};
+use sark_http::field::metadata::block::ContentError;
+use sark_http::literal;
 
 #[test]
 fn data_releases_fragments() {
@@ -42,7 +43,7 @@ fn data_releases_fragments() {
     config.ingress.event_capacity = 1;
     let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             [
                 literal!(entry(b":method", b"POST")),
@@ -174,7 +175,7 @@ fn rejects_length_mismatch() {
         config.ingress.event_capacity = 1;
         let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
         Receive::new(&mut conn)
-            .owned(
+            .append(
                 Id::ZERO,
                 [
                     literal!(entry(b":method", b"POST")),
@@ -194,7 +195,7 @@ fn rejects_length_mismatch() {
         ));
         if tail.is_some() {
             Receive::new(&mut conn)
-                .owned(
+                .append(
                     Id::ZERO,
                     data.try_frame(TYPE_DATA).expect("DATA"),
                     Boundary::More,
@@ -209,8 +210,8 @@ fn rejects_length_mismatch() {
             .stop(Id::new(4).expect("other stream"), None, Code::from_u16(0))
             .expect("fill event queue");
         match tail {
-            Some(tail) => Receive::new(&mut conn).borrowed(Id::ZERO, tail, boundary),
-            None => Receive::new(&mut conn).owned(
+            Some(tail) => Receive::new(&mut conn).append(Id::ZERO, tail, boundary),
+            None => Receive::new(&mut conn).append(
                 Id::ZERO,
                 data.try_frame(TYPE_DATA).expect("DATA"),
                 Boundary::More,
@@ -247,14 +248,14 @@ fn unknown_releases_chunks() {
             frame::Settings::default().try_wire().expect("settings")
         };
         Receive::new(&mut conn)
-            .owned(id, initial, Boundary::More)
+            .append(id, initial, Boundary::More)
             .expect("initial frame");
         assert!(next_event(&mut conn).expect("initial event").is_some());
         let header = VarInt::from_u8(0x21)
             .try_prefix(VarInt::new(1024).expect("unknown length"))
             .expect("unknown header");
         Receive::new(&mut conn)
-            .owned(id, header, Boundary::More)
+            .append(id, header, Boundary::More)
             .expect("unknown header");
         for _ in 0..16 {
             let bytes = storage::Shared::<resident::State<'_>>::from(
@@ -278,7 +279,7 @@ fn unknown_releases_chunks() {
         assert!(next_event(&mut conn).expect("no unknown event").is_none());
         if id == Id::ZERO {
             Receive::new(&mut conn)
-                .owned(
+                .append(
                     id,
                     b"body".try_frame(TYPE_DATA).expect("body"),
                     Boundary::End,
@@ -288,7 +289,7 @@ fn unknown_releases_chunks() {
                 Some(Event::Data { message, data: Some(data) }) if data.len().get() == 4 && message.boundary() == Boundary::End));
         } else {
             assert_eq!(
-                Receive::new(&mut conn).borrowed(id, &[], Boundary::End),
+                Receive::new(&mut conn).append(id, &[], Boundary::End),
                 Err(Error::ClosedCriticalStream(id.get()))
             );
         }
@@ -301,7 +302,7 @@ fn fin_rejects_remainder() {
         for tail in [false, true] {
             let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
             Receive::new(&mut conn)
-                .owned(
+                .append(
                     Id::ZERO,
                     Request(&[]).try_encode().expect("request"),
                     Boundary::More,
@@ -310,11 +311,11 @@ fn fin_rejects_remainder() {
             let _ = next_event(&mut conn).expect("headers");
             let header = kind.try_prefix(VarInt::from_u8(10)).expect("header");
             Receive::new(&mut conn)
-                .owned(Id::ZERO, header, Boundary::More)
+                .append(Id::ZERO, header, Boundary::More)
                 .expect("admitted header");
             let bytes: &[u8] = if tail { b"x" } else { b"" };
             assert_eq!(
-                Receive::new(&mut conn).borrowed(Id::ZERO, bytes, Boundary::End),
+                Receive::new(&mut conn).append(Id::ZERO, bytes, Boundary::End),
                 Err(Error::Incomplete {
                     stream_id: 0,
                     buffered: bytes.len(),
@@ -334,7 +335,7 @@ fn fin_rejects_remainder() {
 fn data_stops_at_trailers() {
     let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             Request(&[]).try_encode().expect("request"),
             Boundary::More,
@@ -344,7 +345,7 @@ fn data_stops_at_trailers() {
     let mut first = TYPE_DATA.try_prefix(VarInt::from_u8(4)).expect("header");
     first.extend_from_slice(b"ab");
     Receive::new(&mut conn)
-        .owned(Id::ZERO, first, Boundary::More)
+        .append(Id::ZERO, first, Boundary::More)
         .expect("first fragment");
     assert!(matches!(next_event(&mut conn).expect("first DATA"),
         Some(Event::Data { message, data: Some(data) }) if data.len().get() == 2 && message.boundary() == Boundary::More));
@@ -355,7 +356,7 @@ fn data_stops_at_trailers() {
             .expect("trailers"),
     );
     Receive::new(&mut conn)
-        .owned(Id::ZERO, last, Boundary::End)
+        .append(Id::ZERO, last, Boundary::End)
         .expect("DATA and trailers");
     assert!(matches!(next_event(&mut conn).expect("last DATA"),
         Some(Event::Data { message, data }) if data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"cd".iter().copied()) && message.boundary() == Boundary::More));
@@ -372,7 +373,7 @@ fn rejects_oversized_header() {
         let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
         let header = kind.try_prefix(VarInt::from_u8(65)).expect("header");
         assert_eq!(
-            Receive::new(&mut conn).owned(Id::ZERO, header, Boundary::More),
+            Receive::new(&mut conn).append(Id::ZERO, header, Boundary::More),
             Err(Error::Parse(frame::ParseError::FrameTooLarge))
         );
     }

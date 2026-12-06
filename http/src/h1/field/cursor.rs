@@ -357,7 +357,18 @@ impl Cursor {
                             limit: MAX_HEADER_LINE_BYTES,
                         });
                     }
-                    Outcome::Found(tail) => Some((tail, at, tail)),
+                    Outcome::Found(tail) => {
+                        let (mut start, mut end) = (at, tail);
+                        if slot.is_some() || A::FIELDS {
+                            while start < end && matches!(capped.get(start), Some(b' ' | b'\t')) {
+                                start += 1;
+                            }
+                            while end > start && matches!(capped.get(end - 1), Some(b' ' | b'\t')) {
+                                end -= 1;
+                            }
+                        }
+                        Some((tail, start, end))
+                    }
                     Outcome::Invalid { offset, actual } => {
                         return Err(head::Error::Value {
                             offset: point(line, offset, capped.len())?,
@@ -367,19 +378,11 @@ impl Cursor {
                     Outcome::Partial => None,
                 }
             };
-            let Some((tail, mut start, mut end)) = bounds else {
+            let Some((tail, start, end)) = bounds else {
                 let raw = Self::try_narrow(point(line, at, capped.len())?)
                     .map_err(head::Error::Syntax)?;
                 return self.incomplete(line, seen, rest, Phase::Value { raw }, len, maximum);
             };
-            if slot.is_some() || A::FIELDS {
-                while start < end && matches!(capped.get(start), Some(b' ' | b'\t')) {
-                    start += 1;
-                }
-                while end > start && matches!(capped.get(end - 1), Some(b' ' | b'\t')) {
-                    end -= 1;
-                }
-            }
             if matches!(known, Some(Known::Host)) || slot.is_some() || A::FIELDS {
                 let span = Span::checked(point(line, start, capped.len())?, end - start)
                     .map_err(|cause| head::Error::Span(request::Error::Span(cause)))?;
@@ -401,11 +404,7 @@ impl Cursor {
                         available: capped.len(),
                     })?;
                     if let Some(slot) = slot {
-                        match encoding {
-                            Some(encoding) => R::set_encoding(raw, slot, value, span, encoding),
-                            None => R::set(raw, slot, value, span),
-                        }
-                        .map_err(head::Error::Header)?;
+                        R::set(raw, slot, value, span, encoding).map_err(head::Error::Header)?;
                     }
                     if A::FIELDS {
                         let name = capped.get(..colon).ok_or(head::Error::Point {

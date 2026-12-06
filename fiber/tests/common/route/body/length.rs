@@ -1,16 +1,16 @@
-use super::OwnedReply;
+use crate::common::route::body::OwnedReply;
 use sark_http::payload::response::status;
 
 #[sark_fiber::handler]
-pub fn echo() -> OwnedReply {
+pub(crate) fn echo() -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
-        body: Vec::from(&b"echoed"[..]),
+        body: b"echoed".to_vec(),
     }
 }
 
 sark_fiber::define_route! {
-    pub ClOverflowDispatch: () => {
+    pub(crate) ClOverflowDispatch: () => {
         GET "/ping" => crate::common::route::body::ping,
         POST "/echo" => echo,
     }

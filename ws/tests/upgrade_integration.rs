@@ -8,7 +8,6 @@ use std::{
 };
 
 use common::{app, client::Probe};
-use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use sark_ws::client;
 
 pub mod common;
@@ -54,7 +53,7 @@ fn eof_retains_phase() {
                         | (true, Some(client::CloseReason::Decode(client::Fault::FrameTail { actual })))
                         if *actual == tail.len()
                 ));
-                assert!(retired.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)));
+                retired.assert_stops();
                 join.finish()
             },
         )
@@ -93,12 +92,7 @@ fn framing_blocks_open() {
                     framing::Error::ForbiddenResponseFraming
                 )))
             ));
-            assert!(
-                retired
-                    .0
-                    .iter()
-                    .all(|event| matches!(event, Reclaimed::Shutdown))
-            );
+            retired.assert_stops();
             join.finish()
         },
     )
@@ -140,13 +134,7 @@ fn interim_upgrade() {
         })
         .expect("coalesced response probe");
     };
-    let retired = retired.0;
-    assert!(
-        retired
-            .iter()
-            .all(|event| matches!(event, Reclaimed::Shutdown)),
-        "unexpected reports WebSocket client completion: {retired:?}"
-    );
+    retired.assert_stops();
 }
 
 #[test]
@@ -175,13 +163,7 @@ fn bad_accept_blocks_frame() {
         })
         .expect("wrong accept response probe");
     };
-    let retired = retired.0;
-    assert!(
-        retired
-            .iter()
-            .all(|event| matches!(event, Reclaimed::Shutdown)),
-        "unexpected reports WebSocket client completion: {retired:?}"
-    );
+    retired.assert_stops();
 }
 
 #[test]
@@ -216,13 +198,7 @@ fn bad_field_blocks_open() {
         })
         .expect("malformed response probe");
     };
-    let retired = retired.0;
-    assert!(
-        retired
-            .iter()
-            .all(|event| matches!(event, Reclaimed::Shutdown)),
-        "unexpected reports WebSocket client completion: {retired:?}"
-    );
+    retired.assert_stops();
 }
 
 #[test]
@@ -257,12 +233,7 @@ fn interim_cumulative_limit() {
                 )))
             ));
             assert!(!seen.is_open());
-            assert!(
-                retired
-                    .0
-                    .iter()
-                    .all(|event| matches!(event, Reclaimed::Shutdown))
-            );
+            retired.assert_stops();
         },
     )
     .expect("interim peer");

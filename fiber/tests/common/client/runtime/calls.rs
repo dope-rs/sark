@@ -156,7 +156,6 @@ impl<'d, F: Fiber<'d>, C: Fn() -> bool, S: FnOnce()> Fiber<'d> for Cancel<F, C, 
         match poll {
             Poll::Ready(output) => Poll::Ready(Some(output)),
             Poll::Pending => {
-                // A budget yield does not prove that the inner waiter parked.
                 if this.start.is_some()
                     && let context::Continue::Permit(_) = context.try_continue()
                     && let Some(start) = this.start.take()

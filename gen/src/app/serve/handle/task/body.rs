@@ -4,10 +4,7 @@ use quote::{format_ident, quote};
 use crate::{
     app::{
         inputs,
-        serve::{
-            self,
-            handle::{self, task::h2::input},
-        },
+        serve::{self, handle},
         spec,
     },
     runtime::paths::Paths,
@@ -16,7 +13,6 @@ use crate::{
 
 pub(in crate::app::serve::handle) struct Body {
     pub(in crate::app::serve::handle) definition: TokenStream,
-    pub(super) h2: TokenStream,
     pub(super) h3: (TokenStream, TokenStream),
 }
 
@@ -332,20 +328,15 @@ impl Stage {
 pub(in crate::app::serve::handle) fn build(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
-) -> syn::Result<Body> {
-    let (h2def, h2) = match paths.h2() {
-        Some(_) => input::incoming(paths, context)?,
-        None => (TokenStream::new(), TokenStream::new()),
-    };
-    let (h3def, h3) = match paths.h3() {
+) -> Body {
+    let (def, h3) = match paths.h3() {
         Some(_) => define_h3(paths, context.plan.spec, &context.plan.entries),
         None => Default::default(),
     };
-    Ok(Body {
-        definition: quote!(#h2def #h3def),
-        h2,
+    Body {
+        definition: def,
         h3,
-    })
+    }
 }
 
 fn define_h3<M>(
@@ -395,7 +386,6 @@ fn define_h3<M>(
     let mut tags = Vec::new();
     let mut proofs = Vec::new();
     let mut release = Vec::new();
-    let mut count = 0usize;
     for item in entries {
         let mut recv = None;
         let stages: &[Stage] = match item.kind {
@@ -409,8 +399,7 @@ fn define_h3<M>(
         };
         for &stage in stages {
             let variant = stage.name(item);
-            let value = proc_macro2::Literal::usize_unsuffixed(count);
-            count += 1;
+            let value = proc_macro2::Literal::usize_unsuffixed(variants.len());
             tags.push((variant.clone(), value.clone()));
             let product = stage.product(paths, spec, item);
             let fields = product.fields();
@@ -437,21 +426,13 @@ fn define_h3<M>(
             });
         }
     }
-    if count == 0 {
+    let Some(last) = variants.len().checked_sub(1) else {
         return (
             TokenStream::new(),
             (quote!(::core::convert::Infallible), quote!(match *input {})),
         );
-    }
-    let repr = if u8::try_from(count - 1).is_ok() {
-        quote!(u8)
-    } else if u16::try_from(count - 1).is_ok() {
-        quote!(u16)
-    } else if u32::try_from(count - 1).is_ok() {
-        quote!(u32)
-    } else {
-        quote!(usize)
     };
+    let repr = serve::tag_repr(last);
     let tags = tags.into_iter().map(|(name, value)| {
         let name = tag(&name);
         quote!(pub(super) const #name: Tag = #value;)

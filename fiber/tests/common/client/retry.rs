@@ -26,14 +26,14 @@ impl Post<'_> {
                 .is_effect()
         );
         match self {
-            Self::Disconnect => peer::try_shutdown(&accepted)?,
+            Self::Disconnect => peer::Conn::shutdown(&accepted)?,
             Self::Timeout => {
-                peer::closed(&mut conn)?;
-                return peer::try_shutdown(&accepted).map_err(peer::Error::Io);
+                conn.closed()?;
+                return peer::Conn::shutdown(&accepted).map_err(peer::Error::Io);
             }
             Self::Reply(wire) => conn.write_all(wire)?,
         }
-        peer::closed(&mut conn)
+        conn.closed()
     }
 }
 

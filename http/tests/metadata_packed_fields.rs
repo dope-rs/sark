@@ -22,8 +22,9 @@ use sark_http::{
             },
             section::storage,
         },
+        storage::Lower,
     },
-    payload::response::headers::{self, Error, Name},
+    payload::response::headers::Error,
 };
 
 #[global_allocator]
@@ -184,8 +185,8 @@ fn retains_never_index() {
         .iter()
         .map(|owned| {
             let entry = owned.as_ref();
-            headers::Entry::new(
-                Name::try_bytes(entry.name).expect("field name"),
+            field::Entry::new(
+                Lower::try_header(entry.name).expect("field name"),
                 field::Value::try_bytes(entry.value).expect("field value"),
             )
             .with_index(entry.indexing)
@@ -219,9 +220,9 @@ fn group_admission() {
     for (result, error) in indexing::MISMATCHES {
         assert_eq!(result, Err(error));
     }
-    assert_eq!(Name::try_bytes(b"date"), Err(Error::Managed));
+    assert_eq!(Lower::try_header(b"date"), Err(Error::Managed));
     assert_eq!(
-        Name::try_bytes(b":status"),
+        Lower::try_header(b":status"),
         Err(Error::Syntax(field::Error::InvalidByte {
             index: 0,
             byte: b':',

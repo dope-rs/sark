@@ -5,7 +5,7 @@ use sark_client::{
 use sark_http::{method::Method, payload::response::status, uri::target};
 
 pub mod common;
-use common::redirect::{INVALID, INVALID_UTF8, fields};
+use common::redirect::{BAD_UTF8, INVALID};
 
 #[test]
 fn rejects_erased_errors() {
@@ -18,7 +18,10 @@ fn rejects_erased_errors() {
         ));
         let request = Machine::new(1, &base, "/start", Method::GET, &[]).expect("request");
         let failure = request
-            .response(status::Code::FOUND, &fields(Some(location.as_bytes())))
+            .response(
+                status::Code::FOUND,
+                format!("Location: {location}\r\n").as_bytes(),
+            )
             .err()
             .expect("invalid location");
         assert!(matches!(
@@ -33,17 +36,17 @@ fn rejects_erased_errors() {
 #[test]
 fn location_utf8_error() {
     let base = target::Target::parse("https://example.test/root").expect("base");
-    for location in [None, Some(INVALID_UTF8)] {
+    for (fields, offset) in [(b"".as_slice(), None), (BAD_UTF8, Some(6))] {
         let request = Machine::new(1, &base, "/start", Method::GET, &[]).expect("request");
         let failure = request
-            .response(status::Code::FOUND, &fields(location))
+            .response(status::Code::FOUND, fields)
             .err()
             .expect("invalid location");
-        let expected = match location {
+        let expected = match offset {
             None => matches!(failure.cause(), Error::Redirect(redirect::Error::Location)),
-            Some(bytes) => {
+            Some(at) => {
                 matches!(failure.cause(), Error::Redirect(redirect::Error::LocationUtf8(error))
-                if Some(*error) == std::str::from_utf8(bytes).err())
+                if error.valid_up_to() == at && error.error_len() == Some(1))
             }
         };
         assert!(expected, "exact location error");

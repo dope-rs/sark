@@ -195,10 +195,6 @@ impl RawSelection for () {
     const CONTENT_TYPE: Option<(Self, &'static [u8])> = None;
 }
 
-pub fn matches_media_type(value: record::Span<'_>, base: &[u8]) -> bool {
-    value.starts_with(base) && matches!(value.get(base.len()), None | Some(b'+'))
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct RetainRaw<const PREFIX: usize = 0, S = ()>(S);
 

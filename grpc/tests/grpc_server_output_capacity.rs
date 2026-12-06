@@ -3,9 +3,9 @@ pub mod common;
 use std::convert::Infallible;
 
 use common::{
-    codec::Bytes,
+    codec::Frames as _,
     grpc::{
-        call::egress::{capacity::try_window, reply::Reply},
+        call::egress::reply::Reply,
         session::{StreamReq, SumReply, SumRequest},
         settings::Settings,
         wire::Peer,
@@ -103,21 +103,21 @@ fn released_waiters() {
             move |address| {
                 let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
                 peer.try_flush().expect("client settings");
-                try_window(&mut peer.socket, 0).expect("retain all response bytes");
+                peer.try_window(0).expect("retain all response bytes");
                 let mut ids = Vec::new();
                 for message in [
                     StreamReq { a: 0, b: 0, count: 6 },
                     StreamReq { a: 100, b: 0, count: 2 },
                 ] {
-                    let id = peer.client.streams().headers().request_key(
+                    let id = peer.client.egress().request_key(
                         Peer::try_headers(b"/benchmark.BenchmarkService/StreamSum").expect("headers"),
                         Boundary::More,
                     ).expect("streaming request");
                     let mut wire = Vec::new();
-                    Bytes::try_frame(Compression::Plain, &message.encode_to_vec(), &mut wire)
+                    wire.try_frame(Compression::Plain, &message.encode_to_vec())
                         .expect("request message");
                     assert!(matches!(
-                        peer.client.streams().try_send(id.id(), &wire, Boundary::End).expect("request"),
+                        peer.client.egress().try_send(id.id(), &wire, Boundary::End).expect("request"),
                         std::ops::ControlFlow::Continue(count) if count == wire.len()
                     ));
                     ids.push(id);
@@ -142,11 +142,11 @@ fn released_waiters() {
                     peer.try_flush().expect("settings acknowledgement");
                 }
                 if cancel {
-                    peer.client.streams().try_cancel(ids[0], ErrorCode::Cancel)
+                    peer.client.egress().try_cancel(ids[0], ErrorCode::Cancel)
                         .expect("release original response owner");
                     peer.try_flush().expect("cancel held stream");
                 }
-                try_window(&mut peer.socket, 64).expect("release output credit");
+                peer.try_window(64).expect("release output credit");
                 let mut bodies = [Vec::new(), Vec::new()];
                 let mut done = [cancel, false];
                 while !done.into_iter().all(|seen| seen) {
@@ -177,12 +177,12 @@ fn released_waiters() {
                     }
                     peer.try_flush().expect("response credit");
                 }
-                assert_eq!(Bytes::try_messages(&bodies[1]).expect("probe messages"), [
+                assert_eq!(bodies[1].try_messages().expect("probe messages"), [
                     SumReply { result: 100 }.encode_to_vec(),
                     SumReply { result: 101 }.encode_to_vec(),
                 ]);
                 if !cancel {
-                    assert_eq!(Bytes::try_messages(&bodies[0]).expect("flood messages"),
+                    assert_eq!(bodies[0].try_messages().expect("flood messages"),
                         (0..6).map(|result| SumReply { result }.encode_to_vec()).collect::<Vec<_>>());
                 }
                 let sum = SumRequest { a: 1, b: 2 }.encode_to_vec();

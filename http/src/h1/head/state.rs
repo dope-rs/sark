@@ -5,17 +5,17 @@ use crate::h1::{
     head::{Limit, ParseError, Semantic, line, tail::Tail},
 };
 
-pub(super) trait Kind: Clone + Copy {
-    type Start: Clone + Copy;
-    type Fields: Clone + Copy + Default;
-    type Parts: Clone + Copy;
+pub(super) trait Kind: Copy {
+    type Input: Copy;
+    type Start: Copy;
+    type Fields: Copy + Default;
 
     fn start<const CLOSED: bool, E>(
-        self,
+        input: Self::Input,
         bytes: &[u8],
     ) -> Result<line::Progress<Self::Start>, ParseError<E>>;
 
-    fn fields(start: Self::Start) -> u32;
+    fn fields(start: &Self::Start) -> u32;
 
     fn observe(
         start: &Self::Start,
@@ -27,7 +27,7 @@ pub(super) trait Kind: Clone + Copy {
         fields: Self::Fields,
         start: Self::Start,
         tail: Tail,
-    ) -> Result<Self::Parts, ParseError<E>>;
+    ) -> Result<Self, ParseError<E>>;
 }
 
 /// Parsing progress without input ownership.
@@ -39,11 +39,11 @@ pub(super) struct State<K: Kind> {
 #[derive(Clone, Copy)]
 enum Phase<K: Kind> {
     Start {
-        kind: K,
+        kind: K::Input,
         limit: Limit,
     },
     Line {
-        kind: K,
+        kind: K::Input,
         cursor: line::Cursor,
         limit: Limit,
     },
@@ -53,11 +53,11 @@ enum Phase<K: Kind> {
         fields: K::Fields,
         bytes: usize,
     },
-    Done(K::Parts),
+    Done(K),
 }
 
 impl<K: Kind> State<K> {
-    pub(super) const fn new(kind: K, limit: Limit) -> Self {
+    pub(super) const fn new(kind: K::Input, limit: Limit) -> Self {
         Self {
             phase: Phase::Start { kind, limit },
         }
@@ -71,7 +71,7 @@ impl<K: Kind> State<K> {
             match &mut self.phase {
                 Phase::Start { kind, limit } => {
                     let bounded = owner.len().min(limit.bytes());
-                    let progress = kind.start::<false, E>(&owner[..bounded])?;
+                    let progress = K::start::<false, E>(*kind, &owner[..bounded])?;
                     match progress {
                         line::Progress::Complete(start) => {
                             self.phase = Self::fields(start, *limit).phase;
@@ -100,7 +100,7 @@ impl<K: Kind> State<K> {
                         *cursor = next;
                         return Ok(None);
                     };
-                    let progress = kind.start::<true, E>(prefix)?;
+                    let progress = K::start::<true, E>(*kind, prefix)?;
                     let line::Progress::Complete(start) = progress else {
                         return Err(ParseError::invalid());
                     };
@@ -139,7 +139,7 @@ impl<K: Kind> State<K> {
                         }
                         field::Progress::End(end) => {
                             let tail =
-                                Tail::new(K::fields(*start), end).map_err(ParseError::Boundary)?;
+                                Tail::new(K::fields(start), end).map_err(ParseError::Boundary)?;
                             self.phase = Phase::Done(K::finish(*fields, *start, tail)?);
                             return Ok(None);
                         }
@@ -150,26 +150,22 @@ impl<K: Kind> State<K> {
         }
     }
 
-    pub(super) fn parts(&self) -> Option<K::Parts> {
+    pub(super) fn parts(&self) -> Option<K> {
         match self.phase {
             Phase::Done(parts) => Some(parts),
             _ => None,
         }
     }
 
-    pub(super) fn scan(
-        mut self,
-        owner: &[u8],
-    ) -> Result<(Self, Option<K::Parts>), ParseError<Infallible>> {
+    pub(super) fn scan(&mut self, owner: &[u8]) -> Result<Option<K>, ParseError<Infallible>> {
         while self.read::<Infallible>(owner)?.is_some() {}
-        let parts = self.parts();
-        Ok((self, parts))
+        Ok(self.parts())
     }
 
     pub(super) fn fields(start: K::Start, limit: Limit) -> Self {
         Self {
             phase: Phase::Fields {
-                cursor: field::Cursor::new(K::fields(start), limit.fields()),
+                cursor: field::Cursor::new(K::fields(&start), limit.fields()),
                 start,
                 fields: K::Fields::default(),
                 bytes: limit.bytes(),

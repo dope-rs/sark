@@ -122,44 +122,56 @@ impl<'d> Input<'d> {
     }
 
     /// Retires one logical span per unit; physical ownership ends at its last live span.
-    pub(super) fn release(&mut self, budget: &mut usize) -> (Poll<()>, Released) {
+    pub(super) fn release(&mut self, budget: &mut usize) -> Poll<()> {
+        self.drain::<false>(budget, &mut Released::new())
+    }
+
+    pub(super) fn drain<const CREDIT: bool>(
+        &mut self,
+        budget: &mut usize,
+        credit: &mut Released,
+    ) -> Poll<()> {
         let mut released = Released::new();
         self.admitted = false;
         while *budget != 0 {
             let Some(part) = self.parts.last_mut() else {
-                return (Poll::Ready(()), released);
+                break;
             };
             match &mut part.kind {
                 Kind::Ranges(backing, Spans { extra, .. }) if extra.start != extra.end => {
                     if let Some(mut row) = self.extra.pop() {
-                        released.record(backing.retire(&mut row.span.live));
+                        let bytes = backing.retire(&mut row.span.live);
+                        if CREDIT {
+                            released.record(bytes);
+                        }
                         extra.end -= 1;
                         part.end = row.start;
                         self.len = row.start;
                     }
                 }
                 kind => {
-                    let bytes = match kind {
-                        Kind::Plain(owner) => owner.len(),
-                        Kind::Ranges(_, Spans { first, .. }) => {
-                            first.live.map_or(0, |len| len.get() as usize)
-                        }
-                    };
-                    released.record(bytes);
+                    if CREDIT {
+                        released.record(match kind {
+                            Kind::Plain(owner) => owner.len(),
+                            Kind::Ranges(_, Spans { first, .. }) => {
+                                first.live.map_or(0, |len| len.get() as usize)
+                            }
+                        });
+                    }
                     drop(self.parts.pop());
                     self.len = self.parts.last().map_or(0, |part| part.end);
                 }
             }
             *budget -= 1;
         }
-        (
-            if self.parts.is_empty() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            },
-            released,
-        )
+        if CREDIT {
+            credit.append(released);
+        }
+        if self.parts.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 
     pub(super) fn try_json(owner: storage::Shared) -> crate::Result<Self> {
@@ -170,11 +182,10 @@ impl<'d> Input<'d> {
         Ok(input)
     }
 
-    pub(super) fn new<I, O>(owners: I) -> crate::Result<Self>
+    pub(super) fn new<I>(owners: I) -> crate::Result<Self>
     where
-        I: IntoIterator<Item = O>,
-        I::IntoIter: ExactSizeIterator,
-        storage::Shared<resident::State<'d>>: From<O>,
+        I: IntoIterator<IntoIter: ExactSizeIterator>,
+        storage::Shared<resident::State<'d>>: From<I::Item>,
     {
         let owners = owners.into_iter();
         let mut input = Self {

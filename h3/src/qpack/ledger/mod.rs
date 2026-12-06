@@ -218,8 +218,10 @@ impl Ledger {
         })
     }
 
-    pub(super) fn floor(&self) -> Option<u64> {
-        store::raw::minimum(&self.store)
+    /// Unacknowledged insertions and outstanding references both protect this
+    /// absolute index and every newer entry from eviction.
+    pub(super) fn floor(&self, received: u64) -> u64 {
+        store::raw::minimum(&self.store).map_or(received, |floor| floor.min(received))
     }
 
     pub(super) fn initial(&mut self, id: u64) -> Option<Occupied<'_>> {

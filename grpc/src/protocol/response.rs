@@ -1,47 +1,39 @@
 use std::mem;
 
 use sark_http::{
-    field,
     field::metadata::{Metadata, block},
+    field::{self, Constant as _},
+    literal,
 };
 
 use crate::{
-    Reason, metadata,
-    protocol::{
-        fields,
-        section::{self, Valid},
-    },
+    Reason, Retained,
+    metadata::{self, sealed},
+    protocol::section::{self, Valid},
 };
 
 #[derive(Clone, Copy)]
-pub struct Fields<'a> {
-    metadata: &'a metadata::Metadata,
+pub struct Initial<M>(pub M);
+
+impl field::Constant for Initial<()> {
+    const ENTRY: field::Entry<'static> = field::Entry::pseudo(
+        field::Pseudo::Status,
+        literal!(field::Value::try_bytes(b"200")),
+    );
 }
 
-impl<'a> Fields<'a> {
-    pub const fn new(metadata: &'a metadata::Metadata) -> Self {
-        Self { metadata }
+impl field::Source for Initial<()> {
+    const SECTION_SIZE: Option<usize> =
+        Some(super::list_size(Self::ENTRY) + super::list_size(super::ContentType::ENTRY));
+
+    fn emit<'field, Out: field::Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        sink.constant::<Self>()?.constant::<super::ContentType>()
     }
 }
 
-impl field::Source for Fields<'_> {
-    fn emit<'field, Out: field::Sink<'field>>(
-        &'field self,
-        mut sink: Out,
-    ) -> Result<Out, Out::Error> {
-        sink = sink.entry(
-            const {
-                field::Entry::pseudo(
-                    field::Pseudo::Status,
-                    field::literal!(field::Value::try_bytes(b"200")),
-                )
-            },
-        )?;
-        sink = sink.field(
-            field::literal!(field::Lower::try_bytes(b"content-type")),
-            field::literal!(field::Value::try_bytes(b"application/grpc+proto")),
-        )?;
-        fields::emit(self.metadata, sink)
+impl field::Source for Initial<&metadata::Metadata> {
+    fn emit<'field, Out: field::Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        sealed::emit(self.0, Initial(()).emit(sink)?)
     }
 }
 
@@ -57,7 +49,7 @@ impl Head {
         Self::from_owner(fields)
     }
 
-    pub(crate) fn from_owner(fields: section::Owner) -> Result<Self, crate::Status> {
+    pub(crate) fn from_owner(fields: Retained) -> Result<Self, crate::Status> {
         let fields = Valid::admit::<block::Response>(fields, block::Kind::Initial)?;
         if fields.header().has_status() {
             return Err(crate::Status::new(

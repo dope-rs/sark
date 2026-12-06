@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 pub mod common;
 
 use std::{cell::Cell, net::Shutdown, time::Instant};
@@ -76,7 +76,7 @@ fn finishes_outputs() {
         .expect("listener layout");
         let mut reports =
             reclaim::Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        ().try_run(
+        ().run(
             layout,
             Value::new((reason.as_slice(), &facts)),
             (),
@@ -100,7 +100,7 @@ fn finishes_outputs() {
                         session.driver(),
                     )
                     .expect("listener build");
-                let result = Session::run_for(session, native, GUARD, |app| {
+                let result = PROPAGATE.run_for(session, native, GUARD, |app| {
                     let addr = Listener::local_addr(app.inspect().get_ref());
                     for closed in 1..=peers {
                         Peer::at(addr)
@@ -136,10 +136,8 @@ fn finishes_outputs() {
                     .map_err(|error| error.cause())
                     .expect("listener session");
             },
-        )
-        .as_ref()
-        .map_err(|error| error.cause())
-        .expect("driver retirement");
+            |result| result.expect("driver retirement"),
+        );
         assert_eq!(facts.closed.hits(), u32::from(peers));
         let peers = usize::from(peers);
         assert!(facts.error.take().is_none(), "listener observation");
@@ -192,7 +190,7 @@ fn switch_moves_tail_once() {
     .and_then(|needs| needs.resolve::<Throughput>())
     .expect("listener layout");
     let mut reports = reclaim::Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().try_run(
+    ().run(
         layout,
         Value::new(&facts),
         (),
@@ -217,7 +215,7 @@ fn switch_moves_tail_once() {
                     session.driver(),
                 )
                 .expect("listener build");
-            let result = Session::run_for(session, native, GUARD, |app| {
+            let result = PROPAGATE.run_for(session, native, GUARD, |app| {
                 let addr = Listener::local_addr(app.inspect().get_ref());
                 let socket = Peer::at(addr).try_connect().expect("handoff peer");
                 socket.read_wait(Some(GUARD)).expect("read deadline");
@@ -273,10 +271,8 @@ fn switch_moves_tail_once() {
                 .map_err(|error| error.cause())
                 .expect("listener session");
         },
-    )
-    .as_ref()
-    .map_err(|error| error.cause())
-    .expect("driver retirement");
+        |result| result.expect("driver retirement"),
+    );
     reports.assert_empty();
     assert_eq!((sent.hits(), moved.hits(), closed.hits()), (1, 1, 1));
 }

@@ -1,6 +1,6 @@
 mod incoming;
+mod opening;
 mod queued;
-mod removed;
 mod requests;
 mod select;
 mod streams;
@@ -12,109 +12,90 @@ use crate::server::task::{
     works::{self, queued_flow},
 };
 pub use incoming::Incoming;
-pub use queued::{Batch, Queued};
-pub use removed::Removed;
+pub use opening::Opening;
+pub use queued::Queued;
 pub use requests::Requests;
 pub use select::Select;
 pub use streams::Streams;
-pub use turn::{Guarded, Turn};
+pub use turn::Turn;
 pub use worker::Worker;
 
 use crate::{
     conn::event,
     frame::numbers,
     server::{
-        self,
+        self, Target,
         app::{Diagnostic, Response, respond},
-        response,
-        task::{Connection, identify, registry, timers::Transitions},
+        payload, response,
+        task::{Connection, Pool, identify, registry, timers::Transitions},
     },
     stream,
 };
 use dope::{
     core::{
-        driver::{route::Identity, schedule::app::step::Flow},
+        driver::{Local, route::Identity, schedule::app::step::Flow},
         executor::task::{
             Stream,
-            storage::fixed::{
-                self,
-                schedule::{self, ready::owned},
-            },
+            storage::fixed::{self, schedule},
         },
     },
     manifold::network::listener::conn,
 };
 use o3::{
     base::num::Epoch,
-    depot::{arena::slab::external, queue::indexed::lanes::entry},
-    mem::{Lease, lease, slot},
+    depot::{arena::slab::external, map::direct, queue::indexed::lanes::entry},
+    mem::slot,
 };
 use sark_core::{
     body::{self, credit},
+    deadline::timeline::Transition,
     life::{self, exchange, mode, owners},
     manifold::{
         schedule::{ControlTurn, DataTurn, WorkClass},
+        stream::Boundary,
         task,
     },
 };
 use sark_http::{
-    field::metadata::section::rules, owner::cause, payload::response::dispatch::chunk::Chunk,
+    field::metadata::section::rules, method::Method, owner::cause,
+    payload::response::dispatch::chunk::Chunk,
 };
 use std::{convert::Infallible, fmt::Debug, pin::Pin, task::Poll};
 
-pub struct Input<'a, 'account, R, O: credit::Origin, C, T> {
-    pub row: R,
-    pub ledger: &'a mut credit::raw::Ledger<'account, O>,
-    pub native: &'a mut C,
-    pub turn: &'a mut T,
+pub struct Guarded<'method, Tag> {
+    pub method: &'method Method,
+    pub waiting: [Tag; 2],
+    pub admitted: [Tag; 2],
 }
 
-pub type Current<
+pub struct Batch<'a, 'meta, 'work, 'd, I, ID: Identity + 'd, F: rules::Policy, M, P, T> {
+    pub book: &'a mut Requests<I, 9>,
+    pub native: &'a mut Connection<'d, F>,
+    pub turn: &'a mut Turn<'meta, 'work, 'd, conn::Id<'d, ID>, M, P>,
+    pub table: &'a mut registry::Table,
+    pub index: &'a mut direct::Table<stream::Key, T>,
+    pub sent: bool,
+}
+
+pub struct Input<
     'a,
     'account,
-    'row,
-    'value,
     'meta,
     'work,
     'd,
-    I,
-    O,
-    F,
-    E,
+    R,
+    O: credit::Origin,
+    F: rules::Policy,
+    E: event::Evidence,
     Owner,
     M,
     P,
-    const N: usize,
-> = Input<
-    'a,
-    'account,
-    Selected<'row, 'value, I, O, N>,
-    O,
-    Connection<'d, F, E>,
-    Turn<'meta, 'work, 'd, Owner, M, P>,
->;
-
-pub type Selected<'row, 'value, I, O, const N: usize> = credit::raw::Loan<
-    slot::Occupied<'value, sark_core::manifold::schedule::Entry<'row, stream::Key, I, N>>,
-    O,
->;
-
-pub type Ready<'plane, 'turn, 'd, F, ID, Case = ()> =
-    schedule::raw::Item<'plane, 'turn, 'd, F, server::Target<'d, ID>, server::Target<'d, ID>, Case>;
-
-pub type Dequeued<'a, 'd, Flat, ID, Case = ()> = Lease<
-    schedule::raw::Record<
-        'a,
-        'd,
-        Flat,
-        server::Target<'d, ID>,
-        owned::Dequeued<'a, 'd, server::Target<'d, ID>>,
-        Case,
-    >,
-    lease::Open,
->;
-
-type Pool<'d, Flat, ID> = schedule::Pool<'d, Flat, ID, server::Target<'d, ID>>;
+> {
+    pub row: R,
+    pub ledger: &'a mut credit::raw::Ledger<'account, O>,
+    pub native: &'a mut Connection<'d, F, E>,
+    pub turn: &'a mut Turn<'meta, 'work, 'd, Owner, M, P>,
+}
 
 /// # Safety
 /// Only the held Body selected by the original committed stream may resume.
@@ -126,8 +107,8 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
             'slot,
             'd,
             Self,
-            server::Target<'d, ID>,
-            schedule::raw::Attached<'slot, 'd, server::Target<'d, ID>>,
+            Target<'d, ID>,
+            schedule::raw::Attached<'slot, 'd, Target<'d, ID>>,
         >,
     );
 
@@ -146,8 +127,8 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
             P,
             fixed::Id<'_, 'd, ID, external::Key<Epoch>>,
         >,
-        item: Ready<'plane, 'turn, 'd, Self, ID, Case>,
-        driver: &'call mut dope::core::driver::Local<'d>,
+        item: schedule::raw::Item<'plane, 'turn, 'd, Self, Target<'d, ID>, Target<'d, ID>, Case>,
+        driver: &'call mut Local<'d>,
         quota: [&mut u32; N],
         body_tag: Tag,
         end_tag: Tag,
@@ -219,8 +200,8 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
                     respond(turn.mode, call, &error, turn.report);
                     drop(error);
                     // SAFETY: The resumed Source returned its preceding output row before retirement.
-                    response::raw::retire::<_, _, _, _, true, false>(
-                        carrier,
+                    response::raw::retire::<_, _, true, false>(
+                        carrier.egress(),
                         turn.owner,
                         stream,
                         turn.mode,
@@ -232,7 +213,7 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
                     return (Flow::Yield, ControlTurn::idle());
                 }
             };
-            let blocked = (carrier.queued() >= turn.limits.max_outbound_bytes)
+            let blocked = (carrier.protocol().queued() >= turn.limits.max_outbound_bytes)
                 .then_some(crate::conn::DataBlock::Egress);
             let mut vacant = match book.requests.try_vacant(stream) {
                 Ok(vacant) => vacant,
@@ -272,7 +253,7 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
                 .stream();
             if let Some(binding) = table.entry(index, stream) {
                 binding.discard();
-                let blocked = (carrier.queued() >= turn.limits.max_outbound_bytes)
+                let blocked = (carrier.protocol().queued() >= turn.limits.max_outbound_bytes)
                     .then_some(crate::conn::DataBlock::Egress);
                 let mut vacant = match book.requests.try_vacant(stream) {
                     Ok(vacant) => vacant,
@@ -296,6 +277,63 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
         };
         (queued_flow(queue, turn.owner, false), control)
     }
+}
+
+fn progress<C: Copy, M>(call: exchange::Id<C, stream::Key>, boundary: Boundary, mode: &mut M)
+where
+    M: life::Mode<C, stream::Key, Observer: Transitions>,
+{
+    if let Some(observer) = mode.observer() {
+        Transitions::transition(observer, call.stream(), Transition::BodyProgress);
+    }
+    if matches!(boundary, Boundary::End) {
+        mode.observe(life::Event::InputFinished(call));
+    }
+}
+
+unsafe fn discard_finished<
+    'd,
+    B: body::Release,
+    I,
+    O: credit::Origin,
+    C: Copy,
+    M,
+    const N: usize,
+    const DATA: usize,
+>(
+    mut input: server::Selected<'_, '_, I, O, N>,
+    data: [event::raw::DataPayload<'d>; DATA],
+    boundary: Boundary,
+    ledger: &mut credit::raw::Ledger<'_, O>,
+    call: exchange::Id<C, stream::Key>,
+    mode: &mut M,
+) -> Option<numbers::ErrorCode>
+where
+    M: life::Mode<C, stream::Key, Observer: Transitions>,
+{
+    const { assert!(DATA <= 1) };
+    if DATA == 0 {
+        input.into_uninit();
+        return None;
+    }
+    progress(call, boundary, mode);
+    for data in data {
+        data.discard();
+    }
+    let original = input.as_mut_ptr();
+    let pointer = unsafe { (*original.as_ptr()).as_mut_ptr() }.cast::<B>();
+    let value = unsafe { input.project(pointer) };
+    let row = unsafe { original.as_ptr().read() };
+    Some(unsafe {
+        release_request(
+            row,
+            value,
+            ledger,
+            call,
+            mode,
+            numbers::ErrorCode::ProtocolError,
+        )
+    })
 }
 
 pub(in crate::server) unsafe fn release_request<
@@ -322,7 +360,7 @@ where
     row.into_uninit();
     match value.release().try_abandon(ledger, &mut mode.body(call)) {
         Ok(()) => code,
-        Err(error) => server::payload::Error::Body(body::Error::Credit(error)).code(),
+        Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
     }
 }
 
@@ -341,12 +379,12 @@ where
 }
 
 pub(in crate::server) fn release<'slot, 'reg, 'd, ID, T, Flat, Queue, const N: usize>(
-    vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
+    vacant: schedule::raw::Vacant<'slot, 'd, Flat, Target<'d, ID>, Queue>,
     task: registry::Entry<'reg, T>,
     quota: [&mut u32; N],
 ) where
     ID: Identity + 'd,
-    Queue: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
+    Queue: schedule::raw::Placement<'slot, 'd, Source = Target<'d, ID>>,
 {
     task.discard();
     task::Quota::new(quota).release(vacant);

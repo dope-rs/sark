@@ -76,6 +76,10 @@ impl<'a> Span<'a> {
         }
     }
 
+    pub fn is_media(self, base: &[u8]) -> bool {
+        self.starts_with(base) && matches!(self.get(base.len()), None | Some(b'+'))
+    }
+
     pub fn starts_with(self, prefix: &[u8]) -> bool {
         let (first, second) = prefix.split_at(prefix.len().min(self.first.len()));
         self.first.starts_with(first) && self.second.starts_with(second)
@@ -134,8 +138,8 @@ impl<'a> Entry<'a> {
     }
 }
 
-impl<'field> From<&Entry<'field>> for Entry<'field> {
-    fn from(field: &Entry<'field>) -> Self {
+impl From<&Self> for Entry<'_> {
+    fn from(field: &Self) -> Self {
         *field
     }
 }

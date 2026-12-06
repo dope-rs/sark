@@ -1,16 +1,23 @@
 use std::marker::PhantomData;
 
-use super::{
-    dispatch, headers,
-    status::{self, Code},
+use o3::buffer::resident::bound::Unbounded;
+
+use crate::{
+    h1::{self, codec::numbers},
+    payload::{
+        self, fixed,
+        response::{
+            dispatch, headers,
+            status::{self, Code},
+        },
+    },
 };
-use crate::{h1, payload};
 
 /// An input-independent response whose fields and body are admitted constants.
 pub trait Spec: headers::Fields {
     const STATUS: Code;
     const BODY: &'static [u8];
-    const HEAD: Head<Reply<Self>>;
+    const HEAD: Head<'static, Reply<Self>>;
 }
 
 pub struct Reply<D>(PhantomData<fn() -> D>);
@@ -26,28 +33,28 @@ impl<S: Spec> status::Constant for Reply<S> {
 impl<'req, 'd, Ranges: Copy + 'd, D, S: Spec> dispatch::Emit<'req, 'd, D, Ranges> for Reply<S> {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
-    type Bound = o3::buffer::resident::bound::Unbounded;
+    type Bound = Unbounded;
     const BODY: payload::Kind = payload::Kind::Inline;
-    const DECLARED: Option<Head<Self>> = Some(S::HEAD);
+    const DECLARED: Option<Head<'d, Self>> = Some(S::HEAD);
 
     fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(
         self,
         writer: W,
     ) -> W::Done {
-        writer.fixed::<Self, _, _>((), PhantomData::<S>, payload::fixed::Body::new(S::BODY))
+        writer.fixed::<Self, _, _>((), PhantomData::<S>, fixed::Body::new(S::BODY))
     }
 }
 
 /// Immutable HTTP/1 framing for the exact declared reply.
-pub struct Head<R> {
+pub struct Head<'a, R> {
     status: Code,
-    prefix: &'static [u8],
-    body: &'static [u8],
+    prefix: &'a [u8],
+    body: &'a [u8],
     reply: PhantomData<fn() -> R>,
 }
 
-impl<D: Spec> Head<Reply<D>> {
-    const LENGTH: ([u8; 20], usize) = h1::codec::numbers::decimal_length(D::BODY.len());
+impl<D: Spec> Head<'_, Reply<D>> {
+    const LENGTH: ([u8; 20], usize) = numbers::decimal_length(D::BODY.len());
     const PARTS: [&'static [u8]; 9] = [
         b" ",
         &D::STATUS.as_bytes(),
@@ -57,7 +64,7 @@ impl<D: Spec> Head<Reply<D>> {
             None => b"",
         },
         b"\r\n",
-        D::FIELDS.wire(),
+        <D::Lines as headers::Sequence<D>>::GROUP.wire(),
         h1::CONTENT_LENGTH,
         Self::LENGTH.0.split_at(Self::LENGTH.1).1,
         b"\r\n",
@@ -96,8 +103,8 @@ impl<D: Spec> Head<Reply<D>> {
     }
 }
 
-impl<R> Head<R> {
-    pub fn parts(&self) -> (Code, &'static [u8], &'static [u8]) {
+impl<'a, R> Head<'a, R> {
+    pub fn parts(&self) -> (Code, &'a [u8], &'a [u8]) {
         (self.status, self.prefix, self.body)
     }
 }

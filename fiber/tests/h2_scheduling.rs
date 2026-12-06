@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 pub mod common;
 
 use std::{array, cell::Cell, net::SocketAddr, task::Poll, time::Duration};
@@ -11,7 +11,6 @@ use common::{
         peer::Peer,
         server::{CONFIG, Request, Server},
     },
-    route::keep::events::diagnose,
     server::Plan,
 };
 use dope::core::driver::schedule;
@@ -134,13 +133,13 @@ fn close_cancels_once() {
         let listener = Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
         let address = listener.local_addr();
         let server = Server::new(CONFIG, 2, State::default());
-        let plan = server.try_plan(address).expect("plan");
-        let mut reports = Plan::try_reports(&plan).expect("claims");
-        let plan = plan.with_bound(listener);
+        let plan = server.try_plan(address).expect("plan").with_bound(listener);
         let layout = Needs::from_tree(&plan)
             .and_then(|needs| needs.exact::<timing::Throughput>())
             .expect("resources");
+        let mut reports = Plan::reports(layout);
         let facts = Cell::new(Vec::new());
+        let mut faults = Vec::new();
         ().run(
             layout,
             (),
@@ -155,7 +154,7 @@ fn close_cancels_once() {
                         let hash = HashState::new(driver, listener::Domain::for_listener(ROUTE));
                         let (pending, prepared) = plan
                             .tasks(2)
-                            .observe(Log(&facts, diagnose))
+                            .observe(Log(&facts, &mut faults))
                             .prepare_in(wire, hash, driver)
                             .expect("install");
 
@@ -170,107 +169,111 @@ fn close_cancels_once() {
                         let listener = prepared
                             .build(router, &watch, driver)
                             .expect("observed H2 listener");
-                        Session::run_for(session, listener, Duration::from_secs(3), |app| {
-                            let (mut socket, mut client) =
-                                Peer::try_connect(address, Duration::from_secs(3))
-                                    .expect("H2 peer connection");
-                            let path = if streamed {
-                                b"/stream".as_slice()
-                            } else {
-                                b"/blocked"
-                            };
-                            let first = Request::new(path)
-                                .try_start(&mut client, Boundary::End)
-                                .expect("first task");
-                            let second = Request::new(path)
-                                .try_start(&mut client, Boundary::End)
-                                .expect("second task");
-                            assert_ne!(first, second);
-                            Peer::new(&mut socket, &mut client)
-                                .try_flush()
-                                .expect("H2 peer flush");
-                            fibers::TEST
-                                .try_wait(
-                                    app,
-                                    &Count {
-                                        facts: &facts,
-                                        event: if streamed {
-                                            "response-committed"
-                                        } else {
-                                            "task-admitted"
+                        PROPAGATE
+                            .run_for(session, listener, Duration::from_secs(3), |app| {
+                                let (mut socket, mut client) =
+                                    Peer::try_connect(address, Duration::from_secs(3))
+                                        .expect("H2 peer connection");
+                                let path = if streamed {
+                                    b"/stream".as_slice()
+                                } else {
+                                    b"/blocked"
+                                };
+                                let first = Request::new(path)
+                                    .try_start(&mut client, Boundary::End)
+                                    .expect("first task");
+                                let second = Request::new(path)
+                                    .try_start(&mut client, Boundary::End)
+                                    .expect("second task");
+                                assert_ne!(first, second);
+                                Peer::new(&mut socket, &mut client)
+                                    .try_flush()
+                                    .expect("H2 peer flush");
+                                fibers::TEST
+                                    .try_wait(
+                                        app,
+                                        &Count {
+                                            facts: &facts,
+                                            event: if streamed {
+                                                "response-committed"
+                                            } else {
+                                                "task-admitted"
+                                            },
                                         },
-                                    },
-                                    2,
-                                )
-                                .expect("H2 progress");
-                            assert_eq!(
-                                Count {
-                                    facts: &facts,
-                                    event: "task-admitted"
+                                        2,
+                                    )
+                                    .expect("H2 progress");
+                                assert_eq!(
+                                    Count {
+                                        facts: &facts,
+                                        event: "task-admitted"
+                                    }
+                                    .hits(),
+                                    2
+                                );
+                                drop(socket);
+                                drop(client);
+                                fibers::TEST
+                                    .try_wait(
+                                        app,
+                                        &Count {
+                                            facts: &facts,
+                                            event: if streamed {
+                                                "exchange-retired"
+                                            } else {
+                                                "task-cancelled"
+                                            },
+                                        },
+                                        2,
+                                    )
+                                    .expect("H2 progress");
+                                let observed = facts.take();
+                                let mut cancels = observed
+                                    .iter()
+                                    .filter_map(|&(kind, stream)| {
+                                        (kind == "task-cancelled")
+                                            .then_some(Identity::from(stream).wire())
+                                    })
+                                    .collect::<Vec<_>>();
+                                facts.set(observed);
+                                cancels.sort_unstable();
+                                let mut expected =
+                                    [u64::from(first.into_u32()), u64::from(second.into_u32())];
+                                expected.sort_unstable();
+                                if streamed {
+                                    assert!(
+                                        cancels.is_empty(),
+                                        "ready tasks are not cancelled twice"
+                                    );
+                                    assert_eq!(
+                                        Count {
+                                            facts: &facts,
+                                            event: "task-poll-ready"
+                                        }
+                                        .hits(),
+                                        2
+                                    );
+                                    assert_eq!(
+                                        Count {
+                                            facts: &facts,
+                                            event: "exchange-retired"
+                                        }
+                                        .hits(),
+                                        2
+                                    );
+                                    assert_eq!(server.state.stream.drops.get(), 2);
+                                    assert!(!server.state.stream.moved.get());
+                                } else {
+                                    assert_eq!(cancels, expected);
                                 }
-                                .hits(),
-                                2
-                            );
-                            drop(socket);
-                            drop(client);
-                            fibers::TEST
-                                .try_wait(
-                                    app,
-                                    &Count {
-                                        facts: &facts,
-                                        event: if streamed {
-                                            "exchange-retired"
-                                        } else {
-                                            "task-cancelled"
-                                        },
-                                    },
-                                    2,
-                                )
-                                .expect("H2 progress");
-                            let observed = facts.take();
-                            let mut cancels = observed
-                                .iter()
-                                .filter_map(|&(kind, stream)| {
-                                    (kind == "task-cancelled")
-                                        .then_some(Identity::from(stream).wire())
-                                })
-                                .collect::<Vec<_>>();
-                            facts.set(observed);
-                            cancels.sort_unstable();
-                            let mut expected =
-                                [u64::from(first.into_u32()), u64::from(second.into_u32())];
-                            expected.sort_unstable();
-                            if streamed {
-                                assert!(cancels.is_empty(), "ready tasks are not cancelled twice");
-                                assert_eq!(
-                                    Count {
-                                        facts: &facts,
-                                        event: "task-poll-ready"
-                                    }
-                                    .hits(),
-                                    2
-                                );
-                                assert_eq!(
-                                    Count {
-                                        facts: &facts,
-                                        event: "exchange-retired"
-                                    }
-                                    .hits(),
-                                    2
-                                );
-                                assert_eq!(server.state.stream.drops.get(), 2);
-                                assert!(!server.state.stream.moved.get());
-                            } else {
-                                assert_eq!(cancels, expected);
-                            }
-                        })
-                        .expect("runtime");
+                            })
+                            .expect("runtime");
                     };
                 })
             },
             |result| result.expect("H2 topology"),
         );
-        assert_eq!(server.state.observed(), (false, None));
+        assert_eq!(server.state.observed(), (false, None), "{faults:?}");
         reports.assert_empty();
     }
 }
@@ -281,13 +284,13 @@ fn burst_wakes_siblings() {
     let listener = Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listener");
     let address = listener.local_addr();
     let server = Server::new(CONFIG, TASKS, State::default());
-    let plan = server.try_plan(address).expect("plan");
-    let mut reports = Plan::try_reports(&plan).expect("claims");
-    let plan = plan.with_bound(listener);
+    let plan = server.try_plan(address).expect("plan").with_bound(listener);
     let layout = Needs::from_tree(&plan)
         .and_then(|needs| needs.exact::<timing::Throughput>())
         .expect("resources");
+    let mut reports = Plan::reports(layout);
     let facts = Cell::new(Vec::new());
+    let mut faults = Vec::new();
     ().run(
         layout,
         (),
@@ -302,7 +305,7 @@ fn burst_wakes_siblings() {
                     let hash = HashState::new(driver, listener::Domain::for_listener(ROUTE));
                     let (pending, prepared) = plan
                         .tasks(TASKS)
-                        .observe(Log(&facts, diagnose))
+                        .observe(Log(&facts, &mut faults))
                         .prepare_in(wire, hash, driver)
                         .expect("H2 storage");
 
@@ -317,79 +320,80 @@ fn burst_wakes_siblings() {
                     let listener = prepared.build(router, &watch, driver).expect("H2 listener");
 
                     let start = driver.driver_ref().clock().now().into();
-                    Session::run_at(session, listener, start, Duration::from_secs(3), |app| {
-                        let (mut socket, mut client) =
-                            Peer::try_connect(address, Duration::from_secs(3))
-                                .expect("H2 peer connection");
-                        for _ in 0..TASKS {
-                            Request::new(b"/parked")
-                                .try_start(&mut client, Boundary::End)
-                                .expect("parked task");
-                        }
-                        Peer::new(&mut socket, &mut client)
-                            .try_flush()
-                            .expect("H2 peer flush");
-                        assert!(client.queued() == 0);
-                        let pending = Count {
-                            facts: &facts,
-                            event: "task-poll-pending",
-                        };
-                        app.drive_on(
-                            (start, Duration::from_secs(3)),
-                            PollFn::new(|context| {
-                                if pending.hits() < TASKS as u32 {
-                                    context.wake();
-                                    return Poll::Pending;
-                                }
-                                Poll::Ready(())
-                            }),
-                        )
-                        .expect("first waits");
-                        assert_eq!(pending.hits(), TASKS as u32);
-                        let next = start
-                            .try_add(Duration::from_secs(1))
-                            .expect("second wait time");
-                        let mut yielded = false;
-                        let snapshot = app
-                            .drive_on(
-                                (next, Duration::from_secs(3)),
+                    PROPAGATE
+                        .run_at(session, listener, start, Duration::from_secs(3), |app| {
+                            let (mut socket, mut client) =
+                                Peer::try_connect(address, Duration::from_secs(3))
+                                    .expect("H2 peer connection");
+                            for _ in 0..TASKS {
+                                Request::new(b"/parked")
+                                    .try_start(&mut client, Boundary::End)
+                                    .expect("parked task");
+                            }
+                            Peer::new(&mut socket, &mut client)
+                                .try_flush()
+                                .expect("H2 peer flush");
+                            assert!(client.protocol().queued() == 0);
+                            let pending = Count {
+                                facts: &facts,
+                                event: "task-poll-pending",
+                            };
+                            app.drive_on(
+                                (start, Duration::from_secs(3)),
                                 PollFn::new(|context| {
-                                    if !yielded {
-                                        yielded = true;
+                                    if pending.hits() < TASKS as u32 {
                                         context.wake();
                                         return Poll::Pending;
                                     }
-                                    Poll::Ready(pending.hits() - TASKS as u32)
+                                    Poll::Ready(())
                                 }),
                             )
-                            .expect("second waits");
-                        assert_eq!(snapshot, TASKS as u32);
-                        drop(socket);
-                        drop(client);
-                        let cancels = Count {
-                            facts: &facts,
-                            event: "task-cancelled",
-                        };
-                        app.drive_on(
-                            (next, Duration::from_secs(3)),
-                            PollFn::new(|context| {
-                                if cancels.hits() < TASKS as u32 {
-                                    context.wake();
-                                    return Poll::Pending;
-                                }
-                                Poll::Ready(())
-                            }),
-                        )
-                        .expect("cancelled waits");
-                        assert_eq!(cancels.hits(), TASKS as u32);
-                    })
-                    .expect("runtime");
+                            .expect("first waits");
+                            assert_eq!(pending.hits(), TASKS as u32);
+                            let next = start
+                                .try_add(Duration::from_secs(1))
+                                .expect("second wait time");
+                            let mut yielded = false;
+                            let snapshot = app
+                                .drive_on(
+                                    (next, Duration::from_secs(3)),
+                                    PollFn::new(|context| {
+                                        if !yielded {
+                                            yielded = true;
+                                            context.wake();
+                                            return Poll::Pending;
+                                        }
+                                        Poll::Ready(pending.hits() - TASKS as u32)
+                                    }),
+                                )
+                                .expect("second waits");
+                            assert_eq!(snapshot, TASKS as u32);
+                            drop(socket);
+                            drop(client);
+                            let cancels = Count {
+                                facts: &facts,
+                                event: "task-cancelled",
+                            };
+                            app.drive_on(
+                                (next, Duration::from_secs(3)),
+                                PollFn::new(|context| {
+                                    if cancels.hits() < TASKS as u32 {
+                                        context.wake();
+                                        return Poll::Pending;
+                                    }
+                                    Poll::Ready(())
+                                }),
+                            )
+                            .expect("cancelled waits");
+                            assert_eq!(cancels.hits(), TASKS as u32);
+                        })
+                        .expect("runtime");
                 };
             })
         },
         |result| result.expect("H2 topology"),
     );
-    assert_eq!(server.state.observed(), (false, None));
+    assert_eq!(server.state.observed(), (false, None), "{faults:?}");
     reports.assert_empty();
 }
 
@@ -406,13 +410,13 @@ fn renewals_precede_tasks() {
     };
     let server =
         Server::new(CONFIG, 1, State::with_guard(GuardProbe::default())).with_config(protocol);
-    let plan = server.try_plan(address).expect("plan");
-    let mut reports = Plan::try_reports(&plan).expect("claims");
-    let plan = plan.with_bound(listener);
+    let plan = server.try_plan(address).expect("plan").with_bound(listener);
     let layout = Needs::from_tree(&plan)
         .and_then(|needs| needs.exact::<timing::Throughput>())
         .expect("resources");
+    let mut reports = Plan::reports(layout);
     let facts = Cell::new(Vec::new());
+    let mut faults = Vec::new();
     ().run(
         layout,
         (),
@@ -431,7 +435,7 @@ fn renewals_precede_tasks() {
                     let hash = HashState::new(driver, listener::Domain::for_listener(ROUTE));
                     let (pending, prepared) = plan
                         .tasks(1)
-                        .observe(Log(&facts, diagnose))
+                        .observe(Log(&facts, &mut faults))
                         .prepare_in(wire, hash, driver)
                         .expect("H2 storage");
                     let due = timer;
@@ -447,153 +451,154 @@ fn renewals_precede_tasks() {
                     let listener = prepared.build(router, &watch, driver).expect("H2 listener");
 
                     let start = driver.driver_ref().clock().now().into();
-                    Session::run_at(session, listener, start, Duration::from_secs(3), |app| {
-                        let mut socket = Peer::try_open(address, Duration::from_secs(3))
-                            .expect("H2 peer connection");
-                        let mut config = protocol;
-                        config.local_settings.initial_window_size = 0;
-                        let mut client =
-                            Connection::<Response>::with_config(config).expect("H2 peer capacity");
-                        let streams = array::from_fn::<_, STREAMS, _>(|_| {
-                            Request::new(b"/segmented")
+                    PROPAGATE
+                        .run_at(session, listener, start, Duration::from_secs(3), |app| {
+                            let mut socket = Peer::try_open(address, Duration::from_secs(3))
+                                .expect("H2 peer connection");
+                            let mut config = protocol;
+                            config.local_settings.initial_window_size = 0;
+                            let mut client = Connection::<Response>::with_config(config)
+                                .expect("H2 peer capacity");
+                            let streams = array::from_fn::<_, STREAMS, _>(|_| {
+                                Request::new(b"/segmented")
+                                    .try_start(&mut client, Boundary::More)
+                                    .expect("body stream")
+                            });
+                            let guarded = Request::new(b"/guarded/body")
                                 .try_start(&mut client, Boundary::More)
-                                .expect("body stream")
-                        });
-                        let guarded = Request::new(b"/guarded/body")
-                            .try_start(&mut client, Boundary::More)
-                            .expect("guarded request");
-                        Peer::new(&mut socket, &mut client)
-                            .try_flush()
-                            .expect("body heads");
-                        let heads = Count {
-                            facts: &facts,
-                            event: "head-admitted",
-                        };
-                        let commit = Count {
-                            facts: &facts,
-                            event: "response-committed",
-                        };
-                        app.drive_on(
-                            (start, Duration::from_secs(3)),
-                            PollFn::new(|context| {
-                                if heads.hits() < STREAMS as u32 + 1 || commit.hits() == 0 {
-                                    context.wake();
-                                    return Poll::Pending;
-                                }
-                                Poll::Ready(())
-                            }),
-                        )
-                        .expect("body admissions");
-
-                        let parked = Request::new(b"/parked")
-                            .try_start(&mut client, Boundary::End)
-                            .expect("parked task");
-                        Peer::new(&mut socket, &mut client)
-                            .try_flush()
-                            .expect("parked request");
-                        let handler = start
-                            .try_add(Duration::from_millis(250))
-                            .expect("handler start time");
-                        let pending = Count {
-                            facts: &facts,
-                            event: "task-poll-pending",
-                        };
-                        app.drive_on(
-                            (handler, Duration::from_secs(3)),
-                            PollFn::new(|context| {
-                                if pending.hits() == 0 {
-                                    context.wake();
-                                    return Poll::Pending;
-                                }
-                                Poll::Ready(())
-                            }),
-                        )
-                        .expect("registered task timer");
-
-                        Peer::new(&mut socket, &mut client)
-                            .try_send(guarded, b"discarded", Boundary::End)
-                            .expect("guard input completion");
-                        for stream in streams {
+                                .expect("guarded request");
                             Peer::new(&mut socket, &mut client)
-                                .try_send(stream, b"first-", Boundary::More)
-                                .expect("timely body progress");
-                        }
-                        Peer::new(&mut socket, &mut client)
-                            .try_flush()
-                            .expect("partial body");
-                        let partial = start
-                            .try_add(Duration::from_millis(500))
-                            .expect("partial body time");
-                        app.drive_on(
-                            (partial, Duration::from_secs(3)),
-                            PollFn::new(|context| {
-                                let observed = facts.take();
-                                let ready = streams.iter().all(|stream| {
-                                    observed.iter().any(|&(kind, identity)| {
-                                        kind == "pre-admission-reserved"
-                                            && Identity::from(identity).wire()
-                                                == u64::from(stream.into_u32())
-                                    })
-                                });
-                                facts.set(observed);
-                                if !ready {
-                                    context.wake();
-                                    return Poll::Pending;
-                                }
-                                Poll::Ready(())
-                            }),
-                        )
-                        .expect("lazy body renewal");
-                        let observed = facts.take();
-                        assert_eq!(
-                            observed
-                                .iter()
-                                .filter(|&&(kind, identity)| {
-                                    kind == "input-finished"
-                                        && Identity::from(identity).wire()
-                                            == u64::from(guarded.into_u32())
-                                })
-                                .count(),
-                            1,
-                        );
-                        facts.set(observed);
+                                .try_flush()
+                                .expect("body heads");
+                            let heads = Count {
+                                facts: &facts,
+                                event: "head-admitted",
+                            };
+                            let commit = Count {
+                                facts: &facts,
+                                event: "response-committed",
+                            };
+                            app.drive_on(
+                                (start, Duration::from_secs(3)),
+                                PollFn::new(|context| {
+                                    if heads.hits() < STREAMS as u32 + 1 || commit.hits() == 0 {
+                                        context.wake();
+                                        return Poll::Pending;
+                                    }
+                                    Poll::Ready(())
+                                }),
+                            )
+                            .expect("body admissions");
 
-                        let due = handler
-                            .try_add(Duration::from_secs(1))
-                            .expect("handler expiry time");
-                        let cancels = Count {
-                            facts: &facts,
-                            event: "task-cancelled",
-                        };
-                        app.drive_on(
-                            (due, Duration::from_secs(3)),
-                            PollFn::new(|context| {
-                                if cancels.hits() == 0 {
-                                    context.wake();
-                                    return Poll::Pending;
-                                }
-                                Poll::Ready(())
-                            }),
-                        )
-                        .expect("expiry before task repoll");
-                        assert_eq!(pending.hits(), 1);
-                        let observed = facts.take();
-                        let expired = observed
-                            .iter()
-                            .filter_map(|&(kind, stream)| {
-                                (kind == "exchange-deadline-expired")
-                                    .then_some(Identity::from(stream).wire())
-                            })
-                            .collect::<Vec<_>>();
-                        assert_eq!(expired, [u64::from(parked.into_u32())]);
-                    })
-                    .expect("runtime");
+                            let parked = Request::new(b"/parked")
+                                .try_start(&mut client, Boundary::End)
+                                .expect("parked task");
+                            Peer::new(&mut socket, &mut client)
+                                .try_flush()
+                                .expect("parked request");
+                            let handler = start
+                                .try_add(Duration::from_millis(250))
+                                .expect("handler start time");
+                            let pending = Count {
+                                facts: &facts,
+                                event: "task-poll-pending",
+                            };
+                            app.drive_on(
+                                (handler, Duration::from_secs(3)),
+                                PollFn::new(|context| {
+                                    if pending.hits() == 0 {
+                                        context.wake();
+                                        return Poll::Pending;
+                                    }
+                                    Poll::Ready(())
+                                }),
+                            )
+                            .expect("registered task timer");
+
+                            Peer::new(&mut socket, &mut client)
+                                .try_send(guarded, b"discarded", Boundary::End)
+                                .expect("guard input completion");
+                            for stream in streams {
+                                Peer::new(&mut socket, &mut client)
+                                    .try_send(stream, b"first-", Boundary::More)
+                                    .expect("timely body progress");
+                            }
+                            Peer::new(&mut socket, &mut client)
+                                .try_flush()
+                                .expect("partial body");
+                            let partial = start
+                                .try_add(Duration::from_millis(500))
+                                .expect("partial body time");
+                            app.drive_on(
+                                (partial, Duration::from_secs(3)),
+                                PollFn::new(|context| {
+                                    let observed = facts.take();
+                                    let ready = streams.iter().all(|stream| {
+                                        observed.iter().any(|&(kind, identity)| {
+                                            kind == "pre-admission-reserved"
+                                                && Identity::from(identity).wire()
+                                                    == u64::from(stream.into_u32())
+                                        })
+                                    });
+                                    facts.set(observed);
+                                    if !ready {
+                                        context.wake();
+                                        return Poll::Pending;
+                                    }
+                                    Poll::Ready(())
+                                }),
+                            )
+                            .expect("lazy body renewal");
+                            let observed = facts.take();
+                            assert_eq!(
+                                observed
+                                    .iter()
+                                    .filter(|&&(kind, identity)| {
+                                        kind == "input-finished"
+                                            && Identity::from(identity).wire()
+                                                == u64::from(guarded.into_u32())
+                                    })
+                                    .count(),
+                                1,
+                            );
+                            facts.set(observed);
+
+                            let due = handler
+                                .try_add(Duration::from_secs(1))
+                                .expect("handler expiry time");
+                            let cancels = Count {
+                                facts: &facts,
+                                event: "task-cancelled",
+                            };
+                            app.drive_on(
+                                (due, Duration::from_secs(3)),
+                                PollFn::new(|context| {
+                                    if cancels.hits() == 0 {
+                                        context.wake();
+                                        return Poll::Pending;
+                                    }
+                                    Poll::Ready(())
+                                }),
+                            )
+                            .expect("expiry before task repoll");
+                            assert_eq!(pending.hits(), 1);
+                            let observed = facts.take();
+                            let expired = observed
+                                .iter()
+                                .filter_map(|&(kind, stream)| {
+                                    (kind == "exchange-deadline-expired")
+                                        .then_some(Identity::from(stream).wire())
+                                })
+                                .collect::<Vec<_>>();
+                            assert_eq!(expired, [u64::from(parked.into_u32())]);
+                        })
+                        .expect("runtime");
                 };
             })
         },
         |result| result.expect("H2 topology"),
     );
-    assert_eq!(server.state.observed(), (false, None));
+    assert_eq!(server.state.observed(), (false, None), "{faults:?}");
     reports.assert_empty();
 }
 
@@ -641,8 +646,7 @@ fn deferred_guard_resumes() {
                 );
                 for stream in [streams[0], streams[2]] {
                     peer.client
-                        .streams()
-                        .headers()
+                        .egress()
                         .trail(stream, [])
                         .expect("guarded trailers");
                 }

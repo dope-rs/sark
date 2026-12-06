@@ -12,13 +12,13 @@ use sark_http::{
 };
 
 use crate::{
-    Reason,
+    Reason, Retained,
     details::{Binary, Fault},
     protocol::{
         request::timeout,
         response,
         section::{
-            JOINED, Owner, Seal,
+            JOINED, PREFIX, Seal,
             part::End,
             seal::{self, Header, Span},
         },
@@ -68,14 +68,14 @@ struct Fold<'a> {
 
 impl Valid {
     pub(in crate::protocol) fn admit<C: block::Initial>(
-        owner: Owner,
+        owner: Retained,
         kind: block::Kind,
     ) -> Result<Self, seal::Error> {
         let mut storage = owner.into_lease();
         // SAFETY: Owner requires exactly this zeroed prefix followed by complete records.
         // Header is aligned to one; zero denotes valid values in all of its fields.
         let (header, bytes) = unsafe {
-            let (prefix, bytes) = storage.as_mut_slice().split_at_mut_unchecked(seal::LEN);
+            let (prefix, bytes) = storage.as_mut_slice().split_at_mut_unchecked(PREFIX);
             (&mut *prefix.as_mut_ptr().cast::<Header>(), bytes)
         };
         let mut seal = Seal::new(header, kind);
@@ -93,7 +93,7 @@ impl Valid {
         if fault != Fault::None {
             return Err(seal::Error::Stored(fault));
         }
-        let len = seal::LEN + fold.written;
+        let len = PREFIX + fold.written;
         storage.truncate(len);
         Ok(Self {
             storage: storage.freeze(),
@@ -142,7 +142,7 @@ impl Valid {
     pub(crate) fn entries(owner: Option<&Self>) -> impl Iterator<Item = Entry<'_>> {
         let fields = match owner {
             // SAFETY: Valid freezes the complete seal and admitted field sequence.
-            Some(owner) => unsafe { owner.storage.as_ref().get_unchecked(seal::LEN..) },
+            Some(owner) => unsafe { owner.storage.as_ref().get_unchecked(PREFIX..) },
             None => &[],
         };
         Iter {
@@ -162,13 +162,13 @@ impl Eq for Valid {}
 
 const _: () = {
     assert!(
-        core::mem::size_of::<Owner>()
+        core::mem::size_of::<Retained>()
             == core::mem::size_of::<
                 pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
             >()
     );
-    assert!(core::mem::size_of::<Option<Owner>>() == core::mem::size_of::<Owner>());
-    assert!(core::mem::size_of::<Valid>() == core::mem::size_of::<Owner>());
+    assert!(core::mem::size_of::<Option<Retained>>() == core::mem::size_of::<Retained>());
+    assert!(core::mem::size_of::<Valid>() == core::mem::size_of::<Retained>());
     assert!(core::mem::size_of::<Option<Valid>>() == core::mem::size_of::<Valid>());
 };
 
@@ -202,7 +202,8 @@ impl<'a> Iterator for Iter<'a> {
                     return None;
                 }
                 // SAFETY: Valid retains whole records and reserves JOINED in the name length.
-                let (field, joined) = unsafe { packed::raw::take::<JOINED>(&mut self.fields) };
+                let (field, joined) =
+                    unsafe { packed::raw::Iter::tagged::<JOINED>(&mut self.fields) };
                 if !joined {
                     return Some(field);
                 }
@@ -258,7 +259,7 @@ pub(crate) enum Terminal {
 
 impl Terminal {
     pub(crate) fn new(
-        owner: Owner,
+        owner: Retained,
         section: Section,
         initial: Option<status::Code>,
     ) -> Result<Self, crate::Status> {

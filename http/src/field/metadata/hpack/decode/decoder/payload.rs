@@ -1,14 +1,17 @@
+use crate::field::metadata::hpack::decode::mode::Output as _;
 use crate::{
     field::metadata::{
-        block::buffer,
-        huffman::{decoder, source},
+        block::{self, buffer},
+        hpack::huffman::{decoder, source},
         strings::{Cursor, Encoding},
     },
     payload::compress::dynamic::insert::{self, stages, write},
 };
 use o3::buffer::write::Sink;
 
-use crate::field::metadata::hpack::decode::{self, Admission, limit, mode, strings};
+use crate::field::metadata::hpack::decode::{
+    self, Admission, decoder::literal, limit, mode, strings,
+};
 
 #[repr(u8)]
 pub(in crate::field::metadata::hpack::decode) enum Outcome {
@@ -71,9 +74,9 @@ pub(in crate::field::metadata::hpack::decode) fn store<T: stages::Write>(
 }
 
 pub(in crate::field::metadata::hpack::decode) fn name<M: mode::Kind>(
-    buf: &mut buffer::Names,
+    buf: &mut buffer::Buffer<block::Scan>,
     string: &mut limit::StringState,
-    context: &limit::Literal,
+    context: &literal::Literal,
     payload: &[u8],
 ) -> Result<(), decode::Error> {
     match M::NAMES {
@@ -83,9 +86,9 @@ pub(in crate::field::metadata::hpack::decode) fn name<M: mode::Kind>(
 }
 
 pub(in crate::field::metadata::hpack::decode) fn value<M: mode::Kind>(
-    buf: &mut buffer::Values,
+    buf: &mut buffer::Buffer<block::Value>,
     string: &mut limit::StringState,
-    context: &mut limit::Named<M>,
+    context: &mut literal::Named<M>,
     payload: &[u8],
     sink: &mut M,
 ) -> Result<(), M::Error> {
@@ -94,7 +97,7 @@ pub(in crate::field::metadata::hpack::decode) fn value<M: mode::Kind>(
     match context.route() {
         mode::Route::Retain => retain(buf, string, limit, payload).map_err(Into::into),
         mode::Route::Count => discard(buf, string, index, limit, payload).map_err(Into::into),
-        mode::Route::Validate => {
+        mode::Route::Validate(_) => {
             let (_, valid) = string
                 .string
                 .feed_into(payload, string.validation)
@@ -102,15 +105,15 @@ pub(in crate::field::metadata::hpack::decode) fn value<M: mode::Kind>(
             string.validation = valid;
             Ok(())
         }
-        mode::Route::Direct(field) => M::string(field, sink, &mut string.string, payload),
-        mode::Route::Scratch(field) => M::scratch_string(field, &mut string.string, payload),
+        mode::Route::Direct(field) => field.write(sink, &mut string.string, payload),
+        mode::Route::Scratch(field) => field.write(sink, &mut string.string, payload),
     }
 }
 
 fn retain(
     buf: &mut buffer::Buffer<impl buffer::Scanner>,
     string: &mut limit::StringState,
-    limit: limit::Bound,
+    limit: limit::Limit,
     payload: &[u8],
 ) -> Result<(), decode::Error> {
     match string.retention {
@@ -124,7 +127,7 @@ fn discard(
     buf: &mut buffer::Buffer<impl buffer::Scanner>,
     string: &mut limit::StringState,
     index: mode::Index,
-    limit: limit::Bound,
+    limit: limit::Limit,
     payload: &[u8],
 ) -> Result<(), decode::Error> {
     if matches!(index, mode::Index::Indexed)

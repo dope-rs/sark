@@ -1,8 +1,29 @@
 use data::raw::Payload as _;
 use dope_net::link::egress::data;
-use o3::buffer::raw::Scatter as _;
+use o3::{
+    buffer::{
+        hold::Charge,
+        raw::Scatter as _,
+        storage,
+        write::{Commit, Sink as _, SpareExt as _},
+    },
+    mem::raw::Convert,
+};
 use sark_core::manifold::Content;
 use sark_http::payload::compress::{Compression as _, Gzip};
+
+#[test]
+fn retains_allocated_bytes() {
+    let mut bytes = storage::Owned::try_with(32).expect("body allocation");
+    let mut spare = bytes.spare();
+    spare.write_slice(b"ab").expect("initialized prefix");
+    Commit::commit(spare);
+    let capacity = bytes.capacity();
+    let value: Content<'_> = Convert::into(storage::NonEmpty::try_new(bytes).expect("body bytes"));
+    assert_eq!(value.len(), 2);
+    assert_eq!(value.retained(), capacity);
+    assert_eq!(value.charge(), Charge::from_commit(2, capacity, 1));
+}
 
 #[test]
 fn compressed_owner_returns() {

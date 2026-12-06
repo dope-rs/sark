@@ -47,7 +47,7 @@ fn validates_dropped_value() {
                     .ingest(&wire)
                     .expect("discard malformed request");
             }
-            assert!(!conn.status().streams().get(id).is_some());
+            assert!(!conn.state().streams().get(id).is_some());
             assert!(conn.next_event().is_none());
         }
     }
@@ -72,7 +72,7 @@ fn validates_indexed_value() {
                 .ingest(&wire)
                 .expect("reject malformed retained value");
         }
-        assert!(!conn.status().streams().get(id).is_some());
+        assert!(!conn.state().streams().get(id).is_some());
         assert!(conn.next_event().is_none());
     }
 }

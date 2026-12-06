@@ -1,4 +1,4 @@
-use core::{convert::Infallible, num::NonZero, ops::ControlFlow};
+use core::{convert::Infallible, iter, num::NonZero, ops::ControlFlow};
 
 use o3::buffer::{storage::inline, write::Sink};
 
@@ -82,11 +82,6 @@ const _: () = assert!(size_of::<Continuation>() == size_of::<(u64, u32)>());
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrefixedInt<const BITS: u8>(u64);
 
-struct Cursor<'a> {
-    output: &'a mut [u8],
-    written: usize,
-}
-
 #[doc(hidden)]
 pub trait Width {
     const MAX_PREFIX: u64;
@@ -146,18 +141,19 @@ where
 
     /// Stops at the first rejected byte and preserves the destination's exact error.
     pub fn try_encode<W: Sink>(self, prefix: u8, out: &mut W) -> Result<(), W::Error> {
-        let low_mask = Self::MAX_PREFIX as u8;
-        let high = prefix & !low_mask;
-        if self.0 < Self::MAX_PREFIX {
-            return out.write_byte(high | self.0 as u8);
-        }
-        out.write_byte(high | low_mask)?;
-        let mut rest = self.0 - Self::MAX_PREFIX;
-        while rest >= 128 {
-            out.write_byte(((rest & 0x7f) as u8) | 0x80)?;
-            rest >>= 7;
-        }
-        out.write_byte(rest as u8)
+        self.octets(prefix)
+            .try_for_each(|byte| out.write_byte(byte))
+    }
+
+    fn octets(self, prefix: u8) -> impl Iterator<Item = u8> {
+        let first = prefix & !(Self::MAX_PREFIX as u8) | self.0.min(Self::MAX_PREFIX) as u8;
+        let mut rest = self.0.checked_sub(Self::MAX_PREFIX);
+        iter::once(first).chain(iter::from_fn(move || {
+            let value = rest?;
+            let more = value >= 128;
+            rest = more.then_some(value >> 7);
+            Some(value as u8 | (u8::from(more) << 7))
+        }))
     }
 
     /// Encodes into an inline owner whose capacity admits every value of this width.
@@ -165,70 +161,41 @@ where
         const { assert!(PrefixedInt::<BITS>::new(u64::MAX).encoded_len().get() <= CAP) }
         let mut bytes = inline::Bytes::new();
         let mut append = bytes.fit(self.encoded_len().get());
-        self.encode(
-            prefix,
-            &mut Cursor {
-                output: append.as_mut(),
-                written: 0,
-            },
-        );
+        for (byte, slot) in self.octets(prefix).zip(append.as_mut()) {
+            *slot = byte;
+        }
         append.commit();
         bytes
     }
 
     /// Advances the input only after a complete integer has been admitted.
     pub fn take(input: &mut &[u8]) -> Result<Self, Error> {
-        let (value, _, tail) = Self::read(input)?;
+        let (value, tail) = Self::read(input)?;
         *input = tail;
         Ok(value)
     }
 
     pub fn decode(buf: &[u8]) -> Result<(Self, NonZero<usize>), Error> {
-        Self::read(buf).map(|(value, len, _)| (value, len))
+        let (value, tail) = Self::read(buf)?;
+        let extra = buf.len() - 1 - tail.len();
+        Ok((value, NonZero::<usize>::MIN.saturating_add(extra)))
     }
 
-    fn read(input: &[u8]) -> Result<(Self, NonZero<usize>, &[u8]), Error> {
+    fn read(input: &[u8]) -> Result<(Self, &[u8]), Error> {
         let (&byte, mut tail) = input.split_first().ok_or(Error::NeedMore)?;
         let first = (byte & Self::MAX_PREFIX as u8) as u64;
         if first < Self::MAX_PREFIX {
-            return Ok((Self(first), NonZero::<usize>::MIN, tail));
+            return Ok((Self(first), tail));
         }
 
         let mut number = Continuation::new(Self::MAX_PREFIX);
-        let mut pos = NonZero::<usize>::MIN;
         loop {
             let (&byte, next) = tail.split_first().ok_or(Error::NeedMore)?;
-            pos = pos.saturating_add(1);
             if let ControlFlow::Break(value) = number.try_push(byte)? {
-                return Ok((Self(value), pos, next));
+                return Ok((Self(value), next));
             }
             tail = next;
         }
-    }
-}
-
-impl Sink for Cursor<'_> {
-    type Error = Infallible;
-
-    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Infallible> {
-        // SAFETY: pack admits this codec's exact length; only this codec
-        // accesses the private cursor and its disjoint input bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                self.output.as_mut_ptr().add(self.written),
-                bytes.len(),
-            );
-        }
-        self.written += bytes.len();
-        Ok(())
-    }
-
-    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Infallible> {
-        for bytes in slices {
-            self.write_slice(bytes)?;
-        }
-        Ok(())
     }
 }
 

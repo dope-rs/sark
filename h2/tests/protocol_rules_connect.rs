@@ -81,7 +81,7 @@ fn connect_requires_opt_in() {
         frame::{Ack, numbers::SettingId},
         hpack::encode,
     };
-    use sark_http::field::literal;
+    use sark_http::literal;
 
     let standard = [
         literal!(entry(b":method", b"CONNECT")),
@@ -104,9 +104,9 @@ fn connect_requires_opt_in() {
                 .try_client(&mut conn)
                 .expect("peer preface");
         } else {
-            conn.transfer().drain(usize::MAX);
+            conn.consume(usize::MAX);
         }
-        let result = conn.streams().headers().request(extended, Boundary::More);
+        let result = conn.egress().request(extended, Boundary::More);
         if enabled == Some(1) {
             assert!(result.is_ok());
         } else {
@@ -114,10 +114,9 @@ fn connect_requires_opt_in() {
                 result,
                 Err(Error::HeaderEncode(encode::fields::Error::ConnectDisabled))
             ));
-            assert!(conn.output().0.is_empty());
+            assert!(conn.protocol().output().0.is_empty());
             let id = conn
-                .streams()
-                .headers()
+                .egress()
                 .request(standard, Boundary::More)
                 .expect("ordinary CONNECT remains valid after rejected extended CONNECT");
             assert_eq!(

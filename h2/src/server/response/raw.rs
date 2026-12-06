@@ -27,7 +27,7 @@ use sark_core::{
     deadline::timeline::Transition,
     life::{self, exchange, owners},
     manifold::{
-        schedule::{self, ControlTurn, Records, Vacancy},
+        schedule::{ControlTurn, Records},
         stream::Boundary,
         task::response::State,
     },
@@ -53,10 +53,6 @@ pub enum Pending<'d> {
 }
 
 impl<'d> Pending<'d> {
-    pub(super) const fn empty() -> Self {
-        Self::Empty
-    }
-
     pub(in crate::server) fn single(body: NonEmpty<Shared<resident::State<'d>>>) -> Self {
         Self::Retained(segments::raw::Data::from(body))
     }
@@ -102,27 +98,18 @@ impl<'d> Pending<'d> {
         }
     }
 
-    pub fn release<O, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
+    pub fn release<O, C: Copy, M, const LOCAL: bool, const CLOSED: bool>(
         input: credit::raw::Loan<slot::Occupied<'_, Self>, O>,
-        conn: &mut machine::Connection<
-            'd,
-            Plan,
-            F,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            E,
-        >,
+        conn: streams::Egress<'_, 'd, Plan>,
         owner: C,
         key: stream::Key,
         mode: &mut M,
         code: numbers::ErrorCode,
     ) where
         O: credit::Origin,
-        F: rules::Policy,
-        E: event::Evidence,
         M: life::Mode<C, stream::Key>,
     {
-        retire::<_, _, _, _, LOCAL, CLOSED>(conn, owner, key, mode, code);
+        retire::<_, _, LOCAL, CLOSED>(conn, owner, key, mode, code);
         let charge = if M::ENABLED {
             input.retention()
         } else {
@@ -250,39 +237,19 @@ pub struct Status<Tag> {
 }
 
 impl<Tag: Copy> Status<Tag> {
-    pub(in crate::server) unsafe fn install<
-        'd,
-        I,
-        C: Copy,
-        F,
-        E,
-        M,
-        const N: usize,
-        const TASK: bool,
-    >(
-        mut root: Vacancy<'_, stream::Key, I, N>,
+    pub(in crate::server) unsafe fn install<'d, I, C: Copy, M, const N: usize, const TASK: bool>(
+        mut root: entry::raw::Slot<'_, stream::Key, I, N, false>,
         code: Code,
-        carrier: &machine::Connection<
-            'd,
-            Plan,
-            F,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            E,
-        >,
-        limit: usize,
+        blocked: bool,
         mode: &mut M,
     ) where
         I: task::raw::Incoming<'d, HeadTag = Tag>,
-        F: rules::Policy,
-        E: event::Evidence,
         M: life::Mode<C, stream::Key, Observer: Transitions>,
     {
         const {
             assert!(mem::size_of::<I>() >= mem::size_of::<Self>());
             assert!(mem::align_of::<I>() >= mem::align_of::<Self>());
         }
-        let blocked = carrier.queued() >= limit;
         let key = root.key();
         let pointer = root.as_mut_ptr().cast::<u8>();
         unsafe {
@@ -304,16 +271,9 @@ impl<Tag: Copy> Status<Tag> {
         }
     }
 
-    pub unsafe fn queue<'d, I, C: Copy, F, E, M, const N: usize, const TASK: bool>(
+    pub unsafe fn queue<'d, I, C: Copy, M, const N: usize, const TASK: bool>(
         requests: &mut Records<stream::Key, I, N>,
-        carrier: &machine::Connection<
-            'd,
-            Plan,
-            F,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            E,
-        >,
+        carrier: streams::Egress<'_, 'd, Plan>,
         key: stream::Key,
         limit: usize,
         code: Code,
@@ -321,53 +281,50 @@ impl<Tag: Copy> Status<Tag> {
     ) -> Result<(), numbers::ErrorCode>
     where
         I: task::raw::Incoming<'d, HeadTag = Tag>,
-        F: rules::Policy,
-        E: event::Evidence,
         M: life::Mode<C, stream::Key, Observer: Transitions>,
     {
         let (root, ()) = requests
             .try_vacant(key, ())
             .map_err(reject::raw::rejected)?;
-        unsafe { Self::install::<_, C, _, _, _, N, TASK>(root, code, carrier, limit, mode) };
+        unsafe {
+            Self::install::<_, C, _, N, TASK>(
+                root,
+                code,
+                carrier.protocol().queued() >= limit,
+                mode,
+            )
+        };
         Ok(())
     }
 
     /// # Safety
     /// This exact selected row contains only the Copy Status product.
-    pub unsafe fn respond<'row, 'd, I, F, E, C: Copy, M, P, const N: usize, const TASK: bool>(
+    pub unsafe fn respond<'row, 'd, I, E, C: Copy, M, P, const N: usize, const TASK: bool>(
         row: entry::raw::Slot<'row, stream::Key, I, N, true>,
         code: Code,
-        carrier: &mut machine::Connection<
-            'd,
-            Plan,
-            F,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            E,
-        >,
+        mut carrier: streams::Egress<'_, 'd, Plan>,
         owner: C,
         mode: &mut M,
         report: &mut P,
     ) -> ControlTurn<crate::conn::DataBlock>
     where
         I: task::raw::Incoming<'d>,
-        F: rules::Policy,
         E: event::Evidence,
         M: life::Mode<C, stream::Key, Observer: Transitions>,
         P: task::raw::Diagnostics<C, M, E, TASK>,
     {
-        if !carrier.streams().headers().is_ready() {
+        if !carrier.protocol().is_idle() {
             return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
         }
         let key = row.key();
         let call = exchange::Id::new(owner, key);
-        let writer = match streams::Writer::new(carrier, key) {
+        let writer = match streams::Writer::new(carrier.borrow(), key) {
             Ok(writer) => writer,
             Err(error) => {
                 row.into_uninit();
                 let code = error.code();
                 let error = report.failure(mode, call, error);
-                reject::raw::close::<_, _, _, _, TASK>(carrier, call, code, mode);
+                reject::raw::close::<_, _, TASK>(carrier, call, code, mode);
                 drop(error);
                 return ControlTurn::idle();
             }
@@ -391,7 +348,7 @@ impl<Tag: Copy> Status<Tag> {
                 }
             };
         unsafe {
-            write::raw::commit::<_, _, _, _, _, _, _, N, true, false, TASK>(
+            write::raw::commit::<_, E, _, _, _, _, N, true, false, TASK, false>(
                 response::raw::Output::empty(row, life::Outcome::Rejected),
                 prepared,
                 None,
@@ -420,20 +377,18 @@ pub(in crate::server) fn reported<
     code
 }
 
-pub(in crate::server) fn retire<'d, C: Copy, F, E, M, const LOCAL: bool, const CLOSED: bool>(
-    conn: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>, rules::RejectPush, E>,
+pub(in crate::server) fn retire<C: Copy, M, const LOCAL: bool, const CLOSED: bool>(
+    mut conn: streams::Egress<'_, '_, Plan>,
     owner: C,
     key: stream::Key,
     mode: &mut M,
     code: numbers::ErrorCode,
 ) where
-    F: rules::Policy,
-    E: event::Evidence,
     M: life::Mode<C, stream::Key>,
 {
     if LOCAL
         && !CLOSED
-        && let Some(write) = conn.streams().retire(key, code)
+        && let Some(write) = conn.retire(key, code)
     {
         write.release(mode, owner, cause::Staging::Reset);
     }
@@ -451,7 +406,7 @@ pub(in crate::server) unsafe fn entry<
     const LOCAL: bool,
     const CLOSED: bool,
 >(
-    entry: schedule::Entry<'_, stream::Key, I, N>,
+    entry: entry::raw::Slot<'_, stream::Key, I, N, true>,
     credit: &mut credit::raw::Account,
     conn: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
     owner: C,
@@ -482,9 +437,9 @@ pub(in crate::server) unsafe fn entry<
             if CLOSED {
                 M::diagnostic(mode, &error);
             } else if LOCAL {
-                retire::<_, _, _, _, true, false>(conn, owner, key, mode, error.code());
+                retire::<_, _, true, false>(conn.egress(), owner, key, mode, error.code());
             } else {
-                conn.streams().cancel(key, error.code());
+                conn.egress().cancel(key, error.code());
             }
         }
     });

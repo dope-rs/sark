@@ -65,32 +65,39 @@ fn rejects_incomplete() {
 
 #[test]
 fn rejects_split_overflow() {
-    let mut encoded = [0x80; 11];
-    encoded[0] = 0x3f;
-    encoded[10] = 0x02;
-    for split in 0..=encoded.len() {
-        let mut conn = Session::<Plan>::try_connect().expect("connection");
-        let first = Frame::new(1, &encoded[..split])
-            .try_headers(Boundary::End, Block::More)
-            .expect("HEADERS");
-        let last = Frame::new(1, &encoded[split..])
-            .try_continue(Block::End)
-            .expect("CONTINUATION");
-        let result = conn
-            .ingress()
-            .ingest(&first)
-            .and_then(|_| conn.ingress().ingest(&last));
-        assert!(
-            matches!(
+    for (prefix, value) in [
+        (b"\x3f".as_slice(), 31),
+        (b"\x00\x7f", 127),
+        (b"\x40\x7f", 127),
+        (b"\x00\x01x\x7f", 127),
+        (b"\x40\x01x\x7f", 127),
+    ] {
+        let mut encoded = [0x80; 14];
+        let encoded = &mut encoded[..prefix.len() + 10];
+        encoded[..prefix.len()].copy_from_slice(prefix);
+        encoded[prefix.len() + 9] = 2;
+        for split in 0..=encoded.len() {
+            let mut conn = Session::<Plan>::try_connect().expect("connection");
+            let first = Frame::new(1, &encoded[..split])
+                .try_headers(Boundary::End, Block::More)
+                .expect("HEADERS");
+            let last = Frame::new(1, &encoded[split..])
+                .try_continue(Block::End)
+                .expect("CONTINUATION");
+            let result = conn
+                .ingress()
+                .ingest(&first)
+                .and_then(|_| conn.ingress().ingest(&last));
+            assert_eq!(
                 result,
                 Err(Error::Hpack(decode::Error::BadInteger(Overflow {
-                    value: 31,
+                    value,
                     shift: 63,
-                    byte: 2
-                })))
-            ),
-            "split at {split}"
-        );
-        assert!(conn.next_event().is_none());
+                    byte: 2,
+                }))),
+                "prefix {prefix:02x?}, split {split}"
+            );
+            assert!(conn.next_event().is_none());
+        }
     }
 }

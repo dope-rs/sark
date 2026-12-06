@@ -2,7 +2,9 @@ use std::{mem, str};
 
 use o3::alloc;
 
-mod text;
+use sealed::{Append, text::Text};
+
+mod sealed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -69,19 +71,10 @@ pub(crate) enum Kind {
 /// layer reads the decision instead of re-deriving it from the same proof.
 #[derive(Clone, Copy)]
 pub(crate) enum Admission {
-    /// This frame completes one message of exactly this length.
-    Message(Complete),
+    Whole(Kind, usize),
+    Joined(Kind, usize),
     /// This frame leaves a partially assembled message awaiting more input.
     Fragment(Partial),
-}
-
-/// A frame that completes exactly one message of a known length.
-#[derive(Clone, Copy)]
-pub(crate) enum Complete {
-    /// One whole message carried by this frame alone.
-    Whole { kind: Kind, len: usize },
-    /// The final fragment of a message whose total length is exactly `len`.
-    Joined { kind: Kind, len: usize },
 }
 
 /// A frame that extends the partially assembled message it continues.
@@ -115,10 +108,7 @@ impl Buffer {
                     return Err(Error::PayloadTooLarge);
                 }
                 Ok(if fin {
-                    Admission::Message(Complete::Joined {
-                        kind: opcode,
-                        len: total,
-                    })
+                    Admission::Joined(opcode, total)
                 } else {
                     Admission::Fragment(Partial::Continue)
                 })
@@ -135,7 +125,7 @@ impl Buffer {
             return Err(Error::PayloadTooLarge);
         }
         Ok(if fin {
-            Admission::Message(Complete::Whole { kind: opcode, len })
+            Admission::Whole(opcode, len)
         } else {
             Admission::Fragment(Partial::Begin(opcode))
         })
@@ -147,54 +137,26 @@ impl Buffer {
         proof: Admission,
         data: &'payload [u8],
     ) -> Result<Prepared<'state, 'payload>, PrepareError> {
-        match proof {
-            Admission::Message(complete) => complete.prepare(self, data).map(Prepared::Message),
-            Admission::Fragment(partial) => Ok(Prepared::Fragment(Pending {
-                append: Append::try_new(self, data).map_err(PrepareError::Allocation)?,
-                partial,
-            })),
-        }
-    }
-}
-
-/// Reserves the exact suffix and retains its source and exclusive owner until commit.
-struct Append<'state, 'payload> {
-    buffer: &'state mut Buffer,
-    data: &'payload [u8],
-}
-
-impl<'state, 'payload> Append<'state, 'payload> {
-    fn try_new(buffer: &'state mut Buffer, data: &'payload [u8]) -> Result<Self, alloc::Error> {
-        alloc::VecExt::try_reserve(&mut buffer.payload, data.len())?;
-        Ok(Self { buffer, data })
-    }
-
-    fn commit(self) -> &'state mut Buffer {
-        self.buffer.payload.extend_from_slice(self.data);
-        self.buffer
-    }
-
-    fn join(self) -> Vec<u8> {
-        let buffer = self.commit();
-        buffer.opcode = None;
-        mem::take(&mut buffer.payload)
-    }
-}
-
-impl Complete {
-    fn prepare<'state, 'payload>(
-        self,
-        buffer: &'state mut Buffer,
-        data: &'payload [u8],
-    ) -> Result<Ready<'state, 'payload>, PrepareError> {
-        let (kind, len) = match self {
-            Self::Whole { kind, len } => (
-                ReadyKind::whole(kind, data).map_err(PrepareError::Text)?,
-                len,
-            ),
-            Self::Joined { kind, len } => (ReadyKind::joined(buffer, kind, data)?, len),
+        let (kind, len) = match proof {
+            Admission::Whole(Kind::Text, len) => {
+                let text =
+                    str::from_utf8(data).map_err(|error| PrepareError::Text(error.into()))?;
+                (ReadyKind::WholeText(text), len)
+            }
+            Admission::Whole(Kind::Binary, len) => (ReadyKind::WholeBinary(data), len),
+            Admission::Joined(Kind::Text, len) => {
+                (ReadyKind::JoinedText(Text::try_new(self, data)?), len)
+            }
+            Admission::Joined(Kind::Binary, len) => {
+                let append = Append::try_new(self, data).map_err(PrepareError::Allocation)?;
+                (ReadyKind::JoinedBinary(append), len)
+            }
+            Admission::Fragment(partial) => {
+                let append = Append::try_new(self, data).map_err(PrepareError::Allocation)?;
+                return Ok(Prepared::Fragment(Pending { append, partial }));
+            }
         };
-        Ok(Ready { kind, len })
+        Ok(Prepared::Message(Ready { kind, len }))
     }
 }
 
@@ -212,32 +174,8 @@ pub(crate) struct Ready<'state, 'payload> {
 enum ReadyKind<'state, 'payload> {
     WholeText(&'payload str),
     WholeBinary(&'payload [u8]),
-    JoinedText(text::Text<'state, 'payload>),
+    JoinedText(Text<'state, 'payload>),
     JoinedBinary(Append<'state, 'payload>),
-}
-
-impl<'state, 'payload> ReadyKind<'state, 'payload> {
-    fn whole(kind: Kind, data: &'payload [u8]) -> Result<Self, Utf8> {
-        match kind {
-            Kind::Text => str::from_utf8(data)
-                .map(Self::WholeText)
-                .map_err(Utf8::from),
-            Kind::Binary => Ok(Self::WholeBinary(data)),
-        }
-    }
-
-    fn joined(
-        buffer: &'state mut Buffer,
-        kind: Kind,
-        data: &'payload [u8],
-    ) -> Result<Self, PrepareError> {
-        match kind {
-            Kind::Text => text::Text::try_new(buffer, data).map(Self::JoinedText),
-            Kind::Binary => Append::try_new(buffer, data)
-                .map(Self::JoinedBinary)
-                .map_err(PrepareError::Allocation),
-        }
-    }
 }
 
 impl<'payload> Ready<'_, 'payload> {

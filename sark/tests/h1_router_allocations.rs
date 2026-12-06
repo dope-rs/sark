@@ -2,7 +2,7 @@ use sark::core::body::flow;
 use std::{mem::MaybeUninit, num::NonZero, task::Poll};
 
 use dope::core::driver::{self, schedule::ready::task::owner};
-use dope_test::{harness::Executor, reclaim::Events};
+use dope_test::harness::Executor;
 use o3::{
     buffer::{resident, segments, storage::Shared},
     mem::slot,
@@ -14,7 +14,7 @@ use sark::{
         request,
         request::{Form, Layout},
     },
-    request::Head,
+    request::raw::Head,
 };
 
 pub mod common;
@@ -51,9 +51,8 @@ fn retained_metadata() {
     let target =
         request::Target::from_span(Form::Path, path).expect("representable request target");
     let layout = Layout::new(target, Some(auth), Some(path));
-    let mut reports = Events::default();
     Executor((), Default::default())
-        .try_run(&mut reports, |driver| {
+        .try_clean(|driver| {
             let binding = driver::Binding::new(
                 driver.driver_ref().timer(),
                 owner::Capacity::new(NonZero::<u32>::MIN),
@@ -119,5 +118,4 @@ fn retained_metadata() {
             assert_eq!(req.payload.as_slice().as_ptr(), ptr.wrapping_add(hlen));
         })
         .expect("identity driver scope");
-    reports.assert_empty();
 }

@@ -1,4 +1,4 @@
-use sark_client::{capacity, conn};
+use sark_client::{conn, exchange::capacity};
 
 #[derive(Debug)]
 pub enum Error {

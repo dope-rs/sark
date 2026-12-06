@@ -1,6 +1,6 @@
 //! Carrier-generic duplex input ownership and terminal ordering.
-use o3::buffer::segments;
-use std::convert::Infallible;
+use o3::buffer::{segments, write};
+use std::{borrow::BorrowMut, convert::Infallible};
 
 use crate::{
     duplex::{self, machine},
@@ -46,10 +46,6 @@ use o3::mem::Rejected;
 pub enum PushError<I, E> {
     Finished(I),
     Buffer(Rejected<I, E>),
-    Finish {
-        input: I,
-        error: machine::FinishError,
-    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,12 +56,13 @@ enum Phase {
     Closed,
 }
 
-/// Exact external state of the carrier input direction.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Status {
-    Open,
-    Closed,
+impl From<Buffer> for Phase {
+    fn from(state: Buffer) -> Self {
+        match state {
+            Buffer::Empty => Self::Closed,
+            Buffer::Queued => Self::Finished,
+        }
+    }
 }
 
 /// Exact scheduling demand of the carrier input direction.
@@ -120,21 +117,15 @@ where
         self.buffer
     }
 
-    pub fn status(&self) -> Status {
-        match (self.phase, self.raw.progress()) {
-            (Phase::Open, machine::Progress::Idle | machine::Progress::Turn) => Status::Open,
-            (Phase::Finished | Phase::Closed, _) | (Phase::Open, machine::Progress::Finished) => {
-                Status::Closed
-            }
-        }
-    }
-
     pub fn work(&self) -> Work {
-        match (self.raw.progress(), self.phase, self.buffer.state()) {
-            (machine::Progress::Finished, _, _)
-            | (machine::Progress::Idle, _, Buffer::Empty)
-            | (machine::Progress::Idle, Phase::Closed, Buffer::Queued) => Work::Idle,
-            (machine::Progress::Idle | machine::Progress::Turn, _, _) => Work::Ready,
+        match self.raw.progress() {
+            machine::Progress::Turn => Work::Ready,
+            machine::Progress::Idle
+                if self.phase != Phase::Closed && self.buffer.state() == Buffer::Queued =>
+            {
+                Work::Ready
+            }
+            machine::Progress::Idle | machine::Progress::Finished => Work::Idle,
         }
     }
 
@@ -145,26 +136,13 @@ where
         input: B::Input,
         boundary: Boundary,
     ) -> Result<(), PushError<B::Input, B::Error>> {
-        match self.status() {
-            Status::Open => {}
-            Status::Closed => return Err(PushError::Finished(input)),
+        if self.phase != Phase::Open || self.raw.progress() == machine::Progress::Finished {
+            return Err(PushError::Finished(input));
         }
-
-        let (finish, input) = match boundary {
-            Boundary::End => match self.raw.finish(input) {
-                Ok((finish, input)) => (Some(finish), input),
-                Err((error, input)) => return Err(PushError::Finish { input, error }),
-            },
-            Boundary::More => (None, input),
-        };
-
         self.buffer.push(input).map_err(PushError::Buffer)?;
-        if let Some(finish) = finish {
-            finish.commit();
-            self.phase = match self.buffer.state() {
-                Buffer::Empty => Phase::Closed,
-                Buffer::Queued => Phase::Finished,
-            };
+        if matches!(boundary, Boundary::End) {
+            self.raw.mark_fin();
+            self.phase = self.buffer.state().into();
         }
         Ok(())
     }
@@ -174,15 +152,8 @@ where
     pub fn finish(&mut self) -> Result<(), machine::FinishError> {
         match self.phase {
             Phase::Open => {
-                let finish = match self.raw.finish(()) {
-                    Ok((finish, ())) => finish,
-                    Err((error, ())) => return Err(error),
-                };
-                finish.commit();
-                self.phase = match self.buffer.state() {
-                    Buffer::Empty => Phase::Closed,
-                    Buffer::Queued => Phase::Finished,
-                };
+                self.raw.finish()?;
+                self.phase = self.buffer.state().into();
                 Ok(())
             }
             Phase::Finished => Err(machine::FinishError::Finished),
@@ -190,38 +161,30 @@ where
         }
     }
 
-    pub fn prepare<'turn, 'out, L: std::borrow::BorrowMut<usize>>(
+    pub fn prepare<'turn, 'out, L: BorrowMut<usize>>(
         &'turn mut self,
-        prefix: o3::buffer::write::raw::Stage<'turn, 'out, L>,
+        prefix: write::raw::Stage<'turn, 'out, L>,
         scratch: &mut Vec<u8>,
-    ) -> (machine::Prepared<'turn, 'out, 'd, D, L>, Feed<B::Receipt>) {
+    ) -> (duplex::Prepared<'turn, 'out, 'd, D, L>, Feed<B::Receipt>) {
         let feed = self.feed();
         (self.raw.prepare(prefix, scratch), feed)
     }
 
     fn feed(&mut self) -> Feed<B::Receipt> {
-        match (self.phase, self.raw.progress()) {
-            (Phase::Closed, _) | (Phase::Open | Phase::Finished, machine::Progress::Finished) => {
-                return Feed::Idle;
-            }
-            (Phase::Open | Phase::Finished, machine::Progress::Idle | machine::Progress::Turn) => {}
+        if self.phase == Phase::Closed {
+            return Feed::Idle;
         }
-        let raw = &mut self.raw;
-        let buffer = &mut self.buffer;
-        let slot = match raw.input() {
+        let slot = match self.raw.input() {
             machine::Access::Vacant(slot) => slot,
             machine::Access::Blocked => return Feed::Idle,
         };
-        match buffer.take() {
+        match self.buffer.take() {
             Take::Empty => Feed::Idle,
             Take::Item { input, receipt } => {
                 slot.commit(input);
                 if self.phase == Phase::Finished {
-                    match buffer.state() {
-                        Buffer::Empty => self.phase = Phase::Closed,
-                        Buffer::Queued => {}
-                    }
-                };
+                    self.phase = self.buffer.state().into();
+                }
                 Feed::Consumed(receipt)
             }
         }

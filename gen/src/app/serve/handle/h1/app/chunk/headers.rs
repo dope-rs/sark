@@ -105,7 +105,7 @@ pub(super) fn admission(
                                     #http::h1::head::response::Date::Include,
                                     #http::h1::head::response::Server::Include,
                                 ),
-                                response: response.with_connection(#h1::wire::head::Connection::Close),
+                                response: response.persist(#h1::wire::head::Connection::Close),
                             },
                             mode: #h1::wire::output::Mode::<()>::Plain,
                             id: None,
@@ -129,13 +129,7 @@ pub(super) fn admission(
             Err(error) => { #reject }
         };
         #upgrade
-        let connection = if canonical.routing.connection().can_persist(parts.version()) {
-            #h1::wire::head::Connection::KeepAlive
-        } else {
-            #h1::wire::head::Connection::Close
-        };
-        let response = #h1::wire::response::Context::new(#response, parts.version())
-            .with_connection(connection).with_coding(canonical.message.coding());
+        let response = #h1::wire::response::Context::admitted(#response, parts.version(), &canonical);
         #stamp
         #next_id
         #start
@@ -180,7 +174,7 @@ pub(super) fn response_storage(
     task: Option<Task<'_, '_>>,
 ) -> (bool, TokenStream, TokenStream, TokenStream, TokenStream) {
     let names = &context.plan.spec.state_generics;
-    let [this, pool] = names.locals(["this", "tasks"]);
+    let [this, pool] = names.idents(["this", "tasks"]);
     let [f_gzip, f_tasks, f_quotas] = ["gzip", "tasks", "quotas"].map(tokens::local);
     match task {
         Some(task) if item.entry.method != Method::Head => {
@@ -222,20 +216,20 @@ pub(super) fn head_entries(
 ) -> [TokenStream; 3] {
     let h1 = &paths.h1;
     let names = &context.plan.spec.state_generics;
-    let root = names.local("__request_state");
+    let root = names.ident("__request_state");
     let route = &item.entry.route;
     let tag = &plan.state.tag;
     let state = &plan.state.ty;
     let head_tag = format_ident!("{tag}Head{index:04}");
     let [line, input, turn, life, native, params] =
-        names.locals(["line", "input", "turn", "lifecycle", "native", "params"]);
+        names.idents(["line", "input", "turn", "lifecycle", "native", "params"]);
     let project = route::projection(paths, request, item.entry.mode.is_upgrade());
     let accept = if item.entry.mode.is_upgrade() {
         quote!(#h1::sark_ws::upgrade::request::Admission)
     } else {
         quote!(())
     };
-    let header = quote!(#h1::wire::raw::RouteHeader<#request, #project, #line_ty, #accept>);
+    let header = quote!(#h1::wire::head::Header<#request, #project, #line_ty, #accept>);
     let pending = quote!(#h1::session::raw::Value<#tag, #header>);
     let negot = if matches!(item.mode, Mode::Sync) {
         quote!({
@@ -250,9 +244,9 @@ pub(super) fn head_entries(
     let [identity, wire, mode] = names.idents(["__ID", "__W", "__M"]);
     let env = names.lifetime("env");
     let selected = quote!(<Self as #raw::Head<#env, 'd, #identity, #wire, #mode, #index>>);
-    let [place, occupied] = names.locals(["__head_slot", "__header"]);
+    let [place, occupied] = names.idents(["__head_slot", "__header"]);
     let [fields, permit, canon] =
-        names.locals(["__head_fields", "__head_admission", "__head_canonical"]);
+        names.idents(["__head_fields", "__head_admission", "__head_canonical"]);
     let core = &paths.core;
     let vacant = quote!(#core::o3::mem::slot::raw::Vacant);
     [
@@ -261,14 +255,14 @@ pub(super) fn head_entries(
             let mut #permit = ::core::default::Default::default();
             let mut #canon = ::core::default::Default::default();
             let #place = #vacant::new(&mut *#root.cast::<::core::mem::MaybeUninit<#pending>>());
-            match <#pending>::scan::<#negot, #request, #project, #line_ty>(
+            match <#pending>::scan::<#negot>(
                 #place, #head_tag, &#line, &mut #fields, &mut #permit, &mut #canon, #params,
             ) {
                 Ok(Some(end)) => #selected::finish_head::<true, _>(
                     self, #line, #raw::Scanned { end, fields: #fields, params: #params, permit: #permit, canonical: #canon }, #root, #turn, #life, #native,
                 ),
                 Ok(None) => ::core::ops::ControlFlow::Break(
-                    #turn.pause_head(#root, #line.into_source(), #native, #life),
+                    #turn.pause_head(&*#root, #line.into_source(), #native, #life),
                 ),
                 Err(error) => ::core::ops::ControlFlow::Break(
                     #turn.reject_head(#root, #line.into_source(), #life, (), error, #native),
@@ -316,12 +310,12 @@ pub(super) fn select_head(
     arms: TokenStream,
 ) -> TokenStream {
     let names = &context.plan.spec.state_generics;
-    let root = names.local("__request_state");
+    let root = names.ident("__request_state");
     let h1 = &paths.h1;
     let selector = &select.head_plan;
     let state = &plan.state.name;
     let cold = route::cold_type(paths);
-    let header = names.local("unrouted_header");
+    let header = names.ident("unrouted_header");
     let [
         turn,
         life,
@@ -332,7 +326,7 @@ pub(super) fn select_head(
         method,
         target,
         selected,
-    ] = names.locals([
+    ] = names.idents([
         "turn",
         "lifecycle",
         "native",
@@ -370,14 +364,14 @@ pub(super) fn select_head(
                 None => {
                     unsafe { #root.write(#state::Unrouted { header }); }
                     return ::core::ops::ControlFlow::Break(unsafe {
-                        #turn.pause_head(#root, #input, #native, #life)
+                        #turn.pause_head(&*#root, #input, #native, #life)
                     });
                 }
             },
             Err(error) => #h1::wire::parsing::Rejection::cold(error),
         };
         ::core::ops::ControlFlow::Break(unsafe {
-            #turn.reject_line(#root, #input, reason, #native, #life)
+            #turn.reject_line(&mut *#root, #input, reason, #native, #life)
         })
     }
 }

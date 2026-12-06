@@ -11,7 +11,6 @@ use crate::{
     },
     flow, frame, stream,
 };
-use dope::core::io::transfer;
 use o3::{
     alloc,
     buffer::{Residency, hold},
@@ -27,20 +26,10 @@ use o3::{
 /// gRPC's fixed message prefix is the only copied prefix on the retained DATA
 /// path. Keeping this exact avoids inflating every staged record.
 pub(crate) const INLINE_PREFIX: usize = 5;
-pub(crate) const MAX_PREFIX: usize = transfer::MAX_BYTES;
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub(in crate::conn) struct Mark(usize);
-
-pub(crate) enum Inline {
-    Empty([u8; 0]),
-    One([u8; 1]),
-    Two([u8; 2]),
-    Three([u8; 3]),
-    Four([u8; 4]),
-    Five([u8; INLINE_PREFIX]),
-}
 
 #[repr(u8)]
 pub(in crate::conn) enum Shared<'d> {
@@ -79,8 +68,7 @@ pub(super) enum Kind {
 pub(in crate::conn) struct Data {
     pub(in crate::conn) credit: flow::Reserved,
     pub(super) mark: Mark,
-    pub(super) header: [u8; frame::HEADER_LEN],
-    pub(super) inline: Inline,
+    pub(super) header: outputs::raw::Frame,
 }
 
 pub(crate) struct Ledger<'d> {
@@ -104,43 +92,6 @@ pub(super) struct Taken<'a> {
     pub(super) retained: usize,
 }
 
-impl Inline {
-    pub(crate) const EMPTY: Self = Self::Empty([]);
-
-    pub(crate) fn prefix(slice: &[u8], max: usize) -> Self {
-        match (slice, max) {
-            ([], _) | (_, 0) => Self::Empty([]),
-            ([a], _) | ([a, ..], 1) => Self::One([*a]),
-            ([a, b], _) | ([a, b, ..], 2) => Self::Two([*a, *b]),
-            ([a, b, c], _) | ([a, b, c, ..], 3) => Self::Three([*a, *b, *c]),
-            ([a, b, c, d], _) | ([a, b, c, d, ..], 4) => Self::Four([*a, *b, *c, *d]),
-            ([a, b, c, d, e, ..], _) => Self::Five([*a, *b, *c, *d, *e]),
-        }
-    }
-
-    pub(super) const fn wire_len(&self) -> transfer::Len {
-        match self {
-            Self::Empty(_) => transfer::Len::fixed::<{ frame::HEADER_LEN }>(),
-            Self::One(_) => transfer::Len::fixed::<{ frame::HEADER_LEN + 1 }>(),
-            Self::Two(_) => transfer::Len::fixed::<{ frame::HEADER_LEN + 2 }>(),
-            Self::Three(_) => transfer::Len::fixed::<{ frame::HEADER_LEN + 3 }>(),
-            Self::Four(_) => transfer::Len::fixed::<{ frame::HEADER_LEN + 4 }>(),
-            Self::Five(_) => transfer::Len::fixed::<{ frame::HEADER_LEN + INLINE_PREFIX }>(),
-        }
-    }
-
-    pub(super) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Empty(bytes) => bytes,
-            Self::One(bytes) => bytes,
-            Self::Two(bytes) => bytes,
-            Self::Three(bytes) => bytes,
-            Self::Four(bytes) => bytes,
-            Self::Five(bytes) => bytes,
-        }
-    }
-}
-
 impl Mark {
     pub(super) const ZERO: Self = Self(0);
 
@@ -153,19 +104,19 @@ impl Mark {
     }
 }
 
-impl<'d> Shared<'d> {
-    pub(super) fn head_len(&self) -> transfer::Len {
+impl Shared<'_> {
+    pub(super) fn data(&self) -> Option<&Data> {
         match self {
-            Self::Prefix(data) | Self::Data { data, .. } => data.inline.wire_len(),
-            Self::Wire { .. } => transfer::Len::ZERO,
+            Self::Prefix(data) | Self::Data { data, .. } => Some(data),
+            Self::Wire { .. } => None,
         }
     }
 
     fn charges(&self) -> (usize, usize) {
         match self {
-            Self::Prefix(data) => (data.inline.wire_len().into_raw(), 0),
+            Self::Prefix(data) => (data.header.as_ref().len(), 0),
             Self::Data { data, body } => (
-                data.inline.wire_len().into_raw() + body.len().get(),
+                data.header.as_ref().len() + body.len().get(),
                 body.resident(),
             ),
             Self::Wire { body, .. } => (body.len().get(), 0),
@@ -343,10 +294,9 @@ impl<'a> Taken<'a> {
     }
 }
 
-/// Fixed metadata; payload and its lifetime owner stay external.
 const _: () = {
-    assert!(size_of::<Inline>() == INLINE_PREFIX + 1);
-    assert!(align_of::<Inline>() == 1);
+    assert!(size_of::<outputs::raw::Frame>() == frame::HEADER_LEN + INLINE_PREFIX + 1);
+    assert!(align_of::<outputs::raw::Frame>() == 1);
 };
 const _: () = {
     assert!(size_of::<Shared<'_>>() >= size_of::<DataSlot<'_>>());

@@ -69,7 +69,7 @@ impl Plan {
         let track = self.try_open(limit)?;
         Ok(match boundary {
             Boundary::End => {
-                track.try_complete()?;
+                track.try_check()?;
                 admit::Start::Finished(admit::Empty(()))
             }
             Boundary::More => admit::Start::Open(track),

@@ -6,14 +6,15 @@ use dope_test::harness::{
 };
 pub mod common;
 
-use std::{mem, net::Shutdown, str, time::Duration};
+use std::{mem, net, str, time::Duration};
 
 use common::client::{
+    Shutdown,
     config::{Config as _, FLAVORS},
     retry::{INVALID_GZIP, MISSING_LOCATION},
     runtime::{
         calls,
-        cases::{Flavor, request::Request},
+        cases::{Flavor, Request},
         origins,
         peer::Response as _,
     },
@@ -21,7 +22,9 @@ use common::client::{
 use sark::client::protocol::retry::Policy;
 use sark_client::config::Config;
 use sark_client::{
-    Error, RequestError, Safety, capacity, connect,
+    Error, RequestError, Safety,
+    conn::connect,
+    exchange::capacity,
     protocol::{self, redirect},
 };
 use sark_http::{field, h1::switch, method::Method};
@@ -92,15 +95,16 @@ fn rejects_invalid_headers() {
                     failure.cause(),
                     Error::Request(actual) if *actual == expected
                 ));
-            });
-            peer::empty(&mut acceptor).expect("validation never submits any bytes");
+            })
+            .expect("drive request fixture");
+            peer::Conn::empty(&mut acceptor).expect("validation never submits any bytes");
         }
     }
 }
 
 #[test]
-fn failed_origin_keeps_slot() {
-    peer::with_wire(&[], b"HTTP/1.1 204 No Content\r\n\r\n", |addr| {
+fn failed_origin_keeps_slot() -> Result<(), peer::Run> {
+    peer::Reply::Wire(&[], b"HTTP/1.1 204 No Content\r\n\r\n").run(|addr| {
         let config = Config::new(addr.to_string()).request_pool(1, 128);
         origins::Plan::new(config, 1, 1, 1)
             .expect("dynamic plan")
@@ -155,9 +159,10 @@ fn failed_origin_keeps_slot() {
                         .expect("origin capacity retained");
                     assert_eq!(reply.status().as_u16(), 204);
                 },
-                &mut common::client::Shutdown,
-            );
-    });
+                &mut Shutdown,
+            )
+            .expect("HTTP client execution");
+    })
 }
 
 #[test]
@@ -186,8 +191,9 @@ fn rejects_connect() {
                 ),
                 "{failure:?}"
             );
-        });
-        peer::empty(&mut acceptor).expect("CONNECT never submits any bytes");
+        })
+        .expect("drive request fixture");
+        peer::Conn::empty(&mut acceptor).expect("CONNECT never submits any bytes");
     }
 }
 
@@ -196,10 +202,10 @@ fn rejects_switch() {
     for flavor in FLAVORS {
         AcceptScript::with(
             |acceptor| {
-                peer::serve(acceptor, |request| {
+                peer::Conn::serve::<true, _>(acceptor, |stream, request| {
                     assert_eq!(request.method(), "GET");
                     assert_eq!(request.target(), "/switch");
-                    "HTTP/1.1 101 Switching Protocols".response(&[], &[])
+                    stream.write_all(&"HTTP/1.1 101 Switching Protocols".response(&[], &[]))
                 })
             },
             |peer| {
@@ -220,7 +226,8 @@ fn rejects_switch() {
                             switch::Error::UnexpectedSwitch
                         ))
                     ));
-                });
+                })
+                .expect("drive request fixture");
                 peer.stop()
                     .expect("peer thread")
                     .expect("stop switching-protocol peer");
@@ -237,9 +244,9 @@ fn attempts() {
             let mut first = true;
             AcceptScript::with(
                 move |acceptor| {
-                    peer::serve_each(acceptor, move |stream, _| {
+                    peer::Conn::serve::<false, _>(acceptor, move |stream, _| {
                         if mem::take(&mut first) {
-                            return peer::try_shutdown(stream);
+                            return peer::Conn::shutdown(stream);
                         }
                         stream.write_all(reply)
                     })
@@ -260,7 +267,8 @@ fn attempts() {
                         });
                         assert_eq!(failure.attempt(), 2);
                         assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                    });
+                    })
+                    .expect("drive request fixture");
                     server
                         .stop()
                         .expect("peer thread")
@@ -282,9 +290,11 @@ fn get_retries() {
                 let config = Config::new(addr.to_string())
                     .retry(Policy::default())
                     .timeout(Duration::from_secs(3));
-                Request::get(flavor, addr, config, "/effect").run(|result| {
-                    assert_eq!(result.expect("retried response").status().as_u16(), 200)
-                });
+                Request::get(flavor, addr, config, "/effect")
+                    .run(|result| {
+                        assert_eq!(result.expect("retried response").status().as_u16(), 200)
+                    })
+                    .expect("drive request fixture");
             },
             STACK,
             |join| {
@@ -299,13 +309,13 @@ fn get_retries() {
                         assert_eq!(request.method(), "GET");
                         assert_eq!(request.target(), "/effect");
                         if first {
-                            stream.shutdown(Shutdown::Both)?;
+                            stream.shutdown(net::Shutdown::Both)?;
                             continue;
                         }
                         conn.write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
                         )?;
-                        peer::closed(&mut conn)?;
+                        conn.closed()?;
                     }
                     Ok::<_, peer::Error>(())
                 })();
@@ -314,7 +324,7 @@ fn get_retries() {
         )
         .expect("client worker");
         served.expect("exactly two retry requests");
-        peer::empty(&mut acceptor).expect("no extra retry requests");
+        peer::Conn::empty(&mut acceptor).expect("no extra retry requests");
     }
 }
 
@@ -322,7 +332,7 @@ fn get_retries() {
 fn uses_exact_authority() {
     AcceptScript::with(
         |acceptor| {
-            peer::serve_each(acceptor, |stream, request| {
+            peer::Conn::serve::<false, _>(acceptor, |stream, request| {
                 let request = str::from_utf8(request.wire()).expect("ASCII request");
                 assert!(request.contains("\r\nHost: [2001:DB8::1]:8080\r\n"));
                 let response = "HTTP/1.1 200 OK"
@@ -337,7 +347,8 @@ fn uses_exact_authority() {
                 Config::try_new("[2001:DB8::1]:8080").expect("HTTP host allocation"),
                 "/authority",
             )
-            .run(|result| assert_eq!(result.expect("authority response").status().as_u16(), 200));
+            .run(|result| assert_eq!(result.expect("authority response").status().as_u16(), 200))
+            .expect("drive request fixture");
             server
                 .stop()
                 .expect("peer thread")

@@ -82,10 +82,23 @@ impl Encoder {
                 ..
             } => Some(*target),
             Encoded {
-                block: wire::Block::Tail(_),
+                block: wire::Block::Tail(..),
                 ..
             } => None,
         }
+    }
+
+    pub(in crate::conn) fn prepared(
+        &mut self,
+        block: wire::Block,
+        target: stream::Key,
+        effect: stream::Sending,
+    ) {
+        self.prepared = Some(Encoded {
+            block,
+            target,
+            effect,
+        });
     }
 
     pub(crate) fn abandon(&mut self) {
@@ -101,11 +114,11 @@ impl Encoder {
         ControlFlow::Continue(())
     }
 
-    fn tail<'a, S: field::Source>(
+    pub(in crate::conn) fn tail<'a, S: field::Source>(
         &self,
         outbound: Option<&'a mut outputs::Outbound<'_>>,
         peer: &config::Settings,
-    ) -> Option<(&'a mut [MaybeUninit<u8>], usize)> {
+    ) -> Option<&'a mut [MaybeUninit<u8>]> {
         let out = outbound?;
         let upper = S::SECTION_SIZE?.checked_add(limits::Capacity::BLOCK_SLACK)?;
         let capacity = self.blocks.capacity().get() as usize;
@@ -114,15 +127,19 @@ impl Encoder {
             return None;
         }
         let room = out.room::<modes::Buffered>()?;
-        if room < capacity || self.blocks.available() == 0 {
+        if room < capacity {
             return None;
         }
         let bytes = out.bytes.tail(capacity);
         if bytes.len() == capacity {
-            Some((bytes, cutoff))
+            Some(bytes)
         } else {
             None
         }
+    }
+
+    pub(in crate::conn) fn can_encode(&self) -> bool {
+        self.blocks.available() != 0
     }
 
     fn span(&self) -> Result<pool::Span, conn::Error> {

@@ -1,12 +1,8 @@
 pub(in crate::payload::compress::dynamic::table) mod input;
 use mode::records;
-use table::{Table, ring::Cursor, slot::Slot, state};
+use table::{Table, slot::Slot, state};
 
-use crate::payload::compress::dynamic::{
-    ENTRY_OVERHEAD,
-    insert::{self, Name},
-    mode, table,
-};
+use crate::payload::compress::dynamic::{ENTRY_OVERHEAD, insert, mode, table};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -78,17 +74,8 @@ impl Edit<'_, mode::Staged> {
                 limit,
             });
         }
-        let len = self.table.entry_count();
-        let view = self.table.view();
-        let entry = match view.try_entry(index) {
-            Some(entry) => entry,
-            None => return Err(insert::Error::Index { index, len }),
-        };
-        let slot = entry.record().slot();
-        let size = entry.size();
-        let state = self.table.storage.state_mut();
-        state.insert = insert::State::new(state.entries.tail());
-        Name::new(self.table).duplicate(slot, size);
+        let (slot, size, tail) = self.table.storage.copy::<false>(index)?;
+        self.publish(slot, size, tail);
         Ok(())
     }
 
@@ -96,7 +83,7 @@ impl Edit<'_, mode::Staged> {
         &mut self,
         slot: Slot,
         size: state::Size,
-        tail: Cursor,
+        tail: table::raw::Cursor,
     ) {
         let ready = self.evict(size);
         ready.publish(records::Staged::new(slot), tail);

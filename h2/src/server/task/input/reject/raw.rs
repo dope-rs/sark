@@ -1,5 +1,6 @@
 use crate::{
-    conn::event,
+    block::Plan,
+    conn::{event, machine::streams},
     frame::numbers,
     server::{
         payload,
@@ -22,9 +23,8 @@ use sark_http::{field::metadata::section::rules, owner::cause, payload::response
 use std::{convert::Infallible, ops::ControlFlow, ptr};
 
 /// # Safety
-/// The head and credited body have disjoint owners. The reply holds the final head borrow.
-/// The caller transfers sole responsibility for dropping the head through its pointer.
-/// The row's final output prefix is vacant and disjoint from the head and body.
+/// The reply holds the final borrow of the head and its pointer transfers sole drop responsibility.
+/// The credited body, head, and vacant output prefix are disjoint.
 pub(in crate::server) unsafe fn denied<
     'row,
     'value,
@@ -82,7 +82,7 @@ where
     );
     let encoder = unsafe {
         encode::raw::Encoder::<_, M, (), Owner, true>::new(
-            (&mut *carrier, key),
+            (carrier.egress(), key),
             output.get_mut(),
             None,
             (),
@@ -157,26 +157,19 @@ where
     })
 }
 
-pub(in crate::server) fn close<
-    'd,
-    C: Copy,
-    F: rules::Policy,
-    E: event::Evidence,
-    M: life::Mode<C, stream::Key>,
-    const TASK: bool,
->(
-    carrier: &mut Connection<'d, F, E>,
+pub(in crate::server) fn close<C: Copy, M: life::Mode<C, stream::Key>, const TASK: bool>(
+    mut carrier: streams::Egress<'_, '_, Plan>,
     call: exchange::Id<C, stream::Key>,
     code: numbers::ErrorCode,
     mode: &mut M,
 ) {
     if TASK {
-        if let Some(retired) = carrier.streams().retire(call.stream(), code) {
+        if let Some(retired) = carrier.retire(call.stream(), code) {
             retired.release(mode, call.connection(), cause::Staging::Reset);
         }
         call.retire(mode, life::Outcome::Rejected);
     } else {
-        carrier.streams().cancel(call.stream(), code);
+        carrier.cancel(call.stream(), code);
     }
 }
 

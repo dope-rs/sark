@@ -6,7 +6,8 @@ use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
     conn::{
-        self, event,
+        self,
+        event::{self, Event},
         io::{
             Resume,
             ingress::{
@@ -38,23 +39,16 @@ impl Discard {
 }
 
 #[repr(transparent)]
-pub(crate) struct Credit<
-    'a,
-    'd,
-    P: rules::Policy = rules::RetainRaw,
-    A: rules::Push = rules::RejectPush,
-    H: block::Initial = block::Response,
-> {
-    conn: &'a mut conn::Connection<'d, P, A, H>,
+pub(crate) struct Credit<C> {
+    conn: C,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Credit<'a, 'd, P, A, H> {
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
+    Credit<&'a mut conn::Connection<'d, P, A, H>>
+{
     pub(crate) const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
-}
-
-impl<P: rules::Policy, A: rules::Push, H: block::Initial> Credit<'_, '_, P, A, H> {
     pub(crate) fn hold(self) {
         self.conn.ingress.data_credit = conn::CreditMode::Held;
     }
@@ -164,32 +158,24 @@ impl<P: rules::Policy, A: rules::Push, H: block::Initial> Credit<'_, '_, P, A, H
         token: event::Token,
         bytes: usize,
     ) -> Result<(usize, usize), conn::Error> {
-        let (queued, released) =
-            conn::Discard::new(&mut self.conn.ingress.events).try_for(token)?;
+        let (queued, released) = Event::try_discard(&mut self.conn.ingress.events, token)?;
         Ok((queued, conn::try_add_credit(bytes, released)?))
     }
 }
 
-const _: () = assert!(size_of::<Credit<'static, 'static>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Credit<&mut conn::Connection<'static>>>() == size_of::<usize>());
 
 #[repr(transparent)]
-pub(crate) struct Status<
-    'a,
-    'd,
-    P: rules::Policy = rules::RetainRaw,
-    A: rules::Push = rules::RejectPush,
-    H: block::Initial = block::Response,
-> {
-    conn: &'a conn::Connection<'d, P, A, H>,
+pub(crate) struct Status<C> {
+    conn: C,
 }
 
-impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Status<'a, 'd, P, A, H> {
+impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
+    Status<&'a conn::Connection<'d, P, A, H>>
+{
     pub(crate) const fn new(conn: &'a conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
-}
-
-impl<P: rules::Policy, A: rules::Push, H: block::Initial> Status<'_, '_, P, A, H> {
     pub(crate) fn has_cancel(&self, id: Option<Id>) -> bool {
         self.conn.ingress.cancellations != 0
             && id.is_none_or(|id| {
@@ -257,20 +243,14 @@ impl<P: rules::Policy, A: rules::Push, H: block::Initial> Status<'_, '_, P, A, H
     }
 }
 
-const _: () = assert!(size_of::<Status<'static, 'static>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Status<&conn::Connection<'static>>>() == size_of::<usize>());
 
-pub(in crate::conn::io) struct Schedule<
-    'connection,
-    'd,
-    P: rules::Policy,
-    A: rules::Push,
-    H: block::Initial,
-> {
-    conn: &'connection mut conn::Connection<'d, P, A, H>,
+pub(in crate::conn::io) struct Schedule<C> {
+    conn: C,
 }
 
 impl<'connection, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
-    Schedule<'connection, 'd, P, A, H>
+    Schedule<&'connection mut conn::Connection<'d, P, A, H>>
 {
     pub(in crate::conn::io) const fn new(
         conn: &'connection mut conn::Connection<'d, P, A, H>,

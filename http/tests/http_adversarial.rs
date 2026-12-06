@@ -78,15 +78,14 @@ fn rejects_invalid_chunks() {
 
 #[test]
 fn framed_bodies() {
-    let responses: &[(&[u8], &[u8])] = &[
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", b""),
+    for (wire, body) in [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(), b"".as_slice()),
         ("HTTP/1.1 200 OK™\r\nContent-Length: 0\r\n\r\n".as_bytes(), b""),
         (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloHTTP/1.1 200 OK\r\n", b"hello"),
         (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext1=val1;ext2=val2\r\nhello\r\n0\r\n\r\n", b"hello"),
         (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\nf\r\n012345678901234\r\n0\r\n\r\n", b"012345678901234"),
         (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", b"hello"),
-    ];
-    for &(wire, body) in responses {
+    ] {
         let reply = DECODER
             .decode(wire)
             .expect("valid response")
@@ -175,11 +174,10 @@ fn fixed_bodies() {
 }
 
 #[test]
-fn eof_classifies_unfinished_responses() {
+fn classifies_eof() {
     assert!(matches!(DECODER.finish(b""), Err(Error::IncompleteHead)));
-    let truncated = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel";
     assert!(matches!(
-        DECODER.finish(truncated),
+        DECODER.finish(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"),
         Err(Error::Chunk(chunks::Error::Incomplete))
     ));
     assert!(

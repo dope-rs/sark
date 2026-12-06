@@ -108,12 +108,7 @@ where
     )
     .map_err(conn::Error::Qpack)?;
     output
-        .decode::<A, I>(
-            plan,
-            &mut decoder.name_scratch,
-            &mut decoder.value_scratch,
-            &decoder.encoder_stream,
-        )
+        .decode::<A, I>(plan, &mut decoder.literals, &decoder.encoder_stream)
         .map_err(conn::Error::Qpack)?;
     let decoded = output.finish().map_err(conn::Error::Qpack)?;
     if let Some(feedback) = feedback {

@@ -15,6 +15,7 @@ use sark_h3::{
         Connection,
         event::Role,
         io::{Receive, Send},
+        output::Content,
     },
     frame::{Prefix, TYPE_DATA},
 };
@@ -159,7 +160,7 @@ fn large_allocates_once() {
         .expect("write queue")
         .expect("queued write");
     let bytes = match write.content {
-        sark_h3::conn::output::Content::Wire {
+        Content::Wire {
             prefix: Prefix::Owned(bytes),
             payload: None,
         } => Some(bytes),

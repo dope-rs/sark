@@ -142,7 +142,7 @@ pub(super) struct Binding {
 }
 
 pub(super) fn build(
-    declaration: &fields::Declaration<'_>,
+    decl: &fields::Declaration<'_>,
     inner: &syn::Ident,
     raw: &syn::Ident,
     fields: &fields::Fields,
@@ -154,12 +154,12 @@ pub(super) fn build(
         vis,
         schema,
         symbols,
-    } = *declaration;
+    } = *decl;
     let ordered = ordered && !fields.queries.is_empty();
     let entries = fields.headers.iter().chain(&fields.queries);
     let ns_core = &paths.core;
     let ns_http = &paths.http;
-    let req = symbols.local("req");
+    let req = symbols.ident("req");
     let query = symbols.ident("__query");
     use syn::Type;
     let names: Vec<&syn::Ident> = entries.clone().map(|field| &field.ident).collect();
@@ -181,7 +181,7 @@ pub(super) fn build(
         });
     }
     let locals: Vec<_> = (0..names.len())
-        .map(|index| symbols.local(&format!("__sark_field{index}")))
+        .map(|index| symbols.ident(&format!("__sark_field{index}")))
         .collect();
     let tys: Vec<&Type> = entries.clone().map(|field| &field.ty).collect();
     let modes: Vec<Type> = tys.iter().map(|ty| types::retained(ty, paths)).collect();

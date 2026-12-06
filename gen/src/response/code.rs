@@ -74,7 +74,7 @@ pub(crate) fn build(
     }
     let symbols = types::Generics::new(st.generics.clone());
     let [response, v_status, v_fields, v_body, v_sink] =
-        symbols.locals(["response", "status", "headers", "body", "sink"]);
+        symbols.idents(["response", "status", "headers", "body", "sink"]);
     let status = match (status, &declared) {
         (Some(field), None) => quote::quote!(#response.#field),
         (None, Some(_)) => quote::quote!(()),
@@ -178,7 +178,7 @@ pub(crate) fn build(
         (#status, #head, #init)
     }};
     let ns = quote::quote!(#ns_http::payload::response);
-    let (impl_def, project, unpack) = match (mode, vars.is_empty()) {
+    let (impl_def, project, emit) = match (mode, vars.is_empty()) {
         (Mode::Json | Mode::Exact, true) => {
             let encoded = match mode {
                 Mode::Json => quote::quote!(#ns_json::writing::Body<#body_ty>),
@@ -198,7 +198,7 @@ pub(crate) fn build(
                         type Body = #encoded;
                         fn into_parts(self) -> (
                             <Self::Status as #ns::status::Source>::Value,
-                            impl #ns_http::field::Source<#ns::headers::Application> + ::core::marker::Copy,
+                            ::core::marker::PhantomData<impl #ns::headers::Fields>,
                             Self::Body,
                         ) { #split }
                     }
@@ -212,10 +212,17 @@ pub(crate) fn build(
                         }
                     }
                 },
-                quote::quote!(<Self as #reply>::into_parts(self)),
+                quote::quote!(#v_sink.exact(self)),
             )
         }
-        _ => (quote::quote!(), quote::quote!(), split),
+        _ => (
+            quote::quote!(),
+            quote::quote!(),
+            quote::quote! {
+                let (#v_status, #v_fields, #v_body) = #split;
+                #v_sink.#method(#v_status, #v_fields, #v_body)
+            },
+        ),
     };
     let (sh_impl, _, sh_where) = shape.split_for_impl();
     let impls = quote::quote! {
@@ -233,8 +240,7 @@ pub(crate) fn build(
             where
                 #g_sink: #dispatch::Transaction<'req, 'd, #dispatch::Never, #ranges>,
             {
-                let (#v_status, #v_fields, #v_body) = #unpack;
-                #v_sink.#method(#v_status, #v_fields, #v_body)
+                #emit
             }
         }
     };

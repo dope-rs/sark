@@ -153,7 +153,11 @@ impl Sending {
 
     /// The retained response owns the next local send until this commit.
     pub(crate) fn apply(self, current: State) -> State {
-        match (self.0, current) {
+        Self::advance(self.0, current)
+    }
+
+    pub(crate) fn advance(boundary: Boundary, current: State) -> State {
+        match (boundary, current) {
             (Boundary::More, State::Idle) => State::Open,
             (Boundary::More, State::ReservedLocal) => State::HalfClosedRemote,
             (Boundary::More, current) => current,

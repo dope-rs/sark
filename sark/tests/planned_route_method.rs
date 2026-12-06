@@ -15,13 +15,14 @@ use sark_h2::{
 };
 use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::field::{
-    self, Entry, Lower, Pseudo, Value, metadata::section::storage::Tag, text::IntError,
+    Entry, Lower, Pseudo, Value, metadata::section::storage::Tag, text::IntError,
 };
+use sark_http::literal;
 
 #[test]
 fn admitted_content_length() {
     let router = ProbeRouter::new();
-    let length = field::literal!(Lower::try_bytes(b"content-length"));
+    let length = literal!(Lower::try_bytes(b"content-length"));
     'case: for (method, path, reversed, last) in [
         (b"GET".as_slice(), b"/probe".as_slice(), false, None),
         (b"FROB", b"/probe", false, None),
@@ -33,13 +34,13 @@ fn admitted_content_length() {
     ] {
         let mut fields = [
             Entry::pseudo(Pseudo::Method, Value::try_bytes(method).expect("method")),
-            Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https"))),
+            Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))),
             Entry::pseudo(
                 Pseudo::Authority,
-                field::literal!(Value::try_bytes(b"example.test")),
+                literal!(Value::try_bytes(b"example.test")),
             ),
             Entry::pseudo(Pseudo::Path, Value::try_bytes(path).expect("path")),
-            Entry::new(length, field::literal!(Value::try_bytes(b"7, 7"))),
+            Entry::new(length, literal!(Value::try_bytes(b"7, 7"))),
             Entry::new(
                 length,
                 Value::try_bytes(last.unwrap_or(b"")).expect("length"),
@@ -56,12 +57,8 @@ fn admitted_content_length() {
         let mut client = Connection::<Response>::try_new().expect("client");
         let mut server =
             Connection::<Plan, <ProbeRouter as Decode<'_>>::Plan>::try_new().expect("server");
-        client
-            .streams()
-            .headers()
-            .request(fields, boundary)
-            .expect("request");
-        let (first, second) = client.output();
+        client.egress().request(fields, boundary).expect("request");
+        let (first, second) = client.protocol().output();
         for bytes in [first, second] {
             let _ = server.ingress().ingest(bytes).expect("request ingress");
         }
@@ -114,7 +111,7 @@ fn admitted_content_length() {
             continue 'case;
         }
         assert_eq!(last, Some(b"08".as_slice()));
-        let (first, second) = server.output();
+        let (first, second) = server.protocol().output();
         for bytes in [first, second] {
             let _ = client.ingress().ingest(bytes).expect("response ingress");
         }

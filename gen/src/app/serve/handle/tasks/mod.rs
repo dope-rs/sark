@@ -28,10 +28,10 @@ impl Tasks {
     ) -> Self {
         let [f_core, f_tasks] = ["core", "tasks"].map(local);
         let symbols = &ctx.plan.spec.state_generics;
-        let n_scope = symbols.local("__scope");
-        let n_task = symbols.local("__task");
-        let v_never = symbols.local("never");
-        let n_parent = symbols.local("__parent");
+        let n_scope = symbols.ident("__scope");
+        let n_task = symbols.ident("__task");
+        let v_never = symbols.ident("never");
+        let n_parent = symbols.ident("__parent");
 
         let ns_fiber = &paths.fiber;
         let core = &paths.core;
@@ -97,7 +97,7 @@ impl Tasks {
         let fiber = &paths.fiber;
         let h3 = &paths.h3;
         let id = names.ident("__H3_ID");
-        let [this, parent, work, driver, tasks, item, conns, life] = names.locals([
+        let [this, parent, work, driver, tasks, item, conns, life] = names.idents([
             "this", "__parent", "__work", "__driver", "__tasks", "__item", "__conns", "__life",
         ]);
         let [f_core, f_tasks, f_quotas] = ["core", "tasks", "quotas"].map(local);
@@ -165,7 +165,7 @@ impl Tasks {
     ) -> TokenStream {
         let names = &context.plan.spec.state_generics;
         let core = &paths.core;
-        let [this, task, scope, entry] = names.locals(["this", "__task", "__scope", "__entry"]);
+        let [this, task, scope, entry] = names.idents(["this", "__task", "__scope", "__entry"]);
         let [f_core, f_tasks, f_quotas] = ["core", "tasks", "quotas"].map(local);
         let quotas = if !context.plan.quotas.is_empty() {
             quote!(#this.#f_quotas)
@@ -183,7 +183,7 @@ impl Tasks {
             }
         } else {
             let view = format_ident!("{}Projection", queued.name);
-            let held = names.local("__held");
+            let held = names.ident("__held");
             let mut arms = TokenStream::new();
             for task in context.exec.queued() {
                 let future = task.phase("Future");

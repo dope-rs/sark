@@ -8,7 +8,7 @@ use sark_http::h1::{
     head::{
         Limit, ParseError,
         request::{
-            offers,
+            offers, scan,
             trace::{self, Context, Owned},
         },
     },
@@ -67,20 +67,13 @@ fn replace_before_host() {
                 [byte; 16]
             );
             let mut context = None;
-            let mut parser = sark_http::h1::head::request::scan::State::new(
-                head.as_ref().bytes(),
-                Limit::DEFAULT,
-            );
-            while let Some(field) = parser
-                .read_borrowed::<Infallible>()
-                .expect("rewritten syntax")
-            {
+            let mut parser = scan::State::new(head.as_ref().bytes(), Limit::DEFAULT);
+            while let Some(field) = parser.field::<Infallible>().expect("rewritten syntax") {
                 if field.name().eq_ignore_ascii_case(b"traceparent") {
                     context = Context::parse(field.value());
                 }
             }
-            let sark_http::h1::head::request::scan::Progress::Complete(parsed) = parser.finish()
-            else {
+            let scan::Progress::Complete(parsed) = parser.finish() else {
                 panic!("complete rewrite");
             };
             let parsed = parsed.into_route();

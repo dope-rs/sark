@@ -1,17 +1,18 @@
 use std::{borrow::Cow, marker::PhantomData};
 
-use o3::alloc::{self, BoxSliceExt as _};
+use o3::alloc;
 
 use crate::{
-    field::{self, Error, Name, storage},
-    h1,
-    payload::response::headers,
+    field::{self, Error, Name, head::known, storage},
+    h1::field::Entry,
+    payload::response::headers::{self, Application},
 };
+use storage::sealed;
 
 /// An immutable lowercase HTTP field name admitted for outgoing protocols.
 #[repr(transparent)]
 #[derive(Debug, PartialEq, Eq)]
-pub struct Lower<T, Scope>(T, PhantomData<fn() -> Scope>);
+pub struct Lower<T, Scope = ()>(T, PhantomData<fn() -> Scope>);
 
 impl<T: Copy, Scope> Copy for Lower<T, Scope> {}
 
@@ -116,23 +117,41 @@ impl<'a> TryFrom<Name<&'a [u8]>> for field::Lower<Cow<'a, [u8]>> {
         if !bytes.iter().any(u8::is_ascii_uppercase) {
             return Ok(Self::admitted(Cow::Borrowed(bytes)));
         }
-        let mut bytes = Box::try_copy(bytes)?.into_vec();
-        bytes.make_ascii_lowercase();
-        Ok(Self::admitted(Cow::Owned(bytes)))
+        Ok(Self::admitted(Cow::Owned(
+            sealed::lower(name)?.into_bytes(),
+        )))
     }
 }
 
-impl<'a, Scope> Lower<Cow<'a, str>, Scope> {
-    pub const CONTENT_TYPE: Self = Self::admitted(Cow::Borrowed(field::head::known::CONTENT_TYPE));
+impl<Scope> Lower<Cow<'_, str>, Scope> {
+    pub const CONTENT_TYPE: Self = Self::admitted(Cow::Borrowed(known::CONTENT_TYPE));
 }
 
 impl<'a> field::Lower<Cow<'a, str>> {
     pub fn try_name(name: Name<Cow<'a, str>>) -> Result<Self, alloc::Exhausted> {
-        Ok(Self::admitted(name.try_lower()?.0))
+        let text = name.0;
+        if !text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Ok(Self::admitted(text));
+        }
+        if let Some(name) = known::NAMES.get(text.as_bytes()) {
+            return Ok(Self::admitted(Cow::Borrowed(name)));
+        }
+        let owned = match text {
+            Cow::Borrowed(text) => sealed::lower(Name(text.as_bytes()))?,
+            Cow::Owned(mut text) => {
+                text.make_ascii_lowercase();
+                text
+            }
+        };
+        Ok(Self::admitted(Cow::Owned(owned)))
     }
 
-    pub(crate) fn try_entry(entry: h1::field::Entry<'_>) -> Result<Self, alloc::Exhausted> {
-        Ok(Self::admitted(Name::try_entry(entry)?.0))
+    pub(crate) fn try_entry(entry: Entry<'_>) -> Result<Self, alloc::Exhausted> {
+        let name = entry.name();
+        Ok(Self::admitted(match known::NAMES.get(name) {
+            Some(text) => Cow::Borrowed(text),
+            None => Cow::Owned(sealed::lower(Name(name))?),
+        }))
     }
 
     pub fn try_copy(name: &[u8]) -> Result<Self, storage::Error> {
@@ -142,12 +161,12 @@ impl<'a> field::Lower<Cow<'a, str>> {
 
 impl<T: storage::Bytes, Scope> AsRef<[u8]> for Lower<T, Scope> {
     fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
+        self.0.as_bytes()
     }
 }
 
-impl<T: storage::Bytes> headers::Name<T> {
-    pub fn new(name: field::Lower<T>) -> Result<Self, headers::Error> {
+impl<T: storage::Bytes> Lower<T, Application> {
+    pub fn try_app(name: field::Lower<T>) -> Result<Self, headers::Error> {
         if name.borrow().is_managed() {
             return Err(headers::Error::Managed);
         }
@@ -155,20 +174,14 @@ impl<T: storage::Bytes> headers::Name<T> {
     }
 }
 
-impl<T: storage::Text> AsRef<str> for headers::Name<T> {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<T> headers::Name<T> {
+impl<T> Lower<T, Application> {
     pub fn into_inner(self) -> field::Lower<T> {
         field::Lower::admitted(self.0)
     }
 }
 
-impl<'a> headers::Name<&'a [u8]> {
-    pub const fn try_bytes(name: &'a [u8]) -> Result<Self, headers::Error> {
+impl<'a> Lower<&'a [u8], Application> {
+    pub const fn try_header(name: &'a [u8]) -> Result<Self, headers::Error> {
         let name = match field::Lower::try_bytes(name) {
             Ok(name) => name,
             Err(error) => return Err(headers::Error::Syntax(error)),

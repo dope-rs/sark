@@ -86,7 +86,6 @@ impl FieldPlan {
         proc_macro2::TokenStream,
         proc_macro2::TokenStream,
         proc_macro2::TokenStream,
-        proc_macro2::TokenStream,
     ) {
         let ns_core = &paths.core;
         let ns_http = &paths.http;
@@ -149,6 +148,8 @@ impl FieldPlan {
             }
             ::core::option::Option::None
         };
+        let encoding = local("encoding");
+        let mut admit = false;
         let sets: Vec<_> = self
             .entries
             .iter()
@@ -158,13 +159,23 @@ impl FieldPlan {
                 let field = quote::format_ident!("Header{}", spec.slot);
                 let parsed = match spec.kind {
                     types::ValueKind::Bytes => quote::quote!(#v_span),
-                    types::ValueKind::Encoding => quote::quote! {
-                        #ns_http::field::head::Qualities::try_parse(#v_value)
-                            .map_err(|#v_cause| #ns_core::route::Error::Header {
-                                field: #identity::#field,
-                                cause: #ns_core::request::field::Error::AcceptEncoding(#v_cause),
-                            })?
-                    },
+                    types::ValueKind::Encoding => {
+                        admit = true;
+                        return quote::quote! { #kind::#slot => {
+                            let #encoding = match #encoding {
+                                ::core::option::Option::Some(#encoding) => #encoding,
+                                ::core::option::Option::None => #ns_http::field::head::Qualities::try_parse(#v_value)
+                                    .map_err(|#v_cause| #ns_core::route::Error::Header {
+                                        field: #identity::#field,
+                                        cause: #ns_core::request::field::Error::AcceptEncoding(#v_cause),
+                                    })?,
+                            };
+                            match &mut #v_heads.#ident {
+                                ::core::option::Option::Some(#v_value) => #v_value.append(#encoding),
+                                ::core::option::Option::None => #v_heads.#ident = ::core::option::Option::Some(#encoding),
+                            }
+                        }};
+                    }
                     types::ValueKind::U8 | types::ValueKind::U16
                     | types::ValueKind::Usize | types::ValueKind::U64 | types::ValueKind::Bool => {
                         quote::quote! {
@@ -176,69 +187,33 @@ impl FieldPlan {
                         }
                     }
                 };
-                let assign = if matches!(spec.kind, types::ValueKind::Encoding) {
-                    quote::quote! {
-                        Self::set_encoding(#v_heads, #kind::#slot, #v_value, #v_span, #parsed)?;
+                quote::quote! { #kind::#slot => {
+                    if #v_heads.#ident.is_none() {
+                        #v_heads.#ident = ::core::option::Option::Some(#parsed);
                     }
-                } else {
-                    quote::quote! {
-                        if #v_heads.#ident.is_none() {
-                            #v_heads.#ident = ::core::option::Option::Some(#parsed);
-                        }
-                    }
-                };
-                quote::quote! { #kind::#slot => { #assign } }
+                } }
             })
             .collect();
-        let set = quote::quote! {
-            match #v_slot {
-                #( #sets, )*
-            }
-            ::core::result::Result::Ok(())
+        let quality = if admit {
+            quote::quote!(#encoding)
+        } else {
+            quote::quote!(_)
         };
-        let encoding = self
-            .entries
-            .iter()
-            .find(|spec| matches!(spec.kind, types::ValueKind::Encoding))
-            .map(|spec| {
-                let ident = &spec.ident;
-                let slot = &spec.variant;
-                let encoding = local("encoding");
-                let other: Vec<_> = self
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.slot != spec.slot)
-                    .map(|entry| &entry.variant)
-                    .collect();
-                let fallback = (!other.is_empty()).then(|| {
-                    quote::quote! {
-                        #(#kind::#other)|* => Self::set(#v_heads, #v_slot, #v_value, #v_span),
-                    }
-                });
-                quote::quote! {
-                    const ENCODING: ::core::primitive::bool = true;
+        let set = quote::quote! {
+            const ENCODING: ::core::primitive::bool = #admit;
 
-                    fn set_encoding(
-                        #v_heads: &mut Self::RawHeaders,
-                        #v_slot: Self::Header,
-                        #v_value: &[::core::primitive::u8],
-                        #v_span: #ns_http::request::span::Span,
-                        #encoding: #ns_http::field::head::Qualities,
-                    ) -> ::core::result::Result<(), Self::Error> {
-                        match #v_slot {
-                            #kind::#slot => {
-                                match &mut #v_heads.#ident {
-                                    ::core::option::Option::Some(#v_value) => #v_value.append(#encoding),
-                                    ::core::option::Option::None => #v_heads.#ident = ::core::option::Option::Some(#encoding),
-                                }
-                                ::core::result::Result::Ok(())
-                            }
-                            #fallback
-                        }
-                    }
-                }
-            });
-        (decl, def, raw, span, set, quote::quote!(#encoding))
+            fn set(
+                #v_heads: &mut Self::RawHeaders,
+                #v_slot: Self::Header,
+                #v_value: &[::core::primitive::u8],
+                #v_span: #ns_http::request::span::Span,
+                #quality: ::core::option::Option<#ns_http::field::head::Qualities>,
+            ) -> ::core::result::Result<(), Self::Error> {
+                match #v_slot { #( #sets, )* }
+                ::core::result::Result::Ok(())
+            }
+        };
+        (decl, def, raw, span, set)
     }
 
     fn header_arms(&self, kind: &proc_macro2::Ident, fold: bool) -> Vec<proc_macro2::TokenStream> {

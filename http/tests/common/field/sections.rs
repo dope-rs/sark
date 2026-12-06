@@ -1,4 +1,7 @@
-use sark_http::field::metadata::block::Validation;
+use sark_http::field::metadata::block::{Connect, Gate, Kind, Response, Validation, Version};
+
+pub const H2_REQUEST: Gate = Gate::new(Kind::Initial, Connect::Disabled, Version::Two);
+pub const H2_RESPONSE: Gate<Response> = Gate::new(Kind::Initial, Connect::Disabled, Version::Two);
 
 pub const PATH_VALUES: &[(&[u8], Validation)] = &[
     (b"x", Validation::Malformed),

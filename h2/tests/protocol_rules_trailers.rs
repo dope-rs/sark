@@ -47,9 +47,11 @@ fn accepts_trailers() {
             Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::Data { .. })
         ));
-        conn.transfer().drain(usize::MAX);
+        conn.consume(usize::MAX);
         let value = vec![b'a'; len];
-        let fields = Fields::new(&[Entry::new(b"x", &value)]).encode_never();
+        let fields = Fields::new(&[Entry::new(b"x", &value)])
+            .try_never()
+            .expect("never-indexed literal block");
         Session::new(&mut conn)
             .try_feed(Frame::new(1, &fields).try_headers(Boundary::End, frame::Block::End))
             .expect("trailer admission");
@@ -64,7 +66,7 @@ fn accepts_trailers() {
                 }) if head.fields().get(b"x") == Some(value.as_slice())
             ));
             assert!(
-                Wire::new(conn.output().0)
+                Wire::new(conn.protocol().output().0)
                     .try_reset()
                     .expect("protocol wire fixture")
                     .is_none()
@@ -90,15 +92,14 @@ fn rejects_pseudo_trailer() {
         Entry::new(b"content-length", b"0"),
     ] {
         let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-        let initial = Frame::new(
-            1,
-            &Request::new(&[]).try_encode().expect("protocol fixture"),
-        )
-        .try_headers(Boundary::More, frame::Block::End)
-        .expect("protocol wire fixture");
-        let _ = conn
-            .ingress()
-            .ingest(&initial)
+        Session::new(&mut conn)
+            .try_feed(
+                Frame::new(
+                    1,
+                    &Request::new(&[]).try_encode().expect("protocol fixture"),
+                )
+                .try_headers(Boundary::More, frame::Block::End),
+            )
             .expect("initial request HEADERS frame fits ingress");
         assert!(matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
@@ -111,17 +112,13 @@ fn rejects_pseudo_trailer() {
             Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::Data { .. })
         ));
-        conn.transfer().drain(usize::MAX);
+        conn.consume(usize::MAX);
 
         let block = Fields::new(&[field])
             .try_encode()
             .expect("protocol fixture");
-        let trailing = Frame::new(1, &block)
-            .try_headers(Boundary::End, frame::Block::End)
-            .expect("protocol wire fixture");
-        let _ = conn
-            .ingress()
-            .ingest(&trailing)
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &block).try_headers(Boundary::End, frame::Block::End))
             .expect("pseudo trailer HEADERS frame fits ingress");
         assert!(matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
@@ -129,7 +126,7 @@ fn rejects_pseudo_trailer() {
                 stream_id, error: ErrorCode::ProtocolError, ..
             }) if stream_id == Id::new(1).expect("fixture domain")
         ));
-        let rst = Wire::new(conn.output().0)
+        let rst = Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol wire fixture")
             .expect("RST_STREAM emitted");
@@ -174,7 +171,7 @@ fn validates_continuation() {
         })
         .expect("request CONTINUATION frame fits ingress");
     assert!(conn.next_event().is_none());
-    let rst = Wire::new(conn.output().0)
+    let rst = Wire::new(conn.protocol().output().0)
         .try_reset()
         .expect("protocol wire fixture")
         .expect("RST_STREAM emitted");
@@ -215,7 +212,7 @@ fn rejects_split_limit() {
         })
         .expect("oversized CONTINUATION frame fits ingress");
     assert!(conn.next_event().is_none());
-    let rst = Wire::new(conn.output().0)
+    let rst = Wire::new(conn.protocol().output().0)
         .try_reset()
         .expect("protocol wire fixture")
         .expect("RST_STREAM emitted");
@@ -228,7 +225,7 @@ fn rejects_split_limit() {
     );
     assert!(
         !conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .is_some()

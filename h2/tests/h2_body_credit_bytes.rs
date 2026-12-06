@@ -34,7 +34,7 @@ fn returns_fragment_owners() -> Result<(), body::ReadError> {
         client
             .try_send_all(first, b"aa", false)
             .expect("H2 request DATA");
-        client.control().ping(PROBE).expect("queue progress probe");
+        client.ping(PROBE).expect("queue progress probe");
         client.try_flush(socket).expect("H2 peer flush");
         client.try_ping(socket).expect("H2 peer progress");
 
@@ -44,10 +44,7 @@ fn returns_fragment_owners() -> Result<(), body::ReadError> {
         client
             .try_send_all(second, b"cc", false)
             .expect("H2 request DATA");
-        client
-            .control()
-            .ping(PROBE)
-            .expect("queue second progress probe");
+        client.ping(PROBE).expect("queue second progress probe");
         client.try_flush(socket).expect("H2 peer flush");
         client.try_ping(socket).expect("H2 peer progress");
 
@@ -107,13 +104,13 @@ fn headers_reserve_no_bytes() -> Result<(), body::ReadError> {
         );
 
         let key = client
-            .status()
+            .state()
             .streams()
             .get(pending)
             .map(|(key, _)| key)
             .expect("active request stream");
         client
-            .streams()
+            .egress()
             .try_cancel(key, ErrorCode::Cancel)
             .expect("cancel pending stream");
         client.try_flush(socket).expect("H2 peer flush");
@@ -132,7 +129,7 @@ fn releases_mismatch_budget() -> Result<(), body::ReadError> {
         client
             .try_send_all(bad, b"n", false)
             .expect("retained request DATA");
-        client.control().ping(PROBE).expect("queue progress probe");
+        client.ping(PROBE).expect("queue progress probe");
         client.try_flush(socket).expect("H2 peer flush");
         client.try_ping(socket).expect("retained input before FIN");
         client

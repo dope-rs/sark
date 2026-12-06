@@ -1,4 +1,9 @@
-use core::{mem::ManuallyDrop, num::NonZero, ops::ControlFlow, ptr};
+use core::{
+    mem::{ManuallyDrop, MaybeUninit},
+    num::NonZero,
+    ops::ControlFlow,
+    ptr,
+};
 use dynamic::table::delta;
 use o3::buffer::{
     pool, resident, segments, storage,
@@ -10,7 +15,7 @@ use sark_http::{
     payload::{compress::dynamic, response},
 };
 
-use crate::conn::outputs::headers::{Encoded, Encoder};
+use crate::conn::outputs::headers::Encoder;
 use crate::{
     conn::{
         self, config,
@@ -29,49 +34,68 @@ pub(in crate::conn) fn prepare<S: field::Source>(
     target: stream::Key,
     effect: stream::Sending,
 ) -> Result<(), conn::Error> {
-    if !headers.is_idle() {
-        let _span = headers.span()?;
-        return Err(conn::Error::HeaderBusy);
-    }
     let frames = wire::Frames::new(peer.max_frame_size, target.id(), effect.boundary());
-    let block = if let Some((bytes, cutoff)) = headers.tail::<S>(outbound, peer) {
-        // SAFETY: the full physical codec capacity was admitted and includes this header.
-        let (first, rest) = unsafe { bytes.split_at_mut_unchecked(frame::HEADER_LEN) };
-        first.write_copy_of_slice(&frames.first);
-        let mut count = frame::HEADER_LEN as u32;
-        // SAFETY: the exact same exclusive tail is bounded by the pool's u32 capacity.
-        let spare = unsafe { write::raw::Spare::from_parts(rest, &mut count) };
-        let last = headers.block(source, peer, frames.wire(spare), None)?;
-        // SAFETY: this count includes the first nine initialized frame bytes.
-        let extent = unsafe { NonZero::new_unchecked(count) };
-        let len = count as usize;
-        // SAFETY: the first header and committed HPACK sink initialized this exact prefix.
-        let bytes = unsafe { bytes.get_unchecked_mut(..len).assume_init_mut() };
-        if len < cutoff {
-            unsafe { finish(&frames, bytes, last) };
-            wire::Block::Tail(extent)
-        } else {
-            let mut held =
-                storage::NonEmpty::<pool::Span>::try_append(headers.span()?, &frames.first)
-                    .map_err(conn::Error::HeaderWire)?;
-            let mut spare = write::raw::Spare::from(&mut held);
-            spare
-                .write_slice(&bytes[frame::HEADER_LEN..])
-                .map_err(conn::Error::HeaderWire)?;
-            write::Commit::commit(spare);
-            unsafe { finish(&frames, &mut held, last) };
-            wire::Block::Held(held)
-        }
-    } else {
-        let span = headers.span()?;
-        held(headers, span, source, peer, frames, None)?
-    };
-    headers.prepared = Some(Encoded {
-        block,
-        target,
-        effect,
-    });
+
+    let bytes = headers.tail::<S>(outbound, peer);
+    let block = block(headers, bytes, source, peer, &frames)?;
+    headers.prepared(block, target, effect);
     Ok(())
+}
+
+pub(in crate::conn) fn inline<S: field::Source>(
+    headers: &mut Encoder,
+    bytes: &mut [MaybeUninit<u8>],
+    source: S,
+    peer: &config::Settings,
+    frames: &wire::Frames,
+) -> Result<NonZero<u32>, conn::Error> {
+    // SAFETY: this original tail includes the full admitted codec capacity.
+    let (first, rest) = unsafe { bytes.split_at_mut_unchecked(frame::HEADER_LEN) };
+    first.write_copy_of_slice(&frames.first);
+    let mut count = frame::HEADER_LEN as u32;
+    let spare = unsafe { write::raw::Spare::from_parts(rest, &mut count) };
+    let last = headers.block(source, peer, frames.wire(spare), None)?;
+    // SAFETY: the first header and the committed sink initialized the prefix.
+    unsafe {
+        finish(
+            frames,
+            bytes.get_unchecked_mut(..count as usize).assume_init_mut(),
+            last,
+        );
+        Ok(NonZero::new_unchecked(count))
+    }
+}
+
+pub(in crate::conn) fn block<S: field::Source>(
+    headers: &mut Encoder,
+    bytes: Option<&mut [MaybeUninit<u8>]>,
+    source: S,
+    peer: &config::Settings,
+    frames: &wire::Frames,
+) -> Result<wire::Block, conn::Error> {
+    let Some(bytes) = bytes.filter(|_slot| headers.can_encode()) else {
+        let span = headers.span()?;
+        return held(headers, span, source, peer, frames, None);
+    };
+    let extent = inline(headers, bytes, source, peer, frames)?;
+    let len = extent.get() as usize;
+    if len < bytes.len().div_ceil(2) {
+        return Ok(wire::Block::Tail(extent, None));
+    }
+    // SAFETY: the committed prefix starts with a complete first header.
+    let wire = unsafe { bytes.get_unchecked(..len).assume_init_ref() };
+    let (first, rest) = unsafe {
+        (
+            &*wire.as_ptr().cast::<[u8; frame::HEADER_LEN]>(),
+            wire.get_unchecked(frame::HEADER_LEN..),
+        )
+    };
+    let mut held = storage::NonEmpty::<pool::Span>::try_append(headers.span()?, first)
+        .map_err(conn::Error::HeaderWire)?;
+    let mut spare = write::raw::Spare::from(&mut held);
+    spare.write_slice(rest).map_err(conn::Error::HeaderWire)?;
+    write::Commit::commit(spare);
+    Ok(wire::Block::Held(held))
 }
 
 fn held<S: field::Source>(
@@ -79,7 +103,7 @@ fn held<S: field::Source>(
     span: pool::Span,
     source: S,
     peer: &config::Settings,
-    frames: wire::Frames,
+    frames: &wire::Frames,
     method: Option<&mut response::Method>,
 ) -> Result<wire::Block, conn::Error> {
     let mut bytes = storage::NonEmpty::<pool::Span>::try_append(span, &frames.first)
@@ -90,7 +114,7 @@ fn held<S: field::Source>(
         frames.wire(write::raw::Spare::from(&mut bytes)),
         method,
     )?;
-    unsafe { finish(&frames, &mut bytes, last) };
+    unsafe { finish(frames, &mut bytes, last) };
     Ok(wire::Block::Held(bytes))
 }
 
@@ -115,20 +139,20 @@ fn apply(encoder: &mut encode::Encoder) {
 /// # Safety
 /// block is initialized, exclusively held, and belongs to owner's finished
 /// journal. Continue and Err consume it; Break leaves it initialized.
-unsafe fn publish(
+unsafe fn publish<const DATA: bool>(
     encoder: &mut encode::Encoder,
     blocks: &pool::Pool,
     outbound: &mut outputs::Outbound<'_>,
     stream: stream::Key,
     block: *mut wire::Block,
-) -> Result<ControlFlow<outputs::Full>, conn::Error> {
+) -> Result<ControlFlow<outputs::Full, conn::InlineData>, conn::Error> {
     let held = match unsafe { &mut *block } {
-        wire::Block::Tail(len) => {
+        wire::Block::Tail(len, body) => {
             // SAFETY: only the uninterrupted exclusive writer may select a Tail.
             // Preparation initialized this admitted suffix of the same unchanged ring.
-            unsafe { outbound.bytes.publish(len.get() as usize) };
+            unsafe { outbound.bytes.publish([], len.get() as usize) };
             apply(encoder);
-            return Ok(ControlFlow::Continue(()));
+            return Ok(ControlFlow::Continue(if DATA { body.take() } else { None }));
         }
         wire::Block::Held(held) => ptr::from_mut(held),
     };
@@ -160,7 +184,7 @@ unsafe fn publish(
                 slot.publish_wire(stream, mark, positive);
             }
             apply(encoder);
-            return Ok(ControlFlow::Continue(()));
+            return Ok(ControlFlow::Continue(None));
         }
     } else {
         match outbound.try_append([unsafe { &*held }.as_ref()]) {
@@ -168,7 +192,7 @@ unsafe fn publish(
                 output.commit();
                 apply(encoder);
                 unsafe { ptr::drop_in_place(block) };
-                return Ok(ControlFlow::Continue(()));
+                return Ok(ControlFlow::Continue(None));
             }
             Err(full) => full,
         }
@@ -184,20 +208,20 @@ unsafe fn publish(
 /// # Safety
 /// This writer selected this initialized block under the same exclusive connection loan.
 /// An unpublished ring tail must remain intact until this call.
-pub(in crate::conn) unsafe fn commit(
+pub(in crate::conn) unsafe fn commit<const DATA: bool>(
     headers: &mut Encoder,
     outbound: &mut outputs::Outbound<'_>,
     key: stream::Key,
-) -> Result<ControlFlow<outputs::Full, stream::Sending>, conn::Error> {
+) -> Result<ControlFlow<outputs::Full, (stream::Sending, conn::InlineData)>, conn::Error> {
     let slot = ptr::from_mut(&mut headers.prepared);
     let selected = unsafe { (&mut *slot).as_mut_slice().as_mut_ptr() };
     let block = unsafe { &raw mut (*selected).block };
-    match unsafe { publish(&mut headers.encoder, &headers.blocks, outbound, key, block) } {
+    match unsafe { publish::<DATA>(&mut headers.encoder, &headers.blocks, outbound, key, block) } {
         Ok(ControlFlow::Break(full)) => Ok(ControlFlow::Break(full)),
-        Ok(ControlFlow::Continue(())) => {
+        Ok(ControlFlow::Continue(body)) => {
             let effect = unsafe { (&raw const (*selected).effect).read() };
             unsafe { slot.write(None) };
-            Ok(ControlFlow::Continue(effect))
+            Ok(ControlFlow::Continue((effect, body)))
         }
         Err(error) => {
             unsafe {
@@ -223,12 +247,12 @@ pub(in crate::conn) fn encode<S: field::Source>(
     }
     let frames = wire::Frames::new(peer.max_frame_size, stream.id(), boundary);
     let mut method = response::Method::Other;
-    let block = held(headers, span, source, peer, frames, Some(&mut method))?;
+    let block = held(headers, span, source, peer, &frames, Some(&mut method))?;
     let mut block = ManuallyDrop::new(block);
     // SAFETY: this local block came from the same exclusive finished journal.
     // The leaf consumes it on Continue/Err and leaves it live only on Break.
     match unsafe {
-        publish(
+        publish::<false>(
             &mut headers.encoder,
             &headers.blocks,
             outbound,
@@ -236,7 +260,7 @@ pub(in crate::conn) fn encode<S: field::Source>(
             ptr::from_mut(&mut *block),
         )
     }? {
-        ControlFlow::Continue(()) => Ok(method),
+        ControlFlow::Continue(_) => Ok(method),
         ControlFlow::Break(full) => {
             headers.encoder.discard();
             // SAFETY: pressure left this original local block initialized.

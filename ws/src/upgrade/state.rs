@@ -83,7 +83,7 @@ fn validate(value: &[u8], offset: usize, part: Part) -> Result<(), Error> {
         .iter()
         .copied()
         .enumerate()
-        .find(|(_, byte)| !field::Error::is_name_byte(*byte));
+        .find(|item| !field::Error::is_name_byte(item.1));
     let (offset, byte) = match bad {
         Some((index, byte)) => (offset + index, Some(byte)),
         None if value.is_empty() => (offset, None),

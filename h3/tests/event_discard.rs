@@ -3,18 +3,17 @@ use sark_http::field::metadata::block;
 pub mod common;
 
 use dope_quic::{errors::Code, wire::stream::Id};
+use o3::buffer::storage::Shared;
 use o3::depot::{capacity, queue::ring};
 use sark_core::manifold::stream::Boundary;
-use sark_h3::conn::{Connection, Discard, event, io::Receive};
-use sark_http::field::metadata::packed;
+use sark_h3::conn::{Connection, event, io::Receive};
 
 #[test]
 fn discards_wrapped_events() {
     use event::{Event, Token};
 
     let mut events =
-        ring::Fifo::<Event<'_, (), packed::Decoded, Token>>::try_new(capacity::Count::new(8))
-            .expect("valid event queue");
+        ring::Fifo::<Event<'_>>::try_new(capacity::Count::new(8)).expect("valid event queue");
     let target = Token::new(0).expect("bounded stream");
     let other = Token::new(4).expect("bounded stream");
     for _ in 0..6 {
@@ -24,7 +23,7 @@ fn discards_wrapped_events() {
     let mut conn = Connection::<_, _, block::Plan>::new().expect("request server");
     let headers: &[u8] = b"\x01\x1b\0\0\xd4\xd7\x50\x0cexample.test\x51\x07/upload";
     Receive::new(&mut conn)
-        .shared(Id::ZERO, headers.into(), Boundary::More)
+        .append(Id::ZERO, Shared::from(headers), Boundary::More)
         .expect("receive request headers");
     let _ = next_event(&mut conn).expect("poll request event");
     let [(first, bytes), (last, pushed)] = [
@@ -33,7 +32,7 @@ fn discards_wrapped_events() {
     ]
     .map(|(wire, boundary)| {
         Receive::new(&mut conn)
-            .borrowed(Id::ZERO, wire, boundary)
+            .append(Id::ZERO, wire, boundary)
             .expect("DATA fixture");
         match next_event(&mut conn).expect("DATA event") {
             Some(Event::Data { message, data }) => (message, data),
@@ -69,11 +68,11 @@ fn discards_wrapped_events() {
         assert!(events.push_back(event).is_ok());
     }
     assert!(matches!(
-        Discard::new(&mut events).try_for(target),
+        Event::try_discard(&mut events, target),
         Ok((5, 7))
     ));
     assert!(matches!(
-        Discard::new(&mut events).try_for(target),
+        Event::try_discard(&mut events, target),
         Ok((0, 0))
     ));
     assert!(

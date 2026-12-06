@@ -18,26 +18,27 @@ use sark_h2::{
     stream::Id,
 };
 use sark_http::{
-    field,
+    field::{self, storage::Lower},
     field::{
         base64,
         metadata::{map::record::Entry, section::rules::Push},
     },
-    payload::response::headers,
+    literal,
+    payload::response::headers::Application,
 };
 
 use crate::common::hpack;
 
-pub(crate) const TEXT: headers::Entry<'static> = headers::Entry::new(
-    field::literal!(headers::Name::try_bytes(b"content-type")),
-    field::literal!(field::Value::try_bytes(b"text/plain; charset=utf-8")),
+pub(crate) const TEXT: field::Entry<'static, Application> = field::Entry::new(
+    literal!(Lower::try_header(b"content-type")),
+    literal!(field::Value::try_bytes(b"text/plain; charset=utf-8")),
 );
 
 pub(crate) const GET: [field::Entry<'static>; 4] = [
-    field::literal!(entry(hpack::GET[0].name, hpack::GET[0].value)),
-    field::literal!(entry(hpack::GET[1].name, hpack::GET[1].value)),
-    field::literal!(entry(hpack::GET[2].name, hpack::GET[2].value)),
-    field::literal!(entry(hpack::GET[3].name, hpack::GET[3].value)),
+    literal!(entry(hpack::GET[0].name, hpack::GET[0].value)),
+    literal!(entry(hpack::GET[1].name, hpack::GET[1].value)),
+    literal!(entry(hpack::GET[2].name, hpack::GET[2].value)),
+    literal!(entry(hpack::GET[3].name, hpack::GET[3].value)),
 ];
 
 /// Admits fixture bytes once; literal callers evaluate this at compile time.
@@ -91,12 +92,12 @@ impl field::Source for Generated<'_> {
         &'field self,
         fields: Out,
     ) -> Result<Out, Out::Error> {
-        let fields = fields.entry(field::literal!(entry(b":method", b"GET")))?;
-        let fields = fields.entry(field::literal!(entry(b":scheme", b"http")))?;
-        let fields = fields.entry(field::literal!(entry(b":authority", b"x")))?;
-        let fields = fields.entry(field::literal!(entry(b":path", b"/")))?;
+        let fields = fields.entry(literal!(entry(b":method", b"GET")))?;
+        let fields = fields.entry(literal!(entry(b":scheme", b"http")))?;
+        let fields = fields.entry(literal!(entry(b":authority", b"x")))?;
+        let fields = fields.entry(literal!(entry(b":path", b"/")))?;
         fields.generated(
-            field::literal!(field::Lower::try_bytes(b"x-generated")),
+            literal!(field::Lower::try_bytes(b"x-generated")),
             base64::Encoder::new(self.0),
         )
     }

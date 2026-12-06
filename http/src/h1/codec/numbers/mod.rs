@@ -1,5 +1,7 @@
 pub(crate) mod raw;
 
+use std::fmt::NumBuffer;
+
 pub const PAIRS: [[u8; 2]; 100] = {
     let mut pairs = [[0; 2]; 100];
     let mut value = 0;
@@ -16,20 +18,31 @@ pub(crate) const fn decimal_length(length: usize) -> ([u8; 20], usize) {
     (digits, start)
 }
 
-pub trait Wire<const N: usize> {
-    /// Writes only the decimal suffix and preserves its padding.
-    fn decimal(self, buf: &mut [u8; N]) -> &[u8];
+pub trait Wire<B> {
+    /// Returns the decimal bytes, preserving any padding in a byte array.
+    fn decimal(self, buf: &mut B) -> &[u8];
 }
 
-impl Wire<10> for u32 {
+impl Wire<[u8; 10]> for u32 {
     fn decimal(self, buf: &mut [u8; 10]) -> &[u8] {
         raw::write(u64::from(self), buf)
     }
 }
 
-impl Wire<20> for usize {
+impl Wire<[u8; 20]> for usize {
     fn decimal(self, buf: &mut [u8; 20]) -> &[u8] {
         raw::write(self as u64, buf)
+    }
+}
+
+impl Wire<NumBuffer<u64>> for u64 {
+    fn decimal(self, digits: &mut NumBuffer<u64>) -> &[u8] {
+        if self < 100 {
+            let pair = &PAIRS[self as usize];
+            if self < 10 { &pair[1..] } else { pair }
+        } else {
+            self.format_into(digits).as_bytes()
+        }
     }
 }
 

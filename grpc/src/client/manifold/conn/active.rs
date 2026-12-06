@@ -1,15 +1,5 @@
-use std::{mem, task};
-
-use dope::{
-    core::{
-        driver::Seed,
-        driver::{
-            route::{Identity, KeyTag},
-            schedule::ready,
-        },
-    },
-    manifold::client::conn,
-};
+use dope::core::driver::{Seed, route::Identity, schedule::ready};
+use std::task;
 
 use sark_http::payload::compress::dynamic::hash;
 
@@ -19,15 +9,20 @@ use crate::client::{
     state::plan,
 };
 
-pub(in crate::client::manifold) struct Active<'d, ID: Identity> {
-    conn: conn::Id<'d, ID>,
+pub(super) enum Admission {
+    Open,
+    ReadingEof,
+    Retired,
+}
+
+pub(in crate::client::manifold) struct Active<'d> {
+    pub(super) mode: Admission,
     pub(in crate::client::manifold) ready: ready::Target<'d>,
     pub(in crate::client::manifold) session: session::State<'d>,
 }
 
-impl<'d, ID: Identity> Active<'d, ID> {
+impl<'d> Active<'d> {
     pub(super) fn new(
-        lifetime: conn::Lifetime<'d, ID>,
         ready: ready::Target<'d>,
         protocol: plan::Plan,
         seed: &Seed,
@@ -36,24 +31,15 @@ impl<'d, ID: Identity> Active<'d, ID> {
             .carrier
             .open_seeded(hash::Seed::new(seed))
             .map_err(session::Create::Connection)?;
-        let conn = lifetime.connection();
         Ok(Self {
-            conn,
+            mode: Admission::Open,
             ready,
             session: session::State::try_plan(protocol, carrier)?,
         })
     }
 
-    pub(in crate::client::manifold) const fn connection(&self) -> conn::Id<'d, ID> {
-        self.conn
-    }
-
-    pub(super) fn wake(&self) {
-        self.ready.wake();
-    }
-
-    pub(super) fn has_output(&self) -> bool {
-        self.session.connection.queued() != 0
+    pub(in crate::client::manifold) fn has_output(&self) -> bool {
+        self.session.connection.protocol().queued() != 0
     }
 
     pub(super) fn owner_cap(&self) -> usize {
@@ -62,22 +48,17 @@ impl<'d, ID: Identity> Active<'d, ID> {
 
     pub(in crate::client::manifold) fn admit<T>(
         &self,
-        shared: &Shared<'d, ID>,
+        shared: &Shared<'d, impl Identity>,
         result: task::Poll<Result<T, crate::Status>>,
     ) -> task::Poll<Result<T, error::Error>> {
         let result = match result {
             task::Poll::Ready(result) => result.map_err(error::Error::from),
             task::Poll::Pending => return task::Poll::Pending,
         };
-        self.wake();
+        self.ready.wake();
         if shared.sender_waiters.has_waiters() {
             shared.publish(self.owner_cap());
         }
         task::Poll::Ready(result)
     }
 }
-
-const _: () = assert!(
-    mem::size_of::<(conn::Id<'static, KeyTag<0>>, ready::Target<'static>)>()
-        <= mem::size_of::<conn::Lifetime<'static, KeyTag<0>>>()
-);

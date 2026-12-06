@@ -296,16 +296,18 @@ impl<R: block::Initial> Validated<R> {
                 preface,
             })
             .map_err(Build::Ingress)?,
-            egress: outputs::Egress::try_new::<R>(
-                egress,
-                buffers.ingress.segments(),
-                hpack.encoder(),
-                buffers.outbound_headers,
-                buffers.header_wire,
-                seed,
-            )
-            .map_err(Build::Egress)?,
-            state: state::State::new(self, streams),
+            protocol: machine::Protocol {
+                egress: outputs::Egress::try_new::<R>(
+                    egress,
+                    buffers.ingress.segments(),
+                    hpack.encoder(),
+                    buffers.outbound_headers,
+                    buffers.header_wire,
+                    seed,
+                )
+                .map_err(Build::Egress)?,
+                state: state::State::new(self, streams),
+            },
             push: marker::PhantomData,
         })
     }

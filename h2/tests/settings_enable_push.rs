@@ -16,16 +16,16 @@ fn accepts_only_zero() {
             Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::PrefaceComplete)
         ));
-        conn.transfer().drain(usize::MAX);
+        conn.consume(usize::MAX);
         let settings = Controls::new(Ack::Required)
             .try_settings(&[(SettingId::EnablePush as u16, value)])
             .expect("settings fixture");
         let result = conn.ingress().ingest(&settings);
         if value == 0 {
             let _ = result.expect("server may disable push");
-            assert!(conn.status().peer().enable_push == Push::Disabled);
+            assert!(conn.state().peer().enable_push == Push::Disabled);
             assert_eq!(
-                conn.output().0,
+                conn.protocol().output().0,
                 Controls::new(Ack::Complete)
                     .try_settings(&[])
                     .expect("settings ACK fixture")
@@ -42,7 +42,7 @@ fn accepts_only_zero() {
                     value: actual,
                 }) if actual == value
             ));
-            assert!(conn.output().0.is_empty());
+            assert!(conn.protocol().output().0.is_empty());
             assert!(conn.next_event().is_none());
         }
     }

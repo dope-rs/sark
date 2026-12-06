@@ -5,7 +5,7 @@ use core::{convert::Infallible, mem};
 use o3::buffer::storage;
 
 use crate::{
-    field::{head, scan::Match},
+    field::head,
     h1::{
         field::{self, syntax},
         framing, switch, target,
@@ -25,13 +25,13 @@ pub use limit::Limit;
 
 pub const MAX_BYTES: usize = 64 * 1024;
 
-pub trait Admission: Default {
+pub trait Admission<S = span::Span>: Default {
     type Error;
 
     const MAX_BYTES: usize = MAX_BYTES;
     const FIELDS: bool = true;
 
-    fn field(&mut self, _: &[u8], _: &[u8], _: span::Span) -> Result<(), Self::Error> {
+    fn field(&mut self, _: &[u8], _: &[u8], _: S) -> Result<(), Self::Error> {
         Ok(())
     }
 }
@@ -91,24 +91,6 @@ pub enum Error<E, A> {
     Method(Semantic),
     Layout(target::Error),
     UnsupportedTransferEncoding,
-}
-
-/// Returns the new bytes through the first CRLFCRLF after an incomplete head.
-pub fn through_end<'a>(retained: &[u8], incoming: &'a [u8]) -> Option<&'a [u8]> {
-    const END: &[u8; 4] = b"\r\n\r\n";
-    for held in (1..END.len()).rev() {
-        if retained.ends_with(&END[..held]) && incoming.starts_with(&END[held..]) {
-            return Some(&incoming[..END.len() - held]);
-        }
-    }
-    let mut rest = incoming;
-    while let Some(found) = Match::find(b'\r', rest) {
-        rest = found.suffix();
-        if let Some(tail) = rest.strip_prefix(&END[1..]) {
-            return Some(&incoming[..incoming.len() - tail.len()]);
-        }
-    }
-    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

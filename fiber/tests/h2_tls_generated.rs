@@ -1,10 +1,9 @@
-use dope::core::executor::{Build as _, session::Observed};
+use dope::core::executor::{Build as _, session::OBSERVE};
 pub mod common;
 
 use std::{
     cell::Cell,
     convert::Infallible,
-    fmt::Debug,
     io::{Read, Write},
     mem,
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream},
@@ -25,7 +24,7 @@ use common::{
     },
     server::{self, accept::Listeners},
 };
-use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::{schedule, storage};
 use dope::core::io::socket::Listener;
@@ -34,7 +33,7 @@ use dope::manifold::network::listener::config::Prepared;
 use dope::manifold::network::{listener, wire, wire::domain::Owner};
 use dope::manifold::timing;
 use dope::runtime::random::HashState;
-use dope_test::{alloc::Tracker, harness::server::Pair, reclaim::Reports};
+use dope_test::{alloc::Tracker, harness::server::Pair};
 use dope_tls::{
     rustls::{self, ClientConnection, StreamOwned},
     tls::{Tls, endpoint},
@@ -56,7 +55,6 @@ use sark_grpc::{
         config::{Limits, Output},
     },
 };
-use sark_h1::server::date;
 use sark_h2::{
     conn::{
         config::{self, capacity::Payload},
@@ -71,8 +69,10 @@ use sark_h2::{
     server::runtime,
     stream::Id,
 };
+use sark_http::field::date;
 use sark_http::field::metadata::block::Response;
-use sark_http::field::{self, Entry, Lower, Value};
+use sark_http::field::{Entry, Lower, Value};
+use sark_http::literal;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -94,7 +94,7 @@ fn shared_driver_tls() {
                     .build()
                     .gated_scoped()
                     .with_bound(h1);
-                let baseline = h1.config();
+
                 let h2 = runtime::Plan::<KeyTag<2>>::new(
                     Prepared {
                         bind: h2.local_addr(),
@@ -109,18 +109,18 @@ fn shared_driver_tls() {
                     stream_capacity: 1,
                     ..Default::default()
                 });
-                let owner = Owner::<Tls<rustls::ServerConnection>, KeyTag<2>>::try_new(h2.connections())
-                    .expect("TLS owner");
+                let owner =
+                    Owner::<Tls<rustls::ServerConnection>, KeyTag<2>>::try_new(h2.connections())
+                        .expect("TLS owner");
                 let storage =
                     storage::Value::new((owner, date::Clock::new().expect("H1 Date clock")));
-                let layout = Needs::from_tree(&(&h1, &h2))
-                    .and_then(|needs| needs.apply_to(baseline))
-                    .expect("combined resource claims");
-                let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                let layout = h1.layout(&(&h1, &h2)).expect("combined resource claims");
+                let mut reports = server::Plan::reports(layout);
                 let calls = Cell::new(0);
                 let opens = Cell::new(0);
                 let ends = Cell::new(Ok(0));
                 let facts = Cell::new(Vec::new());
+                let mut causes = Vec::new();
                 let wire = endpoint::Config::from(
                     Keys::new(&SEED)
                         .try_server([b"h2"], reject.then_some(1))
@@ -168,18 +168,14 @@ fn shared_driver_tls() {
                                             driver,
                                             listener::Domain::for_listener(2),
                                         );
-                                        let (pending, prepared) = tasks.observe(Log(&facts, |cause: &dyn Debug| {
-        assert_eq!(phase, Some(deadline::Phase::Handler));
-        assert_eq!(format!("{cause:?}"), "CriticalDeadline");
-        let facts = facts.take();
-        let last = facts.iter().rev().find(|event| event.0 == "head-admitted")
-            .expect("final request admitted behind its partial trailer").1;
-        assert_eq!(facts.iter().filter(|event| event.0 == "head-admitted").count(), 2);
-        assert!(!facts.iter().any(|event| event.1 == last && event.0 == "input-finished"));
-        ends.set(ends.get().map(|count| count + 1));
-    })).report(
-        tls::WireFaults { opens: &opens, terminals: &ends },
-    ).prepare_in(wire, hash, driver).expect("TLS listener preparation");
+                                        let (pending, prepared) = tasks
+                                            .observe(Log(&facts, &mut causes))
+                                            .report(tls::WireFaults {
+                                                opens: &opens,
+                                                terminals: &ends,
+                                            })
+                                            .prepare_in(wire, hash, driver)
+                                            .expect("TLS listener preparation");
 
                                         let state =
                                             pin::pin!(State(Cell::new(0), half && phase.is_none()));
@@ -200,51 +196,49 @@ fn shared_driver_tls() {
                                         let root = h1
                                             .build(h1_app, h1_ref, driver)
                                             .expect("late H1 listener");
-                                        if let Some(phase) = phase {
-                                            let timer =
-                                                Config::try_new(phase, Duration::from_secs(2))
-                                                    .expect("H2 handler deadline")
-                                                    .try_with(
-                                                        deadline::Phase::Head,
-                                                        Duration::from_secs(2),
-                                                    )
-                                                    .expect("partial HTTP head deadline");
-                                            let due = timer;
-                                            let h2_app =
-                                                Shared::try_h2(
-                                                    h2_brand,
-                                                    state,
-                                                    sark_fiber::Config::new(1),
-                                                    pending,
-                                                    prepared.binding(driver.driver_ref()),
+                                        let due = phase.map(|phase| {
+                                            Config::try_new(phase, Duration::from_secs(2))
+                                                .expect("H2 handler deadline")
+                                                .try_with(
+                                                    deadline::Phase::Head,
+                                                    Duration::from_secs(2),
                                                 )
-                                                .expect("H2 application").with_timer(due);
-                                            let listener = prepared
-                                                .build(h2_app, &watch, driver)
-                                                .expect("timed TLS listener");
-                                            let outcome = Observed::run(session, Listeners::new(root, listener), |app| app.drive_until(wait));
-                                            let (drive, shutdown) = h1_ref.finish(outcome).expect("timed TLS session");
-                                            assert!(shutdown.is_none(), "{shutdown:?}");
-                                            let _requested = drive.expect("H1 native completion");
-                                        } else {
-
-                                            let h2_app =
-                                                Shared::try_h2(
-                                                    h2_brand,
-                                                    state,
-                                                    sark_fiber::Config::new(1),
-                                                    pending,
-                                                    prepared.binding(driver.driver_ref()),
+                                                .expect("partial HTTP head deadline")
+                                        });
+                                        let h2_app = Shared::try_h2(
+                                            h2_brand,
+                                            state,
+                                            sark_fiber::Config::new(1),
+                                            pending,
+                                            prepared.binding(driver.driver_ref()),
+                                        )
+                                        .expect("H2 application");
+                                        let outcome = match due {
+                                            Some(timer) => {
+                                                let listener = prepared
+                                                    .build(h2_app.with_timer(timer), &watch, driver)
+                                                    .expect("timed TLS listener");
+                                                OBSERVE.run(
+                                                    session,
+                                                    Listeners::new(root, listener),
+                                                    |app| app.drive_until(wait),
                                                 )
-                                                .expect("H2 application");
-                                            let listener = prepared
-                                                .build(h2_app, &watch, driver)
-                                                .expect("TLS listener");
-                                            let outcome = Observed::run(session, Listeners::new(root, listener), |app| app.drive_until(wait));
-                                            let (drive, shutdown) = h1_ref.finish(outcome).expect("TLS session");
-                                            assert!(shutdown.is_none(), "{shutdown:?}");
-                                            let _requested = drive.expect("H1 native completion");
-                                        }
+                                            }
+                                            None => {
+                                                let listener = prepared
+                                                    .build(h2_app, &watch, driver)
+                                                    .expect("TLS listener");
+                                                OBSERVE.run(
+                                                    session,
+                                                    Listeners::new(root, listener),
+                                                    |app| app.drive_until(wait),
+                                                )
+                                            }
+                                        };
+                                        let (drive, shutdown) =
+                                            h1_ref.finish(outcome).expect("TLS session");
+                                        assert!(shutdown.is_none(), "{shutdown:?}");
+                                        let _done = drive.expect("H1 native completion");
                                         calls.set(state.0.get());
                                     };
                                 };
@@ -263,14 +257,27 @@ fn shared_driver_tls() {
                     "exact shared route calls"
                 );
                 assert_eq!(opens.get(), usize::from(reject));
-                assert_eq!(
-                    ends.get(),
-                    Ok(usize::from(
-                        !reject && phase != Some(deadline::Phase::Total)
-                    ))
-                );
+                assert_eq!(ends.get(), Ok(usize::from(!reject && phase.is_none())));
+                let facts = facts.into_inner();
+                if phase == Some(deadline::Phase::Handler) {
+                    assert_eq!(causes, ["CriticalDeadline"]);
+                    let at = facts
+                        .iter()
+                        .position(|event| event.0 == "diagnostic")
+                        .expect("handler deadline observed");
+                    let before = &facts[..at];
+                    let mut heads = before.iter().filter(|event| event.0 == "head-admitted");
+                    let last = heads.next_back().expect("final request admitted");
+                    assert_eq!(heads.count(), 1, "expected two admitted heads: {before:?}");
+                    assert!(
+                        !before
+                            .iter()
+                            .any(|event| event.1 == last.1 && event.0 == "input-finished")
+                    );
+                } else {
+                    assert!(causes.is_empty(), "{causes:?}");
+                }
                 if half {
-                    let facts = facts.take();
                     let old = facts
                         .iter()
                         .find(|event| event.0 == "exchange-opened")
@@ -363,8 +370,7 @@ fn shared_driver_tls() {
                     .expect("initial head fence");
                 }
                 let mut stream = client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request(
                         if half {
                             CONNECT.as_slice()
@@ -380,7 +386,7 @@ fn shared_driver_tls() {
                     .expect("H2 request");
                 let initial = stream;
                 if phase == Some(deadline::Phase::Total) {
-                    let encoded = client.output().0;
+                    let encoded = client.protocol().output().0;
                     let head = layout::Header::parse(encoded).expect("initial CONNECT frame");
                     assert_eq!(head.kind, Type::Headers);
                     assert_eq!(encoded.len(), frame::HEADER_LEN + head.length.into_usize());
@@ -395,7 +401,7 @@ fn shared_driver_tls() {
                     .encode(&mut batch)
                     .expect("initial head bytes");
                     let len = encoded.len();
-                    client.transfer().drain(len);
+                    client.consume(len);
                     assert!(batch.len() < 16 << 10);
                     assert_eq!(
                         wire.write(&batch).expect("one CONNECT plaintext record"),
@@ -477,8 +483,7 @@ fn shared_driver_tls() {
                                         .expect("continuation bytes");
                                 } else {
                                     stream = client
-                                        .streams()
-                                        .headers()
+                                        .egress()
                                         .request(HEADERS, Boundary::End)
                                         .expect("successor after failure fence");
                                 }
@@ -510,15 +515,12 @@ fn shared_driver_tls() {
                         assert!(body.is_empty(), "output FIN before input EOF");
                         assert!(matches!(
                             client
-                                .streams()
+                                .egress()
                                 .try_send(initial, &[], Boundary::End)
                                 .expect("legal tunnel EOF"),
                             ControlFlow::Continue(0)
                         ));
-                        client
-                            .control()
-                            .ping(*b"half-end")
-                            .expect("failure settlement fence");
+                        client.ping(*b"half-end").expect("failure settlement fence");
                         Peer::new(&mut wire, &mut client)
                             .try_flush()
                             .expect("EOF and fence");
@@ -540,8 +542,7 @@ fn shared_driver_tls() {
                             .expect("trailer quota prefix");
                         }
                         let stream = client
-                            .streams()
-                            .headers()
+                            .egress()
                             .request(HEADERS, Boundary::More)
                             .expect("request before its partial trailer");
                         Peer::new(&mut batch, &mut client)
@@ -616,9 +617,7 @@ fn tls_mixed_lifecycle() {
                 let storage = storage::Value::new((owner, bank));
                 let layout = Needs::from_tree(&plan)
                     .and_then(|needs| needs.resolve::<timing::Throughput>()).expect("mixed resource claims");
-                let mut reports = Reports::new(
-                    layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE],
-                );
+                let mut reports = server::Plan::reports(layout);
                 let terminal = Cell::new(Ok(None));
                 context.run(
                     layout,
@@ -658,7 +657,7 @@ fn tls_mixed_lifecycle() {
                                 let outcome = {
                                     let (watch, wait) = watch.split();
                                     let listener = prepared.build(factory, watch, driver).expect("mixed TLS listener");
-                                    Observed::run_for(session, listener, Duration::from_secs(2), |app| {
+                                    OBSERVE.run_for(session, listener, Duration::from_secs(2), |app| {
                                         app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                                     })
                                 };
@@ -699,17 +698,17 @@ fn tls_mixed_lifecycle() {
                 let stream = if pressure {
                     let mut fields = HEADERS.to_vec();
                     fields.push(Entry::new(
-                        field::literal!(Lower::try_bytes(b"x-duplex-header")),
-                        field::literal!(Value::try_bytes(b"retained")),
+                        literal!(Lower::try_bytes(b"x-duplex-header")),
+                        literal!(Value::try_bytes(b"retained")),
                     ));
-                    let http = client.streams().headers().request_key(fields, Boundary::End)
+                    let http = client.egress().request_key(fields, Boundary::End)
                         .expect("header released by a parked task");
                     let mut batch = Vec::new();
                     Peer::new(&mut batch, &mut client).try_flush().expect("first request");
                     let metadata = Metadata::new();
                     let fields = request::Fields::new(b"/benchmark.BenchmarkService/Missing", Some(b"localhost"), &metadata)
                         .expect("immediate gRPC response").with_scheme(request::Scheme::Https);
-                    let rpc = client.streams().headers().request(fields, Boundary::End)
+                    let rpc = client.egress().request(fields, Boundary::End)
                         .expect("request behind retained header");
                     let mut encoded = Vec::new();
                     Peer::new(&mut encoded, &mut client).try_flush().expect("second request");
@@ -742,19 +741,19 @@ fn tls_mixed_lifecycle() {
                             }
                         }
                     }
-                    client.streams().try_cancel(http, ErrorCode::Cancel)
+                    client.egress().try_cancel(http, ErrorCode::Cancel)
                         .expect("retire parked HTTP task");
                     let mut metadata = Metadata::new();
                     metadata.push(b"x-request", b"request-only").expect("retained metadata");
                     let fields = request::Fields::new(tls::UNARY, Some(b"localhost"), &metadata)
                         .expect("gRPC request fields").with_scheme(request::Scheme::Https);
-                    let first = client.streams().headers().request(fields, Boundary::More)
+                    let first = client.egress().request(fields, Boundary::More)
                         .expect("buffered gRPC head");
-                    assert!(matches!(client.streams().try_send(first, &frame, Boundary::More)
+                    assert!(matches!(client.egress().try_send(first, &frame, Boundary::More)
                         .expect("gRPC message"), ControlFlow::Continue(bytes) if bytes == frame.len()));
-                    client.streams().headers().trail(first, [Entry::new(
-                        field::literal!(Lower::try_bytes(b"x-request-tail")),
-                        field::literal!(Value::try_bytes(b"tail-only")),
+                    client.egress().trail(first, [Entry::new(
+                        literal!(Lower::try_bytes(b"x-request-tail")),
+                        literal!(Value::try_bytes(b"tail-only")),
                     )]).expect("trailer needs a second header owner");
                     Peer::new(&mut wire, &mut client).try_flush().expect("header pressure batch");
                     first
@@ -767,7 +766,7 @@ fn tls_mixed_lifecycle() {
                     (None, b"0".as_slice(), 0, Code::Ok),
                 ] {
                     let mut late = expected == Code::Unimplemented;
-                    let http = client.streams().headers().request(
+                    let http = client.egress().request(
                         HEADERS, if late { Boundary::More } else { Boundary::End },
                     )
                         .expect("HTTP sibling");
@@ -777,16 +776,16 @@ fn tls_mixed_lifecycle() {
                         metadata.push(b"x-request", b"request-only").expect("request metadata");
                         let fields = request::Fields::new(path, Some(b"localhost"), &metadata)
                             .expect("gRPC request fields").with_scheme(request::Scheme::Https);
-                        let stream = client.streams().headers().request(fields, Boundary::More)
+                        let stream = client.egress().request(fields, Boundary::More)
                             .expect("gRPC sibling");
                         if !late {
                             assert!(matches!(
-                                client.streams().try_send(stream, &frame, Boundary::More).expect("gRPC message"),
+                                client.egress().try_send(stream, &frame, Boundary::More).expect("gRPC message"),
                                 ControlFlow::Continue(bytes) if bytes == frame.len()
                             ));
-                            client.streams().headers().trail(stream, [Entry::new(
-                                field::literal!(Lower::try_bytes(b"x-request-tail")),
-                                field::literal!(Value::try_bytes(b"tail-only")),
+                            client.egress().trail(stream, [Entry::new(
+                                literal!(Lower::try_bytes(b"x-request-tail")),
+                                literal!(Value::try_bytes(b"tail-only")),
                             )]).expect("gRPC request trailers");
                         }
                         stream
@@ -844,7 +843,7 @@ fn tls_mixed_lifecycle() {
                                 Event::Ping { ack: frame::Ack::Complete, opaque } => {
                                     assert_eq!(&opaque, b"old-tail");
                                     assert!(matches!(
-                                        client.streams().try_send(http, &[], Boundary::End)
+                                        client.egress().try_send(http, &[], Boundary::End)
                                             .expect("finish held HTTP input"),
                                         ControlFlow::Continue(0)
                                     ));
@@ -859,11 +858,11 @@ fn tls_mixed_lifecycle() {
                             late = false;
                             assert!(!heads[0], "HTTP input holds the other physical slot");
                             assert!(matches!(
-                                client.streams().try_send(rpc.expect("finished gRPC"), &[], Boundary::End)
+                                client.egress().try_send(rpc.expect("finished gRPC"), &[], Boundary::End)
                                     .expect("late gRPC input end"),
                                 ControlFlow::Continue(0)
                             ));
-                            client.control().ping(*b"old-tail").expect("late input fence");
+                            client.ping(*b"old-tail").expect("late input fence");
                             Peer::new(&mut wire, &mut client).try_flush().expect("old input tail and fence");
                         }
                     }
@@ -872,7 +871,7 @@ fn tls_mixed_lifecycle() {
                     assert_eq!(status, rpc.map(|_| expected));
                 }
                 let mut batch = Vec::new();
-                let stream = client.streams().headers().request(HEADERS, Boundary::End)
+                let stream = client.egress().request(HEADERS, Boundary::End)
                     .expect("request with incomplete initial head");
                 layout::Headers::new(stream, Boundary::End, frame::Block::More, None, &[0])
                     .expect("partial head").encode(&mut batch).expect("head bytes");

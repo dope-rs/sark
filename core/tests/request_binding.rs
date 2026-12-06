@@ -8,7 +8,7 @@ use common::requests::{HEAD_LEN, Schema, WIRE};
 use dope_core::driver::{Binding, schedule::ready::task::owner::Capacity, settings};
 use dope_test::alloc::Tracker;
 use o3::buffer::storage;
-use sark_core::request::{BindError, Head, Parts, frame};
+use sark_core::request::{BindError, Parts, frame, raw::Head};
 use sark_http::request::{Bound, Error, Form, Layout, Seq, Target, span::Span};
 
 #[global_allocator]

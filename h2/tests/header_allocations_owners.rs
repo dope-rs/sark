@@ -114,7 +114,7 @@ fn feed_releases_owners() {
             .try_append(&frame)
             .expect("frame fits receive lease")
             .commit();
-        let _ = (conn.ingress().ingest_owned(lease.freeze().into_shared()))
+        let _ = (conn.ingress().ingest(lease.freeze().into_shared()))
             .as_ref()
             .expect("retained owner frame");
     }
@@ -171,7 +171,7 @@ fn run_releases_before_pull() {
 fn run_stops_when_blocked() {
     let config = (Validated::new(Config::default())).expect("single-event server config");
     let mut conn: Connection<Plan, rules::Discard> = (config.open()).expect("server allocation");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
     let _ = (conn.ingress().ingest(CLIENT))
         .as_ref()
         .expect("client preface");
@@ -180,7 +180,7 @@ fn run_stops_when_blocked() {
         .as_ref()
         .expect("initial settings");
     Session::new(&mut conn).try_drain().expect("drain input");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
     let mut blocker = Vec::new();
     (Ping {
@@ -267,7 +267,7 @@ fn run_stops_when_blocked() {
 fn blocked_keeps_owner() {
     let config = (Validated::new(Config::default())).expect("single-event server config");
     let mut conn: Connection<Plan, rules::Discard> = (config.open()).expect("server allocation");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
     let _ = (conn.ingress().ingest(CLIENT))
         .as_ref()
         .expect("client preface");
@@ -276,7 +276,7 @@ fn blocked_keeps_owner() {
         .as_ref()
         .expect("initial settings");
     Session::new(&mut conn).try_drain().expect("drain input");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
     let mut ping = Vec::new();
     (Ping {
@@ -303,7 +303,7 @@ fn blocked_keeps_owner() {
         .expect("receive lease");
     assert!(
         conn.ingress()
-            .ingest_owned(last.into_shared())
+            .ingest(last.into_shared())
             .expect("pending owner")
             .is_ready()
     );

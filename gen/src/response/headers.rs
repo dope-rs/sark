@@ -1,8 +1,10 @@
 //! Static and dynamic response headers.
 
+use std::ops;
+
 use syn::parse;
 
-use crate::runtime::paths::Paths;
+use crate::runtime::paths::{Path, Paths};
 
 pub(super) fn name(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::LitStr>> {
     let mut found = None;
@@ -47,7 +49,7 @@ pub(super) fn build(
     names: &crate::types::Generics,
 ) -> proc_macro2::TokenStream {
     if vars.is_empty() && fixed.is_empty() {
-        return quote::quote!(());
+        return quote::quote!(::core::marker::PhantomData::<()>);
     }
     let ns_http = &paths.http;
     let sink = names.ident("sink");
@@ -136,36 +138,38 @@ pub(super) fn declaration(
         let bytes = name.value().to_ascii_lowercase();
         let value = syn::LitByteStr::new(value.value().as_bytes(), value.span());
         let content = quote::quote_spanned! {value.span()=>
-            #ns_http::field::literal!(#ns_http::field::Value::try_bytes(#value))
+            #ns_http::literal!(#ns_http::field::Value::try_bytes(#value))
         };
         wire.extend_from_slice(bytes.as_bytes());
         wire.extend_from_slice(b": ");
         wire.extend_from_slice(&value.value());
         wire.extend_from_slice(b"\r\n");
         fields.push(quote::quote! {
-            #ns_http::payload::response::headers::Entry::new(#key, #content)
+            #ns_http::field::Entry::new(#key, #content)
         });
     }
     let wire = syn::LitByteStr::new(&wire, name.span());
     let entries = names.ident("__SARK_FIELDS");
-    let indices = 0..fields.len();
-    let out = names.ident("__SarkOutput");
-    let sink = names.ident("sink");
-    let lifetime = names.lifetime("field");
+    let lines = lines(ns_http, 0..fields.len());
     quote::quote! {
         impl #params #ns_http::payload::response::headers::Fields for #source {
             const FIELDS: #ns_http::payload::response::headers::Group<'static> = {
-                const #entries: &[#ns_http::payload::response::headers::Entry<'static>] = &[#(#fields),*];
-                #ns_http::field::literal!(#ns_http::payload::response::headers::Group::try_new(#entries, #wire))
+                const #entries: &[#ns_http::field::Entry<'static, #ns_http::payload::response::headers::Application>] = &[#(#fields),*];
+                #ns_http::literal!(#ns_http::payload::response::headers::Group::try_new(#entries, #wire))
             };
-            fn emit<#lifetime, #out: #ns_http::field::Sink<#lifetime, #ns_http::payload::response::headers::Application>>(#sink: #out)
-                -> ::core::result::Result<#out, #out::Error>
-            {
-                #(let #sink = #sink.constant::<#ns_http::payload::response::headers::Line<Self, #indices>>()?;)*
-                ::core::result::Result::Ok(#sink)
-            }
+            type Lines = #lines;
         }
     }
+}
+
+fn lines(http: &Path, range: ops::Range<usize>) -> proc_macro2::TokenStream {
+    if range.is_empty() {
+        return quote::quote!(());
+    }
+    let mid = range.start + range.len() / 2;
+    let left = lines(http, range.start..mid);
+    let right = lines(http, mid + 1..range.end);
+    quote::quote!(#http::payload::response::headers::Line<Self, #mid, #left, #right>)
 }
 
 pub(super) fn status(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::Expr>> {

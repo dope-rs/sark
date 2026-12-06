@@ -29,7 +29,7 @@ where
     A: rules::Push,
     H: block::Initial,
 {
-    pub fn poll_token(self) -> Result<Step<event::Queued<'d, P, H>>, conn::Error> {
+    pub fn poll_token(self) -> Result<Step<event::Event<'d, event::Token, P, H>>, conn::Error> {
         let conn = self.conn;
         if let Some(event) = Events::new(conn).pop()? {
             return Ok(Step::Item(event));
@@ -46,7 +46,7 @@ where
         }
     }
 
-    fn pop(self) -> Result<Option<event::Queued<'d, P, H>>, conn::Error> {
+    fn pop(self) -> Result<Option<event::Event<'d, event::Token, P, H>>, conn::Error> {
         let conn = self.conn;
         let Some(front) = conn.ingress.events.front_entry() else {
             return Ok(None);

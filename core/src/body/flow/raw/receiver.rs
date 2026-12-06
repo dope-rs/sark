@@ -1,6 +1,5 @@
-use super::{Buffered, Segments, Transition};
 use crate::body::{
-    self, Intake, admit,
+    self, Buffered, Intake, admit,
     credit::{self, Balance},
     flow::{self, PushError},
 };
@@ -110,7 +109,7 @@ impl<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy>
 {
     pub fn complete<'a>(
         mut owner: slot::Occupied<'a, Self>,
-    ) -> Transition<C::Completed<'a, I, R>, slot::Occupied<'a, Self>, C::Error>
+    ) -> flow::raw::Transition<C::Completed<'a, I, R>, slot::Occupied<'a, Self>, C::Error>
     where
         'd: 'a,
         C: 'a,
@@ -132,7 +131,7 @@ impl<'d, C: flow::raw::Buffer<'d>, B: admit::Extent>
     pub fn buffer<'a>(
         mut owner: slot::Occupied<'a, Self>,
         exact: usize,
-    ) -> Transition<slot::Occupied<'a, Buffered<'d, C>>, slot::Occupied<'a, Self>> {
+    ) -> flow::raw::Transition<slot::Occupied<'a, Buffered<'d, C>>, slot::Occupied<'a, Self>> {
         if let Err(error) = owner.get_mut().length.try_exact(exact) {
             return Err(Rejected::new(owner, error));
         }
@@ -177,36 +176,28 @@ where
         loan: &mut credit::raw::Loan<&mut Self, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
-        source: Segments<'d, I, Infallible>,
+        source: flow::raw::Segments<'d, I, Infallible>,
         root: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
         rmax: credit::Limits,
         cmax: credit::Limits,
-    ) -> Result<(), PushError<Segments<'d, I, Infallible>, C::JoinError>> {
+    ) -> Result<(), PushError<flow::raw::Segments<'d, I, Infallible>, C::JoinError>> {
         let Self {
             length: track,
             account: credit,
             scan,
             source: codec,
         } = loan.value;
-        let next = track
-            .try_advance(source.as_ref().map_or(0, |source| source.len().get()))
-            .map_err(PushError::Body)?;
+        let incoming = source.as_ref();
+        let len = incoming.map_or(0, |source| source.len().get());
+        let next = track.try_advance(len).map_err(PushError::Body)?;
+        let amount = match (<C::Buffer as flow::raw::Buffer<'d>>::INTAKE, incoming) {
+            (Intake::Retain, Some(source)) => {
+                credit::Amount::new(len, segments::Count::new(source.count().get()))
+            }
+            _ => credit::Amount::default(),
+        };
         let change = credit
-            .reserve(
-                ledger.amount(),
-                match (
-                    <C::Buffer as flow::raw::Buffer<'d>>::INTAKE,
-                    source.as_ref(),
-                ) {
-                    (Intake::Retain, Some(source)) => credit::Amount::new(
-                        source.len().get(),
-                        segments::Count::new(source.count().get()),
-                    ),
-                    _ => credit::Amount::default(),
-                },
-                rmax,
-                cmax,
-            )
+            .reserve(ledger.amount(), amount, rmax, cmax)
             .map_err(body::Error::Credit)
             .map_err(PushError::Body)?;
         unsafe { C::join(codec, scan, source, root) }.map_err(PushError::Codec)?;

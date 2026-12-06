@@ -8,7 +8,7 @@ use crate::{
     },
     stream,
 };
-use o3::buffer::{hold, resident, storage::Shared};
+use o3::buffer::hold;
 use sark_core::{
     life::{self, owners},
     manifold::{
@@ -16,17 +16,13 @@ use sark_core::{
         stream::Boundary,
     },
 };
-use sark_http::{
-    field::metadata::section::rules,
-    owner::{Change, Effect, cause},
-};
+use sark_http::owner::{Change, Effect, cause};
 use std::ops::ControlFlow;
 
 pub(in crate::server) unsafe fn head<
     'row,
     'd,
     I,
-    F,
     E,
     C: Copy,
     M,
@@ -39,7 +35,7 @@ pub(in crate::server) unsafe fn head<
     const COMMIT: bool,
 >(
     mut output: response::raw::Output<'row, 'd, I, N, LIVE, true, TAGGED>,
-    mut writer: streams::Writer<'_, 'd, Plan, F, Shared<resident::State<'d>>, rules::RejectPush, E>,
+    mut writer: streams::Writer<'_, 'd, Plan>,
     progress: Result<ControlFlow<crate::conn::DataBlock>, crate::conn::Error>,
     owner: C,
     end: ControlFlow<life::Outcome, T>,
@@ -48,7 +44,6 @@ pub(in crate::server) unsafe fn head<
 ) -> ControlTurn<crate::conn::DataBlock>
 where
     I: task::raw::Incoming<'d>,
-    F: rules::Policy,
     E: event::Evidence,
     M: life::Mode<C, stream::Key, Observer: Transitions>,
     P: task::raw::Diagnostics<C, M, E, TASK>,
@@ -83,13 +78,14 @@ where
             output.head().observe(mode, call);
         }
         return unsafe {
-            send::<_, _, _, _, _, _, _, N, LIVE, false, TASK>(
+            send::<_, E, _, _, _, _, N, LIVE, false, TASK>(
                 output.into_body(),
                 writer,
                 owner,
                 end,
                 mode,
                 report,
+                None,
             )
         };
     }
@@ -144,7 +140,6 @@ pub(in crate::server) unsafe fn send<
     'row,
     'd,
     I,
-    F,
     E,
     C: Copy,
     M,
@@ -156,15 +151,15 @@ pub(in crate::server) unsafe fn send<
     const TASK: bool,
 >(
     mut output: response::raw::Output<'row, 'd, I, N, LIVE, false, TAGGED>,
-    mut writer: streams::Writer<'_, 'd, Plan, F, Shared<resident::State<'d>>, rules::RejectPush, E>,
+    mut writer: streams::Writer<'_, 'd, Plan>,
     owner: C,
     end: ControlFlow<life::Outcome, T>,
     mode: &mut M,
     report: &mut P,
+    staged: Option<ControlFlow<DataBlock, crate::flow::Inline>>,
 ) -> ControlTurn<crate::conn::DataBlock>
 where
     I: task::raw::Incoming<'d>,
-    F: rules::Policy,
     E: event::Evidence,
     M: life::Mode<C, stream::Key>,
     P: task::raw::Diagnostics<C, M, E, TASK>,
@@ -175,11 +170,22 @@ where
         ControlFlow::Break(_) => Boundary::End,
         ControlFlow::Continue(_) => Boundary::More,
     };
-    let result = writer.send_pending::<TASK, _, _>(
-        output.pending(),
-        boundary,
-        &mut owners::Sink::new(mode, owner),
-    );
+    let result = match staged {
+        Some(grant) => Ok(grant.map_continue(|credit| {
+            let boundary = if output.pending().is_empty() {
+                boundary
+            } else {
+                Boundary::More
+            };
+            // SAFETY: the same exclusive writer and HEADERS journal issued this DATA grant.
+            unsafe { streams::raw::staged(&mut writer, credit, boundary) }
+        })),
+        None => writer.send_pending::<TASK, _, _>(
+            output.pending(),
+            boundary,
+            &mut owners::Sink::new(mode, owner),
+        ),
+    };
     match result {
         Ok(ControlFlow::Break(block)) => {
             ControlTurn::from_step(DataTurn::Blocked(block), WorkClass::Data).apply(output.retain())
@@ -260,7 +266,6 @@ pub(in crate::server) unsafe fn commit<
     'carrier,
     'd,
     I,
-    F,
     E,
     C: Copy,
     M,
@@ -270,18 +275,10 @@ pub(in crate::server) unsafe fn commit<
     const LIVE: bool,
     const TAGGED: bool,
     const TASK: bool,
+    const FRESH: bool,
 >(
-    output: response::raw::Output<'row, 'd, I, N, LIVE, true, TAGGED>,
-    prepared: streams::Writer<
-        'carrier,
-        'd,
-        Plan,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-        true,
-    >,
+    mut output: response::raw::Output<'row, 'd, I, N, LIVE, true, TAGGED>,
+    prepared: streams::Writer<'carrier, 'd, Plan, true>,
     stored: A,
     owner: C,
     outcome: life::Outcome,
@@ -290,7 +287,6 @@ pub(in crate::server) unsafe fn commit<
 ) -> ControlTurn<crate::conn::DataBlock>
 where
     I: task::raw::Incoming<'d>,
-    F: rules::Policy,
     E: event::Evidence,
     M: life::Mode<C, stream::Key, Observer: Transitions>,
     P: task::raw::Diagnostics<C, M, E, TASK>,
@@ -313,10 +309,31 @@ where
             return ControlTurn::idle();
         }
     };
-    let (writer, progress) = prepared.commit();
-    let progress = progress.map(|step| step.map_break(DataBlock::from));
+    let (writer, progress) = if FRESH && !M::ENABLED {
+        streams::raw::publish::<true, _>(prepared)
+    } else {
+        streams::raw::publish::<false, _>(prepared)
+    };
+    if let Ok(ControlFlow::Continue(Some(length))) = progress {
+        if TASK {
+            output.head().observe(mode, call);
+        }
+        // SAFETY: the same exclusive writer just published the corresponding tail header.
+        return unsafe {
+            send::<_, E, _, _, _, _, N, LIVE, false, TASK>(
+                output.into_body(),
+                writer,
+                owner,
+                end,
+                mode,
+                report,
+                Some(length),
+            )
+        };
+    }
+    let progress = progress.map(|step| step.map_continue(|_body| ()).map_break(DataBlock::from));
     unsafe {
-        head::<_, _, _, _, _, _, _, N, LIVE, TAGGED, TASK, true>(
+        head::<_, E, _, _, _, _, N, LIVE, TAGGED, TASK, true>(
             output, writer, progress, owner, end, mode, report,
         )
     }

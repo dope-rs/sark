@@ -1,12 +1,13 @@
 use crate::{
     session::{self, extend, fragment},
-    wire::{self, InputError, head::Header, parsing::Rejection, recv},
+    wire::{self, InputError, head::Header, parsing::Rejection, recv::BODY_CAPACITY},
 };
 use core::{borrow::Borrow, num::NonZero, ops::ControlFlow, pin::Pin, ptr};
 use dope::{
     core::driver::route::Identity,
     manifold::network::{listener::conn, wire::Spec},
 };
+use o3::buffer::bytes::window::Snapshot;
 use o3::{buffer::storage, mem::slot};
 use sark_core::{life::sequence, route};
 use sark_http::{
@@ -25,28 +26,18 @@ pub struct Value<T, V> {
     pub value: V,
 }
 
-impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
-    Value<Tag, Header<Source, Token, Raw, A, P>>
+impl<Tag: Copy, Q: route::Schema, H: wire::raw::Storage<Q, Line>, Line, A: head::Admission + Copy>
+    Value<Tag, Header<Q, H, Line, A>>
 {
-    pub fn scan<const NEGOTIATE: bool, Q, H, Line>(
+    pub fn scan<const NEGOTIATE: bool>(
         mut place: slot::raw::Vacant<'_, Self>,
         tag: Tag,
         request: &line::Request<&mut crate::Cursor<'_, '_>>,
-        raw: &mut Raw,
+        raw: &mut Q::RawHeaders,
         permit: &mut A,
         fields: &mut Fields,
-        params: P,
-    ) -> Result<Option<field::End>, head::Error<Q::Error, A::Error>>
-    where
-        Q: route::Schema<RawParams = P, RawHeaders = Raw>,
-        H: wire::raw::Storage<Q, Line, Source = Source, Token = Token>,
-        Source: From<line::Request<recv::Buffer>>
-            + for<'a, 'b, 'p> TryFrom<
-                (&'a line::Request<&'b [u8], &'p line::Parts>, NonZero<usize>),
-                Error = H::CaptureError,
-            >,
-        Token: Default,
-    {
+        params: Q::RawParams,
+    ) -> Result<Option<field::End>, head::Error<Q::Error, A::Error>> {
         let view = request.owner().view();
         let bytes = view.as_slice();
         let line = request.request();
@@ -65,7 +56,7 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
         }
         let source: H::Source = if H::CAPTURE_WIRE {
             let capacity = NonZero::new(bytes.len()).unwrap_or(NonZero::<usize>::MIN);
-            let snapshot: line::Request<recv::Buffer> = line.try_snapshot(capacity)?;
+            let snapshot: line::Request<Snapshot<BODY_CAPACITY>> = line.try_snapshot(capacity)?;
             snapshot.into()
         } else {
             TryFrom::try_from((&line, NonZero::<usize>::MIN))
@@ -115,31 +106,41 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
         D,
     >(
         core: Pin<&mut D>,
-        mut header: slot::Occupied<'_, Header<Source, Token, Raw, A, P>>,
+        mut header: slot::Occupied<'_, Header<Q, H, Line, A>>,
         input: &'input mut crate::Cursor<'cursor, 'fresh>,
         tag: Tag,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
     ) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
-        'd: 'a + 'w,
         ID: Identity,
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
-        D: session::raw::Head<'env, 'd, ID, W, L, OP, Tag = Tag, Admission = A>,
-        D::Schema: route::Schema<RawParams = P, RawHeaders = Raw>,
-        D::Storage: wire::raw::Storage<D::Schema, D::Line, Source = Source, Token = Token>,
-        Source: session::Check<'d, D::State, D::Guard, D::Method> + Borrow<D::Input<recv::Buffer>>,
-        (Source, &'input mut crate::Cursor<'cursor, 'fresh>): session::raw::ReadHead<
+        D: session::raw::Head<
+                'env,
+                'd,
+                ID,
+                W,
+                L,
+                OP,
+                Tag = Tag,
+                Admission = A,
+                Schema = Q,
+                Storage = H,
+                Line = Line,
+            >,
+        H::Source: session::Check<'d, D::State, D::Guard, D::Method>
+            + Borrow<D::Input<Snapshot<BODY_CAPACITY>>>,
+        (H::Source, &'input mut crate::Cursor<'cursor, 'fresh>): session::raw::ReadHead<
                 'input,
                 'cursor,
                 'fresh,
                 false,
-                D::Schema,
-                D::Storage,
-                D::Line,
-                Wire = recv::Buffer,
-                Head = Source,
+                Q,
+                H,
+                Line,
+                Wire = Snapshot<BODY_CAPACITY>,
+                Head = H::Source,
             >,
         wire::Failure: From<A::Error>,
     {
@@ -148,11 +149,7 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
         let life = &mut *scope.life;
         let selected = state.cast::<Self>();
         let base = header.cursor.next();
-        let end = match <D::Storage as wire::raw::Storage<D::Schema, D::Line>>::resume::<A, NEGOTIATE>(
-            header.get_mut(),
-            input.as_ref(),
-            base,
-        ) {
+        let end = match header.get_mut().resume::<NEGOTIATE>(input.as_ref()) {
             Ok(Some(end)) => end,
             Ok(None) => {
                 if RESIDENT {
@@ -163,7 +160,9 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
                         ptr::addr_of_mut!((*selected).tag).write(tag);
                     }
                 }
-                return ControlFlow::Break(unsafe { turn.pause_head(state, input, native, life) });
+                return ControlFlow::Break(unsafe {
+                    turn.pause_head(&*state, input, native, life)
+                });
             }
             Err(error) => {
                 if RESIDENT {
@@ -209,10 +208,10 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
     }
 }
 
-impl<Tag: Copy> Value<Tag, recv::Buffer> {
+impl<Tag: Copy> Value<Tag, Snapshot<BODY_CAPACITY>> {
     /// # Safety
     /// State is the original Line variant with the supplied tag and Value layout.
-    pub unsafe fn resume<'out, 'a, 'w, 'd: 'a + 'w, ID, W, L, D>(
+    pub unsafe fn resume<'out, 'a, 'w, 'd, ID, W, L, D>(
         app: Pin<&mut D>,
         empty: Tag,
         input: &mut crate::Cursor<'_, '_>,
@@ -228,7 +227,7 @@ impl<Tag: Copy> Value<Tag, recv::Buffer> {
         let state = scope.state;
         let turn = unsafe { &mut *scope.turn };
         let life = &mut *scope.life;
-        let selected = state.cast::<Value<Tag, recv::Buffer>>();
+        let selected = state.cast::<Value<Tag, Snapshot<BODY_CAPACITY>>>();
         let Value { tag, value: source } = unsafe { &mut *selected };
         let reason = 'read: {
             let fragment = match fragment(source.as_ref(), input.as_ref()) {
@@ -239,7 +238,7 @@ impl<Tag: Copy> Value<Tag, recv::Buffer> {
                 Err(error) => error,
                 Ok(false) => {
                     return ControlFlow::Break(unsafe {
-                        turn.pause_head(state, input, native, life)
+                        turn.pause_head(&*state, input, native, life)
                     });
                 }
                 Ok(true) => {
@@ -254,12 +253,12 @@ impl<Tag: Copy> Value<Tag, recv::Buffer> {
         unsafe {
             ptr::drop_in_place(source);
         }
-        ControlFlow::Break(unsafe { turn.reject_line(state, input, reason, native, life) })
+        ControlFlow::Break(unsafe { turn.reject_line(&mut *state, input, reason, native, life) })
     }
 
-    unsafe fn route<'out, 'a, 'w, 'd: 'a + 'w, ID, W, L, D>(
+    unsafe fn route<'out, 'a, 'w, 'd, ID, W, L, D>(
         app: Pin<&mut D>,
-        source: recv::Buffer,
+        source: Snapshot<BODY_CAPACITY>,
         consumed: usize,
         input: &mut crate::Cursor<'_, '_>,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
@@ -283,7 +282,7 @@ impl<Tag: Copy> Value<Tag, recv::Buffer> {
                 drop(error);
                 ControlFlow::Break(unsafe {
                     turn.reject_line(
-                        state,
+                        &mut *state,
                         input,
                         Rejection::Close(canned::BAD_REQUEST),
                         native,
@@ -298,7 +297,7 @@ impl<Tag: Copy> Value<Tag, recv::Buffer> {
 impl<Tag: Copy> Value<Tag, Prefix> {
     /// # Safety
     /// State is the original Prefix variant with this tag and Value layout.
-    pub unsafe fn resume<'out, 'a, 'w, 'd: 'a + 'w, ID, W, L, D>(
+    pub unsafe fn resume<'out, 'a, 'w, 'd, ID, W, L, D>(
         app: Pin<&mut D>,
         empty: Tag,
         input: &mut crate::Cursor<'_, '_>,
@@ -327,7 +326,7 @@ impl<Tag: Copy> Value<Tag, Prefix> {
             };
             let capacity =
                 NonZero::new(bytes.len() + fragment.len()).unwrap_or(NonZero::<usize>::MIN);
-            let mut source = match recv::Buffer::try_copy(bytes, capacity) {
+            let mut source = match Snapshot::<BODY_CAPACITY>::try_copy(bytes, capacity) {
                 Ok(source) => source,
                 Err(error) => {
                     break 'read Rejection::Failed(wire::Failure::Input(InputError::Storage(
@@ -348,14 +347,14 @@ impl<Tag: Copy> Value<Tag, Prefix> {
                     }
                     if done {
                         return unsafe {
-                            Value::<Tag, recv::Buffer>::route(
+                            Value::<Tag, Snapshot<BODY_CAPACITY>>::route(
                                 app, source, consumed, input, scope, native,
                             )
                         };
                     }
                     session::Request::pending_line(unsafe { &mut *state }, source);
                     return ControlFlow::Break(unsafe {
-                        turn.pause_head(state, input, native, life)
+                        turn.pause_head(&*state, input, native, life)
                     });
                 }
             }
@@ -364,6 +363,6 @@ impl<Tag: Copy> Value<Tag, Prefix> {
         unsafe {
             ptr::drop_in_place(prefix);
         }
-        ControlFlow::Break(unsafe { turn.reject_line(state, input, reason, native, life) })
+        ControlFlow::Break(unsafe { turn.reject_line(&mut *state, input, reason, native, life) })
     }
 }

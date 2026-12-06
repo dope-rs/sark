@@ -14,12 +14,12 @@ pub(crate) mod atom;
 pub(crate) mod outputs;
 pub(crate) mod string;
 
-use crate::bytes::seals;
+use crate::bytes::sealed;
 
 use crate::{Bytes, Error, Plain, Raw, Text, Token, input, parsing::Depth};
 
 #[doc(hidden)]
-pub trait Source: Copy + seals::Source {
+pub trait Source: Copy + sealed::Source {
     type Frame: crate::Backing;
     type Slice: crate::Backing;
 

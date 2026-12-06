@@ -34,34 +34,13 @@ pub(in crate::field::metadata::hpack::decode) fn apply<M: mode::Kind, A: rules::
     }
 }
 
-pub(in crate::field::metadata::hpack::decode) fn name_prefix<M: mode::Kind>(
-    core: &mut Core,
-    table: stages::Ready,
-    context: limit::Literal,
-    first: u8,
-    sink: &mut M,
-) -> Result<State<M>, M::Error> {
-    let (value, encoding) = strings::prefix(first);
-    if value < 0x7f {
-        name_length(core, table, context, u64::from(value), encoding, sink)
-    } else {
-        Ok(State::ReadyNameLength(
-            table,
-            context,
-            limit::LengthState::new(encoding),
-        ))
-    }
-}
-
 pub(in crate::field::metadata::hpack::decode) fn name_length<M: mode::Kind>(
     core: &mut Core,
     table: stages::Ready,
-    context: limit::Literal,
-    value: u64,
-    encoding: Encoding,
+    context: literal::Literal,
+    (len, encoding): (usize, Encoding),
     sink: &mut M,
 ) -> Result<State<M>, M::Error> {
-    let len = strings::length(value)?;
     let retain = match (M::NAMES, encoding) {
         (strings::Retention::Retained, Encoding::Huffman) => strings::Retention::Retained,
         (strings::Retention::Retained, Encoding::Plain) => match context.limit.admit(len) {
@@ -75,51 +54,18 @@ pub(in crate::field::metadata::hpack::decode) fn name_length<M: mode::Kind>(
     if len != 0 {
         return Ok(State::ReadyNameString(table, context, string));
     }
-    let (decoder, context) = literal::name(core, table, context, 0, retain, sink)?;
-    Ok(State::ReadyValuePrefix(decoder, context))
-}
-
-pub(in crate::field::metadata::hpack::decode) fn value_prefix<M: mode::Kind, A: rules::Push>(
-    core: &mut Core,
-    table: stages::Ready,
-    budget: &mut limit::Budget,
-    context: limit::Named<M>,
-    first: u8,
-    sink: &mut M,
-) -> Result<State<M>, M::Error> {
-    let (value, encoding) = strings::prefix(first);
-    if value < 0x7f {
-        value_length::<M, A>(
-            core,
-            table,
-            budget,
-            context,
-            u64::from(value),
-            encoding,
-            sink,
-        )
-    } else {
-        Ok(State::ReadyValueLength(
-            table,
-            context,
-            limit::LengthState::new(encoding),
-        ))
-    }
+    let context = context.saved(core, 0, retain, sink)?;
+    Ok(State::ReadyValuePrefix(table, context))
 }
 
 pub(in crate::field::metadata::hpack::decode) fn value_length<M: mode::Kind, A: rules::Push>(
     core: &mut Core,
     table: stages::Ready,
     budget: &mut limit::Budget,
-    mut context: limit::Named<M>,
-    value: u64,
-    encoding: Encoding,
+    mut context: literal::Named<M>,
+    (len, encoding): (usize, Encoding),
     sink: &mut M,
 ) -> Result<State<M>, M::Error> {
-    let len = match strings::length(value) {
-        Ok(len) => len,
-        Err(error) => return Err(M::failed(table, context.mode, sink, error.into())),
-    };
     let limit = context.limit();
     let retain = match (context.route(), encoding) {
         (mode::Route::Retain, Encoding::Huffman) => strings::Retention::Retained,
@@ -129,7 +75,7 @@ pub(in crate::field::metadata::hpack::decode) fn value_length<M: mode::Kind, A: 
         },
         (
             mode::Route::Count
-            | mode::Route::Validate
+            | mode::Route::Validate(_)
             | mode::Route::Direct(_)
             | mode::Route::Scratch(_),
             _,
@@ -144,34 +90,13 @@ pub(in crate::field::metadata::hpack::decode) fn value_length<M: mode::Kind, A: 
     Ok(State::Representation(decoder))
 }
 
-pub(in crate::field::metadata::hpack::decode) fn staged_name_prefix<M: mode::Kind>(
-    core: &mut Core,
-    table: stages::Name,
-    context: limit::Literal,
-    first: u8,
-    sink: &mut M,
-) -> Result<State<M>, M::Error> {
-    let (value, encoding) = strings::prefix(first);
-    if value < 0x7f {
-        staged_name_length(core, table, context, u64::from(value), encoding, sink)
-    } else {
-        Ok(State::StagedNameLength(
-            table,
-            context,
-            limit::LengthState::new(encoding),
-        ))
-    }
-}
-
 pub(in crate::field::metadata::hpack::decode) fn staged_name_length<M: mode::Kind>(
     core: &mut Core,
     table: stages::Name,
-    context: limit::Literal,
-    value: u64,
-    encoding: Encoding,
+    context: literal::Literal,
+    (len, encoding): (usize, Encoding),
     sink: &mut M,
 ) -> Result<State<M>, M::Error> {
-    let len = strings::length(value)?;
     core.name_scratch.clear();
     let string = limit::StringState::new(len, encoding, strings::Retention::Retained);
     if len != 0 {
@@ -181,37 +106,6 @@ pub(in crate::field::metadata::hpack::decode) fn staged_name_length<M: mode::Kin
     Ok(State::StagedValuePrefix(decoder, context))
 }
 
-pub(in crate::field::metadata::hpack::decode) fn staged_value_prefix<
-    M: mode::Kind,
-    A: rules::Push,
->(
-    core: &mut Core,
-    table: stages::Value,
-    budget: &mut limit::Budget,
-    context: limit::Named<M>,
-    first: u8,
-    sink: &mut M,
-) -> Result<State<M>, M::Error> {
-    let (value, encoding) = strings::prefix(first);
-    if value < 0x7f {
-        staged_value_length::<M, A>(
-            core,
-            table,
-            budget,
-            context,
-            u64::from(value),
-            encoding,
-            sink,
-        )
-    } else {
-        Ok(State::StagedValueLength(
-            table,
-            context,
-            limit::LengthState::new(encoding),
-        ))
-    }
-}
-
 pub(in crate::field::metadata::hpack::decode) fn staged_value_length<
     M: mode::Kind,
     A: rules::Push,
@@ -219,15 +113,10 @@ pub(in crate::field::metadata::hpack::decode) fn staged_value_length<
     core: &mut Core,
     table: stages::Value,
     budget: &mut limit::Budget,
-    context: limit::Named<M>,
-    value: u64,
-    encoding: Encoding,
+    context: literal::Named<M>,
+    (len, encoding): (usize, Encoding),
     sink: &mut M,
 ) -> Result<State<M>, M::Error> {
-    let len = match strings::length(value) {
-        Ok(len) => len,
-        Err(error) => return Err(M::failed(table, context.mode, sink, error.into())),
-    };
     core.value_scratch.clear();
     let string = limit::StringState::new(len, encoding, strings::Retention::Retained);
     if len != 0 {

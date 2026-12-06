@@ -1,4 +1,5 @@
 use miniz_oxide::deflate;
+use o3::buffer::{storage, write};
 use sark_http::payload::crc32::Hasher;
 
 pub const HEADER_LEN: usize = 10 + 5 + b"fixture.bin\0segmented\0".len();
@@ -9,6 +10,16 @@ pub const EMPTY_LARGE_HINT: (&[u8], usize) = (
     ],
     1024 * 1024,
 );
+
+pub trait Output: write::SpareExt {
+    fn initialized(&mut self) -> write::raw::Spare<'_> {
+        let mut out = self.spare();
+        out.fill(0);
+        out
+    }
+}
+
+impl Output for storage::Owned<()> {}
 
 pub trait Encode {
     fn gzip(&self) -> Vec<u8>;

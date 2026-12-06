@@ -5,12 +5,12 @@ use std::time::Duration;
 use common::client::{
     config::FLAVORS,
     retry::AGGRESSIVE,
-    runtime::{cases::request::Request, peer},
+    runtime::{cases::Request, peer},
 };
 use dope::core::executor::task::time::budget;
 use dope_test::harness::peer::TcpAcceptor;
 use sark_client::config::{Config, Stage};
-use sark_client::{Error, Safety, timeout};
+use sark_client::{Error, Safety, exchange::timeout};
 
 #[test]
 fn dispatch_before_submit() {
@@ -21,14 +21,16 @@ fn dispatch_before_submit() {
             .retry(AGGRESSIVE)
             .timeout(Duration::from_secs(3))
             .limit(Stage::Dispatch, Duration::ZERO);
-        Request::get(flavor, addr, config, "/").run(|outcome| {
-            let failure = outcome.err().expect("dispatch limit");
-            assert!(matches!(failure.cause(), Error::Timeout(error)
+        Request::get(flavor, addr, config, "/")
+            .run(|outcome| {
+                let failure = outcome.err().expect("dispatch limit");
+                assert!(matches!(failure.cause(), Error::Timeout(error)
                     if error.phase() == timeout::Phase::Dispatch
                         && error.elapsed() == budget::Elapsed::Limit));
-            assert_eq!(failure.attempt(), 1);
-            assert_eq!(failure.safety(), Safety::BeforeSubmit);
-        });
-        peer::empty(&mut acceptor).expect("no request bytes published");
+                assert_eq!(failure.attempt(), 1);
+                assert_eq!(failure.safety(), Safety::BeforeSubmit);
+            })
+            .expect("drive request fixture");
+        peer::Conn::empty(&mut acceptor).expect("no request bytes published");
     }
 }

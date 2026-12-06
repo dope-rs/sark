@@ -9,6 +9,7 @@ use dope::manifold::client::session::ingress;
 use dope::manifold::network::client::topology::plan::{Local, Plan, Spec, Standard};
 use dope::manifold::network::conn::egress::metadata::arena;
 use dope::manifold::service::health;
+use dope::net::link::egress;
 use errors::Claim;
 use hold::limits;
 use o3::{
@@ -43,6 +44,7 @@ pub enum Error {
     Retry(health::Error),
     Claim(Claim),
     Prefixes(alloc::Exhausted),
+    Ingress(alloc::Error),
     Change(resident::Error),
     Sender(resident::Error),
     Completion(resident::Error),
@@ -64,14 +66,18 @@ impl From<Claim> for Error {
 }
 
 pub struct Settings<ID: route::Identity = route::KeyTag<0>> {
-    pub(in crate::client::manifold) plan: Layout,
+    protocol: plan::Plan,
+    prefixes: pool::Layout,
+    inbound: limits::Bound,
+    waiters: NonZero<usize>,
+    staging: port::Plan<()>,
     route: PhantomData<fn() -> ID>,
 }
 
 impl<ID: route::Identity> Settings<ID> {
     /// Selects the origin scheme for every connection, including reconnects.
     pub const fn with_scheme(mut self, scheme: Scheme) -> Self {
-        self.plan.protocol.scheme = scheme;
+        self.protocol.scheme = scheme;
         self
     }
 
@@ -80,13 +86,47 @@ impl<ID: route::Identity> Settings<ID> {
         limits: config::Limits,
         waiters: usize,
     ) -> Result<Self, Error> {
+        let protocol = plan::Plan::new(limits, carrier);
+        let policy = sark_h2::INGRESS_RETENTION;
+        let inbound = policy
+            .try_limit(limits.input_max())
+            .and_then(|payload| payload.try_add(policy.try_limit(carrier.input_cap())?.bytes()))
+            .map_err(Error::InboundResidentCapacity)?;
+        let waiters = NonZero::new(waiters).ok_or(Error::WaiterCapacity { capacity: waiters })?;
+        const {
+            assert!(
+                DEFAULT_WRITE_CHUNK >= sark_h2::conn::event::MIN_RETAINED_WRITE_PREFIX_CAPACITY
+            );
+        }
+        let prefixes =
+            pool::Layout::constant::<{ DEFAULT_EGRESS_ENTRIES as usize }, DEFAULT_WRITE_CHUNK>();
+        let request = limits.request_max();
+        let bytes = prefixes.bytes();
+        let resident = request
+            .checked_add(bytes)
+            .ok_or(Error::EgressResidentOverflow {
+                request,
+                prefixes: bytes,
+            })?;
+        if resident > u32::MAX as usize {
+            return Err(Error::EgressResidentWidth { resident });
+        }
+        let retained = egress::Config::shared(egress::Credit::new(
+            egress::Entries::new(DEFAULT_EGRESS_ENTRIES),
+            egress::Resident::new(resident as u32),
+        ));
+        let staging = port::Plan::new(1, retained).map_err(Error::Staging)?;
         Ok(Self {
-            plan: Layout::new(carrier, limits, waiters)?,
+            protocol,
+            prefixes,
+            inbound,
+            waiters,
             route: PhantomData,
+            staging,
         })
     }
 
-    pub fn try_connector(
+    pub fn try_plan(
         &self,
         base: time::Duration,
         max: time::Duration,
@@ -95,7 +135,7 @@ impl<ID: route::Identity> Settings<ID> {
             1,
             Spec::new(base, max)
                 .map_err(Error::Retry)?
-                .with_egress(self.plan.staging.retained()),
+                .with_egress(self.staging.retained()),
         )?)
     }
 }
@@ -119,19 +159,17 @@ impl<ID: route::Identity> storage::Create for Settings<ID> {
         Self: 'd,
         'd: 'p,
     {
-        let backing =
-            arena::Store::try_lanes(self.plan.staging.retained(), self.plan.staging.capacity())?;
+        let backing = arena::Store::try_lanes(self.staging.retained(), self.staging.capacity())?;
         let receive = builder.receive().buffer_len().into_nonzero().get() as usize;
         let policy = sark_h2::INGRESS_RETENTION;
         let receive = policy
             .try_limit(receive)
             .map_err(Error::InboundResidentCapacity)?;
         let retained = self
-            .plan
             .inbound
             .try_add(receive.bytes())
             .map_err(Error::InboundResidentCapacity)?;
-        let state = conn::State::new(self.plan.protocol, self.plan.prefixes)?;
+        let state = conn::State::new(self.protocol, self.prefixes)?;
         Ok(channel::Port {
             ingress: ingress::Plan::local(
                 ingress::Bytes::from_limit(retained),
@@ -139,72 +177,11 @@ impl<ID: route::Identity> storage::Create for Settings<ID> {
             ),
             io: port::Port::try_new(backing, builder.region())?,
             shared: channel::Shared::try_new(
-                self.plan.waiters,
+                self.waiters,
                 state,
                 builder.driver(),
                 builder.state(),
             )?,
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::client::manifold) struct Layout {
-    pub(in crate::client::manifold) protocol: plan::Plan,
-    pub(in crate::client::manifold) prefixes: pool::Layout,
-    pub(in crate::client::manifold) inbound: limits::Bound,
-    pub(in crate::client::manifold) waiters: NonZero<usize>,
-    pub(in crate::client::manifold) staging: port::Plan<()>,
-}
-
-impl Layout {
-    /// Reserves carrier/control progress independently of payload limits.
-    /// Application owners can still exhaust the resident budget; storage build
-    /// adds the actual native receive allowance.
-    fn new(
-        carrier: Validated<Response>,
-        limits: config::Limits,
-        waiters: usize,
-    ) -> Result<Self, Error> {
-        let protocol = plan::Plan::new(limits, carrier);
-        let policy = sark_h2::INGRESS_RETENTION;
-        let inbound = policy
-            .try_limit(limits.input_max())
-            .and_then(|payload| payload.try_add(policy.try_limit(carrier.input_cap())?.bytes()))
-            .map_err(Error::InboundResidentCapacity)?;
-        let waiters = NonZero::new(waiters).ok_or(Error::WaiterCapacity { capacity: waiters })?;
-        const {
-            assert!(
-                DEFAULT_WRITE_CHUNK >= sark_h2::conn::event::MIN_RETAINED_WRITE_PREFIX_CAPACITY
-            );
-        }
-        let prefixes =
-            pool::Layout::constant::<{ DEFAULT_EGRESS_ENTRIES as usize }, DEFAULT_WRITE_CHUNK>();
-        // Limits admits at least one max(message, 1) request; these prefixes
-        // hold at least one write chunk, so their sum also proves progress.
-        let request = limits.request_max();
-        let bytes = prefixes.bytes();
-        let resident = request
-            .checked_add(bytes)
-            .ok_or(Error::EgressResidentOverflow {
-                request,
-                prefixes: bytes,
-            })?;
-        if resident > u32::MAX as usize {
-            return Err(Error::EgressResidentWidth { resident });
-        }
-        let retained =
-            dope::net::link::egress::Config::shared(dope::net::link::egress::Credit::new(
-                dope::net::link::egress::Entries::new(DEFAULT_EGRESS_ENTRIES),
-                dope::net::link::egress::Resident::new(resident as u32),
-            ));
-        let staging = port::Plan::new(1, retained).map_err(Error::Staging)?;
-        Ok(Self {
-            protocol,
-            prefixes,
-            inbound,
-            waiters,
-            staging,
         })
     }
 }

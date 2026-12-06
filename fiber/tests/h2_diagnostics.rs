@@ -1,10 +1,9 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 pub mod common;
 
 use std::{
     cell::Cell,
     convert::Infallible,
-    fmt,
     io::{Read as _, Write as _},
     num::NonZero,
     time::Duration,
@@ -17,7 +16,8 @@ use common::h2::{
     peer::Peer,
     server::{CONFIG, Request, Server},
 };
-use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
+use common::server::Plan;
+use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::{schedule, storage};
 use dope::manifold::network::{
@@ -26,7 +26,7 @@ use dope::manifold::network::{
 };
 use dope::manifold::timing;
 use dope::runtime::random::HashState;
-use dope_test::{alloc::Tracker, harness::server::Pair, reclaim::Reports};
+use dope_test::{alloc::Tracker, harness::server::Pair};
 use o3::base::cell::region::Token;
 use sark_core::{life::mode::Observed, manifold::stream::Boundary};
 use sark_h2::{
@@ -56,8 +56,7 @@ fn construction_owns_alloc() {
                         .expect("resources");
                     let events = Cell::new(Vec::new());
                     let mut causes = Vec::new();
-                    let mut reports =
-                        Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                    let mut reports = Plan::reports(layout);
                     context.run(
                         layout,
                         (),
@@ -72,9 +71,7 @@ fn construction_owns_alloc() {
                                         HashState::new(driver, listener::Domain::for_listener(0));
                                     let (pending, prepared) = plan
                                         .tasks(1)
-                                        .observe(Log(&events, |cause: &dyn fmt::Debug| {
-                                            causes.push(format!("{cause:?}"));
-                                        }))
+                                        .observe(Log(&events, &mut causes))
                                         .prepare_in(wire::Identity, hash, driver)
                                         .expect("H2 storage");
 
@@ -91,11 +88,8 @@ fn construction_owns_alloc() {
                                         .expect("H2 listener");
 
                                     let seed = driver.driver_ref().random_seed().map(|words| words);
-                                    Session::run_for(
-                                        session,
-                                        listener,
-                                        Duration::from_secs(2),
-                                        |app| {
+                                    PROPAGATE
+                                        .run_for(session, listener, Duration::from_secs(2), |app| {
                                             let (_, allocs) = {
                                                 let listener = app.inspect();
                                                 // SAFETY: the installed listener structurally pins its application.
@@ -115,10 +109,9 @@ fn construction_owns_alloc() {
                                             Tracker::fail_after(allocs - left, || {
                                                 app.run(()).map(|_| ())
                                             })
-                                        },
-                                    )
-                                    .expect("runtime")
-                                    .expect("drive");
+                                        })
+                                        .expect("runtime")
+                                        .expect("drive");
                                 };
                             })
                         },
@@ -146,7 +139,8 @@ fn stream_failure_isolated() {
         route::body::stream::{Failure, StreamFailureDispatch},
     };
     use sark_h2::conn::event::Event;
-    use sark_http::field::{self, Entry, Pseudo, Value};
+    use sark_http::field::{Entry, Pseudo, Value};
+    use sark_http::literal;
 
     Pair::bind()
         .expect("listener")
@@ -159,8 +153,7 @@ fn stream_failure_isolated() {
                 let layout = Needs::from_tree(&plan)
                     .and_then(|needs| needs.exact::<timing::Throughput>())
                     .expect("resources");
-                let mut reports =
-                    Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                let mut reports = Plan::reports(layout);
                 let cause = String::from("read-failed");
                 let trace = Rc::new(Trace::default());
                 let state = Failure {
@@ -197,11 +190,12 @@ fn stream_failure_isolated() {
                                 let listener =
                                     prepared.build(router, &watch, driver).expect("H2 listener");
 
-                                Session::run_for(session, listener, Duration::from_secs(2), |app| {
-                                    app.run(()).map(|_| ())
-                                })
-                                .expect("runtime")
-                                .expect("drive")
+                                PROPAGATE
+                                    .run_for(session, listener, Duration::from_secs(2), |app| {
+                                        app.run(()).map(|_| ())
+                                    })
+                                    .expect("runtime")
+                                    .expect("drive")
                             };
                         })
                     },
@@ -219,11 +213,9 @@ fn stream_failure_isolated() {
                     Peer::try_connect(address, Duration::from_secs(3)).expect("peer");
                 let streams = [b"/later".as_slice(), b"/next"].map(|path| {
                     let mut fields = Request::new(path).try_headers().expect("fields");
-                    fields[0] =
-                        Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET")));
+                    fields[0] = Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET")));
                     client
-                        .streams()
-                        .headers()
+                        .egress()
                         .request(fields, Boundary::End)
                         .expect("request")
                 });
@@ -299,11 +291,9 @@ fn stream_failure_isolated() {
                 assert_eq!(headers, [true; 2]);
                 assert_eq!(bodies, [b"before-error".to_vec(), b"next".to_vec()]);
                 let mut fields = Request::new(b"/later").try_headers().expect("HEAD fields");
-                fields[0] =
-                    Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"HEAD")));
+                fields[0] = Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"HEAD")));
                 let head = client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request(fields, Boundary::End)
                     .expect("HEAD");
                 Peer::new(&mut socket, &mut client)
@@ -357,8 +347,7 @@ fn response_cause_once() {
                     let layout = Needs::from_tree(&plan)
                         .and_then(|needs| needs.resolve::<timing::Throughput>())
                         .expect("resources");
-                    let mut reports =
-                        Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+                    let mut reports = Plan::reports(layout);
                     let events = Cell::new(Vec::new());
                     let credit = Cell::new(Credit::default());
                     let mut causes = Vec::new();
@@ -398,14 +387,15 @@ fn response_cause_once() {
                                         let listener = prepared
                                             .build(router, &watch, driver)
                                             .expect("mixed listener");
-                                        Session::run_for(
-                                            session,
-                                            listener,
-                                            Duration::from_secs(2),
-                                            |app| app.run(()).map(|_| ()),
-                                        )
-                                        .expect("runtime")
-                                        .expect("drive");
+                                        PROPAGATE
+                                            .run_for(
+                                                session,
+                                                listener,
+                                                Duration::from_secs(2),
+                                                |app| app.run(()).map(|_| ()),
+                                            )
+                                            .expect("runtime")
+                                            .expect("drive");
                                     };
                                 } else {
                                     {
@@ -417,9 +407,7 @@ fn response_cause_once() {
                                         let (pending, prepared) = plan
                                             .tasks(2)
                                             .observe(CreditLog {
-                                                log: Log(&events, |cause: &dyn fmt::Debug| {
-                                                    causes.push(format!("{cause:?}"))
-                                                }),
+                                                log: Log(&events, &mut causes),
                                                 state: &credit,
                                             })
                                             .report(Faults(&mut stray))
@@ -438,14 +426,15 @@ fn response_cause_once() {
                                             .build(router, &watch, driver)
                                             .expect("H2 listener");
 
-                                        Session::run_for(
-                                            session,
-                                            listener,
-                                            Duration::from_secs(2),
-                                            |app| app.run(()).map(|_| ()),
-                                        )
-                                        .expect("runtime")
-                                        .expect("drive");
+                                        PROPAGATE
+                                            .run_for(
+                                                session,
+                                                listener,
+                                                Duration::from_secs(2),
+                                                |app| app.run(()).map(|_| ()),
+                                            )
+                                            .expect("runtime")
+                                            .expect("drive");
                                     };
                                 }
                             })
@@ -528,11 +517,11 @@ fn response_cause_once() {
                         None,
                     ] {
                         let stream = match path {
-                            Some(path) => client.streams().headers().request(
+                            Some(path) => client.egress().request(
                                 Request::new(path).try_headers().expect("fields"),
                                 Boundary::End,
                             ),
-                            None => client.streams().headers().request(CONNECT, Boundary::More),
+                            None => client.egress().request(CONNECT, Boundary::More),
                         }
                         .expect("request");
                         Peer::new(&mut socket, &mut client)
@@ -581,13 +570,7 @@ fn preserves_preface_cause() {
                 let events = Cell::new(Vec::new());
                 let mut causes = Vec::new();
                 Server::new(CONFIG, 2, State::default())
-                    .try_run(
-                        context,
-                        listener,
-                        Observed::new(Log(&events, |cause: &dyn fmt::Debug| {
-                            causes.push(format!("{cause:?}"));
-                        })),
-                    )
+                    .try_run(context, listener, Observed::new(Log(&events, &mut causes)))
                     .expect("H2 setup");
                 assert_eq!(
                     causes,
@@ -624,13 +607,7 @@ fn keeps_queued_rejection() {
                 let events = Cell::new(Vec::new());
                 let mut causes = Vec::new();
                 Server::new(CONFIG, 2, State::default())
-                    .try_run(
-                        context,
-                        listener,
-                        Observed::new(Log(&events, |cause: &dyn fmt::Debug| {
-                            causes.push(format!("{cause:?}"));
-                        })),
-                    )
+                    .try_run(context, listener, Observed::new(Log(&events, &mut causes)))
                     .expect("H2 setup");
                 let mut expected = [
                     format!(
@@ -696,9 +673,7 @@ fn json_fails_before_data() {
                         context,
                         listener,
                         Observed::new(CreditLog {
-                            log: Log(&events, |cause: &dyn fmt::Debug| {
-                                causes.push(format!("{cause:?}"));
-                            }),
+                            log: Log(&events, &mut causes),
                             state: &credit,
                         }),
                     )

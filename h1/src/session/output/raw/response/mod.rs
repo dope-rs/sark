@@ -41,7 +41,10 @@ use sark_http::{
 
 use crate::{
     route::PolicyOf,
-    session::output::{Activity, Frame, ready},
+    session::{
+        Drive,
+        output::{Activity, Frame, ready},
+    },
     wire::{
         head::Connection,
         output::{self, Headers},
@@ -115,7 +118,7 @@ impl<'d, A, S> Response<'d, A, S> {
         &mut self,
         pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
         quotas: &mut D::Quotas,
-        turn: &mut super::Drive<'_, '_, 'w, 'd, ID, W, D::Frame, L::TransportTag, D::Mode, L>,
+        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, D::Frame, L::TransportTag, D::Mode, L>,
     ) -> ControlFlow<()>
     where
         'd: 'w,
@@ -242,10 +245,10 @@ impl<'d, A, S> Response<'d, A, S> {
         &mut self,
         member: slab::raw::Anchored<'slot, D::Task, ID>,
         fields: (NonNull<()>, *const request::Id<'d>, *const Context),
-        destination: (NonNull<D::Task>, Case, Marker),
+        target: (NonNull<D::Task>, Case, Marker),
         quota: [&mut u32; Q],
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        turn: &mut super::Drive<'_, '_, 'w, 'd, ID, W, D::Frame, L::TransportTag, D::Mode, L>,
+        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, D::Frame, L::TransportTag, D::Mode, L>,
     ) -> ControlFlow<()>
     where
         'd: 'w,
@@ -267,7 +270,7 @@ impl<'d, A, S> Response<'d, A, S> {
             assert!(Q <= 1);
         }
         let (child, id, response) = fields;
-        let (parent, case, stream) = destination;
+        let (parent, case, stream) = target;
         let life = &mut *turn.life;
         let ctx = &mut *turn.ctx;
         if !ACTIVATE && self.reason.is_some() {
@@ -347,7 +350,7 @@ impl<'d, A, S> Response<'d, A, S> {
             Date::Include => Some(turn.clock.load()),
             Date::Omit => None,
         };
-        let response = response.with_connection(self.connection);
+        let response = response.persist(self.connection);
         let mut capture = L::Response::default();
         let result = <Reply as dispatch::Emit<'d, 'd, R>>::consume(
             reply.into_inner(),
@@ -361,7 +364,7 @@ impl<'d, A, S> Response<'d, A, S> {
                     policy: R::POLICY,
                     response,
                 },
-                mode: output::Mode::new::<false>(R::POLICY.mode, response.coding(), &mut ()),
+                mode: output::Mode::select::<true>(R::POLICY.mode, response.coding(), &mut ()),
                 id: Some(id),
                 capture: &mut capture,
                 stream: (

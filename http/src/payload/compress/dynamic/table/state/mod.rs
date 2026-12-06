@@ -1,6 +1,6 @@
 use std::num;
 
-use crate::payload::compress::dynamic::{ENTRY_OVERHEAD, mode, plan::layout, table::ring::Cursor};
+use crate::payload::compress::dynamic::{ENTRY_OVERHEAD, mode, plan::layout, table};
 
 mod sealed;
 pub(super) use sealed::{Pop, Ready};
@@ -34,7 +34,7 @@ pub(in crate::payload::compress::dynamic) struct State<M: mode::Kind> {
 pub(in crate::payload::compress::dynamic) struct Entries {
     front: u32,
     len: u32,
-    tail: Cursor,
+    tail: table::raw::Cursor,
     size: u32,
     limit: u32,
 }
@@ -56,7 +56,7 @@ impl<M: mode::Kind> State<M> {
             entries: Entries {
                 front: 0,
                 len: 0,
-                tail: Cursor::ZERO,
+                tail: table::raw::Cursor::ZERO,
                 size: 0,
                 limit,
             },
@@ -87,7 +87,7 @@ impl Entries {
         self.limit as usize
     }
 
-    pub(in crate::payload::compress::dynamic) const fn tail(&self) -> Cursor {
+    pub(in crate::payload::compress::dynamic) const fn tail(&self) -> table::raw::Cursor {
         self.tail
     }
 
@@ -95,20 +95,10 @@ impl Entries {
         self.len == 1
     }
 
-    pub(in crate::payload::compress::dynamic) const fn index(
-        &self,
-        count: num::NonZero<u32>,
-    ) -> Index<'_> {
-        Index {
-            entries: self,
-            count,
-        }
-    }
-
     fn reset(&mut self) {
         if self.len == 0 {
             self.front = 0;
-            self.tail = Cursor::ZERO;
+            self.tail = table::raw::Cursor::ZERO;
         }
     }
 
@@ -123,22 +113,8 @@ impl Entries {
     pub(in crate::payload::compress::dynamic) fn clear(&mut self) {
         self.front = 0;
         self.len = 0;
-        self.tail = Cursor::ZERO;
+        self.tail = table::raw::Cursor::ZERO;
         self.size = 0;
-    }
-}
-
-pub(in crate::payload::compress::dynamic) struct Index<'a> {
-    entries: &'a Entries,
-    count: num::NonZero<u32>,
-}
-
-impl Index<'_> {
-    pub(in crate::payload::compress::dynamic) fn physical(&self, index: usize) -> Option<usize> {
-        if index >= self.entries.len() {
-            return None;
-        }
-        Some(position(self.count, self.entries.front, index as u32) as usize)
     }
 }
 

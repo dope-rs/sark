@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::{
-    codec::Bytes,
+    codec::Matches as _,
     grpc::{
         clients,
         session::{StreamReq, SumReply, SumRequest},
@@ -16,7 +16,7 @@ use sark_grpc::{
     Code, Reason,
     client::{config, manifold::Error, receive::Decoded},
     details::Diagnostic,
-    encode::Prost,
+    encode::{Bytes, Prost},
     metadata::Metadata,
     server::{Bank, config::Limits},
 };
@@ -125,13 +125,12 @@ fn tiny_input_progress() {
                                     panic!("expected payload error");
                                 };
                                 assert_eq!(status.code(), Code::ResourceExhausted);
-                                if bytes == 0 {
-                                    assert!(matches!(Diagnostic::from(&status), Diagnostic::Local { reason: Reason::MessageLarge, .. }));
-                                } else {
-                                    assert!(matches!(Diagnostic::from(&status), Diagnostic::Capacity {
-                                        reason: Reason::LiveMessage, error
-                                    } if error.into_parts().0.get() == 2 && error.into_parts().1 == 1));
-                                }
+                                let Diagnostic::Capacity { reason, error } = Diagnostic::from(&status) else {
+                                    panic!("expected capacity diagnostic: {status:?}");
+                                };
+                                let (required, available) = error.into_parts();
+                                assert_eq!(reason, if bytes == 0 { Reason::RetainedCapacity } else { Reason::LiveMessage });
+                                assert_eq!((required.get(), available), (2, 1));
                             }
                             let response = client.unary(path, None, &metadata, Prost::<SumRequest, SumReply>::new(), &empty)
                                 .await.expect("payload release preserves control progress");
@@ -410,7 +409,7 @@ fn cancel_before_refill() {
                 client.wait_active().await.expect("active connection");
                 let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
                 let metadata = Metadata::new();
-                let request = Vec::new();
+                let request = [];
                 let queued = client.stream(b"/proof/Queued", None, &metadata, Bytes, &request)
                     .await.expect("streaming response claim");
                 let mut codec = Bytes;
@@ -450,7 +449,7 @@ fn cancel_before_refill() {
                 drop(response);
                 peer.write(SIBLING_END).await;
                 let body = sibling.recv(Bytes).await.expect("both data fragments");
-                assert!(matches!(&*body, Decoded::Message { message } if message == b"zy"));
+                assert!(matches!(&*body, Decoded::Message { message } if message.matches(b"zy")));
                 drop(body);
                 let end = sibling.recv(Bytes).await.expect("independent trailers");
                 assert!(matches!(&*end, Decoded::Trailers { status } if status.code() == Code::Ok));

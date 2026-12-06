@@ -98,7 +98,7 @@ where
     }
 }
 
-impl<'slot, 'reg, 'quota, 'd, ID, F, Case, S, Task, const N: usize> End<'d, conn::Id<'d, ID>>
+impl<'slot, 'd, ID, F, Case, S, Task, const N: usize> End<'d, conn::Id<'d, ID>>
     for (
         schedule::raw::Record<
             'slot,
@@ -108,8 +108,8 @@ impl<'slot, 'reg, 'quota, 'd, ID, F, Case, S, Task, const N: usize> End<'d, conn
             schedule::raw::Attached<'slot, 'd, server::Target<'d, ID>>,
             Case,
         >,
-        registry::Entry<'reg, Task>,
-        [&'quota mut u32; N],
+        registry::Entry<'_, Task>,
+        [&mut u32; N],
     )
 where
     ID: Identity + 'd,

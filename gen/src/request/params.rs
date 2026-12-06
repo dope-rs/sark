@@ -11,18 +11,18 @@ pub(super) struct Expansion {
 
 impl Expansion {
     pub(super) fn try_new(
-        declaration: &fields::Declaration<'_>,
+        decl: &fields::Declaration<'_>,
         fields: &[(&fields::Path, types::ValueKind)],
         inner: &syn::Ident,
         raw: &syn::Ident,
-        view_fields: &mut Vec<proc_macro2::TokenStream>,
+        views: &mut Vec<proc_macro2::TokenStream>,
     ) -> syn::Result<Self> {
         let fields::Declaration {
             paths,
             vis,
             schema,
             symbols,
-        } = *declaration;
+        } = *decl;
         let ns_core = &paths.core;
         let ns_http = &paths.http;
         let [v_params, v_err, v_rqst, v_caps] =
@@ -37,25 +37,26 @@ impl Expansion {
                 view: proc_macro2::TokenStream::new(),
             });
         }
-        let req = symbols.local("req");
+        let req = symbols.ident("req");
         let marker = symbols.ident("__sark_m");
-        let names: Vec<&syn::Ident> = fields.iter().map(|(field, _)| &field.ident).collect();
+        let names: Vec<&syn::Ident> = fields.iter().map(|entry| &entry.0.ident).collect();
         let locals: Vec<_> = (0..names.len())
-            .map(|index| symbols.local(&format!("__sark_path{index}")))
+            .map(|index| symbols.ident(&format!("__sark_path{index}")))
             .collect();
         let keys: Vec<syn::LitByteStr> = fields
             .iter()
-            .map(|(field, _)| {
-                syn::LitByteStr::new(field.path.value().as_bytes(), field.path.span())
+            .map(|entry| {
+                let path = &entry.0.path;
+                syn::LitByteStr::new(path.value().as_bytes(), path.span())
             })
             .collect();
         let modes: Vec<syn::Type> = fields
             .iter()
-            .map(|(field, _)| types::retained(&field.ty, paths))
+            .map(|entry| types::retained(&entry.0.ty, paths))
             .collect();
         let fallible = fields
             .iter()
-            .any(|(_, kind)| matches!(kind, types::ValueKind::Usize));
+            .any(|entry| matches!(entry.1, types::ValueKind::Usize));
         let raws = vec![quote::quote!(#ns_core::route::raw::PathCapture); names.len()];
         let values: Vec<_> = fields
             .iter()
@@ -70,11 +71,11 @@ impl Expansion {
             .map(|(idx, (field, local))| Self::field(paths, idx, field, local, schema, true, &req))
             .collect::<syn::Result<_>>()?;
         let captures: Vec<syn::Ident> = (0..fields.len())
-            .map(|idx| symbols.local(&format!("cap{idx}")))
+            .map(|idx| symbols.ident(&format!("cap{idx}")))
             .collect();
         let cap_ty = vec![quote::quote!(#ns_core::route::raw::PathCapture); captures.len()];
         let read = quote::quote!(let #raw { #( #names: #locals, )* } = *#req.params(););
-        view_fields.extend(
+        views.extend(
             names
                 .iter()
                 .zip(&locals)
@@ -105,7 +106,7 @@ impl Expansion {
                 quote::quote!(match #v_err {}),
             )
         };
-        let declaration = quote::quote! {
+        let output = quote::quote! {
             #vis struct #inner<'d> {
                 #( pub #names: #modes, )*
                 #[doc(hidden)]
@@ -130,7 +131,7 @@ impl Expansion {
 
         };
         Ok(Self {
-            declaration,
+            declaration: output,
             code,
             error,
             start,

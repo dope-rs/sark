@@ -17,6 +17,8 @@ mod literal;
 mod statics;
 pub mod stream;
 
+pub(crate) use literal::Literal;
+
 pub(crate) const FEEDBACK_CAPACITY: usize = decoder::FEEDBACK_CAPACITY;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

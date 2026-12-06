@@ -24,8 +24,8 @@ use sark_http::{field::metadata::map::record::Entry, preface::CLIENT};
 
 use crate::common::{
     INITIAL_SETTINGS,
+    body::trailers::{Blocks, Echo, ReadFrames},
     protocol::session::Frame,
-    trailers::{Blocks, Echo, ReadFrames},
 };
 
 #[test]

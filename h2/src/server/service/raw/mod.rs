@@ -8,11 +8,11 @@ use crate::{
     },
     stream,
 };
-use o3::mem::slot;
+use o3::{depot::queue::indexed::lanes::entry, mem::slot};
 use sark_core::{
     body::{self, credit},
     life::{self, exchange, mode},
-    manifold::{schedule, task::response::State},
+    manifold::task::response::State,
 };
 use sark_http::field::metadata::section::rules;
 use std::{
@@ -105,7 +105,7 @@ unsafe impl<'d> task::raw::Incoming<'d> for Incoming<'d> {
                 drop(unsafe { input.project(pointer.cast::<Product<Ready<'d>>>()) });
             }
             Phase::Status => {
-                response::raw::retire::<_, _, _, _, LOCAL, CLOSED>(conn, owner, key, mode, code);
+                response::raw::retire::<_, _, LOCAL, CLOSED>(conn.egress(), owner, key, mode, code);
                 input.into_uninit();
                 return Ok(());
             }
@@ -117,10 +117,14 @@ unsafe impl<'d> task::raw::Incoming<'d> for Incoming<'d> {
                     )))
                 };
                 unsafe {
-                    conn.streams()
-                        .release::<_, _, _, _, true, false, LOCAL, CLOSED>(
-                            head, owner, key, mode, code,
-                        )
+                    Self::release::<_, _, _, _, true, false, LOCAL, CLOSED>(
+                        conn.egress(),
+                        head,
+                        owner,
+                        key,
+                        mode,
+                        code,
+                    )
                 };
                 return Ok(());
             }
@@ -131,28 +135,34 @@ unsafe impl<'d> task::raw::Incoming<'d> for Incoming<'d> {
                         (*body.as_ptr()).pending
                     )))
                 };
-                response::raw::Pending::release::<_, _, _, _, _, LOCAL, CLOSED>(
-                    pending, conn, owner, key, mode, code,
+                response::raw::Pending::release::<_, _, _, LOCAL, CLOSED>(
+                    pending,
+                    conn.egress(),
+                    owner,
+                    key,
+                    mode,
+                    code,
                 );
                 return Ok(());
             }
         }
-        response::raw::retire::<_, _, _, _, LOCAL, CLOSED>(conn, owner, key, mode, code);
+        response::raw::retire::<_, _, LOCAL, CLOSED>(conn.egress(), owner, key, mode, code);
         Ok(())
     }
 }
 
 pub(super) unsafe fn close<'d, F: rules::Policy, E: event::Evidence>(
-    selected: schedule::Entry<'_, stream::Key, Incoming<'d>, 7>,
+    selected: entry::raw::Slot<'_, stream::Key, Incoming<'d>, 7, true>,
     account: &mut credit::raw::Account,
     conn: &mut Connection<'d, F, E>,
-) -> Result<(), payload::Error> {
+    pending: Option<numbers::ErrorCode>,
+) {
+    let key = selected.key();
     let mut selected = mem::ManuallyDrop::new(selected);
-    account.scope(|mut ledger| {
+    let reset = account.scope(|mut ledger| {
         let mut input = unsafe { ledger.bind_mut(&mut *selected).into_slot() };
         let mut metadata = input.as_mut_ptr();
         let entry = unsafe { metadata.as_mut() };
-        let key = entry.key();
         let pointer = NonNull::from(entry.get_mut());
         let value = unsafe { input.project(pointer) };
         unsafe { metadata.as_ptr().read() }.into_uninit();
@@ -165,5 +175,12 @@ pub(super) unsafe fn close<'d, F: rules::Policy, E: event::Evidence>(
             &mut mode::Disabled,
             numbers::ErrorCode::NoError,
         )
-    })
+    });
+    let code = match reset {
+        Ok(()) => pending,
+        Err(error) => Some(error.code()),
+    };
+    if let Some(code) = code {
+        conn.egress().cancel(key, code);
+    }
 }

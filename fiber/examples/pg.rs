@@ -1,3 +1,4 @@
+use clap::Parser as _;
 use std::{
     io,
     net::SocketAddr,
@@ -16,7 +17,6 @@ use output::Output;
 
 use cartel_pg::{
     Config,
-    api::tx::Builder,
     port::{Port, config, ready},
 };
 use dope::core::driver::route::table::conn;
@@ -97,7 +97,7 @@ struct Server {
 }
 
 fn serve<'run>(
-    (input, limits): (Server, config::Config<impl ready::Policy + 'static>),
+    (input, limits): (Server, config::Config<impl ready::Policy + 'run>),
     context: process::Context<'run>,
 ) -> Result<executor::Requested<process::Shutdown<'run>>, Setup> {
     let Server {
@@ -130,7 +130,7 @@ fn serve<'run>(
         routes: {
             GET "/users/:id" => request(path)
             async(capacity = MAX_CONNECTIONS, body = discarded)
-            async |request: Lookup<'_>, pg| -> Result<_, text::Text<&[u8], &[u8]>> {
+            async |request: Lookup<'_>, pg| -> Result<_, text::Text<&[u8], _>> {
                 let key = text::key(request.id)?;
                 let result = async {
                     let user = User::by_id(pg, text::id(key.as_bytes())?).await?;
@@ -140,15 +140,15 @@ fn serve<'run>(
             },
             POST "/tx/:id/:name" => request(path)
             async(capacity = MAX_CONNECTIONS, body = discarded)
-            async |request: Rename<'_>, pg| -> Result<_, text::Text<&[u8], &[u8]>> {
+            async |request: Rename<'_>, pg| -> Result<_, text::Text<&[u8], _>> {
                 let key = text::key(request.id)?;
                 let result = async {
                     let id = text::id(key.as_bytes())?;
                     let name = std::str::from_utf8(request.name.as_slice())?;
-                    let tx = Builder::new(*pg).begin().await?;
+                    let tx = pg.begin().await?;
                     let changed = async {
-                        User::rename(tx.query(), id, name).await?;
-                        User::by_id(tx.query(), id).await
+                        User::rename(&tx, id, name).await?;
+                        User::by_id(&tx, id).await
                     }.await;
                     let user = match (changed, tx.rollback().await) {
                         (Ok(row), Ok(())) => row,
@@ -182,7 +182,7 @@ fn prepare(
     input: input::Postgres,
 ) -> Result<(process::Runtime, Server), Error<config::Error, Setup>> {
     let input::Postgres {
-        bind,
+        listener: input::Listener { bind },
         addr,
         user,
         secret,
@@ -236,12 +236,16 @@ fn start() -> Result<(), Error<config::Error, Setup>> {
         input::PickPolicy::RoundRobin => {
             let limits = config::Config::<ready::RoundRobin>::new(caps)?;
             let (layout, server) = prepare(input)?;
-            layout.run([(server, limits)], serve).map_err(Error::Run)
+            layout
+                .run([(server, limits)], |input, context| serve(input, context))
+                .map_err(Error::Run)
         }
         input::PickPolicy::LeastInflight => {
             let limits = config::Config::<ready::LeastLoad>::new(caps)?;
             let (layout, server) = prepare(input)?;
-            layout.run([(server, limits)], serve).map_err(Error::Run)
+            layout
+                .run([(server, limits)], |input, context| serve(input, context))
+                .map_err(Error::Run)
         }
     }
 }

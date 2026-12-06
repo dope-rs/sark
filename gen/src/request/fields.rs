@@ -1,9 +1,9 @@
 use syn::ext::IdentExt as _;
 
-use crate::{macros::tokens::local, request::bodies, types};
+use crate::{macros::tokens::local, request::bodies, runtime::paths::Paths, types};
 
 pub(super) struct Declaration<'a> {
-    pub(super) paths: &'a crate::runtime::paths::Paths,
+    pub(super) paths: &'a Paths,
     pub(super) vis: &'a syn::Visibility,
     pub(super) schema: &'a syn::Ident,
     pub(super) symbols: &'a types::Generics,
@@ -14,25 +14,27 @@ struct FieldAttr {
     default: Option<syn::LitStr>,
 }
 
+const SOURCES: [&str; 7] = [
+    "header",
+    "query",
+    "path",
+    "raw_body",
+    "ascii_u64_body",
+    "body_len",
+    "authority",
+];
+
 fn contains(attrs: &[syn::Attribute], name: &str) -> bool {
     attrs.iter().any(|attr| attr.path().is_ident(name))
 }
 
 fn is_only(attrs: &[syn::Attribute], name: &str) -> bool {
     contains(attrs, name)
-        && [
-            "header",
-            "query",
-            "path",
-            "raw_body",
-            "ascii_u64_body",
-            "body_len",
-            "authority",
-        ]
-        .into_iter()
-        .filter(|source| contains(attrs, source))
-        .count()
-            == 1
+        && !attrs.iter().any(|attr| {
+            SOURCES
+                .into_iter()
+                .any(|other| other != name && attr.path().is_ident(other))
+        })
 }
 
 fn parse(attrs: &[syn::Attribute], name: &str) -> syn::Result<Option<FieldAttr>> {
@@ -117,30 +119,12 @@ fn parse(attrs: &[syn::Attribute], name: &str) -> syn::Result<Option<FieldAttr>>
 
 fn path(attrs: &[syn::Attribute], ident: &syn::Ident) -> syn::Result<Option<syn::LitStr>> {
     let mut found = None;
-    for attr in attrs {
-        let path = match &attr.meta {
-            syn::Meta::Path(path) => path,
-            syn::Meta::List(options) => {
-                if !options.path.is_ident("path") {
-                    continue;
-                }
-                return Err(syn::Error::new_spanned(
-                    options,
-                    "`#[path]` does not accept options; the route schema requires this capture",
-                ));
-            }
-            syn::Meta::NameValue(option) => {
-                if !option.path.is_ident("path") {
-                    continue;
-                }
-                return Err(syn::Error::new_spanned(
-                    option,
-                    "`#[path]` does not accept options; the route schema requires this capture",
-                ));
-            }
-        };
-        if !path.is_ident("path") {
-            continue;
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("path")) {
+        if !matches!(attr.meta, syn::Meta::Path(_)) {
+            return Err(syn::Error::new_spanned(
+                &attr.meta,
+                "`#[path]` does not accept options; the route schema requires this capture",
+            ));
         }
         if found.is_some() {
             return Err(syn::Error::new_spanned(
@@ -378,15 +362,9 @@ impl Fields {
     pub(super) fn commit(attrs: &mut Vec<syn::Attribute>, named: &mut syn::FieldsNamed) {
         attrs.retain(|attr| !attr.path().is_ident("json_body"));
         for field in &mut named.named {
-            field.attrs.retain(|attr| {
-                !attr.path().is_ident("header")
-                    && !attr.path().is_ident("query")
-                    && !attr.path().is_ident("path")
-                    && !attr.path().is_ident("raw_body")
-                    && !attr.path().is_ident("ascii_u64_body")
-                    && !attr.path().is_ident("body_len")
-                    && !attr.path().is_ident("authority")
-            });
+            field
+                .attrs
+                .retain(|attr| !SOURCES.into_iter().any(|name| attr.path().is_ident(name)));
         }
     }
 }

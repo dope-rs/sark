@@ -1,8 +1,8 @@
-use std::borrow::Borrow;
+use std::ops::ControlFlow;
 
 use o3::buffer::write::{self, Sink as _, consume};
 use sark_http::{
-    field,
+    field::{self, storage::Lower},
     h1::head::{line::Version, response::Server},
     payload::response::{
         headers,
@@ -16,36 +16,10 @@ impl Writer<'_> {
     pub(in crate::wire) fn fields<C: Count>(
         &mut self,
         source: &impl field::Source<headers::Application>,
-    ) -> Result<C, Error> {
-        let mut fields = Fields {
-            out: self,
-            count: C::default(),
-        };
-        source.emit(&mut fields)?;
-        Ok(fields.count)
-    }
-
-    pub(in crate::wire) fn group<'group, C: Count, G: Borrow<headers::Group<'group>> + ?Sized>(
-        &mut self,
-        group: &G,
         count: C,
     ) -> Result<C, Error> {
-        let group: &headers::Group<'group> = group.borrow();
-        'bulk: {
-            let mut total = count;
-            for entry in group.entries() {
-                if count_field(&mut total, entry.name()).is_err() {
-                    break 'bulk;
-                }
-            }
-            if self.put(group.wire()).is_ok() {
-                return Ok(total);
-            }
-        }
         let mut fields = Fields { out: self, count };
-        for entry in group.entries() {
-            field::Sink::entry(&mut fields, *entry)?;
-        }
+        source.emit(&mut fields)?;
         Ok(fields.count)
     }
 }
@@ -58,16 +32,21 @@ struct Fields<'a, 'out, C> {
 impl<'field, C: Count> field::Sink<'field, headers::Application> for &mut Fields<'_, '_, C> {
     type Error = Error;
 
-    /// Bulk admission commits bytes and count together; failures replay scalar writes.
-    fn group<'group: 'field, G: Borrow<headers::Group<'group>> + ?Sized>(
-        self,
-        group: &G,
-    ) -> Result<Self, Self::Error> {
-        self.count = self.out.group(group, self.count)?;
-        Ok(self)
+    fn try_group(&mut self, group: &headers::Group<'field>) -> ControlFlow<()> {
+        let mut count = self.count;
+        for entry in group.entries() {
+            if count_field(&mut count, entry.name()).is_err() {
+                return ControlFlow::Continue(());
+            }
+        }
+        if self.out.put(group.wire()).is_err() {
+            return ControlFlow::Continue(());
+        }
+        self.count = count;
+        ControlFlow::Break(())
     }
 
-    fn entry(self, entry: headers::Entry<'field>) -> Result<Self, Self::Error> {
+    fn entry(self, entry: field::Entry<'field, headers::Application>) -> Result<Self, Self::Error> {
         let entry = entry.as_record();
         let (name, value) = (entry.name, entry.value);
         self.out.put_parts([name, b": ", value, consts::CRLF])?;
@@ -77,7 +56,7 @@ impl<'field, C: Count> field::Sink<'field, headers::Application> for &mut Fields
 
     fn encoded_with<E: field::Encode>(
         self,
-        name: headers::Name<&'field [u8]>,
+        name: Lower<&'field [u8], headers::Application>,
         encoded: E,
         _: field::Indexing,
     ) -> Result<Self, Self::Error> {
@@ -208,7 +187,7 @@ impl<'a> Writer<'a> {
         date: Option<&[u8; 29]>,
         policy: crate::route::Policy,
     ) -> Result<(), Error> {
-        let field = response.connection_field();
+        let field = response.persistence();
         if !field.is_empty() {
             self.put(field)?;
         }
@@ -248,7 +227,7 @@ impl Measure {
 impl<'field> field::Sink<'field, headers::Application> for &mut Measure {
     type Error = Error;
 
-    fn entry(self, entry: headers::Entry<'field>) -> Result<Self, Self::Error> {
+    fn entry(self, entry: field::Entry<'field, headers::Application>) -> Result<Self, Self::Error> {
         let entry = entry.as_record();
         let (name, value) = (entry.name, entry.value);
         self.add(name.len())?;
@@ -259,7 +238,7 @@ impl<'field> field::Sink<'field, headers::Application> for &mut Measure {
 
     fn encoded_with<E: field::Encode>(
         self,
-        name: headers::Name<&'field [u8]>,
+        name: Lower<&'field [u8], headers::Application>,
         value: E,
         _: field::Indexing,
     ) -> Result<Self, Self::Error> {

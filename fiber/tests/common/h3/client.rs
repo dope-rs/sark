@@ -30,7 +30,8 @@ use sark_h3::{
     stream::Owned,
 };
 use sark_http::{
-    field::{self, Entry, Lower, Pseudo, Value, metadata::block::Connect},
+    field::{Entry, Lower, Pseudo, Value, metadata::block::Connect},
+    literal,
     payload::compress::dynamic::hash,
 };
 
@@ -104,18 +105,17 @@ impl<'d> Link<'d> {
                 Boundary::More
             };
             let method = Entry::pseudo(Pseudo::Method, Value::try_bytes(request.head.method)?);
-            let scheme = const {
-                Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https")))
-            };
+            let scheme =
+                const { Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))) };
             let host = const {
                 Entry::pseudo(
                     Pseudo::Authority,
-                    field::literal!(Value::try_bytes(b"example.com")),
+                    literal!(Value::try_bytes(b"example.com")),
                 )
             };
             let path = Entry::pseudo(Pseudo::Path, Value::try_bytes(request.head.path)?);
             let length = Entry::new(
-                field::literal!(Lower::try_bytes(b"content-length")),
+                literal!(Lower::try_bytes(b"content-length")),
                 Value::try_bytes(length.as_bytes())?,
             );
             let mut fields = [method, scheme, host, path, length, length];
@@ -126,14 +126,14 @@ impl<'d> Link<'d> {
                 fields[1] = const {
                     Entry::pseudo(
                         Pseudo::Authority,
-                        field::literal!(Value::try_bytes(b"example.com:443")),
+                        literal!(Value::try_bytes(b"example.com:443")),
                     )
                 };
                 fields[2] = length;
                 2 + usize::from(request.data.declared_body_len.is_some())
             } else if let Some(media) = request.head.content_type {
                 fields[4] = Entry::new(
-                    field::literal!(Lower::try_bytes(b"content-type")),
+                    literal!(Lower::try_bytes(b"content-type")),
                     Value::try_bytes(media)?,
                 );
                 6

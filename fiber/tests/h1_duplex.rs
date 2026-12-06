@@ -3,10 +3,9 @@ pub mod common;
 use std::{
     cell::Cell,
     convert::Infallible,
-    fmt,
     io::{self, Read, Write},
     marker::PhantomData,
-    net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream},
+    net::{Shutdown, SocketAddr, TcpStream},
     time::Duration,
 };
 
@@ -21,6 +20,7 @@ use common::{
         ConnectDispatch, Duplex, Receive as _, Snapshot, State, WEBSOCKET_FRAMES,
         WEBSOCKET_OPENING, WEBSOCKET_REPLY,
     },
+    route::keep::events::Log,
     server::{self, Plan},
     support,
 };
@@ -30,7 +30,7 @@ use dope::{
         driver::route::{FrameworkTag, KeyTag, Tag, kind},
         executor::{
             Build as _,
-            session::{Observed, Session},
+            session::{OBSERVE, PROPAGATE},
         },
     },
     manifold::app::receive::limits::Budget,
@@ -43,17 +43,14 @@ use dope::{
 use dope_test::{
     fibers,
     harness::{
-        observe::VecCellExt as _,
         peer::{self, Peer, Stream},
         server::Pair,
     },
     reclaim::Reports,
 };
-use dope_tls::tls::endpoint;
 use o3::{base::cell::region::Token, buffer::hold::limits::Bound};
 use sark_core::life::{audit, mode};
 use sark_fiber::Config;
-use sark_fiber::server::Serve as _;
 use sark_h1::server::run;
 
 fn serve(
@@ -93,12 +90,10 @@ fn serve(
                     &state,
                     Config::new(server::MAX_CONNECTIONS)
                         .with_budget(Budget::new(Bound::new(4096), 0)),
-                    mode::Observed::new(stacks::Probe(
+                    mode::Observed::new(Log::<stacks::Step>(
                         &events,
                         &audit,
-                        |cause: &dyn fmt::Debug| {
-                            state.counters.diagnostics.push(format!("{cause:?}"));
-                        },
+                        &state.counters.diagnostics,
                     )),
                     binding,
                     deadline,
@@ -112,24 +107,25 @@ fn serve(
                 let date =
                     Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                 let root = run::Root::new(listener, &clock, date);
-                Session::run_for(session, root, Duration::from_secs(5), |app| {
-                    Peer::at(address)
-                        .with(client, |peer| {
-                            fibers::TEST
-                                .try_wait(
-                                    app,
-                                    &stacks::Count {
-                                        events: &events,
-                                        step: stacks::Step::Closed,
-                                    },
-                                    1,
-                                )
-                                .expect("closed session");
-                            peer.finish().expect("peer finish").expect("CONNECT peer");
-                        })
-                        .expect("peer");
-                })
-                .expect("runtime");
+                PROPAGATE
+                    .run_for(session, root, Duration::from_secs(5), |app| {
+                        Peer::at(address)
+                            .with(client, |peer| {
+                                fibers::TEST
+                                    .try_wait(
+                                        app,
+                                        &stacks::Count {
+                                            events: &events,
+                                            step: stacks::Step::Closed,
+                                        },
+                                        1,
+                                    )
+                                    .expect("closed session");
+                                peer.finish().expect("peer finish").expect("CONNECT peer");
+                            })
+                            .expect("peer");
+                    })
+                    .expect("runtime");
                 assert!(watch.error().is_none(), "listener accept");
             })
         },
@@ -361,20 +357,14 @@ fn tls_finish_after_switch() {
                         finish_output_on_input: false,
                         hold_output_on_finish: false,
                     };
-                    let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-                    let _done = ConnectDispatch::serve_with(
+                    Plan::try_tls::<ConnectDispatch, _>(
                         plan.with_bound(listener),
-                        endpoint::Config::from(
-                            support::KEYS.try_server([], None).expect("TLS server config"),
-                        ),
                         context,
                         state,
                         Config::new(server::MAX_CONNECTIONS)
                             .with_budget(Budget::new(Bound::new(4096), 0)),
-                        &mut reports,
-                        crate::common::expect,
-                    );
-                    client::Shutdown.try_observe(reports).expect("native reclamation");
+                        support::KEYS,
+                    ).expect("TLS server execution and reclamation");
                     assert_eq!(counters.snapshot().input_finished, 1);
                     assert!(counters.failures.take().is_empty());
                     assert!(counters.timer_failures.take().is_empty());
@@ -384,7 +374,6 @@ fn tls_finish_after_switch() {
                     let client = sockets::Tls::connect(
                         address,
                         support::KEYS.try_client([]).expect("TLS client config"),
-                        Ipv4Addr::LOCALHOST.into(),
                     )
                     .expect("TLS duplex connect");
                     let mut input = prefix.to_vec();
@@ -423,19 +412,14 @@ fn drain_stops_input() {
                     finish_output_on_input: false,
                     hold_output_on_finish: true,
                 };
-                let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-                let _done = ConnectDispatch::serve(
+                Plan::try_serve::<ConnectDispatch, _>(
                     plan.with_bound(listener),
                     context,
                     state,
                     Config::new(server::MAX_CONNECTIONS)
                         .with_budget(Budget::new(Bound::new(4096), 0)),
-                    &mut reports,
-                    crate::common::expect,
-                );
-                client::Shutdown
-                    .try_observe(reports)
-                    .expect("native reclamation");
+                )
+                .expect("server claims and reclamation");
                 let seen = counters.snapshot();
                 assert_eq!(seen.input_finished, 1);
                 assert_eq!(seen.after_finish, 0);
@@ -501,20 +485,20 @@ fn runs_scoped_duplex() {
                                                 let listener = prepared.build(app, watcher, session.driver()).expect("listener build");
                                                 let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                                                 let root = run::Root::new(listener, &clock, date);
-                                                let done = Observed::run(session, root, |app| app.drive_until(wait));
+                                                let done = OBSERVE.run(session, root, |app| app.drive_until(wait));
                                                 let (drive, shutdown) = watch.finish(done).expect("session");
                                                 assert!(shutdown.is_none(), "{shutdown:?}");
-                                                let _requested = drive.expect("drive");
+                                                let _ = drive.expect("drive");
                                         }
                                         Kind::Single => {
                                                 let app = SingleDuplexApplication::try_new(&state, config, mode::Disabled, binding, deadline, &clock).expect("duplex app");
                                                 let listener = prepared.build(app, watcher, session.driver()).expect("listener build");
                                                 let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                                                 let root = run::Root::new(listener, &clock, date);
-                                                let done = Observed::run(session, root, |app| app.drive_until(wait));
+                                                let done = OBSERVE.run(session, root, |app| app.drive_until(wait));
                                                 let (drive, shutdown) = watch.finish(done).expect("session");
                                                 assert!(shutdown.is_none(), "{shutdown:?}");
-                                                let _requested = drive.expect("drive");
+                                                let _ = drive.expect("drive");
                                         }
                                         Kind::Conditional => {
                                             let bytes = String::from("borrowed");
@@ -525,10 +509,10 @@ fn runs_scoped_duplex() {
                                                 let listener = prepared.build(app, watcher, session.driver()).expect("listener build");
                                                 let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                                                 let root = run::Root::new(listener, &clock, date);
-                                                let done = Observed::run(session, root, |app| app.drive_until(wait));
+                                                let done = OBSERVE.run(session, root, |app| app.drive_until(wait));
                                                 let (drive, shutdown) = watch.finish(done).expect("session");
                                                 assert!(shutdown.is_none(), "{shutdown:?}");
-                                                let _requested = drive.expect("drive");
+                                                let _ = drive.expect("drive");
                                                 assert_eq!(state.source.get(), bytes.len());
                                         }
                                     }

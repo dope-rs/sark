@@ -5,12 +5,16 @@ use sark_h1::{
     wire::{output::Headers, response::Context},
 };
 use sark_http::{
-    field,
+    field::{self, storage::Lower},
     h1::head::{
         line::Version,
         response::{Date, Server},
     },
-    payload::response::{Method, headers},
+    literal,
+    payload::response::{
+        Method,
+        headers::{self, Application},
+    },
 };
 
 pub const DATE: &[u8; 29] = b"Mon, 01 Jan 2026 00:00:00 GMT";
@@ -22,28 +26,28 @@ pub const HEADERS: Headers<'static> = Headers {
 };
 pub const ENCODED_BODY: [u8; 256] = [b'x'; 256];
 
-pub const ENTRIES: [headers::Entry<'static>; 2] = [
-    headers::Entry::new(
-        field::literal!(headers::Name::try_bytes(b"x-first")),
-        field::literal!(field::Value::try_bytes(b"one")),
+pub const ENTRIES: [field::Entry<'static, Application>; 2] = [
+    field::Entry::new(
+        literal!(Lower::try_header(b"x-first")),
+        literal!(field::Value::try_bytes(b"one")),
     ),
-    headers::Entry::new(
-        field::literal!(headers::Name::try_bytes(b"x-second")),
-        field::literal!(field::Value::try_bytes(b" two")),
+    field::Entry::new(
+        literal!(Lower::try_header(b"x-second")),
+        literal!(field::Value::try_bytes(b" two")),
     ),
 ];
 
-pub const GROUP: headers::Group<'static> = field::literal!(headers::Group::try_new(
+pub const GROUP: headers::Group<'static> = literal!(headers::Group::try_new(
     &ENTRIES,
     b"x-first: one\r\nx-second:  two\r\n",
 ));
 
-pub const IDENTITY: headers::Entry<'static> = headers::Entry::new(
-    field::literal!(headers::Name::try_bytes(b"content-encoding")),
-    field::literal!(field::Value::try_bytes(b"identity")),
+pub const IDENTITY: field::Entry<'static, Application> = field::Entry::new(
+    literal!(Lower::try_header(b"content-encoding")),
+    literal!(field::Value::try_bytes(b"identity")),
 );
 
-pub const GROUP_ENCODING: headers::Group<'static> = field::literal!(headers::Group::try_new(
+pub const GROUP_ENCODING: headers::Group<'static> = literal!(headers::Group::try_new(
     &[IDENTITY],
     b"content-encoding: identity\r\n",
 ));
@@ -52,31 +56,31 @@ pub struct Counted<'a> {
     pub emissions: &'a Cell<usize>,
 }
 
-impl field::Source<headers::Application> for Counted<'_> {
-    fn emit<'field, Out: field::Sink<'field, headers::Application>>(
+impl field::Source<Application> for Counted<'_> {
+    fn emit<'field, Out: field::Sink<'field, Application>>(
         &'field self,
         sink: Out,
     ) -> Result<Out, Out::Error> {
         self.emissions.set(self.emissions.get() + 1);
-        sink.entry(headers::Entry::new(
-            field::literal!(headers::Name::try_bytes(b"x-actual")),
-            field::literal!(field::Value::try_bytes(b"present")),
+        sink.entry(field::Entry::new(
+            literal!(Lower::try_header(b"x-actual")),
+            literal!(field::Value::try_bytes(b"present")),
         ))
     }
 }
 
 pub struct Generated<'a> {
-    pub name: headers::Name<&'a [u8]>,
+    pub name: Lower<&'a [u8], Application>,
     pub value: field::Value<&'a [u8]>,
 }
 
 pub const GENERATED_IDENTITY: Generated<'static> = Generated {
-    name: field::literal!(headers::Name::try_bytes(b"content-encoding")),
-    value: field::literal!(field::Value::try_bytes(b"identity")),
+    name: literal!(Lower::try_header(b"content-encoding")),
+    value: literal!(field::Value::try_bytes(b"identity")),
 };
 
-impl field::Source<headers::Application> for Generated<'_> {
-    fn emit<'field, Out: field::Sink<'field, headers::Application>>(
+impl field::Source<Application> for Generated<'_> {
+    fn emit<'field, Out: field::Sink<'field, Application>>(
         &'field self,
         sink: Out,
     ) -> Result<Out, Out::Error> {

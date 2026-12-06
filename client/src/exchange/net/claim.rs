@@ -1,6 +1,6 @@
 use std::{convert::Infallible, mem};
 
-use crate::{Error, capacity, conn};
+use crate::{Error, conn, exchange::capacity};
 use dope::{
     core::{
         driver,

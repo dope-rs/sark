@@ -94,13 +94,6 @@ pub enum Error {
     ValueLengthMismatch { expected: usize, actual: usize },
 }
 
-fn packed_len(len: usize) -> Result<u32, usize> {
-    if len > u32::MAX as usize {
-        return Err(len);
-    }
-    Ok(len as u32)
-}
-
 impl From<usize> for Error {
     fn from(len: usize) -> Self {
         Self::ComponentTooLarge { len }
@@ -111,7 +104,7 @@ impl metadata::Metadata for Fields {
     type Iter<'a> = packed::raw::Iter<'a>;
 
     fn fields(&self) -> Self::Iter<'_> {
-        self.iter()
+        packed::raw::Iter::from(self)
     }
 }
 
@@ -142,8 +135,8 @@ impl Fields {
         vlen: usize,
         indexing: crate::field::Indexing,
     ) -> Result<ValueWriter<'_>, Error> {
-        let nwire = packed_len(name.len())?;
-        let vwire = packed_len(vlen)?;
+        let nwire = Prefix::component(name.len())?;
+        let vwire = Prefix::component(vlen)?;
         let added = Prefix::LEN
             .checked_add(name.len())
             .and_then(|added| added.checked_add(vlen))
@@ -151,7 +144,7 @@ impl Fields {
         let mut stage = write::Staged::<_, usize>::try_reserve(&mut self.bytes, added)
             .map_err(Error::Reserve)?;
         stage
-            .write_slices([&Prefix::new(nwire, vwire, indexing).to_bytes(), name])
+            .write_slices([&Prefix::new(nwire, vwire, indexing).into_bytes(), name])
             .map_err(Error::Write)?;
         Ok(ValueWriter {
             stage,
@@ -160,13 +153,11 @@ impl Fields {
     }
 
     pub fn iter(&self) -> packed::raw::Iter<'_> {
-        packed::raw::Iter::new(self)
+        packed::raw::Iter::from(self)
     }
 
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
-        self.iter()
-            .find(|field| field.name == name)
-            .map(|field| field.value)
+        self.iter().value(name)
     }
 
     pub fn as_bytes(&self) -> &[u8] {

@@ -1,5 +1,6 @@
 pub mod common;
 use common::response::{Counted, Fields, SliceSink, StaticReply, View};
+use o3::buffer::write::raw::Slice;
 use sark::http::{
     field::Value,
     payload,
@@ -8,6 +9,7 @@ use sark::http::{
         response::{dispatch::Emit, status::Code},
     },
 };
+use sark_json::writing;
 
 #[test]
 fn fixed_shape_stays_exact() {
@@ -34,10 +36,10 @@ fn view_shape_is_static() {
         payload::Kind::Static
     ));
     let value = *b"v";
-    let expected = b"x-value: v\r\n";
-    let mut wire = Vec::with_capacity(expected.len());
+    const EXPECTED: &[u8] = b"x-value: v\r\n";
+    let mut wire = [0; EXPECTED.len()];
     let mut fields = Fields {
-        out: o3::buffer::write::Staged::try_new(&mut wire, expected.len()).expect("fields"),
+        out: Slice::new(&mut wire),
     };
     let mut bytes = [0; 2];
     let (status, len) = <_ as Emit<'_, '_, ()>>::consume(
@@ -50,8 +52,7 @@ fn view_shape_is_static() {
     )
     .expect("view reply");
     assert_eq!((status, &bytes[..len]), (Code::OK, b"ok".as_slice()));
-    fields.out.try_complete().expect("exact fields").commit();
-    assert_eq!(wire, expected);
+    assert_eq!(fields.out.as_ref(), EXPECTED);
 }
 
 #[test]
@@ -60,7 +61,7 @@ fn bounded_skips_exact_size() {
         bytes: b"true",
         ..Counted::default()
     };
-    let response = sark_json::writing::Body::new(&counts)
+    let response = writing::Body::new(&counts)
         .try_response()
         .map_err(|rejected| rejected.discard())
         .expect("upper bound");

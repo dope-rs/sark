@@ -6,7 +6,7 @@ use dope::{core::Errno, manifold::client::deadline};
 use dope_test::alloc::Tracker;
 use o3::{
     depot::{
-        arena::pool::{self, shared},
+        arena::pool::{recycle::Store, shared::Resident},
         capacity::Count,
     },
     mem::rc,
@@ -20,9 +20,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn retains_detail() {
     let drops = Cell::new(0);
     let message = String::from("peer sent a fatal alert");
-    let store = (pool::recycle::Store::<shared::Resident<_>>::try_new(Count::new(1)))
-        .expect("cause store allocation");
-    let vacancy = (store.vacancy()).expect("reserved connection report");
+    let store = Store::<Resident<_>>::try_new(Count::new(1)).expect("cause store allocation");
+    let vacancy = store.vacancy().expect("reserved connection report");
     let slot = vacancy.reserve();
 
     let (owners, cost) = Tracker::usage(|| -> Result<_, rc::Error> {

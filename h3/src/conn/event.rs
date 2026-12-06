@@ -1,39 +1,27 @@
 use core::{hash, mem};
-use o3::buffer::segments;
+use o3::{buffer::segments, depot::queue::ring};
 use std::convert::Infallible;
 use std::num;
 
 use dope_quic::{errors, wire, wire::stream::Id};
 use sark_core::manifold::stream::Boundary;
-use sark_http::{
-    self,
-    field::metadata::{
-        block, packed,
-        section::{
-            self, rules,
-            state::{RetainedHead, Selected},
-        },
-    },
+use sark_http::field::metadata::{
+    block,
+    section::{self, rules, state::decode::Head},
 };
 
 use crate::frame;
 
-pub enum Event<
-    'd,
-    S = Selected<rules::RetainRaw>,
-    B = packed::Decoded,
-    I: Identity = Id,
-    Q = Id,
-    C = block::Response,
-> {
+pub enum Event<'d, I: Identity = Token, P: section::Policy = rules::RetainRaw, C = block::Response>
+{
     Settings(frame::Settings),
     Headers {
         message: Message<I>,
-        head: RetainedHead<B, S, C>,
+        head: Head<P, C>,
     },
     Trailers {
         message: Message<I>,
-        head: RetainedHead<B, S, ()>,
+        head: Head<P, ()>,
     },
     Data {
         message: Message<I>,
@@ -42,7 +30,7 @@ pub enum Event<
     PushPromise {
         message: Message<I>,
         push_id: u64,
-        head: RetainedHead<B, S, ()>,
+        head: Head<P, ()>,
     },
     CancelPush {
         push_id: u64,
@@ -70,17 +58,17 @@ pub enum Event<
     /// Decoder feedback naming an abandoned field-section carrier. Resolve its
     /// application lifetime before further output; this is a wire identity.
     QpackCancelled {
-        stream_id: Q,
+        stream_id: I::Cancellation,
     },
     PushHeaders {
         message: Message<I>,
         push_id: u64,
-        head: RetainedHead<B, S, block::Response>,
+        head: Head<P, block::Response>,
     },
     PushTrailers {
         message: Message<I>,
         push_id: u64,
-        head: RetainedHead<B, S, ()>,
+        head: Head<P, ()>,
     },
     PushData {
         message: Message<I>,
@@ -92,9 +80,6 @@ pub enum Event<
     },
 }
 
-pub(crate) type Queued<'d, P, H> =
-    Event<'d, Selected<P>, <P as section::Policy>::Block, Token, Id, H>;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
     Malformed { kind: super::Kind },
@@ -103,10 +88,16 @@ pub enum Rejection {
 
 impl Rejection {
     pub fn into_error(self, stream: Id) -> super::Error {
-        let stream_id = stream.get();
+        let id = stream.get();
         match self {
-            Self::Malformed { kind } => super::Error::Malformed { stream_id, kind },
-            Self::Content(error) => super::Error::Content { stream_id, error },
+            Self::Malformed { kind } => super::Error::Malformed {
+                stream_id: id,
+                kind,
+            },
+            Self::Content(error) => super::Error::Content {
+                stream_id: id,
+                error,
+            },
         }
     }
 }
@@ -126,7 +117,67 @@ pub enum Completion<I = Id> {
     Stopped { stream: I, code: errors::Code },
 }
 
-impl<S, B, I: Identity, Q, C> Event<'_, S, B, I, Q, C> {
+impl<P: section::Policy, H> Event<'_, Token, P, H> {
+    /// Returns discarded DATA bytes and parser-consumed receive credit, respectively.
+    pub fn try_discard(
+        events: &mut ring::Fifo<Self>,
+        token: Token,
+    ) -> Result<(usize, usize), super::Error> {
+        Self::select::<false>(events, token, Origin::Transport)
+    }
+
+    pub(super) fn select<const INPUT: bool>(
+        events: &mut ring::Fifo<Self>,
+        token: Token,
+        origin: Origin,
+    ) -> Result<(usize, usize), super::Error> {
+        let mut held = Ok((0usize, 0usize));
+        for _ in 0..events.len() {
+            let Some(mut front) = events.front_entry() else {
+                break;
+            };
+            let event = front.get_mut();
+            let keep = event.stream_id() != Some(token)
+                || INPUT
+                    && match event {
+                        Self::Stopped { .. } => true,
+                        Self::Reset { origin: stored, .. } => *stored != origin,
+                        _ if origin == Origin::Wire => true,
+                        Self::PushPromise { message, .. } => {
+                            *message = Message::new(token, Boundary::More);
+                            true
+                        }
+                        _ => false,
+                    };
+            if keep {
+                let (event, vacancy) = front.take();
+                vacancy.push_back(event);
+            } else {
+                held = match (held, event) {
+                    (
+                        Ok((queued, released)),
+                        Self::Data { data, .. } | Self::PushData { data, .. },
+                    ) => super::try_add_credit(
+                        queued,
+                        data.as_ref().map_or(0, |data| data.len().get()),
+                    )
+                    .map(|queued| (queued, released)),
+                    (
+                        Ok((queued, released)),
+                        Self::Reset {
+                            released: bytes, ..
+                        },
+                    ) => super::try_add_credit(released, *bytes).map(|released| (queued, released)),
+                    (result, _) => result,
+                };
+                front.discard();
+            }
+        }
+        held
+    }
+}
+
+impl<I: Identity, P: section::Policy, C> Event<'_, I, P, C> {
     pub fn completion(&self) -> Completion<I> {
         match self {
             Self::Headers { message, .. }
@@ -192,20 +243,16 @@ impl<S, B, I: Identity, Q, C> Event<'_, S, B, I, Q, C> {
     }
 }
 
-impl<'d, S, B, I: Identity, Q, C> From<(Message<I>, RetainedHead<B, S, C>)>
-    for Event<'d, S, B, I, Q, C>
-{
-    fn from((message, head): (Message<I>, RetainedHead<B, S, C>)) -> Self {
+impl<I: Identity, P: section::Policy, C> From<(Message<I>, Head<P, C>)> for Event<'_, I, P, C> {
+    fn from((message, head): (Message<I>, Head<P, C>)) -> Self {
         Self::Headers { message, head }
     }
 }
 
-impl<'d, S, B, I: Identity, Q, C> From<((Message<I>, u64), RetainedHead<B, S, block::Response>)>
-    for Event<'d, S, B, I, Q, C>
+impl<I: Identity, P: section::Policy, C> From<((Message<I>, u64), Head<P, block::Response>)>
+    for Event<'_, I, P, C>
 {
-    fn from(
-        ((message, push_id), head): ((Message<I>, u64), RetainedHead<B, S, block::Response>),
-    ) -> Self {
+    fn from(((message, push_id), head): ((Message<I>, u64), Head<P, block::Response>)) -> Self {
         Self::PushHeaders {
             message,
             push_id,
@@ -214,18 +261,16 @@ impl<'d, S, B, I: Identity, Q, C> From<((Message<I>, u64), RetainedHead<B, S, bl
     }
 }
 
-impl<'d, S, B, I: Identity, Q, C> From<(RetainedHead<B, S, ()>, Message<I>)>
-    for Event<'d, S, B, I, Q, C>
-{
-    fn from((head, message): (RetainedHead<B, S, ()>, Message<I>)) -> Self {
+impl<I: Identity, P: section::Policy, C> From<(Head<P, ()>, Message<I>)> for Event<'_, I, P, C> {
+    fn from((head, message): (Head<P, ()>, Message<I>)) -> Self {
         Self::Trailers { message, head }
     }
 }
 
-impl<'d, S, B, I: Identity, Q, C> From<(RetainedHead<B, S, ()>, (Message<I>, u64))>
-    for Event<'d, S, B, I, Q, C>
+impl<I: Identity, P: section::Policy, C> From<(Head<P, ()>, (Message<I>, u64))>
+    for Event<'_, I, P, C>
 {
-    fn from((head, (message, push_id)): (RetainedHead<B, S, ()>, (Message<I>, u64))) -> Self {
+    fn from((head, (message, push_id)): (Head<P, ()>, (Message<I>, u64))) -> Self {
         Self::PushTrailers {
             message,
             push_id,
@@ -268,6 +313,7 @@ impl From<Id> for Token {
 /// Compact identity contract used by the packed semantic event boundary.
 pub trait Identity: Copy {
     type Packed: Copy + Eq + hash::Hash;
+    type Cancellation;
 
     fn pack(self, boundary: Boundary) -> Self::Packed;
     fn unpack(packed: Self::Packed) -> (Self, Boundary);
@@ -275,6 +321,7 @@ pub trait Identity: Copy {
 
 impl Identity for Id {
     type Packed = wire::Packed;
+    type Cancellation = Infallible;
 
     fn pack(self, boundary: Boundary) -> wire::Packed {
         let mark = match boundary {
@@ -295,6 +342,7 @@ impl Identity for Id {
 
 impl Identity for Token {
     type Packed = u64;
+    type Cancellation = Id;
 
     fn pack(self, boundary: Boundary) -> u64 {
         let marker = match boundary {
@@ -341,6 +389,16 @@ impl<I: Identity> Message<I> {
 pub enum Role {
     Client,
     Server,
+}
+
+impl Role {
+    pub(in crate::conn) const fn for_head<H: block::Initial>() -> Self {
+        if H::REQUEST {
+            Self::Server
+        } else {
+            Self::Client
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]

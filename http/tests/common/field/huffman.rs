@@ -1,5 +1,5 @@
 use o3::buffer::write::Sink;
-use sark_http::field::metadata::huffman::{CODES, decoder::Error};
+use sark_http::field::metadata::hpack::huffman::{CODES, decoder::Error};
 
 #[derive(Debug)]
 pub struct Reject;

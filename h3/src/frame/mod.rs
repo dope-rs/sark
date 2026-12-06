@@ -289,50 +289,10 @@ impl<'a, I: sources::Chunks<'a>> Decoded<'a, I> {
     }
 }
 
-fn decode_varint_cursor<'a, I: sources::Chunks<'a>>(
-    input: &mut sources::Cursor<'a, I>,
-) -> Result<varint::VarInt, ParseError> {
-    let first = input.peek().ok_or(varint::Error::Underflow {
-        actual: 0,
-        required: 1,
-    })?;
-    let width = 1usize << usize::from(first >> 6);
-    if input.remaining() < width {
-        return Err(varint::Error::Underflow {
-            actual: input.remaining(),
-            required: width,
-        }
-        .into());
-    }
-    let mut bytes = [0u8; 8];
-    let encoded = bytes.get_mut(..width).ok_or(ParseError::BadVarInt)?;
-    let copied = input.copy_into(encoded);
-    if copied != width {
-        return Err(varint::Error::Underflow {
-            actual: copied,
-            required: width,
-        }
-        .into());
-    }
-    let (value, _) = varint::VarInt::decode(encoded)?;
-    Ok(value)
-}
-
-impl ParseError {
-    /// The complete frame payload is already bounded; more stream bytes cannot
-    /// complete an integer that crosses that boundary.
-    fn payload(self) -> Self {
-        match self {
-            Self::VarInt(error) => Self::PayloadInteger(error),
-            error => error,
-        }
-    }
-}
-
 fn decode_payload_varint<'a, I: sources::Chunks<'a>>(
     input: &mut sources::Cursor<'a, I>,
 ) -> Result<varint::VarInt, ParseError> {
-    decode_varint_cursor(input).map_err(ParseError::payload)
+    input.varint().map_err(ParseError::PayloadInteger)
 }
 
 fn check_kind(kind: varint::VarInt) -> Result<(), ParseError> {
@@ -347,7 +307,7 @@ pub(crate) fn decode_varint_source<S: crate::Source + ?Sized>(
 ) -> Result<(varint::VarInt, usize), ParseError> {
     let mut cursor = crate::Source::cursor(input);
     let total = cursor.remaining();
-    let value = decode_varint_cursor(&mut cursor)?;
+    let value = cursor.varint()?;
     Ok((value, total - cursor.remaining()))
 }
 

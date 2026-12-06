@@ -1,10 +1,7 @@
 use core::{iter, ops::ControlFlow, task::Poll};
 
 use crate::block::{Initial, Response};
-use o3::{
-    buffer::{self, hold, resident, storage},
-    mem::slot,
-};
+use o3::buffer::{hold, resident, segments, storage};
 use sark_core::{life::session, manifold::stream::Boundary};
 use sark_http::field::metadata::section::rules;
 
@@ -18,20 +15,6 @@ use crate::{
     },
     frame::{self, layout, numbers},
 };
-
-pub(super) fn retain<'a, 'd, S: hold::raw::Retain<'d>>(
-    view: buffer::View<'_, S>,
-    budget: &resident::Budget<'d>,
-    mut place: slot::raw::Vacant<'a, storage::Shared<resident::State<'d>>>,
-) -> Result<slot::Occupied<'a, storage::Shared<resident::State<'d>>>, hold::Error> {
-    if crate::INGRESS_RETENTION.can_share(view.len(), &view) {
-        S::try_retain(view, budget, place.get_mut())?;
-    } else {
-        S::try_copy(view, budget, place.get_mut())?;
-    }
-    // SAFETY: each successful initializer wrote this exact exclusive slot.
-    Ok(unsafe { place.assume_init() })
-}
 
 #[repr(transparent)]
 pub struct Ingress<
@@ -60,13 +43,10 @@ where
     A: rules::Push,
     E: event::Evidence,
 {
-    pub fn hold<'a, S: hold::raw::Retain<'d>>(
+    pub(crate) fn root(
         &self,
-        view: buffer::View<'_, S>,
-        budget: &resident::Budget<'d>,
-        place: slot::raw::Vacant<'a, storage::Shared<resident::State<'d>>>,
-    ) -> Result<slot::Occupied<'a, storage::Shared<resident::State<'d>>>, hold::Error> {
-        retain(view, budget, place)
+    ) -> &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
+        self.conn.ingress.input.root()
     }
 
     pub fn try_bind(&mut self, budget: resident::Budget<'d>) -> Result<(), conn::Error> {
@@ -90,8 +70,7 @@ where
         *consumed = 0;
         let machine::Connection {
             ingress,
-            state,
-            egress,
+            protocol: machine::Protocol { state, egress },
             ..
         } = &mut *self.conn;
         let ingress::Ingress {
@@ -128,8 +107,7 @@ where
     pub fn borrow(&mut self, bytes: &mut &[u8]) -> Result<Poll<()>, conn::Error> {
         let machine::Connection {
             ingress,
-            state,
-            egress,
+            protocol: machine::Protocol { state, egress },
             ..
         } = &mut *self.conn;
         let ingress::Ingress {
@@ -187,96 +165,45 @@ where
         }
     }
 
-    pub fn ingest(&mut self, bytes: &[u8]) -> Result<Poll<()>, conn::Error> {
-        let bytes = if !self.conn.has_event()
-            && self.conn.ingress.headers.pending().is_some()
-            && self.conn.ingress.input.bytes.is_empty()
-        {
-            if let Err(error) = prepare(
-                &mut self.conn.state,
-                &mut self.conn.egress,
-                &mut self.conn.ingress.decoder_blocked,
-            ) {
-                return match self.conn.ingress.input.append(bytes) {
-                    Ok(()) => Err(error),
-                    Err(input::Append::Full(full)) => Err(full.reject()),
-                    Err(input::Append::Copy(error)) => Err(error.into()),
-                };
+    pub fn ingest<const OWNED: bool, T: admit::Source<C, OWNED>>(
+        &mut self,
+        source: T,
+    ) -> Result<Poll<()>, conn::Error> {
+        let bytes = source.into_data();
+        let ingress = &mut self.conn.ingress;
+        let machine::Protocol { state, egress } = &mut self.conn.protocol;
+        let input = &mut ingress.input;
+        'direct: {
+            if ingress.event.get().is_some() {
+                break 'direct;
             }
-            let max = self.conn.state.local.max_frame_size;
-            let result = chain::try_feed::<R, F, C, A, _>(
-                &self.conn.ingress.input,
-                &mut self.conn.ingress.headers,
-                max,
-                bytes,
-            );
-            match result {
-                Ok(chain::Feed::Consumed) => {
-                    self.conn.ingress.decoder_blocked = false;
-                    return Ok(Poll::Ready(()));
-                }
-                Err(error) => {
-                    return finish(
-                        &mut self.conn.egress,
-                        &mut self.conn.ingress.decoder_blocked,
-                        Err(error),
-                    );
-                }
-                Ok(chain::Feed::Pending(bytes)) => bytes,
+            let Some(head) = ingress.headers.pending() else {
+                break 'direct;
+            };
+            if !input.bytes.is_empty() {
+                break 'direct;
             }
-        } else {
-            bytes
-        };
-        match self.conn.ingress.input.append(bytes) {
-            Ok(()) => {}
-            Err(input::Append::Full(full)) => self.flush_with(full)?,
-            Err(input::Append::Copy(error)) => {
-                return Err(error.into());
+            if let Err(error) = prepare(state, egress, &mut ingress.decoder_blocked) {
+                let bytes = T::try_own(bytes, &input.retention)?;
+                input.push(bytes).map_err(input::Full::reject)?;
+                return Err(error);
             }
+            let fed =
+                ingress
+                    .headers
+                    .feed_direct::<A>(head, state.local.max_frame_size, bytes.as_ref());
+            if matches!(fed, Ok(false)) {
+                break 'direct;
+            }
+            drop(bytes);
+            if let Err(error) = fed {
+                return finish(egress, &mut ingress.decoder_blocked, Err(error));
+            }
+            ingress.decoder_blocked = false;
+            return Ok(Poll::Ready(()));
         }
-        self.resume()
-    }
-
-    pub fn ingest_owned(&mut self, bytes: C) -> Result<Poll<()>, conn::Error> {
-        let bytes = if !self.conn.has_event()
-            && self.conn.ingress.headers.pending().is_some()
-            && self.conn.ingress.input.bytes.is_empty()
-        {
-            if let Err(error) = prepare(
-                &mut self.conn.state,
-                &mut self.conn.egress,
-                &mut self.conn.ingress.decoder_blocked,
-            ) {
-                return match self.conn.ingress.input.push(bytes) {
-                    Ok(()) => Err(error),
-                    Err(full) => Err(full.reject()),
-                };
-            }
-            let max = self.conn.state.local.max_frame_size;
-            let result = chain::try_feed::<R, F, C, A, _>(
-                &self.conn.ingress.input,
-                &mut self.conn.ingress.headers,
-                max,
-                bytes,
-            );
-            match result {
-                Ok(chain::Feed::Consumed) => {
-                    self.conn.ingress.decoder_blocked = false;
-                    return Ok(Poll::Ready(()));
-                }
-                Err(error) => {
-                    return finish(
-                        &mut self.conn.egress,
-                        &mut self.conn.ingress.decoder_blocked,
-                        Err(error),
-                    );
-                }
-                Ok(chain::Feed::Pending(bytes)) => bytes,
-            }
-        } else {
-            bytes
-        };
-        if let Err(full) = self.conn.ingress.input.push(bytes) {
+        let bytes = T::try_own(bytes, &input.retention)?;
+        if let Err(full) = input.push(bytes) {
             self.flush_with(full)?;
         }
         self.resume()
@@ -288,8 +215,7 @@ where
     ) -> Result<Poll<()>, conn::Error> {
         let machine::Connection {
             ingress,
-            state,
-            egress,
+            protocol: machine::Protocol { state, egress },
             ..
         } = &mut *self.conn;
         let ingress::Ingress {
@@ -339,8 +265,7 @@ where
         }
         let machine::Connection {
             ingress,
-            state,
-            egress,
+            protocol: machine::Protocol { state, egress },
             ..
         } = &mut *self.conn;
         let result = control::progress(
@@ -357,8 +282,7 @@ where
         let (bytes, error) = full.into_parts();
         let machine::Connection {
             ingress,
-            state,
-            egress,
+            protocol: machine::Protocol { state, egress },
             ..
         } = &mut *self.conn;
         let ingress::Ingress {

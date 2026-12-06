@@ -1,7 +1,7 @@
 use lanes::entry;
 use o3::{
     alloc,
-    depot::{capacity, queue::indexed::lanes},
+    depot::{array::Index, capacity, queue::indexed::lanes},
 };
 
 use crate::manifold::{
@@ -42,22 +42,12 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
         self.slots.get(stream).is_some()
     }
 
-    pub fn key_at(&self, index: usize) -> Option<K> {
-        self.slots.key_at(index)
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.slots.values()
     }
 
     pub fn has_work(&self) -> bool {
-        [
-            o3::depot::array::Index::<N>::at::<0>(),
-            o3::depot::array::Index::<N>::at::<1>(),
-            o3::depot::array::Index::<N>::at::<2>(),
-            o3::depot::array::Index::<N>::at::<3>(),
-            o3::depot::array::Index::<N>::at::<4>(),
-            o3::depot::array::Index::<N>::at::<5>(),
-            o3::depot::array::Index::<N>::at::<6>(),
-        ]
-        .iter()
-        .any(|&queue| !self.slots.is_vacant(queue))
+        Index::<LANES>::iter().any(|lane| !self.slots.is_vacant(lane.widen()))
     }
 
     pub fn try_vacant<I>(
@@ -82,11 +72,11 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
         Ok((vacant, value))
     }
 
-    pub fn front(&mut self, lane: o3::depot::array::Index<N>) -> Option<super::Entry<'_, K, T, N>> {
+    pub fn front(&mut self, lane: Index<N>) -> Option<entry::raw::Slot<'_, K, T, N, true>> {
         self.slots.front(lane)
     }
 
-    pub fn is_vacant(&self, lane: o3::depot::array::Index<N>) -> bool {
+    pub fn is_vacant(&self, lane: Index<N>) -> bool {
         self.slots.is_vacant(lane)
     }
 

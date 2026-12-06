@@ -8,7 +8,7 @@ use common::session::Connect;
 use dope::core::driver::route::{FrameworkTag, Tag, kind};
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, session::Observed};
+use dope::core::executor::{Build as _, session::OBSERVE};
 use dope::core::topology::lending;
 use dope::manifold;
 use dope::manifold::{
@@ -98,7 +98,7 @@ fn yields_and_retains_owner() {
                             .build(app, &watch, session.driver())
                             .map_err(manifold::BuildError::Create)
                             .map_err(lending::Error::Build)?;
-                        Observed::run(session, native, |app| {
+                        OBSERVE.run(session, native, |app| {
                             app.run(Duration::from_secs(3)).inspect(|_| {
                                 let at = trace.seen.get().expect("probe dispatched");
                                 assert!(at < BURST,

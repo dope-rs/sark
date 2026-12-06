@@ -1,16 +1,12 @@
 use dope::core::dope_sys::io::reactor::event;
 use dope_tls::rustls;
-use std::{cell::Cell, net::SocketAddr, rc::Rc, time};
+use std::{cell::Cell, convert::Infallible, net::SocketAddr, rc::Rc, time};
 
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{KeyTag, table};
-use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::storage;
 use dope::core::executor;
-use dope::core::executor::{
-    Build as _,
-    session::{self, Observed},
-};
+use dope::core::executor::session::{self, OBSERVE};
 use dope::core::{client::provider, driver};
 
 use dope::core::topology::lending;
@@ -29,22 +25,24 @@ use dope_test::{
     harness::{GUARD, observe::VecCellExt as _},
 };
 use dope_tls::{tls, tls::endpoint};
-use sark_client::{Ready, channel, config, config::report, request, session::Connector};
+use sark_client::{Ready, channel, config, config::report, session::Connector};
 
-use crate::common::client::runtime::{Failure, WaitError};
+use crate::common::client::runtime::{Failure, Handle, MAX_CONNECTIONS, WaitError};
+use crate::common::server;
 
 type Network = env::Bundle<tcp::Tcp, tls::Tls<rustls::ClientConnection>, timing::Balanced>;
+type Provider<'s, 'w, 'd> = Connector<
+    's,
+    KeyTag<0>,
+    channel::Port<'w, 'd, KeyTag<0>, tls::Tls<rustls::ClientConnection>, report::Retain>,
+    OpenFailures,
+>;
 
 type Owner<'s, 'w, 'd> = Machine<
     'w,
     'd,
     KeyTag<0>,
-    Connector<
-        's,
-        KeyTag<0>,
-        channel::Port<'w, 'd, KeyTag<0>, tls::Tls<rustls::ClientConnection>, report::Retain>,
-        OpenFailures,
-    >,
+    Provider<'s, 'w, 'd>,
     service::Pool<
         'd,
         KeyTag<0>,
@@ -56,23 +54,6 @@ type Owner<'s, 'w, 'd> = Machine<
     >,
     Network,
 >;
-
-type Handle<'app, 's, 'w, 'd> = request::Handle<
-    'app,
-    'w,
-    'd,
-    Connector<
-        's,
-        KeyTag<0>,
-        channel::Port<'w, 'd, KeyTag<0>, tls::Tls<rustls::ClientConnection>, report::Retain>,
-        OpenFailures,
-    >,
-    KeyTag<0>,
-    tls::Tls<rustls::ClientConnection>,
-    report::Retain,
->;
-
-const MAX_CONNECTIONS: usize = u32::MAX as usize;
 
 const BACKOFF: (time::Duration, time::Duration) = (
     time::Duration::from_millis(1),
@@ -131,6 +112,8 @@ pub enum Build {
 
 #[derive(Debug)]
 pub enum Error<R> {
+    Config(config::Error),
+    Execution(String),
     Open {
         value: R,
         errors: Vec<dope_tls::Error>,
@@ -185,17 +168,12 @@ impl Plan {
             address,
             endpoint,
         } = self;
-        let plan = http.plan(BACKOFF.0, BACKOFF.1).expect("client plan");
-        let layout = Needs::from_tree(&(&http, &plan))
-            .and_then(|needs| needs.resolve::<timing::Balanced>())
-            .expect("client resources");
+        let (plan, layout) = super::topology(&http, BACKOFF).map_err(Error::Config)?;
         let failures = OpenFailures::new();
         let consumer = failures.clone();
         let mut place = Default::default();
-        let exec = ()
-            .try_build(layout, &mut place)
-            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
-        let value = exec.observe(
+        let native = super::executor((), layout, &mut place).map_err(Error::Execution)?;
+        let value = native.observe(
             storage::Value::new(tls),
             (http, address, endpoint, plan, consumer, run),
             |(http, address, endpoint, plan, consumer, run), storage, core| {
@@ -222,16 +200,17 @@ impl Plan {
                         core.driver(),
                     )
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
-                Observed::run_for(core, pool, GUARD, |app| {
-                    let handle = app.root_client();
-                    Ok::<R, std::convert::Infallible>(run(Scope { app, handle }))
-                })
-                .map_err(lending::Error::Run)
+                OBSERVE
+                    .run_for(core, pool, GUARD, |app| {
+                        let handle = app.root_client();
+                        Ok::<R, Infallible>(run(Scope { app, handle }))
+                    })
+                    .map_err(lending::Error::Run)
             },
             report,
-            |report, outcome| provider::finish(report, outcome, crate::common::expect),
+            |report, result| provider::Diagnostic::finish(report, result, server::Plan::finish),
         );
-        failures.finish(value)
+        failures.finish(value.map_err(Error::Execution)?)
     }
 }
 
@@ -246,18 +225,11 @@ pub struct Scope<
     Report: event::Report<Event = crate::common::Reported>,
 > {
     pub app: &'borrow mut session::App<'app, 'env, 'd, Owner<'s, 'w, 'd>, Report>,
-    pub handle: Handle<'app, 's, 'w, 'd>,
+    pub handle: Handle<'app, 'd, Provider<'s, 'w, 'd>>,
 }
 
-impl<
-    'borrow,
-    'app: 'borrow,
-    'env: 'd,
-    's,
-    'w,
-    'd: 'app + 'w,
-    Report: event::Report<Event = crate::common::Reported>,
-> Scope<'borrow, 'app, 'env, 's, 'w, 'd, Report>
+impl<'s, 'w, 'd, Report: event::Report<Event = crate::common::Reported>>
+    Scope<'_, '_, '_, 's, 'w, 'd, Report>
 where
     Owner<'s, 'w, 'd>: executor::raw::App<'d>,
 {

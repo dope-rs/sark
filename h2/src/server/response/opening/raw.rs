@@ -1,11 +1,12 @@
-use crate::block::Plan;
+use crate::conn::machine::streams;
+use crate::{block::Plan, conn::event::Retirement};
 use crate::{
-    conn::{Error, event, machine},
+    conn::{event, machine},
     frame::numbers,
     server::{
-        ParsedHead, RequestHead, app, payload,
+        RequestHead, app, payload,
         response::{self, Head},
-        task::{self, timers::Transitions, works::events::Opening},
+        task::{self, timers::Transitions},
     },
     stream,
 };
@@ -18,22 +19,17 @@ use sark_core::{
     deadline::timeline::Transition,
     duplex::{self, input, input::Buf},
     life::{self, exchange},
-    manifold::{
-        schedule::{ControlTurn, Insert, Runtime, Vacancy},
-        stream::Boundary,
-    },
-    request,
-    route::{self, guard},
+    manifold::{schedule::ControlTurn, stream::Boundary},
+    request, route,
 };
 use sark_http::{
     field::{
         self,
         metadata::section::{rules, storage},
     },
-    method::Method,
     payload::response::status::Code,
 };
-use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, ptr};
+use std::{convert::Infallible, mem::MaybeUninit, ptr};
 
 #[repr(C)]
 pub struct Duplex<'d, Tag, H, B> {
@@ -103,7 +99,7 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
         if let Err(code) = result {
             let mut vacant = row.into_uninit();
             unsafe { vacant.as_mut_ptr().cast::<Self>().as_ptr().drop_in_place() };
-            response::raw::retire::<_, _, _, _, true, false>(carrier, owner, key, mode, code);
+            response::raw::retire::<_, _, true, false>(carrier.egress(), owner, key, mode, code);
             call.retire(mode, life::Outcome::Rejected);
         }
     }
@@ -128,7 +124,7 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
             assert!(size_of::<I>() >= size_of::<response::raw::Status<Tag>>());
             assert!(align_of::<I>() >= align_of::<response::raw::Status<Tag>>());
         }
-        if !carrier.streams().headers().is_ready() {
+        if !carrier.protocol().is_idle() {
             return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
         }
         let product = row
@@ -141,14 +137,19 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
                 tag: I::STATUS,
                 code: status,
             });
-            response::raw::Status::<Tag>::respond::<I, _, _, _, _, _, 9, true>(
-                row, status, carrier, owner, mode, report,
+            response::raw::Status::<Tag>::respond::<I, Retirement, _, _, _, 9, true>(
+                row,
+                status,
+                carrier.egress(),
+                owner,
+                mode,
+                report,
             )
         }
     }
 
-    unsafe fn initialize<I>(
-        mut row: Vacancy<'_, stream::Key, I, 9>,
+    pub(in crate::server) unsafe fn initialize<I>(
+        mut row: entry::raw::Slot<'_, stream::Key, I, 9, false>,
         head: H,
         length: Option<usize>,
         boundary: Boundary,
@@ -240,7 +241,7 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
                 )
             };
         }
-        if !carrier.streams().headers().is_ready() {
+        if !carrier.protocol().is_idle() {
             return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
         }
         let session = {
@@ -293,7 +294,8 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
                 input: value,
             });
         }
-        if let Err(error) = carrier.streams().headers().prepare(
+        if let Err(error) = streams::prepare(
+            carrier.egress(),
             key,
             field::Response::new(Code::OK, ()),
             Boundary::More,
@@ -302,129 +304,14 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
             unsafe { target.as_ptr().drop_in_place() };
             row.into_uninit();
 
-            close::<_, _, _, _, true>(carrier, exchange::Id::new(owner, key), code, mode);
+            close::<_, _, true>(carrier.egress(), exchange::Id::new(owner, key), code, mode);
             return ControlTurn::idle();
         }
         unsafe {
-            carrier.streams().hold(key);
+            streams::raw::hold(carrier.egress(), key);
             DuplexState::<Tag, input::State<'d, D, event::raw::Buf<'d>>>::head::<I, _, _, _, _>(
                 row, duo_tag, carrier, owner, mode, report,
             )
         }
-    }
-}
-
-impl<'d, I, F, Owner: Copy, M, P> Opening<'_, '_, '_, 'd, I, F, event::Retirement, Owner, M, P, 9>
-where
-    I: task::raw::Incoming<'d>,
-    F: rules::Policy,
-    M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-    P: app::Response<exchange::Id<Owner, stream::Key>>,
-{
-    fn admit<'row>(
-        requests: &'row mut Runtime<stream::Key, I, crate::conn::DataBlock, 9>,
-        key: stream::Key,
-        boundary: Boundary,
-        turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
-    ) -> Result<Vacancy<'row, stream::Key, I, 9>, Insert<stream::Key, ()>> {
-        let selected = requests.try_vacant(key);
-        let call = exchange::Id::new(turn.owner, key);
-        turn.mode.observe(life::Event::HeadAdmitted(call));
-        if matches!(boundary, Boundary::End) {
-            turn.mode.observe(life::Event::InputFinished(call));
-        }
-        selected
-    }
-
-    /// # Safety
-    /// The selected head and tags are the two admitted Duplex layouts in I.
-    pub unsafe fn duplex<Tag: Copy, H>(
-        &mut self,
-        head: H,
-        length: Option<usize>,
-        tags: [Tag; 2],
-    ) -> Result<ControlFlow<numbers::ErrorCode>, Error> {
-        let key = self.key();
-        let boundary = self.boundary();
-        let row = Self::admit(&mut self.book.requests, key, boundary, self.turn)
-            .map_err(Error::Incoming)?;
-        let lane = if self.native.queued() >= self.turn.limits.max_outbound_bytes {
-            Index::at::<4>()
-        } else {
-            Index::at::<0>()
-        };
-        unsafe {
-            Duplex::<'d, Tag, H, event::raw::Buf<'d>>::initialize(
-                row, head, length, boundary, tags, lane,
-            )
-        };
-        if let Some(observer) = self.turn.mode.observer() {
-            Transitions::transition(observer, key, Transition::ResponseReady);
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-
-    /// # Safety
-    /// The guarded and projected tags and layouts belong to this route.
-    pub unsafe fn guarded_duplex<Q: route::Schema, G: guard::Guard<S>, S, Tag: Copy>(
-        &mut self,
-        head: ParsedHead<Q>,
-        method: &Method,
-        length: Option<usize>,
-        tags: [Tag; 2],
-        guarded: [Tag; 2],
-        app: &S,
-    ) -> Result<ControlFlow<numbers::ErrorCode>, Error>
-    where
-        Q::Head: request::Read<Q>,
-    {
-        use crate::server::task::input::guard::raw::initial;
-        let key = self.key();
-        let boundary = self.boundary();
-        let row = Self::admit(&mut self.book.requests, key, boundary, self.turn);
-        let ready = task::input::guard::writable(self.native, self.turn.limits.max_outbound_bytes);
-        if !ready {
-            let row = row.map_err(Error::Incoming)?;
-            unsafe {
-                Duplex::<'d, Tag, ParsedHead<Q>, event::raw::Buf<'d>>::initialize(
-                    row,
-                    head,
-                    length,
-                    boundary,
-                    guarded,
-                    Index::at::<8>(),
-                )
-            };
-            return Ok(ControlFlow::Continue(()));
-        }
-        let checked = self.book.body_credit.scope(|mut ledger| unsafe {
-            initial::<_, Q, G, _, _, _, _, _, _, _>(
-                row,
-                head,
-                method,
-                app,
-                &mut ledger,
-                self.native,
-                self.turn,
-            )
-        });
-        let (row, head) = match checked {
-            Ok(checked) => checked,
-            Err(control) => return Ok(control),
-        };
-        unsafe {
-            Duplex::<'d, Tag, RequestHead<Q>, event::raw::Buf<'d>>::initialize(
-                row,
-                head,
-                length,
-                boundary,
-                tags,
-                Index::at::<0>(),
-            );
-        }
-        if let Some(observer) = self.turn.mode.observer() {
-            Transitions::transition(observer, key, Transition::ResponseReady);
-        }
-        Ok(ControlFlow::Continue(()))
     }
 }

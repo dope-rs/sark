@@ -1,4 +1,4 @@
-use std::{mem, ptr};
+use std::mem;
 
 use dope::core::driver::Seed;
 use dope::core::driver::route::{Identity, KeyTag};
@@ -7,30 +7,41 @@ use dope::manifold::client::conn::open;
 use dope::manifold::client::{close, conn};
 
 use crate::client::{
-    manifold::{conn::Active, error},
+    manifold::{
+        conn::active::{Active, Admission},
+        error,
+        ops::cancels,
+        ops::cancels::sealed::discard,
+    },
+    receive::assemble::Assembler,
+    session,
     state::plan,
 };
 
-pub(in crate::client::manifold) enum Phase<'d, ID: Identity> {
-    Vacant(Option<error::Error>),
-    Active {
-        active: Active<'d, ID>,
-        terminal: Option<error::Error>,
-    },
-    Retired {
-        active: Active<'d, ID>,
-        terminal: Option<error::Error>,
-    },
+type Current<'a, 'd, ID> = (&'a conn::Id<'d, ID>, &'a mut Active<'d>);
+
+pub(in crate::client::manifold) struct Phase<'d, ID: Identity> {
+    resident: Option<(conn::Id<'d, ID>, Option<Active<'d>>)>,
+    terminal: Option<error::Error>,
+}
+
+fn take(cause: &mut Option<error::Error>) -> Option<error::Error> {
+    match cause {
+        Some(error::Error::Exhausted(cause)) => Some(error::Error::Exhausted(*cause)),
+        _ => cause.take(),
+    }
 }
 
 const _: () = {
+    type Id<'d> = conn::Id<'d, KeyTag<0>>;
+    type Session<'d> = (Id<'d>, ready::Target<'d>, session::State<'d>);
+    assert!(
+        mem::size_of::<(Id<'_>, ready::Target<'_>)>()
+            <= mem::size_of::<conn::Lifetime<'static, KeyTag<0>>>()
+    );
     assert!(
         mem::size_of::<Phase<'static, KeyTag<0>>>()
-            == mem::size_of::<(
-                Active<'static, KeyTag<0>>,
-                Option<error::Error>,
-                mem::Discriminant<Phase<'static, KeyTag<0>>>,
-            )>()
+            <= mem::size_of::<(Session<'_>, Option<error::Error>, u8)>()
     );
     assert!(
         mem::size_of::<Option<Phase<'static, KeyTag<0>>>>()
@@ -40,7 +51,10 @@ const _: () = {
 
 impl<'d, ID: Identity> Phase<'d, ID> {
     pub(super) const fn new() -> Self {
-        Self::Vacant(None)
+        Self {
+            resident: None,
+            terminal: None,
+        }
     }
 
     pub(super) fn connect(
@@ -50,80 +64,55 @@ impl<'d, ID: Identity> Phase<'d, ID> {
         protocol: plan::Plan,
         seed: &Seed,
     ) -> Result<(), close::Reason> {
-        if matches!(self, Self::Active { .. } | Self::Retired { .. }) {
+        if matches!(self.resident, Some((_, Some(_)))) {
             return Err(close::Reason::Local(close::LocalOrigin::Superseded));
         }
-        match Active::new(lifetime, ready, protocol, seed) {
+        let (_, live) = self.resident.insert((lifetime.connection(), None));
+        match Active::new(ready, protocol, seed) {
             Ok(active) => {
-                *self = Self::Active {
-                    active,
-                    terminal: None,
-                };
+                *live = Some(active);
+                self.terminal = None;
                 Ok(())
             }
             Err(error) => {
-                let reason = close::Reason::Capacity(close::Capacity::Transport);
-                *self = Self::Vacant(Some(error::Error::Create(error)));
-                Err(reason)
+                self.terminal = Some(error::Error::Create(error));
+                Err(close::Reason::Capacity(close::Capacity::Transport))
             }
         }
     }
 
-    pub(in crate::client::manifold) fn open(&mut self) -> Option<&mut Active<'d, ID>> {
-        match self {
-            Self::Active { active, .. } => Some(active),
-            Self::Vacant(_) | Self::Retired { .. } => None,
+    pub(in crate::client::manifold) fn open(&mut self) -> Option<Current<'_, 'd, ID>> {
+        match &mut self.resident {
+            Some((conn, Some(active))) if matches!(active.mode, Admission::Open) => {
+                Some((conn, active))
+            }
+            _ => None,
         }
-    }
-
-    pub(in crate::client::manifold) fn has_output(&self, conn: conn::Id<'d, ID>) -> bool {
-        if let Self::Active { active, .. } | Self::Retired { active, .. } = self
-            && active.connection() == conn
-        {
-            return active.has_output();
-        }
-        false
     }
 
     pub(in crate::client::manifold) fn owner_cap(&self) -> usize {
-        if let Self::Active { active, .. } = self {
-            return active.owner_cap();
+        match &self.resident {
+            Some((_, Some(active))) if matches!(active.mode, Admission::Open) => active.owner_cap(),
+            _ => 0,
         }
-        0
     }
 
     pub(in crate::client::manifold) fn unavailable(&mut self) -> error::Error {
-        match self.terminal() {
-            Some(error) => error,
-            None => error::Error::NotConnected,
+        if matches!(&self.resident, Some((_, Some(active))) if matches!(active.mode, Admission::ReadingEof))
+        {
+            error::Error::Disconnected(close::Reason::Remote)
+        } else {
+            self.terminal().unwrap_or(error::Error::NotConnected)
         }
     }
 
     pub(in crate::client::manifold) fn terminal(&mut self) -> Option<error::Error> {
-        let cause = match self {
-            Self::Vacant(cause)
-            | Self::Active {
-                terminal: cause, ..
-            }
-            | Self::Retired {
-                terminal: cause, ..
-            } => cause,
-        };
-        Self::take(cause)
-    }
-
-    pub(in crate::client::manifold) fn take(
-        cause: &mut Option<error::Error>,
-    ) -> Option<error::Error> {
-        match cause {
-            Some(error::Error::Exhausted(cause)) => Some(error::Error::Exhausted(*cause)),
-            _ => cause.take(),
-        }
+        take(&mut self.terminal)
     }
 
     pub(in crate::client::manifold) fn exhaust(&mut self, cause: open::Exhaustion) {
-        if let Self::Vacant(terminal) = self {
-            *terminal = Some(error::Error::Exhausted(cause));
+        if !matches!(self.resident, Some((_, Some(_)))) {
+            self.terminal = Some(error::Error::Exhausted(cause));
         }
     }
 
@@ -131,22 +120,37 @@ impl<'d, ID: Identity> Phase<'d, ID> {
         &mut self,
         conn: conn::Id<'d, ID>,
         reason: close::Reason,
+        input: &mut Assembler<'d>,
+        cancels: &cancels::Queue<'d, ID>,
     ) {
-        let terminal = match self {
-            Self::Active { active, terminal } if active.connection() == conn => {
-                terminal.take().or(Some(error::Error::Disconnected(reason)))
-            }
-            Self::Retired { active, terminal } if active.connection() == conn => {
-                match terminal.take() {
-                    Some(error::Error::Disconnected(close::Reason::Remote)) => {
-                        Some(error::Error::Disconnected(reason))
-                    }
-                    cause => cause,
+        let Some((current, live)) = &mut self.resident else {
+            return;
+        };
+        if *current != conn {
+            return;
+        }
+        let Some(active) = live else { return };
+        if let Some(status) = input.disconnect(&mut active.session.calls)
+            && self.terminal.is_none()
+        {
+            self.terminal = Some(error::Error::Protocol(status));
+        }
+        if !matches!(
+            (&active.mode, reason, &self.terminal),
+            (Admission::ReadingEof, close::Reason::Remote, None)
+        ) {
+            discard(cancels, conn, input);
+            if let Some(error) = input.fault.take() {
+                let fault = error.take().0;
+                if self.terminal.is_none() {
+                    self.terminal = Some(error::Error::Protocol(fault));
                 }
             }
-            Self::Vacant(_) | Self::Active { .. } | Self::Retired { .. } => return,
-        };
-        *self = Self::Vacant(terminal);
+        }
+        if self.terminal.is_none() {
+            self.terminal = Some(error::Error::Disconnected(reason));
+        }
+        *live = None;
     }
 
     pub(in crate::client::manifold) fn fail(
@@ -154,56 +158,80 @@ impl<'d, ID: Identity> Phase<'d, ID> {
         conn: conn::Id<'d, ID>,
         failure: error::Error,
     ) {
-        if let Self::Active { active, terminal } = self
-            && active.connection() == conn
-            && terminal.is_none()
+        if let Some((current, Some(active))) = &mut self.resident
+            && *current == conn
+            && self.terminal.is_none()
         {
-            match failure {
-                error::Error::Prepare(_) | error::Error::Payload(_) | error::Error::Reserve(_) => {
-                    *self = Self::Vacant(Some(failure));
-                }
-                failure => *terminal = Some(failure),
-            }
-        } else if let Self::Retired { active, terminal } = self
-            && active.connection() == conn
-            && matches!(
-                terminal,
-                None | Some(error::Error::Disconnected(close::Reason::Remote))
-            )
-        {
-            *terminal = Some(failure);
+            active.mode = Admission::Retired;
+            self.terminal = Some(failure);
         }
     }
 
     pub(in crate::client::manifold) fn signal(&self, conn: conn::Id<'d, ID>) {
-        if let Self::Active { active, .. } | Self::Retired { active, .. } = self
-            && active.connection() == conn
+        if let Some((current, Some(active))) = &self.resident
+            && *current == conn
         {
-            active.wake();
+            active.ready.wake();
         }
     }
 
-    pub(super) fn get_mut(&mut self, conn: conn::Id<'d, ID>) -> Option<&mut Active<'d, ID>> {
-        match self {
-            Self::Active { active, .. } | Self::Retired { active, .. }
-                if active.connection() == conn =>
-            {
-                Some(active)
-            }
-            Self::Vacant(_) | Self::Active { .. } | Self::Retired { .. } => None,
-        }
-    }
-
-    pub(in crate::client::manifold) fn active_mut(
+    pub(in crate::client::manifold) fn get_mut(
         &mut self,
         conn: conn::Id<'d, ID>,
-    ) -> Result<&mut Active<'d, ID>, error::Error> {
-        match self {
-            Self::Active { active, .. } if active.connection() == conn => Ok(active),
-            Self::Active { .. } => Err(error::Error::StaleCapability),
-            Self::Retired { terminal, .. } | Self::Vacant(terminal) => {
-                Err(Self::take(terminal).unwrap_or(error::Error::NotConnected))
+    ) -> Option<&mut Active<'d>> {
+        match &mut self.resident {
+            Some((current, live)) if *current == conn => live.as_mut(),
+            _ => None,
+        }
+    }
+
+    pub(in crate::client::manifold) fn parser(&mut self) -> Option<Current<'_, 'd, ID>> {
+        match &mut self.resident {
+            Some((conn, Some(active))) if !matches!(active.mode, Admission::Retired) => {
+                Some((conn, active))
             }
+            _ => None,
+        }
+    }
+
+    pub(in crate::client::manifold) fn receiving(
+        &mut self,
+        conn: conn::Id<'d, ID>,
+    ) -> Result<Option<Current<'_, 'd, ID>>, error::Error> {
+        match &mut self.resident {
+            Some((current, Some(active))) => match active.mode {
+                Admission::Open | Admission::ReadingEof => Ok(Some((current, active))),
+                Admission::Retired if *current == conn => {
+                    Err(take(&mut self.terminal).unwrap_or(error::Error::NotConnected))
+                }
+                Admission::Retired => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    pub(in crate::client::manifold) fn missing(&mut self, conn: conn::Id<'d, ID>) -> error::Error {
+        match self.resident {
+            Some((retired, None)) if retired == conn => self.unavailable(),
+            None => self.unavailable(),
+            _ => error::Error::StaleCapability,
+        }
+    }
+
+    pub(in crate::client::manifold) fn writing(
+        &mut self,
+        conn: conn::Id<'d, ID>,
+    ) -> Result<&mut Active<'d>, error::Error> {
+        match &mut self.resident {
+            Some((current, _)) if *current != conn => Err(error::Error::StaleCapability),
+            Some((_, Some(active))) => match active.mode {
+                Admission::Open => Ok(active),
+                Admission::ReadingEof => Err(error::Error::Disconnected(close::Reason::Remote)),
+                Admission::Retired => {
+                    Err(take(&mut self.terminal).unwrap_or(error::Error::NotConnected))
+                }
+            },
+            _ => Err(take(&mut self.terminal).unwrap_or(error::Error::NotConnected)),
         }
     }
 
@@ -212,15 +240,18 @@ impl<'d, ID: Identity> Phase<'d, ID> {
         conn: conn::Id<'d, ID>,
         reason: close::Reason,
     ) {
-        let parent = ptr::from_mut(self);
-        if let Self::Active { active, terminal } = self
-            && active.connection() == conn
+        if let Some((current, Some(active))) = &mut self.resident
+            && *current == conn
+            && matches!(active.mode, Admission::Open)
         {
-            let terminal = terminal.take().or(Some(error::Error::Disconnected(reason)));
-            // SAFETY: the same exclusive, movable Active field is transferred without
-            // a callback or fallible operation before its parent is restored.
-            let active = unsafe { ptr::read(active) };
-            unsafe { ptr::write(parent, Self::Retired { active, terminal }) };
+            if self.terminal.is_none() {
+                if matches!(reason, close::Reason::Remote) {
+                    active.mode = Admission::ReadingEof;
+                    return;
+                }
+                self.terminal = Some(error::Error::Disconnected(reason));
+            }
+            active.mode = Admission::Retired;
         }
     }
 }

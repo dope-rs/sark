@@ -1,11 +1,19 @@
 use std::num;
 
-use o3::{alloc, buffer::write::Sink as _};
+use o3::alloc;
 
 use crate::{
-    h1::chunk::{self, trailer},
-    payload::response::headers::{List, list},
+    h1::{
+        chunk::{self, trailer},
+        codec::decode::sealed,
+    },
+    payload::response::headers::list::{self, List},
 };
+
+pub(crate) struct Output<'field> {
+    pub(crate) body: Vec<u8>,
+    pub(crate) trailers: List<'field>,
+}
 
 const MAX_BODY_SIZE: usize = 100 * 1024 * 1024;
 
@@ -21,38 +29,6 @@ pub enum Error {
 pub struct Conversion {
     pub field: usize,
     pub cause: list::Error,
-}
-
-pub(crate) struct Output<'field> {
-    pub(crate) body: Vec<u8>,
-    pub(crate) trailers: List<'field>,
-}
-
-impl<'field> Output<'field> {
-    pub(crate) fn drain(buf: &[u8], max_body: usize) -> Result<Option<Self>, Error> {
-        let mut decoder = Decoder::with_limit(max_body);
-        let mut body = Vec::new();
-        let mut input = buf;
-
-        loop {
-            let plan = decoder.decode(input)?;
-            match plan.commit(&mut decoder) {
-                Event::NeedMore(_) => return Ok(None),
-                Event::Chunk {
-                    bytes, consumed, ..
-                } => {
-                    // SAFETY: decode just admitted this consumed prefix on
-                    // this unchanged input; the event retains that exact borrow.
-                    input = unsafe { input.get_unchecked(consumed.get()..) };
-                    body.write_slice(bytes).map_err(Error::Allocation)?;
-                }
-                Event::Done { fields, .. } => {
-                    let trailers = Decoder::parse(fields).map_err(Error::Field)?;
-                    return Ok(Some(Self { body, trailers }));
-                }
-            }
-        }
-    }
 }
 
 pub enum Event<'a> {
@@ -165,22 +141,8 @@ impl Decoder {
         self.decode_max(buf, usize::MAX)
     }
 
-    pub(crate) fn require<'field>(buf: &[u8], max_body: usize) -> Result<Output<'field>, Error> {
-        Output::drain(buf, max_body)?.ok_or(Error::Incomplete)
-    }
-
     pub fn body(buf: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        Ok(Output::drain(buf, MAX_BODY_SIZE)?.map(|result| result.body))
-    }
-
-    fn parse<'field>(fields: trailer::Fields<'_>) -> Result<List<'field>, Conversion> {
-        let mut trailers = List::new();
-        for (field, (name, value)) in fields.enumerate() {
-            trailers
-                .try_push(name, value)
-                .map_err(|cause| Conversion { field, cause })?;
-        }
-        Ok(trailers)
+        Ok(sealed::chunks(buf, MAX_BODY_SIZE)?.map(|result| result.body))
     }
 }
 

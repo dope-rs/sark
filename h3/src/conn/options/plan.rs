@@ -2,17 +2,25 @@
 use std::marker;
 
 use dope::core::driver::Seed;
-use dope_quic::wire::{stream::Id, varint};
+use dope_quic::wire::stream::Id;
 use o3::{
     buffer::{pool, segments},
     depot::{
-        capacity::Count,
-        map,
-        queue::{group, ring},
+        capacity, map,
+        queue::{
+            group::{
+                self,
+                capacity::{Count, Error},
+            },
+            ring,
+        },
     },
 };
 use sark_http::{
-    field::metadata::section::{rules, storage::Writer},
+    field::metadata::{
+        block,
+        section::{rules, storage::Writer},
+    },
     payload::compress::dynamic::{hash, mode, plan},
 };
 
@@ -25,7 +33,8 @@ use crate::{
             write,
             write::budget,
         },
-        options, output,
+        options::{self, Bound, Resource},
+        output,
     },
     frame,
     qpack::{decoder, decoder::state::State, encoder, ledger},
@@ -45,14 +54,14 @@ pub(super) struct Streams {
 
 #[derive(Clone)]
 pub(super) struct Ingress {
-    pub(super) event_capacity: Count,
+    pub(super) event_capacity: capacity::Count,
     pub(super) retained_bytes: usize,
     pub(super) segment_capacity: usize,
 }
 
 #[derive(Clone)]
 pub(super) struct Egress {
-    pub(super) write_capacity: group::capacity::Count<2>,
+    pub(super) write_capacity: Count<2>,
     pub(super) wire_bytes: usize,
     pub(super) resident_bytes: usize,
 }
@@ -62,7 +71,7 @@ pub(super) struct Qpack {
     pub(super) encoder_sections: ledger::Plan,
     pub(super) tables: plan::Plans,
     pub(super) blocked: blocked::Plan,
-    pub(super) receive_credit_capacity: Count,
+    pub(super) receive_credit_capacity: capacity::Count,
     pub(super) max_field_section_bytes: usize,
     pub(super) field_pool: pool::Layout,
 }
@@ -78,42 +87,6 @@ pub struct Config {
 
 impl Config {
     pub fn new(options: options::Config) -> Result<Self, options::Error> {
-        use std::alloc::Layout;
-
-        fn validate_write(value: usize) -> Result<group::capacity::Count<2>, options::Error> {
-            let count = group::capacity::Count::try_from(value).map_err(|error| {
-                options::Error::Capacity {
-                    resource: options::Resource::Write,
-                    requested: value,
-                    error: match error {
-                        group::capacity::Error::Domain(error) => options::Bound::Depot(error),
-                        error @ group::capacity::Error::Tagged { .. } => {
-                            options::Bound::Group(error)
-                        }
-                    },
-                }
-            })?;
-            Layout::array::<output::Write<'_>>(value).map_err(|error| {
-                options::Error::Capacity {
-                    resource: options::Resource::Write,
-                    requested: value,
-                    error: options::Bound::Layout(error),
-                }
-            })?;
-            Ok(count)
-        }
-
-        fn validate_event(capacity: usize) -> Result<(), options::Error> {
-            Layout::array::<event::Event<'_>>(capacity).map_err(|error| {
-                options::Error::Capacity {
-                    resource: options::Resource::Event,
-                    requested: capacity,
-                    error: options::Bound::Layout(error),
-                }
-            })?;
-            Ok(())
-        }
-
         let options::Config {
             protocol,
             streams,
@@ -122,33 +95,24 @@ impl Config {
             qpack,
         } = options;
         for (resource, capacity) in [
-            (options::Resource::Frame, protocol.max_frame_bytes),
-            (options::Resource::Stream, streams.capacity),
-            (options::Resource::Event, ingress.event_capacity),
-            (options::Resource::Write, egress.write_capacity),
-            (
-                options::Resource::QpackSection,
-                qpack.encoder.section_capacity,
-            ),
-            (options::Resource::InboundByte, ingress.retained_bytes),
-            (options::Resource::InboundSegment, ingress.retained_segments),
-            (options::Resource::OutboundByte, egress.wire_bytes),
-            (
-                options::Resource::OutboundResidentByte,
-                egress.resident_bytes,
-            ),
+            (Resource::Frame, protocol.max_frame_bytes),
+            (Resource::Stream, streams.capacity),
+            (Resource::Event, ingress.event_capacity),
+            (Resource::Write, egress.write_capacity),
+            (Resource::QpackSection, qpack.encoder.section_capacity),
+            (Resource::InboundByte, ingress.retained_bytes),
+            (Resource::InboundSegment, ingress.retained_segments),
+            (Resource::OutboundByte, egress.wire_bytes),
+            (Resource::OutboundResidentByte, egress.resident_bytes),
         ] {
             if capacity == 0 {
                 return Err(options::Error::Zero(resource));
             }
         }
         for (resource, actual) in [
-            (options::Resource::Write, egress.write_capacity),
-            (options::Resource::OutboundByte, egress.wire_bytes),
-            (
-                options::Resource::OutboundResidentByte,
-                egress.resident_bytes,
-            ),
+            (Resource::Write, egress.write_capacity),
+            (Resource::OutboundByte, egress.wire_bytes),
+            (Resource::OutboundResidentByte, egress.resident_bytes),
         ] {
             if actual < 2 {
                 return Err(options::Error::Below {
@@ -160,122 +124,66 @@ impl Config {
         }
         if qpack.decoder.blocked_streams > streams.capacity {
             return Err(options::Error::Exceeds {
-                resource: options::Resource::BlockedStream,
+                resource: Resource::BlockedStream,
                 actual: qpack.decoder.blocked_streams,
-                limit: options::Resource::Stream,
+                limit: Resource::Stream,
                 maximum: streams.capacity,
             });
         }
-        let decoder = varint::VarInt::from_usize(qpack.decoder.table_bytes).ok_or(
-            options::Error::Capacity {
-                resource: options::Resource::QpackDecoderTable,
-                requested: qpack.decoder.table_bytes,
-                error: options::Bound::Wire,
-            },
-        )?;
-        let blocked = varint::VarInt::from_usize(qpack.decoder.blocked_streams).ok_or(
-            options::Error::Capacity {
-                resource: options::Resource::BlockedStream,
-                requested: qpack.decoder.blocked_streams,
-                error: options::Bound::Wire,
-            },
-        )?;
-        let fields = varint::VarInt::from_usize(ingress.field_section_bytes).ok_or(
-            options::Error::Capacity {
-                resource: options::Resource::FieldSection,
-                requested: ingress.field_section_bytes,
-                error: options::Bound::Wire,
-            },
-        )?;
+        let encode = qpack.encoder.table_bytes;
+        let decode = qpack.decoder.table_bytes;
+        let decoder = Resource::QpackDecoderTable.wire(decode)?;
+        let blocked = Resource::BlockedStream.wire(qpack.decoder.blocked_streams)?;
+        let fields = Resource::FieldSection.wire(ingress.field_section_bytes)?;
         let settings =
             frame::Settings::new(decoder, Some(fields), blocked, protocol.extended_connect);
-        let table = map::Plan::new(streams.capacity).map_err(|error| options::Error::Capacity {
-            resource: options::Resource::Stream,
-            requested: error.requested(),
-            error: options::Bound::Depot(error),
-        })?;
+        let table = Resource::Stream.map(streams.capacity)?;
         let slots = table.capacity().get() + 3;
-        let ready = map::Plan::new(slots).map_err(|error| options::Error::Capacity {
-            resource: options::Resource::ReadyStream,
-            requested: error.requested(),
-            error: options::Bound::Depot(error),
+        let ready = Resource::ReadyStream.map(slots)?;
+        Resource::ReadyStream.layout::<Id>(slots)?;
+        let writes = Count::try_from(egress.write_capacity).map_err(|error| {
+            let bound = match error {
+                Error::Domain(inner) => Bound::Depot(inner),
+                error @ Error::Tagged { .. } => Bound::Group(error),
+            };
+            Resource::Write.capacity(egress.write_capacity, bound)
         })?;
-        Layout::array::<Id>(slots).map_err(|error| options::Error::Capacity {
-            resource: options::Resource::ReadyStream,
-            requested: slots,
-            error: options::Bound::Layout(error),
-        })?;
-        let writes = validate_write(egress.write_capacity)?;
-        let events =
-            Count::try_from(ingress.event_capacity).map_err(|error| options::Error::Capacity {
-                resource: options::Resource::Event,
-                requested: error.requested(),
-                error: options::Bound::Depot(error),
-            })?;
-        validate_event(events.get())?;
+        Resource::Write.layout::<output::Write<'_>>(egress.write_capacity)?;
+        let events = Resource::Event.count(ingress.event_capacity)?;
+        Resource::Event.layout::<event::Event<'_>>(events.get())?;
         let segments =
             ingress
                 .retained_segments
                 .checked_mul(2)
                 .ok_or(options::Error::Arithmetic {
-                    resource: options::Resource::InboundSegment,
+                    resource: Resource::InboundSegment,
                     operation: options::Arithmetic::Mul,
                     left: ingress.retained_segments,
                     right: 2,
                 })?;
-        u32::try_from(segments).map_err(|error| options::Error::Capacity {
-            resource: options::Resource::InboundSegment,
-            requested: segments,
-            error: options::Bound::Integer(error),
-        })?;
+        u32::try_from(segments)
+            .map_err(|error| Resource::InboundSegment.capacity(segments, Bound::Integer(error)))?;
         let sections = ledger::Plan::new(qpack.encoder.section_capacity)?;
         let blocked = blocked::Plan::new(qpack.decoder.blocked_streams).map_err(|error| {
-            options::Error::Capacity {
-                resource: options::Resource::BlockedStream,
-                requested: error.requested(),
-                error: options::Bound::Map(error),
-            }
+            Resource::BlockedStream.capacity(error.requested(), Bound::Map(error))
         })?;
-        let credits = blocked.capacity() + 1;
-        let credits = Count::try_from(credits).map_err(|error| options::Error::Capacity {
-            resource: options::Resource::ReceiveCredit,
-            requested: error.requested(),
-            error: options::Bound::Depot(error),
-        })?;
-        Layout::array::<(Id, usize)>(credits.get()).map_err(|error| options::Error::Capacity {
-            resource: options::Resource::ReceiveCredit,
-            requested: credits.get(),
-            error: options::Bound::Layout(error),
-        })?;
-        let encoder =
-            plan::Plan::<mode::Direct>::new(qpack.encoder.table_bytes).map_err(|error| {
-                options::Error::Table {
-                    resource: options::Resource::QpackEncoderTable,
-                    requested: qpack.encoder.table_bytes,
-                    error,
-                }
-            })?;
-        let decoder =
-            plan::Plan::<mode::Staged>::new(qpack.decoder.table_bytes).map_err(|error| {
-                options::Error::Table {
-                    resource: options::Resource::QpackDecoderTable,
-                    requested: qpack.decoder.table_bytes,
-                    error,
-                }
-            })?;
+        let credits = Resource::ReceiveCredit.count(blocked.capacity() + 1)?;
+        Resource::ReceiveCredit.layout::<(Id, usize)>(credits.get())?;
+        let encoder = plan::Plan::<mode::Direct>::new(encode)
+            .map_err(|error| options::Error::table(Resource::QpackEncoderTable, encode, error))?;
+        let decoder = plan::Plan::<mode::Staged>::new(decode)
+            .map_err(|error| options::Error::table(Resource::QpackDecoderTable, decode, error))?;
         let tables =
             plan::Plans::try_from((encoder, decoder)).map_err(|error| options::Error::Tables {
-                encoder: qpack.encoder.table_bytes,
-                decoder: qpack.decoder.table_bytes,
+                encoder: encode,
+                decoder: decode,
                 error,
             })?;
-        let fields = pool::Layout::new(
-            decoder::Decoder::DEFAULT_FIELD_BLOCKS,
-            ingress.field_section_bytes.max(1),
-        )
-        .map_err(|error| options::Error::Pool {
-            slots: decoder::Decoder::DEFAULT_FIELD_BLOCKS,
-            capacity: ingress.field_section_bytes.max(1),
+        let slots = decoder::Decoder::DEFAULT_FIELD_BLOCKS;
+        let capacity = ingress.field_section_bytes.max(1);
+        let fields = pool::Layout::new(slots, capacity).map_err(|error| options::Error::Pool {
+            slots,
+            capacity,
             error,
         })?;
         Ok(Self {
@@ -328,7 +236,7 @@ impl Config {
     where
         P: rules::Policy,
         A: rules::Push,
-        H: sark_http::field::metadata::block::Initial,
+        H: block::Initial,
     {
         let seed = Seed::acquire().map_err(options::Error::Entropy)?;
         self.build_seeded(hash::Seed::new(&seed))
@@ -342,7 +250,7 @@ impl Config {
     where
         P: rules::Policy,
         A: rules::Push,
-        H: sark_http::field::metadata::block::Initial,
+        H: block::Initial,
     {
         let Self {
             protocol,
@@ -353,14 +261,14 @@ impl Config {
         } = self;
         let table = table::Table::try_new(streams.ready, streams.table)?;
         let blocked = blocked::Blocked::try_new(qpack.blocked)?;
-        let field_pool =
+        let fields =
             Writer::<P::Block>::try_layout(qpack.field_pool, qpack.max_field_section_bytes)
                 .map_err(|(capacity, error)| options::Error::Pool {
                     slots: qpack.field_pool.slots() as usize,
                     capacity,
                     error,
                 })?;
-        let qpack_state = conn::QpackState {
+        let state = conn::QpackState {
             qpack_encoder: encoder::State::try_plan(
                 qpack.tables.encoder(),
                 qpack.encoder_sections,
@@ -370,7 +278,7 @@ impl Config {
             qpack_decoder: decoder::Decoder::try_plans(
                 qpack.max_field_section_bytes,
                 qpack.tables.decoder(),
-                field_pool,
+                fields,
             )?,
             feedback: State::new(),
             blocked,
@@ -384,7 +292,7 @@ impl Config {
             },
         );
         let waiters = wait::Table::try_new(streams.ready)?;
-        let receive_credits = ring::Fifo::try_new(qpack.receive_credit_capacity)?;
+        let credits = ring::Fifo::try_new(qpack.receive_credit_capacity)?;
         let events = ring::Fifo::try_new(ingress.event_capacity)?;
         let writes =
             group::Ledger::try_new(egress.write_capacity).map_err(options::Error::Queue)?;
@@ -398,12 +306,12 @@ impl Config {
                 peer_settings: None,
                 max_frame_size: protocol.max_frame_bytes,
             },
-            qpack: qpack_state,
+            qpack: state,
             session,
             streams: table,
             ingress: conn::IngressState {
                 waiters,
-                receive_credits,
+                receive_credits: credits,
                 events,
                 cancellations: 0,
                 budget: conn::ByteBudget::new(ingress.retained_bytes),

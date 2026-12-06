@@ -1,4 +1,4 @@
-use o3::buffer::storage::{NonEmpty, Shared};
+use o3::buffer::storage::{self, NonEmpty, Shared};
 use std::{convert::Infallible, ops};
 
 use dope_quic::wire::{stream::Id, varint};
@@ -9,13 +9,51 @@ use crate::{
     Source,
     conn::{
         self, event,
-        io::ingress::{self, receive::Segment, wait},
+        io::{self, ingress::wait},
     },
     frame,
 };
 
+pub trait Segment<'d>: AsRef<[u8]> + Sized {
+    fn into_segment(self) -> impl Segment<'d> {
+        self
+    }
+
+    fn retain(self) -> Result<Shared<resident::State<'d>>, conn::Error> {
+        let owner =
+            Shared::try_copy(self.as_ref()).map_err(|error| conn::Error::Build(error.into()))?;
+        Ok(Shared::from(owner))
+    }
+}
+
+impl<'d, T: AsRef<[u8]> + ?Sized> Segment<'d> for &T {
+    fn into_segment(self) -> impl Segment<'d> {
+        T::as_ref(self)
+    }
+}
+
+impl<'d, T: AsRef<[u8]> + ?Sized> Segment<'d> for &mut T {
+    fn into_segment(self) -> impl Segment<'d> {
+        T::as_ref(self)
+    }
+}
+
+impl<'d> Segment<'d> for Vec<u8> {
+    fn retain(mut self) -> Result<Shared<resident::State<'d>>, conn::Error> {
+        let owner = Shared::try_from(&mut self)
+            .map_err(|error| conn::Error::Build(storage::BuildError::Exhausted(error)))?;
+        Ok(Shared::from(owner))
+    }
+}
+
+impl<'d> Segment<'d> for Shared<resident::State<'d>> {
+    fn retain(self) -> Result<Self, conn::Error> {
+        Ok(self)
+    }
+}
+
 pub(in crate::conn) struct Recv<'d> {
-    pub(in crate::conn) buf: ingress::raw::Buf<'d>,
+    pub(in crate::conn) buf: io::raw::Buf<'d>,
     pub(in crate::conn) decoder: frame::Decoder,
     pub(in crate::conn) token: event::Token,
     pub(in crate::conn) boundary: Boundary,
@@ -25,7 +63,7 @@ pub(in crate::conn) struct Recv<'d> {
 }
 
 const _: () = assert!(
-    size_of::<Recv<'static>>() == size_of::<ingress::raw::Buf<'static>>() + 5 * size_of::<usize>()
+    size_of::<Recv<'static>>() == size_of::<io::raw::Buf<'static>>() + 5 * size_of::<usize>()
 );
 
 impl<'d> Recv<'d> {
@@ -34,7 +72,7 @@ impl<'d> Recv<'d> {
         token: event::Token,
     ) -> Result<Self, conn::Error> {
         Ok(Self {
-            buf: ingress::raw::Buf::try_new(pool)?,
+            buf: io::raw::Buf::try_new(pool)?,
             decoder: frame::Decoder::default(),
             token,
             boundary: Boundary::More,

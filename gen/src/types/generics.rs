@@ -1,4 +1,5 @@
 use proc_macro2::{Span, TokenStream};
+use std::array;
 use syn::{
     GenericParam, Lifetime, WherePredicate,
     ext::IdentExt,
@@ -202,27 +203,36 @@ impl Generics {
     }
 
     pub(crate) fn lifetime(&self, base: &str) -> Lifetime {
-        Lifetime::new(&format!("'{}", self.fresh(base)), Span::call_site())
+        let [lifetime] = self.lives([base]);
+        lifetime
     }
 
     pub(crate) fn ident(&self, base: &str) -> syn::Ident {
-        syn::Ident::new(&self.fresh(base), Span::mixed_site())
-    }
-
-    pub(crate) fn local(&self, base: &str) -> syn::Ident {
-        tokens::local(&self.fresh(base))
+        let [ident] = self.idents([base]);
+        ident
     }
 
     pub(crate) fn lives<const N: usize>(&self, bases: [&str; N]) -> [Lifetime; N] {
-        bases.map(|base| self.lifetime(base))
+        let mut taken = [false; N];
+        self.mark(&bases, &mut taken);
+        array::from_fn(|i| {
+            let base = bases[i];
+            let suffix = taken[i].then(|| self.suffixed(base));
+            Lifetime::new(
+                &format!("'{}", suffix.as_deref().unwrap_or(base)),
+                Span::call_site(),
+            )
+        })
     }
 
     pub(crate) fn idents<const N: usize>(&self, bases: [&str; N]) -> [syn::Ident; N] {
-        bases.map(|base| self.ident(base))
-    }
-
-    pub(crate) fn locals<const N: usize>(&self, bases: [&str; N]) -> [syn::Ident; N] {
-        bases.map(|base| self.local(base))
+        let mut taken = [false; N];
+        self.mark(&bases, &mut taken);
+        array::from_fn(|i| {
+            let base = bases[i];
+            let suffix = taken[i].then(|| self.suffixed(base));
+            tokens::local(suffix.as_deref().unwrap_or(base))
+        })
     }
 
     pub(crate) fn reserve(&mut self) -> impl for<'ast> Visit<'ast> + '_ {
@@ -232,31 +242,20 @@ impl Generics {
         }
     }
 
-    fn fresh(&self, base: &str) -> String {
+    fn mark<const N: usize>(&self, names: &[&str; N], hits: &mut [bool; N]) {
+        Used { names, hits }.scan(self);
+    }
+
+    fn suffixed(&self, base: &str) -> String {
         let mut name = base.to_owned();
         loop {
-            let mut used = Used {
-                name: &name,
-                found: false,
-            };
-            for lifetime in &self.lifetimes {
-                used.visit_lifetime(lifetime);
-            }
-            for param in &self.parameters {
-                used.visit_generic_param(param);
-            }
-            for bound in &self.predicates {
-                used.visit_where_predicate(bound);
-            }
-            for (name, _) in &self.references {
-                used.visit_ident(name);
-            }
-            if !used.found {
-                break;
-            }
             name.push('_');
+            let mut hit = [false];
+            self.mark(&[&name], &mut hit);
+            if !hit[0] {
+                return name;
+            }
         }
-        name
     }
 
     /// The driver placeholder has the same meaning in state bounds and state types.
@@ -274,17 +273,34 @@ impl Generics {
 }
 
 struct Used<'a> {
-    name: &'a str,
-    found: bool,
+    names: &'a [&'a str],
+    hits: &'a mut [bool],
+}
+
+impl Used<'_> {
+    fn scan(&mut self, scope: &Generics) {
+        for lifetime in &scope.lifetimes {
+            self.visit_lifetime(lifetime);
+        }
+        for param in &scope.parameters {
+            self.visit_generic_param(param);
+        }
+        for bound in &scope.predicates {
+            self.visit_where_predicate(bound);
+        }
+        for (name, _) in &scope.references {
+            self.visit_ident(name);
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for Used<'_> {
     fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-        self.found |= ident.unraw() == self.name;
-    }
-
-    fn visit_lifetime(&mut self, lifetime: &'ast Lifetime) {
-        self.found |= lifetime.ident.unraw() == self.name;
+        let text = ident.to_string();
+        let bare = text.strip_prefix("r#").unwrap_or(&text);
+        for (hit, name) in self.hits.iter_mut().zip(self.names) {
+            *hit |= bare == *name;
+        }
     }
 }
 

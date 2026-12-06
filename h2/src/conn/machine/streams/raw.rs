@@ -1,57 +1,31 @@
-use std::{convert::Infallible, ops::ControlFlow, ptr::NonNull};
+use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, ops::ControlFlow, ptr::NonNull};
 
-use crate::block::{Initial, Plan, Response};
-use o3::{
-    buffer::{resident, segments, storage},
-    mem::slot,
-};
+use crate::block::{Initial, Plan};
+use o3::buffer::{segments, write};
 use sark_core::{
-    body::credit,
-    life::{self, owners, session},
+    life::{self, owners},
     manifold::stream::Boundary,
 };
-use sark_http::{field::metadata::section::rules, owner::cause};
+use sark_http::{
+    field,
+    payload::response::{Encode, Encoded},
+};
 
 use crate::{
     conn::{
         self, event, machine,
-        machine::streams::{Headers, Limit, Writer, writer},
-        outputs::{Full, headers},
-        registry::{self, record::Notice},
+        machine::streams::{Egress, Writer, writer},
+        outputs::{Full, headers, wire},
+        registry,
     },
-    frame::numbers,
+    flow,
+    frame::{self, layout, numbers},
     stream,
 };
 
-#[repr(transparent)]
-pub struct Set<
-    'a,
-    'd,
-    R: Initial,
-    F: rules::Policy = rules::RetainRaw,
-    C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
-    A: rules::Push = rules::RejectPush,
-    E: event::Evidence = event::Retirement,
-> {
-    pub(in crate::conn::machine) conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
-}
-
-const _: () = {
-    use core::mem::{align_of, size_of};
-
-    assert!(size_of::<Set<'_, '_, Response>>() == size_of::<usize>());
-    assert!(align_of::<Set<'_, '_, Response>>() == align_of::<usize>());
-};
-
-pub(super) fn finish<'d, R, F, C, A, E>(
-    writer: Writer<'_, 'd, R, F, C, A, E>,
-) -> Result<(), conn::Error>
+pub(super) fn finish<'d, R>(writer: Writer<'_, 'd, R>) -> Result<(), conn::Error>
 where
     R: Initial,
-    F: rules::Policy,
-    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    A: rules::Push,
-    E: event::Evidence,
 {
     let streams = &mut writer.conn.state.active_streams;
     // SAFETY: the writer's original exclusive loan keeps this selected row active until removal.
@@ -64,16 +38,12 @@ where
     Ok(())
 }
 
-pub(super) fn reset<'d, V: event::Evidence, R, F, C, A, E>(
-    writer: Writer<'_, 'd, R, F, C, A, E>,
+pub(super) fn reset<'d, V: event::Evidence, R>(
+    writer: Writer<'_, 'd, R>,
     error: numbers::ErrorCode,
 ) -> Option<V::Retired>
 where
     R: Initial,
-    F: rules::Policy,
-    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    A: rules::Push,
-    E: event::Evidence,
 {
     let conn = writer.conn;
     let streams = &mut conn.state.active_streams;
@@ -90,226 +60,191 @@ where
     conn.state.retire_reset::<V>(&mut conn.egress, writer.key)
 }
 
-pub(super) fn publish<'d, R, F, C, A, E>(
-    writer: &mut Writer<'_, 'd, R, F, C, A, E, true>,
-) -> Result<ControlFlow<Full, stream::Sending>, conn::Error>
-where
-    R: Initial,
-    F: rules::Policy,
-    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    A: rules::Push,
-    E: event::Evidence,
-{
-    let egress = &mut writer.conn.egress;
-    // SAFETY: only fresh preparation or the matching held block issues this phase.
-    // Its connection loan precludes another publication and preserves a direct ring tail.
-    unsafe { headers::raw::commit(&mut egress.headers, &mut egress.outbound, writer.key) }
-}
+type Publication<W> = (W, Result<ControlFlow<Full, conn::InlineData>, conn::Error>);
 
-impl<'a, 'd, R, F, C, A, E> Set<'a, 'd, R, F, C, A, E>
-where
-    R: Initial,
-    F: rules::Policy,
-    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    A: rules::Push,
-    E: event::Evidence,
-{
-    pub fn headers(&mut self) -> Headers<'_, 'd, R, F, C, A, E> {
-        Headers {
-            conn: &mut *self.conn,
-        }
-    }
-
-    /// Schedules a reset, returning the original key if it is no longer active.
-    pub fn try_cancel(
-        &mut self,
-        key: stream::Key,
-        error: numbers::ErrorCode,
-    ) -> Result<(), stream::Key> {
-        match self.conn.state.active_streams.begin_reset(key, error) {
-            registry::raw::Begin::Started => {
-                let _ = self
-                    .conn
-                    .state
-                    .retire_reset::<event::Ignore>(&mut self.conn.egress, key);
-                Ok(())
+fn encode<R: Initial, S: field::Source>(
+    core: &mut machine::Protocol<'_, R>,
+    key: stream::Key,
+    state: stream::State,
+    fields: S,
+    value: impl Encode,
+    row: &mut [MaybeUninit<u8>],
+) -> Result<usize, conn::Error> {
+    let peer = &core.state.peer;
+    let headers = &mut core.egress.headers;
+    let effect = stream::Sending::new(state, Boundary::More);
+    let frames = wire::Frames::new(peer.max_frame_size, key.id(), Boundary::More);
+    let mut slot = if effect.is_ok() {
+        headers.tail::<S>(Some(&mut core.egress.outbound), peer)
+    } else {
+        None
+    };
+    let early = if headers.can_encode() {
+        slot.as_deref_mut()
+            .map(|bytes| headers::raw::inline(headers, bytes, &fields, peer, &frames))
+    } else {
+        None
+    };
+    let mut slot_for = None;
+    if let (Some(Ok(head)), Some(bytes), Some(length)) = (
+        &early,
+        slot.as_deref_mut(),
+        u8::try_from(row.len()).ok().and_then(NonZero::new),
+    ) {
+        let start = head.get() as usize + frame::HEADER_LEN;
+        if let Some(data) = bytes.get_mut(start..start + row.len()) {
+            let active = &mut core.state.active_streams;
+            // SAFETY: the writer owns the same live key until this publication.
+            let record = unsafe {
+                registry::raw::Transition::selected(&mut active.store, &mut active.send_wakes, key)
             }
-            registry::raw::Begin::Inactive => Err(key),
+            .into_active();
+            slot_for = Some(
+                (flow::Pair {
+                    conn: &mut core.state.flow.send_window,
+                    stream: &mut record.send_window,
+                })
+                .inline(length)
+                .map_continue(|credit| (credit, data)),
+            );
         }
     }
-
-    pub fn cancel(&mut self, key: stream::Key, error: numbers::ErrorCode) {
-        let _ = self.try_cancel(key, error);
-    }
-
-    pub fn try_send(
-        &mut self,
-        id: stream::Id,
-        data: &[u8],
-        boundary: Boundary,
-    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-        self.try_parts(id, data, &[], boundary)
-    }
-
-    pub fn try_parts(
-        &mut self,
-        id: stream::Id,
-        first: &[u8],
-        second: &[u8],
-        boundary: Boundary,
-    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-        let writer = self
-            .conn
-            .streams()
-            .by_id(id)
-            .ok_or(conn::Error::UnknownStream(id))?;
-        Self::write(writer, first, second, boundary, Limit::MAX)
-    }
-
-    pub(super) fn by_id(self, id: stream::Id) -> Option<Writer<'a, 'd, R, F, C, A, E>> {
-        let key = self.conn.state.active_streams.store.key(id.nonzero()?)?;
-        Writer::checked(self.conn, key)
-    }
-
-    pub fn try_to(
-        &mut self,
-        key: stream::Key,
-        first: &[u8],
-        second: &[u8],
-        boundary: Boundary,
-        max: Limit,
-    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-        Self::write(Writer::new(self.conn, key)?, first, second, boundary, max)
-    }
-
-    fn write(
-        mut writer: Writer<'_, 'd, R, F, C, A, E>,
-        first: &[u8],
-        second: &[u8],
-        boundary: Boundary,
-        max: Limit,
-    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-        let sent = writer.send_parts(first, second, boundary, max)?;
-        if sent.is_continue() {
-            writer.finish()?;
+    let output = match &mut slot_for {
+        Some(ControlFlow::Continue((_, data))) => &mut **data,
+        _ => &mut *row,
+    };
+    let written = match Encoded::<true>.write(value, write::raw::Slice::uninit(output)) {
+        Ok(written) => written,
+        Err(error) => {
+            if matches!(early, Some(Ok(_))) {
+                headers.abandon();
+            }
+            return Err(conn::Error::Build(error));
         }
-        Ok(sent)
+    };
+    let effect = effect.map_err(|error| conn::Error::Transition(key.id(), error))?;
+    let mut stored = written;
+    let block = match early {
+        Some(early) => {
+            let head = early?;
+            let grant = match slot_for {
+                Some(ControlFlow::Continue((credit, bytes))) => {
+                    let sent = usize::from(credit.amount().get());
+                    stored = written - sent;
+                    if stored != 0 {
+                        row[..stored].copy_from_slice(&bytes[sent..]);
+                    }
+                    Some(ControlFlow::Continue(credit))
+                }
+                Some(ControlFlow::Break(block)) => Some(ControlFlow::Break(block)),
+                None => None,
+            };
+            wire::Block::Tail(head, grant)
+        }
+        None => headers::raw::block(headers, slot, fields, peer, &frames)?,
+    };
+    headers.prepared(block, key, effect);
+    Ok(stored)
+}
+
+pub(crate) fn inline<'a, 'd, R: Initial>(
+    writer: Writer<'a, 'd, R>,
+    state: stream::State,
+    fields: impl field::Source,
+    body: impl Encode,
+    row: &mut [MaybeUninit<u8>],
+) -> Result<(Writer<'a, 'd, R, true>, usize), (Writer<'a, 'd, R>, conn::Error)> {
+    match encode(writer.conn, writer.key, state, fields, body, row) {
+        Ok(count) => Ok((
+            Writer {
+                conn: writer.conn,
+                key: writer.key,
+            },
+            count,
+        )),
+        Err(error) => Err((writer, error)),
     }
 }
 
-impl<'d, F, E> Set<'_, 'd, Plan, F, storage::Shared<resident::State<'d>>, rules::RejectPush, E>
+/// # Safety
+/// The connection owns this grant from the preceding HEADERS admission. Its
+/// unchanged private tail already contains the DATA payload after the header.
+pub(crate) unsafe fn staged<'d, R>(
+    writer: &mut Writer<'_, 'd, R>,
+    credit: flow::Inline,
+    boundary: Boundary,
+) -> usize
 where
-    F: rules::Policy,
-    E: event::Evidence,
+    R: Initial,
 {
-    /// # Safety
-    /// The selected body is the still-live Some field of the same exclusively held duplex output.
-    pub(crate) unsafe fn duplex<K: Copy, M: life::Mode<K, stream::Key>>(
-        &mut self,
-        key: stream::Key,
-        child: NonNull<segments::raw::Data<'d, (), Infallible>>,
-        parent: NonNull<Option<segments::raw::Data<'d, (), Infallible>>>,
-        boundary: Boundary,
-        owner: &mut owners::Sink<'_, K, M>,
-    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-        let mut writer = Writer::new(self.conn, key)?;
-        unsafe {
-            writer::raw::send::<false, true, _, _>(
-                (&mut writer).into(),
-                child,
-                parent.as_ptr().cast(),
-                boundary,
-                owner,
-            )
-        }
-    }
+    let target = writer::raw::Target::from(writer);
+    let amount = credit.amount().get();
+    let length = numbers::Length::from_wire(0, 0, amount);
+    let header = layout::Data::wire_header(target.key.id(), boundary, length);
+    unsafe { target.output.bytes.publish(header, usize::from(amount)) };
+    credit.commit(flow::Pair {
+        conn: target.window,
+        stream: &mut target.record.send_window,
+    });
+    target.record.state = stream::Sending::advance(boundary, target.record.state);
+    usize::from(amount)
+}
 
-    pub fn retire(
-        &mut self,
-        key: stream::Key,
-        error: numbers::ErrorCode,
-    ) -> Option<event::Retirement> {
-        match self.conn.state.active_streams.begin_reset(key, error) {
-            registry::raw::Begin::Started => self
-                .conn
-                .state
-                .retire_reset::<event::Retirement>(&mut self.conn.egress, key),
-            registry::raw::Begin::Inactive => None,
-        }
-    }
+pub(crate) fn publish<'a, 'd, const DATA: bool, R>(
+    ready: Writer<'a, 'd, R, true>,
+) -> Publication<Writer<'a, 'd, R>>
+where
+    R: Initial,
+{
+    let egress = &mut ready.conn.egress;
+    // SAFETY: this writer owns the same finished journal and private output tail.
+    let result = unsafe {
+        headers::raw::commit::<DATA>(&mut egress.headers, &mut egress.outbound, ready.key)
+    };
+    let mut writer = Writer {
+        conn: ready.conn,
+        key: ready.key,
+    };
+    let step = result.map(|flow| {
+        flow.map_continue(|(send, body)| {
+            let state = &mut writer::raw::Target::from(&mut writer).record.state;
+            *state = send.apply(*state);
+            body
+        })
+    });
+    (writer, step)
+}
 
-    /// # Safety
-    /// HEAD and DUPLEX describe this selected output on this connection and key.
-    /// A duplex output owns the key's outstanding duplex reservation.
-    pub unsafe fn release<
-        I,
-        O,
-        C: Copy,
-        M,
-        const HEAD: bool,
-        const DUPLEX: bool,
-        const LOCAL: bool,
-        const CLOSED: bool,
-    >(
-        mut self,
-        input: credit::raw::Loan<slot::Occupied<'_, I>, O>,
-        owner: C,
-        key: stream::Key,
-        mode: &mut M,
-        code: numbers::ErrorCode,
-    ) where
-        O: credit::Origin,
-        M: life::Mode<C, stream::Key>,
-    {
-        if LOCAL
-            && !CLOSED
-            && let Some(write) = self.retire(key, code)
-        {
-            write.release(mode, owner, cause::Staging::Reset);
-        }
-        if HEAD {
-            let _ = self.headers().discard(key);
-        }
-        drop(input);
-        if DUPLEX {
-            unsafe { self.unhold(key) };
-        }
+/// # Safety
+/// The selected body is the live child of this exclusively held duplex output.
+pub(crate) unsafe fn duplex<'d, K: Copy, M: life::Mode<K, stream::Key>>(
+    out: Egress<'_, 'd, Plan>,
+    key: stream::Key,
+    child: NonNull<segments::raw::Data<'d, (), Infallible>>,
+    parent: NonNull<Option<segments::raw::Data<'d, (), Infallible>>>,
+    boundary: Boundary,
+    owner: &mut owners::Sink<'_, K, M>,
+) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
+    let mut writer = Writer::new(out, key)?;
+    unsafe {
+        writer::raw::send::<false, true, _, _>(
+            (&mut writer).into(),
+            child,
+            parent.as_ptr().cast(),
+            boundary,
+            owner,
+        )
     }
+}
 
-    pub(crate) fn cancel_input(
-        &mut self,
-        key: stream::Key,
-        error: numbers::ErrorCode,
-    ) -> Option<event::Retirement> {
-        if let Some(event) = self.conn.ingress.event.occupied()
-            && matches!(
-                event.get(),
-                event::Event::Head { stream_id: id, .. }
-                    | event::Event::Trailers { stream_id: id, .. }
-                    | event::Event::Data { stream_id: id, .. }
-                    | event::Event::StreamReset { stream_id: id, .. }
-                    if *id == key
-            )
-        {
-            event.clear();
-        }
-        self.conn
-            .state
-            .active_streams
-            .store
-            .release(key, Notice::Cancel);
-        self.retire(key, error)
-    }
+/// # Safety
+/// This key owns its first prepared duplex response before any registry transition.
+pub(crate) unsafe fn hold(out: Egress<'_, '_, Plan>, key: stream::Key) {
+    unsafe { out.conn.state.active_streams.hold(key) };
+}
 
-    /// # Safety
-    /// This is the same key's first prepared duplex response, before any registry transition.
-    pub(crate) unsafe fn hold(&mut self, key: stream::Key) {
-        unsafe { self.conn.state.active_streams.hold(key) };
-    }
-
-    /// # Safety
-    /// The same key's unique DuplexHead/Duplex input has just been consumed.
-    pub(crate) unsafe fn unhold(&mut self, key: stream::Key) {
-        unsafe { self.conn.state.active_streams.unhold(key) };
-    }
+/// # Safety
+/// The same key's unique duplex input has just been consumed.
+pub(crate) unsafe fn unhold(out: Egress<'_, '_, Plan>, key: stream::Key) {
+    unsafe { out.conn.state.active_streams.unhold(key) };
 }

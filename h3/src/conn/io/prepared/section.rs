@@ -13,10 +13,10 @@ use crate::{
 pub(in crate::conn) struct Section<'q, 'd> {
     pub(super) target: stream::Target,
     pub(super) content: output::Content<'d>,
-    pub(super) qpack: encoder::Commit<'q>,
+    pub(in crate::conn::io) qpack: encoder::Commit<'q>,
 }
 
-impl<'q, 'd> Section<'q, 'd> {
+impl<'q> Section<'q, '_> {
     pub(in crate::conn) fn discard(self) {
         self.qpack.discard();
     }

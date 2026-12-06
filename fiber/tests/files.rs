@@ -1,10 +1,10 @@
 use dope::core::executor::{
     Build as _,
-    session::{Observed, Session},
+    session::{OBSERVE, PROPAGATE},
 };
 pub mod common;
 
-use std::{convert::Infallible, env, fs, num::NonZero, os::unix::fs::symlink};
+use std::{convert::Infallible, fs, num::NonZero, os::unix::fs::symlink};
 
 use dope::{
     core::{
@@ -28,7 +28,7 @@ use common::{
 
 struct Site<'p, 'd> {
     assets: files::Mount<'p, 'd>,
-    icons: files::Mount<'p, 'd>,
+    icons: files::Mount<'p, 'd, true>,
 }
 
 sark_fiber::define_route! {
@@ -46,12 +46,10 @@ fn selects_specific_route() {
     use o3::base::cell::region::Token;
     use sark_core::life::mode::Disabled;
     use sark_fiber::{Config, Throughput};
-    use sark_h1::server::date;
+    use sark_http::field::date;
 
-    let dir = Directory::try_with(&env::temp_dir(), "file_routes", |result| {
-        result.expect("cleanup")
-    })
-    .expect("fixture");
+    let dir =
+        Directory::try_new("file_routes", |result| result.expect("cleanup")).expect("fixture");
     let outer = dir.path();
     let inner = outer.join("theme");
     for (root, body) in [(outer.join("icons"), b"outer"), (inner.clone(), b"inner")] {
@@ -82,6 +80,7 @@ fn selects_specific_route() {
                             .install(&port, budget)
                             .expect("assets"),
                         icons: files::Directory::new(inner)
+                            .sidecars()
                             .install(&port, budget)
                             .expect("icons"),
                     };
@@ -106,7 +105,7 @@ fn selects_specific_route() {
                         let network = prepared.build(app, effect, driver).expect("network");
                         let reader = read::Reader::try_new(&port, driver).expect("reader");
                         let server = files::Server::<_, 12> { network, reader };
-                        let result = Observed::run_for(core, server, scenario::TIMEOUT, |app| {
+                        let result = OBSERVE.run_for(core, server, scenario::TIMEOUT, |app| {
                             app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                         });
                         let (drive, shutdown) = watch.finish(result).expect("session");
@@ -123,7 +122,10 @@ fn selects_specific_route() {
             let explicit = address.try_get("/assets/icons/health").expect("explicit");
             assert!(explicit.ends_with(b"\r\n\r\nok"));
             let nested = address
-                .try_get("/assets/icons/tiny/mark.svg?version=1")
+                .try_request(&[
+                    b"GET /assets/icons/tiny/m%61rk.svg?version=1 HTTP/1.1\r\n",
+                    b"Host: files\r\nAccept-Encoding: br, gzip\r\nConnection: close\r\n\r\n",
+                ])
                 .expect("mount");
             assert!(nested.ends_with(b"\r\n\r\ninner"));
         },
@@ -133,10 +135,8 @@ fn selects_specific_route() {
 
 #[test]
 fn confines_file_reads() {
-    let dir = Directory::try_with(&env::temp_dir(), "arena_files", |result| {
-        result.expect("remove files")
-    })
-    .expect("fixture directory");
+    let dir = Directory::try_new("arena_files", |result| result.expect("remove files"))
+        .expect("fixture directory");
     let path = dir.path().join("site.css");
     fs::write(&path, ORIGINAL).expect("original file");
     fs::write(dir.path().join("empty"), EMPTY).expect("empty file");
@@ -162,66 +162,68 @@ fn confines_file_reads() {
                 let root = files::Directory::new(dir.path())
                     .install(&port, budget)
                     .expect("file root");
-                Session::run_for(core, reader, scenario::TIMEOUT, |app| {
-                    let open = |app: &mut _, name: &[u8]| {
-                        fibers::TEST
-                            .try_run(app, root.open(name)?)
-                            .expect("file progress")
-                    };
-                    assert!(matches!(root.open(b"../site.css"), Err(Error::Path(_))));
-                    for (name, expected) in [
-                        (b"missing".as_slice(), Errno::NOT_FOUND),
-                        (b"link".as_slice(), Errno::SYMLINK_LOOP),
-                    ] {
-                        let result = open(app, name);
-                        assert!(matches!(
-                            result,
-                            Err(Error::Open(read::Error::System(cause)))
-                                if cause == expected
-                        ));
-                    }
-                    let result = open(app, b"nested");
-                    assert!(matches!(result, Err(Error::Kind(_))));
-                    let body = open(app, b"site.css").expect("regular file");
-                    assert_eq!(
-                        Profile::collect(app, body)
-                            .expect("body progress")
-                            .expect("file bytes"),
-                        ORIGINAL
-                    );
-                    assert_eq!(budget.resident(), 0);
-                    fs::write(dir.path().join("replacement"), REPLACEMENT).expect("replacement");
-                    fs::rename(dir.path().join("replacement"), &path).expect("replace file");
-                    let body = open(app, b"site.css").expect("replacement file");
-                    assert_eq!(
-                        Profile::collect(app, body)
-                            .expect("body progress")
-                            .expect("replacement bytes"),
-                        REPLACEMENT
-                    );
-                    let body = open(app, b"site.css").expect("file before truncation");
-                    fs::write(&path, TRUNCATED).expect("truncate file");
-                    assert_eq!(
-                        Profile::collect(app, body).expect("body progress"),
-                        Err(Error::Truncated {
-                            expected: Offset::fixed::<3>(),
-                            observed: Offset::fixed::<1>(),
-                        })
-                    );
-                    let body = open(app, b"site.css").expect("file before growth");
-                    fs::write(&path, REPLACEMENT).expect("grow file");
-                    assert_eq!(
-                        Profile::collect(app, body).expect("body progress"),
-                        Err(Error::Changed {
-                            expected: Offset::fixed::<1>(),
-                            observed: Offset::fixed::<3>(),
-                        })
-                    );
-                    let body = open(app, b"empty").expect("empty file");
-                    assert!(body.is_none());
-                    assert_eq!(budget.resident(), 0);
-                })
-                .expect("file shutdown");
+                PROPAGATE
+                    .run_for(core, reader, scenario::TIMEOUT, |app| {
+                        let open = |app: &mut _, name: &[u8]| {
+                            fibers::TEST
+                                .try_run(app, root.open(name)?)
+                                .expect("file progress")
+                        };
+                        assert!(matches!(root.open(b"../site.css"), Err(Error::Path(_))));
+                        for (name, expected) in [
+                            (b"missing".as_slice(), Errno::NOT_FOUND),
+                            (b"link".as_slice(), Errno::SYMLINK_LOOP),
+                        ] {
+                            let result = open(app, name);
+                            assert!(matches!(
+                                result,
+                                Err(Error::Open(read::Error::System(cause)))
+                                    if cause == expected
+                            ));
+                        }
+                        let result = open(app, b"nested");
+                        assert!(matches!(result, Err(Error::Kind(_))));
+                        let body = open(app, b"site.css").expect("regular file");
+                        assert_eq!(
+                            Profile::collect(app, body)
+                                .expect("body progress")
+                                .expect("file bytes"),
+                            ORIGINAL
+                        );
+                        assert_eq!(budget.resident(), 0);
+                        fs::write(dir.path().join("replacement"), REPLACEMENT)
+                            .expect("replacement");
+                        fs::rename(dir.path().join("replacement"), &path).expect("replace file");
+                        let body = open(app, b"site.css").expect("replacement file");
+                        assert_eq!(
+                            Profile::collect(app, body)
+                                .expect("body progress")
+                                .expect("replacement bytes"),
+                            REPLACEMENT
+                        );
+                        let body = open(app, b"site.css").expect("file before truncation");
+                        fs::write(&path, TRUNCATED).expect("truncate file");
+                        assert_eq!(
+                            Profile::collect(app, body).expect("body progress"),
+                            Err(Error::Truncated {
+                                expected: Offset::fixed::<3>(),
+                                observed: Offset::fixed::<1>(),
+                            })
+                        );
+                        let body = open(app, b"site.css").expect("file before growth");
+                        fs::write(&path, REPLACEMENT).expect("grow file");
+                        assert_eq!(
+                            Profile::collect(app, body).expect("body progress"),
+                            Err(Error::Changed {
+                                expected: Offset::fixed::<1>(),
+                                observed: Offset::fixed::<3>(),
+                            })
+                        );
+                        let body = open(app, b"empty").expect("empty file");
+                        assert!(body.is_none());
+                        assert_eq!(budget.resident(), 0);
+                    })
+                    .expect("file shutdown");
             },
             |native| native.expect("native lifecycle"),
         );

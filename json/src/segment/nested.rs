@@ -38,11 +38,10 @@ impl<'d, T: Decode> Nested<'d, T> {
         Ok(Self::with_input(Input::try_json(input)?, ()))
     }
 
-    pub fn new<I, O>(input: I) -> crate::Result<Self>
+    pub fn new<I>(input: I) -> crate::Result<Self>
     where
-        I: IntoIterator<Item = O>,
-        I::IntoIter: ExactSizeIterator,
-        storage::Shared<resident::State<'d>>: From<O>,
+        I: IntoIterator<IntoIter: ExactSizeIterator>,
+        storage::Shared<resident::State<'d>>: From<I::Item>,
     {
         Ok(Self::with_input(Input::new(input)?, ()))
     }

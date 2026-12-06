@@ -10,6 +10,7 @@ use common::client::runtime::{
 use dope::core::executor::task::{Join, PollFn, Race, batch, context::wake::Waker};
 use dope_test::harness::peer::{AcceptScript, TcpAcceptor};
 use o3::base::Either;
+use sark_client::Client as _;
 use sark_client::protocol::response;
 use sark_client::{Ready as _, config::Config};
 
@@ -37,7 +38,8 @@ fn rearms_after_failure() {
             ));
         },
         &mut Shutdown,
-    );
+    )
+    .expect("HTTP client execution");
 }
 
 #[test]
@@ -83,7 +85,8 @@ fn rearms_reserved() {
                         }
                     },
                     &mut Shutdown,
-                );
+                )
+                .expect("HTTP client execution");
             server
                 .finish()
                 .expect("peer thread")
@@ -146,7 +149,8 @@ fn ready_survives_cancel() {
             assert!(ready.next().is_none(), "one notified waiter canceled");
         },
         &mut Shutdown,
-    );
+    )
+    .expect("HTTP client execution");
 }
 
 #[test]
@@ -242,8 +246,9 @@ fn dispatch_survives_cancel() {
             assert!(ready.next().is_none(), "one notified request canceled");
             assert_eq!(wire, WAIT_PATHS[index]);
         },
-&mut Shutdown,
-);
+        &mut Shutdown,
+    )
+    .expect("HTTP client execution");
 }
 
 #[test]
@@ -348,7 +353,8 @@ fn dynamic_survives_cancel() {
                             WAIT_PATHS[index]
                         },
                         &mut Shutdown,
-                    );
+                    )
+                    .expect("HTTP client execution");
             assert_eq!(
                 server
                     .finish()

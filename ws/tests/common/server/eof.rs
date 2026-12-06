@@ -126,7 +126,7 @@ impl<'a, 'w, 'd: 'w> Application<'w, 'd, KeyTag<0>> for Observed<'a> {
     }
 }
 
-impl<'a, 'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for Observed<'a> {
+impl<'w, 'd: 'w> events::Activity<'w, 'd, KeyTag<0>, Self> for Observed<'_> {
     fn wake(
         self: Pin<&mut Self>,
         state: &mut ConnState,

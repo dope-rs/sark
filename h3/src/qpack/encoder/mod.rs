@@ -21,7 +21,6 @@ use crate::{
     qpack::{dynamics, ledger, stream},
 };
 
-mod buffer;
 mod capacity;
 mod delta;
 mod error;
@@ -52,12 +51,12 @@ pub(crate) struct Prepared<'a, C = ()> {
 
 struct Encoding<'a> {
     section: qpack::Section,
-    cache: buffer::Cache<'a>,
+    cache: &'a mut Vec<u8>,
 }
 
 pub(crate) struct Commit<'a> {
     pub(in crate::qpack::encoder) tracking: Option<ledger::Tracked<'a>>,
-    pub(in crate::qpack::encoder) section: buffer::Cache<'a>,
+    pub(in crate::qpack::encoder) section: &'a mut Vec<u8>,
     pub(in crate::qpack::encoder) delta: Option<Journal<'a>>,
 }
 
@@ -245,8 +244,15 @@ impl<'a> Prepared<'a> {
     }
 }
 
+fn recycle(cache: &mut Vec<u8>, mut lines: Vec<u8>) {
+    lines.clear();
+    if lines.capacity() > cache.capacity() {
+        *cache = lines;
+    }
+}
+
 impl Encoding<'_> {
-    fn write(mut self, out: Reserved<'_>) -> Result<(), Error> {
+    fn write(self, out: Reserved<'_>) -> Result<(), Error> {
         let mut out = out.into_staged();
         let result = self
             .section
@@ -271,7 +277,7 @@ impl Encoding<'_> {
                 additional: error.into_parts().0.get(),
             }),
         };
-        self.cache.recycle(self.section.into_lines());
+        recycle(self.cache, self.section.into_lines());
         result
     }
 
@@ -290,7 +296,7 @@ impl<'a> Commit<'a> {
     }
 
     pub(crate) fn recycle(&mut self, lines: Vec<u8>) {
-        self.section.recycle(lines);
+        recycle(self.section, lines);
     }
 
     pub(crate) fn clear(self) {
@@ -339,7 +345,7 @@ impl<'a> Commit<'a> {
         Ok(())
     }
 
-    fn apply(self, publish: bool) -> buffer::Cache<'a> {
+    fn apply(self, publish: bool) -> &'a mut Vec<u8> {
         if let Some(tracking) = self.tracking {
             tracking.apply(publish);
         }
@@ -355,8 +361,8 @@ impl<'a> Commit<'a> {
         }
     }
 
-    pub(crate) fn discard_vec(mut self, lines: Vec<u8>) {
-        self.section.recycle(lines);
+    pub(crate) fn discard_vec(self, lines: Vec<u8>) {
+        recycle(self.section, lines);
         self.discard();
     }
 }

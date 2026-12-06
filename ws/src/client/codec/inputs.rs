@@ -1,11 +1,12 @@
 use crate::{
     client::{
         self, CloseReason, Fault,
-        codec::{Status, opening},
+        codec::{Status, sealed},
         send::Sender,
     },
     inbound,
 };
+use dope::manifold::client::session::codec::storage;
 use dope::{
     core::driver::route::Identity,
     manifold::client::{close, session::response},
@@ -38,22 +39,32 @@ pub struct Storage<S> {
 }
 
 pub(super) enum Progress {
-    Connecting(opening::Opening),
+    Connecting(sealed::Opening),
     Active,
     Failed(Fault),
+}
+
+impl<S> storage::Access<S> for Storage<S> {
+    fn source(&self) -> &S {
+        &self.source
+    }
+
+    fn edit(&mut self) -> storage::Edit<'_, S> {
+        storage::Edit::new(&mut self.source)
+    }
 }
 
 impl<S> Storage<S> {
     pub(super) fn new(source: S) -> Self {
         Self {
             source,
-            progress: Progress::Connecting(opening::Opening::new(0)),
+            progress: sealed::start(),
         }
     }
 
     pub(super) fn restart(&mut self, state: &State) {
         self.progress = match state.phase {
-            Phase::Connecting => Progress::Connecting(opening::Opening::new(0)),
+            Phase::Connecting => sealed::start(),
             Phase::Active(_) | Phase::Closed => Progress::Active,
         };
     }

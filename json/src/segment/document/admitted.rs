@@ -1,3 +1,5 @@
+use std::task::Poll;
+
 use crate::segment::input::Input;
 
 /// Immutable owners of one complete JSON compound whose grammar was admitted.
@@ -6,7 +8,7 @@ pub struct Admitted<'d> {
 }
 
 impl Admitted<'_> {
-    pub fn release(&mut self, budget: &mut usize) -> std::task::Poll<()> {
-        self.input.release(budget).0
+    pub fn release(&mut self, budget: &mut usize) -> Poll<()> {
+        self.input.release(budget)
     }
 }

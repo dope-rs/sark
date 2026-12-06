@@ -1,11 +1,8 @@
 pub mod common;
 
-use common::{
-    codec::Bytes,
-    grpc::{
-        clients,
-        native::{DEFAULT_SETTINGS, Peer},
-    },
+use common::grpc::{
+    clients,
+    native::{DEFAULT_SETTINGS, Peer},
 };
 use dope::core::io::socket::Listener;
 use dope_test::fibers::TEST;
@@ -14,6 +11,7 @@ use sark_grpc::{
     Code,
     client::{config::Limits, manifold::Error},
     details::{Diagnostic, Fault},
+    encode::Bytes,
     metadata::Metadata,
 };
 use sark_h2::frame::payload::Payload;
@@ -38,7 +36,7 @@ fn terminal_status_priority() {
                     client.wait_active().await.expect("active");
                     let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
                     let metadata = Metadata::new();
-                    let request = Vec::new();
+                    let request = [];
                     let mut codec = Bytes;
                     let mut call = client.poll_unary(b"/proof/Status", None, &metadata, &mut codec, &request).await.expect("call");
                     let mut sibling = client.poll_unary(b"/proof/Sibling", None, &metadata, &mut codec, &request).await.expect("sibling");

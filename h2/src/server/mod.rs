@@ -2,9 +2,16 @@ use std::num::NonZero;
 
 use dope::core::driver::settings;
 use dope::manifold::app::receive::limits::Budget;
-use o3::buffer::{resident, storage::Shared};
+use o3::{
+    buffer::{resident, storage::Shared},
+    depot::queue::indexed::lanes::entry,
+    mem::slot,
+};
 use sark_core::{
-    body::{self, credit::Limits},
+    body::{
+        self,
+        credit::{self, Limits},
+    },
     request, route,
 };
 use sark_http::field::metadata::section::rules::RejectPush;
@@ -14,7 +21,7 @@ pub use target::Target;
 
 use crate::{
     conn::{config, event, machine, outputs::limits},
-    frame,
+    frame, stream,
 };
 
 pub mod app;
@@ -30,9 +37,43 @@ pub mod task;
 
 type Connection<'d, F, E = event::Retirement> =
     machine::Connection<'d, block::Plan, F, Shared<resident::State<'d>>, RejectPush, E>;
+type Selected<'row, 'value, I, O, const N: usize> =
+    credit::raw::Loan<slot::Occupied<'value, entry::raw::Slot<'row, stream::Key, I, N, true>>, O>;
+
+type SelectedInput<
+    'a,
+    'account,
+    'row,
+    'value,
+    'meta,
+    'work,
+    'd,
+    I,
+    O,
+    F,
+    E,
+    Owner,
+    M,
+    P,
+    const N: usize,
+> = task::raw::Input<
+    'a,
+    'account,
+    'meta,
+    'work,
+    'd,
+    Selected<'row, 'value, I, O, N>,
+    O,
+    F,
+    E,
+    Owner,
+    M,
+    P,
+>;
+
 type RequestHead<Q> = <<Q as route::Schema>::Head as request::Projection<Q>>::Data<storage::Bytes>;
 type ParsedHead<Q> =
-    request::raw::Parsed<request::Head<storage::Bytes, <Q as route::Schema>::Frame>, Q>;
+    request::raw::Parsed<request::raw::Head<storage::Bytes, <Q as route::Schema>::Frame>, Q>;
 
 /// HTTP/2 request, connection, and outbound bounds.
 #[derive(Clone, Copy, PartialEq, Eq)]

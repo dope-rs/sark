@@ -23,18 +23,20 @@ use crate::{
             task::Task,
         },
     },
+    macros::tokens::local,
     runtime::paths::Paths,
 };
 
 pub(super) fn bindings(
-    paths: &Paths,
     context: &Context<'_, '_, '_>,
     plan: &H1Plan<'_, '_>,
     direct: &Flat,
     params: &TokenStream,
     core_ty: &TokenStream,
     bounds: &TokenStream,
+    [turn_ty, native, result]: [&TokenStream; 3],
 ) -> TokenStream {
+    let paths = context.paths;
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let http = &paths.http;
@@ -47,15 +49,13 @@ pub(super) fn bindings(
         "__head_cursor",
         "__head_fresh",
         "__head_stamp",
-        "__head_out",
-        "__head_owner",
-        "__head_wire",
+        "__output",
+        "__native",
+        "__native_wire",
     ]);
     let app = context.plan.spec.state.ty();
     let tag = &plan.state.tag;
-    let this = names.local("this");
-    let native =
-        quote!(#h1::session::Native<#out, #owner, #l_wire, 'd, Self, #identity, #wire, #mode>);
+    let this = names.ident("this");
     let impls = plan.heads().map(|(index, item)| {
         let route = &item.entry.route;
         let schema = item.entry.schema(paths, app, &env);
@@ -121,8 +121,8 @@ pub(super) fn bindings(
                     #http::h1::head::response::Date::Include));
                 let call = body_call(
                     paths, item,
-                    quote!(#selected::run),
-                    &fresh, quote!(#polled, #repeat, #count, 0, false, _, _, _, _),
+                    quote!(#h1::session::raw::Parsed::dispatch),
+                    &fresh, quote!(#polled, #repeat, #count, 0, false, #index, Self, _, #identity, #wire, #mode, _, _),
                     quote!(#h1::session::raw::Parsed { origin, end, fields, params, layout }, framing,
                         #h1::session::raw::RequestScope::new(state, turn, lifecycle),
                         #h1::session::raw::Message { response, exchange, id: () },
@@ -209,8 +209,8 @@ pub(super) fn bindings(
                 let family = family.index();
                 quote! {
                     #proof
-                    unsafe { #selected::run::<
-                        #fresh, false, true, false, 0, #family, true, _, (), (), _,
+                    unsafe { #h1::session::raw::Parsed::dispatch::<
+                        #fresh, false, true, false, 0, #family, true, #index, Self, _, #identity, #wire, #mode, (), (),
                     >(#h1::session::raw::Parsed { origin, end, fields, params, layout }, framing,
                         #h1::session::raw::RequestScope::new(state, turn, lifecycle),
                         #h1::session::raw::Message { response, exchange, id: () },
@@ -225,8 +225,8 @@ pub(super) fn bindings(
         } else {
             quote!(_)
         };
-        let f_state = crate::macros::tokens::local("state");
-        let application = (!matches!(item.mode, Mode::Fiber { .. }) || !item.entry.guards.is_empty())
+        let f_state = local("state");
+        let bind_app = (!matches!(item.mode, Mode::Fiber { .. }) || !item.entry.guards.is_empty())
             .then(|| quote!(let application = *self.as_ref().project_ref().#f_state;));
         let permit = if item.entry.mode.is_upgrade() { quote!(admission) } else { quote!(_) };
         let complete = admission(paths, item, &selected, &origin, &fresh);
@@ -268,15 +268,15 @@ pub(super) fn bindings(
                         <Self::Schema as #http::request::Fields>::RawHeaders,
                         <Self::Schema as #core::route::Schema>::RawParams, Self::Admission>,
                     state: *mut Self::Request,
-                    turn: &mut #h1::session::Turn<'_, 'd, Self, #identity, #wire, #mode>,
+                    turn: &mut #turn_ty,
                     lifecycle: &mut #mode,
                     native: #native,
-                ) -> #h1::session::Step<#native>
+                ) -> #result
                 where 'd: #owner + #l_wire,
                     #origin_b
                 {
                     let #h1::session::raw::Scanned { end, fields, params, permit: #permit, canonical } = scanned;
-                    #application #complete #execute
+                    #bind_app #complete #execute
                 }
             }
         }
@@ -296,11 +296,11 @@ pub(super) fn cancel(
     let state = &plan.state.name;
     let tag = &plan.state.tag;
     let [request, life, root, selected] =
-        names.locals(["request", "lifecycle", "__request_root", "__selected"]);
+        names.idents(["request", "lifecycle", "__request_root", "__selected"]);
     let mut arms = TokenStream::new();
     for (index, item) in plan
         .heads()
-        .filter(|(_, item)| !item.entry.mode.is_upgrade())
+        .filter(|entry| !entry.1.entry.mode.is_upgrade())
     {
         let schema = item.entry.schema(paths, app, &env);
         let task = match &item.mode {
@@ -351,13 +351,13 @@ pub(super) fn build(
     direct: &Flat,
 ) -> [TokenStream; 3] {
     let names = &context.plan.spec.state_generics;
-    let root = names.local("__request_state");
+    let root = names.ident("__request_state");
     let http = &paths.http;
     let h1 = &paths.h1;
     let state = &plan.state.name;
     let state_ty = &plan.state.ty;
     let tag = &plan.state.tag;
-    let [input, turn, life, native] = names.locals(["input", "turn", "lifecycle", "native"]);
+    let [input, turn, life, native] = names.idents(["input", "turn", "lifecycle", "native"]);
     let [fresh, retained, stored, receive] = receive::arms(paths, context, plan, select, direct);
     let prefix = plan.cleartext.is_some().then(|| {
         let layout = quote!(#h1::session::raw::Value<#tag, #http::preface::Prefix>);
@@ -393,9 +393,9 @@ pub(super) fn build(
                 ::core::ops::ControlFlow::Break(match header.rejection::<false>(#input.as_ref()) {
                     Some(reason) => unsafe {
                         *#root = #state::Empty;
-                        #turn.reject_line(#root, #input, reason, #native, #life)
+                        #turn.reject_line(&mut *#root, #input, reason, #native, #life)
                     },
-                    None => unsafe { #turn.pause_head(#root, #input, #native, #life) },
+                    None => unsafe { #turn.pause_head(&*#root, #input, #native, #life) },
                 })
             },
             #prefix

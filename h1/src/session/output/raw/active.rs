@@ -31,7 +31,7 @@ use sark_core::{
 use sark_http::payload::response::dispatch::{self, chunk::Chunk};
 
 use crate::{
-    session::output,
+    session::{Drive, output},
     wire::{head::Connection, output::Error},
 };
 
@@ -121,7 +121,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
         &mut self,
         frames: [Content<'d, output::Frame<'d>>; N],
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        turn: &mut super::Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
+        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
     ) -> Poll<ControlFlow<()>>
     where
         'd: 'w,
@@ -212,7 +212,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
         quota: [&mut u32; Q],
         left: u64,
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        turn: &mut super::Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
+        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
     ) -> ControlFlow<()>
     where
         'd: 'w,
@@ -272,7 +272,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
 
     /// # Safety
     /// child and counter are disjoint fields of this member's stream and Active owns its key.
-    /// destination installs only its typed End after the stream has been dropped.
+    /// target installs only its typed End after the stream has been dropped.
     pub unsafe fn poll_stream<
         'w,
         const ACTIVATE: bool,
@@ -291,10 +291,10 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
         &mut self,
         member: slab::raw::Anchored<'_, Flat, Domain>,
         stream: (NonNull<S>, NonNull<S::Count>),
-        destination: (NonNull<Flat>, End),
+        target: (NonNull<Flat>, End),
         quota: [&mut u32; Q],
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        turn: &mut super::Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
+        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
     ) -> ControlFlow<()>
     where
         'd: 'w,
@@ -312,7 +312,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
             assert!(Q <= 1);
         }
         let (child, mut counter) = stream;
-        let (parent, end) = destination;
+        let (parent, end) = target;
         if ACTIVATE && turn.ctx.pending() == egress::Pending::Present {
             return ControlFlow::Break(());
         }
@@ -422,7 +422,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
         member: slab::raw::Anchored<'_, Flat, Domain>,
         quota: [&mut u32; Q],
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        turn: &mut super::Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
+        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
     ) -> ControlFlow<()>
     where
         'd: 'w,

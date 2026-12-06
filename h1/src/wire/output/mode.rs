@@ -12,10 +12,14 @@ pub enum Mode<'a, C: Compression> {
 }
 
 impl<'a, C: Compression> Mode<'a, C> {
-    pub fn new<const OPTIONAL: bool>(mode: route::Mode, coding: Coding, gzip: &'a mut C) -> Self {
+    pub(crate) fn select<const REQUIRED_ONLY: bool>(
+        mode: route::Mode,
+        coding: Coding,
+        gzip: &'a mut C,
+    ) -> Self {
         match mode {
             route::Mode::Plain => Self::Plain,
-            route::Mode::Gzip if !OPTIONAL => Self::Plain,
+            route::Mode::Gzip if REQUIRED_ONLY => Self::Plain,
             route::Mode::Gzip | route::Mode::RequiredGzip if !coding.allows_gzip() => Self::Plain,
             route::Mode::Gzip => Self::Compress {
                 gzip,

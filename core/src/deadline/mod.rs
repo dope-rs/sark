@@ -1,7 +1,7 @@
 //! Exact, protocol-neutral exchange deadline scheduling.
 
 use core::cmp;
-use std::{mem, ops::Add};
+use std::{mem, ops::Add, ptr::NonNull};
 
 use o3::depot::{capacity, heap, map};
 
@@ -12,6 +12,9 @@ mod exact;
 mod sealed;
 pub mod timeline;
 pub use exact::Exact;
+
+type ResidentTree<K, V, R> = sealed::Tree<K, V, R, NonNull<R>>;
+
 /// The exchange phase whose progress authority expires.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -192,7 +195,7 @@ pub trait Book<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord = WakeReason>
 /// One-allocation total, ingress, work, and wake agenda. Separate ingress and
 /// work lanes allow duplex body receipt and application work to overlap.
 pub struct Agenda<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord = WakeReason> {
-    heap: sealed::Resident<K, Scheduled<P, W>, Lane<P, W>>,
+    heap: ResidentTree<K, Scheduled<P, W>, Lane<P, W>>,
 }
 
 #[derive(Clone, Copy)]

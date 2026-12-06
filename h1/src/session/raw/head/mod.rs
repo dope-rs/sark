@@ -1,18 +1,9 @@
-mod admission;
-mod body;
-pub(in crate::session) use admission::Consumption;
-pub use admission::{Parsed, RequestScope, Resources, Scanned};
 mod execute;
 
 use crate::{
     server::deadline,
     session::{self, Native, Turn},
-    wire::{
-        self,
-        body::{Complete, Payload},
-        head::Connection,
-        parsing::Rejection,
-    },
+    wire::{self, body::Complete},
 };
 use core::{borrow::Borrow, ops::ControlFlow, pin::Pin, ptr};
 use dope::{
@@ -30,12 +21,12 @@ use sark_core::{
     route::{self, guard},
 };
 use sark_http::{
-    h1::{chunk, framing, head},
+    h1::{chunk, head},
     request,
 };
 
-type BufferedRequest<'d, Tag, R, ID, B, Parser> =
-    session::raw::BufferedInput<'d, Tag, R, conn::Id<'d, ID>, B, Parser>;
+type Buffered<'slot, 'd, Tag, R, ID, B, Parser> =
+    slot::Occupied<'slot, super::BufferedInput<'d, Tag, R, conn::Id<'d, ID>, B, Parser>>;
 
 /// Static route selection and access to its existing application fields.
 pub trait Head<'env, 'd, ID, W, L, const OP: usize>:
@@ -63,7 +54,7 @@ where
     const CHUNKED_TAG: Self::Tag;
     const LIMIT: &'static chunk::Limit;
 
-    fn input_route<T>(fixed: T, chunked: T) -> session::raw::InputRoute<Self::Tag, T> {
+    fn input_route<T>(fixed: T, chunked: T) -> session::raw::InputRoute<'env, Self::Tag, T> {
         session::raw::InputRoute {
             limits: Self::LIMIT,
             empty: Self::EMPTY_TAG,
@@ -89,7 +80,7 @@ where
     >(
         self: Pin<&mut Self>,
         origin: O,
-        scanned: Scanned<
+        scanned: super::Scanned<
             <Self::Schema as request::Fields>::RawHeaders,
             <Self::Schema as route::Schema>::RawParams,
             Self::Admission,
@@ -114,194 +105,6 @@ where
             + Borrow<Self::Input<O::Wire>>;
 
     /// # Safety
-    /// The route owns the selected request layout, cursor and turn until dispatch consumes the head and body.
-    unsafe fn run<
-        'input,
-        'cursor: 'input,
-        'fresh: 'input,
-        'out,
-        'a,
-        'w,
-        const FRESH: bool,
-        const EMPTY: bool,
-        const POLLED: bool,
-        const REPEAT: bool,
-        const Q: usize,
-        const FAMILY: usize,
-        const CONNECT: bool,
-        R,
-        Zip,
-        P,
-        O,
-    >(
-        mut parsed: Parsed<O, R::RawHeaders, R::RawParams>,
-        framing: framing::Admission,
-        scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
-        message: super::Message<conn::Id<'d, ID>, ()>,
-        resources: Resources<'env, '_, Self::State, Self::Date<'_>, Zip, P, Q>,
-        maximum: usize,
-        mut native: Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> session::Step<Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
-    where
-        'd: 'a + 'w,
-        L: deadline::Mode<'d, ID, TransportTag: 'd>,
-        Self: Head<'env, 'd, ID, W, L, OP, Schema = R, Storage = <R as route::Schema>::Head>,
-        R: route::Schema,
-        P: session::raw::Reserve<'d, Q>,
-        O: session::raw::ReadHead<'input, 'cursor, 'fresh, FRESH, R, Self::Storage, Self::Line>,
-        O::Head: Borrow<session::raw::QueryInput<R, O::Wire>>,
-        Self: Execute<
-                'env,
-                'd,
-                POLLED,
-                REPEAT,
-                Q,
-                FAMILY,
-                CONNECT,
-                OP,
-                ID,
-                W,
-                L,
-                <R::Body as flow::raw::Codec<'d>>::Output<(), ()>,
-                Zip,
-                P::Permit,
-            >,
-        for<'frame> Self: Execute<
-                'env,
-                'd,
-                POLLED,
-                REPEAT,
-                Q,
-                FAMILY,
-                CONNECT,
-                OP,
-                ID,
-                W,
-                L,
-                <R::Body as flow::raw::Buffer<'d>>::Ready<'frame>,
-                Zip,
-                P::Permit,
-            >,
-        for<'frame, 'ranges> Self: Execute<
-                'env,
-                'd,
-                POLLED,
-                REPEAT,
-                Q,
-                FAMILY,
-                CONNECT,
-                OP,
-                ID,
-                W,
-                L,
-                <R::Body as flow::raw::Buffer<'d>>::Ranged<'frame, 'ranges, u32>,
-                Zip,
-                P::Permit,
-            >,
-    {
-        let state = scope.state;
-        let turn_ptr = scope.turn;
-        let life = &mut *scope.life;
-        let exchange = message.exchange;
-        let response = message.response;
-        let turn = unsafe { &mut *turn_ptr };
-        let denied = 'head: {
-            let mut proof = life.body(exchange);
-            if CONNECT && response.connection() == Connection::Close {
-                break 'head Rejection::Failed(wire::Failure::BadRequest);
-            }
-            let frame_in = match session::raw::admit_head::<EMPTY, R, O::Wire>(
-                framing.body(),
-                maximum,
-                &mut parsed.fields,
-                parsed.origin.head(),
-                &mut proof,
-            ) {
-                Ok(body) => body,
-                Err(reason) => break 'head reason,
-            };
-            let mut scan = Default::default();
-            let (consumed, received) = if EMPTY {
-                drop(proof);
-                let start = if FRESH {
-                    parsed.end.wire_len().get() as usize
-                } else {
-                    0
-                };
-                (start, Payload::Empty)
-            } else {
-                let progress = unsafe {
-                    turn.receive.buffered::<
-                        FRESH,
-                        POLLED,
-                        false,
-                        Self::Tag,
-                        Self::Request,
-                        R,
-                        BufferedRequest<'d, Self::Tag, R, ID, usize, ()>,
-                        Self::Line,
-                        O,
-                        _,
-                        _,
-                    >(
-                        &mut *state, &parsed, message, super::Decode { frame: frame_in, scan: &mut scan }, Self::input_route((), ()), proof,
-                    )
-                };
-                match progress {
-                    Ok(Some(complete)) => complete,
-                    pending @ Ok(None) => {
-                        drop(pending);
-                        let (input, source) = parsed.origin.into_parts();
-                        input.consume_max(usize::MAX);
-                        drop(source);
-                        turn.writer.capture = Default::default();
-                        return ControlFlow::Break(if framing.expectation().is_continue() {
-                            native.get_mut().truncate(turn.writer.checkpoint);
-                            turn.interim(input, native, life)
-                        } else {
-                            unsafe { turn.idle(state, input, native, life) }
-                        });
-                    }
-                    Err(error) => break 'head error,
-                }
-            };
-            return unsafe {
-                body::dispatch::<
-                    FRESH,
-                    POLLED,
-                    REPEAT,
-                    Q,
-                    FAMILY,
-                    CONNECT,
-                    OP,
-                    Self,
-                    R,
-                    ID,
-                    W,
-                    L,
-                    Zip,
-                    P,
-                    O,
-                >(
-                    parsed,
-                    body::Received {
-                        payload: received,
-                        scan,
-                        consumed,
-                    },
-                    maximum,
-                    scope,
-                    message,
-                    resources,
-                    native,
-                )
-            };
-        };
-        let (input, source) = parsed.origin.into_parts();
-        ControlFlow::Break(unsafe { scope.reject(input, exchange, source, denied, native) })
-    }
-
-    /// # Safety
     /// The selected slot owns this route's complete head and parser layouts until dispatch ends.
     unsafe fn respond<
         'out,
@@ -318,15 +121,14 @@ where
         Zip,
         P,
     >(
-        selected: slot::Occupied<'_, BufferedRequest<'d, Self::Tag, R, ID, B, Parser>>,
+        selected: Buffered<'_, 'd, Self::Tag, R, ID, B, Parser>,
         progress: Result<Option<Complete>, E>,
         input: &mut crate::Cursor<'_, '_>,
         scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
-        resources: Resources<'env, '_, Self::State, (), Zip, P, Q>,
+        inputs: super::Resources<'env, '_, Self::State, (), Zip, P, Q>,
         mut native: Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
     ) -> session::Step<Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
-        'd: 'a + 'w,
         L: deadline::Mode<'d, ID, TransportTag: 'd>,
         B: admit::Extent,
         E: From<ingress::Error>,
@@ -336,30 +138,18 @@ where
         session::raw::HeadData<R, storage::Shared>:
             session::raw::Origin<R, Self::Storage, storage::Shared>,
         P: session::raw::Reserve<'d, Q>,
-        Self: Execute<
-                'env,
-                'd,
-                POLLED,
-                false,
-                Q,
-                FAMILY,
-                CONNECT,
-                OP,
-                ID,
-                W,
-                L,
-                <R::Body as flow::raw::Codec<'d>>::Output<(), ()>,
-                Zip,
-                P::Permit,
-            >,
+        <R::Body as flow::raw::Codec<'d>>::Output<(), ()>: Execute<'env, 'd, POLLED, false, Q, FAMILY, CONNECT, OP, ID, W, L, Self, Zip, P::Permit>,
     {
+        use sark_core::body::flow::raw::Codec;
+
         let state = scope.state;
         let turn = unsafe { &mut *scope.turn };
         let life = &mut *scope.life;
         let mut storage = selected.into_uninit();
         let exchange = unsafe { (*storage.get_mut().as_mut_ptr()).exchange };
         let Some(complete) = (unsafe {
-            turn.resume_input::<Self::Tag, B, Parser, E, R, _>(
+            super::resume::<Self::Tag, B, Parser, E, R, _, _>(
+                turn,
                 &mut storage,
                 progress,
                 input,
@@ -368,7 +158,7 @@ where
                 Self::EMPTY_TAG,
             )
         }) else {
-            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
+            return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
         };
         let response = unsafe { (*storage.get_mut().as_mut_ptr()).response };
         let stamp = if Self::WANT_DATE {
@@ -400,13 +190,13 @@ where
                 &mut native,
             )
         }) else {
-            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
+            return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
         };
         let head: slot::Occupied<'_, session::raw::HeadData<R, storage::Shared>> = unsafe {
             slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request.head).cast())
                 .assume_init()
         };
-        let target = match resources.stream.reserve(&resources.quota) {
+        let target = match inputs.stream.reserve(&inputs.quota) {
             Ok(permit) => permit,
             Err(reason) => {
                 drop(body);
@@ -418,14 +208,14 @@ where
                     &mut turn.writer.output.reason,
                 );
                 turn.writer.rewind(&mut native);
-                return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
+                return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
             }
         };
         let value = match flow::raw::Receiver::complete(body) {
             Ok(value) => value,
             Err(rejected) => {
                 let (body, error) = rejected.into_parts();
-                body::reject_decode::<false, POLLED, _, _>(
+                super::reject_decode::<false, POLLED, _, _>(
                     life,
                     exchange,
                     (body, head),
@@ -434,15 +224,15 @@ where
                 );
                 turn.writer.rewind(&mut native);
                 drop(target);
-                return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
+                return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
             }
         };
         unsafe {
-            Self::execute::<false, false, storage::Shared, _, _>(
+            <R::Body as Codec<'d>>::Output::<(), ()>::execute::<false, false, storage::Shared, _, _>(
                 native,
                 head,
                 value,
-                Consumption {
+                super::Consumption {
                     input,
                     wire: Self::wire(&[]),
                     consumed: complete.consumed,
@@ -454,12 +244,12 @@ where
                     response,
                     id: (),
                 },
-                Resources {
-                    app: resources.app,
+                super::Resources {
+                    app: inputs.app,
                     date: Self::date(date),
-                    gzip: resources.gzip,
+                    gzip: inputs.gzip,
                     stream: target,
-                    quota: resources.quota,
+                    quota: inputs.quota,
                 },
             )
         }

@@ -24,7 +24,7 @@ use sark::{Guard, Head};
 use sark_core::{body, duplex};
 use sark_h3::frame;
 use sark_http::{
-    field,
+    field, literal,
     method::Method,
     payload::{
         fixed,
@@ -393,7 +393,7 @@ impl field::Source<headers::Application> for QpackFields {
         for _ in 0..2 {
             sink = sink.field(
                 sark_fiber::header_name!("x-qpack"),
-                field::literal!(field::Value::try_bytes(&[b'q'; 600])),
+                literal!(field::Value::try_bytes(&[b'q'; 600])),
             )?;
         }
         Ok(sink)

@@ -1,3 +1,5 @@
+use core::marker::PhantomData;
+
 use o3::buffer::{pool, write};
 use sark_http::field::{
     Indexing,
@@ -16,15 +18,14 @@ use sark_http::field::{
 };
 
 use crate::qpack::{
-    self,
+    self, Literal,
     decoder::{Error, ingress, inputs, lines},
     identity::Identity,
-    literal,
 };
 
-fn subtract(available: usize, required: usize) -> Result<usize, Error> {
-    available.checked_sub(required).ok_or(Error::FieldCapacity {
-        available,
+fn subtract(left: usize, required: usize) -> Result<usize, Error> {
+    left.checked_sub(required).ok_or(Error::FieldCapacity {
+        available: left,
         required,
     })
 }
@@ -44,17 +45,15 @@ impl<'a> RawOutput<'a> {
 
     pub(super) fn push<S: crate::Source + ?Sized>(
         &mut self,
-        name: literal::Literal<'_, S>,
-        value: literal::Literal<'_, S>,
+        name: Literal<'_, S>,
+        value: Literal<'_, S>,
         indexing: Indexing,
     ) -> Result<(), Error> {
         let budget = subtract(self.remaining, 32)?;
         let mut field = self.fields.try_field()?;
-        let name_len = name.write_to(&mut field, budget)?;
-        let limit = subtract(budget, name_len)?;
-        let data_len = value.write_to(&mut field, limit)?;
-        self.remaining = subtract(limit, data_len)?;
-        Ok(field.finish(name_len, indexing)?)
+        let limit = name.write_to(&mut field, budget)?;
+        self.remaining = value.write_to(&mut field, limit)?;
+        Ok(field.finish(budget - limit, indexing)?)
     }
 
     pub(super) fn push_proven(
@@ -85,7 +84,7 @@ pub(crate) struct FieldOutput<'a, P: rules::Policy, C: block::Initial> {
 
 pub(super) enum Name<'a, S: crate::Source + ?Sized> {
     Known(block::Named<'a>),
-    Literal(literal::Literal<'a, S>),
+    Literal(Literal<'a, S>),
 }
 
 impl<'a, P: rules::Policy, C: block::Initial> FieldOutput<'a, P, C> {
@@ -102,7 +101,7 @@ impl<'a, P: rules::Policy, C: block::Initial> FieldOutput<'a, P, C> {
             storage::Writer::try_new(lease).map_err(|cause| lower::Error::Capacity { cause })?;
         scratch.clear();
         Ok(Self {
-            state: <P::State<C> as complete::Sink<P, C>>::h3(kind, connect),
+            state: <P::State<C> as complete::Sink<P, C>>::new(kind, connect, block::Version::Three),
             writer,
             scratch,
             remaining: left,
@@ -113,19 +112,17 @@ impl<'a, P: rules::Policy, C: block::Initial> FieldOutput<'a, P, C> {
     pub(crate) fn decode<'source, A: rules::Push, I: inputs::Input<'source>>(
         &mut self,
         plan: inputs::DecodePlan<I>,
-        name: &mut buffer::Names,
-        value: &mut buffer::Values,
+        scratch: &mut Scratch,
         encoder: &ingress::State,
     ) -> Result<(), Error> {
         let (input, required, base) = plan.into_parts();
-        let mut scratch = Scratch::new(name, value);
         let lines = lines::Lines {
             input,
             base,
             output: lines::Fields::<P, A, C> {
                 output: self,
-                scratch: &mut scratch,
-                push: core::marker::PhantomData,
+                scratch,
+                push: PhantomData,
             },
         };
         match required {
@@ -175,66 +172,59 @@ impl<'a, P: rules::Policy, C: block::Initial> FieldOutput<'a, P, C> {
 
     pub(super) fn push<A: rules::Push, S: crate::Source + ?Sized>(
         &mut self,
-        scratch: &mut Scratch<'_>,
+        scratch: &mut Scratch,
         name: Name<'_, S>,
-        value: literal::Literal<'_, S>,
+        value: Literal<'_, S>,
         indexing: Indexing,
     ) -> Result<(), Error> {
         let budget = subtract(self.remaining, 32)?;
         let (name, limit) = match name {
             Name::Known(name) => (name, subtract(budget, name.span().len())?),
-            Name::Literal(name) => name.decode_name(&mut *scratch.name, budget)?,
+            Name::Literal(name) => name.retained(&mut scratch.name, budget)?,
         };
         let decision = <P::State<C> as complete::Sink<P, C>>::select(&mut self.state, name);
-        match decision {
-            decode::Indexed::Skip => {
-                let left = if let Some(identity) = &mut self.identity {
-                    let (value, left) = value.decode_into(&mut *scratch.value, limit)?;
-                    identity.try_field(name.span(), value.span())?;
-                    rules::Validate::value(&mut self.state, value.validation());
-                    left
-                } else {
-                    let (len, valid) = value.validate(limit)?;
-                    rules::Validate::value(&mut self.state, valid);
-                    subtract(limit, len)?
-                };
-                self.remaining = left;
+        self.remaining = match (decision, self.identity.as_deref_mut()) {
+            (decode::Indexed::Skip, None) => {
+                let (left, valid) = value.validate(limit)?;
+                rules::Validate::value(&mut self.state, valid);
+                left
             }
-            decode::Indexed::Buffered(rule) => {
-                let (value, left) = value.decode_into(&mut *scratch.value, limit)?;
-                if let Some(identity) = &mut self.identity {
+            (decision, identity) => {
+                let (value, left): (block::Valued<'_>, _) =
+                    value.retained(&mut scratch.value, limit)?;
+                if let Some(identity) = identity {
                     identity.try_field(name.span(), value.span())?;
                 }
                 rules::Validate::value(&mut self.state, value.validation());
-                <P::State<C> as complete::Sink<P, C>>::push::<A>(
-                    &mut self.state,
-                    &mut self.writer,
-                    self.scratch,
-                    rule,
-                    name.span(),
-                    value.span(),
-                    indexing,
-                )
-                .map_err(Into::<lower::Error>::into)?;
-                self.remaining = left;
+                if let decode::Indexed::Buffered(rule) = decision {
+                    <P::State<C> as complete::Sink<P, C>>::push::<A>(
+                        &mut self.state,
+                        &mut self.writer,
+                        self.scratch,
+                        rule,
+                        name.span(),
+                        value.span(),
+                        indexing,
+                    )
+                    .map_err(Into::<lower::Error>::into)?;
+                }
+                left
             }
-        }
+        };
         Ok(())
     }
 }
 
-pub(super) struct Scratch<'a> {
-    name: &'a mut buffer::Names,
-    value: &'a mut buffer::Values,
-}
-
-impl<'a> Scratch<'a> {
-    pub(super) fn new(name: &'a mut buffer::Names, value: &'a mut buffer::Values) -> Self {
-        Self { name, value }
-    }
+#[derive(Default)]
+pub(crate) struct Scratch {
+    name: buffer::Buffer<block::Scan>,
+    value: buffer::Buffer<block::Value>,
 }
 
 const _: () = {
     assert!(core::mem::size_of::<RawOutput<'static>>() == 2 * core::mem::size_of::<usize>());
-    assert!(core::mem::size_of::<Scratch<'static>>() == 2 * core::mem::size_of::<usize>());
+    assert!(
+        size_of::<Scratch>()
+            == size_of::<buffer::Buffer<block::Scan>>() + size_of::<buffer::Buffer<block::Value>>()
+    );
 };

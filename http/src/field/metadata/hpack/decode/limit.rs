@@ -1,3 +1,5 @@
+use core::ops::ControlFlow;
+
 use crate::{
     field::metadata::{
         block, integer,
@@ -10,9 +12,9 @@ use crate::field::metadata::hpack::decode::{self, Admission, mode, strings};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Bound(usize);
+pub(super) struct Limit(usize);
 
-impl Bound {
+impl Limit {
     pub(super) const UNBOUNDED: Self = Self(usize::MAX);
 
     pub(super) const fn new(limit: Option<usize>) -> Self {
@@ -48,7 +50,7 @@ impl Bound {
 }
 
 pub(crate) struct Budget {
-    pub(super) max: Bound,
+    pub(super) max: Limit,
     pub(super) used: usize,
     pub(crate) admission: Admission,
     resize: Resize,
@@ -70,7 +72,7 @@ const _: () = {
 impl Budget {
     pub(super) const fn new(max: Option<usize>) -> Self {
         Self {
-            max: Bound::new(max),
+            max: Limit::new(max),
             used: 0,
             admission: Admission::Admitted,
             resize: Resize::Leading,
@@ -98,7 +100,7 @@ impl Budget {
         }
     }
 
-    pub(super) fn retention(&self) -> Bound {
+    pub(super) fn retention(&self) -> Limit {
         self.max
             .after(self.used.saturating_add(dynamic::ENTRY_OVERHEAD))
     }
@@ -132,62 +134,6 @@ impl Budget {
     }
 }
 
-pub(crate) struct Literal {
-    pub(super) limit: Bound,
-    pub(super) index: mode::Index,
-}
-
-pub(crate) struct Named<M: mode::Kind> {
-    limit: Bound,
-    pub(super) mode: M::Active,
-    pub(super) name: strings::Retention,
-}
-
-impl Literal {
-    pub(super) fn begin<M: mode::Kind>(
-        self,
-        sink: &mut M,
-        span: Option<block::Named<'_>>,
-        len: usize,
-    ) -> Result<Named<M>, M::Error> {
-        let name = match span {
-            Some(_) => strings::Retention::Retained,
-            None => strings::Retention::Counted,
-        };
-        let facts = mode::Facts {
-            len,
-            index: self.index,
-        };
-        let mode = M::begin(sink, span, facts)?;
-        Ok(Named {
-            limit: self.limit,
-            mode,
-            name,
-        })
-    }
-
-    pub(super) fn retention<M: mode::Kind>(&self) -> Bound {
-        match M::NAMES {
-            strings::Retention::Retained => self.limit,
-            strings::Retention::Counted => Bound::new(Some(0)),
-        }
-    }
-}
-
-impl<M: mode::Kind> Named<M> {
-    pub(super) fn limit(&self) -> Bound {
-        self.limit.after(M::facts(&self.mode).len)
-    }
-
-    pub(super) fn route(&mut self) -> mode::Route<'_, M::Direct, M::Scratch> {
-        M::route(&mut self.mode)
-    }
-
-    pub(super) fn index(&self) -> mode::Index {
-        M::facts(&self.mode).index
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Integer {
     Indexed,
@@ -207,15 +153,24 @@ pub(crate) struct Number(integer::Continuation);
 
 pub(crate) struct LengthState {
     pub(super) number: Number,
-    pub(super) encoding: Encoding,
+    encoding: Encoding,
 }
 
 impl LengthState {
-    pub(super) const fn new(encoding: Encoding) -> Self {
-        Self {
-            number: Number::new(0x7f),
-            encoding,
+    pub(super) fn prefix(first: u8) -> ControlFlow<(usize, Encoding), Self> {
+        let (value, encoding) = strings::prefix(first);
+        if value < 0x7f {
+            ControlFlow::Break((usize::from(value), encoding))
+        } else {
+            ControlFlow::Continue(Self {
+                number: Number::new(u64::from(value)),
+                encoding,
+            })
         }
+    }
+
+    pub(super) fn finish(&self) -> Result<(usize, Encoding), decode::Error> {
+        Ok((strings::length(self.number.value())?, self.encoding))
     }
 }
 
@@ -246,10 +201,10 @@ pub(crate) struct StringState {
 }
 
 impl StringState {
-    pub(super) fn new(len: usize, encoding: Encoding, retention: strings::Retention) -> Self {
+    pub(super) fn new(len: usize, encoding: Encoding, retain: strings::Retention) -> Self {
         Self {
             string: Cursor::new(len, encoding),
-            retention,
+            retention: retain,
             validation: block::Value::new(),
         }
     }

@@ -15,10 +15,10 @@ sark-http.workspace = true
 sark-h2.workspace = true
 sark-core.workspace = true
 dope.workspace = true
-dope-fiber.workspace = true
 prost.workspace = true
 pin-project.workspace = true
 
 [dev-dependencies]
+dope-fiber.workspace = true
 dope-test.workspace = true
 prost = { workspace = true, features = ["derive"] }

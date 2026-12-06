@@ -33,9 +33,9 @@ fn usize_maximum() {
 fn decimal_failure() {
     let mut output = [0; 9];
     let mut sink = write::raw::Slice::new(&mut output);
-    let failure = 9_876_543_210u64
-        .try_write(&mut sink)
-        .expect_err("reject the complete decimal write");
+    let Err(failure) = 9_876_543_210u64.try_write(&mut sink) else {
+        panic!("reject the complete decimal write");
+    };
     let (required, room) = failure.into_parts();
     assert_eq!((required.get(), room), (10, 9));
 }

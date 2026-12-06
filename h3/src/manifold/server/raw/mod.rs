@@ -13,6 +13,7 @@ use dope::core::driver::{
         ready::{self, task::owner},
     },
 };
+use dope::core::executor::task::storage::fixed::schedule;
 use dope_quic::{
     conn::{id, scope, stream::resident::Handle},
     runtime::mux::{auth, router},
@@ -20,27 +21,22 @@ use dope_quic::{
     wire::stream::Id,
 };
 use o3::{
-    buffer::segments,
-    mem::{quota, slot},
+    buffer::{resident, segments, storage},
+    mem::{self, quota, slot},
 };
 use sark_core::{
-    body::credit,
+    body::{credit, flow},
     deadline::timeline::Transition,
+    decode,
     duplex::input::PushError,
-    life::{self, Event, Outcome, exchange},
+    life::{self, Event, Outcome},
     manifold::{
         stream::Boundary,
         task::{self, app::Spec},
     },
-    route,
+    request, route,
 };
-use sark_http::field::metadata::{
-    block,
-    section::{
-        self,
-        state::{RetainedHead, Selected},
-    },
-};
+use sark_http::field::metadata::section::{state::decode::Head, storage::Bytes};
 use std::{
     convert::Infallible, marker::PhantomData, mem::MaybeUninit, num::NonZero, ops::ControlFlow,
     pin::Pin, ptr,
@@ -53,18 +49,55 @@ mod occupied;
 mod receiver;
 mod reply;
 mod stream;
-mod streams;
+mod tasks;
 
 pub use body::Body;
 pub use duplex::Duplex;
 pub use input::Input;
+pub use occupied::Occupied;
 pub(in crate::manifold) use occupied::{Book, Entry};
-pub use occupied::{Buffers, Occupied};
-use occupied::{Payload, Queue, Reserved, Slot};
-pub use receiver::{Receiver, Vacant};
+use occupied::{Payload, Reserved, Slot};
+pub use receiver::Receiver;
 pub use reply::Reply;
 pub use stream::Stream;
-pub use streams::Tasks;
+pub use tasks::Tasks;
+
+type Inbound<'d, Q, P> = flow::raw::Receiver<'d, <Q as route::Schema>::Body, (), Infallible, P>;
+
+type BodyParts<'a, 'd, A, M, O, const ID: u8, T> =
+    (Input<'a, 'd, A, M, O, ID>, credit::raw::Loan<T, O>);
+
+type Buffered<'d, T, Q, P> = decode::raw::Buffered<
+    T,
+    <<Q as route::Schema>::Head as request::Projection<Q>>::Data<Bytes>,
+    Inbound<'d, Q, P>,
+>;
+
+type Selected<'plane, 'turn, 'd, Q, Case, const ID: u8> =
+    schedule::raw::Item<'plane, 'turn, 'd, Q, server::Handle<'d, ID>, server::Handle<'d, ID>, Case>;
+type Connections<'scope, 'd, Auth, A, const ID: u8, L, E, M, B> =
+    router::Set<'scope, 'd, Auth, server::Session<'d, A, ID, L, E, M>, ID, B>;
+
+type Installed<'slot, 'quota, 'd, Task, Flat, Case, const ID: u8, const N: usize> = (
+    Task,
+    schedule::raw::Record<
+        'slot,
+        'd,
+        Flat,
+        server::Handle<'d, ID>,
+        schedule::raw::Attached<'slot, 'd, server::Handle<'d, ID>>,
+        Case,
+    >,
+    task::Quota<'quota, N>,
+);
+
+pub struct Buffers<'d> {
+    pub(super) request: credit::Limits,
+    connection: credit::Limits,
+    segments: mem::raw::Owner<
+        segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+    >,
+}
 
 pub struct Data<'d> {
     pub source: Option<segments::raw::Data<'d, (), Infallible>>,
@@ -80,8 +113,6 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
     fn release<O: credit::Origin>(
         input: credit::raw::Loan<slot::Occupied<'_, Self::Incoming>, O>,
     ) -> credit::Release<O>;
-
-    fn rejection(error: &task::Error<Self::Admission>) -> route::Reject;
 
     fn register(
         self: Pin<&Self>,
@@ -101,12 +132,8 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
 
     fn h3_begin<'a, 'scope, G, O, D, B>(
         &self,
-        head: RetainedHead<
-            <Self::Plan as section::Policy>::Block,
-            Selected<Self::Plan>,
-            block::Plan,
-        >,
-        root: Vacant<'a, 'd, Self, O::Retention, G, ID>,
+        head: Head<Self::Plan>,
+        root: Input<'a, 'd, Self, O::Retention, G, ID, true>,
         ledger: &mut credit::raw::Ledger<'_, G>,
         buffers: &Buffers<'d>,
         native: &mut head::Head<'_, 'scope, 'd, Self, O, D, B, ID>,
@@ -169,7 +196,7 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
 
     fn drive_tasks<'scope, 'turn, O, L, E, B, A>(
         self: Pin<&mut Self>,
-        conns: router::Set<'scope, 'd, A, server::Session<'d, Self, ID, L, E, O::Retention>, ID, B>,
+        conns: Connections<'scope, 'd, A, Self, ID, L, E, O::Retention, B>,
         life: &mut O,
         parent: Option<ready::Target<'d>>,
         work: app::Work<'turn, 'd>,
@@ -206,14 +233,14 @@ unsafe fn withdraw<I, C, D, T, R, B, V>(entry: *mut Entry<I, C, D, T, R, B>, fie
     owned
 }
 
-pub(in crate::manifold) fn stop_stream<'scope, 'd, B: Recv, const ID: u8>(
+pub(in crate::manifold) fn stop_stream<'scope, 'd, B: Recv, const ID: u8, const SEND: bool>(
     conn: &mut scope::Access<'scope, 'd, ID, B>,
     resident: Handle<'scope>,
     stream: Id,
 ) {
     use dope_quic::errors::Code;
     use dope_quic::wire::stream::Direction;
-    if !matches!(stream.direction(), Direction::Bidi) {
+    if !SEND || !matches!(stream.direction(), Direction::Bidi) {
         return;
     }
     let code = ErrorCode::RequestCancelled;
@@ -229,23 +256,14 @@ pub(in crate::manifold) unsafe fn vacant<'a, T>(tag: *mut u8) -> slot::raw::Vaca
     unsafe { slot::raw::Vacant::new(&mut *value) }
 }
 
-pub(in crate::manifold) fn finish_input<
-    'd,
-    'scope,
-    O,
-    D,
-    B,
-    A: Application<'d, ID>,
-    M: release::Mode,
-    const ID: u8,
->(
-    book: &mut Book<'d, A, M, ID>,
+pub(in crate::manifold) fn finish_input<'d, 'scope, O, D, B, A: Application<'d, ID>, const ID: u8>(
+    book: &mut Book<'d, A, O::Retention, ID>,
     owner: Option<requests::Identity>,
     index: Option<u32>,
     app: &A,
     native: &mut head::Head<'_, 'scope, 'd, A, O, D, B, ID>,
 ) where
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
+    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: release::Mode>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     D: deadline::State<'d>,
     B: Recv,
@@ -315,17 +333,8 @@ pub(in crate::manifold) fn finish_input<
     });
 }
 
-pub(in crate::manifold) fn push_input<
-    'd,
-    'scope,
-    O,
-    D,
-    B,
-    A: Application<'d, ID>,
-    M: release::Mode,
-    const ID: u8,
->(
-    book: &mut Book<'d, A, M, ID>,
+pub(in crate::manifold) fn push_input<'d, 'scope, O, D, B, A: Application<'d, ID>, const ID: u8>(
+    book: &mut Book<'d, A, O::Retention, ID>,
     owner: Option<requests::Identity>,
     index: Option<u32>,
     app: &A,
@@ -333,7 +342,7 @@ pub(in crate::manifold) fn push_input<
     boundary: Boundary,
     native: &mut head::Head<'_, 'scope, 'd, A, O, D, B, ID>,
 ) where
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention = M>
+    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: release::Mode>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     D: deadline::State<'d>,
     B: Retain<'d>,
@@ -384,20 +393,13 @@ pub(in crate::manifold) fn push_input<
                             let (input, cause) = rejected.into_parts();
                             (input, Error::Segments(cause))
                         }
-                        PushError::Finish { input, error } => (input, Error::Duplex(error)),
                     };
                     drop(input);
                     return live.reject_input(error.code(), native);
                 }
                 live.wake_if_idle();
                 if let Err(code) = native.progress(id, bytes, boundary) {
-                    return native.close(code);
-                }
-                if boundary == Boundary::End {
-                    native.life.observe(Event::InputFinished(exchange::Id::new(
-                        native.handle,
-                        id.stream_id(),
-                    )));
+                    native.close(code);
                 }
             }
             Entry::Responding(_) | Entry::Response(_) | Entry::Closing(_) => {
@@ -411,13 +413,7 @@ pub(in crate::manifold) fn push_input<
                     return native.close(error.code());
                 }
                 if let Err(code) = native.progress(id, bytes, boundary) {
-                    return native.close(code);
-                }
-                if boundary == Boundary::End {
-                    native.life.observe(Event::InputFinished(exchange::Id::new(
-                        native.handle,
-                        id.stream_id(),
-                    )));
+                    native.close(code);
                 }
             }
             Entry::Stopped => {

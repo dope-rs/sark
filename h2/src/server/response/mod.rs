@@ -1,5 +1,3 @@
-use std::ptr;
-
 use o3::{buffer::hold, mem::slot};
 use sark_core::{
     life::{self, exchange, response::Sink},
@@ -29,22 +27,19 @@ pub struct Head<'d> {
     pub(in crate::server) count: Count,
 }
 
-impl<'d> Head<'d> {
+impl Head<'_> {
     pub(in crate::server) fn new<'a>(
-        mut target: slot::raw::Vacant<'a, Self>,
+        target: slot::raw::Vacant<'a, Self>,
         state: State,
         count: Count,
     ) -> slot::Occupied<'a, Self> {
-        let dest = target.get_mut().as_mut_ptr();
-        // SAFETY: the caller's vacancy retains this exact final head field exclusively.
-        unsafe {
-            ptr::addr_of_mut!((*dest).pending).write(raw::Pending::empty());
-            ptr::addr_of_mut!((*dest).state).write(state);
-            ptr::addr_of_mut!((*dest).linked).write(hold::Charge::default());
-            ptr::addr_of_mut!((*dest).copied).write(false);
-            ptr::addr_of_mut!((*dest).count).write(count);
-            target.assume_init()
-        }
+        target.insert(Self {
+            pending: raw::Pending::Empty,
+            state,
+            linked: hold::Charge::default(),
+            copied: false,
+            count,
+        })
     }
 
     pub(in crate::server) fn observe<C: Copy, M>(

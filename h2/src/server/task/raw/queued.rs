@@ -32,7 +32,7 @@ use sark_core::{
     manifold::{
         schedule::{ControlTurn, DataTurn, WorkClass},
         server::drain::Progress,
-        task::{Fixed, Storage},
+        task::{Fixed, Quota, Storage},
     },
 };
 use sark_http::{field::metadata::section::rules, payload::response::dispatch, request::Id};
@@ -41,7 +41,7 @@ use crate::{
     conn::DataBlock,
     frame::numbers,
     server::{
-        self,
+        Target,
         app::Response,
         task::{
             self, identify,
@@ -54,25 +54,16 @@ use crate::{
     stream,
 };
 
-pub struct Batch<'a, 'meta, 'work, 'd, I, ID: Identity + 'd, F: rules::Policy, M, P, T> {
-    pub book: &'a mut super::Requests<I, 9>,
-    pub native: &'a mut task::Connection<'d, F>,
-    pub turn: &'a mut super::Turn<'meta, 'work, 'd, conn::Id<'d, ID>, M, P>,
-    pub table: &'a mut registry::Table,
-    pub index: &'a mut direct::Table<stream::Key, T>,
-    pub sent: bool,
-}
-
 /// # Safety
 /// Each dequeued variant must use its matching generated task, request layout and quota.
 pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
     Storage<'d> + task::raw::BodyResume<'d, ID>
 {
     fn poll<'plane, 'call, 'turn, M, P, F>(
-        item: super::Ready<'plane, 'turn, 'd, Self, ID>,
+        item: schedule::raw::Item<'plane, 'turn, 'd, Self, Target<'d, ID>>,
         driver: &'call mut Local<'d>,
         quotas: &mut Self::Quotas,
-        batch: &mut Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
+        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
     ) -> (Flow, ControlTurn<DataBlock>)
     where
         'd: 'call,
@@ -89,8 +80,8 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
             'slot,
             'd,
             Self,
-            server::Target<'d, ID>,
-            schedule::raw::Attached<'slot, 'd, server::Target<'d, ID>>,
+            Target<'d, ID>,
+            schedule::raw::Attached<'slot, 'd, Target<'d, ID>>,
         >,
         binding: registry::Entry<'reg, R::Task>,
         row: entry::raw::Slot<'row, stream::Key, R::Incoming, 9, true>,
@@ -105,8 +96,8 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
         F: rules::Policy;
 
     fn poll_head<'plane, 'call, 'turn, M, P, F>(
-        batch: &mut Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
-        item: super::Ready<'plane, 'turn, 'd, Self, ID>,
+        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
+        item: schedule::raw::Item<'plane, 'turn, 'd, Self, Target<'d, ID>>,
         driver: &'call mut Local<'d>,
     ) -> (Flow, ControlTurn<DataBlock>)
     where
@@ -129,8 +120,8 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
     /// # Safety
     /// The selected case owns this future and its fixed tag identifies its output in the request row.
     unsafe fn poll_fixed<'plane, 'call, 'turn, M, P, F, Route, V, Case, Tag: Copy, const N: usize>(
-        batch: &mut Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
-        item: super::Ready<'plane, 'turn, 'd, Self, ID, Case>,
+        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
+        item: schedule::raw::Item<'plane, 'turn, 'd, Self, Target<'d, ID>, Target<'d, ID>, Case>,
         driver: &'call mut Local<'d>,
         quota: [&mut u32; N],
         fixed: Tag,
@@ -170,9 +161,7 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
             Poll::Ready(output) => output,
         };
         let queue = selected.parts_mut().0.owners();
-        let stream = sark_core::manifold::task::Quota::new(quota)
-            .discard(selected.into_parts().0)
-            .stream();
+        let stream = Quota::new(quota).discard(selected.into_parts().0).stream();
         let binding = table.entry(index, stream);
         batch.sent = true;
         let Some(binding) = binding else {
@@ -183,8 +172,8 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
 
         let call = identify(turn.owner, stream);
         turn.mode.observe(life::Event::TaskPollReady(call));
-        let blocked =
-            (carrier.queued() >= turn.limits.max_outbound_bytes).then_some(DataBlock::Egress);
+        let blocked = (carrier.protocol().queued() >= turn.limits.max_outbound_bytes)
+            .then_some(DataBlock::Egress);
         let mut vacant = match book.requests.try_vacant(stream) {
             Ok(vacant) => vacant,
             Err(failure) => {
@@ -194,19 +183,18 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
                 return (Flow::Yield, ControlTurn::idle());
             }
         };
-        if blocked.is_none() && carrier.streams().headers().is_ready() {
+        if blocked.is_none() && carrier.protocol().is_idle() {
             if let Some(observer) = turn.mode.observer() {
                 Transitions::transition(observer, call.stream(), Transition::ResponseReady);
             }
             let control = unsafe {
                 response::raw::Output::<'_, 'd, R::Incoming, 9, false, true, false>::complete::<
                     ID,
-                    F,
                     M,
                     P,
                     Route,
                     V::Output,
-                >(vacant, request, output, carrier, turn)
+                >(vacant, request, output, carrier.egress(), turn)
             };
             return (queued_flow(queue, turn.owner, false), control);
         }
@@ -231,7 +219,7 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
     }
 
     fn drive<'brand, M, P, F>(
-        batch: &mut Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
+        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
         mut tasks: Pin<&mut Scope<'brand, super::Pool<'d, Self, ID>>>,
         quotas: &mut Self::Quotas,
         driver: &mut Local<'d>,
@@ -289,14 +277,14 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
         R: task::raw::Worker<'d, ID, Task = fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
         'd: 'row,
     {
-        if !carrier.streams().headers().is_ready() {
+        if !carrier.protocol().is_idle() {
             return ControlTurn::blocked(DataBlock::Egress).apply(row);
         }
         let key = row.key();
         let Some(binding) = tasks.entry(index, key) else {
             row.into_uninit();
-            reject::raw::close::<_, _, _, _, true>(
-                carrier,
+            reject::raw::close::<_, _, true>(
+                carrier.egress(),
                 identify(turn.owner, key),
                 numbers::ErrorCode::InternalError,
                 turn.mode,
@@ -308,8 +296,8 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
             '_,
             'd,
             Self,
-            server::Target<'d, ID>,
-            schedule::raw::Attached<'_, 'd, server::Target<'d, ID>>,
+            Target<'d, ID>,
+            schedule::raw::Attached<'_, 'd, Target<'d, ID>>,
         > = unsafe {
             depot::raw::Proof::<_, Initialized<()>>::new((entries.as_mut(), binding.task()))
         }

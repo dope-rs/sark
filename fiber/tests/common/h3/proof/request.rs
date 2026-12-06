@@ -4,7 +4,8 @@ use o3::buffer::storage;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::frame;
 use sark_h3::frame::{ErrorCode, Payload};
-use sark_http::field::{Entry, Lower, Pseudo, Source, Value, literal};
+use sark_http::field::{Entry, Lower, Pseudo, Source, Value};
+use sark_http::literal;
 
 use crate::common::h3::proof::Dispatch;
 
@@ -114,7 +115,7 @@ impl<'a> Spec<'a> {
             literal!(Lower::try_bytes(b"x-name")),
             literal!(Value::try_bytes(b"alice")),
         ),
-        Entry::content_length::<0>(),
+        Entry::fixed_len::<0>(),
     ];
 
     pub fn length_head(len: usize) -> Result<Vec<u8>, String> {

@@ -9,9 +9,9 @@ use sark_http::{
 };
 
 use crate::qpack::{
-    self,
+    self, Literal,
     decoder::{Error, fields, inputs},
-    dynamics, literal, statics,
+    dynamics, statics,
 };
 
 fn indexing(first: u8, mask: u8) -> Indexing {
@@ -76,9 +76,9 @@ pub(super) struct Lines<I, O> {
     pub(super) output: O,
 }
 
-pub(super) struct Fields<'work, 'output, 'literal, P: rules::Policy, A, C: block::Initial> {
+pub(super) struct Fields<'work, 'output, P: rules::Policy, A, C: block::Initial> {
     pub(super) output: &'work mut fields::FieldOutput<'output, P, C>,
-    pub(super) scratch: &'work mut fields::Scratch<'literal>,
+    pub(super) scratch: &'work mut fields::Scratch,
     pub(super) push: marker::PhantomData<A>,
 }
 
@@ -88,12 +88,12 @@ pub(super) trait Sink {
     fn literal<S: crate::Source + ?Sized>(
         &mut self,
         name: fields::Name<'_, S>,
-        value: literal::Literal<'_, S>,
+        value: Literal<'_, S>,
         indexing: Indexing,
     ) -> Result<(), Error>;
 }
 
-impl<P: rules::Policy, A: rules::Push, C: block::Initial> Sink for Fields<'_, '_, '_, P, A, C> {
+impl<P: rules::Policy, A: rules::Push, C: block::Initial> Sink for Fields<'_, '_, P, A, C> {
     fn indexed(&mut self, name: block::Named<'_>, value: block::Valued<'_>) -> Result<(), Error> {
         self.output.push_proven::<A>(name, value)
     }
@@ -101,7 +101,7 @@ impl<P: rules::Policy, A: rules::Push, C: block::Initial> Sink for Fields<'_, '_
     fn literal<S: crate::Source + ?Sized>(
         &mut self,
         name: fields::Name<'_, S>,
-        value: literal::Literal<'_, S>,
+        value: Literal<'_, S>,
         indexing: Indexing,
     ) -> Result<(), Error> {
         self.output
@@ -117,11 +117,11 @@ impl Sink for &mut fields::RawOutput<'_> {
     fn literal<S: crate::Source + ?Sized>(
         &mut self,
         name: fields::Name<'_, S>,
-        value: literal::Literal<'_, S>,
+        value: Literal<'_, S>,
         indexing: Indexing,
     ) -> Result<(), Error> {
         let name = match name {
-            fields::Name::Known(name) => literal::Literal::raw_span(name.span()),
+            fields::Name::Known(name) => Literal::raw_span(name.span()),
             fields::Name::Literal(name) => name,
         };
         self.push(name, value, indexing)

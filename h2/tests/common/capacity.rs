@@ -20,16 +20,17 @@ use sark_h2::{
 use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::{
     field::{self, metadata::map::record::Entry},
+    literal,
     preface::CLIENT,
 };
 
 use crate::common::{headers::entry, hpack, protocol::Session};
 
 pub const POST: [field::Entry<'static>; 4] = [
-    field::literal!(entry(b":method", b"POST")),
-    field::literal!(entry(b":scheme", b"http")),
-    field::literal!(entry(b":path", b"/")),
-    field::literal!(entry(b":authority", b"localhost")),
+    literal!(entry(b":method", b"POST")),
+    literal!(entry(b":scheme", b"http")),
+    literal!(entry(b":path", b"/")),
+    literal!(entry(b":authority", b"localhost")),
 ];
 
 pub struct Upload {
@@ -53,12 +54,11 @@ impl Upload {
     ) -> Result<(Connection<'d, Response>, Connection<'d, Plan>, Id), Build> {
         let mut client = Connection::<Response>::try_new().map_err(Build::Config)?;
         let id = client
-            .streams()
-            .headers()
+            .egress()
             .request(POST, Boundary::More)
             .map_err(Build::Connection)?;
         let mut server = Connection::<Plan>::with_config(self.config).map_err(Build::Config)?;
-        let outbound = client.output().0;
+        let outbound = client.protocol().output().0;
         let settings = Header::parse(&outbound[CLIENT.len()..]).map_err(Build::Parse)?;
         let head_end = CLIENT.len() + frame::HEADER_LEN + settings.length.into_usize();
         let _ = server
@@ -68,7 +68,7 @@ impl Upload {
         Session::new(&mut server)
             .try_drain()
             .map_err(Build::Connection)?;
-        server.transfer().drain(usize::MAX);
+        server.consume(usize::MAX);
         let _ = server
             .ingress()
             .ingest(&outbound[head_end..])
@@ -76,8 +76,8 @@ impl Upload {
         Session::new(&mut server)
             .try_drain()
             .map_err(Build::Connection)?;
-        server.transfer().drain(usize::MAX);
-        client.transfer().drain(usize::MAX);
+        server.consume(usize::MAX);
+        client.consume(usize::MAX);
         Ok((client, server, id))
     }
 }
@@ -206,5 +206,5 @@ pub enum Build {
     Continuation { id: Id, bytes: usize },
 }
 
-pub const RESPONSE_OK: [field::Entry<'static>; 1] = [field::literal!(entry(b":status", b"200"))];
+pub const RESPONSE_OK: [field::Entry<'static>; 1] = [literal!(entry(b":status", b"200"))];
 pub const RETAINED_BODY: [u8; 4096] = [b'x'; 4096];

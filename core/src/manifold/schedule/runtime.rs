@@ -2,16 +2,18 @@ use std::{cell, marker, ops};
 
 use o3::{
     alloc,
-    depot::{array::Index, capacity},
+    depot::{array::Index, capacity, queue::indexed::lanes::entry},
 };
 
 use crate::manifold::{
     self,
     schedule::{
-        Activation, Block, Insert, LANES, Occupied, Records, Vacancy, Wake, drive::Round,
-        policy::Policy,
+        Activation, Block, Insert, LANES, Occupied, Records, Wake, drive::Round, policy::Policy,
     },
 };
+
+type Selected<'a, K, T, B, const N: usize> =
+    ops::ControlFlow<Occupied<'a, K, T, B, N>, entry::raw::Slot<'a, K, T, N, false>>;
 
 /// Bounded scheduling driver over one canonical resident queue domain.
 pub struct Runtime<K: manifold::raw::Key, T, B: Block, const N: usize = LANES> {
@@ -19,9 +21,6 @@ pub struct Runtime<K: manifold::raw::Key, T, B: Block, const N: usize = LANES> {
     pub(super) policy: Policy,
     block: marker::PhantomData<cell::Cell<B>>,
 }
-
-type Selection<'a, K, T, B, const N: usize> =
-    ops::ControlFlow<Occupied<'a, K, T, B, N>, Vacancy<'a, K, T, N>>;
 
 impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
     pub fn try_bounded(cap: capacity::Count, limit: capacity::Count) -> Result<Self, alloc::Error> {
@@ -57,7 +56,7 @@ impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
         ))
     }
 
-    pub fn select(&mut self, stream: K) -> Result<Selection<'_, K, T, B, N>, Insert<K, ()>> {
+    pub fn select(&mut self, stream: K) -> Result<Selected<'_, K, T, B, N>, Insert<K, ()>> {
         let used = self.records.len();
         let limit = self.records.limit.get();
         match self.records.slots.select(stream) {
@@ -92,7 +91,10 @@ impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
         Ok(())
     }
 
-    pub fn try_vacant(&mut self, stream: K) -> Result<Vacancy<'_, K, T, N>, Insert<K, ()>> {
+    pub fn try_vacant(
+        &mut self,
+        stream: K,
+    ) -> Result<entry::raw::Slot<'_, K, T, N, false>, Insert<K, ()>> {
         let (slot, ()) = self.records.try_vacant(stream, ())?;
         Ok(slot)
     }

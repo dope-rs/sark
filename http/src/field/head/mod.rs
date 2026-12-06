@@ -196,10 +196,10 @@ impl Qualities {
         flags: &mut Flags,
         raw: &[u8],
     ) -> Result<Option<(Bounds, Self)>, Error> {
-        let Some(bounds) = Bounds::trim(raw)? else {
+        let Some((bounds, raw)) = Bounds::trim(raw)? else {
             return Ok(None);
         };
-        let encoding = Self::try_apply(message, flags, bounds.value(raw))?;
+        let encoding = Self::try_apply(message, flags, raw)?;
         Ok(Some((bounds, encoding)))
     }
 

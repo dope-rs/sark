@@ -29,7 +29,7 @@ pub struct Listeners<'d, A, B> {
     driver: PhantomData<driver::Reference<'d>>,
 }
 
-impl<'d, A, B> Listeners<'d, A, B> {
+impl<A, B> Listeners<'_, A, B> {
     pub fn new(first: A, second: B) -> Self {
         Self {
             first,

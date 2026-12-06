@@ -1,5 +1,5 @@
 //! Affine duplex transition machine.
-use std::{borrow::BorrowMut, convert::Infallible};
+use std::{borrow::BorrowMut, convert::Infallible, ops::ControlFlow};
 
 use o3::buffer::{segments, write};
 
@@ -34,59 +34,9 @@ struct Staged {
 /// Exact disposition of the session output half.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Output {
+enum Output {
     Open,
     Finished,
-}
-
-#[derive(Clone, Copy)]
-struct Next {
-    settled: After,
-    flags: u8,
-    output: Output,
-}
-
-impl Next {
-    const fn after(&self) -> After {
-        match self.settled {
-            After::Finished => After::Finished,
-            After::Turn => After::Turn,
-            After::Idle if self.flags & INPUT_FINISH_PENDING != 0 => After::Turn,
-            After::Idle => After::Idle,
-        }
-    }
-
-    const fn reduce(mut flags: u8, mut output: Output, staged: Staged) -> Self {
-        let settled = match staged.directive {
-            duplex::Directive::Wait => match staged.resume {
-                Resume::Idle => After::Idle,
-                Resume::Turn => After::Turn,
-            },
-            duplex::Directive::Activate => After::Turn,
-            duplex::Directive::FinishOutput => {
-                output = Output::Finished;
-                if flags == INPUT_FINISH_HELD {
-                    flags = 0;
-                    After::Finished
-                } else {
-                    match staged.resume {
-                        Resume::Idle => After::Idle,
-                        Resume::Turn => After::Turn,
-                    }
-                }
-            }
-            duplex::Directive::FinishSession => {
-                flags = 0;
-                output = Output::Finished;
-                After::Finished
-            }
-        };
-        Self {
-            settled,
-            flags,
-            output,
-        }
-    }
 }
 
 /// Exact session owner with one mutually exclusive input/output slot.
@@ -127,16 +77,6 @@ impl<'d, D: duplex::Session<'d>> Input<'_, 'd, D> {
         self.0.pending = Some(input);
     }
 }
-/// Validated orderly-input finish bound to one machine borrow.
-#[must_use = "commit the validated input finish"]
-pub struct Finish<'a, 'd, D: duplex::Session<'d>>(&'a mut Machine<'d, D>);
-
-impl<'d, D: duplex::Session<'d>> Finish<'_, 'd, D> {
-    pub fn commit(self) {
-        self.0.flags |= INPUT_FINISH_PENDING | INPUT_FINISH_HELD;
-    }
-}
-
 /// Transport disposition causally adjacent to one admitted output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -181,16 +121,17 @@ pub enum FinishError {
 pub struct Emission<'turn, 'out, 'd, D: duplex::Session<'d>, L> {
     machine: &'turn mut Machine<'d, D>,
     prefix: write::raw::Stage<'turn, 'out, L>,
-    next: Next,
-    end: End,
+    staged: Staged,
 }
-
-pub type Prepared<'turn, 'out, 'd, D, L> =
-    Result<Option<Emission<'turn, 'out, 'd, D, L>>, Violation>;
 
 impl<'d, D: duplex::Session<'d>, L: BorrowMut<usize>> Emission<'_, '_, 'd, D, L> {
     pub const fn end(&self) -> End {
-        self.end
+        match (self.machine.output, self.staged.directive) {
+            (Output::Finished, _)
+            | (Output::Open, duplex::Directive::Wait | duplex::Directive::Activate) => End::Open,
+            (Output::Open, duplex::Directive::FinishOutput) => End::FinishOutput,
+            (Output::Open, duplex::Directive::FinishSession) => End::FinishSession,
+        }
     }
 
     pub fn output(&mut self) -> &mut Option<segments::raw::Data<'d, (), Infallible>> {
@@ -198,19 +139,13 @@ impl<'d, D: duplex::Session<'d>, L: BorrowMut<usize>> Emission<'_, '_, 'd, D, L>
     }
 
     pub fn commit(self) -> After {
-        let Self {
-            machine,
-            prefix,
-            next,
-            end: _,
-        } = self;
-        prefix.commit();
-        machine.commit(next)
+        self.prefix.commit();
+        self.machine.commit(self.staged)
     }
 
     pub fn pending<R, E>(mut self, receipt: R) -> Transaction<R, E> {
         if !self.prefix.body().is_empty() {
-            let output = core::mem::take(&mut self.machine.pending);
+            let output = self.machine.pending.take();
             self.machine.terminate();
             drop(output);
             return Transaction::Violation(Violation::PrefixPending);
@@ -269,24 +204,26 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
         }
     }
 
-    pub fn prepare_output(
+    pub fn egress(
         &mut self,
         scratch: &mut Vec<u8>,
-    ) -> core::ops::ControlFlow<Result<After, Violation>, &mut Self> {
+    ) -> ControlFlow<Result<After, Violation>, &mut Self> {
+        if self.progress() != Progress::Turn {
+            return ControlFlow::Break(Ok(After::Idle));
+        }
         if matches!(self.output, Output::Open) {
-            return core::ops::ControlFlow::Continue(self);
+            return ControlFlow::Continue(self);
         }
         let mut bytes = [];
         let mut output = write::raw::Slice::new(&mut bytes);
         let Some(staged) = self.advance(output.reborrow(), scratch) else {
-            return core::ops::ControlFlow::Break(Ok(After::Idle));
+            return ControlFlow::Break(Ok(After::Idle));
         };
         if self.pending.is_some() {
             self.terminate();
-            return core::ops::ControlFlow::Break(Err(Violation::OutputAfterFinish));
+            return ControlFlow::Break(Err(Violation::OutputAfterFinish));
         }
-        let next = Next::reduce(self.flags, self.output, staged);
-        core::ops::ControlFlow::Break(Ok(self.commit(next)))
+        ControlFlow::Break(Ok(self.commit(staged)))
     }
 
     pub const fn hold(&self) -> Hold {
@@ -297,40 +234,39 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
         }
     }
 
-    /// Binds an orderly-input finish while preserving the caller's exact owner
-    /// on both transition outcomes.
-    pub fn finish<I>(&mut self, owner: I) -> Result<(Finish<'_, 'd, D>, I), (FinishError, I)> {
-        match self.finish_error() {
-            Some(error) => Err((error, owner)),
-            None => Ok((Finish(self), owner)),
+    pub fn finish(&mut self) -> Result<(), FinishError> {
+        if self.progress() == Progress::Finished {
+            return Err(FinishError::Closed);
         }
+        if self.hold() == Hold::Held {
+            return Err(FinishError::Finished);
+        }
+        self.mark_fin();
+        Ok(())
+    }
+
+    pub(super) fn mark_fin(&mut self) {
+        self.flags |= INPUT_FINISH_PENDING | INPUT_FINISH_HELD;
     }
 
     pub fn prepare<'turn, 'out, L: BorrowMut<usize>>(
         &'turn mut self,
         mut prefix: write::raw::Stage<'turn, 'out, L>,
         scratch: &mut Vec<u8>,
-    ) -> Prepared<'turn, 'out, 'd, D, L> {
+    ) -> duplex::Prepared<'turn, 'out, 'd, D, L> {
         let Some(staged) = self.advance(prefix.body(), scratch) else {
             return Ok(None);
         };
-        let written = prefix.body().len();
-        if matches!(self.output, Output::Finished) && (written != 0 || self.pending.is_some()) {
+        if matches!(self.output, Output::Finished)
+            && (!prefix.body().is_empty() || self.pending.is_some())
+        {
             self.terminate();
             return Err(Violation::OutputAfterFinish);
         }
-        let end = match (self.output, staged.directive) {
-            (Output::Finished, _)
-            | (Output::Open, duplex::Directive::Wait | duplex::Directive::Activate) => End::Open,
-            (Output::Open, duplex::Directive::FinishOutput) => End::FinishOutput,
-            (Output::Open, duplex::Directive::FinishSession) => End::FinishSession,
-        };
-        let next = Next::reduce(self.flags, self.output, staged);
         Ok(Some(Emission {
             machine: self,
             prefix,
-            next,
-            end,
+            staged,
         }))
     }
 
@@ -354,7 +290,7 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
                 } else {
                     Resume::Idle
                 };
-                let directive = if let Some(input) = self.pending.take() {
+                let action = if let Some(input) = self.pending.take() {
                     self.session
                         .receive(input, output.reborrow(), scratch, &mut self.pending)
                 } else if activate {
@@ -366,22 +302,44 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
                     self.session
                         .finish(output.reborrow(), scratch, &mut self.pending)
                 };
-                let staged = Staged { directive, resume };
+                let staged = Staged {
+                    directive: action,
+                    resume,
+                };
                 self.phase = Phase::Action(staged);
                 Some(staged)
             }
         }
     }
 
-    fn commit(&mut self, next: Next) -> After {
-        self.phase = match next.settled {
+    fn commit(&mut self, staged: Staged) -> After {
+        let resume = match staged.resume {
+            Resume::Idle => After::Idle,
+            Resume::Turn => After::Turn,
+        };
+        let after = match staged.directive {
+            duplex::Directive::FinishOutput if self.flags != INPUT_FINISH_HELD => {
+                self.output = Output::Finished;
+                resume
+            }
+            duplex::Directive::FinishSession | duplex::Directive::FinishOutput => {
+                self.flags = 0;
+                self.output = Output::Finished;
+                After::Finished
+            }
+            duplex::Directive::Activate => After::Turn,
+            duplex::Directive::Wait => resume,
+        };
+        self.phase = match after {
             After::Idle => Phase::Idle,
             After::Turn => Phase::Turn,
             After::Finished => Phase::Finished,
         };
-        self.flags = next.flags;
-        self.output = next.output;
-        next.after()
+        if after == After::Idle && self.flags & INPUT_FINISH_PENDING != 0 {
+            After::Turn
+        } else {
+            after
+        }
     }
 
     fn terminate(&mut self) {
@@ -389,18 +347,6 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
         self.phase = Phase::Finished;
         self.flags = 0;
         self.output = Output::Finished;
-    }
-
-    fn finish_error(&self) -> Option<FinishError> {
-        match self.progress() {
-            Progress::Finished => Some(FinishError::Closed),
-            Progress::Idle | Progress::Turn
-                if self.flags & (INPUT_FINISH_PENDING | INPUT_FINISH_HELD) != 0 =>
-            {
-                Some(FinishError::Finished)
-            }
-            Progress::Idle | Progress::Turn => None,
-        }
     }
 
     /// Retires the session once at the adapter's observable close boundary.
@@ -415,8 +361,8 @@ impl<'d, D: duplex::Session<'d>> Machine<'d, D> {
 const _: () = {
     assert!(core::mem::size_of::<Resume>() == core::mem::size_of::<bool>());
     assert!(core::mem::align_of::<Resume>() == core::mem::align_of::<bool>());
-    assert!(core::mem::size_of::<Next>() == 3);
-    assert!(core::mem::align_of::<Next>() == 1);
+    assert!(core::mem::size_of::<Staged>() == 2);
+    assert!(core::mem::align_of::<Staged>() == 1);
     assert!(core::mem::size_of::<After>() == core::mem::size_of::<u8>());
     assert!(core::mem::align_of::<After>() == core::mem::align_of::<u8>());
     assert!(core::mem::size_of::<Output>() == core::mem::size_of::<u8>());
@@ -428,10 +374,6 @@ const _: () = {
     );
     assert!(
         core::mem::size_of::<Input<'static, 'static, duplex::Never>>()
-            == core::mem::size_of::<usize>()
-    );
-    assert!(
-        core::mem::size_of::<Finish<'static, 'static, duplex::Never>>()
             == core::mem::size_of::<usize>()
     );
 };

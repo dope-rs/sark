@@ -1,7 +1,6 @@
 use core::mem;
 
 use o3::buffer::write::Sink;
-use table::ring::Ring;
 
 use crate::{
     field::metadata::map::record::Span,
@@ -48,7 +47,7 @@ pub(super) fn span(
     let state = table.storage.state();
     let parts = table.storage.memory().parts();
     let start = state.entries.tail();
-    match Ring::new(parts.arena).span(start, len as usize) {
+    match table::raw::Ring::new(parts.arena).span(start, len as usize) {
         Some(name) => Ok(name),
         None => Err(insert::Error::Span(insert::Span::new(
             start.into_u32(),

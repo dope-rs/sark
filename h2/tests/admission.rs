@@ -5,7 +5,8 @@ use sark_h2::{
     stream::Id,
 };
 use sark_http::field::metadata::block::Response;
-use sark_http::field::{self, Entry, Pseudo, Value};
+use sark_http::field::{Entry, Pseudo, Value};
+use sark_http::literal;
 
 #[test]
 fn preserves_full_registry() {
@@ -16,11 +17,11 @@ fn preserves_full_registry() {
     .expect("one resident stream");
     let fields = [Entry::pseudo(
         Pseudo::Method,
-        field::literal!(Value::try_bytes(b"GET")),
+        literal!(Value::try_bytes(b"GET")),
     )];
-    let first = conn.streams().headers().request_key(fields, Boundary::More);
+    let first = conn.egress().request_key(fields, Boundary::More);
     let first = first.expect("first stream admitted");
-    let rejected = conn.streams().headers().request_key(fields, Boundary::More);
+    let rejected = conn.egress().request_key(fields, Boundary::More);
     let next = Id::new(3).expect("next client wire identity");
     assert!(rejected.as_ref().is_err_and(|error| matches!(
         error,
@@ -33,12 +34,12 @@ fn preserves_full_registry() {
             .as_ref()
             .is_err_and(|error| error.code() == ErrorCode::RefusedStream)
     );
-    assert!(conn.status().streams().get(first.id()).is_some());
+    assert!(conn.state().streams().get(first.id()).is_some());
     assert!(
-        conn.streams().try_cancel(first, ErrorCode::Cancel).is_ok(),
+        conn.egress().try_cancel(first, ErrorCode::Cancel).is_ok(),
         "release the original stream"
     );
-    let admitted = conn.streams().headers().request_key(fields, Boundary::More);
+    let admitted = conn.egress().request_key(fields, Boundary::More);
     let admitted = admitted.expect("capacity reusable after cancellation");
     assert!((admitted.id()) == (next));
 }

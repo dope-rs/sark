@@ -1,4 +1,3 @@
-use sark_fiber::server::Serve as _;
 pub mod common;
 
 use std::{cell::Cell, convert::Infallible, marker::PhantomData, time::Duration};
@@ -6,13 +5,13 @@ use std::{cell::Cell, convert::Infallible, marker::PhantomData, time::Duration};
 use common::{
     client,
     route::glue::task::{self, generics},
-    server::{self, peer::request_to_eof},
+    server::{self, peer::Endpoint as _},
 };
 use dope::manifold::network::wire;
 use dope::{
     core::{
         driver::route::KeyTag,
-        executor::{Build as _, session::Observed},
+        executor::{Build as _, session::OBSERVE},
     },
     manifold::{network::listener, timing::interval::Interval},
     runtime::random::HashState,
@@ -40,23 +39,19 @@ fn retains_generic_body() {
                         encoded: &encoded,
                     },
                 };
-                let mut reports = server::Plan::try_reports(&plan).expect("retirement plan");
-                let _done = generics::App::serve(
+                server::Plan::try_serve::<generics::App<_, _>, _>(
                     plan.with_bound(listener),
                     context,
                     state,
                     sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                    &mut reports,
-                    crate::common::expect,
-                );
-                client::Shutdown
-                    .try_observe(reports)
-                    .expect("native reclamation");
+                )
+                .expect("server claims and reclamation");
                 assert_eq!(encoded.get(), 1);
                 Ok::<(), Infallible>(())
             },
             |address| {
-                let response = request_to_eof(address, task::CASES[0].0, Duration::from_secs(3))
+                let response = address
+                    .try_eof(task::CASES[0].0, Duration::from_secs(3))
                     .expect("generic response");
                 assert!(response.ends_with(b"generic response"));
             },
@@ -121,10 +116,10 @@ fn retains_scoped_body() {
                             let date = Interval::<KeyTag<1>>::every_second(session.driver())
                                 .expect("Date interval");
                             let root = Root::new(listener, &clock, date);
-                            let done = Observed::run(session, root, |app| app.drive_until(wait));
+                            let done = OBSERVE.run(session, root, |app| app.drive_until(wait));
                             let (drive, shutdown) = watch.finish(done).expect("session");
                             assert!(shutdown.is_none(), "{shutdown:?}");
-                            let _requested = drive.expect("drive");
+                            let _ = drive.expect("drive");
                         });
                         assert_eq!(encoded.get(), 1);
                         assert_eq!(state.observed.get(), Some("independent"));
@@ -137,7 +132,8 @@ fn retains_scoped_body() {
                 Ok::<(), Infallible>(())
             },
             |address| {
-                let response = request_to_eof(address, task::CASES[0].0, Duration::from_secs(3))
+                let response = address
+                    .try_eof(task::CASES[0].0, Duration::from_secs(3))
                     .expect("scoped response");
                 assert!(response.ends_with(b"scoped response"));
             },
@@ -160,24 +156,20 @@ fn retains_state_to_finish() {
                     second: second.as_bytes(),
                     encoded: &encoded,
                 };
-                let mut reports = server::Plan::try_reports(&plan).expect("retirement plan");
-                let _done = task::App::serve(
+                server::Plan::try_serve::<task::App, _>(
                     plan.with_bound(listener),
                     context,
                     state,
                     sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                    &mut reports,
-                    crate::common::expect,
-                );
-                client::Shutdown
-                    .try_observe(reports)
-                    .expect("native reclamation");
+                )
+                .expect("server claims and reclamation");
                 assert_eq!(encoded.get(), task::CASES.len());
                 Ok::<(), Infallible>(())
             },
             |address| {
                 for (request, status) in task::CASES {
-                    let response = request_to_eof(address, request, Duration::from_secs(3))
+                    let response = address
+                        .try_eof(request, Duration::from_secs(3))
                         .expect("task response");
                     assert!(response.starts_with(status));
                     let body = response

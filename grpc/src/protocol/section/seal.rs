@@ -3,7 +3,7 @@ use core::{ops, time::Duration};
 use sark_http::{
     field::{
         head,
-        metadata::{block, map::record, section::rules},
+        metadata::{block, map::record},
     },
     payload::response::status,
 };
@@ -12,11 +12,9 @@ use crate::{
     details::Fault,
     protocol::{
         request::{self, timeout},
-        section::{Failure, GRPC_MEDIA_TYPE},
+        section::{Failure, GRPC_MEDIA_TYPE, PREFIX},
     },
 };
-
-pub(super) const LEN: usize = size_of::<Header>();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Observation {
@@ -49,7 +47,7 @@ pub(super) struct Span {
 
 impl Span {
     pub(super) fn from_range(range: ops::Range<usize>) -> Option<Self> {
-        let start = range.start + LEN;
+        let start = range.start + PREFIX;
         let len = range.len();
         if start >= u32::MAX as usize || len > u32::MAX as usize {
             return None;
@@ -305,7 +303,7 @@ impl Seal<'_> {
                 None => false,
             },
             Field::ContentType => {
-                let grpc = rules::matches_media_type(value, GRPC_MEDIA_TYPE);
+                let grpc = value.is_media(GRPC_MEDIA_TYPE);
                 if grpc {
                     self.header.grpc = true;
                 }
@@ -401,7 +399,7 @@ impl Seal<'_> {
 
 const _: () = {
     assert!(core::mem::size_of::<Span>() == 8);
-    assert!(LEN == 25);
+    assert!(PREFIX == 25);
     assert!(align_of::<Header>() == 1);
     assert!(core::mem::size_of::<Option<crate::Code>>() == 1);
     assert!(core::mem::size_of::<Seal<'_>>() == 2 * size_of::<usize>());

@@ -1,17 +1,14 @@
+use crate::h1::{
+    head::request::{Route, offers},
+    switch,
+};
 use o3::buffer::{
-    pool,
-    pool::{CreateError, LayoutError},
+    self, pool,
+    pool::{CreateError, LayoutError, owners},
+    write::{self, Commit, Sink as _, SpareExt as _, consume},
 };
 
-use crate::h1::switch;
-
-mod buf;
-mod meta;
-mod open;
-
-pub use buf::Buf;
-pub use meta::Meta;
-pub use open::Open;
+mod sealed;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -49,7 +46,9 @@ impl Pool {
     }
 
     pub fn open(&self) -> Option<Open<'_>> {
-        self.inner.borrow().map(Open::new)
+        Some(Open {
+            bytes: self.inner.borrow()?,
+        })
     }
 
     pub fn slots(&self) -> usize {
@@ -63,3 +62,111 @@ impl Pool {
 
 const _: () = assert!(size_of::<Layout>() == 8);
 const _: () = assert!(size_of::<Pool>() == size_of::<usize>());
+
+type Lease<'d> = pool::Span<owners::Plain<pool::Layout>, pool::Borrowed<'d>>;
+
+pub struct Open<'d> {
+    bytes: Lease<'d>,
+}
+
+impl<'d> Open<'d> {
+    pub fn buffer(mut self, source: &[u8]) -> Result<Buf<'d>, consume::Error> {
+        let mut out = self.bytes.spare();
+        out.write_slices([[0; Layout::BYTES].as_slice(), source])?;
+        Commit::commit(out);
+        Ok(Buf { bytes: self.bytes })
+    }
+
+    pub fn seal(mut self, route: Route<&[u8]>) -> Result<Meta<'d>, consume::Error> {
+        let method = route.method().as_bytes();
+        let target = route.target().as_bytes();
+        let layout = Layout {
+            method: method.len() as u16,
+            end: (method.len() + target.len()) as u16,
+            head: 0,
+            intent: route.transition(),
+        };
+        let mut out = self.bytes.spare();
+        out.write_slices([layout.encode().as_slice(), method, target])?;
+        if let Some(offers) = offers::View::from_route(route) {
+            offers.write_into(&mut out)?;
+        }
+        Commit::commit(out);
+        Ok(Meta {
+            buf: Buf { bytes: self.bytes },
+        })
+    }
+}
+
+const _: () = assert!(size_of::<Open<'_>>() == 2 * size_of::<usize>());
+
+pub struct Buf<'d> {
+    bytes: Lease<'d>,
+}
+
+impl write::Sink for Buf<'_> {
+    type Error = consume::Error;
+
+    fn write_slice(&mut self, source: &[u8]) -> Result<(), Self::Error> {
+        let mut out = self.bytes.spare();
+        out.write_slice(source)?;
+        Commit::commit(out);
+        Ok(())
+    }
+
+    fn write_slices<const N: usize>(&mut self, sources: [&[u8]; N]) -> Result<(), Self::Error> {
+        let mut out = self.bytes.spare();
+        out.write_slices(sources)?;
+        Commit::commit(out);
+        Ok(())
+    }
+}
+
+// SAFETY: the unique lease preserves its range and bytes through shared access;
+// every Sink operation only appends to its initialized suffix.
+unsafe impl buffer::raw::Source for Buf<'_> {}
+
+const _: () = assert!(size_of::<Buf<'static>>() == 2 * size_of::<usize>());
+
+impl AsRef<[u8]> for Buf<'_> {
+    fn as_ref(&self) -> &[u8] {
+        sealed::wire(self).1
+    }
+}
+
+impl<'d> Buf<'d> {
+    pub(in crate::h1::head::request) fn seal(mut self, layout: Layout) -> Meta<'d> {
+        sealed::write(&mut self, layout);
+        Meta { buf: self }
+    }
+}
+
+/// Request-head authority retained for exactly one upstream response lifetime.
+pub struct Meta<'d> {
+    buf: Buf<'d>,
+}
+
+impl Meta<'_> {
+    pub fn method(&self) -> &str {
+        sealed::parts(self).0
+    }
+
+    pub fn target(&self) -> &str {
+        sealed::parts(self).1
+    }
+
+    pub fn transition(&self) -> switch::Intent {
+        sealed::layout(self).intent
+    }
+
+    pub fn select(
+        &self,
+        selected: &[u8],
+    ) -> Result<Option<switch::Selection>, switch::UpgradeError> {
+        sealed::offers(self)
+            .map(|offers| switch::Selection::from_offers(offers, selected))
+            .transpose()
+    }
+}
+
+const _: () = assert!(size_of::<Meta<'static>>() == 2 * size_of::<usize>());

@@ -12,7 +12,6 @@ use common::{
 };
 use dope::{
     core::{
-        dope_sys::io::reactor::event::Reclaimed,
         driver::route::{FrameworkTag, Tag, kind},
         io::socket::Backlog,
     },
@@ -56,13 +55,13 @@ fn opening_has_one_owner() {
             },
             process::STACK,
             |join| {
-                let allocation = {
+                let usage = {
                     let proof = rc::Rc::new(cell::Cell::new(None));
                     let sink = rc::Rc::clone(&proof);
                     let auth = headers::Field::new("Authorization", String::from("Bearer token"))
                         .expect("valid borrowed authorization field");
-                    let config = client::Config::new("127.0.0.1", "/ws");
-                    let config = config.expect("WebSocket configuration");
+                    let config =
+                        client::Config::new("127.0.0.1", "/ws").expect("WebSocket configuration");
                     let opened = topology::Plan::new(addr, config, 1, 16)
                         .enter::<_, mode::Observe, _>(
                             Meter { proof: sink, auth },
@@ -84,7 +83,7 @@ fn opening_has_one_owner() {
                         .expect("WebSocket operation");
                     proof.take().expect("handshake allocation proof")
                 };
-                (allocation, join.finish())
+                (usage, join.finish())
             },
         )
         .expect("allocation probe server");
@@ -95,13 +94,7 @@ fn opening_has_one_owner() {
         assert_eq!(proof.messages, [0; 4]);
         assert!(proof.close.is_some());
     };
-    let retired = retired.0;
-    assert!(
-        retired
-            .iter()
-            .all(|event| matches!(event, Reclaimed::Shutdown)),
-        "unexpected reports WebSocket client completion: {retired:?}"
-    );
+    retired.assert_stops();
 }
 
 #[test]
@@ -159,13 +152,7 @@ fn codec_round_trip() -> Result<(), Failure> {
                 let config = config.expect("WebSocket configuration");
                 let seen = Probe::new(addr, config).run(Goal::Echo("ping"), &mut retired)?;
                 assert_eq!(seen.reply(), Some("pong"));
-                let retired = retired.0;
-                assert!(
-                    retired
-                        .iter()
-                        .all(|event| matches!(event, Reclaimed::Shutdown)),
-                    "unexpected reports WebSocket client completion: {retired:?}"
-                );
+                retired.assert_stops();
                 Ok::<_, Failure>(())
             },
         )

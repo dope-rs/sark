@@ -1,8 +1,9 @@
 use crate::{
-    conn::event,
+    block::Plan,
+    conn::{event, machine::streams},
     frame::numbers::{self, ErrorCode},
     server::{
-        RequestHead,
+        RequestHead, Selected,
         app::Response,
         payload, response,
         task::{Connection, identify, timers::Transitions},
@@ -26,59 +27,6 @@ use std::{
     ops::ControlFlow,
     ptr::{self, NonNull},
 };
-
-pub(super) fn progress<C: Copy, M>(
-    call: exchange::Id<C, stream::Key>,
-    boundary: Boundary,
-    mode: &mut M,
-) where
-    M: life::Mode<C, stream::Key, Observer: Transitions>,
-{
-    if let Some(observer) = mode.observer() {
-        Transitions::transition(observer, call.stream(), Transition::BodyProgress);
-    }
-    if matches!(boundary, Boundary::End) {
-        mode.observe(life::Event::InputFinished(call));
-    }
-}
-
-pub(super) unsafe fn discard_finished<
-    'd,
-    B: body::Release,
-    I,
-    O: credit::Origin,
-    C: Copy,
-    M,
-    const N: usize,
-    const DATA: usize,
->(
-    mut input: super::Selected<'_, '_, I, O, N>,
-    data: [event::raw::DataPayload<'d>; DATA],
-    boundary: Boundary,
-    ledger: &mut credit::raw::Ledger<'_, O>,
-    call: exchange::Id<C, stream::Key>,
-    mode: &mut M,
-) -> Option<ErrorCode>
-where
-    M: life::Mode<C, stream::Key, Observer: Transitions>,
-{
-    const { assert!(DATA <= 1) };
-    if DATA == 0 {
-        input.into_uninit();
-        return None;
-    }
-    progress(call, boundary, mode);
-    for data in data {
-        data.discard();
-    }
-    let original = input.as_mut_ptr();
-    let pointer = unsafe { (*original.as_ptr()).as_mut_ptr() }.cast::<B>();
-    let value = unsafe { input.project(pointer) };
-    let row = unsafe { original.as_ptr().read() };
-    Some(unsafe {
-        super::release_request(row, value, ledger, call, mode, ErrorCode::ProtocolError)
-    })
-}
 
 /// # Safety
 /// HEAD, BODY and STATUS must select the corresponding layouts of this row.
@@ -107,6 +55,35 @@ pub unsafe trait Incoming<'d>: Sized {
         M: life::Mode<C, stream::Key>;
 
     /// # Safety
+    /// HEAD and DUPLEX describe this row's active output and its outstanding hold.
+    unsafe fn release<
+        I,
+        O: credit::Origin,
+        C: Copy,
+        M: life::Mode<C, stream::Key>,
+        const HEAD: bool,
+        const DUPLEX: bool,
+        const LOCAL: bool,
+        const CLOSED: bool,
+    >(
+        mut out: streams::Egress<'_, 'd, Plan>,
+        input: credit::raw::Loan<slot::Occupied<'_, I>, O>,
+        owner: C,
+        key: stream::Key,
+        mode: &mut M,
+        code: numbers::ErrorCode,
+    ) {
+        response::raw::retire::<_, _, LOCAL, CLOSED>(out.borrow(), owner, key, mode, code);
+        if HEAD {
+            let _ = out.discard(key);
+        }
+        drop(input);
+        if DUPLEX {
+            unsafe { streams::raw::unhold(out, key) };
+        }
+    }
+
+    /// # Safety
     /// The selected row holds both Buffered layouts, tags, and the original credit loan.
     unsafe fn receive<
         F,
@@ -124,7 +101,7 @@ pub unsafe trait Incoming<'d>: Sized {
         const ADMIT: bool,
     >(
         carrier: &mut Connection<'d, F, E>,
-        mut selected: super::Selected<'_, '_, Self, O, N>,
+        mut selected: Selected<'_, '_, Self, O, N>,
         done_tag: Tag,
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
@@ -177,7 +154,7 @@ pub unsafe trait Incoming<'d>: Sized {
                 .into_slot()
         };
         if DATA != 0 {
-            progress(call, boundary, mode);
+            super::progress(call, boundary, mode);
         }
         let (receiver, code) = 'receive: {
             let mut evidence = mode.body(call);
@@ -190,7 +167,7 @@ pub unsafe trait Incoming<'d>: Sized {
                         ledger,
                         &mut evidence,
                         source,
-                        carrier.ingress_root(),
+                        carrier.ingress().root(),
                         limits.request(max),
                         limits.connection(),
                     )
@@ -275,11 +252,13 @@ pub unsafe trait Incoming<'d>: Sized {
                 unsafe { ptr::addr_of_mut!((*selected.as_ptr()).tag).write(done_tag) };
             }
             if ADMIT || !TASK {
-                metadata.move_to_back(if carrier.queued() >= limits.max_outbound_bytes {
-                    Index::<N>::at::<4>()
-                } else {
-                    Index::<N>::at::<0>()
-                });
+                metadata.move_to_back(
+                    if carrier.protocol().queued() >= limits.max_outbound_bytes {
+                        Index::<N>::at::<4>()
+                    } else {
+                        Index::<N>::at::<0>()
+                    },
+                );
             }
             if ADMIT && let Some(observer) = mode.observer() {
                 Transitions::transition(observer, call.stream(), Transition::ResponseReady);
@@ -308,9 +287,9 @@ pub unsafe trait Incoming<'d>: Sized {
             Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
         };
         if TASK {
-            close::<_, _, _, _, true>(carrier, call, code, mode);
+            close::<_, _, true>(carrier.egress(), call, code, mode);
         } else {
-            carrier.streams().cancel(key, code);
+            carrier.egress().cancel(key, code);
         }
     }
 
@@ -327,7 +306,7 @@ pub unsafe trait Incoming<'d>: Sized {
         const TASK: bool,
         const DATA: usize,
     >(
-        input: super::Selected<'_, '_, Self, O, N>,
+        input: Selected<'_, '_, Self, O, N>,
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
         ledger: &mut credit::raw::Ledger<'_, O>,
@@ -344,19 +323,21 @@ pub unsafe trait Incoming<'d>: Sized {
         let key = input.key();
         let call = identify(owner, key);
         let Some(code) = (unsafe {
-            discard_finished::<B, _, _, _, _, N, DATA>(input, data, boundary, ledger, call, mode)
+            super::discard_finished::<B, _, _, _, _, N, DATA>(
+                input, data, boundary, ledger, call, mode,
+            )
         }) else {
             return;
         };
         if TASK {
-            close::<_, _, _, _, true>(carrier, call, code, mode);
+            close::<_, _, true>(carrier.egress(), call, code, mode);
         } else {
-            carrier.streams().cancel(key, code);
+            carrier.egress().cancel(key, code);
         }
     }
 
     fn output<O, C: Copy, M, const N: usize, const DATA: usize, const OBSERVE: bool>(
-        input: super::Selected<'_, '_, Self, O, N>,
+        input: Selected<'_, '_, Self, O, N>,
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
         owner: C,
@@ -370,7 +351,7 @@ pub unsafe trait Incoming<'d>: Sized {
         }
         if OBSERVE && DATA != 0 {
             let call = identify(owner, input.key());
-            progress(call, boundary, mode);
+            super::progress(call, boundary, mode);
         }
         for data in data {
             data.discard();
@@ -381,7 +362,7 @@ pub unsafe trait Incoming<'d>: Sized {
     /// # Safety
     /// The row owns the guarded Buffered product and its original credit loan.
     unsafe fn guard_end<'row, 'value, Q, C, G, S, Tag: Copy, O, F, Owner: Copy, M, P>(
-        selected: super::Selected<'row, 'value, Self, O, 9>,
+        selected: Selected<'row, 'value, Self, O, 9>,
         method: &Method,
         ready: Tag,
         app: &S,
@@ -453,11 +434,13 @@ pub unsafe trait Incoming<'d>: Sized {
         let body = body.admit(ledger, &mut evidence);
         drop(evidence);
         body.into_uninit();
-        row.move_to_back(if carrier.queued() >= turn.limits.max_outbound_bytes {
-            Index::at::<4>()
-        } else {
-            Index::at::<0>()
-        });
+        row.move_to_back(
+            if carrier.protocol().queued() >= turn.limits.max_outbound_bytes {
+                Index::at::<4>()
+            } else {
+                Index::at::<0>()
+            },
+        );
         if let Some(observer) = turn.mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::ResponseReady);
         }

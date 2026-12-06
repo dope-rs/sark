@@ -6,7 +6,7 @@ use crate::wire::output::Headers;
 use sark_http::payload::response::{Content, declared::Head};
 
 pub(super) fn write<R>(
-    head: Head<R>,
+    head: Head<'_, R>,
     headers: Headers<'_>,
     out: write::raw::Slice<'_, &mut usize>,
 ) -> Option<usize> {

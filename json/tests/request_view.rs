@@ -43,8 +43,9 @@ fn general_storage() {
         3 * size_of::<usize>(),
         "general request JSON bytes stay a three-word Cow",
     );
-    let rejected = Tracker::fail_after(0, || plain.text.try_share())
-        .expect_err("borrowed copy allocation fails");
+    let Err(rejected) = Tracker::fail_after(0, || plain.text.try_share()) else {
+        panic!("borrowed copy allocation fails");
+    };
     let (text, error) = rejected.into_parts();
     assert!(matches!(error, AllocError::Exhausted(_)));
     plain.text = text;
@@ -70,8 +71,9 @@ fn general_storage() {
     assert_eq!(escaped.try_encode().expect("encode").as_slice(), wire);
 
     let ptr = escaped.text.as_slice().as_ptr();
-    let rejected = Tracker::fail_after(0, || escaped.text.try_share())
-        .expect_err("owned control block allocation fails");
+    let Err(rejected) = Tracker::fail_after(0, || escaped.text.try_share()) else {
+        panic!("owned control block allocation fails");
+    };
     let (text, error) = rejected.into_parts();
     assert!(matches!(error, AllocError::Exhausted(_)));
     escaped.text = text;

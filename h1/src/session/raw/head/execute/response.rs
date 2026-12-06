@@ -1,7 +1,7 @@
 use crate::{
     Cursor,
     server::deadline,
-    session::{self, Completion, Full},
+    session::{self, Completion, Slot},
     switch,
     wire::{self, head::Connection, parsing::Rejection},
 };
@@ -115,25 +115,13 @@ pub(super) fn reject<'d, const HEAD: bool, const POLLED: bool, K: Copy, Source>(
 
 /// # Safety
 /// The request root has no borrowed input fields when its state is observed by idle.
-pub(super) unsafe fn immediate<
-    'out,
-    'a,
-    'w,
-    'd: 'a + 'w,
-    const HEAD: bool,
-    const N: usize,
-    ID,
-    W,
-    L,
-    D,
-    S,
->(
+pub(super) unsafe fn immediate<'out, 'a, 'w, 'd, const HEAD: bool, const N: usize, ID, W, L, D, S>(
     mut native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
     fixed: [fixed::Body<'d>; N],
     source: S,
     scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
     message: session::raw::Message<conn::Id<'d, ID>, ()>,
-    position: super::super::Consumption<'_, '_, impl Sized>,
+    position: session::raw::Consumption<'_, '_, impl Sized>,
 ) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
 where
     ID: Identity,
@@ -157,7 +145,7 @@ where
     {
         drop(source);
         turn.writer.rewind(&mut native);
-        return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
+        return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
     }
     match fixed.first() {
         None => session::commit_inline(
@@ -193,12 +181,12 @@ where
 
 /// # Safety
 /// The request root has no outstanding projected input borrows.
-pub(super) unsafe fn external<'out, 'a, 'w, 'd: 'a + 'w, const HEAD: bool, ID, W, L, D, S>(
-    native: Full<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+pub(super) unsafe fn external<'d, const HEAD: bool, ID, W, L, D, S>(
+    native: Slot<'_, '_, '_, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode, true>,
     source: S,
     scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
     message: session::raw::Message<conn::Id<'d, ID>, ()>,
-    position: super::super::Consumption<'_, '_, impl Sized>,
+    position: session::raw::Consumption<'_, '_, impl Sized>,
 ) -> Completion
 where
     ID: Identity,
@@ -220,7 +208,7 @@ where
         drop(source);
         let mut native = write::raw::Output::clear(native);
         turn.writer.rewind(&mut native);
-        return unsafe { turn.idle(state, input, native, life) };
+        return turn.idle(unsafe { &*state }, input, native, life);
     }
     if let Some(record) = <L::Response as Capture<dispatch::Sync>>::record(&mut turn.writer.capture)
     {
@@ -247,12 +235,12 @@ where
 
 /// # Safety
 /// The stream key has been admitted and the request root is available to idle.
-pub(super) unsafe fn stream<'out, 'a, 'w, 'd: 'a + 'w, const HEAD: bool, ID, W, L, D, Member>(
-    mut native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+pub(super) unsafe fn stream<'d, const HEAD: bool, ID, W, L, D, Member>(
+    mut native: session::Native<'_, '_, '_, 'd, D, ID, W, L>,
     member: Member,
     scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
     message: session::raw::Message<conn::Id<'d, ID>, ()>,
-    position: super::super::Consumption<'_, '_, impl Sized>,
+    position: session::raw::Consumption<'_, '_, impl Sized>,
 ) -> Completion
 where
     ID: Identity,
@@ -270,7 +258,7 @@ where
     if poll::<HEAD, true, _, _, _, _, _>(turn, life, exchange, input, consumed, next).is_break() {
         turn.writer.rewind(&mut native);
         drop(member);
-        return unsafe { turn.idle(state, input, native, life) };
+        return turn.idle(unsafe { &*state }, input, native, life);
     }
     turn.writer.capture = Default::default();
     drop(member);

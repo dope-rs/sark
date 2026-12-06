@@ -1,20 +1,14 @@
 use std::{convert::Infallible, net::SocketAddr};
 
-use dope::{core::executor::drive, manifold::client::attempt::queue::mailbox};
-use sark_client::config;
+use dope::manifold::client::attempt::queue::mailbox;
 use sark_client::{Failure, reply::Scoped};
+use sark_client::{Request as _, config};
 use sark_http::method::Method;
 
 use crate::common::client::{
     Shutdown,
-    runtime::{WaitError, cases::Flavor, origins, pools},
+    runtime::{self, cases::Flavor, diagnostic, origins, pools},
 };
-
-#[derive(Debug)]
-pub enum Step {
-    Wait(WaitError),
-    Drive(drive::Error),
-}
 
 pub struct Request<'a> {
     flavor: Flavor,
@@ -51,57 +45,51 @@ impl<'a> Request<'a> {
         Self::new(flavor, addr, config, Method::GET, path, &[], &[])
     }
 
-    pub fn run<R: std::fmt::Debug, C>(self, check: C) -> R
-    where
-        C: for<'scope, 'd> FnOnce(
+    pub fn run(
+        self,
+        check: impl for<'scope, 'd> FnOnce(
             Result<Scoped<'scope, 'd>, Failure<Infallible, mailbox::Error<'d>>>,
-        ) -> R,
-    {
-        let Self {
-            flavor,
-            addr,
-            config,
-            method,
-            path,
-            headers,
-            body,
-        } = self;
-        match flavor {
-            Flavor::Fixed => pools::Plan::new(addr, config, 1, 1)
-                .expect("HTTP client plan")
+        ),
+    ) -> Result<(), String> {
+        match self.flavor {
+            Flavor::Fixed => pools::Plan::new(self.addr, self.config, 1, 1)
+                .map_err(|error| diagnostic(runtime::Failure::Config(error)))?
                 .enter(
                     (),
-                    move |mut app| -> Result<_, Step> {
-                        let client = app.handle;
-                        app.wait().map_err(Step::Wait)?;
+                    |mut app| {
+                        app.wait().map_err(diagnostic)?;
                         let outcome = app
                             .app
-                            .drive(sark_client::Request::send_with(
-                                &client, method, path, headers, body,
+                            .drive(app.handle.send_with(
+                                self.method,
+                                self.path,
+                                self.headers,
+                                self.body,
                             ))
-                            .map_err(Step::Drive)?
+                            .map_err(diagnostic)?
                             .map_err(Failure::widen);
-                        Ok(check(outcome))
+                        check(outcome);
+                        Ok(())
                     },
                     &mut Shutdown,
                 ),
-            Flavor::OnDemand => origins::Plan::new(config, 1, 1, 1)
-                .expect("on-demand HTTP client plan")
+            Flavor::OnDemand => origins::Plan::new(self.config, 1, 1, 1)
+                .map_err(|error| diagnostic(runtime::Failure::DynamicPort(error)))?
                 .enter(
                     (),
-                    move |app| -> Result<_, Step> {
-                        let client = app.handle;
-                        let outcome = app
-                            .app
-                            .drive(sark_client::Request::send_with(
-                                &client, method, path, headers, body,
+                    |app| {
+                        app.app
+                            .drive(app.handle.send_with(
+                                self.method,
+                                self.path,
+                                self.headers,
+                                self.body,
                             ))
-                            .map_err(Step::Drive)?;
-                        Ok(check(outcome))
+                            .map_err(diagnostic)
+                            .map(check)
                     },
                     &mut Shutdown,
                 ),
-        }
-        .expect("HTTP request execution")
+        }?
     }
 }

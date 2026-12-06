@@ -1,4 +1,6 @@
+use crate::wire::recv::BODY_CAPACITY;
 use core::convert::Infallible;
+use o3::buffer::{bytes::window::Snapshot, storage, write::Sink};
 use std::{mem, ops};
 
 use sark_http::h1::switch::Kind;
@@ -14,6 +16,27 @@ pub enum Operation {
     Append,
     Switch(Kind),
     Task,
+}
+
+impl Operation {
+    pub fn write(self, buffer: &mut Snapshot<BODY_CAPACITY>, bytes: &[u8]) -> Result<(), Reject> {
+        buffer
+            .write_slice(bytes)
+            .map_err(|cause| self.reject(cause))
+    }
+
+    pub(crate) fn reject(self, error: storage::AllocError) -> Reject {
+        match error {
+            storage::AllocError::Capacity(cause) => Reject::Capacity {
+                operation: self,
+                cause,
+            },
+            storage::AllocError::Exhausted(cause) => Reject::Exhausted {
+                operation: self,
+                cause,
+            },
+        }
+    }
 }
 
 pub enum Tail<H = ()> {

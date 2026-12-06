@@ -38,7 +38,7 @@ fn counts_unpadded_data() {
                 .try_event()
                 .expect("decode input")
                 .expect("settings event");
-            conn.transfer().drain(usize::MAX);
+            conn.consume(usize::MAX);
             let block = Fields::new(&[
                 GET[0],
                 GET[1],
@@ -93,7 +93,9 @@ fn counts_unpadded_data() {
                     }
                 ));
                 assert!(matches!(
-                    Wire::new(conn.output().0).try_reset().expect("reset frame"),
+                    Wire::new(conn.protocol().output().0)
+                        .try_reset()
+                        .expect("reset frame"),
                     Some((_, ErrorCode::ProtocolError))
                 ));
             } else if trailers {
@@ -166,7 +168,7 @@ fn initial_end_is_empty() {
         } else {
             assert!(request.is_none());
             assert_eq!(
-                Wire::new(server.output().0)
+                Wire::new(server.protocol().output().0)
                     .try_reset()
                     .expect("request reset"),
                 Some((Id::FIRST_CLIENT, ErrorCode::ProtocolError)),
@@ -190,8 +192,7 @@ fn empty_ignores_length() {
         for body in [None, Some(&[][..]), Some(BODY)] {
             let mut conn = Session::<Response>::try_connect().expect("peer preface");
             let stream = conn
-                .streams()
-                .headers()
+                .egress()
                 .request(request, Boundary::End)
                 .expect("request");
             let block = Fields::new(response).try_encode().expect("response block");
@@ -243,8 +244,7 @@ fn rejects_forbidden_length() {
     for (request, status, length) in FORBIDDEN_LENGTHS {
         let mut conn = Session::<Response>::try_connect().expect("peer preface");
         let stream = conn
-            .streams()
-            .headers()
+            .egress()
             .request(request, Boundary::End)
             .expect("request");
         let block = Fields::new(&[
@@ -273,8 +273,7 @@ fn connect_retains_tunnel() {
         for trailers in [false, true] {
             let mut conn = Session::<Response>::try_connect().expect("peer preface");
             let stream = conn
-                .streams()
-                .headers()
+                .egress()
                 .request(CONNECT, Boundary::More)
                 .expect("CONNECT request");
             let block = Fields::new(&[
@@ -327,7 +326,7 @@ fn connect_retains_tunnel() {
 #[test]
 fn connect_before_response() {
     use common::headers::entry;
-    use sark_http::field::literal;
+    use sark_http::literal;
 
     let mut client = Connection::<Response>::try_new().expect("client");
     let mut server = Connection::<Plan>::try_new().expect("server");
@@ -338,8 +337,7 @@ fn connect_before_response() {
         .try_prime()
         .expect("client preface");
     let id = client
-        .streams()
-        .headers()
+        .egress()
         .request(
             [
                 CONNECT[0],
@@ -351,7 +349,7 @@ fn connect_before_response() {
         .expect("CONNECT request");
     let _ = server
         .ingress()
-        .ingest(client.output().0)
+        .ingest(client.protocol().output().0)
         .expect("CONNECT ingress");
     assert!(matches!(
         Session::new(&mut server).try_event().expect("decode input"),
@@ -373,8 +371,7 @@ fn failed_connect_length() {
     for length in [b"3".as_slice(), b"4".as_slice()] {
         let mut conn = Session::<Response>::try_connect().expect("peer preface");
         let stream = conn
-            .streams()
-            .headers()
+            .egress()
             .request(CONNECT, Boundary::More)
             .expect("CONNECT request");
         let block = Fields::new(&[

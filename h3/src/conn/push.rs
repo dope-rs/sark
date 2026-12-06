@@ -49,6 +49,12 @@ struct Entry {
     fields: Option<(Identity, Method)>,
 }
 
+impl Entry {
+    fn method(&self) -> Option<Method> {
+        Some(self.fields.as_ref()?.1)
+    }
+}
+
 impl History {
     pub(in crate::conn) const fn new(plan: map::Plan, limit: usize) -> Self {
         Self {
@@ -71,17 +77,16 @@ impl History {
         stream: Id,
     ) -> Result<Option<Method>, Error> {
         let id = id.get();
-        let entries = entries(&mut self.entries, self.plan)?;
-        match entries.try_entry(id, |stored| stored.id == id) {
-            Some(map::Entry::Occupied(entry)) => {
+        match entry(&mut self.entries, self.plan, id)? {
+            map::Entry::Occupied(entry) => {
                 let entry = entry.into_mut();
                 if entry.stream.is_some() {
                     return Err(Error::Duplicate { push_id: id });
                 }
                 entry.stream = Some(stream);
-                Ok(entry.fields.as_ref().map(|(_, method)| *method))
+                Ok(entry.method())
             }
-            Some(map::Entry::Vacant(slot)) => {
+            map::Entry::Vacant(slot) => {
                 slot.insert(Entry {
                     id,
                     stream: Some(stream),
@@ -89,35 +94,14 @@ impl History {
                 });
                 Ok(None)
             }
-            None => Err(Error::Capacity {
-                push_id: id,
-                capacity: self.plan.capacity().get(),
-            }),
         }
-    }
-
-    pub(in crate::conn) fn promised(
-        &mut self,
-        id: VarInt,
-        fields: Identity,
-        method: Method,
-    ) -> Result<Option<Id>, Error> {
-        let prepared = self.prepare(id, fields, method)?;
-        let wake = match &prepared.slot {
-            map::Entry::Occupied(entry) if entry.get().fields.is_none() => entry.get().stream,
-            map::Entry::Occupied(_) | map::Entry::Vacant(_) => None,
-        };
-        prepared.commit();
-        Ok(wake)
     }
 
     pub(in crate::conn) fn method(&self, id: u64) -> Option<Method> {
         self.entries
             .as_ref()?
             .get(id, |entry| entry.id == id)?
-            .fields
-            .as_ref()
-            .map(|(_, method)| *method)
+            .method()
     }
 
     pub(crate) const fn limit(&self) -> usize {
@@ -131,14 +115,8 @@ impl History {
         method: Method,
     ) -> Result<Prepared<'_>, Error> {
         let fields = (fields, method);
-        let entries = entries(&mut self.entries, self.plan)?;
         let id = id.get();
-        let slot = entries
-            .try_entry(id, |stored| stored.id == id)
-            .ok_or(Error::Capacity {
-                push_id: id,
-                capacity: self.plan.capacity().get(),
-            })?;
+        let slot = entry(&mut self.entries, self.plan, id)?;
         let prior = match &slot {
             map::Entry::Occupied(entry) => entry.get().fields.as_ref(),
             map::Entry::Vacant(_) => None,
@@ -166,11 +144,13 @@ impl History {
     }
 }
 
+type Slot<'a> = map::Entry<
+    map::Found<&'a mut map::raw::Flat<Entry>>,
+    map::Vacancy<&'a mut map::raw::Flat<Entry>, u64>,
+>;
+
 pub(in crate::conn) struct Prepared<'a> {
-    slot: map::Entry<
-        map::Found<&'a mut map::raw::Flat<Entry>>,
-        map::Vacancy<&'a mut map::raw::Flat<Entry>, u64>,
-    >,
+    slot: Slot<'a>,
     id: u64,
     fields: (Identity, Method),
     retained: &'a mut usize,
@@ -178,10 +158,16 @@ pub(in crate::conn) struct Prepared<'a> {
 }
 
 impl Prepared<'_> {
-    pub(in crate::conn) fn commit(self) {
-        match self.slot {
+    pub(in crate::conn) fn commit(self) -> Option<Id> {
+        let wake = match self.slot {
             map::Entry::Occupied(entry) => {
-                entry.into_mut().fields.get_or_insert(self.fields);
+                let stored = entry.into_mut();
+                if stored.fields.is_some() {
+                    None
+                } else {
+                    stored.fields = Some(self.fields);
+                    stored.stream
+                }
             }
             map::Entry::Vacant(slot) => {
                 slot.insert(Entry {
@@ -189,20 +175,29 @@ impl Prepared<'_> {
                     stream: None,
                     fields: Some(self.fields),
                 });
+                None
             }
-        }
+        };
         *self.retained = self.next;
+        wake
     }
 }
 
-fn entries(
+fn entry(
     store: &mut Option<map::raw::Flat<Entry>>,
     plan: map::Plan,
-) -> Result<&mut map::raw::Flat<Entry>, Error> {
-    Ok(match store {
+    id: u64,
+) -> Result<Slot<'_>, Error> {
+    let entries = match store {
         Some(entries) => entries,
         empty @ None => empty.insert(map::raw::Flat::try_new(plan).map_err(Error::Allocation)?),
-    })
+    };
+    entries
+        .try_entry(id, |stored| stored.id == id)
+        .ok_or(Error::Capacity {
+            push_id: id,
+            capacity: plan.capacity().get(),
+        })
 }
 
 pub(in crate::conn) fn check(id: u64, maximum: Option<u64>) -> Result<(), Error> {

@@ -1,91 +1,39 @@
 use core::marker;
 
-use o3::buffer::{self, pool, storage, write::consume};
+use o3::buffer::{pool, storage, write::consume};
 
-use crate::{Reason, Status};
+use crate::{Codec, Reason, Status, message::Frame};
 
 pub(crate) mod raw;
 
-pub trait Sink: Sized {
-    type Output;
+pub struct Bytes;
 
-    fn try_write<const N: usize>(
-        self,
-        source: Option<buffer::raw::Slices<'_, N>>,
-    ) -> Result<Self::Output, Status>;
+impl Codec for Bytes {
+    type Encode = [u8];
+    type Decode<'d> = Frame<'d>;
 
-    fn try_prost<M: prost::Message>(self, message: &M) -> Result<Self::Output, Status>;
-
-    fn try_slices<const N: usize>(self, sources: [&[u8]; N]) -> Result<Self::Output, Status> {
-        let source = buffer::raw::Slices::try_new(sources)
-            .map_err(|error| Status::capacity(Reason::MessageLarge, error))?;
-        self.try_write(source)
-    }
-}
-
-impl Sink for &mut storage::Shared {
-    type Output = ();
-
-    fn try_write<const N: usize>(
-        self,
-        source: Option<buffer::raw::Slices<'_, N>>,
-    ) -> Result<(), Status> {
-        *self = match source {
-            Some(source) => source
-                .try_owned()
-                .map_err(storage::AllocError::Exhausted)?
-                .into_shared(),
-            None => storage::Shared::new(),
-        };
-        Ok(())
-    }
-
-    fn try_prost<M: prost::Message>(self, message: &M) -> Result<(), Status> {
-        let mut owner = match storage::Owned::try_with(message.encoded_len()) {
-            Ok(owner) => owner,
-            Err(storage::AllocError::Capacity(error)) => {
-                return Err(Status::capacity(Reason::MessageLarge, error));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        raw::replace(&mut owner, message);
-        *self = owner.freeze();
-        Ok(())
-    }
-}
-
-impl Sink for pool::Span {
-    type Output = storage::Shared;
-
-    fn try_write<const N: usize>(
-        mut self,
-        source: Option<buffer::raw::Slices<'_, N>>,
-    ) -> Result<Self::Output, Status> {
-        self.truncate(0);
-        let frozen = match source {
-            Some(source) => self
-                .try_copy(source)
-                .map_err(|error| Status::capacity(Reason::RetainedCapacity, error))?,
-            None => self.freeze(),
-        };
-        Ok(frozen.into_shared())
-    }
-
-    fn try_prost<M: prost::Message>(mut self, message: &M) -> Result<Self::Output, Status> {
-        let len = message.encoded_len();
-        if let Err(error) = consume::Error::check(len, self.capacity().get() as usize) {
-            let (required, _) = error.into_parts();
-            return Err(if len > u32::MAX as usize {
-                Status::capacity(
-                    Reason::MessageLarge,
-                    consume::Error::new(required, u32::MAX as usize),
-                )
-            } else {
-                Status::capacity(Reason::RetainedCapacity, error)
-            });
+    fn encode(&mut self, bytes: &[u8], mut target: pool::Span) -> Result<storage::Shared, Status> {
+        target.truncate(0);
+        if !bytes.is_empty() {
+            target.try_append(bytes).map_err(capacity)?.commit();
         }
-        raw::replace(&mut self, message);
-        Ok(self.freeze().into_shared())
+        Ok(target.freeze().into_shared())
+    }
+
+    fn decode<'d>(&mut self, frame: Frame<'d>) -> Result<Frame<'d>, Status> {
+        Ok(frame)
+    }
+}
+
+fn capacity(error: consume::Error) -> Status {
+    let (required, _) = error.into_parts();
+    if required.get() > u32::MAX as usize {
+        Status::capacity(
+            Reason::MessageLarge,
+            consume::Error::new(required, u32::MAX as usize),
+        )
+    } else {
+        Status::capacity(Reason::RetainedCapacity, error)
     }
 }
 
@@ -98,33 +46,36 @@ impl<Encode, Decode> Prost<Encode, Decode> {
     }
 }
 
-impl<Encode, Decode> crate::Codec for Prost<Encode, Decode>
+impl<Encode: prost::Message> Prost<Encode> {
+    pub fn try_shared(message: &Encode) -> Result<storage::Shared, Status> {
+        let mut owner = match storage::Owned::try_with(message.encoded_len()) {
+            Ok(owner) => owner,
+            Err(storage::AllocError::Capacity(error)) => {
+                return Err(Status::capacity(Reason::MessageLarge, error));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        raw::replace(&mut owner, message);
+        Ok(owner.freeze())
+    }
+}
+
+impl<Encode, Decode> Codec for Prost<Encode, Decode>
 where
     Encode: prost::Message,
     Decode: prost::Message + Default,
 {
     type Encode = Encode;
-    type Decode<'a, 'd>
-        = Decode
-    where
-        'd: 'a;
-    type Owned<'d> = Decode;
+    type Decode<'d> = Decode;
 
-    fn encode<S: Sink>(&mut self, item: &Encode, sink: S) -> Result<S::Output, crate::Status> {
-        sink.try_prost(item)
+    fn encode(&mut self, item: &Encode, mut target: pool::Span) -> Result<storage::Shared, Status> {
+        consume::Error::check(item.encoded_len(), target.capacity().get() as usize)
+            .map_err(capacity)?;
+        raw::replace(&mut target, item);
+        Ok(target.freeze().into_shared())
     }
 
-    fn decode<'a, 'd: 'a>(
-        &mut self,
-        input: &'a crate::message::Frame<'d>,
-    ) -> Result<Decode, crate::Status> {
-        Ok(Decode::decode(input.cursor())?)
-    }
-
-    fn decode_frame<'d>(
-        &mut self,
-        frame: crate::message::Frame<'d>,
-    ) -> Result<Decode, crate::Status> {
-        self.decode(&frame)
+    fn decode(&mut self, frame: Frame<'_>) -> Result<Decode, Status> {
+        Ok(Decode::decode(frame.cursor())?)
     }
 }

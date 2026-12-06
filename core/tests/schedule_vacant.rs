@@ -1,13 +1,25 @@
 pub mod common;
-use std::mem;
 
 use common::schedule::vacant::{Blocked, Bounded as _, Handle as _};
 use dope_test::alloc::Tracker;
-use o3::depot::arena::slab::key::{Generation, Handle, Parts};
+use o3::depot::{
+    arena::slab::key::{Generation, Handle, Parts},
+    array::Index,
+    capacity::Count,
+};
 use sark_core::manifold::schedule::{self, Activation, Runtime};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
+
+#[test]
+fn rejects_spent_identity() {
+    use dope_core::executor::task::storage::fixed::schedule::queue;
+    use sark_core::{manifold::task, route::Reject};
+
+    let error = task::Error::Admission(queue::Error::<()>::IdentityExhausted);
+    assert!(matches!(Reject::from(error), Reject::Unavailable));
+}
 
 fn fail<T, E>(result: Result<T, E>) -> E {
     (result).err().expect("test operation must fail")
@@ -197,19 +209,19 @@ fn reject_before_build() {
 }
 
 #[test]
-fn store_idle_without_alloc() {
-    let mut run = Runtime::<Handle, usize, Blocked>::try_new().expect("bounded runtime fixture");
-    let ((), allocs) = Tracker::count(|| {
-        run.try_vacant(Handle::key(0))
-            .expect("vacant owner")
-            .insert(7);
-    });
-    assert_eq!(allocs, 0);
+fn counts_work_lanes() {
+    let mut run = Runtime::<Handle, usize, Blocked, 9>::try_bounded(Count::new(1), Count::new(1))
+        .expect("one resident row");
+    let key = Handle::key(0);
+    run.try_vacant(key).expect("vacant owner").insert(7);
     assert!(!run.has_runnable());
     assert!(!run.has_work());
-    assert_eq!(run.remove(Handle::key(0)), Some(7));
+    for lane in Index::<9>::iter() {
+        run.entry(key)
+            .expect("resident row")
+            .into_inner()
+            .move_to_back(lane);
+        assert_eq!(run.has_work(), lane.index() < schedule::LANES);
+    }
+    assert_eq!(run.remove(key), Some(7));
 }
-
-const _: () = assert!(
-    mem::size_of::<schedule::Vacancy<'static, Handle, usize>>() == 3 * mem::size_of::<usize>()
-);

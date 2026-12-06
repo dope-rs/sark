@@ -1,16 +1,13 @@
 use core::mem;
 
-use o3::buffer::{
-    pool,
-    write::{self, consume},
-};
+use o3::buffer::{pool, write};
 
 use crate::field::{
     self, head,
     metadata::{
         block,
-        huffman::decoder,
-        lower,
+        hpack::huffman::decoder,
+        lower::{self, Commit, Payload},
         map::record,
         section::{rules, state, storage},
         strings,
@@ -36,46 +33,45 @@ impl Scratch {
             indexing,
         }
     }
+}
 
-    pub(in crate::field::metadata) fn finish<P: rules::Plan, A: rules::Push, C: block::Initial>(
-        self,
+impl<P: rules::Plan, C: block::Initial> Commit<state::Decoder<P, C>> for Scratch {
+    fn commit<A: rules::Push>(
+        mut self,
+        state: &mut state::Decoder<P, C>,
         lease: &mut pool::Span,
         scratch: &mut storage::Scratch,
-        state: &mut state::Decoder<P, C>,
     ) {
-        let Self {
-            mut bytes,
-            scan,
-            indexing,
-        } = self;
-        rules::Validate::value(state, scan.finish());
-        let value = record::Span::from_slice(&bytes);
+        rules::Validate::value(state, self.scan.finish());
+        let value = record::Span::from_slice(&self.bytes);
         match state.retain::<A>(
             head::Name::Authority,
-            record::View::new(record::Span::from_slice(&[]), value).with_index(indexing),
+            record::View::new(record::Span::from_slice(&[]), value).with_index(self.indexing),
             lease.as_slice(),
-            &bytes,
+            &self.bytes,
         ) {
-            rules::Retention::Discard => bytes.clear(),
+            rules::Retention::Discard => self.bytes.clear(),
             rules::Retention::Retain => state.store(
                 head::Name::Authority,
                 rules::Store::Scratch,
-                0..bytes.len(),
+                0..self.bytes.len(),
                 lease,
             ),
         }
-        mem::swap(&mut bytes, &mut scratch.authority);
-        scratch.indexing = indexing;
+        scratch.indexing = self.indexing;
+        scratch.authority = self.bytes;
+    }
+}
+
+impl Payload for Scratch {
+    fn cancel(mut self, _: &mut pool::Span, scratch: &mut storage::Scratch) {
+        self.bytes.clear();
+        scratch.authority = self.bytes;
     }
 
-    pub(in crate::field::metadata) fn rollback(self, scratch: &mut storage::Scratch) {
-        let Self { mut bytes, .. } = self;
-        bytes.clear();
-        mem::swap(&mut bytes, &mut scratch.authority);
-    }
-
-    pub(in crate::field::metadata) fn try_string(
+    fn feed(
         &mut self,
+        _: &mut pool::Span,
         cursor: &mut strings::Cursor,
         input: &[u8],
     ) -> Result<(), lower::StringError> {
@@ -86,7 +82,7 @@ impl Scratch {
             .map_err(|cause| lower::StringError::Store(lower::Error::Scratch(cause)))?;
         let current = self.bytes.len();
         let rest = cursor.remaining();
-        let sink = Writer {
+        let sink = lower::Writer {
             bytes: write::Reserved::from(&mut self.bytes).into_staged(),
             scan: &mut self.scan,
         };
@@ -95,12 +91,11 @@ impl Scratch {
                 sink.bytes.commit();
                 Ok(())
             }
-            Err(failure) => {
-                let decoder::Failure {
-                    sink,
-                    cause,
-                    progress,
-                } = failure;
+            Err(decoder::Failure {
+                sink,
+                cause,
+                progress,
+            }) => {
                 let stored = [current, current + sink.bytes.len()];
                 sink.bytes.commit();
                 match cause {
@@ -121,28 +116,5 @@ impl Scratch {
                 }
             }
         }
-    }
-}
-
-struct Writer<'a> {
-    bytes: write::Staged<&'a mut Vec<u8>, usize>,
-    scan: &'a mut block::Value,
-}
-
-impl write::Sink for Writer<'_> {
-    type Error = consume::Error;
-
-    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.bytes.write_slice(bytes)?;
-        self.scan.extend(bytes);
-        Ok(())
-    }
-
-    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        self.bytes.write_slices(slices)?;
-        for bytes in slices {
-            self.scan.extend(bytes);
-        }
-        Ok(())
     }
 }

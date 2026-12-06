@@ -4,13 +4,13 @@ use o3::buffer::resident::bound;
 
 use std::{cell::Cell, io::Read, net::Ipv4Addr, ops::ControlFlow, sync::Arc};
 
-use common::{body::Peer as _, protocol, tls};
+use common::{body::Peer as _, protocol, session::tls};
 use dope::core::BranchError;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, session::Observed};
+use dope::core::executor::{Build as _, session::OBSERVE};
 use dope::core::io::socket;
 use dope::core::io::socket::option::Switch;
 use dope::core::topology::lending;
@@ -128,7 +128,7 @@ fn retains_across_records() {
                                         .map_err(manifold::BuildError::Create)
                                         .map_err(BranchError::Second)
                                         .map_err(lending::Error::Build)?;
-                                    Observed::run(session, native, |app| app.drive_until(wait))
+                                    OBSERVE.run(session, native, |app| app.drive_until(wait))
                                 };
                                 watch.finish(result).map_err(lending::Error::Run)
                             },
@@ -223,7 +223,7 @@ fn retains_across_records() {
                     }
                     assert_eq!(
                         client
-                            .streams()
+                            .egress()
                             .try_send(stream, &[], Boundary::End)
                             .expect("H2 peer send"),
                         ControlFlow::Continue(0),

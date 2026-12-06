@@ -1,51 +1,45 @@
 use o3::depot::map::{compact, compact::Access as _};
 
-use crate::payload::compress::dynamic::{Field, hash};
+use crate::{field::metadata::map::record::Span, payload::compress::dynamic::hash};
 
 pub(super) mod raw;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error(compact::Error);
 
-pub(super) struct Search<'field, Q: compact::raw::Query, const N: usize> {
-    entries: compact::raw::Iter<Q>,
+pub(super) struct Search<'field, S, const N: usize> {
+    pub(super) source: S,
     field: [&'field [u8]; N],
-    retained: usize,
+    pub(super) retained: usize,
 }
 
-impl<'field, Q: compact::raw::Query, const N: usize> Search<'field, Q, N> {
-    pub(super) fn new(owner: Q, hash: u64, field: [&'field [u8]; N], retained: usize) -> Self {
-        let entries = if retained == 0 {
-            compact::raw::Iter::empty(owner, hash)
-        } else {
-            owner.scan(hash)
-        };
+impl<'field, S, const N: usize> Search<'field, S, N> {
+    pub(super) fn new(source: S, field: [&'field [u8]; N], retained: usize) -> Self {
         Self {
-            entries,
+            source,
             field,
             retained,
         }
     }
-}
 
-impl<'a, Q, const N: usize> Iterator for Search<'_, Q, N>
-where
-    Q: compact::raw::Query<Item = (usize, Field<'a>)>,
-{
-    type Item = usize;
+    pub(super) fn matches(self, hash: u64) -> impl Iterator<Item = usize>
+    where
+        Self: compact::raw::Query<Item = Option<usize>>,
+    {
+        let entries = if self.retained == 0 {
+            compact::raw::Iter::empty(self, hash)
+        } else {
+            self.scan(hash)
+        };
+        entries.flatten()
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        for (relative, entry) in self.entries.by_ref() {
-            if relative < self.retained
-                && [entry.name, entry.value]
-                    .into_iter()
-                    .zip(self.field)
-                    .all(|(actual, expected)| actual.is_equal(expected))
-            {
-                return Some(relative);
-            }
-        }
-        None
+    pub(super) fn compare(&self, relative: usize, spans: [Span<'_>; N]) -> Option<usize> {
+        spans
+            .into_iter()
+            .zip(self.field)
+            .all(|(span, field)| span.is_equal(field))
+            .then_some(relative)
     }
 }
 
@@ -56,9 +50,9 @@ pub(in crate::payload::compress::dynamic) enum Key {
 }
 
 impl Key {
-    /// The key domain selected by a two-phase adapter's compile-time stage.
-    pub(in crate::payload::compress::dynamic) const fn staged<const N: usize>() -> Self {
-        if N == 0 { Self::Name } else { Self::Exact }
+    /// Selects the directory for a name or a name-value pair.
+    pub(in crate::payload::compress::dynamic) const fn fields<const N: usize>() -> Self {
+        if N == 1 { Self::Name } else { Self::Exact }
     }
 
     /// This domain's component of one record digest.

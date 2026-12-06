@@ -32,7 +32,7 @@ type BodyStart<'a, 'd, C, I, R, O> = Started<
     flow::raw::Receiver<'d, C, I, R>,
 >;
 
-pub type Finished<'d, T, H, C, I, R> =
+type Finished<'d, T, H, C, I, R> =
     Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Finished>, Id<'d>>;
 
 type RequestStart<'a, O, Done, Open> = Result<Started<'a, O, Done, Open>, route::Reject>;
@@ -174,6 +174,38 @@ impl<'d, T: Copy, H, C: flow::raw::Codec<'d>, I: Copy, R: Copy, P: Copy>
 impl<'d, T: Copy, H, C: flow::raw::Codec<'d>, I: Copy, R: Copy, A: Copy>
     Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Finished, A>, Id<'d>>
 {
+    pub fn try_buffered<'a>(
+        mut output: slot::raw::Vacant<'a, Self>,
+        fields: H,
+        id: Id<'d>,
+        body: flow::raw::Receiver<'d, C::Buffer, I, R, admit::Buffered, A>,
+        tag: T,
+    ) -> Result<slot::Occupied<'a, Self>, route::Reject> {
+        let pointer = output.get_mut().as_mut_ptr();
+        // SAFETY: this disjoint body field is inside the final product vacancy.
+        let body = flow::raw::Receiver::<'d, C, I, R, admit::Finished, A>::buffered(
+            unsafe {
+                slot::raw::Vacant::new(
+                    &mut *ptr::addr_of_mut!((*pointer).body).cast::<MaybeUninit<_>>(),
+                )
+            },
+            id,
+            body,
+        );
+        let body = match body {
+            Ok(body) => body,
+            Err(error) => return Err(C::reject_init(&error)),
+        };
+        body.into_uninit();
+        // SAFETY: body is initialized; all remaining fields are installed once.
+        unsafe {
+            ptr::addr_of_mut!((*pointer).prefix).write(id);
+            ptr::addr_of_mut!((*pointer).head).write(fields);
+            ptr::addr_of_mut!((*pointer).tag).write(tag);
+            Ok(output.assume_init())
+        }
+    }
+
     pub fn finish<Q>(owner: slot::Occupied<'_, Self>, part: C::Part) -> Q::Ready
     where
         Q: route::Own<'d, I, R, Fields = H, Codec = C>,
@@ -218,73 +250,6 @@ where
 }
 
 impl<'d, T: Copy, H, C: flow::raw::Codec<'d>, I: Copy, R: Copy>
-    Buffered<
-        T,
-        H,
-        flow::raw::Receiver<
-            'd,
-            C,
-            I,
-            R,
-            admit::Finished,
-            <C::Buffer as flow::raw::Buffer<'d>>::Parts,
-        >,
-        Id<'d>,
-    >
-{
-    pub fn try_from_body<'a>(
-        mut output: slot::raw::Vacant<'a, Self>,
-        fields: H,
-        id: Id<'d>,
-        body: flow::raw::Receiver<
-            'd,
-            C::Buffer,
-            I,
-            R,
-            admit::Buffered,
-            <C::Buffer as flow::raw::Buffer<'d>>::Parts,
-        >,
-        tag: T,
-    ) -> Result<slot::Occupied<'a, Self>, route::Reject> {
-        let pointer = output.get_mut().as_mut_ptr();
-        // SAFETY: this disjoint body field is inside the final product vacancy.
-        let body = flow::raw::Receiver::<
-            'd,
-            C,
-            I,
-            R,
-            admit::Finished,
-            <C::Buffer as flow::raw::Buffer<'d>>::Parts,
-        >::buffered(
-            unsafe {
-                slot::raw::Vacant::new(
-                    &mut *ptr::addr_of_mut!((*pointer).body).cast::<MaybeUninit<_>>(),
-                )
-            },
-            id,
-            body,
-        );
-        let body = match body {
-            Ok(body) => body,
-            Err(error) => {
-                let rejected = C::reject_init(&error);
-                drop(error);
-                drop(fields);
-                return Err(rejected);
-            }
-        };
-        body.into_uninit();
-        // SAFETY: body is initialized; all remaining fields are installed once.
-        unsafe {
-            ptr::addr_of_mut!((*pointer).prefix).write(id);
-            ptr::addr_of_mut!((*pointer).head).write(fields);
-            ptr::addr_of_mut!((*pointer).tag).write(tag);
-            Ok(output.assume_init())
-        }
-    }
-}
-
-impl<'d, T: Copy, H, C: flow::raw::Codec<'d>, I: Copy, R: Copy>
     Buffered<T, H, flow::raw::Receiver<'d, C, I, R>, Id<'d>>
 {
     /// # Safety
@@ -299,66 +264,36 @@ impl<'d, T: Copy, H, C: flow::raw::Codec<'d>, I: Copy, R: Copy>
         const { Self::assert_fit::<Root, flow::raw::Receiver<'d, C, I, R, admit::Finished>>() };
         let mut output = output.reborrow().into_vacant();
         let root = output.as_mut_ptr();
-        let error = match start {
-            admit::Start::Open(track) => {
-                let pointer = root.cast::<Self>();
-                // SAFETY: the full root admits this exact Open product.
-                let body = C::start::<I, R, <C::Buffer as flow::raw::Buffer<'d>>::Credit, usize>(
-                    unsafe {
-                        slot::raw::Vacant::new(
-                            &mut *ptr::addr_of_mut!((*pointer.as_ptr()).body)
-                                .cast::<MaybeUninit<_>>(),
-                        )
-                    },
-                    id,
-                    Default::default(),
-                    track,
-                );
-                match body {
-                    Ok(body) => {
-                        body.into_uninit();
-                        // SAFETY: the complete product is initialized before its tag is visible.
-                        unsafe {
-                            ptr::addr_of_mut!((*pointer.as_ptr()).prefix).write(id);
-                            ptr::addr_of_mut!((*pointer.as_ptr()).head).write(fields);
-                            ptr::addr_of_mut!((*pointer.as_ptr()).tag).write(open);
-                            return Ok(ControlFlow::Continue(output.project(pointer)));
-                        }
-                    }
-                    Err(error) => error,
-                }
-            }
+        let track = match start {
+            admit::Start::Open(track) => track,
             admit::Start::Finished(track) => {
-                let pointer = root.cast::<Finished<'d, T, H, C, I, R>>();
-                // SAFETY: the full root admits this exact Finished product.
-                let body = flow::raw::Receiver::<'d, C, I, R, admit::Finished>::buffered(
-                    unsafe {
-                        slot::raw::Vacant::new(
-                            &mut *ptr::addr_of_mut!((*pointer.as_ptr()).body)
-                                .cast::<MaybeUninit<_>>(),
-                        )
-                    },
-                    id,
-                    track.into(),
-                );
-                match body {
-                    Ok(body) => {
-                        body.into_uninit();
-                        // SAFETY: the complete product is initialized before its tag is visible.
-                        unsafe {
-                            ptr::addr_of_mut!((*pointer.as_ptr()).prefix).write(id);
-                            ptr::addr_of_mut!((*pointer.as_ptr()).head).write(fields);
-                            ptr::addr_of_mut!((*pointer.as_ptr()).tag).write(finished);
-                            return Ok(ControlFlow::Break(output.project(pointer)));
-                        }
-                    }
-                    Err(error) => error,
-                }
+                // SAFETY: this exclusive root admits the complete Finished product.
+                let place = slot::raw::Vacant::new(unsafe {
+                    &mut *root
+                        .cast::<MaybeUninit<Finished<'d, T, H, C, I, R>>>()
+                        .as_ptr()
+                });
+                Finished::try_buffered(place, fields, id, track.into(), finished)?.into_uninit();
+                // SAFETY: the complete initialized product stays in the same credit loan.
+                return Ok(ControlFlow::Break(unsafe { output.project(root.cast()) }));
             }
         };
-        let rejected = C::reject_init(&error);
-        drop(error);
-        drop(fields);
-        Err(rejected)
+        let pointer = root.cast::<Self>();
+        // SAFETY: the full root admits this exact Open product and its body field.
+        let place: slot::raw::Vacant<'_, flow::raw::Receiver<'d, C, I, R>> =
+            slot::raw::Vacant::new(unsafe {
+                &mut *ptr::addr_of_mut!((*pointer.as_ptr()).body).cast::<MaybeUninit<_>>()
+            });
+        match C::start(place, id, Default::default(), track) {
+            Ok(body) => body.into_uninit(),
+            Err(error) => return Err(C::reject_init(&error)),
+        };
+        // SAFETY: the body is initialized; publish its enclosing product's tag last.
+        unsafe {
+            ptr::addr_of_mut!((*pointer.as_ptr()).prefix).write(id);
+            ptr::addr_of_mut!((*pointer.as_ptr()).head).write(fields);
+            ptr::addr_of_mut!((*pointer.as_ptr()).tag).write(open);
+            Ok(ControlFlow::Continue(output.project(pointer)))
+        }
     }
 }

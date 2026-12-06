@@ -1,10 +1,7 @@
 use core::{mem, slice};
 
 use o3::buffer::write::Sink;
-use table::{
-    ring::{Buf, Cursor},
-    state::{Size, State},
-};
+use table::state::{Size, State};
 
 use crate::{
     field::metadata::block,
@@ -17,12 +14,12 @@ use crate::{
 
 pub struct Writer<'a> {
     state: &'a mut State<mode::Staged>,
-    arena: Buf<'a>,
+    arena: table::raw::Buf<'a>,
     mark: Mark,
 }
 
 struct Mark {
-    tail: Cursor,
+    tail: table::raw::Cursor,
     len: Length,
     name: block::Scan,
     value: block::Value,
@@ -32,7 +29,7 @@ impl<'a> Writer<'a> {
     pub(super) fn new(table: &'a mut table::Table<mode::Staged>) -> Self {
         let parts = table.storage.parts_mut();
         let state = parts.state;
-        let arena = Buf::new(parts.arena);
+        let arena = table::raw::Buf::new(parts.arena);
         let mark = Mark {
             tail: state.insert.tail,
             len: state.insert.len,

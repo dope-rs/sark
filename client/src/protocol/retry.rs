@@ -9,7 +9,7 @@ use dope::manifold::client::port::error::Open;
 use dope::manifold::network::conn::event;
 use sark_http::method::Method;
 
-use crate::{Error, Failure, Safety, connect, timeout};
+use crate::{Error, Failure, Safety, conn::connect, exchange::timeout};
 
 #[derive(Clone, Copy)]
 enum Class {

@@ -47,11 +47,8 @@ pub use state::State;
 
 type Wire<'d, W, ID> = marker::PhantomData<fn() -> (W, ID, &'d ())>;
 
-type Carrier<'d, ID, A> = server::Connection<
-    'd,
-    <A as app::raw::Spec<'d, ID>>::Fields,
-    <A as app::raw::Spec<'d, ID>>::Evidence,
->;
+type Carrier<'d, ID, A> =
+    server::Connection<'d, <A as app::Spec<'d, ID>>::Fields, <A as app::Spec<'d, ID>>::Evidence>;
 
 type Context<'a, 'w, 'd, ID, A, W, B, M> = Ctx<
     'a,
@@ -61,11 +58,11 @@ type Context<'a, 'w, 'd, ID, A, W, B, M> = Ctx<
     W,
     B,
     <M as Transport<'d, ID>>::Tag,
-    exec::Guaranteed<<A as app::raw::Spec<'d, ID>>::Egress>,
+    exec::Guaranteed<<A as app::Spec<'d, ID>>::Egress>,
 >;
 
 #[pin_project::pin_project]
-pub struct App<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, W, P, M, D: timers::Policy<'d>> {
+pub struct App<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M, D: timers::Policy<'d>> {
     #[pin]
     pub(in crate::server) app: A,
     pub(in crate::server) plan: server::Plan<Budget, A::Config, config::Validated<Plan>>,
@@ -76,7 +73,7 @@ pub struct App<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, W, P, M, D: tim
     wire: Wire<'d, W, ID>,
 }
 
-impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, W, P, M, D: timers::Policy<'d>>
+impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M, D: timers::Policy<'d>>
     App<'d, ID, A, W, P, M, D>
 {
     pub fn new(
@@ -98,7 +95,7 @@ impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, W, P, M, D: timers::Polic
     }
 }
 
-impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, W, P, M>
+impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M>
     App<'d, ID, A, W, P, M, timers::Disabled>
 {
     pub fn with_timer<D: timers::Policy<'d>>(self, timer: D) -> App<'d, ID, A, W, P, M, D> {
@@ -117,7 +114,7 @@ impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, W, P, M>
 impl<'d, ID, A, W, P> App<'d, ID, A, W, P, mode::Disabled, timers::Disabled>
 where
     ID: Identity + 'd,
-    A: app::raw::Spec<'d, ID, Config = ()>,
+    A: app::Spec<'d, ID, Config = ()>,
 {
     pub fn plain(app: A, plan: server::Plan, fault: P) -> Result<Self, config::Error> {
         let layout = app.layout(&());
@@ -144,7 +141,7 @@ where
 impl<'d, ID, A, W, P> App<'d, ID, A, W, P, mode::Disabled, timers::Disabled>
 where
     ID: Identity + 'd,
-    A: app::raw::Spec<'d, ID, Config = server::Config>,
+    A: app::Spec<'d, ID, Config = server::Config>,
 {
     pub fn try_sync(app: A, plan: server::Plan, fault: P) -> Result<Self, config::Error> {
         let protocol = config::Validated::new(plan.build()?)?;
@@ -191,7 +188,7 @@ pub trait Http1<'w, 'd: 'w, ID: Identity>: Application<'w, 'd, ID> {
     ) -> Result<receive::Outcome, scoped::Pending<'s>>;
 }
 
-impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, P>
+impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, P>
     App<'d, ID, A, wire::Identity, P, mode::Disabled, timers::Disabled>
 {
     pub fn cleartext<'w, H>(mut self, http: H, budget: Budget) -> modes::Cleartext<H, Self>
@@ -207,7 +204,7 @@ impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, P>
 impl<'d, ID, A, W, P, M, D> failures::Build<App<'d, ID, A, W, P, M, D>> for runtime::Build<A::Build>
 where
     ID: Identity + 'd,
-    A: app::raw::Spec<'d, ID>,
+    A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     W: wire::Spec + 'd,
     P: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
@@ -237,7 +234,7 @@ where
 impl<'w, 'd: 'w, ID, A, W, P, M, D> handler::Application<'w, 'd, ID> for App<'d, ID, A, W, P, M, D>
 where
     ID: Identity + 'd,
-    A: app::raw::Spec<'d, ID>,
+    A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     W: wire::Spec + 'd,
     P: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
@@ -292,7 +289,8 @@ where
         pending: egress::Pending,
     ) -> bool {
         state.carrier.is_blocked()
-            && (state.carrier.queued() != 0 || matches!(pending, egress::Pending::Present))
+            && (state.carrier.protocol().queued() != 0
+                || matches!(pending, egress::Pending::Present))
     }
 
     fn close_gate(
@@ -300,7 +298,7 @@ where
         state: &Self::Conn,
         conn: Ref<'_, 'w, 'd, ID, W>,
     ) -> CloseGate {
-        if state.carrier.queued() == 0 || conn.is_terminal() {
+        if state.carrier.protocol().queued() == 0 || conn.is_terminal() {
             CloseGate::Immediate
         } else {
             CloseGate::Deferred
@@ -334,11 +332,11 @@ where
         driver: &mut driver::Local<'d>,
     ) -> handler::Drain {
         let activity = State::<'d, ID, A, D>::activity(&state.app, &state.carrier);
-        let drain = state.carrier.control().drain(activity);
-        let complete = matches!(drain, ops::Drain::Complete)
-            || state.carrier.status().lifecycle().is_closing();
+        let drain = ops::Drain::begin(state.carrier.egress(), activity);
+        let complete =
+            matches!(drain, ops::Drain::Complete) || state.carrier.state().lifecycle().is_closing();
         let this = self.project();
-        if state.carrier.queued() != 0 || complete {
+        if state.carrier.protocol().queued() != 0 || complete {
             flow::flush::<ID, A, W, P, M, D, _>(
                 &state.app,
                 &mut state.carrier,
@@ -403,7 +401,7 @@ impl<'w, 'd: 'w, ID, A, W, P, M, D> events::Activity<'w, 'd, ID, Self>
     for App<'d, ID, A, W, P, M, D>
 where
     ID: Identity + 'd,
-    A: app::raw::Spec<'d, ID>,
+    A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     W: wire::Spec + 'd,
     P: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
@@ -429,7 +427,7 @@ where
 impl<'w, 'd: 'w, ID, A, W, P, M, D> events::Closing<'w, 'd, ID, Self> for App<'d, ID, A, W, P, M, D>
 where
     ID: Identity + 'd,
-    A: app::raw::Spec<'d, ID>,
+    A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     W: wire::Spec + 'd,
     P: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
@@ -461,7 +459,7 @@ impl<'w, 'd: 'w, ID, A, W, P, M, D> failures::Policy<'w, 'd, Self, ID>
     for App<'d, ID, A, W, P, M, D>
 where
     ID: Identity + 'd,
-    A: app::raw::Spec<'d, ID>,
+    A: app::Spec<'d, ID>,
     W: wire::Spec + 'd,
     D: timers::Policy<'d>,
     Self: handler::Application<'w, 'd, ID, Wire = W>,

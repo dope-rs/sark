@@ -38,7 +38,7 @@ fn informational_final() {
             Boundary::More
         };
         Receive::new(&mut conn)
-            .owned(Id::ZERO, wire, boundary)
+            .append(Id::ZERO, wire, boundary)
             .expect("receive");
         assert!(matches!(next_event(&mut conn).expect("event"),
             Some(Event::Headers { message, .. }) if message.boundary() == boundary));
@@ -56,7 +56,7 @@ fn informational_edges() {
             .try_block()
             .expect("response");
         let wire = (&block).try_frame(TYPE_HEADERS).expect("frame");
-        let received = Receive::new(&mut conn).owned(Id::ZERO, wire, boundary);
+        let received = Receive::new(&mut conn).append(Id::ZERO, wire, boundary);
         if matches!(boundary, Boundary::End) {
             assert!(matches!(
                 received,
@@ -67,7 +67,7 @@ fn informational_edges() {
             let _ = conn.events().poll_token().expect("headers");
             let wire = [].try_frame(frame::TYPE_DATA).expect("data");
             assert!(matches!(
-                Receive::new(&mut conn).owned(Id::ZERO, wire, Boundary::More),
+                Receive::new(&mut conn).append(Id::ZERO, wire, Boundary::More),
                 Err(Error::FrameUnexpected(_))
             ));
         }

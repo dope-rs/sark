@@ -234,7 +234,7 @@ fn normalizes_authorities() {
 }
 
 #[test]
-fn split_authority_keeps_the_first_unaccepted_byte() {
+fn split_authority_errors() {
     let name = Authority::parse(b"ab:443").expect("valid reference");
     for (value, expected) in [
         (b"a%62:443".as_slice(), Ok(true)),
@@ -295,10 +295,8 @@ fn parses_ip_literals() {
 fn port_range() {
     for (source, expected) in PORTS {
         let parsed = Authority::parse(source).expect("authority syntax");
-        assert_eq!(parsed.try_port_u16(), Ok(expected));
+        assert_eq!(parsed.try_port_u16(), expected);
     }
-    let parsed = Authority::parse(common::uri::PORT_OVERFLOW).expect("authority syntax");
-    assert_eq!(parsed.try_port_u16(), Err(uri::PortError));
 }
 
 #[test]

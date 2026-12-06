@@ -3,7 +3,7 @@
 use crate::{server::Connection, stream};
 use core::convert::Infallible;
 use dope::{
-    core::driver::route::Identity,
+    core::{driver::route::Identity, executor::task::storage::fixed::schedule},
     manifold::network::listener::{conn, handler},
     net::link::egress::data,
 };
@@ -19,6 +19,8 @@ pub mod registry;
 pub mod response;
 pub mod timers;
 pub mod works;
+
+type Pool<'d, Flat, ID> = schedule::Pool<'d, Flat, ID, crate::server::Target<'d, ID>>;
 
 type Product<'d, Tag, Q, Phase> = decode::raw::Buffered<
     Tag,

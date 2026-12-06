@@ -22,10 +22,7 @@ use common::client::{
     config::{Config as _, FLAVORS},
     runtime::{
         calls,
-        cases::{
-            Flavor,
-            stream::{Scenario, Stream},
-        },
+        cases::{Flavor, stream::Scenario},
         peer::Response as _,
         pools,
     },
@@ -60,7 +57,12 @@ fn active_skips_idle_lease() {
             |server| {
                 let addr = server.addr();
 
-                let status = Stream::new(
+                let status = Scenario::Interleave {
+                    first: "/first",
+                    second: "/second",
+                    gap: Duration::from_millis(300),
+                }
+                .run(
                     flavor,
                     addr,
                     flavor
@@ -70,13 +72,8 @@ fn active_skips_idle_lease() {
                         .idle_timeout(Duration::from_millis(100))
                         .inflight(2),
                     NonZero::new(1).expect("client capacity"),
-                    Scenario::Interleave {
-                        first: "/first",
-                        second: "/second",
-                        gap: Duration::from_millis(300),
-                    },
                 )
-                .run(|result| result.expect("client scenario"), &mut Shutdown);
+                .expect("HTTP client execution");
                 assert_eq!(status, 200);
                 server
                     .finish()
@@ -123,20 +120,20 @@ fn close_head_revokes_pool() {
         |server| {
             let addr = server.addr();
 
-            let status = Stream::new(
+            let status = Scenario::Interleave {
+                first: "/first",
+                second: "/second",
+                gap: Duration::ZERO,
+            }
+            .run(
                 Flavor::Fixed,
                 addr,
                 Config::try_new("127.0.0.1")
                     .expect("HTTP host allocation")
                     .timeout(Duration::from_secs(3)),
                 NonZero::new(2).expect("client capacity"),
-                Scenario::Interleave {
-                    first: "/first",
-                    second: "/second",
-                    gap: Duration::ZERO,
-                },
             )
-            .run(|result| result.expect("client scenario"), &mut Shutdown);
+            .expect("HTTP client execution");
             assert_eq!(status, 200);
             assert_eq!(
                 server
@@ -181,7 +178,13 @@ fn drop_seals_same_poll() {
             |server| {
                 let addr = server.addr();
 
-                let status = Stream::new(
+                let status = Scenario::Cancel {
+                    first: "/abandoned",
+                    method: Method::POST,
+                    second: "/replacement",
+                    body: b"exactly",
+                }
+                .run(
                     flavor,
                     addr,
                     flavor
@@ -190,14 +193,8 @@ fn drop_seals_same_poll() {
                         .timeout(Duration::from_secs(2))
                         .request_pool(2, 2048),
                     NonZero::new(1).expect("client capacity"),
-                    Scenario::Cancel {
-                        first: "/abandoned",
-                        method: Method::POST,
-                        second: "/replacement",
-                        body: b"exactly",
-                    },
                 )
-                .run(|result| result.expect("client scenario"), &mut Shutdown);
+                .expect("HTTP client execution");
                 assert!((status) == (200));
                 server
                     .finish()
@@ -244,20 +241,22 @@ fn burst_socket_per_request() {
                 4,
             )
             .expect("burst plan");
-            let codes = plan.enter(
-                (),
-                |mut app| {
-                    let client = app.handle;
-                    app.wait().expect("connector admits its endpoint");
-                    let burst = Join::new(
-                        Join::new(client.get("/1"), client.get("/2")),
-                        Join::new(client.get("/3"), client.get("/4")),
-                    );
-                    let ((a, b), (c, d)) = app.app.drive(burst).expect("burst drive");
-                    [a, b, c, d].map(|result| result.expect("burst response").status().as_u16())
-                },
-                &mut Shutdown,
-            );
+            let codes = plan
+                .enter(
+                    (),
+                    |mut app| {
+                        let client = app.handle;
+                        app.wait().expect("connector admits its endpoint");
+                        let burst = Join::new(
+                            Join::new(client.get("/1"), client.get("/2")),
+                            Join::new(client.get("/3"), client.get("/4")),
+                        );
+                        let ((a, b), (c, d)) = app.app.drive(burst).expect("burst drive");
+                        [a, b, c, d].map(|result| result.expect("burst response").status().as_u16())
+                    },
+                    &mut Shutdown,
+                )
+                .expect("HTTP client execution");
             assert_eq!(codes, [200; BURST]);
             assert_eq!(
                 server.finish().expect("peer thread").expect("burst peer"),
@@ -302,7 +301,8 @@ fn queued_body_yields() {
                         );
                     },
                     &mut Sockets,
-                );
+                )
+                .expect("HTTP client execution");
             server
                 .finish()
                 .expect("peer thread")
@@ -316,7 +316,7 @@ fn queued_body_yields() {
 fn recovers_stale_idle() {
     AcceptScript::with(
         move |acceptor| {
-            peer::serve_each(acceptor, |stream, _| {
+            peer::Conn::serve::<false, _>(acceptor, |stream, _| {
                 let response = "HTTP/1.1 200 OK".response(&[("Content-Length", "2")], b"ok");
                 stream.write_all(response.as_slice())
             })
@@ -329,13 +329,15 @@ fn recovers_stale_idle() {
                 .timeout(Duration::from_secs(2))
                 .idle_timeout(Duration::from_millis(100));
 
-            let codes = Flavor::Fixed.gets(
-                addr,
-                config,
-                NonZero::new(2).expect("client capacity"),
-                &["/1", "/2", "/3", "/4"],
-                Some((Duration::from_millis(400), &["/5", "/6", "/7", "/8"])),
-            );
+            let codes = Flavor::Fixed
+                .gets(
+                    addr,
+                    config,
+                    NonZero::new(2).expect("client capacity"),
+                    &["/1", "/2", "/3", "/4"],
+                    Some((Duration::from_millis(400), &["/5", "/6", "/7", "/8"])),
+                )
+                .expect("HTTP client execution");
             assert_eq!(codes, vec![200, 200, 200, 200, 200, 200, 200, 200]);
             server
                 .stop()

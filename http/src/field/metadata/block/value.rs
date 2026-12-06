@@ -38,12 +38,6 @@ impl Value {
         };
     }
 
-    pub fn extend(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.push(byte);
-        }
-    }
-
     pub const fn is_valid(self) -> bool {
         matches!(self.0, State::Empty | State::Text)
     }
@@ -62,6 +56,14 @@ impl Value {
         scan.extend(first);
         scan.extend(second);
         scan
+    }
+}
+
+impl<'a> Extend<&'a u8> for Value {
+    fn extend<I: IntoIterator<Item = &'a u8>>(&mut self, bytes: I) {
+        for &byte in bytes {
+            self.push(byte);
+        }
     }
 }
 

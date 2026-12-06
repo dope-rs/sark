@@ -2,13 +2,14 @@ use crate::client::manifold::{
     handle::Call,
     ops::cancels::{Empty, Entry, Key, Queue},
 };
+use crate::client::receive::assemble::Assembler;
 use dope::{
     core::driver::{route::Identity, schedule::ready},
     manifold::client::conn,
 };
 use o3::depot::{self, arena::linked::fifo::ends};
 use sark_h2::stream;
-use std::{cell::Cell, mem::MaybeUninit, ptr::NonNull};
+use std::{mem::MaybeUninit, ptr::NonNull};
 
 pub(in crate::client::manifold) fn register<'d, ID: Identity>(
     empty: Empty<'_, 'd, ID>,
@@ -35,17 +36,9 @@ unsafe fn entry<'a, 'd, ID: Identity>(queue: &'a Queue<'d, ID>, key: Key) -> &'a
     }
 }
 
-pub(in crate::client::manifold) fn release<
-    'app,
-    'life,
-    'd: 'app,
-    P: ?Sized + 'app,
-    K,
-    const SEND: bool,
-    ID: Identity,
->(
-    call: &mut Call<'app, 'life, 'd, P, K, SEND, ID>,
-) -> Option<&'life Cell<Option<ready::Target<'d>>>>
+pub(in crate::client::manifold) fn release<'d, P: ?Sized, K, const SEND: bool, ID: Identity>(
+    call: &mut Call<'_, '_, 'd, P, K, SEND, ID>,
+) -> Option<ready::Target<'d>>
 where
     Key: From<(stream::Key, K)>,
 {
@@ -81,7 +74,30 @@ where
         unsafe { previous.as_ref() }.next.set(Some(index));
     }
     ends::Cell::push_back(unsafe { depot::raw::Proof::new((&queue.ends, index, previous)) });
-    Some(&queue.ready)
+    queue.ready.get()
+}
+
+pub(in crate::client::manifold) fn discard<'d, ID: Identity>(
+    queue: &Queue<'d, ID>,
+    conn: conn::Id<'d, ID>,
+    input: &mut Assembler<'d>,
+) {
+    use crate::client::state::calls::Target;
+    for index in 0..queue.claims {
+        let Some(target) = input.claims.target_at(index) else {
+            continue;
+        };
+        let key = match target {
+            Target::Unary(key) => Key::Unary(key),
+            Target::Streaming(key) => Key::Stream(key),
+        };
+        // SAFETY: each live claim is registered before its issuing turn returns.
+        // A failed admission removes the claim before the driver can disconnect.
+        let owner = unsafe { entry(queue, key).owner.get().assume_init() };
+        if owner == (conn, key) {
+            input.claims.release(target, &mut input.fault);
+        }
+    }
 }
 
 pub(in crate::client::manifold) fn pop<'a, 'd, ID: Identity>(

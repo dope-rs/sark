@@ -24,7 +24,7 @@ fn retires_before_pressure() {
         .try_connect()
         .expect("upload");
         for _ in 0..3 {
-            server.control().ping([0; 8]).expect("fill output");
+            server.ping([0; 8]).expect("fill output");
         }
         let block = Fields::new(&GET).try_encode().expect("malformed trailers");
         let chunk = if split { 1 } else { block.len() };
@@ -45,14 +45,14 @@ fn retires_before_pressure() {
         };
         assert!(result.is_err_and(|error| error.is_pressure()));
         assert!(server.is_blocked());
-        assert!(!server.status().streams().get(id).is_some());
+        assert!(!server.state().streams().get(id).is_some());
         assert!(matches!(
             Session::new(&mut server).try_event().expect("decode input"),
             Some(Event::StreamReset {
         stream_id: stream, error: ErrorCode::ProtocolError, ..
         }) if stream.id() == id
         ));
-        server.transfer().drain(usize::MAX);
+        server.consume(usize::MAX);
         let _ = server.ingress().resume().expect("resume after reset");
         assert!(server.next_event().is_none());
     }
@@ -65,22 +65,21 @@ fn retires_output_once() {
             .try_connect()
             .expect("upload");
         server
-            .streams()
-            .headers()
+            .egress()
             .respond(id, RESPONSE_OK, Boundary::More)
             .expect("response");
-        server.transfer().drain(usize::MAX);
-        let credit = server.status().flow().send_window();
+        server.consume(usize::MAX);
+        let credit = server.state().flow().send_window();
         let body = Shared::try_copy(&RETAINED_BODY).expect("body owner");
         let key = server
-            .status()
+            .state()
             .streams()
             .get(id)
             .map(|(key, _)| key)
             .expect("active stream");
         let sent = {
             let mut retained = body.try_clone().expect("retained body");
-            Writer::try_parts(&mut server, key, &[], &mut retained, 0, Boundary::More)
+            Writer::try_parts(server.egress(), key, &[], &mut retained, 0, Boundary::More)
                 .expect("retained body")
         };
         assert!(matches!(sent, ControlFlow::Continue(count) if count == RETAINED_BODY.len()));
@@ -102,7 +101,7 @@ fn retires_output_once() {
         }
         .expect("retained output retirement");
         assert_eq!(retired.charge.logical_bytes, RETAINED_BODY.len());
-        assert!(server.status().flow().send_window() == credit);
+        assert!(server.state().flow().send_window() == credit);
         assert!(server.next_event().is_none());
     }
 }

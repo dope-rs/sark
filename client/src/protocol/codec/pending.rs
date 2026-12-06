@@ -1,11 +1,14 @@
 use o3::buffer::storage::Shared;
 use o3::{
     alloc,
-    buffer::{hold, resident, storage::Owned, write::SpareExt as _},
+    buffer::{
+        hold, resident,
+        storage::Owned,
+        write::{Commit, SpareExt as _},
+    },
 };
 
-use super::output;
-use crate::protocol::Error;
+use crate::protocol::{Error, codec::output};
 
 pub(super) struct Pending<'d> {
     owner: Option<Owned<resident::Budget<'d>>>,
@@ -40,7 +43,7 @@ impl<'d> Pending<'d> {
         };
         let mut spare = owner.spare();
         spare.write(bytes);
-        o3::buffer::write::Commit::commit(spare);
+        Commit::commit(spare);
         Ok(())
     }
 

@@ -2,9 +2,13 @@
 use core::convert::Infallible;
 use o3::buffer::{segments, write};
 use sark_http::field::metadata::block;
+use sark_http::request;
 
 pub mod input;
 pub mod machine;
+
+type Prepared<'t, 'o, 'd, D, L> =
+    Result<Option<machine::Emission<'t, 'o, 'd, D, L>>, machine::Violation>;
 
 use crate::route;
 
@@ -103,7 +107,7 @@ pub trait Route<'state, State>: Sized {
     type Request: route::Schema;
     type Session: 'state;
 
-    fn open<'req, 'd, O: sark_http::request::Source + 'req, B, Ranges: Copy + 'd>(
+    fn open<'req, 'd, O: request::Source + 'req, B, Ranges: Copy + 'd>(
         request: <Self::Request as route::Schema>::View<'req, 'd, O, B>,
         state: &'state State,
     ) -> Self::Session

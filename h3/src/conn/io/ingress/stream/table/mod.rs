@@ -37,7 +37,7 @@ pub(in crate::conn::io::ingress) fn direction(id: Id) -> Result<Direction, conn:
 pub(super) enum Uni<'a, 'd> {
     Unclassified(Unclassified<'a, 'd>),
     Control(&'a mut Recv<'d>),
-    Push(&'a mut Recv<'d>, &'a mut push::State),
+    Push(&'a mut Recv<'d>, &'a mut push::Push),
     QpackEncoder(&'a mut Recv<'d>),
     QpackDecoder(&'a mut Recv<'d>),
     Unknown(&'a mut Recv<'d>),
@@ -52,7 +52,7 @@ pub(in crate::conn) enum Release {
 enum State {
     Uni,
     Request(state::State),
-    Push(push::State),
+    Push(push::Push),
     Unknown,
 }
 
@@ -85,7 +85,7 @@ impl Entry<'_> {
         self.recv.wait.is_some()
             || match &self.state {
                 State::Request(state) => state.data_barrier.is_blocked(),
-                State::Push(state) => state.is_waiting() || state.message.data_barrier.is_blocked(),
+                State::Push(state) => state.is_blocked(),
                 State::Uni | State::Unknown => false,
             }
     }

@@ -53,23 +53,29 @@ impl Bounds {
         Some(Self::new(end, start, end))
     }
 
-    pub(super) fn trim(raw: &[u8]) -> Result<Option<Self>, Error> {
+    pub(super) fn trim(raw: &[u8]) -> Result<Option<(Self, &[u8])>, Error> {
         let rest = trim_ows_start(raw);
         let start = raw.len() - rest.len();
-        Self::suffix(rest, start, start)
+        let Some((tail, value)) = Self::suffix(rest)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Self::new(start + tail, start, start + value.len()),
+            value,
+        )))
     }
 
-    fn suffix(rest: &[u8], start: usize, base: usize) -> Result<Option<Self>, Error> {
-        let cr = match Bytes::new(rest).value(0) {
-            Outcome::Found(cr) => cr,
+    fn suffix(rest: &[u8]) -> Result<Option<(usize, &[u8])>, Error> {
+        let mut text = match Bytes::new(rest).line() {
+            Outcome::Found(text) => text,
             Outcome::Partial => return Ok(None),
             Outcome::Invalid { .. } => return Err(Error::Value),
         };
-        let mut end = cr;
-        while end > 0 && matches!(rest.get(end - 1), Some(b' ' | b'\t')) {
-            end -= 1;
+        let tail = text.len();
+        while let [prefix @ .., b' ' | b'\t'] = text {
+            text = prefix;
         }
-        Ok(Some(Self::new(base + cr, start, base + end)))
+        Ok(Some((tail, text)))
     }
 
     pub const fn tail(self) -> usize {
@@ -82,12 +88,6 @@ impl Bounds {
 
     pub const fn end(self) -> usize {
         self.end
-    }
-
-    pub(super) fn value(self, raw: &[u8]) -> &[u8] {
-        // SAFETY: private parser continuations use the same immutable raw that
-        // just produced these bounds. No caller substitutes another source.
-        unsafe { raw.get_unchecked(self.start..self.end) }
     }
 }
 
@@ -214,21 +214,21 @@ impl Known {
     ) -> Result<Option<Bounds>, Error> {
         match self {
             Self::AcceptEncoding => {
-                let bounds = Bounds::trim(raw)?;
-                if let Some(bounds) = bounds {
-                    flags.try_apply(&mut scan.message, bounds.value(raw))?;
-                }
-                Ok(bounds)
+                let Some((bounds, value)) = Bounds::trim(raw)? else {
+                    return Ok(None);
+                };
+                flags.try_apply(&mut scan.message, value)?;
+                Ok(Some(bounds))
             }
             Self::Upgrade => {
-                let bounds = Bounds::trim(raw)?;
-                if let Some(bounds) = bounds {
-                    scan.routing = scan
-                        .routing
-                        .try_upgrade(bounds.value(raw), version)
-                        .map_err(Error::Upgrade)?;
-                }
-                Ok(bounds)
+                let Some((bounds, value)) = Bounds::trim(raw)? else {
+                    return Ok(None);
+                };
+                scan.routing = scan
+                    .routing
+                    .try_upgrade(value, version)
+                    .map_err(Error::Upgrade)?;
+                Ok(Some(bounds))
             }
             Self::ContentLength => {
                 let rest = trim_ows_start(raw);
@@ -236,19 +236,13 @@ impl Known {
                     return Ok(None);
                 }
                 let start = raw.len() - rest.len();
-                let (value, len) = Ascii::new(rest)
-                    .parse_prefix()
-                    .map_err(Error::ContentLength)?;
-                // SAFETY: parse_prefix counted only digits in this immutable suffix.
-                let tail = trim_ows_start(unsafe { rest.get_unchecked(len..) });
+                let (value, suffix) = Ascii::new(rest).prefix().map_err(Error::ContentLength)?;
+                let end = raw.len() - suffix.len();
+                let tail = trim_ows_start(suffix);
                 match tail {
                     [b'\r', b'\n', ..] => {
                         scan.message = scan.message.try_length(value).map_err(Error::Message)?;
-                        Ok(Some(Bounds::new(
-                            raw.len() - tail.len(),
-                            start,
-                            start + len,
-                        )))
+                        Ok(Some(Bounds::new(raw.len() - tail.len(), start, end)))
                     }
                     [] | [b'\r'] => Ok(None),
                     _ => Err(Error::ContentLength(IntError::InvalidByte)),
@@ -258,10 +252,10 @@ impl Known {
                 let (bounds, message) = match Bounds::literal(raw, b"chunked") {
                     Some(bounds) => (bounds, scan.message.try_append(field::Transfer::CHUNKED)),
                     None => {
-                        let Some(bounds) = Bounds::trim(raw)? else {
+                        let Some((bounds, value)) = Bounds::trim(raw)? else {
                             return Ok(None);
                         };
-                        (bounds, scan.message.try_coding(bounds.value(raw)))
+                        (bounds, scan.message.try_coding(value))
                     }
                 };
                 scan.message = message.map_err(Error::Message)?;
@@ -281,40 +275,38 @@ fn host_line(state: &mut target::Request, raw: &[u8]) -> Result<Option<Bounds>, 
     let rest = rest.as_slice();
     let start = raw.len() - value.len();
     let end = raw.len() - rest.len();
-    let bounds = if rest.starts_with(b"\r\n") {
-        Bounds::new(end, start, end)
+    let (tail, suffix) = if rest.starts_with(b"\r\n") {
+        (0, [].as_slice())
     } else {
-        let Some(bounds) = Bounds::suffix(rest, start, end)? else {
+        let Some(parsed) = Bounds::suffix(rest)? else {
             return Ok(None);
         };
-        bounds
+        parsed
     };
-    let host = if bounds.end == end {
+    let host = if suffix.is_empty() {
         if start == end {
             target::Host::Empty
         } else {
             target::Host::Authority
         }
     } else if value.starts_with(b"[") {
-        target::Host::parse_trimmed(bounds.value(raw))
-            .map_err(|e| Error::Host(target::HostError::Authority(e)))?
+        target::Host::trimmed(suffix).map_err(|e| Error::Host(target::HostError::Authority(e)))?
     } else {
-        let cause =
-            uri::registered_error(port.is_some(), rest.iter().copied().take(bounds.end - end));
+        let cause = uri::registered_error(port.is_some(), suffix.iter().copied());
         return Err(Error::Host(target::HostError::Authority(cause)));
     };
     *state = state.with_host(host).map_err(Error::Host)?;
-    Ok(Some(bounds))
+    Ok(Some(Bounds::new(end + tail, start, end + suffix.len())))
 }
 
 fn expect_line(scan: &mut request::Fields, raw: &[u8]) -> Result<Option<Bounds>, Error> {
     let (bounds, value) = match Bounds::literal(raw, b"100-continue") {
         Some(bounds) => (bounds, b"100-continue".as_slice()),
         None => {
-            let Some(bounds) = Bounds::trim(raw)? else {
+            let Some(parsed) = Bounds::trim(raw)? else {
                 return Ok(None);
             };
-            (bounds, bounds.value(raw))
+            parsed
         }
     };
     scan.message = scan.message.with_expect(value);
@@ -327,10 +319,10 @@ fn conn_line(scan: &mut request::Fields, raw: &[u8]) -> Result<Option<Bounds>, E
     } else if let Some(bounds) = Bounds::literal(raw, b"close") {
         (field::Connection::CLOSE, bounds)
     } else {
-        let Some(bounds) = Bounds::trim(raw)? else {
+        let Some((bounds, raw)) = Bounds::trim(raw)? else {
             return Ok(None);
         };
-        let value = parse_connection(bounds.value(raw))?;
+        let value = parse_connection(raw)?;
         (value, bounds)
     };
     scan.routing.connection.append(value);

@@ -3,16 +3,21 @@
 use o3::buffer::{
     resident::bound::{AtMost, Unbounded},
     segments, storage,
-    write::{Sink, consume},
+    write::{self, Sink, consume},
 };
 
-use std::{borrow::Cow, convert::Infallible, marker::PhantomData};
+use std::{
+    borrow::{BorrowMut, Cow},
+    convert::Infallible,
+    marker::PhantomData,
+};
 
+use crate::field::storage::Lower;
 use crate::{
     field,
     payload::{self, fixed},
 };
-use headers::{Application, List, Name};
+use headers::{Application, list::List};
 use status::Code;
 
 mod body;
@@ -83,6 +88,46 @@ impl<H, B, F> Output<H, B, F> {
 pub enum Fixed {}
 pub enum Static {}
 pub struct Encoded<const EXACT: bool>;
+
+impl<const EXACT: bool> Encoded<EXACT> {
+    pub fn write(
+        self,
+        body: impl Encode,
+        mut target: write::raw::Slice<'_, impl BorrowMut<usize>>,
+    ) -> Result<usize, storage::BuildError<consume::Error>> {
+        body.encode(&mut target.reborrow())
+            .map_err(storage::BuildError::Build)?;
+        let written = target.len();
+        if EXACT {
+            target.try_complete().map_err(storage::BuildError::Length)?;
+        }
+        Ok(written)
+    }
+}
+
+impl Encoded<false> {
+    pub fn build(
+        self,
+        body: impl Encode,
+        limit: usize,
+    ) -> Result<storage::Owned, storage::BuildError<consume::Error>> {
+        let mut owner = storage::Owned::try_with(limit)?;
+        body.encode(&mut write::raw::Slice::from(&mut owner))
+            .map_err(storage::BuildError::Build)?;
+        Ok(owner)
+    }
+}
+
+impl Encoded<true> {
+    pub fn build(
+        self,
+        body: impl Encode,
+        len: usize,
+    ) -> Result<storage::Exact, storage::BuildError<consume::Error>> {
+        storage::Exact::try_from(Encoded::<false>.build(body, len)?)
+            .map_err(storage::BuildError::Length)
+    }
+}
 
 impl<'req, 'd, Ranges: Copy + 'd, D, H: field::Source<Application>, B: Body<'d, Ranges>>
     dispatch::Emit<'req, 'd, D, Ranges> for Output<H, B, Fixed>
@@ -240,7 +285,8 @@ impl Encode for Infallible {
     }
 }
 
-pub struct Response<'field, B = [u8; 0], T = (), S = Code, N = Name<Cow<'field, str>>> {
+pub struct Response<'field, B = [u8; 0], T = (), S = Code, N = Lower<Cow<'field, str>, Application>>
+{
     pub(crate) status: S,
     pub(crate) headers: List<'field, N>,
     pub(crate) trailers: T,
@@ -287,7 +333,7 @@ impl<'field, B, S, N> Response<'field, B, List<'field>, S, N> {
     }
 }
 
-impl<'field> Response<'field, [u8; 0]> {
+impl Response<'_, [u8; 0]> {
     pub fn new(status: Code) -> Self {
         Self {
             status,
@@ -298,8 +344,8 @@ impl<'field> Response<'field, [u8; 0]> {
     }
 }
 
-impl<'field, 'req, 'd, Ranges: Copy + 'd, D, B> dispatch::Emit<'req, 'd, D, Ranges>
-    for Response<'field, B, (), Code>
+impl<'req, 'd, Ranges: Copy + 'd, D, B> dispatch::Emit<'req, 'd, D, Ranges>
+    for Response<'_, B, (), Code>
 where
     B: Body<'d, Ranges>,
 {

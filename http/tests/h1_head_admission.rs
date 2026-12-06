@@ -2,9 +2,13 @@ pub mod common;
 
 use common::{
     framing::{EXPECT_VERSIONS, NO_AUTHORITY},
-    head::budget::{LIMIT, REQUEST, RESPONSE},
+    head::{
+        CONNECT_RESPONSES,
+        budget::{LIMIT, REQUEST, RESPONSE},
+    },
     wire::version,
 };
+use core::convert::Infallible;
 use sark_http::{
     h1::{
         self,
@@ -35,7 +39,7 @@ fn authority() {
     }
     let mut state = scan::State::new(NO_AUTHORITY, Limit::DEFAULT);
     let error = loop {
-        match state.read::<core::convert::Infallible>() {
+        match state.read::<Infallible>() {
             Ok(Some(_)) => {}
             Ok(None) => panic!("authority is required"),
             Err(error) => break error,
@@ -55,10 +59,7 @@ fn head_lends_fields() {
     let wire = b"GET /socket HTTP/1.1\r\nHost: origin.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\nframe";
     let mut parser = scan::State::new(wire.as_slice(), Limit::DEFAULT.with_bytes(wire.len()));
     let mut fields = Vec::new();
-    while let Some(field) = parser
-        .read_borrowed::<core::convert::Infallible>()
-        .expect("request field")
-    {
+    while let Some(field) = parser.field::<Infallible>().expect("request field") {
         fields.push((field.name(), field.value()));
     }
     let scan::Progress::Complete(head) = parser.finish() else {
@@ -139,10 +140,7 @@ fn lends_fields() {
     let mut source = response::State::new(wire.as_slice(), Method::Other, Limit::RESPONSE);
     let mut parser = source.progress();
     let mut fields = Vec::new();
-    while let Some(field) = parser
-        .read::<core::convert::Infallible>()
-        .expect("response field")
-    {
+    while let Some(field) = parser.read::<Infallible>().expect("response field") {
         fields.push((field.name(), field.value()));
     }
     let head = parser
@@ -323,7 +321,8 @@ fn response_bounds() {
 
 #[test]
 fn ends_head_205() {
-    let response = response::Parts::scan(version::HEAD_205, Method::Head, Limit::RESPONSE)
+    let response = response::State::new(version::HEAD_205, Method::Head, Limit::RESPONSE)
+        .scan()
         .expect("valid response head")
         .expect("complete response head")
         .admit()
@@ -333,18 +332,17 @@ fn ends_head_205() {
 }
 
 #[test]
-fn connect_ignores_framing_before_admission() {
-    for wire in common::head::CONNECT_RESPONSES {
+fn connect_ignores_framing() {
+    for wire in CONNECT_RESPONSES {
         for split in [10, wire.len() - 6] {
             let mut source =
                 response::State::new(wire[..split].to_vec(), Method::Connect, Limit::RESPONSE);
-            let parts = source.progress().scan().expect("partial CONNECT head");
+            let parts = source.scan().expect("partial CONNECT head");
             assert!(parts.is_none());
             source
                 .try_extend(&wire[split..])
                 .expect("append exact suffix");
             let parts = source
-                .progress()
                 .scan()
                 .expect("ignored CONNECT framing")
                 .expect("complete head");
@@ -366,19 +364,16 @@ fn connect_ignores_framing_before_admission() {
         }
     }
     assert!(
-        response::Parts::scan(
-            common::head::CONNECT_RESPONSES[1],
-            Method::Other,
-            Limit::RESPONSE
-        )
-        .is_err()
+        response::State::new(CONNECT_RESPONSES[1], Method::Other, Limit::RESPONSE)
+            .scan()
+            .is_err()
     );
 }
 
 #[test]
 fn rejects_http10_transfer() {
     assert!(matches!(
-        response::Parts::scan(version::RESPONSE_TE_10, Method::Other, Limit::RESPONSE),
+        response::State::new(version::RESPONSE_TE_10, Method::Other, Limit::RESPONSE).scan(),
         Err(ParseError::Semantic(Semantic::Framing(
             framing::Error::Http10TransferEncoding
         )))

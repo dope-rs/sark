@@ -3,6 +3,7 @@ use common::{
     hpack::Fields,
     protocol::{
         Session,
+        rules::Settings,
         session::{Frame, Wire},
         trailers,
     },
@@ -24,10 +25,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn rejects_complete() {
-    let mut conn = Session::try_trailers().expect("bounded server connection");
-    Session::new(&mut conn)
-        .try_prime()
-        .expect("protocol fixture");
+    let mut conn = Settings::try_trailers().expect("bounded server connection");
     let mut enc = Encoder::try_new(4096).expect("HPACK encoder");
     enc.set_mode(Mode::Plain);
 
@@ -57,7 +55,7 @@ fn rejects_complete() {
         let (_, alloc) = Tracker::usage(|| {
             let _ = conn
                 .ingress()
-                .ingest_owned(retained)
+                .ingest(retained)
                 .expect("decode-only trailer rejection");
         });
         assert_eq!(alloc, (0, 0));
@@ -70,13 +68,13 @@ fn rejects_complete() {
             }) if id == Id::FIRST_CLIENT)
         );
         assert_eq!(
-            Wire::new(conn.output().0)
+            Wire::new(conn.protocol().output().0)
                 .try_reset()
                 .expect("server reset"),
             Some((Id::FIRST_CLIENT, ErrorCode::ProtocolError)),
         );
     }
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
     let mut block = Fields::new(&trailers::REQUEST)
         .try_with(&mut enc)
         .expect("follow-up request block");
@@ -103,10 +101,7 @@ fn rejects_complete() {
 
 #[test]
 fn rejects_fragments() {
-    let mut conn = Session::try_trailers().expect("bounded server connection");
-    Session::new(&mut conn)
-        .try_prime()
-        .expect("protocol fixture");
+    let mut conn = Settings::try_trailers().expect("bounded server connection");
     let mut enc = Encoder::try_new(4096).expect("HPACK encoder");
     enc.set_mode(Mode::Plain);
     Session::new(&mut conn)

@@ -1,21 +1,15 @@
-use std::{
-    mem::{self, MaybeUninit},
-    num::NonZero,
-};
+use std::{mem, num::NonZero};
 
+use codec::storage::{Access, Edit};
 use dope::{
     core::io::transfer,
-    manifold::client::session::codec::{self, staging::Buffered, storage::Edit},
+    manifold::client::session::codec::{self, staging::Buffered},
 };
 use o3::buffer::{
     self, hold, resident, resident::staging, segments, storage, write::consume::scope,
 };
 use sark_http::{
-    h1::{
-        framing,
-        head::{self, response},
-        switch,
-    },
+    h1::{framing, head::response, switch},
     payload::response::{Method, status::Code},
 };
 
@@ -31,16 +25,12 @@ pub(crate) mod chunks;
 mod limits;
 pub mod output;
 mod pending;
-mod retain;
+mod sealed;
 pub(crate) mod state;
 
 pub use limits::Limits;
 
-type ParsedHead<'a, 'd, R> = (
-    Consumed<'a, R>,
-    response::Parts,
-    Fields<storage::Shared<resident::State<'d>>>,
-);
+type ParsedHead<'a, 'd, R> = (Consumed<'a, R>, response::Parts, Fields<'d>);
 
 #[derive(Clone, Copy)]
 pub struct Codec {
@@ -50,6 +40,41 @@ pub struct Codec {
 pub struct Storage<S> {
     pub(crate) source: S,
     pub(crate) head: Option<response::raw::State>,
+}
+
+impl<S> Access<S> for Storage<S> {
+    fn source(&self) -> &S {
+        &self.source
+    }
+
+    fn edit(&mut self) -> Edit<'_, S> {
+        Edit::new(&mut self.source)
+    }
+}
+
+impl<R> Storage<R> {
+    pub(crate) fn read_head<'d>(
+        &mut self,
+        budget: &resident::Budget<'d>,
+    ) -> Result<Option<ParsedHead<'_, 'd, R>>, Error>
+    where
+        R: hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        let Some(parts) = sealed::scan(self)? else {
+            return Ok(None);
+        };
+        let count = NonZero::<usize>::MIN.saturating_add(parts.wire_len().get() as usize - 1);
+        let consumed = buffer::raw::Input::from(&mut self.source)
+            .try_prefix(0, count)
+            .map_err(Error::Input)?;
+        let span = parts.fields();
+        let view = consumed
+            .view()
+            .try_get(span.start()..span.end())
+            .map_err(Error::Range)?;
+        let fields = sealed::retain(view, budget)?;
+        Ok(Some((consumed, parts, Fields::admit(fields))))
+    }
 }
 
 impl Default for Codec {
@@ -71,61 +96,11 @@ impl Codec {
         output::Bound::new(self.limits.body_bytes())
     }
 
-    pub(crate) fn read_head<'a, 'd, R>(
-        &self,
-        storage: &'a mut Storage<R>,
-        budget: &resident::Budget<'d>,
-    ) -> Result<Option<ParsedHead<'a, 'd, R>>, Error>
-    where
-        R: hold::raw::Retain<'d> + buffer::raw::Consume,
-    {
-        let Some(head) = storage.head.take() else {
-            return if storage.source.as_ref().is_empty() {
-                Ok(None)
-            } else {
-                Err(Error::UnsolicitedResponse)
-            };
-        };
-        // SAFETY: storage retains the scanned prefix and resets the scanner before destructive edits.
-        let parts = match unsafe { head.scan_from(storage.source.as_ref()) } {
-            Ok((_, Some(parts))) => parts,
-            Ok((head, None)) => {
-                storage.head = Some(head);
-                return Ok(None);
-            }
-            Err(error) => {
-                return Err(match error {
-                    head::ParseError::Boundary(error) => Error::HeadLimit(error),
-                    error => Error::Head(error),
-                });
-            }
-        };
-        let count = NonZero::<usize>::MIN.saturating_add(parts.wire_len().get() as usize - 1);
-        let consumed = buffer::raw::Input::from(&mut storage.source)
-            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
-            .map_err(Error::Input)?;
-        let span = parts.fields();
-        let view = consumed
-            .view()
-            .try_get(span.start()..span.end())
-            .map_err(Error::Range)?;
-        let mut fields = MaybeUninit::<storage::Shared<resident::State<'d>>>::uninit();
-        if retain::RESPONSE.can_share(view.len(), &view) {
-            R::try_retain(view, budget, &mut fields)
-        } else {
-            R::try_copy(view, budget, &mut fields)
-        }
-        .map_err(Error::Retention)?;
-        // SAFETY: successful Retain initialized this place exactly once.
-        let fields = unsafe { fields.assume_init() };
-        Ok(Some((consumed, parts, Fields::admit(fields))))
-    }
-
     pub(crate) fn admit_head<'d>(
         &self,
         state: &mut State<'d>,
         parts: response::Parts,
-        fields: Fields<storage::Shared<resident::State<'d>>>,
+        fields: Fields<'d>,
     ) -> Result<(Event<'d>, Completion, Option<framing::Control>), Error> {
         let status = parts.status();
         if status == Code::SWITCHING_PROTOCOLS {
@@ -292,15 +267,7 @@ impl Codec {
             None
         } else {
             let view = buffer::View::new(&storage.source);
-            let mut owner = MaybeUninit::<storage::Shared<resident::State<'d>>>::uninit();
-            if retain::RESPONSE.can_share(view.len(), &view) {
-                R::try_retain(view, budget, &mut owner)
-            } else {
-                R::try_copy(view, budget, &mut owner)
-            }
-            .map_err(Error::Retention)?;
-            // SAFETY: successful Retain initialized this place exactly once.
-            let owner = unsafe { owner.assume_init() };
+            let owner = sealed::retain(view, budget)?;
             Some(Data::from_owner(owner))
         };
         state.framing = Framing::Head;
@@ -320,9 +287,8 @@ impl Codec {
             if storage.head.is_none() && !storage.source.as_ref().is_empty() {
                 storage.head = Some(response::raw::State::new(method, self.limits.head()));
             }
-            let Some((consumed, parts, fields)) = self
-                .read_head(&mut storage, &budget)
-                .map_err(crate::Error::Protocol)?
+            let Some((consumed, parts, fields)) =
+                storage.read_head(&budget).map_err(crate::Error::Protocol)?
             else {
                 self.end(&storage, &mut state, &budget)
                     .map_err(crate::Error::Protocol)?;
@@ -344,9 +310,8 @@ impl Codec {
                     if storage.head.is_none() && !storage.source.as_ref().is_empty() {
                         storage.head = Some(response::raw::State::new(method, self.limits.head()));
                     }
-                    if let Some((consumed, parts, fields)) = self
-                        .read_head(&mut storage, &budget)
-                        .map_err(crate::Error::Protocol)?
+                    if let Some((consumed, parts, fields)) =
+                        storage.read_head(&budget).map_err(crate::Error::Protocol)?
                     {
                         let admitted = self.admit_head(&mut state, parts, fields);
                         consumed.commit();
@@ -423,12 +388,6 @@ impl Codec {
     }
 }
 
-impl<S: buffer::raw::Source> Storage<S> {
-    pub fn source(&self) -> &S {
-        &self.source
-    }
-}
-
 impl codec::Codec for Codec {
     type Staging = Buffered;
     type State<'d> = State<'d>;
@@ -448,15 +407,7 @@ impl codec::Codec for Codec {
 
     fn restart<'a, 'd, S>(&self, storage: &'a mut Storage<S>, _: &State<'d>) -> Edit<'a, S> {
         storage.head = None;
-        Self::edit(storage)
-    }
-
-    fn source<S: buffer::raw::Source>(storage: &Storage<S>) -> &S {
-        &storage.source
-    }
-
-    fn edit<S>(storage: &mut Storage<S>) -> Edit<'_, S> {
-        Edit::new(&mut storage.source)
+        storage.edit()
     }
 }
 
@@ -475,15 +426,6 @@ fn retain_prefix<'a, 'd, R: hold::raw::Retain<'d> + buffer::raw::Consume>(
     let consumed = buffer::raw::Input::from(source)
         .try_prefix(0, take)
         .map_err(Error::Input)?;
-    let view = consumed.view();
-    let mut data = MaybeUninit::<storage::Shared<resident::State<'d>>>::uninit();
-    if retain::RESPONSE.can_share(view.len(), &view) {
-        R::try_retain(view, budget, &mut data)
-    } else {
-        R::try_copy(view, budget, &mut data)
-    }
-    .map_err(Error::Retention)?;
-    // SAFETY: successful Retain initialized this place exactly once.
-    let data = unsafe { data.assume_init() };
+    let data = sealed::retain(consumed.view(), budget)?;
     Ok((data, consumed))
 }

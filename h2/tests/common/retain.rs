@@ -56,7 +56,7 @@ pub trait Ingress {
 
 impl Ingress for Connection<'_, Plan> {
     fn try_owned(&mut self, bytes: &[u8]) -> Result<(), conn::Error> {
-        let _ = self.ingress().ingest_owned(Shared::try_copy(bytes)?)?;
+        let _ = self.ingress().ingest(Shared::try_copy(bytes)?)?;
         Ok(())
     }
 

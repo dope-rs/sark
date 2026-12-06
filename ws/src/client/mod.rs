@@ -17,11 +17,7 @@ use dope::net::link::egress::{self, lane, load};
 use o3::{
     alloc,
     base::cell::{local, region},
-    buffer::{
-        resident::staging,
-        storage,
-        write::consume::{self, scope},
-    },
+    buffer::{resident::staging, storage, write::consume::scope},
 };
 use sark_http::{
     field,
@@ -82,7 +78,7 @@ pub enum Error {
     Entropy(Errno),
     Plan(crate::frame::PlanError),
     Batch(batch::Empty),
-    Build(storage::BuildError<consume::Error>),
+    Build(storage::AllocError),
     Payload {
         actual: usize,
         maximum: usize,
@@ -99,12 +95,6 @@ const _: () = assert!(core::mem::size_of::<Layout>() <= 3 * core::mem::size_of::
 impl From<crate::frame::PlanError> for Error {
     fn from(error: crate::frame::PlanError) -> Self {
         Self::Plan(error)
-    }
-}
-
-impl From<storage::BuildError<consume::Error>> for Error {
-    fn from(error: storage::BuildError<consume::Error>) -> Self {
-        Self::Build(error)
     }
 }
 
@@ -266,7 +256,7 @@ impl<B: ?Sized, ID: Identity> Clone for Handle<'_, '_, '_, B, ID> {
     }
 }
 
-impl<'app, 'life: 'app, 'd: 'life, B: ?Sized, ID: Identity> Handle<'app, 'life, 'd, B, ID> {
+impl<'app, 'life, 'd, B: ?Sized, ID: Identity> Handle<'app, 'life, 'd, B, ID> {
     pub fn wait_active<'b>(
         &'b self,
     ) -> impl Fiber<'d, Output = Result<(), Active<wait::Error<'d>>>> + 'b {
@@ -313,7 +303,7 @@ struct WaitActive<'life, 'd: 'life, ID: Identity> {
     port: &'life channel::Port<'d, ID>,
 }
 
-impl<'life, 'd: 'life, ID: Identity> Fiber<'d> for WaitActive<'life, 'd, ID> {
+impl<'d, ID: Identity> Fiber<'d> for WaitActive<'_, 'd, ID> {
     type Output = Result<(), Active<wait::Error<'d>>>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {

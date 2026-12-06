@@ -1,8 +1,8 @@
 use o3::{alloc, buffer::write::Sink};
 use sark_h3::qpack::encoder;
-use sark_http::field::{literal, metadata::integer};
+use sark_http::field::metadata::integer;
 
-use crate::common::{conn::build::Fields as _, field::entry};
+use crate::common::{conn::build::Fields as _, field::REQUEST};
 
 pub enum Instruction<'a> {
     Capacity(u64),
@@ -53,13 +53,7 @@ impl field::Source for NeverValue<'_> {
 const NAME: &[u8] = b"x-discard";
 const VALUE: &[u8] = b"bad\0value";
 fn request() -> Result<Vec<u8>, encoder::Error> {
-    [
-        literal!(entry(b":method", b"GET")),
-        literal!(entry(b":scheme", b"https")),
-        literal!(entry(b":authority", b"example.test")),
-        literal!(entry(b":path", b"/")),
-    ]
-    .try_block()
+    REQUEST.try_block()
 }
 impl Instruction<'_> {
     pub fn bad_indexed() -> Result<(Vec<u8>, Vec<u8>), encoder::Error> {

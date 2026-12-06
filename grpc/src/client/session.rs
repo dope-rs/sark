@@ -1,3 +1,4 @@
+use sark_h2::conn::outputs::transfer::Prepared;
 use std::{iter, task};
 
 use dope::core::driver::schedule::ready::wake::table;
@@ -13,7 +14,7 @@ use sark_h2::{conn, frame::numbers::ErrorCode, stream};
 use crate::client::{
     Connection, Requests,
     io::{Failure, Flush},
-    receive::assemble::{Assembler, sealed::ingest},
+    receive::assemble::{Assembler, End, sealed::ingest},
     state::{calls, plan, ticket::Ticket},
 };
 use crate::{
@@ -27,7 +28,6 @@ pub enum Create {
     CallDomain(alloc::Error),
     CallRequests(alloc::Error),
     Output(alloc::Exhausted),
-    Ingress(alloc::Error),
 }
 
 pub(in crate::client) struct State<'d> {
@@ -35,19 +35,19 @@ pub(in crate::client) struct State<'d> {
     pub(in crate::client) connection: Connection<'d>,
     pub(in crate::client) calls: calls::Store<'d>,
     pub(in crate::client) egress: pool::Pool,
-    pub(in crate::client) ingress: Assembler<'d>,
 }
 
 impl<'d> State<'d> {
     pub(in crate::client) fn flush<ID: Identity>(
         &mut self,
+        input: &mut Assembler<'d>,
         prefix: pool::Cursor,
         requests: &mut Requests<'_, '_, 'd, ID>,
         waiters: &table::Table<'d>,
     ) -> Result<Flush, Failure> {
-        let before = self.connection.queued();
+        let before = self.connection.protocol().queued();
         {
-            let prepared = match self.connection.transfer().prepare(prefix) {
+            let prepared = match Prepared::try_new(self.connection.egress(), prefix) {
                 Ok(prepared) => prepared,
                 Err(Reject::Empty(_)) => return Ok(Flush::Empty),
                 Err(Reject::Failed { cause, prefix: _ }) => {
@@ -61,7 +61,7 @@ impl<'d> State<'d> {
                 Err(request::Refusal::Rejected(cause)) => return Err(Failure::Reserve(cause)),
             }
         }
-        self.drive(before, waiters).map_err(Failure::Drive)?;
+        self.drive(input, before, waiters).map_err(Failure::Drive)?;
         Ok(Flush::Written)
     }
 
@@ -81,12 +81,12 @@ impl<'d> State<'d> {
                 max_message_len: limits.bytes(),
             },
             egress: pool::Pool::try_from(limits.layout()).map_err(Create::Output)?,
-            ingress: Assembler::try_new(limits).map_err(Create::Ingress)?,
         })
     }
 
     pub(in crate::client) fn start_reply<T>(
         &mut self,
+        input: &mut Assembler<'d>,
         path: &[u8],
         peer: Option<&[u8]>,
         metadata: &metadata::Metadata,
@@ -95,148 +95,113 @@ impl<'d> State<'d> {
         T: Ticket<'d>,
     {
         let state = &mut *self;
-        if state.ingress.closed {
+        if !matches!(input.end, End::Open) {
             return Err(crate::Status::new(
                 crate::Code::Unavailable,
                 crate::Reason::ConnectionDraining,
             ));
         }
         let headers = Fields::new(path, peer, metadata)?.with_scheme(state.scheme);
-        let (claim, target) = T::reserve(&mut state.ingress.claims)?;
+        let (claim, target) = T::reserve(&mut input.claims)?;
         let stream = match state
             .connection
-            .streams()
-            .headers()
+            .egress()
             .request_key(headers, Boundary::More)
         {
             Ok(stream) => stream,
             Err(error) => {
-                state
-                    .ingress
-                    .claims
-                    .release(target, &mut state.ingress.fault);
+                input.claims.release(target, &mut input.fault);
                 return Err(crate::Status::from(error));
             }
         };
         if let Err(error) = state.calls.insert(stream, target) {
             let reset = state
                 .connection
-                .streams()
+                .egress()
                 .try_cancel(stream, ErrorCode::RefusedStream);
-            state
-                .ingress
-                .claims
-                .release(target, &mut state.ingress.fault);
+            input.claims.release(target, &mut input.fault);
             return Err(crate::Status::insert(error, reset));
         }
         Ok((stream, claim))
     }
 
-    pub(in crate::client) fn start_single<T, D: crate::Codec>(
-        &mut self,
-        path: &[u8],
-        peer: Option<&[u8]>,
-        metadata: &metadata::Metadata,
-        codec: &mut D,
-        message: &D::Encode,
-        waiters: &table::Table<'d>,
-    ) -> task::Poll<Result<(stream::Key, T), crate::Status>>
-    where
-        T: Ticket<'d>,
-    {
-        let payload = match self.reserve(codec, message)? {
-            task::Poll::Ready(payload) => payload,
-            task::Poll::Pending => return task::Poll::Pending,
-        };
-        let call = self.start_reply::<T>(path, peer, metadata)?;
-        if let Err(status) = self.calls.send(
-            &mut self.connection,
-            &mut self.ingress,
-            call.0,
-            payload,
-            Boundary::End,
-            waiters,
-        ) {
-            let _ = self.cancel(call.0, waiters);
-            return task::Poll::Ready(Err(status));
-        }
-        task::Poll::Ready(Ok(call))
-    }
-
     pub(in crate::client) fn drive(
         &mut self,
+        input: &mut Assembler<'d>,
         before: usize,
         waiters: &table::Table<'d>,
     ) -> Result<schedule::Report, crate::Status> {
-        let egress = if self.connection.queued() < before {
+        let egress = if self.connection.protocol().queued() < before {
             schedule::Egress::Released
         } else {
             schedule::Egress::Unchanged
         };
         self.calls
-            .drive(&mut self.connection, egress, &mut self.ingress, waiters)
+            .drive(&mut self.connection, egress, input, waiters)
     }
 
     pub(in crate::client) fn cancel(
         &mut self,
+        input: &mut Assembler<'d>,
         stream: stream::Key,
         waiters: &table::Table<'d>,
     ) -> Option<calls::Target> {
-        self.ingress.discard(stream);
+        input.discard(stream);
         let entry = self.calls.records.entry(stream)?.into_inner();
-        self.ingress
-            .cancel(entry, &self.calls.requests, &mut self.connection, waiters)
+        input.cancel(entry, &self.calls.requests, &mut self.connection, waiters)
     }
 
-    pub(in crate::client) fn send<D: crate::Codec>(
+    pub(in crate::client) fn send(
         &mut self,
+        input: &mut Assembler<'d>,
         stream: stream::Key,
-        codec: &mut D,
-        message: &D::Encode,
+        payload: Shared,
+        boundary: Boundary,
         waiters: &table::Table<'d>,
-    ) -> task::Poll<Result<(), crate::Status>> {
-        let payload = match self.reserve(codec, message)? {
-            task::Poll::Ready(payload) => payload,
-            task::Poll::Pending => return task::Poll::Pending,
-        };
+    ) -> Result<(), crate::Status> {
         if let Err(status) = self.calls.send(
             &mut self.connection,
-            &mut self.ingress,
+            input,
             stream,
             payload,
-            Boundary::More,
+            boundary,
             waiters,
         ) {
-            let _ = self.cancel(stream, waiters);
-            return task::Poll::Ready(Err(status));
+            let _ = self.cancel(input, stream, waiters);
+            return Err(status);
         }
-        task::Poll::Ready(Ok(()))
+        Ok(())
     }
 
     pub(in crate::client) fn finish(
         &mut self,
+        input: &mut Assembler<'d>,
         stream: stream::Key,
         waiters: &table::Table<'d>,
     ) -> Result<(), crate::Status> {
-        let result = self
-            .calls
-            .end(&mut self.connection, &mut self.ingress, stream, waiters);
+        let result = self.calls.end(&mut self.connection, input, stream, waiters);
         if result.is_err() {
-            self.cancel(stream, waiters);
+            self.cancel(input, stream, waiters);
         }
         result
     }
 
-    pub(in crate::client) fn refill(&mut self, waiters: &table::Table<'d>) {
-        if self.ingress.fault.has_error() {
+    pub(in crate::client) fn has_pending(&self, input: &Assembler<'d>) -> bool {
+        input.pending.is_some() || self.connection.has_event() || self.connection.is_blocked()
+    }
+
+    pub(in crate::client) fn refill(
+        &mut self,
+        input: &mut Assembler<'d>,
+        waiters: &table::Table<'d>,
+    ) {
+        if input.fault.has_error() {
             return;
         }
-        if (self.ingress.pending.is_some()
-            || self.connection.has_event()
-            || self.connection.is_blocked())
-            && let Err(status) = ingest(self, &mut iter::empty(), waiters)
+        if self.has_pending(input)
+            && let Err(status) = ingest(self, input, &mut iter::empty(), waiters)
         {
-            self.ingress.fault.store(status);
+            input.fault.store(status);
         }
     }
 

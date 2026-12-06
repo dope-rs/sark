@@ -4,10 +4,7 @@ use sark_http::{
     field::metadata::{
         block,
         hpack::decode::Admission,
-        section::{
-            rules,
-            state::{Selected, decode::Final},
-        },
+        section::{rules, state::decode::Final},
     },
     payload::response::Method,
 };
@@ -32,13 +29,13 @@ pub(super) enum Outcome<'a, 'd, P: rules::Policy, E: event::Evidence, R: block::
     Reset(
         stream::Key,
         numbers::ErrorCode,
-        Option<events::Reset<'a, 'd, Selected<P>, P::Block, E, R>>,
+        Option<events::Reset<'a, 'd, P, E, R>>,
     ),
 }
 
 fn rejected<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Evidence>(
     entry: registry::raw::Transition<'_>,
-    slot: mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
+    slot: mem::raw::Vacant<'a, event::Event<'d, R, F, E>>,
     check: Option<event::Rejected>,
     error: numbers::ErrorCode,
     queued: bool,
@@ -122,7 +119,7 @@ fn advance<R: block::Initial>(
 pub(super) fn complete<'a, 'd, R: block::Initial, F: rules::Policy, E: event::Evidence>(
     mut entry: registry::raw::Transition<'_>,
     decoded: (Final<F, R>, Admission),
-    slot: mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
+    slot: mem::raw::Vacant<'a, event::Event<'d, R, F, E>>,
     boundary: Boundary,
     queued: bool,
     head: &mut Option<stream::Key>,

@@ -2,7 +2,7 @@ use dope::core::driver::{route::Identity, schedule::ready::wake::queue};
 use dope::core::executor::task::{Fiber, context};
 use o3::depot::queue::resident::Fixed;
 use sark_h2::stream;
-use std::task;
+use std::{pin::Pin, task};
 
 use crate::client::manifold::{
     error, handle,
@@ -29,12 +29,12 @@ pub(super) struct Write<
 }
 
 #[pin_project::pinned_drop]
-impl<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, K, D: crate::Codec, ID: Identity> PinnedDrop
-    for Write<'a, 'app, 'life, 'd, P, K, D, ID>
+impl<'app, P: ?Sized + 'app, K, D: crate::Codec, ID: Identity> PinnedDrop
+    for Write<'_, 'app, '_, '_, P, K, D, ID>
 where
     cancels::Key: From<(stream::Key, K)>,
 {
-    fn drop(self: std::pin::Pin<&mut Self>) {
+    fn drop(self: Pin<&mut Self>) {
         let this = self.project();
         if let Some(call) = this.cap {
             call.port.shared.sender_waiters.cancel(this.slot);
@@ -42,8 +42,8 @@ where
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, K: Upload, D: crate::Codec, ID: Identity> Fiber<'d>
-    for Write<'_, 'app, 'life, 'd, P, K, D, ID>
+impl<'app, 'd, P: ?Sized + 'app, K: Upload, D: crate::Codec, ID: Identity> Fiber<'d>
+    for Write<'_, 'app, '_, 'd, P, K, D, ID>
 where
     cancels::Key: From<(stream::Key, K)>,
 {

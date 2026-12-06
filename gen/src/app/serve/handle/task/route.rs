@@ -17,6 +17,17 @@ use crate::{
     runtime::paths::{Path, Paths},
 };
 
+fn dispatch(root: &syn::Ident, pointer: &syn::Ident, arms: TokenStream) -> TokenStream {
+    if arms.is_empty() {
+        quote!(match *unsafe { #root.as_mut_ptr().as_ref() } {})
+    } else {
+        quote! {
+            let mut #pointer = #root.as_mut_ptr();
+            match unsafe { #pointer.as_mut() } { #arms }
+        }
+    }
+}
+
 pub(super) fn h3_push(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
@@ -29,16 +40,8 @@ pub(super) fn h3_push(
     let incoming = Body::name(spec);
     let state = spec.state.ty();
     let [f_core, f_state] = ["core", "state"].map(tokens::local);
-    let this = names.local("this");
-    let [loan, scope] = names.lives(["__loan", "__scope"]);
-    let [origin, observer, deadline, buffer, id] = names.idents([
-        "__Origin",
-        "__Observer",
-        "__Deadline",
-        "__Buffer",
-        "__H3_ID",
-    ]);
-    let [root, input, ledger, native, source, buffers] = names.locals([
+    let this = names.ident("this");
+    let [root, input, ledger, native, source, buffers] = names.idents([
         "__root",
         "__input",
         "__ledger",
@@ -46,7 +49,7 @@ pub(super) fn h3_push(
         "__source",
         "__buffers",
     ]);
-    let [pointer, error, code] = names.locals(["__pointer", "__error", "__code"]);
+    let [pointer, error, code] = names.idents(["__pointer", "__error", "__code"]);
     let mut arms = TokenStream::new();
     let mut ended = Vec::new();
     for item in context.plan.entries.iter().filter(|item| {
@@ -119,41 +122,7 @@ pub(super) fn h3_push(
             }
         });
     }
-    let body = if arms.is_empty() {
-        quote!(match *unsafe { #root.as_mut_ptr().as_ref() } {})
-    } else {
-        quote! {
-            let mut #pointer = #root.as_mut_ptr();
-            match unsafe { #pointer.as_mut() } { #arms }
-        }
-    };
-    quote! {
-        fn push_input<
-            #loan, #scope, #origin, #observer, #deadline, #buffer,
-        >(
-            &self,
-            mut #root: #h3::manifold::server::raw::Receiver<#loan, 'd, Self, #observer::Retention, #origin, #id>,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: &mut #h3::manifold::server::task::ingress::head::Head<
-                '_, #scope, 'd, Self, #observer, #deadline, #buffer, #id,
-            >,
-            #source: #h3::manifold::server::raw::Data<'d>,
-            #buffers: &#h3::manifold::server::raw::Buffers<'d>,
-        )
-        where
-            Self: #loan,
-            #origin: #core::body::credit::Origin,
-            #observer: #core::life::Mode<
-                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
-                    #h3::dope_quic::wire::stream::Id,
-                > + #h3::manifold::server::failure::Sink<
-                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
-                >,
-            #observer::Retention: #h3::dope_quic::stream::release::Mode,
-            #deadline: #h3::manifold::server::deadline::State<'d>,
-            #buffer: #h3::dope_quic::stream::Retain<'d>,
-        { #body }
-    }
+    dispatch(&root, &pointer, arms)
 }
 
 pub(super) fn h3_poll(
@@ -164,17 +133,8 @@ pub(super) fn h3_poll(
 ) -> TokenStream {
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
-    let fiber = &paths.fiber;
     let inline = quote!(());
     let incoming = Body::name(context.plan.spec);
-    let [loan, scope] = names.lives(["__loan", "__scope"]);
-    let [origin, observer, deadline, buffer, id] = names.idents([
-        "__Origin",
-        "__Observer",
-        "__Deadline",
-        "__Buffer",
-        "__H3_ID",
-    ]);
     let [
         root,
         input,
@@ -185,7 +145,7 @@ pub(super) fn h3_poll(
         pointer,
         body,
         this,
-    ] = names.locals([
+    ] = names.idents([
         "__root",
         "__input",
         "__ledger",
@@ -253,8 +213,8 @@ pub(super) fn h3_poll(
                 let ready = Stage::Ready.name(item);
                 let layout = Stage::Ready.product(paths, spec, item).layout;
                 let task = serve::Task::new(item, task);
-                let head = names.local("__head");
-                let app = names.local("__app");
+                let head = names.ident("__head");
+                let app = names.ident("__app");
                 let invoke = if item.entry.method == route::Method::Head {
                     quote! {
                         let #app = self.as_ref().get_ref().#f_core.#f_state;
@@ -267,7 +227,7 @@ pub(super) fn h3_poll(
                 } else {
                     let case = flat::case(queued, &task.phase("Body"));
                     let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
-                    let storage = names.local("__storage");
+                    let storage = names.ident("__storage");
                     quote! {
                         let #this = self.as_mut().project().#f_core.project();
                         let #app = *#this.#f_state;
@@ -290,46 +250,7 @@ pub(super) fn h3_poll(
             }
         }
     }
-    let execute = if arms.is_empty() {
-        quote!(match *unsafe { #root.as_mut_ptr().as_ref() } {})
-    } else {
-        quote! {
-            let mut #pointer = #root.as_mut_ptr();
-            match unsafe { #pointer.as_mut() } { #arms }
-        }
-    };
-    let mutable = (!context.exec.fibers().is_empty()
-        || context.plan.entries.iter().any(|item| {
-            item.kind == spec::Kind::Stream && item.entry.method != route::Method::Head
-        }))
-    .then(|| quote!(mut));
-    quote! {
-        fn poll_input<
-            #loan, #scope, #origin, #observer, #deadline, #buffer,
-        >(
-            #mutable self: ::core::pin::Pin<&mut Self>,
-            mut #root: #h3::manifold::server::raw::Receiver<#loan, 'd, Self, #observer::Retention, #origin, #id>,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: &mut #h3::manifold::server::task::ingress::head::Head<
-                '_, #scope, 'd, Self, #observer, #deadline, #buffer, #id,
-            >,
-            #budget: ::core::num::NonZero<usize>,
-            #parent: #fiber::dope::core::driver::schedule::ready::Target<'d>,
-        ) -> ::core::ops::ControlFlow<(), Option<#h3::manifold::requests::Id>>
-        where
-            Self: #loan,
-            #origin: #core::body::credit::Origin,
-            #observer: #core::life::Mode<
-                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
-                    #h3::dope_quic::wire::stream::Id,
-                > + #h3::manifold::server::failure::Sink<
-                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
-                >,
-            #observer::Retention: #h3::dope_quic::stream::release::Mode,
-            #deadline: #h3::manifold::server::deadline::State<'d>,
-            #buffer: #h3::dope_quic::stream::Recv,
-        { #execute }
-    }
+    dispatch(&root, &pointer, arms)
 }
 
 pub(super) fn h3_finish(
@@ -340,15 +261,7 @@ pub(super) fn h3_finish(
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let incoming = Body::name(context.plan.spec);
-    let [loan, scope] = names.lives(["__loan", "__scope"]);
-    let [origin, observer, deadline, buffer, id] = names.idents([
-        "__Origin",
-        "__Observer",
-        "__Deadline",
-        "__Buffer",
-        "__H3_ID",
-    ]);
-    let [root, input, ledger, native, pointer, this, error] = names.locals([
+    let [root, input, ledger, native, pointer, this, error] = names.idents([
         "__root",
         "__input",
         "__ledger",
@@ -432,37 +345,5 @@ pub(super) fn h3_finish(
             });
         }
     }
-    let execute = if arms.is_empty() {
-        quote!(match *unsafe { #root.as_mut_ptr().as_ref() } {})
-    } else {
-        quote! {
-            let mut #pointer = #root.as_mut_ptr();
-            match unsafe { #pointer.as_mut() } { #arms }
-        }
-    };
-    quote! {
-        fn finish_input<
-            #loan, #scope, #origin, #observer, #deadline, #buffer,
-        >(
-            &self,
-            mut #root: #h3::manifold::server::raw::Receiver<#loan, 'd, Self, #observer::Retention, #origin, #id>,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #native: &mut #h3::manifold::server::task::ingress::head::Head<
-                '_, #scope, 'd, Self, #observer, #deadline, #buffer, #id,
-            >,
-        )
-        where
-            Self: #loan,
-            #origin: #core::body::credit::Origin,
-            #observer: #core::life::Mode<
-                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
-                    #h3::dope_quic::wire::stream::Id,
-                > + #h3::manifold::server::failure::Sink<
-                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #id>,
-                >,
-            #observer::Retention: #h3::dope_quic::stream::release::Mode,
-            #deadline: #h3::manifold::server::deadline::State<'d>,
-            #buffer: #h3::dope_quic::stream::Recv,
-        { #execute }
-    }
+    dispatch(&root, &pointer, arms)
 }

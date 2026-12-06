@@ -10,19 +10,14 @@ use crate::{
 };
 use dope_quic::{
     conn::id,
-    stream::{Recv, Retain, release},
+    stream::{Recv, release},
     wire::stream,
 };
 use o3::mem::slot;
 use sark_core::{
-    body::{
-        self,
-        admit::{self, Start},
-        credit, flow,
-    },
-    decode,
-    life::{self, Event},
-    manifold::{Invoke, Route, stream::Boundary},
+    body::{self, admit, credit, flow},
+    decode, life,
+    manifold::{Invoke, Route},
     request,
     route::Schema,
 };
@@ -31,14 +26,6 @@ use std::{
     convert::Infallible, fmt::Debug, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow, ptr,
 };
 
-pub(super) type Body<'d, Q, P> = flow::raw::Receiver<'d, <Q as Schema>::Body, (), Infallible, P>;
-
-pub(super) type Buffered<'d, T, Q, P> = decode::raw::Buffered<
-    T,
-    <<Q as Schema>::Head as request::Projection<Q>>::Data<Bytes>,
-    Body<'d, Q, P>,
->;
-
 pub struct Input<
     'a,
     'd,
@@ -46,14 +33,21 @@ pub struct Input<
     M: release::Mode,
     O: credit::Origin,
     const ID: u8,
+    const VACANT: bool = false,
 > {
     pub(super) live: server::raw::Occupied<'a, 'd, A, M, ID>,
     pub(super) slot: *mut server::raw::Slot<'d, A, M, ID>,
     pub(super) origin: PhantomData<fn(O) -> O>,
 }
 
-impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::Origin, const ID: u8>
-    Input<'a, 'd, A, M, O, ID>
+impl<
+    'd,
+    A: server::raw::Application<'d, ID>,
+    M: release::Mode,
+    O: credit::Origin,
+    const ID: u8,
+    const VACANT: bool,
+> Input<'_, 'd, A, M, O, ID, VACANT>
 {
     pub fn id(&self) -> requests::Id {
         use requests::Id;
@@ -64,14 +58,17 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     pub fn method(&self) -> Method {
         unsafe { ptr::addr_of!((*self.slot).method).read() }
     }
+}
 
+impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::Origin, const ID: u8>
+    Input<'a, 'd, A, M, O, ID>
+{
     pub fn wait<const ROTATE: bool>(
         mut self,
         input: credit::raw::Loan<slot::Occupied<'_, A::Incoming>, O>,
         work: InputWork,
     ) -> Option<requests::Id> {
         use crate::manifold::server::raw::Entry;
-        let id = self.id();
         input.into_uninit();
         unsafe {
             ptr::addr_of_mut!((*self.slot).entry)
@@ -80,6 +77,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         };
         match work {
             InputWork::NeedInput => {
+                let id = self.id();
                 if ROTATE {
                     self.live.idle();
                 }
@@ -124,12 +122,13 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         B: Recv,
     {
         let mut input = input.into_uninit();
-        if let Err(error) = unsafe { Buffered::<'d, T, Q, admit::Open>::buffer(&mut input) } {
+        if let Err(error) = unsafe { super::Buffered::<'d, T, Q, admit::Open>::buffer(&mut input) }
+        {
             return self.end_error(unsafe { input.assume_init() }, ledger, native, error);
         }
         let pointer = input
             .as_mut_ptr()
-            .cast::<Buffered<'d, T, Q, admit::Buffered>>();
+            .cast::<super::Buffered<'d, T, Q, admit::Buffered>>();
         if STREAM {
             unsafe { ptr::addr_of_mut!((*pointer.as_ptr()).tag).write(ready) };
             let input = unsafe { input.assume_init() };
@@ -249,7 +248,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     /// Body is the initialized buffered field of this root, and head belongs to the same request.
     pub unsafe fn respond<'scope, const INITIAL: bool, R, S, Q, L, D, B>(
         self,
-        body: credit::raw::Loan<slot::Occupied<'_, Body<'d, Q, admit::Buffered>>, O>,
+        body: credit::raw::Loan<slot::Occupied<'_, super::Inbound<'d, Q, admit::Buffered>>, O>,
         head: <Q::Head as request::Projection<Q>>::Data<Bytes>,
         app: &S,
         ledger: &mut credit::raw::Ledger<'_, O>,
@@ -270,12 +269,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         B: Recv,
     {
         use crate::manifold::owners::Projection;
+        let id = self.id();
         let body = {
-            let mut evidence = native.evidence(&self);
+            let mut evidence = native.evidence(id);
             body.admit(ledger, &mut evidence)
         };
         let mut output = MaybeUninit::uninit();
-        let id = self.id();
         let response = native.dispatch::<R, S, Q, ()>(
             id,
             self.method(),
@@ -308,21 +307,37 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
 }
 
 impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::Origin, const ID: u8>
-    server::raw::Vacant<'a, 'd, A, M, O, ID>
+    Input<'a, 'd, A, M, O, ID, true>
 {
-    pub fn input(&self) -> &Input<'a, 'd, A, M, O, ID> {
-        &self.root
+    pub fn vacant(self) -> server::raw::Occupied<'a, 'd, A, M, ID> {
+        self.live
     }
 
-    pub fn vacant(self) -> server::raw::Occupied<'a, 'd, A, M, ID> {
-        self.root.vacant(self.body.into_vacant())
+    pub fn body(
+        self,
+        ledger: &credit::raw::Ledger<'_, O>,
+    ) -> super::BodyParts<'a, 'd, A, M, O, ID, &'a mut MaybeUninit<A::Incoming>> {
+        let place = unsafe { ptr::addr_of_mut!((*self.slot).entry) };
+        let payload = unsafe {
+            ptr::addr_of_mut!((*place.cast::<super::Payload<MaybeUninit<A::Incoming>>>()).value)
+        };
+        // SAFETY: the reserved row and ledger were issued by this account together.
+        let body = unsafe { ledger.bind_mut(&mut *payload) };
+        (
+            Input {
+                live: self.live,
+                slot: self.slot,
+                origin: self.origin,
+            },
+            body,
+        )
     }
 
     /// # Safety
     /// Both tags name the admitted full products in this incoming root.
     pub unsafe fn open_buffer<'scope, const STREAM: bool, R, S, Q, T: Copy, L, D, B>(
         self,
-        start: Start,
+        start: admit::Start,
         head: <Q::Head as request::Projection<Q>>::Data<Bytes>,
         [open, ready]: [T; 2],
         app: &S,
@@ -343,11 +358,13 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         D: deadline::State<'d>,
         B: Recv,
     {
-        let (root, mut input) = self.into_parts();
+        let (root, mut input) = self.body(ledger);
         let pointer = input.as_mut_ptr().cast::<A::Incoming>();
-        match unsafe { Buffered::<'d, T, Q, admit::Open>::start(input, start) } {
+        match unsafe { super::Buffered::<'d, T, Q, admit::Open>::start(input, start) } {
             ControlFlow::Continue(body) => {
-                let place = pointer.cast::<Buffered<'d, T, Q, admit::Open>>().as_ptr();
+                let place = pointer
+                    .cast::<super::Buffered<'d, T, Q, admit::Open>>()
+                    .as_ptr();
                 // SAFETY: the body is initialized and these fields are disjoint in the admitted root.
                 unsafe {
                     ptr::addr_of_mut!((*place).head).write(head);
@@ -359,7 +376,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             ControlFlow::Break(body) => {
                 if STREAM {
                     let place = pointer
-                        .cast::<Buffered<'d, T, Q, admit::Buffered>>()
+                        .cast::<super::Buffered<'d, T, Q, admit::Buffered>>()
                         .as_ptr();
                     // SAFETY: the complete Buffered layout was admitted before initialization.
                     unsafe {
@@ -374,93 +391,6 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                     }
                 }
             }
-        }
-    }
-}
-
-impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::Origin, const ID: u8>
-    server::raw::Receiver<'a, 'd, A, M, O, ID>
-{
-    /// # Safety
-    /// Body and tag select this route's complete admitted buffered product.
-    pub unsafe fn push_buffer<'scope, const STREAM: bool, R, S, Q, T: Copy, L, D, B>(
-        self,
-        ready: T,
-        app: &S,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
-        server::raw::Data { source, boundary }: server::raw::Data<'d>,
-        buffers: &server::raw::Buffers<'d>,
-    ) where
-        R: Route<S, Request = Q>
-            + for<'value> Invoke<
-                'd,
-                S,
-                &'value mut <Q::Body as flow::raw::Codec<'d>>::Output<(), Infallible>,
-                Infallible,
-            >,
-        Q: Schema,
-        Q::Body: flow::raw::Buffer<'d>,
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Retain<'d>,
-    {
-        use flow::PushError;
-        let bytes = source.as_ref().map_or(0, |data| data.len().get());
-        use life::exchange::Id;
-        let (bound, mut input) = self.into_parts();
-        let id = bound.id();
-        let product = input.as_mut_ptr().cast::<Buffered<'d, T, Q, admit::Open>>();
-        let result = {
-            let mut event = native.life.body(Id::new(native.handle, id.stream_id()));
-            let root = native.h3.h3.ingress.segments.get();
-            unsafe {
-                flow::raw::Receiver::join(
-                    &mut decode::raw::Buffered::body(input.reborrow().project(product)),
-                    ledger,
-                    &mut event,
-                    source,
-                    root,
-                    buffers.request,
-                    buffers.connection,
-                )
-            }
-        };
-        match result {
-            Ok(()) => {}
-            Err(PushError::Body(error)) => {
-                let code = ErrorCode::from(&error);
-                return bound.push_error(input, ledger, native, error, code);
-            }
-            Err(PushError::Codec(error)) => {
-                let code = ErrorCode::from(<Q::Body as flow::raw::Buffer<'d>>::reject_join(
-                    error.error(),
-                ));
-                return bound.push_error(input, ledger, native, error, code);
-            }
-        }
-        if let Err(error) = native
-            .h3
-            .ingress()
-            .consumed(native.conn, id.stream_id(), bytes)
-        {
-            let _ = bound.wait::<false>(input, InputWork::NeedInput);
-            return native.close(error.code());
-        }
-        if let Err(code) = native.progress(id, bytes, boundary) {
-            let _ = bound.wait::<false>(input, InputWork::NeedInput);
-            return native.close(code);
-        }
-        if boundary == Boundary::More {
-            let _ = bound.wait::<false>(input, InputWork::NeedInput);
-            return;
-        }
-        native
-            .life
-            .observe(Event::InputFinished(Id::new(native.handle, id.stream_id())));
-        unsafe {
-            bound.finish_body::<STREAM, R, S, Q, T, L, D, B>(input, ready, app, ledger, native);
         }
     }
 }

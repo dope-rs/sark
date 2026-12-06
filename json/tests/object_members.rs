@@ -1,13 +1,12 @@
 pub mod common;
 
 use common::members::{
-    Envelope, Generic, ITEM_VIEW, Item, ItemView, OWNED_ITEM, Offer, OwnedItem, Price,
+    Envelope, Generic, ITEM_VIEW, Item, ItemView, Joined, OWNED_ITEM, Offer, OwnedItem, Price,
 };
 use common::nested::Rating;
 use dope_test::alloc::Tracker;
-use o3::buffer::write::Sink as _;
 use sark_json::parsing::Decode as _;
-use sark_json::writing::{Members as _, TryEncode as _, TrySize as _};
+use sark_json::writing::{TryEncode as _, TrySize as _};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -19,15 +18,20 @@ fn generic_members() {
             price: 3,
             quantity: 4,
         },
-        token: sark_json::Text::try_new(sark_json::Token::new()).expect("text"),
+        token: sark_json::Text::try_new(sark_json::Token::default()).expect("text"),
     };
     assert_eq!(
         value.try_encode().expect("encode"),
         br#"{"price":3,"quantity":4,"token":""}"#
     );
-    let mut output = b"{\"id\":7".to_vec();
-    assert!(value.try_members::<_, false>(&mut output).is_ok());
-    assert_eq!(output, br#"{"id":7,"price":3,"quantity":4,"token":"""#);
+    let joined = Joined {
+        id: 7,
+        fields: value,
+    };
+    assert_eq!(
+        joined.try_encode().expect("joined"),
+        br#"{"id":7,"price":3,"quantity":4,"token":""}"#
+    );
 }
 
 #[test]
@@ -87,22 +91,15 @@ fn composes_first_and_last() {
     let expected = br#"{"price":3,"quantity":4,"name":"offer","score":5,"count":6}"#;
     let (wire, (allocs, bytes)) = Tracker::usage(|| envelope.try_encode().expect("encode"));
     assert_eq!(wire, expected);
-    assert_eq!(
-        envelope.try_fields().expect("size") + 2,
-        envelope.try_size().expect("size")
-    );
+    assert_eq!(envelope.try_size().expect("size"), expected.len());
     assert_eq!((allocs, bytes), (1, expected.len()));
 
-    let mut joined = b"{\"id\":7".to_vec();
-    let start = joined.len();
-    envelope
-        .try_members::<_, false>(&mut joined)
-        .expect("members");
-    assert!(joined.write_slice(b"}").is_ok());
-    assert_eq!(
-        joined.len() - start,
-        envelope.try_fields().expect("size") + 2
-    );
-    assert_eq!(&joined[..8], b"{\"id\":7,");
-    assert_eq!(&joined[8..], &expected[1..]);
+    let joined = Joined {
+        id: 7,
+        fields: envelope,
+    };
+    assert_eq!(joined.try_size().expect("size"), 7 + expected.len());
+    let wire = joined.try_encode().expect("joined");
+    assert_eq!(&wire[..8], b"{\"id\":7,");
+    assert_eq!(&wire[8..], &expected[1..]);
 }

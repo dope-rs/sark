@@ -18,7 +18,7 @@ use sark_h3::{
     manifold::Session,
     qpack::encoder::Encoder,
 };
-use sark_http::field::literal;
+use sark_http::literal;
 
 #[test]
 fn encoder_resumes_request() {

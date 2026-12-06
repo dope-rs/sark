@@ -1,4 +1,4 @@
-use common::headers;
+use common::headers::{self, Fields};
 use sark_http::field::Indexing;
 pub mod common;
 
@@ -6,15 +6,19 @@ use sark_grpc::{
     metadata::Metadata,
     protocol::{request, response},
 };
-use sark_http::field::metadata::map::Owned;
+use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn emits_binary_unpadded() {
-    let metadata = headers::try_sensitive_metadata().expect("sensitive metadata");
+    let mut metadata = Metadata::new();
+    metadata
+        .push_entry(Entry::new(b"trace-bin", &[0, 1, 2, 255]).with_index(Indexing::Never))
+        .expect("sensitive metadata");
 
-    let fields = headers::collect(
+    let fields = headers::Capture::try_collect(
         request::Fields::new(b"/service/method", None, &metadata).expect("valid request metadata"),
-    );
+    )
+    .expect("emitted fields");
     let trace = fields
         .iter()
         .find(|field| field.name == b"trace-bin")
@@ -35,12 +39,14 @@ fn emits_binary_unpadded() {
 
 #[test]
 fn accepts_binary_forms() {
-    let fields = headers::try_request([
-        Owned::try_new(b"padded-bin", b"AAEC/w==").expect("owned field"),
-        Owned::try_new(b"plain-bin", b"eHl6").expect("owned field"),
-        Owned::try_new(b"joined-bin", b"YQ==,YmM,ZA==").expect("owned field"),
-    ])
-    .expect("request fields");
+    let fields = Fields(
+        &headers::REQUEST,
+        [
+            Entry::new(b"padded-bin", b"AAEC/w=="),
+            Entry::new(b"plain-bin", b"eHl6"),
+            Entry::new(b"joined-bin", b"YQ==,YmM,ZA=="),
+        ],
+    );
     let head = request::Head::from_fields(&fields).expect("valid binary metadata");
 
     assert_eq!(
@@ -64,9 +70,10 @@ fn roundtrips_large_binary() {
     metadata
         .push(b"trace-bin", raw)
         .expect("bounded binary metadata");
-    let fields = headers::collect(
+    let fields = headers::Capture::try_collect(
         request::Fields::new(b"/service/method", None, &metadata).expect("request fields"),
-    );
+    )
+    .expect("emitted fields");
     let head = request::Head::from_fields(&fields).expect("decoded request fields");
 
     assert_eq!(head.metadata().values(b"trace-bin").next(), Some(raw));
@@ -78,7 +85,8 @@ fn emits_large_metadata() {
     metadata
         .push(b"x-large", &[b'a'; 1_024])
         .expect("valid large metadata");
-    let fields = headers::collect(response::Fields::new(&metadata));
+    let fields =
+        headers::Capture::try_collect(response::Initial(&metadata)).expect("emitted fields");
     assert_eq!(fields.iter().count(), 3);
     assert_eq!(
         fields
@@ -92,12 +100,14 @@ fn emits_large_metadata() {
 
 #[test]
 fn drops_invalid_ascii() {
-    let fields = headers::try_request([
-        Owned::try_new(b"x-good", b"visible").expect("owned field"),
-        Owned::try_new(b"x-bad", b"bad\x80value").expect("owned field"),
-        Owned::try_new(b"grpc-future", b"ignored").expect("owned field"),
-    ])
-    .expect("request fields");
+    let fields = Fields(
+        &headers::REQUEST,
+        [
+            Entry::new(b"x-good", b"visible"),
+            Entry::new(b"x-bad", b"bad\x80value"),
+            Entry::new(b"grpc-future", b"ignored"),
+        ],
+    );
     let head = request::Head::from_fields(&fields).expect("valid request");
     let metadata = head.metadata();
 
@@ -112,9 +122,7 @@ fn drops_invalid_ascii() {
 #[test]
 fn rejects_malformed_binary() {
     for value in [b"A".as_slice(), b"@@==".as_slice(), b"YR==".as_slice()] {
-        let fields =
-            headers::try_request([Owned::try_new(b"trace-bin", value).expect("owned field")])
-                .expect("request fields");
+        let fields = Fields(&headers::REQUEST, [Entry::new(b"trace-bin", value)]);
         assert!(request::Head::from_fields(&fields).is_err());
     }
 }

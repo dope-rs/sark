@@ -2,12 +2,12 @@ use crate::{
     field::metadata::block,
     payload::compress::dynamic::{
         Whole, field, insert,
-        table::{ring::Cursor, slot::Slot, state::Size},
+        table::{self, slot::Slot, state::Size},
     },
 };
 
 pub struct State {
-    pub(super) tail: Cursor,
+    pub(super) tail: table::raw::Cursor,
     pub(super) len: Length,
     packed_name: Packed,
     pub(super) name: block::Scan,
@@ -23,7 +23,7 @@ pub(super) struct Length(u32);
 struct Packed(u32);
 
 impl State {
-    pub(in crate::payload::compress::dynamic) const fn new(tail: Cursor) -> Self {
+    pub(in crate::payload::compress::dynamic) const fn new(tail: table::raw::Cursor) -> Self {
         Self {
             tail,
             len: Length::ZERO,
@@ -110,7 +110,7 @@ impl Packed {
 
 impl Default for State {
     fn default() -> Self {
-        Self::new(Cursor::ZERO)
+        Self::new(table::raw::Cursor::ZERO)
     }
 }
 

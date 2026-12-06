@@ -75,7 +75,7 @@ impl Decode {
         entries: &[serve::RouteSpec<'_, M>],
     ) -> Self {
         let symbols = &spec.state_generics;
-        let n_head = symbols.local("__head");
+        let n_head = symbols.ident("__head");
 
         let ns_core = &paths.core;
         let ns_http = &paths.http;
@@ -108,7 +108,7 @@ impl Decode {
             } else {
                 quote! {
                     #ns_core::request::raw::Parsed<
-                        #ns_core::request::Head<
+                        #ns_core::request::raw::Head<
                             #ns_http::field::metadata::section::storage::Bytes,
                             <#schema as #ns_core::route::Schema>::Frame,
                         >,
@@ -141,11 +141,8 @@ impl Decode {
             #[inline(always)]
             fn try_prefixed<const #prefix: ::core::primitive::usize>(
                 &self,
-                #n_head: #ns_http::field::metadata::section::state::RetainedHead<
-                    #ns_http::field::metadata::packed::Decoded<#ns_http::o3::buffer::pool::Span, #prefix>,
-                    #ns_http::field::metadata::section::state::Selected<
-                        #ns_http::field::metadata::section::rules::RetainRaw<#prefix>,
-                    >,
+                #n_head: #ns_http::field::metadata::section::state::decode::Head<
+                    #ns_http::field::metadata::section::rules::RetainRaw<#prefix>,
                 >,
             ) -> ::core::result::Result<Self::Head, #ns_core::decode::HeadError<Self::Cause>> {
                 #full
@@ -160,10 +157,7 @@ impl Decode {
             #[inline(always)]
             fn try_head(
                 &self,
-                #n_head: #ns_http::field::metadata::section::state::RetainedHead<
-                    <#plan as #ns_http::field::metadata::section::Policy>::Block,
-                    #ns_http::field::metadata::section::state::Selected<#plan>,
-                >,
+                #n_head: #ns_http::field::metadata::section::state::decode::Head<#plan>,
             ) -> ::core::result::Result<
                 Self::Head,
                 #ns_core::decode::HeadError<Self::Cause>,

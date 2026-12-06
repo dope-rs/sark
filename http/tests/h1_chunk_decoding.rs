@@ -250,7 +250,7 @@ fn scan_keeps_prefix() {
                 assert_eq!(prefix, &wire[total..total + prefix.len()]);
                 total += prefix.len();
                 assert_eq!(
-                    framer.trailer_bytes().map(|count| count.get()),
+                    framer.trailers().map(|count| count.get()),
                     (total == wire.len()).then_some(trailers)
                 );
             }
@@ -259,7 +259,7 @@ fn scan_keeps_prefix() {
             let run = (framer.scan(b"", &limits)).expect("completed scan");
             assert!(run.is_complete(), "wire must be complete");
             framer.reset();
-            assert!(framer.trailer_bytes().is_none());
+            assert!(framer.trailers().is_none());
         }
     }
     for (limits, axis, actual, maximum) in [
@@ -310,7 +310,7 @@ fn split_last_lf() {
         .decode(prefix, &limits, usize::MAX)
         .expect("valid trailer prefix");
     assert!(matches!(event, chunk::Fragment::Trailer(used) if used.get() == prefix.len()));
-    assert!(framer.trailer_bytes().is_none());
+    assert!(framer.trailers().is_none());
 
     let tail = b"\nGET /ping HTTP/1.1\r\nHost: local\r\n\r\n";
     let (result, allocs) = Tracker::measure(|| framer.decode(tail, &limits, usize::MAX));
@@ -323,7 +323,7 @@ fn split_last_lf() {
     ));
     assert_eq!(framer.wire_bytes(), prefix.len() + 1);
     assert_eq!(framer.body_bytes(), 0);
-    assert_eq!(framer.trailer_bytes().map(|count| count.get()), Some(16));
+    assert_eq!(framer.trailers().map(|count| count.get()), Some(16));
 }
 
 #[test]

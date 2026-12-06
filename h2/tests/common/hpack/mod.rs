@@ -1,11 +1,9 @@
+use o3::{alloc, buffer::write::Sink};
 use sark_h2::hpack::{
     capacity,
     encode::{self, Encoder},
 };
-use sark_http::field::{
-    Indexing,
-    metadata::{huffman::source::Source, integer::PrefixedInt, map::record::Entry},
-};
+use sark_http::field::{Indexing, metadata::map::record::Entry};
 
 pub mod bound;
 pub mod stream;
@@ -68,32 +66,15 @@ impl<'a> Fields<'a> {
         Ok(out)
     }
 
-    pub fn encode_never(self) -> Vec<u8> {
+    pub fn try_never(self) -> Result<Vec<u8>, alloc::Error> {
         let mut out = Vec::new();
         for field in self.entries {
-            out.push(0x10);
+            out.write_byte(0x10)?;
             for bytes in [field.name, field.value] {
-                if let Ok(measured) = Source::new(bytes).try_measure() {
-                    let len = measured.encoded_len();
-                    if len < bytes.len() {
-                        assert!(
-                            PrefixedInt::<7>::new(len as u64)
-                                .try_encode(0x80, &mut out)
-                                .is_ok()
-                        );
-                        measured.try_encode(&mut out).expect("huffman output");
-                        continue;
-                    }
-                }
-                assert!(
-                    PrefixedInt::<7>::new(bytes.len() as u64)
-                        .try_encode(0, &mut out)
-                        .is_ok()
-                );
-                out.extend_from_slice(bytes);
+                bound::Literal::try_shortest(bytes, &mut out)?;
             }
         }
-        out
+        Ok(out)
     }
 }
 

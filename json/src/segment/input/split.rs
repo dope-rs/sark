@@ -15,7 +15,7 @@ pub(in crate::segment) struct Split<'d> {
 
 impl<'d> Split<'d> {
     pub(in crate::segment) fn release(&mut self, budget: &mut usize) -> Poll<()> {
-        self.output.release(budget).0
+        self.output.release(budget)
     }
 
     /// The caller retains this input unchanged until the transfer finishes.

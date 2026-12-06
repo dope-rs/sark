@@ -2,19 +2,11 @@ use sark_h3::{
     conn::options::{Config, Decode, Egress, Ingress, Qpack, Streams},
     frame::{Payload, TYPE_DATA},
 };
-use sark_http::field::{literal, metadata::section::rules::Push};
 
 use crate::common::{
     conn::build::{Build, Fields as _},
-    field::entry,
+    field::REQUEST,
 };
-
-pub struct ZstPush;
-
-impl Push for ZstPush {
-    const SCHEMES: Option<&[&[u8]]> = None;
-    const AUTHORITIES: Option<&[&[u8]]> = None;
-}
 
 pub trait Capacity: Default {
     fn single() -> Self;
@@ -58,13 +50,7 @@ pub struct Request<'a>(pub &'a [&'a [u8]]);
 
 impl Request<'_> {
     pub fn try_encode(self) -> Result<Vec<u8>, Build> {
-        let mut wire = [
-            literal!(entry(b":method", b"GET")),
-            literal!(entry(b":scheme", b"https")),
-            literal!(entry(b":authority", b"example.test")),
-            literal!(entry(b":path", b"/")),
-        ]
-        .try_headers()?;
+        let mut wire = REQUEST.try_headers()?;
         for part in self.0 {
             Payload::encode(TYPE_DATA, part, &mut wire).map_err(Build::Frame)?;
         }

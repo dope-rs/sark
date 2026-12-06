@@ -9,6 +9,19 @@ mod task;
 
 pub(in crate::app::serve) use task::Task;
 
+fn tag_repr(last: usize) -> syn::Ident {
+    let ty = if u8::try_from(last).is_ok() {
+        "u8"
+    } else if u16::try_from(last).is_ok() {
+        "u16"
+    } else if u32::try_from(last).is_ok() {
+        "u32"
+    } else {
+        "usize"
+    };
+    syn::Ident::new(ty, proc_macro2::Span::call_site())
+}
+
 pub(in crate::app::serve) struct TaskSpec {
     slot: usize,
     quota: Option<usize>,
@@ -309,29 +322,21 @@ impl<'spec> ProtocolPlan<'spec> {
 pub(super) fn build(
     paths: &Paths,
     spec: &spec::Spec,
-    h1: H1,
+    h1: H1<'_>,
     entry: Option<&inputs::Serving>,
 ) -> syn::Result<proc_macro2::TokenStream> {
     let plan = ProtocolPlan::new(spec);
     let exec = Execution::new(paths, &plan);
-    let h1 = match &h1 {
-        H1::Available(clear) => Some(handle::H1Plan::new(paths, &plan, clear.as_ref())),
+    let surface = match h1 {
+        H1::Available(clear) => Some(handle::H1Plan::new(paths, &plan, clear)),
         H1::Missing => None,
     };
     let defs = spec
         .route_specs
         .iter()
         .filter_map(|entry| entry.inline.as_ref())
-        .map(|inline| {
-            inline.definition(
-                paths,
-                match &h1 {
-                    Some(plan) => H1::Available(plan.cleartext.cloned()),
-                    None => H1::Missing,
-                },
-            )
-        });
-    let (body, run) = handle::build(paths, &plan, &exec, h1.as_ref(), entry)?;
+        .map(|inline| inline.definition(paths, h1));
+    let (body, run) = handle::build(paths, &plan, &exec, surface.as_ref(), entry)?;
     Ok(if entry.is_some() {
         quote::quote!({ #(#defs)* #body #run })
     } else {

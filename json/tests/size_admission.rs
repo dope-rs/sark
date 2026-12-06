@@ -4,7 +4,7 @@ use std::{cell::Cell, num::NonZero};
 
 use common::encode::{Document, Value};
 use o3::buffer::{storage, write::consume};
-use sark_http::payload::response::{encoded, exact};
+use sark_http::payload::response::{Encoded, encoded, exact};
 use sark_json::writing::{Body, EncodeError, TryEncode};
 
 #[test]
@@ -18,13 +18,12 @@ fn rejects_with_owner() {
             drops: &drops,
         },
     });
-    let error = encoded::Source::<true>::try_limit(&body).expect_err("overflow");
     assert_eq!(
-        error,
-        exact::Overflow {
+        encoded::Source::<true>::try_limit(&body),
+        Err(exact::Overflow {
             current: 9,
             added: NonZero::<usize>::MAX
-        }
+        })
     );
     assert_eq!(drops.get(), 0);
     drop(body);
@@ -44,7 +43,7 @@ fn sizes_once() {
     });
     let len = encoded::Source::<true>::try_limit(&body).expect("size");
     assert_eq!(len, 14);
-    let encoded = encoded::build::<_, storage::Exact>(body, len).expect("encode");
+    let encoded = Encoded::<true>.build(body, len).expect("encode");
     assert_eq!(encoded.as_ref(), br#"{"value":true}"#);
     assert_eq!(sizes.get(), 1);
 }
@@ -68,7 +67,7 @@ fn rejects_size_mismatch() {
     let len = encoded::Source::<true>::try_limit(&body).expect("size");
     let required = NonZero::new(b"true".len()).expect("nonempty JSON token");
     assert_eq!(
-        encoded::build::<_, storage::Exact>(body, len).err(),
+        Encoded::<true>.build(body, len).err(),
         Some(storage::BuildError::Build(consume::Error::new(required, 1)))
     );
 }

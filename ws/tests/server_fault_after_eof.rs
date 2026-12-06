@@ -1,5 +1,4 @@
 use common::server::Plan;
-use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use dope_test::reclaim::Events;
 use sark_ws::fragment::Utf8;
 use std::{
@@ -35,7 +34,6 @@ use common::{
     peer::{self, Peer as _},
     protocol::Payload as _,
     server::eof,
-    upgrade::server::try_padded,
 };
 
 #[global_allocator]
@@ -175,14 +173,7 @@ fn fault_survives_eof() {
                 &mut reports,
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
-            assert!(
-                reports
-                    .0
-                    .iter()
-                    .all(|event| matches!(event, Reclaimed::Shutdown)),
-                "{:?}",
-                reports.0
-            );
+            reports.assert_stops();
             assert_eq!(calls.get(), 1);
             assert_eq!(failure.get(), expected);
         })
@@ -275,7 +266,7 @@ fn overflow_survives_eof() {
                     let input = if upgraded {
                         vec![0; length]
                     } else {
-                        let mut input = try_padded(5).expect("padded opening");
+                        let mut input = Echo::try_padded(5).expect("padded opening");
                         input.truncate(length);
                         input
                     };
@@ -320,14 +311,7 @@ fn overflow_survives_eof() {
                 &mut reports,
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
-            assert!(
-                reports
-                    .0
-                    .iter()
-                    .all(|event| matches!(event, Reclaimed::Shutdown)),
-                "{:?}",
-                reports.0
-            );
+            reports.assert_stops();
             assert_eq!(calls.get(), 1);
             let failure = failure.take();
             if upgraded {

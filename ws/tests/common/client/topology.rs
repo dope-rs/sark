@@ -1,11 +1,13 @@
-use std::{net, time};
+use std::{convert::Infallible, net, time};
 
+use dope::core::driver::life::{creation::Cause, domain};
+use dope::core::driver::result::Refused;
 use dope::core::driver::route::KeyTag;
-use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, demands, errors};
+use dope::core::driver::{settings, storage};
 use dope::core::executor::{
-    Build as _,
-    session::{self, Session},
+    Build as _, Kind,
+    session::{self, OBSERVE},
 };
 
 use dope::manifold::app::{creation, env};
@@ -23,7 +25,7 @@ use dope::manifold::{service, timing};
 use dope::net::tcp;
 use dope::runtime::random::HashState;
 use dope_test::{harness::GUARD, reclaim::Events};
-use o3::buffer::storage::Shared;
+use o3::{alloc, buffer::storage::Shared};
 use sark_ws::{
     client,
     client::{
@@ -46,6 +48,29 @@ pub enum Error {
     Claim(errors::Claim),
     Plan(channel::PlanError),
     Build(creation::Error),
+    Refused(Refused),
+    Cleanup {
+        primary: storage::Failure,
+        cleanup: storage::Failure,
+    },
+    Release {
+        primary: storage::Removal,
+        cleanup: storage::Mapping,
+    },
+    Domain(domain::Cause<alloc::Error>),
+    Session(session::Error<Infallible>),
+    Shutdown(session::Shutdown),
+}
+
+impl From<Cause<'_, &alloc::Error>> for Error {
+    fn from(cause: Cause<'_, &alloc::Error>) -> Self {
+        match cause {
+            Cause::Create(Kind::Refused(error)) => Self::Refused(error.clone()),
+            Cause::Create(Kind::Cleanup { primary, cleanup }) => Self::Cleanup { primary, cleanup },
+            Cause::Create(Kind::Release { primary, cleanup }) => Self::Release { primary, cleanup },
+            Cause::Domain(error) => Self::Domain(error.map_storage(Clone::clone)),
+        }
+    }
 }
 
 /// Fully specified WebSocket client test topology.
@@ -151,7 +176,7 @@ impl Plan {
             })
             .and_then(|needs| needs.resolve::<timing::Balanced>())
             .map_err(Error::Claim)?;
-        Ok(().run(
+        ().run(
             layout,
             port,
             (handler, run, address, backoff),
@@ -174,14 +199,15 @@ impl Plan {
                         ingress::Plan::none(), failures::Root, logic,
                         set, port.demand(), core.driver(),
                     ).map_err(Error::Build)?;
-                Ok::<_, Error>(Session::run_for(core, pool, GUARD, run))
+                Ok::<_, Error>(OBSERVE.run_for(core, pool, GUARD, run))
             },
             |native| {
-                native
-                    .expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
+                let (value, shutdown) = native.map_err(Error::from)??.map_err(Error::Session)?;
+                match shutdown {
+                    Some(error) => Err(Error::Shutdown(error)),
+                    None => Ok(value),
+                }
             },
-        ))
+        )
     }
 }

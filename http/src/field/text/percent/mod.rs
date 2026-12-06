@@ -8,7 +8,6 @@ mod length;
 pub(crate) mod octet;
 pub mod raw;
 mod scan;
-mod utf8;
 
 pub use error::Error;
 pub use length::Length;

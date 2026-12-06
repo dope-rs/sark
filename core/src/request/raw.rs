@@ -1,24 +1,155 @@
-use std::{convert::Infallible, ops};
+use std::{convert::Infallible, mem, ops};
 
-use o3::{buffer::storage, mem::Rejected};
+use o3::{
+    buffer::{pool, storage},
+    mem::Rejected,
+};
 use sark_http::{
     field::{
         head::Name,
         metadata::{
             block::Form,
             map::record,
-            section::storage::{Bytes, Iter, Tag},
+            packed,
+            section::storage::{Block, Bytes, Iter, Tag},
         },
     },
     request,
-    request::{Error, Fields, Id, Layout, Slot, Source, Target, query::Entries, span::Span},
+    request::{Bound, Error, Fields, Id, Layout, Slot, Source, Target, query::Entries, span::Span},
 };
 
 use crate::{
     decode::FieldError,
-    request::{BindError, Head, Parts, Projection, Values, Wire, frame::proof},
+    request::{BindError, Literal, Location, Parts, Projection, Route, Values, Wire, frame::proof},
     route::{self, Schema, field::query},
 };
+
+/// A validated head over immutable wire storage.
+pub struct Head<O, P = proof::Maybe> {
+    pub(super) owner: O,
+    pub(super) target: Location<P>,
+}
+
+const _: () = {
+    assert!(mem::size_of::<Head<&'static [u8]>>() == 5 * mem::size_of::<usize>());
+    assert!(mem::size_of::<Option<Head<&'static [u8]>>>() == mem::size_of::<Head<&[u8]>>());
+    assert!(
+        mem::size_of::<Head<&'static [u8], proof::Peer>>() <= mem::size_of::<Head<&'static [u8]>>()
+    );
+    assert!(!mem::needs_drop::<Head<&'static [u8]>>());
+};
+
+impl<O: Source, P: proof::Proof> Head<O, P> {
+    pub fn bind(owner: O, layout: request::Layout) -> Result<Self, BindError> {
+        Self::try_bound(Bound::try_bind(owner, layout).map_err(BindError::Layout)?)
+    }
+
+    pub fn try_bound(bound: Bound<O>) -> Result<Self, BindError> {
+        let (owner, layout) = bound.into_parts();
+        Ok(Self {
+            owner,
+            target: Location::try_from(layout).map_err(BindError::Layout)?,
+        })
+    }
+
+    pub fn borrow(&self) -> Head<&[u8], P> {
+        Head {
+            owner: self.owner.as_ref(),
+            target: self.target,
+        }
+    }
+}
+
+impl<O: Source, P> AsRef<[u8]> for Head<O, P> {
+    fn as_ref(&self) -> &[u8] {
+        self.owner.as_ref()
+    }
+}
+
+impl<O, P> Head<O, P> {
+    pub const fn form(&self) -> request::Form {
+        self.target.form
+    }
+
+    pub fn into_owner(self) -> O {
+        self.owner
+    }
+
+    pub const fn owner(&self) -> &O {
+        &self.owner
+    }
+}
+
+impl<O> Head<O, proof::Peer> {
+    pub(in crate::request) const fn peer(&self) -> Span {
+        self.target.peer.get()
+    }
+}
+
+impl<P, const PREFIX: usize> From<Head<packed::Decoded<pool::Span, PREFIX>, P>> for Head<Bytes, P> {
+    fn from(head: Head<packed::Decoded<pool::Span, PREFIX>, P>) -> Self {
+        Self {
+            owner: head.owner.into_bytes(),
+            target: head.target,
+        }
+    }
+}
+
+impl<P, const PREFIX: usize> From<Head<packed::Decoded<pool::Span, PREFIX>, P>>
+    for Head<packed::Decoded<Bytes, PREFIX>, P>
+{
+    fn from(head: Head<packed::Decoded<pool::Span, PREFIX>, P>) -> Self {
+        Self {
+            owner: head.owner.freeze(),
+            target: head.target,
+        }
+    }
+}
+
+impl<P: proof::Proof> Head<Bytes, P> {
+    pub fn from_path(
+        owner: Bytes,
+        target: ops::Range<usize>,
+        path_len: usize,
+        peer: Option<ops::Range<usize>>,
+    ) -> Result<Self, BindError> {
+        let error = |cause| BindError::Layout(request::Error::Span(cause));
+        let target = Span::from_range(target).map_err(error)?;
+        let route = Span::checked(target.start(), path_len).map_err(error)?;
+        let target = Target::from_span(request::Form::Path, target).map_err(BindError::Layout)?;
+        let peer = peer.map(Span::from_range).transpose().map_err(error)?;
+        let layout = request::Layout::new(target, peer, Some(route));
+        Self::bind(owner, layout)
+    }
+
+    pub fn retain(self) -> Head<storage::Shared, P> {
+        Head {
+            owner: self.owner.into(),
+            target: self.target,
+        }
+    }
+}
+
+impl<'a, P> Head<&'a [u8], P> {
+    pub fn path(&self) -> &'a [u8] {
+        match self.target.route {
+            Route::Frame(span) => {
+                // SAFETY: the retained owner's admission checked this route.
+                unsafe { self.owner.get_unchecked(span.start()..span.end()) }
+            }
+            Route::Literal(Literal::Root) => b"/",
+            Route::Literal(Literal::Star) => b"*",
+        }
+    }
+}
+
+impl<'a, P: proof::Proof> Head<&'a [u8], P> {
+    pub fn authority(&self) -> Option<&'a [u8]> {
+        let span = self.target.peer.span()?;
+        // SAFETY: the authority proof belongs to this retained owner.
+        Some(unsafe { self.owner.get_unchecked(span.start()..span.end()) })
+    }
+}
 
 fn assign<R: Fields>(
     headers: &mut R::RawHeaders,
@@ -26,8 +157,8 @@ fn assign<R: Fields>(
     start: usize,
     value: &[u8],
 ) -> Result<(), FieldError<R::Error>> {
-    let span = Span::checked(start, value.len()).map_err(|_| FieldError::BadRequest)?;
-    R::set(headers, slot, value, span).map_err(FieldError::Schema)
+    let span = Span::checked(start, value.len()).map_err(FieldError::Span)?;
+    R::set(headers, slot, value, span, None).map_err(FieldError::Schema)
 }
 
 fn query<R: Schema, const QUERY: bool>(
@@ -165,10 +296,15 @@ impl<O: Source, F: proof::Proof, R: route::Schema<Frame = F>> Parsed<Head<O, F>,
         params: R::RawParams,
         headers: R::RawHeaders,
     ) -> Result<Self, Rejected<O, BindError>> {
-        // SAFETY: the caller carries the admitted layout with its exact owner.
-        let owner = unsafe { Head::try_parts(owner, layout) }?;
-        // SAFETY: the same owner retains both schema field sets' byte origin.
-        Ok(unsafe { Self::new(owner, params, headers) })
+        let target = match Location::try_from(layout) {
+            Ok(target) => target,
+            Err(error) => return Err(Rejected::new(owner, BindError::Layout(error))),
+        };
+        Ok(Self {
+            owner: Head { owner, target },
+            params,
+            headers,
+        })
     }
 
     /// # Safety

@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, fmt, iter, time::Duration};
+use std::{cell::Cell, iter, time::Duration};
 
 use common::h2::{
     apps::{PHYSICAL_BODY, STATIC_DUPLEX_BODY, STATIC_DUPLEX_INPUT},
@@ -47,8 +47,11 @@ fn prove_h2_duplex(connect: Connect, input: &'static [u8], expected: &'static [u
         .check(
             |context, listener| {
                 let log = Cell::new(Vec::new());
+                let mut causes = Vec::new();
                 let server = Server::new(config, 8, State::default());
-                let result = server.try_run(context, listener, Observed::new(Log(&log, diagnose)));
+                let result = server
+                    .try_run(context, listener, Observed::new(Log(&log, &mut causes)))
+                    .map_err(|error| (error, causes));
                 assert_eq!(
                     server.state.header.get(),
                     Some(*b"retained-after-pseudo-fields")
@@ -70,16 +73,12 @@ fn prove_h2_duplex(connect: Connect, input: &'static [u8], expected: &'static [u
                     .try_settings()
                     .expect("H2 peer settings");
                 assert!(
-                    client.status().peer().enable_connect_protocol == Connect::Enabled,
+                    client.state().peer().enable_connect_protocol == Connect::Enabled,
                     "the generated extended route must advertise ENABLE_CONNECT_PROTOCOL",
                 );
                 let stream = match connect {
-                    Connect::Enabled => {
-                        client.streams().headers().request(EXTENDED, Boundary::More)
-                    }
-                    Connect::Disabled => {
-                        client.streams().headers().request(CONNECT, Boundary::More)
-                    }
+                    Connect::Enabled => client.egress().request(EXTENDED, Boundary::More),
+                    Connect::Disabled => client.egress().request(CONNECT, Boundary::More),
                 }
                 .expect("start CONNECT stream");
                 Peer::new(&mut socket, &mut client)
@@ -153,8 +152,10 @@ fn duplex_backpressure() {
         .check(
             |context, listener| {
                 let log = Cell::new(Vec::new());
+                let mut causes = Vec::new();
                 Server::new(config, 8, State::default())
-                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
+                    .try_run(context, listener, Observed::new(Log(&log, &mut causes)))
+                    .map_err(|error| (error, causes))
                     .map(|()| facts = log.into_inner())
             },
             |address| {
@@ -167,8 +168,7 @@ fn duplex_backpressure() {
                     .expect("start saturating H2 response");
                 let stream = peer
                     .client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request(CONNECT, Boundary::More)
                     .expect("start backpressured CONNECT stream");
                 peer.try_send(stream, b"first", Boundary::More)
@@ -226,8 +226,10 @@ fn static_burst_no_owner() {
         .check(
             |context, listener| {
                 let log = Cell::new(Vec::new());
+                let mut causes = Vec::new();
                 Server::new(config, BURST, State::default())
-                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
+                    .try_run(context, listener, Observed::new(Log(&log, &mut causes)))
+                    .map_err(|error| (error, causes))
                     .map(|()| facts = log.into_inner())
             },
             move |address| {
@@ -286,8 +288,10 @@ fn large_owner_direct() {
         .check(
             |context, listener| {
                 let log = Cell::new(Vec::new());
+                let mut causes = Vec::new();
                 Server::new(config, 1, State::try_body().expect("large response owner"))
-                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
+                    .try_run(context, listener, Observed::new(Log(&log, &mut causes)))
+                    .map_err(|error| (error, causes))
                     .map(|()| facts = log.into_inner())
             },
             move |address| {
@@ -329,8 +333,4 @@ fn large_owner_direct() {
         accepted, released,
         "every physical owner must settle exactly once"
     );
-}
-
-fn diagnose(cause: &dyn fmt::Debug) {
-    eprintln!("lifecycle diagnostic: {cause:?}");
 }

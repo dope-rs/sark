@@ -44,8 +44,8 @@ impl Transfer {
             let mut param = false;
             while let [b';', next @ ..] = tail {
                 param = true;
-                let (_, separator) = value::token(trim_ows_start(next))?;
-                let [b'=', item @ ..] = separator else {
+                let (_, after) = value::token(trim_ows_start(next))?;
+                let [b'=', item @ ..] = after else {
                     return Err(value::Error::InvalidByte);
                 };
                 tail = value::item(trim_ows_start(item))?;

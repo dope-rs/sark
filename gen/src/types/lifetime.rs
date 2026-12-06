@@ -88,14 +88,14 @@ impl<'a> Lifetimes<'a> {
         named
     }
 
-    pub(crate) fn driver(&self, bind_placeholders: bool) -> syn::Result<bool> {
+    pub(crate) fn driver(&self) -> syn::Result<bool> {
         let mut reserved = false;
         let mut driver = false;
         self.visit(|lifetime| {
             let Some(lifetime) = lifetime else { return };
             match lifetime.ident.to_string().as_str() {
                 "d" | "r#d" => reserved = true,
-                "_" if bind_placeholders => driver = true,
+                "_" => driver = true,
                 _ => {}
             }
         });

@@ -1,46 +1,31 @@
 use sark_h2::conn;
 pub mod common;
 
-use common::headers;
+use common::headers::{self, Fields};
 use sark_grpc::{
     Code, Status,
     details::{Binary, Diagnostic, RichStatus},
 };
 use sark_http::field::base64;
+use sark_http::field::metadata::map::record::Entry;
 
 #[test]
-fn rejects_conflict() {
-    let error =
-        Status::from_fields(&headers::try_details(headers::CONFLICT).expect("status fields"))
-            .expect_err("contradictory status");
-    assert!(matches!(
-        Diagnostic::from(&error),
-        Diagnostic::RichStatus(RichStatus::Code {
-            status: Code::InvalidArgument,
-            details: 7
-        })
-    ));
-}
-
-#[test]
-fn rejects_default_code() {
-    let error =
-        Status::from_fields(&headers::try_details(headers::DEFAULT_CODE).expect("status fields"))
-            .expect_err("omitted protobuf code defaults to zero");
-    assert!(matches!(
-        Diagnostic::from(&error),
-        Diagnostic::RichStatus(RichStatus::Code {
-            status: Code::InvalidArgument,
-            details: 0
-        })
-    ));
+fn rejects_conflicting_code() {
+    for (wire, expected) in [(headers::CONFLICT, 7), (headers::DEFAULT_CODE, 0)] {
+        let error = Status::from_fields(&Fields::details(wire))
+            .err()
+            .expect("conflicting protobuf code");
+        assert!(
+            matches!(Diagnostic::from(&error), Diagnostic::RichStatus(RichStatus::Code { status: Code::InvalidArgument, details }) if *details == expected)
+        );
+    }
 }
 
 #[test]
 fn rejects_details_on_ok() {
-    let error =
-        Status::from_fields(&headers::try_details(headers::OK_DETAILS).expect("status fields"))
-            .expect_err("details on OK");
+    let error = Status::from_fields(&Fields::details(headers::OK_DETAILS))
+        .err()
+        .expect("details on OK");
     assert!(matches!(
         Diagnostic::from(&error),
         Diagnostic::RichStatus(RichStatus::Ok)
@@ -49,10 +34,9 @@ fn rejects_details_on_ok() {
 
 #[test]
 fn retains_decode_error() {
-    let error = Status::from_fields(
-        &headers::try_details(headers::MALFORMED_DETAILS).expect("status fields"),
-    )
-    .expect_err("incomplete protobuf field");
+    let error = Status::from_fields(&Fields::details(headers::MALFORMED_DETAILS))
+        .err()
+        .expect("incomplete protobuf field");
     assert!(matches!(
         Diagnostic::from(&error),
         Diagnostic::RichStatus(RichStatus::Decode(_))
@@ -62,8 +46,12 @@ fn retains_decode_error() {
 #[test]
 fn retains_binary_error() {
     for value in headers::BAD_BINARY {
-        let error = Status::from_fields(&headers::try_binary(value).expect("binary fields"))
-            .expect_err("invalid base64");
+        let error = Status::from_fields(&Fields(
+            &headers::TRAILERS,
+            [Entry::new(b"trace-bin", value)],
+        ))
+        .err()
+        .expect("invalid base64");
         assert!(matches!(
             Diagnostic::from(&error),
             Diagnostic::Binary {

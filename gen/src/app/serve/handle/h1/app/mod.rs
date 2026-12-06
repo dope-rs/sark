@@ -23,7 +23,7 @@ pub(super) fn build(
     direct: &flat::Flat,
 ) -> TokenStream {
     let names = &context.plan.spec.state_generics;
-    let [now, deadline, exchange, charge] = names.locals(["now", "deadline", "exchange", "charge"]);
+    let [now, deadline, exchange, charge] = names.idents(["now", "deadline", "exchange", "charge"]);
     let core = &paths.core;
     let http = &paths.http;
     let h1 = &paths.h1;
@@ -128,7 +128,6 @@ pub(super) fn build(
         #mode: #core::life::sequence::Mode<#id_type, TransportTag: 'd>
             + #h1::server::deadline::Mode<'d, #identity>,
     };
-    let bindings = chunk::bindings(paths, context, plan, direct, &raw_defs, &raw_ty, &bounds);
     let [
         state,
         ctx,
@@ -141,7 +140,7 @@ pub(super) fn build(
         body,
         out_tag,
         outcome,
-    ] = names.locals([
+    ] = names.idents([
         "app_state",
         "ctx",
         "driver",
@@ -179,7 +178,7 @@ pub(super) fn build(
     };
     let send = notify(false);
     let send = if enabled {
-        let [drained, wake] = names.locals(["drained", "wake_target"]);
+        let [drained, wake] = names.idents(["drained", "wake_target"]);
         quote! {
             if !<_ as #h1::switch::Engine<'d>>::is_http(&#state.transitions) {
                 let #wake = #ctx.control().wake_target();
@@ -208,14 +207,14 @@ pub(super) fn build(
             let #date = #this.#f_stamp;
         }
     });
-    let pending = names.local("pending");
+    let pending = names.ident("pending");
     let blocked =
         enabled.then(|| quote!(<_ as #h1::switch::Engine<'d>>::is_blocked(&#state.transitions) ||));
     let methods = &dispatch.methods.method_mask;
     let [req_body, routed, stored] = chunk::build(paths, context, plan, selected, direct);
     let cancel = chunk::cancel(paths, context, plan);
-    let request = names.local("request");
-    let req = names.local("__request_state");
+    let request = names.ident("request");
+    let req = names.ident("__request_state");
     let [input_lt, cur_lt, fresh_lt, out_lt, ctx_lt, ctx_wire] = names.lives([
         "__input",
         "__cursor",
@@ -225,12 +224,28 @@ pub(super) fn build(
         "__native_wire",
     ]);
     let [turn, life, native_v, input, line] =
-        names.locals(["turn", "lifecycle", "native", "input", "line"]);
-    let empty = quote!(#h1::session::Native<#out_lt, #ctx_lt, #ctx_wire, 'd, Self, #identity, #wire, #mode>);
-    let result = quote!(#h1::session::Step<#empty>);
-    let arguments = quote! {
+        names.idents(["turn", "lifecycle", "native", "input", "line"]);
+    let egress = quote!(#fiber::dope::manifold::network::conn::egress);
+    let write = quote!(#listener::conn::write);
+    let turn_ty = quote!(#h1::session::raw::Turn<'_, 'd, #activity, #session, #switch,
+        <#mode as #core::life::sequence::Mode<#id_type>>::Response, #id_type>);
+    let empty = quote!(#core::o3::mem::slot::Occupied<#out_lt, #write::raw::Output<
+        #ctx_lt, #ctx_wire, 'd, #identity, #wire, #output, #tag, #exec,
+        #egress::reserve::Capacity<{ #write::HEADER_CAPACITY }>, <#exec as #egress::exec::Mode>::Bound>>);
+    let result = quote!(::core::ops::ControlFlow<
+        ::core::result::Result<::core::result::Result<#h1::session::Flow, #egress::Failure>, #h1::pump::Reject>, #empty>);
+    let bindings = chunk::bindings(
+        context,
+        plan,
+        direct,
+        &raw_defs,
+        &raw_ty,
+        &bounds,
+        [&turn_ty, &empty, &result],
+    );
+    let args = quote! {
         #req: &mut #req_ty,
-        #turn: &mut #h1::session::Turn<'_, 'd, Self, #identity, #wire, #mode>,
+        #turn: &mut #turn_ty,
         #life: &mut #mode,
         #native_v: #empty,
     };
@@ -238,7 +253,7 @@ pub(super) fn build(
         fn dispatch<#out_lt, #ctx_lt, #ctx_wire>(
             self: ::core::pin::Pin<&mut Self>,
             #input: &mut #h1::Cursor<'_, '_>,
-            #arguments
+            #args
         ) -> #result
         where 'd: #ctx_lt + #ctx_wire
         { let #req = ::core::ptr::from_mut(#req); #req_body }
@@ -247,7 +262,7 @@ pub(super) fn build(
             #line: #http::h1::head::line::Request<
                 &#input_lt mut #h1::Cursor<#cur_lt, #fresh_lt>,
             >,
-            #arguments
+            #args
         ) -> #result
         where 'd: #ctx_lt + #ctx_wire
         { let #req = ::core::ptr::from_mut(#req); #routed }
@@ -259,7 +274,7 @@ pub(super) fn build(
                 }>,
             >,
             #input: &mut #h1::Cursor<'_, '_>,
-            #arguments
+            #args
         ) -> #result
         where 'd: #ctx_lt + #ctx_wire
         { let #req = ::core::ptr::from_mut(#req); #stored }
@@ -286,7 +301,7 @@ pub(super) fn build(
         false,
     );
     let audit = input::audit(paths, context, plan);
-    let application = quote!(
+    let impl_for = quote!(
         for #app_ty where #bounds 'd: #wire_lt,
         #state_ty: #h1::server::listener::failure::Policy<#wire>,
     );
@@ -312,7 +327,7 @@ pub(super) fn build(
         }
 
         impl<#wire_lt, #app_defs> #listener::handler::Application<#wire_lt, 'd, #identity>
-            #application
+            #impl_for
         {
             type Conn = #conn;
             type Build = ::core::convert::Infallible;
@@ -393,7 +408,7 @@ pub(super) fn build(
         }
 
         impl<#wire_lt, #app_defs> #events::Activity<#wire_lt, 'd, #identity, Self>
-            #application
+            #impl_for
         {
             fn wake(
                 mut self: ::core::pin::Pin<&mut Self>, #state: &mut #conn, mut #ctx: #native,
@@ -423,7 +438,7 @@ pub(super) fn build(
         }
 
         impl<#wire_lt, #app_defs> #events::Closing<#wire_lt, 'd, #identity, Self>
-            #application
+            #impl_for
         {
             fn closing(
                 mut self: ::core::pin::Pin<&mut Self>, #state: &mut #conn,
@@ -444,7 +459,7 @@ pub(super) fn build(
 
         impl<#wire_lt, #app_defs> #listener::handler::failures::Policy<
             #wire_lt, 'd, Self, #identity,
-        > #application
+        > #impl_for
         {
             fn open_failed(
                 #app: ::core::pin::Pin<&mut Self>,

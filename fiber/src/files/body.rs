@@ -27,11 +27,16 @@ pub struct Body<'p, 'd> {
 
 impl<'p, 'd> Body<'p, 'd> {
     pub(super) fn new<const HEAD: bool>(
-        file: fs::File,
-        end: fs::Offset,
+        metadata: <read::Operation<'p, 'd, read::Metadata> as task::Fiber<'d>>::Output,
         port: &'p read::Port<'d>,
         budget: resident::Budget<'d>,
     ) -> Result<Option<Self>, Error> {
+        let (file, metadata) = metadata?;
+        let (kind, length, _) = metadata.map_err(Error::Metadata)?;
+        if !kind.is_regular() {
+            return Err(Error::Kind(kind));
+        }
+        let end = fs::Offset::from(length);
         let start = fs::Offset::fixed::<0>();
         if end == start {
             return Ok(None);
@@ -124,10 +129,7 @@ impl<'d> task::Stream<'d> for Body<'_, 'd> {
         let (this, cx) = call.into_parts();
         let this = this.get_mut();
         let ticket = match mem::replace(&mut this.stage, Stage::Done) {
-            Stage::Read(request) => this
-                .port
-                .try_request(request, Some(cx.completion()))
-                .map_err(|error| Error::Admission(error.into_parts().1))?,
+            Stage::Read(request) => this.port.try_request(request, Some(cx.completion()))?,
             Stage::Wait(ticket) => match ticket.poll::<false>(Some(cx.completion())) {
                 read::Poll::Pending(ticket) => ticket,
                 read::Poll::Ready(ready) => return Poll::Ready(Some(this.complete(ready))),

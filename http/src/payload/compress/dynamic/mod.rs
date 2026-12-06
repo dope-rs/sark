@@ -68,10 +68,7 @@ impl Whole {
     }
 
     pub const fn name(self) -> block::Name {
-        // SAFETY: Whole's private constructors use an admitted compact name (0..18),
-        // the const-built malformed codes (0..30), or five packed bits (0..32).
-        // Copying and storing Whole preserve that bound for the 32-entry table.
-        unsafe { CODES.names.as_ptr().add(self.0 as usize).read() }
+        CODES.names[self.0 as usize & (CODES.names.len() - 1)]
     }
 
     /// Returns only this complete field's context-independent rejection result.

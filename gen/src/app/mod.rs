@@ -37,10 +37,10 @@ impl App {
     pub(super) fn expand(
         mut self,
         paths: &Paths,
-        h1: crate::runtime::H1,
+        h1: crate::runtime::H1<'_>,
     ) -> syn::Result<proc_macro2::TokenStream> {
         let scope = scope::Scope::new(paths, &mut self.spec);
-        let files = files::definitions(paths, &self.spec, &h1)?;
+        let files = files::definitions(paths, &self.spec, h1)?;
         let tokens = serve::build(paths, &self.spec, h1, None)?;
         Ok(scope.finish(tokens, files))
     }

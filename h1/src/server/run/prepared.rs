@@ -5,23 +5,22 @@ use dope::core::driver::route::Identity;
 use dope::manifold::app::{creation, env, receive};
 use dope::manifold::network::conn::egress::exec;
 use dope::manifold::network::conn::pool::change;
-use dope::manifold::network::conn::pool::recv::input;
 use dope::manifold::network::listener;
 use dope::manifold::network::listener::handler;
 use dope::manifold::timing::interval;
 use dope::net::Listen;
 use dope::net::link::egress::data;
 
-use super::Root;
-use crate::server::date;
+use crate::server::run::Root;
+use sark_http::field::date;
 
-pub struct Prepared<'w, 'd: 'w, ListenerId, DateId, E, R, B, K: Copy + 'd, M: exec::Mode, I>
+pub struct Prepared<'w, 'd, ListenerId, DateId, E, R, B, K: Copy, M: exec::Mode, I>
 where
     ListenerId: Identity,
     DateId: Identity,
     E: env::Spec,
     E::Transport: Listen,
-    B: data::raw::Payload<'d> + 'd,
+    B: data::raw::Payload<'d>,
 {
     pub(super) listener: listener::Prepared<'w, 'd, ListenerId, E, R, B, K, M>,
     pub(super) clock: &'w date::Clock,
@@ -29,17 +28,16 @@ where
     pub(super) input: marker::PhantomData<fn() -> I>,
 }
 
-impl<'w, 'd: 'w, ListenerId, DateId, E, R, B, K: Copy + 'd, M: exec::Mode, I>
+impl<'w, 'd, ListenerId, DateId, E, R, B, K: Copy, M: exec::Mode, I>
     Prepared<'w, 'd, ListenerId, DateId, E, R, B, K, M, I>
 where
     ListenerId: Identity + 'd,
     DateId: Identity,
     E: env::Spec,
     E::Transport: Listen,
-    E::Wire: dope::manifold::network::wire::Spec + 'd,
+    E::Wire: 'd,
     R: change::Prepare<'w, 'd, ListenerId, E::Wire>,
-    B: data::raw::Payload<'d> + 'd,
-    I: input::Mode<E::Wire> + receive::Resources,
+    B: data::raw::Payload<'d>,
 {
     pub fn binding(&self, driver: driver::Reference<'d>) -> driver::Binding<'d> {
         self.listener.binding(driver)
@@ -55,6 +53,7 @@ where
         creation::Error,
     >
     where
+        I: receive::Mode<E::Wire>,
         A: handler::Application<
                 'w,
                 'd,

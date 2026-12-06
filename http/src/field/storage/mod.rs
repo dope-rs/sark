@@ -2,10 +2,7 @@
 
 use std::{borrow::Cow, marker::PhantomData};
 
-use o3::{
-    alloc::{self, StrExt as _},
-    buffer::storage::Shared,
-};
+use o3::alloc::{self, StrExt as _};
 
 pub(in crate::field) mod encoded;
 mod lower;
@@ -34,7 +31,17 @@ fn try_own(value: Cow<'_, str>) -> Result<String, alloc::Exhausted> {
 
 /// Immutable bytes while their field owner is shared.
 pub trait Bytes: Sealed {
-    fn as_bytes(&self) -> &[u8];
+    fn as_bytes(&self) -> &[u8] {
+        self.as_ref().as_bytes()
+    }
+}
+
+impl<T: Sealed> Bytes for T {}
+impl Bytes for str {}
+impl Bytes for [u8] {
+    fn as_bytes(&self) -> &[u8] {
+        self
+    }
 }
 
 /// Immutable UTF-8 text while its field owner is shared.
@@ -57,9 +64,9 @@ impl<T: Constant> Static<T> {
     }
 }
 
-impl<T: Constant> Bytes for Static<T> {
-    fn as_bytes(&self) -> &[u8] {
-        T::VALUE.as_bytes()
+impl<T: Constant> AsRef<str> for Static<T> {
+    fn as_ref(&self) -> &str {
+        T::VALUE
     }
 }
 impl<T: Constant> Text for Static<T> {
@@ -68,91 +75,30 @@ impl<T: Constant> Text for Static<T> {
     }
 }
 
-impl Bytes for str {
-    fn as_bytes(&self) -> &[u8] {
-        str::as_bytes(self)
-    }
-}
 impl Text for str {
     fn as_str(&self) -> &str {
         self
     }
 }
 
-impl Bytes for String {
-    fn as_bytes(&self) -> &[u8] {
-        self.as_str().as_bytes()
-    }
-}
 impl Text for String {
     fn as_str(&self) -> &str {
         String::as_str(self)
     }
 }
 
-impl Bytes for [u8] {
-    fn as_bytes(&self) -> &[u8] {
-        self
-    }
-}
-
-impl<const N: usize> Bytes for [u8; N] {
-    fn as_bytes(&self) -> &[u8] {
-        self
-    }
-}
-
-impl Bytes for Vec<u8> {
-    fn as_bytes(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl Bytes for Shared {
-    fn as_bytes(&self) -> &[u8] {
-        self.as_ref()
-    }
-}
-
-impl Bytes for crate::request::Bytes<'_> {
-    fn as_bytes(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl Bytes for Cow<'_, str> {
-    fn as_bytes(&self) -> &[u8] {
-        self.as_ref().as_bytes()
-    }
-}
 impl Text for Cow<'_, str> {
     fn as_str(&self) -> &str {
         self.as_ref()
     }
 }
 
-impl Bytes for Cow<'_, [u8]> {
-    fn as_bytes(&self) -> &[u8] {
-        self.as_ref()
-    }
-}
-
-impl<T: Bytes + ?Sized> Bytes for &T {
-    fn as_bytes(&self) -> &[u8] {
-        T::as_bytes(self)
-    }
-}
 impl<T: Text + ?Sized> Text for &T {
     fn as_str(&self) -> &str {
         T::as_str(self)
     }
 }
 
-impl<T: Bytes + ?Sized> Bytes for Box<T> {
-    fn as_bytes(&self) -> &[u8] {
-        T::as_bytes(self)
-    }
-}
 impl<T: Text + ?Sized> Text for Box<T> {
     fn as_str(&self) -> &str {
         T::as_str(self)

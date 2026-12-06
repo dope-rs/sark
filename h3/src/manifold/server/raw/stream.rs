@@ -18,7 +18,7 @@ use dope::core::{
 };
 use dope_quic::{
     conn::id,
-    runtime::mux::{auth, router},
+    runtime::mux::auth,
     stream::{Retain, release},
     wire::stream,
 };
@@ -32,26 +32,11 @@ use std::{convert::Infallible, ops::ControlFlow, ptr, task::Poll};
 
 pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
     fn poll<'plane, 'turn, 'scope, V, F, Case, Tag, O, L, E, B, Auth, const N: usize>(
-        selected: schedule::raw::Item<
-            'plane,
-            'turn,
-            'd,
-            Self::Queued,
-            server::Handle<'d, ID>,
-            server::Handle<'d, ID>,
-            Case,
-        >,
+        selected: super::Selected<'plane, 'turn, 'd, Self::Queued, Case, ID>,
         driver: &mut driver::Local<'d>,
         body_tag: Tag,
         quota: task::Quota<'_, N>,
-        conns: router::Set<
-            'scope,
-            'd,
-            Auth,
-            server::Session<'d, Self, ID, L, E, O::Retention>,
-            ID,
-            B,
-        >,
+        conns: super::Connections<'scope, 'd, Auth, Self, ID, L, E, O::Retention, B>,
         life: &mut O,
         parent: Option<ready::Target<'d>>,
     ) -> step::Flow
@@ -185,7 +170,7 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
                                 let entry = unsafe { entry.assume_init::<Tag>() };
                                 break 'reply unsafe {
                                     selected.stream::<true, _, _, _, _, _, N>(
-                                        root,
+                                        place,
                                         id,
                                         owner,
                                         (task, entry, quota),

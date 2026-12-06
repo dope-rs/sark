@@ -5,10 +5,44 @@ use sark_json::writing::TryEncode;
 use crate::common::values::*;
 
 #[test]
+fn partial_members() {
+    use crate::common::members::Price;
+    use o3::buffer::{storage::inline::Bytes, write::raw::Slice};
+
+    let price = Price {
+        price: 12,
+        quantity: 3,
+    };
+    let head = br#"{"price":"#.as_slice();
+    let next = br#","quantity":"#.as_slice();
+    let mut inline = Bytes::<{ br#"{"price":12"#.len() }>::new();
+    let Err(error) = price.try_write(&mut inline) else {
+        panic!("short inline");
+    };
+    let (required, room) = error.into_parts();
+    assert_eq!((required.get(), room), (next.len(), 0));
+    assert_eq!(inline.as_ref(), br#"{"price":12"#);
+
+    let mut output = [0; 16];
+    for (room, prefix, missing, left) in [
+        (head.len() + 1, head, 2, 1),
+        (head.len() + 3, br#"{"price":12"#.as_slice(), next.len(), 1),
+    ] {
+        let mut sink = Slice::new(&mut output[..room]);
+        let Err(error) = price.try_write(&mut sink) else {
+            panic!("short destination");
+        };
+        let (required, space) = error.into_parts();
+        assert_eq!((required.get(), space), (missing, left));
+        assert_eq!(sink.as_ref(), prefix);
+    }
+}
+
+#[test]
 fn maps_nonfinite_to_null() {
     let output = Item {
         score: f64::INFINITY,
-        error: sark_json::Token::new().into(),
+        error: sark_json::Token::default().into(),
     };
     let encoded = output.try_encode().expect("encode");
     assert_eq!(encoded.as_slice(), br#"{"score":null,"error":""}"#);

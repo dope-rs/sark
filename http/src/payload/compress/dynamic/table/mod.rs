@@ -5,19 +5,16 @@ use crate::{
 
 pub mod delta;
 pub mod edit;
-pub(in crate::payload::compress::dynamic) mod ring;
+pub(in crate::payload::compress::dynamic) mod raw;
 pub(super) mod slot;
 pub(super) mod state;
-mod storage;
 mod view;
 
 use edit::input::Input;
-pub(in crate::payload::compress::dynamic) use storage::{Memory, Parts, Storage};
 pub use view::View;
-use view::entry::Entry;
 
 pub struct Table<M: mode::Kind = mode::Staged> {
-    pub(super) storage: Storage<M>,
+    pub(super) storage: raw::Storage<M>,
 }
 
 impl<M: mode::Kind> Table<M> {
@@ -38,7 +35,7 @@ impl<M: mode::Kind> Table<M> {
     }
 
     pub fn field(&self, index: usize) -> Option<Field<'_>> {
-        self.view().try_entry(index).map(Entry::field)
+        self.storage.memory().get(index).map(raw::Entry::field)
     }
 
     pub fn view(&self) -> View<'_, M> {
@@ -51,6 +48,11 @@ impl<M: mode::Kind> Table<M> {
 }
 
 impl Table<mode::Direct> {
+    /// Returns the size of up to `count` newest resident entries, including entry overhead.
+    pub fn newest_size(&self, count: usize) -> usize {
+        self.storage.memory().newest_size(count)
+    }
+
     pub fn probe<'a>(&self, field: record::Entry<'a>) -> hash::Probe<'a> {
         self.storage.state().hash.probe(field)
     }

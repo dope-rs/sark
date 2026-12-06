@@ -1,7 +1,7 @@
 use dope::manifold::client::app::Stop;
 use std::marker;
 
-use crate::capacity;
+use crate::exchange::capacity;
 use dope::core::driver::{
     route::Identity,
     schedule::{app, ready::wake},

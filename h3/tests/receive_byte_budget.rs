@@ -19,7 +19,7 @@ use sark_h3::{
     frame::TYPE_DATA,
     link::{Handoff, Status},
 };
-use sark_http::field::literal;
+use sark_http::literal;
 
 #[test]
 fn poll_releases_budget() {
@@ -31,7 +31,7 @@ fn poll_releases_budget() {
         .headers(Id::ZERO, Authority, Boundary::End)
         .expect("originating request");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             [literal!(entry(b":status", b"200"))]
                 .try_headers()
@@ -43,10 +43,10 @@ fn poll_releases_budget() {
 
     let frame = b"12345678".try_frame(TYPE_DATA).expect("DATA frame");
     Receive::new(&mut conn)
-        .borrowed(Id::ZERO, &frame, Boundary::More)
+        .append(Id::ZERO, &frame, Boundary::More)
         .expect("queued payload");
     assert_eq!(
-        Receive::new(&mut conn).borrowed(Id::ZERO, &frame, Boundary::More),
+        Receive::new(&mut conn).append(Id::ZERO, &frame, Boundary::More),
         Err(Error::ReceiveCapacity {
             retained: 8,
             additional: 10,
@@ -60,7 +60,7 @@ fn poll_releases_budget() {
     }
     .expect("payload");
     Receive::new(&mut conn)
-        .borrowed(Id::ZERO, &frame, Boundary::More)
+        .append(Id::ZERO, &frame, Boundary::More)
         .expect("queue budget released");
     assert!(
         (&data)
@@ -84,7 +84,7 @@ fn reset_releases_budget() {
             .headers(id, Authority, Boundary::End)
             .expect("originating request");
         Receive::new(&mut conn)
-            .owned(
+            .append(
                 id,
                 [literal!(entry(b":status", b"200"))]
                     .try_headers()
@@ -122,10 +122,10 @@ fn reuses_uncredited_budget() {
     let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
     let id = Id::new(2).expect("unidirectional stream");
     Receive::new(&mut conn)
-        .borrowed(id, &[0x40], Boundary::More)
+        .append(id, &[0x40], Boundary::More)
         .expect("partial type");
     assert_eq!(
-        Receive::new(&mut conn).owned(id, vec![0x21, 9], Boundary::More),
+        Receive::new(&mut conn).append(id, vec![0x21, 9], Boundary::More),
         Err(Error::ReceiveCapacity {
             retained: 1,
             additional: 2,
@@ -136,10 +136,10 @@ fn reuses_uncredited_budget() {
         storage::Shared::try_copy(&[0x21]).expect("tail"),
     );
     Receive::new(&mut conn)
-        .shared(id, tail, Boundary::More)
+        .append(id, tail, Boundary::More)
         .expect("unknown type completed");
     Receive::new(&mut conn)
-        .owned(id, vec![1, 2], Boundary::More)
+        .append(id, vec![1, 2], Boundary::More)
         .expect("budget reused");
     assert!(conn.events().poll_credit().expect("credit").is_none());
 }
@@ -158,7 +158,7 @@ fn refunds_without_credit() {
         Handoff::Accepted(Ok(Status::Open))
     ));
     assert_eq!(
-        Receive::new(&mut conn).borrowed(id, &[0x21], Boundary::More),
+        Receive::new(&mut conn).append(id, &[0x21], Boundary::More),
         Err(Error::ReceiveState {
             buffered: 1,
             held: CreditMode::Held

@@ -1,5 +1,5 @@
-use o3::buffer::write;
-use std::{cell::Cell, collections::VecDeque, convert::Infallible};
+use o3::buffer::write::{self, consume};
+use std::{borrow::BorrowMut, cell::Cell, collections::VecDeque, convert::Infallible};
 
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::segments;
@@ -11,37 +11,26 @@ use sark_core::duplex::{self, input, machine};
 
 pub struct Buf(pub VecDeque<storage::NonEmpty<storage::Shared>>);
 
-pub fn commit<'turn, 'out, 'd, D, L>(
-    prepared: machine::Prepared<'turn, 'out, 'd, D, L>,
-) -> machine::Transaction<(), ()>
-where
-    D: duplex::Session<'d>,
-    L: std::borrow::BorrowMut<usize>,
-{
-    match prepared {
-        Ok(None) => machine::Transaction::Idle,
-        Err(error) => machine::Transaction::Violation(error),
-        Ok(Some(mut emission)) => {
-            if emission.output().is_none() {
-                machine::Transaction::Committed {
-                    receipt: (),
-                    after: emission.commit(),
-                }
-            } else {
-                emission.reject(());
-                machine::Transaction::Rejected(())
-            }
-        }
+impl Buf {
+    pub fn commit<'turn, 'out, 'd, D: duplex::Session<'d>, L: BorrowMut<usize>>(
+        prepared: Result<Option<machine::Emission<'turn, 'out, 'd, D, L>>, machine::Violation>,
+    ) -> Result<Option<machine::After>, machine::Violation> {
+        Ok(prepared?.map(|mut emission| {
+            assert!(emission.output().is_none());
+            emission.commit()
+        }))
     }
-}
 
-pub fn feed<'d, D: duplex::Session<'d>>(
-    input: &mut input::State<'d, D, Buf>,
-) -> (machine::Transaction<(), ()>, input::Feed<usize>) {
-    let mut bytes = [];
-    let mut output = write::raw::Slice::new(&mut bytes);
-    let (prepared, feed) = input.prepare(output.stage(), &mut Vec::new());
-    (commit(prepared), feed)
+    pub fn feed<'d, D: duplex::Session<'d>>(
+        input: &mut input::State<'d, D, Self>,
+    ) -> (
+        Result<Option<machine::After>, machine::Violation>,
+        input::Feed<usize>,
+    ) {
+        let mut output = write::raw::Slice::new(&mut []);
+        let (prepared, feed) = input.prepare(output.stage(), &mut Vec::new());
+        (Self::commit(prepared), feed)
+    }
 }
 
 impl<'d> input::Buf<'d> for Buf {
@@ -58,6 +47,9 @@ impl<'d> input::Buf<'d> for Buf {
     }
 
     fn push(&mut self, input: Self::Input) -> Result<(), Rejected<Self::Input, Self::Error>> {
+        if let Err(error) = consume::Error::check(input.len(), 6) {
+            return Err(Rejected::new(input, storage::AllocError::Capacity(error)));
+        }
         let source = match storage::NonEmpty::try_new(input) {
             Ok(source) => source,
             Err(_) => return Ok(()),
@@ -228,7 +220,7 @@ impl<'d> duplex::Session<'d> for Idle<'_> {
 
 pub struct Prefix<'a> {
     pub calls: &'a Cell<usize>,
-    pub written: usize,
+    pub prefix: &'a [u8],
     pub body: bool,
 }
 
@@ -250,9 +242,7 @@ impl<'d> duplex::Session<'d> for Prefix<'_> {
         pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
     ) -> duplex::Directive {
         self.calls.set(self.calls.get() + 1);
-        output
-            .write_slice(&b"p"[..self.written])
-            .expect("prefix capacity");
+        assert_eq!(output.write_slice(self.prefix), Ok(()));
         if self.body {
             *pending = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
                 b"end".as_slice(),

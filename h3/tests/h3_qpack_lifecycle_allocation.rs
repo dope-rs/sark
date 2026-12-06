@@ -88,13 +88,13 @@ fn cold_streams_no_alloc() {
 
     let (_, counts) = Tracker::usage(|| {
         Receive::new(&mut conn)
-            .shared(Id::new(2).expect("stream id"), control, Boundary::More)
+            .append(Id::new(2).expect("stream id"), control, Boundary::More)
             .expect("fixed QPACK test contract must hold");
         Receive::new(&mut conn)
-            .shared(Id::new(6).expect("stream id"), encoder, Boundary::More)
+            .append(Id::new(6).expect("stream id"), encoder, Boundary::More)
             .expect("fixed QPACK test contract must hold");
         Receive::new(&mut conn)
-            .shared(Id::new(10).expect("stream id"), decoder, Boundary::More)
+            .append(Id::new(10).expect("stream id"), decoder, Boundary::More)
             .expect("fixed QPACK test contract must hold");
     });
     assert_eq!(counts, (0, 0));

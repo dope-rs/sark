@@ -1,10 +1,7 @@
 pub(super) mod paths;
 
-use std::env;
-
 use proc_macro_crate::{self, Error, FoundCrate};
 use proc_macro2::Span;
-use quote::ToTokens;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Requirement {
@@ -14,25 +11,19 @@ pub(crate) enum Requirement {
     Fiber(bool),
 }
 
-pub(crate) enum H1 {
-    Available(Option<proc_macro2::TokenStream>),
+#[derive(Clone, Copy)]
+pub(crate) enum H1<'a> {
+    Available(Option<&'a proc_macro2::TokenStream>),
     Missing,
 }
 
-pub(crate) fn require(package: &str, context: &str) -> syn::Result<proc_macro2::TokenStream> {
-    match optional(package)? {
-        Some(path) => Ok(path.into_token_stream()),
-        None => Err(syn::Error::new(
-            Span::call_site(),
-            format!("{context} requires {package} as a direct dependency"),
-        )),
-    }
+fn optional(package: &str) -> syn::Result<Option<syn::Path>> {
+    path(package, lookup(package)?)
 }
 
-fn optional(package: &str) -> syn::Result<Option<syn::Path>> {
+fn lookup(package: &str) -> syn::Result<Option<FoundCrate>> {
     match proc_macro_crate::crate_name(package) {
-        Ok(FoundCrate::Itself) => own_path(package).map(Some),
-        Ok(FoundCrate::Name(name)) => named_path(&name).map(Some),
+        Ok(found) => Ok(Some(found)),
         Err(Error::CrateNotFound {
             crate_name: reported,
             path,
@@ -80,19 +71,12 @@ fn optional(package: &str) -> syn::Result<Option<syn::Path>> {
     }
 }
 
-fn own_path(package: &str) -> syn::Result<syn::Path> {
-    let name = package.replace('-', "_");
-    match env::var("CARGO_CRATE_NAME") {
-        Ok(current) if current == name => Ok(syn::parse_quote!(crate)),
-        Ok(_) | Err(env::VarError::NotPresent) => named_path(&name),
-        Err(env::VarError::NotUnicode(value)) => Err(syn::Error::new(
-            Span::call_site(),
-            format!("CARGO_CRATE_NAME is not Unicode: {value:?}"),
-        )),
-    }
-}
-
-fn named_path(name: &str) -> syn::Result<syn::Path> {
-    let ident = syn::parse_str::<proc_macro2::Ident>(name)?;
-    Ok(syn::parse_quote!(::#ident))
+fn path(package: &str, found: Option<FoundCrate>) -> syn::Result<Option<syn::Path>> {
+    let name = match found {
+        Some(FoundCrate::Itself) => package.replace('-', "_"),
+        Some(FoundCrate::Name(name)) => name,
+        None => return Ok(None),
+    };
+    let ident = syn::parse_str::<proc_macro2::Ident>(&name)?;
+    Ok(Some(syn::parse_quote!(::#ident)))
 }

@@ -1,4 +1,3 @@
-use super::{Admission, Loan, Segments, Transition};
 use crate::body::{
     self, admit, credit,
     flow::{self, PushError},
@@ -21,7 +20,7 @@ pub trait Ingress<'d, C: flow::raw::Buffer<'d>>: Sized {
         source: slot::Occupied<'a, Self>,
         scan: C::Scan,
         len: usize,
-    ) -> Transition<C::Completed<'a, (), ()>, slot::Occupied<'a, Self>, C::Error>
+    ) -> flow::raw::Transition<C::Completed<'a, (), ()>, slot::Occupied<'a, Self>, C::Error>
     where
         C: 'a,
         'd: 'a;
@@ -60,13 +59,13 @@ pub trait Ingress<'d, C: flow::raw::Buffer<'d>>: Sized {
         source: slot::Occupied<'a, Self>,
         track: admit::Track<admit::Finished, B>,
         scan: C::Scan,
-    ) -> Admission<'d, C, slot::Occupied<'a, Self>>;
+    ) -> body::Projection<'d, C, slot::Occupied<'a, Self>>;
 
     fn append_to<B: admit::Extent, E: credit::Evidence>(
         &mut self,
         receiver: &mut flow::raw::Receiver<'d, C, (), (), admit::Open, C::Parts, B>,
         event: &mut E,
-    ) -> Result<(), PushError<Segments<'d>, assembly::Error>>
+    ) -> Result<(), PushError<flow::raw::Segments<'d>, assembly::Error>>
     where
         C: flow::raw::Buffer<'d>;
 
@@ -77,12 +76,12 @@ pub trait Ingress<'d, C: flow::raw::Buffer<'d>>: Sized {
         E: credit::Evidence,
     >(
         &mut self,
-        receiver: &mut Loan<'_, 'd, D, (), (), admit::Open, O, B>,
+        receiver: &mut flow::raw::Loan<'_, 'd, D, (), (), admit::Open, O, B>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         rmax: credit::Limits,
         cmax: credit::Limits,
-    ) -> Result<(), PushError<Segments<'d>, D::PushError>>;
+    ) -> Result<(), PushError<flow::raw::Segments<'d>, D::PushError>>;
 }
 
 impl<'d, C> Ingress<'d, C> for ()
@@ -99,7 +98,7 @@ where
         mut source: slot::Occupied<'a, Self>,
         scan: C::Scan,
         len: usize,
-    ) -> Transition<C::Completed<'a, (), ()>, slot::Occupied<'a, Self>, C::Error>
+    ) -> flow::raw::Transition<C::Completed<'a, (), ()>, slot::Occupied<'a, Self>, C::Error>
     where
         C: 'a,
         'd: 'a,
@@ -134,7 +133,7 @@ where
         source: slot::Occupied<'a, Self>,
         track: admit::Track<admit::Finished, B>,
         scan: C::Scan,
-    ) -> Admission<'d, C, slot::Occupied<'a, Self>> {
+    ) -> body::Projection<'d, C, slot::Occupied<'a, Self>> {
         if let Err(error) = track.try_storage(0) {
             return Err(Rejected::new(source, error));
         }
@@ -151,7 +150,7 @@ where
         &mut self,
         _: &mut flow::raw::Receiver<'d, C, (), (), admit::Open, (), B>,
         _: &mut E,
-    ) -> Result<(), PushError<Segments<'d>, assembly::Error>>
+    ) -> Result<(), PushError<flow::raw::Segments<'d>, assembly::Error>>
     where
         C: flow::raw::Buffer<'d>,
     {
@@ -165,12 +164,12 @@ where
         E: credit::Evidence,
     >(
         &mut self,
-        _: &mut Loan<'_, 'd, D, (), (), admit::Open, O, B>,
+        _: &mut flow::raw::Loan<'_, 'd, D, (), (), admit::Open, O, B>,
         _: &mut credit::raw::Ledger<'_, O>,
         _: &mut E,
         _: credit::Limits,
         _: credit::Limits,
-    ) -> Result<(), PushError<Segments<'d>, D::PushError>> {
+    ) -> Result<(), PushError<flow::raw::Segments<'d>, D::PushError>> {
         Ok(())
     }
 }

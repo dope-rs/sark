@@ -12,13 +12,13 @@ use dope::{core::driver::route::Identity, manifold::app::receive::limits::Budget
 use sark_core::manifold::schedule;
 use sark_http::payload::compress::dynamic::hash;
 
-pub struct State<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, D: timers::Policy<'d>> {
+pub struct State<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> {
     pub(in crate::server) carrier: Carrier<'d, ID, A>,
     pub(in crate::server) app: A::State,
     pub(in crate::server) deadlines: D::State,
 }
 
-impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, D: timers::Policy<'d>> State<'d, ID, A, D> {
+impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> State<'d, ID, A, D> {
     pub(super) fn try_new(
         app: &A,
         plan: &Plan<Budget, A::Config, config::Validated<block::Plan>>,
@@ -40,7 +40,7 @@ impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, D: timers::Policy<'d>> St
     }
 
     pub(super) fn activity(app: &A::State, carrier: &Carrier<'d, ID, A>) -> schedule::Quiescence {
-        if carrier.status().streams().active_len() == 0
+        if carrier.state().streams().active_len() == 0
             && matches!(A::activity(app), schedule::Quiescence::Quiet)
         {
             schedule::Quiescence::Quiet
@@ -50,7 +50,7 @@ impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, D: timers::Policy<'d>> St
     }
 
     pub(super) fn settle(app: &A::State, carrier: &mut Carrier<'d, ID, A>) -> End {
-        let phase = carrier.status().lifecycle();
+        let phase = carrier.state().lifecycle();
         if phase.is_closing() {
             return End::Close;
         }
@@ -58,7 +58,7 @@ impl<'d, ID: Identity + 'd, A: app::raw::Spec<'d, ID>, D: timers::Policy<'d>> St
             return End::Keep;
         }
         let activity = Self::activity(app, carrier);
-        match carrier.control().finish(activity) {
+        match Drain::finish(carrier.egress(), activity) {
             Drain::Complete => End::Close,
             Drain::Pending => End::Keep,
         }

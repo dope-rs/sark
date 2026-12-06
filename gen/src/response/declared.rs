@@ -1,32 +1,28 @@
+use syn::parse::ParseStream;
+
 use crate::{
     handler::{
         configs::{self, Attrs},
         names,
     },
+    response::headers,
     runtime::{H1, paths::Paths},
     types::Generics,
 };
 
-pub(crate) struct Args {
-    status: syn::Expr,
-    body: syn::Expr,
-}
-
-impl syn::parse::Parse for Args {
-    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
-        let status = input.parse()?;
+pub(crate) fn args(input: ParseStream<'_>) -> syn::Result<(syn::Expr, syn::Expr)> {
+    let status = input.parse()?;
+    input.parse::<syn::Token![,]>()?;
+    let body = input.parse()?;
+    if !input.is_empty() {
         input.parse::<syn::Token![,]>()?;
-        let body = input.parse()?;
-        if !input.is_empty() {
-            input.parse::<syn::Token![,]>()?;
-        }
-        Ok(Self { status, body })
     }
+    Ok((status, body))
 }
 
 pub(crate) fn build(
     paths: &Paths,
-    args: Args,
+    (status, body): (syn::Expr, syn::Expr),
     mut st: syn::ItemStruct,
 ) -> syn::Result<proc_macro2::TokenStream> {
     if !matches!(st.fields, syn::Fields::Unit)
@@ -52,11 +48,11 @@ pub(crate) fn build(
             "#[gzip(required)] requires sark-h1",
         ));
     }
-    let fixed = super::headers::statics(&st.attrs)?;
+    let fixed = headers::statics(&st.attrs)?;
     st.attrs
         .retain(|attr| !attr.path().is_ident("header") && !attr.path().is_ident("header_static"));
     let name = &st.ident;
-    let fields = super::headers::declaration(
+    let fields = headers::declaration(
         paths,
         name,
         &fixed,
@@ -75,7 +71,6 @@ pub(crate) fn build(
         &attrs,
         h1,
     );
-    let Args { status, body } = args;
     Ok(quote::quote! {
         #st
 
@@ -83,7 +78,7 @@ pub(crate) fn build(
         impl #ns_http::payload::response::declared::Spec for #name {
             const STATUS: #ns_http::payload::response::status::Code = #status;
             const BODY: &'static [::core::primitive::u8] = #body;
-            const HEAD: #ns_http::payload::response::declared::Head<#output> =
+            const HEAD: #ns_http::payload::response::declared::Head<'static, #output> =
                 #ns_http::payload::response::declared::Head::<#output>::new::<{
                     #ns_http::payload::response::declared::Head::<#output>::LEN
                 }>();

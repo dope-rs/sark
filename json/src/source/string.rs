@@ -1,6 +1,6 @@
 use std::{convert::Infallible, marker::PhantomData};
 
-use crate::Error;
+use crate::{Error, bytes::sealed::escape};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Checked<const UTF8: bool = true> {}
@@ -210,24 +210,7 @@ impl<M: Validation> String<M> {
         if !matches!(self.escape, Escape::Plain) || (M::UTF8 && self.utf8.left != 0) {
             return &chunk[..0];
         }
-        let words = chunk.as_chunks::<8>().0;
-        let start = words
-            .iter()
-            .position(|word| !crate::bytes::is_plain(u64::from_ne_bytes(*word), M::UTF8, M::CHECK))
-            .unwrap_or(words.len())
-            * 8;
-        // SAFETY: the word index is bounded by this input's complete chunks.
-        let rest = unsafe { chunk.get_unchecked(start..) };
-        let len = rest
-            .iter()
-            .position(|byte| {
-                (M::CHECK && *byte < 0x20)
-                    || (M::UTF8 && !byte.is_ascii())
-                    || matches!(byte, b'"' | b'\\')
-            })
-            .unwrap_or(rest.len());
-        // SAFETY: len is bounded by rest, so start + len remains within this input.
-        unsafe { chunk.get_unchecked(..start + len) }
+        escape::split_plain::<M>(chunk).0
     }
 
     fn content(&mut self, byte: u8) -> Result<Decoded, M::Error> {

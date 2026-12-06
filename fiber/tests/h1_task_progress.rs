@@ -1,5 +1,4 @@
-use dope::core::executor::{Build as _, session::Observed};
-use sark_fiber::server::Serve as _;
+use dope::core::executor::{Build as _, session::OBSERVE};
 use std::convert::Infallible;
 pub mod common;
 
@@ -11,6 +10,7 @@ use std::{
 };
 
 use common::{
+    client,
     h1::retained,
     route::{
         chunked::{apps::ChunkedDispatch, peer::Peer},
@@ -29,7 +29,8 @@ use sark_fiber::{
     Throughput,
     driver::{self, settings::Config},
 };
-use sark_h1::server::{date, run::prepare::Error};
+use sark_h1::server::run::prepare::Error;
+use sark_http::field::date;
 
 #[test]
 fn waits_after_eof() {
@@ -37,18 +38,13 @@ fn waits_after_eof() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = Chain::serve(
+            Plan::try_serve::<Chain, _>(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
-            common::client::Shutdown
-                .try_observe(reports)
-                .expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -88,18 +84,13 @@ fn body_deadline() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = ChunkedDispatch::serve(
+            Plan::try_serve::<ChunkedDispatch, _>(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
-            common::client::Shutdown
-                .try_observe(reports)
-                .expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -203,13 +194,13 @@ fn head_deadline() {
     harness
         .run(
             |context, listener| {
-                let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-                let _done = HelloDispatch::serve(
-                    plan.with_bound(listener), context, (),
-                    sark_fiber::Config::new(MAX_CONNECTIONS), &mut reports,
-                    crate::common::expect,
-                );
-                common::client::Shutdown.try_observe(reports).expect("native reclamation");
+                Plan::try_serve::<HelloDispatch, _>(
+                    plan.with_bound(listener),
+                    context,
+                    (),
+                    sark_fiber::Config::new(MAX_CONNECTIONS),
+                )
+                .expect("server claims and reclamation");
                 Ok::<(), Infallible>(())
             },
             |bind| {
@@ -288,16 +279,16 @@ fn timer_floor_covers_all() {
                         let root = prepared
                             .build(app, watched, core.driver())
                             .expect("listener build");
-                        let result = Observed::run_for(core, root, Duration::from_secs(2), |app| {
+                        let result = OBSERVE.run_for(core, root, Duration::from_secs(2), |app| {
                             app.drive_until(wait)
                         });
                         let (drive, shutdown) = watch.finish(result).expect("worker session");
                         assert!(shutdown.is_none(), "{shutdown:?}");
-                        let _requested = drive.expect("worker execution");
+                        let _ = drive.expect("worker execution");
                     },
                     |native| native.expect("native lifecycle"),
                 );
-                common::client::Shutdown
+                client::Shutdown
                     .try_observe(reports)
                     .expect("native reclamation");
                 Ok::<_, BranchError<Error, Claim>>(())

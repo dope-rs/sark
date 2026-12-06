@@ -91,9 +91,10 @@ impl State {
 
     pub(crate) fn plan_limit(&mut self, capacity: usize) -> Result<Capacity<&mut Self>, Error> {
         let limit = Capacity::new(capacity);
-        let floor = self.floor();
         match &self.outstanding {
-            Tracking::Active { table, .. } => table.check_floor(capacity, floor)?,
+            Tracking::Active { table, ledger } => {
+                table.check_floor(capacity, ledger, self.known_received_count)?;
+            }
             Tracking::Disabled if capacity != 0 => {
                 return Err(dynamics::Capacity::Maximum {
                     requested: capacity,
@@ -155,17 +156,5 @@ impl State {
             }
         }
         Ok(())
-    }
-
-    /// Unacknowledged insertions and outstanding references both protect this
-    /// absolute index and every newer entry from eviction.
-    pub(super) fn floor(&self) -> u64 {
-        match &self.outstanding {
-            Tracking::Disabled => 0,
-            Tracking::Active { ledger, .. } => {
-                let received = self.known_received_count;
-                ledger.floor().map_or(received, |floor| floor.min(received))
-            }
-        }
     }
 }

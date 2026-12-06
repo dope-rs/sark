@@ -25,25 +25,8 @@ pub(super) fn build(
     let spec = context.plan.spec;
     let names = &spec.state_generics;
     let core = &paths.core;
-    let http = &paths.http;
-    let [loan, scope] = names.lives(["__loan", "__scope"]);
-    let [origin, observer, deadline, buffer, identity] = names.idents([
-        "__Origin",
-        "__Observer",
-        "__Deadline",
-        "__Buffer",
-        "__H3_ID",
-    ]);
-    let [root, ledger, buffers, native, head, boundary, this, code] = names.locals([
-        "__root",
-        "__ledger",
-        "__buffers",
-        "__native",
-        "__head",
-        "__boundary",
-        "this",
-        "__head_status",
-    ]);
+    let [root, native, boundary, this, code] =
+        names.idents(["__root", "__native", "__boundary", "this", "__head_status"]);
     let [f_core, f_state] = ["core", "state"].map(tokens::local);
     let entries: Vec<_> = context
         .plan
@@ -53,7 +36,7 @@ pub(super) fn build(
         .collect();
     let reject = quote! {
         if ::core::matches!(#boundary, #core::manifold::stream::Boundary::End) {
-            #native.input_end(#root.input());
+            #native.input_end(&#root);
         }
         #root.vacant().status(#code, #native);
     };
@@ -94,41 +77,7 @@ pub(super) fn build(
                 )
         })
         .then(|| quote!(let #this = self.#f_core.#f_state;));
-    quote! {
-        fn h3_begin<#loan, #scope, #origin, #observer, #deadline, #buffer>(
-            &self,
-            #head: #http::field::metadata::section::state::RetainedHead<
-                <Self::Plan as #http::field::metadata::section::Policy>::Block,
-                #http::field::metadata::section::state::Selected<Self::Plan>,
-                #http::field::metadata::block::Plan,
-            >,
-            #root: #h3::manifold::server::raw::Vacant<
-                #loan, 'd, Self, #observer::Retention, #origin, #identity,
-            >,
-            #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #buffers: &#h3::manifold::server::raw::Buffers<'d>,
-            #native: &mut #h3::manifold::server::task::ingress::head::Head<
-                '_, #scope, 'd, Self, #observer, #deadline, #buffer, #identity,
-            >,
-            #boundary: #core::manifold::stream::Boundary,
-        )
-        where
-            Self: #loan,
-            #origin: #core::body::credit::Origin,
-            #observer: #core::life::Mode<
-                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #identity>,
-                    #h3::dope_quic::wire::stream::Id,
-                > + #h3::manifold::server::failure::Sink<
-                    #h3::dope_quic::conn::id::Handle<#h3::dope_quic::conn::id::Driver<'d>, #identity>,
-                >,
-            #observer::Retention: #h3::dope_quic::stream::release::Mode,
-            #deadline: #h3::manifold::server::deadline::State<'d>,
-            #buffer: #h3::dope_quic::stream::Recv,
-        {
-            #state
-            #select
-        }
-    }
+    quote!(#state #select)
 }
 
 fn h3_entry(
@@ -159,7 +108,7 @@ fn h3_entry(
         initial,
         response,
         code,
-    ] = names.locals([
+    ] = names.idents([
         "__root",
         "__input",
         "__ledger",
@@ -185,7 +134,7 @@ fn h3_entry(
         };
         quote! {
             let #start = match #native.start::<#buffer, _>(
-                #root.input(), #length, <#route>::MAX_BODY, #buffers, #boundary,
+                &#root, #length, <#route>::MAX_BODY, #buffers, #boundary,
             ) {
                 ::core::result::Result::Ok(#start) => #start,
                 ::core::result::Result::Err(#code) => break #rejected #code,
@@ -196,8 +145,8 @@ fn h3_entry(
         quote! {
             let mut #initial = ::core::mem::MaybeUninit::uninit();
             let #head = match #native.encoder(
-                #root.input().id(),
-                #root.input().method(),
+                #root.id(),
+                #root.method(),
                 #http::o3::mem::slot::raw::Vacant::new(&mut #initial),
                 #core::manifold::task::response::State::Complete(#core::life::Outcome::Rejected),
             ).admit::<#schema, #guard, #state>(#head, &#method, #this)
@@ -209,7 +158,7 @@ fn h3_entry(
                     return #root.vacant().guarded(#response, #native);
                 }
                 ::core::ops::ControlFlow::Break(::core::result::Result::Err(#response)) => {
-                    let #code = #root.input().id();
+                    let #code = #root.id();
                     let mut #root = #root.vacant();
                     #root.reserve();
                     let #code = #native.error(#code, #response);
@@ -241,7 +190,7 @@ fn h3_entry(
             let open = body::tag(&Stage::Receiving(Phase::Open).name(item));
             let finished = body::tag(&Stage::Receiving(Phase::Finished).name(item));
             let [f_core, f_ids] = ["core", "ids"].map(tokens::local);
-            let [vacant, id, fields, owner, error, built, result] = names.locals([
+            let [vacant, id, fields, owner, error, built, result] = names.idents([
                 "__vacant",
                 "__id",
                 "__fields",
@@ -256,7 +205,7 @@ fn h3_entry(
             let own = quote!(<#schema as #core::route::Own<'d, (), ::core::convert::Infallible>>);
             quote! {
                 const { <Self::Incoming>::__LAYOUT };
-                let (#root, #input) = #root.into_parts();
+                let (#root, #input) = #root.body(#ledger);
                 let mut #vacant = #input.into_vacant();
                 let #id = match self.#f_core.#f_ids.try_next() {
                     ::core::result::Result::Ok(#id) => #id,
@@ -323,7 +272,7 @@ fn h3_entry(
     };
     quote! {
         #admit
-        if let ::core::result::Result::Err(#code) = #native.admitted(#root.input(), #boundary) {
+        if let ::core::result::Result::Err(#code) = #native.admitted(&#root, #boundary) {
             break #closed #code;
         }
         #guarded

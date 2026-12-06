@@ -1,4 +1,4 @@
-use common::protocol::session::header;
+use common::protocol::session::Frame;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     frame,
@@ -44,7 +44,7 @@ fn headers_self_dependency() {
 
 #[test]
 fn header_be() {
-    let h = header(0x010203, Type::Headers, 0x25, 0x0a_0b_0c_0d);
+    let h = Frame::try_header(0x010203, Type::Headers, 0x25, 0x0a_0b_0c_0d).expect("frame header");
     let out = h.wire_bytes();
     assert_eq!(out, [1, 2, 3, 1, 0x25, 0x0a, 0x0b, 0x0c, 0x0d]);
     let result = Header::parse(&out);
@@ -79,7 +79,7 @@ fn header_bad_type() {
 
 #[test]
 fn data_zero_stream() {
-    let h = header(1, Type::Data, 0, 0);
+    let h = Frame::try_header(1, Type::Data, 0, 0).expect("frame header");
     assert!(
         Data::parse(h, b"x")
             == Err(ParseError::Stream {
@@ -96,7 +96,9 @@ fn data_padding() {
     let inner: &[u8] = b"abc";
     let len = 1 + inner.len() + pad_len as usize;
     bytes.extend_from_slice(
-        &header(len as u32, Type::Data, Flags::PADDED | Flags::END_STREAM, 5).wire_bytes(),
+        &Frame::try_header(len, Type::Data, Flags::PADDED | Flags::END_STREAM, 5)
+            .expect("frame header")
+            .wire_bytes(),
     );
     bytes.push(pad_len);
     bytes.extend_from_slice(inner);
@@ -117,7 +119,7 @@ fn data_padding() {
 #[test]
 fn padding_overflow() {
     let payload = [10u8, 1, 2];
-    let h = header(3, Type::Data, Flags::PADDED, 1);
+    let h = Frame::try_header(3, Type::Data, Flags::PADDED, 1).expect("frame header");
     assert!(
         Data::parse(h, &payload)
             == Err(ParseError::Padding {
@@ -146,12 +148,13 @@ fn headers_priority_padded() {
     let overhead = 5;
     let len = 1 + overhead + f.block().len() + pad_len as usize;
     bytes.extend_from_slice(
-        &header(
-            len as u32,
+        &Frame::try_header(
+            len,
             Type::Headers,
             Flags::END_STREAM | Flags::END_HEADERS | Flags::PRIORITY | Flags::PADDED,
             11,
         )
+        .expect("frame header")
         .wire_bytes(),
     );
     bytes.push(pad_len);
@@ -166,7 +169,7 @@ fn headers_priority_padded() {
 
 #[test]
 fn priority_zero_stream() {
-    let h = header(5, Type::Priority, 0, 0);
+    let h = Frame::try_header(5, Type::Priority, 0, 0).expect("frame header");
     assert!(
         Priority::parse(h, &[0, 0, 0, 0, 0])
             == Err(ParseError::Stream {
@@ -178,7 +181,7 @@ fn priority_zero_stream() {
 
 #[test]
 fn priority_self_dependency() {
-    let h = header(5, Type::Priority, 0, 1);
+    let h = Frame::try_header(5, Type::Priority, 0, 1).expect("frame header");
     assert!(
         Priority::parse(h, &[0, 0, 0, 1, 0])
             == Err(ParseError::Dependency {
@@ -190,7 +193,7 @@ fn priority_self_dependency() {
 
 #[test]
 fn rst_zero_stream() {
-    let h = header(4, Type::RstStream, 0, 0);
+    let h = Frame::try_header(4, Type::RstStream, 0, 0).expect("frame header");
     assert!(
         RstStream::parse(h, &[0, 0, 0, 0])
             == Err(ParseError::Stream {

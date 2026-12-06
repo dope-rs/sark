@@ -18,12 +18,34 @@ pub(super) struct JsonField {
     pub(super) mode: field::FieldMode,
 }
 
-pub(super) struct Emission {
-    pub(super) lengths: Vec<proc_macro2::TokenStream>,
-    pub(super) writes: Vec<proc_macro2::TokenStream>,
+struct Emission {
+    lengths: Vec<TokenStream>,
+    writes: Vec<TokenStream>,
 }
 
-impl<'a> Plan<'a> {
+impl Emission {
+    fn size(&self, paths: &Paths, size: &syn::Ident, base: TokenStream) -> TokenStream {
+        let ns_http = &paths.http;
+        let lengths = &self.lengths;
+        quote! {
+            let mut #size = #base;
+            #( #size = #ns_http::payload::response::exact::Overflow::try_add(#size, #lengths)?; )*
+            ::core::result::Result::Ok(#size)
+        }
+    }
+
+    fn write(&self, paths: &Paths) -> TokenStream {
+        let ns_json = &paths.json;
+        let writes = &self.writes;
+        quote! {
+            use #ns_json::writing::Write as _;
+            #( #writes )*
+            ::core::result::Result::Ok(())
+        }
+    }
+}
+
+impl Plan<'_> {
     pub(super) fn locals(&self, paths: &Paths) -> syn::Result<Vec<proc_macro2::TokenStream>> {
         if matches!(self.mode.kind, mode::JsonKind::Ordered) {
             return Ok(Vec::new());
@@ -196,67 +218,118 @@ use crate::{
 pub(super) mod encoding;
 
 #[derive(Clone, Copy)]
-pub(in crate::json) enum Scope<'a> {
+enum Scope<'a> {
     Object,
-    Members(&'a syn::Ident),
+    Framed {
+        object: &'a syn::Ident,
+        first: &'a syn::Ident,
+    },
 }
 
 impl Plan<'_> {
+    pub(in crate::json) fn object(
+        &self,
+        paths: &Paths,
+        generics: &syn::Generics,
+        target: TokenStream,
+        names: &encoding::Names,
+    ) -> syn::Result<TokenStream> {
+        let fields = self.encoding(paths, Scope::Object, names)?;
+        let base = if fields.lengths.is_empty() {
+            2usize
+        } else {
+            1usize
+        };
+        Ok(encoding::object(
+            paths,
+            generics,
+            target,
+            names,
+            fields.size(paths, &names.size, quote!(#base)),
+            fields.write(paths),
+        ))
+    }
+
     pub(in crate::json) fn members(
         &self,
         paths: &Paths,
         st: &syn::ItemStruct,
+        names: &encoding::Names,
+        [object, first]: [&syn::Ident; 2],
     ) -> syn::Result<TokenStream> {
         let ns_json = &paths.json;
         let ns_http = &paths.http;
-        if self.fields.is_empty() {
-            return Ok(TokenStream::new());
-        }
-        let names = types::Generics::new(st.generics.clone());
-        let first = names.ident("__FIRST");
-        let names = encoding::Names::new(&st.generics);
         let sink = &names.sink;
         let writer = &names.writer;
-        let size = &names.size;
-        let Emission { lengths, writes } = self.encoding(paths, Scope::Members(&first), &names)?;
+        let fields = self.encoding(paths, Scope::Framed { object, first }, names)?;
         let name = &st.ident;
         let (imp, ty, bounds) = st.generics.split_for_impl();
+        let size = fields.size(
+            paths,
+            &names.size,
+            quote!(::core::primitive::usize::from(#object)),
+        );
+        let write = fields.write(paths);
+        let full = encoding::object(
+            paths,
+            &st.generics,
+            quote!(#name #ty),
+            names,
+            quote!(#ns_json::writing::Members::fields_size::<true>(self)),
+            quote!(#ns_json::writing::Members::write_fields::<_, true, true>(self, #writer)),
+        );
         Ok(quote! {
             impl #imp #ns_json::writing::Members for #name #ty #bounds {
-                fn try_fields(&self) -> ::core::result::Result<::core::primitive::usize, #ns_http::payload::response::exact::Overflow> {
-                    let mut #size = 0usize;
-                    #( #size = #ns_http::payload::response::exact::Overflow::try_add(#size, #lengths)?; )*
-                    ::core::result::Result::Ok(#size)
+                fn fields_size<const #object: ::core::primitive::bool>(&self) -> ::core::result::Result<::core::primitive::usize, #ns_http::payload::response::exact::Overflow> {
+                    #size
                 }
 
-                fn try_members<#sink: #ns_json::o3::buffer::write::Sink, const #first: ::core::primitive::bool>(
+                fn write_fields<#sink: #ns_json::o3::buffer::write::Sink, const #object: ::core::primitive::bool, const #first: ::core::primitive::bool>(
                     &self,
                     #writer: &mut #sink,
                 ) -> ::core::result::Result<(), <#sink as #ns_json::o3::buffer::write::Sink>::Error> {
-                    use #ns_json::writing::Write as _;
-                    #( #writes )*
-                    ::core::result::Result::Ok(())
+                    #write
                 }
             }
+
+            #full
         })
     }
 
-    pub(in crate::json) fn encoding(
+    fn encoding(
         &self,
         paths: &Paths,
         scope: Scope<'_>,
         names: &encoding::Names,
     ) -> syn::Result<Emission> {
         let mut lengths = Vec::with_capacity(self.fields.len());
-        let mut writes = Vec::with_capacity(self.fields.len());
+        let mut writes = Vec::with_capacity(self.fields.len() + 1);
+        let mut previous: Option<encoding::Encoding> = None;
         for (index, field) in self.fields.iter().enumerate() {
-            let emission = if field.mode.flatten {
+            let (head, emission) = if field.mode.flatten {
                 field.members(paths, index, scope, names)
             } else {
                 field.encoding(paths, index, scope, names)?
             };
+            if let Some(emission) = previous.replace(emission) {
+                writes.push(emission.finish(names, head.as_ref()));
+                lengths.push(emission.len);
+            } else if let Some(head) = head {
+                writes.push(encoding::call(names, quote!(write_slice), head));
+            }
+        }
+        if let Some(emission) = previous {
+            writes.push(match scope {
+                Scope::Object => emission.finish(names, Some(&quote!(b"}"))),
+                Scope::Framed { object, .. } => emission.close(names, object),
+            });
             lengths.push(emission.len);
-            writes.push(emission.write);
+        } else {
+            writes.push(encoding::call(
+                names,
+                quote!(write_pair),
+                quote!(b"{", b"}"),
+            ));
         }
         Ok(Emission { lengths, writes })
     }
@@ -289,32 +362,25 @@ impl JsonField {
         index: usize,
         scope: Scope<'_>,
         names: &encoding::Names,
-    ) -> syn::Result<encoding::Emission> {
+    ) -> syn::Result<(Option<TokenStream>, encoding::Encoding)> {
         let ns_http = &paths.http;
-        let prefix = match (index, scope) {
-            (0, Scope::Object) => b"{".as_slice(),
-            (0, Scope::Members(_)) => b"".as_slice(),
-            (_, Scope::Object | Scope::Members(_)) => b",".as_slice(),
-        };
-        let head = self.head(prefix);
-        let head_len = head.value().len();
-        let put = encoding::call(names, quote!(write_slice), quote!(#head));
-        let put = if let (0, Scope::Members(first)) = (index, scope) {
+        let head = self.head(if index == 0 { b"{" } else { b"," });
+        let len = head.value().len();
+        let (head, head_len) = if let (0, Scope::Framed { object, first }) = (index, scope) {
             let comma = self.head(b",");
-            let comma = encoding::call(names, quote!(write_slice), quote!(#comma));
-            quote! { if #first { #put } else { #comma } }
+            (
+                quote!(if #object { #head.as_slice() } else if #first { &#comma[1..] } else { #comma.as_slice() }),
+                quote!(#len - ::core::primitive::usize::from(!#object)),
+            )
         } else {
-            put
+            (quote!(#head), quote!(#len))
         };
         let ident = &self.ident;
-        let value =
-            encoding::Emission::try_value(paths, &self.ty, self.mode, quote!(self.#ident), names)?;
+        let mut value =
+            encoding::Encoding::try_value(paths, &self.ty, self.mode, quote!(self.#ident), names)?;
         let len = value.len;
-        let write = value.write;
-        Ok(encoding::Emission {
-            len: quote!(#ns_http::payload::response::exact::Overflow::try_add(#head_len, #len)?),
-            write: quote! { #put #write },
-        })
+        value.len = quote!(#ns_http::payload::response::exact::Overflow::try_add(#head_len, #len)?);
+        Ok((Some(head), value))
     }
 
     fn members(
@@ -323,29 +389,35 @@ impl JsonField {
         index: usize,
         scope: Scope<'_>,
         names: &encoding::Names,
-    ) -> encoding::Emission {
+    ) -> (Option<TokenStream>, encoding::Encoding) {
         let ns_json = &paths.json;
         let ns_http = &paths.http;
         let ident = &self.ident;
         let writer = &names.writer;
-        let (prefix, first, extra) = match (index, scope) {
-            (0, Scope::Object) => (
-                encoding::call(names, quote!(write_slice), quote!(b"{")),
-                quote!(true),
-                1usize,
-            ),
-            (0, Scope::Members(first)) => (TokenStream::new(), quote!(#first), 0),
-            (_, Scope::Object | Scope::Members(_)) => (TokenStream::new(), quote!(false), 1),
+        let members = |first: TokenStream| quote!(#ns_json::writing::Members::write_fields::<_, false, #first>(&self.#ident, #writer)?;);
+        let (head, write, extra) = match (index, scope) {
+            (0, Scope::Object) => (Some(quote!(b"{")), members(quote!(true)), quote!(1usize)),
+            (0, Scope::Framed { object, first }) => {
+                let only = members(quote!(true));
+                let more = members(quote!(false));
+                (
+                    None,
+                    quote! {
+                        if #object { #writer.write_slice(b"{")?; }
+                        if #object || #first { #only } else { #more }
+                    },
+                    quote!(::core::primitive::usize::from(#object)),
+                )
+            }
+            _ => (None, members(quote!(false)), quote!(1usize)),
         };
-        encoding::Emission {
-            len: quote!(#ns_http::payload::response::exact::Overflow::try_add(
+        let value = encoding::Encoding::new(
+            quote!(#ns_http::payload::response::exact::Overflow::try_add(
                 #extra,
-                #ns_json::writing::Members::try_fields(&self.#ident)?,
+                #ns_json::writing::Members::fields_size::<false>(&self.#ident)?,
             )?),
-            write: quote! {
-                #prefix
-                #ns_json::writing::Members::try_members::<_, #first>(&self.#ident, #writer)?;
-            },
-        }
+            write,
+        );
+        (head, value)
     }
 }
