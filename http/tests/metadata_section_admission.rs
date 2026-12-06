@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::{
-    field::sections::LENGTH_INVALID,
+    field::sections::{H2_REQUEST, H2_RESPONSE, LENGTH_INVALID},
     response::{
         headers::{self, Admit as _},
         phase::{INVALID, VALID},
@@ -10,7 +10,7 @@ use common::{
 use sark_http::field::{
     head,
     metadata::{
-        block::{self, Initial as _, Validation},
+        block::{self, Initial as _, Validation, Version},
         map::record::Span,
         section::storage::{self, Tag},
     },
@@ -21,18 +21,13 @@ fn user_slot_bounds() {
     for slot in [storage::Slot::exact::<0>(), storage::Slot::exact::<65529>()] {
         assert_eq!(Tag::user(slot).user_slot(), Some(slot));
     }
-    assert_eq!(
-        storage::Slot::try_usize(65530)
-            .expect_err("reserved tags reduce the slot domain")
-            .actual(),
-        65530,
-    );
+    assert!(matches!(storage::Slot::try_usize(65530), Err(error) if error.actual() == 65530));
     assert_eq!(Tag::PROTOCOL.user_slot(), None);
 }
 
 #[test]
 fn asterisk_needs_options() {
-    for version in [block::Version::Two, block::Version::Three] {
+    for version in [Version::Two, Version::Three] {
         for (kind, method, expected) in headers::ASTERISK_METHODS {
             let mut fields = headers::ASTERISK.to_vec();
             if method == b"CONNECT" {
@@ -55,16 +50,12 @@ fn asterisk_needs_options() {
 
 #[test]
 fn retains_response_method() {
-    for version in [block::Version::Two, block::Version::Three] {
+    for version in [Version::Two, Version::Three] {
         for (method, expected) in headers::METHODS {
             let mut fields = headers::TARGET.to_vec();
             fields.push((head::Name::Method, method));
-            let (plan, verdict) = block::Gate::<block::Plan>::new(
-                block::Kind::Initial,
-                block::Connect::Disabled,
-                version,
-            )
-            .fields(&fields);
+            let gate = block::Gate::new(block::Kind::Initial, block::Connect::Disabled, version);
+            let (plan, verdict) = gate.fields(&fields);
             assert_eq!(verdict, Validation::Valid);
             assert_eq!(plan.map(block::Plan::method), Some(expected));
         }
@@ -86,18 +77,13 @@ fn rejects_invalid_names() {
         b"transfer-encoding",
     ] {
         let proof = block::Name::classify(name);
-        let verdict = block::Gate::<block::Plan>::new(
-            block::Kind::Initial,
-            block::Connect::Disabled,
-            block::Version::Two,
-        )
-        .accept_name(proof.head());
-        assert_eq!(verdict, block::Validation::Malformed);
+        let mut gate = H2_REQUEST;
+        assert_eq!(gate.accept_name(proof.head()), Validation::Malformed);
     }
 }
 
 #[test]
-fn rejects_request_pseudo_fields() {
+fn rejects_request_pseudos() {
     for fields in [
         [
             (head::Name::Method, b"GET".as_slice()),
@@ -112,23 +98,14 @@ fn rejects_request_pseudo_fields() {
             (head::Name::Path, b"/asset"),
         ],
     ] {
-        let (_, verdict) = block::Gate::<block::Plan>::new(
-            block::Kind::Initial,
-            block::Connect::Disabled,
-            block::Version::Two,
-        )
-        .fields(&fields);
+        let (_, verdict) = H2_REQUEST.fields(&fields);
         assert_eq!(verdict, Validation::Malformed);
     }
 }
 
 #[test]
-fn rejects_response_pseudo_fields() {
-    let mut gate = block::Gate::<block::Response>::new(
-        block::Kind::Initial,
-        block::Connect::Disabled,
-        block::Version::Two,
-    );
+fn rejects_response_pseudos() {
+    let mut gate = H2_RESPONSE;
     let name = block::Name::classify(b"content-type").head();
     gate.accept_name(name);
     gate.accept_value(name, Span::from_slice(b"text/plain"));
@@ -142,11 +119,7 @@ fn rejects_response_pseudo_fields() {
         Validation::Malformed
     );
 
-    let mut gate = block::Gate::<block::Response>::new(
-        block::Kind::Initial,
-        block::Connect::Disabled,
-        block::Version::Two,
-    );
+    let mut gate = H2_RESPONSE;
     gate.accept_name(head::Name::Status);
     assert_eq!(
         block::Response::finish(&gate).validation(),
@@ -172,7 +145,7 @@ fn validates_discarded() {
 
 #[test]
 fn validates_response_phase() {
-    for version in [block::Version::Two, block::Version::Three] {
+    for version in [Version::Two, Version::Three] {
         for &(first, second, phase) in VALID {
             let response = block::Gate::response(version, Span::new(first, second));
             assert_eq!(response.validation(), block::Validation::Valid);
@@ -195,31 +168,21 @@ fn required_request_fields() {
         (head::Name::Authority, b"example.test"),
     ];
     for index in 0..3 {
-        for duplicate in [false, true] {
+        for repeat in [false, true] {
             let mut fields = request.to_vec();
-            if duplicate {
+            if repeat {
                 fields.insert(index, request[index]);
             } else {
                 fields.remove(index);
             }
-            let (_, verdict) = block::Gate::<block::Plan>::new(
-                block::Kind::Initial,
-                block::Connect::Disabled,
-                block::Version::Two,
-            )
-            .fields(&fields);
+            let (_, verdict) = H2_REQUEST.fields(&fields);
             assert_eq!(verdict, Validation::Malformed);
         }
     }
     for (index, value) in [(0, b"bad method".as_slice()), (2, b""), (2, b"asset")] {
         let mut fields = request;
         fields[index].1 = value;
-        let (_, verdict) = block::Gate::<block::Plan>::new(
-            block::Kind::Initial,
-            block::Connect::Disabled,
-            block::Version::Two,
-        )
-        .fields(&fields);
+        let (_, verdict) = H2_REQUEST.fields(&fields);
         assert_eq!(verdict, Validation::Malformed);
     }
 }
@@ -234,12 +197,7 @@ fn content_length_invalid() {
                 .iter()
                 .map(|value| (head::Name::ContentLength, *value)),
         );
-        let (_, verdict) = block::Gate::<block::Plan>::new(
-            block::Kind::Initial,
-            block::Connect::Disabled,
-            block::Version::Two,
-        )
-        .fields(&fields);
+        let (_, verdict) = H2_REQUEST.fields(&fields);
         assert_eq!(verdict, Validation::Malformed, "{values:?}");
     }
 }

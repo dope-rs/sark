@@ -4,7 +4,7 @@ use o3::buffer::pool;
 use sark_http::field::metadata::{
     self, block,
     map::record,
-    packed::{self, prefix::Prefix},
+    packed::prefix::Prefix,
     section::{
         rules,
         state::{complete, decode, fixed},
@@ -12,7 +12,7 @@ use sark_http::field::metadata::{
     },
 };
 
-use crate::Reason;
+use crate::{FieldPlan, Reason, Retained};
 
 use seal::Seal;
 
@@ -23,8 +23,7 @@ mod part;
 pub(crate) mod seal;
 mod sealed;
 
-pub type Owner = packed::Decoded<pool::Span, { seal::LEN }>;
-pub type Plan<S = ()> = rules::RetainRaw<{ seal::LEN }, S>;
+pub const PREFIX: usize = size_of::<seal::Header>();
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Destination {
@@ -41,25 +40,29 @@ pub(crate) use sealed::{Failure, Terminal, Trailers, Valid};
 pub(crate) fn build<C: block::Initial, S: metadata::Metadata + ?Sized>(
     fields: &S,
     kind: block::Kind,
-) -> Result<Owner, crate::Status> {
+) -> Result<Retained, crate::Status> {
     let fields = fields.fields();
-    let capacity = fields.clone().try_fold(seal::LEN, |capacity, field| {
+    let capacity = fields.clone().try_fold(PREFIX, |capacity, field| {
         add_capacity(capacity, field.name, field.value.len())
     })?;
     let lease = pool::Span::try_new(capacity)?;
-    let mut writer = storage::Writer::<Owner>::try_new(lease)?;
-    let mut section = fixed::Raw::<C>::h2(kind, block::Connect::Disabled);
+    let mut writer = storage::Writer::<Retained>::try_new(lease)?;
+    let mut section = <fixed::Raw<C> as complete::Sink<FieldPlan, C>>::new(
+        kind,
+        block::Connect::Disabled,
+        block::Version::Two,
+    );
     let mut scratch = storage::Scratch::default();
     for field in fields {
         let name = record::Span::from_slice(field.name);
-        let value = block::Valued::from_span(record::Span::from_slice(field.value));
+        let value = block::Valued::from(record::Span::from_slice(field.value));
         rules::Validate::value(&mut section, value.validation());
-        let next = <fixed::Raw<C> as complete::Sink<Plan, C>>::select(
+        let next = <fixed::Raw<C> as complete::Sink<FieldPlan, C>>::select(
             &mut section,
-            block::Named::from_span(name),
+            block::Named::from(name),
         );
         if let decode::Indexed::Buffered(rule) = next {
-            <fixed::Raw<C> as complete::Sink<Plan, C>>::push::<rules::RejectPush>(
+            <fixed::Raw<C> as complete::Sink<FieldPlan, C>>::push::<rules::RejectPush>(
                 &mut section,
                 &mut writer,
                 &mut scratch,
@@ -70,7 +73,7 @@ pub(crate) fn build<C: block::Initial, S: metadata::Metadata + ?Sized>(
             )?;
         }
     }
-    match <fixed::Raw<C> as complete::Sink<Plan, C>>::finish(section, writer, &mut scratch) {
+    match <fixed::Raw<C> as complete::Sink<FieldPlan, C>>::finish(section, writer, &mut scratch) {
         Ok(decode::Final::Initial(head, _)) => Ok(head.into_parts().0),
         Ok(decode::Final::Other(head, _)) => Ok(head.into_parts().0),
         Ok(decode::Final::Rejected(_)) => Err(crate::Status::new(

@@ -34,12 +34,12 @@ fn peer_critical_stop() {
         config.streams.capacity = 1;
         let mut conn = Connection::<_, _, H>::with_config(config).expect("connection");
         Receive::new(&mut conn)
-            .borrowed(Id::ZERO, &[], Boundary::More)
+            .append(Id::ZERO, &[], Boundary::More)
             .expect("only ordinary slot occupied");
         for (offset, kind) in [(0, 0), (4, 2), (8, 3)] {
             let id = Id::new(first + offset).expect("peer stream");
             Receive::new(&mut conn)
-                .borrowed(id, &[kind], Boundary::More)
+                .append(id, &[kind], Boundary::More)
                 .expect("critical stream type");
             for reset in [false, true] {
                 let receive = Receive::new(&mut conn);
@@ -67,10 +67,10 @@ fn critical_headroom() {
         let mut conn =
             Connection::<_, _, block::Response>::with_config(config).expect("connection");
         Receive::new(&mut conn)
-            .borrowed(Id::ZERO, &[], Boundary::More)
+            .append(Id::ZERO, &[], Boundary::More)
             .expect("only ordinary slot occupied");
         assert_eq!(
-            Receive::new(&mut conn).borrowed(
+            Receive::new(&mut conn).append(
                 Id::new(3).expect("peer stream"),
                 &[kind],
                 Boundary::More,
@@ -90,7 +90,7 @@ fn token_rollback() {
     config.streams.capacity = 1;
     let mut conn = Connection::<_, _, block::Plan>::with_config(config).expect("connection");
     Receive::new(&mut conn)
-        .borrowed(Id::ZERO, &[], Boundary::More)
+        .append(Id::ZERO, &[], Boundary::More)
         .expect("receive stream");
     Send::new(&mut conn)
         .data(Id::ZERO, b"queued", Boundary::More)
@@ -111,7 +111,7 @@ fn token_rollback() {
     assert_eq!(conn.wire_len(), queued);
     assert!(matches!(conn.events().poll_token(), Ok(Step::Idle)));
     assert_eq!(
-        Receive::new(&mut conn).borrowed(Id::new(4).expect("next stream"), &[], Boundary::More),
+        Receive::new(&mut conn).append(Id::new(4).expect("next stream"), &[], Boundary::More),
         Err(Error::StreamCapacity {
             stream_id: 4,
             active: 1,

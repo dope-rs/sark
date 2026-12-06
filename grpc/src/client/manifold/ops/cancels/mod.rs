@@ -61,7 +61,7 @@ pub(in crate::client::manifold) struct Queue<'d, ID: Identity> {
     offset: usize,
     claims: usize,
     ends: ends::Cell<Option<NonNull<Entry<'d, ID>>>>,
-    ready: Cell<Option<ready::Target<'d>>>,
+    pub(in crate::client::manifold) ready: Cell<Option<ready::Target<'d>>>,
 }
 
 impl<'d, ID: Identity> Queue<'d, ID> {
@@ -93,7 +93,7 @@ struct Entry<'d, ID: Identity> {
     next: Cell<Option<NonNull<Self>>>,
 }
 
-impl<'d, ID: Identity> Entry<'d, ID> {
+impl<ID: Identity> Entry<'_, ID> {
     fn new() -> Self {
         Self {
             owner: Cell::new(MaybeUninit::uninit()),

@@ -1,5 +1,3 @@
-use common::client::Shutdown;
-use sark_fiber::server::Serve as _;
 use std::convert::Infallible;
 pub mod common;
 
@@ -18,13 +16,13 @@ fn pipeline_keeps_bytes() {
     pair.run(
         |context, listener| {
 let failures = &Default::default();
-    let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-    let _done = EchoDispatch::serve(
-        plan.with_bound(listener), context, retained::State(failures),
-        sark_fiber::Config::new(MAX_CONNECTIONS), &mut reports,
-        crate::common::expect,
-    );
-    Shutdown.try_observe(reports).expect("native reclamation");
+    Plan::try_serve::<EchoDispatch, _>(
+        plan.with_bound(listener),
+        context,
+        retained::State(failures),
+        sark_fiber::Config::new(MAX_CONNECTIONS),
+    )
+    .expect("server claims and reclamation");
     let failures = failures.take();
     assert!(failures.is_empty(), "retention: {failures:?}");
     Ok::<(), Infallible>(())
@@ -66,16 +64,13 @@ fn retains_request_parts() {
         pair.run(
             |context, listener| {
                 let failures = &Default::default();
-                let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-                let _done = retained::EchoDispatch::serve(
+                Plan::try_serve::<retained::EchoDispatch, _>(
                     plan.with_bound(listener),
                     context,
                     retained::State(failures),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
-                    &mut reports,
-                    crate::common::expect,
-                );
-                Shutdown.try_observe(reports).expect("native reclamation");
+                )
+                .expect("server claims and reclamation");
                 let failures = failures.take();
                 assert!(failures.is_empty(), "retention: {failures:?}");
                 Ok::<(), Infallible>(())
@@ -126,16 +121,13 @@ fn body_transfer() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = retained::EchoDispatch::serve(
+            Plan::try_serve::<retained::EchoDispatch, _>(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
-            Shutdown.try_observe(reports).expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -163,13 +155,13 @@ fn listener_admission() {
     pair.run(
         |context, listener| {
 let failures = &Default::default();
-    let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-    let _done = retained::EchoDispatch::serve(
-        plan.with_bound(listener), context, retained::State(failures),
-        sark_fiber::Config::new(TASKS), &mut reports,
-        crate::common::expect,
-    );
-    Shutdown.try_observe(reports).expect("native reclamation");
+    Plan::try_serve::<retained::EchoDispatch, _>(
+        plan.with_bound(listener),
+        context,
+        retained::State(failures),
+        sark_fiber::Config::new(TASKS),
+    )
+    .expect("server claims and reclamation");
     let failures = failures.take();
     assert!(failures.is_empty(), "retention: {failures:?}");
     Ok::<(), Infallible>(())
@@ -203,16 +195,13 @@ fn json_transfer() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = retained::EchoDispatch::serve(
+            Plan::try_serve::<retained::EchoDispatch, _>(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
-            Shutdown.try_observe(reports).expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())

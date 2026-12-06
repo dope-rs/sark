@@ -28,14 +28,14 @@ use o3::{
         resident,
         storage::{self, alloc},
     },
-    mem::credit,
+    mem::{Rejected, credit},
 };
 use sark_http::payload;
 use sark_http::{
     field::{self, Value, head::Qualities, text::Ascii},
+    literal,
     payload::response::{
         dispatch::{Emit, Polled, Transaction},
-        headers::Entry,
         status::Code,
     },
 };
@@ -99,20 +99,19 @@ enum Coding {
 }
 
 impl Coding {
-    fn suffix<'a>(self) -> Result<Option<Component<'a>>, path::Error> {
-        let suffix = match self {
-            Self::Identity => return Ok(None),
-            Self::Gzip => const { Component::parse_bytes(b".gz") },
-            Self::Br => const { Component::parse_bytes(b".br") },
-        };
-        suffix.map(Some)
+    fn suffix<'a>(self) -> Option<Component<'a>> {
+        match self {
+            Self::Identity => None,
+            Self::Gzip => Some(literal!(Component::parse_bytes(b".gz"))),
+            Self::Br => Some(literal!(Component::parse_bytes(b".br"))),
+        }
     }
 
     fn encoding<'a>(self) -> Option<Value<&'a [u8]>> {
         match self {
             Self::Identity => None,
-            Self::Gzip => Some(field::literal!(Value::try_bytes(b"gzip"))),
-            Self::Br => Some(field::literal!(Value::try_bytes(b"br"))),
+            Self::Gzip => Some(literal!(Value::try_bytes(b"gzip"))),
+            Self::Br => Some(literal!(Value::try_bytes(b"br"))),
         }
     }
 }
@@ -162,7 +161,7 @@ impl<'p, 'd, const PRECOMPRESSED: bool> Mount<'p, 'd, PRECOMPRESSED> {
         &self,
         request: Request<'d>,
     ) -> impl Fiber<'d, Output = Response<'p, 'd>> {
-        dope_fiber::fiber! { 'd => async move {
+        crate::fiber! { 'd => async move {
             match self.try_serve::<HEAD>(request).await {
                 Ok(response) => response,
                 Err(error) => error.response(),
@@ -174,39 +173,43 @@ impl<'p, 'd, const PRECOMPRESSED: bool> Mount<'p, 'd, PRECOMPRESSED> {
         &self,
         request: Request<'d>,
     ) -> impl Fiber<'d, Output = Result<Response<'p, 'd>, Error>> {
-        dope_fiber::fiber! { 'd => async move {
-            let name = decode(request.file.as_ref())?;
-            let path = Relative::parse(&name).map_err(Error::Path)?;
-            let mime = content_type(&name);
-            let qualities = request.encoding.unwrap_or_default();
-            if PRECOMPRESSED {
-                let mut choices = [
-                    (qualities.br(), Coding::Br),
-                    (qualities.gzip(), Coding::Gzip),
-                    (qualities.identity(), Coding::Identity),
-                ];
-                choices.sort_unstable_by(|left, right| right.cmp(left));
-                for (quality, coding) in choices {
-                    if quality == 0 {
-                        break;
-                    }
-                    let suffix = coding.suffix().map_err(Error::Path)?;
-                    let opening = match self.open_at::<HEAD>(path, suffix) {
-                        Err(Error::Confine(RelativeOpenError::Length { .. })) if suffix.is_some() => continue,
-                        result => result?,
+        crate::fiber! { 'd => async move {
+            let (file, mime, coding) = {
+                let Request { file, encoding, .. } = request;
+                let name = decode(file.as_ref())?;
+                let path = Relative::parse(&name).map_err(Error::Path)?;
+                let qualities = encoding.unwrap_or_default();
+                let identity = (qualities.identity(), Coding::Identity);
+                let mut choices = if PRECOMPRESSED {
+                    [
+                        identity,
+                        (qualities.gzip(), Coding::Gzip),
+                        (qualities.br(), Coding::Br),
+                    ].into()
+                } else {
+                    o3::depot::array::copy::Vec::from_one(identity)
+                };
+                if PRECOMPRESSED {
+                    choices.sort_unstable();
+                }
+                loop {
+                    let Some((1.., coding)) = choices.pop() else {
+                        return Err(Error::NotAcceptable);
                     };
-                    match opening.await {
-                        Err(Error::Open(read::Error::System(Errno::NOT_FOUND))) if suffix.is_some() => continue,
-                        result => return Ok(Response { status: Code::OK, body: result?, mime, coding }),
+                    let suffix = coding.suffix();
+                    let open = match self.opening(path, suffix) {
+                        Err(Error::Confine(RelativeOpenError::Length { .. })) if suffix.is_some() => continue,
+                        request => request?,
+                    };
+                    match open.await? {
+                        Err(read::Error::System(Errno::NOT_FOUND)) if suffix.is_some() => continue,
+                        result => break (result.map_err(Error::Open)?, content_type(&name), coding),
                     }
                 }
-                Err(Error::NotAcceptable)
-            } else if qualities.identity() == 0 {
-                Err(Error::NotAcceptable)
-            } else {
-                let body = self.open_at::<HEAD>(path, None)?.await?;
-                Ok(Response { status: Code::OK, body, mime, coding: Coding::Identity })
-            }
+            };
+            let metadata = Operation::new(self.port, read::Metadata::new(file)).await;
+            let body = Body::new::<HEAD>(metadata, self.port, self.budget)?;
+            Ok(Response { status: Code::OK, body, mime, coding })
         } }
     }
 
@@ -217,17 +220,21 @@ impl<'p, 'd, const PRECOMPRESSED: bool> Mount<'p, 'd, PRECOMPRESSED> {
         impl Fiber<'d, Output = Result<Option<Body<'p, 'd>>, Error>> + use<'p, 'd, PRECOMPRESSED>,
         Error,
     > {
-        self.open_at::<false>(Relative::parse(name).map_err(Error::Path)?, None)
+        let open = self.opening(Relative::parse(name).map_err(Error::Path)?, None)?;
+        let port = self.port;
+        let budget = self.budget;
+        Ok(crate::fiber! { 'd => async move {
+            let file = open.await?.map_err(Error::Open)?;
+            let metadata = Operation::new(port, read::Metadata::new(file)).await;
+            Body::new::<false>(metadata, port, budget)
+        } })
     }
 
-    fn open_at<const HEAD: bool>(
+    fn opening(
         &self,
         path: Relative<'_>,
         suffix: Option<Component<'_>>,
-    ) -> Result<
-        impl Fiber<'d, Output = Result<Option<Body<'p, 'd>>, Error>> + use<'p, 'd, PRECOMPRESSED, HEAD>,
-        Error,
-    > {
+    ) -> Result<Operation<'p, 'd, fs::raw::OpenRequest<()>>, Error> {
         let request = path
             .open(
                 &self.directory,
@@ -235,20 +242,7 @@ impl<'p, 'd, const PRECOMPRESSED: bool> Mount<'p, 'd, PRECOMPRESSED> {
                 open::Options::new(open::Access::Read).nonblock(),
             )
             .map_err(Error::Confine)?;
-        let port = self.port;
-        let budget = self.budget;
-        Ok(dope_fiber::fiber! { 'd => async move {
-            let result = Operation::new(port, request).await
-                .map_err(|error| Error::Admission(error.into_parts().1))?;
-            let file = result.map_err(Error::Open)?;
-            let (file, metadata) = Operation::new(port, read::Metadata::new(file)).await
-                .map_err(|error| Error::Admission(error.into_parts().1))?;
-            let (kind, length, _) = metadata.map_err(Error::Metadata)?;
-            if !kind.is_regular() {
-                return Err(Error::Kind(kind));
-            }
-            Body::new::<HEAD>(file, fs::Offset::from(length), port, budget)
-        } })
+        Ok(Operation::new(self.port, request))
     }
 }
 
@@ -316,6 +310,12 @@ pub enum Error {
     Copy(alloc::Error<credit::Error>),
 }
 
+impl<T> From<Rejected<T, read::Admission>> for Error {
+    fn from(rejected: Rejected<T, read::Admission>) -> Self {
+        Self::Admission(rejected.discard())
+    }
+}
+
 impl Error {
     pub fn response<'p, 'd>(self) -> Response<'p, 'd> {
         let status = match self {
@@ -334,7 +334,7 @@ impl Error {
         Response {
             status,
             body: None,
-            mime: field::literal!(Value::try_bytes(b"text/plain")),
+            mime: literal!(Value::try_bytes(b"text/plain")),
             coding: Coding::Identity,
         }
     }
@@ -352,15 +352,15 @@ impl<'p, 'req, 'd, D, R: Copy + 'd> Emit<'req, 'd, D, R> for Response<'p, 'd> {
             self.status,
             (
                 [
-                    Entry::new(crate::header_name!("content-type"), self.mime),
-                    Entry::new(
+                    field::Entry::new(crate::header_name!("content-type"), self.mime),
+                    field::Entry::new(
                         crate::header_name!("vary"),
-                        field::literal!(Value::try_bytes(b"accept-encoding")),
+                        literal!(Value::try_bytes(b"accept-encoding")),
                     ),
                 ],
                 self.coding
                     .encoding()
-                    .map(|value| Entry::new(crate::header_name!("content-encoding"), value)),
+                    .map(|value| field::Entry::new(crate::header_name!("content-encoding"), value)),
             ),
             self.body,
         )
@@ -371,19 +371,19 @@ fn content_type<'d>(name: &[u8]) -> Value<&'d [u8]> {
     let dot = name.iter().rposition(|&byte| byte == b'.');
     let ext = dot.and_then(|i| name.get(i + 1..)).unwrap_or_default();
     match ext {
-        b"html" | b"htm" => field::literal!(Value::try_bytes(b"text/html; charset=utf-8")),
-        b"css" => field::literal!(Value::try_bytes(b"text/css; charset=utf-8")),
+        b"html" | b"htm" => literal!(Value::try_bytes(b"text/html; charset=utf-8")),
+        b"css" => literal!(Value::try_bytes(b"text/css; charset=utf-8")),
         b"js" | b"mjs" => {
-            field::literal!(Value::try_bytes(b"application/javascript; charset=utf-8"))
+            literal!(Value::try_bytes(b"application/javascript; charset=utf-8"))
         }
-        b"json" => field::literal!(Value::try_bytes(b"application/json")),
-        b"svg" => field::literal!(Value::try_bytes(b"image/svg+xml")),
-        b"webp" => field::literal!(Value::try_bytes(b"image/webp")),
-        b"woff2" => field::literal!(Value::try_bytes(b"font/woff2")),
-        b"png" => field::literal!(Value::try_bytes(b"image/png")),
-        b"jpg" | b"jpeg" => field::literal!(Value::try_bytes(b"image/jpeg")),
-        b"ico" => field::literal!(Value::try_bytes(b"image/x-icon")),
-        b"txt" => field::literal!(Value::try_bytes(b"text/plain; charset=utf-8")),
-        _ => field::literal!(Value::try_bytes(b"application/octet-stream")),
+        b"json" => literal!(Value::try_bytes(b"application/json")),
+        b"svg" => literal!(Value::try_bytes(b"image/svg+xml")),
+        b"webp" => literal!(Value::try_bytes(b"image/webp")),
+        b"woff2" => literal!(Value::try_bytes(b"font/woff2")),
+        b"png" => literal!(Value::try_bytes(b"image/png")),
+        b"jpg" | b"jpeg" => literal!(Value::try_bytes(b"image/jpeg")),
+        b"ico" => literal!(Value::try_bytes(b"image/x-icon")),
+        b"txt" => literal!(Value::try_bytes(b"text/plain; charset=utf-8")),
+        _ => literal!(Value::try_bytes(b"application/octet-stream")),
     }
 }

@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::{
-    codec::Bytes,
+    codec::Frames as _,
     grpc::{
         call::egress::reply::Reply,
         session::{StreamReq, SumReply, SumRequest},
@@ -50,17 +50,13 @@ fn cancel_and_reuse() {
             let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
             let pending = peer
                 .client
-                .streams()
-                .headers()
+                .egress()
                 .request_key(
                     Peer::try_headers(b"/benchmark.BenchmarkService/GetSum").expect("headers"),
                     Boundary::More,
                 )
                 .expect("first lane");
-            peer.client
-                .control()
-                .ping(*b"admitted")
-                .expect("admission fence");
+            peer.client.ping(*b"admitted").expect("admission fence");
             peer.try_flush().expect("request headers");
             'admitted: loop {
                 peer.try_read().expect("admission response");
@@ -76,10 +72,12 @@ fn cancel_and_reuse() {
 
             let sum = SumRequest { a: 1, b: 2 }.encode_to_vec();
             let mut partial = Vec::new();
-            Bytes::try_frame(Compression::Plain, &sum, &mut partial).expect("first message");
+            partial
+                .try_frame(Compression::Plain, &sum)
+                .expect("first message");
             partial.extend_from_slice(&[0, 0]);
             assert!(matches!(
-                peer.client.streams().try_send(pending.id(), &partial, Boundary::More)
+                peer.client.egress().try_send(pending.id(), &partial, Boundary::More)
                     .expect("partial buffered request"),
                 ControlFlow::Continue(count) if count == partial.len()
             ));
@@ -95,7 +93,7 @@ fn cancel_and_reuse() {
             assert_eq!(reply.status().expect("status").code(), Code::Ok);
             assert_eq!(reply.messages, [SumReply { result: 3 }.encode_to_vec()]);
             peer.client
-                .streams()
+                .egress()
                 .try_cancel(pending, ErrorCode::Cancel)
                 .expect("cancel buffered and partial input");
 

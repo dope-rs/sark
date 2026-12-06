@@ -16,7 +16,7 @@ pub(in crate::app) fn build(
 ) -> syn::Result<proc_macro2::TokenStream> {
     let f_state = local("state");
     let symbols = &spec.state_generics;
-    let v_state = symbols.local("state");
+    let v_state = symbols.ident("state");
     let l_state = symbols.lifetime("__state");
     use quote::quote;
 

@@ -27,7 +27,7 @@ impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize> Occupied<'a, K, T, 
         }
     }
 
-    pub fn into_inner(self) -> super::Entry<'a, K, T, N> {
+    pub fn into_inner(self) -> entry::raw::Slot<'a, K, T, N, true> {
         self.slot
     }
 

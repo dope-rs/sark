@@ -1,5 +1,6 @@
 use std::{array, marker::PhantomData, ops::ControlFlow};
 
+use dope_quic::wire::varint::{Error, VarInt, Width};
 use sark_http::field::metadata::integer;
 
 /// Cloneable physical traversal behind one logical byte source. Cloning is a
@@ -46,9 +47,39 @@ impl<'a, I: Chunks<'a>> Cursor<'a, I> {
         self.remaining
     }
 
-    pub(crate) fn peek(&mut self) -> Option<u8> {
+    fn front(&mut self) -> &'a [u8] {
         self.fill();
-        self.current.first().copied()
+        &self.current[..self.current.len().min(self.remaining)]
+    }
+
+    pub(crate) fn peek(&mut self) -> Option<u8> {
+        self.front().first().copied()
+    }
+
+    pub(crate) fn varint(&mut self) -> Result<VarInt, Error> {
+        let mut front = self.front();
+        let len = front.len();
+        match VarInt::take(&mut front) {
+            Ok(value) => {
+                self.remaining -= len - front.len();
+                self.current = front;
+                Ok(value)
+            }
+            Err(width) => self.split_varint(width),
+        }
+    }
+
+    fn split_varint(&mut self, width: Width) -> Result<VarInt, Error> {
+        let required = width as usize;
+        let mut actual = self.remaining;
+        if actual >= required {
+            let mut bytes = [0; 8];
+            actual = self.copy_into(&mut bytes[..required]);
+            if actual == required {
+                return Ok(VarInt::decode(&bytes)?.0);
+            }
+        }
+        Err(Error::Underflow { actual, required })
     }
 
     fn advance(&mut self, mut amount: usize) -> usize {
@@ -172,21 +203,16 @@ pub(crate) struct Bounded<'view, 'a: 'view, I: Chunks<'a>> {
     view: PhantomData<&'view [u8]>,
 }
 
-impl<'view, 'a: 'view, I: Chunks<'a>> Iterator for Bounded<'view, 'a, I> {
+impl<'view, 'a, I: Chunks<'a>> Iterator for Bounded<'view, 'a, I> {
     type Item = &'view [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor.remaining == 0 {
+        let chunk = self.cursor.front();
+        if chunk.is_empty() {
             return None;
         }
-        self.cursor.fill();
-        if self.cursor.current.is_empty() {
-            return None;
-        }
-        let len = self.cursor.remaining.min(self.cursor.current.len());
-        let (chunk, tail) = self.cursor.current.split_at(len);
-        self.cursor.current = tail;
-        self.cursor.remaining -= len;
+        self.cursor.current = &[];
+        self.cursor.remaining -= chunk.len();
         Some(chunk)
     }
 }

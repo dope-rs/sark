@@ -18,7 +18,7 @@ use common::{
     client::topology,
     peer::Peer as _,
 };
-use dope::core::{dope_sys::io::reactor::event::Reclaimed, driver::settings};
+use dope::core::driver::settings;
 use dope_test::harness::{
     observe::Trace,
     signals::{Gate, Progress as _},
@@ -53,12 +53,7 @@ fn retains_terminal_cause() -> Result<(), Failure> {
                 Some(client::CloseReason::Decode(client::Fault::Frame(actual)))
                     if *actual == expected
             ));
-            assert!(
-                retired
-                    .0
-                    .iter()
-                    .all(|event| matches!(event, Reclaimed::Shutdown))
-            );
+            retired.assert_stops();
             Ok::<_, Failure>(())
         })
         .expect("peer")?;
@@ -150,12 +145,7 @@ fn outbound_retains_layout() {
             )
             .expect("WebSocket operation");
         assert_eq!(messages.hits(), 0);
-        assert!(
-            retired
-                .0
-                .iter()
-                .all(|event| matches!(event, Reclaimed::Shutdown))
-        );
+        retired.assert_stops();
     })
     .expect("peer");
 }
@@ -271,13 +261,7 @@ fn controls_wait_capacity() {
         })
         .expect("raw WebSocket peer");
     };
-    let retired = retired.0;
-    assert!(
-        retired
-            .iter()
-            .all(|event| matches!(event, Reclaimed::Shutdown)),
-        "unexpected reclaimed WebSocket client completion: {retired:?}"
-    );
+    retired.assert_stops();
 }
 
 #[test]
@@ -335,12 +319,7 @@ fn borrowed_handler_retires() {
             events.values().expect("borrowed observations").as_ref(),
             [Event::Opened, Event::Message, Event::Closed(client::Closed { reason: client::CloseReason::RemoteClose { code: Some(1000), reason }, transmit: None }), Event::Dropped] if reason.is_empty()
         ));
-        let retired = retired.0;
-        assert!(
-            retired
-                .iter()
-                .all(|event| matches!(event, Reclaimed::Shutdown))
-        );
+        retired.assert_stops();
     })
     .expect("borrowed peer");
 }

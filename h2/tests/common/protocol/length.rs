@@ -1,13 +1,10 @@
 use sark_http::field::{self, metadata::map::record::Entry};
+use sark_http::literal;
 
 use crate::common::headers::{GET, entry};
 
-const HEAD: [field::Entry<'static>; 4] = [
-    field::literal!(entry(b":method", b"HEAD")),
-    GET[1],
-    GET[2],
-    GET[3],
-];
+const HEAD: [field::Entry<'static>; 4] =
+    [literal!(entry(b":method", b"HEAD")), GET[1], GET[2], GET[3]];
 
 pub const BODY: &[u8] = b"body";
 
@@ -52,8 +49,8 @@ pub const FORBIDDEN_LENGTHS: [(&[field::Entry<'static>], &[u8], &[u8]); 3] = [
 ];
 
 pub const CONNECT: [field::Entry<'static>; 2] = [
-    field::literal!(entry(b":method", b"CONNECT")),
-    field::literal!(entry(b":authority", b"localhost:443")),
+    literal!(entry(b":method", b"CONNECT")),
+    literal!(entry(b":authority", b"localhost:443")),
 ];
 
 pub const CONNECT_STATUSES: [&[u8]; 3] = [b"200", b"204", b"205"];

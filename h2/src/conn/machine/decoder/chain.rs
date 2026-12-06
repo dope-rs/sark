@@ -9,24 +9,18 @@ use crate::{
     Endpoint, conn,
     conn::{
         event,
-        ingress::{events, headers, input, input::Refill},
+        ingress::{events, header, headers, input, input::Refill},
         machine::ops::state,
         outputs, registry,
         registry::history,
     },
-    frame::{self, layout, numbers},
-    stream,
+    frame::{self, numbers},
 };
 
 use crate::conn::machine::decoder::{
     complete::{self, Outcome},
     fresh,
 };
-
-pub(super) enum Feed<T> {
-    Consumed,
-    Pending(T),
-}
 
 enum Read {
     Refill(usize),
@@ -35,42 +29,6 @@ enum Read {
         total: usize,
         count: headers::Continuation,
     },
-}
-
-pub(super) fn try_feed<'d, R, F, C, A, T: AsRef<[u8]>>(
-    input: &input::FrameInput<'d, C>,
-    headers: &mut headers::Blocks<F, R>,
-    max: numbers::Limit,
-    source: T,
-) -> Result<Feed<T>, conn::Error>
-where
-    R: Initial,
-    F: rules::Policy,
-    C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    A: rules::Push,
-{
-    let bytes = source.as_ref();
-    if headers.pending().is_none() || !input.bytes.is_empty() {
-        return Ok(Feed::Pending(source));
-    }
-    let Some((head, part)) = bytes.split_first_chunk::<{ frame::HEADER_LEN }>() else {
-        return Ok(Feed::Pending(source));
-    };
-    let header = layout::Header::read(head)
-        .map_err(|error| conn::Error::Continuation(conn::Continuation::Type(error.actual)))?;
-    let total = input::frame_len(header.kind as u8, header.length, max)?;
-    if total != bytes.len() {
-        return Ok(Feed::Pending(source));
-    }
-    let head = headers.try_head_mut()?;
-    let chain = continuation_frame(header, head.stream_id)?;
-    if matches!(chain, frame::Block::End) {
-        return Ok(Feed::Pending(source));
-    }
-    let count = head.continuations.next()?;
-    head.continuations = count;
-    headers.feed_direct::<A>(part)?;
-    Ok(Feed::Consumed)
 }
 
 pub(super) fn run<'a, 'd, R, F, C, A, E>(
@@ -99,14 +57,10 @@ where
                 Some(owner) => owner,
                 None => return Ok(ControlFlow::Break(event)),
             };
-            let owner = match try_feed::<R, F, C, A, _>(input, headers, max, owner)? {
-                Feed::Consumed => continue 'input,
-                Feed::Pending(owner) => owner,
-            };
-            match input.push(owner) {
-                Ok(()) => {}
-                Err(full) => return Err(full.reject()),
+            if headers.feed_direct::<A>(headers.try_pending()?, max, owner.as_ref())? {
+                continue 'input;
             }
+            input.push(owner).map_err(input::Full::reject)?;
         }
         let read = {
             let mut offset = 0usize;
@@ -117,7 +71,8 @@ where
                     Some(header) => header,
                     None => break Read::Refill(offset),
                 };
-                let chain = continuation_frame(header, stream)?;
+                let chain =
+                    header::continuation(header, stream).map_err(conn::Error::Continuation)?;
                 let count = blocks.try_pending()?.continuations.next()?;
                 let start = offset + frame::HEADER_LEN;
                 let range = start..total;
@@ -258,33 +213,4 @@ where
         }
         .map(|()| ControlFlow::Continue(()));
     }
-}
-
-fn continuation_frame(
-    header: layout::Header,
-    stream: stream::Nonzero,
-) -> Result<frame::Block, conn::Error> {
-    use numbers::Type;
-
-    let id = stream.get();
-
-    if header.kind != Type::Continuation {
-        return Err(conn::Error::Continuation(conn::Continuation::Type(
-            header.kind as u8,
-        )));
-    }
-    if header.stream_id != id {
-        return Err(conn::Error::Continuation(conn::Continuation::Stream {
-            expected: id,
-            actual: header.stream_id,
-        }));
-    }
-    let len = header.length.into_usize();
-    let chain = frame::Block::from_flags(header.flags);
-    if len == 0 && matches!(chain, frame::Block::More) {
-        return Err(conn::Error::Continuation(conn::Continuation::Empty(
-            header.stream_id,
-        )));
-    }
-    Ok(chain)
 }

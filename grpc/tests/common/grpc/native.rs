@@ -58,7 +58,7 @@ pub struct Peer<'scope, 'w: 'scope, 'd: 'w> {
     input: Vec<u8>,
 }
 
-impl<'scope, 'w: 'scope, 'd: 'w> Peer<'scope, 'w, 'd> {
+impl<'scope, 'w, 'd> Peer<'scope, 'w, 'd> {
     pub fn accept(
         listener: server::Handle<'scope, 'w, 'd, Identity, KeyTag<1>>,
         settings: &'d [u8],

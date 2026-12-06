@@ -30,33 +30,24 @@ use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn data_emits_updates() {
-    let mut conn = (Connection::<Plan>::with_config(Config {
+    let mut conn = Session::try_get(Config {
         local_settings: Settings {
             initial_window_size: 20_000,
             ..Settings::DEFAULT
         },
         recv_window_target: 20_000,
         ..Config::default()
-    }))
-    .expect("connection settings must fit");
-    Session::new(&mut conn)
-        .try_prime()
-        .expect("protocol fixture");
-    let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End))
-        .expect("test operation must succeed");
+    })
+    .expect("open GET stream");
     Session::new(&mut conn)
         .try_next()
         .expect("decode input")
         .expect("pending result")
         .discard();
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
     let payload = b"hello world!";
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, payload).try_data(Boundary::More))
-        .expect("test operation must succeed");
+    Session::new(&mut conn).assert_feed(Frame::new(1, payload).try_data(Boundary::More));
     let mut ready = Session::new(&mut conn)
         .try_next()
         .expect("decode input")
@@ -87,26 +78,24 @@ fn data_emits_updates() {
         wu
     };
 
-    assert_eq!(count_wu(conn.output().0), 0);
-    conn.transfer().drain(usize::MAX);
+    assert_eq!(count_wu(conn.protocol().output().0), 0);
+    conn.consume(usize::MAX);
 
     let chunk = vec![0u8; 12_000];
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &chunk).try_data(Boundary::More))
-        .expect("test operation must succeed");
+    Session::new(&mut conn).assert_feed(Frame::new(1, &chunk).try_data(Boundary::More));
     Session::new(&mut conn)
         .try_next()
         .expect("decode input")
         .expect("pending result")
         .discard();
-    assert_eq!(count_wu(conn.output().0), 2);
+    assert_eq!(count_wu(conn.protocol().output().0), 2);
 }
 
 #[test]
 fn handshake_expands_window() {
     let conn = Connection::<Plan>::try_new().expect("server fixture");
-    let target = conn.status().flow().recv_window().available() as u32;
-    let inc = (Wire::new(conn.output().0)
+    let target = conn.state().flow().recv_window().available() as u32;
+    let inc = (Wire::new(conn.protocol().output().0)
         .try_window()
         .expect("complete outbound frames"))
     .expect("handshake emits a connection WINDOW_UPDATE");
@@ -138,22 +127,14 @@ fn upload_replenishes() {
     .try_encode()
     .expect("protocol fixture");
     Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End))
-        .expect("test operation must succeed");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some()
-    );
-    conn.transfer().drain(usize::MAX);
+        .assert_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End));
+    Session::new(&mut conn).assert_event();
+    conn.consume(usize::MAX);
 
     let mut read = 0usize;
     for _ in 0..20 {
         let chunk = vec![7u8; 10_000];
-        Session::new(&mut conn)
-            .try_feed(Frame::new(1, &chunk).try_data(Boundary::More))
-            .expect("test operation must succeed");
+        Session::new(&mut conn).assert_feed(Frame::new(1, &chunk).try_data(Boundary::More));
         while let Some(ev) = Session::new(&mut conn).try_event().expect("decode input") {
             if let Event::Data { data, .. } = ev {
                 read += data.len();
@@ -162,7 +143,7 @@ fn upload_replenishes() {
     }
     assert_eq!(read, 200_000);
     assert!(
-        Wire::new(conn.output().0)
+        Wire::new(conn.protocol().output().0)
             .try_window()
             .expect("complete outbound frames")
             .is_some()
@@ -182,7 +163,7 @@ fn data_closes_remote() {
         (0, 0, b"".as_slice()),
         (Window::MAX as u32, Window::MAX as u32, b"x".as_slice()),
     ] {
-        let mut conn = Connection::<Plan>::with_config(Config {
+        let mut conn = Session::try_get(Config {
             local_settings: Settings {
                 initial_window_size: initial,
                 ..Settings::DEFAULT
@@ -190,33 +171,16 @@ fn data_closes_remote() {
             recv_window_target: target,
             ..Config::default()
         })
-        .expect("server fixture");
-        Session::new(&mut conn)
-            .try_prime()
-            .expect("protocol fixture");
-        let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-        Session::new(&mut conn)
-            .try_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End))
-            .expect("request head");
-        assert!(
-            Session::new(&mut conn)
-                .try_event()
-                .expect("decode input")
-                .is_some()
-        );
-        let before = conn.status().flow().recv_window().value();
+        .expect("open GET stream");
+        Session::new(&mut conn).assert_event();
+        let before = conn.state().flow().recv_window().value();
         Session::new(&mut conn)
             .try_feed(Frame::new(1, payload).try_data(Boundary::End))
             .expect("final DATA");
-        assert!(
-            Session::new(&mut conn)
-                .try_event()
-                .expect("decode input")
-                .is_some()
-        );
-        let entry = conn.status().streams().get(Id::FIRST_CLIENT);
+        Session::new(&mut conn).assert_event();
+        let entry = conn.state().streams().get(Id::FIRST_CLIENT);
         assert!(entry.map(|(_, value)| value.state()) == Some(stream::State::HalfClosedRemote));
-        assert!(conn.status().flow().recv_window() == Window::with(before - payload.len() as i32));
+        assert!(conn.state().flow().recv_window() == Window::with(before - payload.len() as i32));
         assert!(
             entry.map(|(_, value)| value.recv_window())
                 == Some(Window::with(initial as i32 - payload.len() as i32))
@@ -228,27 +192,14 @@ fn data_closes_remote() {
 fn rejects_recv_overflow() {
     let mut local = Settings::DEFAULT;
     local.max_frame_size = Limit::MAX;
-    let mut conn = (Connection::<Plan>::with_config(Config {
+    let mut conn = Session::try_get(Config {
         local_settings: local,
         recv_window_target: 65_535,
         ..Config::default()
-    }))
-    .expect("connection settings must fit");
-    Session::new(&mut conn)
-        .try_prime()
-        .expect("protocol fixture");
-
-    let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End))
-        .expect("test operation must succeed");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some()
-    );
-    conn.transfer().drain(usize::MAX);
+    })
+    .expect("open GET stream");
+    Session::new(&mut conn).assert_event();
+    conn.consume(usize::MAX);
 
     let huge = vec![0u8; 65_536];
     assert!(matches!(
@@ -269,7 +220,7 @@ fn rejects_recv_overflow() {
 
 #[test]
 fn backpressure_keeps_flow() {
-    let mut conn = (Connection::<Plan>::with_config(Config {
+    let mut conn = Session::try_get(Config {
         local_settings: Settings {
             initial_window_size: 1,
             ..Settings::DEFAULT
@@ -277,30 +228,18 @@ fn backpressure_keeps_flow() {
         recv_window_target: 65_535,
         outbound_capacity: 63,
         ..Config::default()
-    }))
-    .expect("connection settings must fit");
-    Session::new(&mut conn)
-        .try_prime()
-        .expect("protocol fixture");
-    let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End))
-        .expect("test operation must succeed");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some()
-    );
-    conn.transfer().drain(usize::MAX);
+    })
+    .expect("open GET stream");
+    Session::new(&mut conn).assert_event();
+    conn.consume(usize::MAX);
     for opaque in 0..3 {
-        (conn.control().ping([opaque; 8]))
+        (conn.ping([opaque; 8]))
             .as_ref()
             .expect("test operation must succeed");
     }
-    let conn_old = conn.status().flow().recv_window();
+    let conn_old = conn.state().flow().recv_window();
     let flow_old = (conn
-        .status()
+        .state()
         .streams()
         .get(Id::new(1).expect("fixture domain"))
         .map(|(_, value)| value.recv_window()))
@@ -317,19 +256,19 @@ fn backpressure_keeps_flow() {
         if cause.into_parts().0.get() == 13 && cause.into_parts().1 == 12)),
         "the stream reset needs thirteen free output bytes"
     );
-    assert!((conn.status().flow().recv_window()) == (conn_old));
+    assert!((conn.state().flow().recv_window()) == (conn_old));
     let entry = conn
-        .status()
+        .state()
         .streams()
         .get(Id::new(1).expect("fixture domain"));
     assert!((entry.map(|(_, value)| value.recv_window())) == (Some(flow_old)));
     assert!(entry.is_some());
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
     let _ = (conn.ingress().resume())
         .as_ref()
         .expect("test operation must succeed");
     assert_eq!(
-        conn.status().flow().recv_window().value(),
+        conn.state().flow().recv_window().value(),
         conn_old.value() - 2
     );
     assert!(
@@ -339,13 +278,13 @@ fn backpressure_keeps_flow() {
     );
     assert!(
         !conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .is_some()
     );
     assert!(
-        (Wire::new(conn.output().0)
+        (Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((Id::new(1).expect("fixture domain"), ErrorCode::FlowControl)))
@@ -381,45 +320,26 @@ fn refuses_stream_over_cap() {
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End))
-        .expect("test operation must succeed");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some()
-    );
+        .assert_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End));
+    Session::new(&mut conn).assert_event();
     Session::new(&mut conn)
-        .try_feed(Frame::new(3, &block).try_headers(Boundary::More, Block::End))
-        .expect("test operation must succeed");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some()
-    );
+        .assert_feed(Frame::new(3, &block).try_headers(Boundary::More, Block::End));
+    Session::new(&mut conn).assert_event();
     Session::new(&mut conn)
-        .try_feed(Frame::new(5, &block).try_headers(Boundary::More, Block::End))
-        .expect("test operation must succeed");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some()
-    );
-    assert_eq!(conn.status().streams().active_len(), 3);
+        .assert_feed(Frame::new(5, &block).try_headers(Boundary::More, Block::End));
+    Session::new(&mut conn).assert_event();
+    assert_eq!(conn.state().streams().active_len(), 3);
 
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
     Session::new(&mut conn)
-        .try_feed(Frame::new(7, &block).try_headers(Boundary::More, Block::End))
-        .expect("test operation must succeed");
+        .assert_feed(Frame::new(7, &block).try_headers(Boundary::More, Block::End));
     assert!(conn.next_event().is_none());
-    let out = conn.output().0;
+    let out = conn.protocol().output().0;
     let h = (Header::parse(out)).expect("captured frame has a complete header");
     assert!((h.kind) == (frame::numbers::Type::RstStream));
     assert!((h.stream_id) == (Id::new(7).expect("fixture domain")));
     let payload = &out[9..9 + 4];
     let err = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
     assert_eq!(err, ErrorCode::RefusedStream as u32);
-    assert_eq!(conn.status().streams().active_len(), 3);
+    assert_eq!(conn.state().streams().active_len(), 3);
 }

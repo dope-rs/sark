@@ -1,5 +1,4 @@
 use common::server::Plan;
-use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use dope_test::reclaim::Events;
 use std::{
     cell::Cell,
@@ -37,7 +36,6 @@ use common::{
     peer::{self, Peer as _},
     protocol::Payload as _,
     server::eof,
-    upgrade::server::try_padded,
 };
 
 #[global_allocator]
@@ -86,14 +84,7 @@ fn absolute_open_deadline() {
                     &mut reports,
                     |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
                 );
-                assert!(
-                    reports
-                        .0
-                        .iter()
-                        .all(|event| matches!(event, Reclaimed::Shutdown)),
-                    "{:?}",
-                    reports.0
-                );
+                reports.assert_stops();
                 assert_eq!(failures.get(), 3);
                 assert_eq!(calls.get(), 1);
                 Ok(())
@@ -245,7 +236,8 @@ fn bounds_open_retention() {
                     .expect("held frame header");
                     assert_eq!(response, [0x82, 127, 0, 0, 0, 0, 0, 64, 0, 0]);
 
-                    let mut request = try_padded(u8::from(!accepted)).expect("padded opening");
+                    let mut request =
+                        Echo::try_padded(u8::from(!accepted)).expect("padded opening");
                     if accepted {
                         request.extend(
                             vec![0x5a; 32 * 1024]
@@ -305,14 +297,7 @@ fn bounds_open_retention() {
                 &mut reports,
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
-            assert!(
-                reports
-                    .0
-                    .iter()
-                    .all(|event| matches!(event, Reclaimed::Shutdown)),
-                "{:?}",
-                reports.0
-            );
+            reports.assert_stops();
             assert_eq!(calls.get(), 1 + usize::from(accepted));
             assert_eq!(rejected.get(), !accepted);
         })

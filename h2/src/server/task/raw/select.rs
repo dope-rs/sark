@@ -1,9 +1,10 @@
+use crate::server::SelectedInput;
 use crate::{
     conn::{Error, event},
     frame::numbers,
     server::{
-        RequestHead,
-        task::{self, Connection, response, timers::Transitions},
+        RequestHead, Selected,
+        task::{self, Connection, response, timers::Transitions, works::Router},
     },
     stream,
 };
@@ -32,8 +33,8 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
     fn index(cap: capacity::Count) -> Result<Self::Index, alloc::Error>;
 
     fn data<O: credit::Origin, F, M, P, const DATA: usize>(
-        router: &mut task::works::Router<'_, Self, Self::Registry, Self::Index>,
-        input: super::Current<
+        router: &mut Router<'_, Self, Self::Registry, Self::Index>,
+        input: SelectedInput<
             '_,
             '_,
             '_,
@@ -61,8 +62,8 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
     /// # Safety
     /// The selected row must be initialized in LANE with its original credit ledger.
     unsafe fn select<O: credit::Origin, F, M, P, const LANE: usize>(
-        router: &mut task::works::Router<'_, Self, Self::Registry, Self::Index>,
-        input: super::Current<
+        router: &mut Router<'_, Self, Self::Registry, Self::Index>,
+        input: SelectedInput<
             '_,
             '_,
             '_,
@@ -88,7 +89,7 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
     /// # Safety
     /// The row layouts and tags belong to this routed input and its credit account.
     unsafe fn start<'turn, Tag: Copy, Prefix, Q, C, Route, S, F, M, P, A>(
-        opening: &mut task::works::events::Opening<
+        opening: &mut super::Opening<
             '_,
             '_,
             '_,
@@ -166,7 +167,7 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
     /// # Safety
     /// The selected input owns the admitted response destination and typed request fields.
     unsafe fn respond<Tag: Copy, Prefix, Q, C, Route, S, O, F, M, P, A>(
-        input: super::Selected<'_, '_, Self::Incoming, O, N>,
+        input: Selected<'_, '_, Self::Incoming, O, N>,
         carrier: &mut Connection<'d, F, Self::Evidence>,
         app: &S,
         storage: A,
@@ -192,7 +193,7 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
         use crate::server::task::input::finish::raw::complete_buffered;
         let mut backing = mem::ManuallyDrop::new(input.into_uninit());
         let mut row = unsafe { backing.as_mut_ptr().as_mut().assume_init_read() };
-        if !carrier.streams().headers().is_ready() {
+        if !carrier.protocol().is_idle() {
             return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
         }
         let pointer = row.as_mut_ptr().cast::<decode::raw::Buffered<

@@ -2,8 +2,6 @@
 
 pub mod list;
 
-pub use list::List;
-
 use std::marker::PhantomData;
 
 use crate::{field, payload::compress::dynamic};
@@ -16,9 +14,6 @@ pub enum Error {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Application {}
-
-pub type Name<T> = field::storage::Lower<T, Application>;
-pub type Entry<'a> = field::Entry<'a, Application>;
 
 /// Immutable fields paired with their exact name/value line encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,34 +107,52 @@ impl Cursor<'_> {
 
 pub trait Fields: Sized {
     const FIELDS: Group<'static>;
-
-    fn emit<'field, Out: field::Sink<'field, Application>>(out: Out) -> Result<Out, Out::Error> {
-        out.group(&Self::FIELDS)
-    }
+    type Lines: Sequence<Self>;
 }
 
-pub struct Line<D, const I: usize>(PhantomData<fn() -> D>);
+impl Fields for () {
+    const FIELDS: Group<'static> = Group {
+        entries: &[],
+        wire: &[],
+    };
+    type Lines = ();
+}
 
-impl<D: Fields, const I: usize> field::Constant<Application> for Line<D, I> {
-    const ENTRY: Entry<'static> = D::FIELDS.entries()[I];
+mod sequence;
+pub(crate) use sequence::Sequence;
+
+type LineTypes<D, L, R> = PhantomData<fn() -> (D, L, R)>;
+
+pub struct Line<D, const I: usize, L = (), R = ()>(LineTypes<D, L, R>);
+
+impl<D: Fields, const I: usize, L, R> field::Constant<Application> for Line<D, I, L, R> {
+    const ENTRY: field::Entry<'static, Application> = D::FIELDS.entries()[I];
 }
 
 impl<D: Fields> field::Source<Application> for PhantomData<D> {
-    const SECTION_SIZE: Option<usize> = D::FIELDS.section_size();
+    const SECTION_SIZE: Option<usize> = <D::Lines as Sequence<D>>::GROUP.section_size();
 
     fn emit<'field, Out: field::Sink<'field, Application>>(
         &'field self,
         out: Out,
     ) -> Result<Out, Out::Error> {
-        field::Sink::<Application>::declared::<D>(out)
+        if const { <D::Lines as Sequence<D>>::GROUP.entries().is_empty() } {
+            Ok(out)
+        } else {
+            field::Sink::<Application>::declared::<D>(out)
+        }
     }
 }
 
 impl<Scope: Copy> field::Source<Scope> for Group<'_, Scope> {
     fn emit<'field, Out: field::Sink<'field, Scope>>(
         &'field self,
-        sink: Out,
+        mut sink: Out,
     ) -> Result<Out, Out::Error> {
-        sink.group(self)
+        if sink.try_group(self).is_break() {
+            Ok(sink)
+        } else {
+            field::Source::emit(self.entries, sink)
+        }
     }
 }

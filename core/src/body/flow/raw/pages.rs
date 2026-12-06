@@ -34,7 +34,7 @@ where
         mut source: slot::Occupied<'a, Self>,
         scan: C::Scan,
         len: usize,
-    ) -> Result<C::Completed<'a, (), ()>, Rejected<slot::Occupied<'a, Self>, C::Error>>
+    ) -> body::Transition<C::Completed<'a, (), ()>, slot::Occupied<'a, Self>, C::Error>
     where
         C: 'a,
         'd: 'a,
@@ -56,10 +56,7 @@ where
         mut source: slot::Occupied<'a, Self>,
         track: admit::Track<admit::Finished, B>,
         scan: C::Scan,
-    ) -> Result<
-        flow::raw::Receiver<'d, C, (), (), admit::Buffered, C::Parts>,
-        Rejected<slot::Occupied<'a, Self>, body::Error>,
-    > {
+    ) -> body::Projection<'d, C, slot::Occupied<'a, Self>> {
         if let Err(error) = track.try_storage(
             source
                 .retained

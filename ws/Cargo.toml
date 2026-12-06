@@ -13,7 +13,6 @@ license.workspace = true
 sark-core.workspace = true
 sark-http.workspace = true
 dope.workspace = true
-dope-fiber.workspace = true
 o3.workspace = true
 pin-project.workspace = true
 

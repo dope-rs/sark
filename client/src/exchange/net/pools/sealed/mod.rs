@@ -12,11 +12,10 @@ use o3::{alloc::array, base::cell::region, buffer::pool};
 
 use crate::{
     config::report,
-    exchange::{
-        net::{
-            self,
-            pools::{Bound, Pool, State},
-        },
+    conn::connect,
+    exchange::net::{
+        self,
+        pools::{Bound, Pool, State},
         reuse,
     },
 };
@@ -50,16 +49,16 @@ impl<'s, 'turn, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::
         owner: &'s Pool<'d, ID, Tag, E, F>,
         io: &port::Port<'d, pool::Cursor, ID>,
         active: &Activation<'_, 'd, ID, R>,
-    ) -> Result<(), net::Open> {
+    ) -> Result<(), connect::Open> {
         let lane = owner
             .responses
             .try_lane(reply::raw::LaneIndex::from_conn(active.lane()))
-            .map_err(net::Open::Reply)?;
+            .map_err(connect::Open::Reply)?;
         let entry = row(&owner.entries, lane.index());
         if !matches!(entry.state.get(), State::Vacant) {
-            return Err(net::Open::Transport(Open::Occupied));
+            return Err(connect::Open::Transport(Open::Occupied));
         }
-        io.try_activate(active).map_err(net::Open::Transport)?;
+        io.try_activate(active).map_err(connect::Open::Transport)?;
         entry.state.set(State::Admitted(active.connection()));
         lane.bind_retire(active.ready());
         Ok(())
@@ -69,15 +68,15 @@ impl<'s, 'turn, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::
         owner: &'s Pool<'d, ID, Tag, E, F>,
         id: Id<'d, ID>,
         token: &'turn mut region::Token<region::Identity<'d>>,
-    ) -> Result<Self, net::Open> {
+    ) -> Result<Self, connect::Open> {
         let entry = owner
             .entries
             .get(id.index().into_usize())
-            .ok_or(net::Open::Transport(Open::Unknown))?;
+            .ok_or(connect::Open::Transport(Open::Unknown))?;
         match entry.state.get() {
             State::Admitted(position) if position == id => Ok(Self { owner, id, token }),
-            State::Vacant | State::Admitted(_) => Err(net::Open::Transport(Open::Unknown)),
-            _ => Err(net::Open::Transport(Open::Occupied)),
+            State::Vacant | State::Admitted(_) => Err(connect::Open::Transport(Open::Unknown)),
+            _ => Err(connect::Open::Transport(Open::Occupied)),
         }
     }
 

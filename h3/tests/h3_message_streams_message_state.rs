@@ -2,11 +2,11 @@ use core::slice;
 use sark_http::field::metadata::block;
 
 use dope_quic::wire::{stream::Id, varint::VarInt};
-use sark_http::field::literal;
+use sark_http::literal;
 
 use crate::common::{
     conn::{build::Fields as _, next_event},
-    field::entry,
+    field::{REQUEST, entry},
     message::{
         Frame as _,
         promise::{Authority, Push as _},
@@ -56,7 +56,7 @@ fn fragmented_decode() {
             Boundary::More
         };
         Receive::new(&mut conn)
-            .borrowed(
+            .append(
                 Id::new(0).expect("stream id"),
                 slice::from_ref(byte),
                 boundary,
@@ -81,18 +81,8 @@ fn streams_share_states() {
     let trailers = [literal!(entry(b"x-trailer", b"done"))]
         .try_block()
         .expect("message fixture");
-    let mut block = Vec::new();
-    Encoder::new()
-        .encode(
-            0,
-            [
-                literal!(entry(b":method", b"GET")),
-                literal!(entry(b":scheme", b"https")),
-                literal!(entry(b":authority", b"example.test")),
-                literal!(entry(b":path", b"/")),
-            ],
-            &mut block,
-        )
+    let block = REQUEST
+        .try_block()
         .expect("fixed request headers must encode");
     let mut wire = (&block).try_frame(TYPE_HEADERS).expect("message fixture");
     wire.extend(b"body".try_frame(TYPE_DATA).expect("message fixture"));
@@ -105,7 +95,7 @@ fn streams_share_states() {
     let mut conn = Connection::<_, _, block::Plan>::new()
         .expect("default H3 server configuration must be valid");
     Receive::new(&mut conn)
-        .owned(Id::new(0).expect("stream id"), wire, Boundary::End)
+        .append(Id::new(0).expect("stream id"), wire, Boundary::End)
         .expect("fixed request stream must be valid");
     assert!(matches!(next_event(&mut conn)
             .expect("request headers must poll"), Some(Event::Headers {
@@ -153,7 +143,7 @@ fn streams_share_states() {
             .is_some()
     );
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             VarInt::new(9)
                 .expect("push id")
@@ -167,7 +157,7 @@ fn streams_share_states() {
         Some(Event::PushPromise { push_id: 9, .. })
     ));
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(3).expect("stream id"),
             VarInt::new(9)
                 .expect("push id")

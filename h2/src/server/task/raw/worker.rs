@@ -1,3 +1,4 @@
+use crate::server::SelectedInput;
 use crate::{
     conn::event,
     frame::numbers,
@@ -5,7 +6,13 @@ use crate::{
         self, ParsedHead,
         app::Response,
         response,
-        task::{self, Connection, Product, identify, input::seed, timers::Transitions, works},
+        task::{
+            self, Connection, Product, identify,
+            input::{guard, seed},
+            registry,
+            timers::Transitions,
+            works,
+        },
     },
     stream,
 };
@@ -35,10 +42,10 @@ use sark_core::{
     manifold::{
         schedule::ControlTurn,
         server::drain::Progress,
-        task::{Storage, response::State},
+        task::{Handler, Storage, response::State},
     },
     request,
-    route::{self, guard},
+    route::{self, guard::Guard},
 };
 use sark_http::{
     field::metadata::section::{rules, state::decode::Head},
@@ -63,7 +70,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         registry: &'a mut Self::Registry,
         index: &mut Self::Index,
         key: stream::Key,
-    ) -> Option<task::raw::Removed<'a, Self::Task>>;
+    ) -> Option<registry::raw::Removed<'a, Self::Task>>;
 
     fn close_tasks<M: life::Mode<conn::Id<'d, ID>, stream::Key>>(
         self: Pin<&mut Self>,
@@ -90,7 +97,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
 
     fn cancel<M: life::Mode<conn::Id<'d, ID>, stream::Key>>(
         self: Pin<&mut Self>,
-        task: task::raw::Removed<'_, Self::Task>,
+        task: registry::raw::Removed<'_, Self::Task>,
         call: exchange::Id<conn::Id<'d, ID>, stream::Key>,
         mode: &mut M,
     );
@@ -105,8 +112,8 @@ pub trait Worker<'d, ID: Identity + 'd>:
         F: rules::Policy,
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
     {
-        response::raw::retire::<_, _, _, _, true, false>(
-            conn,
+        response::raw::retire::<_, _, true, false>(
+            conn.egress(),
             call.connection(),
             call.stream(),
             mode,
@@ -143,7 +150,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
     fn begin<M, P>(
         router: &mut works::Router<'_, Self, Self::Registry, Self::Index>,
         head: Head<Self::Plan>,
-        opening: &mut works::events::Opening<
+        opening: &mut super::Opening<
             '_,
             '_,
             '_,
@@ -164,7 +171,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
     fn begin_prefix<M, P, const PREFIX: usize, S: rules::RawSelection>(
         router: &mut works::Router<'_, Self, Self::Registry, Self::Index>,
         head: Head<rules::RetainRaw<PREFIX, S>>,
-        opening: &mut works::events::Opening<
+        opening: &mut super::Opening<
             '_,
             '_,
             '_,
@@ -233,7 +240,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
     /// # Safety
     /// The selected open row must contain this generated guard, head and receiver layout.
     unsafe fn guard_open<'row, 'value, Q, C, G, S, Tag: Copy, O, F, M, P>(
-        current: super::Current<
+        current: SelectedInput<
             '_,
             '_,
             'row,
@@ -260,7 +267,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         Q: route::Own<'d, Infallible, Infallible, Codec = C>,
         Q::Head: request::Read<Q>,
         C: flow::raw::Codec<'d>,
-        G: guard::Guard<S>,
+        G: Guard<S>,
         O: credit::Origin,
         F: rules::Policy,
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
@@ -281,7 +288,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         >>();
         let len = unsafe { &*ptr::addr_of!((*pointer.as_ptr()).body) }.len();
         let input = match unsafe {
-            task::input::guard::raw::check::<
+            guard::raw::check::<
                 Self::Incoming,
                 Q,
                 flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible>,
@@ -344,7 +351,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         const INDEX: usize,
         const QUOTA: usize,
     >(
-        current: super::Current<
+        current: SelectedInput<
             '_,
             '_,
             'row,
@@ -365,7 +372,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         ids: &Seq<'d>,
         recv: Tag,
         storage: task::raw::Streams<'task, 'brand, 'd, Flat, ID, Case, &'task mut [u32; TOTAL]>,
-        handler: sark_core::manifold::task::Handler<'_, 'env, 'd, K, S>,
+        handler: Handler<'_, 'env, 'd, K, S>,
     ) -> (
         ControlFlow<numbers::ErrorCode>,
         ControlTurn<crate::conn::DataBlock>,
@@ -376,7 +383,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         Q: route::Own<'d, Infallible, Infallible, Codec = C>,
         C: flow::raw::Codec<'d>,
         Q::Head: request::Read<Q>,
-        G: guard::Guard<S>,
+        G: Guard<S>,
         Self::Incoming: task::raw::Incoming<'d, HeadTag = Tag, BodyTag = Tag, BodyState = State>,
         Flat: Storage<'d, Quotas = [u32; TOTAL]>,
         Case: Copy
@@ -394,7 +401,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
             turn,
         } = current;
         let input = match unsafe {
-            task::input::guard::raw::check::<
+            guard::raw::check::<
                 Self::Incoming,
                 Q,
                 flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible, admit::Buffered>,

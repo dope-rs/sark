@@ -5,8 +5,10 @@ use sark_http::{
     field::{
         self, Indexing,
         metadata::map::{self, record::Entry},
+        storage::Lower,
     },
-    payload::response::headers,
+    literal,
+    payload::response::headers::{self, Application},
 };
 
 use crate::common::field::blocks;
@@ -37,25 +39,25 @@ pub const FIELDS: [Entry<'static>; 2] = [
     Entry::new(b"x-generated", b"private").with_index(Indexing::Never),
 ];
 
-const GROUP_ENTRIES: [headers::Entry<'static>; 2] = [
-    headers::Entry::new(
-        field::literal!(headers::Name::try_bytes(FIELDS[0].name)),
-        field::literal!(field::Value::try_bytes(FIELDS[0].value)),
+const GROUP_ENTRIES: [field::Entry<'static, Application>; 2] = [
+    field::Entry::new(
+        literal!(Lower::try_header(FIELDS[0].name)),
+        literal!(field::Value::try_bytes(FIELDS[0].value)),
     )
     .with_index(FIELDS[0].indexing),
-    headers::Entry::new(
-        field::literal!(headers::Name::try_bytes(FIELDS[1].name)),
-        field::literal!(field::Value::try_bytes(FIELDS[1].value)),
+    field::Entry::new(
+        literal!(Lower::try_header(FIELDS[1].name)),
+        literal!(field::Value::try_bytes(FIELDS[1].value)),
     )
     .with_index(FIELDS[1].indexing),
 ];
 
-pub const GROUP: headers::Group<'static> = field::literal!(headers::Group::try_new(
+pub const GROUP: headers::Group<'static> = literal!(headers::Group::try_new(
     &GROUP_ENTRIES,
     b"authorization: secret\r\nx-generated: private\r\n",
 ));
 
-pub const EMPTY: headers::Group<'static, ()> = field::literal!(headers::Group::try_new(&[], b""));
+pub const EMPTY: headers::Group<'static, ()> = literal!(headers::Group::try_new(&[], b""));
 
 pub const MISMATCHES: [(
     Result<headers::Group<'static>, headers::Mismatch>,

@@ -54,7 +54,7 @@ impl<'d> Unclassified<'_, 'd> {
             stream::UniType::QpackEncoder => encoder,
             stream::UniType::QpackDecoder => decoder,
             stream::UniType::Push => {
-                self.entry.into_mut().state = State::Push(push::State::default());
+                self.entry.into_mut().state = State::Push(push::Push::default());
                 return Ok(());
             }
             stream::UniType::Unknown(_) => {

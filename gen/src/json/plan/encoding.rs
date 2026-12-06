@@ -14,90 +14,54 @@ pub(in crate::json) struct Names {
     value: syn::Ident,
 }
 
-impl Names {
-    pub(in crate::json) fn new(generics: &syn::Generics) -> Self {
-        let names = types::Generics::new(generics.clone());
+pub(in crate::json) const FRAMED: [&str; 9] = [
+    "__W", "__w", "__size", "__e", "__n", "__first", "value", "__OBJECT", "__FIRST",
+];
+pub(in crate::json) const LOCALS: [&str; 7] = {
+    let [locals @ .., _, _] = FRAMED;
+    locals
+};
+
+impl From<[syn::Ident; 7]> for Names {
+    fn from([sink, writer, size, item, len, first, value]: [syn::Ident; 7]) -> Self {
         Self {
-            sink: names.ident("__W"),
-            writer: names.local("__w"),
-            size: names.local("__size"),
-            item: names.local("__e"),
-            len: names.local("__n"),
-            first: names.local("__first"),
-            value: names.local("value"),
+            sink,
+            writer,
+            size,
+            item,
+            len,
+            first,
+            value,
         }
     }
 }
 
-pub(in crate::json) fn emit(
+pub(super) fn object(
     paths: &Paths,
     generics: &syn::Generics,
     target: proc_macro2::TokenStream,
     names: &Names,
-    lengths: &[proc_macro2::TokenStream],
-    writes: &[proc_macro2::TokenStream],
-) -> proc_macro2::TokenStream {
-    let (imp, _, bounds) = generics.split_for_impl();
-    let size = size(
-        paths,
-        &quote::quote!(#imp),
-        &target,
-        &quote::quote!(#bounds),
-        &names.size,
-        lengths,
-    );
-    let write = write(paths, generics, &target, names, writes);
-    quote::quote! { #size #write }
-}
-
-fn write(
-    paths: &Paths,
-    generics: &syn::Generics,
-    target: &proc_macro2::TokenStream,
-    names: &Names,
-    writes: &[proc_macro2::TokenStream],
+    size: proc_macro2::TokenStream,
+    write: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let ns_json = &paths.json;
+    let ns_http = &paths.http;
     let (imp, _, bounds) = generics.split_for_impl();
     let sink = &names.sink;
     let writer = &names.writer;
-    let open = writes
-        .is_empty()
-        .then(|| call(names, quote::quote!(write_slice), quote::quote!(b"{")));
-    let close = call(names, quote::quote!(write_slice), quote::quote!(b"}"));
     quote::quote! {
+        impl #imp #ns_json::writing::TrySize for #target #bounds {
+            fn try_size(&self) -> ::core::result::Result<::core::primitive::usize, #ns_http::payload::response::exact::Overflow> {
+                #size
+            }
+        }
+
         impl #imp #ns_json::writing::TryEncode for #target #bounds {
             fn try_write<#sink: #ns_json::o3::buffer::write::Sink>(
                 &self,
                 #writer: &mut #sink,
             ) -> ::core::result::Result<(), <#sink as #ns_json::o3::buffer::write::Sink>::Error> {
-                use #ns_json::writing::Write as _;
-                #open
-                #( #writes )*
-                #close
-                ::core::result::Result::Ok(())
-            }
-        }
-    }
-}
-
-fn size(
-    paths: &Paths,
-    imp: &proc_macro2::TokenStream,
-    target: &proc_macro2::TokenStream,
-    bounds: &proc_macro2::TokenStream,
-    size: &syn::Ident,
-    lengths: &[proc_macro2::TokenStream],
-) -> proc_macro2::TokenStream {
-    let ns_json = &paths.json;
-    let ns_http = &paths.http;
-    let base = if lengths.is_empty() { 2usize } else { 1usize };
-    quote::quote! {
-        impl #imp #ns_json::writing::TrySize for #target #bounds {
-            fn try_size(&self) -> ::core::result::Result<::core::primitive::usize, #ns_http::payload::response::exact::Overflow> {
-                let mut #size = #base;
-                #( #size = #ns_http::payload::response::exact::Overflow::try_add(#size, #lengths)?; )*
-                ::core::result::Result::Ok(#size)
+                #write
             }
         }
     }
@@ -112,144 +76,13 @@ pub(in crate::json) fn call(
     quote::quote!(#writer.#method(#value)?;)
 }
 
-pub(super) struct Emission {
+pub(super) struct Encoding {
     pub(super) len: proc_macro2::TokenStream,
-    pub(super) write: proc_macro2::TokenStream,
+    write: proc_macro2::TokenStream,
+    last: Option<proc_macro2::TokenStream>,
 }
 
-enum Value {
-    U64,
-    I64,
-    F64,
-    Bool,
-    Bytes { encoding: ByteEncoding },
-    Nested { borrow: bool },
-}
-
-#[derive(Clone, Copy)]
-enum OptionAccess {
-    Copy,
-    Ref,
-}
-
-#[derive(Clone, Copy)]
-enum ByteEncoding {
-    Raw,
-    Plain,
-    Escaped,
-}
-
-impl Value {
-    fn scalar(scalar: scalar::Scalar, mode: field::FieldMode, ty: &syn::Type) -> syn::Result<Self> {
-        use crate::json::scalar::Scalar;
-        let encoding = ByteEncoding::from(mode);
-        Ok(match scalar {
-            Scalar::U64 if !mode.seq => Self::U64,
-            Scalar::I64 if !mode.seq => Self::I64,
-            Scalar::F64 if !mode.seq => Self::F64,
-            Scalar::Bool if !mode.seq => Self::Bool,
-            Scalar::String | Scalar::Shared | Scalar::Bytes | Scalar::Borrowed | Scalar::Token => {
-                Self::Bytes { encoding }
-            }
-            Scalar::U64 | Scalar::I64 | Scalar::F64 | Scalar::Bool => {
-                return Err(syn::Error::new_spanned(
-                    ty,
-                    "sequence field element must be a byte string",
-                ));
-            }
-        })
-    }
-
-    fn emit(
-        &self,
-        paths: &Paths,
-        access: proc_macro2::TokenStream,
-        borrowed: bool,
-        names: &Names,
-    ) -> Emission {
-        let ns_json = &paths.json;
-        let writer = &names.writer;
-        match self {
-            Self::U64 => Emission::new(
-                quote::quote!(#ns_json::writing::Size::json_size(&#access)),
-                call(names, quote::quote!(put_u64), access),
-            ),
-            Self::I64 => Emission::new(
-                quote::quote!(#ns_json::writing::Size::json_size(&#access)),
-                call(names, quote::quote!(put_i64), access),
-            ),
-            Self::F64 => Emission::new(
-                quote::quote!(#ns_json::writing::Size::json_size(&#access)),
-                call(names, quote::quote!(put_f64), access),
-            ),
-            Self::Bool => {
-                let yes = call(names, quote::quote!(write_slice), quote::quote!(b"true"));
-                let no = call(names, quote::quote!(write_slice), quote::quote!(b"false"));
-                Emission::new(
-                    quote::quote!(if #access { 4usize } else { 5usize }),
-                    quote::quote! {
-                    if #access {
-                        #yes
-                    } else {
-                        #no
-                    }
-                    },
-                )
-            }
-            Self::Bytes { encoding } => Emission::bytes(paths, &access, *encoding, borrowed, names),
-            Self::Nested { borrow } => {
-                let access = if *borrow {
-                    quote::quote!(&#access)
-                } else {
-                    access
-                };
-                Emission::new(
-                    quote::quote!(#ns_json::writing::TrySize::try_size(#access)?),
-                    quote::quote!(#ns_json::writing::TryEncode::try_write(#access, #writer)?;),
-                )
-            }
-        }
-    }
-}
-
-impl From<scalar::Scalar> for OptionAccess {
-    fn from(value: scalar::Scalar) -> Self {
-        match value {
-            scalar::Scalar::U64
-            | scalar::Scalar::I64
-            | scalar::Scalar::F64
-            | scalar::Scalar::Bool => Self::Copy,
-            scalar::Scalar::String
-            | scalar::Scalar::Shared
-            | scalar::Scalar::Borrowed
-            | scalar::Scalar::Bytes
-            | scalar::Scalar::Token => Self::Ref,
-        }
-    }
-}
-
-impl OptionAccess {
-    fn apply(self, value: &syn::Ident) -> proc_macro2::TokenStream {
-        match self {
-            Self::Copy => quote::quote!(*#value),
-            Self::Ref => quote::quote!(#value),
-        }
-    }
-}
-
-impl From<field::FieldMode> for ByteEncoding {
-    fn from(mode: field::FieldMode) -> Self {
-        if mode.raw {
-            Self::Raw
-        } else if mode.plain {
-            Self::Plain
-        } else {
-            Self::Escaped
-        }
-    }
-}
-
-impl Emission {
+impl Encoding {
     pub(super) fn try_value(
         paths: &Paths,
         ty: &syn::Type,
@@ -257,25 +90,93 @@ impl Emission {
         access: proc_macro2::TokenStream,
         names: &Names,
     ) -> syn::Result<Self> {
-        use crate::json::scalar::Classified;
-        let (value, option) = if mode.seq {
-            let value = if mode.nested {
-                Value::Nested { borrow: false }
-            } else {
-                let elem = types::View::new(ty).vector().ok_or_else(|| {
+        use scalar::{Classified, Scalar};
+
+        let (kind, optional) = if mode.nested {
+            (None, false)
+        } else {
+            let ty = if mode.seq {
+                types::View::new(ty).vector().ok_or_else(|| {
                     syn::Error::new_spanned(ty, "#[field(seq)] requires a Vec<T> field")
-                })?;
-                let class = Classified::of(elem)?;
-                if class.optional {
-                    return Err(syn::Error::new_spanned(
-                        elem,
-                        "sequence field elements cannot be Option<T>",
-                    ));
-                }
-                Value::scalar(class.scalar, mode, elem)?
+                })?
+            } else {
+                ty
             };
-            let ns_json = &paths.json;
-            let item = &names.item;
+            let class = Classified::of(ty)?;
+            if mode.seq && class.optional {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "sequence field elements cannot be Option<T>",
+                ));
+            }
+            if mode.seq
+                && matches!(
+                    class.scalar,
+                    Scalar::U64 | Scalar::I64 | Scalar::F64 | Scalar::Bool
+                )
+            {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "sequence field element must be a byte string",
+                ));
+            }
+            (Some(class.scalar), class.optional)
+        };
+        let ns_json = &paths.json;
+        let ns_http = &paths.http;
+        let item = &names.item;
+        let binding = &names.value;
+        let writer = &names.writer;
+        let value = if optional {
+            quote::quote!(*#binding)
+        } else {
+            access.clone()
+        };
+        let input = if optional {
+            quote::quote!(#binding)
+        } else if mode.seq {
+            quote::quote!(#item)
+        } else {
+            quote::quote!(&#access)
+        };
+        let len = match kind {
+            Some(Scalar::U64 | Scalar::I64 | Scalar::F64) => {
+                quote::quote!(#ns_json::writing::Size::json_size(#input))
+            }
+            Some(Scalar::Bool) => quote::quote!(if #value { 4usize } else { 5usize }),
+            Some(_) if mode.raw => quote::quote!((#input).len()),
+            _ => quote::quote!(#ns_json::writing::TrySize::try_size(#input)?),
+        };
+        let emission = match kind {
+            None => Self::new(
+                len,
+                quote::quote!(#ns_json::writing::TryEncode::try_write(#input, #writer)?;),
+            ),
+            Some(Scalar::U64) => Self::slice(
+                len,
+                quote::quote!(#ns_http::h1::codec::numbers::Wire::decimal(
+                    #value, &mut ::std::fmt::NumBuffer::new()
+                )),
+            ),
+            Some(Scalar::I64) => Self::new(len, call(names, quote::quote!(put_i64), value)),
+            Some(Scalar::F64) => Self::new(len, call(names, quote::quote!(put_f64), value)),
+            Some(Scalar::Bool) => Self::slice(
+                len,
+                quote::quote!(if #value { b"true".as_slice() } else { b"false".as_slice() }),
+            ),
+            Some(
+                Scalar::String | Scalar::Shared | Scalar::Borrowed | Scalar::Bytes | Scalar::Token,
+            ) => {
+                if mode.raw {
+                    Self::slice(len, quote::quote!((#input).as_slice()))
+                } else if mode.plain {
+                    Self::new(len, call(names, quote::quote!(put_plain), input))
+                } else {
+                    Self::new(len, call(names, quote::quote!(put_str), input))
+                }
+            }
+        };
+        Ok(if mode.seq {
             let project = mode.nested.then(|| {
                 quote::quote! {
                     use #ns_json::writing::Nested as _;
@@ -283,67 +184,64 @@ impl Emission {
                     let #item = #item.into_ref();
                 }
             });
-            return Ok(value
-                .emit(paths, quote::quote!(#item), true, names)
-                .sequence(paths, &access, project, names));
-        } else if mode.nested {
-            (Value::Nested { borrow: true }, None)
+            emission.sequence(paths, &access, project, names)
+        } else if optional {
+            emission.optional(&access, names)
         } else {
-            let class = Classified::of(ty)?;
-            (
-                Value::scalar(class.scalar, mode, ty)?,
-                class.optional.then(|| OptionAccess::from(class.scalar)),
-            )
-        };
-        Ok(match option {
-            Some(option) => value
-                .emit(
-                    paths,
-                    option.apply(&names.value),
-                    matches!(option, OptionAccess::Ref),
-                    names,
-                )
-                .optional(&access, names),
-            None => value.emit(paths, access, false, names),
+            emission
         })
     }
 
-    fn new(len: proc_macro2::TokenStream, write: proc_macro2::TokenStream) -> Self {
-        Self { len, write }
+    pub(super) fn new(len: proc_macro2::TokenStream, write: proc_macro2::TokenStream) -> Self {
+        Self {
+            len,
+            write,
+            last: None,
+        }
     }
 
-    fn bytes(
-        paths: &Paths,
-        access: &proc_macro2::TokenStream,
-        encoding: ByteEncoding,
-        borrowed: bool,
-        names: &Names,
-    ) -> Self {
-        let ns_json = &paths.json;
-        let ns_http = &paths.http;
-        let value = if borrowed {
-            access.clone()
-        } else {
-            quote::quote!(&#access)
-        };
-        match encoding {
-            ByteEncoding::Raw => Self::new(
-                quote::quote!((#access).len()),
-                call(
-                    names,
-                    quote::quote!(write_slice),
-                    quote::quote!((#value).as_slice()),
-                ),
-            ),
-            ByteEncoding::Plain => Self::new(
-                quote::quote!(#ns_http::payload::response::exact::Overflow::try_add(2usize, (#access).len())?),
-                call(names, quote::quote!(put_plain), value),
-            ),
-            ByteEncoding::Escaped => Self::new(
-                quote::quote!(#ns_json::writing::TrySize::try_size(#value)?),
-                call(names, quote::quote!(put_str), value),
-            ),
+    fn slice(len: proc_macro2::TokenStream, bytes: proc_macro2::TokenStream) -> Self {
+        Self {
+            len,
+            write: proc_macro2::TokenStream::new(),
+            last: Some(bytes),
         }
+    }
+
+    pub(super) fn finish(
+        &self,
+        names: &Names,
+        next: Option<&proc_macro2::TokenStream>,
+    ) -> proc_macro2::TokenStream {
+        let suffix = match (self.last.as_ref(), next) {
+            (Some(value), Some(literal)) => call(
+                names,
+                quote::quote!(write_pair),
+                quote::quote!(#value, #literal),
+            ),
+            (Some(bytes), None) | (None, Some(bytes)) => {
+                call(names, quote::quote!(write_slice), bytes.clone())
+            }
+            (None, None) => proc_macro2::TokenStream::new(),
+        };
+        let write = &self.write;
+        quote::quote! { #write #suffix }
+    }
+
+    pub(super) fn close(&self, names: &Names, object: &syn::Ident) -> proc_macro2::TokenStream {
+        let writer = &names.writer;
+        let value = &names.value;
+        let write = &self.write;
+        let close = match &self.last {
+            Some(last) => quote::quote! {
+                match (#object, #last) {
+                    (true, #value) => #writer.write_pair(#value, b"}"),
+                    (false, #value) => #writer.write_slice(#value),
+                }?;
+            },
+            None => quote::quote! { if #object { #writer.write_slice(b"}")?; } },
+        };
+        quote::quote! { #write #close }
     }
 
     fn sequence(
@@ -355,16 +253,15 @@ impl Emission {
     ) -> Self {
         let ns_json = &paths.json;
         let ns_http = &paths.http;
+        let write = self.finish(names, None);
         let len = self.len;
-        let write = self.write;
         let size = &names.len;
         let first = &names.first;
         let item = &names.item;
         let open = call(names, quote::quote!(write_slice), quote::quote!(b"["));
         let comma = call(names, quote::quote!(write_slice), quote::quote!(b","));
-        let close = call(names, quote::quote!(write_slice), quote::quote!(b"]"));
-        Self::new(
-            quote::quote! {{
+        Self {
+            len: quote::quote! {{
                 use ::core::iter::IntoIterator as _;
                 let mut #size = 2usize;
                 let mut #first = true;
@@ -378,7 +275,7 @@ impl Emission {
                 }
                 #size
             }},
-            quote::quote! {{
+            write: quote::quote! {{
                 use ::core::iter::IntoIterator as _;
                 #open
                 let mut #first = true;
@@ -390,14 +287,14 @@ impl Emission {
                     #first = false;
                     #write
                 }
-                #close
             }},
-        )
+            last: Some(quote::quote!(b"]")),
+        }
     }
 
     fn optional(self, access: &proc_macro2::TokenStream, names: &Names) -> Self {
+        let write = self.finish(names, None);
         let len = self.len;
-        let write = self.write;
         let value = &names.value;
         let null = call(names, quote::quote!(write_slice), quote::quote!(b"null"));
         Self::new(

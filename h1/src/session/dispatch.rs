@@ -1,7 +1,7 @@
 use crate::{
-    session::{self, Empty, output},
+    session::{self, Drive, Native, Step, Turn, output},
     switch,
-    wire::recv,
+    wire::recv::BODY_CAPACITY,
 };
 use core::{ops::ControlFlow, pin::Pin};
 use dope::{
@@ -9,43 +9,10 @@ use dope::{
     manifold::network::{conn::egress::exec, listener::conn, wire::Spec},
     net::link::egress::data,
 };
+use o3::buffer::bytes::window::Snapshot;
 use o3::depot::arena::slab;
-use sark_core::{
-    life::{exchange, sequence},
-    manifold::Content,
-};
+use sark_core::life::{exchange, sequence};
 use sark_http::h1::head::line;
-
-pub type Turn<'turn, 'd, D, ID, W, L> = session::raw::Turn<
-    'turn,
-    'd,
-    <D as session::Dispatch<'d, ID, W, L>>::Activity,
-    <L as sequence::Mode<conn::Id<'d, ID>>>::Session,
-    <D as session::Dispatch<'d, ID, W, L>>::Switch,
-    <L as sequence::Mode<conn::Id<'d, ID>>>::Response,
-    conn::Id<'d, ID>,
->;
-
-pub(super) type Scope<'s, 'turn, 'd, D, ID, W, L> = session::raw::RequestScope<
-    's,
-    <D as Dispatch<'d, ID, W, L>>::Request,
-    Turn<'turn, 'd, D, ID, W, L>,
-    L,
->;
-
-pub type Native<'out, 'a, 'w, 'd, D, ID, W, L> = Empty<
-    'out,
-    'a,
-    'w,
-    'd,
-    ID,
-    W,
-    Content<'d, <D as session::Dispatch<'d, ID, W, L>>::Frame>,
-    <L as sequence::Mode<conn::Id<'d, ID>>>::TransportTag,
-    <D as session::Dispatch<'d, ID, W, L>>::Mode,
->;
-
-pub type Step<N> = ControlFlow<session::Completion, N>;
 
 pub trait Dispatch<'d, ID, W, L>
 where
@@ -84,7 +51,7 @@ where
 
     fn route_stored<'out, 'a, 'w>(
         self: Pin<&mut Self>,
-        request: line::Request<recv::Buffer>,
+        request: line::Request<Snapshot<BODY_CAPACITY>>,
         input: &mut crate::Cursor<'_, '_>,
         state: &mut Self::Request,
         turn: &mut Turn<'_, 'd, Self, ID, W, L>,
@@ -101,18 +68,7 @@ where
         member: slab::raw::Anchored<'_, Self::Task, ID>,
         output: &mut output::raw::Response<'d, Self::Activity, L::Session>,
         quotas: &mut Self::Quotas,
-        turn: &mut output::raw::Drive<
-            '_,
-            '_,
-            '_,
-            'd,
-            ID,
-            W,
-            Self::Frame,
-            L::TransportTag,
-            Self::Mode,
-            L,
-        >,
+        turn: &mut Drive<'_, '_, '_, 'd, ID, W, Self::Frame, L::TransportTag, Self::Mode, L>,
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
     ) -> ControlFlow<()>;
 
@@ -132,18 +88,7 @@ where
     fn poll<const ACTIVATE: bool>(
         self: Pin<&mut Self>,
         output: &mut output::raw::Response<'d, Self::Activity, L::Session>,
-        turn: &mut output::raw::Drive<
-            '_,
-            '_,
-            '_,
-            'd,
-            ID,
-            W,
-            Self::Frame,
-            L::TransportTag,
-            Self::Mode,
-            L,
-        >,
+        turn: &mut Drive<'_, '_, '_, 'd, ID, W, Self::Frame, L::TransportTag, Self::Mode, L>,
     ) -> ControlFlow<()>;
 
     fn cancel(

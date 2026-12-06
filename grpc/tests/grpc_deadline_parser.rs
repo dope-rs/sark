@@ -2,17 +2,17 @@ pub mod common;
 
 use std::time::Duration;
 
-use common::headers;
+use common::headers::{self, Fields};
 use sark_grpc::{
     Code, Status,
     details::Diagnostic,
     protocol::{request, request::timeout::Error, response},
 };
-use sark_http::field::metadata::map::Owned;
+use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn units() {
-    let fields = headers::try_request([]).expect("request fields");
+    let fields = Fields(&headers::REQUEST, []);
     assert_eq!(
         request::Head::from_fields(&fields)
             .expect("absent timeout")
@@ -30,11 +30,13 @@ fn units() {
         (b"00000001S", Duration::from_secs(1)),
         (b"99999999H", Duration::from_secs(359_999_996_400)),
     ] {
-        let fields = headers::try_request([
-            Owned::try_new(b"grpc-timeout", value).expect("timeout field"),
-            Owned::try_new(b"x-kept", b"yes").expect("metadata field"),
-        ])
-        .expect("request fields");
+        let fields = Fields(
+            &headers::REQUEST,
+            [
+                Entry::new(b"grpc-timeout", value),
+                Entry::new(b"x-kept", b"yes"),
+            ],
+        );
         let head = request::Head::from_fields(&fields).expect("valid timeout");
         assert_eq!(head.timeout(), Some(duration));
         assert_eq!(head.metadata().values(b"grpc-timeout").next(), None);
@@ -43,10 +45,8 @@ fn units() {
             Some(b"yes".as_slice())
         );
     }
-    let first = headers::try_request([Owned::try_new(b"grpc-timeout", b"1S").expect("timeout")])
-        .expect("first request");
-    let second = headers::try_request([Owned::try_new(b"grpc-timeout", b"2S").expect("timeout")])
-        .expect("second request");
+    let first = Fields(&headers::REQUEST, [Entry::new(b"grpc-timeout", b"1S")]);
+    let second = Fields(&headers::REQUEST, [Entry::new(b"grpc-timeout", b"2S")]);
     assert!(
         request::Head::from_fields(&first).expect("first head")
             != request::Head::from_fields(&second).expect("second head")
@@ -68,8 +68,7 @@ fn invalid() {
         ),
         (b"1s", Error::Unit { byte: b's' }),
     ] {
-        let fields = headers::try_request([Owned::try_new(b"grpc-timeout", value).expect("field")])
-            .expect("request fields");
+        let fields = Fields(&headers::REQUEST, [Entry::new(b"grpc-timeout", value)]);
         let status = request::Head::from_fields(&fields)
             .err()
             .expect("invalid timeout");
@@ -97,11 +96,13 @@ fn invalid() {
             "wrong timeout diagnostic"
         );
     }
-    let fields = headers::try_request([
-        Owned::try_new(b"grpc-timeout", b"1S").expect("first timeout"),
-        Owned::try_new(b"grpc-timeout", b"2S").expect("second timeout"),
-    ])
-    .expect("request fields");
+    let fields = Fields(
+        &headers::REQUEST,
+        [
+            Entry::new(b"grpc-timeout", b"1S"),
+            Entry::new(b"grpc-timeout", b"2S"),
+        ],
+    );
     let status = request::Head::from_fields(&fields)
         .err()
         .expect("duplicate timeout");
@@ -113,12 +114,10 @@ fn invalid() {
 
 #[test]
 fn reserved() {
-    let fields = headers::try_response([Owned::try_new(b"grpc-timeout", b"bad").expect("field")])
-        .expect("response fields");
+    let fields = Fields(&headers::RESPONSE, [Entry::new(b"grpc-timeout", b"bad")]);
     let head = response::Head::from_fields(&fields).expect("ignored response timeout");
     assert_eq!(head.metadata().values(b"grpc-timeout").next(), None);
-    let fields = headers::try_trailers([Owned::try_new(b"grpc-timeout", b"bad").expect("field")])
-        .expect("trailer fields");
+    let fields = Fields(&headers::TRAILERS, [Entry::new(b"grpc-timeout", b"bad")]);
     assert_eq!(
         Status::from_fields(&fields)
             .expect("ignored trailer timeout")

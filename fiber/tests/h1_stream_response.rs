@@ -1,4 +1,3 @@
-use sark_fiber::server::Serve as _;
 pub mod common;
 
 use std::{
@@ -15,15 +14,12 @@ use common::{
     chunks::Trace,
     client,
     route::body::stream::*,
-    server::{
-        MAX_CONNECTIONS, Plan,
-        peer::{self, Endpoint as _},
-    },
+    server::{MAX_CONNECTIONS, Plan, peer::Endpoint as _},
 };
 use dope::{
     core::{
         driver::route::KeyTag,
-        executor::{Build as _, session::Observed},
+        executor::{Build as _, session::OBSERVE},
     },
     manifold::network::wire,
     manifold::{network::listener, timing::interval::Interval},
@@ -37,52 +33,53 @@ use sark_core::{
 };
 use sark_fiber::Config;
 use sark_h1::server::run;
+use sark_http::{
+    h1::{codec::decode::response::Decoder, framing::ResponseBody},
+    payload::response::Method,
+};
 
 #[test]
 fn pending_chunks_complete() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = StreamPendingDispatch::serve(
+            Plan::try_serve::<StreamPendingDispatch, _>(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
-            client::Shutdown
-                .try_observe(reports)
-                .expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             Ok::<(), Infallible>(())
         },
         |bind| {
             const DEPTH: usize = 16;
-            const RESPONSE_BYTES: usize = 117;
             let mut requests = b"GET /pipeline HTTP/1.1\r\nHost: x\r\n\r\n".repeat(DEPTH);
             requests
                 .extend_from_slice(b"GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-            let wire = peer::request_to_eof(bind, &requests, Duration::from_secs(2))
+            let wire = bind
+                .try_eof(&requests, Duration::from_secs(2))
                 .expect("pipeline followed by pending stream and EOF");
-            let (fixed, resp) = wire.split_at(DEPTH * RESPONSE_BYTES);
-            for reply in fixed.as_chunks::<RESPONSE_BYTES>().0 {
+            let decoder = Decoder::new(Method::Other);
+            let mut reply = wire.as_slice();
+            for index in 0..=DEPTH {
+                let head = decoder
+                    .scan(reply, reply.len())
+                    .expect("valid response head")
+                    .expect("complete response head");
                 assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
-                assert!(reply.ends_with(b"\r\n\r\nok"));
+                let body = &reply[head.header_len.get() as usize..];
+                if index < DEPTH {
+                    assert!(head.payload == ResponseBody::Fixed(2));
+                    reply = body.strip_prefix(b"ok").expect("pipeline body");
+                } else {
+                    assert!(head.payload == ResponseBody::Chunked);
+                    assert_eq!(
+                        body,
+                        b"5\r\nalpha\r\n5\r\n-beta\r\n6\r\n-gamma\r\n0\r\n\r\n"
+                    );
+                }
             }
-            let resp_str = String::from_utf8_lossy(resp);
-
-            assert!(
-                resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
-                "resp: {resp_str}"
-            );
-            assert!(
-                resp_str
-                    .to_lowercase()
-                    .contains("transfer-encoding: chunked"),
-                "resp: {resp_str}"
-            );
-            assert!(resp.ends_with(b"5\r\nalpha\r\n5\r\n-beta\r\n6\r\n-gamma\r\n0\r\n\r\n"));
         },
     )
     .expect("H1 test server");
@@ -93,12 +90,12 @@ fn fixed_stream_pipeline() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = StreamPendingDispatch::serve(
-                plan.with_bound(listener), context, (), Config::new(MAX_CONNECTIONS), &mut reports,
-                crate::common::expect,
-            );
-            client::Shutdown.try_observe(reports).expect("native reclamation");
+            Plan::try_serve::<StreamPendingDispatch, _>(
+                plan.with_bound(listener),
+                context,
+                (), Config::new(MAX_CONNECTIONS),
+            )
+            .expect("server claims and reclamation");
             Ok::<(), Infallible>(())
         },
         |bind| {
@@ -112,7 +109,7 @@ fn fixed_stream_pipeline() {
                 ("GET", "later-count", 5, "abcd", false),
             ] {
                 let request = format!("{method} /{path}?n={length} HTTP/1.1\r\nHost: x\r\n\r\nGET /pipeline HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-                let response = peer::request_to_eof(bind, request.as_bytes(), Duration::from_secs(3))
+                let response = bind.try_eof(request.as_bytes(), Duration::from_secs(3))
                     .expect("native response");
                 let response = str::from_utf8(&response).expect("ASCII response");
                 let (headers, wire) = response.split_once("\r\n\r\n").expect("response headers");
@@ -138,16 +135,13 @@ fn streams_response() {
     harness
         .run(
             |context, listener| {
-                let mut reports = Plan::try_reports(&server).expect("retirement plan");
-                let _done = StreamDispatch::<_>::serve(
+                Plan::try_serve::<StreamDispatch<_>, _>(
                     server.with_bound(listener),
                     context,
                     State(|result| result.expect("stream response")),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
-                    &mut reports,
-                    crate::common::expect,
-                );
-                    client::Shutdown.try_observe(reports).expect("native reclamation");
+                )
+                .expect("server claims and reclamation");
                 Ok::<(), Infallible>(())
             },
             |bind| {
@@ -161,9 +155,8 @@ fn streams_response() {
                     let request = format!(
                         "GET /absent {version}\r\nHost: x\r\nConnection: close\r\n\r\n",
                     );
-                    let wire = peer::request_to_eof(
-                        bind, request.as_bytes(), Duration::from_secs(2),
-                    ).expect("absent stream");
+                    let wire = bind.try_eof(request.as_bytes(), Duration::from_secs(2))
+                        .expect("absent stream");
                     let wire = str::from_utf8(&wire).expect("response headers");
                     assert!(wire.starts_with(&format!("{version} 200 OK\r\n")));
                     assert!(wire.contains("Content-Length: 0\r\n"));
@@ -218,25 +211,21 @@ fn streams_response() {
     harness.run(
         |context, listener| {
             let invoked = Cell::new(false);
-            let mut reports = Plan::try_reports(&server).expect("retirement plan");
-            let _done = StreamDispatch::<_>::serve(
-                    server.with_bound(listener),
-                    context,
-                    State(|result| {
+            Plan::try_serve::<StreamDispatch<_>, _>(
+                server.with_bound(listener),
+                context,
+                State(|result| {
                         invoked.set(true);
                         result.expect("echo response")
                     }),
                     sark_fiber::Config::new(0),
-                    &mut reports,
-                    crate::common::expect,
-                );
-                    client::Shutdown.try_observe(reports).expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             assert!(!invoked.get());
             Ok::<(), Infallible>(())
         },
         |bind| {
-            let response = peer::request_to_eof(
-                bind,
+            let response = bind.try_eof(
                 b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
                 Duration::from_secs(2),
             ).expect("rejected stream admission");
@@ -290,10 +279,10 @@ fn late_failure_closes() {
                         let listener = prepared.build(app, watched, session.driver()).expect("listener build");
                         let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                         let root = run::Root::new(listener, &clock, date);
-                        let outcome = Observed::run(session, root, |app| app.drive_until(wait));
+                        let outcome = OBSERVE.run(session, root, |app| app.drive_until(wait));
                         let (drive, shutdown) = watch.finish(outcome).expect("session");
                         assert!(shutdown.is_none(), "{shutdown:?}");
-                        let _requested = drive.expect("drive");
+                        let _ = drive.expect("drive");
                     }),
                     |native| native.expect("retirement"),
         );

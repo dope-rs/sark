@@ -2,7 +2,8 @@ use std::num::NonZero;
 
 use dope_quic::errors::Code;
 use sark_h3::conn::Error;
-use sark_http::field::{literal, metadata::block};
+use sark_http::field::metadata::block;
+use sark_http::literal;
 
 use crate::common::{
     conn::payload::Write as _,
@@ -104,7 +105,7 @@ fn rejects_excess_feedback() {
         .open_decoder(Id::new(3).expect("decoder id"))
         .expect("decoder stream");
     Receive::new(&mut receiver)
-        .owned(
+        .append(
             Id::new(2).expect("encoder id"),
             wire.try_wire().expect("encoder instructions"),
             Boundary::More,
@@ -116,7 +117,7 @@ fn rejects_excess_feedback() {
         .expect("decoder feedback")
         .expect("decoder feedback");
     assert_eq!(
-        Receive::new(&mut receiver).owned(
+        Receive::new(&mut receiver).append(
             id,
             block.try_frame(TYPE_HEADERS).expect("HEADERS frame"),
             Boundary::More,
@@ -159,7 +160,7 @@ fn blocked_limit_is_exact() {
     })
     .expect("fixed H3 QPACK scenario must succeed");
     Receive::new(&mut receiver)
-        .owned(
+        .append(
             Id::new(0).expect("stream id"),
             first
                 .into_wire()
@@ -168,7 +169,7 @@ fn blocked_limit_is_exact() {
             Boundary::More,
         )
         .expect("fixed H3 QPACK scenario must succeed");
-    let result = Receive::new(&mut receiver).owned(
+    let result = Receive::new(&mut receiver).append(
         Id::new(4).expect("stream id"),
         second
             .into_wire()

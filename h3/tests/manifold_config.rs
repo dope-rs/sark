@@ -1,5 +1,6 @@
 use dope_quic::{
-    config, conn::life::options::Options, proto::cid, runtime::endpoint::config::Config,
+    config::keys::Identity, conn::life::options::Options, proto::cid,
+    runtime::endpoint::config::Config,
 };
 use sark_h3::manifold::server::{self, ConfigError, startup};
 
@@ -10,7 +11,7 @@ fn rejects_fixed_layout() {
     };
     let result = startup::Plan::<0>::try_new(
         "127.0.0.1:0".parse().expect("loopback bind address"),
-        config::keys::Identity::from_seed(&[0x6a; 32])
+        Identity::from_seed(&[0x6a; 32])
             .expect("fixture signing key")
             .server()
             .expect("fixture TLS config"),

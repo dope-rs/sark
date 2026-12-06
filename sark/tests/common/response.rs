@@ -5,10 +5,11 @@ use o3::buffer::{
     write::{self, Sink as _, consume},
 };
 use sark::http::{
-    field::{self, Value},
+    field::{self, Value, storage::Lower},
     payload::{
         fixed, response,
         response::{
+            Encoded,
             dispatch::{Never, Transaction},
             encoded, exact, headers,
             status::{self, Code},
@@ -27,13 +28,13 @@ pub enum Error {
 }
 
 pub struct Fields<'out> {
-    pub out: write::Staged<&'out mut Vec<u8>, usize>,
+    pub out: write::raw::Slice<'out>,
 }
 
-impl<'field> field::Sink<'field, headers::Application> for &mut Fields<'_> {
+impl<'field> field::Sink<'field> for &mut Fields<'_> {
     type Error = consume::Error;
 
-    fn entry(self, field: headers::Entry<'field>) -> Result<Self, Self::Error> {
+    fn entry(self, field: field::Entry<'field>) -> Result<Self, Self::Error> {
         self.out
             .write_slices([field.name(), b": ", field.value().as_bytes(), b"\r\n"])?;
         Ok(self)
@@ -41,7 +42,7 @@ impl<'field> field::Sink<'field, headers::Application> for &mut Fields<'_> {
 
     fn encoded_with<E: field::Encode>(
         self,
-        name: headers::Name<&'field [u8]>,
+        name: Lower<&'field [u8]>,
         value: E,
         _: field::Indexing,
     ) -> Result<Self, Self::Error> {
@@ -109,7 +110,7 @@ impl<'req, 'd, Ranges: Copy + 'd> Transaction<'req, 'd, Never, Ranges> for Slice
             .try_limit(limit, 0)
             .map_err(storage::BuildError::Capacity)
             .map_err(Error::Build)?;
-        let len = encoded::write::<EXACT, _, _>(body, target).map_err(Error::Build)?;
+        let len = Encoded::<EXACT>.write(body, target).map_err(Error::Build)?;
         Ok((Status::code(status), len))
     }
 
@@ -156,6 +157,7 @@ impl response::Encode for RawBody<'_> {
 #[sark::response(exact)]
 #[header("content-type", "text/plain")]
 #[header_static("Cache-Control", "no-store")]
+#[header("pragma", "no-cache")]
 pub struct RawReply<'req> {
     pub status: Code,
     pub body: RawBody<'req>,
@@ -187,21 +189,21 @@ pub struct Unsigned {
 }
 
 #[derive(Default)]
-pub struct Counted {
-    pub bytes: &'static [u8],
+pub struct Counted<'a> {
+    pub bytes: &'a [u8],
     pub sizes: Cell<usize>,
     pub bounds: Cell<usize>,
     pub writes: Cell<usize>,
 }
 
-impl Size for &Counted {
+impl Size for &Counted<'_> {
     fn json_size(&self) -> usize {
         self.sizes.set(self.sizes.get() + 1);
         self.bytes.len()
     }
 }
 
-impl TryMaxSize for &Counted {
+impl TryMaxSize for &Counted<'_> {
     type Error = exact::Overflow;
 
     fn try_max_size(&self) -> Result<usize, Self::Error> {
@@ -210,7 +212,7 @@ impl TryMaxSize for &Counted {
     }
 }
 
-impl TryEncode for &Counted {
+impl TryEncode for &Counted<'_> {
     fn try_write<W: write::Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
         self.writes.set(self.writes.get() + 1);
         writer.write_slice(self.bytes)
@@ -221,15 +223,7 @@ impl TryEncode for &Counted {
 #[header("content-type", "application/json")]
 pub struct CountedReply<'a> {
     pub status: Code,
-    pub body: &'a Counted,
-}
-
-#[sark::handler]
-pub fn borrowed<'a>(state: &Cell<&'a Counted>) -> CountedReply<'a> {
-    CountedReply {
-        status: Code::OK,
-        body: state.get(),
-    }
+    pub body: &'a Counted<'a>,
 }
 
 #[sark::response(raw)]

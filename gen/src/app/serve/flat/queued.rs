@@ -45,7 +45,7 @@ pub(in crate::app::serve) fn build(
     let mut r_cases = TokenStream::new();
     let mut r_arms = TokenStream::new();
     let r_type = format_ident!("{}Resumable", flat);
-    let r_entry = spec.state_generics.local("__resume_entry");
+    let r_entry = spec.state_generics.ident("__resume_entry");
     let mut c_cases = TokenStream::new();
     let mut cases = Vec::new();
     for task in exec.queued() {
@@ -126,15 +126,7 @@ pub(in crate::app::serve) fn build(
     let Some(last) = cases.len().checked_sub(1) else {
         return Flat::empty(flat);
     };
-    let repr = if u8::try_from(last).is_ok() {
-        quote!(u8)
-    } else if u16::try_from(last).is_ok() {
-        quote!(u16)
-    } else if u32::try_from(last).is_ok() {
-        quote!(u32)
-    } else {
-        quote!(usize)
-    };
+    let repr = serve::tag_repr(last);
     let has_body = !r_cases.is_empty();
     let resumes = has_body.then(|| {
         quote! {
@@ -157,7 +149,7 @@ pub(in crate::app::serve) fn build(
     };
     let [entry, quotas, value] = spec
         .state_generics
-        .locals(["__entry", "__quotas", "__value"]);
+        .idents(["__entry", "__quotas", "__value"]);
     let [target, source] = spec.state_generics.idents(["__Target", "__Source"]);
     let slot = spec.state_generics.lifetime("slot");
     let mut cancel = TokenStream::new();
@@ -201,7 +193,7 @@ pub(in crate::app::serve) fn build(
         let native = &paths.h2;
         let symbols = &spec.state_generics;
         let id = symbols.ident("__ResumeID");
-        let [value, phase] = symbols.locals(["__resume_value", "__resume_phase"]);
+        let [value, phase] = symbols.idents(["__resume_value", "__resume_phase"]);
         let selected = if has_body {
             quote!(#r_type)
         } else {

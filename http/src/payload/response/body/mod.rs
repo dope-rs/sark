@@ -231,8 +231,8 @@ impl<'d, Ranges: Copy + 'd> Body<'d, Ranges> for &mut &[u8] {
     }
 }
 
-impl<'d, 'input, 'ranges, 'bytes, Ranges: Copy + 'd, N: buffer::raw::Length> Body<'d, Ranges>
-    for &'input mut hold::raw::Set<'ranges, &'bytes [u8], N>
+impl<'d, Ranges: Copy + 'd, N: buffer::raw::Length> Body<'d, Ranges>
+    for &mut hold::raw::Set<'_, &[u8], N>
 {
     type Bound = bound::Unbounded;
     type Storage = storage::NonEmpty<storage::Shared>;
@@ -326,7 +326,7 @@ impl<'d, Inline: Copy, Ranges: Copy + 'd> Body<'d, Ranges>
     }
 }
 
-impl<'input, 'd, Ranges: Copy + 'd> Body<'d, Ranges> for segments::raw::View<'input, 'd, Ranges> {
+impl<'d, Ranges: Copy + 'd> Body<'d, Ranges> for segments::raw::View<'_, 'd, Ranges> {
     type Bound = bound::Unbounded;
     type Storage = segments::raw::Part<'d, Ranges>;
     type Prepared = Option<Self::Storage>;

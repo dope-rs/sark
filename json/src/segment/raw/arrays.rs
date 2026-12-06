@@ -255,7 +255,7 @@ fn frames<'d, C: frames::Context, F: Capture<C>>(
             }
             frames::State::Trailing => frames.state.tail(&mut frames.cursor, input, &mut left)?,
             frames::State::Release => {
-                if frames.input.release(&mut left).0.is_ready() {
+                if frames.input.release(&mut left).is_ready() {
                     return Ok(ControlFlow::Break(mem::take(&mut frames.values)));
                 }
             }
@@ -328,7 +328,7 @@ fn nested<'d, T: Decode<C>, C: Copy>(
             nested::State::Delimiter => rows.state.delimit(&mut rows.cursor, input, &mut left)?,
             nested::State::Trailing => rows.state.tail(&mut rows.cursor, input, &mut left)?,
             nested::State::Release => {
-                if rows.input.release(&mut left).0.is_ready() {
+                if rows.input.release(&mut left).is_ready() {
                     return Ok(ControlFlow::Break(mem::take(&mut rows.values)));
                 }
             }
@@ -352,7 +352,7 @@ unsafe impl<'d, C: frames::Context, F: Capture<C>> super::Materialize<'d, Vec<F:
             drop(self.values.pop());
             *budget -= 1;
         }
-        self.input.release(budget).0
+        self.input.release(budget)
     }
 
     fn step<'a>(
@@ -404,7 +404,7 @@ unsafe impl<'d, T: Decode<C>, C: Copy> super::Materialize<'d, Vec<T>> for Nested
         if Self::retire(&mut self.values, budget).is_pending() {
             return Poll::Pending;
         }
-        self.input.release(budget).0
+        self.input.release(budget)
     }
 
     fn step<'a>(

@@ -1,4 +1,4 @@
-use crate::wire::output::{Encoded, Error, Headers, Mode, Slot, Written};
+use crate::wire::output::{Error, Headers, Mode, Slot, Written};
 use crate::wire::response::{Writer, framing::Empty};
 use dope::{
     core::driver::route::Identity,
@@ -16,7 +16,7 @@ use sark_http::{
     payload::{
         compress::{self, Compression},
         fixed,
-        response::{Body, Destination, Encode, dispatch, encoded, headers::Application, status},
+        response::{Body, Destination, Encode, Encoded, dispatch, headers::Application, status},
     },
     request::Id,
 };
@@ -66,7 +66,7 @@ where
         required: bool,
         zipped: compress::Frozen,
         read: usize,
-    ) -> Encoded<'out, 'a, 'w, 'd, ID, W, P, K, M, I, G> {
+    ) -> Written<'out, 'a, 'w, 'd, ID, W, P, K, M, I, G> {
         super::copied::<POLLED>(capture, read, zipped.len(), evidence::Cause::Compressed);
         if required
             && native
@@ -210,7 +210,7 @@ where
         fields: &impl field::Source<Application>,
         body: impl Encode,
         len: usize,
-    ) -> Encoded<'out, 'a, 'w, 'd, ID, W, P, K, M, I, G> {
+    ) -> Written<'out, 'a, 'w, 'd, ID, W, P, K, M, I, G> {
         let mut out = Writer::exact(self.native.get_mut().header());
         let error = 'write: {
             let stored = 'stored: {
@@ -233,20 +233,13 @@ where
                             Err(error) => break 'write error,
                         };
                         if count == 0 {
-                            let head = base + tail.body().len();
-                            if head.checked_add(len).is_none() {
-                                break 'write Error::Overflow {
-                                    base: head,
-                                    added: len,
-                                };
-                            }
                             let required = *required;
                             let zipped = {
                                 let mut suffix = tail.body();
                                 let mut bytes = suffix.stage();
                                 if let Ok(mut target) = bytes.body().try_limit(len, 0) {
                                     if let Err(error) =
-                                        encoded::write::<true, _, _>(body, target.reborrow())
+                                        Encoded::<true>.write(body, target.reborrow())
                                     {
                                         break 'write Error::Build(error);
                                     }
@@ -266,10 +259,10 @@ where
                                         Err(error) => break 'write error,
                                     }
                                 } else {
-                                    let body = match encoded::build::<_, storage::Exact>(body, len)
-                                    {
+                                    let head = base + suffix.len();
+                                    let body = match super::external(head, len, body) {
                                         Ok(body) => body,
-                                        Err(error) => break 'write Error::Build(error),
+                                        Err(error) => break 'write error,
                                     };
                                     match Mode::encode(&mut **gzip, body.as_ref(), required) {
                                         Ok(None) => {
@@ -351,7 +344,7 @@ where
     A: StreamSlot<S, Owner = Option<(Key, Member)>>,
 {
     type Place = (Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>, &'e mut E);
-    type Stored = Encoded<'out, 'a, 'w, 'd, ID, W, P, K, M, (Key, Member), G>;
+    type Stored = Written<'out, 'a, 'w, 'd, ID, W, P, K, M, (Key, Member), G>;
 
     fn empty((native, _): Self::Place) -> Self::Stored {
         Written::Inline(native)
@@ -365,7 +358,7 @@ where
         (native, _): Self::Place,
         body: storage::NonEmpty<storage::Owned>,
     ) -> Self::Stored {
-        Written::External(write::raw::Output::stage(native, body.into_storage()))
+        Written::External(write::raw::Output::stage(native, body))
     }
 
     fn shared<const COPIED: bool>(

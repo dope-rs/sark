@@ -5,7 +5,11 @@ pub(in crate::field::metadata::hpack::decode) mod payload;
 pub(in crate::field::metadata::hpack::decode) mod repr;
 
 use crate::{
-    field::metadata::{block::buffer, map::record, section::rules},
+    field::metadata::{
+        block::{self, buffer},
+        map::record,
+        section::rules,
+    },
     payload::compress::dynamic,
 };
 use dynamic::{insert::stages, mode::Staged, plan, table};
@@ -22,8 +26,8 @@ pub(crate) struct Core {
     pub(in crate::field::metadata::hpack::decode) max_size_setting: usize,
     required_resize: Option<usize>,
     pub(in crate::field::metadata::hpack::decode) max_header_list_size: Option<usize>,
-    pub(in crate::field::metadata::hpack::decode) name_scratch: buffer::Names,
-    pub(in crate::field::metadata::hpack::decode) value_scratch: buffer::Values,
+    pub(in crate::field::metadata::hpack::decode) name_scratch: buffer::Buffer<block::Scan>,
+    pub(in crate::field::metadata::hpack::decode) value_scratch: buffer::Buffer<block::Value>,
 }
 
 impl Core {
@@ -55,6 +59,25 @@ impl Core {
         self.required_resize = None;
         Ok(())
     }
+
+    pub(super) fn decode_to<M: mode::Kind, A: rules::Push>(
+        &mut self,
+        table: stages::Ready,
+        mut input: &[u8],
+        budget: &mut limit::Budget,
+        sink: &mut M,
+    ) -> Result<stages::Ready, M::Error> {
+        match complete::run::<M, A>(self, table, &mut input, budget, sink) {
+            complete::Outcome::Complete(table) => {
+                self.check_resize()?;
+                Ok(table)
+            }
+            complete::Outcome::Integer(..) | complete::Outcome::Literal(..) => {
+                Err(decode::Error::NeedMore.into())
+            }
+            complete::Outcome::Failed(cause) => Err(cause),
+        }
+    }
 }
 
 impl Decoder {
@@ -74,8 +97,8 @@ impl Decoder {
                 max_size_setting: max,
                 required_resize: None,
                 max_header_list_size: None,
-                name_scratch: buffer::Names::new(),
-                value_scratch: buffer::Values::new(),
+                name_scratch: buffer::Buffer::new(),
+                value_scratch: buffer::Buffer::new(),
             },
         }
     }
@@ -121,26 +144,13 @@ impl Decoder {
             .map(|field| (field.name().span(), field.value()))
     }
 
-    pub fn discard(self, input: &[u8]) -> Result<Self, decode::Error> {
-        self.decode_to::<(), rules::RejectPush>(input, &mut limit::Budget::new(None), &mut ())
-    }
-
-    pub(super) fn decode_to<M: mode::Kind, A: rules::Push>(
-        mut self,
-        mut input: &[u8],
-        budget: &mut limit::Budget,
-        sink: &mut M,
-    ) -> Result<Self, M::Error> {
-        match complete::run::<M, A>(&mut self.core, self.dyn_table, &mut input, budget, sink) {
-            complete::Outcome::Complete(table) => {
-                self.core.check_resize()?;
-                self.dyn_table = table;
-                Ok(self)
-            }
-            complete::Outcome::Integer(..) | complete::Outcome::Literal(..) => {
-                Err(decode::Error::NeedMore.into())
-            }
-            complete::Outcome::Failed(cause) => Err(cause),
-        }
+    pub fn discard(mut self, input: &[u8]) -> Result<Self, decode::Error> {
+        self.dyn_table = self.core.decode_to::<(), rules::RejectPush>(
+            self.dyn_table,
+            input,
+            &mut limit::Budget::new(None),
+            &mut (),
+        )?;
+        Ok(self)
     }
 }

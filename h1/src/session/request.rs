@@ -1,11 +1,12 @@
 use crate::{
     Cursor, session,
-    wire::{Failure, InputError, parsing, recv},
+    wire::{Failure, InputError, parsing, recv::BODY_CAPACITY},
 };
 use dope::{
     core::driver::route::Identity,
     manifold::network::{listener::conn, wire},
 };
+use o3::buffer::bytes::window::Snapshot;
 use o3::buffer::write::Sink as _;
 use sark_core::life::sequence;
 use sark_http::{
@@ -20,7 +21,7 @@ use std::{num::NonZero, ops::ControlFlow, pin::Pin};
 pub trait Request {
     fn has_input(&self) -> bool;
     fn has_work(&self) -> bool;
-    fn pending_line(&mut self, source: recv::Buffer);
+    fn pending_line(&mut self, source: Snapshot<BODY_CAPACITY>);
     fn clear(&mut self);
 
     fn begin<'out, 'a, 'w, 'd: 'a + 'w, ID, W, L, D>(
@@ -50,12 +51,10 @@ pub trait Request {
                     parsing::Rejection::Close(canned::BAD_REQUEST)
                 } else {
                     let capacity = NonZero::new(bytes.len()).unwrap_or(NonZero::<usize>::MIN);
-                    match recv::Buffer::try_copy(bytes, capacity) {
+                    match Snapshot::<BODY_CAPACITY>::try_copy(bytes, capacity) {
                         Ok(source) => {
                             self.pending_line(source);
-                            return ControlFlow::Break(unsafe {
-                                turn.pause_head(self, input, native, life)
-                            });
+                            return ControlFlow::Break(turn.pause_head(self, input, native, life));
                         }
                         Err(cause) => {
                             parsing::Rejection::Failed(Failure::Input(InputError::Storage(cause)))
@@ -65,7 +64,7 @@ pub trait Request {
             }
             Err(_) => parsing::Rejection::Close(canned::BAD_REQUEST),
         };
-        ControlFlow::Break(unsafe { turn.reject_line(self, input, reason, native, life) })
+        ControlFlow::Break(turn.reject_line(self, input, reason, native, life))
     }
 }
 
@@ -90,7 +89,7 @@ pub(super) fn fragment<'a, 'd>(
 }
 
 pub(super) fn extend<'d>(
-    source: &mut recv::Buffer,
+    source: &mut Snapshot<BODY_CAPACITY>,
     fragment: &[u8],
 ) -> Result<bool, parsing::Rejection<'d>> {
     use crate::wire::parsing::Rejection;

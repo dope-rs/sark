@@ -1,5 +1,5 @@
-use sark_http::field::literal;
 use sark_http::field::metadata::block;
+use sark_http::literal;
 
 use crate::common::{
     conn::{build::Fields as _, next_event},
@@ -34,7 +34,7 @@ fn push_fin_after_headers() {
         .headers(Id::ZERO, Authority, Boundary::End)
         .expect("originating request");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             VarInt::ZERO
                 .try_promise(&Authority.try_block().expect("promised request"))
@@ -52,7 +52,7 @@ fn push_fin_after_headers() {
         .expect("headers");
     let headers = (&block).try_frame(frame::TYPE_HEADERS).expect("frame");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             id,
             VarInt::ZERO.try_stream(&headers).expect("push wire"),
             Boundary::More,
@@ -63,7 +63,7 @@ fn push_fin_after_headers() {
         Some(Event::PushHeaders { .. })
     ));
     Receive::new(&mut conn)
-        .borrowed(id, &[], Boundary::End)
+        .append(id, &[], Boundary::End)
         .expect("push fin");
     let finished = next_event(&mut conn)
         .expect("completion")

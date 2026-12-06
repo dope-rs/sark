@@ -1,4 +1,3 @@
-use super::{Segments, Transition};
 use crate::body::{AsciiU64, Contiguous, Intake, Seal, Segmented, admit, credit, flow};
 use crate::route::Reject;
 use core::{
@@ -27,8 +26,8 @@ pub trait Buffer<'d>: Seal + Sized {
     type Parts: Copy + Default;
     type Scan: AsMut<[AsciiU64]> + Copy + Default;
     type Part;
-    type Error: super::Failure;
-    type JoinError: super::Failure;
+    type Error: flow::raw::Failure;
+    type JoinError: flow::raw::Failure;
     type Ready<'a>;
     type Ranged<'frame, 'ranges, N: buffer::raw::Length + 'ranges>;
     type FreshError: Debug;
@@ -67,16 +66,16 @@ pub trait Buffer<'d>: Seal + Sized {
     fn push(
         source: &mut Self::Storage<(), ()>,
         scan: &mut Self::Scan,
-        added: Segments<'d>,
-    ) -> Transition<(), Segments<'d>, assembly::Error>;
+        added: flow::raw::Segments<'d>,
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d>, assembly::Error>;
     /// # Safety
     /// Source and destination belong to the supplied original native root.
     unsafe fn join<I: Copy + mem::raw::Convert<()>>(
         source: &mut Self::Storage<I, Infallible>,
         scan: &mut Self::Scan,
-        added: Segments<'d, I, Infallible>,
+        added: flow::raw::Segments<'d, I, Infallible>,
         root: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Transition<(), Segments<'d, I, Infallible>, Self::JoinError>;
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d, I, Infallible>, Self::JoinError>;
 
     fn poll<I: Copy, R: Copy>(
         source: &mut Self::Closed<I, R>,
@@ -96,15 +95,15 @@ pub trait Buffer<'d>: Seal + Sized {
         scan: Self::Scan,
         parts: &Self::Parts,
         len: usize,
-    ) -> Transition<Self::Completed<'a, I, R>, slot::Occupied<'a, O>, Self::Error>
+    ) -> flow::raw::Transition<Self::Completed<'a, I, R>, slot::Occupied<'a, O>, Self::Error>
     where
         Self: 'a,
         'd: 'a;
     fn reject(error: &Self::Error) -> Reject {
-        super::Failure::reject(error)
+        flow::raw::Failure::reject(error)
     }
     fn reject_join(error: &Self::JoinError) -> Reject {
-        super::Failure::reject(error)
+        flow::raw::Failure::reject(error)
     }
 
     fn fresh<'a>(source: &'a [u8], scan: Self::Scan, len: usize) -> Self::Ready<'a>;
@@ -118,7 +117,7 @@ pub trait Buffer<'d>: Seal + Sized {
     }
 }
 
-impl<'d, S: super::Scalar> Buffer<'d> for S {
+impl<'d, S: flow::raw::Scalar> Buffer<'d> for S {
     type Storage<I: Copy, R: Copy> = ();
     type Closed<I: Copy, R: Copy> = ();
     type Output<I: Copy, R: Copy> = S::Value;
@@ -137,17 +136,17 @@ impl<'d, S: super::Scalar> Buffer<'d> for S {
     fn push(
         _: &mut (),
         scan: &mut Self::Scan,
-        source: Segments<'d>,
-    ) -> Transition<(), Segments<'d>, assembly::Error> {
+        source: flow::raw::Segments<'d>,
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d>, assembly::Error> {
         S::consume(scan, source);
         Ok(())
     }
     unsafe fn join<I: Copy + mem::raw::Convert<()>>(
         _: &mut (),
         scan: &mut Self::Scan,
-        source: Segments<'d, I, Infallible>,
+        source: flow::raw::Segments<'d, I, Infallible>,
         _: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Transition<(), Segments<'d, I, Infallible>, Infallible> {
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d, I, Infallible>, Infallible> {
         S::consume(scan, source);
         Ok(())
     }
@@ -170,7 +169,7 @@ impl<'d, S: super::Scalar> Buffer<'d> for S {
         scan: Self::Scan,
         _parts: &Self::Parts,
         len: usize,
-    ) -> Transition<Self::Completed<'a, I, R>, slot::Occupied<'a, O>, Self::Error>
+    ) -> flow::raw::Transition<Self::Completed<'a, I, R>, slot::Occupied<'a, O>, Self::Error>
     where
         Self: 'a,
         'd: 'a,
@@ -197,11 +196,11 @@ impl<'d, S: super::Scalar> Buffer<'d> for S {
 }
 
 impl<'d> Buffer<'d> for Segmented {
-    type Storage<I: Copy, R: Copy> = Segments<'d, I, R>;
-    type Closed<I: Copy, R: Copy> = Segments<'d, I, R>;
-    type Output<I: Copy, R: Copy> = Segments<'d, I, R>;
+    type Storage<I: Copy, R: Copy> = flow::raw::Segments<'d, I, R>;
+    type Closed<I: Copy, R: Copy> = flow::raw::Segments<'d, I, R>;
+    type Output<I: Copy, R: Copy> = flow::raw::Segments<'d, I, R>;
     type Completed<'a, I: Copy + 'a, R: Copy + 'a>
-        = slot::Occupied<'a, Segments<'d, I, R>>
+        = slot::Occupied<'a, flow::raw::Segments<'d, I, R>>
     where
         'd: 'a;
     type Credit = credit::Amount;
@@ -214,10 +213,14 @@ impl<'d> Buffer<'d> for Segmented {
     fn from_source<I: Copy, R: Copy>(
         source: segments::raw::Data<'d, I, R>,
         _: &mut (),
-    ) -> Segments<'d, I, R> {
+    ) -> flow::raw::Segments<'d, I, R> {
         Some(source)
     }
-    fn retained<I: Copy, R: Copy>(state: &Segments<'d, I, R>, _: usize, _: &()) -> credit::Amount {
+    fn retained<I: Copy, R: Copy>(
+        state: &flow::raw::Segments<'d, I, R>,
+        _: usize,
+        _: &(),
+    ) -> credit::Amount {
         match state {
             Some(source) => credit::Amount::new(
                 source.len().get(),
@@ -229,16 +232,16 @@ impl<'d> Buffer<'d> for Segmented {
     fn push(
         state: &mut Self::Storage<(), ()>,
         _: &mut Self::Scan,
-        source: Segments<'d>,
-    ) -> Transition<(), Segments<'d>, assembly::Error> {
+        source: flow::raw::Segments<'d>,
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d>, assembly::Error> {
         extend(state, source)
     }
     unsafe fn join<I: Copy + mem::raw::Convert<()>>(
         state: &mut Self::Storage<I, Infallible>,
         _: &mut Self::Scan,
-        source: Segments<'d, I, Infallible>,
+        source: flow::raw::Segments<'d, I, Infallible>,
         root: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Transition<(), Segments<'d, I, Infallible>, segments::Error> {
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d, I, Infallible>, segments::Error> {
         unsafe { join(state, source, root) }
     }
     fn poll<I: Copy, R: Copy>(
@@ -251,7 +254,7 @@ impl<'d> Buffer<'d> for Segmented {
     fn finish<I: Copy, R: Copy, A: Copy>(
         owner: slot::Occupied<'_, flow::raw::Receiver<'d, Self, I, R, admit::Finished, A>>,
         _: (),
-    ) -> Segments<'d, I, R> {
+    ) -> flow::raw::Segments<'d, I, R> {
         let mut owner = owner.into_uninit();
         // SAFETY: the sole source leaves this retired parent; its remaining fields are Copy.
         unsafe { ptr::read(ptr::addr_of!((*owner.get_mut().as_mut_ptr()).source)) }
@@ -262,7 +265,7 @@ impl<'d> Buffer<'d> for Segmented {
         _scan: Self::Scan,
         _parts: &Self::Parts,
         _len: usize,
-    ) -> Transition<Self::Completed<'a, I, R>, slot::Occupied<'a, O>, Self::Error>
+    ) -> flow::raw::Transition<Self::Completed<'a, I, R>, slot::Occupied<'a, O>, Self::Error>
     where
         'd: 'a,
     {
@@ -290,7 +293,7 @@ impl<'d> Buffer<'d> for Segmented {
 }
 
 impl<'d> Buffer<'d> for Contiguous {
-    type Storage<I: Copy, R: Copy> = Segments<'d, (), R>;
+    type Storage<I: Copy, R: Copy> = flow::raw::Segments<'d, (), R>;
     type Closed<I: Copy, R: Copy> = segments::raw::Normalize<'d, R>;
     type Output<I: Copy, R: Copy> = storage::Shared<resident::State<'d>>;
     type Completed<'a, I: Copy + 'a, R: Copy + 'a>
@@ -323,12 +326,12 @@ impl<'d> Buffer<'d> for Contiguous {
     fn from_source<I: Copy, R: Copy>(
         source: segments::raw::Data<'d, I, R>,
         parts: &mut segments::Count,
-    ) -> Segments<'d, (), R> {
+    ) -> flow::raw::Segments<'d, (), R> {
         *parts = segments::Count::new(source.count().get());
         Some(source.into_inline())
     }
     fn retained<I: Copy, R: Copy>(
-        _: &Segments<'d, (), R>,
+        _: &flow::raw::Segments<'d, (), R>,
         len: usize,
         parts: &segments::Count,
     ) -> credit::Amount {
@@ -337,16 +340,16 @@ impl<'d> Buffer<'d> for Contiguous {
     fn push(
         state: &mut Self::Storage<(), ()>,
         _: &mut Self::Scan,
-        source: Segments<'d>,
-    ) -> Transition<(), Segments<'d>, assembly::Error> {
+        source: flow::raw::Segments<'d>,
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d>, assembly::Error> {
         extend(state, source)
     }
     unsafe fn join<I: Copy + mem::raw::Convert<()>>(
         state: &mut Self::Storage<I, Infallible>,
         _: &mut Self::Scan,
-        source: Segments<'d, I, Infallible>,
+        source: flow::raw::Segments<'d, I, Infallible>,
         root: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Transition<(), Segments<'d, I, Infallible>, segments::Error> {
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d, I, Infallible>, segments::Error> {
         unsafe { join(state, source, root) }
     }
     fn poll<I: Copy, R: Copy>(
@@ -373,7 +376,7 @@ impl<'d> Buffer<'d> for Contiguous {
         _scan: Self::Scan,
         parts: &Self::Parts,
         _len: usize,
-    ) -> Transition<Self::Completed<'a, I, R>, slot::Occupied<'a, O>, Self::Error>
+    ) -> flow::raw::Transition<Self::Completed<'a, I, R>, slot::Occupied<'a, O>, Self::Error>
     where
         'd: 'a,
     {
@@ -415,9 +418,9 @@ impl<'d> Buffer<'d> for Contiguous {
 }
 
 fn extend<'d>(
-    state: &mut Segments<'d>,
-    source: Segments<'d>,
-) -> Transition<(), Segments<'d>, assembly::Error> {
+    state: &mut flow::raw::Segments<'d>,
+    source: flow::raw::Segments<'d>,
+) -> flow::raw::Transition<(), flow::raw::Segments<'d>, assembly::Error> {
     match source {
         Some(source) => segments::raw::Data::try_extend(state, source).map_err(|rejected| {
             let (source, error) = rejected.into_parts();
@@ -427,10 +430,10 @@ fn extend<'d>(
     }
 }
 unsafe fn join<'d, I: Copy, J: Copy + mem::raw::Convert<I>>(
-    state: &mut Segments<'d, I, Infallible>,
-    source: Segments<'d, J, Infallible>,
+    state: &mut flow::raw::Segments<'d, I, Infallible>,
+    source: flow::raw::Segments<'d, J, Infallible>,
     root: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-) -> Transition<(), Segments<'d, J, Infallible>, segments::Error> {
+) -> flow::raw::Transition<(), flow::raw::Segments<'d, J, Infallible>, segments::Error> {
     match source {
         Some(source) => {
             unsafe { segments::raw::Data::try_join(state, source, root) }.map_err(|rejected| {

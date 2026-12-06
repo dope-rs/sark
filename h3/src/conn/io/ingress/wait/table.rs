@@ -4,7 +4,7 @@ use o3::{
     depot::{
         arena::slab::key,
         map,
-        queue::{indexed::slab, tagged},
+        queue::{indexed::slab, links, tagged},
     },
 };
 
@@ -20,7 +20,7 @@ use crate::conn::{
 type Entries = slab::Slab<Id, (), { u32::MAX }, tagged::raw::Hook, 2, map::Plan>;
 
 pub(in crate::conn) struct Member {
-    key: key::Handle<(), { u32::MAX }, true>,
+    key: key::Handle<(), { u32::MAX }, links::Index>,
 }
 
 pub(in crate::conn) struct Table {
@@ -83,9 +83,7 @@ impl Table {
     }
 
     pub(in crate::conn) fn feedback(&self) -> Option<Id> {
-        self.entries
-            .front_pair(Lane::Feedback.index())
-            .map(|(_, id)| *id)
+        Some(*self.entries.front_pair(Lane::Feedback.index())?.1)
     }
 
     pub(in crate::conn) fn remove(&mut self, member: &mut Option<Member>) -> Result<(), Error> {

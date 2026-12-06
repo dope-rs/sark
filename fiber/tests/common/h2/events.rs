@@ -4,7 +4,7 @@ use dope::{
     core::driver::route::{Identity, KeyTag},
     manifold::network::{listener::conn, wire},
 };
-use dope_test::harness::signals::Progress;
+use dope_test::harness::{observe::VecCellExt as _, signals::Progress};
 use o3::buffer::{hold, pool};
 use sark_core::life::{self, audit, exchange};
 use sark_h2::{
@@ -12,8 +12,10 @@ use sark_h2::{
     server::app::{self, Fault},
     stream,
 };
-#[derive(Clone, Copy)]
-pub struct Log<'a, 'name, F>(pub &'a Cell<Vec<(&'name str, u64)>>, pub F);
+pub struct Log<'a, 'name>(
+    pub &'a Cell<Vec<(&'name str, u64)>>,
+    pub &'a mut Vec<String>,
+);
 
 pub struct Count<'a, 'name> {
     pub facts: &'a Cell<Vec<(&'name str, u64)>>,
@@ -94,19 +96,19 @@ pub struct Credit {
     pub invalid: bool,
 }
 
-pub struct CreditLog<'a, 'name, F> {
-    pub log: Log<'a, 'name, F>,
+pub struct CreditLog<'a, 'name> {
+    pub log: Log<'a, 'name>,
     pub state: &'a Cell<Credit>,
 }
 
-pub struct PoolLog<'a, O> {
-    pub log: O,
+pub struct PoolLog<'a, 'name> {
+    pub log: Log<'a, 'name>,
     pub pool: &'a pool::Pool,
     pub released: &'a Cell<Option<(hold::Charge, usize)>>,
 }
 
-impl<C: Copy, S: Copy, O: life::Observer<C, S>> life::Observer<C, S> for PoolLog<'_, O> {
-    fn observe(&mut self, event: life::Event<C, S>) {
+impl<'d, ID: Identity> life::Observer<conn::Id<'d, ID>, stream::Key> for PoolLog<'_, '_> {
+    fn observe(&mut self, event: life::Event<conn::Id<'d, ID>, stream::Key>) {
         use sark_http::owner::{Change, cause};
 
         if let life::Event::ResponseOwnership(effect) = &event
@@ -119,17 +121,15 @@ impl<C: Copy, S: Copy, O: life::Observer<C, S>> life::Observer<C, S> for PoolLog
     }
 
     fn diagnostic<E: fmt::Debug>(&mut self, cause: &E) {
-        self.log.diagnostic(cause);
+        life::Observer::<conn::Id<'d, ID>, stream::Key>::diagnostic(&mut self.log, cause);
     }
 
-    fn audit(&mut self, conn: C, state: audit::Snapshot) {
+    fn audit(&mut self, conn: conn::Id<'d, ID>, state: audit::Snapshot) {
         self.log.audit(conn, state);
     }
 }
 
-impl<'d, ID: Identity, F: FnMut(&dyn fmt::Debug)> life::Observer<conn::Id<'d, ID>, stream::Key>
-    for CreditLog<'_, '_, F>
-{
+impl<'d, ID: Identity> life::Observer<conn::Id<'d, ID>, stream::Key> for CreditLog<'_, '_> {
     fn observe(&mut self, event: life::Event<conn::Id<'d, ID>, stream::Key>) {
         {
             let mut state = self.state.take();
@@ -160,10 +160,7 @@ impl<'d, ID: Identity, F: FnMut(&dyn fmt::Debug)> life::Observer<conn::Id<'d, ID
     }
 
     fn diagnostic<E: fmt::Debug>(&mut self, cause: &E) {
-        <Log<'_, '_, F> as life::Observer<conn::Id<'d, ID>, stream::Key>>::diagnostic(
-            &mut self.log,
-            cause,
-        );
+        life::Observer::<conn::Id<'d, ID>, stream::Key>::diagnostic(&mut self.log, cause);
     }
 
     fn audit(&mut self, conn: conn::Id<'d, ID>, snapshot: audit::Snapshot) {
@@ -174,9 +171,7 @@ impl<'d, ID: Identity, F: FnMut(&dyn fmt::Debug)> life::Observer<conn::Id<'d, ID
     }
 }
 
-impl<'d, ID: Identity, F: FnMut(&dyn fmt::Debug)> life::Observer<conn::Id<'d, ID>, stream::Key>
-    for Log<'_, '_, F>
-{
+impl<'d, ID: Identity> life::Observer<conn::Id<'d, ID>, stream::Key> for Log<'_, '_> {
     fn observe(&mut self, event: life::Event<conn::Id<'d, ID>, stream::Key>) {
         use sark_core::life::{Event, Outcome};
 
@@ -265,7 +260,8 @@ impl<'d, ID: Identity, F: FnMut(&dyn fmt::Debug)> life::Observer<conn::Id<'d, ID
     }
 
     fn diagnostic<E: fmt::Debug>(&mut self, cause: &E) {
-        (self.1)(cause);
+        self.1.push(format!("{cause:?}"));
+        self.0.push(("diagnostic", u64::MAX));
     }
 
     fn audit(&mut self, conn: conn::Id<'d, ID>, _: audit::Snapshot) {

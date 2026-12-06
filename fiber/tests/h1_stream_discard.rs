@@ -1,12 +1,33 @@
 pub mod common;
 
-use std::{net::Shutdown, thread, time::Duration};
+use std::{convert::Infallible, net::Shutdown, thread, time::Duration};
 
 use common::{
     route::{body::discard::*, chunked::peer::Peer},
-    server::Plan,
+    server::{DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS, Plan},
 };
+use dope::core::{driver::route::KeyTag, io::socket::Listener};
+use dope::runtime::process;
 use dope_test::harness::peer;
+use sark_fiber::{Config, Throughput};
+use sark_h1::server::run;
+
+fn serve(
+    plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
+    context: process::Shutdown<'_>,
+    listener: Listener,
+) -> Result<(), Infallible> {
+    std::assert_matches!(
+        Plan::try_serve::<StreamDiscardDispatch, _>(
+            plan.with_bound(listener),
+            context,
+            (),
+            Config::new(MAX_CONNECTIONS),
+        ),
+        Ok(())
+    );
+    Ok(())
+}
 
 #[test]
 fn large_body_reuses_conn() {

@@ -1,5 +1,5 @@
 use crate::{
-    Code, metadata,
+    FieldPlan,
     protocol::section::Destination,
     server::{
         Connection, Lease, call, output,
@@ -28,7 +28,7 @@ use sark_h2::{
     server::{
         app,
         runtime::input,
-        task::{self, timers},
+        task::{self, timers, works},
     },
     stream::Key,
 };
@@ -43,12 +43,12 @@ pub(in crate::server) use events::{Cold, Service};
 pub use io::Io;
 pub(in crate::server) use store::Store;
 
-pub struct Active<'bank, 'd, G, Route, P: Iterator, T = ()> {
-    pub(in crate::server) storage: storage::raw::Lazy<Store<'d, Route, P, T>>,
+pub struct Active<'bank, 'd, G: call::raw::Application<'d>> {
+    pub(in crate::server) storage: storage::raw::Lazy<Store<'d, G, G::Producer, G::Trailers>>,
     pub(in crate::server) active: Lease<'bank, G>,
 }
 
-impl<'d, G, Route, P: Iterator, T> Active<'_, 'd, G, Route, P, T> {
+impl<'d, G: call::raw::Application<'d>> Active<'_, 'd, G> {
     pub fn released(&mut self) {
         if let storage::raw::Lazy::Ready(store) = &mut self.storage {
             store.io.egress_released = true;
@@ -74,10 +74,9 @@ impl<'d, G, Route, P: Iterator, T> Active<'_, 'd, G, Route, P, T> {
     }
 }
 
-impl<'d, G, Route, P: Iterator, T> Active<'_, 'd, G, Route, P, T>
+impl<'d, G: call::raw::Application<'d>> Active<'_, 'd, G>
 where
-    for<'value> &'value P::Item: buffer::raw::Initializer,
-    T: Default + From<metadata::Decoded>,
+    for<'value> &'value <G::Producer as Iterator>::Item: buffer::raw::Initializer,
 {
     pub fn activity(&self) -> schedule::Quiescence {
         match &self.storage {
@@ -109,7 +108,7 @@ where
                 let Some(mut entry) = store.rows.entry_at_mut(index) else {
                     continue;
                 };
-                let _ = native.streams().headers().discard(entry.key());
+                let _ = native.egress().discard(entry.key());
                 let mut released = false;
                 unsafe { store.io.clear_row(index, entry.get_mut(), &mut released) };
                 entry.discard();
@@ -117,21 +116,18 @@ where
             store.io.call_deadlines = None;
             store.io.egress_released = false;
             if !store.is_quiescent(readyset) {
-                native.control().goaway(ErrorCode::InternalError);
+                native.goaway(ErrorCode::InternalError);
             }
         }
     }
 
     /// # Safety
-    /// Source and native are the same pair admitted by the enclosing drive.
+    /// The HTTP book, RPC state, route storage and turn belong to the admitted connection.
     pub unsafe fn drive<'s, 'w, ID, C, W, M, D>(
         &mut self,
-        router: &mut task::works::Router<'_, C, C::Registry, C::Index>,
+        router: &mut works::Router<'_, C, C::Registry, C::Index>,
         book: &mut task::raw::Requests<C::Incoming, 9>,
-        (native, mut source): (
-            &mut Connection<'d, event::Retirement, Destination>,
-            Option<&mut input::raw::Source<'s, 'w, 'd, W>>,
-        ),
+        input: input::raw::Ingress<'_, 's, 'w, 'd, FieldPlan<Destination>, event::Retirement, W>,
         graph: &mut C::Work,
         (turn, driver): (
             &mut task::raw::Turn<'_, '_, 'd, Id<'d, ID>, M, D>,
@@ -143,13 +139,13 @@ where
         'd: 'w,
         W: wire::Spec + 'w,
         ID: Identity + 'd,
-        G: call::raw::Application<'d, Call = call::raw::State<'d, Route, P, Code, T>>,
         C: task::raw::Worker<'d, ID>,
         M: life::Mode<Id<'d, ID>, Key, Observer: timers::Transitions>,
         D: app::Diagnostic<Failure, Id<'d, ID>>,
     {
         use sark_h2::server::task::works::{events::raw::Routes as _, raw::Schedule as _};
 
+        let (native, mut source) = input.into_parts();
         if matches!(egress, schedule::Egress::Released) {
             book.wake_egress();
             self.released();
@@ -246,10 +242,8 @@ where
                                 }
                             }
                             Kind::Semantic => {
-                                if unsafe {
-                                    store.semantic::<G, _>(readyset, native, limits, &mut events)
-                                }
-                                .is_break()
+                                if unsafe { store.semantic(readyset, native, limits, &mut events) }
+                                    .is_break()
                                 {
                                     break;
                                 }
@@ -270,7 +264,6 @@ where
                                 }
                             }
                         }
-                        released = take(&mut store.io.egress_released);
                         continue;
                     }
                     while let Some(wake) = native.poll_wake() {
@@ -294,13 +287,7 @@ where
                     }
                     released = false;
                 }
-                if native.has_event()
-                    || matches!(store.deadline(), Some(at) if at <= now)
-                    || store.io.egress_released
-                    || !readyset.get::<1>().is_empty()
-                    || store.io.work.blocked(readyset).is_some()
-                    || store.rows.has_runnable()
-                {
+                if native.has_event() || store.has_work(readyset, now) {
                     turn.wake.wake();
                 }
             }

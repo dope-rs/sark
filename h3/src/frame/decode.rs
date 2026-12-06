@@ -48,9 +48,9 @@ impl Decoder {
                 total,
             ));
         }
-        let kind = frame::decode_varint_cursor(&mut cursor)?;
+        let kind = cursor.varint()?;
         frame::check_kind(kind)?;
-        let length = frame::decode_varint_cursor(&mut cursor)?;
+        let length = cursor.varint()?;
         let head = total - cursor.remaining();
         let Ok(len) = usize::try_from(length.get()) else {
             return Err(ParseError::FrameTooLarge);

@@ -1,6 +1,7 @@
 use o3::buffer::segments;
 use sark_core::manifold::{Invoke, Route};
 use sark_core::route::Schema;
+use sark_http::field;
 use sark_http::payload::response::Body as _;
 use sark_http::payload::response::dispatch;
 use std::convert::Infallible;
@@ -10,7 +11,7 @@ use std::cell::Cell;
 use sark_h2::server::service::Request;
 use sark_http::{
     o3::buffer::resident::bound,
-    payload::response::{Output, headers::Entry, status::Code},
+    payload::response::{Output, headers::Application, status::Code},
     request::Source,
 };
 
@@ -47,7 +48,7 @@ impl<'d, 'value, F: Fn()>
 {
     type Response<'req>
         = Output<
-        [Entry<'req>; 1],
+        [field::Entry<'req, Application>; 1],
         &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
     >
     where

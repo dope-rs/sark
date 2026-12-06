@@ -6,7 +6,7 @@ use o3::{
     mem,
 };
 use sark_core::life::session;
-use sark_http::field::metadata::section::{rules, state::Selected};
+use sark_http::field::metadata::section::rules;
 
 use crate::{
     conn::{event, machine, registry::record::Notice},
@@ -24,7 +24,7 @@ where
     E: event::Evidence,
 {
     conn: NonNull<machine::Connection<'d, R, F, C, A, E>>,
-    event: mem::raw::Occupied<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
+    event: mem::raw::Occupied<'a, event::Event<'d, R, F, E>>,
 }
 
 impl<'d, 'a, R, F, C, A, E> Incoming<'a, 'd, R, F, C, A, E>
@@ -45,7 +45,7 @@ where
         Some(Self { conn, event })
     }
 
-    pub fn get(&self) -> &event::Event<'d, R, Selected<F>, F::Block, E> {
+    pub fn get(&self) -> &event::Event<'d, R, F, E> {
         self.event.get()
     }
 
@@ -79,7 +79,11 @@ where
         // SAFETY: clear consumed the event and its loan before original-root reentry.
         let conn = unsafe { conn.as_mut() };
         if let Some((key, notice)) = notice {
-            conn.state.active_streams.store.release(key, notice);
+            conn.protocol
+                .state
+                .active_streams
+                .store
+                .release(key, notice);
         }
         conn
     }
@@ -87,7 +91,7 @@ where
     /// # Safety
     /// Preserve the decoded variant, stream, boundary, and terminal metadata.
     /// Consume owned fields once; then access no whole event and finish before root reentry.
-    pub unsafe fn get_mut(&mut self) -> &mut event::Event<'d, R, Selected<F>, F::Block, E> {
+    pub unsafe fn get_mut(&mut self) -> &mut event::Event<'d, R, F, E> {
         self.event.get_mut()
     }
 
@@ -107,7 +111,11 @@ where
             && let Some(key) = key
         {
             let notice = if RESET { Notice::Reset } else { Notice::End };
-            conn.state.active_streams.store.release(key, notice);
+            conn.protocol
+                .state
+                .active_streams
+                .store
+                .release(key, notice);
         }
         conn
     }

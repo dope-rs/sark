@@ -10,7 +10,7 @@ use crate::{
     field::metadata::{block, map::record::Span},
     payload::compress::dynamic::{
         ENTRY_OVERHEAD, Field, Whole, field, hash,
-        index::{self, Key},
+        index::{self, Key, Search},
         mode,
         table::{
             self,
@@ -101,28 +101,36 @@ fn records(storage: &Storage) -> &[Record] {
 }
 
 fn field<'a>(storage: &'a Storage, record: &Record) -> Field<'a> {
-    let tail = tail::raw::View::new(&storage.block);
-    let head = tail.header();
-    // SAFETY: all callers read a record from this block's published prefix. The
-    // two ordered byte ranges were initialized before that record was published.
-    let (name, value) = unsafe {
-        let start = tail.as_slice().as_ptr().cast::<u8>().add(head.indices.end);
-        (
-            slice::from_raw_parts(
-                start.add(record.start as usize),
-                (record.name_end - record.start) as usize,
-            ),
-            slice::from_raw_parts(
-                start.add(record.name_end as usize),
-                (record.end - record.name_end) as usize,
-            ),
-        )
-    };
+    let [name, value] = spans(storage, record);
     Field {
-        name: Span::from_slice(name),
-        value: Span::from_slice(value),
+        name,
+        value,
         proof: record.validation.name(),
         validation: record.validation,
+    }
+}
+
+fn spans<'a, const N: usize>(storage: &'a Storage, record: &Record) -> [Span<'a>; N] {
+    let tail = tail::raw::View::new(&storage.block);
+    // SAFETY: this live record publishes both ordered ranges in the same initialized byte plane.
+    unsafe {
+        let base = tail
+            .as_slice()
+            .as_ptr()
+            .cast::<u8>()
+            .add(tail.header().indices.end);
+        let name = slice::from_raw_parts(
+            base.add(record.start as usize),
+            (record.name_end - record.start) as usize,
+        );
+        let mut spans = [Span::from_slice(name); N];
+        if let Some(value) = spans.get_mut(1) {
+            *value = Span::from_slice(slice::from_raw_parts(
+                base.add(record.name_end as usize),
+                (record.end - record.name_end) as usize,
+            ));
+        }
+        spans
     }
 }
 
@@ -201,48 +209,45 @@ pub(super) fn append(
         ptr::copy_nonoverlapping(field.name.as_ptr(), out, name);
         ptr::copy_nonoverlapping(field.value.as_ptr(), out.add(name), field.value.len());
     }
-    let storage = Insert::<0> { storage, ordinal }.insert();
     let storage = Insert::<1> { storage, ordinal }.insert();
+    let storage = Insert::<2> { storage, ordinal }.insert();
     let head = storage.block.header_mut();
     head.len = ordinal + 1;
     head.used = record.end;
     Ok(())
 }
 
-pub(super) struct Lookup<'a> {
-    pub(super) storage: &'a Storage,
-    pub(super) key: Key,
-}
-
-unsafe impl compact::raw::Read for Lookup<'_> {
+unsafe impl<const N: usize> compact::raw::Read for Search<'_, &Storage, N> {
     fn layout(&self) -> compact::Layout {
-        self.storage.header().index.layout(self.key)
+        self.source.header().index.layout(Key::fields::<N>())
     }
 
     fn bytes(&self) -> &[u8] {
-        directory(self.storage)
+        directory(self.source)
     }
 }
 
-unsafe impl compact::raw::Source for Lookup<'_> {
+unsafe impl<const N: usize> compact::raw::Source for Search<'_, &Storage, N> {
     fn hash(value: compact::Value<'_, Self>) -> u64 {
-        let owner = value.owner();
+        let storage = value.owner().source;
         // SAFETY: the occupied directory member is a published record in this journal.
-        owner
-            .key
-            .of(unsafe { records(owner.storage).get_unchecked(value.index()) }.digest)
+        Key::fields::<N>().of(unsafe { records(storage).get_unchecked(value.index()) }.digest)
     }
 }
 
-unsafe impl<'a> compact::raw::Query for Lookup<'a> {
-    type Item = (usize, Field<'a>);
+unsafe impl<const N: usize> compact::raw::Query for Search<'_, &Storage, N> {
+    type Item = Option<usize>;
 
     fn get(value: compact::Value<'_, Self>) -> Self::Item {
-        let storage = value.owner().storage;
+        let owner = value.owner();
         let ordinal = value.index();
-        // SAFETY: the member retains this journal and its initialized record.
-        let record = unsafe { records(storage).get_unchecked(ordinal) };
-        (storage.len() - ordinal - 1, field(storage, record))
+        let relative = owner.source.len() - ordinal - 1;
+        if relative >= owner.retained {
+            return None;
+        }
+        // SAFETY: the directory member identifies an initialized record in this journal.
+        let record = unsafe { records(owner.source).get_unchecked(ordinal) };
+        owner.compare(relative, spans(owner.source, record))
     }
 }
 
@@ -253,7 +258,7 @@ struct Insert<'a, const N: usize> {
 
 unsafe impl<const N: usize> compact::raw::Read for Insert<'_, N> {
     fn layout(&self) -> compact::Layout {
-        self.storage.header().index.layout(Key::staged::<N>())
+        self.storage.header().index.layout(Key::fields::<N>())
     }
 
     fn bytes(&self) -> &[u8] {
@@ -267,7 +272,7 @@ unsafe impl<const N: usize> compact::raw::Source for Insert<'_, N> {
         // SAFETY: insertion initialized the new ordinal before touching either
         // directory. All earlier occupied members belong to the published prefix.
         let record = unsafe { &*tail.as_slice().as_ptr().cast::<Record>().add(value.index()) };
-        Key::staged::<N>().of(record.digest)
+        Key::fields::<N>().of(record.digest)
     }
 }
 

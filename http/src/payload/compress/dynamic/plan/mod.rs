@@ -3,9 +3,9 @@ mod overflow;
 
 use o3::alloc::{self, tail};
 pub use overflow::Overflow;
-use table::{Storage, state::State};
+use table::state::State;
 
-use crate::payload::compress::dynamic::{hash, index, insert, mode, table};
+use crate::payload::compress::dynamic::{hash, index, mode, table};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -179,8 +179,7 @@ impl Plan<mode::Direct> {
         limit: usize,
         seed: hash::Seed,
     ) -> Result<table::Table<mode::Direct>, alloc::Error> {
-        let state = State::new(self.layout, limit, seed, ());
-        let storage = Storage::<mode::Direct>::try_new(self, state)?;
+        let storage = table::raw::Storage::<mode::Direct>::try_new(self, limit, seed)?;
         Ok(table::Table { storage })
     }
 }
@@ -191,8 +190,7 @@ impl Plan<mode::Staged> {
     }
 
     pub fn try_table(self, limit: usize) -> Result<table::Table<mode::Staged>, alloc::Error> {
-        let state = State::new(self.layout, limit, (), insert::State::default());
-        let storage = Storage::<mode::Staged>::try_new(self, state)?;
+        let storage = table::raw::Storage::<mode::Staged>::try_new(self, limit)?;
         Ok(table::Table { storage })
     }
 }

@@ -2,46 +2,30 @@ use std::cell::Cell;
 
 use o3::buffer::{write, write::consume};
 use sark_http::payload::response::{Encode, bounded, encoded, exact};
-pub struct Counted<'a> {
+
+pub struct Body<'a, B> {
     pub bytes: &'a [u8],
-    pub bound: usize,
+    pub bound: B,
     pub encodes: &'a Cell<usize>,
 }
 
-impl bounded::Body for Counted<'_> {
+impl bounded::Body for Body<'_, usize> {
     fn max_len(&self) -> usize {
         self.bound
     }
 }
 
-impl Encode for Counted<'_> {
-    fn encode<W>(self, out: &mut W) -> Result<(), consume::Error>
-    where
-        W: write::Sink<Error = consume::Error>,
-    {
-        self.encodes.set(self.encodes.get() + 1);
-        out.write_slice(self.bytes)
-    }
-}
-
-#[derive(Debug)]
-pub struct Checked<'a> {
-    pub bytes: &'a [u8],
-    pub bound: Result<usize, exact::Overflow>,
-    pub bounds: &'a Cell<usize>,
-    pub encodes: &'a Cell<usize>,
-}
-
-impl encoded::Source<false> for Checked<'_> {
+impl encoded::Source<false> for Body<'_, (Result<usize, exact::Overflow>, &Cell<usize>)> {
     type Error = exact::Overflow;
 
     fn try_limit(&self) -> Result<usize, Self::Error> {
-        self.bounds.set(self.bounds.get() + 1);
-        self.bound
+        let (limit, calls) = self.bound;
+        calls.set(calls.get() + 1);
+        limit
     }
 }
 
-impl Encode for Checked<'_> {
+impl<B> Encode for Body<'_, B> {
     fn encode<W>(self, out: &mut W) -> Result<(), consume::Error>
     where
         W: write::Sink<Error = consume::Error>,

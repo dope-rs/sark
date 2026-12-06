@@ -1,18 +1,26 @@
-use dope_quic::wire::{stream::Id, varint};
+use dope_quic::wire::stream::Id;
 use sark_core::manifold::stream::Boundary;
-use sark_h3::{
-    conn::{
-        Connection,
-        event::Event,
-        io::Receive,
-        options::{self, Config},
-    },
-    frame::Settings,
+use sark_h3::conn::{
+    Connection,
+    io::{Receive, Send},
+    options::{self, Config},
+    output::Write,
 };
-use sark_http::field::metadata::block;
-use sark_http::field::metadata::block::Connect;
+use sark_http::{
+    field::metadata::{
+        block,
+        section::rules::{RejectPush, RetainRaw},
+    },
+    literal,
+};
 
-use crate::common::conn::{build::Settings as _, next_event};
+use crate::common::{
+    conn::{build::Delivery, next_event},
+    field::entry,
+    stream::Error,
+};
+
+type Sender<'d> = Connection<'d, RetainRaw, RejectPush, block::Plan>;
 
 pub struct Setup {
     egress: options::Egress,
@@ -38,64 +46,48 @@ impl Setup {
         }
     }
 
-    pub fn try_build<'d>(
-        self,
-    ) -> Result<
-        Connection<
-            'd,
-            sark_http::field::metadata::section::rules::RetainRaw,
-            sark_http::field::metadata::section::rules::RejectPush,
-            block::Plan,
-        >,
-        options::Error,
-    > {
-        Connection::<_, _, block::Plan>::with_config(Config {
+    pub fn try_build<'d>(self) -> Result<Sender<'d>, options::Error> {
+        Connection::with_config(Config {
             egress: self.egress,
             ..Config::default()
         })
     }
-}
 
-pub fn dynamic_sender<'d>(
-    writes: usize,
-    bytes: usize,
-) -> Connection<
-    'd,
-    sark_http::field::metadata::section::rules::RetainRaw,
-    sark_http::field::metadata::section::rules::RejectPush,
-    block::Plan,
-> {
-    let mut conn = Setup::new(writes, bytes, options::Egress::default().resident_bytes)
-        .try_build()
-        .expect("dynamic configuration");
-    conn.control()
-        .open_encoder(Id::try_from(3_u64).expect("encoder stream"))
-        .expect("open encoder");
-    conn.events()
-        .poll_write()
-        .expect("encoder write")
-        .expect("encoder prefix");
-    let peer = Settings::new(
-        varint::VarInt::from_u16(256),
-        None,
-        varint::VarInt::from_u8(1),
-        Connect::Disabled,
-    );
-    Receive::new(&mut conn)
-        .owned(
-            Id::try_from(2_u64).expect("control stream"),
-            peer.try_wire().expect("SETTINGS wire"),
-            Boundary::More,
-        )
-        .expect("peer SETTINGS");
-    assert!(matches!(
-        next_event(&mut conn).expect("SETTINGS event"),
-        Some(Event::Settings(settings)) if settings == peer
-    ));
-    conn.control().set_capacity(256).expect("table capacity");
-    conn.events()
-        .poll_write()
-        .expect("capacity write")
-        .expect("capacity instruction");
-    conn
+    pub fn try_recover<'d>(mut conn: Sender<'d>, stream: Id) -> Result<Write<'d>, Delivery> {
+        let before = conn.events().poll_write().map_err(Delivery::PollWrite)?;
+        assert!(before.is_none());
+        let charge = Send::new(&mut conn)
+            .headers(stream, [literal!(entry(b":status", b"204"))], Boundary::End)
+            .map_err(Delivery::Send)?;
+        assert!(charge.is_empty());
+        let queued = conn.events().poll_write().map_err(Delivery::PollWrite)?;
+        let write = queued.ok_or(Delivery::MissingWrite)?;
+        assert_eq!(write.stream_id(), stream);
+        let after = conn.events().poll_write().map_err(Delivery::PollWrite)?;
+        assert!(after.is_none());
+        Ok(write)
+    }
+
+    /// Prepares a 256-byte QPACK table with one permitted blocked stream.
+    pub fn try_dynamic<'d>(writes: usize, bytes: usize) -> Result<Sender<'d>, Error> {
+        const SETTINGS: &[u8] = &[0, 4, 5, 1, 0x41, 0, 7, 1];
+        let mut conn = Self::new(writes, bytes, options::Egress::default().resident_bytes)
+            .try_build()
+            .map_err(Error::Config)?;
+        let encoder = Id::try_from(3).map_err(Error::Id)?;
+        let control = Id::try_from(2).map_err(Error::Id)?;
+        conn.control()
+            .open_encoder(encoder)
+            .map_err(Error::Connection)?;
+        let _ = conn.events().poll_write().map_err(Error::Connection)?;
+        Receive::new(&mut conn)
+            .append(control, SETTINGS, Boundary::More)
+            .map_err(Error::Connection)?;
+        let _ = next_event(&mut conn).map_err(Error::Connection)?;
+        conn.control()
+            .set_capacity(256)
+            .map_err(Error::Connection)?;
+        let _ = conn.events().poll_write().map_err(Error::Connection)?;
+        Ok(conn)
+    }
 }

@@ -25,10 +25,6 @@ impl Staged {
     pub(crate) const fn new(slot: slot::Slot) -> Self {
         Self(slot)
     }
-
-    pub(crate) const fn slot(self) -> slot::Slot {
-        self.0
-    }
 }
 
 const _: () = {

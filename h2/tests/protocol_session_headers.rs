@@ -42,19 +42,18 @@ fn rejects_unpromised() {
             })
             .expect("client fixture");
             Session::new(&mut conn).try_prime().expect("primed client");
-            let error = conn
-                .ingress()
-                .ingest(
-                    &Frame::new(2, OK_RESPONSE)
-                        .try_headers(Boundary::End, chain)
-                        .expect("response headers"),
-                )
-                .expect_err("response requires an admitted stream");
+            let Err(error) = conn.ingress().ingest(
+                &Frame::new(2, OK_RESPONSE)
+                    .try_headers(Boundary::End, chain)
+                    .expect("response headers"),
+            ) else {
+                panic!("response requires an admitted stream")
+            };
             assert_eq!(error, Error::Protocol(Protocol::Idle(Id::FIRST_SERVER)));
             assert_eq!(error.kind(), event::Error::Protocol);
             assert_eq!(error.code(), ErrorCode::ProtocolError);
             assert!(!error.is_pressure());
-            assert_eq!(conn.status().streams().active_len(), 0);
+            assert_eq!(conn.state().streams().active_len(), 0);
             assert!(conn.next_event().is_none());
         }
     }
@@ -110,13 +109,8 @@ fn headers_open_stream() {
     let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let frame = Frame::new(1, &block)
-        .try_headers(Boundary::More, frame::Block::End)
-        .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&frame)
-        .expect("protocol scenario precondition");
+    Session::new(&mut conn)
+        .assert_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End));
 
     let ev = Session::new(&mut conn)
         .try_event()
@@ -137,7 +131,7 @@ fn headers_open_stream() {
     assert!(headers.iter().any(|h| h.name == b":method"));
     assert!(
         (conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .map(|(_, value)| value.state()))
@@ -150,23 +144,12 @@ fn headers_close_remote() {
     let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let frame = Frame::new(1, &block)
-        .try_headers(Boundary::End, frame::Block::End)
-        .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&frame)
-        .expect("protocol scenario precondition");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some(),
-        "scenario emits the expected event"
-    );
+    Session::new(&mut conn)
+        .assert_feed(Frame::new(1, &block).try_headers(Boundary::End, frame::Block::End));
+    Session::new(&mut conn).assert_event();
     assert!(
         (conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .map(|(_, value)| value.state()))
@@ -191,16 +174,11 @@ fn continuation_assembles() {
     let split_c = &block[4..];
 
     Session::new(&mut conn)
-        .try_feed(Frame::new(1, split_a).try_headers(Boundary::More, frame::Block::More))
-        .expect("protocol scenario precondition");
+        .assert_feed(Frame::new(1, split_a).try_headers(Boundary::More, frame::Block::More));
     assert!(conn.next_event().is_none());
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, split_b).try_continue(frame::Block::More))
-        .expect("protocol scenario precondition");
+    Session::new(&mut conn).assert_feed(Frame::new(1, split_b).try_continue(frame::Block::More));
     assert!(conn.next_event().is_none());
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, split_c).try_continue(frame::Block::End))
-        .expect("protocol scenario precondition");
+    Session::new(&mut conn).assert_feed(Frame::new(1, split_c).try_continue(frame::Block::End));
     let mut ev = Session::new(&mut conn)
         .try_next()
         .expect("decode input")
@@ -326,15 +304,12 @@ fn all_hpack_splits() {
 
     for split in 0..=block.len() {
         let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-        Session::new(&mut conn)
-            .try_feed(
-                Frame::new(1, &block[..split]).try_headers(Boundary::More, frame::Block::More),
-            )
-            .expect("protocol scenario precondition");
+        Session::new(&mut conn).assert_feed(
+            Frame::new(1, &block[..split]).try_headers(Boundary::More, frame::Block::More),
+        );
         assert!(conn.next_event().is_none());
         Session::new(&mut conn)
-            .try_feed(Frame::new(1, &block[split..]).try_continue(frame::Block::End))
-            .expect("protocol scenario precondition");
+            .assert_feed(Frame::new(1, &block[split..]).try_continue(frame::Block::End));
         let headers = match Session::new(&mut conn)
             .try_event()
             .expect("decode input")
@@ -386,8 +361,7 @@ fn rejects_foreign_frame() {
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block[..1]).try_headers(Boundary::More, frame::Block::More))
-        .expect("protocol scenario precondition");
+        .assert_feed(Frame::new(1, &block[..1]).try_headers(Boundary::More, frame::Block::More));
     assert!(matches!(
         conn.ingress().ingest(
             &Controls::new(Ack::Required)
@@ -404,8 +378,7 @@ fn rejects_interleaved_data() {
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block[..1]).try_headers(Boundary::More, frame::Block::More))
-        .expect("protocol scenario precondition");
+        .assert_feed(Frame::new(1, &block[..1]).try_headers(Boundary::More, frame::Block::More));
     assert!(matches!(
         conn.ingress().ingest(
             &Frame::new(1, b"x")
@@ -422,8 +395,7 @@ fn rejects_wrong_stream() {
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block[..1]).try_headers(Boundary::More, frame::Block::More))
-        .expect("protocol scenario precondition");
+        .assert_feed(Frame::new(1, &block[..1]).try_headers(Boundary::More, frame::Block::More));
     assert!(matches!(
         conn.ingress()
             .ingest(&Frame::new(3, &block[1..]).try_continue(frame::Block::End).expect("protocol fixture")),

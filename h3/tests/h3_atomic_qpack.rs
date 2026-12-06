@@ -1,10 +1,10 @@
 use dope_quic::stream::send::Buffer;
 use sark_h3::conn::push;
-use sark_http::field::literal;
 use sark_http::field::metadata::block;
+use sark_http::literal;
 
 use crate::common::{
-    atomic::dynamic_sender,
+    atomic::Setup,
     conn::{next_event, payload::Write as _},
     field::entry,
     message::promise::Authority,
@@ -32,9 +32,11 @@ use sark_h3::{
     frame::{Header, STREAM_TYPE_QPACK_ENCODER, TYPE_HEADERS},
 };
 
+const NEXT_STREAM: Id = Id::new(4).expect("stream id");
+
 #[test]
 fn headers_wait_for_section() {
-    let mut conn = dynamic_sender(2, usize::MAX);
+    let mut conn = Setup::try_dynamic(2, usize::MAX).expect("dynamic QPACK sender");
     conn.control()
         .open(Id::new(7).expect("control stream"))
         .expect("one total slot remains");
@@ -42,7 +44,7 @@ fn headers_wait_for_section() {
     for _ in 0..128 {
         assert!(matches!(
             Send::new(&mut conn).headers(
-                Id::new(0).expect("stream id"),
+                Id::ZERO,
                 [literal!(entry(b"x-failed", b"must-not-survive"))],
                 Boundary::More,
             ),
@@ -59,45 +61,18 @@ fn headers_wait_for_section() {
         .expect("write queue")
         .expect("only control prefix queued");
     assert_eq!(control.stream_id().get(), 7);
-    assert!(conn.events().poll_write().expect("write queue").is_none());
-
-    let charge = Send::new(&mut conn)
-        .headers(
-            Id::new(4).expect("stream id"),
-            [literal!(entry(b":status", b"204"))],
-            Boundary::End,
-        )
-        .expect("fixed atomic QPACK scenario must succeed");
-    assert!(charge.is_empty());
-    let headers = conn
-        .events()
-        .poll_write()
-        .expect("fixed atomic QPACK scenario must succeed")
-        .expect("one static HEADERS write");
-    assert!(headers.stream_id() == Id::new(4).expect("stream id"));
-    let Content::Wire { prefix, .. } = &headers.content else {
-        panic!("HEADERS");
-    };
-    assert!(
-        Header::parse(prefix)
-            .expect("fixed atomic QPACK scenario must succeed")
-            .kind
-            == TYPE_HEADERS
-    );
-    assert!(
-        conn.events()
-            .poll_write()
-            .expect("fixed atomic QPACK scenario must succeed")
-            .is_none()
-    );
+    assert!(matches!(
+        Setup::try_recover(conn, NEXT_STREAM).expect("static recovery").content,
+        Content::Wire { prefix, .. } if Header::parse(&prefix).expect("HEADERS prefix").kind == TYPE_HEADERS
+    ));
 }
 
 #[test]
 fn byte_credit_is_atomic() {
-    let mut conn = dynamic_sender(8, 8);
+    let mut conn = Setup::try_dynamic(8, 8).expect("dynamic QPACK sender");
     assert!(matches!(
         Send::new(&mut conn).headers(
-            Id::new(0).expect("stream id"),
+            Id::ZERO,
             [literal!(entry(b"x-over-byte-budget", b"never-committed"))],
             Boundary::More,
         ),
@@ -107,46 +82,18 @@ fn byte_credit_is_atomic() {
             limit: 8,
         }) if additional > 8
     ));
-    assert!(
-        conn.events()
-            .poll_write()
-            .expect("fixed atomic QPACK scenario must succeed")
-            .is_none()
-    );
-
-    let charge = Send::new(&mut conn)
-        .headers(
-            Id::new(4).expect("stream id"),
-            [literal!(entry(b":status", b"204"))],
-            Boundary::End,
-        )
-        .expect("fixed atomic QPACK scenario must succeed");
-    assert!(charge.is_empty());
-    assert!(
-        conn.events()
-            .poll_write()
-            .expect("fixed atomic QPACK scenario must succeed")
-            .expect("fixed atomic QPACK scenario must succeed")
-            .stream_id()
-            == Id::new(4).expect("stream id")
-    );
-    assert!(
-        conn.events()
-            .poll_write()
-            .expect("fixed atomic QPACK scenario must succeed")
-            .is_none()
-    );
+    Setup::try_recover(conn, NEXT_STREAM).expect("static recovery");
 }
 
 #[test]
 fn push_batch_is_atomic() {
-    let mut conn = dynamic_sender(2, usize::MAX);
+    let mut conn = Setup::try_dynamic(2, usize::MAX).expect("dynamic QPACK sender");
     conn.control()
         .open(Id::new(7).expect("control stream"))
         .expect("one total slot remains");
     conn.allow_push(Role::Server, 7).expect("push grant");
     assert!(matches!(
-        Send::new(&mut conn).promise(Id::new(0).expect("stream id"), 7, [literal!(entry(b"x-push", b"must-not-survive"))],),
+        Send::new(&mut conn).promise(Id::ZERO, 7, [literal!(entry(b"x-push", b"must-not-survive"))]),
         Err(Error::Egress(group::Error::Entries(capacity::Shortage {
             requested: need,
             available: 1,
@@ -162,127 +109,90 @@ fn push_batch_is_atomic() {
         .expect("write queue")
         .expect("only control prefix queued");
     assert_eq!(control.stream_id().get(), 7);
-    assert!(
-        conn.events()
-            .poll_write()
-            .expect("fixed atomic QPACK scenario must succeed")
-            .is_none()
-    );
-
-    let charge = Send::new(&mut conn)
-        .headers(
-            Id::new(4).expect("stream id"),
-            [literal!(entry(b":status", b"204"))],
-            Boundary::End,
-        )
-        .expect("fixed atomic QPACK scenario must succeed");
-    assert!(charge.is_empty());
-    assert!(
-        conn.events()
-            .poll_write()
-            .expect("fixed atomic QPACK scenario must succeed")
-            .expect("fixed atomic QPACK scenario must succeed")
-            .stream_id()
-            == Id::new(4).expect("stream id")
-    );
-    assert!(
-        conn.events()
-            .poll_write()
-            .expect("fixed atomic QPACK scenario must succeed")
-            .is_none()
-    );
+    Setup::try_recover(conn, NEXT_STREAM).expect("static recovery");
 }
 
 #[test]
 fn dynamic_batch_decodes() {
-    let mut sender = dynamic_sender(3, usize::MAX);
+    let mut sender = Setup::try_dynamic(3, usize::MAX).expect("dynamic QPACK sender");
     let body = b"owner".to_vec();
     let pointer = body.as_ptr();
     let prepared = sender
         .reply()
         .prepare(
-            Id::new(0).expect("stream id"),
+            Id::ZERO,
             [
                 literal!(entry(b":status", b"200")),
                 literal!(entry(b"x-dynamic", b"committed-owned-prefix")),
             ],
         )
         .expect("fixed atomic QPACK scenario must succeed");
-    let done = replies::Data::try_new(Buffer::Owned(body)).map(|body| (prepared, body));
-    assert!(done.is_ok(), "fixture body fits one DATA frame");
-    if let Ok((prepared, body)) = done {
-        let charge = prepared
-            .commit(Some(body), Boundary::End)
-            .expect("dynamic batch must commit");
-        assert_eq!(charge, sender.retained(Id::ZERO).expect("response owners"));
+    let body = replies::Data::try_new(Buffer::Owned(body))
+        .map_err(|(error, _)| error)
+        .expect("fixture body fits one DATA frame");
+    let charge = prepared
+        .commit(Some(body), Boundary::End)
+        .expect("dynamic batch must commit");
+    assert_eq!(charge, sender.retained(Id::ZERO).expect("response owners"));
 
-        let qpack = sender
+    let [qpack, headers, data] = ["QPACK delta", "HEADERS", "DATA"].map(|kind| {
+        sender
             .events()
             .poll_write()
-            .expect("fixed atomic QPACK scenario must succeed")
-            .expect("QPACK delta");
-        let headers = sender
-            .events()
-            .poll_write()
-            .expect("fixed atomic QPACK scenario must succeed")
-            .expect("HEADERS");
-        let data = sender
-            .events()
-            .poll_write()
-            .expect("fixed atomic QPACK scenario must succeed")
-            .expect("DATA");
-        assert!(qpack.stream_id() == Id::new(3).expect("stream id"));
-        assert!(headers.stream_id() == Id::new(0).expect("stream id"));
-        assert!(data.stream_id() == Id::new(0).expect("stream id"));
-        let Content::Data { payload, .. } = &data.content else {
-            panic!("DATA must retain its owned payload");
-        };
-        assert!(
-            matches!(&payload, Some(Buffer::Owned(_))),
-            "DATA must retain its owned payload"
-        );
-        if let Some(Buffer::Owned(body)) = payload {
-            assert_eq!(body.as_ptr(), pointer);
-
-            let mut receiver = Connection::<_, _, block::Response>::with_config(Config {
-                qpack: options::Qpack {
-                    decoder: options::Decode {
-                        table_bytes: 256,
-                        blocked_streams: 1,
-                    },
-                    ..options::Qpack::default()
-                },
-                ..Config::default()
-            })
-            .expect("fixed atomic QPACK scenario must succeed");
-            Send::new(&mut receiver)
-                .headers(Id::ZERO, Authority, Boundary::End)
-                .expect("originating request");
-            let mut wire = Vec::new();
-            wire.write_slice(STREAM_TYPE_QPACK_ENCODER.pack().as_ref())
-                .expect("encoder stream prefix");
-            Instruction::Capacity(256)
-                .try_encode(&mut wire)
-                .expect("QPACK fixture");
-            wire.extend(qpack.try_bytes().expect("H3 wire bytes"));
-            Receive::new(&mut receiver)
-                .owned(Id::new(3).expect("stream id"), wire, Boundary::More)
-                .expect("fixed atomic QPACK scenario must succeed");
-            Receive::new(&mut receiver)
-                .owned(
-                    Id::new(0).expect("stream id"),
-                    headers.try_bytes().expect("H3 wire bytes"),
-                    Boundary::More,
-                )
-                .expect("fixed atomic QPACK scenario must succeed");
-            assert!(match next_event(&mut receiver)
-                .expect("fixed atomic QPACK scenario must succeed")
-            {
-                Some(Event::Headers { head, .. }) => head.into_parts().0.iter().any(|field| {
-                    field.name == b"x-dynamic" && field.value == b"committed-owned-prefix"
-                }),
-                _ => false,
-            });
-        }
+            .expect("write queue")
+            .expect(kind)
+    });
+    let encoder = Id::new(3).expect("encoder stream");
+    assert_eq!(qpack.stream_id(), encoder);
+    assert_eq!(headers.stream_id(), Id::ZERO);
+    assert_eq!(data.stream_id(), Id::ZERO);
+    let body = match &data.content {
+        Content::Data {
+            payload: Some(Buffer::Owned(body)),
+            ..
+        } => Some(body),
+        _ => None,
     }
+    .expect("DATA must retain its owned payload");
+    assert_eq!(body.as_ptr(), pointer);
+
+    let mut receiver = Connection::<_, _, block::Response>::with_config(Config {
+        qpack: options::Qpack {
+            decoder: options::Decode {
+                table_bytes: 256,
+                blocked_streams: 1,
+            },
+            ..options::Qpack::default()
+        },
+        ..Config::default()
+    })
+    .expect("fixed atomic QPACK scenario must succeed");
+    Send::new(&mut receiver)
+        .headers(Id::ZERO, Authority, Boundary::End)
+        .expect("originating request");
+    let mut wire = Vec::new();
+    wire.write_slice(STREAM_TYPE_QPACK_ENCODER.pack().as_ref())
+        .expect("encoder stream prefix");
+    Instruction::Capacity(256)
+        .try_encode(&mut wire)
+        .expect("QPACK fixture");
+    wire.extend(qpack.try_bytes().expect("H3 wire bytes"));
+    Receive::new(&mut receiver)
+        .append(encoder, wire, Boundary::More)
+        .expect("fixed atomic QPACK scenario must succeed");
+    Receive::new(&mut receiver)
+        .append(
+            Id::ZERO,
+            headers.try_bytes().expect("H3 wire bytes"),
+            Boundary::More,
+        )
+        .expect("fixed atomic QPACK scenario must succeed");
+    assert!(
+        match next_event(&mut receiver).expect("fixed atomic QPACK scenario must succeed") {
+            Some(Event::Headers { head, .. }) => head.into_parts().0.iter().any(|field| {
+                field.name == b"x-dynamic" && field.value == b"committed-owned-prefix"
+            }),
+            _ => false,
+        }
+    );
 }

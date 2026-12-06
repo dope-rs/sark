@@ -9,7 +9,7 @@ use sark_h3::{
     frame::Header,
     stream::Target,
 };
-use sark_http::field::literal;
+use sark_http::literal;
 
 use crate::common::{atomic::Setup, field::entry};
 

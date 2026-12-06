@@ -186,8 +186,16 @@ impl<
         match held {
             Some(entry) => entry.entry.discard(),
             None => {
-                self.stop::<_, _, false>(id, app.as_mut(), life, conn, resident, flow)
-                    .map_err(|error| error.code())?;
+                server::raw::Book::stop::<_, _, _, _, false>(
+                    self,
+                    id,
+                    app.as_mut(),
+                    life,
+                    conn,
+                    resident,
+                    flow,
+                )
+                .map_err(|error| error.code())?;
             }
         }
         let retired = self.release(conn, id, now);

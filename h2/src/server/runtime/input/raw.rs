@@ -2,6 +2,7 @@ use o3::buffer::storage::Shared;
 use std::{ptr::NonNull, task::Poll};
 
 use crate::block::Plan;
+use crate::server::Connection;
 use dope::manifold::app::receive;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::scoped;
@@ -13,12 +14,41 @@ use crate::conn::{
     machine::{self, ready},
 };
 
-pub struct Source<'s, 'w, 'd: 'w, W: wire::Spec + 'w> {
-    head: Result<Option<scoped::Head<'s, 'w, 'd, W>>, scope::Error>,
-    pub(in crate::server::runtime) budget: resident::Budget<'d>,
+type Parts<'a, 's, 'w, 'd, F, E, W> = (
+    &'a mut Connection<'d, F, E>,
+    Option<&'a mut Source<'s, 'w, 'd, W>>,
+);
+
+pub struct Ingress<'a, 's, 'w, 'd: 'w, F: rules::Policy, E: event::Evidence, W: wire::Spec + 'w>(
+    Parts<'a, 's, 'w, 'd, F, E, W>,
+);
+
+impl<'a, 's, 'w, 'd, F: rules::Policy, E: event::Evidence, W: wire::Spec + 'w>
+    Ingress<'a, 's, 'w, 'd, F, E, W>
+{
+    pub(in crate::server::runtime) fn try_new(
+        mut parts: Parts<'a, 's, 'w, 'd, F, E, W>,
+    ) -> Result<Self, conn::Error> {
+        if let Some(source) = parts.1.as_deref_mut()
+            && let Err(error) = parts.0.ingress().try_bind(source.budget)
+        {
+            source.discard();
+            return Err(error);
+        }
+        Ok(Self(parts))
+    }
+
+    pub fn into_parts(self) -> Parts<'a, 's, 'w, 'd, F, E, W> {
+        self.0
+    }
 }
 
-impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Source<'s, 'w, 'd, W> {
+pub struct Source<'s, 'w, 'd: 'w, W: wire::Spec + 'w> {
+    head: Result<Option<scoped::Head<'s, 'w, 'd, W>>, scope::Error>,
+    budget: resident::Budget<'d>,
+}
+
+impl<'s, 'w, 'd, W: wire::Spec + 'w> Source<'s, 'w, 'd, W> {
     pub(in crate::server) fn new(input: scoped::Input<'s, 'w, 'd, W>) -> Self {
         Self {
             budget: *input.budget(),

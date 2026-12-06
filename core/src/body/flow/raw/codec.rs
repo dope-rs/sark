@@ -1,4 +1,3 @@
-use super::{Loan, Segments, Transition};
 use crate::body::{
     self, AsciiU64, Seal, Segmented, admit,
     credit::{self, Balance},
@@ -34,10 +33,10 @@ pub trait Codec<'d>: Seal + Sized {
     type Finished<I: Copy, R: Copy>;
     type Output<I: Copy, R: Copy>;
     type Part;
-    type Error: super::Failure;
-    type PushError: super::Failure;
-    type JoinError: super::Failure;
-    type InitError: super::Failure;
+    type Error: flow::raw::Failure;
+    type PushError: flow::raw::Failure;
+    type JoinError: flow::raw::Failure;
+    type InitError: flow::raw::Failure;
     type SeedError: Debug + Into<BranchError<Self::InitError, Self::JoinError>>;
     fn start<'a, I: Copy, R: Copy, A: Default, B: admit::Extent>(
         output: slot::raw::Vacant<'a, OpenReceiver<'d, Self, I, R, A, B>>,
@@ -63,13 +62,13 @@ pub trait Codec<'d>: Seal + Sized {
         output: slot::raw::Vacant<'a, Self::Finished<I, R>>,
     ) -> slot::Occupied<'a, Self::Finished<I, R>>;
     fn poll_open<I: Copy, R: Copy, B: admit::Extent, O: credit::Origin, E: credit::Evidence>(
-        loan: Loan<'_, 'd, Self, I, R, admit::Open, O, B>,
+        loan: flow::raw::Loan<'_, 'd, Self, I, R, admit::Open, O, B>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         budget: NonZero<usize>,
     ) -> Poll<Result<(), Self::Error>>;
     fn step_closed<I: Copy, R: Copy, O: credit::Origin, E: credit::Evidence>(
-        loan: Loan<'_, 'd, Self, I, R, admit::Finished, O>,
+        loan: flow::raw::Loan<'_, 'd, Self, I, R, admit::Finished, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         budget: NonZero<usize>,
@@ -86,20 +85,20 @@ pub trait Codec<'d>: Seal + Sized {
     fn push(
         state: &mut Self::Open<(), ()>,
         scan: &mut <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
-        source: Segments<'d>,
-    ) -> Transition<(), Segments<'d>, Self::PushError>;
+        source: flow::raw::Segments<'d>,
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d>, Self::PushError>;
     /// # Safety
     /// Source and destination belong to the supplied original native root.
     unsafe fn join<I: Copy + mem::raw::Convert<()>>(
         state: &mut Self::Open<I, Infallible>,
         scan: &mut <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
-        source: Segments<'d, I, Infallible>,
+        source: flow::raw::Segments<'d, I, Infallible>,
         root: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Transition<(), Segments<'d, I, Infallible>, Self::JoinError>;
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d, I, Infallible>, Self::JoinError>;
     /// # Safety
     /// The completed parser lends the unchanged ingress and ranges of this root.
     unsafe fn flush<B: admit::Extent, O: credit::Origin, E: credit::Evidence>(
-        loan: &mut Loan<'_, 'd, Self, (), (), admit::Open, O, B>,
+        loan: &mut flow::raw::Loan<'_, 'd, Self, (), (), admit::Open, O, B>,
         pages: &mut <Self::Buffer as flow::raw::Buffer<'d>>::Ingress,
         ranges: &mut ingress::Ranges,
         ledger: &mut credit::raw::Ledger<'_, O>,
@@ -113,16 +112,16 @@ pub trait Codec<'d>: Seal + Sized {
             .map_err(|error| Second(error.discard()))
     }
     fn reject(error: &Self::Error) -> Reject {
-        super::Failure::reject(error)
+        flow::raw::Failure::reject(error)
     }
     fn reject_init(error: &Self::InitError) -> Reject {
-        super::Failure::reject(error)
+        flow::raw::Failure::reject(error)
     }
     fn reject_push(error: &Self::PushError) -> Reject {
-        super::Failure::reject(error)
+        flow::raw::Failure::reject(error)
     }
     fn reject_join(error: &Self::JoinError) -> Reject {
-        super::Failure::reject(error)
+        flow::raw::Failure::reject(error)
     }
 }
 
@@ -179,7 +178,7 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
         output.insert(source.into())
     }
     fn poll_open<I: Copy, R: Copy, N: admit::Extent, O: credit::Origin, E: credit::Evidence>(
-        _: Loan<'_, 'd, Self, I, R, admit::Open, O, N>,
+        _: flow::raw::Loan<'_, 'd, Self, I, R, admit::Open, O, N>,
         _: &mut credit::raw::Ledger<'_, O>,
         _: &mut E,
         _: NonZero<usize>,
@@ -187,7 +186,7 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
         Poll::Ready(Ok(()))
     }
     fn step_closed<I: Copy, R: Copy, O: credit::Origin, E: credit::Evidence>(
-        loan: Loan<'_, 'd, Self, I, R, admit::Finished, O>,
+        loan: flow::raw::Loan<'_, 'd, Self, I, R, admit::Finished, O>,
         _: &mut credit::raw::Ledger<'_, O>,
         _: &mut E,
         budget: NonZero<usize>,
@@ -213,16 +212,20 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
     fn push(
         state: &mut Self::Open<(), ()>,
         scan: &mut B::Scan,
-        source: Segments<'d>,
-    ) -> Transition<(), Segments<'d>, Self::PushError> {
+        source: flow::raw::Segments<'d>,
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d>, Self::PushError> {
         <Self as flow::raw::Buffer<'d>>::push(state, scan, source)
     }
     unsafe fn join<I: Copy + mem::raw::Convert<()>>(
         state: &mut Self::Open<I, Infallible>,
         scan: &mut B::Scan,
-        source: Segments<'d, I, Infallible>,
+        source: flow::raw::Segments<'d, I, Infallible>,
         root: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Transition<(), Segments<'d, I, Infallible>, <Self as Codec<'d>>::JoinError> {
+    ) -> flow::raw::Transition<
+        (),
+        flow::raw::Segments<'d, I, Infallible>,
+        <Self as Codec<'d>>::JoinError,
+    > {
         unsafe { <Self as flow::raw::Buffer<'d>>::join(state, scan, source, root) }
     }
 }
@@ -265,7 +268,7 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
     fn buffered<'a, I: Copy, R: Copy>(
         output: slot::raw::Vacant<'a, Self>,
         context: Id<'d>,
-        source: Segments<'d, I, R>,
+        source: flow::raw::Segments<'d, I, R>,
         _: &mut [AsciiU64; 0],
     ) -> Installed<'a, Self, Self::InitError> {
         Self::try_scoped(source, context, output)
@@ -273,7 +276,7 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
     fn seed<'a, I: Copy, R: Copy>(
         output: slot::raw::Vacant<'a, Self::Open<I, R>>,
         context: Id<'d>,
-        source: Segments<'d, I, R>,
+        source: flow::raw::Segments<'d, I, R>,
         _: &mut [AsciiU64; 0],
     ) -> Installed<'a, Self::Open<I, R>, BranchError<Self::InitError, Self::JoinError>> {
         let mut owner = match Self::try_feed(context, output) {
@@ -315,7 +318,7 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
     }
 
     fn poll_open<I: Copy, R: Copy, B: admit::Extent, O: credit::Origin, E: credit::Evidence>(
-        loan: Loan<'_, 'd, Self, I, R, admit::Open, O, B>,
+        loan: flow::raw::Loan<'_, 'd, Self, I, R, admit::Open, O, B>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         budget: NonZero<usize>,
@@ -331,7 +334,7 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
         progress
     }
     fn step_closed<I: Copy, R: Copy, O: credit::Origin, E: credit::Evidence>(
-        loan: Loan<'_, 'd, Self, I, R, admit::Finished, O>,
+        loan: flow::raw::Loan<'_, 'd, Self, I, R, admit::Finished, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         budget: NonZero<usize>,
@@ -367,12 +370,12 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
     fn push(
         state: &mut segment::Decoder<'d, T, Id<'d>, Infallible, ()>,
         _: &mut [AsciiU64; 0],
-        source: Segments<'d>,
-    ) -> Transition<(), Segments<'d>, segment::PushError> {
+        source: flow::raw::Segments<'d>,
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d>, segment::PushError> {
         state.try_push(source)
     }
     unsafe fn flush<B: admit::Extent, O: credit::Origin, E: credit::Evidence>(
-        loan: &mut Loan<'_, 'd, Self, (), (), admit::Open, O, B>,
+        loan: &mut flow::raw::Loan<'_, 'd, Self, (), (), admit::Open, O, B>,
         pages: &mut flow::raw::Pages<'d, Segmented, ()>,
         ranges: &mut ingress::Ranges,
         ledger: &mut credit::raw::Ledger<'_, O>,
@@ -434,9 +437,9 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
     unsafe fn join<I: Copy + mem::raw::Convert<()>>(
         state: &mut segment::Decoder<'d, T, Id<'d>, Infallible, ()>,
         _: &mut [AsciiU64; 0],
-        source: Segments<'d, I, Infallible>,
+        source: flow::raw::Segments<'d, I, Infallible>,
         _: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Transition<(), Segments<'d, I, Infallible>, segment::PushError> {
+    ) -> flow::raw::Transition<(), flow::raw::Segments<'d, I, Infallible>, segment::PushError> {
         state.try_push(source)
     }
 }

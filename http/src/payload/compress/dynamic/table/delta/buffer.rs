@@ -3,7 +3,7 @@ use std::{alloc::Layout, mem, ops::Range};
 
 use crate::payload::compress::dynamic::{
     hash,
-    index::{self, Key, Search, State},
+    index::{self, Search, State},
     table::delta,
 };
 
@@ -126,37 +126,26 @@ impl Storage {
         self.header().len as usize
     }
 
-    pub(super) fn exact<'a, 'field>(
-        &'a self,
-        probe: hash::Probe<'field>,
+    pub(super) fn exact(
+        &self,
+        probe: hash::Probe<'_>,
         oldest: usize,
-    ) -> impl Iterator<Item = usize> + use<'a, 'field> {
+    ) -> impl Iterator<Item = usize> {
         let field = probe.field();
         Search::new(
-            delta::raw::Lookup {
-                storage: self,
-                key: Key::Exact,
-            },
-            probe.digest().exact(),
+            self,
             [field.name, field.value],
             self.len().saturating_sub(oldest),
         )
+        .matches(probe.digest().exact())
     }
 
-    pub(super) fn needle<'a, 'field>(
-        &'a self,
-        needle: hash::Needle<'field>,
+    pub(super) fn needle(
+        &self,
+        needle: hash::Needle<'_>,
         oldest: usize,
-    ) -> impl Iterator<Item = usize> + use<'a, 'field> {
-        Search::new(
-            delta::raw::Lookup {
-                storage: self,
-                key: Key::Name,
-            },
-            needle.hash(),
-            [needle.name()],
-            self.len().saturating_sub(oldest),
-        )
+    ) -> impl Iterator<Item = usize> {
+        Search::new(self, [needle.name()], self.len().saturating_sub(oldest)).matches(needle.hash())
     }
 
     pub fn clear(&mut self) {

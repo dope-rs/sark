@@ -17,6 +17,17 @@ enum Padding {
 }
 
 impl<'a> Encoder<'a> {
+    /// Encodes one complete three-byte Base64 quantum.
+    pub const fn quantum(bytes: [u8; 3]) -> [u8; 4] {
+        let value = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | bytes[2] as u32;
+        [
+            base64::TABLE[((value >> 18) & 63) as usize],
+            base64::TABLE[((value >> 12) & 63) as usize],
+            base64::TABLE[((value >> 6) & 63) as usize],
+            base64::TABLE[(value & 63) as usize],
+        ]
+    }
+
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self {
             bytes,
@@ -52,13 +63,13 @@ impl field::Encode for Encoder<'_> {
     fn try_write<W: Sink>(self, out: &mut W) -> Result<(), W::Error> {
         let (chunks, rest) = self.bytes.as_chunks::<3>();
         for &chunk in chunks {
-            out.write_slice(&base64::encode(chunk))?;
+            out.write_slice(&Self::quantum(chunk))?;
         }
         let Some(&first) = rest.first() else {
             return Ok(());
         };
         let Some(&second) = rest.get(1) else {
-            let [a, b, _, _] = base64::encode([first, 0, 0]);
+            let [a, b, _, _] = Self::quantum([first, 0, 0]);
             let bytes = [a, b, b'=', b'='];
             let len = match self.padding {
                 Padding::Omit => 2,
@@ -66,7 +77,7 @@ impl field::Encode for Encoder<'_> {
             };
             return out.write_slice(&bytes[..len]);
         };
-        let [a, b, c, _] = base64::encode([first, second, 0]);
+        let [a, b, c, _] = Self::quantum([first, second, 0]);
         let bytes = [a, b, c, b'='];
         let len = match self.padding {
             Padding::Omit => 3,

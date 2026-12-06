@@ -70,7 +70,7 @@ impl<'d> duplex::Session<'d> for Session<'_> {
 }
 
 #[sark_fiber::duplex]
-pub fn open<'state, 'a, 'driver, C>(
+pub(crate) fn open<'state, 'a, 'driver, C>(
     _: Connect,
     state: &'state State<'a, 'driver, C>,
 ) -> C::Session<'state>
@@ -81,7 +81,7 @@ where
 }
 
 sark_fiber::define_route! {
-    pub App<'brand, __ID>: State<'brand, '_, __ID> => {
+    pub(crate) App<'brand, __ID>: State<'brand, '_, __ID> => {
         CONNECT "*" => open,
     }
 }

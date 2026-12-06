@@ -73,8 +73,9 @@ fn contiguous_coalesces() {
         .expect("body storage");
     let mut storage = MaybeUninit::uninit();
     let body = slot::raw::Vacant::new(&mut storage).insert(body);
-    let failure = Tracker::fail_after(0, || flow::raw::Receiver::complete(body))
-        .expect_err("coalescing must reject the exhausted allocation");
+    let Err(failure) = Tracker::fail_after(0, || flow::raw::Receiver::complete(body)) else {
+        panic!("coalescing must return the buffered receiver");
+    };
     let (body, error) = failure.into_parts();
     assert!(matches!(error, storage::AllocError::Exhausted(_)));
     let owner = flow::raw::Receiver::complete(body)
@@ -127,13 +128,12 @@ fn failure_keeps_borrow() {
     let pointer = input.as_ptr();
     let bounds: [(u32, u32); 2] = [(1, 3), (5, 8)];
     let ranges = hold::raw::Set::try_new(input.as_slice(), &bounds, 5).expect("range admission");
-    let failure = Tracker::fail_after(0, || {
+    let result = Tracker::fail_after(0, || {
         <body::Contiguous as flow::raw::Buffer<'_>>::ranges(ranges, Default::default(), 5)
-    })
-    .expect_err("borrowed normalization allocation");
+    });
     assert!(matches!(
-        failure,
-        owned::Error::Build(storage::BuildError::Exhausted(_))
+        result,
+        Err(owned::Error::Build(storage::BuildError::Exhausted(_)))
     ));
     assert_eq!(input, b"_ab__cde_");
     assert_eq!(input.as_ptr(), pointer);
@@ -171,7 +171,9 @@ fn completion_keeps_source() {
         .expect("body admission");
     let (result, count) = Tracker::count(|| track.try_body::<body::Contiguous, (), ()>(source));
     assert_eq!(count, 0);
-    let failure = result.err().expect("retained length rejection");
+    let Err(failure) = result else {
+        panic!("retained length rejection");
+    };
     let ((track, source), error) = failure.into_parts();
     assert!(matches!(error, body::Error::SegmentMismatch));
     assert_eq!((track.len(), track.bound()), (5, 5));

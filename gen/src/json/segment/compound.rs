@@ -12,14 +12,26 @@ pub(super) struct Child {
     pub release: TokenStream,
 }
 
-pub(super) struct Input<'a> {
+pub(super) struct Compound<'a> {
     pub(super) paths: &'a Paths,
     pub(super) context: &'a TokenStream,
     pub(super) name: &'a syn::Ident,
     pub(super) admitted: bool,
 }
 
-impl Input<'_> {
+impl Compound<'_> {
+    fn step(&self, value: TokenStream, ty: &TokenStream) -> TokenStream {
+        let http = &self.paths.http;
+        let json = &self.paths.json;
+        quote::quote! {
+            #json::segment::raw::Materialize::step(unsafe {
+                #http::o3::mem::slot::raw::Vacant::new(
+                    &mut *::core::ptr::from_mut(#value).cast::<::core::mem::MaybeUninit<#ty>>()
+                ).assume_init()
+            }, remaining)
+        }
+    }
+
     pub(super) fn field(
         &self,
         field: &plan::JsonField,
@@ -35,7 +47,6 @@ impl Input<'_> {
             admitted,
         } = *self;
         let ns_json = &paths.json;
-        let ns_http = &paths.http;
         let name = &field.name;
         let slot = &field.bind;
         let stopped = if admitted {
@@ -90,13 +101,9 @@ impl Input<'_> {
             unsafe { ::core::ptr::write(phase_ptr, #next); }
         };
         let poll = if field.mode.seq {
+            let step = self.step(quote::quote!(worker), &job_ty);
             quote::quote! {
-                let child = unsafe {
-                    #ns_http::o3::mem::slot::raw::Vacant::new(&mut *
-                        ::core::ptr::from_mut(worker).cast::<::core::mem::MaybeUninit<#job_ty>>()
-                    ).assume_init()
-                };
-                match #ns_json::segment::raw::Materialize::step(child, remaining) {
+                match #step {
                     #ns_json::segment::Outcome::Ready(#slot) => { #complete }
                     #ns_json::segment::Outcome::Pending(child) => {
                         child.into_uninit();
@@ -142,6 +149,10 @@ impl Input<'_> {
                 }
             }
         };
+        let project = self.step(
+            quote::quote!(project),
+            &quote::quote!(#ns_json::segment::Project<'d>),
+        );
         let step = quote::quote! {
             #stage(state) => {
                 let input_ptr = ::core::ptr::from_mut(&mut *state);
@@ -169,12 +180,7 @@ impl Input<'_> {
                             }
                         }
                         #input::Project(project) => {
-                            let child = unsafe {
-                                #ns_http::o3::mem::slot::raw::Vacant::new(&mut *
-                                    ::core::ptr::from_mut(project).cast::<::core::mem::MaybeUninit<#ns_json::segment::Project<'d>>>()
-                                ).assume_init()
-                            };
-                            match #ns_json::segment::raw::Materialize::step(child, remaining) {
+                            match #project {
                                 #ns_json::segment::Outcome::Ready((document, #mutable input)) => {
                                     let worker = #job_new;
                                     unsafe { ::core::ptr::write(input_ptr, #input::Worker(document, worker)); }

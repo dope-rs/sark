@@ -2,21 +2,25 @@ use common::client::Shutdown;
 use common::client::runtime::peer;
 pub mod common;
 
-use common::client::{
-    response::owners::{self, BODY_LEN, CHUNK},
-    runtime::pools,
-};
+use common::client::{response::framing, runtime::pools};
 use o3::buffer::raw::Chunks as _;
 use sark_client::{
     config::Config,
     process::{self, Process as _},
+    protocol::codec::output::DATA_LIMIT,
     reply,
 };
 use sark_http::{method::Method, payload::response::status};
 
 #[test]
-fn scoped_keeps_backing() {
-    peer::with_get(&[], &owners::wire(), |addr| {
+fn scoped_keeps_backing() -> Result<(), peer::Run> {
+    let wire = framing::chunks(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nX-Origin: fixture\r\nTrailer: X-Checksum\r\n\r\n",
+        DATA_LIMIT,
+        b"ab",
+        b"X-Checksum: 42\r\n\r\n",
+    );
+    peer::Reply::Get(&[], &wire).run(|addr| {
         for work in [false, true] {
             pools::Plan::new(
                 addr,
@@ -67,15 +71,16 @@ fn scoped_keeps_backing() {
                     );
                     for ((segment, pointer), byte) in scoped.chunks().zip(backing).zip(*b"ab") {
                         assert_eq!(segment.as_ptr(), pointer);
-                        assert_eq!(segment.len(), CHUNK);
+                        assert_eq!(segment.len(), DATA_LIMIT);
                         assert!(segment.iter().all(|value| *value == byte));
                     }
                     check_scope(scoped);
                 },
                 &mut Shutdown,
-            );
+            )
+            .expect("HTTP client execution");
         }
-    });
+    })
 }
 
 fn check_scope(response: reply::Scoped<'_, '_>) {
@@ -84,7 +89,7 @@ fn check_scope(response: reply::Scoped<'_, '_>) {
         response.headers().get("x-origin"),
         Some(b"fixture".as_slice())
     );
-    assert_eq!(response.len(), BODY_LEN);
+    assert_eq!(response.len(), DATA_LIMIT * 2);
     assert_eq!(response.count().into_raw(), 2);
     assert!(response.contiguous().is_none());
     assert_eq!(
@@ -94,8 +99,8 @@ fn check_scope(response: reply::Scoped<'_, '_>) {
 }
 
 #[test]
-fn retains_scoped_fields() {
-    use common::client::runtime::cases::{Flavor, request::Request};
+fn retains_scoped_fields() -> Result<(), peer::Run> {
+    use common::client::runtime::cases::{Flavor, Request};
 
     for body in [b"".as_slice(), b"payload".as_slice()] {
         let mut wire =
@@ -107,21 +112,24 @@ fn retains_scoped_fields() {
             wire.extend_from_slice(b"\r\n");
         }
         wire.extend_from_slice(b"0\r\nX-Tail: kept\r\n\r\n");
-        peer::with_wire(&[], &wire, |addr| {
-            Request::get(Flavor::Fixed, addr, Config::new(addr.to_string()), "/").run(|result| {
-                let response = result.expect("scoped response");
-                assert_eq!(response.status(), status::Code::CREATED);
-                assert_eq!(
-                    response.headers().get("x-head"),
-                    Some(b"retained".as_slice())
-                );
-                assert_eq!(
-                    response.trailers().expect("trailers").get("x-tail"),
-                    Some(b"kept".as_slice()),
-                );
-                assert_eq!(response.contiguous(), Some(body));
-                assert_eq!(response.count().into_raw(), u32::from(!body.is_empty()));
-            });
-        });
+        peer::Reply::Wire(&[], &wire).run(|addr| {
+            Request::get(Flavor::Fixed, addr, Config::new(addr.to_string()), "/")
+                .run(|result| {
+                    let response = result.expect("scoped response");
+                    assert_eq!(response.status(), status::Code::CREATED);
+                    assert_eq!(
+                        response.headers().get("x-head"),
+                        Some(b"retained".as_slice())
+                    );
+                    assert_eq!(
+                        response.trailers().expect("trailers").get("x-tail"),
+                        Some(b"kept".as_slice()),
+                    );
+                    assert_eq!(response.contiguous(), Some(body));
+                    assert_eq!(response.count().into_raw(), u32::from(!body.is_empty()));
+                })
+                .expect("drive request fixture");
+        })?;
     }
+    Ok(())
 }

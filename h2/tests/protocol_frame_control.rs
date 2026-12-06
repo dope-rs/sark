@@ -1,6 +1,6 @@
 pub mod common;
 
-use common::protocol::session::header;
+use common::protocol::session::Frame;
 use sark_h2::{
     frame,
     frame::{
@@ -31,7 +31,7 @@ fn settings_unknown_id() {
 
 #[test]
 fn rejects_ack_payload() {
-    let h = header(6, Type::Settings, Flags::ACK, 0);
+    let h = Frame::try_header(6, Type::Settings, Flags::ACK, 0).expect("frame header");
     assert!(
         Settings::parse(h, &[0u8; 6])
             == Err(ParseError::SettingsSize {
@@ -43,7 +43,7 @@ fn rejects_ack_payload() {
 
 #[test]
 fn settings_stream_id() {
-    let h = header(0, Type::Settings, Flags::ACK, 3);
+    let h = Frame::try_header(0, Type::Settings, Flags::ACK, 3).expect("frame header");
     assert!(
         Settings::parse(h, &[])
             == Err(ParseError::Connection {
@@ -55,7 +55,7 @@ fn settings_stream_id() {
 
 #[test]
 fn push_zero_stream() {
-    let h = header(4, Type::PushPromise, 0, 0);
+    let h = Frame::try_header(4, Type::PushPromise, 0, 0).expect("frame header");
     assert!(
         PushPromise::parse(h, &[0, 0, 0, 1])
             == Err(ParseError::Stream {
@@ -67,7 +67,7 @@ fn push_zero_stream() {
 
 #[test]
 fn push_zero_promised() {
-    let h = header(4, Type::PushPromise, 0, 1);
+    let h = Frame::try_header(4, Type::PushPromise, 0, 1).expect("frame header");
     assert!(
         PushPromise::parse(h, &[0, 0, 0, 0])
             == Err(ParseError::Promise {
@@ -79,7 +79,7 @@ fn push_zero_promised() {
 
 #[test]
 fn ping_stream() {
-    let h = header(8, Type::Ping, 0, 1);
+    let h = Frame::try_header(8, Type::Ping, 0, 1).expect("frame header");
     assert!(
         Ping::parse(h, &[0u8; 8])
             == Err(ParseError::Connection {
@@ -91,7 +91,7 @@ fn ping_stream() {
 
 #[test]
 fn goaway_short() {
-    let h = header(7, Type::GoAway, 0, 0);
+    let h = Frame::try_header(7, Type::GoAway, 0, 0).expect("frame header");
     assert!(
         GoAway::parse(h, &[0u8; 7])
             == Err(ParseError::FrameMinimum {
@@ -104,13 +104,13 @@ fn goaway_short() {
 
 #[test]
 fn window_zero() {
-    let h = header(4, Type::WindowUpdate, 0, 1);
+    let h = Frame::try_header(4, Type::WindowUpdate, 0, 1).expect("frame header");
     assert!(WindowUpdate::parse(h, &[0, 0, 0, 0]) == Err(ParseError::ZeroIncrement));
 }
 
 #[test]
 fn window_size() {
-    let h = header(3, Type::WindowUpdate, 0, 1);
+    let h = Frame::try_header(3, Type::WindowUpdate, 0, 1).expect("frame header");
     assert!(
         WindowUpdate::parse(h, &[0, 0, 0])
             == Err(ParseError::FrameSize {

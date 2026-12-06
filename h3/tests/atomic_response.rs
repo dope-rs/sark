@@ -2,7 +2,7 @@ use dope_quic::stream::send::Buffer;
 use std::{convert::Infallible, iter};
 
 use dope_quic::errors::Code;
-use sark_http::field::literal;
+use sark_http::literal;
 
 use crate::common::{atomic::Setup, field::entry};
 
@@ -190,7 +190,8 @@ fn keeps_body_on_pressure() {
         let (error, body) = conn
             .reply()
             .send(stream, body, Boundary::End)
-            .expect_err("full queue returns the exact body");
+            .err()
+            .expect("full queue returns the exact body");
         if critical {
             assert!(matches!(
                 error,
@@ -225,16 +226,14 @@ fn keeps_body_on_pressure() {
             .poll_write()
             .expect("write queue")
             .expect("queued write");
-        let Content::Data { payload, .. } = write.content else {
-            panic!("DATA contains its original owner");
-        };
         assert!(
-            matches!(&payload, Some(Buffer::Retained(_))),
+            matches!(
+                write.content,
+                Content::Data { payload: Some(Buffer::Retained(body)), .. }
+                    if body.front().as_ptr() == pointer
+            ),
             "retry preserves the single physical owner"
         );
-        if let Some(Buffer::Retained(body)) = payload {
-            assert_eq!(body.front().as_ptr(), pointer);
-        }
     }
 }
 
@@ -263,16 +262,14 @@ fn static_owner_is_free() {
         .poll_write()
         .expect("write queue")
         .expect("queued write");
-    let Content::Data { payload, .. } = write.content else {
-        panic!("DATA contains its original owner");
-    };
     assert!(
-        matches!(&payload, Some(Buffer::Retained(_))),
+        matches!(
+            write.content,
+            Content::Data { payload: Some(Buffer::Retained(body)), .. }
+                if body.contiguous() == Some(BODY.as_slice())
+        ),
         "static DATA preserves its retained owner"
     );
-    if let Some(Buffer::Retained(payload)) = payload {
-        assert_eq!(payload.contiguous(), Some(BODY.as_slice()));
-    }
 }
 
 #[test]

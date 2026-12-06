@@ -76,7 +76,7 @@ pub struct Exact {
 #[sark_json::json(ordered, plain)]
 pub struct Sequence {
     #[field(seq)]
-    pub values: std::vec::Vec<Shared>,
+    pub values: Vec<Shared>,
 }
 
 #[sark_json::json]

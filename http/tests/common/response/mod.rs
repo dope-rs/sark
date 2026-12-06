@@ -17,12 +17,13 @@ use o3::{
     },
 };
 use sark_http::{
-    field,
+    field::{self, storage::Lower},
+    literal,
     payload::{
         fixed,
         response::{
-            Body, dispatch, encoded, exact,
-            headers::{Application, Entry, Fields, Group, Name},
+            Body, Encoded, dispatch, encoded, exact,
+            headers::{Application, Fields, Group, Line},
             status::{Code, Source},
         },
     },
@@ -46,10 +47,11 @@ impl dispatch::Success for Success {
 }
 
 impl Fields for Success {
-    const FIELDS: Group<'static> = field::literal!(Group::try_new(
+    const FIELDS: Group<'static> = literal!(Group::try_new(
         headers::STATIC,
         b"content-type: text/plain\r\nx-static:  yes\r\n",
     ));
+    type Lines = Line<Self, 1, Line<Self, 0>>;
 }
 
 #[derive(Debug)]
@@ -149,14 +151,14 @@ impl Sink<'_> {
 impl<'field> field::Sink<'field, Application> for &mut Sink<'_> {
     type Error = Error;
 
-    fn entry(self, field: Entry<'field>) -> Result<Self, Self::Error> {
+    fn entry(self, field: field::Entry<'field, Application>) -> Result<Self, Self::Error> {
         self.try_field(field.name(), field.value())?;
         Ok(self)
     }
 
     fn encoded_with<E: field::Encode>(
         self,
-        name: Name<&'field [u8]>,
+        name: Lower<&'field [u8], Application>,
         encoded: E,
         _: field::Indexing,
     ) -> Result<Self, Self::Error> {
@@ -227,20 +229,19 @@ impl<'req, 'd, S, Kind> dispatch::Transaction<'req, 'd, S, (), Kind> for Capture
             return Err((error, self));
         }
         self.body.resize(limit, 0);
-        let written =
-            match encoded::write::<EXACT, _, _>(body, write::raw::Slice::new(&mut self.body)) {
-                Ok(written) => written,
-                Err(error) => {
-                    return Err((
-                        if EXACT {
-                            Error::Exact(error)
-                        } else {
-                            Error::Bounded(error)
-                        },
-                        self,
-                    ));
-                }
-            };
+        let written = match Encoded::<EXACT>.write(body, write::raw::Slice::new(&mut self.body)) {
+            Ok(written) => written,
+            Err(error) => {
+                return Err((
+                    if EXACT {
+                        Error::Exact(error)
+                    } else {
+                        Error::Bounded(error)
+                    },
+                    self,
+                ));
+            }
+        };
         if !EXACT {
             self.body.truncate(written);
         }

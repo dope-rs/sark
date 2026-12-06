@@ -8,7 +8,7 @@ use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::{Config, Receive, Resource as _, errors};
 use dope::core::executor::{
     Build as _,
-    session::{self, Session},
+    session::{self, PROPAGATE},
 };
 use dope::core::io::socket;
 use dope::core::topology::lending;
@@ -125,7 +125,7 @@ impl Plan {
             service::Endpoint::new(address, address),
         );
         let setup = storage
-            .try_connector(
+            .try_plan(
                 time::Duration::from_millis(200),
                 time::Duration::from_secs(1),
             )
@@ -173,7 +173,7 @@ impl Plan {
                     failures::Root,
                     core.driver(),
                 )?;
-                Ok::<_, creation::Error>(Session::run_for(core, root, GUARD, |app| {
+                Ok::<_, creation::Error>(PROPAGATE.run_for(core, root, GUARD, |app| {
                     let handle = app.provide(pin::Pin::new(&port));
                     run(app, handle)
                 }))
@@ -269,7 +269,7 @@ impl Plan {
                     core.driver(),
                 )?;
                 let peer = native.handle();
-                Ok::<_, creation::Error>(Session::run_for(
+                Ok::<_, creation::Error>(PROPAGATE.run_for(
                     core,
                     Root {
                         grpc: root,

@@ -9,7 +9,7 @@ use dope::manifold::{
 use dope_fiber::reply::{self, usage::Footprint};
 use o3::{base::cell::region, depot::capacity::Count};
 
-use crate::{capacity, config, conn::Error};
+use crate::{config, conn::Error, exchange::capacity};
 
 pub mod raw;
 

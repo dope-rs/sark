@@ -1,16 +1,7 @@
-use std::convert::Infallible;
-
-use dope::core::{driver::route::KeyTag, io::socket::Listener};
-use dope::runtime::process;
-use sark_fiber::{Config, Throughput, request::BodyLen, server::Serve as _};
-use sark_h1::server::run;
+use sark_fiber::request::BodyLen;
 use sark_http::payload::response::status;
 
-use super::OwnedReply;
-use crate::common::{
-    client::Shutdown,
-    server::{DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS, Plan},
-};
+use crate::common::route::body::OwnedReply;
 
 pub const PING: &[u8] = b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\n";
 
@@ -22,7 +13,7 @@ pub struct UpReq {
 
 #[sark_fiber::handler]
 #[max_body(16 * 1024 * 1024)]
-pub fn up(req: UpReq) -> OwnedReply {
+pub(crate) fn up(req: UpReq) -> OwnedReply {
     let mut body = Vec::new();
     body.extend_from_slice(req.payload.len().to_string().as_bytes());
     OwnedReply {
@@ -36,24 +27,6 @@ sark_fiber::define_route! {
         GET "/ping" => crate::common::route::body::ping,
         POST "/up" => up,
     }
-}
-
-pub fn serve(
-    plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
-    context: process::Shutdown<'_>,
-    listener: Listener,
-) -> Result<(), Infallible> {
-    let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-    let _done = StreamDiscardDispatch::serve(
-        plan.with_bound(listener),
-        context,
-        (),
-        Config::new(MAX_CONNECTIONS),
-        &mut reports,
-        crate::common::expect,
-    );
-    Shutdown.try_observe(reports).expect("native reclamation");
-    Ok(())
 }
 
 impl UpReq<'_> {

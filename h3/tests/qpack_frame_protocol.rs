@@ -1,12 +1,13 @@
+use crate::common::stream::Stream as _;
 use core::num::NonZero;
 use sark_http::field::metadata::block;
 
-use sark_http::field::literal;
+use sark_http::literal;
 
 use crate::common::{
     conn::{build::Settings as _, next_event, payload::Write as _},
     field::entry,
-    message::{promise::Authority, validate},
+    message::promise::Authority,
     qpack,
     qpack::{NeverValue, Wire as _},
 };
@@ -31,7 +32,7 @@ use sark_h3::{
     },
 };
 use sark_http::field::{
-    self, Indexing, Lower, Value,
+    Indexing, Lower, Value,
     metadata::{block::Connect, section::rules, strings::Encoding},
 };
 
@@ -99,7 +100,7 @@ fn peer_count_wrap() {
         Connect::Disabled,
     );
     Receive::new(&mut sender)
-        .owned(
+        .append(
             Id::new(2).expect("control id"),
             settings.try_wire().expect("settings"),
             Boundary::More,
@@ -128,7 +129,7 @@ fn peer_count_wrap() {
     decoder.ingest(&capacity).expect("capacity input");
     let feedback = Id::new(6).expect("decoder id");
     Receive::new(&mut sender)
-        .borrowed(feedback, &[3], Boundary::More)
+        .append(feedback, &[3], Boundary::More)
         .expect("decoder stream prefix");
     for ordinal in 0..16 {
         let name = format!("x-{ordinal}");
@@ -148,7 +149,7 @@ fn peer_count_wrap() {
         }
         assert_eq!(decoder.insert_count(), ordinal + 1);
         Receive::new(&mut sender)
-            .borrowed(feedback, &[1], Boundary::More)
+            .append(feedback, &[1], Boundary::More)
             .expect("insertion receipt");
     }
     Send::new(&mut sender)
@@ -223,8 +224,8 @@ fn never_index_forward() {
     assert_eq!(section.lines()[0] & 0x30, 0x30);
     assert!(encoder.take_wire().is_empty());
     let source = NeverValue(
-        field::literal!(Lower::try_bytes(b"x")),
-        field::literal!(Value::try_bytes(b"z")),
+        literal!(Lower::try_bytes(b"x")),
+        literal!(Value::try_bytes(b"z")),
     );
     let section = encoder
         .encode_for(8, source)
@@ -246,7 +247,7 @@ fn never_index_forward() {
         .headers(Id::ZERO, Authority, Boundary::End)
         .expect("originating request");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(3).expect("encoder id"),
             b"\x02\x3f\xe1\x01\x41x\x01y".to_vec(),
             Boundary::More,
@@ -254,7 +255,7 @@ fn never_index_forward() {
         .expect("encoder input");
     next_event(&mut conn).expect("insertion processed");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             b"\x01\x06\x02\x80\xd9\x08\x01z".to_vec(),
             Boundary::More,
@@ -318,7 +319,7 @@ fn initial_capacity_zero() {
     })
     .expect("connection");
     let result = Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(2).expect("encoder id"),
             b"\x02\x41x\x01y".to_vec(),
             Boundary::More,
@@ -338,16 +339,16 @@ fn bounded_payload_error() {
     );
     let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(2).expect("control id"),
             b"\x00\x04\x02\x40".to_vec(),
             Boundary::More,
         )
         .expect("partial settings payload");
     let error = Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(2).expect("control id"),
-            b"\x01\x00".to_vec(),
+            b"\x01\xc0".to_vec(),
             Boundary::More,
         )
         .and_then(|()| next_event(&mut conn))
@@ -366,7 +367,7 @@ fn reserved_frames() {
         ));
         let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
         let result = Receive::new(&mut conn)
-            .owned(Id::ZERO, vec![kind, 0], Boundary::More)
+            .append(Id::ZERO, vec![kind, 0], Boundary::More)
             .and_then(|()| next_event(&mut conn));
         assert!(result.is_err_and(|error| error.code::<false>() == ErrorCode::FrameUnexpected));
     }
@@ -388,9 +389,9 @@ fn discarded_value_grammar() {
                 .build::<_, _, block::Plan>()
                 .expect("connection");
         Receive::new(&mut conn)
-            .owned(Id::ZERO, wire, Boundary::More)
+            .append(Id::ZERO, wire, Boundary::More)
             .expect("literal field section");
-        validate::expect_malformed(&mut conn, Id::ZERO);
+        assert!(conn.malformed(Id::ZERO).expect("poll request"));
     }
 }
 
@@ -412,16 +413,16 @@ fn indexed_value_grammar() {
         .build::<_, _, block::Plan>()
         .expect("connection");
     Receive::new(&mut conn)
-        .owned(Id::new(2).expect("encoder id"), code, Boundary::More)
+        .append(Id::new(2).expect("encoder id"), code, Boundary::More)
         .expect("table input");
     next_event(&mut conn).expect("table updated");
 
     let mut wire = Vec::new();
     Payload::encode(frame::TYPE_HEADERS, &block, &mut wire).expect("headers");
     Receive::new(&mut conn)
-        .owned(Id::ZERO, wire, Boundary::More)
+        .append(Id::ZERO, wire, Boundary::More)
         .expect("indexed field section");
-    validate::expect_malformed(&mut conn, Id::ZERO);
+    assert!(conn.malformed(Id::ZERO).expect("poll request"));
 }
 
 #[test]

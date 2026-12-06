@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Observed};
+use dope::core::executor::{Build as _, session::OBSERVE};
 use std::convert::Infallible;
 use std::net::TcpStream;
 
@@ -26,6 +26,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_h2::{conn::machine::Connection, server};
 use sark_http::field;
 use sark_http::field::metadata::block::Response;
+use sark_http::literal;
 use sark_http::payload::{fixed, response::status::Code};
 
 #[sark::response(raw)]
@@ -82,33 +83,32 @@ fn static_uses_zero_flights() {
     .expect("static router plan");
     let mut client = Connection::<Response>::try_new().expect("client fixture");
     client
-        .streams()
-        .headers()
+        .egress()
         .request(
             [
                 field::Entry::pseudo(
                     field::Pseudo::Method,
-                    field::literal!(field::Value::try_bytes(b"GET")),
+                    literal!(field::Value::try_bytes(b"GET")),
                 ),
                 field::Entry::pseudo(
                     field::Pseudo::Scheme,
-                    field::literal!(field::Value::try_bytes(b"http")),
+                    literal!(field::Value::try_bytes(b"http")),
                 ),
                 field::Entry::pseudo(
                     field::Pseudo::Path,
-                    field::literal!(field::Value::try_bytes(b"/static")),
+                    literal!(field::Value::try_bytes(b"/static")),
                 ),
                 field::Entry::pseudo(
                     field::Pseudo::Authority,
-                    field::literal!(field::Value::try_bytes(b"localhost")),
+                    literal!(field::Value::try_bytes(b"localhost")),
                 ),
             ],
             Boundary::End,
         )
         .expect("static request");
-    let (first, second) = client.output();
+    let (first, second) = client.protocol().output();
     let request = [first, second].concat();
-    client.transfer().drain(request.len());
+    client.consume(request.len());
     harness
         .run(
             move |context, listener| {
@@ -145,7 +145,7 @@ fn static_uses_zero_flights() {
                             let native = prepared
                                 .build(app, watch, driver)
                                 .map_err(manifold::BuildError::Create)?;
-                            Observed::run(core, native, |app| app.drive_until(wait))
+                            OBSERVE.run(core, native, |app| app.drive_until(wait))
                         };
                         Ok::<_, manifold::BuildError<_>>(watch.finish(result))
                     },

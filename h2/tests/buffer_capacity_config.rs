@@ -148,8 +148,8 @@ fn config_proof_reuses() {
         (config.open()).expect("the second proof copy must construct a connection");
     assert_eq!(
         (
-            first.status().streams().active_len(),
-            second.status().streams().active_len()
+            first.state().streams().active_len(),
+            second.state().streams().active_len()
         ),
         (0, 0)
     );

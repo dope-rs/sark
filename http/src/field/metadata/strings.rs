@@ -2,7 +2,7 @@
 
 use o3::buffer::write;
 
-use crate::field::metadata::huffman::decoder;
+use crate::field::metadata::hpack::huffman::decoder;
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]

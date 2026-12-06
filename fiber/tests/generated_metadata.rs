@@ -1,5 +1,4 @@
 use common::server::MAX_CONNECTIONS;
-use sark_fiber::server::Serve as _;
 use std::convert::Infallible;
 pub mod common;
 
@@ -10,62 +9,62 @@ use common::{
     server::{Plan, peer::Endpoint as _},
 };
 
-const FULL_HEAD_PREFIX: &[u8] =
-    b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nContent-Length: 2\r\nServer: sark\r\nDate: ";
-
 #[test]
 fn resumes_partial_pipeline() {
-    use std::{
-        io::{Read, Write},
-        time::Duration,
-    };
+    use common::client::runtime::sockets::{Plain, Receive as _};
+    use std::str;
 
     const REQUEST: &[u8] = b"GET /full HTTP/1.1\r\nHost: x\r\nConnection: other\r\n\r\n";
     const LEAN: &[u8] = b"GET /lean HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n";
-    const LEAN_RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\ncontent-type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
     const CLOSE: &[u8] = b"GET /full HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    const FULL_COUNT: usize = 33;
+    const LEAN_COUNT: usize = 2;
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = SkipDispatch::serve(
+            let reports = Plan::try_plain::<SkipDispatch, _>(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
+            )
+            .expect("server execution");
             reports.events().expect("retirement");
             Ok::<(), Infallible>(())
         },
         |addr| {
-            let mut peer = TcpStream::connect(addr).expect("connect");
-            peer.set_read_timeout(Some(Duration::from_secs(3)))
-                .expect("timeout");
+            let mut peer = Plain::connect(addr).expect("connect");
             let split = CLOSE.len() - 1;
-            let mut input = REQUEST.repeat(33);
-            input.extend_from_slice(&LEAN.repeat(2));
+            let mut input = REQUEST.repeat(FULL_COUNT);
+            input.extend_from_slice(&LEAN.repeat(LEAN_COUNT));
             input.extend_from_slice(&CLOSE[..split]);
-            peer.write_all(&input)
+            peer.write(&input)
                 .expect("write pipeline and partial request");
-            let mut replies = [0; 33 * 117];
-            peer.read_exact(&mut replies)
-                .expect("all complete replies across the turn limit");
-            for reply in replies.as_chunks::<117>().0 {
-                assert!(reply.starts_with(FULL_HEAD_PREFIX) && reply.ends_with(b"\r\n\r\nok"));
+            for index in 0..FULL_COUNT + LEAN_COUNT {
+                let full = index < FULL_COUNT;
+                let reply = peer.response().expect("complete pipelined response");
+                let head = str::from_utf8(reply.head()).expect("ASCII response head");
+                assert!(head.starts_with(if full { "HTTP/1.1 " } else { "HTTP/1.0 " }));
+                assert_eq!(reply.parts(), (200, b"ok".as_slice()));
+                assert!(head.contains("\r\ncontent-type: text/plain\r\n"));
+                assert!(head.contains("\r\nvary: Accept-Encoding\r\n"));
+                assert_eq!(head.contains("\r\nServer: sark\r\n"), full);
+                assert_eq!(head.contains("\r\nDate: "), full);
+                assert_eq!(head.contains("\r\nConnection: keep-alive\r\n"), !full);
             }
-            let mut lean = [0; 2 * LEAN_RESPONSE.len()];
-            peer.read_exact(&mut lean)
-                .expect("different route and undated batch");
-            assert_eq!(lean, LEAN_RESPONSE.repeat(2).as_slice());
             let mut tail = CLOSE[split..].to_vec();
             tail.extend_from_slice(REQUEST);
-            peer.write_all(&tail).expect("finish close request");
-            let mut last = String::new();
-            peer.read_to_string(&mut last).expect("read to EOF");
-            assert_eq!(last.matches("HTTP/1.1 ").count(), 1);
-            assert!(last.contains("Connection: close\r\n") && last.ends_with("\r\n\r\nok"));
+            peer.write(&tail).expect("finish close request");
+            {
+                let last = peer.response().expect("close response");
+                let head = str::from_utf8(last.head()).expect("ASCII response head");
+                assert!(
+                    head.starts_with("HTTP/1.1 ") && head.contains("\r\nConnection: close\r\n")
+                );
+                assert_eq!(last.parts(), (200, b"ok".as_slice()));
+            }
+            assert!(peer.buffer().is_empty());
+            assert_eq!(peer.receive().expect("read to EOF"), 0);
         },
     )
     .expect("H1 test server");
@@ -76,15 +75,13 @@ fn selects_requested_fields() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = SelectiveDispatch::serve(
+            let reports = Plan::try_plain::<SelectiveDispatch, _>(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
+            )
+            .expect("server execution");
             reports.events().expect("retirement");
             Ok::<(), Infallible>(())
         },
@@ -158,10 +155,11 @@ fn selects_requested_fields() {
 
 #[test]
 fn skip_shapes_headers() {
-    use common::server::peer::request_to_eof;
     use o3::buffer::{storage, write::SpareExt as _};
     use sark_http::{
+        field::date::Stamp,
         h1::{
+            codec::decode::response::Decoder,
             framing::ResponseBody,
             head::{Limit, response},
         },
@@ -172,15 +170,12 @@ fn skip_shapes_headers() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = SkipDispatch::serve(
+            let reports = Plan::try_plain::<SkipDispatch, _>(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
+            ).expect("server execution");
             reports.events().expect("retirement");
             Ok::<(), Infallible>(())
         },
@@ -204,16 +199,23 @@ fn skip_shapes_headers() {
 
         let pipeline = b"GET /full HTTP/1.1\r\nHost: x\r\n\r\n\
             GET /full HTTP/1.1\r\nHost: x\r\nAccept-Encoding: identity;q=0, gzip\r\nConnection: close\r\n\r\n";
-        let wire = request_to_eof(bind, pipeline, Duration::from_secs(2))
+        let wire = bind.try_eof(pipeline, Duration::from_secs(2))
             .expect("both responses and EOF");
-        let (full, gzip) = wire.split_at(117);
-        let date = full
-            .strip_prefix(FULL_HEAD_PREFIX)
-            .and_then(|tail| tail.strip_suffix(b"\r\n\r\nok"))
-            .expect("complete identity response");
+        let full = Decoder::new(Method::Other).collect(&wire)
+            .expect("valid identity head").expect("complete identity head");
+        assert_eq!(full.status.as_u16(), 200);
+        assert!(full.payload == ResponseBody::Fixed(2));
+        for (name, value) in [("content-type", "text/plain"), ("server", "sark"), ("vary", "Accept-Encoding")] {
+            assert_eq!(full.fields.get(name).expect(name).as_bytes(), value.as_bytes());
+        }
+        let date = full.fields.get("date").expect("identity Date").as_bytes();
+        assert_eq!(date.len(), Stamp::LEN);
         assert!(!date.starts_with(b"Mon, 01 Jan 2000"), "live Date");
+        let gzip = wire[full.header_len.get() as usize..]
+            .strip_prefix(b"ok").expect("identity body before gzip response");
 
-        let head = response::Parts::scan(gzip, Method::Other, Limit::RESPONSE)
+        let head = response::State::new(gzip, Method::Other, Limit::RESPONSE)
+            .scan()
             .expect("gzip head")
             .expect("complete head")
             .admit()

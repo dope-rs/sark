@@ -6,7 +6,8 @@ use o3::{
     buffer::{resident::bound, segments, storage},
 };
 use sark_http::{
-    field::{self, Value},
+    field::Value,
+    literal,
     method::Method,
     payload::{
         fixed,
@@ -149,9 +150,9 @@ impl Guard<State> for RejectHead {
         ControlFlow::Break(Either::Right(GuardReply {
             status: status::Code::UNAUTHORIZED,
             padding: if state.guard.as_ref().is_some_and(|guard| guard.padded) {
-                field::literal!(Value::try_bytes(&[b'x'; 8192]))
+                literal!(Value::try_bytes(&[b'x'; 8192]))
             } else {
-                field::literal!(Value::try_bytes(b""))
+                literal!(Value::try_bytes(b""))
             },
             body: fixed::Body::new(b"guarded"),
         }))

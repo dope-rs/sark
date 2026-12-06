@@ -70,7 +70,7 @@ impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
         else {
             return Ok(());
         };
-        let protected = if *self.floor < self.base {
+        let position = if *self.floor < self.base {
             let distance = self.base - *self.floor - 1;
             delta::Position::Base(match usize::try_from(distance) {
                 Ok(relative) => relative,
@@ -83,7 +83,7 @@ impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
                 Err(_) => usize::MAX,
             })
         };
-        match self.inner.try_admit(protected) {
+        match self.inner.try_admit(position) {
             Ok(_) => {
                 *self.next = index.required().get();
                 *self.wire_len = wire;

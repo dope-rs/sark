@@ -1,3 +1,4 @@
+use crate::client::receive::assemble::Assembler;
 use dope::core::driver::schedule::ready::wake::table;
 use sark_h2::stream;
 
@@ -15,10 +16,9 @@ pub(in crate::client) trait Ticket<'d>: Copy {
 
     fn reserve(ingress: &mut receive::Claims<'d>) -> Result<(Self, calls::Target), Status>;
 
-    fn poll<'a, 'wait>(
+    fn poll<'a, 'wait, const LIVE: bool>(
         self,
-        ingress: &'a mut receive::Claims<'d>,
-        fault: &mut receive::Fault,
+        ingress: &'a mut Assembler<'d>,
         waiters: &'wait table::Table<'d>,
     ) -> Result<receive::Progress<'wait, 'd, Self::Ready<'a>>, Status>;
 }

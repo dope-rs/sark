@@ -1,11 +1,10 @@
 use dope::manifold::app::Maintain;
-use dope::manifold::client::app::SendEvents;
+use dope::manifold::client::{Destination, app::SendEvents};
 use dope::manifold::network::conn::egress::metadata::Queue;
 use std::{mem::MaybeUninit, num::NonZero, ops::ControlFlow};
 
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::app::Work;
-use dope::core::driver::schedule::ready;
 use dope::core::driver::schedule::{Waits, clock};
 use dope::core::io::transfer;
 use dope::core::{Errno, driver};
@@ -15,7 +14,7 @@ use dope::manifold::client::app::failure::Observed;
 use dope::manifold::client::app::{request, resume};
 use dope::manifold::client::close::Request as _;
 use dope::manifold::client::conn::open;
-use dope::manifold::client::port::error::Open;
+use dope::manifold::client::port::{Drain, error::Open};
 use dope::manifold::client::session::{
     self, codec,
     response::{self, work},
@@ -25,7 +24,7 @@ use dope::manifold::network::{conn::egress, wire};
 use o3::{
     base::cell::region,
     buffer::{self, hold, resident, storage::Shared, write::consume::scope},
-    mem::{quota, slot},
+    mem::slot,
 };
 
 use crate::client::Output;
@@ -37,7 +36,7 @@ pub struct Driver<'port, 'd: 'port, ID: Identity> {
     codec: codec::Bytes,
 }
 
-impl<'port, 'd: 'port, ID: Identity> Driver<'port, 'd, ID> {
+impl<'port, 'd, ID: Identity> Driver<'port, 'd, ID> {
     pub(super) fn new(port: &'port Port<'d, ID>) -> Self {
         Self {
             port,
@@ -57,8 +56,10 @@ impl<'port, 'd: 'port, ID: Identity + 'd> SendEvents<'d, Output<'d>, ID>
     ) {
         let state = self.port.shared.get_mut(token);
         self.port.shared.wake_space(state);
-        if state.has_output(conn) {
-            state.signal(conn);
+        if let Some(active) = state.get_mut(conn)
+            && active.has_output()
+        {
+            active.ready.wake();
         }
     }
 
@@ -72,7 +73,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd> SendEvents<'d, Output<'d>, ID>
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Application<'port, 'd, W, ID>
+impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> app::Application<'port, 'd, W, ID>
     for Driver<'port, 'd, ID>
 {
     type ConnState = ();
@@ -127,8 +128,44 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Application<'
         if let Some(failure) = transmit.take() {
             state.fail(conn, error::Error::Transmit(failure));
         }
-        state.disconnect(conn, *reason);
+        state
+            .phase
+            .disconnect(conn, *reason, &mut state.input, &self.port.shared.cancels);
         self.port.shared.wake_all();
+    }
+
+    fn clear_recv(
+        &self,
+        conn: conn::Id<'d, ID>,
+        reason: close::Reason,
+        work: Work<'_, 'd>,
+        driver: &mut driver::Local<'d>,
+    ) -> egress::Cleared {
+        if !matches!(reason, close::Reason::Remote) {
+            return egress::Cleared::Done;
+        }
+        let shared = &self.port.shared;
+        let state = shared.get_mut(driver.state_token());
+        let Some((current, active)) = state.phase.parser() else {
+            return egress::Cleared::Done;
+        };
+        if *current != conn {
+            return egress::Cleared::Done;
+        }
+        if !active.session.has_pending(&state.input) {
+            return egress::Cleared::Done;
+        }
+        let Some(_permit) = work.permit() else {
+            return egress::Cleared::Retry;
+        };
+        active
+            .session
+            .refill(&mut state.input, &shared.completion_waiters);
+        if state.input.fault.has_error() || !active.session.has_pending(&state.input) {
+            egress::Cleared::Done
+        } else {
+            egress::Cleared::Waiting
+        }
     }
 
     fn progress(
@@ -149,7 +186,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Application<'
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'port, 'd, W, ID>
+impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'port, 'd, W, ID>
     for Driver<'port, 'd, ID>
 {
     fn clear_send(
@@ -160,14 +197,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        let mut drain = match self.port.io.retire(conn, work, driver.region_token()) {
-            ControlFlow::Break(result) => return result,
-            ControlFlow::Continue(drain) => drain,
-        };
-        while let quota::Admission::Item(value) = drain.take() {
-            drop(value);
-        }
-        drain.finish()
+        Drain::discard(self.port.io.retire(conn, work, driver.region_token()))
     }
 
     fn quarantine(
@@ -196,16 +226,13 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'port, 'd, ID, Self, W>,
-        (id, _, _): (
-            conn::Id<'d, ID>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        output: Destination<'_, 'd, Self::Send, ID>,
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
+        let id = output.id();
         if !conn.next(work, false)? {
             return Ok(false);
         }
@@ -252,59 +279,21 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'port, 'd, ID, Self, W>,
-        (id, _, _): (
-            conn::Id<'d, ID>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
-        budget: &resident::Budget<'d>,
+        _: Destination<'_, 'd, Self::Send, ID>,
+        _: &resident::Budget<'d>,
         work: &mut A,
-        close: &impl close::Request,
-        driver: &mut driver::Local<'d>,
+        _: &impl close::Request,
+        _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if conn.admit(work).is_pending() {
             return Ok(false);
         }
-        let cause = 'eof: {
-            let (source, _, _, _) = conn.parts();
-            let Some(count) = NonZero::new(source.as_ref().len()) else {
-                *conn.clear(&self.codec) = response::raw::Pending::default();
-                return Ok(true);
-            };
-            let view = match buffer::View::new(&*source).try_get(0..count.get()) {
-                Ok(view) => view,
-                Err(cause) => break 'eof cause,
-            };
-            let mut head = MaybeUninit::uninit();
-            let retained = self.retain(
-                view,
-                budget,
-                id,
-                close,
-                driver,
-                slot::raw::Vacant::new(&mut head),
-            );
-            let pending = conn.clear(&self.codec);
-            if let Some(head) = retained {
-                Pending::settle(
-                    pending.ready(Pending::Owner(head.into_inner())),
-                    self.port,
-                    id,
-                    close,
-                    driver,
-                );
-            } else {
-                *pending = response::raw::Pending::default();
-            }
-            return Ok(true);
-        };
-        self.reject(scope::Error::Range(cause), id, close, driver);
         *conn.clear(&self.codec) = response::raw::Pending::default();
         Ok(true)
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity> Driver<'port, 'd, ID> {
+impl<'d, ID: Identity> Driver<'_, 'd, ID> {
     fn reject(
         &self,
         cause: scope::Error,
@@ -330,10 +319,9 @@ impl<'port, 'd: 'port, ID: Identity> Driver<'port, 'd, ID> {
         place: slot::raw::Vacant<'a, Shared<resident::State<'d>>>,
     ) -> Option<slot::Occupied<'a, Shared<resident::State<'d>>>> {
         let state = self.port.shared.get_mut(driver.state_token());
-        let session = state.get_mut(conn)?;
-        let mut ingress = session.connection.ingress();
+        let mut ingress = state.get_mut(conn)?.session.connection.ingress();
         let error = match ingress.try_bind(*budget) {
-            Ok(()) => match ingress.hold(view, budget, place) {
+            Ok(()) => match S::try_hold(view, budget, sark_h2::INGRESS_RETENTION, place) {
                 Ok(owner) => return Some(owner),
                 Err(cause) => error::Error::Retention(cause),
             },
@@ -348,7 +336,7 @@ impl<'port, 'd: 'port, ID: Identity> Driver<'port, 'd, ID> {
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Requests<'port, 'd, W, ID>
+impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> app::Requests<'port, 'd, W, ID>
     for Driver<'port, 'd, ID>
 {
     fn drain(
@@ -365,7 +353,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Requests<'por
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Connected<'port, 'd, W, ID>
+impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> app::Connected<'port, 'd, W, ID>
     for Driver<'port, 'd, ID>
 {
     fn register(&self, active: &conn::Activation<'_, 'd, ID>) -> app::Admission {
@@ -403,7 +391,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Connected<'po
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Failed<'port, 'd, W, ID>
+impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> app::Failed<'port, 'd, W, ID>
     for Driver<'port, 'd, ID>
 {
     fn failed(
@@ -417,7 +405,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Failed<'port,
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Exhausted<'port, 'd, W, ID>
+impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> app::Exhausted<'port, 'd, W, ID>
     for Driver<'port, 'd, ID>
 {
     fn exhaust(

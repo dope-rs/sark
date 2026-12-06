@@ -1,6 +1,6 @@
 use dope::core::executor::{
     Build as _,
-    session::{Completed, Observed, Session},
+    session::{Completed, OBSERVE, Session},
 };
 pub mod common;
 
@@ -22,12 +22,12 @@ use driver::settings::claim::Needs;
 use o3::buffer::pool::LayoutError;
 use sark_client::{
     Host as _, channel,
-    channel::Topology,
+    channel::{
+        Topology,
+        dynamic::{CreateError, Plan},
+    },
     config,
     config::{Config, Error},
-    dynamic,
-    dynamic::channel::{CreateError, Plan},
-    request,
 };
 
 #[global_allocator]
@@ -59,6 +59,7 @@ fn retains_provider_state() {
     use dope::core::BranchError;
     use dope::core::client::provider::{Bind as _, Setup as _};
     use dope::core::driver::{
+        route::kind::Any,
         route::table::conn::Capacity,
         settings::{Receive, errors::Claim},
         storage,
@@ -77,9 +78,11 @@ fn retains_provider_state() {
     use o3::base::cell::region::Token;
     use sark_core::{life::mode, manifold::stream::Boundary};
     use sark_fiber::{Config, Throughput};
-    use sark_h1::server::{date::Clock, run::prepare};
+    use sark_h1::server::run::prepare;
     use sark_h2::server::runtime::Plan;
-    use sark_http::field::{self, Entry, Pseudo, Value};
+    use sark_http::field::date::Clock;
+    use sark_http::field::{Entry, Pseudo, Value};
+    use sark_http::literal;
 
     let harness = Pair::bind().expect("bind dependent listener");
     let h2 = Listener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("dependent H2 listener");
@@ -124,13 +127,11 @@ fn retains_provider_state() {
                 let config = Config::new(server::MAX_CONNECTIONS);
                 let clock = Clock::new()
                     .map_err(|cause| BranchError::First(prepare::Error::Date(cause)))?;
-                let layout = Needs::from_tree(&(&provider, &plan, &h2))
-                    .and_then(|needs| needs.apply_to(plan.config()))
+                let layout = plan
+                    .layout(&(&provider, &plan, &h2))
                     .map_err(BranchError::Second)?;
-                let mut reports = Reports::new(
-                    layout,
-                    [<route::FrameworkTag<route::kind::Any> as route::Tag>::ROUTE],
-                );
+                let mut reports =
+                    Reports::new(layout, [<route::FrameworkTag<Any> as route::Tag>::ROUTE]);
                 {
                     let outcome = executor::Build::run(
                         context,
@@ -150,7 +151,7 @@ fn retains_provider_state() {
                             let mut watch = Watch::new();
                             let h2_watch = Watch::new();
                             let (observer, wait) = watch.split();
-                            let (result, ()) = Observed::lend(session, owner, |session, head| {
+                            let (result, ()) = OBSERVE.lend(session, owner, |session, head| {
                                 let client = head.root_client();
                                 Token::scope(|brand| {
                                     Token::scope(|h2_brand| {
@@ -323,11 +324,9 @@ fn retains_provider_state() {
                     Peer::try_connect(h2_addr, time::Duration::from_secs(3))
                         .expect("dependent H2 client");
                 let mut headers = Request::new(b"/").try_headers().expect("H2 request fields");
-                headers[0] =
-                    Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET")));
+                headers[0] = Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET")));
                 let stream = client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request(headers, Boundary::End)
                     .expect("H2 request");
                 Peer::new(&mut socket, &mut client)
@@ -340,18 +339,6 @@ fn retains_provider_state() {
             },
         )
         .expect("dependent server harness");
-}
-
-#[test]
-fn handles_are_one_pointer() {
-    assert_eq!(
-        mem::size_of::<request::Handle<'static, 'static, 'static, ()>>(),
-        mem::size_of::<&'static ()>()
-    );
-    assert_eq!(
-        mem::size_of::<dynamic::Handle<'static, 'static, ()>>(),
-        mem::size_of::<&'static ()>()
-    );
 }
 
 #[test]
@@ -485,12 +472,14 @@ fn fixed_host_is_borrowed() {
         (),
         |scope| {
             let client = scope.handle;
+            assert_eq!(mem::size_of_val(&client), mem::size_of::<&()>());
             let (host, alloc) = Tracker::usage(|| client.host());
             assert_eq!(host, "Example.TEST:8080");
             assert_eq!(alloc, (0, 0));
         },
         &mut Shutdown,
-    );
+    )
+    .expect("HTTP client execution");
 }
 
 #[test]
@@ -506,7 +495,8 @@ fn host_borrows_authority() {
                 assert_eq!(alloc, (0, 0));
             },
             &mut Shutdown,
-        );
+        )
+        .expect("HTTP client execution");
 }
 
 #[test]
@@ -528,6 +518,13 @@ fn rejects_request_layout() {
             Topology::new(1, 1)
         ),
         Err(Error::RequestLayout(LayoutError::ZeroCapacity))
+    ));
+    assert!(matches!(
+        channel::Plan::<KeyTag<0>>::new(
+            Config::new(String::from("127.0.0.1")).request_pool(65_536, 65_536),
+            Topology::new(1, 1)
+        ),
+        Err(Error::RequestResidentCapacity)
     ));
 }
 

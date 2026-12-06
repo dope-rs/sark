@@ -62,7 +62,7 @@ fn response_arm(
         quotas,
         exchange,
         turn,
-    ] = names.locals([
+    ] = names.idents([
         "member", "parent", "child", "id", "response", "output", "quotas", "exchange", "turn",
     ]);
     let activate = names.ident("__ACTIVATE_ONLY");
@@ -116,7 +116,7 @@ fn stream_arm(
     let end = flat::end(task);
     let end_case = flat::case(&phase, &end);
     let variant = if ended { end } else { task.phase("Body") };
-    let [member, parent, child, output, quotas, exchange, turn] = names.locals([
+    let [member, parent, child, output, quotas, exchange, turn] = names.idents([
         "member", "parent", "child", "output", "quotas", "exchange", "turn",
     ]);
     let activate = names.ident("__ACTIVATE_ONLY");
@@ -136,7 +136,7 @@ fn stream_arm(
     let stream = quote!(<#route as #core::manifold::Route<#state>>::Stream<'d>);
     let kind = quote!(<#route as #core::manifold::Route<#state>>::Kind);
     let fresh = !task.is_stream();
-    let counter = names.local("counter");
+    let counter = names.ident("counter");
     quote! {
         #project::#variant { stream: #child, counter: #counter } => {
             let #child = ::core::ptr::NonNull::from(unsafe { #child.get_unchecked_mut() });
@@ -160,7 +160,7 @@ pub(super) fn poll_selected(
         return TokenStream::new();
     }
     let names = &context.plan.spec.state_generics;
-    let [member, parent] = names.locals(["member", "parent"]);
+    let [member, parent] = names.idents(["member", "parent"]);
     let mut arms = Vec::new();
     let mut ends = Vec::new();
     for task in context.exec.tasks().iter().copied() {
@@ -202,7 +202,7 @@ pub(super) fn cancel_selected(
     let h1 = &paths.h1;
     let phase = flat::name(context.plan.spec, false);
     let [active, member, life, exchange, quotas] =
-        names.locals(["active", "member", "lifecycle", "exchange", "quotas"]);
+        names.idents(["active", "member", "lifecycle", "exchange", "quotas"]);
     let mut arms = Vec::new();
     let mut ends = Vec::new();
     for task in context.exec.tasks().iter().copied() {
@@ -260,7 +260,7 @@ pub(super) fn methods(
         turn,
         member,
         id_value,
-    ] = names.locals([
+    ] = names.idents([
         "this",
         "output",
         "lifecycle",

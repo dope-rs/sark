@@ -1,16 +1,65 @@
-use std::{num::NonZero, str};
+mod sealed;
 
 use o3::{buffer, buffer::write};
+use std::{mem, num::NonZero};
 use write::CopyError;
 
 use crate::{
     h1::{field::expect, head::request::pool, switch},
-    request::{self, span},
+    request,
+    request::span,
 };
 
-mod line;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::h1::head::request) struct Line {
+    pub(in crate::h1::head::request) target: request::Target,
+    pub(in crate::h1::head::request) auth: span::Span,
+    pub(super) route: Option<span::Span>,
+    intent: switch::Intent,
+    expect: expect::Decision,
+}
 
-pub(in crate::h1::head::request) use line::Line;
+impl Line {
+    pub(in crate::h1::head::request) const fn new(
+        layout: request::Layout,
+        auth: span::Span,
+        intent: switch::Intent,
+        expect: expect::Decision,
+    ) -> Self {
+        Self {
+            target: layout.target(),
+            auth,
+            route: layout.route(),
+            intent,
+            expect,
+        }
+    }
+
+    pub(in crate::h1::head::request) const fn layout(self) -> request::Layout {
+        let auth = match self.target.form() {
+            request::Form::Authority => None,
+            request::Form::Path
+            | request::Form::Root
+            | request::Form::Asterisk
+            | request::Form::Extended => Some(self.auth),
+        };
+        request::Layout::new(self.target, auth, self.route)
+    }
+
+    pub(super) const fn method_end(self) -> u32 {
+        (self.target.start() - 1) as u32
+    }
+
+    pub(in crate::h1::head::request) const fn transition(self) -> switch::Intent {
+        self.intent
+    }
+
+    pub(super) fn take_expect(&mut self) -> expect::Decision {
+        mem::replace(&mut self.expect, expect::Decision::None)
+    }
+}
+
+const _: () = assert!(size_of::<Line>() == size_of::<[u32; 7]>());
 
 /// Admitted request routing ranges and their immutable source.
 #[derive(PartialEq, Eq)]
@@ -70,14 +119,7 @@ impl<'d> Route<pool::Buf<'d>> {
             head: self.end.get() as u16,
             intent: self.transition(),
         };
-        let mut bytes = self.source.bytes;
-        unsafe {
-            bytes
-                .as_mut_slice()
-                .get_unchecked_mut(..pool::Layout::BYTES)
-                .copy_from_slice(&layout.encode());
-        }
-        pool::Meta { bytes }
+        self.source.seal(layout)
     }
 }
 
@@ -117,33 +159,27 @@ impl<'a> Route<&'a [u8]> {
     }
 
     pub fn body(self) -> &'a [u8] {
-        unsafe { self.source.get_unchecked(self.end.get() as usize..) }
+        sealed::split(self).1
     }
 
     pub fn method(self) -> &'a str {
-        self.text(span::Span::from_start(self.line.method_end()))
+        sealed::names(self).0
     }
 
     pub fn target(self) -> &'a str {
-        self.text(span::Span::from_target(self.line.target))
+        sealed::names(self).1
     }
 
     pub fn authority(self) -> &'a str {
-        self.text(self.line.auth)
+        sealed::names(self).2
     }
 
     pub fn route_path(self) -> Option<&'a str> {
         match self.line.target.form() {
             request::Form::Root => Some("/"),
             request::Form::Asterisk | request::Form::Authority => Some("*"),
-            request::Form::Path | request::Form::Extended => {
-                self.line.route.map(|path| self.text(path))
-            }
+            request::Form::Path | request::Form::Extended => sealed::path(self),
         }
-    }
-
-    fn text(self, span: span::Span) -> &'a str {
-        unsafe { str::from_utf8_unchecked(self.source.get_unchecked(span.start()..span.end())) }
     }
 }
 

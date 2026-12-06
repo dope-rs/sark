@@ -1,7 +1,8 @@
 use dope_quic::wire::varint::VarInt;
 use o3::{alloc, buffer::write::Sink};
 use sark_h3::frame::{self, STREAM_TYPE_PUSH, TYPE_CANCEL_PUSH, TYPE_PUSH_PROMISE};
-use sark_http::field::{self, literal, metadata::section::rules};
+use sark_http::field::{self, metadata::section::rules};
+use sark_http::literal;
 
 use crate::common::{conn::build, field::entry, message::Frame as _};
 

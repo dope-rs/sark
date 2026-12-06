@@ -1,5 +1,5 @@
 use proc_macro2::{Ident, TokenStream};
-use quote::{format_ident, quote};
+use quote::quote;
 
 use crate::{
     app::{
@@ -8,15 +8,15 @@ use crate::{
     },
     macros::tokens::local,
     runtime::paths::{Path, Paths},
-    types::Generics,
 };
 
-pub(in crate::app::serve::handle) mod input;
+mod input;
 mod layout;
 mod request;
 mod response;
 pub(super) mod worker;
 
+use input::Input;
 use request::{task_begin, task_guard, task_poll};
 use response::{task_events, task_response};
 
@@ -29,14 +29,15 @@ fn quotas(count: usize, app: &Ident) -> TokenStream {
     }
 }
 
-pub(super) fn task(
+fn task(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
     parser: &head::Head,
     h2: &Path,
+    def: &Input<'_>,
     queued: &TokenStream,
     ctor: &TokenStream,
-) -> syn::Result<(TokenStream, TokenStream)> {
+) -> (TokenStream, TokenStream) {
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
     let http = &paths.http;
@@ -53,33 +54,28 @@ pub(super) fn task(
     ] = names.idents([
         "__ID", "__Origin", "__Fields", "__Mode", "__Report", "__DATA", "__LANE", "__PREFIX",
     ]);
-    let [input, ledger, conn, data, boundary] = names.locals([
+    let [input, ledger, conn, data, boundary] = names.idents([
         "__input",
         "__ledger",
         "__connection",
         "__data",
         "__boundary",
     ]);
-    let [head, opening, key] = names.locals(["__head", "__opening", "__key"]);
-    let [turn, permit, router] = names.locals(["__turn", "__permit", "__http_router"]);
-    let data_b = task_events(paths, context, h2)?;
-    let build_b = task_poll(paths, context)?;
-    let guard_b = task_guard(paths, context, h2)?;
-    let output_b = task_response(paths, context, h2, queued, ctor)?;
-    let control = names.local("__guard_control");
-    let selected = names.local("__guard_turn");
-    let current = names.local("__current");
+    let [head, opening, key] = names.idents(["__head", "__opening", "__key"]);
+    let [turn, permit, router] = names.idents(["__turn", "__permit", "__http_router"]);
+    let data_b = task_events(paths, context, h2, def);
+    let build_b = task_poll(paths, context, def);
+    let guard_b = task_guard(paths, context, h2, def);
+    let output_b = task_response(paths, context, h2, def, queued, ctor);
+    let control = names.ident("__guard_control");
+    let selected = names.ident("__guard_turn");
+    let current = names.ident("__current");
     let reset = quote! {
         <Self as #h2::server::task::raw::Worker<'d,#identity>>::released(
             #router,#current.native,#core::life::exchange::Id::new(#current.turn.owner,#key),#control,#current.turn.mode,
         );
     };
-    let guard_b = if context
-        .plan
-        .entries
-        .iter()
-        .any(|item| !item.entry.guards.is_empty())
-    {
+    let guard_b = if def.routes.iter().any(|route| route.guard.is_some()) {
         quote! {
             let #key=#current.row.key();
             let (#control,#selected)={#guard_b};
@@ -89,34 +85,38 @@ pub(super) fn task(
     } else {
         guard_b
     };
-    let starts=[false,true].into_iter().map(|prefixed| -> syn::Result<TokenStream> {
+    let (leaves, reject) = task_begin(paths, context, h2, def);
+    let starts=[false,true].into_iter().map(|prefixed| {
         let (name,param,policy)=if prefixed {
             (quote!(begin_prefix),quote!(const #prefix:usize,#fields:#http::field::metadata::section::rules::RawSelection,),
                 quote!(#http::field::metadata::section::rules::RetainRaw<#prefix,#fields>))
         } else {
             (quote!(begin),TokenStream::new(),quote!(Self::Plan))
         };
-        let body=task_begin(paths,context,parser,h2,!prefixed)?;
-        Ok(quote! {
+        let body = parser.parse(paths, context.plan.spec, &context.plan.entries, !prefixed, Some((&leaves, &reject)));
+        quote! {
         fn #name<#mode_t,#report_t,#param>(
             #router:&mut #h2::server::task::works::Router<'_,Self,Self::Registry,Self::Index>,
             #head:#http::field::metadata::section::state::decode::Head<#policy>,
-            #opening:&mut #h2::server::task::works::events::Opening<'_, '_, '_, 'd, Self::Incoming, #policy, #h2::conn::event::Retirement, #fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #mode_t,#report_t>,
+            #opening:&mut #h2::server::task::raw::Opening<'_, '_, '_, 'd, Self::Incoming, #policy, #h2::conn::event::Retirement, #fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #mode_t,#report_t>,
             #permit:#fiber::dope::core::driver::schedule::app::Permit<'_, 'd>,
         )->Result<::core::ops::ControlFlow<#h2::frame::numbers::ErrorCode>,#h2::conn::Error>
         where
             #mode_t: #core::life::Mode<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #h2::stream::Key, Observer: #h2::server::task::timers::Transitions>,
             #report_t:#h2::server::app::Response<#core::life::exchange::Id<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,#h2::stream::Key>>,
         { #body }
-        })
-    }).collect::<syn::Result<Vec<_>>>()?;
-    let current_type = quote!(#h2::server::task::raw::Current<'_, '_, '_, '_, '_, '_, 'd, Self::Incoming, #origin, #fields, Self::Evidence, #fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #mode_t, #report_t, 9>);
-    Ok((
+        }
+    });
+    let slot = quote!(#core::o3::depot::queue::indexed::lanes::entry::raw::Slot<'_, #h2::stream::Key, Self::Incoming, 9, true>);
+    let row =
+        quote!(#core::body::credit::raw::Loan<#core::o3::mem::slot::Occupied<'_, #slot>, #origin>);
+    let cur_type = quote!(#h2::server::task::raw::Input<'_, '_, '_, '_, 'd, #row, #origin, #fields, Self::Evidence, #fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #mode_t, #report_t>);
+    (
         quote!(#(#starts)*),
         quote! {
             fn data<#origin:#core::body::credit::Origin,#fields,#mode_t,#report_t,const #count:usize>(
                 #router:&mut #h2::server::task::works::Router<'_,Self,Self::Registry,Self::Index>,
-                mut #current:#current_type,
+                mut #current:#cur_type,
                 #data:[#h2::conn::event::raw::DataPayload<'d>;#count],
                 #boundary:#core::manifold::stream::Boundary,
             )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
@@ -128,7 +128,7 @@ pub(super) fn task(
 
             unsafe fn select<#origin:#core::body::credit::Origin,#fields,#mode_t,#report_t,const #lane:usize>(
                 #router:&mut #h2::server::task::works::Router<'_,Self,Self::Registry,Self::Index>,
-                mut #current:#current_type,
+                mut #current:#cur_type,
             )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
             where
                 #fields:#http::field::metadata::section::rules::Policy,
@@ -141,48 +141,13 @@ pub(super) fn task(
                 }
             }
         },
-    ))
-}
-
-fn find_case<'a>(input: &'a syn::ItemEnum, name: &Ident) -> syn::Result<&'a syn::Variant> {
-    input
-        .variants
-        .iter()
-        .find(|variant| variant.ident == *name)
-        .ok_or_else(|| syn::Error::new_spanned(name, "missing request case"))
-}
-
-fn field_type<'a>(variant: &'a syn::Variant, name: &str) -> syn::Result<&'a syn::Type> {
-    variant
-        .fields
-        .iter()
-        .find(|field| field.ident.as_ref().is_some_and(|ident| ident == name))
-        .map(|field| &field.ty)
-        .ok_or_else(|| syn::Error::new_spanned(variant, "missing request field"))
-}
-
-fn product(input: &syn::ItemEnum, variant: &syn::Variant) -> TokenStream {
-    let name = format_ident!("{}{}", input.ident, variant.ident);
-    let selected = product_generics(input, variant);
-    let call_a = selected.application();
-    quote!(#name #call_a)
-}
-
-fn product_generics(input: &syn::ItemEnum, variant: &syn::Variant) -> Generics {
-    let mut generics = Generics::new(input.generics.clone());
-    if matches!(
-        variant.ident.to_string().as_str(),
-        "Status" | "Head" | "Body" | "End" | "Task"
-    ) {
-        generics.predicates.clear();
-    }
-    generics.used_by(variant.fields.iter().map(|field| &field.ty), [], false)
+    )
 }
 
 fn selected_parts(spec: &spec::Spec, input: &Ident, layout: &TokenStream) -> TokenStream {
     let [metadata, value, row] =
         spec.state_generics
-            .locals(["__selected_metadata", "__selected_value", "__selected_row"]);
+            .idents(["__selected_metadata", "__selected_value", "__selected_row"]);
     quote! {
         let #metadata = #input.as_mut_ptr();
         let #value = unsafe { (*#metadata.as_ptr()).as_mut_ptr() }.cast::<#layout>();
@@ -194,7 +159,7 @@ fn selected_parts(spec: &spec::Spec, input: &Ident, layout: &TokenStream) -> Tok
 fn selected_row(spec: &spec::Spec, input: &impl quote::ToTokens) -> TokenStream {
     let [metadata, row] = spec
         .state_generics
-        .locals(["__selected_metadata", "__selected_row"]);
+        .idents(["__selected_metadata", "__selected_row"]);
     quote! {
         let mut #metadata = ::core::mem::ManuallyDrop::new(#input.into_uninit());
         let #row = unsafe { #metadata.as_mut_ptr().as_mut().assume_init_read() };
@@ -215,22 +180,19 @@ pub(super) fn application(
         let (extra, service, state, failure, build, fields, egress, bound, layout, make, release, close, quiet, deadline, drive) = if mixed {
             let grpc = &paths.grpc;
             let bank = quote!(&'__bank #grpc::server::Bank<__G>);
-            let spec = quote!(<#bank as #h2::server::app::raw::Spec<'d, __ID>>);
+            let spec = quote!(<#bank as #h2::server::app::Spec<'d, __ID>>);
             (
-                quote!('__bank, __G, __Route, __Items, __Meta,),
+                quote!('__bank, __G,),
                 bank,
                 quote!(#spec::State),
                 quote!(#spec::Failure),
                 quote!(#spec::Build),
-                quote!(#grpc::protocol::section::Plan<#grpc::protocol::section::Destination>),
+                quote!(#http::field::metadata::section::rules::RetainRaw<{ #grpc::protocol::section::PREFIX }, #grpc::protocol::section::Destination>),
                 quote!(#spec::Egress),
                 quote! {
-                    __G: #grpc::server::call::raw::Application<'d,
-                        Call = #grpc::server::call::raw::State<'d, __Route, __Items, #grpc::Code, __Meta>>,
-                    __Items: ::core::iter::Iterator,
-                    for<'__value> &'__value <__Items as ::core::iter::Iterator>::Item:
+                    __G: #grpc::server::call::raw::Application<'d>,
+                    for<'__value> &'__value <__G::Producer as ::core::iter::Iterator>::Item:
                         #core::o3::buffer::raw::Initializer,
-                    __Meta: ::core::default::Default + ::core::convert::From<#grpc::metadata::Decoded>,
                 },
                 quote!(#spec::layout(&self.#f_stamp.1, &())),
                 quote!(#spec::state(&self.#f_stamp.1, capacity, &()).map_err(#h2::server::task::Build::Service)?),
@@ -246,7 +208,7 @@ pub(super) fn application(
                 quote!(state.2.deadline()),
                 quote! {
                     unsafe { service_state.drive(
-                        &mut router, book, (native, source), execution,
+                        &mut router, book, input, execution,
                         (&mut turn, driver), egress,
                     ) }
                 },
@@ -262,7 +224,7 @@ pub(super) fn application(
                         book.wake_egress();
                     }
                     Ok(unsafe { <__Core::Work as #h2::server::task::works::raw::Schedule<'d, __ID, __Core>>::ingress(
-                        execution, book, native, source, &mut router,
+                        execution, book, input, &mut router,
                         &mut turn, driver,
                     ) }?)
                 },
@@ -270,7 +232,7 @@ pub(super) fn application(
         };
         let slot = if mixed { quote!(service_state) } else { quote!(_) };
         quote! {
-            impl<'d, #extra __ID, __Core> #h2::server::app::raw::Spec<'d, __ID>
+            impl<'d, #extra __ID, __Core> #h2::server::app::Spec<'d, __ID>
                 for #name<__Core, #core::life::mode::Disabled, (__Core::Registry, #service)>
             where
                 __ID: #fiber::dope::core::driver::route::Identity + 'd,
@@ -344,9 +306,9 @@ pub(super) fn application(
                     state.0.expire(this.#f_core, &mut this.#f_stamp.0, owner, &mut state.1, native, mode)
                 }
 
-                unsafe fn drive<'__s, '__w, '__work, __Wire, __Mode, __Report>(
+                fn drive<'__s, '__w, '__work, __Wire, __Mode, __Report>(
                     self: ::core::pin::Pin<&mut Self>, state: &mut Self::State,
-                    (native, source): #h2::server::app::raw::Ingress<
+                    input: #h2::server::runtime::input::raw::Ingress<
                         '_, '__s, '__w, 'd, Self::Fields, Self::Evidence, __Wire,
                     >,
                     execution: &mut Self::Work,

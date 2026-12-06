@@ -1,6 +1,6 @@
 use o3::buffer::write::consume;
 
-use crate::{Reason, details};
+use crate::{Reason, client::state::calls, details};
 
 pub(in crate::client) struct Charge {
     bytes: usize,
@@ -31,14 +31,11 @@ impl Budget {
     /// Every other live charge is queued in Claims and can be polled independently
     /// of ingress. Unfinished unary responses cannot release their charge until
     /// their terminal event has passed through this same ingress turn.
-    pub(in crate::client) fn can_release<'a>(
-        &self,
-        held: impl Iterator<Item = &'a Charge>,
-    ) -> bool {
-        held.size_hint()
-            .1
-            .is_some_and(|upper| self.buffered_messages > upper)
-            || self.buffered_messages > held.take(self.buffered_messages).count()
+    pub(in crate::client) fn can_release(&self, calls: &calls::Store<'_>) -> bool {
+        self.buffered_messages > calls.records.len() || {
+            let held = calls.responses().filter(|row| row.message.is_some());
+            held.take(self.buffered_messages).count() < self.buffered_messages
+        }
     }
 
     pub(in crate::client) fn admit(&mut self, bytes: usize) -> Result<Admit, crate::Status> {

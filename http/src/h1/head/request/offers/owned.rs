@@ -1,6 +1,9 @@
 use o3::buffer::storage;
 
-use crate::h1::{head::request::offers::View, switch};
+use crate::h1::{
+    head::request::offers::{Source, View},
+    switch,
+};
 
 pub struct Owned {
     pub(super) bytes: storage::Exact,
@@ -8,7 +11,7 @@ pub struct Owned {
 
 impl Owned {
     pub fn select(&self, selected: &[u8]) -> Result<switch::Selection, switch::UpgradeError> {
-        switch::Selection::from_offers(View::from_owned(self), selected)
+        switch::Selection::from_offers(View::from(Source::Compact(self.bytes.as_ref())), selected)
     }
 }
 

@@ -7,7 +7,7 @@ mod scalar;
 mod segment;
 mod sources;
 
-use plan::{Scope, encoding};
+use plan::encoding;
 use segment::task;
 
 pub(super) fn build(
@@ -30,36 +30,17 @@ pub(super) fn build(
             "generic JSON items require `encode` or `try_encode`",
         ));
     }
-    let mut symbols = crate::types::Generics::new(st.generics.clone());
-    symbols.reserve().visit_item_struct(&st);
-    let marker = symbols.ident("__sark_json_marker");
     let name = st.ident.clone();
-    let prefix = names::encoded("__SarkJson", &name).to_string();
-    let module = quote::format_ident!("{}", prefix.to_lowercase());
-    let mut imports = crate::types::Imports::new(symbols, prefix);
     let vis = st.vis.clone();
-    let fields = match &mut st.fields {
+    let fields = match &st.fields {
         Fields::Named(named) => {
             use crate::json::field::FieldMode;
-            let parsed = named
-                .named
-                .iter()
-                .map(|field| FieldMode::from_field(field, mode.plain))
-                .collect::<syn::Result<Vec<_>>>()?;
-            for field in &mut named.named {
-                field.attrs.retain(|attr| {
-                    !attr.path().is_ident("raw")
-                        && !attr.path().is_ident("plain")
-                        && !attr.path().is_ident("field")
-                });
-            }
-
             named
                 .named
                 .iter()
-                .zip(parsed)
                 .enumerate()
-                .map(|(idx, (field, (kind, rename)))| {
+                .map(|(idx, field)| {
+                    let (kind, rename) = FieldMode::from_field(field, mode.plain)?;
                     let ident = field.ident.clone().ok_or_else(|| {
                         syn::Error::new(proc_macro2::Span::call_site(), "named field required")
                     })?;
@@ -130,28 +111,33 @@ pub(super) fn build(
         ));
     }
 
-    let names = encoding::Names::new(&st.generics);
-    let plan::Emission { lengths, writes } = plan.encoding(paths, Scope::Object, &names)?;
-    let (_, enc_ty, _) = st.generics.split_for_impl();
-    let encoder = encoding::emit(
-        paths,
-        &st.generics,
-        quote::quote!(#name #enc_ty),
-        &names,
-        &lengths,
-        &writes,
-    );
+    let mut symbols = crate::types::Generics::new(st.generics.clone());
+    let names;
+    let encoder = if plan.fields.is_empty() || matches!(mode.purpose, mode::Purpose::TryEncode) {
+        let (_, ty, _) = st.generics.split_for_impl();
+        names = encoding::Names::from(symbols.idents(encoding::LOCALS));
+        plan.object(paths, &st.generics, quote::quote!(#name #ty), &names)?
+    } else {
+        let [locals @ .., object, first] = symbols.idents(encoding::FRAMED);
+        names = encoding::Names::from(locals);
+        plan.members(paths, &st, &names, [&object, &first])?
+    };
+    symbols.reserve().visit_item_struct(&st);
+    let marker = symbols.ident("__sark_json_marker");
+    let prefix = names::encoded("__SarkJson", &name).to_string();
+    let module = quote::format_ident!("{}", prefix.to_lowercase());
+    let mut imports = crate::types::Imports::new(symbols, prefix);
     if let syn::Fields::Named(named) = &mut st.fields {
         for (decl, field) in named.named.iter_mut().zip(&plan.fields) {
+            decl.attrs.retain(|attr| {
+                !attr.path().is_ident("raw")
+                    && !attr.path().is_ident("plain")
+                    && !attr.path().is_ident("field")
+            });
             decl.ty = field::proof_type(paths, &field.ty, field.mode)?;
         }
     }
 
-    let members = if matches!(mode.purpose, mode::Purpose::TryEncode) {
-        TokenStream::new()
-    } else {
-        plan.members(paths, &st)?
-    };
     if !matches!(mode.purpose, mode::Purpose::Decode) {
         st.attrs.retain(|attr| !attr.path().is_ident("json"));
         return scope(
@@ -162,19 +148,10 @@ pub(super) fn build(
                 #st
 
                 #encoder
-                #members
             },
         );
     }
-    let scoped = task::expand(
-        paths,
-        &name,
-        &vis,
-        &st.generics,
-        &plan.fields,
-        &mode,
-        &marker,
-    )?;
+    let scoped = task::expand(paths, &st, &plan, &marker, &names)?;
 
     let borrow = plan.borrowed(paths);
 
@@ -276,16 +253,8 @@ pub(super) fn build(
         let finals = shape.finals(paths);
         let body = shape.decode_body(paths)?;
         let generics = syn::parse_quote!(<'req>);
-        let names = encoding::Names::new(&generics);
-        let plan::Emission { lengths, writes } = shape.encoding(paths, Scope::Object, &names)?;
-        let encode = encoding::emit(
-            paths,
-            &generics,
-            quote::quote!(#view<'req>),
-            &names,
-            &lengths,
-            &writes,
-        );
+        let names = encoding::Names::from(encoding::LOCALS.map(tokens::local));
+        let encode = shape.object(paths, &generics, quote::quote!(#view<'req>), &names)?;
         quote::quote! {
             #vis struct #view<'req> {
                 #( #decls, )*
@@ -353,7 +322,6 @@ pub(super) fn build(
             }
 
             #encoder
-            #members
         },
     )
 }

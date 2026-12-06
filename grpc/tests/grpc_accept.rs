@@ -3,7 +3,7 @@ pub mod common;
 use std::ops::ControlFlow;
 
 use common::{
-    codec::Bytes,
+    codec::Frames as _,
     grpc::{
         session::{SumReply, SumRequest},
         settings::Settings,
@@ -104,7 +104,7 @@ fn lease_extent() -> Result<(), state::Error> {
 
     let limits = Limits::default().try_calls(1).expect("one stream");
     let bank = &Bank::<App>::try_new(NonZeroU32::MIN, limits).map_err(Error::Storage)?;
-    let state = <&Bank<App> as app::raw::Spec<'_, KeyTag<0>>>::state;
+    let state = <&Bank<App> as app::Spec<'_, KeyTag<0>>>::state;
     let one = app::Capacity::new(Count::new(1), 0);
     let two = app::Capacity::new(Count::new(2), 0);
     std::assert_matches!(
@@ -139,9 +139,9 @@ fn accept_capacity() {
         |address| {
             let mut peer = Peer::try_config(address, Config::default()).expect("native peer");
             let path = b"/benchmark.BenchmarkService/GetSum";
-            let first = peer.client.streams().headers()
+            let first = peer.client.egress()
                 .request(Peer::try_headers(path).expect("headers"), Boundary::More).expect("first call");
-            let second = peer.client.streams().headers()
+            let second = peer.client.egress()
                 .request(Peer::try_headers(path).expect("headers"), Boundary::More).expect("second call");
             peer.try_flush().expect("both requests before peer settings");
             let mut refused = false;
@@ -157,13 +157,13 @@ fn accept_capacity() {
                 }
                 peer.try_flush().expect("control output");
             }
-            assert_eq!(peer.client.status().peer().max_concurrent_streams, Some(1));
+            assert_eq!(peer.client.state().peer().max_concurrent_streams, Some(1));
 
             let message = SumRequest { a: 1, b: 2 }.encode_to_vec();
             let mut request = Vec::new();
-            Bytes::try_frame(Compression::Plain, &message, &mut request).expect("request frame");
+            request.try_frame(Compression::Plain, &message).expect("request frame");
             assert!(matches!(
-                peer.client.streams().try_send(first, &request, Boundary::End).expect("complete first request"),
+                peer.client.egress().try_send(first, &request, Boundary::End).expect("complete first request"),
                 ControlFlow::Continue(written) if written == request.len()
             ));
             peer.try_flush().expect("first request body");
@@ -197,7 +197,7 @@ fn accept_capacity() {
                 peer.try_flush().expect("response credit");
             };
             assert_eq!(status.code(), Code::Ok);
-            let messages = Bytes::try_messages(&wire).expect("response frame");
+            let messages = wire.try_messages().expect("response frame");
             assert_eq!(messages.len(), 1);
             assert_eq!(SumReply::decode(messages[0].as_slice()).expect("typed response").result, 3);
         },

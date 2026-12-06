@@ -31,7 +31,7 @@ impl<H: block::Initial> Session<'_, rules::RetainRaw, H> {
     }
 }
 
-impl<'d, P: rules::Policy, H: block::Initial> Session<'d, P, H> {
+impl<P: rules::Policy, H: block::Initial> Session<'_, P, H> {
     pub fn from_plan(config: plan::Config) -> Result<Self, options::Error> {
         let seed = Seed::acquire().map_err(options::Error::Entropy)?;
         Self::from_seed(config, hash::Seed::new(&seed))

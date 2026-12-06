@@ -19,11 +19,7 @@ use dope::{
     core::{driver::route::Identity, executor::task::storage::fixed::schedule},
     manifold::network::listener::conn,
 };
-use o3::{
-    buffer::{resident, storage::Shared},
-    depot::queue::indexed::lanes::entry,
-    mem::slot,
-};
+use o3::{depot::queue::indexed::lanes::entry, mem::slot};
 use sark_core::{
     body::{admit, flow},
     life::{self, exchange},
@@ -126,7 +122,7 @@ where
                 drop(body);
             }
             drop(storage);
-            reject::raw::close::<_, _, _, _, TASK>(carrier, call, code, mode);
+            reject::raw::close::<_, _, TASK>(carrier.egress(), call, code, mode);
             return ControlTurn::idle();
         }
     };
@@ -142,8 +138,8 @@ where
         response::Count::Pending,
     );
     let encoder = unsafe {
-        encode::raw::Encoder::<_, M, _, Owner, true>::new(
-            (&mut *carrier, key),
+        encode::raw::Encoder::<_, M, _, Owner, true, true>::new(
+            (carrier.egress(), key),
             target.get_mut(),
             None,
             storage,
@@ -185,8 +181,8 @@ where
             drop(value);
             drop(target);
         }
-        reject::raw::close::<_, _, _, _, TASK>(
-            carrier,
+        reject::raw::close::<_, _, TASK>(
+            carrier.egress(),
             call,
             numbers::ErrorCode::InternalError,
             mode,
@@ -206,7 +202,7 @@ where
         Ok(Ok(parts)) => parts,
         Ok(Err((writer, error))) => {
             return unsafe {
-                write::raw::head::<_, _, _, _, _, _, Infallible, N, LIVE, false, TASK, false>(
+                write::raw::head::<_, E, _, _, _, Infallible, N, LIVE, false, TASK, false>(
                     output,
                     writer,
                     Err(error),
@@ -221,13 +217,13 @@ where
             drop(output);
             let code = error.code();
             let error = report.failure(mode, call, error);
-            reject::raw::close::<_, _, _, _, TASK>(carrier, call, code, mode);
+            reject::raw::close::<_, _, TASK>(carrier.egress(), call, code, mode);
             drop(error);
             return ControlTurn::idle();
         }
     };
     unsafe {
-        write::raw::commit::<_, _, _, _, _, _, _, N, LIVE, false, TASK>(
+        write::raw::commit::<_, E, _, _, _, _, N, LIVE, false, TASK, true>(
             output,
             prepared,
             stored,
@@ -247,7 +243,6 @@ pub(in crate::server::task) unsafe fn complete<
     ID,
     I,
     T,
-    F,
     M,
     P,
     Flat,
@@ -256,16 +251,7 @@ pub(in crate::server::task) unsafe fn complete<
     const LIVE: bool,
 >(
     output: response::raw::Output<'row, 'd, I, 9, LIVE, true, false>,
-    ready: streams::Writer<
-        '_,
-        'd,
-        Plan,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        event::Retirement,
-        true,
-    >,
+    ready: streams::Writer<'_, 'd, Plan, true>,
     vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
     binding: registry::Entry<'reg, T>,
     quota: [&mut u32; N],
@@ -276,7 +262,6 @@ where
     M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
     P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
     I: task::raw::Incoming<'d>,
-    F: rules::Policy,
     Queue: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
 {
     let key = output.key();
@@ -298,7 +283,7 @@ where
     };
     task::raw::release::<ID, T, _, _, N>(vacant, binding, quota);
     unsafe {
-        write::raw::head::<_, _, _, _, _, _, Infallible, 9, LIVE, false, true, false>(
+        write::raw::head::<_, event::Retirement, _, _, _, Infallible, 9, LIVE, false, true, false>(
             output,
             writer,
             Ok(progress),

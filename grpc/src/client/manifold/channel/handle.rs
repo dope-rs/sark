@@ -9,6 +9,7 @@ use dope::{
     },
 };
 use o3::{base::cell::region, depot::queue::resident::Fixed};
+use sark_core::manifold::stream::Boundary;
 use sark_h2::stream;
 
 use crate::{
@@ -21,19 +22,14 @@ use crate::{
 };
 
 /// Retains the exact provider through every request transition.
-pub struct Handle<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity = KeyTag<0>> {
+pub struct Handle<'app, 'life: 'app, 'd: 'app, P: ?Sized + 'app, ID: Identity = KeyTag<0>> {
     pub(in crate::client::manifold) port: &'life channel::Port<'d, ID>,
     pub(in crate::client::manifold) bound: client::Bound<'app, 'd, P>,
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Copy
-    for Handle<'app, 'life, 'd, P, ID>
-{
-}
+impl<'app, P: ?Sized + 'app, ID: Identity> Copy for Handle<'app, '_, '_, P, ID> {}
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Clone
-    for Handle<'app, 'life, 'd, P, ID>
-{
+impl<'app, P: ?Sized + 'app, ID: Identity> Clone for Handle<'app, '_, '_, P, ID> {
     fn clone(&self) -> Self {
         *self
     }
@@ -46,7 +42,7 @@ const _: () = {
     );
 };
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P, ID> {
+impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P, ID> {
     pub(super) const fn new(
         port: &'life channel::Port<'d, ID>,
         bound: client::Bound<'app, 'd, P>,
@@ -77,24 +73,30 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
         let shared = &self.port.shared;
         let source = token.borrow_mut(&shared.state);
         shared.drain(source);
-        let active = match source.open() {
+        let (conn, active) = match source.phase.open() {
             Some(active) => active,
             None => return task::Poll::Ready(Err(source.unavailable())),
         };
-        let conn = active.connection();
-        let result = active.session.start_single::<T, _>(
-            path,
-            target,
-            metadata,
-            codec,
-            message,
-            &shared.completion_waiters,
-        );
+        let result = active.session.reserve(codec, message).map(|payload| {
+            let payload = payload?;
+            let call =
+                active
+                    .session
+                    .start_reply::<T>(&mut source.input, path, target, metadata)?;
+            active.session.send(
+                &mut source.input,
+                call.0,
+                payload,
+                Boundary::End,
+                &shared.completion_waiters,
+            )?;
+            Ok(call)
+        });
         let value = match active.admit(shared, result)? {
             task::Poll::Ready(value) => value,
             task::Poll::Pending => return task::Poll::Pending,
         };
-        task::Poll::Ready(Ok(handle::Call::new(*self, source, conn, value)))
+        task::Poll::Ready(Ok(handle::Call::new(*self, *conn, source, value)))
     }
 
     pub fn poll_unary<'a, D: crate::Codec + 'a>(
@@ -124,7 +126,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P, ID> {
+impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 'd, P, ID> {
     fn try_open<T>(
         &self,
         token: &mut region::Token<region::Identity<'d, 1>>,
@@ -139,15 +141,16 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
         let shared = &self.port.shared;
         let source = token.borrow_mut(&shared.state);
         shared.drain(source);
-        let active = match source.open() {
+        let (conn, active) = match source.phase.open() {
             Some(active) => active,
             None => return Err(source.unavailable()),
         };
-        let conn = active.connection();
-        let result = active.session.start_reply::<T>(path, target, metadata);
+        let result = active
+            .session
+            .start_reply::<T>(&mut source.input, path, target, metadata);
         active.ready.wake();
         let response = result?;
-        Ok(handle::Call::new(*self, source, conn, response))
+        Ok(handle::Call::new(*self, *conn, source, response))
     }
 
     pub fn open_request<'a>(
@@ -205,7 +208,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Handle<'app, 'life, 
         metadata: &'a metadata::Metadata,
         codec: D,
         message: &'a D::Encode,
-    ) -> impl Fiber<'d, Output = Result<handle::Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>> + 'a
+    ) -> impl Fiber<'d, Output = Result<handle::Delivery<'app, 'd, P, D::Decode<'d>>, error::Error>> + 'a
     where
         'd: 'a,
     {
@@ -251,7 +254,7 @@ struct Open<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, T> {
     kind: PhantomData<fn() -> T>,
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, T> Fiber<'d>
+impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity, T> Fiber<'d>
     for Open<'_, 'app, 'life, 'd, P, ID, T>
 where
     T: Ticket<'d>,
@@ -287,8 +290,8 @@ struct Waiter<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crat
 }
 
 #[pin_project::pinned_drop]
-impl<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C, T> PinnedDrop
-    for Waiter<'a, 'app, 'life, 'd, P, ID, D, C, T>
+impl<'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C, T> PinnedDrop
+    for Waiter<'_, 'app, '_, '_, P, ID, D, C, T>
 {
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
@@ -298,8 +301,8 @@ impl<'a, 'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec,
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C: BorrowMut<D>, T>
-    Fiber<'d> for Waiter<'_, 'app, 'life, 'd, P, ID, D, C, T>
+impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity, D: crate::Codec, C: BorrowMut<D>, T> Fiber<'d>
+    for Waiter<'_, 'app, 'life, 'd, P, ID, D, C, T>
 where
     T: Ticket<'d>,
     cancels::Key: From<(stream::Key, T)>,
@@ -340,9 +343,7 @@ struct Active<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> {
     slot: fanout::Registration<'life, 'd>,
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Fiber<'d>
-    for Active<'app, 'life, 'd, P, ID>
-{
+impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Fiber<'d> for Active<'app, '_, 'd, P, ID> {
     type Output = Result<(), error::Error>;
 
     fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {

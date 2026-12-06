@@ -211,8 +211,8 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>
     }
 }
 
-impl<'d, 'a, 'scope, const ID: u8, B, const TRACKED: usize> link::Recv<'d>
-    for Transport<'d, 'a, 'scope, ID, B, TRACKED>
+impl<'d, 'scope, const ID: u8, B, const TRACKED: usize> link::Recv<'d>
+    for Transport<'d, '_, 'scope, ID, B, TRACKED>
 where
     B: stream::Retain<'d>,
 {

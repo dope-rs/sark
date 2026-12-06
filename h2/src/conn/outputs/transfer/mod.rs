@@ -2,7 +2,7 @@ use dope::{
     core::{driver::route::Identity, io::transfer},
     manifold::{
         client::app::request,
-        network::conn::egress::{NonEmpty, pair, reserve::demand},
+        network::conn::egress::{NonEmpty, pair},
     },
 };
 use o3::{
@@ -10,7 +10,7 @@ use o3::{
     buffer::{
         bytes::window::reserve,
         pool,
-        write::{self, Sink, consume},
+        write::{self, Init as _, consume},
     },
     depot::queue::group,
     mem::Return,
@@ -20,7 +20,7 @@ use sark_core::manifold::client::io;
 use crate::block::{Initial, Response};
 use crate::{
     conn::{
-        machine::ops::state,
+        machine::{ops::state, streams::Egress},
         outputs::{self, Payload, limits, payloads},
     },
     frame::{controls, numbers},
@@ -54,11 +54,11 @@ struct Body<'a, 'd> {
     kind: payloads::Kind,
 }
 
-struct Selected<'a, 'd> {
-    bytes: reserve::Prefix<'a, { limits::Capacity::TERMINAL_SLACK }>,
-    head: &'a mut payloads::Mark,
-    barrier: &'a mut outputs::Barrier,
-    bound: payloads::Front<'a, 'd>,
+pub(super) struct Selected<'a, 'd> {
+    pub(super) bytes: reserve::Prefix<'a, { limits::Capacity::TERMINAL_SLACK }>,
+    pub(super) head: &'a mut payloads::Mark,
+    pub(super) barrier: &'a mut outputs::Barrier,
+    pub(super) bound: payloads::Front<'a, 'd>,
 }
 
 pub(crate) struct Tail<'a> {
@@ -68,11 +68,13 @@ pub(crate) struct Tail<'a> {
 }
 
 impl<'a, 'd> Prepared<'a, 'd> {
-    pub(in crate::conn) fn new(
-        state: &'a mut state::State<Response>,
-        outbound: &'a mut outputs::Outbound<'d>,
+    pub fn try_new(
+        out: Egress<'a, 'd, Response>,
         mut prefix: pool::Cursor,
     ) -> Result<Self, io::Reject> {
+        out.conn.flush();
+        let state = &mut out.conn.state;
+        let outbound = &mut out.conn.egress.outbound;
         const {
             assert!(
                 size_of::<Result<Self, io::Reject>>() == size_of::<Result<Self, pool::Cursor>>()
@@ -81,29 +83,26 @@ impl<'a, 'd> Prepared<'a, 'd> {
         if !prefix.is_empty() {
             return Err(io::Reject::Empty(prefix));
         }
-        let (mut selected, head) =
-            Selected::new(outbound, demand::Prefix::<{ payloads::MAX_PREFIX }>::FULL);
-        if head.len().is_zero()
-            && matches!(
-                selected.bound.get(),
-                None | Some(payloads::Shared::Prefix(_))
-            )
-        {
+        let mut selected = Selected::new(outbound, transfer::Len::MAX);
+        if selected.bytes.is_empty() && selected.bound.get().is_none() {
             return Err(io::Reject::Empty(prefix));
         }
-        let sources = selected.slices();
-        if let Err(cause) = Sink::write_slices(&mut prefix, sources) {
-            let [first, second, _, _] = sources;
-            let written = prefix.write(first) + prefix.write(second);
-            selected.bytes.truncate(written);
-            selected.bound.defer();
-            if written == 0 {
+        let mut spare = prefix.spare();
+        if let Err(cause) = spare.try_init(selected.prefix()) {
+            selected.bytes.truncate(spare.remaining());
+            if selected.bytes.is_empty() {
                 return Err(io::Reject::Failed {
                     cause: io::Error::Capacity(cause),
                     prefix,
                 });
             }
+            selected.bound.defer();
+            let (first, second) = selected.bytes.as_slices();
+            for part in [first, second].into_iter().filter(|part| !part.is_empty()) {
+                spare.write(part);
+            }
         }
+        write::Commit::commit(spare);
         Ok(Self {
             state,
             selected,
@@ -146,17 +145,11 @@ impl<'a, 'd> Prepared<'a, 'd> {
 
 impl<'a> Pending<'a> {
     fn commit(self) -> Tail<'a> {
-        let retained = self.retained.commit();
-        *self.head = self.head.after(self.bytes.len());
-        Tail {
-            bytes: self.bytes.commit(),
-            retained,
-            barrier: self.barrier,
-        }
+        Tail::commit(self.bytes, self.head, self.retained.commit(), self.barrier)
     }
 }
 
-impl<'a, 'd> Prefix<'a, 'd> {
+impl<'d> Prefix<'_, 'd> {
     fn submit<ID: Identity>(
         self,
         prefix: pool::Cursor,
@@ -206,7 +199,7 @@ impl Return for Prefix<'_, '_> {
     }
 }
 
-impl<'a, 'd> Body<'a, 'd> {
+impl<'d> Body<'_, 'd> {
     fn submit<ID: Identity>(
         self,
         prefix: pool::Cursor,
@@ -258,6 +251,22 @@ impl<'d> Return for Body<'_, 'd> {
     }
 }
 
+impl<'a> Tail<'a> {
+    pub(super) fn commit(
+        bytes: reserve::Prefix<'a, { limits::Capacity::TERMINAL_SLACK }>,
+        head: &mut payloads::Mark,
+        retained: &'a usize,
+        barrier: &'a mut outputs::Barrier,
+    ) -> Self {
+        *head = head.after(bytes.len());
+        Self {
+            bytes: bytes.commit(),
+            retained,
+            barrier,
+        }
+    }
+}
+
 impl outputs::Reset for Tail<'_> {
     fn write(
         &mut self,
@@ -279,58 +288,39 @@ impl outputs::Reset for Tail<'_> {
 }
 
 impl<'a, 'd> Selected<'a, 'd> {
-    fn new<const PREFIX: usize>(
-        outbound: &'a mut outputs::Outbound<'d>,
-        capacity: demand::Prefix<PREFIX>,
-    ) -> (Self, demand::Prefix<PREFIX>) {
+    pub(super) fn new(outbound: &'a mut outputs::Outbound<'d>, capacity: transfer::Len) -> Self {
         let outputs::Outbound {
             bytes,
             payloads,
             head,
             terminal_barrier: barrier,
         } = outbound;
-        let mut bytes = reserve::Prefix::new(bytes, capacity.len().into_raw());
+        let mut bytes = reserve::Prefix::new(bytes, capacity.into_raw());
         let mut bound = payloads.bind_front();
-        let prefix = match bound.get() {
-            None => capacity.min(transfer::Len::prefix(bytes.len(), transfer::Len::MAX)),
-            Some(payload) => {
-                let pending = payload.prefix_len(*head);
-                bytes.truncate(pending);
-                let leading = capacity.min(transfer::Len::prefix(bytes.len(), transfer::Len::MAX));
-                if leading.len().into_raw() != pending {
-                    bound.defer();
-                    leading
-                } else {
-                    match leading.len().checked_add(payload.head_len()) {
-                        Ok(prefix) if capacity.len().is_at_least(prefix) => capacity.min(prefix),
-                        Ok(_) | Err(_) => {
-                            bound.defer();
-                            leading
-                        }
-                    }
-                }
+        if let Some(payload) = bound.get() {
+            let pending = payload.prefix_len(*head);
+            bytes.truncate(pending);
+            if bytes.len() != pending
+                || payload.data().is_some_and(|data| {
+                    data.header.as_ref().len() > capacity.into_raw() - bytes.len()
+                })
+            {
+                bound.defer();
             }
-        };
-        (
-            Self {
-                bytes,
-                head,
-                barrier,
-                bound,
-            },
-            prefix,
-        )
+        }
+        Self {
+            bytes,
+            head,
+            barrier,
+            bound,
+        }
     }
 
-    fn slices(&self) -> [&[u8]; 4] {
-        let (first, second) = self.bytes.as_slices();
-        let (header, inline) = match self.bound.get() {
-            Some(payloads::Shared::Prefix(data) | payloads::Shared::Data { data, .. }) => {
-                (data.header.as_slice(), data.inline.as_slice())
-            }
-            Some(payloads::Shared::Wire { .. }) | None => (&[][..], &[][..]),
-        };
-        [first, second, header, inline]
+    fn prefix(&self) -> outputs::raw::Prefix<'_, '_> {
+        outputs::raw::Prefix::new(
+            &self.bytes,
+            self.bound.get().and_then(payloads::Shared::data),
+        )
     }
 }
 
@@ -339,12 +329,15 @@ pub(in crate::conn) fn take_write<'d, R: Initial>(
     state: &mut state::State<R>,
     write: &mut [u8],
 ) -> Result<io::Output<Payload<'d>>, io::Error> {
+    use o3::buffer::raw::Initializer;
+
     let capacity = transfer::Len::prefix(write.len(), transfer::Len::MAX);
-    let capacity = demand::Prefix::<{ payloads::MAX_PREFIX }>::FULL.min(capacity);
-    let (selected, prefix) = Selected::new(outbound, capacity);
-    let prefix = prefix.len().into_raw();
-    let sources = selected.slices();
-    Sink::write_slices(&mut write::raw::Slice::new(write), sources).map_err(io::Error::Capacity)?;
+    let selected = Selected::new(outbound, capacity);
+    let header = selected.prefix();
+    let prefix = header.len();
+    write::raw::Slice::new(write)
+        .try_init(header)
+        .map_err(io::Error::Capacity)?;
     let Selected {
         bytes, head, bound, ..
     } = selected;

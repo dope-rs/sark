@@ -61,7 +61,7 @@ pub(in crate::app) struct Inline {
 }
 
 impl Inline {
-    pub(in crate::app) fn definition(&self, paths: &Paths, h1: H1) -> proc_macro2::TokenStream {
+    pub(in crate::app) fn definition(&self, paths: &Paths, h1: H1<'_>) -> proc_macro2::TokenStream {
         use quote::quote;
         let core = &paths.core;
         let http = &paths.http;
@@ -111,7 +111,7 @@ impl Inline {
             let state = spec.state.ty();
             (quote!(#state), symbols.lifetime("env"))
         };
-        let [admitted, state_v, timer_v] = symbols.locals(["__request", "__state", "__timer"]);
+        let [admitted, state_v, timer_v] = symbols.idents(["__request", "__state", "__timer"]);
         let request = &self.request;
         let input = quote!(<#request as #core::route::Own<#driver, #inline, #ranges>>::Ready);
         let bindings = self
@@ -139,7 +139,7 @@ impl Inline {
             Some(context) => quote!((#context, #closure)),
             None => quote!(#closure),
         };
-        quote!(#fiber::dope_gen::fiber!(#driver, crate = #fiber => #business))
+        quote!({ use #fiber::dope; #fiber::fiber!(#driver => #business) })
     }
 }
 

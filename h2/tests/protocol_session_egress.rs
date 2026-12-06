@@ -7,8 +7,8 @@ use common::{
     },
 };
 use sark_h2::conn::event::Event;
-use sark_http::field;
 use sark_http::field::metadata::block::{Plan, Response};
+use sark_http::literal;
 
 use crate::common::headers::{self, entry};
 
@@ -35,25 +35,16 @@ fn reset_removes_stream() {
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End))
-        .expect("protocol scenario precondition");
+        .assert_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End));
+    Session::new(&mut conn).assert_event();
     assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some(),
-        "scenario emits the expected event"
-    );
-    assert!(
-        conn.status()
+        conn.state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .is_some()
     );
 
-    Session::new(&mut conn)
-        .try_feed(Control::new(1).try_reset(ErrorCode::Cancel))
-        .expect("protocol scenario precondition");
+    Session::new(&mut conn).assert_feed(Control::new(1).try_reset(ErrorCode::Cancel));
     let ev = Session::new(&mut conn)
         .try_event()
         .expect("decode input")
@@ -71,7 +62,7 @@ fn reset_removes_stream() {
     assert!((error) == (ErrorCode::Cancel));
     assert!(
         !conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .is_some()
@@ -83,18 +74,17 @@ fn first_local_stream() {
     let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
-        .streams()
-        .headers()
+        .egress()
         .request(headers::GET, Boundary::End)
         .expect("protocol scenario precondition");
     assert!((id) == (Id::new(1).expect("fixture domain")));
-    let out = conn.output().0;
+    let out = conn.protocol().output().0;
     let h = Header::parse(out).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
     assert!((h.stream_id) == (Id::new(1).expect("fixture domain")));
     assert!(
         (conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .map(|(_, value)| value.state()))
@@ -107,14 +97,12 @@ fn next_local_stream() {
     let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     let id1 = conn
-        .streams()
-        .headers()
-        .request([field::literal!(entry(b":method", b"GET"))], Boundary::End)
+        .egress()
+        .request([literal!(entry(b":method", b"GET"))], Boundary::End)
         .expect("protocol scenario precondition");
     let id2 = conn
-        .streams()
-        .headers()
-        .request([field::literal!(entry(b":method", b"GET"))], Boundary::End)
+        .egress()
+        .request([literal!(entry(b":method", b"GET"))], Boundary::End)
         .expect("protocol scenario precondition");
     assert!((id1) == (Id::new(1).expect("fixture domain")));
     assert!((id2) == (Id::new(3).expect("fixture domain")));
@@ -126,32 +114,24 @@ fn response_emits_headers() {
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, frame::Block::End))
-        .expect("protocol scenario precondition");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some(),
-        "scenario emits the expected event"
-    );
-    conn.transfer().drain(usize::MAX);
+        .assert_feed(Frame::new(1, &block).try_headers(Boundary::End, frame::Block::End));
+    Session::new(&mut conn).assert_event();
+    conn.consume(usize::MAX);
 
-    conn.streams()
-        .headers()
+    conn.egress()
         .respond(
             Id::new(1).expect("fixture domain"),
-            [field::literal!(entry(b":status", b"200"))],
+            [literal!(entry(b":status", b"200"))],
             Boundary::End,
         )
         .expect("protocol scenario precondition");
-    let out = conn.output().0;
+    let out = conn.protocol().output().0;
     let h = Header::parse(out).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
     assert!((h.stream_id) == (Id::new(1).expect("fixture domain")));
     assert!(
         !conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .is_some()
@@ -162,47 +142,41 @@ fn response_emits_headers() {
 fn trailers_emit_final() {
     let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
-    Session::new(&mut conn)
-        .try_feed(
-            Frame::new(
-                1,
-                &Fields::new(&GET).try_encode().expect("protocol fixture"),
-            )
-            .try_headers(Boundary::End, frame::Block::End),
+    Session::new(&mut conn).assert_feed(
+        Frame::new(
+            1,
+            &Fields::new(&GET).try_encode().expect("protocol fixture"),
         )
-        .expect("protocol scenario precondition");
+        .try_headers(Boundary::End, frame::Block::End),
+    );
     let event = Session::new(&mut conn).try_event().expect("decode input");
     assert!(event.is_some(), "scenario emits the expected event");
     let Some(Event::Head { stream_id: key, .. }) = event else {
         panic!("expected request headers");
     };
-    conn.streams()
-        .headers()
+    conn.egress()
         .respond(
             Id::new(1).expect("fixture domain"),
-            [field::literal!(entry(b":status", b"200"))],
+            [literal!(entry(b":status", b"200"))],
             Boundary::More,
         )
         .expect("protocol scenario precondition");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
     let mut payload = storage::Shared::try_copy(&[b'x'; 16_384]).expect("response owner");
     assert!(matches!(
-        Writer::try_parts(&mut conn, key, b"head", &mut payload, 0, Boundary::More),
+        Writer::try_parts(conn.egress(), key, b"head", &mut payload, 0, Boundary::More),
         Ok(ControlFlow::Continue(bytes)) if bytes == 16_384
     ));
     assert_eq!(payload.len(), 16_384);
     assert!(matches!(
-        Writer::try_parts(&mut conn, key, &[], &mut payload, 16_380, Boundary::More),
+        Writer::try_parts(conn.egress(), key, &[], &mut payload, 16_380, Boundary::More),
         Ok(ControlFlow::Continue(bytes)) if bytes == 4
     ));
     assert!(payload.is_empty());
     for expected in [16_380, 4] {
         let mut prefix = [0; 32];
-        let write = conn
-            .transfer()
-            .take_write(&mut prefix)
-            .expect("retained DATA");
+        let write = conn.take_write(&mut prefix).expect("retained DATA");
         let io::Output::Split {
             prefix_len: used,
             body,
@@ -214,20 +188,19 @@ fn trailers_emit_final() {
         assert_eq!(body.len().get(), expected);
     }
 
-    conn.streams()
-        .headers()
+    conn.egress()
         .trail(
             Id::new(1).expect("fixture domain"),
-            [field::literal!(entry(b"grpc-status", b"0"))],
+            [literal!(entry(b"grpc-status", b"0"))],
         )
         .expect("protocol scenario precondition");
 
-    let h = Header::parse(conn.output().0).expect("protocol scenario precondition");
+    let h = Header::parse(conn.protocol().output().0).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
     assert!((h.stream_id) == (Id::new(1).expect("fixture domain")));
     assert!(
         !conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .is_some()
@@ -239,31 +212,29 @@ fn trailers_close_request() {
     let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
-        .streams()
-        .headers()
+        .egress()
         .request(
             [
-                field::literal!(entry(b":method", b"POST")),
-                field::literal!(entry(b":scheme", b"http")),
-                field::literal!(entry(b":path", b"/svc/method")),
-                field::literal!(entry(b":authority", b"x")),
+                literal!(entry(b":method", b"POST")),
+                literal!(entry(b":scheme", b"http")),
+                literal!(entry(b":path", b"/svc/method")),
+                literal!(entry(b":authority", b"x")),
             ],
             Boundary::More,
         )
         .expect("protocol scenario precondition");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
-    conn.streams()
-        .headers()
-        .trail(id, [field::literal!(entry(b"x-client-trailer", b"v"))])
+    conn.egress()
+        .trail(id, [literal!(entry(b"x-client-trailer", b"v"))])
         .expect("protocol scenario precondition");
 
-    let h = Header::parse(conn.output().0).expect("protocol scenario precondition");
+    let h = Header::parse(conn.protocol().output().0).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
     assert!((h.stream_id) == (id));
     assert!(
         (conn
-            .status()
+            .state()
             .streams()
             .get(id)
             .map(|(_, value)| value.state()))
@@ -275,23 +246,21 @@ fn trailers_close_request() {
 fn rejects_bad_trailers() {
     let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     let id = conn
-        .streams()
-        .headers()
+        .egress()
         .request(
             [
-                field::literal!(entry(b":method", b"POST")),
-                field::literal!(entry(b":scheme", b"http")),
-                field::literal!(entry(b":path", b"/")),
+                literal!(entry(b":method", b"POST")),
+                literal!(entry(b":scheme", b"http")),
+                literal!(entry(b":path", b"/")),
             ],
             Boundary::End,
         )
         .expect("protocol scenario precondition");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
     assert!(
-        conn.streams()
-            .headers()
-            .trail(id, [field::literal!(entry(b"x-trailer", b"v"))])
+        conn.egress()
+            .trail(id, [literal!(entry(b"x-trailer", b"v"))])
             == Err(Error::Transition(
                 id,
                 stream::Error::StreamClosed {
@@ -303,10 +272,10 @@ fn rejects_bad_trailers() {
                 },
             ))
     );
-    assert!(conn.output().0.is_empty());
+    assert!(conn.protocol().output().0.is_empty());
     assert!(
         (conn
-            .status()
+            .state()
             .streams()
             .get(id)
             .map(|(_, value)| value.state()))
@@ -317,36 +286,27 @@ fn rejects_bad_trailers() {
 #[test]
 fn rejects_bad_response() {
     let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-    Session::new(&mut conn)
-        .try_feed(
-            Frame::new(
-                1,
-                &Fields::new(&GET).try_encode().expect("protocol fixture"),
-            )
-            .try_headers(Boundary::More, frame::Block::End),
+    Session::new(&mut conn).assert_feed(
+        Frame::new(
+            1,
+            &Fields::new(&GET).try_encode().expect("protocol fixture"),
         )
-        .expect("protocol scenario precondition");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some(),
-        "scenario emits the expected event"
+        .try_headers(Boundary::More, frame::Block::End),
     );
-    conn.streams()
-        .headers()
+    Session::new(&mut conn).assert_event();
+    conn.egress()
         .respond(
             Id::new(1).expect("fixture domain"),
-            [field::literal!(entry(b":status", b"200"))],
+            [literal!(entry(b":status", b"200"))],
             Boundary::End,
         )
         .expect("protocol scenario precondition");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
     assert!(
-        conn.streams().headers().respond(
+        conn.egress().respond(
             Id::new(1).expect("fixture domain"),
-            [field::literal!(entry(b":status", b"204"))],
+            [literal!(entry(b":status", b"204"))],
             Boundary::More,
         ) == Err(Error::Transition(
             Id::new(1).expect("fixture domain"),
@@ -359,10 +319,10 @@ fn rejects_bad_response() {
             },
         ))
     );
-    assert!(conn.output().0.is_empty());
+    assert!(conn.protocol().output().0.is_empty());
     assert!(
         (conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(1).expect("fixture domain"))
             .map(|(_, value)| value.state()))

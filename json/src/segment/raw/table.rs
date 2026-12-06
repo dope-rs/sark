@@ -10,7 +10,7 @@ pub(in crate::segment) struct Table<'d> {
     pub(in crate::segment) comma: bool,
 }
 
-impl<'d> Table<'d> {
+impl Table<'_> {
     pub(in crate::segment) fn try_values(
         fields: &[Field<'_>],
     ) -> Result<Vec<Option<state::Value>>, alloc::Error> {

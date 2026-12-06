@@ -226,14 +226,9 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
     pub fn cancel(self, push_id: u64) -> Result<(), conn::Error> {
         let push_id =
             varint::VarInt::new(push_id).ok_or(conn::Error::VarInt { actual: push_id })?;
-        self.conn.session.check_cancel(
-            push_id.get(),
-            if H::REQUEST {
-                event::Role::Server
-            } else {
-                event::Role::Client
-            },
-        )?;
+        self.conn
+            .session
+            .check_cancel(push_id.get(), event::Role::for_head::<H>())?;
         self.control(frame::Control::cancel_push(push_id))
     }
 

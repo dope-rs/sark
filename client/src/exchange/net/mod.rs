@@ -1,8 +1,8 @@
 use std::{convert::Infallible, time};
 
 use crate::{
-    capacity,
-    conn::{self, Kind},
+    conn::{self, Kind, connect},
+    exchange::capacity,
 };
 use dope::{
     core::driver::{self, route::Identity, schedule::ready::wake::queue, storage},
@@ -11,30 +11,37 @@ use dope::{
         client::{
             close,
             conn::{CloseStatus, Id},
-            port::error,
             session::Input,
         },
     },
 };
-use dope_fiber::reply::{self, layout, usage::Usage};
+use dope_fiber::reply::{
+    self, layout,
+    usage::{self, Usage},
+};
 use o3::{
     base::cell::region,
     depot::{capacity::Count, queue::resident::Fixed},
 };
 
-use crate::protocol::codec::output::Bound;
-
 use crate::{
     config::{self, report},
-    exchange::{request, reuse},
+    exchange::{Responses, request},
+    protocol::{
+        self,
+        codec::output::{Bound, Completion},
+        response::Event,
+    },
 };
+use reuse::Reuse;
+use sark_http::h1::framing;
 
 mod budgets;
 mod claim;
 mod outcome;
-mod output;
 pub(crate) mod pools;
 mod queues;
+pub(crate) mod reuse;
 pub(crate) mod waiters;
 
 pub(crate) use claim::Claim;
@@ -44,29 +51,6 @@ pub(crate) use queues::PoolTag;
 
 type Lane<'s, 'd, D> =
     reply::raw::Lane<'s, 'd, Outcome<'d, D>, Usage, Outcome<'d, D>, request::Kind>;
-pub(crate) type Responses<'d, D> =
-    reply::raw::Arena<'d, Outcome<'d, D>, Usage, Outcome<'d, D>, request::Kind>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Open {
-    Transport(error::Open),
-    Reply(reply::raw::Error),
-}
-
-impl Open {
-    pub(crate) fn close(self) -> close::Directive {
-        let reason = match self {
-            Self::Transport(error::Open::Unknown | error::Open::Exhausted) => {
-                close::Reason::Capacity(close::Capacity::Transport)
-            }
-            Self::Transport(error::Open::Occupied) => {
-                close::Reason::Local(close::LocalOrigin::ResourceFailure)
-            }
-            Self::Reply(_) => close::Reason::Capacity(close::Capacity::IngressRetention),
-        };
-        close::Directive::cut_final(reason)
-    }
-}
 
 #[must_use = "close cause and category must be handled"]
 pub(crate) enum Close<E> {
@@ -164,30 +148,68 @@ where
             self.waiters.wake(tag);
         }
     }
-}
 
-impl<'d, ID: Identity, E, F> Transport<'d, ID, (), E, F>
-where
-    F: report::raw::Policy<E>,
-{
-    pub(crate) fn note_connect(
+    pub(crate) fn observe_head(
         &self,
-        driver: &mut driver::Local<'d>,
-        id: Id<'d, ID>,
-    ) -> Result<(), Open> {
-        let state = self.idle_policy.available(driver.driver_ref().clock());
-        let token = driver.region_token();
-        pools::Connection::reserve(&self.pool, id, token)?.connect((), state);
-        self.waiters.wake(());
-        self.waiters.wake_io();
-        Ok(())
+        current: &pools::Bound<'_, 'd, ID, Tag, E, F>,
+        reuse: &mut Reuse,
+        control: Option<framing::Control>,
+    ) {
+        if let Some(control) = control {
+            reuse.pending = self.idle_policy.admit(control);
+            if reuse.pending.is_none() {
+                current.seal();
+            }
+        }
     }
-}
 
-impl<'d, ID: Identity, Tag: PoolTag<'d, ID>, E, F> Transport<'d, ID, Tag, E, F>
-where
-    F: report::raw::Policy<E>,
-{
+    pub(crate) fn publish<const N: usize>(
+        &self,
+        current: &pools::Bound<'_, 'd, ID, Tag, E, F>,
+        events: [Option<Result<Event<'d>, protocol::Error>>; N],
+        status: Completion,
+        reuse: &mut Reuse,
+        close: &impl close::Request,
+        driver: &mut driver::Local<'d>,
+    ) {
+        let mut cause = None;
+        for event in events.into_iter().flatten() {
+            if event.is_err() {
+                reuse.pending = None;
+                current.seal();
+            }
+            let outcome = Outcome::from_result(event);
+            let Err(rejected) =
+                reply::raw::Push::new(current.lane(), driver.region_token()).try_push(outcome)
+            else {
+                continue;
+            };
+            reuse.pending = None;
+            current.seal();
+            cause = Some(match rejected {
+                usage::InsertError::Backpressure { cause, .. } => {
+                    capacity::Error::ResponseBackpressure(cause)
+                }
+                usage::InsertError::Capacity { cause, .. } => {
+                    capacity::Error::ResponseCapacity(cause)
+                }
+                usage::InsertError::Front { front, .. } => capacity::Error::ResponseFront(front),
+            });
+            break;
+        }
+        if cause.is_none() && matches!(status, Completion::Pending) {
+            return;
+        }
+        let budget = reuse.pending.take();
+        if let Some(tag) = current.complete(driver, budget, cause) {
+            self.waiters.wake(tag);
+        }
+        if budget.is_none() {
+            close.request(close::Directive::reconnect(close::Reason::Local(
+                close::LocalOrigin::ScheduledRotation,
+            )));
+        }
+    }
     pub(crate) fn new(
         pool: pools::Pool<'d, ID, Tag, E, F>,
         active: queue::Queue<'d, Tag::Lanes>,
@@ -206,6 +228,19 @@ impl<'d, ID: Identity, E, F> Transport<'d, ID, (), E, F>
 where
     F: report::raw::Policy<E>,
 {
+    pub(crate) fn note_connect(
+        &self,
+        driver: &mut driver::Local<'d>,
+        id: Id<'d, ID>,
+    ) -> Result<(), connect::Open> {
+        let state = self.idle_policy.available(driver.driver_ref().clock());
+        let token = driver.region_token();
+        pools::Connection::reserve(&self.pool, id, token)?.connect((), state);
+        self.waiters.wake(());
+        self.waiters.wake_io();
+        Ok(())
+    }
+
     pub(crate) fn try_new(
         plan: Plan,
         waiters: usize,

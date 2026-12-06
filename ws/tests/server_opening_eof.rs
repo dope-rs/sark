@@ -1,5 +1,4 @@
 use common::server::Plan;
-use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use dope_test::reclaim::Events;
 use std::{
     cell::Cell,
@@ -139,14 +138,7 @@ fn opening_survives_eof() {
                 &mut reports,
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
-            assert!(
-                reports
-                    .0
-                    .iter()
-                    .all(|event| matches!(event, Reclaimed::Shutdown)),
-                "{:?}",
-                reports.0
-            );
+            reports.assert_stops();
             assert_eq!(calls.get(), 1);
             assert_eq!(errors.get(), usize::from(reject));
             let failure = failure.take();

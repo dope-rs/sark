@@ -1,3 +1,4 @@
+use o3::buffer::bytes::window::Snapshot;
 use std::net::IpAddr;
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, pin::Pin, ptr};
 
@@ -36,7 +37,7 @@ use o3::{
 use sark_core::manifold::Content;
 use sark_h1::{
     pump,
-    wire::{self, recv},
+    wire::{self, recv::BODY_CAPACITY},
 };
 use sark_http::payload::{
     fixed,
@@ -103,7 +104,7 @@ impl Facts {
 
 #[derive(Default)]
 pub struct Connection<'d> {
-    input: recv::Buffer,
+    input: Snapshot<BODY_CAPACITY>,
     pending: Option<NonEmpty<Content<'d>, bound::AtMost<0>>>,
 }
 
@@ -173,14 +174,16 @@ impl<'a> App<'a> {
         'a: 'd,
     {
         if state.input.is_empty() && chunk.as_ref() == b"A" {
-            recv::append(&mut state.input, pump::Operation::Append, chunk.as_ref())
+            pump::Operation::Append
+                .write(&mut state.input, chunk.as_ref())
                 .map_err(Error::Input)?;
             return Ok(receive::Outcome::Continue);
         }
         let input = if state.input.is_empty() {
             chunk.as_ref()
         } else {
-            recv::append(&mut state.input, pump::Operation::Append, chunk.as_ref())
+            pump::Operation::Append
+                .write(&mut state.input, chunk.as_ref())
                 .map_err(Error::Input)?;
             state.input.as_ref()
         };
@@ -266,9 +269,8 @@ impl<'a> App<'a> {
             }
         }
         if suffix {
-            let result = Tracker::fail_after(0, || {
-                recv::append(&mut state.input, pump::Operation::Append, b"A")
-            });
+            let result =
+                Tracker::fail_after(0, || pump::Operation::Append.write(&mut state.input, b"A"));
             if !matches!(
                 result,
                 Err(pump::Reject::Exhausted {

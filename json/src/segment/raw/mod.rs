@@ -158,9 +158,7 @@ impl<'d, S, E: Copy> Phase<'d, S, E> {
                     return Poll::Pending;
                 }
                 Phase::Release { release, error } => {
-                    let (done, released) = release.drain(&mut left);
-                    credit.append(released);
-                    if done.is_pending() {
+                    if release.drain(&mut left, credit).is_pending() {
                         return Poll::Pending;
                     }
                     let error = error.take();

@@ -35,7 +35,7 @@ fn resume_selection(
     let h1 = &paths.h1;
     let http = &paths.http;
     let core = &paths.core;
-    let [root, selected, progress, input, turn, body, ingress, frame] = names.locals([
+    let [root, selected, progress, input, turn, body, ingress, frame] = names.idents([
         "__request_state",
         "__selected_input",
         "__progress",
@@ -81,14 +81,14 @@ fn buffered_inputs(
     let paths = context.paths;
     let h1 = &paths.h1;
     let names = &context.plan.spec.state_generics;
-    let root = names.local("__request_state");
+    let root = names.ident("__request_state");
     let state = &plan.state.name;
     let tag = &plan.state.tag;
     let limits = route::chunk_limit(paths, item);
     let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
     let env = names.lifetime("env");
     let head = quote!(<Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>);
-    let [input, turn, life, native, this, selected, progress] = names.locals([
+    let [input, turn, life, native, this, selected, progress] = names.idents([
         "input",
         "turn",
         "lifecycle",
@@ -152,12 +152,12 @@ fn task_work(
     let names = &plan.source.spec.state_generics;
     let state = &plan.state.name;
     let tag = &plan.state.tag;
-    let root = names.local("__request_state");
+    let root = names.ident("__request_state");
     let h1 = &paths.h1;
     let layout = Stage::Receiving(Phase::Open)
         .h1_product(paths, names, tag, schema, Some(fiber.body), fixed)
         .layout;
-    let [input, turn, life, native] = names.locals(["input", "turn", "lifecycle", "native"]);
+    let [input, turn, life, native] = names.idents(["input", "turn", "lifecycle", "native"]);
     quote! {
         #state::#variant { .. } => return unsafe {
             <#layout>::work::<Self, _, _>(#input, #h1::session::raw::RequestScope::new(#root, #turn, #life), 0 as #tag, #next_tag, #native)
@@ -177,7 +177,7 @@ fn task_finish(
     let names = &context.plan.spec.state_generics;
     let env = names.lifetime("env");
     let [identity, wire, mode] = names.idents(["__ID", "__W", "__M"]);
-    let root = names.local("__request_state");
+    let root = names.ident("__request_state");
     let h1 = &paths.h1;
     let route = task.route();
     let app = context.plan.spec.state.ty();
@@ -198,7 +198,7 @@ fn task_finish(
     let layout = stage
         .h1_product(paths, names, tag, &schema, Some(fiber.body), false)
         .layout;
-    let [input, turn, life, native] = names.locals(["input", "turn", "lifecycle", "native"]);
+    let [input, turn, life, native] = names.idents(["input", "turn", "lifecycle", "native"]);
     let state_ty = &plan.state.ty;
     quote! {
         #state::#variant { .. } => {
@@ -227,7 +227,7 @@ fn task_input(
     let names = &context.plan.spec.state_generics;
     let env = names.lifetime("env");
     let [identity, wire, mode] = names.idents(["__ID", "__W", "__M"]);
-    let root = names.local("__request_state");
+    let root = names.ident("__request_state");
     let h1 = &paths.h1;
     let app = context.plan.spec.state.ty();
     let request = task.route.entry.schema(paths, app, &env);
@@ -251,7 +251,7 @@ fn task_input(
     let terminal = Stage::Receiving(Phase::Finished)
         .h1_product(paths, names, tag, &request, Some(fiber.body), false)
         .layout;
-    let [input, turn, life, native] = names.locals(["input", "turn", "lifecycle", "native"]);
+    let [input, turn, life, native] = names.idents(["input", "turn", "lifecycle", "native"]);
     let method = if discard {
         format_ident!("discard")
     } else {
@@ -266,7 +266,7 @@ fn task_input(
         fixed,
         route::chunk_limit(paths, task.route),
     );
-    let [selected, progress] = names.locals(["__selected_input", "__progress"]);
+    let [selected, progress] = names.idents(["__selected_input", "__progress"]);
     let extent = if fixed {
         quote!(::core::num::NonZero<usize>)
     } else {
@@ -330,7 +330,7 @@ pub(super) fn arms(
     let choice = &select.head_route_ident;
     let app = context.plan.spec.state.ty();
     let env = names.lifetime("env");
-    let [params, captures] = names.locals(["params", "captures"]);
+    let [params, captures] = names.idents(["params", "captures"]);
     let mut fresh = TokenStream::new();
     let mut retained = TokenStream::new();
     let mut stored = TokenStream::new();

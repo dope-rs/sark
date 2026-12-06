@@ -29,59 +29,57 @@ fn rejected_data_is_atomic() {
         ..Config::default()
     })
     .expect("construct the constrained data client");
-    client.transfer().drain(usize::MAX);
+    client.consume(usize::MAX);
     let id = client
-        .streams()
-        .headers()
+        .egress()
         .request(POST, Boundary::More)
         .expect("capacity fixture");
-    client.transfer().drain(usize::MAX);
+    client.consume(usize::MAX);
     for opaque in 0..7 {
         client
-            .control()
             .ping([opaque; 8])
             .expect("fill data output with a ping");
     }
 
     let bytes = Shared::try_copy(b"x").expect("owned DATA fixture");
-    let active = client.status().streams().get(id);
+    let active = client.state().streams().get(id);
     let key = active.map(|(key, _)| key).expect("active stream");
-    let out_len = client.queued();
-    let conn_win = client.status().flow().send_window();
+    let out_len = client.protocol().queued();
+    let conn_win = client.state().flow().send_window();
     let flow = active
         .map(|(_, value)| value.send_window())
         .expect("find the open request stream window");
     let state = active.map(|(_, value)| value.state());
     assert!(matches!(
-        client.streams().try_parts(id, b"x", &[], Boundary::End),
+        client.egress().try_parts(id, b"x", &[], Boundary::End),
         Ok(ControlFlow::Break(DataBlock::Egress))
     ));
     assert!(matches!(
         {
             let mut retained = bytes.try_clone().expect("retained DATA fixture");
-            Writer::try_parts(&mut client, key, &[], &mut retained, 0, Boundary::End)
+            Writer::try_parts(client.egress(), key, &[], &mut retained, 0, Boundary::End)
         },
         Ok(ControlFlow::Break(DataBlock::Egress))
     ));
-    assert_eq!(client.queued(), out_len);
-    assert!((client.status().flow().send_window()) == (conn_win));
-    let active = client.status().streams().get(id);
+    assert_eq!(client.protocol().queued(), out_len);
+    assert!((client.state().flow().send_window()) == (conn_win));
+    let active = client.state().streams().get(id);
     assert!((active.map(|(_, value)| value.send_window())) == (Some(flow)));
     assert!((active.map(|(_, value)| value.state())) == (state));
 
-    client.transfer().drain(usize::MAX);
+    client.consume(usize::MAX);
     assert!(matches!(
         {
             let mut retained = bytes.try_clone().expect("retained DATA fixture");
-            Writer::try_parts(&mut client, key, &[], &mut retained, 0, Boundary::End)
+            Writer::try_parts(client.egress(), key, &[], &mut retained, 0, Boundary::End)
         },
         Ok(ControlFlow::Continue(written)) if written == 1
     ));
     assert_eq!(
-        client.status().flow().send_window().value(),
+        client.state().flow().send_window().value(),
         conn_win.value() - 1
     );
-    let active = client.status().streams().get(id);
+    let active = client.state().streams().get(id);
     assert_eq!(
         active
             .map(|(_, value)| value.send_window())
@@ -103,22 +101,21 @@ fn data_ignores_headroom() {
     .expect("capacity fixture");
     for opaque in 0..3 {
         server
-            .control()
             .ping([opaque; 8])
             .expect("fill unrelated server output with a ping");
     }
-    let out_len = server.queued();
+    let out_len = server.protocol().queued();
     assert_eq!(out_len, 51);
 
     assert!(matches!(client
-        .streams()
+        .egress()
         .try_send(id, b"small", Boundary::More)
         .expect("queue data that needs no window update"), ControlFlow::Continue(n) if n == 5));
     let _ = server
         .ingress()
-        .ingest(client.output().0)
+        .ingest(client.protocol().output().0)
         .expect("ingest data without consuming egress headroom");
-    assert_eq!(server.queued(), out_len);
+    assert_eq!(server.protocol().queued(), out_len);
     assert!(matches!(
         Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Data { ref data, .. }) if data.chunks().flatten().eq(b"small".iter())
@@ -140,29 +137,28 @@ fn end_reserves_conn_update() {
     .expect("capacity fixture");
     for opaque in 0..3 {
         server
-            .control()
             .ping([opaque; 8])
             .expect("reserve output with a ping");
     }
 
     assert!(matches!(client
-        .streams()
+        .egress()
         .try_send(id, &[7; 10], Boundary::End)
         .expect("queue the final data frame"), ControlFlow::Continue(n) if n == 10));
     let _ = server
         .ingress()
-        .ingest(client.output().0)
+        .ingest(client.protocol().output().0)
         .expect("ingest final data with one window update");
-    assert_eq!(server.queued(), 64);
+    assert_eq!(server.protocol().queued(), 64);
     assert_eq!(
-        capacity::Wire::new(server.output().0)
+        capacity::Wire::new(server.protocol().output().0)
             .try_count(Type::WindowUpdate)
             .expect("capacity fixture"),
         1
     );
     assert!(
         (server
-            .status()
+            .state()
             .streams()
             .get(id)
             .map(|(_, value)| value.state()))
@@ -185,22 +181,21 @@ fn window_batch_is_atomic() {
     .expect("capacity fixture");
     for opaque in 0..3 {
         server
-            .control()
             .ping([opaque; 8])
             .expect("reserve output with a ping");
     }
-    let conn_win = server.status().flow().recv_window();
-    let active = server.status().streams().get(id);
+    let conn_win = server.state().flow().recv_window();
+    let active = server.state().streams().get(id);
     let flow = active
         .map(|(_, value)| value.recv_window())
         .expect("find the request receive window");
     let state = active.map(|(_, value)| value.state());
 
     assert!(matches!(client
-        .streams()
+        .egress()
         .try_send(id, &[9; 10], Boundary::More)
         .expect("queue data that needs two window updates"), ControlFlow::Continue(n) if n == 10));
-    let error = server.ingress().ingest(client.output().0);
+    let error = server.ingress().ingest(client.protocol().output().0);
     assert!(
         error
             .as_ref()
@@ -209,28 +204,28 @@ fn window_batch_is_atomic() {
             )),
         "two window updates must exceed output capacity"
     );
-    assert_eq!(server.queued(), 51);
-    assert!((server.status().flow().recv_window()) == (conn_win));
-    let active = server.status().streams().get(id);
+    assert_eq!(server.protocol().queued(), 51);
+    assert!((server.state().flow().recv_window()) == (conn_win));
+    let active = server.state().streams().get(id);
     assert!((active.map(|(_, value)| value.recv_window())) == (Some(flow)));
     assert!((active.map(|(_, value)| value.state())) == (state));
     assert!(server.next_event().is_none());
 
-    server.transfer().drain(usize::MAX);
+    server.consume(usize::MAX);
     let _ = server
         .ingress()
         .resume()
         .expect("commit both window updates after releasing output");
     assert_eq!(
-        capacity::Wire::new(server.output().0)
+        capacity::Wire::new(server.protocol().output().0)
             .try_count(Type::WindowUpdate)
             .expect("capacity fixture"),
         2
     );
-    assert!((server.status().flow().recv_window()) == (conn_win));
+    assert!((server.state().flow().recv_window()) == (conn_win));
     assert!(
         (server
-            .status()
+            .state()
             .streams()
             .get(id)
             .map(|(_, value)| value.recv_window()))

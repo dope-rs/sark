@@ -7,7 +7,7 @@ use crate::{
         Resume,
         ingress::{
             Parts,
-            stream::{control, push, table},
+            stream::{control, table},
         },
         write::feedback::Feedback,
     },
@@ -64,30 +64,23 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
                     };
                     let kind = stream::UniType::from_wire(kind);
                     recv.consume(width, &mut released, &mut parts.ingress.budget)?;
-                    stream.classify(
-                        kind,
-                        if H::REQUEST {
-                            event::Role::Server
-                        } else {
-                            event::Role::Client
-                        },
-                    )?;
+                    stream.classify(kind, event::Role::for_head::<H>())?;
                 }
                 table::Uni::Control(recv) => {
                     let boundary = recv.boundary;
-                    control::Control::new(parts).ingest(id, recv, boundary, &mut released)?;
+                    control::ingest(parts, id, recv, &mut released)?;
                     break (boundary, stream::UniType::Control);
                 }
                 table::Uni::Push(recv, state) => {
                     let boundary = recv.boundary;
-                    wake = match push::ingest(parts, id, recv, state, boundary, &mut released) {
+                    wake = match state.ingest(parts, id, recv, &mut released) {
                         Ok(wake) => wake,
                         Err(error) => {
                             parts.release(id, released, Resume::Idle)?;
                             return Err(error);
                         }
                     };
-                    barrier = state.is_waiting() || state.message.data_barrier.is_blocked();
+                    barrier = state.is_blocked();
                     break (boundary, stream::UniType::Push);
                 }
                 table::Uni::QpackEncoder(recv) => {
@@ -110,9 +103,6 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
                     }
                     if matches!(progress.feedback, Status::Blocked(_)) {
                         parts.defer(id, recv)?;
-                    }
-                    if matches!(recv.boundary, Boundary::End) {
-                        return Err(conn::Error::ClosedCriticalStream(id.get()));
                     }
                     break (recv.boundary, stream::UniType::QpackEncoder);
                 }
@@ -156,9 +146,6 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
                             requeue = true;
                         }
                     }
-                    if matches!(recv.boundary, Boundary::End) {
-                        return Err(conn::Error::ClosedCriticalStream(id.get()));
-                    }
                     break (recv.boundary, stream::UniType::QpackDecoder);
                 }
                 table::Uni::Unknown(recv) => {
@@ -169,6 +156,9 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
             }
         };
 
+    if matches!(boundary, Boundary::End) && kind.is_critical() {
+        return Err(conn::Error::ClosedCriticalStream(id.get()));
+    }
     if let Some(ready) = wake {
         let recv = streams.recv_mut(ready).ok_or(conn::Error::StreamMissing {
             stream_id: ready.get(),
@@ -183,9 +173,6 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
         parts.park(id, recv)?;
     }
 
-    if matches!(boundary, Boundary::End) && kind.is_critical() {
-        return Err(conn::Error::ClosedCriticalStream(id.get()));
-    }
     let held = barrier || parts.qpack.blocked.contains(id) || recv.wait.is_some();
     let resume = if matches!(resume, Resume::Ready) && !held && matches!(boundary, Boundary::More) {
         Resume::Ready

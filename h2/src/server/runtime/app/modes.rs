@@ -72,7 +72,7 @@ where
             EgressTag = [u8; 0],
             EgressMode = exec::Guaranteed<A::Egress>,
         >,
-    A: app::raw::Spec<'d, ID>,
+    A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     P: Fault<'d, wire::Identity, A::Failure, ID, runtime::Build<A::Build>>,
     segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<H::Egress>,
@@ -155,12 +155,12 @@ where
             Protocol::Http2(state) => {
                 let activity =
                     State::<'d, ID, A, timers::Disabled>::activity(&state.app, &state.carrier);
-                let drain = state.carrier.control().drain(activity);
+                let drain = ops::Drain::begin(state.carrier.egress(), activity);
                 let complete = matches!(drain, ops::Drain::Complete)
-                    || state.carrier.status().lifecycle().is_closing();
+                    || state.carrier.state().lifecycle().is_closing();
                 let this = self.project();
                 let h2 = this.h2.project();
-                if state.carrier.queued() != 0 || complete {
+                if state.carrier.protocol().queued() != 0 || complete {
                     flow::flush::<ID, A, _, _, _, timers::Disabled, _>(
                         &state.app,
                         &mut state.carrier,
@@ -303,7 +303,7 @@ where
             EgressTag = [u8; 0],
             EgressMode = exec::Guaranteed<A::Egress>,
         >,
-    A: app::raw::Spec<'d, ID>,
+    A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     P: Fault<'d, wire::Identity, A::Failure, ID, runtime::Build<A::Build>>,
     segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<H::Egress>,
@@ -354,7 +354,7 @@ where
             EgressTag = [u8; 0],
             EgressMode = exec::Guaranteed<A::Egress>,
         >,
-    A: app::raw::Spec<'d, ID>,
+    A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     P: Fault<'d, wire::Identity, A::Failure, ID, runtime::Build<A::Build>>,
     segments::raw::Data<'d, (), Infallible>: mem::raw::Convert<H::Egress>,

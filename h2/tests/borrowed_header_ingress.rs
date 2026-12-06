@@ -18,11 +18,10 @@ fn borrows_without_alloc() {
         .try_connect()
         .expect("connected pair");
     let id = client
-        .streams()
-        .headers()
+        .egress()
         .request(POST, Boundary::More)
         .expect("request");
-    let wire = client.output().0;
+    let wire = client.protocol().output().0;
     let mut rest = wire;
     let input: &mut &[u8] = &mut rest;
     let (allocs, _) = Tracker::during(|| {
@@ -43,12 +42,11 @@ fn preserves_pressure_input() {
         .expect("connected pair");
     for _ in 0..3 {
         client
-            .streams()
-            .headers()
+            .egress()
             .request(POST, Boundary::More)
             .expect("request");
     }
-    let wire = client.output().0;
+    let wire = client.protocol().output().0;
     let mut rest = wire;
     for index in 0..3 {
         assert!(
@@ -89,10 +87,7 @@ fn retains_continuations() {
         let mut rest = owner.as_ref();
         let _ = server.ingress().borrow(&mut rest).expect("defer fragment");
         assert_eq!(rest, owner.as_ref());
-        let _ = server
-            .ingress()
-            .ingest_owned(owner)
-            .expect("retained fragment");
+        let _ = server.ingress().ingest(owner).expect("retained fragment");
     }
     assert!(matches!(
         Session::new(&mut server).try_event().expect("decode input"),

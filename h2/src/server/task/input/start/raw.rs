@@ -3,7 +3,7 @@ use crate::{
     server::{
         RequestHead,
         task::{
-            self, Connection, Product, identify,
+            self, Product, identify,
             input::{Buffered, finish},
             response,
             timers::Transitions,
@@ -21,30 +21,25 @@ use dope::{
     },
     manifold::network::listener::conn,
 };
-use o3::depot::array::Index;
+use o3::depot::{array::Index, queue::indexed::lanes::entry};
 use sark_core::{
     body::{admit, credit, flow},
     deadline::timeline::Transition,
     life,
     manifold::{
         self,
-        schedule::{ControlTurn, Vacancy},
-        task::{Head, Storage, response::StreamSlot},
+        schedule::ControlTurn,
+        task::{Handler, Head, Storage, response::StreamSlot},
     },
     route,
 };
 use sark_http::{field::metadata::section::rules, request::Id};
-use std::{convert::Infallible, mem::offset_of, ops::ControlFlow, ptr};
-
-type Fresh<'a, 'account, 'row, 'meta, 'work, 'd, I, O, F, E, Owner, M, P, const N: usize> =
-    task::raw::Input<
-        'a,
-        'account,
-        Vacancy<'row, stream::Key, I, N>,
-        O,
-        Connection<'d, F, E>,
-        task::raw::Turn<'meta, 'work, 'd, Owner, M, P>,
-    >;
+use std::{
+    convert::Infallible,
+    mem::{MaybeUninit, offset_of},
+    ops::ControlFlow,
+    ptr,
+};
 
 pub(in crate::server::task) unsafe fn buffered<
     'row,
@@ -73,7 +68,20 @@ pub(in crate::server::task) unsafe fn buffered<
         ledger,
         native: carrier,
         turn,
-    }: Fresh<'_, '_, 'row, '_, '_, 'd, I, O, F, E, Owner, M, P, N>,
+    }: task::raw::Input<
+        '_,
+        '_,
+        '_,
+        '_,
+        'd,
+        entry::raw::Slot<'row, stream::Key, I, N, false>,
+        O,
+        F,
+        E,
+        Owner,
+        M,
+        P,
+    >,
     head: RequestHead<Q>,
     start: admit::Start,
     [open_tag, ready]: [Tag; 2],
@@ -133,7 +141,7 @@ where
             assert!(size_of::<Prefix>() == 0);
         }
     }
-    let mut pointer = row.as_mut_ptr().cast::<std::mem::MaybeUninit<I>>();
+    let mut pointer = row.as_mut_ptr().cast::<MaybeUninit<I>>();
     let target = pointer.cast::<Buffered<'d, Tag, RequestHead<Q>, C, Prefix>>();
     // SAFETY: this loan is the original request row in this ledger's store.
     let input = unsafe { ledger.bind_mut(pointer.as_mut()) };
@@ -158,10 +166,10 @@ where
         credit::Mutation::BuildReady.record(&mut evidence);
         body
     };
-    let room = WRITABLE || carrier.queued() < turn.limits.max_outbound_bytes;
+    let room = WRITABLE || carrier.protocol().queued() < turn.limits.max_outbound_bytes;
     if room
         && let Some(_permit) = permit
-        && (WRITABLE || carrier.streams().headers().is_ready())
+        && (WRITABLE || carrier.protocol().is_idle())
     {
         if let Some(observer) = turn.mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::ResponseReady);
@@ -234,28 +242,26 @@ pub(in crate::server::task) unsafe fn launch<
         ledger,
         native: carrier,
         turn,
-    }: Fresh<
+    }: task::raw::Input<
         '_,
         '_,
-        'row,
         '_,
         '_,
         'd,
-        I,
+        entry::raw::Slot<'row, stream::Key, I, 9, false>,
         O,
         F,
         event::Retirement,
         conn::Id<'d, ID>,
         M,
         impl Sized,
-        9,
     >,
     head: RequestHead<Q>,
     id: Id<'d>,
     start: admit::Start,
     [open_tag, done_tag]: [Tag; 2],
     storage: task::raw::Streams<'task, 'brand, 'd, Flat, ID, Case, &'task mut [u32; TOTAL]>,
-    handler: manifold::task::Handler<'_, 'env, 'd, K, S>,
+    handler: Handler<'_, 'env, 'd, K, S>,
 ) -> ControlTurn<crate::conn::DataBlock>
 where
     'd: 'env,
@@ -277,7 +283,7 @@ where
             Ok(fields) => fields,
             Err(code) => break 'initialize Err(code),
         };
-        let mut pointer = row.as_mut_ptr().cast::<std::mem::MaybeUninit<I>>();
+        let mut pointer = row.as_mut_ptr().cast::<MaybeUninit<I>>();
         // SAFETY: this admitted vacancy and ledger remain with their original request store.
         let mut vacant = unsafe { ledger.bind_mut(pointer.as_mut()).into_vacant() };
         let result = unsafe {
@@ -309,11 +315,10 @@ where
             unsafe { row.assume_init() };
         }
         Err(code) => unsafe {
-            response::raw::Status::<I::HeadTag>::install::<I, conn::Id<'d, ID>, _, _, _, 9, true>(
+            response::raw::Status::<I::HeadTag>::install::<I, conn::Id<'d, ID>, _, 9, true>(
                 row,
                 code,
-                carrier,
-                turn.limits.max_outbound_bytes,
+                carrier.protocol().queued() >= turn.limits.max_outbound_bytes,
                 turn.mode,
             )
         },

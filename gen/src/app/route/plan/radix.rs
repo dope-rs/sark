@@ -9,12 +9,12 @@ pub(super) fn emit_scan(
     paths: &Paths,
     generics: &Generics,
 ) -> TokenStream {
-    let names = generics.locals(["__route_tail", "__tail", "__prefix"]);
+    let names = generics.idents(["__route_tail", "__tail", "__prefix"]);
     let [tail, ..] = &names;
     let miss = match fallback {
         Some(next) => {
             let http = &paths.http;
-            let found = generics.local("__route_match");
+            let found = generics.ident("__route_match");
             quote! {
                 #tail = match #http::field::scan::Match::find2(b'/', b'?', #tail) {
                     ::core::option::Option::Some(#found) => #found.tail(),
@@ -41,7 +41,7 @@ fn branches(literals: &[(Vec<u8>, usize)], depth: usize, names: &[syn::Ident; 3]
     let Some(((first, next), rest)) = literals.split_first() else {
         return TokenStream::new();
     };
-    let last = rest.last().map_or(first, |(literal, _)| literal);
+    let last = rest.last().map_or(first, |entry| &entry.0);
     let length = first[depth..]
         .iter()
         .zip(&last[depth..])
@@ -59,7 +59,7 @@ fn branches(literals: &[(Vec<u8>, usize)], depth: usize, names: &[syn::Ident; 3]
         (TokenStream::new(), literals)
     };
     let edges = children
-        .chunk_by(|(a, _), (b, _)| a[end] == b[end])
+        .chunk_by(|left, right| left.0[end] == right.0[end])
         .filter_map(|group| {
             let (literal, _) = group.first()?;
             let byte = literal[end];

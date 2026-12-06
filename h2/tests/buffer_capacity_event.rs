@@ -24,16 +24,13 @@ fn events_are_not_replayed() {
         .try_prime()
         .expect("peer settings");
     let mut server = Connection::<Plan>::try_new().expect("construct the ping server");
-    server.control().ping([1; 8]).expect("queue the first ping");
-    server
-        .control()
-        .ping([2; 8])
-        .expect("queue the second ping");
+    server.ping([1; 8]).expect("queue the first ping");
+    server.ping([2; 8]).expect("queue the second ping");
 
     assert!(
         client
             .ingress()
-            .ingest(server.output().0)
+            .ingest(server.protocol().output().0)
             .expect("input")
             .is_ready()
     );
@@ -91,13 +88,10 @@ fn headers_resume_once() {
     let (mut client, mut server, id) = capacity::Upload::new(Config::default())
         .try_connect()
         .expect("capacity fixture");
-    client.control().ping([1; 8]).expect("queue the first ping");
-    client
-        .control()
-        .ping([2; 8])
-        .expect("queue the second ping");
-    let mut wire = client.output().0.to_vec();
-    client.transfer().drain(usize::MAX);
+    client.ping([1; 8]).expect("queue the first ping");
+    client.ping([2; 8]).expect("queue the second ping");
+    let mut wire = client.protocol().output().0.to_vec();
+    client.consume(usize::MAX);
 
     let mut encoder = Encoder::try_new(4096).expect("HPACK encoder capacity");
     let mut block = Vec::new();
@@ -156,21 +150,21 @@ fn cancelled_headers_resume() {
         .try_connect()
         .expect("capacity fixture");
     for value in [1, 2] {
-        client.control().ping([value; 8]).expect("fill events");
+        client.ping([value; 8]).expect("fill events");
     }
-    let mut wire = client.output().0.to_vec();
+    let mut wire = client.protocol().output().0.to_vec();
     Headers::new(id, Boundary::End, Block::More, None, &[])
         .expect("pending trailers")
         .encode(&mut wire)
         .expect("header frame");
     let _ = server.ingress().ingest(&wire).expect("header prefix");
     let key = server
-        .status()
+        .state()
         .streams()
         .get(id)
         .map(|(key, _)| key)
         .expect("active stream");
-    server.streams().cancel(key, ErrorCode::Cancel);
+    server.egress().cancel(key, ErrorCode::Cancel);
 
     let mut encoder = Encoder::try_new(4096).expect("HPACK encoder");
     let mut block = Vec::new();
@@ -214,7 +208,7 @@ fn cancelled_headers_resume() {
         .try_drain()
         .expect("finish cancelled headers");
     assert!(server.next_event().is_none());
-    assert!(!server.status().streams().get(id).is_some());
+    assert!(!server.state().streams().get(id).is_some());
 }
 
 #[test]
@@ -222,13 +216,10 @@ fn reset_resumes_once() {
     let (mut client, mut server, id) = capacity::Upload::new(Config::default())
         .try_connect()
         .expect("capacity fixture");
-    client.control().ping([1; 8]).expect("queue the first ping");
-    client
-        .control()
-        .ping([2; 8])
-        .expect("queue the second ping");
-    let mut wire = client.output().0.to_vec();
-    client.transfer().drain(usize::MAX);
+    client.ping([1; 8]).expect("queue the first ping");
+    client.ping([2; 8]).expect("queue the second ping");
+    let mut wire = client.protocol().output().0.to_vec();
+    client.consume(usize::MAX);
 
     let mut encoder = Encoder::try_new(4096).expect("HPACK encoder capacity");
     let mut block = Vec::new();
@@ -283,7 +274,7 @@ fn reset_resumes_once() {
         "boundary rejection precedes header validation"
     );
     assert!(server.next_event().is_none());
-    assert!(!server.status().streams().get(id).is_some());
+    assert!(!server.state().streams().get(id).is_some());
 }
 
 #[test]
@@ -324,5 +315,5 @@ fn malformed_cause() {
     assert!(matches!(check.sealed, Validation::Valid), "{check:?}");
     assert!(matches!(check.finished, Validation::Malformed), "{check:?}");
     assert!(server.next_event().is_none());
-    assert!(!server.status().streams().get(id).is_some());
+    assert!(!server.state().streams().get(id).is_some());
 }

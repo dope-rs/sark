@@ -21,11 +21,7 @@ use sark_http::payload::response::dispatch;
 
 use crate::{
     session::{self, output},
-    wire::{
-        self,
-        head::Connection,
-        output::{Encoded, Written},
-    },
+    wire::{self, head::Connection, output::Written},
 };
 
 /// # Safety
@@ -50,7 +46,7 @@ pub(super) unsafe fn complete<
     const N: usize,
     const Q: usize,
 >(
-    result: Encoded<'out, 'a, 'w, 'd, ID, W, B, L::TransportTag, M, (Key, Member)>,
+    result: Written<'out, 'a, 'w, 'd, ID, W, B, L::TransportTag, M, (Key, Member)>,
     response: &mut super::Response<'d, Activity, L::Session>,
     life: &mut L,
     exchange: exchange::Id<conn::Id<'d, ID>, u64>,

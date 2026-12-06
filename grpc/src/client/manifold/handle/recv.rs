@@ -17,7 +17,7 @@ pub(super) struct Recv<'a, 'd, C, D> {
     slot: Option<table::Registration<'a, 'd>>,
 }
 
-impl<'a, 'd, C, D> Recv<'a, 'd, C, D> {
+impl<'a, C, D> Recv<'a, '_, C, D> {
     pub(super) fn new(cap: &'a mut C, codec: D) -> Self {
         Self {
             cap: Some(cap),
@@ -32,8 +32,8 @@ impl<'a, 'd, C, D> Recv<'a, 'd, C, D> {
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, K: Consume<'d>, const SEND: bool, ID: Identity, D>
-    Recv<'_, 'd, handle::Call<'app, 'life, 'd, P, K, SEND, ID>, D>
+impl<'app, 'd: 'app, P: ?Sized + 'app, K: Consume<'d>, const SEND: bool, ID: Identity, D>
+    Recv<'_, 'd, handle::Call<'app, '_, 'd, P, K, SEND, ID>, D>
 where
     cancels::Key: From<(stream::Key, K)>,
 {
@@ -53,8 +53,8 @@ where
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Fiber<'d>
-    for Recv<'_, 'd, handle::Call<'app, 'life, 'd, P, receive::UnaryKey, false, ID>, ()>
+impl<'app, 'd: 'app, P: ?Sized + 'app, ID: Identity> Fiber<'d>
+    for Recv<'_, 'd, handle::Call<'app, '_, 'd, P, receive::UnaryKey, false, ID>, ()>
 {
     type Output = Result<handle::Delivery<'app, 'd, P, receive::UnaryResult<'d>>, error::Error>;
 
@@ -69,11 +69,11 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Fiber<'d>
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, const SEND: bool, ID: Identity, D: crate::Codec>
-    Fiber<'d> for Recv<'_, 'd, handle::Call<'app, 'life, 'd, P, receive::StreamKey, SEND, ID>, D>
+impl<'app, 'd: 'app, P: ?Sized + 'app, const SEND: bool, ID: Identity, D: crate::Codec> Fiber<'d>
+    for Recv<'_, 'd, handle::Call<'app, '_, 'd, P, receive::StreamKey, SEND, ID>, D>
 {
     type Output =
-        Result<handle::Delivery<'app, 'd, P, receive::Decoded<D::Owned<'d>>>, error::Error>;
+        Result<handle::Delivery<'app, 'd, P, receive::Decoded<D::Decode<'d>>>, error::Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, context) = call.into_parts();

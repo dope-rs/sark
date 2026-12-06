@@ -44,10 +44,7 @@ fn slices_owner() {
         .ingest(&wire[..start])
         .expect("request head");
 
-    let _ = server
-        .ingress()
-        .ingest_owned(retained)
-        .expect("retained ingress");
+    let _ = server.ingress().ingest(retained).expect("retained ingress");
 
     let data = loop {
         let event = Session::new(&mut server)
@@ -76,8 +73,7 @@ fn reuses_retained_owners() {
             .expect("body budget");
         let mut client = Connection::<Response>::try_new().expect("client");
         let stream = client
-            .streams()
-            .headers()
+            .egress()
             .request(POST, Boundary::More)
             .expect("request");
         let plan = Validated::new(Config {
@@ -90,16 +86,16 @@ fn reuses_retained_owners() {
         server.ingress().try_bind(budget).expect("bind authority");
         let _ = server
             .ingress()
-            .ingest(client.output().0)
+            .ingest(client.protocol().output().0)
             .expect("request head");
         Session::new(&mut server).try_drain().expect("drain input");
         let _ = client
             .ingress()
-            .ingest(server.output().0)
+            .ingest(server.protocol().output().0)
             .expect("peer settings");
         Session::new(&mut client).try_drain().expect("drain input");
-        client.transfer().drain(usize::MAX);
-        server.transfer().drain(usize::MAX);
+        client.consume(usize::MAX);
+        server.consume(usize::MAX);
 
         let pool = Pool::try_new(65, 16_384).expect("record owners");
         let opaque = *b"retain65";
@@ -110,7 +106,7 @@ fn reuses_retained_owners() {
             lease.try_append(&record).expect("record fits").commit();
             let _ = server
                 .ingress()
-                .ingest_owned(Shared::<resident::State<'_>>::from(
+                .ingest(Shared::<resident::State<'_>>::from(
                     lease.freeze().into_shared(),
                 ))
                 .expect("record ingress");
@@ -138,7 +134,7 @@ fn reuses_retained_owners() {
         assert_eq!(pool.available(), 65);
         let _ = client
             .ingress()
-            .ingest(server.output().0)
+            .ingest(server.protocol().output().0)
             .expect("PING reply");
         let mut acked = false;
         while let Some(event) = Session::new(&mut client).try_event().expect("PING reply") {
@@ -153,7 +149,7 @@ fn reuses_retained_owners() {
         lease.try_append(&end).expect("frame fits").commit();
         let _ = server
             .ingress()
-            .ingest_owned(Shared::<resident::State<'_>>::from(
+            .ingest(Shared::<resident::State<'_>>::from(
                 lease.freeze().into_shared(),
             ))
             .expect("END_STREAM ingress");
@@ -184,10 +180,7 @@ fn compacts_goaway_owner() {
         .commit();
     let shared = lease.freeze().into_shared();
     let original = shared.as_ref().as_ptr() as usize + 17;
-    let _ = server
-        .ingress()
-        .ingest_owned(shared)
-        .expect("GOAWAY ingress");
+    let _ = server.ingress().ingest(shared).expect("GOAWAY ingress");
     let Some(Event::GoAway { debug, .. }) = Session::new(&mut server)
         .try_event()
         .expect("decode GOAWAY")
@@ -213,11 +206,11 @@ fn preserves_owners() {
 
     let _ = server
         .ingress()
-        .ingest_owned(first)
+        .ingest(first)
         .expect("first retained ingress");
     let _ = server
         .ingress()
-        .ingest_owned(second)
+        .ingest(second)
         .expect("second retained ingress");
 
     let data = loop {
@@ -327,7 +320,7 @@ fn resumes_frame() {
         server.try_owned(chunk).expect("retained input");
     }
     let retained = Shared::try_copy(second[4]).expect("final fragment");
-    let error = server.ingress().ingest_owned(retained);
+    let error = server.ingress().ingest(retained);
     assert!(
         error.err()
             == Some(Error::Segments(segments::Error::SegmentCapacity(
@@ -414,18 +407,17 @@ fn try_wire() -> Result<(Vec<u8>, usize), retain::Error> {
     use common::retain::Error;
     let mut client = Connection::<Response>::try_new().map_err(Error::Config)?;
     let stream = client
-        .streams()
-        .headers()
+        .egress()
         .request(POST, Boundary::More)
         .map_err(Error::Connection)?;
     let sent = client
-        .streams()
+        .egress()
         .try_send(stream, b"retained-payload", Boundary::End)
         .map_err(Error::Connection)?;
     if !matches!(sent, ControlFlow::Continue(written) if written == b"retained-payload".len()) {
         return Err(Error::Data(sent));
     }
-    let wire = client.output().0.to_vec();
+    let wire = client.protocol().output().0.to_vec();
     let offset = wire
         .windows(b"retained-payload".len())
         .position(|bytes| bytes == b"retained-payload")

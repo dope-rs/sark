@@ -1,7 +1,6 @@
 pub mod common;
 
 use common::{
-    codec::Bytes,
     grpc::{
         clients,
         native::{DEFAULT_SETTINGS, Peer},
@@ -11,7 +10,10 @@ use common::{
 use dope::core::io::socket::Listener;
 use dope_test::fibers::TEST;
 use sark_grpc::{
-    Code, Codec as _, client::config::Limits, details::Diagnostic, encode::Prost,
+    Code,
+    client::config::Limits,
+    details::Diagnostic,
+    encode::{Bytes, Prost},
     metadata::Metadata,
 };
 use sark_h2::frame::{Ack, payload::Payload};
@@ -28,7 +30,7 @@ fn fragments_keep_owners() {
                 let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
                 let metadata = Metadata::new();
                 let mut codec = Bytes;
-                let request = Vec::new();
+                let request = [];
                 let mut call = client.poll_unary(b"/proof/Fragment", None, &metadata, &mut codec, &request).await.expect("call");
                 while !peer.next(|frame| matches!(frame, Payload::Headers(_))).await {}
                 for bytes in [
@@ -40,10 +42,9 @@ fn fragments_keep_owners() {
                     assert!(TEST.poll_once(call.recv_raw()).await.is_none());
                 }
                 peer.write(b"\0\0\x04\0\0\0\0\0\x01irst\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010").await;
-                let response = call.recv_raw().await.expect("fragment completion").into_payload().expect("payload");
-                let decoded = Prost::<Packet>::new().decode(&response).expect("protobuf across native fragments");
-                assert_eq!(decoded.data, b"first");
-                drop(response);
+                let response = call.recv_raw().await.expect("fragment completion");
+                assert_eq!(response.into_decoded(&mut Prost::<Packet>::new())
+                    .expect("protobuf across native fragments").data, b"first");
                 drop(call);
 
                 let mut call = client.poll_unary(b"/proof/Decode", None, &metadata, &mut codec, &request).await.expect("same native slot");

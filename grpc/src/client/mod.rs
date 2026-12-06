@@ -1,4 +1,4 @@
-use crate::protocol::section;
+use crate::FieldPlan;
 use dope::manifold::client::app::request;
 use dope::manifold::network::conn::egress::pair;
 use o3::base::Either;
@@ -9,7 +9,7 @@ use std::convert::Infallible;
 
 type Output<'d> = Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>;
 type Requests<'a, 't, 'd, ID> = request::Requests<'a, 't, 'd, Output<'d>, ID>;
-type Connection<'d> = machine::Connection<'d, Response, section::Plan, Shared<resident::State<'d>>>;
+type Connection<'d> = machine::Connection<'d, Response, FieldPlan, Shared<resident::State<'d>>>;
 
 pub(crate) mod state;
 

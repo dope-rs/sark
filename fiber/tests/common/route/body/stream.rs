@@ -13,12 +13,13 @@ use sark::http::payload::response::{
         Stream,
         chunk::{self, Chunk},
     },
-    headers::Entry,
+    headers::Application,
 };
 use sark_core::life::{self, audit};
 use sark_fiber::fiber::{IntoStream, IterStream};
 use sark_http::{
     field::{self, Value},
+    literal,
     payload::response::status,
 };
 
@@ -36,12 +37,13 @@ pub struct EchoReq {
 }
 
 #[sark_fiber::handler]
-pub(crate) fn greeting() -> Stream<IterStream<array::IntoIter<Chunk<'d>, 2>>, [Entry<'d>; 1]> {
+pub(crate) fn greeting()
+-> Stream<IterStream<array::IntoIter<Chunk<'d>, 2>>, [field::Entry<'d, Application>; 1]> {
     [Chunk::from(b"hello"), Chunk::from(b" world")]
         .into_stream()
-        .headers([Entry::new(
+        .headers([field::Entry::new(
             sark_fiber::header_name!("content-type"),
-            field::literal!(Value::try_bytes(b"text/plain")),
+            literal!(Value::try_bytes(b"text/plain")),
         )])
 }
 
@@ -74,14 +76,15 @@ where
             Shared::try_copy(request.payload.as_ref()).map_err(Error::Copy)?,
         ))
         .map_err(Error::Empty)?;
-        Ok([chunk].into_stream().headers([Entry::new(
+        Ok([chunk].into_stream().headers([field::Entry::new(
             sark_fiber::header_name!("x-echo"),
             Value::try_bytes(request.echo).map_err(Error::Header)?,
         )]))
     })())
 }
 
-type Output<'req, 'd> = Stream<IterStream<array::IntoIter<Chunk<'d>, 1>>, [Entry<'req>; 1]>;
+type Output<'req, 'd> =
+    Stream<IterStream<array::IntoIter<Chunk<'d>, 1>>, [field::Entry<'req, Application>; 1]>;
 
 pub struct State<F>(pub F)
 where
@@ -106,7 +109,7 @@ sark_fiber::define_route! {
 }
 
 #[sark_fiber::handler]
-pub(crate) fn pending() -> Stream<Chunks<Chunk<'d>>, [Entry<'d>; 1]> {
+pub(crate) fn pending() -> Stream<Chunks<Chunk<'d>>, [field::Entry<'d, Application>; 1]> {
     Stream::new(Some(Chunks::new(
         [
             Chunk::from(b"alpha"),
@@ -115,9 +118,9 @@ pub(crate) fn pending() -> Stream<Chunks<Chunk<'d>>, [Entry<'d>; 1]> {
         ],
         None,
     )))
-    .headers([Entry::new(
+    .headers([field::Entry::new(
         sark_fiber::header_name!("content-type"),
-        field::literal!(Value::try_bytes(b"text/plain")),
+        literal!(Value::try_bytes(b"text/plain")),
     )])
 }
 

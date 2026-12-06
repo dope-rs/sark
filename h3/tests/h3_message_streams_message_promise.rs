@@ -1,6 +1,6 @@
 use sark_h3::{conn::io::Send, frame::ErrorCode};
-use sark_http::field::literal;
 use sark_http::field::metadata::block;
+use sark_http::literal;
 
 use crate::common::{
     conn::{
@@ -55,7 +55,7 @@ fn promise_requires_request() {
         .headers(Id::ZERO, Authority, Boundary::End)
         .expect("originating request");
     Receive::new(&mut conn)
-        .owned(Id::new(0).expect("stream id"), promise, Boundary::More)
+        .append(Id::new(0).expect("stream id"), promise, Boundary::More)
         .expect("request-stream push promise must be valid");
     assert!(
         matches!(next_event(&mut conn).expect("push promise must poll"), Some(Event::PushPromise {
@@ -72,7 +72,7 @@ fn promise_requires_request() {
         .headers(Id::ZERO, Authority, Boundary::End)
         .expect("originating request");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             VarInt::new(9)
                 .expect("push id")
@@ -86,7 +86,7 @@ fn promise_requires_request() {
         Some(Event::PushPromise { push_id: 9, .. })
     ));
     assert!(
-        Receive::new(&mut conn).owned(Id::new(3).expect("stream id"), invalid, Boundary::More)
+        Receive::new(&mut conn).append(Id::new(3).expect("stream id"), invalid, Boundary::More)
             == Err(Error::FrameUnexpected(Violation::Receive(Frame {
                 stream_id: 3,
                 kind: TYPE_PUSH_PROMISE.get(),
@@ -117,7 +117,7 @@ fn final_promise_owns_fin() {
         .expect("originating request");
 
     Receive::new(&mut conn)
-        .owned(Id::new(0).expect("stream id"), wire, Boundary::End)
+        .append(Id::new(0).expect("stream id"), wire, Boundary::End)
         .expect("final push promise request stream must be valid");
 
     assert!(
@@ -159,10 +159,10 @@ fn reset_keeps_promise() {
             .headers(Id::ZERO, Authority, Boundary::End)
             .expect("originating request");
         Receive::new(&mut conn)
-            .owned(Id::ZERO, response.clone(), Boundary::More)
+            .append(Id::ZERO, response.clone(), Boundary::More)
             .expect("response headers");
         Receive::new(&mut conn)
-            .owned(Id::ZERO, promise.clone(), boundary)
+            .append(Id::ZERO, promise.clone(), boundary)
             .expect("admitted promise");
         let code = Code::from_u16(42);
         Receive::new(&mut conn)
@@ -181,7 +181,7 @@ fn reset_keeps_promise() {
                 if stream_id == Id::ZERO.into() && error_code == code
         ));
         Receive::new(&mut conn)
-            .owned(
+            .append(
                 Id::new(3).expect("push stream"),
                 push.try_stream(&response).expect("push response"),
                 Boundary::End,
@@ -214,7 +214,7 @@ fn missing_policy_cancels() {
     Send::new(&mut conn).max_push(17).expect("push grant");
     let _ = conn.events().poll_write().expect("grant write");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(0).expect("stream id"),
             VarInt::new(17)
                 .expect("push id")
@@ -269,7 +269,7 @@ fn invalid_origin_cancels() {
         Send::new(&mut conn).max_push(17).expect("push grant");
         let _ = conn.events().poll_write().expect("grant write");
         Receive::new(&mut conn)
-            .owned(
+            .append(
                 Id::new(0).expect("stream id"),
                 VarInt::new(17)
                     .expect("push id")
@@ -335,7 +335,7 @@ fn unsafe_promise_cancels() {
         Send::new(&mut conn).max_push(17).expect("push grant");
         let _ = conn.events().poll_write().expect("grant write");
         Receive::new(&mut conn)
-            .owned(Id::new(0).expect("stream id"), promise, Boundary::More)
+            .append(Id::new(0).expect("stream id"), promise, Boundary::More)
             .expect("well-formed unsafe promise must be consumed");
         assert!(
             next_event(&mut conn)
@@ -364,7 +364,7 @@ fn settings_lead_control() {
         .expect("default H3 server configuration must be valid");
 
     assert!(
-        Receive::new(&mut conn).owned(Id::new(2).expect("stream id"), wire, Boundary::More)
+        Receive::new(&mut conn).append(Id::new(2).expect("stream id"), wire, Boundary::More)
             == Err(Error::MissingSettings(Frame {
                 stream_id: 2,
                 kind: TYPE_CANCEL_PUSH.get(),
@@ -382,7 +382,7 @@ fn settings_are_unique() {
         .expect("default H3 server configuration must be valid");
 
     Receive::new(&mut conn)
-        .owned(Id::new(2).expect("stream id"), wire, Boundary::More)
+        .append(Id::new(2).expect("stream id"), wire, Boundary::More)
         .expect("first settings frame must be accepted");
     assert!(matches!(
         next_event(&mut conn).expect("first settings frame must poll"),
@@ -404,7 +404,7 @@ fn cancellation_ids() {
         .expect("default H3 client configuration must be valid");
     conn.allow_push(Role::Client, 17).expect("push grant");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(3).expect("stream id"),
             VarInt::new(17)
                 .expect("push id")
@@ -427,7 +427,7 @@ fn cancellation_ids() {
     conn.allow_push(Role::Server, 17).expect("push grant");
     conn.promise(17).expect("push promise");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(2).expect("stream id"),
             VarInt::new(17)
                 .expect("push id")

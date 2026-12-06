@@ -24,17 +24,17 @@ fn scalar_has_no_raw_owner() {
 
 #[test]
 fn segments_raw_owner() {
-    let value = {
+    let result = {
         let mut decoder = Decoder::<RawField<true>>::new(
             br#"{"value":[1,2,3]}"#.try_split(11).expect("segments"),
         )
         .expect("decoder");
-        match decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())) {
-            Poll::Ready(Ok(ControlFlow::Break(((), value)))) => value,
-            _ => panic!("raw owner"),
-        }
+        decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(()))
     };
-    assert_eq!(value.0.as_slice(), b"[1,2,3]");
+    assert!(matches!(
+        result,
+        Poll::Ready(Ok(ControlFlow::Break(((), value)))) if value.0.as_slice() == b"[1,2,3]"
+    ));
 }
 
 #[test]

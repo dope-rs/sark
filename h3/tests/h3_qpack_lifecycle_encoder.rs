@@ -2,7 +2,7 @@ use core::num::NonZero;
 use sark_http::field::metadata::block;
 
 use sark_h3::conn::Error;
-use sark_http::field::literal;
+use sark_http::literal;
 
 use crate::common::{
     conn::{build::Fields as _, next_event},
@@ -179,7 +179,7 @@ fn cancels_after_fin() {
     let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     let request = Authority.try_headers().expect("request HEADERS");
     Receive::new(&mut conn)
-        .borrowed(Id::ZERO, &request, Boundary::End)
+        .append(Id::ZERO, &request, Boundary::End)
         .expect("completed request");
     while next_event(&mut conn).expect("request").is_some() {}
 
@@ -190,7 +190,7 @@ fn cancels_after_fin() {
             .is_ok()
     );
     Receive::new(&mut conn)
-        .borrowed(
+        .append(
             Id::new(2).expect("decoder stream"),
             &feedback,
             Boundary::More,
@@ -284,7 +284,7 @@ fn error_preserves_budget() {
     input.push(0x01);
 
     assert!(
-        Receive::new(&mut receiver).owned(Id::new(2).expect("stream id"), input, Boundary::More)
+        Receive::new(&mut receiver).append(Id::new(2).expect("stream id"), input, Boundary::More)
             == Err(Error::QpackEncoderStream(
                 decoder::ingress::error::Error::DynamicReference {
                     relative: 1,

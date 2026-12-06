@@ -4,11 +4,9 @@ use sark_core::manifold::stream::{Boundary, Section};
 use crate::client::receive::Response;
 use crate::client::receive::assemble::{Admission, Assembler, Pending, unknown_event};
 use crate::{
+    Retained,
     client::{Connection, state::calls},
-    protocol::{
-        response,
-        section::{self, Valid},
-    },
+    protocol::{response, section::Valid},
 };
 
 pub(super) fn ingest<'d, const TRAILING: bool>(
@@ -16,7 +14,7 @@ pub(super) fn ingest<'d, const TRAILING: bool>(
     grant: Admission<'_, 'd>,
     conn: &mut Connection<'d>,
     waiters: &table::Table<'d>,
-    fields: section::Owner,
+    fields: Retained,
     boundary: Boundary,
 ) -> Result<bool, crate::Status> {
     let Admission {

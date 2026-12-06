@@ -18,10 +18,8 @@ use sark_h3::{
     },
     frame::{TYPE_DATA, TYPE_PUSH_PROMISE},
 };
-use sark_http::field::{
-    literal,
-    metadata::{block, block::ContentError},
-};
+use sark_http::field::metadata::{block, block::ContentError};
+use sark_http::literal;
 
 #[test]
 fn data_before_fin() {
@@ -43,7 +41,7 @@ fn data_before_fin() {
 fn connect_content() {
     let mut conn = Connection::<_, _, block::Plan>::new().expect("server");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             [
                 literal!(entry(b":method", b"CONNECT")),
@@ -60,7 +58,7 @@ fn connect_content() {
         Some(Event::Headers { .. })
     ));
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             b"client".try_frame(TYPE_DATA).expect("tunnel DATA"),
             Boundary::End,
@@ -125,7 +123,7 @@ fn method_and_status_body() {
             Boundary::More
         };
         Receive::new(&mut conn)
-            .owned(Id::ZERO, head, boundary)
+            .append(Id::ZERO, head, boundary)
             .expect("response ingress");
         let event = next_event(&mut conn)
             .expect("response event")
@@ -137,7 +135,7 @@ fn method_and_status_body() {
                     None
                 } else {
                     Receive::new(&mut conn)
-                        .owned(
+                        .append(
                             Id::ZERO,
                             body.try_frame(TYPE_DATA).expect("response DATA"),
                             Boundary::End,
@@ -187,7 +185,7 @@ fn connect_rejects_promise() {
         )
         .expect("CONNECT request");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             [literal!(entry(b":status", b"200"))]
                 .try_headers()
@@ -203,7 +201,7 @@ fn connect_rejects_promise() {
         .try_promise(&Authority.try_block().expect("promised request"))
         .expect("PUSH_PROMISE");
     assert_eq!(
-        Receive::new(&mut conn).owned(Id::ZERO, promise, Boundary::More),
+        Receive::new(&mut conn).append(Id::ZERO, promise, Boundary::More),
         Err(Error::FrameUnexpected(Violation::Receive(Frame {
             stream_id: 0,
             kind: TYPE_PUSH_PROMISE.get(),

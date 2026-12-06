@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::{
-    codec::Bytes,
+    codec::Matches as _,
     grpc::{
         clients,
         native::{DEFAULT_SETTINGS, Peer},
@@ -12,6 +12,7 @@ use dope_test::fibers::TEST;
 use prost::bytes::Buf as _;
 use sark_grpc::{
     client::config::{Input, Limits},
+    encode::Bytes,
     metadata::Metadata,
 };
 use sark_h2::frame::payload::Payload;
@@ -31,7 +32,7 @@ fn consumed_payload_blocks() {
                 client.wait_active().await.expect("active");
                 let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
                 let metadata = Metadata::new();
-                let request = Vec::new();
+                let request = [];
                 let mut codec = Bytes;
                 let mut first = client.poll_unary(b"/proof/First", None, &metadata, &mut codec, &request).await.expect("first");
                 let second = client.open_request(b"/proof/Second", None, &metadata).await.expect("second");
@@ -47,10 +48,12 @@ fn consumed_payload_blocks() {
                     for byte in b"first" { assert_eq!(cursor.get_u8(), *byte); }
                 }
                 peer.write(b"\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x0b\0\0\0\0\0\x03\0\0\0\0\x06second\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010").await;
+                drop(peer);
                 assert!(TEST.poll_once(finish.as_mut()).await.is_none());
                 drop(held);
+                let _reconnected = Peer::accept(listener, DEFAULT_SETTINGS).await;
                 let response = finish.as_mut().await.expect("released node wakes pending finish");
-                assert_eq!(response.as_slice(), b"second");
+                assert!(response.matches(b"second"));
             })).expect("native retained response");
         }, &mut retired,
             |native| native.expect("native gRPC runtime"),

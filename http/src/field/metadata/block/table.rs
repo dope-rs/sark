@@ -66,13 +66,13 @@ impl<'a, const N: usize> Table<'a, N> {
         let mut row = 0;
         while row < N {
             let (name, value) = self.entries[row];
-            if equal(name, field.name) {
+            if is_equal(name, field.name) {
                 let index = row + ONE_BASED as usize;
                 let first = match found {
                     Some(Match { name, .. }) => name,
                     None => index,
                 };
-                if equal(value, field.value) {
+                if is_equal(value, field.value) {
                     return Some(Some(Match {
                         name: first,
                         exact: Some(index),
@@ -97,7 +97,7 @@ impl<'a, const N: usize> Table<'a, N> {
     }
 }
 
-const fn equal(left: &[u8], right: &[u8]) -> bool {
+const fn is_equal(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }

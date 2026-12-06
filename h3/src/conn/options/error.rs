@@ -63,6 +63,16 @@ pub enum Error {
     Queue(alloc::Error),
 }
 
+impl Error {
+    pub(super) fn table(resource: Resource, bytes: usize, error: plan::Error) -> Self {
+        Self::Table {
+            resource,
+            requested: bytes,
+            error,
+        }
+    }
+}
+
 impl From<alloc::Error> for Error {
     fn from(error: alloc::Error) -> Self {
         Self::Allocation(error)
@@ -78,11 +88,9 @@ impl From<qpack::Storage> for Error {
 impl From<ledger::Error> for Error {
     fn from(error: ledger::Error) -> Self {
         match error {
-            ledger::Error::Capacity(error) => Self::Capacity {
-                resource: Resource::QpackSection,
-                requested: error.requested(),
-                error: Bound::Depot(error),
-            },
+            ledger::Error::Capacity(error) => {
+                Resource::QpackSection.capacity(error.requested(), Bound::Depot(error))
+            }
             ledger::Error::Plane {
                 offset,
                 capacity,

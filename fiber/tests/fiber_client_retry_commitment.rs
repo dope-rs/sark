@@ -19,14 +19,18 @@ use common::client::{
     config::FLAVORS,
     retry::{AGGRESSIVE, Post},
     runtime::{
-        cases::{Flavor, request::Request},
+        cases::{Flavor, Request},
         origins, peer, pools,
     },
 };
 use dope::manifold::client::attempt;
 use dope::manifold::network::conn::event;
 use sark::client::protocol::retry::Policy;
-use sark_client::{Error, Failure, RequestError, Safety, Stream, conn, connect, protocol, timeout};
+use sark_client::Client as _;
+use sark_client::{
+    Error, Failure, RequestError, Safety, conn, conn::connect, exchange::Stream, exchange::timeout,
+    protocol,
+};
 use sark_client::{
     config::{Config, report},
     process::{self, Process as _},
@@ -101,7 +105,7 @@ fn retains_commitment() {
             let request = conn.try_request()?.expect("committed request");
             assert_eq!(request.method(), "GET");
             assert_eq!(request.target(), "/retry");
-            peer::try_shutdown(&accepted)?;
+            peer::Conn::shutdown(&accepted)?;
             Ok(())
         },
         |server| {
@@ -115,7 +119,7 @@ fn retains_commitment() {
                         let mut observed = 0;
                         let result = app
                             .app
-                            .drive(handle.process_observed(
+                            .drive(handle.observed(
                                 Method::GET,
                                 "/retry",
                                 &[],
@@ -154,8 +158,9 @@ fn retains_commitment() {
                             ) if errno.is_refused())
                         }), "closed listener");
                     },
-&mut Shutdown,
-);
+                    &mut Shutdown,
+                )
+                .expect("HTTP client execution");
         },
     )
     .expect("spawn committed peer");
@@ -173,19 +178,21 @@ fn post_is_not_replayed() {
                     let config = Config::new(address.to_string())
                         .retry(policy)
                         .timeout(Duration::from_secs(3));
-                    effect(flavor, address, config).run(|result| {
-                        let failure = result.err().expect("a response-free close must fail");
-                        assert!(failure.safety() == Safety::PossiblyCommitted);
-                        assert!(matches!(failure.cause(),
+                    effect(flavor, address, config)
+                        .run(|result| {
+                            let failure = result.err().expect("a response-free close must fail");
+                            assert!(failure.safety() == Safety::PossiblyCommitted);
+                            assert!(matches!(failure.cause(),
                             Error::Transport(error) if error.kind() == conn::Kind::RemoteEof));
-                    });
+                        })
+                        .expect("drive request fixture");
                 },
                 STACK,
                 |join| (Post::Disconnect.serve(&mut acceptor), join.finish()),
             )
             .expect("client worker");
             served.expect("peer exchange");
-            peer::empty(&mut acceptor).expect("no replayed requests");
+            peer::Conn::empty(&mut acceptor).expect("no replayed requests");
         }
     }
 }
@@ -200,14 +207,16 @@ fn scoped_timeouts_commit() {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
                     .timeout(Duration::from_millis(50));
-                effect(flavor, address, config).run(|result| assert_timeout(result));
+                effect(flavor, address, config)
+                    .run(|result| assert_timeout(result))
+                    .expect("drive request fixture");
             },
             STACK,
             |join| (Post::Timeout.serve(&mut acceptor), join.finish()),
         )
         .expect("client worker");
         served.expect("peer exchange");
-        peer::empty(&mut acceptor).expect("no replayed requests");
+        peer::Conn::empty(&mut acceptor).expect("no replayed requests");
     }
 }
 
@@ -252,6 +261,7 @@ fn stream_failure_commits() {
                             &mut Shutdown,
                         ),
                 }
+                .expect("HTTP client execution");
             },
             STACK,
             |join| {
@@ -263,7 +273,7 @@ fn stream_failure_commits() {
         )
         .expect("client worker");
         served.expect("peer exchange");
-        peer::empty(&mut acceptor).expect("no replayed requests");
+        peer::Conn::empty(&mut acceptor).expect("no replayed requests");
     }
 }
 
@@ -284,14 +294,16 @@ fn redirect_failure_commits() {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
                     .timeout(Duration::from_millis(200));
-                effect(flavor, address, config).run(|result| {
-                    let failure = result.err().expect("redirect follow must fail");
-                    assert!(failure.safety() == Safety::PossiblyCommitted);
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Request(RequestError::CrossOrigin)
-                    ));
-                });
+                effect(flavor, address, config)
+                    .run(|result| {
+                        let failure = result.err().expect("redirect follow must fail");
+                        assert!(failure.safety() == Safety::PossiblyCommitted);
+                        assert!(matches!(
+                            failure.cause(),
+                            Error::Request(RequestError::CrossOrigin)
+                        ));
+                    })
+                    .expect("drive request fixture");
             },
             STACK,
             |join| {
@@ -303,7 +315,7 @@ fn redirect_failure_commits() {
         )
         .expect("client worker");
         served.expect("peer exchange");
-        peer::empty(&mut acceptor).expect("no replayed requests");
+        peer::Conn::empty(&mut acceptor).expect("no replayed requests");
     }
 }
 
@@ -318,14 +330,16 @@ fn scoped_capacity_commits() {
                     .retry(AGGRESSIVE)
                     .wire_limit(4)
                     .timeout(Duration::from_secs(3));
-                effect(flavor, address, config).run(|result| {
-                    let failure = result.err().expect("scoped request must fail");
-                    assert!(failure.safety() == Safety::PossiblyCommitted);
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Protocol(protocol::Error::BodyLimit)
-                    ));
-                });
+                effect(flavor, address, config)
+                    .run(|result| {
+                        let failure = result.err().expect("scoped request must fail");
+                        assert!(failure.safety() == Safety::PossiblyCommitted);
+                        assert!(matches!(
+                            failure.cause(),
+                            Error::Protocol(protocol::Error::BodyLimit)
+                        ));
+                    })
+                    .expect("drive request fixture");
             },
             STACK,
             |join| {
@@ -338,6 +352,6 @@ fn scoped_capacity_commits() {
         )
         .expect("client worker");
         served.expect("peer exchange");
-        peer::empty(&mut acceptor).expect("no replayed requests");
+        peer::Conn::empty(&mut acceptor).expect("no replayed requests");
     }
 }

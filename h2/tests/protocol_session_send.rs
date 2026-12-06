@@ -6,8 +6,8 @@ use common::{
         session::{Authority, Frame},
     },
 };
-use sark_http::field;
 use sark_http::field::metadata::block::{Plan, Response};
+use sark_http::literal;
 use std::ops::ControlFlow;
 
 use crate::common::headers::entry;
@@ -27,28 +27,27 @@ use sark_h2::{
 fn bad_data_keeps_credit() {
     let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     let id = conn
-        .streams()
-        .headers()
+        .egress()
         .request(
             [
-                field::literal!(entry(b":method", b"POST")),
-                field::literal!(entry(b":scheme", b"http")),
-                field::literal!(entry(b":path", b"/")),
+                literal!(entry(b":method", b"POST")),
+                literal!(entry(b":scheme", b"http")),
+                literal!(entry(b":path", b"/")),
             ],
             Boundary::End,
         )
         .expect("protocol scenario precondition");
-    conn.transfer().drain(usize::MAX);
-    let conn_old = conn.status().flow().send_window();
+    conn.consume(usize::MAX);
+    let conn_old = conn.state().flow().send_window();
     let flow_old = conn
-        .status()
+        .state()
         .streams()
         .get(id)
         .map(|(_, value)| value.send_window())
         .expect("protocol scenario precondition");
 
     assert!(
-        conn.streams().try_send(id, b"rejected", Boundary::More)
+        conn.egress().try_send(id, b"rejected", Boundary::More)
             == Err(Error::Transition(
                 id,
                 stream::Error::StreamClosed {
@@ -60,9 +59,9 @@ fn bad_data_keeps_credit() {
                 },
             ))
     );
-    assert!(conn.output().0.is_empty());
-    assert!((conn.status().flow().send_window()) == (conn_old));
-    let entry = conn.status().streams().get(id);
+    assert!(conn.protocol().output().0.is_empty());
+    assert!((conn.state().flow().send_window()) == (conn_old));
+    let entry = conn.state().streams().get(id);
     assert!((entry.map(|(_, value)| value.send_window())) == (Some(flow_old)));
     assert!((entry.map(|(_, value)| value.state())) == (Some(stream::State::HalfClosedLocal)));
 }
@@ -79,18 +78,14 @@ fn stalled_data_chunks() {
         .expect("protocol fixture");
 
     let id = conn
-        .streams()
-        .headers()
-        .request(
-            [field::literal!(entry(b":method", b"POST"))],
-            Boundary::More,
-        )
+        .egress()
+        .request([literal!(entry(b":method", b"POST"))], Boundary::More)
         .expect("protocol scenario precondition");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
     let to_send = vec![1u8; 80_000];
     let n1 = conn
-        .streams()
+        .egress()
         .try_send(id, &to_send, Boundary::More)
         .expect("protocol scenario precondition");
     let n1 = match n1 {
@@ -99,33 +94,33 @@ fn stalled_data_chunks() {
     }
     .expect("first DATA makes progress");
     assert_eq!(n1, 16_384);
-    let output = conn.queued();
-    let credit = conn.status().flow().send_window();
-    let entry = conn.status().streams().get(id);
+    let output = conn.protocol().queued();
+    let credit = conn.state().flow().send_window();
+    let entry = conn.state().streams().get(id);
     let flow = entry.map(|(_, value)| value.send_window());
     let state = entry.map(|(_, value)| value.state());
 
     assert!(matches!(
-        conn.streams()
+        conn.egress()
             .try_send(id, &to_send[n1..], Boundary::More)
             .expect("stalled stream remains writable"),
         ControlFlow::Break(DataBlock::Egress)
     ));
     assert!(matches!(
-        conn.streams()
+        conn.egress()
             .try_send(id, &to_send, Boundary::More)
             .expect("stalled stream remains writable"),
         ControlFlow::Break(DataBlock::Egress)
     ));
-    assert_eq!(conn.queued(), output);
-    assert!((conn.status().flow().send_window()) == (credit));
-    let entry = conn.status().streams().get(id);
+    assert_eq!(conn.protocol().queued(), output);
+    assert!((conn.state().flow().send_window()) == (credit));
+    let entry = conn.state().streams().get(id);
     assert!((entry.map(|(_, value)| value.send_window())) == (flow));
     assert!((entry.map(|(_, value)| value.state())) == (state));
 
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
     assert!(matches!(
-        conn.streams()
+        conn.egress()
             .try_send(id, &to_send[n1..], Boundary::More)
             .expect("drained output admits another DATA frame"),
         ControlFlow::Continue(16_384)
@@ -137,27 +132,23 @@ fn window_resumes_data() {
     let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
-        .streams()
-        .headers()
-        .request(
-            [field::literal!(entry(b":method", b"POST"))],
-            Boundary::More,
-        )
+        .egress()
+        .request([literal!(entry(b":method", b"POST"))], Boundary::More)
         .expect("protocol scenario precondition");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
     let mut sent = 0;
     let buf = vec![7u8; 65_536];
     loop {
         let n = conn
-            .streams()
+            .egress()
             .try_send(id, &buf[sent..], Boundary::More)
             .expect("protocol scenario precondition");
         match n {
             ControlFlow::Continue(n) => {
                 assert!(n > 0);
                 sent += n;
-                conn.transfer().drain(usize::MAX);
+                conn.consume(usize::MAX);
             }
             blocked => {
                 assert!(matches!(
@@ -175,22 +166,22 @@ fn window_resumes_data() {
         let _ = conn.ingress().ingest(&update).expect("window accepted");
     }
     assert!(matches!(
-        conn.streams().try_send(id, &buf[sent..], Boundary::More),
+        conn.egress().try_send(id, &buf[sent..], Boundary::More),
         Ok(ControlFlow::Continue(1))
     ));
-    conn.transfer().drain(usize::MAX);
-    assert_eq!(conn.status().flow().send_window().value(), 0);
-    let (_, stream) = conn.status().streams().get(id).expect("open stream");
+    conn.consume(usize::MAX);
+    assert_eq!(conn.state().flow().send_window().value(), 0);
+    let (_, stream) = conn.state().streams().get(id).expect("open stream");
     assert_eq!(stream.send_window().value(), 0);
 
     assert!(matches!(
-        conn.streams().try_send(id, b"", Boundary::End),
+        conn.egress().try_send(id, b"", Boundary::End),
         Ok(ControlFlow::Continue(0))
     ));
     let end = Frame::new(id.into_u32(), b"")
         .try_data(Boundary::End)
         .expect("empty DATA with END_STREAM");
-    let (head, tail) = conn.output();
+    let (head, tail) = conn.protocol().output();
     assert!(head.iter().chain(tail).eq(&end));
 }
 
@@ -200,27 +191,13 @@ fn settings_adjust_window() {
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End))
-        .expect("protocol scenario precondition");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some(),
-        "scenario emits the expected event"
-    );
+        .assert_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End));
+    Session::new(&mut conn).assert_event();
     Session::new(&mut conn)
-        .try_feed(Frame::new(3, &block).try_headers(Boundary::More, frame::Block::End))
-        .expect("protocol scenario precondition");
-    assert!(
-        Session::new(&mut conn)
-            .try_event()
-            .expect("decode input")
-            .is_some(),
-        "scenario emits the expected event"
-    );
+        .assert_feed(Frame::new(3, &block).try_headers(Boundary::More, frame::Block::End));
+    Session::new(&mut conn).assert_event();
 
-    let streams = conn.status().streams();
+    let streams = conn.state().streams();
     let s1_old = streams
         .get(Id::new(1).expect("fixture domain"))
         .map(|(_, value)| value.send_window())
@@ -232,16 +209,13 @@ fn settings_adjust_window() {
         .expect("protocol scenario precondition")
         .value();
 
-    let peer = Controls::new(Ack::Required)
-        .try_settings(&[(SettingId::InitialWindowSize as u16, 100_000)])
-        .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&peer)
-        .expect("protocol scenario precondition");
+    Session::new(&mut conn).assert_feed(
+        Controls::new(Ack::Required)
+            .try_settings(&[(SettingId::InitialWindowSize as u16, 100_000)]),
+    );
 
     let delta = 100_000i32 - 65_535;
-    let streams = conn.status().streams();
+    let streams = conn.state().streams();
     assert_eq!(
         streams
             .get(Id::new(1).expect("fixture domain"))

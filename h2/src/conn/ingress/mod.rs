@@ -5,10 +5,7 @@ use o3::{
 use sark_core::life::session;
 use sark_http::{
     self,
-    field::metadata::{
-        block,
-        section::{rules, state::Selected},
-    },
+    field::metadata::{block, section::rules},
     payload::compress::dynamic::{mode, plan},
 };
 
@@ -52,7 +49,7 @@ pub(super) struct Ingress<
     E: event::Evidence = event::Retirement,
 > {
     pub(super) input: input::FrameInput<'d, C>,
-    pub(super) event: mem::raw::Storage<event::Event<'d, K, Selected<P>, P::Block, E>>,
+    pub(super) event: mem::raw::Storage<event::Event<'d, K, P, E>>,
     pub(super) headers: headers::Blocks<P, K>,
     /// The decoder stopped at a resumable capacity boundary. Event ownership
     /// may be drained independently before the next decoder turn.

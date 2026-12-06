@@ -1,7 +1,7 @@
 use core::{mem, ops};
 
 use insert::{Draft, write};
-use table::{ring::Ring, slot::Slot, state};
+use table::{slot::Slot, state};
 
 use crate::{
     field::metadata::{block, map::record::Span},
@@ -34,12 +34,15 @@ impl<'a> Value<'a> {
             return Err(insert::Error::Range(insert::Range::new(len, start, end)));
         };
         if len < end as usize {
-            let ring = Ring::new(parts.arena);
-            let cursor = ring.advance(state.entries.tail(), start as usize);
+            let ring = table::raw::Ring::new(parts.arena);
+            let cursor = state
+                .entries
+                .tail()
+                .advance(start as usize, parts.arena.len());
             let value = ring.stored(cursor, len - start as usize);
             state.insert.value = block::Value::from_span(value);
             state.insert.len = next;
-            state.insert.tail = ring.advance(state.entries.tail(), len);
+            state.insert.tail = state.entries.tail().advance(len, parts.arena.len());
         }
         Ok(())
     }
@@ -81,8 +84,11 @@ pub(super) fn project(table: &table::Table<mode::Staged>) -> Result<Span<'_>, in
             total,
         )));
     }
-    let ring = Ring::new(parts.arena);
-    let start = ring.advance(state.entries.tail(), name_len as usize);
+    let ring = table::raw::Ring::new(parts.arena);
+    let start = state
+        .entries
+        .tail()
+        .advance(name_len as usize, parts.arena.len());
     let len = total - name_len;
     match ring.span(start, len as usize) {
         Some(value) => Ok(value),

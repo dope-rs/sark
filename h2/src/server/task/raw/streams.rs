@@ -1,3 +1,4 @@
+use crate::server::SelectedInput;
 use crate::{
     conn::{DataBlock, event},
     frame::numbers::{self, ErrorCode},
@@ -34,7 +35,7 @@ use sark_core::{
     manifold::{
         schedule::ControlTurn,
         stream::Boundary,
-        task::{Body, Error, Storage, response::StreamSlot},
+        task::{Body, Handler, Storage, response::StreamSlot},
     },
     route,
 };
@@ -103,7 +104,7 @@ where
             Err(error) => {
                 drop(source);
                 drop(binding);
-                return Err(ErrorCode::from(Error::Admission(error).rejection()));
+                return Err(ErrorCode::from(route::Reject::from(error)));
             }
         };
         let target = binding.target();
@@ -124,8 +125,8 @@ where
     }
 }
 
-impl<'slot, 'brand, 'd, Flat, ID, Case, const TOTAL: usize>
-    Streams<'slot, 'brand, 'd, Flat, ID, Case, &'slot mut [u32; TOTAL]>
+impl<'slot, 'd, Flat, ID, Case, const TOTAL: usize>
+    Streams<'slot, '_, 'd, Flat, ID, Case, &'slot mut [u32; TOTAL]>
 where
     ID: Identity + 'd,
     Flat: Storage<'d, Quotas = [u32; TOTAL]>,
@@ -159,7 +160,7 @@ where
         >,
         ledger: &mut credit::raw::Ledger<'_, O>,
         carrier: &mut Connection<'d, F>,
-        handler: sark_core::manifold::task::Handler<'_, 'env, 'd, K, S>,
+        handler: Handler<'_, 'env, 'd, K, S>,
         mode: &mut M,
     ) -> ControlTurn<DataBlock>
     where
@@ -253,9 +254,8 @@ where
             Err(error) => {
                 drop(request);
                 drop(binding);
-                use sark_core::manifold::task::Error;
-                let code = ErrorCode::from(Error::Admission(error).rejection());
-                reject::raw::close::<_, _, _, _, true>(carrier, call, code, mode);
+                let code = ErrorCode::from(route::Reject::from(error));
+                reject::raw::close::<_, _, true>(carrier.egress(), call, code, mode);
             }
         }
         row.into_uninit();
@@ -283,7 +283,7 @@ where
         const DATA: usize,
     >(
         self,
-        current: super::Current<
+        current: SelectedInput<
             '_,
             '_,
             'row,
@@ -303,7 +303,7 @@ where
         done_tag: Tag,
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
-        handler: sark_core::manifold::task::Handler<'_, 'env, 'd, K, S>,
+        handler: Handler<'_, 'env, 'd, K, S>,
     ) -> ControlTurn<crate::conn::DataBlock>
     where
         I: task::raw::Incoming<'d>,
@@ -335,7 +335,7 @@ where
         let key = row.key();
         let call = identify(self.connection, key);
         if DATA != 0 {
-            super::incoming::progress(call, boundary, mode);
+            super::progress(call, boundary, mode);
         }
         let code = 'receive: {
             let mut evidence = mode.body(call);
@@ -353,7 +353,7 @@ where
                         ledger,
                         &mut evidence,
                         source,
-                        carrier.ingress_root(),
+                        carrier.ingress().root(),
                         limits.request(max),
                         limits.connection(),
                     )
@@ -427,8 +427,7 @@ where
     }
 }
 
-impl<'slot, 'brand, 'd, Flat, ID, Case>
-    Streams<'slot, 'brand, 'd, Flat, ID, Case, &'slot mut Flat::Quotas>
+impl<'slot, 'd, Flat, ID, Case> Streams<'slot, '_, 'd, Flat, ID, Case, &'slot mut Flat::Quotas>
 where
     ID: Identity + 'd,
     Flat: Storage<'d>,
@@ -443,7 +442,7 @@ where
         const DATA: usize,
     >(
         self,
-        input: super::Selected<'_, '_, impl super::Incoming<'d>, O, 9>,
+        input: server::Selected<'_, '_, impl super::Incoming<'d>, O, 9>,
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
         ledger: &mut credit::raw::Ledger<'_, O>,
@@ -454,7 +453,7 @@ where
     {
         let call = identify(self.connection, self.key);
         if let Some(code) = unsafe {
-            super::incoming::discard_finished::<B, _, _, _, _, 9, DATA>(
+            super::discard_finished::<B, _, _, _, _, 9, DATA>(
                 input, data, boundary, ledger, call, mode,
             )
         } {
@@ -473,7 +472,13 @@ where
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
     {
         let call = identify(self.connection, key);
-        response::raw::retire::<_, _, _, _, true, false>(carrier, self.connection, key, mode, code);
+        response::raw::retire::<_, _, true, false>(
+            carrier.egress(),
+            self.connection,
+            key,
+            mode,
+            code,
+        );
         if let Some(task) = self.table.take_stream(self.index, key) {
             unsafe { task.cancel::<Flat, M>(self.scope, self.quota, call, mode) };
         }

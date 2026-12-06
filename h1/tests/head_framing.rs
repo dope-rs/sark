@@ -5,14 +5,14 @@ use std::{convert::Infallible, num::NonZero, slice};
 use common::head::{self, OWNED, Request, SETS};
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::AllocError;
-use sark_core::request::Wire;
-use sark_h1::wire::{self, head::Cold};
+use sark_h1::wire::{head::Cold, parsing::Rejection};
 use sark_http::{
     field::{
         head::{Error::ContentLength, Flags},
         text::IntError,
     },
     h1::{
+        codec::canned,
         field::{Cursor, syntax},
         head::{
             Error, MAX_BYTES,
@@ -21,6 +21,7 @@ use sark_http::{
         },
         target,
     },
+    payload::response::Method,
 };
 use sark_ws::upgrade::{self, request::Admission};
 
@@ -63,25 +64,17 @@ fn setters_and_owner() {
     SETS.set(values);
     input.fill(b'!');
     for byte in b"fragmented" {
-        let base = header.cursor.next();
         assert!(
-            <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<head::Admission, false>(
-                &mut header,
-                slice::from_ref(byte),
-                base,
-            )
-            .expect("valid field scan")
-            .is_none()
+            header
+                .resume::<false>(slice::from_ref(byte))
+                .expect("valid field scan")
+                .is_none()
         );
     }
-    let base = header.cursor.next();
-    let end = <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<head::Admission, false>(
-        &mut header,
-        b"\r\n\r\n",
-        base,
-    )
-    .expect("valid field scan")
-    .expect("head end");
+    let end = header
+        .resume::<false>(b"\r\n\r\n")
+        .expect("valid field scan")
+        .expect("head end");
     assert_eq!(end.wire_len().get() as usize, header.source.as_ref().len());
     header
         .canonical
@@ -135,15 +128,11 @@ fn captured_list_members() {
                 .try_snapshot(NonZero::new(split).expect("nonempty prefix"))
                 .expect("owned prefix");
             let mut header = Request::capture(source, cursor, permit, canon, flags);
-            let base = header.cursor.next();
             assert!(
-                <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<(), false>(
-                    &mut header,
-                    &wire[split..],
-                    base,
-                )
-                .expect("valid field scan")
-                .is_some()
+                header
+                    .resume::<false>(&wire[split..])
+                    .expect("valid field scan")
+                    .is_some()
             );
         }
         assert_eq!(SETS.take().as_slice(), [b",gzip,"]);
@@ -180,13 +169,8 @@ fn bad_field_rejects() {
         .try_snapshot(NonZero::new(bytes.len()).expect("nonempty prefix"))
         .expect("owned prefix");
     let mut header = Request::capture(source, cursor, permit, canon, flags);
-    let base = header.cursor.next();
     assert!(matches!(
-        <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<(), false>(
-            &mut header,
-            b"invalid\r\n",
-            base,
-        ),
+        header.resume::<false>(b"invalid\r\n"),
         Err(Error::Field {
             cause: ContentLength(IntError::InvalidByte),
             ..
@@ -247,11 +231,7 @@ fn upgrade_order() {
                         .try_snapshot(NonZero::new(split).expect("nonempty prefix"))
                         .expect("owned prefix");
                     let mut header = Request::capture(source, cursor, permit, canon, flags);
-                    let base = header.cursor.next();
-                    let result = <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<
-                        Admission,
-                        false,
-                    >(&mut header, &wire[split..], base);
+                    let result = header.resume::<false>(&wire[split..]);
                     permit = header.admission;
                     canon = header.canonical;
                     result
@@ -265,16 +245,16 @@ fn upgrade_order() {
                         .admit_target(full.plan(), full.version(), target::Policy::Require)
                         .expect("canonical target")
                         .body();
-                    let error = permit
-                        .finish(
-                            full.method(),
-                            full.target(),
-                            full.version(),
-                            body,
-                            canon.routing.connection(),
-                            &[],
-                        )
-                        .expect_err("invalid opening");
+                    let Err(error) = permit.finish(
+                        full.method(),
+                        full.target(),
+                        full.version(),
+                        body,
+                        canon.routing.connection(),
+                        &[],
+                    ) else {
+                        panic!("invalid opening")
+                    };
                     Error::Admission(error)
                 }
                 Ok(None) => panic!("invalid opening did not fail"),
@@ -323,19 +303,27 @@ fn transfer_coding() {
                     .try_snapshot(NonZero::new(split).expect("nonempty prefix"))
                     .expect("owned prefix");
                 let mut header = Request::capture(source, cursor, permit, canon, flags);
-                let base = header.cursor.next();
                 assert!(
-                    <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<(), false>(
-                        &mut header,
-                        &wire[split..],
-                        base,
-                    )
-                    .expect("valid field scan")
-                    .is_some()
+                    header
+                        .resume::<false>(&wire[split..])
+                        .expect("valid field scan")
+                        .is_some()
                 );
                 canon = header.canonical;
             }
             assert_eq!(!canon.message.has_other(), allowed);
+            if !allowed && split == wire.len() {
+                let routed = canon
+                    .try_admit(&line, Method::from_bytes(line.method()))
+                    .map_err(Rejection::from);
+                let cold = Cold::try_new(&line).map(|mut head| head.rejection::<true>(&wire));
+                assert!(
+                    matches!(routed, Err(Rejection::Close(body)) if body == canned::NOT_IMPLEMENTED)
+                );
+                assert!(
+                    matches!(cold, Ok(Some(Rejection::Close(body))) if body == canned::BAD_REQUEST)
+                );
+            }
         }
     }
 }
@@ -367,15 +355,11 @@ fn http10_ignores_upgrade() {
                 .try_snapshot(NonZero::new(split).expect("nonempty prefix"))
                 .expect("owned prefix");
             let mut header = Request::capture(source, cursor, permit, canon, flags);
-            let base = header.cursor.next();
             assert!(
-                <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<(), false>(
-                    &mut header,
-                    &wire[split..],
-                    base,
-                )
-                .expect("valid field scan")
-                .is_some()
+                header
+                    .resume::<false>(&wire[split..])
+                    .expect("valid field scan")
+                    .is_some()
             );
             assert_eq!(header.source.request().version(), Version::Ten);
         }
@@ -405,13 +389,8 @@ fn http10_ignores_upgrade() {
         .try_snapshot(NonZero::new(bytes.len()).expect("nonempty prefix"))
         .expect("owned prefix");
     let mut header = Request::capture(source, cursor, permit, canon, flags);
-    let base = header.cursor.next();
     assert!(matches!(
-        <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<(), false>(
-            &mut header,
-            b"\0socket\r\n\r\n",
-            base,
-        ),
+        header.resume::<false>(b"\0socket\r\n\r\n"),
         Err(Error::Syntax(syntax::Error::Value { actual: 0, .. }))
     ));
 }
@@ -447,12 +426,7 @@ fn whole_and_split() {
                             .try_snapshot(NonZero::new(split).expect("nonempty prefix"))
                             .expect("owned prefix");
                         let mut header = Request::capture(source, cursor, permit, canon, flags);
-                        let base = header.cursor.next();
-                        <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<(), false>(
-                            &mut header,
-                            &bytes[split..],
-                            base,
-                        )
+                        header.resume::<false>(&bytes[split..])
                     }
                     result => result,
                 };
@@ -506,15 +480,11 @@ fn excludes_trailing() {
             .try_snapshot(NonZero::new(first.len()).expect("nonempty prefix"))
             .expect("owned prefix");
         let mut header = Request::capture(source, cursor, permit, canon, flags);
-        let base = header.cursor.next();
         assert!(
-            <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<(), false>(
-                &mut header,
-                next,
-                base,
-            )
-            .expect("valid field scan")
-            .is_some()
+            header
+                .resume::<false>(next)
+                .expect("valid field scan")
+                .is_some()
         );
         assert_eq!(header.source.as_ref(), OWNED);
         assert_eq!(SETS.take().as_slice(), [b"once"]);
@@ -551,28 +521,15 @@ fn storage_before_fields() {
             .try_snapshot(NonZero::new(bytes.len()).expect("nonempty prefix"))
             .expect("owned prefix");
         let mut header = Request::capture(source, cursor, permit, canon, flags);
-        let base = header.cursor.next();
         if fail {
             suffix[2] = b' ';
-            let outcome = Tracker::fail_after(0, || {
-                <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<(), false>(
-                    &mut header,
-                    &suffix,
-                    base,
-                )
-            });
+            let outcome = Tracker::fail_after(0, || header.resume::<false>(&suffix));
             assert!(matches!(
                 outcome,
                 Err(Error::Storage(AllocError::Exhausted(_)))
             ));
         } else {
-            let (outcome, growth) = Tracker::count(|| {
-                <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<(), false>(
-                    &mut header,
-                    &suffix,
-                    base,
-                )
-            });
+            let (outcome, growth) = Tracker::count(|| header.resume::<false>(&suffix));
             assert!(matches!(outcome, Ok(Some(_))));
             assert_eq!(growth, 1);
         }
@@ -637,12 +594,8 @@ fn bound_before_retention() {
                         .try_snapshot(NonZero::new(split).expect("nonempty prefix"))
                         .expect("owned prefix");
                     let mut header = Request::capture(source, cursor, permit, canon, flags);
-                    let base = header.cursor.next();
                     let measure = Tracker::begin();
-                    let result = <Wire as wire::raw::Storage<Request, line::Parts>>::resume::<
-                        head::Admission,
-                        false,
-                    >(&mut header, &wire[split..], base);
+                    let result = header.resume::<false>(&wire[split..]);
                     let usage = measure.finish();
                     canon = header.canonical;
                     if extra == 0 {

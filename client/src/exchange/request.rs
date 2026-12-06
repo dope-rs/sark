@@ -3,7 +3,8 @@
 use std::{fmt, mem, ops, time};
 
 use crate::{
-    Error, Failure, RequestError, capacity,
+    Error, Failure, RequestError,
+    exchange::capacity,
     protocol::{redirect, retry},
 };
 use o3::{
@@ -65,10 +66,7 @@ impl<'request> Admitted<'request> {
         status: status::Code,
         fields: &[u8],
     ) -> Result<Option<Self>, Failure> {
-        Ok(match self.0.response(status, fields)? {
-            redirect::Action::Complete => None,
-            redirect::Action::Follow(request) => Some(Self(request)),
-        })
+        Ok(self.0.response(status, fields)?.map(Self))
     }
 }
 
@@ -96,6 +94,21 @@ impl Encoded {
 #[derive(Clone, Copy)]
 pub(crate) struct Headers<'headers> {
     fields: &'headers [(&'headers str, &'headers str)],
+}
+
+impl<'headers> Headers<'headers> {
+    pub(crate) fn try_new(
+        fields: &'headers [(&'headers str, &'headers str)],
+    ) -> Result<Self, RequestError> {
+        for (name, value) in fields {
+            field::Error::name(name.as_bytes()).map_err(RequestError::HeaderName)?;
+            field::Error::value(value.as_bytes()).map_err(RequestError::HeaderValue)?;
+            if is_reserved(name) {
+                return Err(RequestError::ReservedHeader);
+            }
+        }
+        Ok(Self { fields })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -188,24 +201,6 @@ impl Request {
         self.policy.decode_timeout
     }
 
-    pub(crate) fn admit<'headers>(
-        &self,
-        headers: &'headers [(&'headers str, &'headers str)],
-    ) -> Result<Headers<'headers>, Error> {
-        for (name, value) in headers {
-            if let Err(error) = field::Error::name(name.as_bytes()) {
-                return Err(Error::Request(RequestError::HeaderName(error)));
-            }
-            if let Err(error) = field::Error::value(value.as_bytes()) {
-                return Err(Error::Request(RequestError::HeaderValue(error)));
-            }
-            if is_reserved(name) {
-                return Err(Error::Request(RequestError::ReservedHeader));
-            }
-        }
-        Ok(Headers { fields: headers })
-    }
-
     pub(crate) fn encode(
         &self,
         request: &Admitted<'_>,
@@ -222,7 +217,8 @@ impl Request {
         is_base: bool,
     ) -> Result<Encoded, Error> {
         let body = request.body();
-        if !is_base && (!headers.fields.is_empty() || !body.is_empty()) {
+        let bytes = body.unwrap_or_default();
+        if !is_base && (!headers.fields.is_empty() || !bytes.is_empty()) {
             return Err(Error::Request(RequestError::CrossOrigin));
         }
         let kind = Kind::from_request(request);
@@ -231,7 +227,7 @@ impl Request {
             .cursor()
             .ok_or(Error::Capacity(capacity::Error::RequestBuffer))?;
         let initial: [&[u8]; 6] = [
-            request.method().as_str().as_bytes(),
+            request.method().as_bytes(),
             b" ",
             redirect::Target::origin_form(&request.0).as_bytes(),
             b" HTTP/1.1\r\nHost: ",
@@ -243,7 +239,7 @@ impl Request {
             .map_err(capacity::Error::RequestBytes)
             .map_err(Error::Capacity)?;
         for &(name, value) in headers.fields {
-            if !request.preserves_body() && is_content(name) {
+            if body.is_none() && is_content(name) {
                 continue;
             }
             buffer
@@ -251,11 +247,12 @@ impl Request {
                 .map_err(capacity::Error::RequestBytes)
                 .map_err(Error::Capacity)?;
         }
-        if !body.is_empty() {
+        if !bytes.is_empty() {
             buffer
                 .write_slices([
                     b"Content-Length: ",
-                    body.len()
+                    bytes
+                        .len()
                         .format_into(&mut fmt::NumBuffer::new())
                         .as_bytes(),
                     b"\r\n",
@@ -264,7 +261,7 @@ impl Request {
                 .map_err(Error::Capacity)?;
         }
         buffer
-            .write_slices([b"\r\n", body])
+            .write_slices([b"\r\n", bytes])
             .map_err(capacity::Error::RequestBytes)
             .map_err(Error::Capacity)?;
         Ok(Encoded { wire: buffer, kind })

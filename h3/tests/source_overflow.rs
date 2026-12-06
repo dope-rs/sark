@@ -21,10 +21,10 @@ fn rejects_split_overflow() {
     for split in 0..=encoded.len() {
         let mut conn = Connection::<_, _, block::Plan>::new().expect("server connection");
         let cut = prefix + split;
-        let first = Receive::new(&mut conn).owned(Id::ZERO, wire[..cut].to_vec(), Boundary::More);
+        let first = Receive::new(&mut conn).append(Id::ZERO, wire[..cut].to_vec(), Boundary::More);
         let received = if cut != wire.len() {
             first.expect("incomplete transport segment");
-            Receive::new(&mut conn).owned(Id::ZERO, wire[cut..].to_vec(), Boundary::More)
+            Receive::new(&mut conn).append(Id::ZERO, wire[cut..].to_vec(), Boundary::More)
         } else {
             first
         };

@@ -1,20 +1,17 @@
-use std::{cell::Cell, fmt::Debug, num::NonZero};
+use std::cell::Cell;
 
-use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use o3::buffer::{
     resident::bound,
     write::{Sink, consume},
 };
-use sark_core::life::{self, audit};
 use sark_http::{
-    field,
+    field::{self, storage::Lower},
+    literal,
     payload::{
         Kind, fixed,
-        response::{Encode, bounded, dispatch, exact, headers, status::Code},
+        response::{Encode, bounded, dispatch, exact, headers::Application, status::Code},
     },
 };
-
-use crate::common::route::keep::events::Log;
 
 #[sark_fiber::request]
 pub struct Request {
@@ -55,35 +52,35 @@ struct Fields<'a> {
     encoding: u8,
 }
 
-impl field::Source<headers::Application> for Fields<'_> {
-    fn emit<'field, Out: field::Sink<'field, headers::Application>>(
+impl field::Source<Application> for Fields<'_> {
+    fn emit<'field, Out: field::Sink<'field, Application>>(
         &'field self,
         sink: Out,
     ) -> Result<Out, Out::Error> {
         let call = self.calls.replace(self.calls.get() + 1);
         let (name, value) = match (self.encoding, call) {
             (1, _) | (2, 0) => (
-                field::literal!(headers::Name::try_bytes(b"content-encoding")),
-                field::literal!(field::Value::try_bytes(b"identity")),
+                literal!(Lower::try_header(b"content-encoding")),
+                literal!(field::Value::try_bytes(b"identity")),
             ),
             (2, _) => (
-                field::literal!(headers::Name::try_bytes(b"x-content-length")),
-                field::literal!(field::Value::try_bytes(b"identity")),
+                literal!(Lower::try_header(b"x-content-length")),
+                literal!(field::Value::try_bytes(b"identity")),
             ),
             (3, _) => (
-                field::literal!(headers::Name::try_bytes(b"cache-control")),
-                field::literal!(field::Value::try_bytes(b"public, max-age=60")),
+                literal!(Lower::try_header(b"cache-control")),
+                literal!(field::Value::try_bytes(b"public, max-age=60")),
             ),
             _ => (
-                field::literal!(headers::Name::try_bytes(b"x-drift")),
+                literal!(Lower::try_header(b"x-drift")),
                 if call == 0 {
-                    field::literal!(field::Value::try_bytes(b"measure"))
+                    literal!(field::Value::try_bytes(b"measure"))
                 } else {
-                    field::literal!(field::Value::try_bytes(b"emitted"))
+                    literal!(field::Value::try_bytes(b"emitted"))
                 },
             ),
         };
-        sink.entry(headers::Entry::new(name, value))
+        sink.entry(field::Entry::new(name, value))
     }
 }
 
@@ -111,7 +108,7 @@ impl bounded::Body for Counted<'_> {
     }
 }
 
-struct Overflow<'a>(&'a Cell<usize>);
+struct Overflow<'a>(&'a Cell<usize>, usize);
 
 impl Encode for Overflow<'_> {
     fn encode<W: Sink<Error = consume::Error>>(self, out: &mut W) -> Result<(), consume::Error> {
@@ -123,10 +120,7 @@ impl Encode for Overflow<'_> {
 impl exact::TryBody for Overflow<'_> {
     fn try_len(&self) -> Result<usize, exact::Overflow> {
         self.0.set(self.0.get() + 1);
-        Err(exact::Overflow {
-            current: usize::MAX,
-            added: NonZero::<usize>::MIN,
-        })
+        exact::Overflow::try_add(usize::MAX, self.1)
     }
 }
 
@@ -181,31 +175,13 @@ impl<'req, 'd, D, Ranges: Copy + 'd> dispatch::Emit<'req, 'd, D, Ranges> for Rep
                     calls: &calls,
                 },
             ),
-            4 => writer.encoded::<true, Code>(status, fields, Overflow(&calls)),
-            5 => writer.encoded::<false, Code>(status, fields, Overflow(&calls)),
+            4 => writer.encoded::<true, Code>(status, fields, Overflow(&calls, request.len)),
+            5 => writer.encoded::<false, Code>(status, fields, Overflow(&calls, request.len)),
             6 => writer.fixed::<Code, _, _>(status, fields, bytes.as_slice()),
             _ => return writer.fixed::<Code, _, _>(Code::BAD_REQUEST, (), fixed::Body::new(&[])),
         };
         assert_eq!(calls.get(), request.calls, "body encoding and size calls");
         assert_eq!(emitted.get(), request.fields, "actual field emissions");
         done
-    }
-}
-
-pub struct Observer<'a, 'name>(pub Log<'a, 'name>, pub &'a Cell<Vec<String>>);
-
-impl<'d, ID: Identity> life::Observer<conn::Id<'d, ID>, u64> for Observer<'_, '_> {
-    fn observe(&mut self, event: life::Event<conn::Id<'d, ID>, u64>) {
-        self.0.observe(event);
-    }
-
-    fn diagnostic<E: Debug>(&mut self, cause: &E) {
-        let mut errors = self.1.take();
-        errors.push(format!("{cause:?}"));
-        self.1.set(errors);
-    }
-
-    fn audit(&mut self, conn: conn::Id<'d, ID>, state: audit::Snapshot) {
-        self.0.audit(conn, state);
     }
 }

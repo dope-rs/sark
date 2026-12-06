@@ -2,7 +2,7 @@ use std::ptr;
 
 use dope_test::alloc::Tracker;
 use o3::buffer::pool;
-use sark_core::request::Head;
+use sark_core::request::raw::Head;
 use sark_http::{
     field::metadata::{map, map::record::Entry, packed, section::storage},
     request::{self, Form, Layout, Target, span::Span},

@@ -1,13 +1,13 @@
 use crate::field::metadata::{
     block::{self, buffer},
-    huffman::source,
+    hpack::huffman::source,
     integer,
     map::record,
     strings,
 };
 use o3::buffer::write::Sink as _;
 
-use crate::field::metadata::hpack::decode::{self, Admission, limit};
+use crate::field::metadata::hpack::decode::{self, Admission, limit, mode};
 
 const MAX_LITERAL_LEN: usize = 1 << 24;
 
@@ -58,26 +58,39 @@ impl<'a> Encoded<'a> {
         Ok(Self { payload, encoding })
     }
 
+    pub(super) fn emit<M: mode::Kind>(
+        self,
+        sink: &mut M,
+        output: &mut impl mode::Output<M>,
+    ) -> Result<Decoded, M::Error> {
+        let mut cursor = strings::Cursor::new(self.payload.len(), self.encoding);
+        output.write(sink, &mut cursor, self.payload)?;
+        Ok(Decoded {
+            len: cursor.finish().map_err(decode::Error::from)?,
+            retention: Retention::Counted,
+        })
+    }
+
     pub(super) fn decode_named<'b>(
         self,
-        out: &'b mut buffer::Names,
+        out: &'b mut buffer::Buffer<block::Scan>,
         cap: Option<usize>,
     ) -> Result<(usize, Option<block::Named<'b>>), decode::Error>
     where
         'a: 'b,
     {
         if matches!(self.encoding, strings::Encoding::Plain) {
-            let name = match limit::Bound::new(cap).admit(self.payload.len()) {
-                Admission::Admitted => Some(block::Named::from_span(record::Span::from_slice(
-                    self.payload,
-                ))),
+            let name = match limit::Limit::new(cap).admit(self.payload.len()) {
+                Admission::Admitted => {
+                    Some(block::Named::from(record::Span::from_slice(self.payload)))
+                }
                 Admission::Exceeded => None,
             };
             return Ok((self.payload.len(), name));
         }
         let decoded = self.decode_into(out, cap)?;
         let name = match decoded.retention {
-            Retention::Retained => Some(out.named()),
+            Retention::Retained => Some(block::Named::from(&*out)),
             Retention::Counted => None,
         };
         Ok((decoded.len, name))
@@ -121,24 +134,24 @@ impl<'a> Encoded<'a> {
     /// Complete plain literals retain the caller's input borrow through emission.
     pub(super) fn decode_span<'b>(
         self,
-        out: &'b mut buffer::Values,
+        out: &'b mut buffer::Buffer<block::Value>,
         cap: Option<usize>,
     ) -> Result<(usize, Option<block::Valued<'b>>), decode::Error>
     where
         'a: 'b,
     {
         if matches!(self.encoding, strings::Encoding::Plain) {
-            let span = match limit::Bound::new(cap).admit(self.payload.len()) {
-                Admission::Admitted => Some(block::Valued::from_span(record::Span::from_slice(
-                    self.payload,
-                ))),
+            let span = match limit::Limit::new(cap).admit(self.payload.len()) {
+                Admission::Admitted => {
+                    Some(block::Valued::from(record::Span::from_slice(self.payload)))
+                }
                 Admission::Exceeded => None,
             };
             return Ok((self.payload.len(), span));
         }
         let decoded = self.decode_into(out, cap)?;
         let span = match decoded.retention {
-            Retention::Retained => Some(out.valued()),
+            Retention::Retained => Some(block::Valued::from(&*out)),
             Retention::Counted => None,
         };
         Ok((decoded.len, span))

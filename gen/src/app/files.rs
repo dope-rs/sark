@@ -77,7 +77,11 @@ pub(super) fn flatten(
     }
 }
 
-pub(super) fn definitions(paths: &Paths, spec: &spec::Spec, h1: &H1) -> syn::Result<TokenStream> {
+pub(super) fn definitions(
+    paths: &Paths,
+    spec: &spec::Spec,
+    h1: H1<'_>,
+) -> syn::Result<TokenStream> {
     if spec.route_plan.mounts.is_empty() {
         return Ok(TokenStream::new());
     }
@@ -130,7 +134,7 @@ pub(super) fn definitions(paths: &Paths, spec: &spec::Spec, h1: &H1) -> syn::Res
         let binder = quote!(<const #head: bool>);
         let policy = configs::build(
             paths, &target, &binder, None, false, &configs::Attrs::DEFAULT,
-            match h1 { H1::Available(_) => H1::Available(None), H1::Missing => H1::Missing },
+            h1,
         );
         quote! {
             pub struct #marker #binder;

@@ -1,17 +1,20 @@
 use std::{convert::Infallible, mem};
 
-use dope_core::driver::schedule::clock;
+use dope_core::driver::schedule::clock::Check;
 use miniz_oxide::inflate::TINFLStatus;
 use o3::{buffer::storage, mem::credit};
 
-use crate::payload::crc32::Hasher;
+use crate::{field::scan, payload::crc32::Hasher};
 
 mod checked;
 mod gzip;
-mod input;
 pub use checked::Checked;
 pub use gzip::Gzip;
-use input::Cursor;
+const FLAG_HEADER_CRC: u8 = 0x02;
+const FLAG_EXTRA: u8 = 0x04;
+const FLAG_NAME: u8 = 0x08;
+const FLAG_COMMENT: u8 = 0x10;
+const FLAG_RESERVED: u8 = 0xe0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Part {
@@ -90,7 +93,8 @@ where
     I: Iterator<Item = &'a [u8]>,
 {
     segments: I,
-    input: Cursor<'a>,
+    current: &'a [u8],
+    consumed: Count,
     size_hint: usize,
 }
 
@@ -101,31 +105,187 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Plan<'a, I> {
         Self::try_header::<0, Infallible>(segments, hint, None, &[]).map_err(Checked::into_work)
     }
 
-    fn try_limit(self, limit: usize) -> Result<Self, DecodeError> {
-        if self.size_hint > limit {
-            return Err(DecodeError::SizeLimit {
-                actual: self.size_hint,
-                limit,
-            });
-        }
-        Ok(self)
-    }
-
     fn try_header<const N: usize, E: Copy>(
         mut segments: I,
         hint: usize,
         checksum: Option<&Hasher>,
-        checks: &[clock::Check<'_, E>; N],
+        checks: &[Check<'_, E>; N],
     ) -> Result<Self, Checked<Failure, E>> {
-        let mut input = Cursor::new(segments.next().unwrap_or(&[]));
-        input
-            .header::<N, E>(&mut segments, checksum, checks)
-            .map_err(|error| error.failed::<Failure>(0))?;
-        Ok(Self {
+        let mut plan = Self {
+            current: segments.next().unwrap_or_default(),
             segments,
-            input,
+            consumed: Count::ZERO,
             size_hint: hint,
+        };
+        plan.header(checksum, checks)
+            .map_err(|error| error.failed::<Failure>(0))?;
+        Ok(plan)
+    }
+
+    fn next<const N: usize, E: Copy>(
+        &mut self,
+        checks: &[Check<'_, E>; N],
+    ) -> Result<Option<&'a [u8]>, E> {
+        while self.current.is_empty() {
+            for check in checks {
+                check.check()?;
+            }
+            match self.segments.next() {
+                Some(bytes) => self.current = bytes,
+                None => return Ok(None),
+            }
+        }
+        let len = self.current.len();
+        Ok(Some(
+            &self.current[..if N == 0 { len } else { len.min(checked::STEP) }],
+        ))
+    }
+
+    fn chunk<const N: usize, E: Copy>(
+        &mut self,
+        part: Part,
+        checks: &[Check<'_, E>; N],
+    ) -> Result<&'a [u8], Checked<Error, E>> {
+        self.next(checks).map_err(Checked::Check)?.ok_or_else(|| {
+            Error::Eof {
+                part,
+                offset: self.consumed,
+            }
+            .into()
         })
+    }
+
+    fn take(&mut self, maximum: usize) -> &'a [u8] {
+        let (prefix, rest) = self.current.split_at(maximum.min(self.current.len()));
+        self.current = rest;
+        self.consumed = self.consumed.add(prefix.len());
+        prefix
+    }
+
+    fn read<const K: usize, const N: usize, E: Copy>(
+        &mut self,
+        part: Part,
+        checks: &[Check<'_, E>; N],
+    ) -> Result<[u8; K], Checked<Error, E>> {
+        if let Some((bytes, rest)) = self.current.split_first_chunk::<K>() {
+            self.current = rest;
+            self.consumed = self.consumed.add(K);
+            return Ok(*bytes);
+        }
+        let mut bytes = [0; K];
+        let mut tail = bytes.as_mut_slice();
+        while !tail.is_empty() {
+            self.chunk(part, checks)?;
+            let prefix = self.take(tail.len());
+            let (head, rest) = tail.split_at_mut(prefix.len());
+            head.copy_from_slice(prefix);
+            tail = rest;
+        }
+        Ok(bytes)
+    }
+
+    fn remaining<const N: usize, E: Copy>(
+        &mut self,
+        checks: &[Check<'_, E>; N],
+    ) -> Result<Count, E> {
+        let mut bytes = Count::Exact(self.current.len());
+        for segment in &mut self.segments {
+            for check in checks {
+                check.check()?;
+            }
+            bytes = bytes.add(segment.len());
+        }
+        Ok(bytes)
+    }
+
+    fn header<const N: usize, E: Copy>(
+        &mut self,
+        checksum: Option<&Hasher>,
+        checks: &[Check<'_, E>; N],
+    ) -> Result<(), Checked<Error, E>> {
+        let offset = self.consumed;
+        let header = self.read::<10, N, E>(Part::Header, checks)?;
+        let [first, second, method, flags, ..] = header;
+        let fault = if [first, second] != [0x1f, 0x8b] {
+            Some((
+                offset,
+                HeaderFault::Magic {
+                    actual: [first, second],
+                },
+            ))
+        } else if method != 8 {
+            Some((offset.add(2), HeaderFault::Method { actual: method }))
+        } else if flags & FLAG_RESERVED != 0 {
+            Some((offset.add(3), HeaderFault::Flags { actual: flags }))
+        } else {
+            None
+        };
+        if let Some((offset, cause)) = fault {
+            return Err(Error::Header { offset, cause }.into());
+        }
+        if flags & FLAG_HEADER_CRC == 0 {
+            return self.header_tail(flags, [], checks);
+        }
+        let mut checksum = checksum.cloned().unwrap_or_default();
+        checksum.update(&header);
+        self.header_tail(flags, [checksum], checks)
+    }
+
+    fn header_tail<const N: usize, const H: usize, E: Copy>(
+        &mut self,
+        flags: u8,
+        mut checksum: [Hasher; H],
+        checks: &[Check<'_, E>; N],
+    ) -> Result<(), Checked<Error, E>> {
+        if flags & FLAG_EXTRA != 0 {
+            let length = self.read(Part::Extra, checks)?;
+            for crc in &mut checksum {
+                crc.update(&length);
+            }
+            let mut left = usize::from(u16::from_le_bytes(length));
+            while left != 0 {
+                for check in checks {
+                    check.check().map_err(Checked::Check)?;
+                }
+                let window = self.chunk(Part::Extra, checks)?;
+                let bytes = self.take(left.min(window.len()));
+                for crc in &mut checksum {
+                    crc.update(bytes);
+                }
+                left -= bytes.len();
+            }
+        }
+        for (flag, part) in [(FLAG_NAME, Part::Name), (FLAG_COMMENT, Part::Comment)] {
+            if flags & flag != 0 {
+                loop {
+                    for check in checks {
+                        check.check().map_err(Checked::Check)?;
+                    }
+                    let window = self.chunk(part, checks)?;
+                    let end = scan::Match::find(0, window);
+                    let bytes = self.take(end.map_or(window.len(), |found| found.end().get()));
+                    for crc in &mut checksum {
+                        crc.update(bytes);
+                    }
+                    if end.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        for crc in checksum {
+            let offset = self.consumed;
+            let expected = u16::from_le_bytes(self.read(Part::HeaderChecksum, checks)?);
+            let actual = crc.finalize() as u16;
+            if actual != expected {
+                return Err(Error::Header {
+                    offset,
+                    cause: HeaderFault::Checksum { expected, actual },
+                }
+                .into());
+            }
+        }
+        Ok(())
     }
 }
 

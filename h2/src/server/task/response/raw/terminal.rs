@@ -1,7 +1,7 @@
 use crate::{
     conn::{DataBlock, event},
     server::{
-        self,
+        Target,
         app::Response,
         response::encode,
         task::{
@@ -54,13 +54,13 @@ where
     /// The receipt comes from placing the reply in this vacancy of the selected task.
     unsafe fn held<'slot, ID, Task, Q, const N: usize, const LIVE: bool>(
         receipt: Self::Receipt,
-        vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Q>,
+        vacant: schedule::raw::Vacant<'slot, 'd, Flat, Target<'d, ID>, Q>,
         binding: registry::Entry<'_, Task>,
         quota: [&mut u32; N],
     ) -> impl super::End<'d, conn::Id<'d, ID>>
     where
         ID: Identity + 'd,
-        Q: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>;
+        Q: schedule::raw::Placement<'slot, 'd, Source = Target<'d, ID>>;
     /// # Safety
     /// All three entries name the same selected task and request; headers are idle.
     unsafe fn complete<
@@ -79,7 +79,7 @@ where
     >(
         turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
         carrier: &mut Connection<'d, F>,
-        mut vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
+        mut vacant: schedule::raw::Vacant<'slot, 'd, Flat, Target<'d, ID>, Queue>,
         head: Head<impl Copy, Reply, Id<'d>>,
         binding: registry::Entry<'reg, Task>,
         incoming: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
@@ -89,13 +89,12 @@ where
         'd: 'row,
         ID: Identity + 'd,
         I: task::raw::Incoming<'d>,
-        Queue: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
+        Queue: schedule::raw::Placement<'slot, 'd, Source = Target<'d, ID>>,
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
         F: rules::Policy,
     {
         const { assert!(N <= 1) };
-        let Head { id, completed, .. } = head;
         let owner = turn.owner;
         let key = incoming.key();
         let call = identify(owner, key);
@@ -105,13 +104,13 @@ where
             let (writer, code) = 'unprepared: {
                 let encoder = unsafe {
                     encode::raw::Encoder::<_, M, _, conn::Id<'d, ID>, true>::new(
-                        (&mut *carrier, key),
+                        (carrier.egress(), key),
                         output.head(),
-                        Some(id),
+                        Some(head.id),
                         Self::place(vacant.borrow::<Self::Case>()),
                     )
                 };
-                let (ready, receipt) = match Reply::consume(completed, encoder) {
+                let (ready, receipt) = match Reply::consume(head.completed, encoder) {
                     Ok(Ok((ready, owner))) => (ready, owner.map(Into::<Self::Receipt>::into)),
                     Ok(Err((writer, ref error))) => {
                         drop(output);
@@ -132,7 +131,7 @@ where
                 let (writer, progress) = ready.commit();
                 let progress = progress.map(|step| step.map_break(DataBlock::from));
                 return unsafe {
-                    write::raw::head::<_, _, _, _, _, _, _, 9, LIVE, false, true, true>(
+                    write::raw::head::<_, event::Retirement, _, _, _, _, 9, LIVE, false, true, true>(
                         output,
                         writer,
                         progress,
@@ -151,7 +150,7 @@ where
             return ControlTurn::idle();
         };
         task::raw::release::<ID, _, _, _, N>(vacant, binding, quota);
-        reject::raw::close::<_, _, _, _, true>(carrier, call, code, turn.mode);
+        reject::raw::close::<_, _, true>(carrier.egress(), call, code, turn.mode);
         ControlTurn::idle()
     }
 
@@ -185,7 +184,7 @@ where
             P,
             fixed::Id<'_, 'd, ID, external::Key<Epoch>>,
         >,
-        item: task::raw::Ready<'plane, 'turn, 'd, Flat, ID, Case>,
+        item: schedule::raw::Item<'plane, 'turn, 'd, Flat, Target<'d, ID>, Target<'d, ID>, Case>,
         driver: &'call mut Local<'d>,
         head_tag: HeadCase,
         task_tag: NativeTag,
@@ -231,8 +230,8 @@ where
             drop(start::raw::park(task_row, head_tag, output, request));
             return (queued_flow(queue, turn.owner, false), ControlTurn::idle());
         };
-        let blocked = batch.native.queued() >= turn.limits.max_outbound_bytes
-            || !batch.native.streams().headers().is_ready();
+        let blocked = batch.native.protocol().queued() >= turn.limits.max_outbound_bytes
+            || !batch.native.protocol().is_idle();
         let mut vacant = match batch.book.requests.try_vacant(stream) {
             Ok(vacant) => vacant,
             Err(failure) => {
@@ -308,13 +307,13 @@ where
 
     unsafe fn held<'slot, ID, Task, Q, const N: usize, const LIVE: bool>(
         _: Self::Receipt,
-        vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Q>,
+        vacant: schedule::raw::Vacant<'slot, 'd, Flat, Target<'d, ID>, Q>,
         binding: registry::Entry<'_, Task>,
         quota: [&mut u32; N],
     ) -> impl super::End<'d, conn::Id<'d, ID>>
     where
         ID: Identity + 'd,
-        Q: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
+        Q: schedule::raw::Placement<'slot, 'd, Source = Target<'d, ID>>,
     {
         let mut source = unsafe { vacant.assume_init::<Case>() };
         if !LIVE {
@@ -332,19 +331,20 @@ where
     type Receipt = (Infallible, Infallible);
 
     fn place(
-        _: slot::raw::Vacant<'_, Flat>,
+        vacant: slot::raw::Vacant<'_, Flat>,
     ) -> impl StreamSlot<Reply::Stream, Owner = Option<impl Into<Self::Receipt>>> {
+        (vacant, ())
     }
 
     unsafe fn held<'slot, ID, Task, Q, const N: usize, const LIVE: bool>(
         receipt: Self::Receipt,
-        _: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Q>,
+        _: schedule::raw::Vacant<'slot, 'd, Flat, Target<'d, ID>, Q>,
         _: registry::Entry<'_, Task>,
         _: [&mut u32; N],
     ) -> impl super::End<'d, conn::Id<'d, ID>>
     where
         ID: Identity + 'd,
-        Q: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
+        Q: schedule::raw::Placement<'slot, 'd, Source = Target<'d, ID>>,
     {
         receipt.0
     }

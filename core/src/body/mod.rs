@@ -3,6 +3,7 @@ use core::ops::Range;
 use sark_http::{field::text, payload::response};
 
 use o3::buffer::{self, hold, resident, segments, storage};
+use o3::mem::Rejected;
 
 pub mod admit;
 pub mod credit;
@@ -10,6 +11,11 @@ pub mod flow;
 pub mod ingress;
 mod page;
 mod seal;
+
+type Buffered<'d, C, I = (), R = ()> =
+    flow::raw::Receiver<'d, C, I, R, admit::Buffered, <C as flow::raw::Buffer<'d>>::Parts>;
+type Transition<T, O, E = Error> = Result<T, Rejected<O, E>>;
+type Projection<'d, C, O, I = (), R = ()> = Transition<Buffered<'d, C, I, R>, O>;
 
 pub(in crate::body) use page::Page;
 pub(in crate::body) use seal::Seal;
@@ -105,8 +111,8 @@ impl<'frame, 'd, Ranges: Copy + 'd> Policy<'d, Ranges> for &mut &'frame [u8] {
     }
 }
 
-impl<'a, 'ranges, 'frame, 'd, N: buffer::raw::Length, Ranges: Copy + 'd> Policy<'d, Ranges>
-    for &'a mut hold::raw::Set<'ranges, &'frame [u8], N>
+impl<'a, 'd, N: buffer::raw::Length, Ranges: Copy + 'd> Policy<'d, Ranges>
+    for &'a mut hold::raw::Set<'_, &[u8], N>
 {
     type Part = &'a [u8];
 

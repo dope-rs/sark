@@ -1,4 +1,4 @@
-use std::ops::ControlFlow;
+use std::{convert::Infallible, ops::ControlFlow};
 
 use o3::{base::Either, buffer::resident::bound};
 use sark_http::{method::Method, payload::response::dispatch, request::Form};
@@ -67,7 +67,7 @@ pub trait Guard<S> {
     fn check<'req, 'd, Ranges: Copy + 'd>(
         head: Head<'req>,
         state: &'req S,
-    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>, ()>
+    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>>
     where
         'd: 'req,
         S: 'req;
@@ -84,25 +84,22 @@ impl<S, G: Guard<S>, H: Guard<S>> Guard<S> for (G, H) {
     fn check<'req, 'd, Ranges: Copy + 'd>(
         head: Head<'req>,
         state: &'req S,
-    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>, ()>
+    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>>
     where
         'd: 'req,
         S: 'req,
     {
-        match G::check::<Ranges>(head, state) {
-            ControlFlow::Break(reply) => ControlFlow::Break(Either::Left(reply)),
-            ControlFlow::Continue(()) => match H::check::<Ranges>(head, state) {
-                ControlFlow::Break(reply) => ControlFlow::Break(Either::Right(reply)),
-                ControlFlow::Continue(()) => ControlFlow::Continue(()),
-            },
+        if let ControlFlow::Break(reply) = G::check::<Ranges>(head, state) {
+            return ControlFlow::Break(Either::Left(reply));
         }
+        H::check::<Ranges>(head, state).map_break(Either::Right)
     }
 }
 
 impl<S> Guard<S> for () {
     type Egress<'d> = bound::AtMost<0>;
     type Reply<'req, 'd, Ranges: Copy + 'd>
-        = core::convert::Infallible
+        = Infallible
     where
         'd: 'req,
         S: 'req;
@@ -110,7 +107,7 @@ impl<S> Guard<S> for () {
     fn check<'req, 'd, Ranges: Copy + 'd>(
         _: Head<'req>,
         _: &'req S,
-    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>, ()>
+    ) -> ControlFlow<Self::Reply<'req, 'd, Ranges>>
     where
         'd: 'req,
         S: 'req,

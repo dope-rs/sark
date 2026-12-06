@@ -1,7 +1,7 @@
 use core::mem;
 use sark_http::field::metadata::block;
 
-use crate::common::message::capacity::ZstPush;
+use crate::common::message::promise::Authority;
 pub mod common;
 use sark_h3::conn::{
     Connection,
@@ -46,14 +46,14 @@ fn derives_settings() {
 
 #[test]
 fn prefixed_field_limit() {
-    use common::{conn::build::Fields as _, field::entry, message::promise::Authority};
+    use common::{conn::build::Fields as _, field::entry};
     use dope_quic::wire::stream::Id;
     use sark_core::manifold::stream::Boundary;
     use sark_h3::conn::{
         event::Event,
         io::{Receive, Send, Step},
     };
-    use sark_http::field::literal;
+    use sark_http::literal;
 
     let mut conn = plan::Config::new(Config {
         ingress: Ingress {
@@ -72,7 +72,7 @@ fn prefixed_field_limit() {
         .try_headers()
         .expect("response");
     Receive::new(&mut conn)
-        .owned(Id::ZERO, fields, Boundary::End)
+        .append(Id::ZERO, fields, Boundary::End)
         .expect("response admission");
     assert!(matches!(
         conn.events().poll_token().expect("response head"),
@@ -94,7 +94,7 @@ fn reports_qpack_footprint() {
 fn zst_authority_layout() {
     assert_eq!(
         mem::size_of::<Connection<'static>>(),
-        mem::size_of::<Connection<'static, RetainRaw, ZstPush>>(),
+        mem::size_of::<Connection<'static, RetainRaw, Authority>>(),
     );
 }
 
@@ -111,7 +111,8 @@ fn peer_field_accounting() {
         frame::Settings,
         qpack::encoder,
     };
-    use sark_http::field::{Lower, Value, literal, metadata::block::Connect};
+    use sark_http::field::{Lower, Value, metadata::block::Connect};
+    use sark_http::literal;
 
     for limit in [41, 42] {
         for implicit in [false, true] {
@@ -123,7 +124,7 @@ fn peer_field_accounting() {
                 Connect::Disabled,
             );
             Receive::new(&mut conn)
-                .owned(
+                .append(
                     Id::new(2).expect("control stream"),
                     peer.try_wire().expect("SETTINGS"),
                     Boundary::More,
@@ -182,7 +183,8 @@ fn reject_keeps_push_table() {
         frame::Settings,
         qpack::encoder,
     };
-    use sark_http::field::{literal, metadata::block::Connect};
+    use sark_http::field::metadata::block::Connect;
+    use sark_http::literal;
 
     let mut conn = Connection::<_, _, block::Plan>::new().expect("server");
     let peer = Settings::new(
@@ -192,7 +194,7 @@ fn reject_keeps_push_table() {
         Connect::Disabled,
     );
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(2).expect("control stream"),
             peer.try_wire().expect("SETTINGS"),
             Boundary::More,

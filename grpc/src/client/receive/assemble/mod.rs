@@ -5,17 +5,18 @@ use o3::{
         resident, segments,
         storage::{NonEmpty, Shared},
     },
-    depot, mem,
+    depot::{self, queue::indexed::lanes::entry},
+    mem,
 };
-use sark_core::manifold::{client::event::Shutdown, schedule, stream::Boundary};
+use sark_core::manifold::{client::event::Shutdown, schedule::LANES, stream::Boundary};
 use sark_h2::{conn::event, stream};
 
 use crate::client::receive::claims::{Claims, Fault};
+use crate::client::receive::sealed::slot;
 use crate::{
-    Reason,
+    Reason, Retained,
     client::{Connection, config, state::calls},
     message,
-    protocol::section,
 };
 
 mod head;
@@ -27,18 +28,36 @@ pub(in crate::client) struct Assembler<'d> {
     pub(in crate::client) claims: Claims<'d>,
     pub(in crate::client) pending: Option<Pending<'d>>,
     pub(in crate::client) fault: Fault,
-    pub(in crate::client) closed: bool,
+    pub(in crate::client) end: End,
+}
+
+pub(in crate::client) enum End {
+    Open,
+    Clean(stream::Id),
+    Failed(Option<stream::Id>),
+}
+
+impl End {
+    pub(super) fn reason(&self, id: stream::Id) -> Option<Reason> {
+        match self {
+            Self::Clean(last) | Self::Failed(Some(last)) if id > *last => {
+                Some(Reason::ShutdownPending)
+            }
+            Self::Failed(_) => Some(Reason::ShutdownFailed),
+            _ => None,
+        }
+    }
 }
 
 pub(in crate::client) enum Pending<'d> {
     Head {
         stream: stream::Key,
-        fields: section::Owner,
+        fields: Retained,
         boundary: Boundary,
     },
     Trailers {
         stream: stream::Key,
-        fields: section::Owner,
+        fields: Retained,
     },
     Data {
         stream: stream::Key,
@@ -49,21 +68,15 @@ pub(in crate::client) enum Pending<'d> {
         stream: stream::Key,
         status: crate::Status,
     },
-    GoAway {
-        boundary: stream::Id,
-        shutdown: Shutdown,
-        next: usize,
-    },
 }
 
 impl Pending<'_> {
-    fn stream(&self) -> Option<stream::Key> {
+    fn stream(&self) -> stream::Key {
         match self {
             Self::Head { stream, .. }
             | Self::Trailers { stream, .. }
             | Self::Data { stream, .. }
-            | Self::Reset { stream, .. } => Some(*stream),
-            Self::GoAway { .. } => None,
+            | Self::Reset { stream, .. } => *stream,
         }
     }
 }
@@ -103,7 +116,7 @@ impl Failure {
 }
 
 struct Admission<'a, 'd> {
-    entry: schedule::Entry<'a, stream::Key, calls::Record<'d>>,
+    entry: entry::raw::Slot<'a, stream::Key, calls::Record<'d>, LANES, true>,
     requests: &'a depot::raw::Arena<calls::Pending>,
     ready: bool,
 }
@@ -119,13 +132,33 @@ impl<'d> Assembler<'d> {
             claims: Claims::try_new(limits)?,
             pending: None,
             fault: Fault::new(),
-            closed: false,
+            end: End::Open,
         })
+    }
+
+    pub(in crate::client) fn disconnect(
+        &mut self,
+        calls: &mut calls::Store<'d>,
+    ) -> Option<crate::Status> {
+        self.pending = None;
+        self.end = End::Open;
+        if !calls.records.is_empty() {
+            for index in 0..calls.records.capacity() {
+                if let Some(mut slot) = calls.records.entry_at_mut(index)
+                    && let Some(response) = &mut slot.get_mut().response
+                    && let Some(message) = response.message.take()
+                {
+                    self.fault
+                        .release(&mut self.claims.budget, Some(message.charge));
+                }
+            }
+        }
+        self.fault.take().map(|error| error.take().0)
     }
 
     /// Releases only this stream's pending event before its call is retired.
     pub(in crate::client) fn discard(&mut self, stream: stream::Key) {
-        let matches = self.pending.as_ref().and_then(Pending::stream) == Some(stream);
+        let matches = self.pending.as_ref().map(Pending::stream) == Some(stream);
         if matches {
             self.pending = None;
         }
@@ -180,7 +213,6 @@ impl<'d> Assembler<'d> {
         Ok(false)
     }
 
-    /// Closed admission keeps the visited prefix complete; cancellation only removes slots.
     fn goaway(
         &mut self,
         calls: &mut calls::Store<'d>,
@@ -188,45 +220,46 @@ impl<'d> Assembler<'d> {
         waiters: &table::Table<'d>,
         boundary: stream::Id,
         shutdown: Shutdown,
-        next: usize,
-    ) -> Result<bool, crate::Status> {
-        self.closed = true;
-        for index in next..calls.records.capacity() {
+    ) -> Result<(), crate::Status> {
+        let last = match self.end {
+            End::Open => None,
+            End::Clean(last) => Some(last),
+            End::Failed(_) => return Ok(()),
+        };
+        self.end = match shutdown {
+            Shutdown::Clean if last.is_some_and(|last| last <= boundary) => return Ok(()),
+            Shutdown::Clean => End::Clean(boundary),
+            Shutdown::Failed => End::Failed(last),
+        };
+        for index in 0..calls.records.capacity() {
             let Some(mut entry) = calls.records.entry_at_mut(index) else {
                 continue;
             };
-            if matches!(shutdown, Shutdown::Clean) && entry.key().id() <= boundary {
-                continue;
-            }
-            let Some(response) = entry.get_mut().response.as_ref() else {
+            let Some(reason) = self.end.reason(entry.key().id()) else {
                 continue;
             };
-            if !self.claims.try_ready(response.target.mode())? {
-                self.pending = Some(Pending::GoAway {
-                    boundary,
-                    shutdown,
-                    next: index,
-                });
-                return Ok(true);
+            if entry.get_mut().response.is_none() {
+                continue;
             }
-            let reason = match shutdown {
-                Shutdown::Clean => Reason::ShutdownPending,
-                Shutdown::Failed => Reason::ShutdownFailed,
+            let reply =
+                calls::cancel(entry.into_inner(), &calls.requests, conn).ok_or_else(|| {
+                    crate::Status::new(crate::Code::Internal, Reason::TerminalUnknown)
+                })?;
+            self.fault
+                .release(&mut self.claims.budget, reply.message.map(|msg| msg.charge));
+            self.claims.shutdown(reply.target, reason)?;
+            let index = match reply.target {
+                calls::Target::Unary(key) => key.slot(),
+                calls::Target::Streaming(key) => key.slot(self.claims.offset),
             };
-            self.reject(
-                entry.into_inner(),
-                &calls.requests,
-                conn,
-                waiters,
-                crate::Status::new(crate::Code::Unavailable, reason),
-            )?;
+            slot(waiters, index).wake();
         }
-        Ok(false)
+        Ok(())
     }
 
     fn complete(
         &mut self,
-        entry: schedule::Entry<'_, stream::Key, calls::Record<'d>>,
+        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, true>,
         waiters: &table::Table<'d>,
         status: crate::Status,
     ) -> Result<(), crate::Status> {
@@ -258,7 +291,7 @@ impl<'d> Assembler<'d> {
 
     fn reject(
         &mut self,
-        entry: schedule::Entry<'_, stream::Key, calls::Record<'d>>,
+        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, true>,
         requests: &depot::raw::Arena<calls::Pending>,
         conn: &mut Connection<'d>,
         waiters: &table::Table<'d>,
@@ -272,7 +305,7 @@ impl<'d> Assembler<'d> {
 
     pub(in crate::client) fn cancel(
         &mut self,
-        entry: schedule::Entry<'_, stream::Key, calls::Record<'d>>,
+        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, true>,
         requests: &depot::raw::Arena<calls::Pending>,
         conn: &mut Connection<'d>,
         waiters: &table::Table<'d>,

@@ -6,7 +6,7 @@ use crate::{
         flat,
         handle::{
             self, decode, dispatch, head,
-            task::{body::Body, h2},
+            task::h2::{self, input::task_input},
             tasks::h2::emit,
         },
     },
@@ -19,11 +19,10 @@ pub(in crate::app::serve::handle::task) fn build(
     context: &handle::Context<'_, '_, '_>,
     dispatch: &dispatch::Dispatch,
     parser: &head::Head,
-    body: &Body,
     h2_queue: &flat::Flat,
-) -> syn::Result<TokenStream> {
+) -> syn::Result<(TokenStream, TokenStream)> {
     let Some(h2) = paths.h2() else {
-        return Ok(TokenStream::new());
+        return Ok(Default::default());
     };
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
@@ -38,7 +37,7 @@ pub(in crate::app::serve::handle::task) fn build(
     let full = &context.exec.fiber;
     let [id, wire, mode, report, fields] = names.idents(["__ID", "__W", "__M", "__P", "__F"]);
     let turn = names.lifetime("__turn");
-    let [native, driver, requests, registry, index] = names.locals([
+    let [native, driver, requests, registry, index] = names.idents([
         "__native",
         "__driver",
         "__requests",
@@ -64,7 +63,6 @@ pub(in crate::app::serve::handle::task) fn build(
         &quote!(::core::convert::Infallible),
         false,
     );
-    let incoming = &body.h2;
     let graph = if context
         .plan
         .entries
@@ -86,6 +84,9 @@ pub(in crate::app::serve::handle::task) fn build(
         &h2_queue.ty,
     );
     let ctor = quote!(#name<#core_id #call_a, #core::life::mode::Disabled, ()>);
+    let (input, incoming, def) = task_input(paths, context)?;
+    let (life_op, rows) = h2::task(paths, context, parser, h2, &input, &h2_queue.ty, &ctor);
+    drop(input);
     let request = quote!(#core_id #call_a);
     let queue_t = if context.exec.queued().next().is_some() {
         h2_queue.ty.clone()
@@ -95,7 +96,7 @@ pub(in crate::app::serve::handle::task) fn build(
     let actual_b = quote!(#bounds #task_b #prod_b #invoke_b);
     let selected = if context.exec.queued().next().is_some() {
         let contract = quote!(#h2::server::task::raw::Queued<'d, #id, #request>);
-        let methods = emit(paths, context, h2_queue, incoming, &contract);
+        let methods = emit(paths, context, h2_queue, &incoming, &contract);
         quote! {
             unsafe impl #params #contract for #queue_t
             where #actual_b {
@@ -105,14 +106,14 @@ pub(in crate::app::serve::handle::task) fn build(
     } else {
         proc_macro2::TokenStream::new()
     };
-    let task = names.local("__task");
-    let [call, observe] = names.locals(["__call", "__observe"]);
-    let this = names.local("this");
+    let task = names.ident("__task");
+    let [call, observe] = names.idents(["__call", "__observe"]);
+    let this = names.ident("this");
     let f_tasks = local("tasks");
     let active = context.exec.queued().next().is_some();
-    let carrier = names.local("__connection");
+    let carrier = names.ident("__connection");
     let [capacity, stream, owner, cause] =
-        names.locals(["__capacity", "__stream", "__owner", "__cause"]);
+        names.idents(["__capacity", "__stream", "__owner", "__cause"]);
     let removed = names.lifetime("__removed");
     let (idx_type, reg_type, new_idx, count, take, close) = if active {
         (
@@ -164,8 +165,8 @@ pub(in crate::app::serve::handle::task) fn build(
         &syn::Lifetime::new("'d", proc_macro2::Span::call_site()),
     );
     let target = quote!(#h2::server::Target<'d, #id>);
-    let scope = names.local("__scope");
-    let error = names.local("__error");
+    let scope = names.ident("__scope");
+    let error = names.ident("__error");
     let task_t = if active {
         quote!(#full<#brand, 'd, #id>)
     } else {
@@ -212,9 +213,8 @@ pub(in crate::app::serve::handle::task) fn build(
         fn has_work(self: ::core::pin::Pin<&Self>, #sarg: #fiber::dope::core::driver::schedule::ready::task::owner::Scope<#target>) -> bool { #has }
         fn wake(self: ::core::pin::Pin<&mut Self>, #sarg: #fiber::dope::core::driver::schedule::ready::task::owner::Scope<#target>) -> #fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake { #awake }
     };
-    let (life_op, rows) = h2::task(paths, context, parser, h2, &h2_queue.ty, &ctor)?;
     let app = h2::application(paths, context, h2);
-    Ok(quote! {
+    let worker = quote! {
         #app
         impl #params #h2::server::task::raw::Worker<'d, #id> for #request
         where #actual_b {
@@ -233,7 +233,7 @@ pub(in crate::app::serve::handle::task) fn build(
                 #registry: &#removed mut Self::Registry,
                 #index: &mut Self::Index,
                 #stream: #h2::stream::Key,
-            ) -> ::core::option::Option<#h2::server::task::raw::Removed<#removed, Self::Task>> {
+            ) -> ::core::option::Option<#h2::server::task::registry::raw::Removed<#removed, Self::Task>> {
                 #take
             }
 
@@ -264,7 +264,7 @@ pub(in crate::app::serve::handle::task) fn build(
             #effects
             fn cancel<#mode>(
                 self: ::core::pin::Pin<&mut Self>,
-                #task: #h2::server::task::raw::Removed<'_, Self::Task>,
+                #task: #h2::server::task::registry::raw::Removed<'_, Self::Task>,
                 #call: #core::life::exchange::Id<
                     #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
                     #h2::stream::Key,
@@ -317,5 +317,6 @@ pub(in crate::app::serve::handle::task) fn build(
             #rows
         }
         #selected
-    })
+    };
+    Ok((def, worker))
 }

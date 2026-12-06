@@ -23,7 +23,7 @@ use dope::core::{
 };
 use dope_quic::{
     conn::id,
-    runtime::mux::{auth, router},
+    runtime::mux::auth,
     stream::{Retain, release},
     wire::stream,
 };
@@ -37,25 +37,10 @@ use std::{convert::Infallible, ops::ControlFlow, ptr, task::Poll};
 
 pub trait Reply<'d, R, const STREAM: bool, const ID: u8>: server::raw::Application<'d, ID> {
     fn poll<'plane, 'turn, 'scope, V, F, Case, O, L, E, B, Auth, const N: usize>(
-        selected: schedule::raw::Item<
-            'plane,
-            'turn,
-            'd,
-            Self::Queued,
-            server::Handle<'d, ID>,
-            server::Handle<'d, ID>,
-            Case,
-        >,
+        selected: super::Selected<'plane, 'turn, 'd, Self::Queued, Case, ID>,
         driver: &mut driver::Local<'d>,
         quota: task::Quota<'_, N>,
-        conns: router::Set<
-            'scope,
-            'd,
-            Auth,
-            server::Session<'d, Self, ID, L, E, O::Retention>,
-            ID,
-            B,
-        >,
+        conns: super::Connections<'scope, 'd, Auth, Self, ID, L, E, O::Retention, B>,
         life: &mut O,
         parent: Option<ready::Target<'d>>,
     ) -> step::Flow

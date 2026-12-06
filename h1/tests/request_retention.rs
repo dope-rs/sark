@@ -1,5 +1,6 @@
 pub mod common;
 
+use o3::buffer::bytes::window::Snapshot;
 use std::num::NonZero;
 
 use dope_test::alloc::Tracker;
@@ -7,7 +8,7 @@ use o3::buffer::write::consume::Consume as _;
 use sark_core::request::Wire;
 use sark_h1::{
     Cursor, session,
-    wire::{self, recv::Buffer},
+    wire::{self, recv::BODY_CAPACITY},
 };
 use sark_http::{
     h1::head::line,
@@ -31,13 +32,15 @@ fn retention_follows_window() {
         let end = offset + HEAD.len();
         input[offset..end].copy_from_slice(HEAD);
         let mut owner = if buffered {
-            let mut owner =
-                Buffer::try_copy(&input, NonZero::new(capacity).expect("head capacity"))
-                    .expect("head owner");
+            let mut owner = Snapshot::<BODY_CAPACITY>::try_copy(
+                &input,
+                NonZero::new(capacity).expect("head capacity"),
+            )
+            .expect("head owner");
             owner.try_consume(offset).expect("head window");
             owner
         } else {
-            Buffer::default()
+            Snapshot::<BODY_CAPACITY>::default()
         };
         let pointer = if buffered {
             owner.as_ref().as_ptr()
@@ -106,7 +109,7 @@ fn retains_fragmented_head() {
         Some(source.plan().path_span()),
     )
     .expect("request target and route");
-    let mut input = Buffer::default();
+    let mut input = Snapshot::<BODY_CAPACITY>::default();
     let mut cursor = Cursor::Buffered(&mut input);
     let origin = (source, &mut cursor);
     let (retained, count) = Tracker::count(|| unsafe {

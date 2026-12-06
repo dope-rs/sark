@@ -46,11 +46,10 @@ fn accepts_push_before_ack() {
         .try_prime()
         .expect("protocol fixture");
 
-    conn.streams()
-        .headers()
+    conn.egress()
         .request(headers::GET, Boundary::End)
         .expect("protocol scenario precondition");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
     let block = Fields::new(&[
         Entry::new(b":method", b"GET"),
         Entry::new(b":scheme", b"http"),
@@ -60,9 +59,7 @@ fn accepts_push_before_ack() {
     .try_encode()
     .expect("protocol fixture");
 
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_push(2, frame::Block::End))
-        .expect("protocol scenario precondition");
+    Session::new(&mut conn).assert_feed(Frame::new(1, &block).try_push(2, frame::Block::End));
 
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -70,7 +67,7 @@ fn accepts_push_before_ack() {
     ));
     assert!(matches!(
         conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(2).expect("fixture domain")),
         Some((_, value)) if value.state() == stream::State::ReservedRemote
@@ -90,19 +87,16 @@ fn rejects_push_after_ack() {
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
-    Session::new(&mut conn)
-        .try_feed(Controls::new(Ack::Complete).try_settings(&[]))
-        .expect("protocol scenario precondition");
+    Session::new(&mut conn).assert_feed(Controls::new(Ack::Complete).try_settings(&[]));
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::SettingsAck)
     ));
 
-    conn.streams()
-        .headers()
+    conn.egress()
         .request(headers::GET, Boundary::End)
         .expect("protocol scenario precondition");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
     let block = Fields::new(&[
         Entry::new(b":method", b"GET"),
         Entry::new(b":scheme", b"http"),
@@ -123,7 +117,7 @@ fn rejects_push_after_ack() {
         )))
     ));
     assert!(
-        conn.status()
+        conn.state()
             .streams()
             .get(Id::new(2).expect("fixture domain"))
             .is_none()
@@ -144,33 +138,26 @@ fn push_respects_capacity() {
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
-    conn.streams()
-        .headers()
+    conn.egress()
         .request(headers::GET, Boundary::End)
         .expect("protocol scenario precondition");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block[..1]).try_push(2, frame::Block::More))
-        .expect("protocol scenario precondition");
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block[1..]).try_continue(frame::Block::End))
-        .expect("protocol scenario precondition");
+    Session::new(&mut conn).assert_feed(Frame::new(1, &block[..1]).try_push(2, frame::Block::More));
+    Session::new(&mut conn).assert_feed(Frame::new(1, &block[1..]).try_continue(frame::Block::End));
     assert!(matches!(
         conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(2).expect("fixture domain")),
         Some((_, value)) if value.state() == stream::State::ReservedRemote
     ));
 
     Session::new(&mut conn).try_drain().expect("drain input");
-    Session::new(&mut conn)
-        .try_feed(Frame::new(1, &block).try_push(4, frame::Block::End))
-        .expect("protocol scenario precondition");
+    Session::new(&mut conn).assert_feed(Frame::new(1, &block).try_push(4, frame::Block::End));
     assert!(
-        (Wire::new(conn.output().0)
+        (Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol fixture"))
             == (Some((
@@ -180,7 +167,7 @@ fn push_respects_capacity() {
     );
     assert!(
         !conn
-            .status()
+            .state()
             .streams()
             .get(Id::new(4).expect("fixture domain"))
             .is_some()
@@ -205,12 +192,10 @@ fn all_push_hpack_splits() {
             .expect("protocol scenario precondition");
 
         Session::new(&mut conn)
-            .try_feed(Frame::new(1, &block[..split]).try_push(2, frame::Block::More))
-            .expect("protocol scenario precondition");
+            .assert_feed(Frame::new(1, &block[..split]).try_push(2, frame::Block::More));
         assert!(conn.next_event().is_none());
         Session::new(&mut conn)
-            .try_feed(Frame::new(1, &block[split..]).try_continue(frame::Block::End))
-            .expect("protocol scenario precondition");
+            .assert_feed(Frame::new(1, &block[split..]).try_continue(frame::Block::End));
 
         let (pushed, headers) = match Session::new(&mut conn)
             .try_event()

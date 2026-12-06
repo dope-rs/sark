@@ -26,7 +26,7 @@ pub struct Response<'d> {
 }
 
 #[sark_fiber::handler]
-pub fn show<'d>(request: Request) -> Response<'d> {
+pub(crate) fn show<'d>(request: Request) -> Response<'d> {
     Response {
         status: if request.req == 0 {
             Code::NOT_FOUND
@@ -45,12 +45,18 @@ pub struct DuplexState<C: Identity, const N: usize>(PhantomData<C>);
 pub const DUPLEX_STATE: DuplexState<KeyTag<0>, 1> = DuplexState(PhantomData);
 
 #[sark_fiber::duplex]
-pub fn first_duplex<C: Identity, const N: usize>(_: Connect, _: &DuplexState<C, N>) -> Session<C> {
+pub(crate) fn first_duplex<C: Identity, const N: usize>(
+    _: Connect,
+    _: &DuplexState<C, N>,
+) -> Session<C> {
     Session(PhantomData)
 }
 
 #[sark_fiber::duplex]
-pub fn second_duplex<C, const N: usize>(_: Connect, _: &DuplexState<C, N>) -> Session<KeyTag<1>>
+pub(crate) fn second_duplex<C, const N: usize>(
+    _: Connect,
+    _: &DuplexState<C, N>,
+) -> Session<KeyTag<1>>
 where
     C: Identity,
 {
@@ -58,14 +64,14 @@ where
 }
 
 sark_fiber::define_route! {
-    pub SingleDuplexApplication<C: Identity, const N: usize>: DuplexState<C, N> => {
+    pub(crate) SingleDuplexApplication<C: Identity, const N: usize>: DuplexState<C, N> => {
         CONNECT "*" => first_duplex,
         CONNECT("sark-echo") "/duplex" => first_duplex,
     }
 }
 
 sark_fiber::define_route! {
-    pub MultiDuplexApplication<C, const N: usize>: DuplexState<C, N>
+    pub(crate) MultiDuplexApplication<C, const N: usize>: DuplexState<C, N>
     where C: Identity
     => {
         CONNECT "*" => first_duplex,

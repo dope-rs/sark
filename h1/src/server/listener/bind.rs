@@ -8,10 +8,8 @@ use dope::net::link::egress::data;
 use o3::alloc;
 use sark_core::duplex;
 
-use crate::server::{
-    date,
-    deadline::{self, policies},
-};
+use crate::server::deadline::{self, policies};
+use sark_http::field::date;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Error {

@@ -1,6 +1,6 @@
 use crate::{
-    Code, metadata,
-    protocol::{request, section},
+    Code, Retained, metadata,
+    protocol::request,
     server::{
         Connection, Marked, call,
         config::{Call, Limits},
@@ -55,7 +55,14 @@ where
         Some(self.io.call_deadlines.as_ref()?.peek()?.1.at)
     }
 
-    pub(in crate::server) fn is_quiescent(&self, readyset: &set::State<Call, usize, 3>) -> bool {
+    pub(in crate::server) fn has_work(&self, readyset: &Marked, now: clock::Moment<'d>) -> bool {
+        matches!(self.deadline(), Some(at) if at <= now)
+            || !readyset.get::<1>().is_empty()
+            || self.io.work.blocked(readyset).is_some()
+            || self.rows.has_runnable()
+    }
+
+    pub(in crate::server) fn is_quiescent(&self, readyset: &Marked) -> bool {
         self.rows.is_empty()
             && self.io.input.is_empty()
             && self.io.output_messages == 0
@@ -65,13 +72,7 @@ where
             && readyset.get::<2>().is_empty()
             && self.deadline().is_none()
     }
-}
 
-impl<'d, Route, P: Iterator, T> Store<'d, Route, P, T>
-where
-    for<'value> &'value P::Item: buffer::raw::Initializer,
-    T: Default + From<metadata::Decoded>,
-{
     unsafe fn ready(readyset: &Marked, key: Key) -> Ready<'_> {
         unsafe {
             depot::raw::Project::project(
@@ -89,7 +90,7 @@ where
     ) {
         let key = entry.key();
         io.cancel(key);
-        if native.streams().headers().discard(key).is_continue() {
+        if native.egress().discard(key).is_continue() {
             entry.wake_egress();
         }
         let mut released = false;
@@ -119,7 +120,7 @@ where
                     Phase::Partial(()) => {
                         let key = entry.key();
                         entry.discard();
-                        native.streams().cancel(key, ErrorCode::InternalError);
+                        native.egress().cancel(key, ErrorCode::InternalError);
                         return;
                     }
                 }
@@ -187,7 +188,7 @@ where
         mut entry: Row<'_, 'd, Route, P, T>,
         readyset: &Marked,
         native: &mut Connection<'d, E, impl RawSelection>,
-        raw: section::Owner,
+        raw: Retained,
         boundary: Boundary,
     ) {
         let ready = unsafe { Self::ready(readyset, entry.key()) };
@@ -222,7 +223,7 @@ where
                 return ControlFlow::Break(());
             };
             let Some(item) = book.pop_due(now.into()) else {
-                native.control().goaway(ErrorCode::InternalError);
+                native.goaway(ErrorCode::InternalError);
                 continue;
             };
             if let Some(entry) = self.rows.entry(item.key) {
@@ -235,7 +236,7 @@ where
 
     /// # Safety
     /// Use this store's original bitmap, limits and event budget.
-    pub(in crate::server) unsafe fn semantic<G, E>(
+    pub(in crate::server) unsafe fn semantic<E>(
         &mut self,
         readyset: &Marked,
         native: &mut Connection<'d, E, impl RawSelection>,
@@ -244,19 +245,19 @@ where
     ) -> ControlFlow<()>
     where
         E: event::Evidence,
-        G: call::raw::Application<'d, Call = call::raw::State<'d, Route, P, Code, T>>,
+        Route: call::raw::Application<'d, Producer = P, Trailers = T>,
     {
         let Some(_permit) = events.permit() else {
             return ControlFlow::Break(());
         };
         let Some(selected) = set::Entry::take_front(readyset, set::Id::at::<0>()) else {
-            native.control().goaway(ErrorCode::InternalError);
+            native.goaway(ErrorCode::InternalError);
             return ControlFlow::Break(());
         };
         let ready = selected.into_entry();
         let index = ready.index().raw();
         let Some(mut entry) = self.rows.entry_at_mut(index) else {
-            native.control().goaway(ErrorCode::InternalError);
+            native.goaway(ErrorCode::InternalError);
             return ControlFlow::Break(());
         };
         let input = unsafe { entry.get_mut().input() };
@@ -270,7 +271,7 @@ where
                     }));
                     let ready = token.bind(ready);
                     let io = token.bind(&mut self.io);
-                    unsafe { G::respond_call(call, ready, io, limits) };
+                    unsafe { Route::respond_call(call::raw::Reply(call), ready, io, limits) };
                 });
                 entry.activate(schedule::Activation::control(None));
             }

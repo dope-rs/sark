@@ -49,7 +49,7 @@ pub(super) fn emit(
     let core = &paths.core;
     let http = &paths.http;
     let only = names.ident("__SARK_PATH_ONLY");
-    let [state, tail, target, end, proto] = names.locals([
+    let [state, tail, target, end, proto] = names.idents([
         "__route_state",
         "__route_tail",
         "__target",

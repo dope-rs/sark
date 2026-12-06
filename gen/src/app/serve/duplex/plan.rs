@@ -190,7 +190,7 @@ impl<'spec> Plan<'spec> {
         let core = &paths.core;
         let env = self.spec.state_generics.lifetime("env");
         let state = self.spec.state.ty();
-        let value = self.spec.state_generics.local("__session");
+        let value = self.spec.state_generics.ident("__session");
         let output = self.ty(paths, mux);
         self.families(mux)
             .map(|(family, route)| {
@@ -225,7 +225,7 @@ impl<'spec> Plan<'spec> {
     fn definition(&self, paths: &Paths, mux: bool) -> proc_macro2::TokenStream {
         let symbols = &self.spec.state_generics;
         let [v_input, v_output, v_buf, v_pend, v_sess] =
-            symbols.locals(["input", "output", "scratch", "pending", "session"]);
+            symbols.idents(["input", "output", "scratch", "pending", "session"]);
         let l_env = self.spec.state_generics.lifetime("env");
         use quote::quote;
         let ns_core = &paths.core;

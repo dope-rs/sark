@@ -1,11 +1,8 @@
+use o3::buffer::{storage, write, write::consume};
 use std::num;
 
-use o3::buffer::{
-    storage,
-    write::{self, Init as _, consume},
-};
-
 mod raw;
+pub(crate) mod sealed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -28,6 +25,16 @@ pub enum BindError {
     Payload { expected: usize, actual: usize },
     Mask { expected: bool, actual: bool },
     Capacity { required: usize, available: usize },
+}
+
+impl From<consume::Error> for BindError {
+    fn from(error: consume::Error) -> Self {
+        let (required, room) = error.into_parts();
+        Self::Capacity {
+            required: required.get(),
+            available: room,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -253,28 +260,20 @@ impl<'p> Frame<'p> {
         }
     }
 
-    pub(crate) const fn wire_len(self) -> usize {
+    const fn wire_len(&self) -> usize {
         self.payload.len() + self.header.len(self.mask.is_some())
     }
 
     pub fn encode(self, dst: &mut [u8]) -> Result<usize, BindError> {
         let mut output = write::raw::Slice::new(dst);
-        output.try_init(&self).map_err(|error| {
-            let (required, room) = error.into_parts();
-            BindError::Capacity {
-                required: required.get(),
-                available: room,
-            }
-        })?;
+        sealed::try_write(&self, &mut output)?;
         Ok(output.len())
     }
 
     /// Builds one exact-capacity shared owner. A masked payload is read and
     /// written once; freezing transfers the same allocation into egress.
-    pub fn try_owned(self) -> Result<storage::Shared, storage::BuildError<consume::Error>> {
-        let mut owned = storage::Owned::try_with(self.wire_len())?;
-        owned.try_init(&self).map_err(storage::BuildError::Build)?;
-        Ok(owned.freeze())
+    pub fn try_owned(self) -> Result<storage::Shared, storage::AllocError> {
+        Ok(sealed::try_owned(&self)?.freeze())
     }
 }
 

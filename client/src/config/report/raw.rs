@@ -16,12 +16,12 @@ use o3::{
 };
 
 use crate::{
-    capacity,
     config::{
         self,
         report::{Arm, Disarm, Failure, Native, Retain},
     },
     conn::{self, Cause, Error},
+    exchange::capacity,
 };
 
 #[doc(hidden)]

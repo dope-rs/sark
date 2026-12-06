@@ -45,7 +45,7 @@ pub(super) fn receive(
         tail,
         flow,
         buffer,
-    ] = names.locals([
+    ] = names.idents([
         "app_state",
         "ctx",
         "driver",
@@ -123,7 +123,7 @@ pub(super) fn receive(
         }
     };
     let h2c = plan.cleartext.map(|h2| {
-        let prefix = names.local("prefix");
+        let prefix = names.ident("prefix");
         let request = &plan.state.name;
         let initial = plan.connection(
             paths,
@@ -186,7 +186,7 @@ pub(super) fn audit(
         chunks,
         ingress,
         pending,
-    ] = names.locals([
+    ] = names.idents([
         "state_value",
         "active_value",
         "header",

@@ -90,11 +90,7 @@ pub(in crate::conn::io::ingress) fn ingest<
     boundary: Boundary,
     released: &mut usize,
 ) -> Result<Option<Id>, conn::Error> {
-    let role = if H::REQUEST {
-        event::Role::Server
-    } else {
-        event::Role::Client
-    };
+    let role = event::Role::for_head::<H>();
     if state.data_barrier == Barrier::Discarding {
         if parts.ingress.events.is_full()
             || recv.has_credit() && parts.ingress.receive_credits.is_full()
@@ -289,7 +285,7 @@ where
     H: block::Initial,
     C: block::Initial,
     S: crate::Source + ?Sized,
-    event::Queued<'d, P, H>: From<(K, Head<P, C>)> + From<(Head<P, ()>, K)>,
+    event::Event<'d, event::Token, P, H>: From<(K, Head<P, C>)> + From<(Head<P, ()>, K)>,
 {
     let decoded = match decoder::section::<P, A, H, C, S>(
         parts,
@@ -343,11 +339,7 @@ where
             vacancy.push_back(event::Event::from((key, head)));
         }
         Final::Other(head, _) => {
-            let role = if H::REQUEST {
-                event::Role::Server
-            } else {
-                event::Role::Client
-            };
+            let role = event::Role::for_head::<H>();
             if state.content == block::Content::Tunnel {
                 return Err(conn::Error::FrameUnexpected(state.violation::<PUSH>(
                     stream,
@@ -454,12 +446,13 @@ where
     let wake = parts
         .session
         .pushes
-        .promised(push_id, identity, method)
-        .map_err(conn::Error::Push)?;
+        .prepare(push_id, identity, method)
+        .map_err(conn::Error::Push)?
+        .commit();
     ingress::try_event(&mut parts.ingress.events)?.push_back(event::Event::PushPromise {
         message,
         push_id: push_id.get(),
-        head: head.discard_control(),
+        head: head.drop_control(),
     });
     Ok(wake)
 }

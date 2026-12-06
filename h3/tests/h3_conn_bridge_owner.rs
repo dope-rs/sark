@@ -1,6 +1,6 @@
 use sark_h3::{conn::Error, stream::Mismatch};
-use sark_http::field::literal;
 use sark_http::field::metadata::block;
+use sark_http::literal;
 
 use crate::common::{
     conn::bridge::{Pair, Releases},

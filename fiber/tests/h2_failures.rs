@@ -26,8 +26,7 @@ fn length_credit() {
                 let length = length.to_string();
                 let stream = peer
                     .client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request(
                         Request::new(b"/large")
                             .try_length(length.as_bytes())
@@ -46,8 +45,7 @@ fn length_credit() {
 
             let bad = peer
                 .client
-                .streams()
-                .headers()
+                .egress()
                 .request(
                     Request::new(b"/large")
                         .try_length(b"1")
@@ -66,8 +64,7 @@ fn length_credit() {
             let exact = LARGE_JSON_LEN.to_string();
             let next = peer
                 .client
-                .streams()
-                .headers()
+                .egress()
                 .request(
                     Request::new(b"/large")
                         .try_length(exact.as_bytes())
@@ -191,12 +188,12 @@ fn reset_reuses_slot() {
 
                     let (first, _) = peer
                         .client
-                        .status()
+                        .state()
                         .streams()
                         .get(first)
                         .expect("active blocked stream");
                     peer.client
-                        .streams()
+                        .egress()
                         .try_cancel(first, ErrorCode::Cancel)
                         .expect("cancel exact blocked task");
                     let next = Request::new(b"/quick")
@@ -240,15 +237,15 @@ fn route_rollback() {
             let (_, response) = peer.try_response(next).expect("H2 peer response");
             assert_eq!(response, b"quick");
 
-            let streams = peer.client.status().streams();
+            let streams = peer.client.state().streams();
             let (first, _) = streams.get(first).expect("active first route stream");
             let (second, _) = streams.get(second).expect("active second route stream");
             peer.client
-                .streams()
+                .egress()
                 .try_cancel(first, ErrorCode::Cancel)
                 .expect("cancel first route task");
             peer.client
-                .streams()
+                .egress()
                 .try_cancel(second, ErrorCode::Cancel)
                 .expect("cancel second route task");
             peer.try_flush().expect("H2 peer flush");
@@ -278,12 +275,12 @@ fn reset_body_credit() {
 
             let (stale, _) = peer
                 .client
-                .status()
+                .state()
                 .streams()
                 .get(stale)
                 .expect("active pending stream");
             peer.client
-                .streams()
+                .egress()
                 .try_cancel(stale, ErrorCode::Cancel)
                 .expect("reset pending builder");
             let next = Request::new(b"/large")

@@ -45,20 +45,8 @@ impl super::Session<Tag> for Session {
         self.order.map(num::NonZero::<u64>::get)
     }
 
-    fn stage(&mut self, id: u64, charge: hold::Charge) -> bool {
-        if charge.is_empty() {
-            return false;
-        }
-        self.staging = Some((id, charge));
-        true
-    }
-
-    fn clear_staged(&mut self, charge: hold::Charge) -> bool {
-        if charge.is_empty() {
-            return false;
-        }
-        self.staging = None;
-        true
+    fn staging(&mut self, charge: hold::Charge) -> Option<&mut Option<(u64, hold::Charge)>> {
+        (!charge.is_empty()).then_some(&mut self.staging)
     }
 
     fn staged(&self) -> Option<(u64, hold::Charge)> {

@@ -11,7 +11,7 @@ use o3::{
     mem,
 };
 use sark_core::life::session;
-use sark_http::preface;
+use sark_http::{field::metadata::section::Policy, preface};
 
 use crate::{
     conn,
@@ -53,9 +53,9 @@ pub(crate) enum Frame<'a, C: session::Storage> {
     },
 }
 
-pub(crate) struct Data<'a, 'd, S, B, C: session::Storage, E: event::Evidence, K: Initial> {
+pub(crate) struct Data<'a, 'd, P: Policy, C: session::Storage, E: event::Evidence, K: Initial> {
     pub(crate) frame: Frame<'a, C>,
-    pub(crate) event: mem::raw::Vacant<'a, event::Event<'d, K, S, B, E>>,
+    pub(crate) event: mem::raw::Vacant<'a, event::Event<'d, K, P, E>>,
     pub(crate) payload: event::raw::DataPayload<'d>,
 }
 
@@ -65,16 +65,11 @@ pub(crate) struct FrameInput<
 > {
     pub(crate) bytes: queue::Fifo<C>,
     pub(in crate::conn) retention: hold::Retention<C>,
-    payloads: payloads::Store<'d>,
+    payloads: event::raw::Payloads<'d>,
     preface: ingress::PrefacePhase,
 }
 
 pub(crate) struct Full<C>(mem::Rejected<C, queue::Error>);
-
-pub(crate) enum Append<C> {
-    Full(Full<C>),
-    Copy(hold::CopyError),
-}
 
 impl<C> Full<C> {
     pub(crate) fn into_parts(self) -> (C, conn::Error) {
@@ -157,13 +152,13 @@ pub(crate) trait Source<'d, C: session::Storage> {
         Ok((start + 1, len - required))
     }
 
-    fn prepare_data<'a, S, B, E: event::Evidence, K: Initial>(
+    fn prepare_data<'a, P: Policy, E: event::Evidence, K: Initial>(
         &'a mut self,
-        event: mem::raw::Vacant<'a, event::Event<'d, K, S, B, E>>,
+        event: mem::raw::Vacant<'a, event::Event<'d, K, P, E>>,
         start: usize,
         len: usize,
         total: usize,
-    ) -> Result<Data<'a, 'd, S, B, C, E, K>, conn::Error> {
+    ) -> Result<Data<'a, 'd, P, C, E, K>, conn::Error> {
         let payload = self.retain_data(start, len)?;
         let frame = self.prepare(total)?;
         Ok(Data {
@@ -208,17 +203,9 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
         Ok(Self {
             bytes: queue::Fifo::try_with(capacity)?,
             retention: hold::Retention::default(),
-            payloads: payloads::Store::try_new(plan)?,
+            payloads: event::raw::Payloads::try_new(plan)?,
             preface,
         })
-    }
-
-    pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<(), Append<C>> {
-        let bytes = match self.retention.try_copy(bytes) {
-            Ok(bytes) => bytes,
-            Err(error) => return Err(Append::Copy(error)),
-        };
-        self.push(bytes).map_err(Append::Full)
     }
 
     pub(crate) fn push(&mut self, bytes: C) -> Result<(), Full<C>> {

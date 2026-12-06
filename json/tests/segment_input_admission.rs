@@ -1,4 +1,4 @@
-use o3::mem::{Rejected, slot::raw::Vacant};
+use o3::mem::slot::raw::Vacant;
 use sark_json::segment::raw::Materialize;
 use std::{convert::Infallible, hint::black_box, mem::MaybeUninit};
 use std::{ops::ControlFlow, task::Poll};
@@ -47,15 +47,17 @@ fn push_retries() {
     let owner = Shared::try_copy(br#"{"value":123}"#).expect("input owner");
     let pointer = owner.as_ref().as_ptr();
     let owner = Data::<(), Infallible>::new(Shared::<resident::State<'_>>::from(owner));
-    let owner = match Tracker::fail_after(0, || {
+    let Err(rejected) = Tracker::fail_after(0, || {
         let result = decoder.get_mut().try_push(owner);
-        black_box((result, &mut decoder))
-            .0
-            .map_err(Rejected::into_parts)
-    }) {
-        Err((owner, PushError::Allocation(alloc::Error::Exhausted))) => owner,
-        _ => panic!("input reservation exhausted"),
+        black_box((result, &mut decoder)).0
+    }) else {
+        panic!("allocation must reject the input");
     };
+    let (owner, error) = rejected.into_parts();
+    assert!(matches!(
+        error,
+        PushError::Allocation(alloc::Error::Exhausted)
+    ));
     assert_eq!(
         owner
             .as_ref()

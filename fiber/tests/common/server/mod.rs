@@ -1,14 +1,15 @@
 use dope_tls::rustls;
-use std::{convert::Infallible, net, ops::ControlFlow, time};
+use std::{convert::Infallible, fmt::Debug, net, ops::ControlFlow, time};
 
 use dope::{
     core::{
+        BranchError,
         client::provider,
         driver::{
             route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn},
             settings::{self, claim::Needs, errors},
         },
-        executor::{self, session::Observed},
+        executor::{Build as _, session::OBSERVE},
         io::socket::{
             self, Listener,
             option::{Buffer, Switch},
@@ -21,20 +22,27 @@ use dope::{
         timing::interval::Interval,
     },
     net::tcp,
-    runtime::random::HashState,
+    runtime::{process, random::HashState},
 };
 use dope_test::{
     harness::{
         observe::VecCellExt as _,
         server::{self, Pair},
     },
-    reclaim::Reports,
+    reclaim::{self, Reports},
 };
 use sark_core::life::{self, mode};
-use sark_fiber::{Config, Throughput, server::Build};
-use sark_h1::server::{listener, run};
+use sark_fiber::{
+    Config, Throughput,
+    server::{Build, Serve},
+};
+use sark_h1::server::{listener, run, run::prepare};
 
-use crate::common::{client::Shutdown, route::keep::KeepAliveDispatch};
+use crate::common::{
+    Topology,
+    client::{Shutdown, tls::Keys},
+    route::keep::KeepAliveDispatch,
+};
 
 /// Maximum connection count shared by deterministic server scenarios.
 pub const MAX_CONNECTIONS: usize = 16;
@@ -52,89 +60,145 @@ pub struct Plan {
     buffers: Option<Buffer>,
 }
 
+#[derive(Debug)]
+pub enum Error {
+    Prepare(BranchError<prepare::Error, errors::Claim>),
+    Execute(String),
+    Reclaim(reclaim::Error),
+    Tls(dope_tls::Error),
+    Wire(Vec<Failure>),
+}
+
 impl Plan {
-    pub fn run<C, O>(
-        plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
-        context: C,
+    pub fn finish<B: Debug, T, E: Debug, X: Debug, R>(
+        _: &mut R,
+        outcome: Result<T, provider::Diagnostic<'_, B, T, E, X>>,
+    ) -> Result<T, String> {
+        outcome.map_err(|failure| format!("{:?}", failure.cause))
+    }
+
+    pub fn try_run<O>(
+        plan: Topology,
+        context: process::Shutdown<'_>,
         listener: Listener,
         observer: O,
-    ) where
-        C: executor::Build,
-        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
+    ) -> Result<(), Error>
+    where
         O: for<'d> life::Observer<Id<'d, KeyTag<HTTP_LISTENER_ID>>, u64>,
     {
         let (plan, clock, layout) = plan
             .with_bound(listener)
             .prepare()
-            .expect("prepare listener");
+            .map_err(Error::Prepare)?;
         let mut place = Default::default();
         let exec = context
             .try_build(layout, &mut place)
-            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
+            .map_err(|cause| Error::Execute(format!("driver creation: {:?}", cause.kind())))?;
         let mut reports = Self::reports(layout);
-        let _done = exec.observe(
-            (),
-            (observer, plan, clock),
-            |(observer, plan, clock), _, session| {
-                let (install, deadline) = plan.into_install(wire::Identity);
-                let hash = HashState::new(session.driver(), Domain::for_listener(0));
-                let prepared = install
-                    .prepare(hash, session.driver())
-                    .map_err(manifold::BuildError::Create)
-                    .map_err(Build::<Infallible>::Listener)
-                    .map_err(lending::Error::Build)?;
-                let binding = prepared.binding(session.driver().driver_ref());
-                let app = KeepAliveDispatch::try_new(
-                    &(),
-                    Config::new(MAX_CONNECTIONS),
-                    mode::Observed::new(observer),
-                    binding,
-                    deadline,
-                    &clock,
-                )
-                .map_err(manifold::BuildError::Factory)
-                .map_err(Build::Listener)
-                .map_err(lending::Error::Build)?;
-                let watch = Watch::new();
-                let listener = prepared
-                    .build(app, &watch, session.driver())
-                    .map_err(manifold::BuildError::Create)
+        let _done = exec
+            .observe(
+                (),
+                (observer, plan, clock),
+                |(observer, plan, clock), _, session| {
+                    let (install, deadline) = plan.into_install(wire::Identity);
+                    let hash = HashState::new(session.driver(), Domain::for_listener(0));
+                    let prepared = install
+                        .prepare(hash, session.driver())
+                        .map_err(manifold::BuildError::Create)
+                        .map_err(Build::<Infallible>::Listener)
+                        .map_err(lending::Error::Build)?;
+                    let binding = prepared.binding(session.driver().driver_ref());
+                    let app = KeepAliveDispatch::try_new(
+                        &(),
+                        Config::new(MAX_CONNECTIONS),
+                        mode::Observed::new(observer),
+                        binding,
+                        deadline,
+                        &clock,
+                    )
+                    .map_err(manifold::BuildError::Factory)
                     .map_err(Build::Listener)
                     .map_err(lending::Error::Build)?;
-                let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(session.driver())
-                    .map_err(manifold::BuildError::Create)
-                    .map_err(Build::Listener)
-                    .map_err(lending::Error::Build)?;
-                let root = run::Root::new(listener, &clock, date);
-                let outcome =
-                    Observed::run_for(session, root, time::Duration::from_secs(2), |app| {
-                        app.run(()).map(ControlFlow::Continue)
-                    });
-                watch.finish(outcome).map_err(lending::Error::Run)
-            },
-            &mut reports,
-            |reports, outcome| provider::finish(reports, outcome, crate::common::expect),
-        );
-        std::assert_matches!(Shutdown.try_observe(reports), Ok(()), "native reclamation");
+                    let watch = Watch::new();
+                    let listener = prepared
+                        .build(app, &watch, session.driver())
+                        .map_err(manifold::BuildError::Create)
+                        .map_err(Build::Listener)
+                        .map_err(lending::Error::Build)?;
+                    let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(session.driver())
+                        .map_err(manifold::BuildError::Create)
+                        .map_err(Build::Listener)
+                        .map_err(lending::Error::Build)?;
+                    let root = run::Root::new(listener, &clock, date);
+                    let outcome =
+                        OBSERVE.run_for(session, root, time::Duration::from_secs(2), |app| {
+                            app.run(()).map(ControlFlow::Continue)
+                        });
+                    watch.finish(outcome).map_err(lending::Error::Run)
+                },
+                &mut reports,
+                |report, result| provider::Diagnostic::finish(report, result, Self::finish),
+            )
+            .map_err(Error::Execute)?;
+        Shutdown.try_observe(reports).map_err(Error::Reclaim)
     }
 
-    pub fn isolated() -> Result<
-        (
-            Pair,
-            run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, sark_fiber::Throughput>,
-        ),
-        server::Error,
-    > {
+    pub fn isolated() -> Result<(Pair, Topology), server::Error> {
         let pair = Pair::bind()?;
         let plan = Self::new(pair.addr(), time::Duration::from_secs(10)).build();
         Ok((pair, plan))
     }
 
+    pub fn try_serve<A: Serve<S>, S>(
+        plan: Topology,
+        context: process::Shutdown<'_>,
+        state: S,
+        config: A::Config,
+    ) -> Result<(), Error> {
+        let reports = Self::try_plain::<A, S>(plan, context, state, config)?;
+        Shutdown.try_observe(reports).map_err(Error::Reclaim)
+    }
+
+    pub fn try_plain<A: Serve<S>, S>(
+        plan: Topology,
+        context: process::Shutdown<'_>,
+        state: S,
+        config: A::Config,
+    ) -> Result<Reports<1>, Error> {
+        let mut reports = Self::try_reports(&plan)?;
+        let _done = A::serve(plan, context, state, config, &mut reports, Self::finish)
+            .map_err(Error::Execute)?;
+        Ok(reports)
+    }
+
+    pub fn try_tls<A: Serve<S>, S: failure::Policy<tls::Tls<rustls::ServerConnection>>>(
+        plan: Topology,
+        context: process::Shutdown<'_>,
+        state: S,
+        config: A::Config,
+        keys: Keys,
+    ) -> Result<(), Error> {
+        let wire = endpoint::Config::from(keys.try_server([], None).map_err(Error::Tls)?);
+        let mut reports = Self::try_reports(&plan)?;
+        let _done = A::serve_with(
+            plan,
+            wire,
+            context,
+            state,
+            config,
+            &mut reports,
+            Self::finish,
+        )
+        .map_err(Error::Execute)?;
+        Shutdown.try_observe(reports).map_err(Error::Reclaim)
+    }
+
     /// Observes retirement against this server's resolved descriptor allocation.
-    pub fn try_reports(plan: &impl settings::Resource) -> Result<Reports<1>, errors::Claim> {
-        Ok(Self::reports(
-            Needs::from_tree(plan)?.resolve::<Throughput>()?,
-        ))
+    pub fn try_reports(plan: &impl settings::Resource) -> Result<Reports<1>, Error> {
+        Needs::from_tree(plan)
+            .and_then(|needs| needs.resolve::<Throughput>())
+            .map(Self::reports)
+            .map_err(|cause| Error::Prepare(BranchError::Second(cause)))
     }
 
     pub fn reports(layout: settings::Config) -> Reports<1> {
@@ -156,9 +220,7 @@ impl Plan {
     }
 
     /// Materializes wire-independent HTTP/1 listener settings.
-    pub fn build(
-        self,
-    ) -> run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, sark_fiber::Throughput> {
+    pub fn build(self) -> Topology {
         let mut config = listener(self.bind);
         if let Some(buffers) = self.buffers {
             config.stream.recv_buffer_size = Some(buffers);
@@ -190,7 +252,7 @@ use std::cell::Cell;
 
 use dope::manifold::network::listener::conn::Id;
 use dope::manifold::network::wire;
-use dope_tls::tls::{self};
+use dope_tls::tls::{self, endpoint};
 use sark_h1::server::listener::failure;
 use wire::{open, terminal};
 

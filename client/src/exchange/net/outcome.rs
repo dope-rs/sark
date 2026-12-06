@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 
-use crate::{capacity, conn, protocol};
+use crate::{conn, exchange::capacity, protocol};
 use dope_fiber::reply::usage;
 use protocol::response;
 

@@ -108,11 +108,8 @@ impl<'owner> Entry<'owner> {
             }
         }
         if let Some(slot) = slot {
-            match encoding {
-                Some(encoding) => R::set_encoding(raw, slot, self.value, self.value_span, encoding),
-                None => R::set(raw, slot, self.value, self.value_span),
-            }
-            .map_err(head::Error::Header)?;
+            R::set(raw, slot, self.value, self.value_span, encoding)
+                .map_err(head::Error::Header)?;
         }
         if A::FIELDS {
             permit
@@ -168,6 +165,24 @@ pub struct End {
 }
 
 impl End {
+    /// Returns the incoming prefix through the first CRLFCRLF after an incomplete head.
+    pub fn prefix<'a>(retained: &[u8], incoming: &'a [u8]) -> Option<&'a [u8]> {
+        const END: &[u8; 4] = b"\r\n\r\n";
+        for held in (1..END.len()).rev() {
+            if retained.ends_with(&END[..held]) && incoming.starts_with(&END[held..]) {
+                return Some(&incoming[..END.len() - held]);
+            }
+        }
+        let mut rest = incoming;
+        while let Some(found) = Match::find(b'\r', rest) {
+            rest = found.suffix();
+            if let Some(tail) = rest.strip_prefix(&END[1..]) {
+                return Some(&incoming[..incoming.len() - tail.len()]);
+            }
+        }
+        None
+    }
+
     const fn new(fields: u32, wire: NonZero<u32>) -> Self {
         Self { fields, wire }
     }

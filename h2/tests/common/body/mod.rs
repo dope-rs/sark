@@ -42,6 +42,7 @@ use sark_http::{
         self,
         metadata::section::rules::{RejectPush, RetainRaw},
     },
+    literal,
     payload::response::{Output, dispatch, headers, status::Code},
     request::Source,
 };
@@ -49,7 +50,9 @@ use sark_http::{
 use crate::common::headers::{TEXT, entry};
 use crate::common::session::{self, Connect};
 
+pub mod bounded;
 pub mod fairness;
+pub mod trailers;
 
 pub const PROBE: [u8; 8] = *b"retained";
 
@@ -144,14 +147,13 @@ impl<'d> Peer<'d> for Connection<'d, block::Response> {
         boundary: Boundary,
     ) -> Result<Id, ReadError> {
         let fields = [
-            field::literal!(entry(b":method", b"POST")),
-            field::literal!(entry(b":scheme", b"http")),
+            literal!(entry(b":method", b"POST")),
+            literal!(entry(b":scheme", b"http")),
             entry(b":path", path).map_err(ReadError::Field)?,
-            field::literal!(entry(b":authority", b"localhost")),
+            literal!(entry(b":authority", b"localhost")),
             entry(b"content-length", length).map_err(ReadError::Field)?,
         ];
-        self.streams()
-            .headers()
+        self.egress()
             .request(fields, boundary)
             .map_err(ReadError::Protocol)
     }
@@ -160,7 +162,7 @@ impl<'d> Peer<'d> for Connection<'d, block::Response> {
         let mut offset = 0;
         while offset < bytes.len() {
             let written = self
-                .streams()
+                .egress()
                 .try_send(
                     id,
                     &bytes[offset..],
@@ -178,14 +180,14 @@ impl<'d> Peer<'d> for Connection<'d, block::Response> {
 
     fn try_flush<W: Write>(&mut self, socket: &mut W) -> io::Result<()> {
         loop {
-            let bytes = self.output().0;
+            let bytes = self.protocol().output().0;
             if bytes.is_empty() {
                 return Ok(());
             }
             let len = bytes.len();
             socket.write_all(bytes)?;
             socket.flush()?;
-            self.transfer().drain(len);
+            self.consume(len);
         }
     }
 
@@ -357,7 +359,7 @@ impl<'d, 'value>
 {
     type Response<'req>
         = Output<
-        [headers::Entry<'req>; 1],
+        [field::Entry<'req, headers::Application>; 1],
         &'value mut Option<segments::raw::Data<'d, Infallible, Infallible>>,
     >
     where

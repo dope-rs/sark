@@ -12,7 +12,7 @@ use sark_http::{
         self, Lower, Name, Value,
         head::{self, headers::Known},
         metadata::block::{self, Scan},
-        storage::Static,
+        storage::{self, Static},
     },
     payload::response::headers,
 };
@@ -62,7 +62,7 @@ fn rejects_managed_names() {
         let name = Name::new(Cow::Borrowed(name)).expect("field name");
         let name = field::Lower::try_name(name).expect("lowercase field name");
         assert!(matches!(
-            headers::Name::new(name),
+            storage::Lower::try_app(name),
             Err(headers::Error::Managed)
         ));
     }

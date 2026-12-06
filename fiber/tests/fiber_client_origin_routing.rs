@@ -24,9 +24,9 @@ fn rejects_secret_replay() {
     );
     AcceptScript::with(
         move |acceptor| {
-            peer::serve_each(
+            peer::Conn::serve::<false, _>(
                 acceptor,
-                move |stream: &mut &Stream<'_>, request: peer::Request<'_>| {
+                move |stream: &Stream<'_>, request: peer::Request<'_>| {
                     assert_eq!(request.target(), "/start");
                     assert_eq!(request.body(), SECRET_BODY);
                     assert!(String::from_utf8_lossy(request.wire()).contains("X-Api-Key: secret"));
@@ -51,8 +51,9 @@ fn rejects_secret_replay() {
                             .expect("cross-origin redirect must fail");
                         assert!(matches!(failure.cause(), sark_client::Error::Request(sark_client::RequestError::CrossOrigin)));
                     },
-&mut Shutdown,
-);
+                    &mut Shutdown,
+                )
+                .expect("HTTP client execution");
             target.set_nonblocking(true).expect("observe redirect target");
             std::assert_matches!(target.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock);
             redirect.stop().expect("peer thread").expect("stop redirect origin");
@@ -94,7 +95,8 @@ fn rejects_before_dial() {
             }
         },
         &mut Shutdown,
-    );
+    )
+    .expect("HTTP client execution");
     for listener in [origin, target] {
         listener.set_nonblocking(true).expect("observe peer");
         std::assert_matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock);
@@ -106,7 +108,7 @@ fn alias_reuses_origin() {
     let base = TcpListener::bind("127.0.0.1:0").expect("bind configured origin");
     AcceptScript::with(
         |acceptor| {
-            peer::serve(acceptor, |request| {
+            peer::Conn::serve::<true, _>(acceptor, |stream, request| {
                 if request.target() == "/start" {
                     let host = request
                         .wire()
@@ -114,10 +116,10 @@ fn alias_reuses_origin() {
                         .find_map(|line| line.strip_prefix(b"Host: "))
                         .expect("host field");
                     let host = str::from_utf8(host).expect("host text").trim();
-                    format!("http://%31{}/final", &host[1..]).location()
+                    stream.write_all(&format!("http://%31{}/final", &host[1..]).location())
                 } else {
                     assert_eq!(request.target(), "/final");
-                    ARRIVED.to_vec()
+                    stream.write_all(ARRIVED)
                 }
             })
         },
@@ -141,7 +143,8 @@ fn alias_reuses_origin() {
                     assert!(response.chunks().flatten().eq(b"arrived"));
                 },
                 &mut Shutdown,
-            );
+            )
+            .expect("HTTP client execution");
             server.stop().expect("peer thread").expect("stop origin");
         },
     )
@@ -152,9 +155,9 @@ fn alias_reuses_origin() {
 fn routes_each_origin() {
     AcceptScript::with(
         move |acceptor| {
-            peer::serve_each(
+            peer::Conn::serve::<false, _>(
                 acceptor,
-                |stream: &mut &Stream<'_>, request: peer::Request<'_>| {
+                |stream: &Stream<'_>, request: peer::Request<'_>| {
                     std::assert_matches!(request.target(), "/first" | "/again");
                     stream.write_all(FIRST)
                 },
@@ -163,9 +166,9 @@ fn routes_each_origin() {
         |first| {
             AcceptScript::with(
                 move |acceptor| {
-                    peer::serve_each(
+                    peer::Conn::serve::<false, _>(
                         acceptor,
-                        |stream: &mut &Stream<'_>, request: peer::Request<'_>| {
+                        |stream: &Stream<'_>, request: peer::Request<'_>| {
                             assert_eq!(request.target(), "/second");
                             stream.write_all(SECOND)
                         },
@@ -190,9 +193,20 @@ fn routes_each_origin() {
                                         .expect("HTTP response");
                                     assert!(response.chunks().flatten().eq(expected));
                                 }
+                                let full = app
+                                    .app
+                                    .drive(app.handle.get("http://third.invalid/"))
+                                    .expect("drive origin admission")
+                                    .err()
+                                    .expect("third origin exceeds capacity");
+                                assert!(matches!(
+                                    full.cause(),
+                                    sark_client::Error::Origin(sark_client::OriginError::Capacity)
+                                ));
                             },
                             &mut Shutdown,
-                        );
+                        )
+                        .expect("HTTP client execution");
                     first
                         .stop()
                         .expect("peer thread")

@@ -30,17 +30,16 @@ fn retires_rejected_data() {
     .try_connect()
     .expect("upload");
     server
-        .streams()
-        .headers()
+        .egress()
         .respond(id, RESPONSE_OK, Boundary::More)
         .expect("response");
-    server.transfer().drain(usize::MAX);
-    let credit = server.status().flow().send_window();
+    server.consume(usize::MAX);
+    let credit = server.state().flow().send_window();
     let mut bytes = Vec::with_capacity(256);
     bytes.extend_from_slice(&RETAINED_BODY);
     let body = Shared::try_from(&mut bytes).expect("body owner");
     let key = server
-        .status()
+        .state()
         .streams()
         .get(id)
         .map(|(key, _)| key)
@@ -48,7 +47,7 @@ fn retires_rejected_data() {
     for _ in 0..2 {
         let sent = {
             let mut retained = body.try_clone().expect("retained body");
-            Writer::try_parts(&mut server, key, &[], &mut retained, 0, Boundary::More)
+            Writer::try_parts(server.egress(), key, &[], &mut retained, 0, Boundary::More)
                 .expect("retained body")
         };
         assert!(matches!(sent, ControlFlow::Continue(count) if count == RETAINED_BODY.len()));
@@ -76,7 +75,7 @@ fn retires_rejected_data() {
         retired.charge,
         hold::Charge::from_commit(2 * RETAINED_BODY.len(), 2 * body.resident(), 2)
     );
-    assert!(server.status().flow().send_window() == credit);
+    assert!(server.state().flow().send_window() == credit);
     assert!(server.next_event().is_none());
 }
 
@@ -87,33 +86,32 @@ fn releases_owner() {
             .try_connect()
             .expect("upload");
         server
-            .streams()
-            .headers()
+            .egress()
             .respond(id, RESPONSE_OK, Boundary::More)
             .expect("response");
-        server.transfer().drain(usize::MAX);
-        let credit = server.status().flow().send_window();
+        server.consume(usize::MAX);
+        let credit = server.state().flow().send_window();
         let pool = Pool::try_new(1, RETAINED_BODY.len()).expect("body pool");
         let mut slot = pool.acquire().expect("body slot");
         slot.try_append(&RETAINED_BODY).expect("body fits").commit();
         let body = slot.freeze().into_shared();
         let charge = hold::Charge::from_owner(body.len(), body.resident());
         let key = server
-            .status()
+            .state()
             .streams()
             .get(id)
             .map(|(key, _)| key)
             .expect("active stream");
         let sent = {
             let mut retained = body.try_clone().expect("retained body");
-            Writer::try_parts(&mut server, key, &[], &mut retained, 0, Boundary::More)
+            Writer::try_parts(server.egress(), key, &[], &mut retained, 0, Boundary::More)
                 .expect("retained body")
         };
         assert!(matches!(sent, ControlFlow::Continue(count) if count == RETAINED_BODY.len()));
         drop(body);
 
         if cancel {
-            server.streams().cancel(key, ErrorCode::Cancel);
+            server.egress().cancel(key, ErrorCode::Cancel);
         } else {
             let mut mode = Observed::new(Release {
                 pool: &pool,
@@ -121,10 +119,10 @@ fn releases_owner() {
                 charge,
                 count: 0,
             });
-            server.transfer().discard((), &mut mode);
+            server.egress().clear((), &mut mode);
             assert_eq!(mode.observer().count, 1);
         }
         assert_eq!(pool.available(), 1);
-        assert!(server.status().flow().send_window() == credit);
+        assert!(server.state().flow().send_window() == credit);
     }
 }

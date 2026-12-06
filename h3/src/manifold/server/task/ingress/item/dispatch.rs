@@ -4,10 +4,7 @@ use dope_quic::{
     wire::stream::{Direction, Id},
 };
 use sark_core::{life, manifold::stream::Boundary};
-use sark_http::field::metadata::{
-    block,
-    section::{self, state::Selected},
-};
+use sark_http::field::metadata::block;
 
 use crate::{
     conn::{
@@ -31,14 +28,7 @@ use crate::{
 
 pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
     item: &mut Item<'_, 'scope, 'd, R, O, L, E, B, ID>,
-    event: Event<
-        'd,
-        Selected<R::Plan>,
-        <R::Plan as section::Policy>::Block,
-        event::Token,
-        Id,
-        block::Plan,
-    >,
+    event: Event<'d, event::Token, R::Plan, block::Plan>,
     received: Option<&(Handle<'scope>, u32)>,
 ) where
     R: server::raw::Application<'d, ID>,

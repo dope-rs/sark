@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::{
-    codec::Bytes,
+    codec::Matches as _,
     grpc::{
         clients,
         native::{DEFAULT_SETTINGS, Peer},
@@ -19,6 +19,7 @@ use sark_grpc::{
         receive::Decoded,
     },
     details::{Diagnostic, Fault},
+    encode::Bytes,
     message,
     metadata::Metadata,
 };
@@ -50,7 +51,7 @@ fn bad_status_stays_local() {
                     client.wait_active().await.expect("active");
                     let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
                     let metadata = Metadata::new();
-                    let request = Vec::new();
+                    let request = [];
                     let mut codec = Bytes;
                     let mut victim = client.poll_unary(b"/proof/Victim", None, &metadata, &mut codec, &request)
                         .await.expect("victim");
@@ -125,17 +126,17 @@ fn terminal_event_pressure() {
                 client.wait_active().await.expect("active");
                 let mut peer = Peer::accept(listener, DEFAULT_SETTINGS).await;
                 let metadata = Metadata::new();
-                let request = Vec::new();
+                let request = [];
                 let mut response = client.stream(b"/proof/Stream", None, &metadata, Bytes, &request).await.expect("stream");
                 while !peer.next(|frame| matches!(frame, Payload::Headers(_))).await {}
                 peer.write(b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x01\0\0\0\0\x01x").await;
                 assert!(matches!(&*response.recv(Bytes).await.expect("header"), Decoded::Headers { .. }));
                 let event = response.recv(Bytes).await.expect("message");
-                assert!(matches!(&*event, Decoded::Message { message } if message.as_slice() == b"x"));
+                assert!(matches!(&*event, Decoded::Message { message } if message.matches(b"x")));
                 drop(event);
                 peer.write(b"\0\0\x06\0\x01\0\0\0\x01\0\0\0\0\x01y").await;
                 let event = response.recv(Bytes).await.expect("same bounded owner after first release");
-                assert!(matches!(&*event, Decoded::Message { message } if message.as_slice() == b"y"));
+                assert!(matches!(&*event, Decoded::Message { message } if message.matches(b"y")));
                 drop(event);
                 let Err(Error::Protocol(status)) = response.recv(Bytes).await else { panic!("terminal"); };
                 assert_eq!(status.code(), Code::Unknown);

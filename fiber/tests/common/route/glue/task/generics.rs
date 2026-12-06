@@ -88,8 +88,8 @@ sark::define_route! {
 }
 
 sark::define_route! {
-    pub(crate) r#App<__W, const PRODUCER: usize>: State<__W, PRODUCER>
-    where __W: Source<PRODUCER>
+    pub(crate) r#App<r#__W, const __W_: usize>: State<r#__W, __W_>
+    where r#__W: Source<__W_>
     => {
         GET "/" => async(capacity = 2, body = discarded) reply,
     }

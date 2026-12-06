@@ -1,6 +1,6 @@
 mod error;
 mod host;
-mod pair;
+mod name;
 mod parser;
 pub mod path;
 mod scheme;
@@ -34,11 +34,8 @@ impl<'a> Authority<'a> {
         Ok(Self { host, port })
     }
 
-    pub(crate) fn validate(value: &[u8]) -> Result<(), Error> {
-        host_end(value).map(|_| ())
-    }
-
-    pub(crate) fn has_nonempty_port(value: &[u8]) -> Result<bool, Error> {
+    /// Validates the authority and reports whether it includes a nonempty port.
+    pub(crate) fn check(value: &[u8]) -> Result<bool, Error> {
         Ok(value.len() - host_end(value)? > 1)
     }
 
@@ -146,8 +143,7 @@ impl<'a> Parsed<'a> {
     }
 
     pub(crate) fn is_same(&self, other: Parsed<'_>, scheme: Scheme) -> bool {
-        pair::is_same(self.host, other.host)
-            && is_port_span_equivalent(self.port, other.port, scheme)
+        name::is_same(self.host, other.host) && port(self.port, scheme) == port(other.port, scheme)
     }
 }
 
@@ -220,8 +216,8 @@ fn host_end<'a>(value: impl Source<'a>) -> Result<usize, Error> {
         if close == 1 || (!is_future_span(ip) && parser::Parser::new(ip).v6().is_none()) {
             return Err(Error::InvalidHost);
         }
-        if let Some(&separator) = rest.next()
-            && (separator != b':' || !rest.all(u8::is_ascii_digit))
+        if let Some(&byte) = rest.next()
+            && (byte != b':' || !rest.all(u8::is_ascii_digit))
         {
             return Err(Error::InvalidPort);
         }
@@ -235,18 +231,7 @@ fn host_end<'a>(value: impl Source<'a>) -> Result<usize, Error> {
     }
 }
 
-fn is_port_span_equivalent(
-    left: Option<record::Span<'_>>,
-    right: Option<record::Span<'_>>,
-    scheme: Scheme,
-) -> bool {
-    normalized_port_span(left, scheme) == normalized_port_span(right, scheme)
-}
-
-fn normalized_port_span(
-    port: Option<record::Span<'_>>,
-    scheme: Scheme,
-) -> Option<record::Span<'_>> {
+fn port(port: Option<record::Span<'_>>, scheme: Scheme) -> Option<record::Span<'_>> {
     let port = port.filter(|port| !port.is_empty())?;
     let first = port.iter().position(|byte| *byte != b'0');
     let start = match first {
@@ -263,31 +248,35 @@ fn normalized_port_span(
     }
 }
 
-#[inline(always)]
 pub(crate) fn registered<'a, const WITH_PORT: bool>(
     rest: &mut (impl Iterator<Item = &'a u8> + Clone),
 ) -> Option<NonZero<usize>> {
-    let len = rest.clone().count();
+    let mut used = 0;
+    let mut port = None;
     let mut next = rest.clone();
     while let Some(&byte) = next.next() {
-        if is_reg_byte(byte)
-            || byte == b'%'
-                && next.next().is_some_and(u8::is_ascii_hexdigit)
-                && next.next().is_some_and(u8::is_ascii_hexdigit)
+        if is_reg_byte(byte) {
+            used += 1;
+        } else if byte == b'%'
+            && next.next().is_some_and(u8::is_ascii_hexdigit)
+            && next.next().is_some_and(u8::is_ascii_hexdigit)
         {
-            *rest = next.clone();
-        } else if WITH_PORT && byte == b':' {
-            let name = NonZero::new(len - rest.clone().count())?;
-            *rest = next.clone();
-            while next.next().is_some_and(u8::is_ascii_digit) {
-                *rest = next.clone();
-            }
-            return Some(name);
+            used += 3;
         } else {
+            if WITH_PORT
+                && byte == b':'
+                && let Some(len) = NonZero::new(used)
+            {
+                port = Some(len);
+                used += 1 + next.take_while(|byte| byte.is_ascii_digit()).count();
+            }
             break;
         }
     }
-    None
+    if used != 0 {
+        rest.nth(used - 1);
+    }
+    port
 }
 
 pub(crate) fn registered_error(port: bool, mut tail: impl Iterator<Item = u8>) -> Error {
@@ -309,18 +298,18 @@ fn is_future_byte(byte: u8) -> bool {
 }
 
 fn is_future_span(value: record::Span<'_>) -> bool {
-    if !matches!(value.get(0), Some(b'v' | b'V')) {
+    let mut bytes = value.iter().copied();
+    if !matches!(bytes.next(), Some(b'v' | b'V'))
+        || !bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit())
+    {
         return false;
     }
-    let Some(dot) = value.iter().position(|byte| *byte == b'.') else {
-        return false;
-    };
-    dot > 1
-        && (1..dot).all(|index| {
-            value
-                .get(index)
-                .is_some_and(|byte| byte.is_ascii_hexdigit())
-        })
-        && dot + 1 < value.len()
-        && (dot + 1..value.len()).all(|index| value.get(index).is_some_and(is_future_byte))
+    while let Some(byte) = bytes.next() {
+        if !byte.is_ascii_hexdigit() {
+            return byte == b'.'
+                && bytes.next().is_some_and(is_future_byte)
+                && bytes.all(is_future_byte);
+        }
+    }
+    false
 }

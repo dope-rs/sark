@@ -1,3 +1,4 @@
+use std::fmt::NumBuffer;
 #[doc(hidden)]
 pub mod base64;
 pub mod date;
@@ -8,12 +9,11 @@ pub mod scan;
 pub mod storage;
 pub mod text;
 
-use std::{borrow::Borrow, iter::Copied, marker::PhantomData, slice};
+use std::{iter::Copied, marker::PhantomData, ops::ControlFlow, slice};
 
 use o3::buffer::write;
 
-pub use storage::{Name, Value};
-pub type Lower<T> = storage::Lower<T, ()>;
+pub use storage::{Lower, Name, Value};
 
 /// Requires successful field admission at compile time.
 /// Invalid input fails during constant evaluation.
@@ -29,10 +29,10 @@ macro_rules! literal {
     };
 }
 
+use crate::h1::codec::numbers;
 use metadata::map::record;
 use storage::encoded;
 
-pub use crate::literal;
 use crate::payload::{
     compress::dynamic,
     response::{
@@ -119,22 +119,13 @@ pub trait Sink<'field, Scope: Copy = ()>: Sized {
     where
         Self: Sink<'field, Application>,
     {
-        <Self as Sink<'field, Application>>::group(self, &D::FIELDS)
+        let fields = &const { <D::Lines as headers::Sequence<D>>::GROUP };
+        fields.emit(self)
     }
 
-    /// Emits a preencoded group while retaining each field's indexing policy.
-    fn group<'group: 'field, G: Borrow<Group<'group, Scope>> + ?Sized>(
-        mut self,
-        group: &G,
-    ) -> Result<Self, Self::Error>
-    where
-        Scope: 'group,
-    {
-        let group: &Group<'group, Scope> = group.borrow();
-        for entry in group.entries() {
-            self = self.entry(*entry)?;
-        }
-        Ok(self)
+    /// Breaks after writing the whole group. Continue leaves the sink untouched.
+    fn try_group(&mut self, _: &Group<'field, Scope>) -> ControlFlow<()> {
+        ControlFlow::Continue(())
     }
 
     fn field(
@@ -287,11 +278,7 @@ impl<Scope: Copy> Source<Scope> for Vec<Entry<'_, Scope>> {
     }
 }
 
-impl<'entry, 'value, Scope: Copy> Source<Scope>
-    for Copied<slice::Iter<'entry, Entry<'value, Scope>>>
-where
-    'value: 'entry,
-{
+impl<Scope: Copy> Source<Scope> for Copied<slice::Iter<'_, Entry<'_, Scope>>> {
     fn emit<'field, Out: Sink<'field, Scope>>(
         &'field self,
         mut sink: Out,
@@ -303,10 +290,7 @@ where
     }
 }
 
-impl<'entry, 'value, Scope: Copy> Source<Scope> for slice::Iter<'entry, Entry<'value, Scope>>
-where
-    'value: 'entry,
-{
+impl<Scope: Copy> Source<Scope> for slice::Iter<'_, Entry<'_, Scope>> {
     fn emit<'field, Out: Sink<'field, Scope>>(
         &'field self,
         mut sink: Out,
@@ -405,15 +389,15 @@ pub enum Pseudo {
 }
 
 impl<'a> Entry<'a> {
-    pub const fn content_length<const N: usize>() -> Entry<'static> {
-        let digits = &const { crate::h1::codec::numbers::decimal_length(N) };
+    pub const fn fixed_len<const N: usize>() -> Self {
+        let digits = &const { numbers::decimal_length(N) };
         Entry::from_record(record::Entry::new(
             head::Name::ContentLength.wire(),
             digits.0.split_at(digits.1).1,
         ))
     }
 
-    pub fn content_length_in(value: u64, digits: &'a mut std::fmt::NumBuffer<u64>) -> Self {
+    pub fn length(value: u64, digits: &'a mut NumBuffer<u64>) -> Self {
         Self::from_record(record::Entry::new(
             head::Name::ContentLength.wire(),
             value.format_into(digits).as_bytes(),
@@ -471,7 +455,8 @@ impl<'field, S: Sink<'field>> Sink<'field, Application> for S {
     }
 
     fn declared<D: headers::Fields>(self) -> Result<Self, <S as Sink<'field, Application>>::Error> {
-        D::emit(self)
+        let _ = const { <D::Lines as headers::Sequence<D>>::GROUP };
+        <D::Lines as headers::Sequence<D>>::emit(self)
     }
 
     fn entry(self, entry: Entry<'field, Application>) -> Result<Self, <S as Sink<'field>>::Error> {

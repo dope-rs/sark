@@ -2,7 +2,10 @@ use std::mem;
 
 use o3::buffer::write::consume;
 use sark_http::{
-    h1::head::{line, request::Coding},
+    h1::head::{
+        line,
+        request::{Coding, Fields},
+    },
     payload::response::Method,
 };
 
@@ -65,6 +68,17 @@ enum Version {
     ElevenClose,
 }
 
+impl Version {
+    const fn new(version: line::Version, keep: bool) -> Self {
+        match (version, keep) {
+            (line::Version::Ten, true) => Self::TenKeepAlive,
+            (line::Version::Ten, false) => Self::Ten,
+            (line::Version::Eleven, true) => Self::Eleven,
+            (line::Version::Eleven, false) => Self::ElevenClose,
+        }
+    }
+}
+
 impl Context {
     pub const fn new(method: Method, version: line::Version) -> Self {
         Self {
@@ -81,9 +95,12 @@ impl Context {
         self.method
     }
 
-    pub const fn with_coding(mut self, coding: Coding) -> Self {
-        self.coding = coding;
-        self
+    pub const fn admitted(method: Method, version: line::Version, fields: &Fields) -> Self {
+        Self {
+            method,
+            version: Version::new(version, fields.routing.connection().can_persist(version)),
+            coding: fields.message.coding(),
+        }
     }
 
     pub const fn coding(self) -> Coding {
@@ -97,13 +114,8 @@ impl Context {
         }
     }
 
-    pub const fn with_connection(mut self, connection: Connection) -> Self {
-        self.version = match (self.version(), connection) {
-            (line::Version::Ten, Connection::KeepAlive) => Version::TenKeepAlive,
-            (line::Version::Ten, Connection::Close) => Version::Ten,
-            (line::Version::Eleven, Connection::KeepAlive) => Version::Eleven,
-            (line::Version::Eleven, Connection::Close) => Version::ElevenClose,
-        };
+    pub const fn persist(mut self, conn: Connection) -> Self {
+        self.version = Version::new(self.version(), matches!(conn, Connection::KeepAlive));
         self
     }
 
@@ -114,7 +126,7 @@ impl Context {
         }
     }
 
-    pub(in crate::wire) const fn connection_field(self) -> &'static [u8] {
+    pub(in crate::wire) const fn persistence(&self) -> &[u8] {
         match self.version {
             Version::TenKeepAlive => consts::KEEP_ALIVE,
             Version::ElevenClose => consts::CLOSE,

@@ -1,6 +1,7 @@
 pub mod common;
 
 use common::protocol::Session;
+use sark_core::manifold::client::io::Output;
 use sark_h2::{
     conn::{config::Config, event::Event, machine::Connection},
     frame::{Ack, payload::Ping},
@@ -14,25 +15,24 @@ fn outbound_wrap_has_slices() {
         ..Config::default()
     })
     .expect("construct the wrapping output ring");
-    conn.transfer().drain(usize::MAX);
-    conn.control().ping([1; 8]).expect("queue ping one");
-    conn.control().ping([2; 8]).expect("queue ping two");
-    conn.control().ping([3; 8]).expect("queue ping three");
-    conn.transfer().drain(40);
-    conn.control().ping([4; 8]).expect("queue ping four");
-    conn.control().ping([5; 8]).expect("queue ping five");
-    conn.control()
-        .ping([6; 8])
+    conn.consume(usize::MAX);
+    conn.ping([1; 8]).expect("queue ping one");
+    conn.ping([2; 8]).expect("queue ping two");
+    conn.ping([3; 8]).expect("queue ping three");
+    conn.consume(40);
+    conn.ping([4; 8]).expect("queue ping four");
+    conn.ping([5; 8]).expect("queue ping five");
+    conn.ping([6; 8])
         .expect("cross the physical terminal reserve");
 
-    let (first, second) = conn.output();
+    let (first, second) = conn.protocol().output();
     assert!(!first.is_empty());
     assert!(!second.is_empty());
     let expected = [first, second].concat();
     let mut actual = [0; 64];
-    let written = conn.transfer().drain_into(&mut actual);
-    assert_eq!(&actual[..written], expected);
-    assert!(conn.output().0.is_empty());
+    assert!(matches!(conn.take_write(&mut actual), Ok(Output::Buffered(n)) if n == expected.len()));
+    assert_eq!(&actual[..expected.len()], expected);
+    assert!(conn.protocol().output().0.is_empty());
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn inbound_wrap_parses() {
         ..Config::default()
     })
     .expect("construct the wrapping ingress ring");
-    for chunk in client.output().0.chunks(32) {
+    for chunk in client.protocol().output().0.chunks(32) {
         let _ = server
             .ingress()
             .ingest(chunk)

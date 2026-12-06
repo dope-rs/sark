@@ -49,13 +49,23 @@ fn rejects_head_once() {
     pair.run(
         |context, listener| {
             let audits = Cell::new(None);
-            server::Plan::run(
+            let mut faults = Vec::new();
+            server::Plan::try_run(
                 plan,
                 context,
                 listener,
-                Log(Cell::from_mut(&mut events), &audits),
-            );
+                Log::<&str>(
+                    Cell::from_mut(&mut events),
+                    &audits,
+                    Cell::from_mut(&mut faults),
+                ),
+            )
+            .expect("prepare listener");
             assert_eq!(audits.get(), None);
+            let mut pairs = faults.chunks_exact(2);
+            assert!(!faults.is_empty(), "{faults:?}");
+            assert!(pairs.by_ref().all(|pair| pair[0] == pair[1]), "{faults:?}");
+            assert!(pairs.remainder().is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },
         |address| {

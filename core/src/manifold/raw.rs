@@ -1,18 +1,17 @@
-use core::num::NonZero;
-use o3::buffer::storage::Shared;
-
-use dope_net::link::egress::data;
-use o3::{depot, depot::arena::slab::key};
-
-use super::Content;
-use data::position::State as _;
+use crate::manifold::Content;
+use core::{convert::Infallible, num::NonZero};
+use dope_net::link::egress::data::{self, position::State as _};
 use o3::{
     base::Either,
     buffer::{
-        self, hold, resident,
+        Residency, hold, resident,
         segments::{self, scatter},
+        storage::{self, NonEmpty, Shared},
     },
+    depot::{self, arena::slab::key},
+    mem,
 };
+use sark_http::payload::{compress::Frozen, fixed};
 
 /// One-word generation-bearing identity for a connection-local slot.
 /// # Safety
@@ -47,7 +46,7 @@ unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d
     fn len(&self) -> usize {
         match self {
             Self::Owned(body) => body.len().get(),
-            Self::Allocated(body) => body.len(),
+            Self::Allocated(body) => body.len().get(),
             Self::Complete(body) => body.as_ref().len(),
             Self::Retained(body) => body.len().get(),
             Self::Frozen(body) => body.len(),
@@ -57,31 +56,28 @@ unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d
     }
 
     fn charge(&self) -> hold::Charge {
-        match self {
-            Self::Owned(body) => {
-                hold::Charge::from_owner(body.len().get(), body.as_inner().capacity())
-            }
-            Self::Allocated(body) => hold::Charge::from_owner(body.len(), body.capacity()),
+        let (logical, resident) = match self {
+            Self::Owned(body) => (body.len().get(), body.as_inner().capacity()),
+            Self::Allocated(body) => (body.len().get(), body.as_inner().capacity()),
             Self::Complete(body) => {
                 let len = body.as_ref().len();
-                hold::Charge::from_owner(len, len)
+                (len, len)
             }
-            Self::Retained(body) => data::raw::Payload::charge(body),
-            Self::Frozen(body) => {
-                hold::Charge::from_owner(body.len(), buffer::Residency::resident(body))
-            }
-            Self::Fixed(body) => hold::Charge::from_owner(body.len(), 0),
-            Self::Stream(body) => body.charge(),
-        }
+            Self::Retained(body) => return body.charge(),
+            Self::Frozen(body) => (body.len(), body.resident()),
+            Self::Fixed(_) => return hold::Charge::default(),
+            Self::Stream(body) => return body.charge(),
+        };
+        hold::Charge::from_owner(logical, resident)
     }
 
     fn retained(&self) -> usize {
         match self {
             Self::Owned(body) => body.as_inner().capacity(),
-            Self::Allocated(body) => body.capacity(),
+            Self::Allocated(body) => body.as_inner().capacity(),
             Self::Complete(body) => body.as_ref().len(),
-            Self::Retained(body) => data::raw::Payload::retained(body),
-            Self::Frozen(body) => buffer::Residency::resident(body),
+            Self::Retained(body) => body.resident(),
+            Self::Frozen(body) => body.resident(),
             Self::Fixed(_) => 0,
             Self::Stream(body) => body.retained(),
         }
@@ -115,70 +111,65 @@ unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for buffer::storage::NonEmpty<Vec<u8>> {
+unsafe impl<'d, S> mem::raw::Convert<Content<'d, S>> for NonEmpty<Vec<u8>> {
     fn into(self) -> Content<'d, S> {
         Content::Owned(self)
     }
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for buffer::storage::Owned {
+unsafe impl<'d, S> mem::raw::Convert<Content<'d, S>> for NonEmpty<storage::Owned> {
     fn into(self) -> Content<'d, S> {
         Content::Allocated(self)
     }
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for buffer::storage::Exact {
+unsafe impl<'d, S> mem::raw::Convert<Content<'d, S>> for storage::Exact {
     fn into(self) -> Content<'d, S> {
         Content::Complete(self)
     }
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>>
-    for buffer::storage::NonEmpty<buffer::storage::Shared>
-{
+unsafe impl<'d, S> mem::raw::Convert<Content<'d, S>> for NonEmpty<Shared> {
     fn into(self) -> Content<'d, S> {
-        Content::Retained(segments::raw::Data::from(buffer::storage::NonEmpty::<
-            Shared<resident::State<'d>>,
-        >::from(self)))
+        let shared = NonEmpty::<Shared<resident::State<'d>>>::from(self);
+        Content::Retained(segments::raw::Data::from(shared))
     }
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for sark_http::payload::compress::Frozen {
+unsafe impl<'d, S> mem::raw::Convert<Content<'d, S>> for Frozen {
     fn into(self) -> Content<'d, S> {
         Content::Frozen(self)
     }
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for sark_http::payload::fixed::Body<'d> {
+unsafe impl<'d, S> mem::raw::Convert<Content<'d, S>> for fixed::Body<'d> {
     fn into(self) -> Content<'d, S> {
         Content::Fixed(self)
     }
 }
 
 // SAFETY: the variant retains the exact owner, range, charge, and lifetime.
-unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for segments::raw::Data<'d> {
+unsafe impl<'d, S> mem::raw::Convert<Content<'d, S>> for segments::raw::Data<'d> {
     fn into(self) -> Content<'d, S> {
         Content::Retained(self)
     }
 }
 
 // SAFETY: the existing conversion preserves the owner, range, charge, and lifetime.
-unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>>
-    for segments::raw::Data<'d, (), core::convert::Infallible>
-{
+unsafe impl<'d, S> mem::raw::Convert<Content<'d, S>> for segments::raw::Data<'d, (), Infallible> {
     fn into(self) -> Content<'d, S> {
         Content::Retained(segments::raw::Data::from(self))
     }
 }
 
 // SAFETY: the same immutable slice and zero resident charge are retained.
-unsafe impl<'d, S> o3::mem::raw::Convert<Content<'d, S>> for &'d [u8] {
+unsafe impl<'d, S> mem::raw::Convert<Content<'d, S>> for &'d [u8] {
     fn into(self) -> Content<'d, S> {
-        Content::Fixed(sark_http::payload::fixed::Body::new(self))
+        Content::Fixed(fixed::Body::new(self))
     }
 }

@@ -1,9 +1,10 @@
 use crate::{
     Code, metadata,
+    protocol::response,
     server::{
         Connection, Marked, call,
         config::Limits,
-        output::{self, Phase},
+        output::Phase,
         runtime::{run::Failure, state},
     },
 };
@@ -24,7 +25,7 @@ use sark_h2::{
     conn::{self, event, machine::streams::Writer},
     frame::numbers::ErrorCode,
 };
-use sark_http::field::{self, Entry, Lower, metadata::section::rules::RawSelection};
+use sark_http::field::metadata::section::rules::RawSelection;
 use std::{
     ops::ControlFlow,
     ptr::{self, NonNull},
@@ -47,11 +48,11 @@ where
         return ControlFlow::Break(());
     };
     let Some(ready) = store.io.work.output(readyset) else {
-        native.control().goaway(ErrorCode::InternalError);
+        native.goaway(ErrorCode::InternalError);
         return ControlFlow::Break(());
     };
     let Some(mut entry) = store.rows.entry_at_mut(ready.index().raw()) else {
-        native.control().goaway(ErrorCode::InternalError);
+        native.goaway(ErrorCode::InternalError);
         return ControlFlow::Break(());
     };
     let io = &mut store.io;
@@ -159,43 +160,43 @@ pub(in crate::server) unsafe fn egress<
                 let (mut writer, error) = 'write: {
                     match class {
                         schedule::WorkClass::Control => {
-                            let trailer;
-                            let (fields, boundary): (&[Entry<'_>], _) =
-                                match unsafe { entry.get_mut().output() } {
-                                    call::raw::State::Unary { .. }
-                                    | call::raw::State::Stream { .. } => {
-                                        (&output::HEADERS, Boundary::More)
-                                    }
-                                    call::raw::State::Status { code, phase } => match *phase {
-                                        Phase::Head => (&output::HEADERS, Boundary::More),
-                                        Phase::Body => {
-                                            trailer = [Entry::new(
-                                                field::literal!(Lower::try_bytes(b"grpc-status")),
-                                                code.as_field(),
-                                            )];
-                                            (&trailer, Boundary::End)
-                                        }
-                                        Phase::Partial(never) => match never {},
-                                    },
-                                    call::raw::State::Input { route, .. } => match *route {},
-                                };
-                            let (writer, result) =
-                                match Writer::headers(native, key, fields, boundary, &mut prepared)
-                                {
-                                    Ok(admitted) => admitted,
-                                    Err(conn::Error::HeaderBusy) => {
-                                        advance.blocked(entry, conn::DataBlock::Egress, class);
-                                        continue 'round;
-                                    }
-                                    Err(error) => {
-                                        unsafe {
-                                            io.clear_row(index, entry.get_mut(), &mut released)
-                                        };
-                                        native.streams().cancel(key, ErrorCode::InternalError);
-                                        report.diagnostic(owner, app::Error::Connection(error));
-                                        break 'terminal;
-                                    }
-                                };
+                            let output = unsafe { entry.get_mut().output() };
+                            let trailer = match &*output {
+                                call::raw::State::Status {
+                                    code,
+                                    phase: Phase::Body,
+                                } => Some(*code),
+                                _ => None,
+                            };
+                            let send = match trailer {
+                                Some(code) => Writer::headers(
+                                    native.egress(),
+                                    key,
+                                    code,
+                                    Boundary::End,
+                                    &mut prepared,
+                                ),
+                                None => Writer::headers(
+                                    native.egress(),
+                                    key,
+                                    response::Initial(()),
+                                    Boundary::More,
+                                    &mut prepared,
+                                ),
+                            };
+                            let (writer, result) = match send {
+                                Ok(admitted) => admitted,
+                                Err(conn::Error::HeaderBusy) => {
+                                    advance.blocked(entry, conn::DataBlock::Egress, class);
+                                    continue 'round;
+                                }
+                                Err(error) => {
+                                    unsafe { io.clear_row(index, entry.get_mut(), &mut released) };
+                                    native.egress().cancel(key, ErrorCode::InternalError);
+                                    report.diagnostic(owner, app::Error::Connection(error));
+                                    break 'terminal;
+                                }
+                            };
                             match result {
                                 Ok(ControlFlow::Break(block)) => {
                                     advance.blocked(entry, block, class);
@@ -204,14 +205,14 @@ pub(in crate::server) unsafe fn egress<
                                 Err(error) => break 'write (writer, error),
                                 Ok(ControlFlow::Continue(())) => {}
                             }
-                            if matches!(boundary, Boundary::End) {
+                            if trailer.is_some() {
                                 if let Err(error) = writer.finish() {
                                     unsafe { io.clear_row(index, entry.get_mut(), &mut released) };
                                     report.diagnostic(owner, app::Error::Connection(error));
                                 }
                                 break 'terminal;
                             }
-                            match unsafe { entry.get_mut().output() } {
+                            match output {
                                 call::raw::State::Unary { phase, .. } => {
                                     *phase = Phase::Body;
                                     advance.progress(entry, schedule::WorkClass::Data, class);
@@ -233,11 +234,11 @@ pub(in crate::server) unsafe fn egress<
                             continue 'round;
                         }
                         schedule::WorkClass::Data => {
-                            let mut writer = match Writer::new(native, key) {
+                            let mut writer = match Writer::new(native.egress(), key) {
                                 Ok(writer) => writer,
                                 Err(error) => {
                                     unsafe { io.clear_row(index, entry.get_mut(), &mut released) };
-                                    native.streams().cancel(key, ErrorCode::InternalError);
+                                    native.egress().cancel(key, ErrorCode::InternalError);
                                     report.diagnostic(owner, app::Error::Connection(error));
                                     break 'terminal;
                                 }

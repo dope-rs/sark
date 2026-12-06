@@ -1,17 +1,19 @@
-use dope::core::dope_sys::io::reactor::event::Report;
 use std::{convert::Infallible, net::SocketAddr, num::NonZero, time::Duration};
 
 use dope::core::{driver::schedule::clock, executor::task::time::sleep};
-use dope::{core::executor::drive, manifold::client::attempt::queue::mailbox};
+use dope::{
+    core::executor::{self, drive, session, task::Fiber},
+    manifold::client::attempt::queue::mailbox,
+};
 use dope_test::alloc::Tracker;
+use sark_client::Client;
 use sark_client::config::Config;
 use sark_client::{Failure, protocol::response};
 use sark_http::method::Method;
 
-use crate::common::client::runtime::{
-    WaitError,
-    cases::{Flavor, request::Step},
-    origins, pools,
+use crate::common::client::{
+    Shutdown,
+    runtime::{self, WaitError, cases::Flavor, diagnostic, origins, pools},
 };
 
 #[derive(Debug)]
@@ -25,7 +27,7 @@ pub enum Exchange<'d> {
     Allocation { allocs: usize, frees: usize },
 }
 
-impl<'d> From<Failure> for Exchange<'d> {
+impl From<Failure> for Exchange<'_> {
     fn from(error: Failure) -> Self {
         Self::Response(error.widen())
     }
@@ -51,114 +53,93 @@ pub enum Scenario<'a> {
     },
 }
 
-pub struct Stream<'a> {
-    flavor: Flavor,
-    addr: SocketAddr,
-    config: Config,
-    capacity: NonZero<usize>,
-    scenario: Scenario<'a>,
-}
-
-impl<'a> Stream<'a> {
-    pub fn new(
+impl Scenario<'_> {
+    pub fn run(
+        self,
         flavor: Flavor,
         addr: SocketAddr,
         config: Config,
         capacity: NonZero<usize>,
-        scenario: Scenario<'a>,
-    ) -> Self {
-        Self {
-            flavor,
-            addr,
-            config,
-            capacity,
-            scenario,
+    ) -> Result<u16, String> {
+        match flavor {
+            Flavor::Fixed => pools::Plan::new(addr, config, capacity.get(), 2)
+                .map_err(|error| diagnostic(runtime::Failure::Config(error)))?
+                .enter(
+                    (),
+                    |mut app| {
+                        app.wait()
+                            .map_err(Exchange::Wait)
+                            .and_then(|()| self.drive(app.app, &app.handle))
+                            .map_err(diagnostic)
+                    },
+                    &mut Shutdown,
+                )?,
+            Flavor::OnDemand => origins::Plan::new(config, capacity.get(), 2, 1)
+                .map_err(|error| diagnostic(runtime::Failure::DynamicPort(error)))?
+                .enter(
+                    (),
+                    |app| self.drive(app.app, &app.handle).map_err(diagnostic),
+                    &mut Shutdown,
+                )?,
         }
     }
 
-    pub fn run<R: std::fmt::Debug, C>(
+    fn drive<'app, 'd: 'app, C: Client<'app, 'd>>(
         self,
-        check: C,
-        report: &mut impl Report<Event = crate::common::Reported>,
-    ) -> R
+        runtime: &mut session::App<'_, '_, 'd, impl executor::raw::App<'d>, Shutdown>,
+        client: &C,
+    ) -> Result<u16, Exchange<'d>>
     where
-        C: for<'d> FnOnce(Result<u16, Exchange<'d>>) -> R,
+        Exchange<'d>: From<C::Error>,
+        for<'event> &'event mut C::Stream:
+            Fiber<'d, Output = Option<Result<response::Event<'d>, Failure>>>,
     {
-        let Self {
-            flavor,
-            addr,
-            config,
-            capacity,
-            scenario,
-        } = self;
-        match flavor {
-            Flavor::Fixed => pools::Plan::new(addr, config, capacity.get(), 2).expect("HTTP client plan")
-                .enter((), move |mut app| -> Result<_, Step> {
-                    let client = app.handle;
-                    app.wait().map_err(Step::Wait)?;
-                    let outcome = (|| match scenario {
-                        Scenario::Interleave { first, second, gap } => {
-                            let mut first = app.app.drive(client.stream_get(first)).map_err(Exchange::Drive)?.map_err(|error| Exchange::Response(error.widen()))?;
-                            let event = app.app.drive(&mut first).map_err(Exchange::Drive)?.ok_or(Exchange::Head(None))?.map_err(|error| Exchange::Response(error.widen()))?;
-                            if !matches!(&event, response::Event::Head(_)) { return Err(Exchange::Head(Some(event))); }
-                            if !gap.is_zero() {
-                                let sleep = client.sleep(gap).map_err(Exchange::Timer)?;
-                                app.app.drive(sleep).map_err(Exchange::Drive)?;
-                            }
-                            let second = app.app.drive(client.get(second)).map_err(Exchange::Drive)?.map_err(|error| Exchange::Response(error.widen()))?;
-                            while let Some(event) = app.app.drive(&mut first).map_err(Exchange::Drive)? {
-                                event.map_err(|error| Exchange::Response(error.widen()))?;
-                            }
-                            Ok(second.status().as_u16())
-                        }
-                        Scenario::Cancel { first, method, second, body } => {
-                            app.app.drive(dope_fiber::fiber!('_ => async move {
-                                let first = client.stream_get(first).await.map_err(|error| Exchange::Response(error.widen()))?;
-                                let ((), [allocs, frees]) = Tracker::counts(|| drop(first));
-                                if (allocs, frees) != (0, 0) {
-                                    return Err(Exchange::Allocation { allocs, frees });
-                                }
-                                let second = client.send(method, second, body).await.map_err(|error| Exchange::Response(error.widen()))?;
-                                Ok(second.status().as_u16())
-                            })).map_err(Exchange::Drive)?
-                        }
-                    })();
-                    Ok(check(outcome))
-                }, report,
-                ).expect("HTTP stream setup"),
-            Flavor::OnDemand => origins::Plan::new(config, capacity.get(), 2, 1).expect("on-demand HTTP client plan")
-                .enter((), move |app| {
-                    let client = app.handle;
-                    let outcome = (|| match scenario {
-                        Scenario::Interleave { first, second, gap } => {
-                            let mut first = app.app.drive(client.stream_get(first)).map_err(Exchange::Drive)?.map_err(Exchange::Response)?;
-                            let event = app.app.drive(&mut first).map_err(Exchange::Drive)?.ok_or(Exchange::Head(None))?.map_err(|error| Exchange::Response(error.widen()))?;
-                            if !matches!(&event, response::Event::Head(_)) { return Err(Exchange::Head(Some(event))); }
-                            if !gap.is_zero() {
-                                let sleep = client.sleep(gap).map_err(Exchange::Timer)?;
-                                app.app.drive(sleep).map_err(Exchange::Drive)?;
-                            }
-                            let second = app.app.drive(client.get(second)).map_err(Exchange::Drive)?.map_err(Exchange::Response)?;
-                            while let Some(event) = app.app.drive(&mut first).map_err(Exchange::Drive)? {
-                                event.map_err(|error| Exchange::Response(error.widen()))?;
-                            }
-                            Ok(second.status().as_u16())
-                        }
-                        Scenario::Cancel { first, method, second, body } => {
-                            app.app.drive(dope_fiber::fiber!('_ => async move {
-                                let first = client.stream_get(first).await.map_err(Exchange::Response)?;
-                                let ((), [allocs, frees]) = Tracker::counts(|| drop(first));
-                                if (allocs, frees) != (0, 0) {
-                                    return Err(Exchange::Allocation { allocs, frees });
-                                }
-                                let second = client.send(method, second, body).await.map_err(Exchange::Response)?;
-                                Ok(second.status().as_u16())
-                            })).map_err(Exchange::Drive)?
-                        }
-                    })();
-                    check(outcome)
-                }, report,
-                ),
+        match self {
+            Self::Interleave { first, second, gap } => {
+                let mut first = runtime
+                    .drive(client.stream_get(first))
+                    .map_err(Exchange::Drive)?
+                    .map_err(Exchange::from)?;
+                let event = runtime
+                    .drive(&mut first)
+                    .map_err(Exchange::Drive)?
+                    .ok_or(Exchange::Head(None))?
+                    .map_err(|error| Exchange::Response(error.widen()))?;
+                if !matches!(&event, response::Event::Head(_)) {
+                    return Err(Exchange::Head(Some(event)));
+                }
+                if !gap.is_zero() {
+                    let sleep = client.sleep(gap).map_err(Exchange::Timer)?;
+                    runtime.drive(sleep).map_err(Exchange::Drive)?;
+                }
+                let second = runtime
+                    .drive(client.send_with(Method::GET, second, &[], &[]))
+                    .map_err(Exchange::Drive)?
+                    .map_err(Exchange::from)?;
+                while let Some(event) = runtime.drive(&mut first).map_err(Exchange::Drive)? {
+                    event.map_err(|error| Exchange::Response(error.widen()))?;
+                }
+                Ok(second.status().as_u16())
+            }
+            Self::Cancel {
+                first,
+                method,
+                second,
+                body,
+            } => runtime
+                .drive(dope_fiber::fiber!('_ => async move {
+                    let first = client.stream_get(first).await.map_err(Exchange::from)?;
+                    let ((), [allocs, frees]) = Tracker::counts(|| drop(first));
+                    if (allocs, frees) != (0, 0) {
+                        return Err(Exchange::Allocation { allocs, frees });
+                    }
+                    let second = client
+                        .send_with(method, second, &[], body)
+                        .await
+                        .map_err(Exchange::from)?;
+                    Ok(second.status().as_u16())
+                }))
+                .map_err(Exchange::Drive)?,
         }
     }
 }

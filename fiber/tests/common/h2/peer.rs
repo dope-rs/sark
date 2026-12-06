@@ -72,20 +72,20 @@ impl<'a, 'd, W: io::Write> Peer<'a, 'd, W> {
 
     pub fn try_flush(&mut self) -> Result<(), Error> {
         loop {
-            let output = self.client.output().0;
+            let output = self.client.protocol().output().0;
             if output.is_empty() {
                 return self.socket.flush().map_err(Error::Io);
             }
             self.socket.write_all(output).map_err(Error::Io)?;
             let length = output.len();
-            self.client.transfer().drain(length);
+            self.client.consume(length);
         }
     }
 
     pub fn try_send(&mut self, stream: Id, bytes: &[u8], boundary: Boundary) -> Result<(), Error> {
         let (key, _) = self
             .client
-            .status()
+            .state()
             .streams()
             .get(stream)
             .ok_or(Error::UnknownStream(stream))?;
@@ -93,7 +93,7 @@ impl<'a, 'd, W: io::Write> Peer<'a, 'd, W> {
         loop {
             let outcome = self
                 .client
-                .streams()
+                .egress()
                 .try_to(key, &bytes[offset..], &[], boundary, Limit::MAX)
                 .map_err(Error::Connection)?;
             let sent = match outcome {
@@ -146,8 +146,7 @@ impl<'d> Peer<'_, 'd> {
             request::Fields::new(path, Some(b"localhost"), &metadata).map_err(Error::Rpc)?;
         let stream = self
             .client
-            .streams()
-            .headers()
+            .egress()
             .request(fields, Boundary::More)
             .map_err(Error::Connection)?;
         self.try_send(stream, payload, Boundary::End)?;
@@ -244,7 +243,7 @@ impl<'d> Peer<'_, 'd> {
         use sark_http::preface::CLIENT;
 
         let fragment = fragment.get();
-        let output = client.output().0;
+        let output = client.protocol().output().0;
         let mut offset = CLIENT.len();
         let mut frame = None;
         while offset < output.len() {
@@ -315,97 +314,90 @@ impl<'d> Peer<'_, 'd> {
         }
         write(stream, &output[end..]).map_err(Error::Io)?;
         let written = output.len();
-        client.transfer().drain(written);
+        client.consume(written);
 
         Ok(())
+    }
+
+    pub fn try_next(&mut self, input: &mut [u8]) -> Result<Event<'d, Response>, Error> {
+        loop {
+            if let Some(event) = Self::try_event(self.client)? {
+                return Ok(event);
+            }
+            self.try_flush()?;
+            let read = self.socket.read(input).map_err(Error::Io)?;
+            if read == 0 {
+                return Err(Error::Closed);
+            }
+            let _ = self
+                .client
+                .ingress()
+                .ingest(&input[..read])
+                .map_err(Error::Connection)?;
+        }
     }
 
     pub fn try_response(&mut self, wanted: Id) -> Result<(Vec<Owned>, Vec<u8>), Error> {
         let mut headers = Vec::new();
         let mut body = Vec::new();
         let mut input = [0; 16 << 10];
-        'read: loop {
-            let read = self.socket.read(&mut input).map_err(Error::Io)?;
-            if read == 0 {
-                return Err(Error::Closed);
-            }
-            let _ = self
-                .client
-                .ingress()
-                .ingest(&input[..read])
-                .map_err(Error::Connection)?;
-            while let Some(event) = Self::try_event(&mut *self.client)? {
-                let (fields, boundary) = match event {
-                    Event::Head {
-                        stream_id: stream,
-                        head,
-                        boundary,
-                    } if stream == wanted => (head.into_parts().0, boundary),
-                    Event::Trailers {
-                        stream_id: stream,
-                        head,
-                        boundary,
-                    } if stream == wanted => (head.into_parts().0, boundary),
-                    Event::Data {
-                        stream_id: stream,
-                        data,
-                        boundary,
-                    } if stream == wanted => {
-                        for segment in data.chunks() {
-                            body.extend_from_slice(segment);
-                        }
-                        if matches!(boundary, Boundary::End) {
-                            break 'read;
-                        }
-                        continue;
+        loop {
+            let (fields, boundary) = match self.try_next(&mut input)? {
+                Event::Head {
+                    stream_id: stream,
+                    head,
+                    boundary,
+                } if stream == wanted => (head.into_parts().0, boundary),
+                Event::Trailers {
+                    stream_id: stream,
+                    head,
+                    boundary,
+                } if stream == wanted => (head.into_parts().0, boundary),
+                Event::Data {
+                    stream_id: stream,
+                    data,
+                    boundary,
+                } if stream == wanted => {
+                    for segment in data.chunks() {
+                        body.extend_from_slice(segment);
                     }
-                    Event::StreamReset {
-                        stream_id: stream,
-                        error,
-                        ..
-                    } if stream == wanted => {
-                        return Err(Error::StreamReset {
-                            stream: stream.id(),
-                            error,
-                        });
+                    if matches!(boundary, Boundary::End) {
+                        return Ok((headers, body));
                     }
-                    Event::GoAway { .. } => return Err(Error::GoAway),
-                    _ => continue,
-                };
-                headers.extend(fields.try_to_owned().map_err(Error::Alloc)?);
-                if matches!(boundary, Boundary::End) {
-                    break 'read;
+                    continue;
                 }
+                Event::StreamReset {
+                    stream_id: stream,
+                    error,
+                    ..
+                } if stream == wanted => {
+                    return Err(Error::StreamReset {
+                        stream: stream.id(),
+                        error,
+                    });
+                }
+                Event::GoAway { .. } => return Err(Error::GoAway),
+                _ => continue,
+            };
+            headers.extend(fields.try_to_owned().map_err(Error::Alloc)?);
+            if matches!(boundary, Boundary::End) {
+                return Ok((headers, body));
             }
-            self.try_flush()?;
         }
-        Ok((headers, body))
     }
 
     pub fn try_reset(&mut self, wanted: Id) -> Result<numbers::ErrorCode, Error> {
         let mut input = [0; 16 << 10];
         loop {
-            let read = self.socket.read(&mut input).map_err(Error::Io)?;
-            if read == 0 {
-                return Err(Error::Closed);
+            if let Event::StreamReset {
+                stream_id: stream,
+                error,
+                ..
+            } = self.try_next(&mut input)?
+                && stream == wanted
+            {
+                return Ok(error);
             }
-            let _ = self
-                .client
-                .ingress()
-                .ingest(&input[..read])
-                .map_err(Error::Connection)?;
-            while let Some(event) = Self::try_event(&mut *self.client)? {
-                if let Event::StreamReset {
-                    stream_id: stream,
-                    error,
-                    ..
-                } = event
-                    && stream == wanted
-                {
-                    return Ok(error);
-                }
-            }
-            self.try_flush()?;
         }
     }
 

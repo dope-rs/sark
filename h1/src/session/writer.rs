@@ -1,5 +1,5 @@
 use crate::{
-    session::{Completion, Empty, Flow, Full, output},
+    session::{Completion, Flow, Slot, output},
     wire::{head::Connection, parsing},
 };
 use dope::{
@@ -100,8 +100,8 @@ pub(super) fn commit_fixed<C: Copy, L: sequence::Mode<C>>(
     );
 }
 
-pub(super) fn publish<'a, 'w, 'd: 'a + 'w, ID, W, B, K, M, const MEASURED: bool, L>(
-    native: Full<'_, 'a, 'w, 'd, ID, W, B, K, M, MEASURED>,
+pub(super) fn publish<'d, ID, W, B, M, const MEASURED: bool, L>(
+    native: Slot<'_, '_, '_, 'd, ID, W, B, L::TransportTag, M, true, MEASURED>,
     life: &mut L,
     session: &mut L::Session,
     id: conn::Id<'d, ID>,
@@ -109,11 +109,10 @@ pub(super) fn publish<'a, 'w, 'd: 'a + 'w, ID, W, B, K, M, const MEASURED: bool,
 ) -> Result<(), egress::Failure>
 where
     ID: Identity,
-    W: wire::Spec + 'w + 'd,
+    W: wire::Spec + 'd,
     B: data::raw::Payload<'d>,
-    K: Copy + Default + 'd,
     M: exec::Mode,
-    L: sequence::Mode<conn::Id<'d, ID>, TransportTag = K>,
+    L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
 {
     let sent = life.staged_tag(session, id);
     let result = write::raw::Output::try_publish(native, sent.unwrap_or_default(), connect.into());
@@ -144,14 +143,14 @@ pub struct Writer<'a, 'd, A, S, C> {
     pub capture: C,
     pub connection: Connection,
     pub checkpoint: usize,
+    pub(in crate::session) remaining: u32,
 }
 
 impl<'d, A, S, C> Writer<'_, 'd, A, S, C> {
-    pub(super) fn rewind<'n, 'w, ID, W, B, K, M>(
+    pub(super) fn rewind<ID, W, B, K, M>(
         &mut self,
-        native: &mut Empty<'_, 'n, 'w, 'd, ID, W, B, K, M>,
+        native: &mut Slot<'_, '_, '_, 'd, ID, W, B, K, M>,
     ) where
-        'd: 'n + 'w,
         ID: Identity,
         W: wire::Spec + 'd,
         B: data::raw::Payload<'d>,
@@ -163,22 +162,20 @@ impl<'d, A, S, C> Writer<'_, 'd, A, S, C> {
         self.capture = C::default();
     }
 
-    pub(super) fn finish_fixed<'out, 'n, 'w, ID, W, B, K, M, L>(
+    pub(super) fn finish_fixed<ID, W, B, M, L>(
         &mut self,
-        native: Empty<'out, 'n, 'w, 'd, ID, W, B, K, M>,
+        native: Slot<'_, '_, '_, 'd, ID, W, B, L::TransportTag, M>,
         fallback: fixed::Body<'d>,
         life: &mut L,
         id: conn::Id<'d, ID>,
     ) -> Completion
     where
-        'd: 'n + 'w,
         ID: Identity,
         W: wire::Spec + 'd,
         B: data::raw::Payload<'d>,
         fixed::Body<'d>: mem::raw::Convert<B>,
-        K: Copy + Default + 'd,
         M: exec::Mode,
-        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag = K>,
+        L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
     {
         let reason = if let Some(reason) = self.output.reason
             && native.written().get() == 0

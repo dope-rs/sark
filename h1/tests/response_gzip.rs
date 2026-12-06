@@ -8,10 +8,11 @@ use sark_h1::wire::{
     response::Writer,
 };
 use sark_http::{
-    field,
+    field::{self, storage::Lower},
+    literal,
     payload::{
         compress::{Compression as _, Gzip},
-        response::{headers, status::Code},
+        response::status::Code,
     },
 };
 
@@ -31,9 +32,9 @@ fn fixed_scalar_capacity() {
     let fields = [
         ENTRIES[0],
         ENTRIES[1],
-        headers::Entry::new(
-            field::literal!(headers::Name::try_bytes(b"content-encoding")),
-            field::literal!(field::Value::try_bytes(b"gzip")),
+        field::Entry::new(
+            literal!(Lower::try_header(b"content-encoding")),
+            literal!(field::Value::try_bytes(b"gzip")),
         ),
     ];
     let mut complete = [0xa5; 256];

@@ -86,12 +86,9 @@ impl ToTokens for Path {
 
 impl Paths {
     pub(crate) fn resolve(need: runtime::Requirement) -> syn::Result<Self> {
-        let fiber = runtime::optional("sark-fiber")?;
-        let facade = if fiber.as_ref().is_some_and(|path| path.is_ident("crate")) {
-            None
-        } else {
-            runtime::optional("sark")?
-        };
+        let fiber = runtime::lookup("sark-fiber")?;
+        let in_fiber = matches!(fiber, Some(proc_macro_crate::FoundCrate::Itself));
+        let fiber = runtime::path("sark-fiber", fiber)?;
         let json = runtime::optional("sark-json")?;
         let h1 = runtime::optional("sark-h1")?;
         let h2 = runtime::optional("sark-h2")?;
@@ -101,24 +98,29 @@ impl Paths {
         } else {
             None
         };
-        let (core, http) = match &facade {
-            Some(root) => (
+        let (core, http) = if in_fiber {
+            (
+                Path::Found(quote::quote!(::sark_core)),
+                Path::Found(quote::quote!(::sark_http)),
+            )
+        } else if let Some(root) = runtime::optional("sark")? {
+            (
                 Path::Found(quote::quote!(#root::core)),
                 Path::Found(quote::quote!(#root::http)),
-            ),
-            None => match &fiber {
-                Some(root) => (
-                    Path::Found(quote::quote!(#root::sark_core)),
-                    Path::Found(quote::quote!(#root::sark_http)),
-                ),
-                None => (
-                    Path::dependency(Library::Protocol, None),
-                    match &json {
-                        Some(root) => Path::Found(quote::quote!(#root::sark_http)),
-                        None => Path::dependency(Library::Http, None),
-                    },
-                ),
-            },
+            )
+        } else if let Some(root) = &fiber {
+            (
+                Path::Found(quote::quote!(#root::sark_core)),
+                Path::Found(quote::quote!(#root::sark_http)),
+            )
+        } else {
+            (
+                Path::dependency(Library::Protocol, None),
+                match &json {
+                    Some(root) => Path::Found(quote::quote!(#root::sark_http)),
+                    None => Path::dependency(Library::Http, None),
+                },
+            )
         };
         let paths = Self {
             core,
@@ -168,7 +170,7 @@ impl Paths {
         Ok(tokens)
     }
 
-    pub(crate) fn h1(&self) -> runtime::H1 {
+    pub(crate) fn h1(&self) -> runtime::H1<'_> {
         match self.h1 {
             Path::Found(_) => runtime::H1::Available(None),
             Path::Missing { .. } => runtime::H1::Missing,

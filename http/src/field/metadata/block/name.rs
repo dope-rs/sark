@@ -71,9 +71,7 @@ impl Name {
 
     pub fn from_span(name: record::Span<'_>) -> Self {
         let mut scan = block::Scan::new();
-        for byte in name.iter().copied() {
-            scan.push(byte);
-        }
+        scan.extend(name.iter());
         scan.finish()
     }
 

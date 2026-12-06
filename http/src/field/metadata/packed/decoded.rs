@@ -59,9 +59,7 @@ impl<S: AsRef<[u8]>, const PREFIX: usize> Decoded<S, PREFIX> {
     }
 
     pub fn iter(&self) -> packed::raw::Iter<'_> {
-        packed::raw::Iter {
-            current: packed::raw::records(self),
-        }
+        packed::raw::Iter::from(self)
     }
 
     pub fn len(&self) -> usize {
@@ -73,9 +71,7 @@ impl<S: AsRef<[u8]>, const PREFIX: usize> Decoded<S, PREFIX> {
     }
 
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
-        self.iter()
-            .find(|field| field.name == name)
-            .map(|field| field.value)
+        self.iter().value(name)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -107,7 +103,7 @@ impl<const PREFIX: usize> metadata::Metadata for Decoded<pool::Span, PREFIX> {
     type Iter<'a> = packed::raw::Iter<'a>;
 
     fn fields(&self) -> Self::Iter<'_> {
-        self.iter()
+        packed::raw::Iter::from(self)
     }
 }
 
@@ -145,7 +141,7 @@ impl<'a, const PREFIX: usize> IntoIterator for &'a Decoded<pool::Span, PREFIX> {
     type IntoIter = packed::raw::Iter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.iter()
+        packed::raw::Iter::from(self)
     }
 }
 

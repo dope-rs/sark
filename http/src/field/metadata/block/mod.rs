@@ -26,7 +26,7 @@ pub struct Framing {
 }
 
 impl Framing {
-    pub const fn content_length(self) -> Option<u64> {
+    pub const fn length(self) -> Option<u64> {
         if self.present {
             Some(self.length)
         } else {
@@ -44,7 +44,7 @@ impl Framing {
 
     /// Carries the admitted message framing into incremental content accounting.
     pub fn content(self, method: response::Method) -> Result<(Content, u64), ContentError> {
-        let length = self.content_length();
+        let length = self.length();
         if let Some(status) = self.status {
             match response::Content::new(method, status.get()) {
                 response::Content::Tunnel => return Ok((Content::Tunnel, 0)),
@@ -93,14 +93,9 @@ pub enum ContentError {
 }
 
 impl Content {
-    pub fn receive(
-        self,
-        remaining: u64,
-        bytes: usize,
-        finished: bool,
-    ) -> Result<u64, ContentError> {
+    pub fn receive(self, left: u64, bytes: usize, finished: bool) -> Result<u64, ContentError> {
         let next = match self {
-            Self::Unbounded | Self::Tunnel => return Ok(remaining),
+            Self::Unbounded | Self::Tunnel => return Ok(left),
             Self::Empty if bytes == 0 => return Ok(0),
             Self::Empty => {
                 return Err(ContentError::Exceeded {
@@ -108,10 +103,10 @@ impl Content {
                     actual: bytes,
                 });
             }
-            Self::Exact => remaining
+            Self::Exact => left
                 .checked_sub(bytes as u64)
                 .ok_or(ContentError::Exceeded {
-                    remaining,
+                    remaining: left,
                     actual: bytes,
                 })?,
         };
@@ -121,11 +116,11 @@ impl Content {
         Ok(next)
     }
 
-    pub fn trailers(self, remaining: u64) -> Result<(), ContentError> {
+    pub fn trailers(self, left: u64) -> Result<(), ContentError> {
         match self {
             Self::Unbounded => Ok(()),
-            Self::Exact if remaining == 0 => Ok(()),
-            Self::Exact => Err(ContentError::Incomplete { remaining }),
+            Self::Exact if left == 0 => Ok(()),
+            Self::Exact => Err(ContentError::Incomplete { remaining: left }),
             Self::Empty | Self::Tunnel => Err(ContentError::Trailers),
         }
     }
@@ -174,11 +169,13 @@ pub struct Named<'a> {
     proof: Name,
 }
 
-impl<'a> Named<'a> {
-    pub fn from_span(span: Span<'a>) -> Self {
+impl<'a> From<Span<'a>> for Named<'a> {
+    fn from(span: Span<'a>) -> Self {
         Self::from_scanned(span, Name::from_span(span))
     }
+}
 
+impl<'a> Named<'a> {
     pub const fn from_slice(bytes: &'a [u8]) -> Self {
         Self::from_scanned(Span::from_slice(bytes), Name::classify(bytes))
     }
@@ -204,11 +201,13 @@ pub struct Valued<'a> {
     validation: Validation,
 }
 
-impl<'a> Valued<'a> {
-    pub fn from_span(span: Span<'a>) -> Self {
+impl<'a> From<Span<'a>> for Valued<'a> {
+    fn from(span: Span<'a>) -> Self {
         Self::from_scanned(span, Value::from_span(span).finish())
     }
+}
 
+impl<'a> Valued<'a> {
     pub(crate) const fn from_scanned(span: Span<'a>, check: Validation) -> Self {
         Self {
             span,

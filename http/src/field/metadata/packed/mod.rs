@@ -41,13 +41,13 @@ pub struct Record<'a> {
     output: edit::Edit<'a, { Prefix::LEN }>,
 }
 
-impl<'a> Record<'a> {
+impl Record<'_> {
     pub fn finish(mut self, name: usize, indexing: Indexing) -> Result<(), Error> {
         let payload = self.output.len() - Prefix::LEN;
         let value = payload
             .checked_sub(name)
             .ok_or(Error::Layout([0, name, payload]))?;
-        *self.output.prefix() = Prefix::try_new(name, value, indexing)?.to_bytes();
+        *self.output.prefix() = Prefix::try_new(name, value, indexing)?.into_bytes();
         self.output.commit();
         Ok(())
     }

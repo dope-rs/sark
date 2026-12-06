@@ -25,8 +25,7 @@ use sark_core::{
 };
 use sark_http::{payload::fixed, request};
 
-mod buffer;
-pub use buffer::{InputRoute, Message, Partial};
+mod buffers;
 
 #[repr(C)]
 pub struct Input<T, P, E, A, Request, G, F> {
@@ -37,6 +36,49 @@ pub struct Input<T, P, E, A, Request, G, F> {
     pub request: Request,
     pub ingress: G,
     pub frame: F,
+}
+
+impl<Tag: Copy, K: Copy, A, H, R, I: Copy, G, F>
+    Input<Tag, Context, exchange::Id<K, u64>, A, decode::raw::Buffered<(), H, R, I>, G, F>
+{
+    /// # Safety
+    /// The initialized head and the two field owners occupy the same vacant request root.
+    pub(super) unsafe fn publish(
+        selected: *mut Self,
+        receiver: slot::Occupied<'_, R>,
+        pages: slot::Occupied<'_, G>,
+        message: super::Message<K, I>,
+        account: A,
+        frame: F,
+        tag: Tag,
+    ) {
+        receiver.into_uninit();
+        pages.into_uninit();
+        unsafe {
+            ptr::addr_of_mut!((*selected).response).write(message.response);
+            ptr::addr_of_mut!((*selected).exchange).write(message.exchange);
+            ptr::addr_of_mut!((*selected).request.tag).write(());
+            ptr::addr_of_mut!((*selected).request.prefix).write(message.id);
+            ptr::addr_of_mut!((*selected).account).write(account);
+            ptr::addr_of_mut!((*selected).frame).write(frame);
+            ptr::addr_of_mut!((*selected).tag).write(tag);
+        }
+    }
+
+    /// # Safety
+    /// The selected request's head and receiver have already surrendered their destruction rights.
+    pub(super) unsafe fn retire<L: sequence::Mode<K>>(
+        selected: *mut Self,
+        exchange: exchange::Id<K, u64>,
+        life: &mut L,
+    ) {
+        exchange.retire(life, life::Outcome::Cancelled);
+        unsafe {
+            ptr::drop_in_place(ptr::addr_of_mut!((*selected).ingress));
+            ptr::drop_in_place(ptr::addr_of_mut!((*selected).account));
+            ptr::drop_in_place(ptr::addr_of_mut!((*selected).frame));
+        }
+    }
 }
 
 impl<'d, Tag: Copy, H, C: flow::raw::Buffer<'d>, P, B: admit::Extent, G, F, K: Copy>
@@ -252,7 +294,7 @@ impl<'d, Tag: Copy, H, C: flow::raw::Codec<'d>, B: admit::Extent, Frame, ID: Ide
             Err(reason) => turn.writer.output.reason = Some(reason),
             _ => {}
         }
-        ControlFlow::Break(unsafe { turn.idle(state, input, native, life) })
+        ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life))
     }
 }
 
@@ -299,9 +341,9 @@ pub(super) unsafe fn buffer_task<
 >(
     state: *mut Root,
     head: &session::raw::Parsed<O, R::RawHeaders, R::RawParams>,
-    message: Message<K, request::Id<'d>>,
+    message: super::Message<K, request::Id<'d>>,
     tags: [Tag; 2],
-    complete: session::raw::receive::Received<'ranges, 'pages, 'd, R::Codec>,
+    complete: super::Received<'ranges, 'pages, 'd, R::Codec>,
     scan: session::raw::Scan<'d, R::Codec>,
     track: admit::Track<admit::Finished, impl admit::Extent>,
 ) -> Result<Poll<R::Ready>, Rejection<'d>>
@@ -425,7 +467,7 @@ where
         '_,
         session::raw::TaskRequest<'d, R, session::raw::Parts<'d, R::Codec>>,
     > = unsafe { slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request).cast()) };
-    let request = decode::raw::Buffered::try_from_body(output, fields, message.id, body, ())
+    let request = decode::raw::Buffered::try_buffered(output, fields, message.id, body, ())
         .map_err(|error| Rejection::Close(wire::Failure::Route(error).body()))?;
     request.into_uninit();
     unsafe {

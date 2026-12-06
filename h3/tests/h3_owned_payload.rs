@@ -1,6 +1,7 @@
 use dope_quic::stream::send::Buffer;
+use sark_http::field;
 use sark_http::field::metadata::block;
-use sark_http::field::{self, literal};
+use sark_http::literal;
 
 use crate::common::{
     conn::{build::Fields as _, next_event, payload::Write as _},
@@ -227,7 +228,7 @@ fn owned_event_keeps_alloc() {
     let data_ptr = wire.as_ptr().wrapping_add(head_len);
 
     Receive::new(&mut receiver)
-        .owned(stream, wire, Boundary::More)
+        .append(stream, wire, Boundary::More)
         .expect("fixed owned-payload scenario must succeed");
 
     let Some(Event::Data {
@@ -267,7 +268,7 @@ fn fragment_keeps_alloc() {
     let tail_ptr = tail.as_ptr();
 
     Receive::new(&mut receiver)
-        .owned(stream, wire, Boundary::More)
+        .append(stream, wire, Boundary::More)
         .expect("fixed owned-payload scenario must succeed");
     let Some(Event::Data {
         data: Some(first), ..
@@ -281,7 +282,7 @@ fn fragment_keeps_alloc() {
     assert_eq!(data.as_ptr(), data_ptr);
     assert!(segments.next().is_none());
     Receive::new(&mut receiver)
-        .owned(stream, tail, Boundary::More)
+        .append(stream, tail, Boundary::More)
         .expect("fixed owned-payload scenario must succeed");
 
     let Some(Event::Data {
@@ -327,7 +328,7 @@ fn adjacent_events_share() {
     let base = wire.as_ptr();
 
     Receive::new(&mut receiver)
-        .owned(stream, wire, Boundary::More)
+        .append(stream, wire, Boundary::More)
         .expect("fixed owned-payload scenario must succeed");
 
     let Some(Event::Data {

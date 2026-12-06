@@ -1,9 +1,9 @@
 use crate::manifold::{
     self,
-    schedule::{Block, Entry, Report, Runtime, WorkClass, policy::Policy},
+    schedule::{Block, Report, Runtime, WorkClass, policy::Policy},
 };
 use core::{cell, marker};
-use o3::depot::array::Index;
+use o3::depot::{array::Index, queue::indexed::lanes::entry};
 
 enum Phase {
     Start,
@@ -52,7 +52,9 @@ impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize, const ONCE: bool>
         }
     }
 
-    pub fn next_entry(&mut self) -> Option<(Entry<'_, K, T, N>, Advance<'_, K, B>)> {
+    pub fn next_entry(
+        &mut self,
+    ) -> Option<(entry::raw::Slot<'_, K, T, N, true>, Advance<'_, K, B>)> {
         let domain = &mut self.runtime.records.slots;
         let policy = &mut self.runtime.policy;
         let state = &mut self.state;
@@ -144,7 +146,11 @@ impl<K: manifold::raw::Key, B: Block> Advance<'_, K, B> {
         self.source
     }
 
-    pub fn complete<T, const N: usize>(self, slot: Entry<'_, K, T, N>, activity: WorkClass) {
+    pub fn complete<T, const N: usize>(
+        self,
+        slot: entry::raw::Slot<'_, K, T, N, true>,
+        activity: WorkClass,
+    ) {
         slot.unlink::<true>();
         self.completed(activity);
     }
@@ -154,14 +160,18 @@ impl<K: manifold::raw::Key, B: Block> Advance<'_, K, B> {
         self.record(activity);
     }
 
-    pub fn idle<T, const N: usize>(self, slot: Entry<'_, K, T, N>, activity: WorkClass) {
+    pub fn idle<T, const N: usize>(
+        self,
+        slot: entry::raw::Slot<'_, K, T, N, true>,
+        activity: WorkClass,
+    ) {
         slot.unlink::<false>();
         self.record(activity);
     }
 
     pub fn progress<T, const N: usize>(
         self,
-        mut slot: Entry<'_, K, T, N>,
+        mut slot: entry::raw::Slot<'_, K, T, N, true>,
         next: WorkClass,
         activity: WorkClass,
     ) {
@@ -171,7 +181,7 @@ impl<K: manifold::raw::Key, B: Block> Advance<'_, K, B> {
 
     pub fn blocked<T, const N: usize>(
         self,
-        mut slot: Entry<'_, K, T, N>,
+        mut slot: entry::raw::Slot<'_, K, T, N, true>,
         block: B,
         activity: WorkClass,
     ) {

@@ -67,7 +67,7 @@ impl<'a, H: Sink> Frames<'a, H> {
         state: &mut server::ConnState<P>,
         out: &mut Output<'_>,
     ) {
-        let mut bytes = match state.acc.try_as_mut() {
+        let bytes = match state.acc.try_as_mut() {
             Ok(bytes) => bytes,
             Err(error) => {
                 self.user.failed(server::Error::Allocate(error));
@@ -76,9 +76,8 @@ impl<'a, H: Sink> Frames<'a, H> {
             }
         };
         let before = bytes.len();
-        let phase = self.drive_source(&mut bytes, &mut state.inbound, out);
-        let consumed = before - bytes.len();
-        state.acc.consume_max(consumed);
+        let (phase, left) = self.drive_source(bytes, &mut (), &mut state.inbound, out);
+        state.acc.consume_max(before - left);
         if phase != server::Phase::Active {
             state.phase = phase;
         }
@@ -91,53 +90,46 @@ impl<'a, H: Sink> Frames<'a, H> {
         chunk: &[u8],
         out: &mut Output<'_>,
     ) -> server::Phase {
-        let source = sources::Borrowed {
-            chunk,
-            scratch: temp,
-            acc: &mut state.acc,
-        };
-        self.drive_source(source, &mut state.inbound, out)
+        let (phase, tail) = self.drive_source(chunk, temp, &mut state.inbound, out);
+        state.acc.clear();
+        if phase == server::Phase::Active
+            && let Err(error) = state.acc.write_slice(tail)
+        {
+            self.user.failed(server::Error::Allocate(error));
+            return server::Phase::Closed;
+        }
+        phase
     }
 
     /// Discards terminal input without allocating after its cause has been retained.
     fn drive_source<S: sources::Frame>(
         &self,
         mut src: S,
+        scratch: &mut S::Scratch,
         input: &mut inbound::Inbound<inbound::ClientPeer>,
         out: &mut Output<'_>,
-    ) -> server::Phase {
-        let mut phase = server::Phase::Active;
-        loop {
+    ) -> (server::Phase, S::Tail) {
+        let phase = loop {
+            let tail = src.tail();
             if out.body.is_some() {
-                break;
+                return (server::Phase::Active, tail);
             }
-            let result = src.read(input, self.limit, self, out);
-            let result = match result {
-                Ok(Some(result)) => result,
-                Ok(None) => break,
+            match src.read(input, self.limit, scratch, self, out) {
+                Ok(Some((sources::Mask::Commit(server::Phase::Active), next))) => src = next,
+                Ok(Some((sources::Mask::Commit(next), _))) => break next,
+                Ok(Some((sources::Mask::Restore, _))) | Ok(None) => {
+                    return (server::Phase::Active, tail);
+                }
                 Err(server::Error::Frame(error)) => {
-                    phase = self.reject_frame(&mut out.response, error);
-                    break;
+                    break self.reject_frame(&mut out.response, error);
                 }
                 Err(error) => {
                     self.user.failed(error);
-                    phase = server::Phase::Closed;
-                    break;
-                }
-            };
-            match result {
-                sources::Mask::Commit(server::Phase::Active) => {}
-                sources::Mask::Commit(next) | sources::Mask::Restore(next) => {
-                    phase = next;
-                    break;
+                    break server::Phase::Closed;
                 }
             }
-        }
-        if let Err(error) = src.finish(phase != server::Phase::Active) {
-            self.user.failed(error);
-            phase = server::Phase::Closed;
-        }
-        phase
+        };
+        (phase, S::EMPTY)
     }
 
     fn reject_frame(&self, out: &mut server::Response<'_>, error: inbound::Fault) -> server::Phase {
@@ -153,40 +145,43 @@ impl<'a, H: Sink> Frames<'a, H> {
 
     pub(in crate::server) fn consume(
         &self,
-        prepared: inbound::Prepared<'_, '_, inbound::ClientPeer>,
+        frame: inbound::Admission<'_, inbound::ClientPeer>,
+        payload: &[u8],
         out: &mut Output<'_>,
-    ) -> sources::Mask {
-        match prepared {
-            inbound::Prepared::Message(message) => {
-                let result = match self.user.capacity(message.len()) {
-                    Ok(capacity) => out.try_message(capacity, message, self.user),
-                    Err(error) => Err(error),
-                };
-                match result {
-                    Ok(Some(next)) => sources::Mask::Commit(next),
-                    Ok(None) => sources::Mask::Restore(server::Phase::Active),
-                    Err(error) => {
-                        self.user.failed(error);
-                        sources::Mask::Commit(server::Phase::Closed)
+    ) -> Result<sources::Mask, server::Error> {
+        Ok(
+            match frame.prepare(payload).map_err(server::Error::Frame)? {
+                inbound::Prepared::Message(message) => {
+                    let result = match self.user.capacity(message.len()) {
+                        Ok(capacity) => out.try_message(capacity, message, self.user),
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(Some(next)) => sources::Mask::Commit(next),
+                        Ok(None) => sources::Mask::Restore,
+                        Err(error) => {
+                            self.user.failed(error);
+                            sources::Mask::Commit(server::Phase::Closed)
+                        }
                     }
                 }
-            }
-            inbound::Prepared::Fragment(fragment) => {
-                fragment.commit();
-                sources::Mask::Commit(server::Phase::Active)
-            }
-            inbound::Prepared::Pong(pong) => {
-                pong.commit();
-                sources::Mask::Commit(server::Phase::Active)
-            }
-            inbound::Prepared::Required(need) => {
-                let next = match out.response.try_reply(need) {
-                    Ok(inbound::Event::Close(_)) => server::Phase::Closed,
-                    Ok(inbound::Event::Ping(_)) => server::Phase::Active,
-                    Err(_) => return sources::Mask::Restore(server::Phase::Active),
-                };
-                sources::Mask::Commit(next)
-            }
-        }
+                inbound::Prepared::Fragment(fragment) => {
+                    fragment.commit();
+                    sources::Mask::Commit(server::Phase::Active)
+                }
+                inbound::Prepared::Pong(pong) => {
+                    pong.commit();
+                    sources::Mask::Commit(server::Phase::Active)
+                }
+                inbound::Prepared::Required(need) => {
+                    let next = match out.response.try_reply(need) {
+                        Ok(inbound::Event::Close(_)) => server::Phase::Closed,
+                        Ok(inbound::Event::Ping(_)) => server::Phase::Active,
+                        Err(_) => return Ok(sources::Mask::Restore),
+                    };
+                    sources::Mask::Commit(next)
+                }
+            },
+        )
     }
 }

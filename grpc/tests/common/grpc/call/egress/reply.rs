@@ -12,7 +12,7 @@ use sark_h2::{
 use sark_http::{field, field::metadata::packed};
 
 use crate::common::{
-    codec::{Bytes, Parse},
+    codec::{Frames as _, Parse},
     grpc::wire::{Failure, Peer},
 };
 
@@ -68,21 +68,19 @@ impl Reply {
     ) -> Result<Self, Error> {
         let mut request = Vec::new();
         for message in messages {
-            Bytes::try_frame(Compression::Plain, message, &mut request).map_err(Error::Frame)?;
+            request
+                .try_frame(Compression::Plain, message)
+                .map_err(Error::Frame)?;
         }
         let stream = peer
             .client
-            .streams()
-            .headers()
+            .egress()
             .request(
                 Peer::try_headers(path).map_err(Error::Field)?,
                 Boundary::More,
             )
             .map_err(Error::Protocol)?;
-        peer.client
-            .control()
-            .ping(*b"reserved")
-            .map_err(Error::Protocol)?;
+        peer.client.ping(*b"reserved").map_err(Error::Protocol)?;
         peer.try_flush().map_err(Error::Peer)?;
 
         let mut wire = Vec::new();
@@ -165,7 +163,7 @@ impl Reply {
                 if !finished && (!request.is_empty() || end) {
                     let actual = peer
                         .client
-                        .streams()
+                        .egress()
                         .try_send(
                             stream,
                             &request,
@@ -185,7 +183,7 @@ impl Reply {
             peer.try_flush().map_err(Error::Peer)?;
         }
         Ok(Self {
-            messages: Bytes::try_messages(&wire).map_err(Error::Decode)?,
+            messages: wire.try_messages().map_err(Error::Decode)?,
             headers: heads,
         })
     }

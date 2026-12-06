@@ -20,5 +20,5 @@ fn retains_custom_capacity() {
     let conn: Connection<Response> = config
         .open_seeded(hash::Seed::new(&seed))
         .expect("client connection");
-    assert_eq!(conn.encoder().capacity(), 1024);
+    assert_eq!(conn.protocol().encoder().capacity(), 1024);
 }

@@ -1,7 +1,11 @@
-use crate::manifold::{
-    Phase,
-    requests::{self, Error, Tag},
-    server,
+use crate::{
+    conn::io::{replies::Pending, write::plan::Plan},
+    manifold::{
+        Phase,
+        encoder::pending::Initial,
+        requests::{self, Error, Tag},
+        server,
+    },
 };
 use dope_quic::{stream::release, wire::stream};
 use o3::{
@@ -19,15 +23,11 @@ use o3::{
 };
 use sark_core::{
     body::credit::{self, Discard},
+    duplex,
     life::{self, Event, Outcome},
 };
-use sark_http::payload::response::Method;
-use std::{
-    marker::PhantomData,
-    mem::{MaybeUninit, size_of},
-    pin::Pin,
-    ptr,
-};
+use sark_http::payload::response::{Method, dispatch::chunk::Chunk, status::Code};
+use std::{marker::PhantomData, mem::size_of, pin::Pin, ptr};
 
 pub(in crate::manifold) struct Entries<
     'd,
@@ -54,7 +54,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
     pub(in crate::manifold) fn insert(
         &mut self,
         owner: requests::Identity,
-        entry: server::raw::occupied::RequestEntry<'d, A, M, ID>,
+        entry: RequestEntry<'d, A, M, ID>,
     ) -> Result<requests::Id, errors::Create<Tag>> {
         use requests::Id;
         let stream = owner.stream_id();
@@ -275,6 +275,15 @@ pub(super) struct Residual {
     pub(super) ready: usize,
 }
 
+type RequestEntry<'d, A, M, const ID: u8> = server::raw::Entry<
+    <A as server::raw::Application<'d, ID>>::Incoming,
+    Code,
+    server::raw::Duplex<'d, <A as duplex::Application<'d>>::Duplex>,
+    <A as server::raw::Application<'d, ID>>::Task,
+    Pending<'d, Initial<M>>,
+    Plan<Chunk<'d>>,
+>;
+
 pub(in crate::manifold) struct Slot<
     'd,
     A: server::raw::Application<'d, ID>,
@@ -285,7 +294,7 @@ pub(in crate::manifold) struct Slot<
     pub(in crate::manifold::server::raw) finished: bool,
     pub(in crate::manifold::server::raw) method: Method,
     pub(in crate::manifold::server::raw) queue: Queue,
-    pub(in crate::manifold) entry: server::raw::occupied::RequestEntry<'d, A, M, ID>,
+    pub(in crate::manifold) entry: RequestEntry<'d, A, M, ID>,
     pub(in crate::manifold::server::raw) ready: links::Hook,
 }
 
@@ -293,7 +302,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Sl
     fn new(
         identity: requests::Identity,
         index: links::Index,
-        entry: server::raw::occupied::RequestEntry<'d, A, M, ID>,
+        entry: RequestEntry<'d, A, M, ID>,
     ) -> Self {
         Self {
             identity,
@@ -311,6 +320,20 @@ pub(in crate::manifold) enum Queue {
     Idle,
     Ready,
     Blocked,
+}
+
+impl Queue {
+    pub(in crate::manifold::server::raw::occupied) fn chain<'a>(
+        self,
+        ready: &'a links::raw::Chain,
+        blocked: &'a links::raw::Chain,
+    ) -> Option<&'a links::raw::Chain> {
+        match self {
+            Self::Ready => Some(ready),
+            Self::Blocked => Some(blocked),
+            Self::Idle => None,
+        }
+    }
 }
 
 const _: () = assert!(size_of::<Queue>() == 1);
@@ -348,22 +371,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
 
     pub(in crate::manifold) fn input<O: credit::Origin>(
         self,
-        ledger: &credit::raw::Ledger<'_, O>,
-    ) -> server::raw::Vacant<'a, 'd, A, M, O, ID> {
-        let mut live = self.entry;
-        let slot = ptr::from_mut(live.entry.get_mut());
-        let place = unsafe { ptr::addr_of_mut!((*slot).entry) };
-        let payload = unsafe {
-            ptr::addr_of_mut!((*place.cast::<Payload<MaybeUninit<A::Incoming>>>()).value)
-        };
-        let input = unsafe { ledger.bind_mut(&mut *payload) };
-        server::raw::Receiver {
-            root: server::raw::Input {
-                live,
-                slot,
-                origin: PhantomData,
-            },
-            body: input,
+        _: &credit::raw::Ledger<'_, O>,
+    ) -> server::raw::Input<'a, 'd, A, M, O, ID, true> {
+        server::raw::Input {
+            slot: self.entry.entry.as_ptr(),
+            live: self.entry,
+            origin: PhantomData,
         }
     }
 }

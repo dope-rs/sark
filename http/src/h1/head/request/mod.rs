@@ -9,7 +9,6 @@ pub mod scan;
 pub mod trace;
 
 pub use parts::Parts;
-pub(in crate::h1::head::request) use plan::Kind;
 pub use plan::Plan;
 pub use route::Route;
 

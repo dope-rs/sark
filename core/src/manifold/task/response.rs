@@ -60,7 +60,7 @@ where
     }
 }
 
-impl<'a, F, S> StreamSlot<S> for (slot::raw::Vacant<'a, F>, ()) {
+impl<F, S> StreamSlot<S> for (slot::raw::Vacant<'_, F>, ()) {
     type Owner = Option<(Infallible, Infallible)>;
 
     fn insert(self, source: Option<S>) -> Self::Owner {
@@ -69,7 +69,7 @@ impl<'a, F, S> StreamSlot<S> for (slot::raw::Vacant<'a, F>, ()) {
     }
 }
 
-impl<'a, F, Tag, S> StreamSlot<S> for (slot::raw::Vacant<'a, F>, (Tag,))
+impl<F, Tag, S> StreamSlot<S> for (slot::raw::Vacant<'_, F>, (Tag,))
 where
     F: From<super::Body<Tag, S, ()>>,
 {

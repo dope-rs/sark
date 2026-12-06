@@ -15,7 +15,7 @@ pub(crate) mod modes;
 pub(crate) mod payloads;
 pub(in crate::conn) mod raw;
 pub mod transfer;
-mod wire;
+pub(in crate::conn) mod wire;
 use crate::{
     Endpoint, flow,
     frame::{controls, layout, numbers, payload},
@@ -86,7 +86,7 @@ const _: () = {
     );
 };
 
-impl<'d> Egress<'d> {
+impl Egress<'_> {
     pub(crate) fn try_new<R: Initial>(
         initial: limits::Initial<R>,
         payloads: Count,
@@ -104,7 +104,7 @@ impl<'d> Egress<'d> {
     }
 }
 
-impl<'d> Outbound<'d> {
+impl Outbound<'_> {
     pub(crate) fn try_new<R: Initial>(
         initial: limits::Initial<R>,
         payloads: Count,

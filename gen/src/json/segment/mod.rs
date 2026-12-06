@@ -162,7 +162,7 @@ fn emit(
     } else {
         quote::quote!(_)
     };
-    let nested = compound::Input {
+    let nested = compound::Compound {
         paths,
         context: &context,
         name: &input,

@@ -1,7 +1,7 @@
 use sark_http::{
     h1::{
         field, framing, head,
-        head::request::{Parts, scan},
+        head::request::{Parts, pool::Pool, scan},
         switch,
     },
     payload::response::Method,
@@ -51,7 +51,7 @@ fn retention_length() {
     );
     let mut seen = Vec::new();
     let mut parser = scan::State::new(wire.as_bytes(), head::Limit::DEFAULT);
-    while let Some(field) = parser.read_borrowed::<()>().expect("parser operation") {
+    while let Some(field) = parser.field::<()>().expect("parser operation") {
         seen.push((field.name(), field.value()));
     }
     let scan::Progress::Complete(parts) = parser.finish() else {
@@ -67,7 +67,7 @@ fn retention_length() {
         b"h2c, websocket\0chat/1".len()
     );
     let route = parts.into_route();
-    let pool = head::request::pool::Pool::try_new(2, wire.len()).expect("request pool");
+    let pool = Pool::try_new(2, wire.len()).expect("request pool");
     let compact = pool
         .open()
         .expect("compact slot")

@@ -117,6 +117,7 @@ fn splits_keep_admission() {
         h1::head::{Limit, response::State},
         payload::response::Method,
     };
+    use std::slice;
     let head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c/1, websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
     let mut parser = State::new(
         Vec::new(),
@@ -136,7 +137,7 @@ fn splits_keep_admission() {
         }
         assert!(progress.parts().is_none(), "split {split}");
         parser
-            .try_extend(std::slice::from_ref(byte))
+            .try_extend(slice::from_ref(byte))
             .expect("append head");
     }
     let mut progress = parser.progress();

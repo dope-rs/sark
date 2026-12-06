@@ -1,8 +1,8 @@
-use crate::common::h1::fields::{self, try_scan};
 pub mod common;
 
+use core::convert::Infallible;
 use sark_core::{
-    request::{Head, raw},
+    request::raw::{self, Head},
     route::Project,
 };
 use sark_http::{
@@ -15,13 +15,36 @@ use sark_http::{
         head::{
             self,
             line::{Request, Version},
-            request::Coding,
+            request::{self, Coding},
         },
     },
     request::{Fields, Form, Layout, Slot as _, Target, span::Span},
 };
 
-use crate::common::route::glue::{Captured, EncodingReq, Full, HdrReq, Minimal, ShortHdrReq};
+use crate::common::{
+    h1::fields,
+    route::glue::{Captured, EncodingReq, Full, HdrReq, Minimal, ShortHdrReq},
+};
+
+type Scanned<H, E> = Result<Option<(H, request::Fields)>, head::Error<E, Infallible>>;
+
+fn try_scan<R: Fields, const NEGOTIATE: bool>(
+    input: &[u8],
+    mut cursor: Cursor,
+    version: Version,
+) -> Scanned<R::RawHeaders, R::Error> {
+    let mut raw = R::RawHeaders::default();
+    let mut fields = request::Fields::default();
+    let end = cursor.scan::<R, (), NEGOTIATE>(
+        &mut raw,
+        &mut (),
+        &mut fields,
+        &mut Default::default(),
+        input,
+        version,
+    )?;
+    Ok(end.map(|_| (raw, fields)))
+}
 
 #[test]
 fn defaults_header() {
@@ -90,7 +113,7 @@ fn scans_optional_headers() {
     assert!(matches!(strict, Ok(Some(head)) if head.1.message.coding() == Coding::Gzip));
     assert!(matches!(plain, Ok(Some(head)) if head.1.message.coding() == Coding::Plain));
 
-    let invalid = b"Accept-Encoding: gzip;q=2\r\n\r\n";
+    let invalid = fields::BAD_ENCODING;
     assert!(matches!(
         try_scan::<Minimal, false>(invalid, Cursor::fields(16), version),
         Ok(Some(_))
@@ -174,7 +197,9 @@ fn enforces_header_count() {
 
 #[test]
 fn enforces_line_limit() {
-    let block = fields::long(MAX_HEADER_LINE_BYTES + 16);
+    let mut block = b"X-Long: ".to_vec();
+    block.resize(block.len() + MAX_HEADER_LINE_BYTES + 16, b'a');
+    block.extend_from_slice(b"\r\n\r\n");
     assert!(
         matches!(try_scan::<Minimal, false>(&block, Cursor::fields(16), Version::Eleven), Err(head::Error::Limit {
             observed,
@@ -192,4 +217,28 @@ fn rejects_fold_aliases() {
         try_scan::<HdrReq, false>(fields::MIXED_NAME, Cursor::fields(16), Version::Eleven),
         Ok(Some(_))
     ));
+}
+
+#[test]
+fn reports_field_span() {
+    use o3::buffer::pool;
+    use sark_core::decode::FieldError;
+    use sark_http::field::metadata::{block, section::storage::Bytes};
+    use sark_http::request::{query::Entries, span};
+
+    let storage = pool::Span::try_new(1).expect("field storage");
+    let target = Entries::target(&storage, 0..0).expect("empty request target");
+    let start = u32::MAX as usize;
+    let fields = [(record::Entry::new(b"x-token", b""), start..start)];
+    let result = raw::Parsed::<Head<Bytes>, HdrReq>::named::<false>(
+        &mut Default::default(),
+        fields.into_iter(),
+        &mut None,
+        block::Form::Path,
+        &target,
+        0,
+    );
+    assert!(
+        matches!(result, Err(FieldError::Span(span::Error::Bounds { start: offset, len: 0 })) if offset == start)
+    );
 }

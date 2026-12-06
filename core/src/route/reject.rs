@@ -1,3 +1,5 @@
+use std::convert::Infallible;
+
 use sark_http::payload::response::status::Code;
 
 #[derive(Debug)]
@@ -20,8 +22,8 @@ impl Reject {
     }
 }
 
-impl From<core::convert::Infallible> for Reject {
-    fn from(never: core::convert::Infallible) -> Self {
+impl From<Infallible> for Reject {
+    fn from(never: Infallible) -> Self {
         match never {}
     }
 }

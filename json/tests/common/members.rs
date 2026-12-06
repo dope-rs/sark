@@ -1,4 +1,5 @@
 use o3::buffer::storage::Shared;
+use sark_json::writing::Members;
 
 use crate::common::nested::Rating;
 
@@ -62,6 +63,13 @@ pub struct Generic<const r#__FIRST: usize, const __W: usize = 0, const __SIZE: u
     #[field(flatten)]
     pub price: Price,
     pub token: sark_json::Token<r#__FIRST>,
+}
+
+#[sark_json::json(encode)]
+pub struct Joined<T: Members> {
+    pub id: u64,
+    #[field(flatten)]
+    pub fields: T,
 }
 
 #[sark_json::json]

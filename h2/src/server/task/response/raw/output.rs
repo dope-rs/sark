@@ -1,10 +1,11 @@
 use crate::{
+    block::Plan,
     conn::{DataBlock, event, machine::streams},
     server::{
         app::{Response, respond},
         response,
         task::{
-            self, Connection, identify,
+            self, identify,
             input::{reject, write},
             timers::Transitions,
         },
@@ -23,7 +24,6 @@ use sark_core::{
     },
 };
 use sark_http::{
-    field::metadata::section::rules,
     owner::{Change, Effect, cause},
     payload::response::dispatch,
     request::Id,
@@ -206,8 +206,8 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize, const LIVE: bool, con
     }
 }
 
-impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize, const LIVE: bool, const TAGGED: bool>
-    Output<'row, 'd, I, N, LIVE, false, TAGGED>
+impl<'d, I: task::raw::Incoming<'d>, const N: usize, const LIVE: bool, const TAGGED: bool>
+    Output<'_, 'd, I, N, LIVE, false, TAGGED>
 {
     pub(in crate::server) fn pending(&mut self) -> &mut response::raw::Pending<'d> {
         unsafe {
@@ -221,21 +221,18 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize, const LIVE: bool, con
     }
 }
 
-impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize>
-    Output<'row, 'd, I, N, true, true, true>
-{
+impl<'d, I: task::raw::Incoming<'d>, const N: usize> Output<'_, 'd, I, N, true, true, true> {
     /// # Safety
     /// end identifies the same held task, or the completed outcome of this output.
-    pub unsafe fn write<F, E, C: Copy, M, P, T, const TASK: bool>(
+    pub unsafe fn write<E, C: Copy, M, P, T, const TASK: bool>(
         mut self,
-        carrier: &mut Connection<'d, F, E>,
+        mut carrier: streams::Egress<'_, 'd, Plan>,
         owner: C,
         end: ControlFlow<life::Outcome, T>,
         mode: &mut M,
         report: &mut P,
     ) -> ControlTurn<DataBlock>
     where
-        F: rules::Policy,
         E: event::Evidence,
         M: life::Mode<C, stream::Key, Observer: Transitions>,
         P: task::raw::Diagnostics<C, M, E, TASK>,
@@ -243,7 +240,7 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize>
     {
         let key = self.key();
         let call = identify(owner, key);
-        let (writer, progress) = match streams::Writer::resume(carrier, key) {
+        let (writer, progress) = match streams::Writer::resume(carrier.borrow(), key) {
             Ok(value) => value,
             Err(error) => {
                 drop(self);
@@ -252,7 +249,7 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize>
                 if let ControlFlow::Continue(task) = end {
                     unsafe { task.cancel(call, mode) };
                 }
-                reject::raw::close::<_, _, _, _, TASK>(carrier, call, code, mode);
+                reject::raw::close::<_, _, TASK>(carrier, call, code, mode);
                 drop(error);
                 return ControlTurn::idle();
             }
@@ -266,28 +263,25 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize>
             end
         };
         unsafe {
-            write::raw::head::<_, _, _, _, _, _, _, N, true, true, TASK, false>(
+            write::raw::head::<_, E, _, _, _, _, N, true, true, TASK, false>(
                 self, writer, progress, owner, end, mode, report,
             )
         }
     }
 }
 
-impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize>
-    Output<'row, 'd, I, N, true, false, true>
-{
+impl<'d, I: task::raw::Incoming<'d>, const N: usize> Output<'_, 'd, I, N, true, false, true> {
     /// # Safety
     /// Body owns its published nonempty Pending; end names the same held task or completed outcome.
-    pub unsafe fn write<F, E, C: Copy, M, P, T, const TASK: bool>(
+    pub unsafe fn write<E, C: Copy, M, P, T, const TASK: bool>(
         mut self,
-        carrier: &mut Connection<'d, F, E>,
+        mut carrier: streams::Egress<'_, 'd, Plan>,
         owner: C,
         end: ControlFlow<life::Outcome, T>,
         mode: &mut M,
         report: &mut P,
     ) -> ControlTurn<DataBlock>
     where
-        F: rules::Policy,
         E: event::Evidence,
         M: life::Mode<C, stream::Key, Observer: Transitions>,
         P: task::raw::Diagnostics<C, M, E, TASK>,
@@ -295,7 +289,7 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize>
     {
         let key = self.key();
         let call = identify(owner, key);
-        let writer = match streams::Writer::new(carrier, key) {
+        let writer = match streams::Writer::new(carrier.borrow(), key) {
             Ok(value) => value,
             Err(error) => {
                 let code = error.code();
@@ -319,7 +313,7 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize>
                 if let ControlFlow::Continue(task) = end {
                     unsafe { task.cancel(call, mode) };
                 }
-                reject::raw::close::<_, _, _, _, TASK>(carrier, call, code, mode);
+                reject::raw::close::<_, _, TASK>(carrier, call, code, mode);
                 drop(error);
                 return ControlTurn::from_step(DataTurn::Idle, WorkClass::Data);
             }
@@ -334,8 +328,8 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const N: usize>
             State::Streaming => end,
         };
         unsafe {
-            write::raw::send::<_, _, _, _, _, _, _, N, true, true, TASK>(
-                self, writer, owner, end, mode, report,
+            write::raw::send::<_, E, _, _, _, _, N, true, true, TASK>(
+                self, writer, owner, end, mode, report, None,
             )
         }
     }
@@ -346,40 +340,38 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const LIVE: bool>
 {
     /// # Safety
     /// The selected row contains the initialized Fixed record for this route and reply.
-    pub unsafe fn fixed<ID, F, M, P, Route, Reply, Tag: Copy>(
+    pub unsafe fn fixed<ID, M, P, Route, Reply, Tag: Copy>(
         mut row: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
-        carrier: &mut Connection<'d, F>,
+        carrier: streams::Egress<'_, 'd, Plan>,
         turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
     ) -> ControlTurn<DataBlock>
     where
         ID: Identity + 'd,
-        F: rules::Policy,
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
         'd: 'row,
         Reply: dispatch::Emit<'d, 'd, Route, Infallible, Stream = dispatch::Never>,
     {
-        if !carrier.streams().headers().is_ready() {
+        if !carrier.protocol().is_idle() {
             return ControlTurn::blocked(DataBlock::Egress).apply(unsafe { row.assume_init() });
         }
         let pointer = row.as_mut_ptr().cast::<Fixed<'d, Tag, Reply>>().as_ptr();
         let id = unsafe { ptr::addr_of!((*pointer).id).read() };
         let complete = unsafe { ptr::addr_of!((*pointer).output).read() };
-        unsafe { Self::complete::<ID, F, M, P, Route, Reply>(row, id, complete, carrier, turn) }
+        unsafe { Self::complete::<ID, M, P, Route, Reply>(row, id, complete, carrier, turn) }
     }
 
-    pub(in crate::server) unsafe fn complete<ID, F, M, P, Route, Reply>(
+    pub(in crate::server) unsafe fn complete<ID, M, P, Route, Reply>(
         row: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
         id: Id<'d>,
         value: Reply,
-        carrier: &mut Connection<'d, F>,
+        mut carrier: streams::Egress<'_, 'd, Plan>,
         turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
     ) -> ControlTurn<DataBlock>
     where
         ID: Identity + 'd,
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy,
         Reply: dispatch::Emit<'d, 'd, Route, Infallible, Stream = dispatch::Never>,
     {
         use dispatch::Emit;
@@ -389,39 +381,50 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const LIVE: bool>
         let mut output = unsafe { Self::empty(row, life::Outcome::Completed) };
         let encoder = unsafe {
             Encoder::<_, M, (), conn::Id<'d, ID>, true>::new(
-                (&mut *carrier, key),
+                (carrier.borrow(), key),
                 output.head(),
                 Some(id),
                 (),
             )
         };
-        let (prepared, _) = match <Reply as Emit<'d, 'd, Route, Infallible>>::consume(
-            value, encoder,
-        ) {
-            Ok(Ok(parts)) => parts,
-            Ok(Err((writer, error))) => {
-                return unsafe {
-                    write::raw::head::<_, _, _, _, _, _, Infallible, 9, LIVE, false, true, false>(
-                        output,
-                        writer,
-                        Err(error),
-                        turn.owner,
-                        ControlFlow::Break(life::Outcome::Completed),
-                        turn.mode,
-                        turn.report,
-                    )
-                };
-            }
-            Err(error) => {
-                drop(output);
-                let code = error.code();
-                respond(turn.mode, call, &error, turn.report);
-                reject::raw::close::<_, _, _, _, true>(carrier, call, code, turn.mode);
-                return ControlTurn::idle();
-            }
-        };
+        let (prepared, _) =
+            match <Reply as Emit<'d, 'd, Route, Infallible>>::consume(value, encoder) {
+                Ok(Ok(parts)) => parts,
+                Ok(Err((writer, error))) => {
+                    return unsafe {
+                        write::raw::head::<
+                            _,
+                            event::Retirement,
+                            _,
+                            _,
+                            _,
+                            Infallible,
+                            9,
+                            LIVE,
+                            false,
+                            true,
+                            false,
+                        >(
+                            output,
+                            writer,
+                            Err(error),
+                            turn.owner,
+                            ControlFlow::Break(life::Outcome::Completed),
+                            turn.mode,
+                            turn.report,
+                        )
+                    };
+                }
+                Err(error) => {
+                    drop(output);
+                    let code = error.code();
+                    respond(turn.mode, call, &error, turn.report);
+                    reject::raw::close::<_, _, true>(carrier, call, code, turn.mode);
+                    return ControlTurn::idle();
+                }
+            };
         unsafe {
-            write::raw::commit::<_, _, _, _, _, _, _, 9, LIVE, false, true>(
+            write::raw::commit::<_, event::Retirement, _, _, _, _, 9, LIVE, false, true, false>(
                 output,
                 prepared,
                 None,
@@ -437,27 +440,26 @@ impl<'row, 'd, I: task::raw::Incoming<'d>, const LIVE: bool>
 impl<'row, 'd, I: task::raw::Incoming<'d>> Output<'row, 'd, I, 9, true, false, true> {
     /// # Safety
     /// The selected End case is payload-free and belongs to this admitted stream.
-    pub unsafe fn end<F, C: Copy, M, P>(
+    pub unsafe fn end<C: Copy, M, P>(
         row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
-        carrier: &mut Connection<'d, F>,
+        mut carrier: streams::Egress<'_, 'd, Plan>,
         owner: C,
         mode: &mut M,
         report: &mut P,
     ) -> ControlTurn<DataBlock>
     where
-        F: rules::Policy,
         M: life::Mode<C, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<C, stream::Key>>,
     {
         let key = row.key();
         let call = identify(owner, key);
-        let mut writer = match streams::Writer::new(carrier, key) {
+        let mut writer = match streams::Writer::new(carrier.borrow(), key) {
             Ok(writer) => writer,
             Err(error) => {
                 row.into_uninit();
                 let code = error.code();
                 respond(mode, call, &error, report);
-                reject::raw::close::<_, _, _, _, true>(carrier, call, code, mode);
+                reject::raw::close::<_, _, true>(carrier, call, code, mode);
                 return ControlTurn::idle();
             }
         };

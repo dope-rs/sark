@@ -1,7 +1,14 @@
+use std::net::Shutdown;
+
+use dope_test::harness::{
+    GUARD,
+    peer::{self, Stream, TcpAcceptor},
+};
 use sark_client::protocol::codec::output;
 
 use crate::common::client::{
     pool,
+    response::framing,
     runtime::{
         calls,
         peer::{Error, Request, Socket, input},
@@ -75,14 +82,12 @@ impl<S: Socket> Conn<S> {
                 return Err(Error::UnexpectedEof);
             }
         }
-        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
-        let head = format!("{:x}\r\n", output::DATA_LIMIT);
-        for _ in 0..calls::CHUNKS {
-            wire.extend_from_slice(head.as_bytes());
-            wire.resize(wire.len() + output::DATA_LIMIT, b'x');
-            wire.extend_from_slice(b"\r\n");
-        }
-        wire.extend_from_slice(b"0\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n");
+        let wire = framing::chunks(
+            framing::PERSISTENT,
+            output::DATA_LIMIT,
+            &[b'x'; calls::CHUNKS],
+            b"\r\nHTTP/1.1 204 No Content\r\n\r\n",
+        );
         self.write_all(&wire).map_err(Into::into)
     }
 
@@ -101,8 +106,63 @@ impl<S: Socket> Conn<S> {
         self.stream.read(output)
     }
 
+    pub fn closed(&mut self) -> Result<(), Error<S::Error>> {
+        let mut byte = [0];
+        if self.read(&mut byte)? != 0 {
+            return Err(Error::Submitted(byte[0]));
+        }
+        Ok(())
+    }
+
     pub fn write_all(&mut self, input: &[u8]) -> Result<(), S::Error> {
         self.discard();
         self.stream.write_all(input)
+    }
+}
+
+impl Conn<&Stream<'_>> {
+    pub fn serve<const KEEP: bool, E>(
+        acceptor: &mut TcpAcceptor<'_>,
+        mut exchange: impl FnMut(&Stream<'_>, Request<'_>) -> Result<(), E>,
+    ) -> Result<(), Error>
+    where
+        Error: From<E>,
+    {
+        loop {
+            let accepted = match acceptor.accept() {
+                Ok(value) => value,
+                Err(peer::Error::Cancelled) => return Ok(()),
+                Err(cause) => return Err(Error::Io(cause)),
+            };
+            let mut input = input::Input::new();
+            loop {
+                let frame = match input.next(&mut &accepted) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(Error::Io(peer::Error::Cancelled)) if input.is_empty() => break,
+                    Err(cause) => return Err(cause),
+                };
+                exchange(&accepted, input.request::<peer::Error>(frame)?)?;
+                if !KEEP {
+                    break;
+                }
+                input.consume(frame);
+            }
+        }
+    }
+
+    pub fn empty(acceptor: &mut TcpAcceptor<'_>) -> Result<(), Error> {
+        while let Some(accepted) = acceptor.try_accept()? {
+            accepted.read_wait(Some(GUARD))?;
+            Conn::new(&accepted).closed()?;
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(stream: &Stream<'_>) -> Result<(), peer::Error> {
+        match stream.shutdown(Shutdown::Both) {
+            Err(peer::Error::Syscall(error)) if error.is_not_conn() => Ok(()),
+            result => result,
+        }
     }
 }

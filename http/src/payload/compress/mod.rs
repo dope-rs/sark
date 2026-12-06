@@ -51,7 +51,7 @@ pub enum Error {
 }
 
 pub struct Gzip {
-    pool: pool::Pool<state::Initialized, Backing>,
+    pool: pool::Pool<state::Uninit, Backing>,
     codec: ffi::Codec,
 }
 
@@ -79,7 +79,7 @@ impl Compression for Gzip {
         if !(MIN_COMPRESSIBLE..=MAX_INPUT).contains(&src.len()) {
             return None;
         }
-        self.codec.encode(&mut self.pool, src, src.len() - 1).ok()
+        ffi::encode(self, src, src.len() - 1).ok()
     }
 
     fn try_encode(&mut self, src: &[u8]) -> Result<Frozen, Error> {
@@ -89,7 +89,7 @@ impl Compression for Gzip {
                 limit: MAX_INPUT,
             });
         }
-        self.codec.encode(&mut self.pool, src, Self::CAPACITY.get())
+        ffi::encode(self, src, Self::CAPACITY.get())
     }
 }
 

@@ -17,7 +17,7 @@ use sark_h3::conn::{
     io::{Receive, Send},
     options, push,
 };
-use sark_http::field::literal;
+use sark_http::literal;
 
 #[test]
 fn push_grant_commit() {
@@ -148,7 +148,7 @@ fn goaway_stops_new_pushes() {
     conn.allow_push(Role::Server, 2).expect("grant");
     conn.promise(0).expect("initial promise");
     Receive::new(&mut conn)
-        .borrowed(
+        .append(
             Id::new(2).expect("peer control"),
             &[7, 1, 2],
             Boundary::More,

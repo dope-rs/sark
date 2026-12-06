@@ -3,8 +3,9 @@ pub mod common;
 use common::response::*;
 use dope_test::alloc::Tracker;
 use sark::http::{
-    field::{self, Value},
-    o3::buffer::{storage::Shared, write::Staged},
+    field::Value,
+    literal,
+    o3::buffer::{storage::Shared, write::raw::Slice},
     payload::response::{dispatch::Emit, status::Code},
 };
 use sark_json::Text;
@@ -14,7 +15,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn writes_borrowed_body() {
-    let key = field::literal!(Value::try_bytes(b"alpha"));
+    let key = literal!(Value::try_bytes(b"alpha"));
     let nonce = &b"42"[..];
     let response = RawReply {
         status: Code::OK,
@@ -26,11 +27,10 @@ fn writes_borrowed_body() {
         owned: Value::new(Shared::try_copy(b"owned").expect("owned header")).expect("valid header"),
     };
     let mut out = [0u8; 64];
-    let expected =
-        b"content-type: text/plain\r\ncache-control: no-store\r\nx-key: alpha\r\nx-owned: owned\r\n";
-    let mut wire = Vec::with_capacity(expected.len());
+    const EXPECTED: &[u8] = b"content-type: text/plain\r\ncache-control: no-store\r\npragma: no-cache\r\nx-key: alpha\r\nx-owned: owned\r\n";
+    let mut wire = [0; EXPECTED.len()];
     let mut fields = Fields {
-        out: Staged::try_new(&mut wire, expected.len()).expect("admitted fields"),
+        out: Slice::new(&mut wire),
     };
 
     let (written, (allocs, _)) = Tracker::usage(|| {
@@ -39,8 +39,7 @@ fn writes_borrowed_body() {
     assert_eq!(allocs, 0);
     assert_eq!(written.expect("encoded body"), (Code::OK, 8));
     assert_eq!(&out[..8], b"alpha:42");
-    fields.out.try_complete().expect("exact headers").commit();
-    assert_eq!(wire, expected);
+    assert_eq!(fields.out.as_ref(), EXPECTED);
 }
 
 #[test]
@@ -57,12 +56,19 @@ fn writes_json_no_alloc() {
         },
     };
     let mut out = [0u8; 128];
+    const EXPECTED: &[u8] = b"content-type: application/json\r\n";
+    let mut wire = [0; EXPECTED.len()];
+    let mut fields = Fields {
+        out: Slice::new(&mut wire),
+    };
 
-    let (written, (allocs, _)) =
-        Tracker::usage(|| Emit::<'_, '_, ()>::consume(response, SliceSink(&mut out, None)));
+    let (written, (allocs, _)) = Tracker::usage(|| {
+        Emit::<'_, '_, ()>::consume(response, SliceSink(&mut out, Some(&mut fields)))
+    });
     let (status, written) = written.expect("json body");
     assert_eq!(status, Code::OK);
     assert_eq!(allocs, 0);
+    assert_eq!(fields.out.as_ref(), EXPECTED);
     assert_eq!(
         &out[..written],
         br#"{"ok":true,"value":42,"shared":"shared","local":"shared"}"#
@@ -74,18 +80,22 @@ fn writes_unsigned_no_alloc() {
     for value in [0, usize::MAX] {
         let expected = value.to_string();
         let mut out = [0u8; 20];
+        let mut fields = Fields {
+            out: Slice::new(&mut []),
+        };
         let (written, (allocs, _)) = Tracker::usage(|| {
             Emit::<'_, '_, ()>::consume(
                 Unsigned {
                     status: Code::OK,
                     body: value,
                 },
-                SliceSink(&mut out, None),
+                SliceSink(&mut out, Some(&mut fields)),
             )
         });
         let (status, written) = written.expect("unsigned json body");
         assert_eq!(status, Code::OK);
         assert_eq!(allocs, 0);
+        assert!(fields.out.is_empty());
         assert_eq!(&out[..written], expected.as_bytes());
     }
 }
@@ -96,8 +106,10 @@ fn visits_length_once() {
         bytes: b"{}",
         ..Counted::default()
     };
-    let state = std::cell::Cell::new(&counts);
-    let response = borrowed(&state);
+    let response = CountedReply {
+        status: Code::OK,
+        body: &counts,
+    };
     assert_eq!(counts.sizes.get(), 0);
 
     let mut out = [0u8; 16];

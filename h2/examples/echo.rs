@@ -1,7 +1,8 @@
+use clap::{Command, arg, value_parser};
 use dope::core::dope_sys::io::reactor::event::Report;
 use std::{
     convert::Infallible,
-    env, fmt,
+    fmt,
     fs::File,
     io::{self, Write},
     net::{Ipv4Addr, SocketAddr},
@@ -15,7 +16,7 @@ use dope::core::driver::route::table::conn;
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors::Claim;
-use dope::core::executor::{self, Build as _, session::Observed};
+use dope::core::executor::{self, Build as _, session::OBSERVE};
 use dope::core::io::socket;
 use dope::core::io::socket::option;
 use dope::core::platform::affinity::Cpu;
@@ -35,14 +36,15 @@ use sark_h2::server::{
     service::{self, Request},
 };
 use sark_http::{
-    field,
-    payload::response::{self, Static, dispatch, headers, status::Code},
+    field::{self, storage::Lower},
+    literal,
+    payload::response::{self, Static, dispatch, headers::Application, status::Code},
     request,
 };
 
-const FIELDS: &[headers::Entry<'static>; 1] = &[headers::Entry::new(
-    field::literal!(headers::Name::try_bytes(b"content-type")),
-    field::literal!(field::Value::try_bytes(b"text/plain")),
+const FIELDS: &[field::Entry<'static, Application>; 1] = &[field::Entry::new(
+    literal!(Lower::try_header(b"content-type")),
+    literal!(field::Value::try_bytes(b"text/plain")),
 )];
 
 struct Echo;
@@ -63,7 +65,7 @@ impl<'d, 'value>
     > for Echo
 {
     type Response<'req>
-        = response::Output<&'d [headers::Entry<'d>; 1], &'d [u8; 19], Static>
+        = response::Output<&'d [field::Entry<'d, Application>; 1], &'d [u8; 19], Static>
     where
         'd: 'req,
         Self: 'req;
@@ -153,7 +155,7 @@ fn serve<'run>(
                     .build(app, watch, core.driver())
                     .map_err(manifold::BuildError::Create)
                     .map_err(lending::Error::Build)?;
-                Observed::run(core, native, |app| app.drive_until(wait))
+                OBSERVE.run(core, native, |app| app.drive_until(wait))
             };
             watch.finish(done).map_err(lending::Error::Run)
         },
@@ -221,14 +223,21 @@ fn write(message: fmt::Arguments<'_>) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    run().unwrap_or(ExitCode::FAILURE)
+    let mut args = Command::new("echo")
+        .arg(
+            arg!(--port <PORT>)
+                .env("PORT")
+                .default_value("18080")
+                .value_parser(value_parser!(u16)),
+        )
+        .get_matches();
+    match args.remove_one("port") {
+        Some(port) => run(port).unwrap_or(ExitCode::FAILURE),
+        None => ExitCode::FAILURE,
+    }
 }
 
-fn run() -> io::Result<ExitCode> {
-    let port = env::var("PORT")
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(18080);
+fn run(port: u16) -> io::Result<ExitCode> {
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     write(format_args!("echo_server: listening on {bind}"))?;
     let cpus = match Cpu::current() {

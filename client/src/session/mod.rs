@@ -8,25 +8,30 @@ use app::{
     resume,
 };
 use dope::core::driver::route::{Identity, KeyTag};
-use dope::core::{Errno, driver};
+use dope::core::{Errno, client, driver};
 use dope::manifold::client::app::connect::Full;
 use dope::manifold::client::app::failure::Observed;
 use dope::manifold::client::close::Request as _;
 use dope::manifold::client::conn::open::Exhaustion;
 use dope::manifold::client::{app, attempt, close, conn, session};
-use dope::manifold::network::conn::{egress, event};
+use dope::manifold::network::conn::egress;
 use dope::manifold::network::wire::{self, Spec, failure, open::Error, terminal};
 use dope::manifold::service::bindings::failures::{end, start};
 use dope_fiber::reply;
 use driver::schedule::{self, app::Work, clock};
-use dynamic::channel::{Failure, Pending, Port};
-use o3::{base::cell::region, buffer::pool};
+use o3::{
+    base::{cell::region, time::Positive},
+    buffer::pool,
+};
 
 use crate::{
     channel,
     config::report,
-    dynamic,
-    exchange::{Reuse, net, net::pools},
+    conn::connect,
+    exchange::{
+        Handle,
+        net::{pools, reuse::Reuse},
+    },
     protocol::{
         self,
         codec::{
@@ -63,6 +68,28 @@ impl<'s, ID: Identity, P, O> Connector<'s, ID, P, O> {
     }
 }
 
+impl<'s, 'd, ID: Identity, P: Route<'s, 'd, ID>, O> client::Provider<'d>
+    for Connector<'s, ID, P, O>
+{
+    type Client<'app>
+        = Handle<'app, 'd, Self, P>
+    where
+        Self: 'app,
+        'd: 'app;
+
+    fn provide<'app>(context: client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
+    where
+        Self: 'app,
+        'd: 'app,
+    {
+        let (provider, bound) = context.into_parts();
+        Handle {
+            port: provider.get_ref().root,
+            bound,
+        }
+    }
+}
+
 type Bound<'s, 'd, ID, P> = pools::Bound<
     's,
     'd,
@@ -71,7 +98,7 @@ type Bound<'s, 'd, ID, P> = pools::Bound<
     <P as Kind<'d, ID>>::Error,
     <P as Kind<'d, ID>>::Failure,
 >;
-type Current<'s, 'd, ID, P> = Result<Bound<'s, 'd, ID, P>, net::Open>;
+type Current<'s, 'd, ID, P> = Result<Bound<'s, 'd, ID, P>, connect::Open>;
 
 impl<'s, 'd: 's, ID: Identity + 'd, P, O> Connector<'s, ID, P, O>
 where
@@ -146,6 +173,27 @@ where
     }
 }
 
+impl<'s, 'd: 's, ID: Identity + 'd, P: Route<'s, 'd, ID>, O>
+    session::Observation<'d, Self, Reuse, ID> for Connector<'s, ID, P, O>
+{
+    type Receipt = ();
+
+    fn inbound(
+        app: &Self,
+        id: conn::Id<'d, ID>,
+        _: &Reuse,
+        _: Positive,
+        _: &mut region::Token<region::Identity<'d>>,
+    ) -> app::Inbound {
+        app.root
+            .protocol()
+            .transport
+            .pool
+            .idle_window(id.index().into_usize())
+            .map_or(app::Inbound::Quiescent, app::Inbound::Awaiting)
+    }
+}
+
 impl<'s, 'd: 's, ID: Identity + 'd, P: Route<'s, 'd, ID>, O> Maintain<'d>
     for &Connector<'s, ID, P, O>
 {
@@ -172,7 +220,7 @@ impl<'s, 'd: 's, ID: Identity + 'd, P: Route<'s, 'd, ID>, O>
     app::Prepare<'d, Reuse, pool::Cursor, ID> for &Connector<'s, ID, P, O>
 {
     fn prepare(self, out: app::Output<'_, 'd, Reuse, pool::Cursor, ID>) {
-        self.root.input(
+        self.root.protocol().transport.input(
             out.id,
             out.input,
             out.close.status(),
@@ -344,7 +392,7 @@ where
         }
     }
 }
-impl<'s, 'w: 's, 'd: 's + 'w, ID, W, F, O> app::Failed<'w, 'd, W, ID>
+impl<'s, 'w: 's, 'd: 'w, ID, W, F, O> app::Failed<'w, 'd, W, ID>
     for Connector<'s, ID, channel::Port<'w, 'd, ID, W, F>, O>
 where
     ID: Identity + 'd,
@@ -361,7 +409,7 @@ where
     }
 }
 
-impl<'s, 'w: 's, 'd: 's + 'w, ID, W, F, O> app::Exhausted<'w, 'd, W, ID>
+impl<'s, 'w: 's, 'd: 'w, ID, W, F, O> app::Exhausted<'w, 'd, W, ID>
     for Connector<'s, ID, channel::Port<'w, 'd, ID, W, F>, O>
 where
     ID: Identity + 'd,
@@ -382,44 +430,8 @@ where
     }
 }
 
-impl<'s, 'w, 'd: 's + 'w, ID: Identity + 'd, O, W> app::Failed<'w, 'd, W, ID, &'s Pending<'d, ID>>
-    for Connector<'s, ID, Port<'d, ID>, O>
-where
-    W: wire::Spec + 'd,
-{
-    fn failed(
-        &mut self,
-        attempt: attempt::Completion<'_, 'd, ID, &'s Pending<'d, ID>>,
-        cause: attempt::ConnectFault,
-        _: &mut driver::Local<'d>,
-    ) {
-        self.root.fail(&attempt, Failure::Attempt(cause));
-    }
-}
-
-impl<'s, 'w, 'd: 's + 'w, ID: Identity + 'd, O, W>
-    app::Exhausted<'w, 'd, W, ID, &'s Pending<'d, ID>> for Connector<'s, ID, Port<'d, ID>, O>
-where
-    W: wire::Spec + 'd,
-{
-    fn exhaust(
-        &mut self,
-        attempt: attempt::Completion<'_, 'd, ID, &'s Pending<'d, ID>>,
-        cause: Exhaustion,
-        _: &mut driver::Local<'d>,
-    ) {
-        let cause = match cause {
-            Exhaustion::Identity => Failure::IdentityExhausted,
-            Exhaustion::Submission(error) => Failure::Attempt(attempt::ConnectFault::Transport(
-                event::ConnectError::Admission(error),
-            )),
-        };
-        self.root.fail(&attempt, cause);
-    }
-}
-
-impl<'s, 'w, 'd, W, ID: Identity, P, O, R> start::Sink<'w, 'd, W, ID, failure::Possible, R>
-    for Connector<'s, ID, P, O>
+impl<'w, 'd, W, ID: Identity, P, O, R> start::Sink<'w, 'd, W, ID, failure::Possible, R>
+    for Connector<'_, ID, P, O>
 where
     W: Spec<OpenFailure = failure::Possible> + failure::Errors<failure::Open> + 'w,
     O: start::Sink<'w, 'd, W, ID, failure::Possible, R>,
@@ -434,8 +446,8 @@ where
     }
 }
 
-impl<'s, 'w, 'd, W, ID: Identity, P, O> end::Sink<'w, 'd, W, ID, failure::Possible>
-    for Connector<'s, ID, P, O>
+impl<'w, 'd, W, ID: Identity, P, O> end::Sink<'w, 'd, W, ID, failure::Possible>
+    for Connector<'_, ID, P, O>
 where
     W: Spec<TerminalFailure = failure::Possible> + failure::Errors<failure::Terminal> + 'w,
     P: end::Sink<'w, 'd, W, ID, failure::Possible>,

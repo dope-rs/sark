@@ -1,5 +1,6 @@
 //! Fiber-free HTTP/1 framing, batching, and transport-independent decisions.
 
+use o3::buffer::bytes::window::Snapshot;
 use std::{convert::Infallible, mem, num::NonZero, ops};
 
 use o3::buffer::{self, bytes::scope, storage, write::consume::Consume};
@@ -8,7 +9,7 @@ use sark_http::{
     payload::{fixed, response::dispatch},
 };
 use storage::range;
-use wire::{InputError, recv};
+use wire::{InputError, recv::BODY_CAPACITY};
 
 pub mod pump;
 pub mod route;
@@ -31,12 +32,12 @@ pub use sark_core::body::ingress::MAX_CHUNK_PAYLOAD_RANGES;
 #[derive(Clone, Copy)]
 pub enum View<'a> {
     Borrowed(&'a [u8]),
-    Buffered(buffer::View<'a, recv::Buffer>),
+    Buffered(buffer::View<'a, Snapshot<BODY_CAPACITY>>),
 }
 
 pub enum Cursor<'a, 'input> {
-    Borrowed((&'a mut recv::Buffer, &'input [u8])),
-    Buffered(&'a mut recv::Buffer),
+    Borrowed((&'a mut Snapshot<BODY_CAPACITY>, &'input [u8])),
+    Buffered(&'a mut Snapshot<BODY_CAPACITY>),
 }
 
 impl<'a> View<'a> {
@@ -130,7 +131,7 @@ impl Cursor<'_, '_> {
     pub(crate) fn clear(&mut self) {
         match self {
             Self::Borrowed((source, _)) | Self::Buffered(source) => {
-                **source = recv::Buffer::default();
+                **source = Snapshot::<BODY_CAPACITY>::default();
             }
         }
     }
@@ -148,7 +149,7 @@ impl Cursor<'_, '_> {
             }
             (Self::Buffered(source), _) => {
                 if source.is_empty() {
-                    **source = recv::Buffer::new();
+                    **source = Snapshot::<BODY_CAPACITY>::new();
                 }
                 Ok(pump::Tail::Empty)
             }
@@ -161,8 +162,8 @@ impl Cursor<'_, '_> {
             (Self::Borrowed(_), Some(_)) => Ok(pump::Tail::Empty),
             (Self::Borrowed((source, bytes)), None) => {
                 if let Some(len) = NonZero::new(bytes.len()) {
-                    **source = recv::Buffer::try_copy(bytes, len)
-                        .map_err(|cause| recv::reject(pump::Operation::Append, cause))?;
+                    **source = Snapshot::<BODY_CAPACITY>::try_copy(bytes, len)
+                        .map_err(|cause| pump::Operation::Append.reject(cause))?;
                 }
                 Ok(pump::Tail::Empty)
             }

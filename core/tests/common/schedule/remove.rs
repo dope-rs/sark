@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
-use o3::depot::arena::slab::key;
-use sark_core::manifold::schedule::{self, drive::Advance};
+use o3::depot::{arena::slab::key, queue::indexed::lanes::entry};
+use sark_core::manifold::schedule::{self, LANES, drive::Advance};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Blocked {
     Stream,
@@ -36,7 +36,7 @@ pub struct Reject<'a> {
 impl Reject<'_> {
     fn settle(
         &mut self,
-        mut slot: schedule::Entry<'_, key::Handle, Box<usize>>,
+        mut slot: entry::raw::Slot<'_, key::Handle, Box<usize>, LANES, true>,
         terminal: Result<(), usize>,
     ) {
         self.repeat |= self
@@ -73,7 +73,7 @@ impl<'a> Reject<'a> {
     fn turn(
         &mut self,
         permit: Permit<'a>,
-        slot: schedule::Entry<'_, key::Handle, Box<usize>>,
+        slot: entry::raw::Slot<'_, key::Handle, Box<usize>, LANES, true>,
         advance: Advance<'_, key::Handle, Blocked>,
     ) {
         match advance.class() {

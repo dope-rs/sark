@@ -2,7 +2,7 @@ use o3::buffer::write;
 use sark_http::field::metadata::{
     block,
     block::buffer,
-    huffman::{decoder, source},
+    hpack::huffman::{decoder, source},
     integer,
     map::record,
     strings,
@@ -198,7 +198,7 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
             }
         }
         match string.finish() {
-            Ok(len) => Ok(len),
+            Ok(len) => Ok(max_len - len),
             Err(decoder::Error) => Err(Error::LiteralEncoding),
         }
     }
@@ -233,42 +233,27 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
         Ok(Some((bytes, left)))
     }
 
-    pub(super) fn decode_into<'scratch>(
+    pub(super) fn retained<'scratch, R: buffer::Scanner, F>(
         &self,
-        scratch: &'scratch mut buffer::Values,
+        scratch: &'scratch mut buffer::Buffer<R>,
         max_len: usize,
-    ) -> Result<(block::Valued<'scratch>, usize), Error>
+    ) -> Result<(F, usize), Error>
     where
         'a: 'scratch,
+        F: From<record::Span<'scratch>> + From<&'scratch buffer::Buffer<R>>,
     {
         if let Some((bytes, left)) = self.borrow(max_len)? {
-            return Ok((block::Valued::from_span(bytes), left));
+            return Ok((F::from(bytes), left));
         }
         scratch.clear();
-        let len = self.write_to(&mut scratch.writer(None), max_len)?;
-        Ok((scratch.valued(), max_len - len))
-    }
-
-    pub(super) fn decode_name<'scratch>(
-        &self,
-        scratch: &'scratch mut buffer::Names,
-        max_len: usize,
-    ) -> Result<(block::Named<'scratch>, usize), Error>
-    where
-        'a: 'scratch,
-    {
-        if let Some((bytes, left)) = self.borrow(max_len)? {
-            return Ok((block::Named::from_span(bytes), left));
-        }
-        scratch.clear();
-        let len = self.write_to(&mut scratch.writer(None), max_len)?;
-        Ok((scratch.named(), max_len - len))
+        let left = self.write_to(&mut scratch.writer(None), max_len)?;
+        Ok((F::from(&*scratch), left))
     }
 
     pub(super) fn validate(&self, max_len: usize) -> Result<(usize, block::Validation), Error> {
         let mut scan = block::Value::new();
-        let len = self.write_to(&mut scan, max_len)?;
-        Ok((len, scan.finish()))
+        let left = self.write_to(&mut scan, max_len)?;
+        Ok((left, scan.finish()))
     }
 }
 

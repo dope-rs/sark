@@ -8,24 +8,17 @@ pub const OPENING: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n
 use dope::{
     core::{
         BranchError,
-        driver::{
-            life::creation::Cause,
-            route::{FrameworkTag, Tag, kind},
-        },
-        executor::{drive, session},
+        driver::route::{FrameworkTag, Tag, kind},
         io::socket::Backlog,
     },
-    manifold::{
-        app::{creation, env::quota},
-        network::listener,
-    },
-    runtime::process::failure::bus::Fault,
+    manifold::app::env::quota,
 };
 use dope_test::{
     alloc::{Activity, Tracker},
     harness::{scenario::run, server},
     reclaim,
 };
+use o3::alloc;
 use sark_ws::{
     frame,
     server::{Config, Error, Message, Response, app::Sink},
@@ -51,6 +44,29 @@ pub struct Echo<'a> {
 }
 
 impl<'a> Echo<'a> {
+    const HEAD: &[u8] = OPENING.split_at(OPENING.len() - 2).0;
+
+    pub fn with_headers(fields: &[u8]) -> Vec<u8> {
+        [Self::HEAD, fields, b"\r\n"].concat()
+    }
+
+    /// Pads a complete opening to 16 KiB plus `extra`, keeping every field below 8 KiB.
+    pub fn try_padded(extra: u8) -> Result<Vec<u8>, alloc::Error> {
+        let length = 16 * 1024 + usize::from(extra);
+        let mut request = Vec::new();
+        alloc::VecExt::try_reserve(&mut request, length)?;
+        request.extend_from_slice(Self::HEAD);
+        for _ in 0..3 {
+            request.extend_from_slice(b"X-Padding: ");
+            request.extend_from_slice(&[b'a'; 4096]);
+            request.extend_from_slice(b"\r\n");
+        }
+        request.extend_from_slice(b"X-Padding: ");
+        request.resize(length - 4, b'a');
+        request.extend_from_slice(b"\r\n\r\n");
+        Ok(request)
+    }
+
     pub fn config(bind: SocketAddr) -> Config {
         Config {
             bind,
@@ -68,22 +84,6 @@ impl<'a> Echo<'a> {
         repeat: Option<&[u8]>,
         limit: Option<usize>,
         client: impl FnOnce(SocketAddr),
-        finish: impl for<'e> FnOnce(
-            Result<
-                Result<
-                    (
-                        Result<
-                            Result<(), drive::Error>,
-                            session::Error<Result<(), drive::Error>, Fault>,
-                        >,
-                        Option<listener::AcceptError>,
-                    ),
-                    creation::Error,
-                >,
-                Cause<'e, &'e Infallible>,
-            >,
-        ) + Send,
-        check: impl FnOnce(Result<(), Failure>) + Send,
     ) -> Result<(), BranchError<server::Error, run::Error<Infallible>>> {
         server::Pair::bind()
             .map_err(BranchError::First)?
@@ -124,7 +124,9 @@ impl<'a> Echo<'a> {
                         ctx,
                         |app, wait| app.drive_until(wait).map(|_| ()),
                         &mut reports,
-                        finish,
+                        |native| {
+                            assert!(matches!(&native, Ok(Ok((Ok(Ok(())), None)))), "{native:?}")
+                        },
                     );
                     if let Some(error) = failed.take() {
                         return Err(error);
@@ -142,7 +144,7 @@ impl<'a> Echo<'a> {
                     Ok(())
                 },
                 client,
-                check,
+                |result| assert!(result.is_ok(), "echo server: {result:?}"),
             )
             .map_err(BranchError::Second)
     }

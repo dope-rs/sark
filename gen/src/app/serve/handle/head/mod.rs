@@ -30,8 +30,8 @@ impl Head {
         let core = &paths.core;
         let http = &paths.http;
         let [head, fields, plan, select] =
-            symbols.locals(["__head", "__fields", "__control_plan", "__selection"]);
-        let [target_r, target, path_r, peer, host] = symbols.locals([
+            symbols.idents(["__head", "__fields", "__control_plan", "__selection"]);
+        let [target_r, target, path_r, peer, host] = symbols.idents([
             "__target_range",
             "__request_target",
             "__planned_target",
@@ -39,8 +39,8 @@ impl Head {
             "__host_range",
         ]);
         let [iter, first, field, range] =
-            symbols.locals(["__field_iter", "__first_regular", "__field", "__range"]);
-        let [raw, headers, length, path_end, captures, error, code] = symbols.locals([
+            symbols.idents(["__field_iter", "__first_regular", "__field", "__range"]);
+        let [raw, headers, length, path_end, captures, error, code] = symbols.idents([
             "__raw",
             "__raw_headers",
             "__content_length",
@@ -57,7 +57,7 @@ impl Head {
             proto_r,
             protocol,
             route_t,
-        ] = symbols.locals([
+        ] = symbols.idents([
             "__method_bytes",
             "__method_key",
             "__method",
@@ -133,9 +133,9 @@ impl Head {
             };
         };
         let picked = quote::format_ident!("{}HeadPath", spec.name);
-        let input = symbols.local("__head_input");
+        let input = symbols.ident("__head_input");
         let tagged = planned.then(|| {
-            let start = symbols.local("__fields_start");
+            let start = symbols.ident("__fields_start");
             quote! {
                 #target_s
                 let #start = if #plan.form() == #http::field::metadata::block::Form::Connect {
@@ -152,7 +152,6 @@ impl Head {
         let split = planned.then(|| {
             quote! {
                 let (#head, #select) = #head.split();
-                let #select = #select.into_inner();
             }
         });
         let arms = entries.iter().enumerate().map(|(index, item)| {
@@ -182,6 +181,7 @@ impl Head {
                     #fault::BadRequest => #core::decode::HeadError::BadRequest,
                     #fault::Storage(#error) => #core::decode::HeadError::Storage(#error),
                     #fault::Slot(#error) => #core::decode::HeadError::Slot(#error),
+                    #fault::Span(#error) => #core::decode::HeadError::Span(#error),
                     #fault::Schema(#error) => #schema_e,
                 });)
             };

@@ -38,14 +38,13 @@ fn signed_fields() {
         ));
         let mut decoder =
             Decoder::<Signed>::new(input.try_segments().expect("segments")).expect("decoder");
-        let error = loop {
-            match decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())) {
-                Poll::Pending => {}
-                Poll::Ready(Err(error)) => break error,
-                _ => panic!("invalid signed value"),
+        let result = loop {
+            if let Poll::Ready(result) = decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(()))
+            {
+                break result;
             }
         };
-        assert!(matches!(error, parsing::Error::Parse(Error::Invalid)));
+        assert!(matches!(result, Err(parsing::Error::Parse(Error::Invalid))));
     }
 }
 

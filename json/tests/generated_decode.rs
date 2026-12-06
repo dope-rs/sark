@@ -10,14 +10,17 @@ use sark_json::{
 
 use crate::common::decode::*;
 
-fn ready<T>(progress: Poll<segment::Progress<'_, (), T, Infallible>>) -> Option<T> {
-    match progress {
-        Poll::Pending => None,
-        Poll::Ready(Ok(ControlFlow::Break(((), value)))) => Some(value),
-        Poll::Ready(Err(error)) => {
-            panic!("complete segmented input must decode: {error:?}")
+fn finish<'d, T: segment::Decode>(
+    decoder: &mut segment::Decoder<'d, T>,
+    budget: NonZero<usize>,
+) -> Result<(T, usize), parsing::Error<'d>> {
+    let mut turns = 0;
+    loop {
+        turns += 1;
+        if let Poll::Ready(result) = decoder.poll(budget, ControlFlow::Break(())) {
+            let ControlFlow::Break(((), value)) = result?;
+            return Ok((value, turns));
         }
-        Poll::Ready(Ok(ControlFlow::Continue(never))) => match never {},
     }
 }
 
@@ -61,16 +64,8 @@ fn field_span_ownership() {
         Shared::try_copy(br#"pha"}"#).expect("the second literal fragment must allocate"),
     ])
     .expect("decoder input");
-    let mut turns = 0;
-    let decoded = loop {
-        turns += 1;
-        if let Some(decoded) = ready(decoder.poll(
-            NonZero::<usize>::MIN.saturating_add(1),
-            ControlFlow::Break(()),
-        )) {
-            break decoded;
-        }
-    };
+    let (decoded, turns) = finish(&mut decoder, NonZero::<usize>::MIN.saturating_add(1))
+        .expect("complete plain input");
     assert!(turns > 1);
     assert_eq!(decoded.text.as_slice(), b"alpha");
 }
@@ -81,11 +76,7 @@ fn escaped_owner_join() {
     let second = Shared::try_copy(b"\"b\",\"number\":42}").expect("allocate second JSON fragment");
     let mut decoder =
         segment::Decoder::<General>::new(vec![first, second]).expect("admit segmented JSON input");
-    let decoded = loop {
-        if let Some(decoded) = ready(decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(()))) {
-            break decoded;
-        }
-    };
+    let (decoded, _) = finish(&mut decoder, NonZero::<usize>::MIN).expect("complete escaped input");
 
     assert_eq!(decoded.text.as_slice(), b"a\"b");
     assert_eq!(decoded.number.as_slice(), b"42");
@@ -125,10 +116,9 @@ fn skips_discarded_values() {
             );
             released += decoder.get_mut().take_bytes();
             chunks += decoder.get_mut().take_chunks().into_raw();
-            match progress {
-                Poll::Pending => {}
-                Poll::Ready(Ok(ControlFlow::Continue(()))) => break,
-                _ => panic!("unfinished value must request input"),
+            if let Poll::Ready(result) = progress {
+                assert!(matches!(result, Ok(ControlFlow::Continue(()))));
+                break;
             }
         }
         assert_eq!(released, skipped);
@@ -145,14 +135,11 @@ fn skips_discarded_values() {
             "closing owner rejected"
         );
         let mut decoder = segment::Decoder::<Selective>::close(decoder);
-        let decoded = loop {
-            if let Some(decoded) = ready(decoder.get_mut().poll(
-                NonZero::<usize>::MIN.saturating_add(1023),
-                ControlFlow::Break(()),
-            )) {
-                break decoded;
-            }
-        };
+        let (decoded, _) = finish(
+            decoder.get_mut(),
+            NonZero::<usize>::MIN.saturating_add(1023),
+        )
+        .expect("complete selective input");
         assert_eq!(decoded.text.as_slice(), b"alpha");
         assert_eq!(decoded.text.as_slice().as_ptr(), ptr);
     }

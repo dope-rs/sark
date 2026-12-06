@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{cell::Cell, fmt, num::NonZero, time::Duration};
+use std::{cell::Cell, num::NonZero, time::Duration};
 
 use common::h2::{
     apps::{NESTED_JSON, RETAINED_NAME},
@@ -15,7 +15,8 @@ use sark_core::{
     life::mode::{self, Observed},
     manifold::stream::Boundary,
 };
-use sark_http::field::{self, Entry, Lower, Pseudo, Value};
+use sark_http::field::{Entry, Lower, Pseudo, Value};
+use sark_http::literal;
 
 #[test]
 fn folds_scalar_until_fin() {
@@ -47,14 +48,13 @@ fn folds_scalar_until_fin() {
             peer.try_send(numeric, b"34", Boundary::More)
                 .expect("numeric suffix");
             peer.client
-                .streams()
-                .headers()
+                .egress()
                 .trail(
                     numeric,
                     [const {
                         Entry::new(
-                            field::literal!(Lower::try_bytes(b"x-end")),
-                            field::literal!(Value::try_bytes(b"yes")),
+                            literal!(Lower::try_bytes(b"x-end")),
+                            literal!(Value::try_bytes(b"yes")),
                         )
                     }],
                 )
@@ -97,8 +97,7 @@ fn folds_scalar_until_fin() {
                 .expect("declared length");
             let stream = peer
                 .client
-                .streams()
-                .headers()
+                .egress()
                 .request(fields, Boundary::More)
                 .expect("incomplete numeric request");
             peer.try_send(stream, b"x", Boundary::End)
@@ -117,6 +116,59 @@ fn folds_scalar_until_fin() {
 }
 
 #[test]
+fn preserves_unsent_suffix() {
+    use sark_h2::{conn::event::Event, frame::numbers::Increment};
+    use std::io::Read as _;
+
+    Server::check(
+        CONFIG,
+        2,
+        |peer| {
+            peer.try_settings().expect("settings");
+            peer.try_pause().expect("zero stream window");
+            let stream = Request::new(b"/decimal")
+                .try_start(peer.client, Boundary::More)
+                .expect("request");
+            peer.try_flush().expect("request headers");
+            let two = Increment::new(2).expect("positive stream credit");
+            peer.try_credit(stream, two).expect("prefix credit");
+            peer.try_send(stream, b"1234", Boundary::End)
+                .expect("request FIN");
+            peer.try_flush().expect("request DATA");
+
+            let mut input = [0; 4096];
+            'prefix: loop {
+                let read = peer.socket.read(&mut input).expect("response prefix");
+                assert_ne!(read, 0);
+                let _ = peer
+                    .client
+                    .ingress()
+                    .ingest(&input[..read])
+                    .expect("response ingress");
+                while let Some(event) = Peer::try_event(peer.client).expect("response frame") {
+                    if let Event::Data {
+                        stream_id: id,
+                        data,
+                        boundary,
+                    } = event
+                    {
+                        assert_eq!(id.id(), stream);
+                        assert_eq!(boundary, Boundary::More);
+                        assert!(data.chunks().flatten().copied().eq(b"12".iter().copied()));
+                        break 'prefix;
+                    }
+                }
+            }
+            peer.try_credit(stream, two).expect("suffix credit");
+            assert_eq!(peer.try_response(stream).expect("response FIN").1, b"34");
+        },
+        |result| result.expect("H2 server"),
+    )
+    .expect("H2 partial exact response")
+    .expect("H2 peer");
+}
+
+#[test]
 fn rejects_atomically() {
     let harness = Pair::bind().expect("H2 harness");
     let mut config = CONFIG;
@@ -127,14 +179,10 @@ fn rejects_atomically() {
         .check(
             |context, listener| {
                 let log = Cell::new(Vec::new());
+                let mut causes = Vec::new();
                 Server::new(config, 2, State::default())
-                    .try_run(
-                        context,
-                        listener,
-                        Observed::new(Log(&log, |cause: &dyn fmt::Debug| {
-                            eprintln!("lifecycle diagnostic: {cause:?}");
-                        })),
-                    )
+                    .try_run(context, listener, Observed::new(Log(&log, &mut causes)))
+                    .map_err(|error| (error, causes))
                     .map(|()| facts = log.into_inner())
             },
             |address| {
@@ -239,11 +287,10 @@ fn direct_stream_fin() {
             let mut fields = Request::new(b"/count?n=18446744073709551615")
                 .try_headers()
                 .expect("headers");
-            fields[0] = Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"HEAD")));
+            fields[0] = Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"HEAD")));
             let stream = peer
                 .client
-                .streams()
-                .headers()
+                .egress()
                 .request(fields, Boundary::End)
                 .expect("request");
             peer.try_flush().expect("flush");
@@ -288,11 +335,10 @@ fn dispatches_route_tree() {
             let mut fields = Request::new(b"/pipeline")
                 .try_headers()
                 .expect("GET headers");
-            fields[0] = Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET")));
+            fields[0] = Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET")));
             let declared = peer
                 .client
-                .streams()
-                .headers()
+                .egress()
                 .request(fields, Boundary::End)
                 .expect("start declared route");
             peer.try_flush().expect("H2 peer flush");
@@ -322,8 +368,7 @@ fn retains_indexed_header() {
         |peer| {
             let retained = peer
                 .client
-                .streams()
-                .headers()
+                .egress()
                 .request(
                     Request::new(b"/users/beta/teams/alpha/retained-header?q=request-query")
                         .try_named(RETAINED_NAME)
@@ -337,8 +382,7 @@ fn retains_indexed_header() {
             for index in 0..40 {
                 let owner = format!("turnover-{index:03}-{}", "x".repeat(96));
                 peer.client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request(
                         Request::new(b"/quick")
                             .try_named(owner.as_bytes())
@@ -410,14 +454,13 @@ fn trailers_dispatch_once() {
             peer.try_send(stream, body, Boundary::More)
                 .expect("H2 peer send");
             peer.client
-                .streams()
-                .headers()
+                .egress()
                 .trail(
                     stream,
                     [const {
                         Entry::new(
-                            field::literal!(Lower::try_bytes(b"x-checksum")),
-                            field::literal!(Value::try_bytes(b"ok")),
+                            literal!(Lower::try_bytes(b"x-checksum")),
+                            literal!(Value::try_bytes(b"ok")),
                         )
                     }],
                 )

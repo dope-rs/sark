@@ -1,9 +1,9 @@
 use crate::{
-    conn::Error,
+    conn::{DataBlock, Error, event},
     server::{
         app::Response,
         runtime::input,
-        task::{self, Connection, timers::Transitions, works},
+        task::{self, Connection, input::guard, timers::Transitions, works},
     },
     stream,
 };
@@ -11,13 +11,61 @@ use dope::{
     core::driver::{Local, route::Identity, schedule::ready::task::owner},
     manifold::network::{listener::conn, wire},
 };
-use o3::depot::array::Index;
+use o3::depot::{array::Index, queue::indexed::lanes::entry};
 use sark_core::{
+    body::credit,
     life::{self, exchange},
-    manifold::server::drain::{Events, Progress},
+    manifold::{
+        schedule::ControlTurn,
+        server::drain::{Events, Progress},
+        stream::Boundary,
+    },
 };
 use sark_http::field::metadata::section::rules;
-use std::task::Poll;
+use std::{mem::ManuallyDrop, task::Poll};
+
+pub(super) fn dispatch<
+    'd,
+    ID: Identity + 'd,
+    R,
+    M,
+    P,
+    const N: usize,
+    const LANE: usize,
+    const TASK: bool,
+    const DATA: usize,
+    const EVENTS: usize,
+>(
+    router: &mut works::Router<'_, R, R::Registry, R::Index>,
+    selected: entry::raw::Slot<'_, stream::Key, R::Incoming, N, true>,
+    account: &mut credit::raw::Account,
+    conn: &mut Connection<'d, impl rules::Policy, R::Evidence>,
+    turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
+    received: [([event::raw::DataPayload<'d>; DATA], Boundary); EVENTS],
+) -> ControlTurn<DataBlock>
+where
+    R: task::raw::Select<'d, ID, N, TASK>,
+    M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+    P: task::raw::Diagnostics<conn::Id<'d, ID>, M, R::Evidence, TASK>,
+{
+    const { assert!(EVENTS <= 1) };
+    account.scope(|mut ledger| {
+        let mut selected = ManuallyDrop::new(selected);
+        // SAFETY: the request book owns this row and its account; the slot takes the sole destructor.
+        let row = unsafe { ledger.bind_mut(&mut *selected).into_slot() };
+        let input = task::raw::Input {
+            row,
+            ledger: &mut ledger,
+            native: conn,
+            turn,
+        };
+        match received.into_iter().next() {
+            Some((data, boundary)) => R::data(router, input, data, boundary),
+            // SAFETY: the round selected an output row, or front selected LANE directly.
+            None => unsafe { R::select::<_, _, _, _, LANE>(router, input) },
+        }
+    })
+}
 
 pub trait Schedule<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>: Copy + Default {
     const GUARDED: bool;
@@ -30,8 +78,7 @@ pub trait Schedule<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>: Copy + 
         native: &mut Connection<'d, F>,
         maximum: usize,
     ) -> bool {
-        !book.requests.is_vacant(Index::<9>::at::<8>())
-            && task::input::guard::writable(native, maximum)
+        !book.requests.is_vacant(Index::<9>::at::<8>()) && guard::can_write(native, maximum)
     }
 
     fn batch<F, M, P, const MIXED: bool>(
@@ -190,12 +237,11 @@ pub trait Schedule<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>: Copy + 
     }
 
     /// # Safety
-    /// Source belongs to the original native root admitted for this drive.
+    /// The request book, route storage, execution turn and admitted input belong to this connection.
     unsafe fn ingress<'s, 'w, W, M, P>(
         &mut self,
         book: &mut task::raw::Requests<R::Incoming, 9>,
-        native: &mut Connection<'d, R::Plan>,
-        mut source: Option<&mut input::raw::Source<'s, 'w, 'd, W>>,
+        input: input::raw::Ingress<'_, 's, 'w, 'd, R::Plan, event::Retirement, W>,
         router: &mut works::Router<'_, R, R::Registry, R::Index>,
         turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
         driver: &mut Local<'d>,
@@ -208,6 +254,7 @@ pub trait Schedule<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>: Copy + 
     {
         use crate::server::task::works::events::raw::Routes as _;
 
+        let (native, mut source) = input.into_parts();
         let mut progress = Progress::default();
         let mut parsed = Ok(Poll::Ready(()));
         loop {

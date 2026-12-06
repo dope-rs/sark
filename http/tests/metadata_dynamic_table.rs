@@ -185,7 +185,9 @@ fn refs_stay_in_arena() {
     assert!(field.name().span().is_equal(b"content-type"));
     assert!(field.value().is_equal(b"text/plain"));
 
-    assert!(table.edit().duplicate(0) == Ok(()));
+    for _ in 0..8 {
+        assert!(table.edit().duplicate(0) == Ok(()));
+    }
     let copy = (table.field(0)).expect("test value must be present");
     assert!(copy.name().span().is_equal(b"content-type"));
     assert!(copy.value().is_equal(b"text/plain"));
@@ -236,9 +238,12 @@ fn ring_matches_model() {
                 }
             }
             assert_eq!(table.entry_count(), model.len());
-            assert_eq!(table.current_size(), model.size());
             assert_eq!(table.max_size(), limit);
+            let mut newest = 0;
+            assert_eq!(table.newest_size(0), newest);
             for (index, (name, value)) in model.iter().enumerate() {
+                newest += ENTRY_OVERHEAD + name.len() + value.len();
+                assert_eq!(table.newest_size(index + 1), newest);
                 let field = (table.field(index)).expect("test value must be present");
                 assert!(field.name().span().is_equal(name));
                 assert!(field.value().is_equal(value));
@@ -249,6 +254,8 @@ fn ring_matches_model() {
                 assert_eq!(table.view().get(name, value).exact, exact);
                 assert_eq!(table.view().get(name, b"absent").name, named);
             }
+            assert_eq!(table.current_size(), newest);
+            assert_eq!(table.newest_size(usize::MAX), newest);
         }
     }
 }

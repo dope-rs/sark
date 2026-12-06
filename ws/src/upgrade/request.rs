@@ -1,6 +1,6 @@
 use sark_http::{
     field,
-    h1::{field::Connection, framing},
+    h1::{field::Connection, framing, head},
     request::span::Span,
 };
 
@@ -15,8 +15,12 @@ pub struct Admission<T = Span> {
     cookie: Option<T>,
 }
 
-impl<T: Copy> Admission<T> {
-    pub fn push(&mut self, name: &[u8], value: &[u8]) -> Result<(), Error> {
+impl<T: Default> head::Admission<T> for Admission<T> {
+    type Error = Error;
+
+    const MAX_BYTES: usize = 16 * 1024;
+
+    fn field(&mut self, name: &[u8], value: &[u8], source: T) -> Result<(), Error> {
         if name.eq_ignore_ascii_case(b"upgrade") {
             self.upgrade.push(value)?;
         } else if name.eq_ignore_ascii_case(b"sec-websocket-version") {
@@ -37,25 +41,23 @@ impl<T: Copy> Admission<T> {
                 return Err(Error::Duplicate(Header::Key));
             }
             self.key = Some(Key::parse(field::Error::trim_ows(value)).map_err(Error::Key)?);
+        } else {
+            let (slot, header) = if name.eq_ignore_ascii_case(b"origin") {
+                (&mut self.origin, Header::Origin)
+            } else if name.eq_ignore_ascii_case(b"cookie") {
+                (&mut self.cookie, Header::Cookie)
+            } else {
+                return Ok(());
+            };
+            if slot.replace(source).is_some() {
+                return Err(Error::Duplicate(header));
+            }
         }
         Ok(())
     }
+}
 
-    pub fn field(&mut self, name: &[u8], value: &[u8], source: T) -> Result<(), Error> {
-        let (slot, header) = if name.eq_ignore_ascii_case(b"origin") {
-            (&mut self.origin, Header::Origin)
-        } else if name.eq_ignore_ascii_case(b"cookie") {
-            (&mut self.cookie, Header::Cookie)
-        } else {
-            return self.push(name, value);
-        };
-        if slot.replace(source).is_some() {
-            Err(Error::Duplicate(header))
-        } else {
-            Ok(())
-        }
-    }
-
+impl<T: Copy> Admission<T> {
     pub const fn origin(&self) -> Option<T> {
         self.origin
     }
@@ -125,13 +127,3 @@ fn mismatch(actual: &[u8], want: &[u8]) -> Option<(usize, Option<u8>, Option<u8>
 }
 
 const _: () = assert!(core::mem::size_of::<Admission>() <= 48);
-
-impl sark_http::h1::head::Admission for Admission {
-    type Error = Error;
-
-    const MAX_BYTES: usize = 16 * 1024;
-
-    fn field(&mut self, name: &[u8], value: &[u8], span: Span) -> Result<(), Error> {
-        Self::field(self, name, value, span)
-    }
-}

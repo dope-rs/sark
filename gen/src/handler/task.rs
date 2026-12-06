@@ -34,9 +34,9 @@ pub(super) fn expand(
     let params = &generics.parameters;
     let bounds = &generics.predicates;
     let [inline, ranges] = generics.idents(["__SarkInline", "__SarkRanges"]);
-    let [admitted, context, timer] = generics.locals(["__request", "__state", "__timer"]);
-    let [request, state_arg] = input.arguments(&admitted, &context);
-    let args = [request, state_arg, input.timer.then_some(&timer)];
+    let [admitted, context, timer] = generics.idents(["__request", "__state", "__timer"]);
+    let [request, ctx_arg] = input.arguments(&admitted, &context);
+    let args = [request, ctx_arg, input.timer.then_some(&timer)];
     let schema = matches!(input.request, Request::Argument)
         .then(|| quote!(#inline: Copy + 'd, #ranges: Copy + 'd,));
     fun.sig.generics = syn::parse_quote!(<'req, #(#call_lts,)* 'd, #(#params,)* #schema>);
@@ -82,7 +82,8 @@ pub(super) fn expand(
     );
     let body = mem::take(&mut fun.block.stmts);
     *fun.block = syn::parse_quote!({
-        #ns_fiber::dope_gen::fiber!('d, crate = #ns_fiber => async move {
+        use #ns_fiber::dope;
+        #ns_fiber::fiber!('d => async move {
             #bindings
             #(#body)*
         })

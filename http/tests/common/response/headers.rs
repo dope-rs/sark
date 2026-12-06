@@ -5,15 +5,20 @@ use sark_http::{
             block::{self, Connect, Gate, Initial as _, Kind, Validation, Version},
             map::record::Span,
         },
+        storage::Lower,
     },
+    literal,
     payload::response::{
         Method,
-        headers::{Entry, Error, Name},
+        headers::{Application, Error},
     },
 };
 
-const fn entry<'a>(name: &'a [u8], value: &'a [u8]) -> Result<Entry<'a>, Error> {
-    let name = match Name::try_bytes(name) {
+const fn entry<'a>(
+    name: &'a [u8],
+    value: &'a [u8],
+) -> Result<field::Entry<'a, Application>, Error> {
+    let name = match Lower::try_header(name) {
         Ok(name) => name,
         Err(error) => return Err(error),
     };
@@ -21,7 +26,7 @@ const fn entry<'a>(name: &'a [u8], value: &'a [u8]) -> Result<Entry<'a>, Error> 
         Ok(value) => value,
         Err(error) => return Err(Error::Syntax(error)),
     };
-    Ok(Entry::new(name, value))
+    Ok(field::Entry::new(name, value))
 }
 
 pub const OPAQUE: &[u8] = b"\x80\xff\tready";
@@ -145,9 +150,9 @@ pub const STANDARD: [&str; 83] = [
 
 pub const PRIVATE: &str = "X-Private";
 
-pub const STATIC: &[Entry<'static>] = &[
-    field::literal!(entry(b"content-type", b"text/plain")),
-    field::literal!(entry(b"x-static", b" yes")),
+pub const STATIC: &[field::Entry<'static, Application>] = &[
+    literal!(entry(b"content-type", b"text/plain")),
+    literal!(entry(b"x-static", b" yes")),
 ];
 
 pub trait Admit: Sized {

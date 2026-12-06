@@ -38,8 +38,7 @@ fn scoped_retains_payload() {
                 .expect("final payload and control prefix budget");
             let mut client = Connection::<Response>::try_new().expect("client");
             let stream = client
-                .streams()
-                .headers()
+                .egress()
                 .request(POST, Boundary::More)
                 .expect("request");
             let plan = Validated::new(Config {
@@ -55,12 +54,12 @@ fn scoped_retains_payload() {
             server.ingress().try_bind(budget).expect("bind DATA budget");
             let _ = server
                 .ingress()
-                .ingest_owned(storage::Shared::<resident::State<'_>>::from(
-                    storage::Shared::try_copy(client.output().0).expect("request owner"),
+                .ingest(storage::Shared::<resident::State<'_>>::from(
+                    storage::Shared::try_copy(client.protocol().output().0).expect("request owner"),
                 ))
                 .expect("request head");
             Session::new(&mut server).try_drain().expect("drain input");
-            server.transfer().drain(usize::MAX);
+            server.consume(usize::MAX);
 
             let record = stream.record(None);
             let payload = &record[9..9 + len];
@@ -89,9 +88,9 @@ fn scoped_retains_payload() {
                 .as_ptr()
                 .wrapping_add(if controls { 36 } else { 18 });
             let before = (
-                server.status().flow().recv_window().value(),
+                server.state().flow().recv_window().value(),
                 server
-                    .status()
+                    .state()
                     .streams()
                     .get(stream)
                     .map(|(_, value)| value.recv_window())
@@ -159,9 +158,9 @@ fn scoped_retains_payload() {
             let debit = (len + if controls { 3 } else { 0 }) as i32;
             assert_eq!(
                 (
-                    server.status().flow().recv_window().value(),
+                    server.state().flow().recv_window().value(),
                     server
-                        .status()
+                        .state()
                         .streams()
                         .get(stream)
                         .map(|(_, value)| value.recv_window())

@@ -24,14 +24,8 @@ fn replies_to_ping() {
         .expect("connection preface");
 
     let opaque = [1u8, 2, 3, 4, 5, 6, 7, 8];
-    let ping = Controls::new(Ack::Required)
-        .try_ping(opaque)
-        .expect("ping fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&ping)
-        .expect("valid protocol fixture must be accepted");
-    let out = conn.output().0;
+    Session::new(&mut conn).assert_feed(Controls::new(Ack::Required).try_ping(opaque));
+    let out = conn.protocol().output().0;
     let h = Header::parse(out).expect("valid protocol fixture must be accepted");
     assert!((h.kind) == (frame::numbers::Type::Ping));
     assert!(h.flags.contains(Flags::ACK));
@@ -54,14 +48,8 @@ fn accepts_ping_ack() {
         .expect("connection preface");
 
     let opaque = [9u8; 8];
-    let ack = Controls::new(Ack::Complete)
-        .try_ping(opaque)
-        .expect("ping fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&ack)
-        .expect("valid protocol fixture must be accepted");
-    assert!(conn.output().0.is_empty());
+    Session::new(&mut conn).assert_feed(Controls::new(Ack::Complete).try_ping(opaque));
+    assert!(conn.protocol().output().0.is_empty());
     assert!(matches!(
     Session::new(&mut conn).try_event().expect("decode input"),
     Some(Event::Ping {
@@ -74,13 +62,13 @@ fn accepts_ping_ack() {
 #[test]
 fn emits_goaway() {
     let mut conn = Connection::<Plan>::try_new().expect("server fixture");
-    conn.transfer().drain(usize::MAX);
-    conn.control().goaway(ErrorCode::ProtocolError);
-    let out = conn.output().0;
+    conn.consume(usize::MAX);
+    conn.goaway(ErrorCode::ProtocolError);
+    let out = conn.protocol().output().0;
     let h = Header::parse(out).expect("valid protocol fixture must be accepted");
     assert!((h.kind) == (frame::numbers::Type::GoAway));
-    assert!(conn.status().lifecycle().is_goaway());
-    assert!(!conn.status().lifecycle().is_draining());
+    assert!(conn.state().lifecycle().is_goaway());
+    assert!(!conn.state().lifecycle().is_draining());
 }
 
 #[test]
@@ -90,14 +78,9 @@ fn receives_goaway() {
         .try_server(&mut conn)
         .expect("connection preface");
 
-    let goaway = Control::new(7)
-        .try_goaway(ErrorCode::InternalError, b"down")
-        .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&goaway)
-        .expect("valid protocol fixture must be accepted");
-    assert!((conn.status().lifecycle().goaway()) == (Some(ErrorCode::InternalError)));
+    Session::new(&mut conn)
+        .assert_feed(Control::new(7).try_goaway(ErrorCode::InternalError, b"down"));
+    assert!((conn.state().lifecycle().goaway()) == (Some(ErrorCode::InternalError)));
     let ev = Session::new(&mut conn)
         .try_event()
         .expect("decode input")
@@ -119,22 +102,21 @@ fn receives_goaway() {
 #[test]
 fn drain_advances() {
     let mut conn = Connection::<Plan>::try_new().expect("server fixture");
-    let total = conn.output().0.len();
+    let total = conn.protocol().output().0.len();
     assert!(total > 0);
-    conn.transfer().drain(5);
-    assert_eq!(conn.output().0.len(), total - 5);
-    conn.transfer().drain(usize::MAX);
-    assert!(conn.output().0.is_empty());
+    conn.consume(5);
+    assert_eq!(conn.protocol().output().0.len(), total - 5);
+    conn.consume(usize::MAX);
+    assert!(conn.protocol().output().0.is_empty());
 }
 
 #[test]
 fn ping_appends_frame() {
     let mut conn = Connection::<Plan>::try_new().expect("server fixture");
-    let before = conn.output().0.len();
-    conn.control()
-        .ping([7u8; 8])
+    let before = conn.protocol().output().0.len();
+    conn.ping([7u8; 8])
         .expect("valid protocol fixture must be accepted");
-    let after = conn.output().0;
+    let after = conn.protocol().output().0;
     assert!(after.len() > before);
     let wire = &after[before..];
     let h = Header::parse(wire).expect("valid protocol fixture must be accepted");
@@ -150,14 +132,8 @@ fn client_replies_to_ping() {
         .expect("connection preface");
 
     let opaque = [42u8; 8];
-    let ping = Controls::new(Ack::Required)
-        .try_ping(opaque)
-        .expect("ping fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&ping)
-        .expect("valid protocol fixture must be accepted");
-    let out = conn.output().0;
+    Session::new(&mut conn).assert_feed(Controls::new(Ack::Required).try_ping(opaque));
+    let out = conn.protocol().output().0;
     let h = Header::parse(out).expect("valid protocol fixture must be accepted");
     assert!((h.kind) == (frame::numbers::Type::Ping));
     assert!(h.flags.contains(Flags::ACK));

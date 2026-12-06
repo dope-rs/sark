@@ -9,7 +9,7 @@ pub(super) mod project;
 pub(super) mod release;
 pub(super) mod value;
 
-use crate::segment::{Project, Release, input::Input, state};
+use crate::segment::{Project, Release, input::Input, scanner::Released, state};
 use value::Value;
 
 /// Parsed field index that continues to own every original transport segment.
@@ -25,18 +25,17 @@ impl<'d> Document<'d> {
 
     /// Retires field slots and input owners within the remaining work budget.
     pub fn retire(&mut self, budget: &mut usize) -> Poll<()> {
-        self.drain(budget).0
+        self.drain::<false>(budget, &mut Released::new())
     }
 
-    #[inline(always)]
-    pub(super) fn drain(&mut self, budget: &mut usize) -> (Poll<()>, super::scanner::Released) {
+    fn drain<const CREDIT: bool>(&mut self, budget: &mut usize, credit: &mut Released) -> Poll<()> {
         while *budget != 0 && self.fields.pop().is_some() {
             *budget -= 1;
         }
         if self.fields.is_empty() {
-            self.input.release(budget)
+            self.input.drain::<CREDIT>(budget, credit)
         } else {
-            (Poll::Pending, super::scanner::Released::new())
+            Poll::Pending
         }
     }
 

@@ -28,10 +28,11 @@ use sark_http::{
     payload::{
         compress::{Compression, Gzip},
         fixed,
-        response::{Body, Content, Destination, dispatch, encoded, headers::Application, status},
+        response::{
+            Body, Content, Destination, Encode, dispatch, encoded, headers::Application, status,
+        },
     },
 };
-use std::convert::Infallible;
 
 mod encoder;
 mod error;
@@ -41,6 +42,15 @@ pub use encoder::Encoder;
 pub use error::Error;
 pub use headers::Headers;
 pub use mode::Mode;
+
+fn external(base: usize, len: usize, body: impl Encode) -> Result<storage::Exact, Error> {
+    use sark_http::payload::response::Encoded;
+
+    if base.checked_add(len).is_none() {
+        return Err(Error::Overflow { base, added: len });
+    }
+    Encoded::<true>.build(body, len).map_err(Error::Build)
+}
 
 pub(crate) fn copied<const POLLED: bool>(
     capture: &mut impl Capture<dispatch::Sync>,
@@ -71,14 +81,6 @@ impl Selected for Select<true> {
     type Compression = Gzip;
 }
 
-pub enum Written<'d, N, U, I = Infallible> {
-    Inline(N),
-    Fixed(N, fixed::Body<'d>),
-    External(U),
-    Stream(N, I),
-    Rejected(N, Failure),
-}
-
 type Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G, const FULL: bool = false> = slot::Occupied<
     'out,
     write::raw::Output<
@@ -96,18 +98,29 @@ type Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G, const FULL: bool = false> = slot:
     >,
 >;
 
-pub(crate) type Encoded<'out, 'a, 'w, 'd, ID, W, P, K, M, I, G = <M as exec::Mode>::Bound> =
-    Written<
-        'd,
-        Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>,
-        Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G, true>,
-        I,
-    >;
+pub enum Written<
+    'out,
+    'a,
+    'w,
+    'd: 'a + 'w,
+    ID: Identity,
+    W: wire::Spec + 'd + 'w,
+    P: data::raw::Payload<'d>,
+    K: Copy,
+    M: exec::Mode,
+    I,
+    G: bound::Bound = <M as exec::Mode>::Bound,
+> {
+    Inline(Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>),
+    Fixed(Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>, fixed::Body<'d>),
+    External(Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G, true>),
+    Stream(Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>, I),
+    Rejected(Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>, Failure),
+}
 
 impl<
     'e,
     'req,
-    'out,
     'a,
     'w,
     'd: 'req + 'a + 'w,
@@ -126,7 +139,7 @@ impl<
     Member,
     const POLLED: bool,
 > dispatch::Transaction<'req, 'd, S, (), Kind>
-    for Encoder<'e, 'd, Slot<'out, 'a, 'w, 'd, ID, W, P, K, M, G>, C, E, A, POLLED>
+    for Encoder<'e, 'd, Slot<'_, 'a, 'w, 'd, ID, W, P, K, M, G>, C, E, A, POLLED>
 where
     ID: Identity,
     W: wire::Spec + 'w + 'd,
@@ -191,6 +204,8 @@ where
         fields: impl field::Source<Application>,
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done {
+        use sark_http::payload::response::Encoded;
+
         let error = 'write: {
             match self.omit::<Status>(status, &fields) {
                 Ok(false) => {}
@@ -227,7 +242,7 @@ where
                             added: limit,
                         });
                     }
-                    let body = match encoded::build::<_, storage::Owned>(body, limit) {
+                    let body = match Encoded::<false>.build(body, limit) {
                         Ok(body) => body,
                         Err(error) => break 'write Error::Build(error),
                     };
@@ -241,7 +256,7 @@ where
                         .resident::<Status, _, Counted<S, Kind>, _, _>(status, &fields, body);
                 }
             };
-            let len = match encoded::write::<false, _, _>(body, split.body()) {
+            let len = match Encoded::<false>.write(body, split.body()) {
                 Ok(len) => len,
                 Err(error) => break 'write Error::Build(error),
             };

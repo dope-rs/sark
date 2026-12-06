@@ -48,9 +48,9 @@ impl<'a> Ascii<'a> {
         Ok(parse::<{ usize::MAX as u64 }, false>(self.bytes, 0)?.0 as usize)
     }
 
-    pub fn parse_prefix(&self) -> Result<(usize, usize), IntError> {
-        let (value, end) = parse::<{ usize::MAX as u64 }, true>(self.bytes, 0)?;
-        Ok((value as usize, end))
+    pub fn prefix(&self) -> Result<(usize, &'a [u8]), IntError> {
+        let (value, tail) = parse::<{ usize::MAX as u64 }, true>(self.bytes, 0)?;
+        Ok((value as usize, tail))
     }
 
     pub fn parse_u64(&self) -> Result<u64, IntError> {
@@ -74,16 +74,16 @@ impl<'a> Ascii<'a> {
 fn parse<const MAX: u64, const PREFIX: bool>(
     bytes: &[u8],
     mut value: u64,
-) -> Result<(u64, usize), IntError> {
+) -> Result<(u64, &[u8]), IntError> {
     if bytes.is_empty() {
         return Err(IntError::Empty);
     }
 
     let checked = value != 0 || bytes.len() > MAX.ilog10() as usize;
-    let mut end = 0usize;
-    for &byte in bytes {
+    let mut rest = bytes;
+    while let Some((&byte, tail)) = rest.split_first() {
         if !byte.is_ascii_digit() {
-            if PREFIX && end != 0 {
+            if PREFIX && rest.len() != bytes.len() {
                 break;
             }
             return Err(IntError::InvalidByte);
@@ -93,9 +93,7 @@ fn parse<const MAX: u64, const PREFIX: bool>(
             return Err(IntError::Overflow);
         }
         value = value * 10 + digit;
-        if PREFIX {
-            end += 1;
-        }
+        rest = tail;
     }
-    Ok((value, end))
+    Ok((value, rest))
 }

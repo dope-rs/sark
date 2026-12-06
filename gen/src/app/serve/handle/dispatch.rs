@@ -61,38 +61,36 @@ impl Methods {
     pub(in crate::app::serve::handle) fn build(paths: &Paths, spec: &spec::Spec) -> Self {
         use quote::quote;
         let symbols = &spec.state_generics;
-        let [v_mbytes, v_mkey] = symbols.locals(["__method_bytes", "__method_key"]);
+        let [v_mbytes, v_mkey] = symbols.idents(["__method_bytes", "__method_key"]);
 
-        let mut enabled = [false; route::Method::ALL.len()];
+        let mut enabled = 0u8;
         for entry in spec.route_specs.iter() {
-            enabled[entry.method.ord() as usize] = true;
+            enabled |= 1 << entry.method as u8;
         }
-        let methods = || {
-            let enabled = enabled;
-            route::Method::ALL
-                .into_iter()
-                .filter(move |method| enabled[method.ord() as usize])
-        };
-        let bits = methods().map(|method| method.bit_token(paths));
-        let mask = quote!(0u8 #( | #bits )*);
-        let hchecks = methods().map(|method| {
-            let bytes = method.bytes_token();
+        let mut bits = proc_macro2::TokenStream::new();
+        let mut checks = proc_macro2::TokenStream::new();
+        for (method, wire, _) in route::Method::ALL {
+            if enabled & (1 << method as u8) == 0 {
+                continue;
+            }
+            let bytes = proc_macro2::Literal::byte_string(wire.as_bytes());
             let key = method.key_token(paths);
-            quote! {
+            bits.extend(quote!(| #key.bit()));
+            checks.extend(quote! {
                 if #v_mbytes.is_equal(#bytes) {
                     ::core::option::Option::Some(#key)
-                }
-            }
-        });
+                } else
+            });
+        }
         let head = quote! {
-            let #v_mkey = #( #hchecks else )*
+            let #v_mkey = #checks
             {
                 ::core::option::Option::None
             };
         };
 
         Self {
-            method_mask: mask,
+            method_mask: quote!(0u8 #bits),
             head_method_key: head,
         }
     }

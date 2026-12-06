@@ -1,8 +1,8 @@
 pub mod common;
 
-use common::retry::aggressive;
+use common::retry::AGGRESSIVE;
 use dope::core::executor::task::time::budget;
-use sark_client::{Error, Failure, Safety, protocol::retry::State, timeout};
+use sark_client::{Error, Failure, Safety, exchange::timeout, protocol::retry::State};
 use sark_http::method::Method;
 
 #[test]
@@ -11,7 +11,7 @@ fn dispatch_limit_is_final() {
     for method in [Method::GET, Method::POST] {
         for prior in [Safety::BeforeSubmit, Safety::PossiblyCommitted] {
             let stale: Failure = Failure::new(Error::NotConnected, Safety::BeforeSubmit);
-            let retry = State::new(aggressive(), &method)
+            let retry = State::new(AGGRESSIVE, &method)
                 .retry_after(&stale)
                 .ok()
                 .expect("second dispatch admitted")

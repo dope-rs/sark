@@ -36,10 +36,12 @@ fn head_emits_once() {
 fn grouped_capacity() {
     let mut expected = [0xa5; 256];
     let mut out = write::raw::Slice::new(&mut expected);
+    let fields = ENTRIES.iter();
     HEADERS
-        .head::<Code, _, ()>(&mut Writer::exact(out.reborrow()), Code::OK, &ENTRIES, 4)
+        .head::<Code, _, ()>(&mut Writer::exact(out.reborrow()), Code::OK, &fields, 4)
         .expect("complete scalar head");
     let length = out.len();
+    let copied = fields.copied();
 
     for capacity in 0..=length {
         let mut scalar = [0xa5; 256];
@@ -47,7 +49,7 @@ fn grouped_capacity() {
         let mut left = write::raw::Slice::new(&mut scalar[..capacity]);
         let mut right = write::raw::Slice::new(&mut grouped[..capacity]);
         let first =
-            HEADERS.head::<Code, _, ()>(&mut Writer::exact(left.reborrow()), Code::OK, &ENTRIES, 4);
+            HEADERS.head::<Code, _, ()>(&mut Writer::exact(left.reborrow()), Code::OK, &copied, 4);
         let second =
             HEADERS.head::<Code, _, ()>(&mut Writer::exact(right.reborrow()), Code::OK, &GROUP, 4);
         assert_eq!(second, first, "capacity {capacity}");

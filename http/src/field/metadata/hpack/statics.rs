@@ -1,8 +1,9 @@
 use crate::{
     field::{
-        self, Origin,
+        Origin,
         metadata::{block::table, map::record},
     },
+    literal,
     payload::compress::dynamic::Field,
 };
 
@@ -154,4 +155,4 @@ impl<'a> Table<'a> {
     }
 }
 
-pub static TABLE: Table<'_> = Table(field::literal!(table::Table::try_new(ENTRIES)));
+pub static TABLE: Table<'_> = Table(literal!(table::Table::try_new(ENTRIES)));

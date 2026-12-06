@@ -13,15 +13,13 @@ use o3::buffer::{pool, resident};
 use crate::client::{
     config, io,
     manifold::{channel::Port, error, settings},
-    receive::assemble::sealed::ingest,
-    session,
+    receive::assemble::{Assembler, End, sealed::ingest},
     state::plan,
 };
 
 mod active;
 mod phase;
 
-pub(in crate::client::manifold) use active::Active;
 pub(in crate::client::manifold) use phase::Phase;
 
 #[doc(hidden)]
@@ -32,7 +30,8 @@ pub enum Pending<'d> {
 
 pub(in crate::client::manifold) struct State<'d, ID: Identity> {
     protocol: plan::Plan,
-    phase: Phase<'d, ID>,
+    pub(in crate::client::manifold) phase: Phase<'d, ID>,
+    pub(in crate::client::manifold) input: Assembler<'d>,
     prefixes: pool::Pool,
 }
 
@@ -49,6 +48,7 @@ impl<'d, ID: Identity> State<'d, ID> {
             protocol,
             phase: Phase::new(),
             prefixes: pool::Pool::try_from(layout).map_err(settings::Error::Prefixes)?,
+            input: Assembler::try_new(protocol.limits).map_err(settings::Error::Ingress)?,
         })
     }
 
@@ -72,17 +72,31 @@ impl<'d, ID: Identity> State<'d, ID> {
         };
         let failure = loop {
             let Some(prefix) = self.prefixes.cursor() else {
-                return;
+                break None;
             };
-            match active.session.flush(prefix, requests, waiters) {
+            match active
+                .session
+                .flush(&mut self.input, prefix, requests, waiters)
+            {
                 Ok(io::Flush::Written) => {}
                 Ok(io::Flush::Exhausted) => {
                     active.ready.wake();
                     return;
                 }
-                Ok(io::Flush::Saturated | io::Flush::Empty) => return,
-                Err(failure) => break failure,
+                Ok(io::Flush::Saturated) => return,
+                Ok(io::Flush::Empty) => break None,
+                Err(failure) => break Some(failure),
             }
+        };
+        let Some(failure) = failure else {
+            if !matches!(self.input.end, End::Open)
+                && active.session.calls.records.is_empty()
+                && !active.has_output()
+                && !active.session.has_pending(&self.input)
+            {
+                requests.close(close::Directive::reconnect(close::Reason::Remote));
+            }
+            return;
         };
         match failure {
             io::Failure::Prepare(failure) => {
@@ -107,13 +121,6 @@ impl<'d, ID: Identity> State<'d, ID> {
             }
         }
     }
-
-    pub(in crate::client::manifold) fn get_mut(
-        &mut self,
-        conn: conn::Id<'d, ID>,
-    ) -> Option<&mut session::State<'d>> {
-        Some(&mut self.phase.get_mut(conn)?.session)
-    }
 }
 
 impl<'d, ID: Identity> ops::Deref for State<'d, ID> {
@@ -124,7 +131,7 @@ impl<'d, ID: Identity> ops::Deref for State<'d, ID> {
     }
 }
 
-impl<'d, ID: Identity> ops::DerefMut for State<'d, ID> {
+impl<ID: Identity> ops::DerefMut for State<'_, ID> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.phase
     }
@@ -141,21 +148,23 @@ impl<'d> Pending<'d> {
         let state = driver.state_token().borrow_mut(&shared.state);
         port.shared.drain(state);
         let item = pending.get_mut();
-        if let Some(active) = state.phase.get_mut(conn) {
+        if let Some((current, active)) = state.phase.parser()
+            && *current == conn
+        {
             let output = active.has_output();
-            let result = ingest(&mut active.session, item, &shared.completion_waiters);
-            if !output && active.has_output() {
-                active.wake();
+            let result = ingest(
+                &mut active.session,
+                &mut state.input,
+                item,
+                &shared.completion_waiters,
+            );
+            if (!output && active.has_output()) || !matches!(state.input.end, End::Open) {
+                active.ready.wake();
             }
             match result {
                 Ok(read) => {
                     if matches!(item, Self::Owner(_)) || read.is_pending() {
                         pending.block();
-                    } else if active.session.ingress.closed
-                        && active.session.calls.responses().next().is_none()
-                    {
-                        pending.clear();
-                        close.request(close::Directive::reconnect(close::Reason::Remote));
                     } else {
                         pending.clear();
                     }

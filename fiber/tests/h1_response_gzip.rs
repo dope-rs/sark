@@ -3,7 +3,7 @@ pub mod common;
 use std::{cell::Cell, convert::Infallible, num::NonZero, str};
 
 use common::{
-    route::keep::{encoding, events::Log},
+    route::keep::events::Log,
     server::{self, peer::Endpoint as _},
 };
 use sark_http::payload::compress::Gzip;
@@ -15,12 +15,13 @@ fn frames_compressed() {
     harness.run(|context, listener| {
         let events = Cell::new(Vec::new());
         let audits = Cell::new(None);
-        server::Plan::run(
+        server::Plan::try_run(
             plan,
             context,
             listener,
-            encoding::Observer(Log(&events, &audits), Cell::from_mut(&mut errors)),
-        );
+            Log::<&str>(&events, &audits, Cell::from_mut(&mut errors)),
+        )
+        .expect("prepare listener");
         assert_eq!(audits.get(), None);
         Ok::<_, Infallible>(())
     }, |bind| {
@@ -46,7 +47,9 @@ fn frames_compressed() {
             ("encoding-required", 3, 512, 1, "identity;q=0,gzip", 500, false, 2),
             ("encoding-required", 3, 512, 2, "identity;q=0,gzip", 200, true, 2),
             ("encoding", 0, 24_739, 0, "identity;q=0,gzip;q=0", 406, false, 1),
-            ("encoding", 4, 0, 0, "identity;q=0,gzip;q=0", 500, false, 0),
+            ("encoding", 4, 1, 0, "identity;q=0,gzip;q=0", 500, false, 0),
+            ("encoding", 4, 0, 0, "identity", 500, false, 1),
+            ("encoding-gzip", 4, 0, 0, "gzip", 500, false, 1),
             ("encoding", 5, 0, 0, "identity", 500, false, 1),
         ] {
             let calls = usize::from((2..=5).contains(&shape));
@@ -112,6 +115,11 @@ fn frames_compressed() {
         h1::head::request::Coding,
         payload::response::{exact, status::Code},
     };
+    let padded = 145 + b"vary: Accept-Encoding\r\n".len();
+    let overflow = Error::Overflow {
+        base: padded - 20 + usize::MAX.ilog10() as usize + 1,
+        added: usize::MAX,
+    };
     let expected = [
         Error::NotAcceptable(Coding::GzipOnly),
         Error::Encoding { actual: 2 },
@@ -120,8 +128,10 @@ fn frames_compressed() {
             current: usize::MAX,
             added: NonZero::<usize>::MIN,
         }),
+        overflow,
+        overflow,
         Error::Wire(response::Error::PlanOverflow {
-            current: 145 + b"vary: Accept-Encoding\r\n".len(),
+            current: padded,
             added: usize::MAX,
         }),
         Error::Informational(Code::EARLY_HINTS),

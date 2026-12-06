@@ -200,7 +200,7 @@ where
             return;
         }
         let Some(owner) = owner else {
-            server::raw::stop_stream(self.conn, handle, stream);
+            server::raw::stop_stream::<_, ID, true>(self.conn, handle, stream);
             return;
         };
         let id = match self.resolve(Some(owner), slot, Boundary::More) {
@@ -249,7 +249,8 @@ where
             }
         };
         let span = Id::new(self.handle, stream);
-        let stop = match self.state.stop::<_, _, true>(
+        let stop = match server::raw::Book::stop::<_, _, _, _, true>(
+            self.state,
             id,
             self.app.as_mut(),
             self.life,

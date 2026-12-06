@@ -1,23 +1,23 @@
 use crate::block::Plan;
 use crate::{
-    conn::{self, event, machine, machine::streams},
+    conn::{self, machine::streams},
     server::response::{self, Head},
     stream,
 };
-use o3::buffer::{hold, resident, segments, storage, write};
+use o3::buffer::{hold, segments, storage, write};
 use sark_core::{
-    life::{self, session},
+    life,
     manifold::{
         stream::Boundary,
         task::response::{State, StreamSlot},
     },
 };
 use sark_http::{
-    field::{self, metadata::section::rules},
+    field,
     payload::{
         fixed, owned,
         response::{
-            Body, Content, Destination, dispatch, encoded, headers,
+            Body, Content, Destination, Encoded, dispatch, encoded, exact, headers,
             status::{self, Code},
         },
     },
@@ -25,17 +25,12 @@ use sark_http::{
 };
 use std::{convert::Infallible, fmt::NumBuffer, marker::PhantomData};
 
-type Native<'a, 'd, F, B, E> = (
-    &'a mut machine::Connection<'d, Plan, F, B, rules::RejectPush, E>,
-    stream::Key,
-);
-type Writer<'a, 'd, F, B, E, const PREPARED: bool = false> =
-    streams::Writer<'a, 'd, Plan, F, B, rules::RejectPush, E, PREPARED>;
-type Prepared<'a, 'd, F, B, E, S> =
-    Result<(Writer<'a, 'd, F, B, E, true>, S), (Writer<'a, 'd, F, B, E>, conn::Error)>;
+type Native<'a, 'd> = (streams::Egress<'a, 'd, Plan>, stream::Key);
+type Prepared<'a, 'd, S> =
+    Result<(streams::Writer<'a, 'd, Plan, true>, S), (streams::Writer<'a, 'd, Plan>, conn::Error)>;
 
 #[doc(hidden)]
-pub struct Encoder<'head, 'd, W, M, A, C, const READY: bool = false> {
+pub struct Encoder<'head, 'd, W, M, A, C, const READY: bool = false, const FRESH: bool = false> {
     native: W,
     target: &'head mut Head<'d>,
     id: Option<request::Id<'d>>,
@@ -43,7 +38,9 @@ pub struct Encoder<'head, 'd, W, M, A, C, const READY: bool = false> {
     mode: PhantomData<(M, C)>,
 }
 
-impl<'head, 'd, W, M, A, C, const READY: bool> Encoder<'head, 'd, W, M, A, C, READY> {
+impl<'head, 'd, W, M, A, C, const READY: bool, const FRESH: bool>
+    Encoder<'head, 'd, W, M, A, C, READY, FRESH>
+{
     /// # Safety
     /// The original native head has initialized Empty pending storage.
     /// READY preserves the same connection's prior idle-header admission.
@@ -63,19 +60,16 @@ impl<'head, 'd, W, M, A, C, const READY: bool> Encoder<'head, 'd, W, M, A, C, RE
     }
 }
 
-impl<'connection, 'head, 'd, F, B, E, M, A, C, const READY: bool>
-    Encoder<'head, 'd, Native<'connection, 'd, F, B, E>, M, A, C, READY>
+impl<'connection, 'd, M, A, C, const READY: bool, const FRESH: bool>
+    Encoder<'_, 'd, Native<'connection, 'd>, M, A, C, READY, FRESH>
 where
-    F: rules::Policy,
-    B: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    E: event::Evidence,
     C: Copy,
     M: life::Mode<C, stream::Key>,
 {
     fn writer(
-        native: Native<'connection, 'd, F, B, E>,
+        native: Native<'connection, 'd>,
         status: Code,
-    ) -> Result<Writer<'connection, 'd, F, B, E>, conn::Error> {
+    ) -> Result<streams::Writer<'connection, 'd, Plan>, conn::Error> {
         if status.is_info() {
             return Err(conn::Error::Informational(status));
         }
@@ -87,14 +81,14 @@ where
     }
 
     fn prepare<S, H, V>(
-        native: Writer<'connection, 'd, F, B, E>,
+        native: streams::Writer<'connection, 'd, Plan>,
         target: &mut Head<'d>,
         id: Option<request::Id<'d>>,
         storage: A,
         fields: H,
         value: V,
         source: Option<S>,
-    ) -> Prepared<'connection, 'd, F, B, E, A::Owner>
+    ) -> Prepared<'connection, 'd, A::Owner>
     where
         H: field::Source,
         V: Body<'d, Infallible>,
@@ -119,20 +113,115 @@ where
         }
         Ok((native, storage.insert(source)))
     }
+
+    fn encode<const EXACT: bool, const DECLARED: bool, S>(
+        self,
+        status: Code,
+        fields: impl field::Source,
+        body: impl encoded::Source<EXACT>,
+    ) -> Result<Prepared<'connection, 'd, A::Owner>, conn::Error>
+    where
+        A: StreamSlot<S>,
+    {
+        let Self {
+            native,
+            target,
+            id,
+            storage,
+            ..
+        } = self;
+        let mut native = Self::writer(native, status)?;
+        let (method, state) = match native.request() {
+            Ok(request) => request,
+            Err(error) => return Ok(Err((native, error))),
+        };
+        match Content::new(method, status.as_u16()) {
+            Content::Forbidden | Content::Suppressed | Content::Empty => {
+                return Ok(Self::prepare(
+                    native,
+                    target,
+                    id,
+                    storage,
+                    fields,
+                    fixed::Body::new(&[]),
+                    None::<S>,
+                ));
+            }
+            Content::Allowed | Content::Tunnel => {}
+        }
+        let limit = match body.try_limit() {
+            Ok(limit) => limit,
+            Err(error) => {
+                drop(body);
+                return Ok(Err((native, conn::Error::Size(error.into()))));
+            }
+        };
+        'inline: {
+            let bytes = unsafe { target.pending.spare() };
+            let Some(row) = bytes.get_mut(..limit) else {
+                break 'inline;
+            };
+            let built = if FRESH && DECLARED && !M::ENABLED && limit != 0 {
+                streams::raw::inline(native, state, fields, body, row)
+            } else {
+                let written = match Encoded::<EXACT>.write(body, write::raw::Slice::uninit(row)) {
+                    Ok(written) => written,
+                    Err(error) => return Ok(Err((native, conn::Error::Build(error)))),
+                };
+                let boundary = if written == 0 {
+                    Boundary::End
+                } else {
+                    Boundary::More
+                };
+                native
+                    .prepare::<true, _>(fields, boundary)
+                    .map(|writer| (writer, written))
+            };
+            let (native, extent) = match built {
+                Ok(stored) => stored,
+                Err(error) => return Ok(Err(error)),
+            };
+            unsafe { target.pending.commit(extent) };
+            return Ok(Ok((native, storage.insert(None))));
+        }
+        let body = if EXACT {
+            match Encoded::<true>.build(body, limit) {
+                Ok(body) => body.into_shared(),
+                Err(error) => return Ok(Err((native, conn::Error::Build(error)))),
+            }
+        } else {
+            match Encoded::<false>.build(body, limit) {
+                Ok(body) => body.freeze(),
+                Err(error) => return Ok(Err((native, conn::Error::Build(error)))),
+            }
+        };
+        let body = storage::NonEmpty::try_new(body);
+        let boundary = if body.is_ok() {
+            Boundary::More
+        } else {
+            Boundary::End
+        };
+        let native = match native.prepare::<true, _>(fields, boundary) {
+            Ok(native) => native,
+            Err(error) => return Ok(Err(error)),
+        };
+        match body {
+            Ok(body) => target.pending = response::raw::Pending::single(body.into()),
+            Err(empty) => drop(empty),
+        }
+        Ok(Ok((native, storage.insert(None))))
+    }
 }
 
-impl<'connection, 'head, 'response, 'd: 'response, F, B, E, M, A, C, S, Kind, const READY: bool>
+impl<'connection, 'response, 'd: 'response, M, A, C, S, Kind, const READY: bool, const FRESH: bool>
     dispatch::Transaction<'response, 'd, S, Infallible, Kind>
-    for Encoder<'head, 'd, Native<'connection, 'd, F, B, E>, M, A, C, READY>
+    for Encoder<'_, 'd, Native<'connection, 'd>, M, A, C, READY, FRESH>
 where
-    F: rules::Policy,
-    B: session::Storage + Into<storage::Shared<resident::State<'d>>>,
-    E: event::Evidence,
     C: Copy,
     M: life::Mode<C, stream::Key>,
     A: StreamSlot<S>,
 {
-    type Done = Result<Prepared<'connection, 'd, F, B, E, A::Owner>, conn::Error>;
+    type Done = Result<Prepared<'connection, 'd, A::Owner>, conn::Error>;
 
     fn fixed<
         Status: status::Source,
@@ -154,8 +243,8 @@ where
         } = self;
         let mut native = Self::writer(native, status)?;
         match native
-            .method()
-            .map(|method| Content::new(method, status.as_u16()))
+            .request()
+            .map(|(method, _state)| Content::new(method, status.as_u16()))
         {
             Ok(Content::Forbidden | Content::Suppressed | Content::Empty) => Ok(Self::prepare(
                 native,
@@ -193,10 +282,10 @@ where
             ..
         } = self;
         let mut native = Self::writer(native, status)?;
-        let length = field::Entry::content_length::<N>();
+        let length = field::Entry::fixed_len::<N>();
         let (length, bytes): (_, &[u8]) = match native
-            .method()
-            .map(|method| Content::new(method, status.as_u16()))
+            .request()
+            .map(|(method, _state)| Content::new(method, status.as_u16()))
         {
             Ok(Content::Allowed) => (Some(length), body),
             Ok(Content::Suppressed) => ((status != Code::RESET_CONTENT).then_some(length), &[]),
@@ -222,90 +311,13 @@ where
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done {
         let (status, fields) = Status::fields(status, fields);
-        let Self {
-            native,
-            target,
-            id,
-            storage,
-            ..
-        } = self;
-        let mut native = Self::writer(native, status)?;
-        match native
-            .method()
-            .map(|method| Content::new(method, status.as_u16()))
-        {
-            Ok(Content::Forbidden | Content::Suppressed | Content::Empty) => {
-                return Ok(Self::prepare(
-                    native,
-                    target,
-                    id,
-                    storage,
-                    fields,
-                    fixed::Body::new(&[]),
-                    None::<S>,
-                ));
-            }
-            Ok(Content::Allowed | Content::Tunnel) => {}
-            Err(error) => return Ok(Err((native, error))),
-        }
-        let limit = match body.try_limit() {
-            Ok(limit) => limit,
-            Err(error) => {
-                drop(body);
-                return Ok(Err((native, conn::Error::Size(error.into()))));
-            }
-        };
-        'inline: {
-            let bytes = unsafe { target.pending.spare() };
-            let dest = match write::raw::Slice::uninit(bytes).try_limit(limit, 0) {
-                Ok(dest) => dest,
-                Err(_) => break 'inline,
-            };
-            let extent = match encoded::write::<EXACT, _, _>(body, dest) {
-                Ok(extent) => extent,
-                Err(error) => return Ok(Err((native, conn::Error::Build(error)))),
-            };
-            let boundary = if extent == 0 {
-                Boundary::End
-            } else {
-                Boundary::More
-            };
-            let native = match native.prepare::<true, _>(fields, boundary) {
-                Ok(native) => native,
-                Err(error) => return Ok(Err(error)),
-            };
-            unsafe { target.pending.commit(extent) };
-            return Ok(Ok((native, storage.insert(None))));
-        }
-        let body = if EXACT {
-            match encoded::build::<_, storage::Exact>(body, limit) {
-                Ok(body) => body.into_shared(),
-                Err(error) => return Ok(Err((native, conn::Error::Build(error)))),
-            }
-        } else {
-            match encoded::build::<_, storage::Owned>(body, limit) {
-                Ok(body) => body.freeze(),
-                Err(error) => return Ok(Err((native, conn::Error::Build(error)))),
-            }
-        };
-        match storage::NonEmpty::try_new(body) {
-            Ok(body) => {
-                let native = match native.prepare::<true, _>(fields, Boundary::More) {
-                    Ok(native) => native,
-                    Err(error) => return Ok(Err(error)),
-                };
-                target.pending = response::raw::Pending::single(body.into());
-                Ok(Ok((native, storage.insert(None))))
-            }
-            Err(body) => {
-                let native = match native.prepare::<true, _>(fields, Boundary::End) {
-                    Ok(native) => native,
-                    Err(error) => return Ok(Err(error)),
-                };
-                drop(body);
-                Ok(Ok((native, storage.insert(None))))
-            }
-        }
+        self.encode::<EXACT, false, S>(status, fields, body)
+    }
+
+    fn exact<R: exact::Reply>(self, value: R) -> Self::Done {
+        let (status, fields, body) = value.into_parts();
+        let (status, fields) = <R::Status as status::Source>::fields(status, fields);
+        self.encode::<true, true, S>(status, fields, body)
     }
 
     fn stream<Status: status::Source>(
@@ -326,14 +338,14 @@ where
             ..
         } = self;
         let mut native = Self::writer(native, status)?;
-        let content = match native.method() {
-            Ok(method) => Content::new(method, status.as_u16()),
+        let content = match native.request() {
+            Ok((method, _state)) => Content::new(method, status.as_u16()),
             Err(error) => return Ok(Err((native, error))),
         };
         let mut digits = NumBuffer::new();
         let length = content
             .length::<S, Kind>(status, source.as_ref())
-            .map(|length| field::Entry::content_length_in(length, &mut digits));
+            .map(|length| field::Entry::length(length, &mut digits));
         let stream = match content {
             Content::Allowed | Content::Tunnel => source,
             Content::Forbidden | Content::Suppressed | Content::Empty => None,
@@ -350,8 +362,8 @@ where
     }
 }
 
-impl<'place, 'head, 'd: 'place, W, M, A, C: Copy, S, const READY: bool>
-    Destination<'place, 'd, S, Infallible> for Encoder<'head, 'd, W, M, A, C, READY>
+impl<'place, 'd: 'place, W, M, A, C: Copy, S, const READY: bool, const FRESH: bool>
+    Destination<'place, 'd, S, Infallible> for Encoder<'_, 'd, W, M, A, C, READY, FRESH>
 where
     M: life::Mode<C, stream::Key>,
 {

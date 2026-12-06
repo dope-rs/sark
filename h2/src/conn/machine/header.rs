@@ -53,6 +53,7 @@ impl Header {
         };
         let exchange = match action {
             Action::Deliver => conn
+                .protocol
                 .state
                 .active_streams
                 .store

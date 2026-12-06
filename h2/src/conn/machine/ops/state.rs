@@ -1,6 +1,7 @@
 use core::{marker, mem::replace};
 
 use o3::mem;
+use sark_http::field::metadata::section::Policy;
 
 use sark_core::{
     life::session,
@@ -129,26 +130,21 @@ impl<R: Initial> State<R> {
     }
 
     /// Drains a subset of the ledger's admitted byte totals and bounded record count.
-    pub(in crate::conn::machine) fn retire_write<'d, E>(
+    pub(in crate::conn::machine) fn retire_write<E: event::Evidence>(
         &mut self,
-        egress: &mut outputs::Egress<'d>,
+        egress: &mut outputs::Egress<'_>,
         id: stream::Id,
-    ) -> Option<E::Retired>
-    where
-        E: event::Evidence,
-    {
-        if let Some(key) = egress.headers.pending()
-            && key.id() == id
-        {
-            let _ = egress.headers.discard(key);
+    ) -> Option<E::Retired> {
+        if matches!(egress.headers.pending(), Some(key) if key.id() == id) {
+            egress.headers.abandon();
         }
         egress.outbound.payloads.retire::<R, E>(id, self)
     }
 
     /// Closes an active stream after its wire reset has committed.
-    pub(in crate::conn::machine) fn retire<'d, E: event::Evidence>(
+    pub(in crate::conn::machine) fn retire<E: event::Evidence>(
         &mut self,
-        egress: &mut outputs::Egress<'d>,
+        egress: &mut outputs::Egress<'_>,
         key: stream::Key,
     ) -> Option<E::Retired> {
         let retired = self.retire_write::<E>(egress, key.id());
@@ -157,9 +153,9 @@ impl<R: Initial> State<R> {
         retired
     }
 
-    pub(in crate::conn::machine) fn retire_reset<'d, E: event::Evidence>(
+    pub(in crate::conn::machine) fn retire_reset<E: event::Evidence>(
         &mut self,
-        egress: &mut outputs::Egress<'d>,
+        egress: &mut outputs::Egress<'_>,
         key: stream::Key,
     ) -> Option<E::Retired> {
         let retired = self.retire_write::<E>(egress, key.id());
@@ -168,12 +164,12 @@ impl<R: Initial> State<R> {
     }
 
     /// Finishes a reset already committed through the original registry entry.
-    pub(in crate::conn::machine) fn finish_reset<'d, S, B, E: event::Evidence>(
+    pub(in crate::conn::machine) fn finish_reset<'d, P: Policy, E: event::Evidence>(
         &mut self,
         egress: &mut outputs::Egress<'d>,
         key: stream::Key,
         error: numbers::ErrorCode,
-        notify: Option<events::Reset<'_, 'd, S, B, E, R>>,
+        notify: Option<events::Reset<'_, 'd, P, E, R>>,
     ) -> Result<(), conn::Error> {
         let retired = self.retire_reset::<E>(egress, key);
         let outbound = &mut egress.outbound;
@@ -189,11 +185,11 @@ impl<R: Initial> State<R> {
         outbound.set_barrier(barrier);
     }
 
-    pub(in crate::conn::machine) fn receive<'a, 'd, C, S, B, E, I>(
+    pub(in crate::conn::machine) fn receive<'a, 'd, C, P: Policy, E, I>(
         &mut self,
         header: layout::Header,
         input: &'a mut I,
-        event: mem::raw::Vacant<'a, event::Event<'d, R, S, B, E>>,
+        event: mem::raw::Vacant<'a, event::Event<'d, R, P, E>>,
         egress: &mut outputs::Egress<'d>,
     ) -> Result<(), conn::Error>
     where

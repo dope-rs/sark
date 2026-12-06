@@ -1,13 +1,16 @@
 use consume::Consume;
 use o3::buffer::write::{Sink as _, consume};
-use sark_http::h1::head::{Limit, ParseError, request};
+use sark_http::h1::{
+    field::End,
+    head::{self, Admission as _, Limit, ParseError, request::scan},
+};
 
 use crate::{
     server::{ConnState, Error, Opening, Phase, Response, app::Sink},
     upgrade::request::Admission,
 };
 
-const MAX_BYTES: usize = 16 * 1024;
+const MAX_BYTES: usize = <Admission as head::Admission>::MAX_BYTES;
 
 pub(super) fn drive(
     path: &str,
@@ -41,14 +44,13 @@ pub(super) const fn too_large(actual: usize) -> Error {
 /// Admits the opening prefix before retaining bytes, independently of output capacity.
 pub(super) fn check(state: &mut ConnState, chunk: &[u8]) -> Result<(), Error> {
     let buffered = state.acc.as_ref();
-    // Every retained incomplete prefix was admitted by this check or the head parser.
-    let remaining = MAX_BYTES - buffered.len();
-    let bounded = &chunk[..chunk.len().min(remaining)];
-    if sark_http::h1::head::through_end(buffered, bounded).is_some() {
+    let room = MAX_BYTES - buffered.len();
+    let bounded = &chunk[..chunk.len().min(room)];
+    if End::prefix(buffered, bounded).is_some() {
         state.phase = Phase::Opening;
         return Ok(());
     }
-    if chunk.len() > remaining {
+    if chunk.len() > room {
         return Err(too_large(buffered.len() + chunk.len()));
     }
     Ok(())
@@ -61,34 +63,35 @@ pub(super) fn admit<'input>(
     input: &'input [u8],
 ) -> Result<Option<Admitted<'input>>, Error> {
     let mut fields = Admission::<&'input [u8]>::default();
-    let mut parser = request::scan::State::new(input, Limit::DEFAULT.with_bytes(MAX_BYTES));
-    while let Some(field) = parser.read_borrowed().map_err(Error::Open)? {
+    let mut parser = scan::State::new(input, Limit::DEFAULT.with_bytes(MAX_BYTES));
+    while let Some(field) = parser.field().map_err(Error::Open)? {
+        let value = field.value();
         fields
-            .field(field.name(), field.value(), field.value())
+            .field(field.name(), value, value)
             .map_err(ParseError::Sink)
             .map_err(Error::Open)?;
     }
-    let request::scan::Progress::Complete(head) = parser.finish() else {
+    let scan::Progress::Complete(head) = parser.finish() else {
         return Ok(None);
     };
-    let (method, target) = head.line();
+    let route = head.into_route();
+    let target = route.target();
     let accept = fields
         .finish(
-            method,
-            target,
+            route.method().as_bytes(),
+            target.as_bytes(),
             head.version(),
             head.admission().body(),
             head.connection(),
             path.as_bytes(),
         )
         .map_err(Error::Handshake)?;
-    let route = head.into_route();
     Ok(Some((
         route.body(),
         accept,
         Opening {
             authority: route.authority(),
-            target: route.target(),
+            target,
             origin: fields.origin(),
             cookie: fields.cookie(),
         },

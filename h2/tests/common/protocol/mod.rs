@@ -1,4 +1,4 @@
-use core::{iter, ptr};
+use core::{fmt::Debug, iter, ptr};
 
 use o3::buffer::{resident, storage::Shared};
 use sark_core::{life::session::Storage, manifold::stream::Boundary};
@@ -6,26 +6,25 @@ use sark_h2::{
     Endpoint,
     conn::{
         Build, Error,
-        config::{self, Config, Validated, capacity::Payload},
+        config::{self, Config, Validated},
         event::{self, Event},
         machine::{Connection, ready},
     },
+    frame::Block,
     stream::{Id, Key},
 };
 use sark_http::field::metadata::block::{Initial, Plan, Response};
 use sark_http::{
     field::{
         self,
-        metadata::section::{
-            rules::{Policy, Push, RejectPush, RetainRaw},
-            state::Selected,
-        },
+        metadata::section::rules::{Policy, Push, RejectPush, RetainRaw},
     },
+    literal,
     payload::response::status::Code,
     preface::CLIENT,
 };
 
-use crate::common::{INITIAL_SETTINGS, headers::entry};
+use crate::common::{INITIAL_SETTINGS, headers::entry, hpack};
 
 type Next<T> = Result<Option<T>, Error>;
 type OpenStream<'d> = (
@@ -70,6 +69,11 @@ where
         Ok(())
     }
 
+    #[track_caller]
+    pub fn assert_feed<E: Debug>(self, frame: Result<Vec<u8>, E>) {
+        std::assert_matches!(self.try_feed(frame), Ok(()));
+    }
+
     pub fn try_next(self) -> Next<ready::raw::Incoming<'a, 'd, R, P, C, A, event::Retirement>> {
         while !self.conn.has_event() {
             if self.conn.ingress().resume()?.is_pending() {
@@ -79,7 +83,7 @@ where
         Ok(self.conn.next_event())
     }
 
-    pub fn try_event(self) -> Next<Event<'d, R, Selected<P>, P::Block>> {
+    pub fn try_event(self) -> Next<Event<'d, R, P>> {
         let Some(mut incoming) = self.try_next()? else {
             return Ok(None);
         };
@@ -116,6 +120,11 @@ where
         Ok(Some(value))
     }
 
+    #[track_caller]
+    pub fn assert_event(self) {
+        std::assert_matches!(self.try_event().map(|event| event.is_some()), Ok(true));
+    }
+
     pub fn try_drain(self) -> Result<(), Error> {
         while let Some(event) = Session::new(&mut *self.conn).try_next()? {
             event.discard();
@@ -125,13 +134,13 @@ where
 
     pub fn try_prime(self) -> Result<(), Error> {
         let conn = self.conn;
-        conn.transfer().drain(usize::MAX);
+        conn.consume(usize::MAX);
         if matches!(Endpoint::of::<R>(), Endpoint::Server) {
             let _ = conn.ingress().ingest(CLIENT)?;
         }
         let _ = conn.ingress().ingest(INITIAL_SETTINGS)?;
         Session::new(&mut *conn).try_drain()?;
-        conn.transfer().drain(usize::MAX);
+        conn.consume(usize::MAX);
         Ok(())
     }
 }
@@ -158,12 +167,18 @@ pub mod session;
 pub mod trailers;
 
 impl<'d> Session<'_, 'd, Plan> {
-    pub fn try_trailers() -> Result<Connection<'d, Plan>, config::Error> {
-        Connection::with_config(Config {
-            stream_capacity: 4,
-            payload_capacity: Payload::new(1, 1).map_err(config::Error::PayloadCapacity)?,
-            ..Config::default()
-        })
+    pub fn try_get(config: Config) -> Result<Connection<'d, Plan>, ReplyError> {
+        let mut conn = Connection::with_config(config).map_err(ReplyError::Config)?;
+        Session::new(&mut conn)
+            .try_prime()
+            .map_err(ReplyError::Protocol)?;
+        let block = hpack::Fields::new(&hpack::GET)
+            .try_encode()
+            .map_err(ReplyError::Hpack)?;
+        Session::new(&mut conn)
+            .try_feed(session::Frame::new(1, &block).try_headers(Boundary::More, Block::End))
+            .map_err(ReplyError::Frame)?;
+        Ok(conn)
     }
 }
 
@@ -182,11 +197,10 @@ impl Session<'_, '_, Response> {
             GET.map(|field| entry(field.name, field.value).map_err(OpenError::Field));
         let id = self
             .conn
-            .streams()
-            .headers()
+            .egress()
             .request([method?, scheme?, host?, path?], Boundary::End)
             .map_err(OpenError::Protocol)?;
-        self.conn.transfer().drain(usize::MAX);
+        self.conn.consume(usize::MAX);
         Ok(id)
     }
 }
@@ -198,10 +212,10 @@ impl<'d> Session<'_, 'd, Plan, RejectPush, RetainRaw, Shared<resident::State<'d>
         Self::try_fields(
             budget,
             [
-                field::literal!(entry(b":method", b"GET")),
-                field::literal!(entry(b":scheme", b"http")),
-                field::literal!(entry(b":path", b"/")),
-                field::literal!(entry(b":authority", b"localhost")),
+                literal!(entry(b":method", b"GET")),
+                literal!(entry(b":scheme", b"http")),
+                literal!(entry(b":path", b"/")),
+                literal!(entry(b":authority", b"localhost")),
             ],
             Boundary::End,
         )
@@ -214,11 +228,10 @@ impl<'d> Session<'_, 'd, Plan, RejectPush, RetainRaw, Shared<resident::State<'d>
     ) -> Result<OpenStream<'d>, ReplyError> {
         let mut client = Connection::<Response>::try_new().map_err(ReplyError::Config)?;
         client
-            .streams()
-            .headers()
+            .egress()
             .request(fields, boundary)
             .map_err(ReplyError::Protocol)?;
-        Self::try_input(budget, iter::once(client.output().0))
+        Self::try_input(budget, iter::once(client.protocol().output().0))
     }
 
     pub fn try_input<'wire>(
@@ -246,7 +259,7 @@ impl<'d> Session<'_, 'd, Plan, RejectPush, RetainRaw, Shared<resident::State<'d>
                 break sid;
             }
         };
-        server.transfer().drain(usize::MAX);
+        server.consume(usize::MAX);
         Ok((server, stream))
     }
 }
@@ -263,15 +276,14 @@ where
         else {
             return Err(ReplyError::MissingHeaders);
         };
-        conn.streams()
-            .headers()
+        conn.egress()
             .respond_key(
                 id,
                 field::Response::new(Code::NO_CONTENT, ()),
                 Boundary::End,
             )
             .map_err(ReplyError::Protocol)?;
-        conn.transfer().drain(usize::MAX);
+        conn.consume(usize::MAX);
         Ok(())
     }
 }
@@ -279,10 +291,9 @@ where
 impl<P: Policy, A: Push> Session<'_, '_, Response, A, P> {
     pub fn try_start(self) -> Result<(), Error> {
         self.conn
-            .streams()
-            .headers()
-            .request([field::literal!(entry(b":method", b"GET"))], Boundary::End)?;
-        self.conn.transfer().drain(usize::MAX);
+            .egress()
+            .request([literal!(entry(b":method", b"GET"))], Boundary::End)?;
+        self.conn.consume(usize::MAX);
         Ok(())
     }
 }
@@ -292,5 +303,7 @@ pub enum ReplyError {
     Config(config::Error),
     Build(Build),
     Protocol(Error),
+    Hpack(hpack::Build),
+    Frame(FeedError<rules::Build>),
     MissingHeaders,
 }

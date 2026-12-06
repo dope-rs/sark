@@ -54,23 +54,23 @@ impl State {
         let tag = format_ident!("__{}H1Tag", spec.name);
         let active = quote!(#h1::session::output::raw::Active);
         let selected = plan.entries.iter().enumerate();
-        let bodies = selected
+        let mut bodies = selected
             .clone()
-            .filter(|(_, item)| !item.entry.mode.is_upgrade());
+            .filter(|entry| !entry.1.entry.mode.is_upgrade())
+            .peekable();
         let mut input_v = Vec::new();
         let mut work_v = Vec::new();
-        let has_body = bodies.clone().next().is_some();
         let mut bounds = Vec::new();
         let mut own_b = Vec::new();
         let mut params = Vec::new();
         let mut args = Vec::new();
-        if has_body {
+        if bodies.peek().is_some() {
             params.push(quote!(__Exchange));
             args.push(quote!(#core::life::exchange::Id<
                 #fiber::dope::manifold::network::listener::conn::Id<'d, #id>, u64
             >));
         }
-        let line = route::line_owner(paths);
+        let source = route::line_owner(paths);
         let cold = route::cold_type(paths);
         let line_tag = format_ident!("{tag}Line");
         let cold_tag = format_ident!("{tag}Unrouted");
@@ -80,13 +80,14 @@ impl State {
         ];
         let mut variants = vec![
             quote!(Empty = 0,),
-            quote!(Line { source: #line } = #line_tag,),
+            quote!(Line { source: #source } = #line_tag,),
             quote!(Unrouted { header: #cold } = #cold_tag,),
         ];
         if clear {
             variants.push(quote!(Prefix { prefix: #http::preface::Prefix },));
         }
         for (index, item) in selected {
+            let upgrade = item.entry.mode.is_upgrade();
             let variant = Self::head(index);
             let param = format_ident!("__Header{index:04}");
             let request = item.entry.schema(paths, state, &env);
@@ -101,7 +102,7 @@ impl State {
                     own_b.push(bound);
                 }
             }
-            if !item.entry.mode.is_upgrade() && item.entry.request.query {
+            if !upgrade && item.entry.request.query {
                 let source = quote!(#http::h1::head::line::Request<
                     &#query_i mut #h1::Cursor<#query_c, #query_f>
                 >);
@@ -116,14 +117,14 @@ impl State {
                 });
             }
             let line = route::line_type(paths, &request, item.entry);
-            let project = route::projection(paths, &request, item.entry.mode.is_upgrade());
+            let project = route::projection(paths, &request, upgrade);
             let storage = route::storage(paths, &request, &line, &project);
-            let admit = if item.entry.mode.is_upgrade() {
+            let admit = if upgrade {
                 quote!(#h1::sark_ws::upgrade::request::Admission)
             } else {
                 quote!(())
             };
-            if item.entry.mode.is_upgrade() {
+            if upgrade {
                 bounds.push(quote! {
                     <#request as #core::route::Schema>::Head:
                         #core::request::Read<#request>,
@@ -159,13 +160,13 @@ impl State {
                         (#storage::Source, &#query_i mut #h1::Cursor<#query_c, #query_f>):
                         #h1::session::raw::ReadHead<
                             #query_i, #query_c, #query_f, false, #request, #project, #line,
-                            Wire = #h1::wire::recv::Buffer, Head = #storage::Source,
+                            Wire = #source, Head = #storage::Source,
                         >,
                     #check
                 });
             }
             params.push(quote!(#param));
-            args.push(quote!(#h1::wire::raw::RouteHeader<#request, #project, #line, #admit>));
+            args.push(quote!(#h1::wire::head::Header<#request, #project, #line, #admit>));
             let head_tag = format_ident!("{tag}Head{index:04}");
             let discr = syn::LitInt::new(&variants.len().to_string(), tag.span());
             tags.push(quote!(const #head_tag: #tag = #discr;));
@@ -241,16 +242,7 @@ impl State {
         } else {
             quote!(matches!(self, #(#name::#work_v { .. })|*))
         };
-        let maximum = variants.len() - 1;
-        let repr = if u8::try_from(maximum).is_ok() {
-            quote!(u8)
-        } else if u16::try_from(maximum).is_ok() {
-            quote!(u16)
-        } else if u32::try_from(maximum).is_ok() {
-            quote!(u32)
-        } else {
-            quote!(usize)
-        };
+        let repr = serve::tag_repr(variants.len() - 1);
         let params = (!params.is_empty()).then(|| quote!(<#(#params),*>));
         let args = (!args.is_empty()).then(|| quote!(<#(#args),*>));
         let layout = (!proofs.is_empty()).then(|| {
@@ -272,7 +264,7 @@ impl State {
                 fn has_input(&self) -> bool { #input_t }
                 fn has_work(&self) -> bool { #work_t }
                 fn clear(&mut self) { *self = Self::Empty; }
-                fn pending_line(&mut self, source: #line) {
+                fn pending_line(&mut self, source: #source) {
                     *self = Self::Line { source };
                 }
             }
@@ -327,14 +319,13 @@ impl<'source, 'spec> H1Plan<'source, 'spec> {
             .any(|route| route.entry.mode.is_upgrade());
         let duplex = plan.duplex.state();
         let clock = plan.spec.state_generics.lifetime("clock");
-        let h1 = &paths.h1;
+        let http = &paths.http;
         let stamp = duplex.stamp(
-            quote!(&#clock #h1::server::date::Clock),
+            quote!(&#clock #http::field::date::Clock),
             duplex.retention(paths),
             upgrade.then(|| quote!(::std::vec::Vec<::core::primitive::u8>)),
         );
         let egress = if clear.is_some() || matches!(duplex, duplex::State::Enabled) {
-            let http = &paths.http;
             quote!(#http::o3::buffer::resident::bound::Unbounded)
         } else {
             let driver = syn::Lifetime::new("'d", Span::call_site());

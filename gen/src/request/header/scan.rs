@@ -4,11 +4,9 @@ pub(in crate::request) fn build(
     paths: &Paths,
     slot: &proc_macro2::TokenStream,
     span: &proc_macro2::TokenStream,
-    set: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let ns_http = &paths.http;
-    let [v_name, v_heads, v_slot, v_value, v_span] =
-        ["name", "headers", "slot", "value", "span"].map(local);
+    let v_name = local("name");
     quote::quote! {
         fn slice(
             #v_name: &[::core::primitive::u8],
@@ -25,14 +23,6 @@ pub(in crate::request) fn build(
             #span
         }
 
-        fn set(
-            #v_heads: &mut Self::RawHeaders,
-            #v_slot: Self::Header,
-            #v_value: &[::core::primitive::u8],
-            #v_span: #ns_http::request::span::Span,
-        ) -> ::core::result::Result<(), Self::Error> {
-            #set
-        }
     }
 }
 
@@ -63,6 +53,7 @@ pub(in crate::request) fn discard(paths: &Paths) -> proc_macro2::TokenStream {
             #v_slot: Self::Header,
             _: &[::core::primitive::u8],
             _: #ns_http::request::span::Span,
+            _: ::core::option::Option<#ns_http::field::head::Qualities>,
         ) -> ::core::result::Result<(), Self::Error> {
             match #v_slot {}
         }

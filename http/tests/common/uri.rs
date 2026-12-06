@@ -1,6 +1,6 @@
 use std::num::NonZero;
 
-use sark_http::uri::Error;
+use sark_http::uri::{Error, PortError};
 
 pub const NAMES: &[(&[u8], &[u8], bool)] = &[
     (b"a", b"%41", true),
@@ -10,15 +10,19 @@ pub const NAMES: &[(&[u8], &[u8], bool)] = &[
     (b"127.0.0.1", b"%31%32%37.0.0.2", false),
     (b"127.0.0.1", b"127.0.0.01", false),
     (b"one.example", b"two.example", false),
+    (b"[v1.a:B]", b"[V1.A:b]", true),
+    (b"[v1.ab]", b"[::ab]", false),
 ];
 
-pub const PORTS: [(&[u8], Option<u16>); 4] = [
-    (b"example.test", None),
-    (b"example.test:", None),
-    (b"example.test:0", Some(0)),
-    (b"[::1]:065535", Some(u16::MAX)),
+type Port = Result<Option<u16>, PortError>;
+
+pub const PORTS: [(&[u8], Port); 5] = [
+    (b"example.test", Ok(None)),
+    (b"example.test:", Ok(None)),
+    (b"example.test:0", Ok(Some(0))),
+    (b"[::1]:065535", Ok(Some(u16::MAX))),
+    (b"example.test:65536", Err(PortError)),
 ];
-pub const PORT_OVERFLOW: &[u8] = b"example.test:65536";
 
 pub const IPV6: &[(&[u8], [u16; 8])] = &[
     (b"[::]", [0; 8]),
@@ -42,6 +46,8 @@ pub const REJECTED_IPV6: &[&[u8]] = &[
     b"[1:2:3:4:5:6:7:8:9]",
     b"[1:2:3:4:5:6:7:192.0.2.1]",
     b"[::ffff:192.0.2.1.1]",
+    b"[v.x]",
+    b"[v1.]",
 ];
 
 pub const REJECTED_HOSTS: &[(&str, Option<NonZero<u16>>, Error)] = &[

@@ -49,32 +49,31 @@ fn initial_encoder_clamp() {
         .expect("server");
         let _ = server
             .ingress()
-            .ingest(client.output().0)
+            .ingest(client.protocol().output().0)
             .expect("client preface");
-        client.transfer().drain(usize::MAX);
+        client.consume(usize::MAX);
         Session::new(&mut server).try_drain().expect("drain input");
         let _ = client
             .ingress()
-            .ingest(server.output().0)
+            .ingest(server.protocol().output().0)
             .expect("server settings");
-        server.transfer().drain(usize::MAX);
+        server.consume(usize::MAX);
         let _ = server
             .ingress()
-            .ingest(client.output().0)
+            .ingest(client.protocol().output().0)
             .expect("settings acknowledgement");
-        client.transfer().drain(usize::MAX);
+        client.consume(usize::MAX);
         assert!(matches!(
             Session::new(&mut server).try_event().expect("decode input"),
             Some(Event::SettingsAck)
         ));
         client
-            .streams()
-            .headers()
+            .egress()
             .request(POST, Boundary::More)
             .expect("request");
         let _ = server
             .ingress()
-            .ingest(client.output().0)
+            .ingest(client.protocol().output().0)
             .expect("initial table update");
         assert!(matches!(
             Session::new(&mut server).try_event().expect("decode input"),

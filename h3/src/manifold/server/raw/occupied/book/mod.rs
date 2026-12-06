@@ -14,24 +14,14 @@ use dope_quic::{
     stream::{Recv, release},
     wire::stream,
 };
-use o3::{
-    alloc,
-    buffer::{resident, segments, storage},
-    mem,
-};
+use o3::{alloc, buffer::segments};
 use sark_core::{
     body::credit,
     deadline::timeline::Transition,
     life::{self, Event, Outcome, audit::Snapshot, exchange},
     manifold::stream::Boundary,
 };
-use sark_http::field::metadata::{
-    block,
-    section::{
-        self,
-        state::{RetainedHead, Selected},
-    },
-};
+use sark_http::field::metadata::section::state::decode;
 use std::{pin::Pin, ptr};
 
 mod entries;
@@ -45,15 +35,7 @@ pub(in crate::manifold) struct Book<
 > {
     pub(in crate::manifold) entries: entries::Entries<'d, A, M, ID>,
     pub(in crate::manifold) body_credit: credit::raw::Account,
-    pub(in crate::manifold::server::raw) buffers: Buffers<'d>,
-}
-
-pub struct Buffers<'d> {
-    pub(in crate::manifold::server) request: credit::Limits,
-    pub(in crate::manifold::server::raw) connection: credit::Limits,
-    pub(in crate::manifold::server::raw) segments: mem::raw::Owner<
-        segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    >,
+    pub(in crate::manifold::server::raw) buffers: server::raw::Buffers<'d>,
 }
 
 impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A, M, ID> {
@@ -62,7 +44,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
         Ok(Self {
             entries: entries::Entries::try_new(plan.requests)?,
             body_credit: credit::raw::Account::new(),
-            buffers: Buffers {
+            buffers: server::raw::Buffers {
                 request: plan.request,
                 connection: plan.connection,
                 segments: segments::raw::Header::try_new(segments::Plan {
@@ -77,7 +59,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
         &mut self,
         (owner, index): (Option<requests::Identity>, Option<u32>),
         boundary: Boundary,
-        head: RetainedHead<<A::Plan as section::Policy>::Block, Selected<A::Plan>, block::Plan>,
+        head: decode::Head<A::Plan>,
         app: &A,
         rotation: &mut L,
         native: &mut head::Head<'_, 'scope, 'd, A, O, D, B, ID>,
@@ -280,19 +262,9 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
             native.close(code);
         }
     }
-}
 
-impl<
-    'd,
-    A: server::raw::Application<'d, ID>,
-    L: rotation::Policy<'d>,
-    E,
-    M: release::Mode,
-    const ID: u8,
-> server::Session<'d, A, ID, L, E, M>
-{
-    pub(in crate::manifold) fn stop<'scope, O, B, const SEND_STOP: bool>(
-        &mut self,
+    pub(in crate::manifold) fn stop<'scope, L: rotation::Policy<'d>, E, O, B, const SEND_STOP: bool>(
+        state: &mut server::Session<'d, A, ID, L, E, M>,
         id: requests::Id,
         mut app: Pin<&mut A>,
         life: &mut O,
@@ -305,20 +277,16 @@ impl<
         B: Recv,
     {
         use crate::manifold::server::raw::Entry;
-        self.requests.body_credit.scope(|mut ledger| {
+        state.requests.body_credit.scope(|mut ledger| {
             let proof = life.body(flow);
-            let mut selected = self.requests.entries.entry(id)?;
+            let mut selected = state.requests.entries.entry(id)?;
             let slot = selected.entry.as_ptr();
             let place = unsafe { ptr::addr_of_mut!((*slot).entry) };
-            let finished;
             match unsafe { &mut *place } {
                 Entry::Active(task) => {
                     drop(proof);
-                    if SEND_STOP {
-                        server::raw::stop_stream(conn, resident, id.stream_id());
-                    }
+                    server::raw::stop_stream::<_, ID, SEND_STOP>(conn, resident, id.stream_id());
                     selected.idle();
-                    finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     let task = unsafe { ptr::from_mut(task).read() };
                     unsafe { server::raw::stop(place) };
                     let _ = A::discard_task(app.as_mut(), task);
@@ -326,34 +294,25 @@ impl<
                 }
                 Entry::Streaming(task) => {
                     drop(proof);
-                    if SEND_STOP {
-                        server::raw::stop_stream(conn, resident, id.stream_id());
-                    }
+                    server::raw::stop_stream::<_, ID, SEND_STOP>(conn, resident, id.stream_id());
                     selected.idle();
-                    finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     let task = unsafe { ptr::from_mut(task).read() };
                     unsafe { server::raw::stop(place) };
                     let _ = A::discard_task(app.as_mut(), task);
                 }
                 Entry::Initial(initial, task) => {
                     drop(proof);
-                    if SEND_STOP {
-                        server::raw::stop_stream(conn, resident, id.stream_id());
-                    }
+                    server::raw::stop_stream::<_, ID, SEND_STOP>(conn, resident, id.stream_id());
                     selected.idle();
-                    finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     let task = unsafe { ptr::from_mut(task).read() };
                     let initial = unsafe { server::raw::take_slot(place, initial) };
                     let _ = A::discard_task(app.as_mut(), task);
-                    Pending::discard(initial, self.h3.h3_mut().reply(), id.target());
+                    Pending::discard(initial, state.h3.h3_mut().reply(), id.target());
                 }
                 Entry::Chunk(chunk, task) | Entry::FinalChunk(chunk, task) => {
                     drop(proof);
-                    if SEND_STOP {
-                        server::raw::stop_stream(conn, resident, id.stream_id());
-                    }
+                    server::raw::stop_stream::<_, ID, SEND_STOP>(conn, resident, id.stream_id());
                     selected.idle();
-                    finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     let task = unsafe { ptr::from_mut(task).read() };
                     let chunk = unsafe { server::raw::take_slot(place, chunk) };
                     let _ = A::discard_task(app.as_mut(), task);
@@ -361,37 +320,27 @@ impl<
                 }
                 Entry::Response(initial) | Entry::Closing(initial) => {
                     drop(proof);
-                    if SEND_STOP {
-                        server::raw::stop_stream(conn, resident, id.stream_id());
-                    }
+                    server::raw::stop_stream::<_, ID, SEND_STOP>(conn, resident, id.stream_id());
                     selected.idle();
-                    finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     let initial = unsafe { server::raw::take_slot(place, initial) };
-                    Pending::discard(initial, self.h3.h3_mut().reply(), id.target());
+                    Pending::discard(initial, state.h3.h3_mut().reply(), id.target());
                 }
                 Entry::Finishing => {
                     drop(proof);
-                    if SEND_STOP {
-                        server::raw::stop_stream(conn, resident, id.stream_id());
-                    }
+                    server::raw::stop_stream::<_, ID, SEND_STOP>(conn, resident, id.stream_id());
                     selected.idle();
-                    finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     unsafe { server::raw::stop(place) };
                 }
                 Entry::Stopped => {
                     drop(proof);
-                    if SEND_STOP {
-                        server::raw::stop_stream(conn, resident, id.stream_id());
-                    }
+                    server::raw::stop_stream::<_, ID, SEND_STOP>(conn, resident, id.stream_id());
                     return Ok(Stop::Ignored);
                 }
                 entry @ (Entry::Reserved | Entry::Responding(_)) => {
                     *entry = Entry::Stopped;
                     selected.stop();
                     drop(proof);
-                    if SEND_STOP {
-                        server::raw::stop_stream(conn, resident, id.stream_id());
-                    }
+                    server::raw::stop_stream::<_, ID, SEND_STOP>(conn, resident, id.stream_id());
                     return Ok(Stop::Exchange(0));
                 }
                 Entry::Duplex(state) => {
@@ -400,9 +349,7 @@ impl<
                     let bytes = state.input.into_buffer().len();
                     selected.stop();
                     drop(proof);
-                    if SEND_STOP {
-                        server::raw::stop_stream(conn, resident, id.stream_id());
-                    }
+                    server::raw::stop_stream::<_, ID, SEND_STOP>(conn, resident, id.stream_id());
                     return Ok(Stop::Exchange(bytes));
                 }
                 Entry::Incoming(input) => {
@@ -411,14 +358,12 @@ impl<
                     let loan = unsafe { loan.into_slot() };
                     let result = A::release(loan).try_abandon(&mut ledger, proof);
                     selected.stop();
-                    result.map_err(Error::from)?;
-                    if SEND_STOP {
-                        server::raw::stop_stream(conn, resident, id.stream_id());
-                    }
+                    result.map_err(requests::Error::from)?;
+                    server::raw::stop_stream::<_, ID, SEND_STOP>(conn, resident, id.stream_id());
                     return Ok(Stop::Exchange(0));
                 }
             }
-            if finished {
+            if selected.entry.get().finished {
                 selected.entry.discard();
             }
             Ok(Stop::Task)

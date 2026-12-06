@@ -1,4 +1,4 @@
-use sark_fiber::server::Serve as _;
+use sark_http::h1::CONTINUE_100;
 use std::convert::Infallible;
 pub mod common;
 
@@ -30,13 +30,13 @@ fn handler_return_scopes() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = HygieneRoutes::serve(
-                plan.with_bound(listener), context, (),
-                sark_fiber::Config::new(MAX_CONNECTIONS), &mut reports,
-                crate::common::expect,
-            );
-            common::client::Shutdown.try_observe(reports).expect("native reclamation");
+            Plan::try_serve::<HygieneRoutes, _>(
+                plan.with_bound(listener),
+                context,
+                (),
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+            )
+            .expect("server claims and reclamation");
             Ok::<(), Infallible>(())
         },
         |bind| {
@@ -64,13 +64,13 @@ fn rejects_bad_authority() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = HelloDispatch::serve(
-                plan.with_bound(listener), context, (),
-                sark_fiber::Config::new(MAX_CONNECTIONS), &mut reports,
-                crate::common::expect,
-            );
-            common::client::Shutdown.try_observe(reports).expect("native reclamation");
+            Plan::try_serve::<HelloDispatch, _>(
+                plan.with_bound(listener),
+                context,
+                (),
+                sark_fiber::Config::new(MAX_CONNECTIONS),
+            )
+            .expect("server claims and reclamation");
             Ok::<(), Infallible>(())
         },
         |bind| {
@@ -162,18 +162,13 @@ fn guard_integration() {
         .run(
             |context, listener| {
                 let events = Cell::new(Vec::new());
-                let mut reports = Plan::try_reports(&server).expect("retirement plan");
-                let _done = GuardDispatch::serve(
+                Plan::try_serve::<GuardDispatch, _>(
                     server.with_bound(listener),
                     context,
                     State(&events),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
-                    &mut reports,
-                    crate::common::expect,
-                );
-                common::client::Shutdown
-                    .try_observe(reports)
-                    .expect("native reclamation");
+                )
+                .expect("server claims and reclamation");
                 assert_eq!(
                     events.into_inner(),
                     [
@@ -211,6 +206,8 @@ fn guard_integration() {
                 let resp = guarded_get(bind, "/nonexistent");
                 assert_eq!(resp.status_line(), b"HTTP/1.1 404 Not Found", "404 status");
 
+                let chunked =
+                    "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n1\r\nx\r\n0\r\n\r\n";
                 for (method, tail, status) in [
                     (
                         "GET",
@@ -218,11 +215,7 @@ fn guard_integration() {
                         400,
                     ),
                     ("HEAD", "Content-Length: 1\r\n\r\nx", 400),
-                    (
-                        "HEAD",
-                        "Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n0\r\n\r\n",
-                        400,
-                    ),
+                    ("HEAD", chunked, 400),
                     (
                         "GET",
                         "Content-Length: 1048577\r\nExpect: 100-continue\r\n\r\n",
@@ -237,8 +230,15 @@ fn guard_integration() {
                     let response = bind
                         .try_request(&[request.as_bytes()])
                         .expect("body policy");
+                    let reply = if tail == chunked {
+                        response
+                            .strip_prefix(CONTINUE_100.as_slice())
+                            .unwrap_or(&response)
+                    } else {
+                        &response
+                    };
                     assert!(
-                        response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+                        reply.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
                         "{method} {tail:?}: {response:?}",
                     );
                 }
@@ -252,18 +252,13 @@ fn survives_bad_lengths() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = ClOverflowDispatch::serve(
+            Plan::try_serve::<ClOverflowDispatch, _>(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
-            common::client::Shutdown
-                .try_observe(reports)
-                .expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             Ok::<(), Infallible>(())
         },
         |bind| {

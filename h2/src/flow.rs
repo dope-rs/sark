@@ -145,6 +145,18 @@ pub struct Pair<'a> {
     pub stream: &'a mut Window,
 }
 
+pub(crate) struct Inline(NonZero<u8>);
+
+impl Inline {
+    pub(crate) const fn amount(&self) -> NonZero<u8> {
+        self.0
+    }
+
+    pub(crate) fn commit(self, pair: Pair<'_>) {
+        pair.charge(i32::from(self.0.get()));
+    }
+}
+
 pub(crate) struct Debit<'a, T = u32> {
     pair: Pair<'a>,
     stream: stream::Key,
@@ -206,18 +218,37 @@ impl<'a> Pair<'a> {
         let Some(room) = room.and_then(NonZero::new) else {
             return ControlFlow::Break(DataBlock::Egress);
         };
-        let Some(conn) = NonZero::new(self.conn.available()) else {
-            return ControlFlow::Break(DataBlock::ConnectionFlow);
-        };
-        let Some(window) = NonZero::new(self.stream.available()) else {
-            return ControlFlow::Break(DataBlock::StreamFlow);
-        };
-        let length = frame.take_nonzero(len.min(room).min(max).min(conn).min(window));
+        let windows = self.open()?;
+        let length = frame.take_nonzero(len.min(room).min(max).min(windows));
         ControlFlow::Continue(Debit {
             pair: self,
             stream,
             length,
         })
+    }
+}
+
+impl Pair<'_> {
+    fn open(&self) -> ControlFlow<DataBlock, NonZero<usize>> {
+        let Some(conn) = NonZero::new(self.conn.available()) else {
+            return ControlFlow::Break(DataBlock::ConnectionFlow);
+        };
+        let Some(stream) = NonZero::new(self.stream.available()) else {
+            return ControlFlow::Break(DataBlock::StreamFlow);
+        };
+        ControlFlow::Continue(conn.min(stream))
+    }
+
+    pub(crate) fn inline(&self, length: NonZero<u8>) -> ControlFlow<DataBlock, Inline> {
+        let credit = NonZero::<u8>::try_from(self.open()?).unwrap_or(NonZero::<u8>::MAX);
+        ControlFlow::Continue(Inline(length.min(credit)))
+    }
+
+    fn charge(self, amount: i32) {
+        self.conn.value -= amount;
+        self.conn.committed -= amount;
+        self.stream.value -= amount;
+        self.stream.committed -= amount;
     }
 }
 
@@ -243,10 +274,7 @@ where
 
     pub(crate) fn commit(self) {
         let amount = Into::<numbers::Length>::into(self.length).into_u32() as i32;
-        self.pair.conn.value -= amount;
-        self.pair.conn.committed -= amount;
-        self.pair.stream.value -= amount;
-        self.pair.stream.committed -= amount;
+        self.pair.charge(amount);
     }
 
     pub(crate) fn reserve(self) -> Reserved {

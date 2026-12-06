@@ -4,7 +4,7 @@ use sark_http::field::metadata::block;
 use dope_quic::wire::stream::Id;
 use o3::depot::capacity;
 use sark_h3::frame::Header;
-use sark_http::field::literal;
+use sark_http::literal;
 
 use crate::common::{
     conn::{
@@ -93,15 +93,15 @@ fn keeps_required_count() {
         let encoder = Id::new(3).expect("peer encoder id");
         if initial != 0 {
             Receive::new(&mut conn)
-                .borrowed(encoder, &wire[..initial], Boundary::More)
+                .append(encoder, &wire[..initial], Boundary::More)
                 .expect("first insertion");
         }
         Receive::new(&mut conn)
-            .borrowed(Id::ZERO, &[1, 3, 2, 0, 0x80], Boundary::More)
+            .append(Id::ZERO, &[1, 3, 2, 0, 0x80], Boundary::More)
             .expect("waiting field section");
         assert!(Receive::new(&mut conn).is_blocked(Id::ZERO));
         Receive::new(&mut conn)
-            .borrowed(encoder, &wire[initial..], Boundary::More)
+            .append(encoder, &wire[initial..], Boundary::More)
             .expect("insertions before resuming the section");
         assert!(matches!(
             conn.events().poll_write(),
@@ -123,7 +123,7 @@ fn blocked_streams_resume() {
         .expect("message fixture");
     let mut conn = Connection::<_, _, block::Plan>::try_qpack().expect("message fixture");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(0).expect("stream id"),
             (&block).try_frame(TYPE_HEADERS).expect("message fixture"),
             Boundary::End,
@@ -135,7 +135,7 @@ fn blocked_streams_resume() {
             .is_none()
     );
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(2).expect("stream id"),
             code.try_wire().expect("encoder wire"),
             Boundary::More,
@@ -171,7 +171,7 @@ fn blocked_streams_resume() {
             .is_some()
     );
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             VarInt::new(11)
                 .expect("push id")
@@ -185,7 +185,7 @@ fn blocked_streams_resume() {
         Some(Event::PushPromise { push_id: 11, .. })
     ));
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(3).expect("stream id"),
             VarInt::new(11)
                 .expect("push id")
@@ -200,7 +200,7 @@ fn blocked_streams_resume() {
             .is_none()
     );
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(7).expect("stream id"),
             code.try_wire().expect("encoder wire"),
             Boundary::More,
@@ -244,7 +244,7 @@ fn fragments_release() {
     })
     .expect("fragmented QPACK receiver configuration must be valid");
     Receive::new(&mut conn)
-        .owned(Id::new(0).expect("stream id"), wire, Boundary::More)
+        .append(Id::new(0).expect("stream id"), wire, Boundary::More)
         .expect("blocked request frame must be valid");
     assert!(
         next_event(&mut conn)
@@ -255,7 +255,7 @@ fn fragments_release() {
     let wire = code.try_wire().expect("encoder wire");
     for byte in &wire {
         Receive::new(&mut conn)
-            .borrowed(
+            .append(
                 Id::new(2).expect("stream id"),
                 slice::from_ref(byte),
                 Boundary::More,
@@ -293,7 +293,7 @@ fn peer_bounds_capacity() {
 
     let peer = Settings::new(VarInt::from_u8(64), None, VarInt::ZERO, Connect::Disabled);
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(2).expect("stream id"),
             peer.try_wire().expect("SETTINGS wire"),
             Boundary::More,
@@ -329,7 +329,7 @@ fn peer_bounds_capacity() {
         )))
     );
     Receive::new(&mut conn)
-        .borrowed(Id::new(6).expect("decoder stream"), &[3, 1], Boundary::More)
+        .append(Id::new(6).expect("decoder stream"), &[3, 1], Boundary::More)
         .expect("insertion receipt");
     conn.control()
         .set_capacity(0)
@@ -354,7 +354,7 @@ fn capacity_change_atomic() {
         .expect("critical queue full");
     let peer = Settings::new(VarInt::from_u8(64), None, VarInt::ZERO, Connect::Disabled);
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(2).expect("stream id"),
             peer.try_wire().expect("SETTINGS wire"),
             Boundary::More,

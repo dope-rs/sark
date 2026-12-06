@@ -52,21 +52,18 @@ fn declared_underrun_first() {
         body.into_uninit();
         let finished = storage.as_mut_ptr();
         // SAFETY: The original union owns both layouts and its narrow loan has ended.
-        let error =
-            unsafe { flow::raw::Receiver::<'_, (), (), Infallible>::close_at(finished.cast()) }
-                .expect_err("declared underrun must reject completion");
+        assert_eq!(
+            unsafe { flow::raw::Receiver::<'_, (), (), Infallible>::close_at(finished.cast()) },
+            Err(Error::LengthMismatch {
+                actual: 3,
+                declared: 4
+            })
+        );
         let body = unsafe {
             ledger
                 .bind_mut(&mut *finished.cast::<flow::raw::Receiver<'_, (), (), Infallible>>())
                 .into_slot()
         };
-        assert_eq!(
-            error,
-            Error::LengthMismatch {
-                actual: 3,
-                declared: 4
-            }
-        );
         assert_eq!(body.len(), 3);
         assert!(ledger.retained().is_empty());
         assert!(

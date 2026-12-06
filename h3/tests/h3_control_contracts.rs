@@ -17,13 +17,13 @@ fn settings_identifiers() {
     for setting in [0, 2, 3, 4, 5] {
         let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
         assert_eq!(
-            Receive::new(&mut conn).borrowed(control, &[0, 4, 2, setting, 0], Boundary::More),
+            Receive::new(&mut conn).append(control, &[0, 4, 2, setting, 0], Boundary::More),
             Err(Error::Parse(ParseError::BadSettings))
         );
     }
     let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
     Receive::new(&mut conn)
-        .borrowed(control, &[0, 4, 2, 0x21, 0], Boundary::More)
+        .append(control, &[0, 4, 2, 0x21, 0], Boundary::More)
         .expect("unknown setting ignored");
     assert!(matches!(conn.events().poll_token(),
         Ok(Step::Item(Event::Settings(settings))) if settings == Settings::default()));
@@ -35,7 +35,7 @@ fn received_goaway_order() {
         let mut conn = Connection::<_, _, H>::new().expect("connection");
         let control = Id::new(control).expect("peer control");
         Receive::new(&mut conn)
-            .borrowed(control, &[0, 4, 0], Boundary::More)
+            .append(control, &[0, 4, 0], Boundary::More)
             .expect("settings");
         assert!(matches!(
             conn.events().poll_token(),
@@ -43,13 +43,13 @@ fn received_goaway_order() {
         ));
         for id in [first, next, next] {
             Receive::new(&mut conn)
-                .borrowed(control, &[7, 1, id], Boundary::More)
+                .append(control, &[7, 1, id], Boundary::More)
                 .expect("nonincreasing GOAWAY");
             assert!(matches!(conn.events().poll_token(),
                 Ok(Step::Item(Event::GoAway { id: actual })) if actual == u64::from(id)));
         }
         assert_eq!(
-            Receive::new(&mut conn).borrowed(control, &[7, 1, invalid], Boundary::More),
+            Receive::new(&mut conn).append(control, &[7, 1, invalid], Boundary::More),
             Err(Error::GoAwayOrder {
                 previous: u64::from(next),
                 actual: u64::from(invalid),
@@ -61,10 +61,10 @@ fn received_goaway_order() {
     let mut conn = Connection::<_, _, block::Response>::new().expect("connection");
     let control = Id::new(3).expect("peer control");
     Receive::new(&mut conn)
-        .borrowed(control, &[0, 4, 0], Boundary::More)
+        .append(control, &[0, 4, 0], Boundary::More)
         .expect("settings");
     assert_eq!(
-        Receive::new(&mut conn).borrowed(control, &[7, 1, 3], Boundary::More),
+        Receive::new(&mut conn).append(control, &[7, 1, 3], Boundary::More),
         Err(Error::GoAwayId(3))
     );
 }

@@ -25,7 +25,7 @@ impl<'a, R> Path<'a, R> {
 }
 
 impl<'req, R: route::Schema>
-    Path<'_, request::raw::Parsed<request::Head<&'req [u8], R::Frame>, R>>
+    Path<'_, request::raw::Parsed<request::raw::Head<&'req [u8], R::Frame>, R>>
 {
     pub fn get(self) -> &'req [u8] {
         let path = self.req.owner().path();
@@ -42,7 +42,7 @@ impl<'d, R: route::Schema> Path<'_, request::raw::Parsed<request::Parts<'d, R::F
     /// Retains a capture within this route, whose end fits the immutable owner.
     pub fn try_get(self) -> Result<Bytes<'d>, rc::Error> {
         let range = self.cap.range();
-        Ok(match self.req.owner().head.route {
+        Ok(match self.req.owner().head.target.route {
             Route::Frame(path) => {
                 let start = path.start() + range.start;
                 let end = path.start() + range.end;
@@ -88,7 +88,7 @@ impl<'a, R> Bound<'a, R> {
 }
 
 impl<'req, R: route::Schema>
-    Bound<'_, request::raw::Parsed<request::Head<&'req [u8], R::Frame>, R>>
+    Bound<'_, request::raw::Parsed<request::raw::Head<&'req [u8], R::Frame>, R>>
 {
     pub fn get(self) -> &'req [u8] {
         let range = self.span.start()..self.span.end();
@@ -98,10 +98,10 @@ impl<'req, R: route::Schema>
 }
 
 impl<'a, 'req, R: route::Schema<Frame = proof::Peer>>
-    Bound<'a, request::raw::Parsed<request::Head<&'req [u8], proof::Peer>, R>>
+    Bound<'a, request::raw::Parsed<request::raw::Head<&'req [u8], proof::Peer>, R>>
 {
     pub fn required(
-        req: &'a request::raw::Parsed<request::Head<&'req [u8], proof::Peer>, R>,
+        req: &'a request::raw::Parsed<request::raw::Head<&'req [u8], proof::Peer>, R>,
     ) -> Self {
         Self {
             req,

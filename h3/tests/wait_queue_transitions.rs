@@ -29,7 +29,7 @@ fn waiter_removal() {
     for id in [first, second] {
         let wire = (&block).try_frame(TYPE_HEADERS).expect("frame");
         Receive::new(&mut conn)
-            .owned(id, wire, Boundary::End)
+            .append(id, wire, Boundary::End)
             .expect("park");
     }
     let _ = conn.events().poll_token().expect("clear event");

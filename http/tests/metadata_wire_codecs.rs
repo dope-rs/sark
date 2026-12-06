@@ -8,10 +8,10 @@ use common::{
 };
 use o3::buffer::{
     storage,
-    write::{self, SpareExt as _},
+    write::{self, Commit, SpareExt as _},
 };
 use sark_http::field::metadata::{
-    huffman::{
+    hpack::huffman::{
         decoder::{self, DecodeError, Decoder},
         source::{Encoded, Source},
     },
@@ -33,7 +33,7 @@ fn rfc_authority() {
 }
 
 #[test]
-fn every_symbol_round_trips() {
+fn split_state_round_trips() {
     let raw: Vec<u8> = (0..=u8::MAX).collect();
     let source = Source::new(&raw)
         .try_measure()
@@ -41,58 +41,28 @@ fn every_symbol_round_trips() {
     let mut encoded = Vec::new();
     source.try_encode(&mut encoded).expect("huffman output");
     assert_eq!(source.encoded_len(), encoded.len());
-    assert!(matches!(Encoded::new(&encoded).decode(Vec::new()), Ok(decoded) if decoded == raw));
-    assert!(matches!(Encoded::new(&encoded).decoded_len(), Ok(len) if len == raw.len()));
-}
-
-#[test]
-fn split_state_round_trips() {
-    let raw: Vec<u8> = (0..=u8::MAX).collect();
-    let source = Source::new(&raw);
-    let mut encoded = Vec::new();
-    source.try_encode(&mut encoded).expect("huffman output");
 
     for split in 0..=encoded.len() {
-        let (decoder, decoded, head) = (Decoder::new()
-            .feed_into(&encoded[..split], Vec::new())
-            .map(|output| output.into_parts())
-            .map_err(|failure| {
-                (
-                    failure.cause,
-                    failure.progress.consumed(),
-                    failure.progress.decoded(),
-                )
-            }))
-        .expect("valid encoded prefix must decode");
-        let (decoder, decoded, tail) = (decoder
-            .feed_into(&encoded[split..], decoded)
-            .map(|output| output.into_parts())
-            .map_err(|failure| {
-                (
-                    failure.cause,
-                    failure.progress.consumed(),
-                    failure.progress.decoded(),
-                )
-            }))
-        .expect("valid encoded suffix must decode");
-        (decoder.finish())
-            .as_ref()
-            .expect("test operation must succeed");
-        assert_eq!(head + tail, raw.len());
+        let mut decoder = Decoder::new();
+        let mut counter = Decoder::new();
+        let mut decoded = Vec::new();
+        let mut total = 0;
+        for part in [&encoded[..split], &encoded[split..]] {
+            let written;
+            (decoder, decoded, written) = decoder
+                .feed_into(part, decoded)
+                .map_err(|failure| failure.cause)
+                .expect("valid Huffman fragment")
+                .into_parts();
+            let count;
+            (counter, count) = counter.feed_count(part).expect("valid Huffman fragment");
+            assert_eq!(written, count);
+            total += count;
+        }
+        decoder.finish().expect("valid final padding");
+        counter.finish().expect("valid final padding");
+        assert_eq!(total, raw.len());
         assert_eq!(decoded, raw, "split at encoded byte {split}");
-
-        let (counter, first) = (Decoder::new().feed_count(&encoded[..split]))
-            .expect("valid encoded prefix must count");
-        let (counter, second) =
-            (counter.feed_count(&encoded[split..])).expect("valid encoded suffix must count");
-        (counter.finish())
-            .as_ref()
-            .expect("test operation must succeed");
-        assert_eq!(
-            first + second,
-            raw.len(),
-            "count split at encoded byte {split}"
-        );
     }
 }
 
@@ -112,9 +82,9 @@ fn separates_sink_failure() {
     Source::new(huffman::SHORT)
         .try_encode(&mut encoded)
         .expect("huffman output");
-    let failure = Encoded::new(&encoded)
-        .write_to(huffman::Reject)
-        .expect_err("failing sink must reject the encoded input");
+    let Err(failure) = Encoded::new(&encoded).write_to(huffman::Reject) else {
+        panic!("failing sink must reject the encoded input");
+    };
     assert!(failure.cause == DecodeError::Sink(b'a'));
     assert_eq!(failure.progress.consumed(), 0);
     assert_eq!(failure.progress.decoded(), 0);
@@ -133,19 +103,12 @@ fn owner_paths_match() {
 
     let mut owner =
         (storage::Owned::try_with(raw.len() + 16)).expect("the destination must allocate");
-    let writer = owner.spare();
     let (writer, decoded) = encoded
-        .write_to(writer)
-        .map_err(|failure| {
-            (
-                failure.cause,
-                failure.progress.consumed(),
-                failure.progress.decoded(),
-            )
-        })
+        .write_to(owner.spare())
+        .map_err(|failure| failure.cause)
         .expect("valid input must fit its output owner");
     assert_eq!(decoded, raw.len());
-    o3::buffer::write::Commit::commit(writer);
+    Commit::commit(writer);
     assert_eq!(owner.as_ref(), raw);
 }
 
@@ -291,9 +254,9 @@ fn separates_decode_errors() {
 fn preserves_write_error() {
     let mut bytes = [0xa5; 3];
     let mut output = write::raw::Slice::new(&mut bytes[..2]);
-    let error = PrefixedInt::<5>::new(1337)
-        .try_encode(0, &mut output)
-        .expect_err("third byte exceeds the output");
+    let Err(error) = PrefixedInt::<5>::new(1337).try_encode(0, &mut output) else {
+        panic!("third byte exceeds the output");
+    };
     assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
     assert_eq!(output.len(), 2);
     assert_eq!(bytes, [31, 154, 0xa5]);

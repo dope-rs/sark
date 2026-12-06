@@ -110,7 +110,7 @@ fn request_grammar() {
         let mut whole = Vec::new();
         let complete = 'parse: {
             loop {
-                match parser.read_borrowed::<()>() {
+                match parser.field::<()>() {
                     Ok(Some(field)) => whole.push((field.name_span(), field.value_span())),
                     Ok(None) => break,
                     Err(_) => break 'parse false,
@@ -134,8 +134,8 @@ fn request_grammar() {
                             Ok(None) => break,
                             Err(error) => {
                                 assert!(!matches!(error, ParseError::Sink(())));
-                                let submitted = if turn == 0 { &wire[..split] } else { wire };
-                                assert_eq!(state.as_ref(), submitted);
+                                let input = if turn == 0 { &wire[..split] } else { wire };
+                                assert_eq!(state.as_ref(), input);
                                 break 'parse false;
                             }
                         }

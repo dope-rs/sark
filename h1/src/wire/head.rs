@@ -5,7 +5,7 @@ use o3::{
     buffer::{self, bytes::window::Snapshot},
     mem::slot,
 };
-use sark_core::request::Values;
+use sark_core::{request::Values, route};
 use sark_http::{
     field::head::{Flags, MAX_HEADER_LINE_BYTES},
     h1::{
@@ -15,7 +15,7 @@ use sark_http::{
     payload::response::Method,
 };
 
-use crate::wire::{self, parsing::Rejection, recv};
+use crate::wire::{self, parsing::Rejection, recv::BODY_CAPACITY};
 use sark_http::h1::codec::canned;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,28 +47,27 @@ impl From<Connection> for End {
 
 const _: () = assert!(size_of::<Connection>() == size_of::<bool>());
 
-pub struct Header<S, T, H, A, P> {
-    pub source: S,
-    pub token: T,
-    pub raw: H,
+pub struct Header<R: route::Schema, S: wire::raw::Storage<R, L>, L, A> {
+    pub source: S::Source,
+    pub token: S::Token,
+    pub raw: R::RawHeaders,
     pub admission: A,
     pub canonical: Fields,
     pub flags: Flags,
     pub cursor: field::Cursor,
-    pub params: P,
+    pub params: R::RawParams,
 }
 
-impl<S, T, H, A, P> Header<S, T, H, A, P>
+impl<R, S, L, A> Header<R, S, L, A>
 where
-    S: From<line::Request<recv::Buffer>>,
-    T: Default,
-    H: Default,
+    R: route::Schema,
+    S: wire::raw::Storage<R, L>,
     A: head::Admission,
 {
     pub fn try_start<'slot>(
         place: slot::raw::Vacant<'slot, Self>,
-        request: line::Request<recv::Buffer>,
-        params: P,
+        request: line::Request<Snapshot<BODY_CAPACITY>>,
+        params: R::RawParams,
     ) -> Result<slot::Occupied<'slot, Self>, head::Error<Infallible, Infallible>> {
         let len = request.as_ref().len();
         if len > A::MAX_BYTES.min(head::MAX_BYTES) {
@@ -77,14 +76,59 @@ where
         let cursor = field::Cursor::after(&request.request(), 128).map_err(head::Error::Syntax)?;
         Ok(place.insert(Self {
             source: request.into(),
-            token: T::default(),
-            raw: H::default(),
+            token: S::Token::default(),
+            raw: R::RawHeaders::default(),
             admission: A::default(),
             canonical: Fields::default(),
             flags: Flags::default(),
             cursor,
             params,
         }))
+    }
+
+    pub fn resume<const NEGOTIATE: bool>(
+        &mut self,
+        input: &[u8],
+    ) -> Result<Option<field::End>, head::Error<R::Error, A::Error>> {
+        let base = self.cursor.next();
+        let maximum = A::MAX_BYTES.min(head::MAX_BYTES);
+        let prefix = &input[..input.len().min(maximum.saturating_sub(base))];
+        let prefix = S::append(&mut self.source, prefix).map_err(head::Error::Storage)?;
+        let mut offset = 0;
+        let version = Borrow::<line::Parts>::borrow(&self.source).version();
+        loop {
+            let unread = prefix.get(offset..).unwrap_or_default();
+            match self.cursor.read(unread).map_err(head::Error::Syntax)? {
+                field::Progress::Field(line) => {
+                    offset = line.wire_end() - base;
+                    let wire =
+                        S::field::<A::Error>(&self.source, &mut self.token, prefix, base, &line)?;
+                    let entry = line.bind(wire).map_err(head::Error::Syntax)?;
+                    entry.apply::<R, A, NEGOTIATE>(
+                        &mut self.raw,
+                        &mut self.admission,
+                        &mut self.canonical,
+                        &mut self.flags,
+                        version,
+                    )?;
+                }
+                field::Progress::More => {
+                    if input.len() > prefix.len() {
+                        return Err(head::Error::Length {
+                            len: base.saturating_add(input.len()),
+                        });
+                    }
+                    S::pending::<A::Error>(
+                        &mut self.token,
+                        prefix,
+                        base,
+                        self.cursor.field_start(),
+                    )?;
+                    return Ok(None);
+                }
+                field::Progress::End(end) => return Ok(Some(end)),
+            }
+        }
     }
 }
 

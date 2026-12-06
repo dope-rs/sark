@@ -71,7 +71,7 @@ impl Entry<'_, '_> {
     }
 }
 
-impl<'d> Backing<'d> {
+impl Backing<'_> {
     pub(in crate::segment) fn retire(&mut self, live: &mut Option<NonZero<u32>>) -> usize {
         let Some(len) = live.take() else { return 0 };
         let len = len.get() as usize;

@@ -23,10 +23,9 @@ fn evicts_oldest() {
         0x82, 0x86, 0x84, 0x40, 0x03, b'a', b'a', b'a', 0x03, b'A', b'A', b'A', 0x40, 0x03, b'b',
         b'b', b'b', 0x03, b'B', b'B', b'B',
     ]);
-    let first = Frame::new(1, &bytes)
-        .try_headers(Boundary::End, Block::End)
-        .expect("HEADERS");
-    let _ = conn.ingress().ingest(&first).expect("first table entries");
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &bytes).try_headers(Boundary::End, Block::End))
+        .expect("first table entries");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::Head { .. })
@@ -44,12 +43,10 @@ fn evicts_oldest() {
         Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::Head { .. })
     ));
-    let retained = Frame::new(5, &[0x82, 0x86, 0x84, 0xbe, 0xbf])
-        .try_headers(Boundary::End, Block::End)
-        .expect("HEADERS");
-    let _ = conn
-        .ingress()
-        .ingest(&retained)
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(5, &[0x82, 0x86, 0x84, 0xbe, 0xbf]).try_headers(Boundary::End, Block::End),
+        )
         .expect("remaining indexed fields");
     let Some(Event::Head { head, .. }) = Session::new(&mut conn).try_event().expect("decode head")
     else {

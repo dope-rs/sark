@@ -1,14 +1,18 @@
-use std::ops;
+use std::{cell::Cell, ops};
 
 use dope::{core::client, core::driver::schedule::ready};
 
 use crate::{client::receive, message};
 
-struct Fence<'app, 'd: 'app, P: ?Sized + 'app>(client::Bound<'app, 'd, P, ready::Target<'d>>);
+struct Fence<'app, 'd: 'app, P: ?Sized + 'app>(
+    client::Bound<'app, 'd, P, &'app Cell<Option<ready::Target<'d>>>>,
+);
 
 impl<P: ?Sized> Drop for Fence<'_, '_, P> {
     fn drop(&mut self) {
-        self.0.wake();
+        if let Some(target) = self.0.get() {
+            target.wake();
+        }
     }
 }
 
@@ -19,10 +23,10 @@ pub struct Delivery<'app, 'd: 'app, P: ?Sized + 'app, T> {
     fence: Fence<'app, 'd, P>,
 }
 
-impl<'app, 'd: 'app, P: ?Sized + 'app, T> Delivery<'app, 'd, P, T> {
+impl<'app, 'd, P: ?Sized + 'app, T> Delivery<'app, 'd, P, T> {
     pub(in crate::client::manifold) fn new(
         value: T,
-        ready: ready::Target<'d>,
+        ready: &'app Cell<Option<ready::Target<'d>>>,
         bound: client::Bound<'app, 'd, P>,
     ) -> Self {
         Self {
@@ -45,7 +49,7 @@ impl<P: ?Sized, T> ops::Deref for Delivery<'_, '_, P, T> {
     }
 }
 
-impl<'app, 'd: 'app, P: ?Sized + 'app> Delivery<'app, 'd, P, receive::UnaryResult<'d>> {
+impl<'app, 'd, P: ?Sized + 'app> Delivery<'app, 'd, P, receive::UnaryResult<'d>> {
     pub fn into_payload(
         mut self,
     ) -> Result<Delivery<'app, 'd, P, crate::message::Frame<'d>>, crate::Status> {
@@ -57,11 +61,11 @@ impl<'app, 'd: 'app, P: ?Sized + 'app> Delivery<'app, 'd, P, receive::UnaryResul
     }
 }
 
-impl<'app, 'd: 'app, P: ?Sized + 'app> Delivery<'app, 'd, P, receive::UnaryResult<'d>> {
+impl<'app, 'd, P: ?Sized + 'app> Delivery<'app, 'd, P, receive::UnaryResult<'d>> {
     pub fn into_decoded<D: crate::Codec>(
         self,
         codec: &mut D,
-    ) -> Result<Delivery<'app, 'd, P, D::Owned<'d>>, crate::Status> {
+    ) -> Result<Delivery<'app, 'd, P, D::Decode<'d>>, crate::Status> {
         let value = self.value.into_decoded(codec)?;
         Ok(Delivery {
             value,
@@ -70,13 +74,13 @@ impl<'app, 'd: 'app, P: ?Sized + 'app> Delivery<'app, 'd, P, receive::UnaryResul
     }
 }
 
-impl<'app, 'd: 'app, P: ?Sized + 'app>
+impl<'app, 'd, P: ?Sized + 'app>
     Delivery<'app, 'd, P, receive::Decoded<crate::message::Frame<'d>>>
 {
     pub fn into_decoded<D: crate::Codec>(
         self,
         codec: &mut D,
-    ) -> Result<Delivery<'app, 'd, P, receive::Decoded<D::Owned<'d>>>, crate::Status> {
+    ) -> Result<Delivery<'app, 'd, P, receive::Decoded<D::Decode<'d>>>, crate::Status> {
         let value = self.value.into_decoded(codec)?;
         Ok(Delivery {
             value,
@@ -90,15 +94,21 @@ const _: () = {
 
     assert!(
         mem::size_of::<Delivery<'static, 'static, str, ()>>()
-            == mem::size_of::<ready::Target<'static>>()
+            == mem::size_of::<&Cell<Option<ready::Target<'static>>>>()
     );
     assert!(
         mem::size_of::<Delivery<'static, 'static, str, message::Frame<'static>>>()
-            == mem::size_of::<(message::Frame<'static>, ready::Target<'static>)>()
+            == mem::size_of::<(
+                message::Frame<'static>,
+                &Cell<Option<ready::Target<'static>>>
+            )>()
     );
     assert!(
         mem::align_of::<Delivery<'static, 'static, str, message::Frame<'static>>>()
-            == mem::align_of::<(message::Frame<'static>, ready::Target<'static>)>()
+            == mem::align_of::<(
+                message::Frame<'static>,
+                &Cell<Option<ready::Target<'static>>>
+            )>()
     );
     assert!(
         mem::size_of::<Option<Delivery<'static, 'static, str, message::Frame<'static>>>>()

@@ -22,12 +22,8 @@ fn accepts_status() {
     let block = Fields::new(&[Entry::new(b":status", b"200")])
         .try_encode()
         .expect("protocol fixture");
-    let frame = Frame::new(id.into_u32(), &block)
-        .try_headers(Boundary::End, Block::End)
-        .expect("protocol wire fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&frame)
+    Session::new(&mut conn)
+        .try_feed(Frame::new(id.into_u32(), &block).try_headers(Boundary::End, Block::End))
         .expect("response HEADERS frame fits ingress");
     let ev = Session::new(&mut conn)
         .try_event()
@@ -35,7 +31,7 @@ fn accepts_status() {
         .expect("Headers event");
     assert!(matches!(ev, Event::Head { .. }));
     assert!(
-        Wire::new(conn.output().0)
+        Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol wire fixture")
             .is_none()
@@ -53,12 +49,8 @@ fn rejects_header_limit() {
     let block = Fields::new(&[Entry::new(b":status", b"200")])
         .try_encode()
         .expect("protocol fixture");
-    let frame = Frame::new(id.into_u32(), &block)
-        .try_headers(Boundary::End, Block::End)
-        .expect("protocol wire fixture");
-    let _ = conn
-        .ingress()
-        .ingest(&frame)
+    Session::new(&mut conn)
+        .try_feed(Frame::new(id.into_u32(), &block).try_headers(Boundary::End, Block::End))
         .expect("response HEADERS frame fits ingress");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -66,12 +58,12 @@ fn rejects_header_limit() {
             stream_id, error: ErrorCode::ProtocolError, ..
         }) if stream_id == id
     ));
-    let rst = Wire::new(conn.output().0)
+    let rst = Wire::new(conn.protocol().output().0)
         .try_reset()
         .expect("protocol wire fixture")
         .expect("RST_STREAM emitted");
     assert!((rst) == (id, ErrorCode::ProtocolError));
-    assert!(!conn.status().streams().get(id).is_some());
+    assert!(!conn.state().streams().get(id).is_some());
 }
 
 #[test]
@@ -89,12 +81,8 @@ fn rejects_missing_status() {
             .try_open()
             .expect("protocol fixture");
         let block = Fields::new(fields).try_encode().expect("protocol fixture");
-        let frame = Frame::new(id.into_u32(), &block)
-            .try_headers(Boundary::End, Block::End)
-            .expect("protocol wire fixture");
-        let _ = conn
-            .ingress()
-            .ingest(&frame)
+        Session::new(&mut conn)
+            .try_feed(Frame::new(id.into_u32(), &block).try_headers(Boundary::End, Block::End))
             .expect("response HEADERS frame fits ingress");
         assert!(matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
@@ -102,7 +90,7 @@ fn rejects_missing_status() {
                 stream_id, error: ErrorCode::ProtocolError, ..
             }) if stream_id == id
         ));
-        let rst = Wire::new(conn.output().0)
+        let rst = Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol wire fixture")
             .expect("RST_STREAM emitted");

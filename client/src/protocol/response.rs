@@ -9,11 +9,15 @@ use sark_http::{
 /// One retained, syntactically admitted HTTP/1 field section.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct Fields<S> {
-    owner: S,
+pub struct Fields<'d> {
+    owner: Shared<resident::State<'d>>,
 }
 
-impl<S: AsRef<[u8]>> Fields<S> {
+impl<'d> Fields<'d> {
+    pub(in crate::protocol) const fn admit(owner: Shared<resident::State<'d>>) -> Self {
+        Self { owner }
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         self.owner.as_ref()
     }
@@ -33,13 +37,7 @@ pub(crate) fn find<'a>(mut bytes: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     None
 }
 
-impl<'d> Fields<Shared<resident::State<'d>>> {
-    pub(in crate::protocol) const fn admit(owner: Shared<resident::State<'d>>) -> Self {
-        Self { owner }
-    }
-}
-
-impl buffer::Residency for Fields<Shared<resident::State<'_>>> {
+impl buffer::Residency for Fields<'_> {
     fn resident(&self) -> usize {
         self.owner.resident()
     }
@@ -50,15 +48,11 @@ impl buffer::Residency for Fields<Shared<resident::State<'_>>> {
 pub struct Head<'d> {
     status: status::Code,
     coding: Coding,
-    fields: Fields<Shared<resident::State<'d>>>,
+    fields: Fields<'d>,
 }
 
 impl<'d> Head<'d> {
-    pub(crate) const fn new(
-        status: status::Code,
-        coding: Coding,
-        fields: Fields<Shared<resident::State<'d>>>,
-    ) -> Self {
+    pub(crate) const fn new(status: status::Code, coding: Coding, fields: Fields<'d>) -> Self {
         Self {
             status,
             coding,
@@ -70,11 +64,11 @@ impl<'d> Head<'d> {
         self.status
     }
 
-    pub const fn headers(&self) -> &Fields<Shared<resident::State<'d>>> {
+    pub const fn headers(&self) -> &Fields<'d> {
         &self.fields
     }
 
-    pub(crate) fn into_parts(self) -> (status::Code, Coding, Fields<Shared<resident::State<'d>>>) {
+    pub(crate) fn into_parts(self) -> (status::Code, Coding, Fields<'d>) {
         (self.status, self.coding, self.fields)
     }
 }
@@ -120,11 +114,11 @@ pub enum Event<'d> {
     Informational(Head<'d>),
     Head(Head<'d>),
     Data(Data<'d>),
-    Trailers(Fields<Shared<resident::State<'d>>>),
+    Trailers(Fields<'d>),
 }
 
 const _: () = assert!(
-    core::mem::size_of::<Fields<Shared<resident::State<'static>>>>()
+    core::mem::size_of::<Fields<'static>>()
         == core::mem::size_of::<Shared<resident::State<'static>>>()
 );
 const _: () = assert!(

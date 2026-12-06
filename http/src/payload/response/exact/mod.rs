@@ -2,11 +2,8 @@ mod overflow;
 
 pub use overflow::Overflow;
 
-use crate::{
-    field,
-    payload::response::{Encode, encoded, headers, status},
-};
-use std::convert::Infallible;
+use crate::payload::response::{Encode, encoded, headers, status};
+use std::{convert::Infallible, marker::PhantomData};
 
 pub trait Reply {
     type Status: status::Source;
@@ -16,22 +13,16 @@ pub trait Reply {
         self,
     ) -> (
         <Self::Status as status::Source>::Value,
-        impl field::Source<headers::Application> + Copy,
+        PhantomData<impl headers::Fields>,
         Self::Body,
     );
 }
 
-impl Reply for (status::Code, (), Infallible) {
+impl Reply for (status::Code, PhantomData<()>, Infallible) {
     type Status = status::Code;
     type Body = Infallible;
 
-    fn into_parts(
-        self,
-    ) -> (
-        status::Code,
-        impl field::Source<headers::Application> + Copy,
-        Self::Body,
-    ) {
+    fn into_parts(self) -> (status::Code, PhantomData<impl headers::Fields>, Self::Body) {
         self
     }
 }

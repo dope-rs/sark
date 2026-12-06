@@ -1,4 +1,4 @@
-use std::marker::PhantomData;
+use std::{marker::PhantomData, mem};
 
 use o3::alloc;
 use sark_http::{
@@ -14,12 +14,12 @@ use sark_http::{
 
 use crate::{
     frame,
-    qpack::{self, encoder, encoder::buffer, identity::Identity, ledger, statics},
+    qpack::{self, encoder, identity::Identity, ledger, statics},
 };
 
 pub(crate) struct Section<'a, C = ()> {
     dynamic: Option<Dynamic<'a>>,
-    section: buffer::Cache<'a>,
+    section: &'a mut Vec<u8>,
     output: encoder::Output,
     encoding: strings::Encoding,
     identity: C,
@@ -131,12 +131,12 @@ impl<'a, C: Capture> Section<'a, C> {
         stream: u64,
         identity: C,
     ) -> Result<Self, encoder::Error> {
-        let floor = target.floor();
-        let mut section = buffer::Cache(&mut target.section);
+        let section = &mut target.section;
         let staged = &mut target.staged;
         let received = target.known_received_count;
         let dynamic = match &mut target.outstanding {
             encoder::Tracking::Active { table, ledger } if table.view().capacity() != 0 => {
+                let floor = ledger.floor(received);
                 match ledger.admit(stream, target.max_blocked_streams, received) {
                     Some(permit) => Some(Dynamic {
                         delta: encoder::Delta::try_new(table, floor, staged)?,
@@ -150,7 +150,7 @@ impl<'a, C: Capture> Section<'a, C> {
                 None
             }
         };
-        let output = encoder::Output::new(section.take());
+        let output = encoder::Output::new(mem::take(section));
         Ok(Self {
             dynamic,
             section,
@@ -161,17 +161,10 @@ impl<'a, C: Capture> Section<'a, C> {
     }
 
     pub(super) fn discard(self) {
-        let Self {
-            dynamic,
-            mut section,
-            output,
-            identity: _identity,
-            ..
-        } = self;
-        if let Some(dynamic) = dynamic {
+        if let Some(dynamic) = self.dynamic {
             dynamic.delta.rollback();
         }
-        section.recycle(output.into_vec());
+        encoder::recycle(self.section, self.output.into_vec());
     }
 
     pub(super) fn finish(self) -> encoder::Prepared<'a, C> {

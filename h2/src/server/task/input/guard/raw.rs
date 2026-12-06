@@ -2,8 +2,8 @@ use crate::{
     conn::event,
     frame::numbers,
     server::{
-        ParsedHead, RequestHead,
-        response::{guard, opening},
+        ParsedHead, RequestHead, Selected,
+        response::{Head, guard, opening},
         task::{
             self, Connection,
             input::{Buffered, reject},
@@ -12,11 +12,11 @@ use crate::{
     },
     stream,
 };
-use o3::depot::array::Index;
+use o3::depot::{array::Index, queue::indexed::lanes::entry};
 use sark_core::{
     body::{admit, credit, flow},
     decode, life,
-    manifold::schedule::{Insert, Vacancy},
+    manifold::schedule::Insert,
     request,
     route::{self, guard::Guard},
 };
@@ -50,13 +50,13 @@ pub(in crate::server) unsafe fn check<
     P,
     const DUPLEX: bool,
 >(
-    mut selected: task::raw::Selected<'row, 'value, I, O, 9>,
+    mut selected: Selected<'row, 'value, I, O, 9>,
     method: &Method,
     app: &S,
     ledger: &mut credit::raw::Ledger<'_, O>,
     carrier: &mut Connection<'d, F, E>,
     turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
-) -> Result<task::raw::Selected<'row, 'value, I, O, 9>, ControlFlow<numbers::ErrorCode>>
+) -> Result<Selected<'row, 'value, I, O, 9>, ControlFlow<numbers::ErrorCode>>
 where
     I: task::raw::Incoming<'d>,
     Q: route::Schema,
@@ -88,7 +88,6 @@ where
             )
         }
     };
-    // The approved path only borrows the head; the original row keeps both fields.
     let reply =
         match G::check::<Infallible>(super::view::<Q>(unsafe { head.as_ref() }, method), app) {
             ControlFlow::Continue(()) => return Ok(selected),
@@ -105,53 +104,55 @@ where
     })
 }
 
-impl<Tag: Copy> task::raw::Guarded<Tag> {
-    /// # Safety
-    /// The waiting tags select these buffered head and body layouts in the row.
-    pub(in crate::server::task) unsafe fn defer<'d, I, Q, C, O>(
-        &self,
-        row: Result<Vacancy<'_, stream::Key, I, 9>, Insert<stream::Key, ()>>,
-        ledger: &credit::raw::Ledger<'_, O>,
-        head: ParsedHead<Q>,
-        start: admit::Start,
-    ) -> Result<ControlFlow<numbers::ErrorCode>, crate::conn::Error>
-    where
-        Q: route::Schema,
-        C: flow::raw::Buffer<'d>,
-        O: credit::Origin,
-    {
-        type Waiting<'d, Tag, H, C> =
-            Buffered<'d, Tag, H, C, mem::MaybeUninit<crate::server::response::Head<'d>>>;
-        let mut row = row.map_err(crate::conn::Error::Incoming)?;
-        let mut storage = row.as_mut_ptr().cast::<mem::MaybeUninit<I>>();
-        let target = storage.cast::<Waiting<'d, Tag, ParsedHead<Q>, C>>();
-        // SAFETY: the exclusive row and its ledger belong to this request store.
-        let input = unsafe { ledger.bind_mut(storage.as_mut()) };
-        let tag = match unsafe { Waiting::<'d, Tag, ParsedHead<Q>, C>::start(input, start) } {
-            ControlFlow::Continue(body) => {
-                body.into_uninit();
-                self.waiting[0]
-            }
-            ControlFlow::Break(body) => {
-                body.into_uninit();
-                self.waiting[1]
-            }
-        };
-        unsafe {
-            ptr::addr_of_mut!((*target.as_ptr()).head).write(head);
-            ptr::addr_of_mut!((*target.as_ptr()).tag).write(tag);
-            row.assume_init()
+/// # Safety
+/// The waiting tags select these buffered head and body layouts in the row.
+pub(in crate::server::task) unsafe fn defer<'d, I, Q, C, O, Tag: Copy>(
+    waiting: &[Tag; 2],
+    row: Result<entry::raw::Slot<'_, stream::Key, I, 9, false>, Insert<stream::Key, ()>>,
+    ledger: &credit::raw::Ledger<'_, O>,
+    head: ParsedHead<Q>,
+    start: admit::Start,
+) -> Result<ControlFlow<numbers::ErrorCode>, crate::conn::Error>
+where
+    Q: route::Schema,
+    C: flow::raw::Buffer<'d>,
+    O: credit::Origin,
+{
+    type Waiting<'d, Tag, H, C> = Buffered<'d, Tag, H, C, mem::MaybeUninit<Head<'d>>>;
+    let mut row = row.map_err(crate::conn::Error::Incoming)?;
+    let mut storage = row.as_mut_ptr().cast::<mem::MaybeUninit<I>>();
+    let target = storage.cast::<Waiting<'d, Tag, ParsedHead<Q>, C>>();
+    // SAFETY: the exclusive row and its ledger belong to this request store.
+    let input = unsafe { ledger.bind_mut(storage.as_mut()) };
+    let tag = match unsafe { Waiting::<'d, Tag, ParsedHead<Q>, C>::start(input, start) } {
+        ControlFlow::Continue(body) => {
+            body.into_uninit();
+            waiting[0]
         }
-        .move_to_back(Index::at::<8>());
-        Ok(ControlFlow::Continue(()))
+        ControlFlow::Break(body) => {
+            body.into_uninit();
+            waiting[1]
+        }
+    };
+    unsafe {
+        ptr::addr_of_mut!((*target.as_ptr()).head).write(head);
+        ptr::addr_of_mut!((*target.as_ptr()).tag).write(tag);
+        row.assume_init()
     }
+    .move_to_back(Index::at::<8>());
+    Ok(ControlFlow::Continue(()))
 }
 
-type CheckedHead<'row, I, Q> =
-    Result<(Vacancy<'row, stream::Key, I, 9>, RequestHead<Q>), ControlFlow<numbers::ErrorCode>>;
+type CheckedHead<'row, I, Q> = Result<
+    (
+        entry::raw::Slot<'row, stream::Key, I, 9, false>,
+        RequestHead<Q>,
+    ),
+    ControlFlow<numbers::ErrorCode>,
+>;
 
 pub(in crate::server) unsafe fn initial<'row, 'd, I, Q, G, S, O, F, E, Owner: Copy, M, P>(
-    row: Result<Vacancy<'row, stream::Key, I, 9>, Insert<stream::Key, ()>>,
+    row: Result<entry::raw::Slot<'row, stream::Key, I, 9, false>, Insert<stream::Key, ()>>,
     head: ParsedHead<Q>,
     method: &Method,
     app: &S,
@@ -206,9 +207,9 @@ pub(in crate::server) unsafe fn project_request<
     O,
     const N: usize,
 >(
-    mut selected: task::raw::Selected<'row, 'value, I, O, N>,
+    mut selected: Selected<'row, 'value, I, O, N>,
     next: Tag,
-) -> task::raw::Selected<'row, 'value, I, O, N>
+) -> Selected<'row, 'value, I, O, N>
 where
     Q: route::Schema,
     Q::Head: request::Read<Q>,

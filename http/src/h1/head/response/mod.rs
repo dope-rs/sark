@@ -22,24 +22,24 @@ use o3::buffer::{
     write,
 };
 
-use crate::h1::head::{Limit, ParseError, field};
+use crate::h1::head::{Limit, ParseError, field, state};
 use crate::payload::response::Method;
 
 pub struct State<S> {
     source: S,
-    inner: raw::State,
+    inner: state::State<Parts>,
 }
 
 pub struct Progress<'a> {
     source: &'a [u8],
-    inner: &'a mut raw::State,
+    inner: &'a mut state::State<Parts>,
 }
 
 impl<S> State<S> {
     pub fn new(source: S, request: Method, limit: Limit) -> Self {
         Self {
             source,
-            inner: raw::State::new(request, limit),
+            inner: state::State::new(request, limit),
         }
     }
 
@@ -49,6 +49,10 @@ impl<S> State<S> {
 }
 
 impl<S: buffer::raw::Source> State<S> {
+    pub fn scan(&mut self) -> Result<Option<Parts>, ParseError<Infallible>> {
+        self.inner.scan(self.source.as_ref())
+    }
+
     pub fn source(&self) -> &S {
         &self.source
     }
@@ -63,17 +67,11 @@ impl<S: buffer::raw::Source> State<S> {
 
 impl<'a> Progress<'a> {
     pub fn read<E>(&mut self) -> Result<Option<field::Entry<'a>>, ParseError<E>> {
-        // SAFETY: this loan keeps the same append-only source unchanged.
-        unsafe { self.inner.read_from(self.source) }
+        self.inner.read(self.source)
     }
 
     pub fn parts(&self) -> Option<Parts> {
         self.inner.parts()
-    }
-
-    pub fn scan(mut self) -> Result<Option<Parts>, ParseError<Infallible>> {
-        while self.read::<Infallible>()?.is_some() {}
-        Ok(self.parts())
     }
 }
 
@@ -89,7 +87,7 @@ impl<S: buffer::raw::Source + write::Sink> State<S> {
     }
 }
 
-impl<'d> State<staging::Buf<'d>> {
+impl State<staging::Buf<'_>> {
     pub fn try_reserve(&mut self, target: usize) -> Result<(), reserve::Error> {
         self.source.try_reserve(target)
     }

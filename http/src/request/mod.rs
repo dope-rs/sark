@@ -1,4 +1,4 @@
-use core::{num::NonZero, ops};
+use core::{convert::Infallible, num::NonZero, ops};
 
 use crate::field::{
     head::Qualities,
@@ -68,17 +68,8 @@ pub trait Fields: Sized {
         slot: Self::Header,
         value: &[u8],
         span: Span,
+        encoding: Option<Qualities>,
     ) -> Result<(), Self::Error>;
-
-    fn set_encoding(
-        headers: &mut Self::RawHeaders,
-        slot: Self::Header,
-        value: &[u8],
-        span: Span,
-        _encoding: Qualities,
-    ) -> Result<(), Self::Error> {
-        Self::set(headers, slot, value, span)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -97,7 +88,7 @@ impl Slot for Discard {
 impl Fields for () {
     type Header = Discard;
     type RawHeaders = ();
-    type Error = core::convert::Infallible;
+    type Error = Infallible;
 
     fn prefix(_: &[u8]) -> Prefix<Discard> {
         Prefix::Miss(0)
@@ -111,7 +102,13 @@ impl Fields for () {
         None
     }
 
-    fn set(_: &mut (), slot: Discard, _: &[u8], _: Span) -> Result<(), Self::Error> {
+    fn set(
+        _: &mut (),
+        slot: Discard,
+        _: &[u8],
+        _: Span,
+        _: Option<Qualities>,
+    ) -> Result<(), Self::Error> {
         match slot {}
     }
 }
@@ -188,7 +185,7 @@ pub struct Target {
 
 const TARGET_LANE: usize = 16;
 
-fn target_lane_invalid<const N: usize>(lane: &[u8; N]) -> bool {
+fn is_invalid<const N: usize>(lane: &[u8; N]) -> bool {
     let mut invalid = false;
     for &byte in lane {
         invalid |= (byte <= 0x20) | (byte == 0x7f);
@@ -203,13 +200,13 @@ impl Target {
     pub fn is_valid(bytes: &[u8]) -> bool {
         let (blocks, tail) = bytes.as_chunks::<{ TARGET_LANE * 4 }>();
         for block in blocks {
-            if target_lane_invalid(block) {
+            if is_invalid(block) {
                 return false;
             }
         }
         let (lanes, tail) = tail.as_chunks::<TARGET_LANE>();
         for lane in lanes {
-            if target_lane_invalid(lane) {
+            if is_invalid(lane) {
                 return false;
             }
         }

@@ -31,10 +31,7 @@ fn padded_is_zero_alloc() {
     let mut received = false;
 
     let (allocs, _) = Tracker::during(|| {
-        let _ = server
-            .ingress()
-            .ingest_owned(wire)
-            .expect("ingest padded DATA");
+        let _ = server.ingress().ingest(wire).expect("ingest padded DATA");
         received = matches!(
             Session::new(&mut server).try_event().expect("decode data"),
             Some(Event::Data { data, .. }) if data.chunks().flatten().eq(b"abcdefghijkl".iter())
@@ -63,10 +60,7 @@ fn segments_are_zero_alloc() {
 
     let (allocs, _) = Tracker::during(|| {
         for chunk in chunks {
-            let _ = server
-                .ingress()
-                .ingest_owned(chunk)
-                .expect("ingest DATA segment");
+            let _ = server.ingress().ingest(chunk).expect("ingest DATA segment");
         }
         received = matches!(
             Session::new(&mut server).try_event().expect("decode data"),
@@ -83,13 +77,12 @@ fn segments_are_zero_alloc() {
 fn key_send_is_zero_alloc() {
     let mut client = Connection::<Response>::try_new().expect("client connection");
     let key = client
-        .streams()
-        .headers()
+        .egress()
         .request_key(&POST[..3], Boundary::More)
         .expect("open keyed upload");
     let (sent, allocs) = Tracker::count(|| {
         client
-            .streams()
+            .egress()
             .try_to(key, b"ab", b"cd", Boundary::End, streams::Limit::MAX)
             .expect("send keyed DATA")
     });
@@ -99,7 +92,7 @@ fn key_send_is_zero_alloc() {
     let mut server = Connection::<Plan>::try_new().expect("server connection");
     let _ = server
         .ingress()
-        .ingest(client.output().0)
+        .ingest(client.protocol().output().0)
         .expect("ingest keyed upload");
     let mut received = false;
     while let Some(event) = Session::new(&mut server)

@@ -1,4 +1,5 @@
-use o3::mem;
+use core::mem::MaybeUninit;
+use o3::mem::{self, slot};
 
 use crate::field::metadata::{
     block::Initial,
@@ -46,49 +47,31 @@ pub struct Block<P: rules::Policy, C: Initial> {
 
 impl<P: rules::Policy, C: Initial> Block<P, C> {
     pub fn feed_all<'a, A: rules::Push>(
-        self,
+        mut self,
         parts: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Self, Failure<lower::Error>> {
-        let Self {
-            phase,
-            mut budget,
-            mut header,
-        } = self;
-        let phase = phase.feed_all::<A>(&mut budget, parts, &mut header)?;
-        Ok(Self {
-            phase,
-            budget,
-            header,
-        })
+        self.phase = self
+            .phase
+            .feed_all::<A>(&mut self.budget, parts, &mut self.header)?;
+        Ok(self)
     }
 
-    pub fn finish<E: From<Failure<lower::Error>>>(
+    pub fn finish(
         self,
         idle: mem::raw::Vacant<'_, impl From<(Decoder, storage::Scratch)>>,
-    ) -> Result<(Final<P, C>, Admission), E> {
-        let Self {
-            phase,
-            budget,
-            mut header,
-        } = self;
-        let decoder = match phase.finish(&mut header) {
-            Ok(decoder) => decoder,
-            Err(cause) => {
-                drop(header);
-                return Err(Failure::Decode(cause).into());
-            }
-        };
-        header.finish(decoder, budget.admission, idle)
+    ) -> Result<(Final<P, C>, Admission), Failure<lower::Error>> {
+        let mut place = MaybeUninit::uninit();
+        let mut header = slot::raw::Vacant::new(&mut place).insert(self.header);
+        let decoder = self
+            .phase
+            .finish(header.get_mut())
+            .map_err(Failure::Decode)?;
+        Header::finish(header, decoder, self.budget.admission, idle)
     }
 
-    pub fn discard(self) -> Result<(Decoder, storage::Scratch), Error> {
-        let Self {
-            phase,
-            budget: _,
-            mut header,
-        } = self;
-        let decoder = phase.finish(&mut header)?;
-        Ok((decoder, header.recycle()))
+    pub fn discard(mut self) -> Result<(Decoder, storage::Scratch), Error> {
+        let decoder = self.phase.finish(&mut self.header)?;
+        Ok((decoder, self.header.recycle()))
     }
 }
 
@@ -106,10 +89,14 @@ impl Discard {
         }
     }
 
-    pub fn feed_all<'a>(self, parts: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, Error> {
-        let Self { phase, mut budget } = self;
-        let phase = phase.feed_all::<rules::RejectPush>(&mut budget, parts, &mut ())?;
-        Ok(Self { phase, budget })
+    pub fn feed_all<'a>(
+        mut self,
+        parts: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self, Error> {
+        self.phase = self
+            .phase
+            .feed_all::<rules::RejectPush>(&mut self.budget, parts, &mut ())?;
+        Ok(self)
     }
 
     pub fn finish(self) -> Result<Decoder, Error> {

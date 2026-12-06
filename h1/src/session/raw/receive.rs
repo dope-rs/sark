@@ -1,6 +1,6 @@
 use crate::{
     server::deadline,
-    session::{self, Empty},
+    session::{self, Slot},
     wire::{
         self, InputError,
         body::{Complete, Payload},
@@ -23,8 +23,6 @@ use sark_core::{
     route,
 };
 use sark_http::h1::framing;
-
-pub(super) type Received<'ranges, 'slot, 'd, C> = (usize, Payload<'ranges, 'slot, 'd, C>);
 
 pub(super) struct Decode<'s, S> {
     pub(super) frame: framing::RequestBody<admit::Bound<NonZero<usize>>>,
@@ -66,9 +64,9 @@ impl Receive {
         head: &session::raw::Parsed<O, Q::RawHeaders, Q::RawParams>,
         message: session::raw::Message<K, P::Id>,
         decoder: Decode<'_, session::raw::Scan<'d, P::Codec>>,
-        route: session::raw::InputRoute<Tag, P::Work<Tag>>,
+        route: session::raw::InputRoute<'_, Tag, P::Work<Tag>>,
         proof: E,
-    ) -> Result<Option<Received<'ranges, 'root, 'd, P::Codec>>, Rejection<'d>>
+    ) -> Result<Option<super::Received<'ranges, 'root, 'd, P::Codec>>, Rejection<'d>>
     where
         Q: route::Schema,
         P: session::raw::Buffering<'d, Q>,
@@ -213,87 +211,95 @@ impl Receive {
     }
 }
 
-impl<'d, A, S, T: crate::switch::Engine<'d>, C, K: Copy> session::raw::Turn<'_, 'd, A, S, T, C, K> {
-    /// # Safety
-    /// The storage is the live input whose decoder returned this progress.
-    pub(super) unsafe fn resume_input<
-        Tag: Copy,
-        B: admit::Extent,
-        Frame,
-        E,
-        Q: route::Schema,
-        L: sequence::Mode<K>,
-    >(
-        &mut self,
-        storage: &mut slot::raw::Vacant<'_, session::raw::BufferedInput<'d, Tag, Q, K, B, Frame>>,
-        progress: Result<Option<Complete>, E>,
-        input: &mut crate::Cursor<'_, '_>,
-        life: &mut L,
-        exchange: exchange::Id<K, u64>,
-        empty: Tag,
-    ) -> Option<Complete>
-    where
-        E: From<ingress::Error>,
-        wire::Failure: From<E>,
-    {
-        let ranges = &mut self.receive.ranges;
-        let selected = storage.get_mut().as_mut_ptr();
-        let session::raw::Input {
-            tag,
-            request,
-            ingress,
-            ..
-        } = unsafe { &mut *selected };
-        let progress = match progress {
-            Ok(Some(complete))
-                if <Q::Body as flow::raw::Buffer<'d>>::INTAKE == body::Intake::Retain =>
-            {
-                // SAFETY: the successful parser completed this original ingress/ranges pair.
-                match unsafe { flow::raw::Ingress::<'d, Q::Body>::flush(ingress, ranges) } {
-                    Ok(()) => Ok(Some(complete)),
-                    Err(error) => Err(E::from(error)),
-                }
+/// # Safety
+/// The storage is the live input whose decoder returned this progress.
+pub(super) unsafe fn resume<
+    'd,
+    Tag: Copy,
+    B: admit::Extent,
+    Frame,
+    E,
+    Q: route::Schema,
+    L: sequence::Mode<K>,
+    K: Copy,
+>(
+    turn: &mut super::Turn<
+        '_,
+        'd,
+        impl Sized,
+        impl Sized,
+        impl crate::switch::Engine<'d>,
+        impl Sized,
+        K,
+    >,
+    storage: &mut slot::raw::Vacant<'_, session::raw::BufferedInput<'d, Tag, Q, K, B, Frame>>,
+    progress: Result<Option<Complete>, E>,
+    input: &mut crate::Cursor<'_, '_>,
+    life: &mut L,
+    exchange: exchange::Id<K, u64>,
+    empty: Tag,
+) -> Option<Complete>
+where
+    E: From<ingress::Error>,
+    wire::Failure: From<E>,
+{
+    let ranges = &mut turn.receive.ranges;
+    let selected = storage.get_mut().as_mut_ptr();
+    let session::raw::Input {
+        tag,
+        request,
+        ingress,
+        ..
+    } = unsafe { &mut *selected };
+    let progress = match progress {
+        Ok(Some(complete))
+            if <Q::Body as flow::raw::Buffer<'d>>::INTAKE == body::Intake::Retain =>
+        {
+            // SAFETY: the successful parser completed this original ingress/ranges pair.
+            match unsafe { flow::raw::Ingress::<'d, Q::Body>::flush(ingress, ranges) } {
+                Ok(()) => Ok(Some(complete)),
+                Err(error) => Err(E::from(error)),
             }
-            other => other,
-        };
-        let complete = match progress {
-            Ok(complete) => complete,
-            Err(error) => {
-                let error = wire::Failure::from(error);
-                {
-                    let mut event = life.body(exchange);
-                    *tag = empty;
-                    unsafe { discard(request, &mut event) };
-                }
-                exchange.retire(life, life::Outcome::Cancelled);
-                unsafe {
-                    ptr::drop_in_place(ingress);
-                }
-                ranges.clear();
-                life.diagnostic(&error);
-                self.writer.output.reason = Some(error.body());
-                return None;
-            }
-        };
-        self.progress.body = deadline::Body::Progress;
-        if complete.is_none() {
-            input.consume_max(usize::MAX);
         }
-        let mut event = life.body(exchange);
-        if let Err(failure) = append(ingress, &mut request.body, &mut event) {
-            *tag = empty;
-            unsafe { discard(request, &mut event) };
-            drop(event);
-            life.diagnostic(&failure);
-            life.reject(exchange);
-            unsafe { ptr::drop_in_place(ingress) };
+        other => other,
+    };
+    let complete = match progress {
+        Ok(complete) => complete,
+        Err(error) => {
+            let error = wire::Failure::from(error);
+            {
+                let mut event = life.body(exchange);
+                *tag = empty;
+                unsafe { discard(request, &mut event) };
+            }
+            exchange.retire(life, life::Outcome::Cancelled);
+            unsafe {
+                ptr::drop_in_place(ingress);
+            }
             ranges.clear();
-            self.writer.output.reason = Some(failure.body());
+            life.diagnostic(&error);
+            turn.writer.output.reason = Some(error.body());
             return None;
         }
-        drop(event);
-        complete
+    };
+    turn.progress.body = deadline::Body::Progress;
+    if complete.is_none() {
+        input.consume_max(usize::MAX);
     }
+    let mut event = life.body(exchange);
+    if let Err(failure) = append(ingress, &mut request.body, &mut event) {
+        *tag = empty;
+        unsafe { discard(request, &mut event) };
+        drop(event);
+        life.diagnostic(&failure);
+        life.reject(exchange);
+        unsafe { ptr::drop_in_place(ingress) };
+        ranges.clear();
+        turn.writer.output.reason = Some(failure.body());
+        return None;
+    }
+    drop(event);
+    complete
 }
 
 impl Receive {
@@ -361,10 +367,7 @@ pub(super) unsafe fn discard<
 /// The storage owns the completed request and `body_len` is its decoder's exact length.
 pub(super) unsafe fn complete_parts<
     'slot,
-    'out,
-    'a,
-    'w,
-    'd: 'slot + 'a + 'w,
+    'd: 'slot,
     Tag: Copy,
     B: admit::Extent,
     Frame,
@@ -385,7 +388,7 @@ pub(super) unsafe fn complete_parts<
     exchange: exchange::Id<conn::Id<'d, ID>, u64>,
     empty: Tag,
     writer: &mut session::Writer<'_, 'd, A, L::Session, L::Response>,
-    native: &mut Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
+    native: &mut Slot<'_, '_, '_, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
 ) -> Option<slot::Occupied<'slot, super::InputBody<'d, Q, admit::Buffered>>>
 where
     ID: Identity,

@@ -69,7 +69,7 @@ pub(super) fn build<'source, 'spec>(
         &context.plan.entries,
         context.plan.duplex.connect(),
     );
-    let body = body::build(paths, &context)?;
+    let body = body::build(paths, &context);
     let (app, direct, h2_queue, h3_queue, entry) = app::build(&context, h1, &dispatch.shape, entry);
     let tasks = tasks::Tasks::build(paths, &context, &h3_queue);
     let neutral = task::build(

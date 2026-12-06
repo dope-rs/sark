@@ -6,7 +6,7 @@ use core::convert::Infallible;
 use crate::h1::head::{Limit, ParseError, field, response::Parts, state};
 
 #[repr(transparent)]
-pub struct State(state::State<Method>);
+pub struct State(state::State<Parts>);
 
 impl State {
     pub const fn new(request: Method, limit: Limit) -> Self {
@@ -29,10 +29,10 @@ impl State {
     /// # Safety
     /// Preserve the exact source prefix and nondecreasing length between scans.
     pub unsafe fn scan_from(
-        self,
+        mut self,
         source: &[u8],
     ) -> Result<(Self, Option<Parts>), ParseError<Infallible>> {
-        let (state, parts) = self.0.scan(source)?;
-        Ok((Self(state), parts))
+        let parts = self.0.scan(source)?;
+        Ok((self, parts))
     }
 }

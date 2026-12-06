@@ -1,6 +1,30 @@
 use std::cell::Cell;
 
 use sark_http::field::{self, Lower, Pseudo, Value};
+use sark_http::literal;
+
+pub(crate) const REQUEST: [field::Entry<'_>; 4] = [
+    literal!(entry(b":method", b"GET")),
+    literal!(entry(b":scheme", b"https")),
+    literal!(entry(b":authority", b"example.test")),
+    literal!(entry(b":path", b"/")),
+];
+
+pub const CONNECT: [field::Entry<'_>; 2] = [
+    literal!(entry(b":method", b"CONNECT")),
+    literal!(entry(b":authority", b"origin.example:443")),
+];
+pub const EXTENDED: [field::Entry<'_>; 5] = [
+    CONNECT[0],
+    literal!(entry(b":protocol", b"websocket")),
+    REQUEST[1],
+    literal!(entry(b":authority", b"origin.example")),
+    literal!(entry(b":path", b"/chat")),
+];
+
+/// Static request pseudo-fields followed by a literal uppercase field name.
+pub const UPPERCASE: &[u8] = b"\x01\x17\x00\x00\xd1\xd7\x50\x0cexample.test\xc1\x21X\x01v";
+pub const INVALID_PATH: &[u8] = b"x";
 
 #[derive(Debug)]
 pub struct Switching<S> {
@@ -22,7 +46,10 @@ impl<S: field::Source> field::Source for Switching<S> {
 }
 
 /// Admits fixture bytes once; literal callers evaluate this at compile time.
-pub const fn entry<'a>(name: &'a [u8], value: &'a [u8]) -> Result<field::Entry<'a>, field::Error> {
+pub(crate) const fn entry<'a>(
+    name: &'a [u8],
+    value: &'a [u8],
+) -> Result<field::Entry<'a>, field::Error> {
     let value = match Value::try_bytes(value) {
         Ok(value) => value,
         Err(error) => return Err(error),

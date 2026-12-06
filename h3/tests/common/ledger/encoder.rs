@@ -4,7 +4,7 @@ use sark_h3::qpack::{
 };
 use sark_http::field;
 
-use super::Section as _;
+use crate::common::ledger::Section as _;
 
 pub trait Encoder: Sized {
     fn try_dynamic(table: usize, slots: usize, blocked: u64) -> Result<Self, encoder::BuildError>;

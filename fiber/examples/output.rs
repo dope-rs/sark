@@ -29,7 +29,7 @@ impl Report for Output {
 impl Output {
     pub(super) fn finish<B: fmt::Debug, T, E: fmt::Debug, X: fmt::Debug>(
         &mut self,
-        result: provider::Finished<'_, B, T, E, X>,
+        result: Result<T, provider::Diagnostic<'_, B, T, E, X>>,
     ) -> Result<T, Error> {
         match result {
             Ok(value) => match self.error.take() {

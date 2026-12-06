@@ -1,22 +1,26 @@
-use plan::encoding;
-
 use crate::{
-    json::{field, mode, plan, plan::Scope},
+    json::{field, plan},
     runtime::paths::Paths,
 };
+use plan::encoding::Names;
 
 pub(in crate::json) fn expand(
     paths: &Paths,
-    name: &syn::Ident,
-    vis: &syn::Visibility,
-    generics: &syn::Generics,
-    fields: &[plan::JsonField],
-    mode: &mode::Mode,
+    item: &syn::ItemStruct,
+    plan: &plan::Plan<'_>,
     marker: &syn::Ident,
+    names: &Names,
 ) -> syn::Result<proc_macro2::TokenStream> {
+    let syn::ItemStruct {
+        ident: name,
+        vis,
+        generics,
+        ..
+    } = item;
     let ns_json = &paths.json;
     let scoped = quote::format_ident!("{}Scoped", name);
-    let mapped = fields
+    let mapped = plan
+        .fields
         .iter()
         .map(|source| {
             Ok(plan::JsonField {
@@ -32,7 +36,7 @@ pub(in crate::json) fn expand(
         })
         .collect::<syn::Result<Vec<_>>>()?;
     let shape = plan::Plan {
-        mode,
+        mode: plan.mode,
         fields: mapped,
     };
     let decls = shape
@@ -49,16 +53,7 @@ pub(in crate::json) fn expand(
     req_gens.params.insert(0, syn::parse_quote!('d));
     let (req_impl, req_ty, req_pred) = req_gens.split_for_impl();
     let (own_impl, owned_ty, own_pred) = generics.split_for_impl();
-    let names = encoding::Names::new(&req_gens);
-    let plan::Emission { lengths, writes } = shape.encoding(paths, Scope::Object, &names)?;
-    let encode = encoding::emit(
-        paths,
-        &req_gens,
-        quote::quote!(#scoped #req_ty),
-        &names,
-        &lengths,
-        &writes,
-    );
+    let encode = shape.object(paths, &req_gens, quote::quote!(#scoped #req_ty), names)?;
 
     Ok(quote::quote! {
         #[doc(hidden)]

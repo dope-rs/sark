@@ -4,10 +4,10 @@ use o3::buffer::pool;
 
 use crate::{
     field::metadata::{
-        packed,
+        block, packed,
         section::{
-            rules,
-            state::{RetainedHead, decode::Head},
+            self, rules,
+            state::decode::Head,
             storage::{self, Block},
         },
     },
@@ -46,7 +46,7 @@ impl<const PREFIX: usize, S: rules::RawSelection> Bind for Head<rules::RetainRaw
     }
 }
 
-impl<S> Bind for RetainedHead<storage::Fields, S> {
+impl<P: section::Policy<Block = storage::Fields>, S> Bind for Head<P, block::Plan, S> {
     type Owner = storage::Bytes;
 
     unsafe fn try_bind(

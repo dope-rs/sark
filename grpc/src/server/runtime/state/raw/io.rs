@@ -9,7 +9,7 @@ use o3::{
         self, resident, segments,
         storage::{self, NonEmpty, Shared},
     },
-    depot::{self, capacity::Count, queue::pool},
+    depot::{self, capacity::Count},
     mem,
 };
 use sark_core::{
@@ -74,8 +74,10 @@ impl<'d> Io<'d> {
     ) {
         match row {
             call::raw::State::Input { input, .. } => unsafe {
-                self.release(index, input);
-                self.clear_frames(index);
+                depot::raw::Project::project(&mut self.input.data, index).clear();
+                self.input.used -= input.charge;
+                input.charge = 0;
+                depot::raw::Project::project(&mut self.input.messages, index).clear();
             },
             call::raw::State::Unary { pending, .. } | call::raw::State::Stream { pending, .. } => unsafe {
                 self.clear_output(pending, released);
@@ -179,34 +181,6 @@ impl<'d> Io<'d> {
             Boundary::End if input.deframer.is_idle() => Ok(input::Turn::Complete),
             Boundary::End => Err(Code::Internal),
         }
-    }
-
-    /// # Safety
-    /// Index and charge belong to this original input ledger.
-    pub unsafe fn release<T>(&mut self, index: usize, input: &mut input::Input<'d, T>) {
-        unsafe { depot::raw::Project::project(&mut self.input.data, index) }.clear();
-        self.input.used -= input.charge;
-        input.charge = 0;
-    }
-
-    /// # Safety
-    /// Index is this root's selected completed input row.
-    pub(in crate::server) unsafe fn one(
-        &mut self,
-        index: usize,
-    ) -> Result<pool::Front<'_, message::Frame<'d>, ()>, Code> {
-        let lane = unsafe { depot::raw::Project::project(&mut self.input.messages, index) };
-        if lane.count().get() != 1 {
-            return Err(Code::InvalidArgument);
-        }
-        let (front, ()) = unsafe { depot::raw::Project::<(), pool::Head>::project((lane, ()), ()) };
-        Ok(front)
-    }
-
-    /// # Safety
-    /// Index belongs to this root's selected live input row.
-    pub unsafe fn clear_frames(&mut self, index: usize) {
-        unsafe { depot::raw::Project::project(&mut self.input.messages, index) }.clear();
     }
 
     pub fn can_pull(&self, limits: &Limits) -> Result<bool, Code> {

@@ -3,12 +3,10 @@
 
 use sark_ws::{fragment, frame, inbound};
 
-type Frame = &'static [u8];
+pub const TEXT_PREFIX: &[u8] = b"\x01\x01\xe2";
+pub const TEXT_SUFFIX: &[u8] = b"\x80\x12\x82\xacabcdefghijklmnop";
 
-pub const TEXT_PREFIX: Frame = b"\x01\x01\xe2";
-pub const TEXT_SUFFIX: Frame = b"\x80\x12\x82\xacabcdefghijklmnop";
-
-pub const TERMINAL: [(Frame, inbound::Fault); 4] = [
+pub const TERMINAL: [(&[u8], inbound::Fault); 4] = [
     (
         b"\xc1\0",
         inbound::Fault::Frame(frame::Error::Reserved { bits: 0x40 }),
@@ -27,7 +25,9 @@ pub const TERMINAL: [(Frame, inbound::Fault); 4] = [
     ),
 ];
 
-pub const SPLIT_TEXT: [(Frame, Frame, Result<&str, fragment::Utf8>); 4] = [
+type Split<'a> = (&'a [u8], &'a [u8], Result<&'a str, fragment::Utf8>);
+
+pub const SPLIT_TEXT: [Split<'_>; 4] = [
     (b"\x01\x02\xe2\x82", b"\x80\x01\xac", Ok("€")),
     (b"\x01\x01\xc2", b"\x80\x01\xa2", Ok("¢")),
     (b"\x01\x03\xf0\x90\x80", b"\x80\x01\x80", Ok("\u{10000}")),

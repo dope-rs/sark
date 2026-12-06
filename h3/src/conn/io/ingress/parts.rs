@@ -1,9 +1,6 @@
 use core::marker;
 
-use dope_quic::wire::{
-    stream::{Id, Kind},
-    varint,
-};
+use dope_quic::wire::{stream::Id, varint};
 use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
@@ -23,7 +20,7 @@ pub(super) struct Parts<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Init
     pub(super) qpack: &'a mut conn::QpackState,
     pub(super) session: &'a mut conn::SessionState,
     pub(super) queues: &'a mut write::Queues<'d>,
-    pub(super) ingress: &'a mut conn::IngressState<'d, event::Queued<'d, P, H>>,
+    pub(super) ingress: &'a mut conn::IngressState<'d, event::Event<'d, event::Token, P, H>>,
     pub(super) push: marker::PhantomData<fn() -> A>,
 }
 
@@ -70,21 +67,6 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Parts<'a, 'd, 
         let wire = frame::Control::cancel_push(push_id);
         let prefix = frame::Prefix::try_encode(&wire, wire.encoded_len())?;
         self.queues.enqueue(target, prefix)
-    }
-
-    pub(super) fn check_goaway(&self, id: u64) -> Result<(), conn::Error> {
-        if !H::REQUEST && !Id::new(id).is_some_and(|id| id.kind() == Kind::ClientBidi) {
-            return Err(conn::Error::GoAwayId(id));
-        }
-        if let Some(previous) = self.session.goaway_id
-            && id > previous
-        {
-            return Err(conn::Error::GoAwayOrder {
-                previous,
-                actual: id,
-            });
-        }
-        Ok(())
     }
 
     pub(super) fn release(

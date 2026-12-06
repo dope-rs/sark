@@ -24,20 +24,19 @@ fn counts_discarded_total() {
             body.into_uninit();
             let finished = storage.as_mut_ptr();
             // SAFETY: both phase layouts belong to the same full root; its body loan ended.
-            let error = unsafe {
+            let result = unsafe {
                 flow::raw::Receiver::<'_, (), (), Infallible>::close_exact(finished.cast(), 2)
-            }
-            .expect_err("short total must reject completion");
+            };
             assert_eq!(
-                error,
-                if counted == 3 {
+                result,
+                Err(if counted == 3 {
                     body::Error::SegmentMismatch
                 } else {
                     body::Error::LengthMismatch {
                         actual: 2,
                         declared: 3,
                     }
-                }
+                })
             );
             // SAFETY: The original union retains both full layouts at this base.
             unsafe {
@@ -81,11 +80,15 @@ fn retained_keeps_credit() {
         body.into_uninit();
         let finished = storage.as_mut_ptr();
         // SAFETY: the issuing union owns both layouts and no narrow body loan remains.
-        let error = unsafe {
-            flow::raw::Receiver::<'_, Segmented, (), Infallible>::close_exact(finished.cast(), 2)
-        }
-        .expect_err("retained total must match the stored bytes");
-        assert_eq!(error, body::Error::SegmentMismatch);
+        assert_eq!(
+            unsafe {
+                flow::raw::Receiver::<'_, Segmented, (), Infallible>::close_exact(
+                    finished.cast(),
+                    2,
+                )
+            },
+            Err(body::Error::SegmentMismatch)
+        );
         assert_eq!(
             unsafe { &*finished.cast::<flow::raw::Receiver<'_, Segmented, (), Infallible>>() }
                 .len(),

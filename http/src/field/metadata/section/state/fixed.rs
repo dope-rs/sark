@@ -1,13 +1,11 @@
 use core::ops;
 
-use state::{decode::Final, range::Authority};
-
 use crate::field::{
     head,
     metadata::{
         block,
         map::record,
-        section::{rules, state, storage},
+        section::{rules, state},
     },
 };
 
@@ -29,13 +27,6 @@ pub enum Omit {
 }
 
 impl<C: block::Initial, S: rules::RawSelection> Raw<C, S> {
-    pub fn h2(kind: block::Kind, connect: block::Connect) -> Self {
-        Self {
-            core: state::Core::new(kind, connect, block::Version::Two),
-            selection: S::default(),
-        }
-    }
-
     #[doc(hidden)]
     pub(in crate::field::metadata) fn accept(&mut self, proof: block::Name) -> block::Validation {
         self.core.control.accept_name(proof.head())
@@ -49,32 +40,18 @@ impl<C: block::Initial, S: rules::RawSelection> Raw<C, S> {
         retained: &[u8],
         scratch: &[u8],
     ) -> rules::Retention {
-        let retention = self.core.check::<A>(known, field, retained, scratch);
+        let keep = self.core.check::<A>(known, field, retained, scratch);
         if let Some((matched, base)) = S::CONTENT_TYPE
             && known == head::Name::Regular
-            && retention == rules::Retention::Retain
+            && keep == rules::Retention::Retain
             && self.core.control.is_request()
             && self.selection != matched
             && field.name.is_equal(b"content-type")
-            && rules::matches_media_type(field.value, base)
+            && field.value.is_media(base)
         {
             self.selection = matched;
         }
-        retention
-    }
-
-    #[doc(hidden)]
-    pub(in crate::field::metadata) fn store(
-        &mut self,
-        known: head::Name,
-        range: ops::Range<usize>,
-    ) {
-        if known == head::Name::Authority && self.core.control.is_request() {
-            match Authority::retained(range) {
-                Some(saved) => self.core.authority = saved,
-                None => self.core.control.reject(),
-            }
-        }
+        keep
     }
 }
 
@@ -109,29 +86,7 @@ impl<C: block::Initial> Discard<C> {
 
     #[doc(hidden)]
     pub(in crate::field::metadata) fn store(&mut self, range: ops::Range<usize>) {
-        match Authority::retained(range) {
-            Some(saved) => self.core.authority = saved,
-            None => self.core.control.reject(),
-        }
-    }
-
-    pub(super) fn finish_fields(
-        self,
-        mut writer: storage::Writer<storage::Fields>,
-        scratch: &mut storage::Scratch,
-    ) -> Final<rules::Discard, C> {
-        let outcome = C::finish(&self.core.control);
-        if !matches!(outcome, block::Outcome::Initial(control) if control.is_connect()) {
-            writer.lease.truncate(0);
-        }
-        scratch.clear();
-        Final::new(
-            writer.finish(),
-            (),
-            outcome.validation(),
-            outcome,
-            self.core.control.framing(),
-        )
+        self.core.record(range);
     }
 }
 

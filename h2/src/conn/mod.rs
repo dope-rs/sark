@@ -1,4 +1,4 @@
-use core::mem;
+use core::{mem, ops::ControlFlow};
 
 use dope::core::Errno;
 use o3::{alloc, depot::capacity};
@@ -20,6 +20,8 @@ pub mod registry;
 
 pub use error::Error;
 use outputs::payloads;
+
+type InlineData = Option<ControlFlow<DataBlock, crate::flow::Inline>>;
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Build {

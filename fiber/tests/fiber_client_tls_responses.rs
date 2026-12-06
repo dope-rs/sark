@@ -1,55 +1,27 @@
 use o3::buffer::raw::Chunks as _;
 pub mod common;
 
-use std::{cell::Cell, convert::Infallible, net::TcpListener, time::Duration};
+use std::{net::TcpListener, time::Duration};
 
 use common::client::{
     Shutdown,
     response::head::PIPELINED_RESPONSES,
     runtime::{server::Server, tls::Plan},
-    tls::{
-        self, Keys, SEED, TlsDispatch, XML,
-        large::{BODY_LEN, MARKETS_PATHS, try_response},
-    },
+    tls::{Keys, SEED, XML},
 };
-use common::server;
 use dope::{core::platform::thread, runtime::process};
 use dope_test::harness::server::Pair;
 use dope_tls::tls::endpoint;
+use sark_client::Client as _;
 use sark_client::protocol::response::Event;
 use sark_client::{Ready, config};
-use sark_fiber::{Config, server::Serve as _};
 use sark_http::{method::Method, payload::response::status};
 
 #[test]
 fn payload_has_no_prefix() {
     let harness = Pair::bind().expect("bind TLS harness");
-    let result = harness.run(
-        |context, listener| {
-            let plan = server::Plan::new(listener.local_addr(), Duration::from_secs(5)).build();
-            let wire = endpoint::Config::from(
-                Keys::new(&SEED)
-                    .try_server([], None)
-                    .expect("TLS server config"),
-            );
-            let errors = Cell::new(Vec::new());
-            let mut reports = server::Plan::try_reports(&plan).expect("retirement plan");
-            let _done = TlsDispatch::serve_with(
-                plan.with_bound(listener),
-                wire,
-                context,
-                server::State(&errors),
-                Config::new(server::MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
-            common::client::Shutdown
-                .try_observe(reports)
-                .expect("native reclamation");
-            let errors = errors.into_inner();
-            assert!(errors.is_empty(), "TLS server errors: {errors:?}");
-            Ok::<(), Infallible>(())
-        },
+    let result = harness.check(
+        Keys::try_serve,
         |addr| {
             Plan::new(
                 addr,
@@ -100,6 +72,7 @@ fn payload_has_no_prefix() {
             )
             .expect("run TLS stream client topology");
         },
+        |result| result.expect("TLS server execution"),
     );
     result.as_ref().expect("TLS client/server harness");
 }
@@ -108,32 +81,8 @@ fn payload_has_no_prefix() {
 fn lanes_reuse_connection() {
     for lanes in 3..=5 {
         let harness = Pair::bind().expect("bind TLS harness");
-        let result = harness.run(
-            |context, listener| {
-                let plan = server::Plan::new(listener.local_addr(), Duration::from_secs(5)).build();
-                let wire = endpoint::Config::from(
-                    Keys::new(&SEED)
-                        .try_server([], None)
-                        .expect("TLS server config"),
-                );
-                let errors = Cell::new(Vec::new());
-                let mut reports = server::Plan::try_reports(&plan).expect("retirement plan");
-                let _done = TlsDispatch::serve_with(
-                    plan.with_bound(listener),
-                    wire,
-                    context,
-                    server::State(&errors),
-                    Config::new(server::MAX_CONNECTIONS),
-                    &mut reports,
-                    crate::common::expect,
-                );
-                common::client::Shutdown
-                    .try_observe(reports)
-                    .expect("native reclamation");
-                let errors = errors.into_inner();
-                assert!(errors.is_empty(), "TLS server errors: {errors:?}");
-                Ok::<(), Infallible>(())
-            },
+        let result = harness.check(
+            Keys::try_serve,
             move |addr| {
                 Plan::new(
                     addr,
@@ -169,6 +118,7 @@ fn lanes_reuse_connection() {
                 )
                 .expect("run chunked TLS client topology");
             },
+            |result| result.expect("TLS server execution"),
         );
         result
             .as_ref()
@@ -178,20 +128,37 @@ fn lanes_reuse_connection() {
 
 #[test]
 fn reuses_connection() {
+    const BODY_LEN: usize = 504_651;
+    const MARKETS_PATHS: [&str; 4] = [
+        "/v1/descriptions/ko/markets.xml",
+        "/v1/descriptions/ja/markets.xml",
+        "/v1/descriptions/zh/markets.xml",
+        "/v1/descriptions/en/markets.xml",
+    ];
     for lanes in 3..=5 {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw TLS server");
         let addr = listener.local_addr().expect("raw TLS server address");
         let server = move || {
             Server { listener }.try_run(
-                tls::Keys::new(&tls::SEED)
+                Keys::new(&SEED)
                     .try_server([], None)
                     .expect("TLS server config"),
                 [()],
                 |mut peer, ()| {
                     peer.try_ready()?;
+                    let body = [b'x'; 0xc000];
                     for path in MARKETS_PATHS {
                         peer.try_request("GET", path)?;
-                        try_response(&mut peer)?;
+                        peer.try_write(b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nConnection: keep-alive\r\n\r\n")?;
+                        let mut left = BODY_LEN;
+                        while left != 0 {
+                            let len = left.min(body.len());
+                            peer.try_write(format!("{len:08X}\r\n").as_bytes())?;
+                            peer.try_write(&body[..len])?;
+                            peer.try_write(b"\r\n")?;
+                            left -= len;
+                        }
+                        peer.try_write(b"00000000\r\n\r\n")?;
                     }
                     peer.try_closed()
                 },
@@ -236,7 +203,7 @@ fn keeps_pipeline_order() {
     let addr = listener.local_addr().expect("raw TLS server address");
     let server = move || {
         Server { listener }.try_run(
-            tls::Keys::new(&tls::SEED)
+            Keys::new(&SEED)
                 .try_server([], None)
                 .expect("TLS server config"),
             [()],

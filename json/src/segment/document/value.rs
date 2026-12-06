@@ -107,7 +107,7 @@ impl<'a, 'd> Value<'a, 'd> {
         const { assert!(N <= u8::MAX as usize) }
         match &self.value.stored {
             Stored::Bytes(range) | Stored::Frame(range) | Stored::Segments(range) => {
-                let mut token = Token::new();
+                let mut token = Token::default();
                 let start = range.start + head;
                 let end = range.end - tail;
                 let mut cursor = Cursor::at(self.input, start).ok_or(Error::Invalid)?;
@@ -119,7 +119,7 @@ impl<'a, 'd> Value<'a, 'd> {
                 Ok(token)
             }
             Stored::Copied(shared) => {
-                let mut token = Token::new();
+                let mut token = Token::default();
                 let end = shared.len() - tail;
                 for byte in shared.as_ref().get(head..end).ok_or(Error::Invalid)? {
                     token.push(*byte)?;

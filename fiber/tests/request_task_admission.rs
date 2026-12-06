@@ -1,5 +1,4 @@
 use dope::core::executor::Build as _;
-use sark_fiber::server::Serve as _;
 use std::convert::Infallible;
 pub mod common;
 
@@ -92,16 +91,13 @@ fn discard_keeps_pipeline() -> Result<(), Error> {
     pair.run(
         |context, listener| {
             let failures = Cell::new(Vec::new());
-            let mut reports = Plan::try_reports(&plan).expect("native claims");
-            let _done = ChunkedDispatch::<'_>::serve(
+            Plan::try_serve::<ChunkedDispatch<'_>, _>(
                 plan.with_bound(listener),
                 context,
                 retained::State(&failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
-            Shutdown.try_observe(reports).expect("native reclamation");
+            )
+            .expect("server claims and reclamation");
             let failures = failures.into_inner();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -202,7 +198,7 @@ fn first_poll_drops_request() {
                         .map_err(Rejected::discard)
                         .expect("admitted body");
                         let mut place = MaybeUninit::uninit();
-                        let mut input = Buffered::try_from_body(
+                        let mut input = Buffered::try_buffered(
                             slot::raw::Vacant::new(&mut place),
                             ((), ()),
                             id,
@@ -296,8 +292,8 @@ fn first_poll_drops_request() {
                 let output: slot::raw::Vacant<'_, Request<'_>> = unsafe {
                     slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*root).request).cast())
                 };
-                let mut input = Buffered::try_from_body(output, ((), ()), id, body, ())
-                    .expect("buffered input");
+                let mut input =
+                    Buffered::try_buffered(output, ((), ()), id, body, ()).expect("buffered input");
                 // SAFETY: these fields are disjoint from the initialized request.
                 unsafe {
                     ptr::addr_of_mut!((*root).response)

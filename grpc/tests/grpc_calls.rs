@@ -1,7 +1,7 @@
 pub mod common;
 
 use common::{
-    codec::Bytes,
+    codec::Matches as _,
     grpc::{
         clients,
         native::{DEFAULT_SETTINGS, Peer},
@@ -17,6 +17,7 @@ use sark_grpc::{
         manifold::Error,
         receive::Decoded,
     },
+    encode::Bytes,
     metadata::Metadata,
 };
 use sark_h2::frame::payload::Payload;
@@ -44,7 +45,12 @@ fn shares_event_slab() {
                 let (mut send, mut second) = client.open_bidi(b"/proof/Second", None, &metadata)
                     .await.expect("second call").split().expect("second authority");
                 while !peer.next(|frame| matches!(frame, Payload::Headers(head) if head.stream_id().into_u32() == 3)).await {}
-                peer.write(b"\0\0#\x01\x05\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\x0bgrpc-status\x010\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x01\0\0\0\0\x01a\0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010").await;
+                peer.write(b"\
+                    \0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\
+                    \0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010\
+                    \0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\
+                    \0\0\x06\0\0\0\0\0\x01\0\0\0\0\x01a\
+                    \0\0\x0f\x01\x05\0\0\0\x01\0\x0bgrpc-status\x010").await;
                 assert!(matches!(&*second.recv(Bytes).await.expect("second response head"), Decoded::Headers { .. }));
 
                 let mut input = Probe { encodes: Cell::new(0), bytes: vec![b'x'; 2] };
@@ -63,7 +69,7 @@ fn shares_event_slab() {
                 drop(second);
                 assert!(matches!(&*first.recv(Bytes).await.expect("first head"), Decoded::Headers { .. }));
                 let message = first.recv(Bytes).await.expect("first message");
-                assert!(matches!(&*message, Decoded::Message { message } if message.as_slice() == b"a"));
+                assert!(matches!(&*message, Decoded::Message { message } if message.matches(b"a")));
                 drop(message);
                 let terminal = first.recv(Bytes).await.expect("first terminal");
                 assert!(matches!(&*terminal, Decoded::Trailers { status } if status.code() == Code::Ok));

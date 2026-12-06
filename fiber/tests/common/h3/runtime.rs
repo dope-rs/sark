@@ -204,20 +204,18 @@ where
                     "follow-up target connection is no longer active".to_owned(),
                 ));
             };
-            this.client
-                .connections(clock.now())
-                .run(handle, |connection| {
-                    let (link, mut net) = connection.map_err(Failure::Access)?;
-                    if let Err(error) = link.try_send(proof, &mut net, dispatch) {
-                        proof.fail(error);
-                        return Ok(());
-                    }
-                    match proof.write() {
-                        Ok(mut proof) => proof.cancel.followup = true,
-                        Err(error) => proof.fail(error),
-                    }
-                    Ok::<(), Failure>(())
-                })?;
+            this.client.connections(clock.now()).run(handle, |conn| {
+                let (link, mut net) = conn.map_err(Failure::Access)?;
+                if let Err(error) = link.try_send(proof, &mut net, dispatch) {
+                    proof.fail(error);
+                    return Ok(());
+                }
+                match proof.write() {
+                    Ok(mut proof) => proof.cancel.followup = true,
+                    Err(error) => proof.fail(error),
+                }
+                Ok::<(), Failure>(())
+            })?;
         }
         let pending = {
             let mut proof = proof.write()?;

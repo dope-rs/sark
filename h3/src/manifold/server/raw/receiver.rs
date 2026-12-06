@@ -17,7 +17,7 @@ use dope::core::{
 };
 use dope_quic::{
     conn::id,
-    stream::{Recv, release},
+    stream::{Recv, Retain, release},
     wire::stream,
 };
 use o3::{
@@ -26,17 +26,16 @@ use o3::{
     mem::{Return, slot},
 };
 use sark_core::{
-    body::{credit, flow},
+    body::{admit, credit, flow},
     deadline::timeline::Transition,
     decode,
     life::{self, Event, exchange},
-    manifold::{stream::Boundary, task},
-    route::Own,
+    manifold::{Invoke, Route, stream::Boundary, task},
+    route::{Own, Schema},
 };
 use sark_http::request::Id;
 use std::{
     convert::Infallible,
-    mem::MaybeUninit,
     num::NonZero,
     ops::ControlFlow,
     ptr::{self, NonNull},
@@ -50,54 +49,32 @@ pub struct Receiver<
     M: release::Mode,
     O: credit::Origin,
     const ID: u8,
-    T = slot::Occupied<'a, <A as server::raw::Application<'d, ID>>::Incoming>,
 > {
     pub(in crate::manifold::server::raw) root: server::raw::Input<'a, 'd, A, M, O, ID>,
-    pub(in crate::manifold::server::raw) body: credit::raw::Loan<T, O>,
+    pub(in crate::manifold::server::raw) body:
+        credit::raw::Loan<slot::Occupied<'a, A::Incoming>, O>,
 }
 
-pub type Vacant<'a, 'd, A, M, O, const ID: u8> = Receiver<
-    'a,
-    'd,
-    A,
-    M,
-    O,
-    ID,
-    &'a mut MaybeUninit<<A as server::raw::Application<'d, ID>>::Incoming>,
->;
+type Input<'d, T, H, C, P> =
+    decode::raw::Buffered<T, H, flow::raw::Receiver<'d, C, (), Infallible, P>, Id<'d>>;
 
-type Parts<'a, 'd, A, M, O, const ID: u8, T> = (
-    server::raw::Input<'a, 'd, A, M, O, ID>,
-    credit::raw::Loan<T, O>,
-);
-
-type Finished<'d, T, R> = decode::raw::Finished<
+type Finished<'d, T, R> = Input<
     'd,
     T,
     <R as Own<'d, (), Infallible>>::Fields,
     <R as Own<'d, (), Infallible>>::Codec,
-    (),
-    Infallible,
+    admit::Finished,
 >;
-
-impl<
-    'a,
-    'd,
-    A: server::raw::Application<'d, ID>,
-    M: release::Mode,
-    O: credit::Origin,
-    const ID: u8,
-    T,
-> Receiver<'a, 'd, A, M, O, ID, T>
-{
-    pub fn into_parts(self) -> Parts<'a, 'd, A, M, O, ID, T> {
-        (self.root, self.body)
-    }
-}
 
 impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::Origin, const ID: u8>
     Receiver<'a, 'd, A, M, O, ID>
 {
+    pub fn into_parts(
+        self,
+    ) -> super::BodyParts<'a, 'd, A, M, O, ID, slot::Occupied<'a, A::Incoming>> {
+        (self.root, self.body)
+    }
+
     pub fn as_mut_ptr(&mut self) -> NonNull<A::Incoming> {
         self.body.as_mut_ptr()
     }
@@ -120,17 +97,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         use flow::PushError;
         let bytes = source.as_ref().map_or(0, |data| data.len().get());
         let (bound, mut input) = self.into_parts();
-        let pointer = input.as_mut_ptr().cast::<decode::raw::Buffered<
-            T,
-            H,
-            flow::raw::Receiver<'d, C, (), Infallible>,
-            Id<'d>,
-        >>();
+        let id = bound.id();
+        let pointer = input.as_mut_ptr().cast::<Input<'d, T, H, C, admit::Open>>();
         let result = {
-            let mut event = native.life.body({
-                use life::exchange::Id;
-                Id::new(native.handle, bound.id().stream_id())
-            });
+            let mut event = native
+                .life
+                .body(exchange::Id::new(native.handle, id.stream_id()));
             let root = native.h3.h3.ingress.segments.get();
             unsafe {
                 flow::raw::Receiver::join(
@@ -150,14 +122,9 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                     Boundary::More => input,
                     Boundary::End => {
                         let mut input = input.into_uninit();
-                        if let Err(error) = unsafe {
-                            decode::raw::Buffered::<
-                                T,
-                                H,
-                                flow::raw::Receiver<'d, C, (), Infallible>,
-                                Id<'d>,
-                            >::close(&mut input, tag)
-                        } {
+                        if let Err(error) =
+                            unsafe { Input::<'d, T, H, C, admit::Open>::close(&mut input, tag) }
+                        {
                             let input = unsafe { input.assume_init() };
                             let code = ErrorCode::from(&error);
                             bound.push_error(input, ledger, native, error, code);
@@ -166,7 +133,6 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                         unsafe { input.assume_init() }
                     }
                 };
-                let id = bound.id();
                 let _ = bound.wait::<false>(input, InputWork::PollRequired);
                 if let Err(error) = native
                     .h3
@@ -176,13 +142,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                     return native.close(error.code());
                 }
                 if let Err(code) = native.progress(id, bytes, boundary) {
-                    return native.close(code);
-                }
-                if boundary == Boundary::End {
-                    native.life.observe(Event::InputFinished(exchange::Id::new(
-                        native.handle,
-                        id.stream_id(),
-                    )));
+                    native.close(code);
                 }
             }
             Err(PushError::Body(error)) => {
@@ -193,6 +153,88 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                 let code = ErrorCode::from(C::reject_join(error.error()));
                 bound.push_error(input, ledger, native, error, code);
             }
+        }
+    }
+
+    /// # Safety
+    /// Body and tag select this route's complete admitted buffered product.
+    pub unsafe fn push_buffer<'scope, const STREAM: bool, R, S, Q, T: Copy, L, D, B>(
+        self,
+        ready: T,
+        app: &S,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        server::raw::Data { source, boundary }: server::raw::Data<'d>,
+        buffers: &server::raw::Buffers<'d>,
+    ) where
+        R: Route<S, Request = Q>
+            + for<'value> Invoke<
+                'd,
+                S,
+                &'value mut <Q::Body as flow::raw::Codec<'d>>::Output<(), Infallible>,
+                Infallible,
+            >,
+        Q: Schema,
+        Q::Body: flow::raw::Buffer<'d>,
+        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
+            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        D: deadline::State<'d>,
+        B: Retain<'d>,
+    {
+        use flow::PushError;
+        let bytes = source.as_ref().map_or(0, |data| data.len().get());
+        use life::exchange::Id;
+        let (bound, mut input) = self.into_parts();
+        let id = bound.id();
+        let product = input
+            .as_mut_ptr()
+            .cast::<super::Buffered<'d, T, Q, admit::Open>>();
+        let result = {
+            let mut event = native.life.body(Id::new(native.handle, id.stream_id()));
+            let root = native.h3.h3.ingress.segments.get();
+            unsafe {
+                flow::raw::Receiver::join(
+                    &mut decode::raw::Buffered::body(input.reborrow().project(product)),
+                    ledger,
+                    &mut event,
+                    source,
+                    root,
+                    buffers.request,
+                    buffers.connection,
+                )
+            }
+        };
+        match result {
+            Ok(()) => {}
+            Err(PushError::Body(error)) => {
+                let code = ErrorCode::from(&error);
+                return bound.push_error(input, ledger, native, error, code);
+            }
+            Err(PushError::Codec(error)) => {
+                let code = ErrorCode::from(<Q::Body as flow::raw::Buffer<'d>>::reject_join(
+                    error.error(),
+                ));
+                return bound.push_error(input, ledger, native, error, code);
+            }
+        }
+        if let Err(error) = native
+            .h3
+            .ingress()
+            .consumed(native.conn, id.stream_id(), bytes)
+        {
+            let _ = bound.wait::<false>(input, InputWork::NeedInput);
+            return native.close(error.code());
+        }
+        if let Err(code) = native.progress(id, bytes, boundary) {
+            let _ = bound.wait::<false>(input, InputWork::NeedInput);
+            return native.close(code);
+        }
+        if boundary == Boundary::More {
+            let _ = bound.wait::<false>(input, InputWork::NeedInput);
+            return;
+        }
+        unsafe {
+            bound.finish_body::<STREAM, R, S, Q, T, L, D, B>(input, ready, app, ledger, native);
         }
     }
 
@@ -213,7 +255,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     {
         let (bound, mut input) = self.into_parts();
         let progress = {
-            let mut evidence = native.evidence(&bound);
+            let mut evidence = native.evidence(bound.id());
             flow::raw::Codec::poll_open(
                 unsafe { input.reborrow().project(body) },
                 ledger,
@@ -282,7 +324,8 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         use server::Handle;
         use task::Error::Admission;
         let (bound, mut input) = self.into_parts();
-        let mut evidence = native.evidence(&bound);
+        let id = bound.id();
+        let mut evidence = native.evidence(id);
         let part = match flow::raw::Codec::step_closed(
             decode::raw::Buffered::body(unsafe { input.reborrow().project(product) }),
             ledger,
@@ -303,7 +346,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         };
         let mut vacant = input.into_uninit();
         let product = vacant.as_mut_ptr().cast::<Finished<'d, T, R>>();
-        let id = unsafe { ptr::addr_of!((*product.as_ptr()).prefix).read() };
+        let sequence = unsafe { ptr::addr_of!((*product.as_ptr()).prefix).read() };
         let request = decode::raw::Buffered::request::<R, O, _>(
             unsafe { vacant.reborrow().project(product).into_slot() },
             part,
@@ -311,7 +354,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             &mut evidence,
         );
         drop(evidence);
-        let target = Handle::from_request(native.handle, bound.id());
+        let target = Handle::from_request(native.handle, id);
         let token = {
             let super::Tasks {
                 scope,
@@ -332,7 +375,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                 tag,
                 *handler.make,
                 (request, *handler.state, *handler.timer),
-                id,
+                sequence,
                 target,
             );
             Return::return_item(queued, ());
@@ -341,7 +384,6 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             }
             token
         };
-        let id = bound.id();
         let mut selected = bound.vacant(vacant);
         selected.entry.get_mut().entry = Entry::Active(token);
         selected.idle();

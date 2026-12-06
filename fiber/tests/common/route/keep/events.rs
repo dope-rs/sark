@@ -1,39 +1,41 @@
-use std::{
-    cell::Cell,
-    fmt,
-    fs::File,
-    io::{self, Write as _},
-    os::fd::AsFd as _,
-};
+use std::{cell::Cell, fmt};
 
-use dope::{core::driver::route, manifold::network::listener::conn};
 use dope_test::harness::{observe::VecCellExt as _, signals::LocalGateRef};
 use o3::buffer::hold;
 use sark_core::life::{self, audit};
 
-pub fn diagnose(cause: &dyn fmt::Debug) {
-    write(format_args!("lifecycle diagnostic: {cause:?}"));
-}
-
-pub fn diagnose_h1(cause: &dyn fmt::Debug) {
-    write(format_args!("H1 lifecycle diagnostic: {cause:?}"));
-}
-
-fn write(message: fmt::Arguments<'_>) {
-    let mut stderr = File::from(
-        io::stderr()
-            .as_fd()
-            .try_clone_to_owned()
-            .expect("diagnostic descriptor"),
-    );
-    writeln!(stderr, "{message}").expect("diagnostic output");
-}
-
 #[derive(Clone, Copy)]
-pub struct Log<'a, 'name>(
-    pub &'a Cell<Vec<&'name str>>,
+pub struct Log<'a, T>(
+    pub &'a Cell<Vec<T>>,
     pub &'a Cell<Option<audit::Snapshot>>,
+    pub &'a Cell<Vec<String>>,
 );
+
+pub trait Recorded: Sized {
+    fn select<C: Copy>(event: life::Event<C, u64>) -> Option<Self>;
+
+    fn has_debt(state: audit::Snapshot) -> bool {
+        !state.is_zero(OWNERS)
+    }
+}
+
+impl<C: Copy, T: Recorded> life::Observer<C, u64> for Log<'_, T> {
+    fn observe(&mut self, event: life::Event<C, u64>) {
+        if let Some(fact) = T::select(event) {
+            self.0.push(fact);
+        }
+    }
+
+    fn diagnostic<E: fmt::Debug>(&mut self, cause: &E) {
+        self.2.push(format!("{cause:?}"));
+    }
+
+    fn audit(&mut self, _: C, state: audit::Snapshot) {
+        if T::has_debt(state) && self.1.get().is_none() {
+            self.1.set(Some(state));
+        }
+    }
+}
 
 type Counts = (usize, u32);
 
@@ -134,12 +136,6 @@ pub const OWNERS: audit::Capability = audit::Capability::PRE_ADMISSION_BYTES
     .union(audit::Capability::REQUEST_OWNERS)
     .union(audit::Capability::RESPONSE_STAGING_OWNER_BYTES);
 
-fn capture(state: audit::Snapshot, failed: &Cell<Option<audit::Snapshot>>) {
-    if !state.is_zero(OWNERS) && failed.get().is_none() {
-        failed.set(Some(state));
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Identity {
     Opened(u64),
@@ -151,22 +147,16 @@ pub enum Identity {
     Closed,
 }
 
-#[derive(Clone, Copy)]
-pub struct IdentityLog<'a>(
-    pub &'a Cell<Vec<Identity>>,
-    pub &'a Cell<Option<audit::Snapshot>>,
-);
-
-impl<'d, ID: route::Identity> life::Observer<conn::Id<'d, ID>, u64> for IdentityLog<'_> {
-    fn observe(&mut self, event: life::Event<conn::Id<'d, ID>, u64>) {
+impl Recorded for Identity {
+    fn select<C: Copy>(event: life::Event<C, u64>) -> Option<Self> {
         use sark_core::life::Event;
         use sark_http::owner::Change;
 
-        let fact = match event {
+        Some(match event {
             Event::ExchangeOpened(exchange) => Identity::Opened(exchange.stream()),
             Event::ResponseCommitted { exchange, .. } => Identity::Committed(exchange.stream()),
             Event::ResponseOwnership(effect) => match effect.change() {
-                Change::StagingAcquired(_) => return,
+                Change::StagingAcquired(_) => return None,
                 Change::Handoff => Identity::Handoff(effect.key().stream(), effect.charge()),
                 Change::StagingReleased(_) => Identity::StagingReleased(effect.key().stream()),
                 Change::TransportReleased(_) => {
@@ -175,25 +165,16 @@ impl<'d, ID: route::Identity> life::Observer<conn::Id<'d, ID>, u64> for Identity
             },
             Event::ExchangeRetired(exchange) => Identity::Retired(exchange.stream()),
             Event::SessionClosed(_) => Identity::Closed,
-            _ => return,
-        };
-        self.0.push(fact);
-    }
-
-    fn diagnostic<E: fmt::Debug>(&mut self, cause: &E) {
-        diagnose(cause);
-    }
-
-    fn audit(&mut self, _: conn::Id<'d, ID>, state: audit::Snapshot) {
-        capture(state, self.1);
+            _ => return None,
+        })
     }
 }
 
-impl<'d, ID: route::Identity> life::Observer<conn::Id<'d, ID>, u64> for Log<'_, '_> {
-    fn observe(&mut self, event: life::Event<conn::Id<'d, ID>, u64>) {
+impl Recorded for &str {
+    fn select<C: Copy>(event: life::Event<C, u64>) -> Option<Self> {
         use sark_http::owner::Change;
 
-        let name = match event {
+        Some(match event {
             life::Event::SessionOpened(_) => "session-opened",
             life::Event::SessionEstablished(_) => "session-established",
             life::Event::ExchangeOpened(_) => "exchange-opened",
@@ -205,24 +186,15 @@ impl<'d, ID: route::Identity> life::Observer<conn::Id<'d, ID>, u64> for Log<'_, 
             life::Event::InputFinished(_) => "input-finished",
             life::Event::ResponseCommitted { .. } => "response-committed",
             life::Event::ResponseOwnership(effect) => match effect.change() {
-                Change::StagingAcquired(_) => return,
+                Change::StagingAcquired(_) => return None,
                 Change::Handoff => "response-handoff",
-                Change::StagingReleased(_) => return,
+                Change::StagingReleased(_) => return None,
                 Change::TransportReleased(_) => "response-transport-released",
             },
             life::Event::Terminal { .. } => "terminal",
             life::Event::ExchangeRetired(_) => "exchange-retired",
             life::Event::SessionClosed(_) => "session-closed",
-            _ => return,
-        };
-        self.0.push(name);
-    }
-
-    fn diagnostic<E: fmt::Debug>(&mut self, cause: &E) {
-        diagnose(cause);
-    }
-
-    fn audit(&mut self, _: conn::Id<'d, ID>, state: audit::Snapshot) {
-        capture(state, self.1);
+            _ => return None,
+        })
     }
 }

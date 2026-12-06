@@ -1,3 +1,4 @@
+use common::headers::Capture;
 use std::hint;
 
 use dope_test::alloc::Tracker;
@@ -15,25 +16,23 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn request_reuse_is_zero() {
     let mut conn = Connection::<Response>::try_new().expect("valid client connection");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
     let mut metadata = Metadata::new();
     metadata
         .push(b"x-owner", b"retained")
         .expect("valid owner metadata");
 
-    conn.streams()
-        .headers()
+    conn.egress()
         .request(
             request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata)
                 .expect("valid request fields"),
             Boundary::End,
         )
         .expect("first request admission");
-    conn.transfer().drain(usize::MAX);
+    conn.consume(usize::MAX);
 
     let (allocs, bytes) = Tracker::during(|| {
-        conn.streams()
-            .headers()
+        conn.egress()
             .request(
                 request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata)
                     .expect("valid request fields"),
@@ -47,10 +46,11 @@ fn request_reuse_is_zero() {
 #[test]
 fn decode_packs_once() {
     let metadata = Metadata::new();
-    let fields = common::headers::collect(
+    let fields = Capture::try_collect(
         request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata)
             .expect("valid request fields"),
-    );
+    )
+    .expect("emitted fields");
     let (head, (allocs, _)) = Tracker::usage(|| request::Head::from_fields(&fields));
     let head = head.expect("decoded request");
     assert_eq!(allocs, 1);

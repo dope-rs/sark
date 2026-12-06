@@ -1,16 +1,26 @@
 use crate::{
-    Code,
+    Code, message,
     protocol::request,
     server::{
-        config::{Call, Limits},
+        config::{self, Limits},
         input::Input,
         output::Phase,
         runtime::state,
     },
 };
 use o3::{base::cell::region, mem::slot};
-use o3::{buffer, depot::index::set};
-use sark_core::manifold::{schedule, stream::Boundary};
+use o3::{
+    buffer,
+    depot::{
+        self,
+        index::set,
+        queue::{indexed::lanes::entry, pool},
+    },
+};
+use sark_core::manifold::{
+    schedule::{self, LANES},
+    stream::Boundary,
+};
 use sark_h2::{server::response, stream::Key};
 use std::{
     convert::Infallible,
@@ -18,34 +28,35 @@ use std::{
     ptr::{self, NonNull},
 };
 
-type Slot<'id, 'a, C> = region::Value<region::Identity<'id>, slot::raw::Vacant<'a, C>>;
+type Row<'d, R> =
+    State<'d, R, <R as Application<'d>>::Producer, Code, <R as Application<'d>>::Trailers>;
+#[repr(transparent)]
+pub struct Reply<'id, 'a, 'd, A: Application<'d>>(
+    pub(in crate::server) region::Value<region::Identity<'id>, slot::raw::Vacant<'a, Row<'d, A>>>,
+);
 type Ready<'id, 'a> = region::Value<
     region::Identity<'id>,
-    set::Entry<&'a set::State<Call, usize, 3>, Call, usize, 3>,
+    set::Entry<&'a set::State<config::Call, usize, 3>, config::Call, usize, 3>,
 >;
 type Io<'id, 'a, 'd> = region::Value<region::Identity<'id>, &'a mut state::raw::Io<'d>>;
-type Begin<'id, 'row, C> = region::Value<region::Identity<'id>, schedule::Vacancy<'row, Key, C>>;
+type Frame<'frame, 'call, 'd, T> = (
+    pool::Front<'frame, message::Frame<'d>, ()>,
+    slot::Occupied<'call, Input<'d, T>>,
+);
 
 /// # Safety
-/// Publish only the selected call and return completed call payloads initialized.
-pub unsafe trait Application<'d> {
-    /// # Safety
-    /// The vacancy and ready entry belong to this same selected call.
-    unsafe fn begin_call<'id>(
-        head: request::Head,
-        limits: &Limits,
-        call: Begin<'id, '_, Self::Call>,
-        ready: Ready<'id, '_>,
-        boundary: Boundary,
-    );
+/// Consume each completed call and leave its original slot initialized.
+pub unsafe trait Application<'d>: Sized {
+    type Producer: Iterator;
+    type Trailers: Default + From<crate::metadata::Decoded>;
 
-    type Call;
+    fn route(head: request::Head) -> Result<Self, Code>;
 
     /// # Safety
     /// The slot contains completed Input from the same IO and ready row.
     /// Consume Input once and initialize the slot before returning.
     unsafe fn respond_call<'id>(
-        call: Slot<'id, '_, Self::Call>,
+        call: Reply<'id, '_, 'd, Self>,
         ready: Ready<'id, '_>,
         io: Io<'id, '_, 'd>,
         limits: &Limits,
@@ -77,8 +88,8 @@ pub enum State<'d, R, P: Iterator, C = Code, T = ()> {
 #[repr(C)]
 struct InputVariant<'d, R, T> {
     tag: u8,
-    route: R,
-    input: Input<'d, T>,
+    route: MaybeUninit<R>,
+    input: MaybeUninit<Input<'d, T>>,
 }
 
 #[repr(C)]
@@ -105,40 +116,35 @@ struct Status {
 }
 
 impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
-    /// # Safety
-    /// The vacancy and ready entry are the same original startup projection.
-    pub unsafe fn begin<'id>(
-        call: Begin<'id, '_, Self>,
+    pub(in crate::server) fn begin(
+        mut vacant: entry::raw::Slot<'_, Key, Self, LANES, false>,
         route: R,
         limit: usize,
         boundary: Boundary,
-        ready: Ready<'id, '_>,
     ) where
         T: Default,
     {
-        let mut vacant = call.into_inner();
-        let ready = ready.into_inner();
-        let target = vacant.as_mut_ptr().cast::<InputVariant<'d, R, T>>();
-        // SAFETY: the original repr(u8) input variant has this repr(C) field layout.
-        let place = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::addr_of_mut!((*target.as_ptr()).input)
-                    .cast::<MaybeUninit<Input<'d, T>>>(),
-            )
-        };
-        let input = Input::init(place, limit, boundary);
-        input.into_uninit();
+        let target = vacant
+            .as_mut_ptr()
+            .cast::<InputVariant<'d, R, T>>()
+            .as_ptr();
+        // SAFETY: the vacancy has the Input variant's repr(C) layout. Publish its tag last.
         unsafe {
-            ptr::addr_of_mut!((*target.as_ptr()).route).write(route);
-            ptr::addr_of_mut!((*target.as_ptr()).tag).write(0);
+            let input = (*target).input.as_mut_ptr();
+            (&raw mut (*input).deframer).write(message::Deframer::new(limit));
+            (&raw mut (*input).charge).write(0);
+            (&raw mut (*input).boundary).write(boundary);
+            (&raw mut (*input).trailers).write(T::default());
+            (*target).route.write(route);
+            (&raw mut (*target).tag).write(0);
             vacant.assume_init();
-        }
-        if matches!(boundary, Boundary::End) {
-            ready.set(set::Id::at::<0>());
         }
     }
 
-    pub fn reject(mut vacant: schedule::Vacancy<'_, Key, Self>, code: Code) {
+    pub(in crate::server) fn reject(
+        mut vacant: entry::raw::Slot<'_, Key, Self, LANES, false>,
+        code: Code,
+    ) {
         // SAFETY: this vacancy owns the unpublished payload. write_status initializes it in place.
         unsafe {
             Self::write_status(vacant.as_mut_ptr(), code, Phase::Head);
@@ -146,148 +152,6 @@ impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
                 .assume_init()
                 .move_to_back(schedule::WorkClass::Control.ready_lane());
         }
-    }
-
-    /// # Safety
-    /// The selected original slot still contains Input and its route has not been taken.
-    /// Consume the route exactly once before complete or take.
-    pub unsafe fn route(call: &mut Slot<'_, '_, Self>) -> R {
-        let at = call
-            .get_mut()
-            .get_mut()
-            .as_mut_ptr()
-            .cast::<InputVariant<'d, R, T>>();
-        unsafe { ptr::addr_of!((*at).route).read() }
-    }
-
-    /// # Safety
-    /// This original Input remains initialized. End the loan before complete or take.
-    pub unsafe fn trailers<'a>(call: &'a mut Slot<'_, '_, Self>) -> &'a mut T {
-        let at = call
-            .get_mut()
-            .get_mut()
-            .as_mut_ptr()
-            .cast::<InputVariant<'d, R, T>>();
-        unsafe { &mut *ptr::addr_of_mut!((*at).input.trailers) }
-    }
-
-    unsafe fn input_field<'a>(
-        call: &'a mut Slot<'_, '_, Self>,
-    ) -> slot::Occupied<'a, Input<'d, T>> {
-        let at = call
-            .get_mut()
-            .get_mut()
-            .as_mut_ptr()
-            .cast::<InputVariant<'d, R, T>>();
-        // SAFETY: this same completed Input transfers its sole destructor to the field loan.
-        unsafe {
-            slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*at).input).cast::<MaybeUninit<_>>())
-                .assume_init()
-        }
-    }
-
-    /// # Safety
-    /// Original call, ready and IO select completed Input whose route was taken.
-    /// Consume Input and detached owners once; initialize output before Application returns or parent Drop.
-    pub unsafe fn complete<'id, M>(
-        call: &mut Slot<'id, '_, Self>,
-        ready: &mut Ready<'id, '_>,
-        io: &mut Io<'id, '_, 'd>,
-    ) -> Result<M, Code>
-    where
-        M: prost::Message + Default,
-    {
-        let index = ready.get_mut().index().raw();
-        let io = io.get_mut();
-        let mut input = unsafe { Self::input_field(call) };
-        unsafe { io.release(index, input.get_mut()) };
-        let decoded = match unsafe { io.one(index) } {
-            Ok(front) => M::decode(front.get().cursor()).map_err(|_error| Code::Internal),
-            Err(code) => Err(code),
-        };
-        drop(input);
-        unsafe { io.clear_frames(index) };
-        decoded
-    }
-
-    /// # Safety
-    /// Original call, ready and IO select completed Input whose route was taken.
-    /// Consume Input and detached owners once; initialize output before Application returns or parent Drop.
-    pub unsafe fn take<'id>(
-        call: &mut Slot<'id, '_, Self>,
-        ready: &mut Ready<'id, '_>,
-        io: &mut Io<'id, '_, 'd>,
-    ) -> Result<crate::message::Frame<'d>, Code> {
-        let index = ready.get_mut().index().raw();
-        let io = io.get_mut();
-        let mut input = unsafe { Self::input_field(call) };
-        unsafe { io.release(index, input.get_mut()) };
-        let selected = unsafe { io.one(index) };
-        drop(input);
-        match selected {
-            Ok(front) => Ok(front.pop()),
-            Err(code) => {
-                unsafe { io.clear_frames(index) };
-                Err(code)
-            }
-        }
-    }
-
-    /// # Safety
-    /// Input was consumed from this original slot and IO. Failed encoding leaves
-    /// Empty Pending, so the same slot can receive Status without another destructor.
-    pub unsafe fn unary<'id, I: buffer::raw::Initializer>(
-        call: &mut Slot<'id, '_, Self>,
-        io: &mut Io<'id, '_, 'd>,
-        value: I,
-        limits: &Limits,
-    ) -> Result<(), Code> {
-        let at = call
-            .get_mut()
-            .get_mut()
-            .as_mut_ptr()
-            .cast::<UnaryVariant<'d>>();
-        unsafe {
-            ptr::addr_of_mut!((*at).pending).write(response::raw::Pending::Empty);
-            ptr::addr_of_mut!((*at).phase).write(Phase::Head);
-            ptr::addr_of_mut!((*at).tag).write(1);
-            io.get_mut().encode::<false, true, _>(
-                &mut *ptr::addr_of_mut!((*at).pending),
-                value,
-                limits,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// # Safety
-    /// Input was consumed; the original slot and ready entry receive one producer.
-    pub unsafe fn stream<'id>(call: &mut Slot<'id, '_, Self>, producer: P, ready: Ready<'id, '_>) {
-        let at = call
-            .get_mut()
-            .get_mut()
-            .as_mut_ptr()
-            .cast::<Stream<'d, P>>();
-        unsafe {
-            ptr::addr_of_mut!((*at).producer).write(producer);
-            ptr::addr_of_mut!((*at).item).write(None);
-            ptr::addr_of_mut!((*at).pending).write(response::raw::Pending::Empty);
-            ptr::addr_of_mut!((*at).phase).write(Phase::Head);
-            ptr::addr_of_mut!((*at).tag).write(2);
-        }
-        ready.into_inner().set(set::Id::at::<1>());
-    }
-
-    /// # Safety
-    /// Input was consumed and this original slot contains no owned output payload.
-    pub unsafe fn status(call: &mut Slot<'_, '_, Self>, code: Code) {
-        unsafe {
-            Self::write_status(
-                NonNull::from(call.get_mut().get_mut()).cast(),
-                code,
-                Phase::Head,
-            )
-        };
     }
 
     /// # Safety
@@ -308,7 +172,11 @@ impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
     /// # Safety
     /// This unchanged original row was selected from its owner's semantic bitmap.
     pub(in crate::server) unsafe fn input(&mut self) -> &mut Input<'d, T> {
-        unsafe { &mut (*ptr::from_mut(self).cast::<InputVariant<'d, R, T>>()).input }
+        unsafe {
+            (*ptr::from_mut(self).cast::<InputVariant<'d, R, T>>())
+                .input
+                .assume_init_mut()
+        }
     }
 
     /// # Safety
@@ -329,5 +197,123 @@ impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
         &mut self,
     ) -> &mut State<'d, Infallible, P, Infallible, T> {
         unsafe { &mut *ptr::from_mut(self).cast() }
+    }
+}
+
+impl<'id, 'd, R: Application<'d>> Reply<'id, '_, 'd, R> {
+    fn slot(&mut self) -> &mut MaybeUninit<Row<'d, R>> {
+        self.0.get_mut().get_mut()
+    }
+
+    unsafe fn request(&mut self) -> &mut InputVariant<'d, R, R::Trailers> {
+        // SAFETY: the caller retains the published Input tag. Each payload has independent ownership.
+        unsafe { &mut *self.slot().as_mut_ptr().cast() }
+    }
+
+    /// # Safety
+    /// The selected original slot still contains Input and its route has not been taken.
+    /// Consume the route exactly once before complete or take.
+    pub unsafe fn route(&mut self) -> R {
+        unsafe { self.request().route.assume_init_read() }
+    }
+
+    /// # Safety
+    /// This original Input remains initialized. End the loan before complete or take.
+    pub unsafe fn trailers(&mut self) -> &mut R::Trailers {
+        unsafe { &mut self.request().input.assume_init_mut().trailers }
+    }
+
+    unsafe fn frame<'call, 'frame>(
+        &'call mut self,
+        ready: &mut Ready<'id, '_>,
+        io: &'frame mut Io<'id, '_, 'd>,
+    ) -> Result<Frame<'frame, 'call, 'd, R::Trailers>, Code> {
+        // SAFETY: the completed semantic turn retained this exact Input and its empty DATA lane.
+        let input = unsafe { slot::raw::Vacant::new(&mut self.request().input).assume_init() };
+        let io = io.get_mut();
+        io.input.used -= input.charge;
+        let index = ready.get_mut().index().raw();
+        let mut frames = unsafe { depot::raw::Project::project(&mut io.input.messages, index) };
+        if frames.count().get() != 1 {
+            drop(input);
+            frames.clear();
+            return Err(Code::InvalidArgument);
+        }
+        // SAFETY: the selected exclusive lane has exactly one initialized head.
+        Ok(unsafe { depot::raw::Project::<(), pool::Head>::project((frames, input), ()) })
+    }
+
+    /// # Safety
+    /// Original call, ready and IO select completed Input whose route was taken.
+    /// Consume Input and detached owners once; initialize output before Application returns or parent Drop.
+    pub unsafe fn complete<M>(
+        &mut self,
+        ready: &mut Ready<'id, '_>,
+        io: &mut Io<'id, '_, 'd>,
+    ) -> Result<M, Code>
+    where
+        M: prost::Message + Default,
+    {
+        let (front, input) = unsafe { self.frame(ready, io)? };
+        let decoded = M::decode(front.get().cursor()).map_err(|_error| Code::Internal);
+        drop(input);
+        drop(front.pop());
+        decoded
+    }
+
+    /// # Safety
+    /// Original call, ready and IO select completed Input whose route was taken.
+    /// Consume Input and detached owners once; initialize output before Application returns or parent Drop.
+    pub unsafe fn take(
+        &mut self,
+        ready: &mut Ready<'id, '_>,
+        io: &mut Io<'id, '_, 'd>,
+    ) -> Result<crate::message::Frame<'d>, Code> {
+        let (front, input) = unsafe { self.frame(ready, io)? };
+        drop(input);
+        Ok(front.pop())
+    }
+
+    /// # Safety
+    /// Input was consumed from this original slot and IO. Failed encoding leaves
+    /// Empty Pending, so the same slot can receive Status without another destructor.
+    pub unsafe fn unary<I: buffer::raw::Initializer>(
+        &mut self,
+        io: &mut Io<'id, '_, 'd>,
+        value: I,
+        limits: &Limits,
+    ) -> Result<(), Code> {
+        let at = self.slot().as_mut_ptr().cast::<UnaryVariant<'d>>();
+        unsafe {
+            ptr::addr_of_mut!((*at).pending).write(response::raw::Pending::Empty);
+            ptr::addr_of_mut!((*at).phase).write(Phase::Head);
+            ptr::addr_of_mut!((*at).tag).write(1);
+            io.get_mut().encode::<false, true, _>(
+                &mut *ptr::addr_of_mut!((*at).pending),
+                value,
+                limits,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// Input was consumed; the original slot and ready entry receive one producer.
+    pub unsafe fn stream(&mut self, producer: R::Producer, ready: Ready<'id, '_>) {
+        let at = self.slot().as_mut_ptr().cast::<Stream<'d, R::Producer>>();
+        unsafe {
+            ptr::addr_of_mut!((*at).producer).write(producer);
+            ptr::addr_of_mut!((*at).item).write(None);
+            ptr::addr_of_mut!((*at).pending).write(response::raw::Pending::Empty);
+            ptr::addr_of_mut!((*at).phase).write(Phase::Head);
+            ptr::addr_of_mut!((*at).tag).write(2);
+        }
+        ready.into_inner().set(set::Id::at::<1>());
+    }
+
+    /// # Safety
+    /// Input was consumed and this original slot contains no owned output payload.
+    pub unsafe fn status(&mut self, code: Code) {
+        unsafe { Row::<R>::write_status(NonNull::from(self.slot()).cast(), code, Phase::Head) };
     }
 }

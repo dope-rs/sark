@@ -12,6 +12,7 @@ use sark_http::field::{
     self, Entry, Pseudo, Value,
     metadata::{section::storage::Tag, strings::Encoding},
 };
+use sark_http::literal;
 
 use crate::common::h3::{Framing, H3PlainRouter, H3Router, Routing};
 
@@ -40,34 +41,37 @@ fn decodes_huffman_plan() {
     let mut qpack = Encoder::new();
     qpack.set_encoding(Encoding::Huffman);
     let wire = qpack
-        .try_frame(Id::ZERO, [
-            const { Entry::pseudo(Pseudo::Path, field::literal!(Value::try_bytes(b"/json"))) },
-            const { Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https"))) },
-            const { Entry::pseudo(Pseudo::Authority, field::literal!(Value::try_bytes(b"x"))) },
-            const { Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET"))) },
-            const {
-                Entry::new(
-                    field::literal!(field::Lower::try_bytes(b"x-ignored")),
-                    field::literal!(Value::try_bytes(b"discarded huffman value")),
-                )
-            },
-            const {
-                Entry::new(
-                    field::literal!(field::Lower::try_bytes(b"x-name")),
-                    field::literal!(Value::try_bytes(b"alice")),
-                )
-            },
-            const {
-                Entry::new(
-                    field::literal!(field::Lower::try_bytes(b"content-length")),
-                    field::literal!(Value::try_bytes(b"0")),
-                )
-            },
-        ])
+        .try_frame(
+            Id::ZERO,
+            [
+                const { Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/json"))) },
+                const { Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))) },
+                const { Entry::pseudo(Pseudo::Authority, literal!(Value::try_bytes(b"x"))) },
+                const { Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET"))) },
+                const {
+                    Entry::new(
+                        literal!(field::Lower::try_bytes(b"x-ignored")),
+                        literal!(Value::try_bytes(b"discarded huffman value")),
+                    )
+                },
+                const {
+                    Entry::new(
+                        literal!(field::Lower::try_bytes(b"x-name")),
+                        literal!(Value::try_bytes(b"alice")),
+                    )
+                },
+                const {
+                    Entry::new(
+                        literal!(field::Lower::try_bytes(b"content-length")),
+                        literal!(Value::try_bytes(b"0")),
+                    )
+                },
+            ],
+        )
         .expect("Huffman request");
     let mut server = app.try_conn().expect("H3 connection");
     Receive::new(&mut server)
-        .owned(Id::ZERO, wire, Boundary::End)
+        .append(Id::ZERO, wire, Boundary::End)
         .expect("Huffman ingress");
     let head = loop {
         match server.events().poll_token().expect("H3 request event") {
@@ -87,29 +91,29 @@ fn decodes_huffman_plan() {
 }
 
 #[test]
-fn rejects_incomplete_and_conflicting_request_fields() {
+fn rejects_malformed_fields() {
     let app = H3Router::new();
     let mut qpack = Encoder::new();
     let fields = [
-        const { Entry::pseudo(Pseudo::Method, field::literal!(Value::try_bytes(b"GET"))) },
-        const { Entry::pseudo(Pseudo::Scheme, field::literal!(Value::try_bytes(b"https"))) },
+        const { Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET"))) },
+        const { Entry::pseudo(Pseudo::Scheme, literal!(Value::try_bytes(b"https"))) },
         const {
             Entry::pseudo(
                 Pseudo::Authority,
-                field::literal!(Value::try_bytes(b"origin.example")),
+                literal!(Value::try_bytes(b"origin.example")),
             )
         },
-        const { Entry::pseudo(Pseudo::Path, field::literal!(Value::try_bytes(b"/json"))) },
+        const { Entry::pseudo(Pseudo::Path, literal!(Value::try_bytes(b"/json"))) },
         const {
             Entry::new(
-                field::literal!(field::Lower::try_bytes(b"host")),
-                field::literal!(Value::try_bytes(b"other.example")),
+                literal!(field::Lower::try_bytes(b"host")),
+                literal!(Value::try_bytes(b"other.example")),
             )
         },
         const {
             Entry::new(
-                field::literal!(field::Lower::try_bytes(b"x-name")),
-                field::literal!(Value::try_bytes(b"alice")),
+                literal!(field::Lower::try_bytes(b"x-name")),
+                literal!(Value::try_bytes(b"alice")),
             )
         },
     ];
@@ -120,7 +124,7 @@ fn rejects_incomplete_and_conflicting_request_fields() {
     ] {
         let wire = qpack.try_frame(id, fields).expect("H3 frame");
         Receive::new(&mut server)
-            .owned(id, wire, Boundary::End)
+            .append(id, wire, Boundary::End)
             .expect("request framing");
         assert!(matches!(
             server.events().poll_token().expect("stream rejection"),

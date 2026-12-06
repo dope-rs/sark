@@ -7,10 +7,7 @@ use crate::{
         task::{
             self,
             timers::Transitions,
-            works::{
-                self,
-                events::{Opening, Stream},
-            },
+            works::{self, events::Stream},
         },
     },
     stream::Key,
@@ -54,7 +51,7 @@ where
     fn head(
         self,
         head: Head<Self::Fields>,
-        opening: &mut Opening<
+        opening: &mut task::raw::Opening<
             '_,
             '_,
             '_,
@@ -122,13 +119,13 @@ where
                 match route {
                     ControlFlow::Break(row) => row.data(native, data, boundary),
                     ControlFlow::Continue(Some(row)) => {
-                        let control = router.receive::<_, _, _, _, 9, 1, true>(
+                        let control = works::raw::dispatch::<_, _, _, _, 9, 0, true, 1, 1>(
+                            router,
                             row,
                             &mut book.body_credit,
                             native,
-                            [data],
-                            boundary,
                             turn,
+                            [([data], boundary)],
                         );
                         book.requests.account(control);
                     }
@@ -149,7 +146,7 @@ where
                 return self
                     .head(
                         head,
-                        &mut Opening::new(book, native, turn, key, boundary),
+                        &mut task::raw::Opening::new(book, native, turn, key, boundary),
                         permit,
                         router,
                     )
@@ -174,13 +171,13 @@ where
                             .observe(life::Event::InputFinished(exchange::Id::new(
                                 turn.owner, key,
                             )));
-                        let control = router.receive::<_, _, _, _, 9, 0, true>(
+                        let control = works::raw::dispatch::<_, _, _, _, 9, 0, true, 0, 1>(
+                            router,
                             row.into_inner(),
                             &mut book.body_credit,
                             native,
-                            [],
-                            boundary,
                             turn,
+                            [([], boundary)],
                         );
                         book.requests.account(control);
                     }
@@ -277,7 +274,7 @@ where
     fn head(
         self,
         head: Head<R::Plan>,
-        opening: &mut Opening<
+        opening: &mut task::raw::Opening<
             '_,
             '_,
             '_,

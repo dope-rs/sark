@@ -49,10 +49,11 @@ pub trait Execute<
     ID,
     W,
     L,
-    V,
+    D,
     Zip,
     A,
->: super::Head<'env, 'd, ID, W, L, OP> where
+>: Sized where
+    D: super::Head<'env, 'd, ID, W, L, OP>,
     ID: Identity,
     W: Spec + 'd,
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
@@ -68,20 +69,19 @@ pub trait Execute<
         const FRESH: bool,
         O,
         Source,
-        Value: BorrowMut<V>,
+        Value: BorrowMut<Self>,
     >(
-        native: super::Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
+        native: super::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
         source: slot::Occupied<'_, Source>,
         value: Value,
-        advance: super::Consumption<'_, '_, Self::Wire>,
-        scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
+        advance: session::raw::Consumption<'_, '_, D::Wire>,
+        scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         message: session::raw::Message<conn::Id<'d, ID>, ()>,
-        resources: super::Resources<'env, '_, Self::State, Self::Date<'_>, Zip, A, QUOTA>,
-    ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
+        inputs: session::raw::Resources<'env, '_, D::State, D::Date<'_>, Zip, A, QUOTA>,
+    ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
-        'd: 'a + 'w,
         O: request::Source,
-        Source: session::raw::Origin<Self::Schema, Self::Storage, O>;
+        Source: session::raw::Origin<D::Schema, D::Storage, O>;
 }
 
 impl<
@@ -101,7 +101,7 @@ impl<
     A,
     Key,
     Member,
-> Execute<'env, 'd, POLLED, REPEAT, Q, 0, false, OP, ID, W, L, V, &'zip mut Zip, A> for D
+> Execute<'env, 'd, POLLED, REPEAT, Q, 0, false, OP, ID, W, L, D, &'zip mut Zip, A> for V
 where
     ID: Identity,
     W: Spec + 'd,
@@ -143,13 +143,12 @@ where
         mut native: super::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
         source: slot::Occupied<'_, Source>,
         mut value: Value,
-        mut advance: super::Consumption<'_, '_, D::Wire>,
+        mut advance: session::raw::Consumption<'_, '_, D::Wire>,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         message: session::raw::Message<conn::Id<'d, ID>, ()>,
-        resources: super::Resources<'env, '_, D::State, D::Date<'_>, &'zip mut Zip, A, Q>,
+        inputs: session::raw::Resources<'env, '_, D::State, D::Date<'_>, &'zip mut Zip, A, Q>,
     ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
-        'd: 'a + 'w,
         O: request::Source,
         Source: session::raw::Origin<D::Schema, D::Storage, O>,
     {
@@ -158,13 +157,13 @@ where
         let life = &mut *scope.life;
         let exchange = message.exchange;
         let response = message.response;
-        let super::Resources {
+        let session::raw::Resources {
             app,
             date,
             gzip,
             stream: target,
             quota,
-        } = resources;
+        } = inputs;
         let (turn, input);
         let mut native = 'failed: {
             let kept;
@@ -186,7 +185,7 @@ where
                                 );
                             }
                         };
-                    let reply =
+                    let mut reply =
                         <D::Route as Invoke<'d, D::State, &mut V>>::invoke::<O>(request, app);
                     let policy = <D::Route as PolicyOf>::POLICY;
                     let coding = response.coding();
@@ -195,12 +194,7 @@ where
                         policy,
                         response,
                     };
-                    let mode = if POLLED {
-                        Mode::new::<false>(policy.mode, coding, gzip)
-                    } else {
-                        Mode::new::<true>(policy.mode, coding, gzip)
-                    };
-                    let mut reply = reply;
+                    let mode = Mode::select::<POLLED>(policy.mode, coding, gzip);
                     'borrowed: {
                         if !POLLED && coding.allows_plain() && matches!(mode, Mode::Plain) {
                             if let Some(head) = <<D::Route as Invoke<'d, D::State, &mut V>>::Response<
@@ -226,7 +220,7 @@ where
                                             writer.checkpoint,
                                             &*advance.wire,
                                             &mut advance.consumed,
-                                            &mut (*turn_ptr).remaining,
+                                            &mut (*turn_ptr).writer.remaining,
                                         )
                                     };
                                 }
@@ -358,12 +352,12 @@ where
             };
         };
         turn.writer.rewind(&mut native);
-        ControlFlow::Break(unsafe { turn.idle(scope.state, input, native, life) })
+        ControlFlow::Break(turn.idle(unsafe { &*scope.state }, input, native, life))
     }
 }
 
 impl<'env, 'd, const FAMILY: usize, const OP: usize, D, ID, W, L, V>
-    Execute<'env, 'd, true, false, 0, FAMILY, true, OP, ID, W, L, V, (), ()> for D
+    Execute<'env, 'd, true, false, 0, FAMILY, true, OP, ID, W, L, D, (), ()> for V
 where
     'd: 'env,
     ID: Identity,
@@ -401,25 +395,24 @@ where
         native: super::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
         source: slot::Occupied<'_, Source>,
         mut value: Value,
-        advance: super::Consumption<'_, '_, D::Wire>,
+        advance: session::raw::Consumption<'_, '_, D::Wire>,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         message: session::raw::Message<conn::Id<'d, ID>, ()>,
-        resources: super::Resources<'env, '_, D::State, D::Date<'_>, (), (), 0>,
+        inputs: session::raw::Resources<'env, '_, D::State, D::Date<'_>, (), (), 0>,
     ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
-        'd: 'a + 'w,
         O: request::Source,
         Source: session::raw::Origin<D::Schema, D::Storage, O>,
     {
         let result = upgrade::open::<D::Route, D::State, O, _>(
             Borrow::<session::raw::HeadData<D::Schema, O>>::borrow(&*source),
             BorrowMut::<V>::borrow_mut(&mut value),
-            resources.app,
+            inputs.app,
         );
         drop(value);
         let source = <Source as session::raw::Origin<D::Schema, D::Storage, O>>::release(source);
         unsafe {
-            upgrade::connect::<HEAD, FAMILY, OP, ID, W, L, D, _>(
+            upgrade::raw::connect::<HEAD, FAMILY, OP, ID, W, L, D, _>(
                 result, scope, message, advance, source, native,
             )
         }

@@ -102,7 +102,7 @@ impl<'a, const WIRE: bool> Entry<'a, WIRE> {
     pub fn try_span(&self) -> Result<span::Span, span::Error> {
         let start = self.start();
         if WIRE && start < u32::MAX as usize {
-            return Ok(span::Span::pack(start, self.bytes.len()));
+            return Ok(span::Span::pack(start, self.bytes.len() as u32));
         }
         span::Span::checked(start, self.bytes.len())
     }

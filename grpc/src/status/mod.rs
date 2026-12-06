@@ -20,8 +20,8 @@ use sark_http::{
 };
 
 use crate::{
-    client, details, message, metadata,
-    protocol::section::{self, Owner, Terminal, Trailers, seal},
+    Retained, client, details, message, metadata,
+    protocol::section::{self, Terminal, Trailers, seal},
 };
 
 pub(crate) mod repr;
@@ -162,7 +162,7 @@ impl Status {
     }
 
     pub(crate) fn from_owner(
-        owner: Owner,
+        owner: Retained,
         section: Section,
         initial: Option<status::Code>,
     ) -> Result<Self, Self> {

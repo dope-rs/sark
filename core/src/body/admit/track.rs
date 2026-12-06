@@ -59,21 +59,18 @@ impl<P, B: admit::Extent> Track<P, B> {
         Ok(())
     }
 
-    fn try_next(&self, added: usize) -> Result<usize, body::Error> {
-        let next = self.len.checked_add(added).ok_or(body::Error::Overflow {
-            current: self.len,
-            added,
-        })?;
-        if next > self.bound() {
+    fn try_len(&self, next: usize) -> Result<usize, body::Error> {
+        let bound = self.bound();
+        if next > bound {
             return Err(if B::is_exact(self.kind) {
                 body::Error::LengthMismatch {
                     actual: next,
-                    declared: self.bound(),
+                    declared: bound,
                 }
             } else {
                 body::Error::TooLarge {
                     actual: next,
-                    limit: self.bound(),
+                    limit: bound,
                 }
             });
         }
@@ -96,11 +93,7 @@ impl<B: admit::Extent> Track<admit::Open, B> {
         mut self,
         len: usize,
     ) -> Result<Track<admit::Finished, B>, body::Error> {
-        self.len = self.try_next(len)?;
-        self.try_complete()
-    }
-
-    pub(super) fn try_complete(self) -> Result<Track<admit::Finished, B>, body::Error> {
+        self.len = self.try_len(len)?;
         self.try_check()?;
         Ok(Track {
             bound: self.bound,
@@ -120,22 +113,22 @@ impl<B: admit::Extent> Track<admit::Open, B> {
         &mut self,
         added: usize,
     ) -> Result<admit::Advance<'_, admit::Open, B>, body::Error> {
-        let next = self.try_next(added)?;
+        let next = self.len.checked_add(added).ok_or(body::Error::Overflow {
+            current: self.len,
+            added,
+        })?;
+        let next = self.try_len(next)?;
         Ok(admit::Advance { track: self, next })
     }
 
     pub(in crate::body) fn try_exact(&mut self, len: usize) -> Result<(), body::Error> {
-        match self.retention() {
-            admit::Retention::Retained if self.len != len => Err(body::Error::SegmentMismatch),
-            admit::Retention::Retained => Ok(()),
-            admit::Retention::Discarded => {
-                let added = len
-                    .checked_sub(self.len)
-                    .ok_or(body::Error::SegmentMismatch)?;
-                self.try_advance(added)?.commit();
-                Ok(())
+        if self.len != len {
+            if len < self.len || self.retention == admit::Retention::Retained {
+                return Err(body::Error::SegmentMismatch);
             }
+            self.len = self.try_len(len)?;
         }
+        Ok(())
     }
 }
 
@@ -169,7 +162,7 @@ impl<B: admit::Extent> Track<admit::Finished, B> {
     pub fn try_body<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy>(
         self,
         source: segments::raw::Data<'d, I, R>,
-    ) -> flow::raw::Admission<'d, C, (Self, segments::raw::Data<'d, I, R>), I, R> {
+    ) -> body::Projection<'d, C, (Self, segments::raw::Data<'d, I, R>), I, R> {
         let len = self.len();
         if let Err(error) = self.try_storage(source.len().get()) {
             return Err(Rejected::new((self, source), error));
@@ -186,7 +179,7 @@ impl<B: admit::Extent> Track<admit::Finished, B> {
     pub fn try_empty<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy>(
         self,
         scan: C::Scan,
-    ) -> flow::raw::Admission<'d, C, Self, I, R> {
+    ) -> body::Projection<'d, C, Self, I, R> {
         if let Err(error) = self.try_storage(0) {
             return Err(Rejected::new(self, error));
         }

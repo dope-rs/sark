@@ -50,49 +50,49 @@ impl<'a, O, C> Projection<'a, O, C> {
 
 impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
     pub fn close<P: rules::Policy, H: block::Initial>(
-        self,
+        mut self,
         session: manifold::Session<'_, P, H>,
     ) -> Closed {
         if O::ENABLED {
             let mut queues = session.h3.queues;
-            let order = [budget::WriteClass::Critical, budget::WriteClass::Regular]
-                .map(|class| (class.lane(), ()));
-            while let Some((id, charge)) = queues
-                .writes
-                .take_first(order)
-                .map(|((), (write, _))| (write.stream_id(), write.retained()))
-            {
-                Projection::new(self.observer, self.handle).unstage(owner::Effect::new(
-                    id,
-                    charge,
-                    owner::Change::StagingReleased(cause::Staging::Closed),
-                ));
+            for class in [budget::WriteClass::Critical, budget::WriteClass::Regular] {
+                while let Some(front) = queues.writes.bind_front(class.lane()) {
+                    let (id, charge) = {
+                        let write = front.unlink();
+                        (write.stream_id(), write.retained())
+                    };
+                    self.apply(
+                        id,
+                        charge,
+                        owner::Change::StagingReleased(cause::Staging::Closed),
+                    );
+                }
             }
-        } else {
-            drop(session);
         }
         Closed(())
     }
 
-    pub(in crate::manifold) fn admitted(self, charge: hold::Charge, id: Id) {
-        if !O::ENABLED || id.kind() != Kind::ClientBidi {
-            return;
-        }
-        let mut sink = owners::Sink::new(self.observer, self.handle);
-        sink.apply(owner::Effect::new(id, charge, owner::Change::Handoff));
+    pub(in crate::manifold) fn admitted(mut self, charge: hold::Charge, id: Id) {
+        self.apply(id, charge, owner::Change::Handoff);
     }
 
-    pub(in crate::manifold) fn retired(self, id: Id, charge: hold::Charge, cause: cause::Staging) {
+    pub(in crate::manifold) fn retired(
+        mut self,
+        id: Id,
+        charge: hold::Charge,
+        cause: cause::Staging,
+    ) {
         if O::ENABLED && !charge.is_empty() {
-            self.unstage(owner::Effect::new(
-                id,
-                charge,
-                owner::Change::StagingReleased(cause),
-            ));
+            self.apply(id, charge, owner::Change::StagingReleased(cause));
         }
     }
 
-    pub(in crate::manifold) fn discarded(self, charge: hold::Charge, id: Id, gone: admit::Cause) {
+    pub(in crate::manifold) fn discarded(
+        mut self,
+        charge: hold::Charge,
+        id: Id,
+        gone: admit::Cause,
+    ) {
         if !O::ENABLED {
             return;
         }
@@ -101,20 +101,13 @@ impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
             admit::Cause::Reset => cause::Staging::Reset,
             admit::Cause::Finished | admit::Cause::Retired => cause::Staging::Closed,
         };
-        self.unstage(owner::Effect::new(
-            id,
-            charge,
-            owner::Change::StagingReleased(cause),
-        ));
+        self.apply(id, charge, owner::Change::StagingReleased(cause));
     }
 
-    pub(in crate::manifold) fn unstage(self, effect: owner::Effect<Id>) {
-        if !O::ENABLED {
-            return;
-        }
-        if effect.key().kind() == Kind::ClientBidi {
-            let mut sink = owners::Sink::new(self.observer, self.handle);
-            sink.apply(effect);
+    fn apply(&mut self, id: Id, charge: hold::Charge, change: owner::Change) {
+        if O::ENABLED && id.kind() == Kind::ClientBidi {
+            owners::Sink::new(self.observer, self.handle)
+                .apply(owner::Effect::new(id, charge, change));
         }
     }
 }
@@ -194,7 +187,7 @@ impl From<resident::Error> for Reset {
     }
 }
 
-impl<'a, 'd, const ID: u8, O> Projection<'a, O, id::Handle<id::Driver<'d>, ID>>
+impl<'d, const ID: u8, O> Projection<'_, O, id::Handle<id::Driver<'d>, ID>>
 where
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
     O::Retention: release::Mode,

@@ -21,7 +21,7 @@ pub(in crate::app::serve::handle) fn build<M>(
     connect: duplex::Connect,
 ) -> Head {
     let symbols = &spec.state_generics;
-    let [n_name, n_slot] = symbols.locals(["__name", "__slot"]);
+    let [n_name, n_slot] = symbols.idents(["__name", "__slot"]);
     use quote::{format_ident, quote};
 
     let ns_core = &paths.core;
@@ -140,14 +140,14 @@ pub(in crate::app::serve::handle) fn build<M>(
         cause,
     };
     let built = {
-        let [n_field, n_input] = symbols.locals(["__field", "__input"]);
-        let [n_known, n_method] = symbols.locals(["__known", "__method"]);
-        let [n_mbytes] = symbols.locals(["__method_bytes"]);
-        let [n_mkey, n_name] = symbols.locals(["__method_key", "__name"]);
-        let [n_proto, n_kept] = symbols.locals(["__protocol", "__retained"]);
-        let n_rproto = symbols.local("__route_protocol");
-        let [n_tag, n_target] = symbols.locals(["__tag", "__target"]);
-        let [n_value, v_this] = symbols.locals(["__value", "this"]);
+        let [n_field, n_input] = symbols.idents(["__field", "__input"]);
+        let [n_known, n_method] = symbols.idents(["__known", "__method"]);
+        let n_mbytes = symbols.ident("__method_bytes");
+        let n_mkey = symbols.ident("__method_key");
+        let [n_proto, n_kept] = symbols.idents(["__protocol", "__retained"]);
+        let n_rproto = symbols.ident("__route_protocol");
+        let [n_tag, n_target] = symbols.idents(["__tag", "__target"]);
+        let [n_value, v_this] = symbols.idents(["__value", "this"]);
         use quote::quote;
 
         let requests = &params;

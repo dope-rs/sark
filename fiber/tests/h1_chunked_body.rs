@@ -1,7 +1,7 @@
-use sark_fiber::server::Serve as _;
+use std::convert::Infallible;
 pub mod common;
 
-use std::{convert::Infallible, net::Shutdown, time::Duration};
+use std::{net::Shutdown, time::Duration};
 
 use common::{
     h1::retained,
@@ -22,15 +22,12 @@ fn empty_chunked_routes() {
     pair.run(
         |context, listener| {
             let failures = Default::default();
-            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            let _done = ChunkedDispatch::serve(
+            let reports = Plan::try_plain::<ChunkedDispatch, _>(
                 plan.with_bound(listener),
                 context,
                 retained::State(&failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut reports,
-                crate::common::expect,
-            );
+            ).expect("server execution");
             reports.events().expect("retirement");
             assert!(failures.take().is_empty());
             Ok::<(), Infallible>(())
@@ -124,15 +121,12 @@ fn chunked_body_contracts() {
         pair.run(
             |context, listener| {
                 let failures = &Default::default();
-                let mut reports = Plan::try_reports(&plan).expect(name);
-                let _done = ChunkedDispatch::serve(
+                let reports = Plan::try_plain::<ChunkedDispatch, _>(
                     plan.with_bound(listener),
                     context,
                     retained::State(failures),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
-                    &mut reports,
-                    |_, outcome| outcome.map_err(|failure| failure.cause).expect(name),
-                );
+                ).expect("server execution");
                 reports.events().expect(name);
                 let failures = failures.take();
                 assert!(failures.is_empty(), "{name}: retention: {failures:?}");

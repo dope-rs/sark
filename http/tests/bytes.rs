@@ -10,8 +10,8 @@ fn usize_parser_bounds() {
     assert!(Ascii::new(overflow.as_bytes()).parse_usize() == Err(IntError::Overflow));
     assert!(Ascii::new(b"").parse_usize() == Err(IntError::Empty));
     assert!(Ascii::new(b"+1").parse_usize() == Err(IntError::InvalidByte));
-    assert!(Ascii::new(b"42x").parse_prefix() == Ok((42, 2)));
-    assert!(Ascii::new(b"x42").parse_prefix() == Err(IntError::InvalidByte));
+    assert!(Ascii::new(b"42x").prefix() == Ok((42, b"x".as_slice())));
+    assert!(Ascii::new(b"x42").prefix() == Err(IntError::InvalidByte));
 }
 
 #[test]
@@ -39,14 +39,13 @@ fn narrow_unsigned_bounds() {
 }
 
 #[test]
-fn fragmented_decimal_matches_the_first_wire_error() {
-    for wire in [
-        b"".as_slice(),
-        b"0000000000000000000018446744073709551615",
-        b"18446744073709551616x",
-        b"1x8446744073709551616",
+fn decimal_across_splits() {
+    for (wire, expected) in [
+        (b"".as_slice(), Err(IntError::Empty)),
+        (b"0000000000000000000018446744073709551615", Ok(u64::MAX)),
+        (b"18446744073709551616x", Err(IntError::Overflow)),
+        (b"1x8446744073709551616", Err(IntError::InvalidByte)),
     ] {
-        let expected = Ascii::new(wire).parse_u64();
         for split in 0..=wire.len() {
             let (first, rest) = wire.split_at(split);
             let value = Ascii::new(first).extend_u64(Err(IntError::Empty));

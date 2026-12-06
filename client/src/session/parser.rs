@@ -1,56 +1,23 @@
-use dope::manifold::network::conn::egress::metadata::Queue;
-use std::{convert::Infallible, mem, ops::ControlFlow};
+use std::{convert::Infallible, mem};
 
-use dope::core::driver::{
-    self,
-    route::Identity,
-    schedule::{app::Work, ready},
-};
+use dope::core::driver::{self, route::Identity, schedule::app::Work};
+use dope::manifold::client::port::Drain;
 use dope::manifold::{
     app::receive,
-    client::{app, close, close::Request as _, conn, session, session::response::work},
+    client::{Destination, close, close::Request as _, conn, session, session::response::work},
     network::{conn::egress, wire},
 };
-use o3::{
-    base::{cell::region, time::Positive},
-    buffer::resident,
-    mem::quota,
-};
+use o3::{base::cell::region, buffer::resident};
 use sark_http::h1::head::response;
 
 use crate::{
-    exchange::{Reuse, request},
+    exchange::request,
     protocol::{
         codec::{Codec, End, chunks, output::Completion, state::Framing},
         response::Event,
     },
     session::{Connector, route::Route},
 };
-
-impl<'s, 'd: 's, ID: Identity + 'd, P, O> session::Observation<'d, Self, Reuse, ID>
-    for Connector<'s, ID, P, O>
-where
-    P: Route<'s, 'd, ID>,
-    P::Tag: 's,
-    P::State: 's,
-{
-    type Receipt = ();
-
-    fn inbound(
-        app: &Self,
-        id: conn::Id<'d, ID>,
-        _: &Reuse,
-        _: Positive,
-        _: &mut region::Token<region::Identity<'d>>,
-    ) -> app::Inbound {
-        app.root
-            .protocol()
-            .transport
-            .pool
-            .idle_window(id.index().into_usize())
-            .map_or(app::Inbound::Quiescent, app::Inbound::Awaiting)
-    }
-}
 
 impl<'s, 'w, 'd: 's + 'w, ID: Identity + 'd, P, O, W> session::Parser<'w, 'd, W, ID>
     for Connector<'s, ID, P, O>
@@ -68,20 +35,8 @@ where
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        match self
-            .root
-            .protocol()
-            .io
-            .retire(id, work, driver.region_token())
-        {
-            ControlFlow::Break(done) => done,
-            ControlFlow::Continue(mut drain) => {
-                while let quota::Admission::Item(body) = drain.take() {
-                    drop(body);
-                }
-                drain.finish()
-            }
-        }
+        let port = &self.root.protocol().io;
+        Drain::discard(port.retire(id, work, driver.region_token()))
     }
 
     fn quarantine(
@@ -106,35 +61,32 @@ where
     type Pending = Infallible;
 
     fn codec(&self) -> &Self::Codec {
-        self.root.codec()
+        &self.root.protocol().codec
     }
 
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
-        (id, _, _): (
-            conn::Id<'d, ID>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        output: Destination<'_, 'd, Self::Send, ID>,
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
+        let id = output.id();
         if !conn.next(work, false)? {
             return Ok(false);
         }
         let protocol = self.root.protocol();
         let codec = &protocol.codec;
-        let transport = &protocol.transport;
+        let net = &protocol.transport;
         let limit = conn.limit();
         let mut current = None;
         let (storage, state, _, _) = conn.parts();
         let data = match mem::replace(&mut state.framing, Framing::Head) {
             Framing::Head => {
                 if storage.head.is_none() && !storage.source.as_ref().is_empty() {
-                    let found = transport.pool.try_current(id);
+                    let found = net.pool.try_current(id);
                     let request = found.as_ref().ok().and_then(|current| {
                         current
                             .lane()
@@ -148,7 +100,7 @@ where
                             Some(response::raw::State::new(request, codec.limits().head()));
                     }
                 }
-                let (consumed, parts, fields) = match codec.read_head(storage, budget) {
+                let (consumed, parts, fields) = match storage.read_head(budget) {
                     Ok(Some(head)) => head,
                     Ok(None) => {
                         conn.direct();
@@ -176,8 +128,8 @@ where
                 consumed.commit();
                 conn.direct();
                 let reuse = conn.as_mut();
-                transport.observe_head(&current, reuse, control);
-                transport.publish(&current, [Some(event)], done, reuse, close, driver);
+                net.observe_head(&current, reuse, control);
+                net.publish(&current, [Some(event)], done, reuse, close, driver);
                 return Ok(true);
             }
             Framing::Sized { left } => codec.sized(state, &mut storage.source, budget, left),
@@ -228,7 +180,7 @@ where
                 };
                 consumed.commit();
                 conn.direct();
-                transport.publish(&current, events, done, conn.as_mut(), close, driver);
+                net.publish(&current, events, done, conn.as_mut(), close, driver);
                 return Ok(true);
             }
         };
@@ -255,7 +207,7 @@ where
         };
         consumed.commit();
         conn.direct();
-        transport.publish(
+        net.publish(
             &current,
             [Some(Ok(Event::Data(data)))],
             done,
@@ -269,16 +221,13 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
-        (id, _, _): (
-            conn::Id<'d, ID>,
-            ready::Target<'d>,
-            Queue<'_, 'd, Self::Send>,
-        ),
+        output: Destination<'_, 'd, Self::Send, ID>,
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
+        let id = output.id();
         if conn.admit(work).is_pending() {
             return Ok(false);
         }

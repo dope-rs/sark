@@ -77,13 +77,12 @@ fn receives_after_partial() {
     let mut server = Connection::<Plan>::with_config(machine).expect("server");
     let mut client = Connection::<Response>::try_new().expect("client");
     let stream = client
-        .streams()
-        .headers()
+        .egress()
         .request(POST, Boundary::More)
         .expect("request");
     let _ = server
         .ingress()
-        .ingest(client.output().0)
+        .ingest(client.protocol().output().0)
         .expect("request ingress");
     Session::new(&mut server).try_drain().expect("drain input");
     let mut wire = Vec::new();
@@ -110,7 +109,7 @@ fn receives_after_partial() {
         let bytes = storage::Shared::try_copy(part).expect("receive owner");
         let _ = server
             .ingress()
-            .ingest_owned(bytes)
+            .ingest(bytes)
             .expect("fragment followed by full receive buffer");
         while let Some(event) = Session::new(&mut server).try_event().expect("decode input") {
             if let Event::Data { ref data, .. } = event {

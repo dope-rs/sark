@@ -66,7 +66,7 @@ pub(super) fn field<C: block::Initial>(
     // SAFETY: the input Owner admits every untagged record. Each fold writes at
     // most through its own end, preserving the unread suffix until final truncation.
     let mut bytes = unsafe { fold.bytes.get_unchecked(fold.read..) };
-    let (entry, _) = unsafe { packed::raw::take::<0>(&mut bytes) };
+    let (entry, _) = unsafe { packed::raw::Iter::tagged::<0>(&mut bytes) };
     let name_len = NameLen::new(entry.name.len() as u32).ok_or(Capacity)?;
     let next = limit - bytes.len();
     let start = next - entry.value.len();

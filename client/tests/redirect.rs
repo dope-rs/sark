@@ -2,15 +2,15 @@ use std::ptr;
 
 use dope_test::alloc::Tracker;
 use sark_client::{
-    Error, Safety,
-    protocol::redirect::{self, Action, Machine, State, Target},
+    Error, Failure, Safety,
+    protocol::redirect::{self, Machine, State, Target},
 };
 use sark_http::{method::Method, payload::response::status, uri::target};
 
 pub mod common;
 use common::redirect::{
-    ALIAS, BASE, INITIAL_TARGETS, METHOD_CHAIN, PAYLOAD, PRESERVED_METHODS, REWRITE_STATUSES,
-    SAME_TARGETS, START, fields,
+    ALIAS_FIELD, BAD_UTF8, BASE, INITIAL_TARGETS, METHOD_CHAIN, NEXT_FIELD, PAYLOAD,
+    PRESERVED_METHODS, REWRITE_STATUSES, SAME_TARGET_FIELDS, START, START_FIELD,
 };
 
 #[global_allocator]
@@ -41,7 +41,7 @@ fn initial_borrow_is_free() {
     let machine = machine.expect("valid redirect machine");
     assert_eq!(cost, (0, 0));
     assert_eq!(machine.origin_form().as_ptr(), path.as_ptr());
-    assert_eq!(machine.body().as_ptr(), body.as_ptr());
+    assert_eq!(machine.body().map(<[u8]>::as_ptr), Some(body.as_ptr()));
     assert!(ptr::eq(machine.origin(), &base));
 }
 
@@ -89,7 +89,7 @@ fn absolute_scheme() {
         .expect("absolute target");
     let request = Machine::new(1, &base, "/start", Method::GET, &[]).expect("request");
     let failure = request
-        .response(status::Code::FOUND, &fields(Some(b"ftp://other.test/file")))
+        .response(status::Code::FOUND, b"Location: ftp://other.test/file\r\n")
         .err()
         .expect("unsupported scheme");
     assert!(matches!(
@@ -115,12 +115,12 @@ fn absolute_scheme() {
 #[test]
 fn initial_revisit_is_loop() {
     let base = target::Target::parse(BASE).expect("absolute target");
-    for location in SAME_TARGETS {
+    for fields in SAME_TARGET_FIELDS {
         for initial in INITIAL_TARGETS {
             for (status, method) in PRESERVED_METHODS {
                 let machine = Machine::new(3, &base, initial, method, PAYLOAD).expect("target");
                 let error = machine
-                    .response(status, &fields(Some(location)))
+                    .response(status, fields)
                     .err()
                     .expect("same method and target must be rejected");
                 assert!(matches!(
@@ -140,21 +140,17 @@ fn same_uri_method_rewrite() {
         for status in REWRITE_STATUSES {
             let machine =
                 Machine::new(2, &base, initial, Method::POST, PAYLOAD).expect("initial request");
-            let machine = match machine
-                .response(status, &fields(Some(ALIAS)))
+            let machine = machine
+                .response(status, ALIAS_FIELD)
                 .expect("same URI with changed method")
-            {
-                Action::Follow(machine) => Some(machine),
-                Action::Complete => None,
-            }
-            .expect("redirect must be followed");
+                .expect("redirect must be followed");
             assert_eq!(machine.method(), &Method::GET);
-            assert!(machine.body().is_empty());
+            assert!(machine.body().is_none());
             assert_eq!(machine.origin_form(), START);
             assert_eq!(machine.safety(), Safety::PossiblyCommitted);
 
             let failure = machine
-                .response(status, &fields(Some(START.as_bytes())))
+                .response(status, START_FIELD)
                 .err()
                 .expect("GET revisit must remain a loop");
             assert!(matches!(
@@ -171,18 +167,14 @@ fn rewrite_retains_history() {
     let base = target::Target::parse(BASE).expect("absolute target");
     let mut machine =
         Machine::new(5, &base, START, Method::POST, PAYLOAD).expect("initial request");
-    for (status, location) in METHOD_CHAIN {
-        machine = match machine
-            .response(status, &fields(Some(location)))
+    for (status, fields) in METHOD_CHAIN {
+        machine = machine
+            .response(status, fields)
             .expect("each target is new for its method")
-        {
-            Action::Follow(next) => Some(next),
-            Action::Complete => None,
-        }
-        .expect("redirect must be followed");
+            .expect("redirect must be followed");
     }
     let failure = machine
-        .response(status::Code::SEE_OTHER, &fields(Some(ALIAS)))
+        .response(status::Code::SEE_OTHER, ALIAS_FIELD)
         .err()
         .expect("previous GET target must remain a loop");
     assert!(matches!(
@@ -197,18 +189,14 @@ fn rewrite_keeps_limit() {
     let base = target::Target::parse(BASE).expect("absolute target");
     let mut machine =
         Machine::new(2, &base, START, Method::POST, PAYLOAD).expect("initial request");
-    for (status, location) in METHOD_CHAIN.into_iter().take(2) {
-        machine = match machine
-            .response(status, &fields(Some(location)))
+    for (status, fields) in METHOD_CHAIN.into_iter().take(2) {
+        machine = machine
+            .response(status, fields)
             .expect("admitted redirect")
-        {
-            Action::Follow(next) => Some(next),
-            Action::Complete => None,
-        }
-        .expect("redirect must be followed");
+            .expect("redirect must be followed");
     }
     let failure = machine
-        .response(status::Code::FOUND, &fields(Some(START.as_bytes())))
+        .response(status::Code::FOUND, START_FIELD)
         .err()
         .expect("method rewrite must consume its hop");
     assert!(matches!(
@@ -223,17 +211,20 @@ fn rejects_cross_origin() {
     let base = "http://a.example/start"
         .parse::<target::Target>()
         .expect("absolute target");
-    for (initial, location) in [
-        ("/start", "http://b.example/final"),
-        ("/start", "https://a.example/final"),
-        ("/start", "http://a.example:8080/final"),
-        ("http://b.example/start", "http://a.example/final"),
+    for (initial, fields) in [
+        ("/start", "Location: http://b.example/final\r\n"),
+        ("/start", "Location: https://a.example/final\r\n"),
+        ("/start", "Location: http://a.example:8080/final\r\n"),
+        (
+            "http://b.example/start",
+            "Location: http://a.example/final\r\n",
+        ),
     ] {
         for status in [status::Code::SEE_OTHER, status::Code::TEMPORARY_REDIRECT] {
             let machine =
                 Machine::new(2, &base, initial, Method::POST, PAYLOAD).expect("redirect machine");
             let failure = machine
-                .response(status, &fields(Some(location.as_bytes())))
+                .response(status, fields.as_bytes())
                 .err()
                 .expect("cross-origin redirect");
             assert!(matches!(
@@ -246,39 +237,36 @@ fn rejects_cross_origin() {
 }
 
 #[test]
-fn default_port_is_same() {
+fn default_port_is_same() -> Result<(), Failure> {
     let base = "http://example.test/start"
         .parse::<target::Target>()
         .expect("absolute target");
-    for location in [
-        "http://EXAMPLE.test:80/start?next=1",
-        "http://EXAMPLE.test:00080/start?next=2",
+    for fields in [
+        "Location: http://EXAMPLE.test:80/start?next=1\r\n",
+        "Location: http://EXAMPLE.test:00080/start?next=2\r\n",
     ] {
         let machine = Machine::new(2, &base, "/start", Method::GET, &[]).expect("redirect machine");
-        let machine =
-            match machine.response(status::Code::FOUND, &fields(Some(location.as_bytes()))) {
-                Ok(Action::Follow(machine)) => Some(machine),
-                _ => None,
-            }
+        let machine = machine
+            .response(status::Code::FOUND, fields.as_bytes())?
             .expect("absolute redirect");
         assert!(machine.is_base());
     }
+    Ok(())
 }
 
 #[test]
-fn aliases_reuse_initial_origin() {
+fn aliases_keep_origin() {
     let base = target::Target::parse("http://a.example/start").expect("base");
     let initial = "http://[::1]/start";
     let mut machine = Machine::new(3, &base, initial, Method::GET, &[]).expect("request");
-    for location in ["http://[0:0:0:0:0:0:0:1]:80/start?next=1", "/final"] {
-        machine = match machine
-            .response(status::Code::FOUND, &fields(Some(location.as_bytes())))
+    for fields in [
+        "Location: http://[0:0:0:0:0:0:0:1]:80/start?next=1\r\n",
+        "Location: /final\r\n",
+    ] {
+        machine = machine
+            .response(status::Code::FOUND, fields.as_bytes())
             .expect("same origin")
-        {
-            Action::Follow(next) => Some(next),
-            Action::Complete => None,
-        }
-        .expect("redirect");
+            .expect("redirect");
         assert_eq!(machine.origin().authority(), "[::1]");
         assert!(!machine.is_base());
     }
@@ -286,7 +274,7 @@ fn aliases_reuse_initial_origin() {
     let failure = machine
         .response(
             status::Code::FOUND,
-            &fields(Some(b"http://[0:0:0:0:0:0:0:1]:00080/start")),
+            b"Location: http://[0:0:0:0:0:0:0:1]:00080/start\r\n",
         )
         .err()
         .expect("same IPv6 resource");
@@ -324,19 +312,17 @@ fn other_status_completes() {
         let machine =
             Machine::new(2, &base, "/start", Method::GET, b"borrowed").expect("redirect machine");
         let status = (status::Code::from_u16(status)).expect("valid status");
-        let (action, cost) =
-            Tracker::usage(|| machine.response(status, b"Location: /next/\xff\r\n"));
-        assert!(matches!(action, Ok(Action::Complete)));
+        let (action, cost) = Tracker::usage(|| machine.response(status, BAD_UTF8));
+        assert!(matches!(action, Ok(None)));
         assert_eq!(cost, (0, 0));
     }
 }
 
 #[test]
-fn method_rewrite_contract() {
+fn method_rewrite_contract() -> Result<(), Failure> {
     let base = "http://example.test/start"
         .parse::<target::Target>()
         .expect("absolute target");
-    let location = b"/next".as_slice();
     let custom = Method::from_bytes(b"CUSTOM-EXTENSION-METHOD").expect("extension method");
     let cases = [
         (301, Method::POST, "GET", false),
@@ -360,26 +346,25 @@ fn method_rewrite_contract() {
         };
         let mut machine =
             Machine::new(3, &base, "/start", initial, body).expect("redirect machine");
-        assert!(machine.preserves_body());
+        assert_eq!(machine.body(), Some(body));
         let status = (status::Code::from_u16(status)).expect("valid redirect status");
-        for (status, location) in [
-            (status, location),
-            (status::Code::TEMPORARY_REDIRECT, b"/later".as_slice()),
-            (status::Code::PERMANENT_REDIRECT, b"/final".as_slice()),
+        for (status, fields) in [
+            (status, NEXT_FIELD),
+            (status::Code::TEMPORARY_REDIRECT, b"Location: /later\r\n"),
+            (status::Code::PERMANENT_REDIRECT, b"Location: /final\r\n"),
         ] {
-            machine = match machine.response(status, &fields(Some(location))) {
-                Ok(Action::Follow(machine)) => machine,
-                _ => panic!("redirect status must produce a follow action"),
-            };
+            machine = machine
+                .response(status, fields)?
+                .expect("redirect status must produce a follow action");
             assert_eq!(machine.method().as_str(), expected);
-            assert_eq!(machine.body(), if keeps { body } else { &[][..] });
-            assert_eq!(machine.preserves_body(), keeps);
+            assert_eq!(machine.body(), keeps.then_some(body));
         }
     }
+    Ok(())
 }
 
 #[test]
-fn history_marks_commitment() {
+fn history_marks_commitment() -> Result<(), Failure> {
     let base = "http://example.test/start"
         .parse::<target::Target>()
         .expect("absolute target");
@@ -393,18 +378,15 @@ fn history_marks_commitment() {
     .expect("absolute initial target");
     assert!(initial.safety() == Safety::BeforeSubmit);
 
-    let location = b"/next".as_slice();
-    let followed =
-        match initial.response(status::Code::TEMPORARY_REDIRECT, &fields(Some(location))) {
-            Ok(Action::Follow(followed)) => Some(followed),
-            _ => None,
-        }
+    let followed = initial
+        .response(status::Code::TEMPORARY_REDIRECT, NEXT_FIELD)?
         .expect("307 must be followed");
     assert!(followed.safety() == Safety::PossiblyCommitted);
 
-    let failure = (followed.response(status::Code::TEMPORARY_REDIRECT, &fields(None)))
+    let failure = (followed.response(status::Code::TEMPORARY_REDIRECT, b""))
         .err()
         .expect("invalid redirect after a response must fail");
     assert!(failure.safety() == Safety::PossiblyCommitted);
     assert!(matches!(failure.cause(), Error::Redirect(_)));
+    Ok(())
 }

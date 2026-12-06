@@ -22,6 +22,13 @@ pub enum Error {
 impl Prefix {
     pub const LEN: usize = 9;
 
+    pub(in crate::field::metadata) const fn component(len: usize) -> Result<u32, usize> {
+        if len > u32::MAX as usize {
+            return Err(len);
+        }
+        Ok(len as u32)
+    }
+
     pub(in crate::field::metadata) const fn new(
         name_len: u32,
         vlen: u32,
@@ -40,12 +47,12 @@ impl Prefix {
         indexing: Indexing,
     ) -> Result<Self, plain::Error> {
         use plain::Error;
-        let name_len = u32::try_from(name).map_err(|_| Error::Name(name))?;
-        let vlen = u32::try_from(value).map_err(|_| Error::Value(value))?;
+        let name_len = Self::component(name).map_err(Error::Name)?;
+        let vlen = Self::component(value).map_err(Error::Value)?;
         Ok(Self::new(name_len, vlen, indexing))
     }
 
-    pub(in crate::field::metadata) fn to_bytes(self) -> [u8; Self::LEN] {
+    pub(in crate::field::metadata) fn into_bytes(self) -> [u8; Self::LEN] {
         let [n0, n1, n2, n3] = self.name_len.to_ne_bytes();
         let [v0, v1, v2, v3] = self.value_len.to_ne_bytes();
         [n0, n1, n2, n3, v0, v1, v2, v3, self.indexing as u8]

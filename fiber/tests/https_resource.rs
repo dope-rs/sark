@@ -1,12 +1,15 @@
 use dope_tls::rustls;
 pub mod common;
 
-use std::{cell::Cell, net::Ipv4Addr};
+use std::cell::Cell;
 
 use common::{
-    client::runtime::sockets,
+    client::{
+        Shutdown,
+        runtime::sockets::{self, Receive as _},
+    },
     server,
-    support::{self, Mode, Routes, resource},
+    support::{self, Mode, resource},
 };
 use dope::core::BranchError;
 use dope::core::driver::route::KeyTag;
@@ -14,30 +17,19 @@ use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors;
 use dope::core::driver::storage;
 use dope::core::executor::Build as _;
-use dope::manifold;
-use dope::manifold::network::{listener, wire};
-use dope::manifold::timing::interval::{Component, Interval};
-use dope::runtime::random::HashState;
+use dope::manifold::network::wire;
+use dope::manifold::timing::interval::Component;
+use dope::manifold::{BuildError, app::creation};
 use dope_tls::tls::{self, endpoint};
-use sark_core::life::mode::Disabled;
-use sark_fiber::{Config, Throughput};
-use sark_h1::server::{
-    date,
-    run::{Root, prepare},
-};
+use sark_fiber::Throughput;
+use sark_h1::server::{listener::bind, run::prepare};
+use sark_http::field::date;
 
-type InstallError = BranchError<
-    manifold::app::creation::Error,
-    manifold::BuildError<sark_h1::server::listener::bind::Error>,
->;
+type InstallError = BranchError<creation::Error, BuildError<bind::Error>>;
 
 #[test]
 fn preserves_resource() {
-    let hello = |response: &[u8]| {
-        let reply = sockets::Response::try_parse(response)?;
-        assert_eq!((reply.status, reply.body), (200, b"hello".as_slice()));
-        Ok::<_, sockets::Error>(())
-    };
+    let hello = (200, b"hello".as_slice());
 
     for mode in [Mode::Plain, Mode::Tls] {
         let (harness, server) = server::Plan::isolated().expect("isolated listener");
@@ -62,42 +54,14 @@ fn preserves_resource() {
                             |(plan, state, clock), _, session| {
                                 let tick = resource::Tick::try_new(session.driver())
                                     .map_err(BranchError::First)?;
-                                let wire = wire::Identity;
-                                let (install, deadline) = plan.into_install(wire);
-                                let hash = HashState::new(
-                                    session.driver(),
-                                    listener::Domain::for_listener(0),
-                                );
-                                let prepared =
-                                    install.prepare(hash, session.driver()).map_err(|error| {
-                                        BranchError::Second(manifold::BuildError::Create(error))
-                                    })?;
-                                let binding = prepared.binding(session.driver().driver_ref());
-                                let app = Routes::try_new(
+                                tick.try_serve::<wire::Identity, _>(
+                                    plan,
+                                    wire::Identity,
                                     state,
-                                    Config::new(server::MAX_CONNECTIONS),
-                                    Disabled,
-                                    binding,
-                                    deadline,
                                     clock,
+                                    session,
                                 )
-                                .map_err(|error| {
-                                    BranchError::Second(manifold::BuildError::Factory(error))
-                                })?;
-                                let watch = listener::Watch::new();
-                                let listener = prepared
-                                    .build(app, &watch, session.driver())
-                                    .map_err(|error| {
-                                        BranchError::Second(manifold::BuildError::Create(error))
-                                    })?;
-                                let date = Interval::<KeyTag<1>>::every_second(session.driver())
-                                    .map_err(|error| {
-                                        BranchError::Second(manifold::BuildError::Create(error))
-                                    })?;
-                                let root = Root::new(listener, clock, date);
-                                tick.serve(root, session);
-                                assert!(watch.error().is_none(), "listener accept");
-                                Ok::<(), InstallError>(())
+                                .map_err(InstallError::Second)
                             },
                             |native| {
                                 native
@@ -105,9 +69,7 @@ fn preserves_resource() {
                                     .expect("interval and HTTP installation")
                             },
                         );
-                        common::client::Shutdown
-                            .try_observe(reports)
-                            .expect("native reclamation");
+                        Shutdown.try_observe(reports).expect("native reclamation");
                         let failures = failures.into_inner();
                         assert!(
                             failures.is_empty(),
@@ -118,7 +80,8 @@ fn preserves_resource() {
                     |bind| {
                         let mut client = sockets::Plain::connect(bind)?;
                         client.request("/hello", bind)?;
-                        hello(&client.response()?)
+                        assert_eq!(client.response()?.parts(), hello);
+                        Ok::<_, sockets::Error>(())
                     },
                 )
                 .expect("plaintext resource harness"),
@@ -155,41 +118,10 @@ fn preserves_resource() {
                                     Ok(wire) => wire,
                                     Err(never) => match never {},
                                 };
-                                let (install, deadline) = plan.into_install(wire);
-                                let hash = HashState::new(
-                                    session.driver(),
-                                    listener::Domain::for_listener(0),
-                                );
-                                let prepared =
-                                    install.prepare(hash, session.driver()).map_err(|error| {
-                                        BranchError::Second(manifold::BuildError::Create(error))
-                                    })?;
-                                let binding = prepared.binding(session.driver().driver_ref());
-                                let app = Routes::try_new(
-                                    state,
-                                    Config::new(server::MAX_CONNECTIONS),
-                                    Disabled,
-                                    binding,
-                                    deadline,
-                                    clock,
+                                tick.try_serve::<tls::Tls<rustls::ServerConnection>, _>(
+                                    plan, wire, state, clock, session,
                                 )
-                                .map_err(|error| {
-                                    BranchError::Second(manifold::BuildError::Factory(error))
-                                })?;
-                                let watch = listener::Watch::new();
-                                let listener = prepared
-                                    .build(app, &watch, session.driver())
-                                    .map_err(|error| {
-                                        BranchError::Second(manifold::BuildError::Create(error))
-                                    })?;
-                                let date = Interval::<KeyTag<1>>::every_second(session.driver())
-                                    .map_err(|error| {
-                                        BranchError::Second(manifold::BuildError::Create(error))
-                                    })?;
-                                let root = Root::new(listener, clock, date);
-                                tick.serve(root, session);
-                                assert!(watch.error().is_none(), "listener accept");
-                                Ok::<(), InstallError>(())
+                                .map_err(InstallError::Second)
                             },
                             |native| {
                                 native
@@ -197,9 +129,7 @@ fn preserves_resource() {
                                     .expect("interval and HTTP installation")
                             },
                         );
-                        common::client::Shutdown
-                            .try_observe(reports)
-                            .expect("native reclamation");
+                        Shutdown.try_observe(reports).expect("native reclamation");
                         let failures = failures.into_inner();
                         assert!(failures.is_empty(), "TLS failures: {failures:?}");
                         Ok::<(), BranchError<prepare::Error, errors::Claim>>(())
@@ -208,10 +138,10 @@ fn preserves_resource() {
                         let mut client = sockets::Tls::connect(
                             bind,
                             support::KEYS.try_client([]).expect("TLS client config"),
-                            Ipv4Addr::LOCALHOST.into(),
                         )?;
                         client.request("/hello", bind)?;
-                        hello(&client.response()?)
+                        assert_eq!(client.response()?.parts(), hello);
+                        Ok::<_, sockets::Error>(())
                     },
                 )
                 .expect("TLS resource harness"),

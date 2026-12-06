@@ -2,17 +2,20 @@ use crate::{
     conn::event,
     frame::numbers,
     server::{
-        Connection, ParsedHead, RequestHead, app,
+        Connection, ParsedHead, RequestHead, Selected, app,
         task::{self, timers::Transitions},
     },
     stream,
 };
-use o3::{depot::array::Index, mem::slot};
+use o3::{
+    depot::{array::Index, queue::indexed::lanes::entry},
+    mem::slot,
+};
 use sark_core::{
     body::{admit, credit, flow},
     deadline::timeline::Transition,
     life::{self, exchange},
-    manifold::{schedule::Entry, task::response::State},
+    manifold::task::response::State,
     request,
     route::{self, guard},
 };
@@ -46,7 +49,7 @@ pub trait Guarded: Sized {
         M,
         P,
     >(
-        selected: task::raw::Selected<'row, 'value, I, O, 9>,
+        selected: Selected<'row, 'value, I, O, 9>,
         method: &Method,
         next: Tag,
         app: &S,
@@ -82,7 +85,7 @@ pub trait Guarded: Sized {
     /// # Safety
     /// The selected row holds this body and the declared guarded and projected head layouts.
     unsafe fn check_duplex<'d, 'row, 'value, I, Q, G, S, Tag: Copy, O, F, Owner: Copy, M, P>(
-        input: task::raw::Selected<'row, 'value, I, O, 9>,
+        input: Selected<'row, 'value, I, O, 9>,
         method: &Method,
         app: &S,
         next: Tag,
@@ -115,7 +118,9 @@ pub trait Guarded: Sized {
             Err(control) => return control,
         };
         let mut root = mem::ManuallyDrop::new(input.into_uninit());
-        let metadata = root.as_mut_ptr().cast::<Entry<'row, stream::Key, I, 9>>();
+        let metadata = root
+            .as_mut_ptr()
+            .cast::<entry::raw::Slot<'row, stream::Key, I, 9, true>>();
         let mut row = unsafe { metadata.as_ptr().read() };
         let target = row.as_mut_ptr().cast::<Next<'d, Tag, Q, Self>>();
         let previous = target.cast::<Duplex<'d, Tag, ParsedHead<Q>, Self>>();
@@ -134,11 +139,13 @@ pub trait Guarded: Sized {
             ptr::addr_of_mut!((*target.as_ptr()).tag).write(next);
         }
         let call = exchange::Id::new(turn.owner, row.key());
-        row.move_to_back(if carrier.queued() >= turn.limits.max_outbound_bytes {
-            Index::at::<4>()
-        } else {
-            Index::at::<0>()
-        });
+        row.move_to_back(
+            if carrier.protocol().queued() >= turn.limits.max_outbound_bytes {
+                Index::at::<4>()
+            } else {
+                Index::at::<0>()
+            },
+        );
         if let Some(observer) = turn.mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::ResponseReady);
         }

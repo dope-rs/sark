@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Observed};
+use dope::core::executor::{Build as _, session::OBSERVE};
 use dope_test::reclaim::Events;
 pub mod common;
 
@@ -20,9 +20,9 @@ use dope_test::{alloc::Tracker, harness::server::Pair, reclaim::Reports};
 use o3::buffer::hold::limits::Bound;
 use sark_core::{life::mode, manifold::stream::Boundary};
 use sark_fiber::{Config, EmptyState};
-use sark_h1::server::{date, deadline::policies};
+use sark_h1::server::deadline::policies;
 use sark_h2::server::runtime::Plan;
-use sark_http::field::{self, Entry, Lower, Pseudo, Value};
+use sark_http::field::date;
 
 use crate::common::{
     h1::{DUPLEX_STATE, SingleDuplexApplication},
@@ -123,7 +123,7 @@ fn native_routes() {
                                 let (watch, wait) = watch.split();
                                 let listener =
                                     prepared.build(app, watch, driver).expect("H2 listener");
-                                Observed::run_for(core, listener, Duration::from_secs(2), |app| {
+                                OBSERVE.run_for(core, listener, Duration::from_secs(2), |app| {
                                     app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                                 })
                             };
@@ -143,54 +143,21 @@ fn native_routes() {
                     Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 peer.try_settings().expect("H2 settings");
-                let named = [
-                    Entry::pseudo(
-                        Pseudo::Method,
-                        field::literal!(Value::try_bytes(agnostic::FIELDS[0].value)),
-                    ),
-                    Entry::pseudo(
-                        Pseudo::Scheme,
-                        field::literal!(Value::try_bytes(agnostic::FIELDS[1].value)),
-                    ),
-                    Entry::pseudo(
-                        Pseudo::Path,
-                        field::literal!(Value::try_bytes(agnostic::FIELDS[2].value)),
-                    ),
-                ];
-                let options = [
-                    Entry::pseudo(
-                        Pseudo::Method,
-                        field::literal!(Value::try_bytes(agnostic::ASTERISK[0].value)),
-                    ),
-                    Entry::pseudo(
-                        Pseudo::Scheme,
-                        field::literal!(Value::try_bytes(agnostic::ASTERISK[1].value)),
-                    ),
-                    Entry::pseudo(
-                        Pseudo::Authority,
-                        field::literal!(Value::try_bytes(agnostic::ASTERISK[2].value)),
-                    ),
-                    Entry::pseudo(
-                        Pseudo::Path,
-                        field::literal!(Value::try_bytes(agnostic::ASTERISK[3].value)),
-                    ),
-                ];
-                let bad = agnostic::BAD_ENCODING.map(|entry| {
-                    Entry::new(
-                        Lower::try_bytes(entry.name).expect("field name"),
-                        Value::try_bytes(entry.value).expect("field value"),
-                    )
-                });
                 for (fields, extra, code, body) in [
                     (
-                        named.as_slice(),
+                        agnostic::FIELDS.as_slice(),
                         [].as_slice(),
                         b"418".as_slice(),
                         Some(b"named-pair".as_slice()),
                     ),
-                    (named.as_slice(), bad.as_slice(), b"400".as_slice(), None),
                     (
-                        options.as_slice(),
+                        agnostic::FIELDS.as_slice(),
+                        agnostic::BAD_ENCODING.as_slice(),
+                        b"400".as_slice(),
+                        None,
+                    ),
+                    (
+                        agnostic::ASTERISK.as_slice(),
                         [].as_slice(),
                         b"200".as_slice(),
                         Some(b"ok".as_slice()),
@@ -198,8 +165,7 @@ fn native_routes() {
                 ] {
                     let stream = peer
                         .client
-                        .streams()
-                        .headers()
+                        .egress()
                         .request((fields, extra), Boundary::End)
                         .expect("H2 request");
                     peer.try_flush().expect("H2 request publication");

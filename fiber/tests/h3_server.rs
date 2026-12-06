@@ -31,7 +31,8 @@ use sark_h3::{
         server::{Config, deadline, failure::Quiet},
     },
 };
-use sark_http::field::{Entry, Lower, Value, literal};
+use sark_http::field::{Entry, Lower, Value};
+use sark_http::literal;
 use std::{cell::Cell, num::NonZero, time::Duration};
 
 #[test]

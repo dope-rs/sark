@@ -18,13 +18,13 @@ pub enum Error {
     Loop,
 }
 
-use crate::{Failure, Safety};
+use crate::{Failure, Safety, protocol::response};
 
 fn possibly_committed<E, M>(cause: crate::Error<E, M>) -> Failure<E, M> {
     Failure::new(cause, Safety::PossiblyCommitted)
 }
 
-fn same_origin(a: &target::Target, b: &target::Target) -> bool {
+fn is_same(a: &target::Target, b: &target::Target) -> bool {
     a.scheme_str()
         .zip(b.scheme_str())
         .is_some_and(|(left, right)| {
@@ -100,7 +100,7 @@ fn absolute(target: Result<target::Target, target::Error>) -> Result<target::Tar
 
 fn follow(current: &target::Target, location: &str) -> Result<target::Target, crate::Error> {
     let next = resolve(current, location)?;
-    if !same_origin(current, &next) {
+    if !is_same(current, &next) {
         return Err(crate::Error::Request(crate::RequestError::CrossOrigin));
     }
     Ok(next)
@@ -108,10 +108,9 @@ fn follow(current: &target::Target, location: &str) -> Result<target::Target, cr
 
 enum Current<'a> {
     Borrowed(&'a str),
-    Owned { visited: History, same_base: bool },
+    Owned { visited: History, local: bool },
 }
 
-// Every prior target has the current target's origin.
 struct History {
     current: target::Target,
     prior: Vec<target::Target>,
@@ -137,36 +136,6 @@ impl History {
         self.prior.push(mem::replace(&mut self.current, target));
         Ok(())
     }
-}
-
-#[derive(Clone, Copy)]
-enum Rewrite {
-    Preserve,
-    Get,
-}
-
-impl Rewrite {
-    fn select(status: status::Code, method: &Method) -> Option<Self> {
-        match status {
-            status::Code::MOVED_PERMANENTLY | status::Code::FOUND if *method == Method::POST => {
-                Some(Self::Get)
-            }
-            status::Code::MOVED_PERMANENTLY | status::Code::FOUND => Some(Self::Preserve),
-            status::Code::SEE_OTHER if *method == Method::HEAD => Some(Self::Preserve),
-            status::Code::SEE_OTHER => Some(Self::Get),
-            status::Code::TEMPORARY_REDIRECT | status::Code::PERMANENT_REDIRECT => {
-                Some(Self::Preserve)
-            }
-            _ => None,
-        }
-    }
-}
-
-/// The transport-independent result of applying one response to a redirect
-/// transaction.
-pub enum Action<'a> {
-    Complete,
-    Follow(Machine<'a>),
 }
 
 /// A borrowed request transaction whose redirect policy is independent of
@@ -196,13 +165,8 @@ impl<'a> Machine<'a> {
         &self.method
     }
 
-    pub fn body(&self) -> &'a [u8] {
-        self.body.unwrap_or_default()
-    }
-
-    /// Whether redirects have retained the original content and its metadata.
-    pub fn preserves_body(&self) -> bool {
-        self.body.is_some()
+    pub fn body(&self) -> Option<&'a [u8]> {
+        self.body
     }
 
     pub fn origin(&self) -> &target::Target {
@@ -222,35 +186,35 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// Applies the complete HTTP redirect decision at one response boundary.
     /// Statuses outside 301, 302, 303, 307, and 308 are final responses.
     /// Looks up the location only when that status requires a redirect.
     /// Redirects to another origin fail before any request is replayed.
-    pub fn response(self, status: status::Code, fields: &[u8]) -> Result<Action<'a>, Failure> {
-        let Some(rewrite) = Rewrite::select(status, &self.method) else {
-            return Ok(Action::Complete);
+    pub fn response(
+        mut self,
+        status: status::Code,
+        fields: &[u8],
+    ) -> Result<Option<Self>, Failure> {
+        let get = match status {
+            status::Code::MOVED_PERMANENTLY | status::Code::FOUND => self.method == Method::POST,
+            status::Code::SEE_OTHER => self.method != Method::HEAD,
+            status::Code::TEMPORARY_REDIRECT | status::Code::PERMANENT_REDIRECT => false,
+            _ => return Ok(None),
         };
-        let location = super::response::find(fields, b"location")
+        let location = response::find(fields, b"location")
             .ok_or(crate::Error::Redirect(Error::Location))
             .map_err(possibly_committed)?;
         let location = str::from_utf8(location)
             .map_err(Error::LocationUtf8)
             .map_err(crate::Error::Redirect)
             .map_err(possibly_committed)?;
-        let changed = matches!(rewrite, Rewrite::Get) && self.method != Method::GET;
-        let target = self
-            .target
-            .advance(location, changed)
+        self.target
+            .advance(location, get && self.method != Method::GET)
             .map_err(possibly_committed)?;
-        let (method, body) = match rewrite {
-            Rewrite::Preserve => (self.method, self.body),
-            Rewrite::Get => (Method::GET, None),
-        };
-        Ok(Action::Follow(Self {
-            target,
-            method,
-            body,
-        }))
+        if get {
+            self.method = Method::GET;
+            self.body = None;
+        }
+        Ok(Some(self))
     }
 }
 
@@ -284,7 +248,7 @@ impl<'a> State<'a> {
             None => {
                 let target = resolve(base, path)?;
                 Current::Owned {
-                    same_base: same_origin(base, &target),
+                    local: is_same(base, &target),
                     visited: History {
                         current: target,
                         prior: Vec::new(),
@@ -310,7 +274,7 @@ impl<'a> State<'a> {
     pub fn is_base(&self) -> bool {
         match &self.current {
             Current::Borrowed(_) => true,
-            Current::Owned { same_base, .. } => *same_base,
+            Current::Owned { local, .. } => *local,
         }
     }
 
@@ -321,54 +285,44 @@ impl<'a> State<'a> {
         }
     }
 
-    fn advance(self, location: &str, changed: bool) -> Result<Self, crate::Error> {
+    fn advance(&mut self, location: &str, changed: bool) -> Result<(), crate::Error> {
         if self.limit == 0 {
             return Err(crate::Error::Redirect(Error::Limit));
         }
-        let State {
-            limit,
-            phase_limit: phase,
-            base,
-            current,
-        } = self;
-        let (visited, same_base) = match current {
+        match &mut self.current {
             Current::Borrowed(path) => {
-                let initial = resolve(base, path)?;
+                let initial = resolve(self.base, path)?;
                 let next = follow(&initial, location)?;
                 if !changed && initial.path_query() == next.path_query() {
                     return Err(crate::Error::Redirect(Error::Loop));
                 }
                 let mut prior = Vec::new();
                 prior
-                    .try_reserve_exact(limit.min(16) as usize)
+                    .try_reserve_exact(self.limit.min(16) as usize)
                     .map_err(Error::Allocation)
                     .map_err(crate::Error::Redirect)?;
                 prior.push(initial);
-                let visited = History {
-                    current: next,
-                    prior,
+                self.current = Current::Owned {
+                    visited: History {
+                        current: next,
+                        prior,
+                    },
+                    local: true,
                 };
-                (visited, true)
             }
-            Current::Owned {
-                mut visited,
-                same_base,
-            } => {
+            Current::Owned { visited, .. } => {
                 let next = follow(&visited.current, location)?;
-                if !changed && visited.contains(&next, phase - limit) {
+                if !changed && visited.contains(&next, self.phase_limit - self.limit) {
                     return Err(crate::Error::Redirect(Error::Loop));
                 }
                 visited.try_push(next)?;
-                (visited, same_base)
             }
-        };
-        let limit = limit - 1;
-        Ok(Self {
-            limit,
-            phase_limit: if changed { limit } else { phase },
-            base,
-            current: Current::Owned { visited, same_base },
-        })
+        }
+        self.limit -= 1;
+        if changed {
+            self.phase_limit = self.limit;
+        }
+        Ok(())
     }
 }
 

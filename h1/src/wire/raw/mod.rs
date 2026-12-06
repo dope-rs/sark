@@ -1,6 +1,6 @@
 use crate::{
     View,
-    wire::{Failure, InputError, head::Header, recv},
+    wire::{Failure, InputError, recv::BODY_CAPACITY},
 };
 use o3::buffer::{
     self,
@@ -16,7 +16,7 @@ use sark_core::{
 use sark_http::{
     field::head::MAX_HEADER_LINE_BYTES,
     h1::{
-        field::{self, syntax},
+        field::{self, End, syntax},
         head::{
             self,
             line::{Parts, Request},
@@ -44,7 +44,7 @@ trait Line {
     fn retained(&self) -> (usize, usize);
 }
 
-impl Line for Request<recv::Buffer> {
+impl Line for Request<Snapshot<BODY_CAPACITY>> {
     fn retained(&self) -> (usize, usize) {
         (self.as_ref().len(), 1)
     }
@@ -56,20 +56,12 @@ impl Line for Parts {
     }
 }
 
-pub type RouteHeader<R, S, L, A> = Header<
-    <S as Storage<R, L>>::Source,
-    <S as Storage<R, L>>::Token,
-    <R as sark_http::request::Fields>::RawHeaders,
-    A,
-    <R as route::Schema>::RawParams,
->;
-
 pub trait Storage<R: route::Schema, L>: Seal<L> + Read<R> {
     const CAPTURE_WIRE: bool;
 
     type Source: Borrow<Parts>
         + Borrow<L>
-        + From<Request<recv::Buffer>>
+        + From<Request<Snapshot<BODY_CAPACITY>>>
         + for<'a, 'b, 'p> TryFrom<
             (&'a Request<&'b [u8], &'p Parts>, NonZero<usize>),
             Error = Self::CaptureError,
@@ -98,60 +90,6 @@ pub trait Storage<R: route::Schema, L>: Seal<L> + Read<R> {
         start: usize,
     ) -> Result<(), head::Error<R::Error, E>>;
 
-    fn resume<A: head::Admission, const NEGOTIATE: bool>(
-        header: &mut RouteHeader<R, Self, L, A>,
-        input: &[u8],
-        base: usize,
-    ) -> Result<Option<field::End>, head::Error<R::Error, A::Error>> {
-        let maximum = A::MAX_BYTES.min(head::MAX_BYTES);
-        let prefix = &input[..input.len().min(maximum.saturating_sub(base))];
-        let prefix = Self::append(&mut header.source, prefix).map_err(head::Error::Storage)?;
-        let mut offset = header
-            .cursor
-            .next()
-            .checked_sub(base)
-            .ok_or(head::Error::Syntax(syntax::Error::Invalid))?;
-        let version = Borrow::<Parts>::borrow(&header.source).version();
-        loop {
-            let unread = prefix.get(offset..).unwrap_or_default();
-            match header.cursor.read(unread).map_err(head::Error::Syntax)? {
-                field::Progress::Field(line) => {
-                    offset = line.wire_end() - base;
-                    let wire = Self::field::<A::Error>(
-                        &header.source,
-                        &mut header.token,
-                        prefix,
-                        base,
-                        &line,
-                    )?;
-                    let entry = line.bind(wire).map_err(head::Error::Syntax)?;
-                    entry.apply::<R, A, NEGOTIATE>(
-                        &mut header.raw,
-                        &mut header.admission,
-                        &mut header.canonical,
-                        &mut header.flags,
-                        version,
-                    )?;
-                }
-                field::Progress::More => {
-                    if input.len() > prefix.len() {
-                        return Err(head::Error::Length {
-                            len: base.saturating_add(input.len()),
-                        });
-                    }
-                    Self::pending::<A::Error>(
-                        &mut header.token,
-                        prefix,
-                        base,
-                        header.cursor.field_start(),
-                    )?;
-                    return Ok(None);
-                }
-                field::Progress::End(end) => return Ok(Some(end)),
-            }
-        }
-    }
-
     fn retained(source: &<Self as Storage<R, L>>::Source, token: &Self::Token) -> (usize, usize);
     fn retain_pair<'d>(
         input: View<'_>,
@@ -173,26 +111,26 @@ pub trait Storage<R: route::Schema, L>: Seal<L> + Read<R> {
 
 impl<R: route::Schema, L: Line> Storage<R, L> for Wire
 where
-    Request<recv::Buffer>: Borrow<L>,
+    Request<Snapshot<BODY_CAPACITY>>: Borrow<L>,
 {
     const CAPTURE_WIRE: bool = true;
 
-    type Source = Request<recv::Buffer>;
+    type Source = Request<Snapshot<BODY_CAPACITY>>;
     type Token = ();
     type CaptureError = storage::AllocError;
     type Owner = storage::Shared;
 
     fn append<'a>(
-        source: &mut Request<recv::Buffer>,
+        source: &mut Request<Snapshot<BODY_CAPACITY>>,
         input: &'a [u8],
     ) -> Result<&'a [u8], storage::AllocError> {
-        let prefix = head::through_end(source.as_ref(), input).unwrap_or(input);
+        let prefix = End::prefix(source.as_ref(), input).unwrap_or(input);
         source.write_slice(prefix)?;
         Ok(prefix)
     }
 
     fn field<'a, E>(
-        source: &'a Request<recv::Buffer>,
+        source: &'a Request<Snapshot<BODY_CAPACITY>>,
         _: &'a mut (),
         _: &'a [u8],
         _: usize,
@@ -213,7 +151,7 @@ where
         Ok(())
     }
 
-    fn retained(source: &Request<recv::Buffer>, _: &()) -> (usize, usize) {
+    fn retained(source: &Request<Snapshot<BODY_CAPACITY>>, _: &()) -> (usize, usize) {
         (source.as_ref().len(), 1)
     }
 
@@ -263,7 +201,7 @@ where
     E: Into<storage::AllocError>,
     R: route::Schema<Frame = proof::Maybe, RawParams = ()>,
     T: From<R::RawHeaders> + Copy,
-    L: Line + Borrow<Parts> + From<Request<recv::Buffer>>,
+    L: Line + Borrow<Parts> + From<Request<Snapshot<BODY_CAPACITY>>>,
     for<'a, 'b, 'p> L: TryFrom<(&'a Request<&'b [u8], &'p Parts>, NonZero<usize>), Error = E>,
 {
     const CAPTURE_WIRE: bool = false;

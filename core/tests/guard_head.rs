@@ -9,20 +9,20 @@ use sark_http::{
 };
 
 #[test]
-fn authority_routing_has_no_guard_path() {
+fn omits_authority_path() {
     let method = Method::CONNECT;
-    let authority = ORIGIN_AUTHORITY;
-    let target = target::Target::parse(method.as_bytes(), authority).expect("CONNECT target");
-    let span = Span::checked(0, authority.len()).expect("authority span");
+    let bytes = ORIGIN_AUTHORITY;
+    let target = target::Target::parse(method.as_bytes(), bytes).expect("CONNECT target");
+    let span = Span::checked(0, bytes.len()).expect("authority span");
     let layout = Layout::try_new(Form::Authority, span, None, None).expect("authority layout");
-    let retained = request::Head::<_>::bind(authority, layout).expect("retained head");
+    let retained = request::raw::Head::<_>::bind(bytes, layout).expect("retained head");
 
     for head in [
         Head::from_parts(
             &method,
             Form::Authority,
-            target.route_path(authority),
-            target.authority().and_then(|span| span.get(authority)),
+            target.route_path(bytes),
+            target.authority().and_then(|span| span.get(bytes)),
         ),
         Head::from_parts(
             &method,
@@ -34,18 +34,18 @@ fn authority_routing_has_no_guard_path() {
         assert!(head.path().is_none());
         assert!(std::ptr::eq(
             head.authority().expect("borrowed authority"),
-            authority,
+            bytes,
         ));
     }
 }
 
 #[test]
-fn asterisk_and_extended_connect_keep_their_guard_paths() {
+fn keeps_star_and_extended() {
     for (method, form, path) in GUARD_PATHS {
         let span = Span::checked(0, path.len()).expect("target span");
         let route = (form == Form::Extended).then_some(span);
         let layout = Layout::try_new(form, span, None, route).expect("request layout");
-        let retained = request::Head::<_>::bind(path, layout).expect("retained head");
+        let retained = request::raw::Head::<_>::bind(path, layout).expect("retained head");
         let head = Head::from_parts(
             &method,
             retained.form(),

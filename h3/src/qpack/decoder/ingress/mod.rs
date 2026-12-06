@@ -2,20 +2,23 @@ use core::num::NonZero;
 use std::ops::ControlFlow;
 
 use sark_http::{
-    field::metadata::{huffman::decoder, integer, strings},
+    field::metadata::{hpack::huffman::decoder, integer, strings},
     payload::compress::dynamic::{insert, insert::stages},
 };
 
 use crate::qpack::{self, decoder::state, dynamics, statics, stream};
 
+mod action;
 pub mod error;
-mod phase;
 
+use action::{Action, Location, Ready, Value};
 use error::{Error, Overflow};
-use phase::{Action, Location, Phase, Ready, Value};
 use stages::{Borrowed, View, Write};
 
+type Phase = stages::Owner<Ready, strings::Cursor, Value>;
 type Loan<'a, S> = stages::Loan<'a, S, Ready, strings::Cursor, Value>;
+
+const _: [(); 5 * size_of::<usize>()] = [(); size_of::<Phase>()];
 
 pub(crate) struct State {
     core: dynamics::Core,

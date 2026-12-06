@@ -6,12 +6,12 @@ use o3::buffer::{
 use sark_core::manifold::stream::Boundary;
 
 use crate::{
-    frame,
+    conn, frame,
     frame::{layout, numbers},
     stream,
 };
 
-pub(super) struct Frames {
+pub(in crate::conn) struct Frames {
     pub(super) max: numbers::Limit,
     pub(super) first: [u8; frame::HEADER_LEN],
 }
@@ -23,13 +23,13 @@ pub(super) struct Wire<'a> {
     used: usize,
 }
 
-pub(super) enum Block {
-    Tail(NonZero<u32>),
+pub(in crate::conn) enum Block {
+    Tail(NonZero<u32>, conn::InlineData),
     Held(storage::NonEmpty<pool::Span>),
 }
 
 impl Frames {
-    pub(super) fn new(max: numbers::Limit, id: stream::Id, boundary: Boundary) -> Self {
+    pub(in crate::conn) fn new(max: numbers::Limit, id: stream::Id, boundary: Boundary) -> Self {
         let first = layout::Header {
             length: max.take(max.into_usize()),
             kind: numbers::Type::Headers,

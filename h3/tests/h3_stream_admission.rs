@@ -14,10 +14,8 @@ use sark_h3::{
     qpack::encoder::Encoder,
 };
 use sark_http::field::metadata::block;
-use sark_http::field::{
-    literal,
-    metadata::{section::rules, strings::Encoding},
-};
+use sark_http::field::metadata::{section::rules, strings::Encoding};
+use sark_http::literal;
 
 use crate::common::{
     conn::{build::Fields as _, next_event},
@@ -38,7 +36,7 @@ fn server_bidi_admission() {
     config.streams.capacity = 1;
     config.ingress.retained_bytes = headers.len();
     let mut conn = Connection::<_, _, block::Response>::with_config(config).expect("connection");
-    let append = Receive::new(&mut conn).borrowed(
+    let append = Receive::new(&mut conn).append(
         Id::new(1).expect("server stream"),
         &headers,
         Boundary::More,
@@ -62,19 +60,10 @@ fn server_bidi_admission() {
     }
     assert!(next_event(&mut conn).expect("no events").is_none());
     Send::new(&mut conn)
-        .headers(
-            Id::ZERO,
-            [
-                literal!(entry(b":method", b"GET")),
-                literal!(entry(b":scheme", b"https")),
-                literal!(entry(b":path", b"/asset")),
-                literal!(entry(b":authority", b"example.test")),
-            ],
-            Boundary::End,
-        )
+        .headers(Id::ZERO, Authority, Boundary::End)
         .expect("request method");
     Receive::new(&mut conn)
-        .borrowed(Id::ZERO, &headers, Boundary::End)
+        .append(Id::ZERO, &headers, Boundary::End)
         .expect("rejected streams retain no capacity or receive budget");
 }
 
@@ -97,7 +86,7 @@ fn push_id_retirement() {
         conn.allow_push(Role::Client, VarInt::MAX)
             .expect("push grant");
         Receive::new(&mut conn)
-            .borrowed(Id::ZERO, &promise, Boundary::More)
+            .append(Id::ZERO, &promise, Boundary::More)
             .expect("promise before fragmented stream");
         assert!(matches!(
             next_event(&mut conn).expect("promise event"),
@@ -109,11 +98,11 @@ fn push_id_retirement() {
         let id = Id::new(3).expect("push stream");
         for fragment in prefix.chunks(1) {
             Receive::new(&mut conn)
-                .borrowed(id, fragment, Boundary::More)
+                .append(id, fragment, Boundary::More)
                 .expect("fragmented push prefix");
         }
         Receive::new(&mut conn)
-            .borrowed(id, &headers, boundary)
+            .append(id, &headers, boundary)
             .expect("admitted push continuation");
         assert!(matches!(
             next_event(&mut conn).expect("push headers"),
@@ -129,7 +118,7 @@ fn push_id_retirement() {
                     .is_ok()
             );
         }
-        let result = Receive::new(&mut conn).borrowed(
+        let result = Receive::new(&mut conn).append(
             Id::new(7).expect("second push stream"),
             &prefix,
             Boundary::More,
@@ -158,10 +147,10 @@ fn push_history_capacity() {
         .headers(Id::ZERO, Authority, Boundary::End)
         .expect("parent request");
     Receive::new(&mut conn)
-        .borrowed(Id::ZERO, &headers, Boundary::More)
+        .append(Id::ZERO, &headers, Boundary::More)
         .expect("parent response");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::ZERO,
             VarInt::ZERO
                 .try_promise(&Authority.try_block().expect("promised request"))
@@ -178,7 +167,7 @@ fn push_history_capacity() {
         Some(Event::PushPromise { push_id: 0, .. })
     ));
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(3).expect("push stream"),
             VarInt::ZERO.try_stream(&headers).expect("push response"),
             Boundary::End,
@@ -188,7 +177,7 @@ fn push_history_capacity() {
         next_event(&mut conn).expect("push headers"),
         Some(Event::PushHeaders { push_id: 0, .. })
     ));
-    let result = Receive::new(&mut conn).owned(
+    let result = Receive::new(&mut conn).append(
         Id::new(7).expect("second push stream"),
         VarInt::new(1)
             .expect("push id")
@@ -214,7 +203,7 @@ fn repeated_push_promises() {
     conn.allow_push(Role::Client, 0).expect("push grant");
     for raw in [0, 4] {
         Receive::new(&mut conn)
-            .borrowed(
+            .append(
                 Id::new(raw).expect("request stream"),
                 &promise,
                 Boundary::More,
@@ -229,7 +218,7 @@ fn repeated_push_promises() {
         .try_headers()
         .expect("response headers");
     Receive::new(&mut conn)
-        .owned(
+        .append(
             Id::new(3).expect("push stream"),
             VarInt::ZERO.try_stream(&headers).expect("push response"),
             Boundary::End,
@@ -240,7 +229,7 @@ fn repeated_push_promises() {
         Some(Event::PushHeaders { push_id: 0, .. })
     ));
     Receive::new(&mut conn)
-        .borrowed(
+        .append(
             Id::new(8).expect("request stream"),
             &promise,
             Boundary::More,
@@ -254,102 +243,59 @@ fn repeated_push_promises() {
 
 #[test]
 fn promise_fields_match() {
-    let mut conn =
+    let mut kept =
         Connection::<_, _, block::Response>::with_push::<Authority>().expect("connection");
-    conn.allow_push(Role::Client, 0).expect("push grant");
-    for (raw, encoding, value) in [
-        (0, Encoding::Plain, b"original".as_slice()),
-        (4, Encoding::Huffman, b"original".as_slice()),
-        (8, Encoding::Plain, b"changed".as_slice()),
-    ] {
-        let mut block = Vec::new();
-        let mut encoder = Encoder::new();
-        encoder.set_encoding(encoding);
-        encoder
-            .encode(
-                raw,
-                [
-                    literal!(entry(b":method", b"GET")),
-                    literal!(entry(b":scheme", b"https")),
-                    literal!(entry(b":path", b"/asset")),
-                    literal!(entry(b":authority", b"example.test")),
-                    entry(b"x-tag", value).expect("field"),
-                ],
-                &mut block,
-            )
-            .expect("field section");
-        let result = Receive::new(&mut conn).owned(
-            Id::new(raw).expect("request stream"),
-            VarInt::ZERO.try_promise(&block).expect("promise"),
-            Boundary::More,
-        );
-        if raw == 8 {
-            let error = Error::Push(push::Error::Mismatch { push_id: 0 });
-            assert_eq!(error.code::<false>(), ErrorCode::GeneralProtocol);
-            assert_eq!(result, Err(error), "different promise fields");
-        } else {
-            result.expect("same decompressed fields");
-            assert!(matches!(
-                next_event(&mut conn).expect("promise event"),
-                Some(Event::PushPromise { push_id: 0, .. })
-            ));
-        }
-    }
-    assert!(
-        next_event(&mut conn)
-            .expect("no mismatched event")
-            .is_none()
-    );
-}
-
-#[test]
-fn discarded_promise_match() {
-    let mut conn: Connection<'_, rules::Discard, Authority> = plan::Config::new(Default::default())
+    let mut skipped = plan::Config::new(Default::default())
         .expect("plan")
-        .build::<_, _, block::Response>()
+        .build::<rules::Discard, Authority, block::Response>()
         .expect("connection");
-    conn.allow_push(Role::Client, 0).expect("push grant");
+    kept.allow_push(Role::Client, 0).expect("push grant");
+    skipped.allow_push(Role::Client, 0).expect("push grant");
     for (raw, encoding, value) in [
         (0, Encoding::Plain, b"original".as_slice()),
         (4, Encoding::Huffman, b"original".as_slice()),
         (8, Encoding::Huffman, b"changed".as_slice()),
     ] {
+        let stream = Id::new(raw).expect("request stream");
+        let tag = entry(b"x-tag", value).expect("field");
         let mut block = Vec::new();
         let mut encoder = Encoder::new();
         encoder.set_encoding(encoding);
         encoder
-            .encode(
-                raw,
-                [
-                    literal!(entry(b":method", b"GET")),
-                    literal!(entry(b":scheme", b"https")),
-                    literal!(entry(b":path", b"/asset")),
-                    literal!(entry(b":authority", b"example.test")),
-                    entry(b"x-tag", value).expect("field"),
-                ],
-                &mut block,
-            )
+            .encode(raw, (Authority, [tag]), &mut block)
             .expect("field section");
-        let result = Receive::new(&mut conn).owned(
-            Id::new(raw).expect("request stream"),
-            VarInt::ZERO.try_promise(&block).expect("promise"),
-            Boundary::More,
-        );
+        let wire = VarInt::ZERO.try_promise(&block).expect("promise");
+        let results = [
+            Receive::new(&mut kept).append(stream, &wire, Boundary::More),
+            Receive::new(&mut skipped).append(stream, wire, Boundary::More),
+        ];
         if raw == 8 {
-            assert_eq!(
-                result,
-                Err(Error::Push(push::Error::Mismatch { push_id: 0 }))
-            );
+            let mismatch = Error::Push(push::Error::Mismatch { push_id: 0 });
+            assert_eq!(mismatch.code::<false>(), ErrorCode::GeneralProtocol);
+            for result in results {
+                assert_eq!(result.as_ref().err(), Some(&mismatch));
+            }
         } else {
-            result.expect("same discarded fields");
+            for result in results {
+                result.expect("same decompressed fields");
+            }
             assert!(matches!(
-                next_event(&mut conn).expect("promise event"),
+                next_event(&mut kept).expect("retained promise"),
+                Some(Event::PushPromise { push_id: 0, head, .. }) if head.fields().get(b"x-tag") == Some(value)
+            ));
+            assert!(matches!(
+                next_event(&mut skipped).expect("discarded promise"),
                 Some(Event::PushPromise { push_id: 0, .. })
             ));
         }
     }
     assert!(
-        next_event(&mut conn)
+        next_event(&mut kept)
+            .expect("no mismatched event")
+            .is_none()
+    );
+    assert!(
+        next_event(&mut skipped)
             .expect("no mismatched event")
             .is_none()
     );
@@ -378,7 +324,7 @@ fn stream_before_promise() {
             Connection::<_, _, block::Response>::with_push::<Authority>().expect("connection");
         conn.allow_push(Role::Client, 0).expect("push grant");
         Receive::new(&mut conn)
-            .owned(
+            .append(
                 id,
                 VarInt::ZERO.try_stream(&headers).expect("push response"),
                 Boundary::End,
@@ -401,7 +347,7 @@ fn stream_before_promise() {
         }
         for raw in [0, 4] {
             Receive::new(&mut conn)
-                .borrowed(
+                .append(
                     Id::new(raw).expect("request stream"),
                     &promise,
                     Boundary::More,

@@ -1,6 +1,5 @@
 //! Standard Base64 for HTTP field values.
 
-mod decode;
 mod decoder;
 mod encoded;
 mod encoder;
@@ -11,17 +10,6 @@ pub use encoded::Encoded;
 pub use encoder::Encoder;
 
 const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// Encodes one complete three-byte Base64 quantum.
-pub const fn encode(bytes: [u8; 3]) -> [u8; 4] {
-    let value = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | bytes[2] as u32;
-    [
-        TABLE[((value >> 18) & 63) as usize],
-        TABLE[((value >> 12) & 63) as usize],
-        TABLE[((value >> 6) & 63) as usize],
-        TABLE[(value & 63) as usize],
-    ]
-}
 
 /// Invalid standard Base64 input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

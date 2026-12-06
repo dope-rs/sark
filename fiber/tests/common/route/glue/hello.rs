@@ -4,17 +4,15 @@ use crate::common::route::body::OwnedReply;
 
 #[sark_fiber::handler]
 #[gzip(required)]
-pub fn gzip() -> OwnedReply {
-    let mut body = Vec::new();
-    body.extend_from_slice(b"hello");
+pub(crate) fn gzip() -> OwnedReply {
     OwnedReply {
         status: status::Code::OK,
-        body,
+        body: b"hello".to_vec(),
     }
 }
 
 sark_fiber::define_route! {
-    pub HelloDispatch: () => {
+    pub(crate) HelloDispatch: () => {
         GET "/hello" => gzip,
     }
 }

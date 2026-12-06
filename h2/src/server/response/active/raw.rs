@@ -81,10 +81,6 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
                             data.discard();
                             numbers::ErrorCode::ProtocolError
                         }
-                        PushError::Finish { input: data, error } => {
-                            data.discard();
-                            finish(error)
-                        }
                     };
                     break 'applied Err(code);
                 }
@@ -107,9 +103,15 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
             }
             Err(code) => {
                 let mut vacant = row.into_uninit();
-                response::raw::retire::<_, _, _, _, true, false>(carrier, owner, key, mode, code);
+                response::raw::retire::<_, _, true, false>(
+                    carrier.egress(),
+                    owner,
+                    key,
+                    mode,
+                    code,
+                );
                 if HEAD {
-                    let _ = carrier.streams().headers().discard(key);
+                    let _ = carrier.egress().discard(key);
                 }
                 unsafe {
                     vacant
@@ -117,7 +119,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
                         .cast::<DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>>()
                         .as_ptr()
                         .drop_in_place();
-                    carrier.streams().unhold(key);
+                    streams::raw::unhold(carrier.egress(), key);
                 }
                 call.retire(mode, life::Outcome::Rejected);
             }
@@ -172,7 +174,8 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
                                 }
                             };
                             let result = unsafe {
-                                carrier.streams().duplex(
+                                streams::raw::duplex(
+                                    carrier.egress(),
                                     key,
                                     data,
                                     parent,
@@ -208,7 +211,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
                             },
                             machine::End::FinishOutput | machine::End::FinishSession => {
                                 let result = {
-                                    match streams::Writer::new(carrier, key) {
+                                    match streams::Writer::new(carrier.egress(), key) {
                                         Ok(mut writer) => writer.send_parts(
                                             &[],
                                             &[],
@@ -284,7 +287,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
             } => {
                 unsafe { pointer.as_ptr().drop_in_place() };
                 row.into_uninit();
-                unsafe { carrier.streams().unhold(key) };
+                unsafe { streams::raw::unhold(carrier.egress(), key) };
                 exchange::Id::new(owner, key).retire(mode, life::Outcome::Completed);
                 return ControlTurn::from_step(DataTurn::Complete, WorkClass::Data);
             }
@@ -295,9 +298,14 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
         };
         unsafe { pointer.as_ptr().drop_in_place() };
         row.into_uninit();
-        unsafe { carrier.streams().unhold(key) };
+        unsafe { streams::raw::unhold(carrier.egress(), key) };
 
-        reject::raw::close::<_, _, _, _, true>(carrier, exchange::Id::new(owner, key), code, mode);
+        reject::raw::close::<_, _, true>(
+            carrier.egress(),
+            exchange::Id::new(owner, key),
+            code,
+            mode,
+        );
         ControlTurn::from_step(DataTurn::Idle, WorkClass::Data)
     }
 
@@ -322,7 +330,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
             .as_mut_ptr()
             .cast::<DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>>();
         let call = exchange::Id::new(owner, key);
-        match carrier.streams().headers().try_commit(key) {
+        match carrier.egress().try_commit(key) {
             Ok(ControlFlow::Break(_)) => {
                 ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row)
             }
@@ -342,10 +350,10 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
             Err(error) => {
                 unsafe { pointer.as_ptr().drop_in_place() };
                 row.into_uninit();
-                unsafe { carrier.streams().unhold(key) };
+                unsafe { streams::raw::unhold(carrier.egress(), key) };
                 let code = response::raw::reported(owner, key, error, mode, report);
 
-                reject::raw::close::<_, _, _, _, true>(carrier, call, code, mode);
+                reject::raw::close::<_, _, true>(carrier.egress(), call, code, mode);
                 ControlTurn::idle()
             }
         }

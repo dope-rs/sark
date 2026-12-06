@@ -1,6 +1,9 @@
-use o3::buffer::write::{self, Init as _, Sink as _, consume};
+use o3::buffer::write::{self, Sink as _, consume};
 
-use crate::{frame, inbound};
+use crate::{
+    frame::{Frame, sealed},
+    inbound,
+};
 
 /// The application may write only within its admitted response budget.
 pub struct Response<'a> {
@@ -35,7 +38,7 @@ impl<'a> Response<'a> {
     }
 
     fn put(&mut self, opcode: u8, data: &[u8]) -> Result<(), consume::Error> {
-        self.write.try_init(&frame::Frame::server(opcode, data))
+        sealed::try_write(&Frame::server(opcode, data), &mut self.write)
     }
 
     pub(super) fn try_reply<'p>(

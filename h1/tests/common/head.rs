@@ -1,3 +1,4 @@
+use o3::buffer::bytes::window::Snapshot;
 use std::{cell::Cell, convert::Infallible};
 
 use dope_test::harness::observe::VecCellExt as _;
@@ -6,8 +7,8 @@ use sark_core::{
     request::{Projection, Wire, frame::proof},
     route::{self, field::query},
 };
-use sark_h1::wire::{head::Header, recv::Buffer};
-use sark_http::field::head::Flags;
+use sark_h1::wire::{head::Header, recv::BODY_CAPACITY};
+use sark_http::field::head::{Flags, Qualities};
 use sark_http::h1::{
     field::Cursor,
     head::{self, request::Fields},
@@ -73,12 +74,12 @@ pub const TRANSFER_CODINGS: &[(&[u8], bool)] = &[
 
 impl Request {
     pub fn capture<A>(
-        source: line::Request<Buffer>,
+        source: line::Request<Snapshot<BODY_CAPACITY>>,
         cursor: Cursor,
         permit: A,
         canon: Fields,
         flags: Flags,
-    ) -> Header<line::Request<Buffer>, (), (), A, ()> {
+    ) -> Header<Self, Wire, line::Parts, A> {
         Header {
             source,
             cursor,
@@ -198,7 +199,13 @@ impl<const START: usize> request::Fields for Request<START> {
         .then_some(Field)
     }
 
-    fn set(_: &mut (), _: Field, value: &[u8], _: Span) -> Result<(), Infallible> {
+    fn set(
+        _: &mut (),
+        _: Field,
+        value: &[u8],
+        _: Span,
+        _: Option<Qualities>,
+    ) -> Result<(), Infallible> {
         SETS.with(|values| values.push(value.to_vec()));
         Ok(())
     }

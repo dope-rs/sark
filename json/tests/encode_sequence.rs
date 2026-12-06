@@ -52,7 +52,9 @@ fn rejects_changed_sequence() {
             rows: Rows::new(&names[..first], &names[..second]),
         };
         let mut output = b"prefix".to_vec();
-        let error = value.try_append(&mut output).expect_err("changed sequence");
+        let Err(error) = value.try_append(&mut output) else {
+            panic!("changed sequence");
+        };
         assert!(matches!(
             (first < second, error),
             (true, EncodeError::Capacity(_)) | (false, EncodeError::Length(_))

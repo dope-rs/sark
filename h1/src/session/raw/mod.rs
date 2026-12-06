@@ -1,5 +1,5 @@
-use crate::wire::{self, parsing::Rejection, response::Context};
-use core::{borrow::Borrow, convert::Infallible, num::NonZero, pin::Pin};
+use crate::wire::{self, body::Payload, parsing::Rejection, response::Context};
+use core::{borrow::Borrow, convert::Infallible, fmt::Debug, num::NonZero, pin::Pin};
 use dope::core::executor::task::storage::{
     Scope,
     fixed::{Slab, direct},
@@ -7,28 +7,33 @@ use dope::core::executor::task::storage::{
 use o3::{
     buffer::{self, storage},
     depot::arena::slab,
-    mem::slot,
+    mem::{Rejected, slot},
 };
 use sark_core::{
     body::{admit, credit, flow},
     decode,
-    life::exchange,
+    life::{self, exchange, sequence},
     request::{Projection, Values, Wire, frame::proof},
     route::{self, field::query},
 };
 use sark_http::{
-    h1::{codec::canned, framing, head::line},
+    h1::{
+        chunk,
+        codec::canned,
+        field, framing,
+        head::{line, request::Fields},
+    },
     payload::fixed,
     request,
 };
 
 mod input;
 mod receive;
-pub use input::{Input, InputRoute, Message, Partial};
+pub use input::Input;
 use input::{abandon_task, buffer_task};
 mod value;
 pub use receive::Receive;
-use receive::{Decode, append, complete_parts, discard, poll_buffered};
+use receive::{Decode, append, complete_parts, discard, poll_buffered, resume};
 pub use value::Value;
 
 // SAFETY: shared access cannot advance either cursor. The borrowed slice and
@@ -77,6 +82,7 @@ impl<'pool, 'brand, 'd, const Q: usize, const N: usize, Flat, Domain, Case> Rese
     }
 }
 
+type Received<'ranges, 'slot, 'd, C> = (usize, Payload<'ranges, 'slot, 'd, C>);
 type QueryInput<Q, S> =
     <<Q as route::Schema>::Query as query::Fields<Q>>::Input<line::Request<S>, line::Parts>;
 type HeadData<Q, O> = <<Q as route::Schema>::Head as Projection<Q>>::Data<O>;
@@ -208,8 +214,6 @@ pub use turn::Turn;
 mod task;
 pub use task::Task;
 
-mod readhead;
-pub use readhead::ReadHead;
 fn admit_head<'d, const EMPTY: bool, Q: route::Schema, S: buffer::raw::Source>(
     framing: framing::RequestBody,
     maximum: usize,
@@ -222,7 +226,7 @@ fn admit_head<'d, const EMPTY: bool, Q: route::Schema, S: buffer::raw::Source>(
     let body = match framing {
         RequestBody::Fixed(declared) => {
             let bound = admit::Bound::try_fixed(declared, maximum)
-                .map_err(|_| wire::Failure::PayloadTooLarge)?;
+                .map_err(|_bound| wire::Failure::PayloadTooLarge)?;
             if EMPTY {
                 return Err(wire::Failure::BadRequest.into());
             }
@@ -234,12 +238,53 @@ fn admit_head<'d, const EMPTY: bool, Q: route::Schema, S: buffer::raw::Source>(
     };
     credit::Mutation::Head.record(proof);
     <Q::Query as query::Fields<Q>>::parse_input::<S>(fields, head.borrow())
-        .map_err(|_| Rejection::Close(canned::BAD_REQUEST))?;
+        .map_err(|_query| Rejection::Close(canned::BAD_REQUEST))?;
     Ok(body)
 }
 
 mod seal;
 pub use seal::Seal;
+
+pub trait ReadHead<'input, 'cursor, 'fresh, const FRESH: bool, Q, H, Line>:
+    Seal<'input, 'cursor, 'fresh, FRESH> + Sized
+where
+    Q: route::Schema,
+    H: Projection<Q>,
+{
+    type Complete<'loan>: Origin<Q, H, Self::Backing<'loan>>;
+    type Rejected;
+
+    /// # Safety
+    /// Layout and fields describe this unchanged admitted head prefix.
+    unsafe fn borrowed(
+        &self,
+        end: NonZero<u32>,
+        layout: request::Layout,
+        params: Q::RawParams,
+        fields: Q::RawHeaders,
+    ) -> Result<H::Data<&[u8]>, wire::Failure>;
+
+    /// # Safety
+    /// Layout and fields describe this unchanged admitted head prefix.
+    unsafe fn retained(
+        &self,
+        end: NonZero<u32>,
+        layout: request::Layout,
+        params: Q::RawParams,
+        fields: Q::RawHeaders,
+    ) -> Result<H::Data<storage::Shared>, wire::Failure>;
+
+    /// # Safety
+    /// The fields and layout describe this completed, unchanged head prefix.
+    unsafe fn complete<'loan>(
+        source: Self::Source,
+        input: crate::View<'loan>,
+        end: NonZero<u32>,
+        layout: request::Layout,
+        params: Q::RawParams,
+        fields: Q::RawHeaders,
+    ) -> Result<Self::Complete<'loan>, Rejected<Self::Rejected, wire::Failure>>;
+}
 
 pub trait Origin<Q, H, O>: Borrow<H::Data<O>> + Sized
 where
@@ -297,8 +342,88 @@ where
     }
 }
 
-pub(in crate::session) mod head;
-pub use head::{Head, Parsed, RequestScope, Resources, Scanned};
+mod head;
+use head::Execute;
+pub use head::Head;
+mod parsed;
+pub use parsed::Parsed;
+
+fn reject_decode<const HEAD: bool, const POLLED: bool, C: Copy, L: sequence::Mode<C>>(
+    life: &mut L,
+    exchange: exchange::Id<C, u64>,
+    backing: impl Sized,
+    error: &impl Debug,
+    reason: &mut Option<fixed::Body<'_>>,
+) {
+    if POLLED {
+        drop(backing);
+    }
+    if HEAD {
+        life.reject(exchange);
+    } else {
+        exchange.retire(life, life::Outcome::Rejected);
+    }
+    life.diagnostic(error);
+    *reason = Some(wire::Failure::Route(route::Reject::Unavailable).body());
+}
+
+pub struct Scanned<H, P, A> {
+    pub end: field::End,
+    pub fields: H,
+    pub params: P,
+    pub permit: A,
+    pub canonical: Fields,
+}
+
+pub struct RequestScope<'a, R, T, L> {
+    pub(super) state: *mut R,
+    pub(super) turn: *mut T,
+    pub(super) life: &'a mut L,
+}
+
+impl<'a, R, T, L> RequestScope<'a, R, T, L> {
+    pub fn new(state: *mut R, turn: &'a mut T, life: &'a mut L) -> Self {
+        Self { state, turn, life }
+    }
+}
+
+pub struct Resources<'env, 'quota, S, D, G, P, const Q: usize> {
+    pub app: &'env S,
+    pub date: D,
+    pub gzip: G,
+    pub stream: P,
+    pub quota: [&'quota mut u32; Q],
+}
+
+pub struct Consumption<'cursor, 'fresh, W> {
+    pub(super) input: *mut crate::Cursor<'cursor, 'fresh>,
+    pub(super) wire: W,
+    pub(super) consumed: usize,
+    pub(super) discard: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Message<K, I> {
+    pub response: Context,
+    pub exchange: exchange::Id<K, u64>,
+    pub id: I,
+}
+
+pub struct InputRoute<'limit, T, W> {
+    limits: &'limit chunk::Limit,
+    empty: T,
+    fixed: (T, W),
+    chunked: (T, W),
+}
+
+pub struct Partial<'slot, 'd, C: flow::raw::Codec<'d>, B: admit::Extent, Frame, T, W> {
+    pages: slot::Occupied<'slot, Pages<'d, C>>,
+    scan: Scan<'d, C>,
+    track: admit::Track<admit::Open, B>,
+    frame: Frame,
+    empty: T,
+    phase: (T, W),
+}
 
 /// # Safety
 /// Move source into the matching phase at place, keeping id/context unchanged.

@@ -1,13 +1,14 @@
 use std::{
     convert::Infallible,
     io::{self, Read as _, Write as _},
-    net::{Shutdown, SocketAddr, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream},
     str,
     sync::Arc,
     time::Duration,
+    vec::Drain,
 };
 
-use dope_tls::rustls::{self, pki_types::ServerName};
+use dope_tls::rustls;
 use o3::base::marker::ThreadBound;
 use sark_http::{
     h1::{codec::decode::response, framing::ResponseBody},
@@ -35,7 +36,6 @@ pub enum Error {
     },
     Protocol(response::Error<Infallible>),
     MissingLength,
-    MissingHead,
     Overflow {
         head: usize,
         body: usize,
@@ -58,19 +58,57 @@ pub struct Plain {
 }
 
 pub struct Response<'a> {
-    pub status: u16,
-    pub body: &'a [u8],
+    status: u16,
+    header: usize,
+    frame: Drain<'a, u8>,
 }
 
-impl<'a> Response<'a> {
-    pub fn try_parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        let head = response::Decoder::new(Method::Other)
-            .scan(bytes, bytes.len())
-            .map_err(Error::Protocol)?
-            .ok_or(Error::MissingHead)?;
-        Ok(Self {
-            status: head.status.as_u16(),
-            body: &bytes[head.header_len.get() as usize..],
+impl Response<'_> {
+    pub fn head(&self) -> &[u8] {
+        &self.frame.as_slice()[..self.header]
+    }
+
+    pub fn parts(&self) -> (u16, &[u8]) {
+        (self.status, &self.frame.as_slice()[self.header..])
+    }
+}
+
+pub trait Receive {
+    fn buffer(&mut self) -> &mut Vec<u8>;
+    fn receive(&mut self) -> Result<usize, Error>;
+
+    fn fill(&mut self) -> Result<(), Error> {
+        match self.receive()? {
+            0 => Err(Error::Closed {
+                buffered: self.buffer().len(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    fn response(&mut self) -> Result<Response<'_>, Error> {
+        let decoder = response::Decoder::new(Method::Other);
+        let parsed = loop {
+            let bytes = self.buffer();
+            if let Some(head) = decoder.scan(bytes, bytes.len()).map_err(Error::Protocol)? {
+                break head;
+            }
+            self.fill()?;
+        };
+        let ResponseBody::Fixed(body) = parsed.payload else {
+            return Err(Error::MissingLength);
+        };
+        let header = parsed.header_len.get() as usize;
+        let end = header
+            .checked_add(body)
+            .ok_or(Error::Overflow { head: header, body })?;
+        while self.buffer().len() < end {
+            self.fill()?;
+        }
+        Ok(Response {
+            status: parsed.status.as_u16(),
+            header,
+            frame: self.buffer().drain(..end),
         })
     }
 }
@@ -85,33 +123,31 @@ impl Plain {
 
     pub fn request(&mut self, path: &str, addr: SocketAddr) -> Result<(), Error> {
         let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
-        self.stream.write_all(request.as_bytes()).map_err(Error::Io)
+        self.write(request.as_bytes())
     }
 
-    pub fn response(&mut self) -> Result<Vec<u8>, Error> {
-        loop {
-            if let Some(end) = response_end(&self.buffered)? {
-                return Ok(self.buffered.drain(..end).collect());
-            }
-            let mut chunk = [0; 8192];
-            let read = self.stream.read(&mut chunk).map_err(Error::Io)?;
-            if read == 0 {
-                return Err(Error::Closed {
-                    buffered: self.buffered.len(),
-                });
-            }
-            self.buffered.extend_from_slice(&chunk[..read]);
-        }
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.stream.write_all(bytes).map_err(Error::Io)
+    }
+}
+
+impl Receive for Plain {
+    fn buffer(&mut self) -> &mut Vec<u8> {
+        &mut self.buffered
+    }
+
+    fn receive(&mut self) -> Result<usize, Error> {
+        let mut chunk = [0; 8192];
+        let read = self.stream.read(&mut chunk).map_err(Error::Io)?;
+        self.buffered.extend_from_slice(&chunk[..read]);
+        Ok(read)
     }
 }
 
 impl Tls {
-    pub fn connect(
-        addr: SocketAddr,
-        config: Arc<rustls::ClientConfig>,
-        name: ServerName<'static>,
-    ) -> Result<Self, Error> {
-        let state = rustls::ClientConnection::new(config, name).map_err(Error::Tls)?;
+    pub fn connect(addr: SocketAddr, config: Arc<rustls::ClientConfig>) -> Result<Self, Error> {
+        let state = rustls::ClientConnection::new(config, Ipv4Addr::LOCALHOST.into())
+            .map_err(Error::Tls)?;
         let mut client = Session::new(connect(addr).map_err(Error::Io)?, state.into());
         client.handshake()?;
         Ok(Self(client))
@@ -154,18 +190,15 @@ impl Tls {
             Err(Error::Truncated)
         }
     }
+}
 
-    pub fn response(&mut self) -> Result<Vec<u8>, Error> {
-        loop {
-            if let Some(end) = response_end(&self.0.plain)? {
-                return Ok(self.0.plain.drain(..end).collect());
-            }
-            if self.0.read()? == 0 {
-                return Err(Error::Closed {
-                    buffered: self.0.plain.len(),
-                });
-            }
-        }
+impl Receive for Tls {
+    fn buffer(&mut self) -> &mut Vec<u8> {
+        &mut self.0.plain
+    }
+
+    fn receive(&mut self) -> Result<usize, Error> {
+        self.0.read()
     }
 }
 
@@ -239,21 +272,4 @@ fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     Ok(stream)
-}
-
-fn response_end(bytes: &[u8]) -> Result<Option<usize>, Error> {
-    let Some(head) = response::Decoder::new(Method::Other)
-        .scan(bytes, bytes.len())
-        .map_err(Error::Protocol)?
-    else {
-        return Ok(None);
-    };
-    let ResponseBody::Fixed(body) = head.payload else {
-        return Err(Error::MissingLength);
-    };
-    let head = head.header_len.get() as usize;
-    let end = head
-        .checked_add(body)
-        .ok_or(Error::Overflow { head, body })?;
-    Ok((bytes.len() >= end).then_some(end))
 }

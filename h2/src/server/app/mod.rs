@@ -1,19 +1,121 @@
 //! Static application binding for HTTP server carriers.
 
-use std::{convert::Infallible, fmt::Debug};
+use std::{convert::Infallible, fmt::Debug, pin::Pin};
 
-use crate::{frame::numbers, stream};
-use dope::core::driver::route::Identity;
+use crate::{
+    conn::event,
+    frame::numbers,
+    server::{
+        Connection,
+        runtime::input,
+        state::Projection,
+        task::{self, response::Deadline, timers},
+    },
+    stream,
+};
+use dope::core::driver::{self, route::Identity, schedule::clock};
+use dope::manifold::app::receive;
 use dope::manifold::network::{
     listener::{conn::Id, handler::failures},
     wire::{self, failure, open, terminal},
 };
-use o3::depot::capacity;
-use sark_core::life::{self, exchange};
+use o3::{buffer::resident::bound, depot::capacity};
+use sark_core::{
+    life::{self, exchange},
+    manifold::{schedule, server::drain},
+};
+use sark_http::field::metadata::section::rules;
 
 mod error;
-pub mod raw;
 pub use error::Error;
+
+/// Header plan and resource layout known before a carrier is constructed.
+pub trait Spec<'d, ID: Identity + 'd>: Sized {
+    type Failure;
+    type Fields: rules::Policy;
+    type Evidence: event::Evidence;
+    type Egress: bound::Bound + 'd;
+    type State;
+    type Work: Default;
+    type Config;
+    const TIMING: bool;
+    const FAULT: bool;
+    const ARM_AFTER_FLUSH: bool = false;
+    type Build;
+
+    fn layout(&self, limits: &Self::Config) -> Layout;
+
+    fn state(&self, capacity: Capacity, limits: &Self::Config) -> Result<Self::State, Self::Build>;
+
+    fn accept<M>(self: Pin<&Self>, owner: Id<'d, ID>, mode: &mut M) -> receive::Outcome
+    where
+        M: life::Mode<Id<'d, ID>, stream::Key>,
+    {
+        mode.observe(life::Event::SessionOpened(owner));
+        receive::Outcome::Continue
+    }
+
+    fn expire<M, D>(
+        self: Pin<&mut Self>,
+        state: &mut Self::State,
+        native: &mut Connection<'d, Self::Fields, Self::Evidence>,
+        owner: Id<'d, ID>,
+        mode: &mut Projection<'_, 'd, M, D>,
+        egress: &mut schedule::Egress,
+    ) -> Deadline
+    where
+        M: life::Mode<Id<'d, ID>, stream::Key>,
+        D: timers::Policy<'d>;
+
+    fn drive<'s, 'w, 'work, W, M, P>(
+        self: Pin<&mut Self>,
+        state: &mut Self::State,
+        input: input::raw::Ingress<'_, 's, 'w, 'd, Self::Fields, Self::Evidence, W>,
+        workload: &mut Self::Work,
+        turn: task::raw::Turn<'_, 'work, 'd, Id<'d, ID>, M, P, Self::Config>,
+        driver: &mut driver::Local<'d>,
+        egress: schedule::Egress,
+    ) -> Result<drain::Progress, Error<Self::Failure>>
+    where
+        'd: 'w,
+        W: wire::Spec + 'w,
+        M: life::Mode<Id<'d, ID>, stream::Key, Observer: timers::Transitions>,
+        P: Diagnostic<Self::Failure, Id<'d, ID>>;
+
+    fn has_work(
+        self: Pin<&Self>,
+        _state: &Self::State,
+        _native: &mut Connection<'d, Self::Fields, Self::Evidence>,
+        _limits: &Self::Config,
+    ) -> bool {
+        false
+    }
+
+    fn activity(state: &Self::State) -> schedule::Quiescence;
+
+    fn deadline(&self, state: &Self::State) -> Option<clock::Deadline<'d>>;
+
+    fn closing<M>(
+        self: Pin<&mut Self>,
+        state: &mut Self::State,
+        native: &mut Connection<'d, Self::Fields, Self::Evidence>,
+        owner: Id<'d, ID>,
+        mode: &mut M,
+    ) where
+        M: life::Mode<Id<'d, ID>, stream::Key>;
+
+    fn retired<M>(
+        self: Pin<&Self>,
+        _state: &Self::State,
+        _native: &Connection<'d, Self::Fields, Self::Evidence>,
+        owner: Id<'d, ID>,
+        mode: &mut M,
+    ) where
+        M: life::Mode<Id<'d, ID>, stream::Key>,
+    {
+        mode.observe(life::Event::SessionClosed(owner));
+    }
+}
 
 /// Cold-path resource requirements supplied by one application.
 #[derive(Clone, Copy, PartialEq, Eq)]

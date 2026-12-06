@@ -1,11 +1,10 @@
 use std::{cell::Cell, convert::Infallible, fmt, ops::ControlFlow, time::Duration};
 
-use dope::core::executor::{session::Observed as ObservedSession, task::time::sleep};
 use dope::{
     core::{
         client::provider,
-        driver::route::{FrameworkTag, Identity, KeyTag, Tag, kind},
-        executor,
+        driver::route::KeyTag,
+        executor::{self, session, task::time::sleep},
         io::socket::Listener,
         topology::lending,
     },
@@ -19,10 +18,7 @@ use dope::{
     },
     runtime::random::HashState,
 };
-use dope_test::{
-    harness::{observe::VecCellExt as _, signals::Progress},
-    reclaim::Reports,
-};
+use dope_test::harness::signals::Progress;
 use o3::base::cell::region::Token;
 use sark_core::{
     deadline,
@@ -35,7 +31,8 @@ use sark_http::payload::response::status;
 use crate::common::{
     client::Shutdown,
     h1::retained::NestedReq,
-    server::{DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS},
+    route::keep::events::Recorded,
+    server::{DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS, Plan},
 };
 
 pub struct State {
@@ -59,10 +56,7 @@ pub struct Reply {
 
 #[sark_fiber::handler]
 pub(crate) fn complete(request: Challenge, state: &State) -> Reply {
-    if request.challenge != state.challenge {
-        state.invalid.set(true);
-    }
-    state.admitted.set(true);
+    state.admit(request.challenge);
     Reply {
         status: status::Code::OK,
         body: request.challenge.to_vec(),
@@ -71,10 +65,7 @@ pub(crate) fn complete(request: Challenge, state: &State) -> Reply {
 
 #[sark_fiber::handler]
 pub(crate) async fn cancel(request: Challenge, state: &State, timer: Timer<'_>) -> Reply {
-    if request.challenge.as_slice() != state.challenge {
-        state.invalid.set(true);
-    }
-    state.admitted.set(true);
+    state.admit(request.challenge.as_slice());
     match timer.sleep(Duration::from_secs(30)) {
         Ok(sleep) => sleep.await,
         Err(error) => state.sleep.set(Some(error)),
@@ -103,38 +94,44 @@ sark_fiber::define_route! {
 }
 
 impl State {
+    fn admit(&self, bytes: &[u8]) {
+        if bytes != self.challenge {
+            self.invalid.set(true);
+        }
+        self.admitted.set(true);
+    }
+
     pub fn run<C, O>(
         &self,
         plan: run::Plan<KeyTag<HTTP_LISTENER_ID>, KeyTag<DATE_UPDATER_ID>, Throughput>,
         context: C,
         listener: Listener,
         probe: O,
-    ) where
+    ) -> Result<(), String>
+    where
         C: executor::Build,
-        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
+        <C::Shutdown as executor::Startup>::Error: fmt::Debug,
         for<'d> O: life::Observer<conn::Id<'d, KeyTag<HTTP_LISTENER_ID>>, u64>,
     {
         let (plan, clock, layout) = plan
             .with_bound(listener)
             .prepare()
-            .expect("prepare listener");
+            .map_err(|cause| format!("prepare listener: {cause:?}"))?;
         let mut place = Default::default();
         let exec = context
             .try_build(layout, &mut place)
-            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
-        let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
+            .map_err(|cause| format!("driver creation: {:?}", cause.kind()))?;
+        let mut reports = Plan::reports(layout);
         let _done = exec.observe(
             (),
             (probe, plan, clock),
             |(probe, plan, clock), _, session| {
-                Token::scope(|brand| {
+                let outcome = Token::scope(|brand| {
                     let (install, deadline) = plan.into_install(wire::Identity);
                     let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                     let prepared = install
                         .prepare(hash, session.driver())
-                        .map_err(manifold::BuildError::Create)
-                        .map_err(Build::<Infallible>::Listener)
-                        .map_err(lending::Error::Build)?;
+                        .map_err(manifold::BuildError::Create)?;
                     let binding = prepared.binding(session.driver().driver_ref());
                     let app = Routes::try_new(
                         brand,
@@ -145,31 +142,34 @@ impl State {
                         deadline,
                         &clock,
                     )
-                    .map_err(manifold::BuildError::Factory)
-                    .map_err(Build::Listener)
-                    .map_err(lending::Error::Build)?;
+                    .map_err(manifold::BuildError::Factory)?;
                     let watch = listener::Watch::new();
                     let listener = prepared
                         .build(app, &watch, session.driver())
-                        .map_err(manifold::BuildError::Create)
-                        .map_err(Build::Listener)
-                        .map_err(lending::Error::Build)?;
+                        .map_err(manifold::BuildError::Create)?;
                     let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(session.driver())
-                        .map_err(manifold::BuildError::Create)
-                        .map_err(Build::Listener)
-                        .map_err(lending::Error::Build)?;
+                        .map_err(manifold::BuildError::Create)?;
                     let root = run::Root::new(listener, &clock, date);
                     let outcome =
-                        ObservedSession::run_for(session, root, Duration::from_secs(2), |app| {
+                        session::OBSERVE.run_for(session, root, Duration::from_secs(2), |app| {
                             app.run(()).map(ControlFlow::Continue)
                         });
-                    watch.finish(outcome).map_err(lending::Error::Run)
+                    Ok(watch.finish(outcome))
                 })
+                .map_err(Build::<Infallible>::Listener)
+                .map_err(lending::Error::Build)?;
+                outcome.map_err(lending::Error::Run)
             },
             &mut reports,
-            |reports, outcome| provider::finish(reports, outcome, crate::common::expect),
-        );
-        std::assert_matches!(Shutdown.try_observe(reports), Ok(()), "native reclamation");
+            |report, result| {
+                provider::Diagnostic::finish(report, result, |_, result| {
+                    result.map_err(|failure| format!("server execution: {:?}", failure.cause))
+                })
+            },
+        )?;
+        Shutdown
+            .try_observe(reports)
+            .map_err(|cause| format!("native reclamation: {cause:?}"))
     }
 }
 
@@ -190,13 +190,6 @@ pub enum Step {
     Closed,
 }
 
-#[derive(Clone, Copy)]
-pub struct Probe<'a, D>(
-    pub &'a Cell<Vec<Step>>,
-    pub &'a Cell<Option<audit::Snapshot>>,
-    pub D,
-);
-
 pub struct Count<'a> {
     pub events: &'a Cell<Vec<Step>>,
     pub step: Step,
@@ -211,12 +204,10 @@ impl Progress for Count<'_> {
     }
 }
 
-impl<'d, ID: Identity, D: Fn(&dyn fmt::Debug)> life::Observer<conn::Id<'d, ID>, u64>
-    for Probe<'_, D>
-{
-    fn observe(&mut self, event: life::Event<conn::Id<'d, ID>, u64>) {
+impl Recorded for Step {
+    fn select<C: Copy>(event: life::Event<C, u64>) -> Option<Self> {
         use sark_core::life::{Event, Outcome};
-        let step = match event {
+        Some(match event {
             Event::SessionOpened(_) => Step::Opened,
             Event::SessionEstablished(_) => Step::Established,
             Event::ExchangeOpened(_) => Step::Exchange,
@@ -239,24 +230,12 @@ impl<'d, ID: Identity, D: Fn(&dyn fmt::Debug)> life::Observer<conn::Id<'d, ID>, 
             } => Step::Rejected,
             Event::ExchangeRetired(_) => Step::Retired,
             Event::SessionClosed(_) => Step::Closed,
-            _ => return,
-        };
-        self.0.push(step);
+            _ => return None,
+        })
     }
 
-    fn diagnostic<E: fmt::Debug>(&mut self, cause: &E) {
-        (self.2)(cause);
-    }
-
-    fn audit(&mut self, _: conn::Id<'d, ID>, state: audit::Snapshot) {
-        use sark_core::life::audit::Capability;
-        if state
-            .capabilities()
-            .contains(Capability::TASK_COMPLETION_SLOTS)
-            && !state.is_zero(Capability::TASK_COMPLETION_SLOTS)
-            && self.1.get().is_none()
-        {
-            self.1.set(Some(state));
-        }
+    fn has_debt(state: audit::Snapshot) -> bool {
+        let slots = audit::Capability::TASK_COMPLETION_SLOTS;
+        state.capabilities().contains(slots) && !state.is_zero(slots)
     }
 }

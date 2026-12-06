@@ -18,15 +18,6 @@ pub const SELF_DEPENDENT_HEADERS: &[u8] = &[
     0, 0, 11, 1, 0x24, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0x82, 0x86, 0x84, 1, 1, b'x',
 ];
 
-pub fn header(length: u32, kind: Type, flags: u8, stream: u32) -> Header {
-    Header {
-        length: Length::new(length).expect("fixture domain"),
-        kind,
-        flags: Flags(flags),
-        stream_id: Id::new(stream).expect("fixture domain"),
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct Authority;
 
@@ -41,6 +32,15 @@ pub struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
+    pub fn try_header(length: usize, kind: Type, flags: u8, stream: u32) -> Result<Header, Build> {
+        Ok(Header {
+            length: Length::from_usize(length).ok_or(Build::HeaderLength(length))?,
+            kind,
+            flags: Flags(flags),
+            stream_id: Id::new(stream).ok_or(Build::Stream(stream))?,
+        })
+    }
+
     pub const fn new(id: u32, bytes: &'a [u8]) -> Self {
         Self { id, bytes }
     }

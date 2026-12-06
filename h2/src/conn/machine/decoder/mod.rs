@@ -6,7 +6,7 @@ use o3::{
     mem::{self, slot},
 };
 use sark_core::manifold::stream::Boundary;
-use sark_http::field::metadata::section::{self, rules, state::Selected};
+use sark_http::field::metadata::section::rules;
 
 use crate::{
     conn,
@@ -28,8 +28,7 @@ mod fresh;
 pub mod raw;
 mod settings;
 
-type Slot<'a, 'd, R, F, E> =
-    mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, <F as section::Policy>::Block, E>>;
+type Slot<'a, 'd, R, F, E> = mem::raw::Vacant<'a, event::Event<'d, R, F, E>>;
 type Progress<'a, 'd, R, F, E> = Result<ControlFlow<Slot<'a, 'd, R, F, E>>, conn::Error>;
 
 struct Complete;
@@ -138,8 +137,9 @@ where
         let view = buffer::View::new(source)
             .try_get(*consumed..end)
             .map_err(hold::Error::from)?;
-        let mut place = MaybeUninit::uninit();
-        let owner = raw::retain(view, budget, slot::raw::Vacant::new(&mut place))?;
+        let mut storage = MaybeUninit::uninit();
+        let place = slot::raw::Vacant::new(&mut storage);
+        let owner = S::try_hold(view, budget, crate::INGRESS_RETENTION, place)?;
         input
             .push(owner.into_inner())
             .map_err(input::Full::reject)?;

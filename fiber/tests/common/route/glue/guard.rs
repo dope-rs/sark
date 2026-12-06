@@ -11,8 +11,6 @@ use sark_http::{
 pub enum Event {
     Access(Option<Vec<u8>>),
     LogPass,
-    Secret,
-    Nested,
     Open,
 }
 
@@ -22,7 +20,7 @@ pub struct AccessLog;
 impl<'a> Guard<State<'a>> for AccessLog {
     type Egress<'d> = bound::AtMost<0>;
     type Reply<'req, 'd, Ranges: Copy + 'd>
-        = Rejected<'d>
+        = Reply<'d>
     where
         'd: 'req,
         State<'a>: 'req;
@@ -45,7 +43,7 @@ pub struct Deny;
 impl<'a> Guard<State<'a>> for Deny {
     type Egress<'d> = bound::AtMost<0>;
     type Reply<'req, 'd, Ranges: Copy + 'd>
-        = Rejected<'d>
+        = Reply<'d>
     where
         'd: 'req,
         State<'a>: 'req;
@@ -58,7 +56,7 @@ impl<'a> Guard<State<'a>> for Deny {
         'd: 'req,
         State<'a>: 'req,
     {
-        ControlFlow::Break(Rejected {
+        ControlFlow::Break(Reply {
             status: status::Code::UNAUTHORIZED,
             body: fixed::Body::new(b""),
         })
@@ -66,58 +64,40 @@ impl<'a> Guard<State<'a>> for Deny {
 }
 
 #[sark_fiber::response(raw)]
-pub struct Resp {
-    status: status::Code,
-    body: Vec<u8>,
-}
-
-#[sark_fiber::response(raw)]
-pub struct Rejected<'d> {
+pub struct Reply<'d> {
     status: status::Code,
     body: fixed::Body<'d>,
 }
 
-fn ok_body(body: &[u8], state: &State<'_>, event: Event) -> Resp {
-    state.0.push(event);
-    let mut buf = Vec::new();
-    buf.extend_from_slice(body);
-    Resp {
+#[sark_fiber::handler]
+pub(crate) fn log_pass<'a>(state: &State<'a>) -> Reply<'d> {
+    state.0.push(Event::LogPass);
+    Reply {
         status: status::Code::OK,
-        body: buf,
+        body: fixed::Body::new(b"log-pass"),
     }
 }
 
 #[sark_fiber::handler]
-pub fn log_pass<'a>(state: &State<'a>) -> Resp {
-    ok_body(b"log-pass", state, Event::LogPass)
-}
-
-#[sark_fiber::handler]
-pub fn secret<'a>(state: &State<'a>) -> Resp {
-    ok_body(b"secret", state, Event::Secret)
-}
-
-#[sark_fiber::handler]
-pub fn nested_x<'a>(state: &State<'a>) -> Resp {
-    ok_body(b"nested-x", state, Event::Nested)
-}
-
-#[sark_fiber::handler]
-pub fn open<'a>(state: &State<'a>) -> Resp {
-    ok_body(b"open", state, Event::Open)
+pub(crate) fn open<'a>(state: &State<'a>) -> Reply<'d> {
+    state.0.push(Event::Open);
+    Reply {
+        status: status::Code::OK,
+        body: fixed::Body::new(b"open"),
+    }
 }
 
 sark_fiber::define_route! {
-    pub GuardDispatch: State<'a> => {
+    pub(crate) GuardDispatch: State<'a> => {
         scope "" guard (AccessLog,) => [
             GET "/log-pass" => log_pass,
         ],
         scope "/protected" guard (Deny,) => [
-            GET "/secret" => secret,
+            GET "/secret" => open,
         ],
         scope "/nested" guard (AccessLog,) => {
             scope "/inner" guard (Deny,) => [
-                GET "/x" => nested_x,
+                GET "/x" => open,
             ],
         },
         GET "/open" => open,

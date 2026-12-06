@@ -61,7 +61,7 @@ pub struct Body<'a, 'd, ID: Identity, B> {
     state: &'a mut domain::Domain<'d, ID>,
 }
 
-impl<'d, ID: Identity, B> credit::Evidence for Body<'_, 'd, ID, B>
+impl<ID: Identity, B> credit::Evidence for Body<'_, '_, ID, B>
 where
     B: credit::Evidence,
 {

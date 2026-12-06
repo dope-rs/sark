@@ -41,6 +41,21 @@ impl Fault {
         }
     }
 
+    pub(super) fn settle<const LIVE: bool>(
+        &mut self,
+        budget: &mut budget::Budget,
+        charge: Option<budget::Charge>,
+    ) -> Result<(), crate::Status> {
+        let release = match charge {
+            Some(charge) => budget.release(charge),
+            None => Ok(()),
+        };
+        if LIVE && let Some(error) = self.take() {
+            return Err(error.take().0);
+        }
+        release.map_err(crate::Status::from)
+    }
+
     pub(in crate::client) fn store(&mut self, error: crate::Status) {
         if let Some(slot) = self.0.vacant() {
             slot.insert(error);
@@ -62,14 +77,14 @@ pub(in crate::client) struct Delivery<T> {
 }
 
 pub(super) enum Completion {
-    Pending,
+    Pending(Option<crate::Reason>),
     Ready(key::Handle<ReadyTag>),
 }
 
 pub(in crate::client) enum ReadyTag {}
 
 pub(super) enum Stream {
-    Empty,
+    Empty(Option<crate::Reason>),
     Open {
         head: key::Handle<EventTag>,
         tail: Tail,
@@ -79,7 +94,7 @@ pub(super) enum Stream {
 #[derive(Clone, Copy)]
 pub(super) enum Tail {
     Open(key::Handle<EventTag>),
-    Closed,
+    Closed(Option<crate::Reason>),
 }
 
 #[derive(Debug)]
@@ -117,6 +132,16 @@ pub(in crate::client) struct Claims<'d> {
 }
 
 impl<'d> Claims<'d> {
+    pub(in crate::client) fn target_at(&mut self, index: usize) -> Option<calls::Target> {
+        if index < self.offset {
+            let slot = slab::raw::Occupied::at(&mut self.completions, index as u32)?;
+            Some(calls::Target::Unary(UnaryKey(slot.key())))
+        } else {
+            let slot = slab::raw::Occupied::at(&mut self.streams, (index - self.offset) as u32)?;
+            Some(calls::Target::Streaming(StreamKey(slot.key())))
+        }
+    }
+
     pub(super) fn try_new(limits: config::Limits) -> Result<Self, alloc::Error> {
         let input = limits.input();
         Ok(Self {
@@ -134,7 +159,7 @@ impl<'d> Claims<'d> {
             return Cancel::Missing;
         };
         let charge = match claim {
-            Completion::Pending => None,
+            Completion::Pending(_) => None,
             Completion::Ready(ready) => {
                 let mut value = match slab::raw::Occupied::try_new(&mut self.ready, ready) {
                     Ok(value) => value,
@@ -157,7 +182,7 @@ impl<'d> Claims<'d> {
             return Cancel::Missing;
         };
         let mut next = match stream {
-            Stream::Empty => None,
+            Stream::Empty(_) => None,
             Stream::Open { head, .. } => Some(head),
         };
         while let Some(key) = next {
@@ -173,6 +198,35 @@ impl<'d> Claims<'d> {
             node.discard();
         }
         Cancel::Complete(key.slot(self.offset))
+    }
+
+    pub(super) fn shutdown(
+        &mut self,
+        target: calls::Target,
+        reason: crate::Reason,
+    ) -> Result<(), crate::Status> {
+        match target {
+            calls::Target::Unary(key) => {
+                let mut slot = slab::raw::Occupied::try_new(&mut self.completions, key.0)
+                    .map_err(|cause| crate::Status::claim(Error::Completion(cause)))?;
+                if matches!(slot.get(), Completion::Pending(None)) {
+                    *slot.get_mut() = Completion::Pending(Some(reason));
+                }
+            }
+            calls::Target::Streaming(key) => {
+                let mut slot = slab::raw::Occupied::try_new(&mut self.streams, key.0)
+                    .map_err(|cause| crate::Status::claim(Error::Stream(cause)))?;
+                match slot.get_mut() {
+                    Stream::Empty(pending) => *pending = Some(reason),
+                    Stream::Open {
+                        tail: tail @ Tail::Open(_),
+                        ..
+                    } => *tail = Tail::Closed(Some(reason)),
+                    Stream::Open { .. } => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::client) fn release(
@@ -248,7 +302,7 @@ impl<'d> Claims<'d> {
                 return Err(fault.reject(budget, Error::Completion(cause), charge));
             }
         };
-        if matches!(claim, Completion::Ready(_)) {
+        if !matches!(claim, Completion::Pending(None)) {
             drop(value);
             return Err(fault.reject(budget, Error::Duplicate(key.0.index() as usize), charge));
         }
@@ -287,13 +341,15 @@ impl<'d> Claims<'d> {
             }
         };
         let tail = match &*stream {
-            Stream::Empty => None,
+            Stream::Empty(None) => None,
             Stream::Open {
                 tail: Tail::Open(tail),
                 ..
             } => Some(*tail),
-            Stream::Open {
-                tail: Tail::Closed, ..
+            Stream::Empty(Some(_))
+            | Stream::Open {
+                tail: Tail::Closed(_),
+                ..
             } => {
                 drop(value);
                 return Err(fault.reject(budget, Error::Closed { key: key.0 }, charge));
@@ -330,12 +386,12 @@ impl<'d> Claims<'d> {
             slot.insert(node)
         };
         let terminal = if closed {
-            Tail::Closed
+            Tail::Closed(None)
         } else {
             Tail::Open(ready)
         };
         match stream {
-            stream @ Stream::Empty => {
+            stream @ Stream::Empty(_) => {
                 *stream = Stream::Open {
                     head: ready,
                     tail: terminal,

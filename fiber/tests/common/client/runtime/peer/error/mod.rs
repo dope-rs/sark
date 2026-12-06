@@ -1,12 +1,13 @@
 use std::{convert::Infallible, str};
 
+use dope_test::harness::peer;
 use sark_http::h1::head::ParseError;
 
 mod from;
 
 /// Exact request parsing, framing, or peer I/O failure.
 #[derive(Debug)]
-pub enum Error<E = dope_test::harness::peer::Error> {
+pub enum Error<E = peer::Error> {
     Line {
         actual: String,
         expected: String,

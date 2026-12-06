@@ -63,16 +63,16 @@ fn rejects_text_no_alloc() {
         let mut decoder =
             Decoder::<OwnedItem>::new(vec![Shared::<resident::State<'_>>::from(input)])
                 .expect("decoder");
-        let error = Tracker::fail_after(0, || {
+        let result = Tracker::fail_after(0, || {
             loop {
-                match decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())) {
-                    Poll::Pending => {}
-                    Poll::Ready(Err(error)) => break error,
-                    _ => panic!("invalid text"),
+                if let Poll::Ready(result) =
+                    decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(()))
+                {
+                    break result;
                 }
             }
         });
-        std::assert_matches!(error, parsing::Error::Parse(Error::Invalid));
+        assert!(matches!(result, Err(parsing::Error::Parse(Error::Invalid))));
     }
 }
 

@@ -8,7 +8,7 @@ use common::client::{
 use dope::core::executor::task::time::budget::Elapsed;
 use dope_test::harness::peer::AcceptScript;
 use peer::Response as _;
-use sark_client::{Error, Failure, Safety, conn, reply::decode::Policy, timeout::Phase};
+use sark_client::{Error, Failure, Safety, conn, exchange::timeout::Phase, reply::decode::Policy};
 use sark_client::{
     config::{Config, Stage},
     process::{self, Process as _},
@@ -45,7 +45,7 @@ fn processing_bound() {
         body,
     );
     AcceptScript::with(
-        move |acceptor| peer::serve_each(acceptor, |stream, _| stream.write_all(&wire)),
+        move |acceptor| peer::Conn::serve::<false, _>(acceptor, |stream, _| stream.write_all(&wire)),
         |server| {
             for (cap, work, elapsed) in [
                 (Some(Duration::from_millis(200)), true, Some(Elapsed::Limit)),
@@ -121,8 +121,9 @@ fn processing_bound() {
                                 }
                             }
                         },
-&mut Shutdown,
-);
+                        &mut Shutdown,
+                    )
+                    .expect("HTTP client execution");
             }
             server.stop().expect("peer thread").expect("stop peer");
         },
@@ -136,12 +137,12 @@ fn recovers_process_attempt() {
         let mut failures = 2;
         AcceptScript::with(
             move |acceptor| {
-                peer::serve_each(acceptor, move |stream, request| {
+                peer::Conn::serve::<false, _>(acceptor, move |stream, request| {
                     assert_eq!(request.method(), "GET");
                     assert_eq!(request.target(), "/retry");
                     if failures != 0 {
                         failures -= 1;
-                        return peer::try_shutdown(stream);
+                        return peer::Conn::shutdown(stream);
                     }
                     stream.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
@@ -160,7 +161,7 @@ fn recovers_process_attempt() {
                                 app.wait().expect("fixed client readiness");
                                 let (response, attempt) = app
                                     .app
-                                    .drive(handle.process_observed(
+                                    .drive(handle.observed(
                                         Method::GET,
                                         "/retry",
                                         &[],
@@ -176,8 +177,9 @@ fn recovers_process_attempt() {
                                 assert_eq!(attempt.get(), 3);
                                 assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
                             },
-&mut Shutdown,
-);
+                            &mut Shutdown,
+                        )
+                        .expect("HTTP client execution");
                 } else {
                     origins::Plan::new(config, 1, 1, 1)
                         .expect("client plan")
@@ -186,7 +188,7 @@ fn recovers_process_attempt() {
                                 let handle = app.handle;
                                 let result = app
                                     .app
-                                    .drive(handle.process_observed(
+                                    .drive(handle.observed(
                                         Method::GET,
                                         "/retry",
                                         &[],
@@ -215,8 +217,9 @@ fn recovers_process_attempt() {
                                     assert_eq!(response.contiguous(), Some(b"ok".as_slice()));
                                 }
                             },
-&mut Shutdown,
-);
+                            &mut Shutdown,
+                        )
+                        .expect("HTTP client execution");
                 }
                 assert_eq!(
                     attempts,
@@ -263,7 +266,7 @@ fn pending_process_cancels() {
                 assert_eq!(request.method(), "POST");
                 assert_eq!(request.target(), "/cancel");
                 first.write_all(prefix)?;
-                peer::closed(&mut first)?;
+                first.closed()?;
                 let socket = acceptor.accept()?;
                 let mut next = peer::Conn::new(&socket);
                 assert_eq!(
@@ -289,7 +292,7 @@ fn pending_process_cancels() {
                             let mut retries = 0;
                             let failure = app
                                 .app
-                                .drive(handle.process_observed(
+                                .drive(handle.observed(
                                     Method::POST,
                                     "/cancel",
                                     &[],
@@ -301,7 +304,8 @@ fn pending_process_cancels() {
                                     },
                                 ))
                                 .expect("drive pending process")
-                                .expect_err("pending timeout");
+                                .err()
+                                .expect("pending timeout");
                             assert!(!called);
                             assert_eq!(retries, 0);
                             assert_eq!(failure.attempt(), 1);
@@ -316,7 +320,8 @@ fn pending_process_cancels() {
                             assert_eq!(next.contiguous(), Some(b"ok".as_slice()));
                         },
                         &mut Shutdown,
-                    );
+                    )
+                    .expect("HTTP client execution");
                 server
                     .finish()
                     .expect("peer thread")
@@ -349,7 +354,7 @@ fn manual_completion_checks() {
         AcceptScript::with(
             move |acceptor| {
                 let mut count = 0;
-                let result = peer::serve_each(acceptor, |stream, request| {
+                let result = peer::Conn::serve::<false, _>(acceptor, |stream, request| {
                     count += 1;
                     if count == 1 {
                         assert_eq!(request.target(), "/decode");
@@ -401,8 +406,9 @@ fn manual_completion_checks() {
                                 .expect("drive reuse").expect("reused response");
                             assert_eq!(response.contiguous(), Some(b"decoded".as_slice()));
                         },
-&mut Shutdown,
-);
+                        &mut Shutdown,
+                    )
+                    .expect("HTTP client execution");
                 server.stop().expect("peer thread").expect("stop peer");
             },
         ).expect("spawn peer");

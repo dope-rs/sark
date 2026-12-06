@@ -3,6 +3,7 @@ use o3::alloc;
 use o3::buffer::segments;
 use sark_core::manifold::{Invoke, Route};
 use sark_core::route::Schema;
+use sark_http::field;
 use sark_http::{payload::response::dispatch, request::Source};
 use std::convert::Infallible;
 use std::fmt;
@@ -35,7 +36,7 @@ use sark_h2::server::{
 };
 use sark_http::payload::{
     fixed,
-    response::{Output, Static, headers::Entry, status::Code},
+    response::{Output, Static, headers::Application, status::Code},
 };
 
 use crate::common::headers::TEXT;
@@ -103,7 +104,7 @@ impl<'d, 'value>
     > for Lexical<'_>
 {
     type Response<'req>
-        = Output<[Entry<'req>; 1], fixed::Body<'d>, Static>
+        = Output<[field::Entry<'req, Application>; 1], fixed::Body<'d>, Static>
     where
         'd: 'req,
         Self: 'req;

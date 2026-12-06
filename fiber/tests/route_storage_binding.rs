@@ -4,11 +4,12 @@ use std::{cell::Cell, hint, num::NonZero, time::Duration};
 
 use dope::core::driver::{Binding, route::KeyTag, schedule::ready::task::owner, settings};
 use dope::manifold::network::wire;
-use dope_test::{alloc::Tracker, harness::Executor, reclaim::Events};
+use dope_test::{alloc::Tracker, harness::Executor};
 use o3::{alloc, base::cell::region::Token};
 use sark_core::life::mode::Disabled;
 use sark_fiber::{Config, Throughput, server::Serve};
-use sark_h1::server::{date, deadline::policies, listener::bind};
+use sark_h1::server::{deadline::policies, listener::bind};
+use sark_http::field::date;
 
 use common::{
     h1::retained::State,
@@ -30,9 +31,8 @@ fn direct_plan_is_lazy() {
 fn listener_prepares() {
     let failures = Cell::new(Vec::new());
     let state = State(&failures);
-    let mut events = Events::default();
     Executor((), settings::Config::for_profile::<Throughput>())
-        .try_run(&mut events, |core| {
+        .try_clean(|core| {
             let clock = date::Clock::new().expect("HTTP date clock");
             let owners = owner::Capacity::new(NonZero::<u32>::MIN);
             for fail in [true, false] {
@@ -58,14 +58,13 @@ fn listener_prepares() {
                         ));
                         assert_eq!(activity, Default::default());
                     } else {
-                        let (result, allocations) = Tracker::count(build);
+                        let (result, allocs) = Tracker::count(build);
                         let runtime = result.expect("direct task storage");
-                        assert_eq!(allocations, 1);
+                        assert_eq!(allocs, 1);
                         hint::black_box(&runtime);
                     }
                 });
             }
         })
         .expect("driver lifecycle");
-    events.assert_empty();
 }

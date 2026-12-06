@@ -1,6 +1,10 @@
+use std::cell::Cell;
+
+use dope::runtime::process;
+use sark_fiber::Config;
 use sark_http::payload::response::status;
 
-use crate::common::{client::tls::Keys, server};
+use crate::common::{Topology, client::tls::Keys, server};
 
 pub const KEYS: Keys = Keys::new(&[7; 32]);
 pub const BIG_LEN: usize = 512 * 1024;
@@ -41,6 +45,28 @@ sark_fiber::define_route! {
 pub enum Mode {
     Plain,
     Tls,
+}
+
+impl Mode {
+    pub fn serve(
+        self,
+        plan: Topology,
+        context: process::Shutdown<'_>,
+    ) -> Result<(), server::Error> {
+        let failures = Cell::new(Vec::new());
+        let state = server::State(&failures);
+        let config = Config::new(server::MAX_CONNECTIONS);
+        match self {
+            Self::Plain => server::Plan::try_serve::<Routes, _>(plan, context, state, config)?,
+            Self::Tls => server::Plan::try_tls::<Routes, _>(plan, context, state, config, KEYS)?,
+        }
+        let failures = failures.into_inner();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(server::Error::Wire(failures))
+        }
+    }
 }
 
 pub mod files;

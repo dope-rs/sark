@@ -8,10 +8,12 @@ use std::{
 
 use cartel_redis::protocol::parser::frame::Plan;
 use cartel_redis::{
+    Bytes,
     client::{plan, settings},
     protocol::parser::frame,
-    value::{Bytes, reply},
+    value::reply,
 };
+use clap::Parser as _;
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::route::table::conn;
 use dope::core::platform::affinity::Cpu;
@@ -35,7 +37,10 @@ use crate::{
 type Setup = BranchError<plan::Error, BranchError<Option<io::Error>, io::Error>>;
 
 pub(super) fn start(label: &str) -> Result<(), Error<settings::Error, Setup>> {
-    let input::Redis { bind, upstream } = input::Redis::try_parse().map_err(Error::Input)?;
+    let input::Redis {
+        listener: input::Listener { bind },
+        upstream,
+    } = input::Redis::try_parse().map_err(Error::Input)?;
     let server = listener::Config::<KeyTag<HTTP_LISTENER_ID>, Throughput>::tcp(
         bind,
         conn::Capacity::fixed::<MAX_CONNECTIONS>(),

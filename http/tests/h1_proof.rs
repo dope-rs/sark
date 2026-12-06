@@ -5,7 +5,7 @@ fn span_ownership() {
     let request = b"GET /chat?q=1 HTTP/1.1\r\nHost: example.test\r\nX-A:  value \t\r\n\r\nbody";
     let mut fields = Vec::new();
     let mut parser = scan::State::new(request.as_slice(), head::Limit::DEFAULT.with_bytes(1024));
-    while let Some(field) = parser.read_borrowed::<()>().expect("parser operation") {
+    while let Some(field) = parser.field::<()>().expect("parser operation") {
         fields.push(field);
     }
     let scan::Progress::Complete(parsed) = parser.finish() else {

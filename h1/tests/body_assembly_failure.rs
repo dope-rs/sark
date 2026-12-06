@@ -1,11 +1,11 @@
 pub mod common;
 
-use common::body::streamed;
+use common::body::Body;
 use std::{mem::MaybeUninit, ptr};
 
 use dope_test::alloc::Tracker;
 use o3::{buffer::storage, mem::Rejected};
-use sark_core::body::{Contiguous, Segmented, flow, ingress};
+use sark_core::body::{Contiguous, Segmented, flow};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -15,15 +15,17 @@ fn keeps_cause_and_owner() {
     for retry in [false, true] {
         let (_, activity) = Tracker::activity(|| {
             let mut storage = MaybeUninit::uninit();
-            let mut ranges = ingress::Ranges::default();
-            let (pages, len) = streamed::<Contiguous>(&mut storage, &mut ranges);
+            let (pages, len) = Body::default()
+                .pages::<Contiguous>(&mut storage)
+                .expect("complete chunked body");
             let address = ptr::from_ref(&*pages);
             let failure = Tracker::begin();
             // SAFETY: the parser completed and flushed this unchanged owner and admitted len.
-            let rejected = Tracker::fail_after(0, || unsafe {
+            let Err(rejected) = Tracker::fail_after(0, || unsafe {
                 flow::raw::Ingress::<'_, Contiguous>::complete(pages, Default::default(), len)
-            })
-            .expect_err("two retained pages require normalization storage");
+            }) else {
+                panic!("two retained pages require normalization storage")
+            };
             let (pages, error) = rejected.into_parts();
             assert_eq!(failure.finish().deallocated_bytes, 0);
             assert_eq!(ptr::from_ref(&*pages), address);
@@ -42,7 +44,6 @@ fn keeps_cause_and_owner() {
             } else {
                 drop(pages);
             }
-            drop(ranges);
         });
         assert_eq!(activity.allocated_bytes, activity.deallocated_bytes);
     }
@@ -52,8 +53,9 @@ fn keeps_cause_and_owner() {
 fn transfers_owners() {
     let (_, activity) = Tracker::activity(|| {
         let mut storage = MaybeUninit::uninit();
-        let mut ranges = ingress::Ranges::default();
-        let (pages, len) = streamed::<Segmented>(&mut storage, &mut ranges);
+        let (pages, len) = Body::default()
+            .pages::<Segmented>(&mut storage)
+            .expect("complete chunked body");
         // SAFETY: the parser completed and flushed this unchanged owner and admitted len.
         let (value, done) = Tracker::activity(|| unsafe {
             flow::raw::Ingress::<'_, Segmented>::complete(pages, Default::default(), len)
@@ -65,7 +67,6 @@ fn transfers_owners() {
         let source = value.as_ref().expect("nonempty retained pages");
         assert_eq!(source.len().get(), len);
         assert!(source.into_iter().flatten().all(|byte| *byte == b'a'));
-        drop(ranges);
         let ((), released) = Tracker::activity(|| drop(value));
         assert!(released.deallocated_bytes > 0);
     });

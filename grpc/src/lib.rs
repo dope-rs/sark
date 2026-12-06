@@ -1,5 +1,6 @@
 pub use o3;
-use sark_http::field;
+use o3::buffer::{pool, storage};
+use sark_http::{field, literal};
 
 pub mod client;
 pub mod details;
@@ -13,24 +14,16 @@ mod status;
 pub use status::Status;
 
 pub trait Codec {
-    type Encode;
-    type Decode<'a, 'd>
-    where
-        'd: 'a;
-    type Owned<'d>;
+    type Encode: ?Sized;
+    type Decode<'d>;
 
-    fn encode<S: encode::Sink>(
+    fn encode(
         &mut self,
         item: &Self::Encode,
-        sink: S,
-    ) -> Result<S::Output, Status>;
+        target: pool::Span,
+    ) -> Result<storage::Shared, Status>;
 
-    fn decode<'a, 'd: 'a>(
-        &mut self,
-        input: &'a message::Frame<'d>,
-    ) -> Result<Self::Decode<'a, 'd>, Status>;
-
-    fn decode_frame<'d>(&mut self, frame: message::Frame<'d>) -> Result<Self::Owned<'d>, Status>;
+    fn decode<'d>(&mut self, frame: message::Frame<'d>) -> Result<Self::Decode<'d>, Status>;
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -55,7 +48,51 @@ pub enum Code {
     Unauthenticated = 16,
 }
 
+const CODES: [field::Value<&[u8]>; 17] = [
+    literal!(field::Value::try_bytes(b"0")),
+    literal!(field::Value::try_bytes(b"1")),
+    literal!(field::Value::try_bytes(b"2")),
+    literal!(field::Value::try_bytes(b"3")),
+    literal!(field::Value::try_bytes(b"4")),
+    literal!(field::Value::try_bytes(b"5")),
+    literal!(field::Value::try_bytes(b"6")),
+    literal!(field::Value::try_bytes(b"7")),
+    literal!(field::Value::try_bytes(b"8")),
+    literal!(field::Value::try_bytes(b"9")),
+    literal!(field::Value::try_bytes(b"10")),
+    literal!(field::Value::try_bytes(b"11")),
+    literal!(field::Value::try_bytes(b"12")),
+    literal!(field::Value::try_bytes(b"13")),
+    literal!(field::Value::try_bytes(b"14")),
+    literal!(field::Value::try_bytes(b"15")),
+    literal!(field::Value::try_bytes(b"16")),
+];
+
+struct Success;
+
+impl field::Constant for Success {
+    const ENTRY: field::Entry<'static> = Code::Ok.entry();
+}
+
+impl field::Source for Code {
+    const SECTION_SIZE: Option<usize> = Some(protocol::list_size(Code::Unauthenticated.entry()));
+
+    fn emit<'field, Out: field::Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        match self {
+            Code::Ok => sink.constant::<Success>(),
+            _ => sink.entry(self.entry()),
+        }
+    }
+}
+
 impl Code {
+    const fn entry(&self) -> field::Entry<'_> {
+        field::Entry::new(
+            literal!(field::Lower::try_bytes(b"grpc-status")),
+            CODES[*self as usize],
+        )
+    }
+
     pub const fn from_u8(value: u8) -> Option<Self> {
         Some(match value {
             0 => Self::Ok,
@@ -96,33 +133,16 @@ impl Code {
         }
         Self::from_u8(value)
     }
-
-    pub(crate) const fn as_field(&self) -> field::Value<&'static [u8]> {
-        use sark_http::field::Value;
-
-        const VALUES: [Value<&[u8]>; 17] = [
-            field::literal!(Value::try_bytes(b"0")),
-            field::literal!(Value::try_bytes(b"1")),
-            field::literal!(Value::try_bytes(b"2")),
-            field::literal!(Value::try_bytes(b"3")),
-            field::literal!(Value::try_bytes(b"4")),
-            field::literal!(Value::try_bytes(b"5")),
-            field::literal!(Value::try_bytes(b"6")),
-            field::literal!(Value::try_bytes(b"7")),
-            field::literal!(Value::try_bytes(b"8")),
-            field::literal!(Value::try_bytes(b"9")),
-            field::literal!(Value::try_bytes(b"10")),
-            field::literal!(Value::try_bytes(b"11")),
-            field::literal!(Value::try_bytes(b"12")),
-            field::literal!(Value::try_bytes(b"13")),
-            field::literal!(Value::try_bytes(b"14")),
-            field::literal!(Value::try_bytes(b"15")),
-            field::literal!(Value::try_bytes(b"16")),
-        ];
-        VALUES[*self as usize]
-    }
 }
-use sark_http::field::metadata::map::record;
+use sark_http::field::metadata::{
+    map::record,
+    section::{self, rules},
+};
+
+use crate::protocol::section::PREFIX;
+
+type FieldPlan<S = ()> = rules::RetainRaw<PREFIX, S>;
+type Retained = <FieldPlan as section::Policy>::Block;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {

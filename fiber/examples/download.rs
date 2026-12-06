@@ -6,6 +6,7 @@ use std::{
     task::Poll,
 };
 
+use clap::Parser as _;
 use dope::core::executor::task::{self, context::PollCall};
 use dope::core::{BranchError, platform::affinity::Cpu};
 
@@ -23,9 +24,10 @@ use o3::buffer::{
 };
 use sark::http::payload::response::{
     dispatch::{Stream, chunk},
-    headers::Entry,
+    headers::Application,
 };
 use sark_http::field::{self, Value};
+use sark_http::literal;
 
 #[sark::request]
 struct Request {
@@ -61,14 +63,14 @@ impl<'d> task::Stream<'d> for Chunks {
 }
 
 #[sark::handler]
-fn download(request: Request) -> Stream<Chunks, [Entry<'d>; 1]> {
+fn download(request: Request) -> Stream<Chunks, [field::Entry<'d, Application>; 1]> {
     let count = str::from_utf8(request.n)
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(10);
-    Stream::new(Some(Chunks(0..count))).headers([Entry::new(
+    Stream::new(Some(Chunks(0..count))).headers([field::Entry::new(
         sark::header_name!("content-type"),
-        field::literal!(Value::try_bytes(b"text/plain; charset=utf-8")),
+        literal!(Value::try_bytes(b"text/plain; charset=utf-8")),
     )])
 }
 
@@ -79,7 +81,7 @@ sark::define_route! {
 }
 
 fn start() -> Result<(), Error<convert::Infallible, BranchError<Option<io::Error>, io::Error>>> {
-    let input::Download { bind } = input::Download::try_parse().map_err(Error::Input)?;
+    let input::Listener { bind } = input::Listener::try_parse().map_err(Error::Input)?;
 
     Output::try_write(format_args!(
         "sark download example: GET http://{bind}/download/<n>"

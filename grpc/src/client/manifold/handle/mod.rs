@@ -7,15 +7,16 @@ use dope::{
         route::Identity,
         schedule::ready::wake::{self, queue, table},
     },
-    manifold::client::conn,
+    manifold::client::{close, conn},
 };
 use o3::{base::cell::region, depot::queue::resident::Fixed};
+use sark_core::manifold::stream::Boundary;
 use sark_h2::stream;
 
 use crate::client::{
     manifold::{
         channel,
-        conn::{Phase, State},
+        conn::State,
         error,
         ops::{
             Upload,
@@ -37,7 +38,7 @@ type Halves<'app, 'life, 'd, P, ID> = (
 );
 
 #[must_use]
-pub struct Call<'app, 'life, 'd: 'app, P: ?Sized + 'app, K, const SEND: bool, ID: Identity>
+pub struct Call<'app, 'life: 'app, 'd: 'app, P: ?Sized + 'app, K, const SEND: bool, ID: Identity>
 where
     cancels::Key: From<(stream::Key, K)>,
 {
@@ -47,29 +48,27 @@ where
     pub(super) call: Option<(stream::Key, K)>,
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, K, const SEND: bool, ID: Identity> Drop
-    for Call<'app, 'life, 'd, P, K, SEND, ID>
+impl<'app, P: ?Sized + 'app, K, const SEND: bool, ID: Identity> Drop
+    for Call<'app, '_, '_, P, K, SEND, ID>
 where
     cancels::Key: From<(stream::Key, K)>,
 {
     fn drop(&mut self) {
-        if let Some(ready) = sealed::release(self)
-            && let Some(target) = ready.get()
-        {
+        if let Some(target) = sealed::release(self) {
             target.wake();
         }
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, K: Copy, const SEND: bool, ID: Identity>
+impl<'app, 'life, 'd, P: ?Sized + 'app, K: Copy, const SEND: bool, ID: Identity>
     Call<'app, 'life, 'd, P, K, SEND, ID>
 where
     cancels::Key: From<(stream::Key, K)>,
 {
     pub(in crate::client::manifold) fn new(
         handle: channel::Handle<'app, 'life, 'd, P, ID>,
-        state: &mut State<'d, ID>,
         conn: conn::Id<'d, ID>,
+        state: &mut State<'d, ID>,
         call: (stream::Key, K),
     ) -> Self {
         sealed::register(handle.port.shared.drain(state), conn, call.into(), call.0);
@@ -82,15 +81,15 @@ where
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, const SEND: bool, ID: Identity>
-    Call<'app, 'life, 'd, P, receive::StreamKey, SEND, ID>
+impl<'app, 'd, P: ?Sized + 'app, const SEND: bool, ID: Identity>
+    Call<'app, '_, 'd, P, receive::StreamKey, SEND, ID>
 {
     pub fn recv<'a, D: crate::Codec + 'a>(
         &'a mut self,
         codec: D,
     ) -> impl Fiber<
         'd,
-        Output = Result<Delivery<'app, 'd, P, receive::Decoded<D::Owned<'d>>>, error::Error>,
+        Output = Result<Delivery<'app, 'd, P, receive::Decoded<D::Decode<'d>>>, error::Error>,
     > + 'a
     where
         'd: 'a,
@@ -99,7 +98,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, const SEND: bool, ID: Identity>
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, K: Ticket<'d> + Unpin, ID: Identity> Fiber<'d>
+impl<'app, 'life, 'd, P: ?Sized + 'app, K: Ticket<'d> + Unpin, ID: Identity> Fiber<'d>
     for Call<'app, 'life, 'd, P, K, true, ID>
 where
     cancels::Key: From<(stream::Key, K)>,
@@ -121,9 +120,7 @@ where
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Fiber<'d>
-    for Call<'app, 'life, 'd, P, (), true, ID>
-{
+impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Fiber<'d> for Call<'app, '_, 'd, P, (), true, ID> {
     type Output = Result<(), error::Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
@@ -137,8 +134,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity> Fiber<'d>
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, K: Upload, ID: Identity>
-    Call<'app, 'life, 'd, P, K, true, ID>
+impl<'app, 'd, P: ?Sized + 'app, K: Upload, ID: Identity> Call<'app, '_, 'd, P, K, true, ID>
 where
     cancels::Key: From<(stream::Key, K)>,
 {
@@ -174,15 +170,21 @@ where
         let shared = &self.port.shared;
         let state = token.borrow_mut(&shared.state);
         shared.drain(state);
-        let active = state.active_mut(self.connection)?;
-        let result = active
-            .session
-            .send(stream, codec, message, &shared.completion_waiters);
+        let active = state.phase.writing(self.connection)?;
+        let result = active.session.reserve(codec, message).map(|payload| {
+            active.session.send(
+                &mut state.input,
+                stream,
+                payload?,
+                Boundary::More,
+                &shared.completion_waiters,
+            )
+        });
         active.admit(shared, result)
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, K, const SEND: bool, ID: Identity>
+impl<'app, 'life, 'd, P: ?Sized + 'app, K, const SEND: bool, ID: Identity>
     Call<'app, 'life, 'd, P, K, SEND, ID>
 where
     cancels::Key: From<(stream::Key, K)>,
@@ -207,32 +209,49 @@ where
         let state = token.borrow_mut(&shared.state);
         shared.drain(state);
         let pending = 'pending: {
-            let active = state.active_mut(self.connection)?;
-            let ready = active.ready;
-            let response = match key.poll(
-                &mut active.session.ingress.claims,
-                &mut active.session.ingress.fault,
-                &shared.completion_waiters,
-            ) {
-                Err(status) => {
-                    ready.wake();
-                    return task::Poll::Ready(Err(error::Error::Protocol(status)));
-                }
-                Ok(receive::Progress::Ready(response)) => response,
-                Ok(receive::Progress::Pending(slot)) => {
-                    if let Some(status) = active.session.ingress.fault.take() {
-                        let status = status.take().0;
-                        ready.wake();
+            let active = state.phase.receiving(self.connection)?;
+            let value = {
+                let result = if active
+                    .as_ref()
+                    .is_some_and(|entry| entry.0 == &self.connection)
+                {
+                    key.poll::<true>(&mut state.input, &shared.completion_waiters)
+                } else {
+                    key.poll::<false>(&mut state.input, &shared.completion_waiters)
+                };
+                match result {
+                    Ok(receive::Progress::Ready(response)) => {
+                        K::consume(response, &mut self.call, decoder)
+                    }
+                    Ok(receive::Progress::Pending(slot)) => {
+                        if let Some((_, active)) = active {
+                            active.ready.wake();
+                        }
+                        break 'pending slot;
+                    }
+                    Ok(receive::Progress::Disconnected) => {
+                        return task::Poll::Ready(Err(error::Error::Disconnected(
+                            close::Reason::Remote,
+                        )));
+                    }
+                    Ok(receive::Progress::Missing) => {
+                        return task::Poll::Ready(Err(state.phase.missing(self.connection)));
+                    }
+                    Err(status) => {
+                        if let Some((_, active)) = active {
+                            active.ready.wake();
+                        }
                         return task::Poll::Ready(Err(error::Error::Protocol(status)));
                     }
-                    ready.wake();
-                    break 'pending slot;
                 }
             };
-            let value = K::consume(response, &mut self.call, decoder);
-            active.session.refill(&shared.completion_waiters);
-            ready.wake();
-            return task::Poll::Ready(Ok(Delivery::new(value?, ready, self.bound)));
+            if let Some((_, active)) = active {
+                active
+                    .session
+                    .refill(&mut state.input, &shared.completion_waiters);
+                active.ready.wake();
+            }
+            return task::Poll::Ready(Ok(Delivery::new(value?, &shared.cancels.ready, self.bound)));
         };
         if let Some(error) = state.terminal() {
             return task::Poll::Ready(Err(error));
@@ -246,7 +265,7 @@ where
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, K, ID: Identity> Call<'app, 'life, 'd, P, K, true, ID>
+impl<'app, 'd, P: ?Sized + 'app, K, ID: Identity> Call<'app, '_, 'd, P, K, true, ID>
 where
     cancels::Key: From<(stream::Key, K)>,
 {
@@ -260,33 +279,27 @@ where
         let shared = &self.port.shared;
         let state = token.borrow_mut(&shared.state);
         shared.drain(state);
-        let result = match &mut **state {
-            Phase::Active { active, .. } => {
-                let result = if active.connection() == self.connection {
-                    let result = active.session.finish(*stream, &shared.completion_waiters);
-                    active.ready.wake();
-                    result.map_err(error::Error::Protocol)
-                } else {
-                    Err(error::Error::StaleCapability)
-                };
+        let result = match state.phase.writing(self.connection) {
+            Ok(active) => {
+                let result =
+                    active
+                        .session
+                        .finish(&mut state.input, *stream, &shared.completion_waiters);
+                active.ready.wake();
                 if shared.sender_waiters.has_waiters() {
                     shared.publish(active.session.egress.available());
                 }
-                result
+                result.map_err(error::Error::Protocol)
             }
-            Phase::Retired { active, terminal } => {
-                let error = Phase::<ID>::take(terminal).unwrap_or(error::Error::NotConnected);
-                if active.connection() == self.connection {
-                    active.ready.wake();
-                }
+            Err(error) => {
+                state.signal(self.connection);
                 Err(error)
             }
-            Phase::Vacant(terminal) => {
-                Err(Phase::<ID>::take(terminal).unwrap_or(error::Error::NotConnected))
-            }
         };
-        if result.is_err() {
-            self.call = None;
+        if result.is_err()
+            && let Some(target) = sealed::release(self)
+        {
+            target.wake();
         }
         task::Poll::Ready(result)
     }
@@ -319,9 +332,7 @@ where
     result
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
-    Call<'app, 'life, 'd, P, receive::UnaryKey, false, ID>
-{
+impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Call<'app, '_, 'd, P, receive::UnaryKey, false, ID> {
     pub fn try_poll(
         &mut self,
         token: &mut region::Token<region::Identity<'d, 1>>,
@@ -339,7 +350,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
     }
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
+impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity>
     Call<'app, 'life, 'd, P, receive::StreamKey, true, ID>
 {
     pub fn split(mut self) -> Result<Halves<'app, 'life, 'd, P, ID>, error::Error> {
@@ -367,9 +378,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
 }
 
 /// Client-streaming request capability.
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
-    Call<'app, 'life, 'd, P, receive::UnaryKey, true, ID>
-{
+impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Call<'app, '_, 'd, P, receive::UnaryKey, true, ID> {
     /// Sends immediately, returning the admission error if capacity is unavailable.
     pub fn try_send<C: crate::Codec>(
         &mut self,
@@ -389,7 +398,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
     pub fn finish<'a, D: crate::Codec + 'a>(
         self,
         codec: D,
-    ) -> impl Fiber<'d, Output = Result<Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>> + 'a
+    ) -> impl Fiber<'d, Output = Result<Delivery<'app, 'd, P, D::Decode<'d>>, error::Error>> + 'a
     where
         'd: 'a,
         Self: 'a,
@@ -409,10 +418,10 @@ struct Finish<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::C
     response: Option<table::Registration<'life, 'd>>,
 }
 
-impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec> Fiber<'d>
-    for Finish<'app, 'life, 'd, P, ID, D>
+impl<'app, 'd, P: ?Sized + 'app, ID: Identity, D: crate::Codec> Fiber<'d>
+    for Finish<'app, '_, 'd, P, ID, D>
 {
-    type Output = Result<Delivery<'app, 'd, P, D::Owned<'d>>, error::Error>;
+    type Output = Result<Delivery<'app, 'd, P, D::Decode<'d>>, error::Error>;
 
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (this, context) = call.into_parts();

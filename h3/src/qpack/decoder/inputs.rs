@@ -3,7 +3,7 @@ use std::{marker, num::NonZero};
 use sark_http::field::metadata::integer;
 
 use crate::{
-    qpack::{self, decoder::Error, literal},
+    qpack::{self, Literal, decoder::Error, literal},
     sources,
 };
 
@@ -15,7 +15,7 @@ pub(crate) trait Input<'a> {
     fn prefixed<const BITS: u8>(&mut self) -> Result<integer::PrefixedInt<BITS>, Error>
     where
         integer::PrefixedInt<BITS>: integer::Width;
-    fn literal<const BITS: u8>(&mut self) -> Result<literal::Literal<'a, Self::Source>, Error>
+    fn literal<const BITS: u8>(&mut self) -> Result<Literal<'a, Self::Source>, Error>
     where
         integer::PrefixedInt<BITS>: literal::Prefix;
 }
@@ -159,11 +159,11 @@ impl<'a, S: crate::Source + ?Sized> Input<'a> for Segmented<'a, S> {
             .map_err(|error| Error::integer::<BITS>(len, error))
     }
 
-    fn literal<const BITS: u8>(&mut self) -> Result<literal::Literal<'a, Self::Source>, Error>
+    fn literal<const BITS: u8>(&mut self) -> Result<Literal<'a, Self::Source>, Error>
     where
         integer::PrefixedInt<BITS>: literal::Prefix,
     {
-        literal::Literal::parse_cursor::<BITS>(&mut self.cursor)
+        Literal::parse_cursor::<BITS>(&mut self.cursor)
     }
 }
 
@@ -186,10 +186,10 @@ impl<'a> Input<'a> for &'a [u8] {
         integer::PrefixedInt::<BITS>::take(self).map_err(|error| Error::integer::<BITS>(len, error))
     }
 
-    fn literal<const BITS: u8>(&mut self) -> Result<literal::Literal<'a, Self::Source>, Error>
+    fn literal<const BITS: u8>(&mut self) -> Result<Literal<'a, Self::Source>, Error>
     where
         integer::PrefixedInt<BITS>: literal::Prefix,
     {
-        literal::Literal::take::<BITS>(self)
+        Literal::take::<BITS>(self)
     }
 }

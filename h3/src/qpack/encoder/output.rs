@@ -16,13 +16,7 @@ impl Output {
     }
 
     pub(crate) fn use_static(&mut self, index: statics::Index) -> Result<(), encoder::Error> {
-        let index = integer::PrefixedInt::<6>::new(index.get());
-        let mut out = self.writer(index.encoded_len().get())?;
-        index
-            .try_encode(0xc0, &mut out)
-            .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
-        out.try_complete().map_err(encoder::Error::length)?.commit();
-        Ok(())
+        self.index::<6>(0xc0, index.get())
     }
 
     pub(crate) fn use_dynamic(
@@ -32,22 +26,23 @@ impl Output {
     ) -> Result<(), encoder::Error> {
         let absolute = index.absolute();
         if absolute < base {
-            let index = integer::PrefixedInt::<6>::new(base - absolute - 1);
-            let mut out = self.writer(index.encoded_len().get())?;
-            index
-                .try_encode(0x80, &mut out)
-                .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
-            out.try_complete().map_err(encoder::Error::length)?.commit();
-            Ok(())
+            self.index::<6>(0x80, base - absolute - 1)
         } else {
-            let index = integer::PrefixedInt::<4>::new(absolute - base);
-            let mut out = self.writer(index.encoded_len().get())?;
-            index
-                .try_encode(0x10, &mut out)
-                .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
-            out.try_complete().map_err(encoder::Error::length)?.commit();
-            Ok(())
+            self.index::<4>(0x10, absolute - base)
         }
+    }
+
+    fn index<const BITS: u8>(&mut self, flags: u8, value: u64) -> Result<(), encoder::Error>
+    where
+        integer::PrefixedInt<BITS>: integer::Width,
+    {
+        let index = integer::PrefixedInt::<BITS>::new(value);
+        let mut out = self.writer(index.encoded_len().get())?;
+        index
+            .try_encode(flags, &mut out)
+            .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
+        out.try_complete().map_err(encoder::Error::length)?.commit();
+        Ok(())
     }
 
     pub(crate) fn literal(
@@ -75,7 +70,7 @@ impl Output {
         value: &[u8],
         encoding: strings::Encoding,
     ) -> Result<(), encoder::Error> {
-        self.referenced_value::<4>(0x50, index.get(), value, encoding)
+        self.name_ref::<4>(0x50, index.get(), value, encoding)
     }
 
     pub(crate) fn copy_dynamic(
@@ -87,13 +82,13 @@ impl Output {
     ) -> Result<(), encoder::Error> {
         let absolute = index.absolute();
         if absolute < base {
-            self.referenced_value::<4>(0x40, base - absolute - 1, value, encoding)
+            self.name_ref::<4>(0x40, base - absolute - 1, value, encoding)
         } else {
-            self.referenced_value::<3>(0, absolute - base, value, encoding)
+            self.name_ref::<3>(0, absolute - base, value, encoding)
         }
     }
 
-    fn referenced_value<const BITS: u8>(
+    fn name_ref<const BITS: u8>(
         &mut self,
         prefix: u8,
         index: u64,
@@ -132,13 +127,7 @@ impl Output {
     }
 
     pub(crate) fn static_name(&mut self, index: statics::Index) -> Result<(), encoder::Error> {
-        let index = integer::PrefixedInt::<4>::new(index.get());
-        let mut out = self.writer(index.encoded_len().get())?;
-        index
-            .try_encode(0x50, &mut out)
-            .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
-        out.try_complete().map_err(encoder::Error::length)?.commit();
-        Ok(())
+        self.index::<4>(0x50, index.get())
     }
 
     pub(crate) fn dynamic_name(
@@ -148,21 +137,9 @@ impl Output {
     ) -> Result<(), encoder::Error> {
         let absolute = index.absolute();
         if absolute < base {
-            let index = integer::PrefixedInt::<4>::new(base - absolute - 1);
-            let mut out = self.writer(index.encoded_len().get())?;
-            index
-                .try_encode(0x40, &mut out)
-                .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
-            out.try_complete().map_err(encoder::Error::length)?.commit();
-            Ok(())
+            self.index::<4>(0x40, base - absolute - 1)
         } else {
-            let index = integer::PrefixedInt::<3>::new(absolute - base);
-            let mut out = self.writer(index.encoded_len().get())?;
-            index
-                .try_encode(0, &mut out)
-                .map_err(|error| encoder::Error::wire(out.capacity(), error))?;
-            out.try_complete().map_err(encoder::Error::length)?.commit();
-            Ok(())
+            self.index::<3>(0, absolute - base)
         }
     }
 
@@ -177,28 +154,18 @@ impl Output {
     ) -> Result<&[u8], encoder::Error> {
         let wire = len as u64;
         let prefix = integer::PrefixedInt::<7>::new(wire);
-        let prefix_len = prefix.encoded_len().get();
-        let expected = sum(prefix_len, len)?;
-        let mut writer = Staged::try_grow(&mut self.lines, expected)?;
+        let offset = prefix.encoded_len().get();
+        let expected = sum(offset, len)?;
+        let mut writer = self.writer(expected)?;
         prefix
             .try_encode(0, &mut writer)
             .and_then(|()| value.try_write(&mut writer))
-            .map_err(|error| {
-                let (required, room) = error.into_parts();
-                encoder::Error::WireWrite {
-                    expected,
-                    written: expected - room,
-                    additional: required.get(),
-                }
-            })?;
+            .map_err(|error| encoder::Error::wire(expected, error))?;
         let suffix = writer
             .try_complete()
-            .map_err(|error| {
-                let (_, actual) = error.into_parts();
-                encoder::Error::WireLength { expected, actual }
-            })?
+            .map_err(encoder::Error::length)?
             .commit();
-        Ok(&suffix[prefix_len..])
+        Ok(&suffix[offset..])
     }
 
     pub(crate) fn into_vec(self) -> Vec<u8> {

@@ -6,13 +6,13 @@ use o3::alloc;
 use crate::{
     field::Lower,
     h1::{
-        codec::decode::chunks,
+        codec::decode::{Parsed, chunks, sealed},
         framing,
         head::{Limit, ParseError, response},
     },
     payload::response::{
         Method, Response,
-        headers::{List, list},
+        headers::list::{self, List},
         status,
     },
 };
@@ -21,10 +21,8 @@ mod head;
 
 pub use head::Head;
 
-pub type Collected<'field, B = Vec<u8>> =
+type Collected<'field, B = Vec<u8>> =
     Response<'field, B, List<'field>, status::Code, Lower<Cow<'field, str>>>;
-
-type Parsed<T, E> = Result<Option<T>, Error<E>>;
 
 #[derive(Debug)]
 pub enum Error<E> {
@@ -47,7 +45,8 @@ impl Decoder {
     }
 
     pub fn scan(&self, buf: &[u8], max: usize) -> Parsed<Head<()>, Infallible> {
-        let Some(plan) = response::Parts::scan(buf, self.request, Limit::RESPONSE.with_bytes(max))
+        let Some(plan) = response::State::new(buf, self.request, Limit::RESPONSE.with_bytes(max))
+            .scan()
             .map_err(Error::Head)?
         else {
             return Ok(None);
@@ -75,85 +74,15 @@ impl Decoder {
         Ok(Some(Head::from(head, fields)))
     }
 
-    fn collect_body<'input, 'field>(
-        &self,
-        buf: &'input [u8],
-    ) -> Parsed<(Head<List<'field>>, &'input [u8]), list::Error> {
-        let Some(head) = self.collect(buf)? else {
-            return Ok(None);
-        };
-        // SAFETY: collect admitted this head's complete wire prefix on this
-        // unchanged buffer; header_len therefore bounds its exact body suffix.
-        let body = unsafe { buf.get_unchecked(head.header_len.get() as usize..) };
-        Ok(Some((head, body)))
-    }
-
     pub fn decode<'field>(&self, buf: &[u8]) -> Parsed<Collected<'field>, list::Error> {
-        let Some((head, body)) = self.collect_body(buf)? else {
+        let Some((head, body)) = sealed::read(self, buf)? else {
             return Ok(None);
         };
-
-        match head.payload {
-            framing::ResponseBody::None | framing::ResponseBody::Empty(framing::Empty::Fixed) => {
-                Ok(Some(head.complete(Vec::new(), List::new())))
-            }
-            framing::ResponseBody::Chunked
-            | framing::ResponseBody::Empty(framing::Empty::Chunked) => {
-                let Some(result) = chunks::Output::drain(body, chunks::Decoder::DEFAULT_MAX_BODY)
-                    .map_err(Error::Chunk)?
-                else {
-                    return Ok(None);
-                };
-                if matches!(head.payload, framing::ResponseBody::Empty(_))
-                    && !result.body.is_empty()
-                {
-                    return Err(Error::ForbiddenContent {
-                        actual: result.body.len(),
-                    });
-                }
-                Ok(Some(head.complete(result.body, result.trailers)))
-            }
-            framing::ResponseBody::Fixed(len) if body.len() < len => Ok(None),
-            framing::ResponseBody::Fixed(len) => head
-                .try_copy(&body[..len])
-                .map(Some)
-                .map_err(Error::Allocation),
-            framing::ResponseBody::UntilEof
-            | framing::ResponseBody::Empty(framing::Empty::UntilEof) => Ok(None),
-        }
+        head.body::<false>(body)
     }
 
     pub fn finish<'field>(&self, buf: &[u8]) -> Result<Collected<'field>, Error<list::Error>> {
-        let (head, body) = self.collect_body(buf)?.ok_or(Error::IncompleteHead)?;
-
-        match head.payload {
-            framing::ResponseBody::Chunked
-            | framing::ResponseBody::Empty(framing::Empty::Chunked) => {
-                let result = chunks::Decoder::require(body, chunks::Decoder::DEFAULT_MAX_BODY)
-                    .map_err(Error::Chunk)?;
-                if matches!(head.payload, framing::ResponseBody::Empty(_))
-                    && !result.body.is_empty()
-                {
-                    return Err(Error::ForbiddenContent {
-                        actual: result.body.len(),
-                    });
-                }
-                Ok(head.complete(result.body, result.trailers))
-            }
-            framing::ResponseBody::Fixed(len) if body.len() < len => Err(Error::IncompleteBody),
-            framing::ResponseBody::Fixed(len) => {
-                head.try_copy(&body[..len]).map_err(Error::Allocation)
-            }
-            framing::ResponseBody::None => Ok(head.complete(Vec::new(), List::new())),
-            framing::ResponseBody::UntilEof => head.try_copy(body).map_err(Error::Allocation),
-            framing::ResponseBody::Empty(framing::Empty::Fixed)
-            | framing::ResponseBody::Empty(framing::Empty::UntilEof) => {
-                if body.is_empty() {
-                    Ok(head.complete(Vec::new(), List::new()))
-                } else {
-                    Err(Error::ForbiddenContent { actual: body.len() })
-                }
-            }
-        }
+        let (head, body) = sealed::read(self, buf)?.ok_or(Error::IncompleteHead)?;
+        head.body::<true>(body)?.ok_or(Error::IncompleteBody)
     }
 }

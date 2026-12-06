@@ -1,6 +1,6 @@
 use std::task::Poll;
 
-use crate::segment::Document;
+use crate::segment::{Document, scanner::Released};
 
 /// Completed input and field projections that can only be released.
 #[must_use = "step or release the retained owners"]
@@ -16,7 +16,8 @@ impl Release<'_> {
     pub(in crate::segment) fn drain(
         &mut self,
         budget: &mut usize,
-    ) -> (Poll<()>, crate::segment::scanner::Released) {
-        self.document.drain(budget)
+        credit: &mut Released,
+    ) -> Poll<()> {
+        self.document.drain::<true>(budget, credit)
     }
 }

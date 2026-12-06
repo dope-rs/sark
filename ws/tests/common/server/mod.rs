@@ -7,7 +7,7 @@ use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors;
 use dope::core::executor;
-use dope::core::executor::session::{self, Session};
+use dope::core::executor::session::{self, PROPAGATE};
 use dope::core::io::socket;
 use dope::core::io::socket::{Backlog, option};
 use dope::manifold::app::{creation, env, receive};
@@ -151,7 +151,7 @@ impl Plan {
                 let result = {
                     let (watch, wait) = watch.split();
                     let native = prepared.build(app, watch, core.driver())?;
-                    Session::run_for(core, native, GUARD, |app| body(app, wait))
+                    PROPAGATE.run_for(core, native, GUARD, |app| body(app, wait))
                 };
                 Ok((result, watch.error()))
             },

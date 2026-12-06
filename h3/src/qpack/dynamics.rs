@@ -2,7 +2,7 @@ use dynamic::{hash, insert, mode, plan, table};
 use o3::alloc;
 use sark_http::payload::compress::{dynamic, dynamic::Field};
 
-use crate::qpack;
+use crate::qpack::{self, ledger::Ledger};
 
 pub(super) struct Table<M: mode::Kind = mode::Staged> {
     entries: table::Table<M>,
@@ -24,11 +24,6 @@ pub(super) struct View<'a, M: mode::Kind = mode::Staged> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Capacity {
     Maximum { requested: usize, maximum: usize },
-    Count { inserted: u64, resident: usize },
-    Absolute { oldest: u64, offset: usize },
-    Entry { relative: usize, resident: usize },
-    Size { name: usize, value: usize },
-    Resident { current: usize, entry: usize },
     Protected { requested: usize, minimum: usize },
 }
 
@@ -164,50 +159,24 @@ impl Table<mode::Direct> {
         )
     }
 
-    pub(super) fn check_floor(&self, capacity: usize, floor: u64) -> Result<(), Capacity> {
+    pub(super) fn check_floor(
+        &self,
+        capacity: usize,
+        ledger: &Ledger,
+        received: u64,
+    ) -> Result<(), Capacity> {
         self.core.check_limit(capacity, self.entries.capacity())?;
-        let mut size = self.entries.current_size();
-        let oldest = self
-            .core
-            .insert_count
-            .checked_sub(self.entries.entry_count() as u64)
-            .ok_or(Capacity::Count {
-                inserted: self.core.insert_count,
-                resident: self.entries.entry_count(),
-            })?;
-        for offset in 0..self.entries.entry_count() {
-            if size <= capacity {
-                return Ok(());
-            }
-            let absolute = oldest
-                .checked_add(offset as u64)
-                .ok_or(Capacity::Absolute { oldest, offset })?;
-            if absolute >= floor {
-                return Err(Capacity::Protected {
-                    requested: capacity,
-                    minimum: size,
-                });
-            }
-            let relative = self.entries.entry_count() - offset - 1;
-            let entry = self.entries.field(relative).ok_or(Capacity::Entry {
-                relative,
-                resident: self.entries.entry_count(),
-            })?;
-            let entry = entry_size(entry.name().span().len(), entry.value().len()).ok_or(
-                Capacity::Size {
-                    name: entry.name().span().len(),
-                    value: entry.value().len(),
-                },
-            )?;
-            size = size.checked_sub(entry).ok_or(Capacity::Resident {
-                current: size,
-                entry,
-            })?;
+        if self.entries.current_size() <= capacity {
+            return Ok(());
         }
-        if size > capacity {
+        let count = self.core.insert_count - ledger.floor(received);
+        let minimum = self
+            .entries
+            .newest_size(count.try_into().unwrap_or(usize::MAX));
+        if minimum > capacity {
             return Err(Capacity::Protected {
                 requested: capacity,
-                minimum: size,
+                minimum,
             });
         }
         Ok(())
@@ -286,10 +255,6 @@ impl<'a, M: mode::Kind> View<'a, M> {
             .ok_or(Reference::PostBase { base, relative })?;
         self.resolve(required, absolute)
     }
-}
-
-fn entry_size(name_len: usize, value: usize) -> Option<usize> {
-    name_len.checked_add(value)?.checked_add(32)
 }
 
 const _: () = {

@@ -1,9 +1,6 @@
 use std::{io, net};
 
-use dope_test::harness::{
-    GUARD,
-    peer::{self, Stream, TcpAcceptor},
-};
+use dope_test::harness::peer::{self, Stream};
 
 mod conn;
 mod error;
@@ -16,139 +13,99 @@ pub use error::Error;
 pub use request::Request;
 pub use response::Response;
 
-pub fn with_body(headers: &str, body: &[u8], run: impl FnOnce(net::SocketAddr)) {
-    let mut wire = format!(
-        "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len(),
-    )
-    .into_bytes();
-    wire.extend_from_slice(body);
-    with_wire(&[], &wire, run);
+#[derive(Debug)]
+pub enum Run {
+    Spawn(peer::Spawn),
+    Finish(peer::Finish),
+    Request(Error),
 }
 
-pub fn with_wire(paths: &[&str], wire: &[u8], run: impl FnOnce(net::SocketAddr)) {
-    peer::AcceptScript::with(
-        |acceptor| {
-            serve_each(acceptor, |stream, request| {
-                if !paths.is_empty() {
-                    let target = request.target();
-                    assert!(paths.contains(&target), "{target}");
+pub enum Reply<'a> {
+    Wire(&'a [&'a str], &'a [u8]),
+    Get(&'a [(&'a str, &'a [u8])], &'a [u8]),
+}
+
+impl Reply<'_> {
+    pub fn body(headers: &str, body: &[u8], run: impl FnOnce(net::SocketAddr)) -> Result<(), Run> {
+        let mut bytes = format!(
+            "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        bytes.extend_from_slice(body);
+        Reply::Wire(&[], &bytes).run(run)
+    }
+
+    pub fn run(self, run: impl FnOnce(net::SocketAddr)) -> Result<(), Run> {
+        peer::AcceptScript::with(
+            move |acceptor| match self {
+                Self::Get(routes, fallback) => {
+                    Conn::serve::<true, Error>(acceptor, |stream, request| {
+                        if request.method() != "GET" || !request.body().is_empty() {
+                            return Err(Error::Line {
+                                actual: format!(
+                                    "{} with {} body bytes",
+                                    request.method(),
+                                    request.body().len()
+                                ),
+                                expected: "GET with 0 body bytes".into(),
+                            });
+                        }
+                        let bytes = routes
+                            .iter()
+                            .find_map(|&(path, bytes)| (request.target() == path).then_some(bytes))
+                            .unwrap_or(fallback);
+                        stream.write_all(bytes).map_err(Error::Io)
+                    })
                 }
-                stream.write_all(wire)
-            })
-        },
-        |server| {
-            run(server.addr());
-            server.stop().expect("peer thread").expect("response peer");
-        },
-    )
-    .expect("spawn response peer");
-}
-
-pub(crate) type Route<'a> = (&'a str, &'a [u8]);
-
-pub fn with_get(routes: &[Route<'_>], fallback: &[u8], run: impl FnOnce(net::SocketAddr)) {
-    peer::AcceptScript::with(
-        |acceptor| {
-            serve(acceptor, |request| {
-                assert_eq!(request.method(), "GET");
-                assert!(request.body().is_empty());
-                let target = request.target();
-                routes
-                    .iter()
-                    .find_map(|&(path, wire)| (target == path).then_some(wire))
-                    .unwrap_or(fallback)
-            })
-        },
-        |server| {
-            run(server.addr());
-            server.stop().expect("peer thread").expect("response peer");
-        },
-    )
-    .expect("spawn response peer");
-}
-
-pub fn serve<B: AsRef<[u8]>>(
-    acceptor: &mut TcpAcceptor<'_>,
-    mut reply: impl for<'a> FnMut(Request<'a>) -> B,
-) -> Result<(), Error> {
-    while let Some(accepted) = accept(acceptor)? {
-        let stream = &accepted;
-        let mut input = input::Input::new();
-        while let Some(frame) = next(&mut input, stream)? {
-            let output = reply(input.request(frame)?);
-            input.consume(frame);
-            stream.write_all(output.as_ref()).map_err(Error::Io)?;
-        }
+                Self::Wire(paths, bytes) => {
+                    Conn::serve::<false, Error>(acceptor, |stream, request| {
+                        if !paths.is_empty() && !paths.contains(&request.target()) {
+                            return Err(Error::Line {
+                                actual: request.target().to_owned(),
+                                expected: paths.join(" | "),
+                            });
+                        }
+                        stream.write_all(bytes).map_err(Error::Io)
+                    })
+                }
+            },
+            |server| {
+                run(server.addr());
+                server.stop()
+            },
+        )
+        .map_err(Run::Spawn)?
+        .map_err(Run::Finish)?
+        .map_err(Run::Request)
     }
-    Ok(())
-}
 
-/// Serves one framed exchange on each accepted connection.
-pub fn serve_each(
-    acceptor: &mut TcpAcceptor<'_>,
-    mut run: impl for<'a> FnMut(&mut &Stream<'_>, Request<'a>) -> Result<(), peer::Error>,
-) -> Result<(), Error> {
-    while let Some(accepted) = accept(acceptor)? {
-        let mut stream = &accepted;
-        let mut input = input::Input::new();
-        if let Some(frame) = next(&mut input, stream)? {
-            run(&mut stream, input.request(frame)?).map_err(Error::Io)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn counted(mut replies: &[&[u8]], run: impl FnOnce(net::SocketAddr)) -> usize {
-    peer::AcceptScript::with(
-        move |acceptor| {
-            let mut count = 0;
-            while !replies.is_empty() {
-                let accepted = acceptor.accept().map_err(Error::Io)?;
-                let mut conn = Conn::new(&accepted);
-                count += 1;
-                while let Some((reply, rest)) = replies.split_first() {
-                    if conn.try_request()?.is_none() {
-                        break;
+    pub fn counted(mut replies: &[&[u8]], run: impl FnOnce(net::SocketAddr)) -> Result<usize, Run> {
+        peer::AcceptScript::with(
+            move |acceptor| {
+                let mut count = 0;
+                while !replies.is_empty() {
+                    let accepted = acceptor.accept()?;
+                    let mut conn = Conn::new(&accepted);
+                    count += 1;
+                    while let Some((reply, rest)) = replies.split_first() {
+                        if conn.try_request()?.is_none() {
+                            break;
+                        }
+                        conn.write_all(reply)?;
+                        replies = rest;
                     }
-                    conn.write_all(reply).map_err(Error::Io)?;
-                    replies = rest;
                 }
-            }
-            Ok::<_, Error>(count)
-        },
-        |server| {
-            run(server.addr());
-            server.finish().expect("peer thread").expect("pool peer")
-        },
-    )
-    .expect("spawn pool peer")
-}
-
-/// After client teardown, checks every queued connection for submitted bytes.
-pub fn empty(acceptor: &mut TcpAcceptor<'_>) -> Result<(), Error> {
-    while let Some(accepted) = acceptor.try_accept().map_err(Error::Io)? {
-        accepted.read_wait(Some(GUARD)).map_err(Error::Io)?;
-        closed(&mut Conn::new(&accepted))?;
-    }
-    Ok(())
-}
-
-/// Checks an accepted connection, including any retained framing bytes, for EOF.
-pub fn closed<S: Socket>(stream: &mut Conn<S>) -> Result<(), Error<S::Error>> {
-    let mut byte = [0];
-    if stream.read(&mut byte).map_err(Error::Io)? != 0 {
-        return Err(Error::Submitted(byte[0]));
-    }
-    Ok(())
-}
-
-/// Closes a peer socket, accepting an already retired connection.
-pub fn try_shutdown(stream: &Stream<'_>) -> Result<(), peer::Error> {
-    match stream.shutdown(net::Shutdown::Both) {
-        Ok(()) => Ok(()),
-        Err(peer::Error::Syscall(error)) if error.is_not_conn() => Ok(()),
-        Err(error) => Err(error),
+                Ok(count)
+            },
+            |server| {
+                run(server.addr());
+                server.finish()
+            },
+        )
+        .map_err(Run::Spawn)?
+        .map_err(Run::Finish)?
+        .map_err(Run::Request)
     }
 }
 
@@ -201,21 +158,5 @@ impl Socket for &net::TcpStream {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             result => result.map(Some),
         }
-    }
-}
-
-fn next(input: &mut input::Input, mut stream: &Stream<'_>) -> Result<Option<input::Frame>, Error> {
-    match input.next(&mut stream) {
-        Err(Error::Io(peer::Error::Cancelled)) if input.is_empty() => Ok(None),
-        result => result,
-    }
-}
-
-/// Accept cancellation is terminal only before a socket has been acquired.
-fn accept<'a>(acceptor: &mut TcpAcceptor<'a>) -> Result<Option<Stream<'a>>, Error> {
-    match acceptor.accept() {
-        Ok(value) => Ok(Some(value)),
-        Err(peer::Error::Cancelled) => Ok(None),
-        Err(error) => Err(Error::Io(error)),
     }
 }

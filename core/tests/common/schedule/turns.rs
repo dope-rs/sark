@@ -1,7 +1,7 @@
 use std::num::NonZero;
 
-use o3::depot::arena::slab::key;
-use sark_core::manifold::schedule::{self, drive::Advance};
+use o3::depot::{arena::slab::key, queue::indexed::lanes::entry};
+use sark_core::manifold::schedule::{self, LANES, drive::Advance};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Blocked {
@@ -63,7 +63,7 @@ impl Writer {
     fn turn(
         &mut self,
         permit: NonZero<usize>,
-        mut slot: schedule::Entry<'_, key::Handle, Stage>,
+        mut slot: entry::raw::Slot<'_, key::Handle, Stage, LANES, true>,
         advance: Advance<'_, key::Handle, Blocked>,
     ) {
         match advance.class() {

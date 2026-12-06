@@ -47,18 +47,17 @@ fn reset_completes_drain() {
                     .expect("connect H2 peer");
                 let mut client = Connection::<Response>::try_new().expect("H2 client");
                 let stream = client
-                    .streams()
-                    .headers()
+                    .egress()
                     .request_key(Generated(b""), Boundary::More)
                     .expect("open request");
                 let mut goaway = false;
                 let mut input = [0; 4096];
                 loop {
-                    while client.queued() != 0 {
-                        let bytes = client.output().0;
+                    while client.protocol().queued() != 0 {
+                        let bytes = client.protocol().output().0;
                         socket.write_all(bytes).expect("H2 output");
                         let sent = bytes.len();
-                        client.transfer().drain(sent);
+                        client.consume(sent);
                     }
                     if goaway {
                         break;
@@ -94,9 +93,9 @@ fn reset_completes_drain() {
                         }
                     }
                 }
-                client.streams().cancel(stream, ErrorCode::Cancel);
+                client.egress().cancel(stream, ErrorCode::Cancel);
                 socket
-                    .write_all(client.output().0)
+                    .write_all(client.protocol().output().0)
                     .expect("reset final request");
                 assert_eq!(
                     socket.read(&mut [0; 1]).expect("EOF before drain timeout"),

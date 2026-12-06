@@ -25,15 +25,14 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn writes_generated() {
     let mut client = Connection::<Response>::try_new().expect("client allocation");
     client
-        .streams()
-        .headers()
+        .egress()
         .request(Generated(b"direct%value"), Boundary::End)
         .expect("matching generated length");
 
     let mut server = Connection::<Plan>::try_new().expect("server allocation");
     let _ = server
         .ingress()
-        .ingest(client.output().0)
+        .ingest(client.protocol().output().0)
         .expect("generated request frame");
     let headers = loop {
         let event = Session::new(&mut server)
@@ -65,11 +64,8 @@ fn fragment_has_no_alloc() {
         .expect("fixture stream")
         .try_split()
         .expect("header fixture construction");
-    let _ = conn.ingress().ingest_owned(first).expect("first fragment");
-    let _ = conn
-        .ingress()
-        .ingest_owned(second)
-        .expect("second fragment");
+    let _ = conn.ingress().ingest(first).expect("first fragment");
+    let _ = conn.ingress().ingest(second).expect("second fragment");
     Session::new(&mut conn)
         .try_finish()
         .expect("request must accept a terminal response");
@@ -79,11 +75,8 @@ fn fragment_has_no_alloc() {
         .try_split()
         .expect("header fixture construction");
     let (count, _) = Tracker::during(|| {
-        let _ = conn.ingress().ingest_owned(first).expect("first fragment");
-        let _ = conn
-            .ingress()
-            .ingest_owned(second)
-            .expect("second fragment");
+        let _ = conn.ingress().ingest(first).expect("first fragment");
+        let _ = conn.ingress().ingest(second).expect("second fragment");
         Session::new(&mut conn)
             .try_finish()
             .expect("request must accept a terminal response");
@@ -115,11 +108,11 @@ fn atomic_has_no_alloc() {
             .expect("header fixture construction");
         let _ = conn
             .ingress()
-            .ingest_owned(Shared::<resident::State<'_>>::from(first))
+            .ingest(Shared::<resident::State<'_>>::from(first))
             .expect("first fragment");
         let _ = conn
             .ingress()
-            .ingest_owned(Shared::<resident::State<'_>>::from(second))
+            .ingest(Shared::<resident::State<'_>>::from(second))
             .expect("second fragment");
         Session::new(&mut conn)
             .try_finish()
@@ -132,11 +125,11 @@ fn atomic_has_no_alloc() {
         let (count, _) = Tracker::during(|| {
             let _ = conn
                 .ingress()
-                .ingest_owned(Shared::<resident::State<'_>>::from(first))
+                .ingest(Shared::<resident::State<'_>>::from(first))
                 .expect("first fragment");
             let _ = conn
                 .ingress()
-                .ingest_owned(Shared::<resident::State<'_>>::from(second))
+                .ingest(Shared::<resident::State<'_>>::from(second))
                 .expect("second fragment");
             Session::new(&mut conn)
                 .try_finish()
@@ -162,7 +155,7 @@ fn owners_have_no_alloc() {
         .expect("header fixture construction");
     assert!(frames.len() > 16 && frames.len() <= 65);
     for frame in frames {
-        let _ = conn.ingress().ingest_owned(frame).expect("owner frame");
+        let _ = conn.ingress().ingest(frame).expect("owner frame");
     }
     Session::new(&mut conn)
         .try_finish()
@@ -175,7 +168,7 @@ fn owners_have_no_alloc() {
     assert!(frames.len() > 16 && frames.len() <= 65);
     let (count, _) = Tracker::during(|| {
         for frame in frames {
-            let _ = conn.ingress().ingest_owned(frame).expect("owner frame");
+            let _ = conn.ingress().ingest(frame).expect("owner frame");
         }
         Session::new(&mut conn)
             .try_finish()
@@ -235,7 +228,7 @@ fn push_has_no_alloc() {
         .expect("client request stream must start");
     let _ = conn
         .ingress()
-        .ingest_owned(
+        .ingest(
             Frames::try_new(1)
                 .expect("fixture stream")
                 .try_push(2)
@@ -256,10 +249,7 @@ fn push_has_no_alloc() {
         .expect("header fixture construction");
     let mut accepted = false;
     let (count, _) = Tracker::during(|| {
-        let _ = conn
-            .ingress()
-            .ingest_owned(wire)
-            .expect("measured push promise");
+        let _ = conn.ingress().ingest(wire).expect("measured push promise");
         accepted = matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::PushPromise { .. })

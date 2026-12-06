@@ -1,11 +1,16 @@
-use o3::buffer::hold;
-use sark_http::owner::{self, cause};
+use core::{marker::PhantomData, mem};
 
-use crate::life::{self, exchange};
+use o3::buffer::hold;
+use sark_http::{
+    owner::{self, cause},
+    payload::response::dispatch,
+};
+
+use crate::life::{self, exchange, response::Capture};
 
 pub mod observed;
 
-pub struct Unobserved<M: ?Sized>(pub(super) core::marker::PhantomData<fn(&M) -> &M>);
+pub struct Unobserved<M: ?Sized>(pub(super) PhantomData<fn(&M) -> &M>);
 
 pub trait Session<K: Copy + Default>: Default {
     fn tag(_: u64, _: hold::Charge) -> K {
@@ -24,12 +29,8 @@ pub trait Session<K: Copy + Default>: Default {
         Some(0)
     }
 
-    fn stage(&mut self, _: u64, _: hold::Charge) -> bool {
-        false
-    }
-
-    fn clear_staged(&mut self, _: hold::Charge) -> bool {
-        false
+    fn staging(&mut self, _: hold::Charge) -> Option<&mut Option<(u64, hold::Charge)>> {
+        None
     }
 
     fn staged(&self) -> Option<(u64, hold::Charge)> {
@@ -43,7 +44,7 @@ pub trait Mode<C: Copy>: life::Mode<C, u64> {
     const UNOBSERVED: Option<Unobserved<Self>> = None;
 
     type Session: Session<Self::TransportTag>;
-    type Response: life::response::Capture<sark_http::payload::response::dispatch::Sync>;
+    type Response: Capture<dispatch::Sync>;
     type TransportTag: Copy + Default;
 
     fn tag(&self, id: exchange::Id<C, u64>, charge: hold::Charge) -> Self::TransportTag {
@@ -106,7 +107,9 @@ pub trait Mode<C: Copy>: life::Mode<C, u64> {
             charge,
             linked,
         });
-        session.stage(id.stream(), charge);
+        if let Some(slot) = session.staging(charge) {
+            *slot = Some((id.stream(), charge));
+        }
     }
 
     fn ownership(&mut self, effect: owner::Effect<exchange::Id<C, u64>>) {
@@ -119,7 +122,8 @@ pub trait Mode<C: Copy>: life::Mode<C, u64> {
         id: exchange::Id<C, u64>,
         charge: hold::Charge,
     ) {
-        if session.stage(id.stream(), charge) {
+        if let Some(slot) = session.staging(charge) {
+            *slot = Some((id.stream(), charge));
             self.ownership(owner::Effect::new(
                 id,
                 charge,
@@ -134,7 +138,8 @@ pub trait Mode<C: Copy>: life::Mode<C, u64> {
         id: exchange::Id<C, u64>,
         charge: hold::Charge,
     ) {
-        if session.clear_staged(charge) {
+        if let Some(slot) = session.staging(charge) {
+            *slot = None;
             self.ownership(owner::Effect::new(
                 id,
                 charge,
@@ -149,7 +154,8 @@ pub trait Mode<C: Copy>: life::Mode<C, u64> {
         id: exchange::Id<C, u64>,
         charge: hold::Charge,
     ) {
-        if session.clear_staged(charge) {
+        if let Some(slot) = session.staging(charge) {
+            *slot = None;
             self.ownership(owner::Effect::new(id, charge, owner::Change::Handoff));
         }
     }
@@ -163,7 +169,7 @@ pub trait Mode<C: Copy>: life::Mode<C, u64> {
     }
 
     fn close(&mut self, session: &mut Self::Session, conn: C) {
-        if let Some((order, charge)) = core::mem::take(session).staged() {
+        if let Some((order, charge)) = mem::take(session).staged() {
             self.ownership(owner::Effect::new(
                 exchange::Id::new(conn, order),
                 charge,

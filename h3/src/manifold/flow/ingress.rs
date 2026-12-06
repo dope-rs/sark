@@ -1,4 +1,4 @@
-use std::{convert::Infallible, num::NonZero};
+use std::num::NonZero;
 
 use conn::{scope, stream::Error};
 use dope_quic::{
@@ -13,10 +13,7 @@ use io::ingress::schedule::{Credit, Status};
 use sark_core::life::{self, mode};
 use sark_http::{
     self,
-    field::metadata::{
-        block,
-        section::{rules, state::Selected},
-    },
+    field::metadata::{block, section::rules},
     owner::cause,
 };
 
@@ -68,7 +65,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
     pub fn consume<'scope, const ID: u8, B, R, const TRACKED: usize>(
         &mut self,
         quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
-        consume: impl FnOnce(&event::Event<'d, Selected<P>, P::Block, Id, Infallible, H>) -> R,
+        consume: impl FnOnce(&event::Event<'d, Id, P, H>) -> R,
     ) -> Result<io::Step<R>, manifold::Error>
     where
         B: stream::Retain<'d>,
@@ -254,7 +251,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
     pub(in crate::manifold) fn poll<'scope, const ID: u8, B, const TRACKED: usize>(
         &mut self,
         quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
-    ) -> Result<io::Step<event::Queued<'d, P, H>>, manifold::Error>
+    ) -> Result<io::Step<event::Event<'d, event::Token, P, H>>, manifold::Error>
     where
         B: stream::Retain<'d>,
     {

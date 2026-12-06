@@ -1,4 +1,3 @@
-use sark_fiber::server::Serve as _;
 use std::convert::Infallible;
 pub mod common;
 
@@ -11,19 +10,19 @@ use std::{
 
 use common::{
     client,
-    h1::stacks::{self, Count, Probe, Step},
+    h1::stacks::{self, Count, Step},
     route::{
         body::length::ClOverflowDispatch,
         chunked::peer::Peer,
         keep::{
             KeepAliveDispatch,
-            events::{Log, MALFORMED_CHUNK, PENDING, Reservation, diagnose_h1},
+            events::{Log, MALFORMED_CHUNK, PENDING, Reservation},
         },
     },
     server::{self, Plan},
 };
 use dope::core::driver::route::KeyTag;
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::PROPAGATE};
 use dope::core::io::socket::Listener;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::timing::interval::Interval;
@@ -49,6 +48,7 @@ fn retires_body() {
     let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
     let events = Cell::new(Vec::new());
     let audits = Cell::new(None);
+    let mut faults = Vec::new();
     let balance = Cell::new(None);
     let ready = LocalGate::new();
     let closed = LocalGate::new();
@@ -68,7 +68,7 @@ fn retires_body() {
                 &(),
                 sark_fiber::Config::new(server::MAX_CONNECTIONS),
                 mode::Observed::new(Reservation::new(
-                    Log(&events, &audits),
+                    Log::<&str>(&events, &audits, Cell::from_mut(&mut faults)),
                     ready.handle(),
                     closed.handle(),
                     &balance,
@@ -85,32 +85,33 @@ fn retires_body() {
             let date =
                 Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
             let root = run::Root::new(listener, &clock, date);
-            Session::run_for(session, root, Duration::from_secs(3), |app| {
-                let mut socket = TcpStream::connect(address).expect("connect");
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .expect("timeout");
-                socket.write_all(&PENDING.concat()).expect("first chunk");
-                fibers::TEST
-                    .try_wait(app, &ready.handle(), 1)
-                    .expect("body admission");
-                let recorded = events.take();
-                let released = recorded.contains(&"pre-admission-released");
-                events.set(recorded);
-                assert!(!released);
-                socket
-                    .write_all(MALFORMED_CHUNK)
-                    .expect("invalid next chunk");
-                fibers::TEST
-                    .try_wait(app, &closed.handle(), 1)
-                    .expect("session close");
-                let mut response = String::new();
-                socket
-                    .read_to_string(&mut response)
-                    .expect("closed response");
-                assert!(response.starts_with("HTTP/1.1 400 "));
-            })
-            .expect("runtime");
+            PROPAGATE
+                .run_for(session, root, Duration::from_secs(3), |app| {
+                    let mut socket = TcpStream::connect(address).expect("connect");
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .expect("timeout");
+                    socket.write_all(&PENDING.concat()).expect("first chunk");
+                    fibers::TEST
+                        .try_wait(app, &ready.handle(), 1)
+                        .expect("body admission");
+                    let recorded = events.take();
+                    let released = recorded.contains(&"pre-admission-released");
+                    events.set(recorded);
+                    assert!(!released);
+                    socket
+                        .write_all(MALFORMED_CHUNK)
+                        .expect("invalid next chunk");
+                    fibers::TEST
+                        .try_wait(app, &closed.handle(), 1)
+                        .expect("session close");
+                    let mut response = String::new();
+                    socket
+                        .read_to_string(&mut response)
+                        .expect("closed response");
+                    assert!(response.starts_with("HTTP/1.1 400 "));
+                })
+                .expect("runtime");
             assert!(watch.error().is_none(), "listener accept");
         },
         |native| native.expect("server teardown"),
@@ -119,6 +120,14 @@ fn retires_body() {
         .try_observe(reports)
         .expect("native reclamation");
     assert_eq!(audits.get(), None);
+    use sark_h1::wire::{Failure, body::Decode};
+    use sark_http::h1::chunk;
+    let cause = Failure::Chunk(Decode::Wire(chunk::Error::Syntax {
+        offset: b"4000\r\n\r\n".len() + PENDING[1].len(),
+        syntax: chunk::Syntax::Size,
+        actual: MALFORMED_CHUNK[0],
+    }));
+    assert_eq!(faults, [format!("{cause:?}")]);
     assert_eq!(balance.get(), None);
     let events = events.into_inner();
     for expected in [
@@ -147,18 +156,13 @@ fn retires_idle_generation() {
     harness
         .run(
             |context, listener| {
-                let mut reports = Plan::try_reports(&server).expect("retirement plan");
-                let _done = ClOverflowDispatch::serve(
+                Plan::try_serve::<ClOverflowDispatch, _>(
                     server.with_bound(listener),
                     context,
                     (),
                     sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                    &mut reports,
-                    crate::common::expect,
-                );
-                client::Shutdown
-                    .try_observe(reports)
-                    .expect("native reclamation");
+                )
+                .expect("server claims and reclamation");
                 Ok::<(), Infallible>(())
             },
             |bind| {
@@ -201,6 +205,7 @@ fn completes_in_order() {
         |context, listener| {
             let log = Cell::new(Vec::new());
             let audits = Cell::new(None);
+            let mut faults = Vec::new();
             let state = stacks::State {
                 challenge: b"completion".to_vec(), admitted: Cell::new(false),
                 invalid: Cell::new(false), sleep: Cell::new(None),
@@ -210,13 +215,14 @@ fn completes_in_order() {
                 plan,
                 context,
                 listener,
-                Probe(&log, &audits, diagnose_h1),
-            );
+                Log::<Step>(&log, &audits, Cell::from_mut(&mut faults)),
+            )?;
             assert!(!state.invalid.get());
             assert_eq!(state.sleep.get(), None);
             assert_eq!(audits.get(), None);
+            assert!(faults.is_empty(), "{faults:?}");
             events = log.into_inner();
-            Ok::<(), Infallible>(())
+            Ok::<(), String>(())
         },
         |address| {
             let mut socket = TcpStream::connect(address).expect("connect");
@@ -257,6 +263,7 @@ fn deadline_after_eof() {
     let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
     let events = Cell::new(Vec::new());
     let audits = Cell::new(None);
+    let mut faults = Vec::new();
     let state = stacks::State {
         challenge: b"cancellation".to_vec(),
         admitted: Cell::new(false),
@@ -276,7 +283,7 @@ fn deadline_after_eof() {
                     brand,
                     &state,
                     sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                    mode::Observed::new(Probe(&events, &audits, diagnose_h1)),
+                    mode::Observed::new(Log::<Step>(&events, &audits, Cell::from_mut(&mut faults))),
                     binding,
                     deadline,
                     &clock,
@@ -291,7 +298,7 @@ fn deadline_after_eof() {
                 )
                 .expect("Date interval");
                 let root = run::Root::new(listener, &clock, date);
-                Session::run_for(session, root, Duration::from_secs(3), |app| {
+                PROPAGATE.run_for(session, root, Duration::from_secs(3), |app| {
                         let mut socket = TcpStream::connect(address).expect("connect");
                         socket.write_all(b"GET /cancel HTTP/1.1\r\nHost: proof\r\nX-Proof-Challenge: cancellation\r\n\r\n").expect("request");
                         let waiting = fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Pending }, 1);
@@ -319,6 +326,7 @@ fn deadline_after_eof() {
     assert!(!state.invalid.get());
     assert_eq!(state.sleep.get(), None);
     assert_eq!(audits.get(), None);
+    assert!(faults.is_empty(), "{faults:?}");
     let events = events.into_inner();
     assert!(events.contains(&Step::Pending));
     let events: Vec<_> = events
@@ -351,6 +359,7 @@ fn resume_failure() {
         |context, listener| {
                 let log = Cell::new(Vec::new());
                 let audits = Cell::new(None);
+                let mut faults = Vec::new();
                 let state = stacks::State {
                     challenge: Vec::new(),
                     admitted: Cell::new(false),
@@ -362,13 +371,14 @@ fn resume_failure() {
                     plan,
                     context,
                     listener,
-                    Log(&log, &audits),
-                );
+                    Log::<&str>(&log, &audits, Cell::from_mut(&mut faults)),
+                )?;
                 assert!(!state.invalid.get());
                 assert_eq!(state.sleep.get(), None);
                 assert_eq!(audits.get(), None);
+                assert!(faults.is_empty(), "{faults:?}");
                 events = log.into_inner();
-                Ok::<(), Infallible>(())
+                Ok::<(), String>(())
         },
         |bind| {
             let mut socket = TcpStream::connect(bind).expect("connect");

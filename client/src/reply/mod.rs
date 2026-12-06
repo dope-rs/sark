@@ -6,17 +6,20 @@ use o3::{
 };
 use sark_http::{h1::head::response::Coding, payload::response::status};
 
-use crate::protocol::{self, response, sequence};
+use crate::{
+    exchange::capacity,
+    protocol::{self, response, sequence},
+};
 
 pub mod decode;
 
 /// A filtered borrowed view over retained incoming response fields.
-pub struct Headers<'a, S: AsRef<[u8]>> {
-    fields: &'a response::Fields<S>,
+pub struct Headers<'a, 'd> {
+    fields: &'a response::Fields<'d>,
     omitted: bool,
 }
 
-impl<'a, S: AsRef<[u8]>> Headers<'a, S> {
+impl<'a> Headers<'a, '_> {
     pub fn get(&self, name: impl AsRef<str>) -> Option<&'a [u8]> {
         let name = name.as_ref();
         let bytes = name.as_bytes();
@@ -36,8 +39,8 @@ pub struct Scoped<'a, 'd> {
     body: segments::raw::Partition<'a, 'd>,
     status: status::Code,
     coding: Option<Coding>,
-    pub(crate) headers: response::Fields<storage::Shared<resident::State<'d>>>,
-    trailers: Option<response::Fields<storage::Shared<resident::State<'d>>>>,
+    pub(crate) headers: response::Fields<'d>,
+    trailers: Option<response::Fields<'d>>,
 }
 
 impl<'a, 'd> Scoped<'a, 'd> {
@@ -45,16 +48,14 @@ impl<'a, 'd> Scoped<'a, 'd> {
         self.status
     }
 
-    pub fn headers(&self) -> Headers<'_, storage::Shared<resident::State<'d>>> {
+    pub fn headers(&self) -> Headers<'_, 'd> {
         Headers {
             fields: &self.headers,
             omitted: self.coding.is_none(),
         }
     }
 
-    pub const fn trailers(
-        &self,
-    ) -> Option<&response::Fields<storage::Shared<resident::State<'d>>>> {
+    pub const fn trailers(&self) -> Option<&response::Fields<'d>> {
         self.trailers.as_ref()
     }
 
@@ -147,5 +148,5 @@ unsafe impl<'d> buffer::raw::Chunks for Scoped<'_, 'd> {
 }
 
 fn segment_error<T>(rejected: Rejected<T, segments::Error>) -> crate::Error {
-    crate::Error::Capacity(crate::capacity::Error::ResponseSegments(rejected.discard()))
+    crate::Error::Capacity(capacity::Error::ResponseSegments(rejected.discard()))
 }

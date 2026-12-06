@@ -6,7 +6,7 @@ use std::num::NonZero;
 use dope_quic::wire::stream::Id;
 use o3::buffer::resident;
 use sark_core::manifold::stream::Boundary;
-use sark_http::{self, field::metadata::section::rules};
+use sark_http::field::metadata::{block, section::rules};
 
 use crate::conn::{self, event, io};
 
@@ -80,7 +80,7 @@ pub struct Pump<
     R: Recv<'d>,
     P: rules::Policy = rules::RetainRaw,
     A: rules::Push = rules::RejectPush,
-    H: sark_http::field::metadata::block::Initial = sark_http::field::metadata::block::Response,
+    H: block::Initial = block::Response,
 > {
     recv: &'a mut R,
     conn: &'a mut conn::Connection<'d, P, A, H>,
@@ -91,7 +91,7 @@ where
     R: Recv<'d>,
     P: rules::Policy,
     A: rules::Push,
-    H: sark_http::field::metadata::block::Initial,
+    H: block::Initial,
 {
     pub const fn new(recv: &'a mut R, conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { recv, conn }

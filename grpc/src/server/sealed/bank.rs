@@ -1,7 +1,6 @@
 use crate::server::sealed::{Lease, Node};
 use crate::{
-    Code, metadata,
-    protocol::section,
+    FieldPlan,
     server::{
         Connection, call, config,
         runtime::{
@@ -73,18 +72,16 @@ const _: () = {
     );
 };
 
-impl<'bank, 'd, ID, G, Route, P, T> app::raw::Spec<'d, ID> for &'bank Bank<G>
+impl<'bank, 'd, ID, G> app::Spec<'d, ID> for &'bank Bank<G>
 where
     ID: Identity + 'd,
-    P: Iterator,
-    for<'value> &'value P::Item: buffer::raw::Initializer,
-    T: Default + From<metadata::Decoded>,
-    G: call::raw::Application<'d, Call = call::raw::State<'d, Route, P, Code, T>>,
+    G: call::raw::Application<'d>,
+    for<'value> &'value <G::Producer as Iterator>::Item: buffer::raw::Initializer,
 {
     type Failure = Failure;
-    type Fields = section::Plan;
+    type Fields = FieldPlan;
     type Egress = bound::Unbounded;
-    type State = state::raw::Active<'bank, 'd, G, Route, P, T>;
+    type State = state::raw::Active<'bank, 'd, G>;
     const TIMING: bool = true;
     const FAULT: bool = true;
     const ARM_AFTER_FLUSH: bool = true;
@@ -104,10 +101,10 @@ where
         })
     }
 
-    unsafe fn drive<'s, 'w, 'work, W, M, D>(
+    fn drive<'s, 'w, 'work, W, M, D>(
         self: Pin<&mut Self>,
         state: &mut Self::State,
-        (native, mut source): app::raw::Ingress<'_, 's, 'w, 'd, Self::Fields, Self::Evidence, W>,
+        input: input::raw::Ingress<'_, 's, 'w, 'd, Self::Fields, Self::Evidence, W>,
         _: &mut (),
         turn: task::raw::Turn<'_, 'work, 'd, Id<'d, ID>, M, D, ()>,
         driver: &mut Local<'d>,
@@ -120,6 +117,7 @@ where
         D: app::Diagnostic<Failure, Id<'d, ID>>,
     {
         use crate::server::output::raw;
+        let (native, mut source) = input.into_parts();
         let task::raw::Turn {
             work,
             owner,
@@ -208,10 +206,8 @@ where
                                     .map_err(app::Error::Application)?;
                             }
                             Kind::Semantic => {
-                                if unsafe {
-                                    store.semantic::<G, _>(readyset, native, limits, &mut events)
-                                }
-                                .is_break()
+                                if unsafe { store.semantic(readyset, native, limits, &mut events) }
+                                    .is_break()
                                 {
                                     break;
                                 }
@@ -226,7 +222,6 @@ where
                                 }
                             }
                         }
-                        released = mem::take(&mut store.io.egress_released);
                         continue;
                     }
                     while let Some(wake) = native.poll_wake() {
@@ -239,14 +234,8 @@ where
                     released = false;
                 }
             }
-            let rearm = native.has_event()
-                || matches!(store.deadline(), Some(at) if at <= now)
-                || store.io.egress_released
-                || !readyset.get::<1>().is_empty()
-                || store.io.work.blocked(readyset).is_some()
-                || store.rows.has_runnable();
             let progress = events.finish();
-            if rearm && !progress.is_exhausted() {
+            if !progress.is_exhausted() && (native.has_event() || store.has_work(readyset, now)) {
                 wake.wake();
             }
             total.merge(progress);

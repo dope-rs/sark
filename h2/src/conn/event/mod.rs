@@ -9,11 +9,7 @@ use sark_http::{
     field::metadata::{
         block,
         hpack::decode,
-        packed,
-        section::{
-            rules,
-            state::{RetainedHead, Selected},
-        },
+        section::{self, rules, state::decode::Head},
     },
     owner::{self, cause},
 };
@@ -35,12 +31,10 @@ pub struct Rejected {
 
 const _: () = assert!(size_of::<Option<Rejected>>() == 3);
 
-#[derive(Debug)]
 pub enum Event<
     'd,
     R: block::Initial,
-    S = Selected<rules::RetainRaw>,
-    B = packed::Decoded,
+    P: section::Policy = rules::RetainRaw,
     E: Evidence = Retirement,
 > {
     PrefaceComplete,
@@ -57,12 +51,12 @@ pub enum Event<
     },
     Head {
         stream_id: stream::Key,
-        head: RetainedHead<B, S, R>,
+        head: Head<P, R>,
         boundary: Boundary,
     },
     Trailers {
         stream_id: stream::Key,
-        head: RetainedHead<B, S, ()>,
+        head: Head<P, ()>,
         boundary: Boundary,
     },
     Data {
@@ -87,7 +81,7 @@ pub enum Event<
     PushPromise {
         stream_id: stream::Id,
         promised_stream_id: stream::Key,
-        head: RetainedHead<B, S, ()>,
+        head: Head<P, ()>,
     },
 }
 

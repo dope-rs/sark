@@ -4,7 +4,6 @@ use sark_h3::frame::{self, Payload};
 pub mod capacity;
 pub mod promise;
 pub mod qpack;
-pub mod validate;
 
 pub trait Frame: AsRef<[u8]> + Sized {
     fn try_frame(self, kind: VarInt) -> Result<Vec<u8>, frame::EncodeError> {

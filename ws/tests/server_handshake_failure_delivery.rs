@@ -11,7 +11,7 @@ use common::{
     echo::Echo,
     peer::Peer as _,
     protocol::Payload as _,
-    upgrade::server::{BAD_KEY, BAD_PATH, with_headers},
+    upgrade::server::{BAD_KEY, BAD_PATH},
 };
 use dope_test::{harness::server::Pair, reclaim::Events};
 use sark_http::h1::head::ParseError;
@@ -84,7 +84,9 @@ fn rejection_cause_once() {
                 (b"Cookie: x\r\nCookie: y\r\n", b"HTTP/1.1 400"),
             ] {
                 let mut socket = TcpStream::try_socket(bind).expect("peer");
-                socket.write_all(&with_headers(fields)).expect("opening");
+                socket
+                    .write_all(&Echo::with_headers(fields))
+                    .expect("opening");
                 let (head, _) = socket.try_head(&mut Vec::new()).expect("rejection");
                 assert!(head.starts_with(status));
             }
@@ -145,7 +147,7 @@ fn opening_policy() {
                     ),
                 ] {
                     let mut socket = TcpStream::try_socket(bind).expect("peer");
-                    let mut request = with_headers(fields);
+                    let mut request = Echo::with_headers(fields);
                     request.extend(b"tail".try_masked(0x2, true).expect("coalesced frame"));
                     socket.write_all(&request).expect("opening and frame");
                     let (head, tail) = socket.try_head(&mut Vec::new()).expect("opening response");

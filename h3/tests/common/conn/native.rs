@@ -138,7 +138,7 @@ impl<'d, H: block::Initial, const ID: u8> release::Sink<id::Handle<id::Driver<'d
     type Mode = evidence::Off;
 }
 
-impl<'d, I, P, H: block::Initial> events::Certificate<I, P> for Pin<&mut Receiver<'d, H>> {
+impl<I, P, H: block::Initial> events::Certificate<I, P> for Pin<&mut Receiver<'_, H>> {
     fn certificate(&mut self, _: I, _: P, _: &rustls::Error) {
         self.as_mut().get_mut().certificate_failed = true;
     }

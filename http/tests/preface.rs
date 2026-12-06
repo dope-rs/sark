@@ -1,42 +1,40 @@
 use sark_http::preface::{CLIENT, Prefix, Read};
 
 #[test]
-fn retains_prefix() {
+fn retains_prefix() -> Result<(), Read> {
+    let mut wire = [0; CLIENT.len() + 1];
+    wire[..CLIENT.len()].copy_from_slice(CLIENT);
     for split in 0..CLIENT.len() {
-        let (count, Read::Pending(prefix)) =
-            Prefix::default().read([&CLIENT[..split]]).expect("prefix")
-        else {
-            panic!("incomplete prefix");
+        let (count, read) = Prefix::default().read([&wire[..split]]).expect("prefix");
+        let Read::Pending(prefix) = read else {
+            return Err(read);
         };
         assert_eq!(count, split);
         assert_eq!(prefix.as_ref(), &CLIENT[..split]);
-        let mut suffix = CLIENT[split..].to_vec();
-        suffix.push(0);
-        let (count, Read::Complete(_)) = prefix.read([suffix.as_slice()]).expect("complete") else {
-            panic!("complete preface");
-        };
-        assert_eq!(
-            count,
-            suffix.len() - 1,
-            "next protocol input stays unconsumed"
-        );
+        assert!(matches!(
+            prefix.read([&wire[split..]]),
+            Ok((count, Read::Complete(_))) if count == CLIENT.len() - split
+        ));
     }
+    Ok(())
 }
 
 #[test]
-fn retains_mismatch() {
-    let (_, Read::Pending(prefix)) = Prefix::default().read([b"P".as_slice()]).expect("prefix")
-    else {
-        panic!("partial preface");
+fn retains_mismatch() -> Result<(), Read> {
+    let (_, read) = Prefix::default().read([b"P".as_slice()]).expect("prefix");
+    let Read::Pending(prefix) = read else {
+        return Err(read);
     };
-    let (prefix, offset, expected, actual) = prefix
-        .read([b"RX".as_slice()])
-        .expect_err("mismatch")
-        .into_parts();
+    let failure = match prefix.read([b"RX".as_slice()]) {
+        Ok((_, read)) => return Err(read),
+        Err(error) => error,
+    };
+    let (prefix, offset, expected, actual) = failure.into_parts();
     assert_eq!(
         prefix.as_ref(),
         b"P",
         "the current input remains with its caller"
     );
     assert_eq!((offset, expected, actual), (2, b'I', b'X'));
+    Ok(())
 }

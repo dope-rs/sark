@@ -23,33 +23,39 @@ pub(super) enum Seg {
     Param,
 }
 
-type Parsed = (Vec<Seg>, Vec<(Vec<u8>, usize)>);
+struct Param {
+    name: Vec<u8>,
+    depth: usize,
+}
 
 impl Seg {
-    pub(super) fn parse(path: &syn::LitStr, rest: &str) -> syn::Result<Parsed> {
+    fn parse(path: &syn::LitStr, rest: &str) -> syn::Result<(Vec<Self>, Vec<Param>)> {
         if rest.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
         let count = rest.split('/').count();
         let mut segments = Vec::with_capacity(count);
-        let mut params = Vec::new();
+        let mut params: Vec<Param> = Vec::new();
         for (depth, segment) in rest.split('/').enumerate() {
             match segment.strip_prefix(':') {
                 Some(name) => {
                     Self::parameter(name, path.span())?;
-                    if params.iter().any(|(prior, _)| prior == name.as_bytes()) {
+                    if params.iter().any(|prior| prior.name == name.as_bytes()) {
                         return Err(syn::Error::new_spanned(
                             path,
                             format!("duplicate path parameter `{name}`"),
                         ));
                     }
                     segments.push(Self::Param);
-                    params.push((name.as_bytes().to_vec(), depth));
+                    params.push(Param {
+                        name: name.as_bytes().to_vec(),
+                        depth,
+                    });
                 }
                 None => segments.push(Self::Literal(segment.as_bytes().to_vec())),
             }
         }
-        params.sort_by(|left, right| left.0.cmp(&right.0));
+        params.sort_by(|left, right| left.name.cmp(&right.name));
         Ok((segments, params))
     }
 
@@ -81,15 +87,15 @@ impl Seg {
 }
 
 impl Method {
-    pub(super) const ALL: [Self; 8] = [
-        Self::Get,
-        Self::Post,
-        Self::Put,
-        Self::Patch,
-        Self::Delete,
-        Self::Head,
-        Self::Options,
-        Self::Connect,
+    pub(super) const ALL: [(Self, &str, &str); 8] = [
+        (Self::Get, "GET", "Get"),
+        (Self::Post, "POST", "Post"),
+        (Self::Put, "PUT", "Put"),
+        (Self::Patch, "PATCH", "Patch"),
+        (Self::Delete, "DELETE", "Delete"),
+        (Self::Head, "HEAD", "Head"),
+        (Self::Options, "OPTIONS", "Options"),
+        (Self::Connect, "CONNECT", "Connect"),
     ];
 
     pub(super) fn parse(value: &syn::Ident) -> syn::Result<(Self, bool)> {
@@ -97,8 +103,8 @@ impl Method {
         if name == "WS" {
             return Ok((Self::Get, true));
         }
-        for method in Self::ALL {
-            if name == method.spellings().0 {
+        for (method, wire, _) in Self::ALL {
+            if name == wire {
                 return Ok((method, false));
             }
         }
@@ -108,42 +114,15 @@ impl Method {
         ))
     }
 
-    pub(super) const fn ord(self) -> u8 {
-        self as u8
-    }
-
-    pub(super) fn bit_token(self, paths: &Paths) -> proc_macro2::TokenStream {
-        let key = self.key_token(paths);
-        quote::quote!(#key.bit())
-    }
-
     pub(super) fn key_token(self, paths: &Paths) -> proc_macro2::TokenStream {
         let ns_http = &paths.http;
-        let path = syn::Ident::new(self.spellings().1, proc_macro2::Span::call_site());
+        let path = syn::Ident::new(Self::ALL[self as usize].2, proc_macro2::Span::call_site());
         quote::quote!(#ns_http::method::Known::#path)
-    }
-
-    pub(super) fn bytes_token(self) -> proc_macro2::TokenStream {
-        let bytes = proc_macro2::Literal::byte_string(self.spellings().0.as_bytes());
-        quote::quote!(#bytes)
     }
 
     pub(super) fn http_token(self, paths: &Paths) -> proc_macro2::TokenStream {
         let ns_http = &paths.http;
-        let path = syn::Ident::new(self.spellings().0, proc_macro2::Span::call_site());
+        let path = syn::Ident::new(Self::ALL[self as usize].1, proc_macro2::Span::call_site());
         quote::quote!(#ns_http::method::Method::#path)
-    }
-
-    fn spellings(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Get => ("GET", "Get"),
-            Self::Post => ("POST", "Post"),
-            Self::Put => ("PUT", "Put"),
-            Self::Patch => ("PATCH", "Patch"),
-            Self::Delete => ("DELETE", "Delete"),
-            Self::Head => ("HEAD", "Head"),
-            Self::Options => ("OPTIONS", "Options"),
-            Self::Connect => ("CONNECT", "Connect"),
-        }
     }
 }

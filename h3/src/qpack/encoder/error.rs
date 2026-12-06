@@ -2,7 +2,7 @@ use core::mem;
 
 use o3::{alloc, buffer::write::consume};
 use sark_http::{
-    field::metadata::huffman::source,
+    field::metadata::hpack::huffman::source,
     payload::compress::dynamic::table::delta::{self, buffer},
 };
 
@@ -66,11 +66,11 @@ impl From<buffer::Error> for Error {
 
 impl Error {
     pub(crate) fn wire(expected: usize, error: consume::Error) -> Self {
-        let (additional, room) = error.into_parts();
+        let (required, room) = error.into_parts();
         Self::WireWrite {
             expected,
             written: expected - room,
-            additional: additional.get(),
+            additional: required.get(),
         }
     }
 

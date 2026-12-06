@@ -21,7 +21,7 @@ fn rejects_window_overflow() {
     let (_, mut server, stream) = Upload::new(Config::default())
         .try_connect()
         .expect("open request stream");
-    let initial = server.status().peer().initial_window_size;
+    let initial = server.state().peer().initial_window_size;
     Session::new(&mut server)
         .try_feed(Control::new(stream.into_u32()).try_window(1))
         .expect("one extra byte of stream credit");
@@ -33,8 +33,8 @@ fn rejects_window_overflow() {
         .expect("repeated window settings");
     let error = wire
         .chunks(2)
-        .try_for_each(|chunk| server.ingress().ingest(chunk).map(|_| ()))
-        .expect_err("the intermediate window exceeds the protocol maximum");
+        .find_map(|chunk| server.ingress().ingest(chunk).err())
+        .expect("the intermediate window exceeds the protocol maximum");
     assert_eq!(
         error,
         Error::Adjust(flow::Adjust {
@@ -44,8 +44,8 @@ fn rejects_window_overflow() {
         })
     );
     assert_eq!(error.code(), ErrorCode::FlowControl);
-    assert_eq!(server.status().peer().initial_window_size, initial);
-    assert!(server.queued() == 0);
+    assert_eq!(server.state().peer().initial_window_size, initial);
+    assert!(server.protocol().queued() == 0);
     assert!(server.next_event().is_none());
 }
 
@@ -54,9 +54,9 @@ fn validates_before_adjust() {
     let (_, mut server, stream) = Upload::new(Config::default())
         .try_connect()
         .expect("open request stream");
-    let initial = server.status().peer().initial_window_size;
+    let initial = server.state().peer().initial_window_size;
     let before = server
-        .status()
+        .state()
         .streams()
         .get(stream)
         .map(|(_, value)| value.send_window())
@@ -78,7 +78,7 @@ fn validates_before_adjust() {
     );
     assert_eq!(
         server
-            .status()
+            .state()
             .streams()
             .get(stream)
             .map(|(_, value)| value.send_window())
@@ -86,6 +86,6 @@ fn validates_before_adjust() {
             .value(),
         before
     );
-    assert_eq!(server.status().peer().initial_window_size, initial);
-    assert!(server.queued() == 0);
+    assert_eq!(server.state().peer().initial_window_size, initial);
+    assert!(server.protocol().queued() == 0);
 }

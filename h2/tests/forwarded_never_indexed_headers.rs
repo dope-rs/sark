@@ -18,7 +18,9 @@ fn forwards_never_indexed() {
     Session::new(&mut source)
         .try_prime()
         .expect("source preface");
-    let block = Fields::new(&GET).encode_never();
+    let block = Fields::new(&GET)
+        .try_never()
+        .expect("never-indexed literal block");
     let wire = Frame::new(1, &block)
         .try_headers(Boundary::End, Block::End)
         .expect("request frame");
@@ -39,8 +41,7 @@ fn forwards_never_indexed() {
         .try_prime()
         .expect("forwarding preface");
     forward
-        .streams()
-        .headers()
+        .egress()
         .request(&held, Boundary::End)
         .expect("forward retained fields");
     let mut target = Connection::<Plan>::try_new().expect("target connection");
@@ -49,7 +50,7 @@ fn forwards_never_indexed() {
         .expect("target preface");
     let _ = target
         .ingress()
-        .ingest(forward.output().0)
+        .ingest(forward.protocol().output().0)
         .expect("decode forwarded fields");
     let Some(Event::Head { head: fields, .. }) = Session::new(&mut target)
         .try_event()

@@ -1,4 +1,4 @@
-use crate::protocol::section;
+use crate::FieldPlan;
 use o3::buffer::{resident, storage::Shared};
 use o3::depot::index::set;
 use sark_h2::conn::machine;
@@ -17,4 +17,4 @@ pub use sealed::bank::Bank;
 type Marked = set::State<config::Call, usize, 3>;
 
 type Connection<'d, E, S = ()> =
-    machine::Connection<'d, Plan, section::Plan<S>, Shared<resident::State<'d>>, RejectPush, E>;
+    machine::Connection<'d, Plan, FieldPlan<S>, Shared<resident::State<'d>>, RejectPush, E>;

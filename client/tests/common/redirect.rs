@@ -16,20 +16,22 @@ pub const PRESERVED_METHODS: [(status::Code, Method); 5] = [
     (status::Code::TEMPORARY_REDIRECT, Method::POST),
     (status::Code::PERMANENT_REDIRECT, Method::POST),
 ];
-pub const ALIAS: &[u8] = b"http://EXAMPLE.test:00080/start";
-pub const SAME_TARGETS: [&[u8]; 4] = [
-    b"/start",
-    b"http://EXAMPLE.test/start",
-    b"http://example.test:80/start",
-    ALIAS,
+pub const START_FIELD: &[u8] = b"Location: /start\r\n";
+pub const ALIAS_FIELD: &[u8] = b"Location: http://EXAMPLE.test:00080/start\r\n";
+pub const NEXT_FIELD: &[u8] = b"Location: /next\r\n";
+pub const BAD_UTF8: &[u8] = b"Location: /next/\xff\r\n";
+const MIDDLE_FIELD: &[u8] = b"Location: /middle\r\n";
+pub const SAME_TARGET_FIELDS: [&[u8]; 4] = [
+    START_FIELD,
+    b"Location: http://EXAMPLE.test/start\r\n",
+    b"Location: http://example.test:80/start\r\n",
+    ALIAS_FIELD,
 ];
 pub const METHOD_CHAIN: [(status::Code, &[u8]); 3] = [
-    (status::Code::TEMPORARY_REDIRECT, b"/middle"),
-    (status::Code::SEE_OTHER, b"/start"),
-    (status::Code::TEMPORARY_REDIRECT, b"/middle"),
+    (status::Code::TEMPORARY_REDIRECT, MIDDLE_FIELD),
+    (status::Code::SEE_OTHER, START_FIELD),
+    (status::Code::TEMPORARY_REDIRECT, MIDDLE_FIELD),
 ];
-
-pub const INVALID_UTF8: &[u8] = b"/next/\xff";
 
 pub const INVALID: [(&str, Error); 4] = [
     ("/bad space/../ok", Error::Byte { at: 4, byte: b' ' }),
@@ -51,10 +53,3 @@ pub const INVALID: [(&str, Error); 4] = [
         },
     ),
 ];
-
-pub fn fields(location: Option<&[u8]>) -> Vec<u8> {
-    match location {
-        Some(value) => [b"Location: ".as_slice(), value, b"\r\n"].concat(),
-        None => Vec::new(),
-    }
-}

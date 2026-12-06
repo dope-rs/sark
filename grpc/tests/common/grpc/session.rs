@@ -1,9 +1,8 @@
 use std::mem::MaybeUninit;
 
-use o3::{base::cell::region, buffer, depot::index::set, mem::slot};
+use o3::{base::cell::region, buffer, depot::index::set};
 use prost::Message;
 
-use sark_core::manifold::{schedule, stream::Boundary};
 use sark_grpc::{
     Code,
     protocol::request,
@@ -13,7 +12,6 @@ use sark_grpc::{
         runtime::state,
     },
 };
-use sark_h2::stream::Key;
 
 #[derive(Clone, Copy, Debug, PartialEq, prost::Message)]
 #[prost(skip_debug)]
@@ -69,46 +67,29 @@ impl Iterator for Replies {
     }
 }
 
-pub struct App;
-
 #[repr(u8)]
 #[derive(Clone, Copy)]
-pub enum Route {
+pub enum App {
     Unary,
     Stream,
 }
 
-// SAFETY: begin publishes only Input or initial Status; respond consumes Input and
-// installs charged Unary, ready Stream, or Status at Head, without republishing semantic work.
+// SAFETY: respond consumes this call's Input and installs its charged Unary, ready Stream,
+// or Status at Head without republishing semantic work.
 unsafe impl<'d> call::raw::Application<'d> for App {
-    type Call = call::raw::State<'d, Route, Replies>;
+    type Producer = Replies;
+    type Trailers = ();
 
-    unsafe fn begin_call<'id>(
-        head: request::Head,
-        limits: &Limits,
-        call: region::Value<region::Identity<'id>, schedule::Vacancy<'_, Key, Self::Call>>,
-        ready: region::Value<
-            region::Identity<'id>,
-            set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,
-        >,
-        boundary: Boundary,
-    ) {
-        let route = match head.path() {
-            b"/benchmark.BenchmarkService/GetSum" => Route::Unary,
-            b"/benchmark.BenchmarkService/StreamSum" => Route::Stream,
-            _ => {
-                drop(head);
-                Self::Call::reject(call.into_inner(), Code::Unimplemented);
-                return;
-            }
-        };
-        drop(head);
-        // SAFETY: this original vacancy and ready entry share their selected call.
-        unsafe { Self::Call::begin(call, route, limits.bytes(), boundary, ready) };
+    fn route(head: request::Head) -> Result<Self, Code> {
+        match head.path() {
+            b"/benchmark.BenchmarkService/GetSum" => Ok(Self::Unary),
+            b"/benchmark.BenchmarkService/StreamSum" => Ok(Self::Stream),
+            _ => Err(Code::Unimplemented),
+        }
     }
 
     unsafe fn respond_call<'id>(
-        mut call: region::Value<region::Identity<'id>, slot::raw::Vacant<'_, Self::Call>>,
+        mut call: call::raw::Reply<'id, '_, 'd, Self>,
         mut ready: region::Value<
             region::Identity<'id>,
             set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,
@@ -116,25 +97,24 @@ unsafe impl<'d> call::raw::Application<'d> for App {
         mut io: region::Value<region::Identity<'id>, &'_ mut state::raw::Io<'d>>,
         limits: &Limits,
     ) {
-        let result = match unsafe { Self::Call::route(&mut call) } {
-            Route::Unary => {
-                match unsafe { Self::Call::complete::<SumRequest>(&mut call, &mut ready, &mut io) }
+        let result = match unsafe { call.route() } {
+            Self::Unary => match unsafe { call.complete::<SumRequest>(&mut ready, &mut io) } {
+                Ok(message) => {
+                    let reply = SumReply {
+                        result: message.a.wrapping_add(message.b),
+                    };
+                    unsafe { call.unary(&mut io, &reply, limits) }
+                }
+                Err(code) => Err(code),
+            },
+            Self::Stream => {
+                let frame = unsafe { call.take(&mut ready, &mut io) };
+                match frame
+                    .and_then(|frame| StreamReq::decode(frame.cursor()).map_err(|_| Code::Internal))
                 {
                     Ok(message) => {
-                        let reply = SumReply {
-                            result: message.a.wrapping_add(message.b),
-                        };
-                        unsafe { Self::Call::unary(&mut call, &mut io, &reply, limits) }
-                    }
-                    Err(code) => Err(code),
-                }
-            }
-            Route::Stream => {
-                match unsafe { Self::Call::complete::<StreamReq>(&mut call, &mut ready, &mut io) } {
-                    Ok(message) => {
                         unsafe {
-                            Self::Call::stream(
-                                &mut call,
+                            call.stream(
                                 Replies {
                                     result: message.a.wrapping_add(message.b),
                                     remaining: message.count.max(0) as u32,
@@ -150,7 +130,7 @@ unsafe impl<'d> call::raw::Application<'d> for App {
         };
         if let Err(code) = result {
             // SAFETY: Input was consumed; failed encoding has no owned Pending bytes.
-            unsafe { Self::Call::status(&mut call, code) };
+            unsafe { call.status(code) };
         }
     }
 }

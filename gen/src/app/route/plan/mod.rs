@@ -6,7 +6,11 @@ mod machine;
 mod mount;
 mod radix;
 
-use crate::app::{files, route, spec};
+use crate::app::{
+    files,
+    route::{self, Param},
+    spec,
+};
 
 /// Canonical route language and generated matcher plan.
 pub(in crate::app) struct Plan {
@@ -22,11 +26,6 @@ pub(super) struct Route {
     path: syn::LitStr,
     pub(super) target: Target,
     params: Vec<Param>,
-}
-
-struct Param {
-    name: Vec<u8>,
-    depth: usize,
 }
 
 pub(super) enum Target {
@@ -120,10 +119,6 @@ impl Plan {
                         mount::parse(path, rest)?
                     } else {
                         let (segments, params) = route::Seg::parse(path, rest)?;
-                        let params = params
-                            .into_iter()
-                            .map(|(name, depth)| Param { name, depth })
-                            .collect();
                         (Target::Path(segments), params)
                     }
                 };
@@ -211,13 +206,13 @@ impl Plan {
     ) -> proc_macro2::TokenStream {
         use quote::quote;
         let ns_core = &paths.core;
-        let [v_method, v_target] = generics.locals(["__method", "__target"]);
-        let [v_proto] = generics.locals(["__route_protocol"]);
-        let [v_caps, v_pend] = generics.locals(["__route_captures", "__path_end"]);
-        let [v_start] = generics.locals(["__segment_start"]);
-        let [v_nstate, v_rtail] = generics.locals(["__next_state", "__route_tail"]);
-        let [v_rstate, v_tail] = generics.locals(["__route_state", "__tail"]);
-        let [v_byte] = generics.locals(["__byte"]);
+        let [v_method, v_target] = generics.idents(["__method", "__target"]);
+        let [v_proto] = generics.idents(["__route_protocol"]);
+        let [v_caps, v_pend] = generics.idents(["__route_captures", "__path_end"]);
+        let [v_start] = generics.idents(["__segment_start"]);
+        let [v_nstate, v_rtail] = generics.idents(["__next_state", "__route_tail"]);
+        let [v_rstate, v_tail] = generics.idents(["__route_state", "__tail"]);
+        let [v_byte] = generics.idents(["__byte"]);
         let matched = |index: usize, captures| {
             Self::matched(
                 choice,
@@ -433,10 +428,9 @@ impl Plan {
     }
 
     fn validate(&self) -> syn::Result<()> {
-        for left in 0..self.routes.len() {
-            for right in left + 1..self.routes.len() {
-                let a = self.route(left);
-                let b = self.route(right);
+        let mut routes = self.routes.iter();
+        while let Some(a) = routes.next() {
+            for b in routes.clone() {
                 if a.method != b.method || a.protocol != b.protocol {
                     continue;
                 }

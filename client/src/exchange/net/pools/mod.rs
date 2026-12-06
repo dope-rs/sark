@@ -2,10 +2,8 @@ use std::{cell::Cell, convert::Infallible, marker, num::NonZero};
 
 use crate::{
     config::report,
-    exchange::{
-        net::{self, Responses},
-        reuse,
-    },
+    conn::connect,
+    exchange::net::{self, Responses, reuse},
     session::{Connector, route::Route},
 };
 use dope::{
@@ -107,7 +105,7 @@ where
     pub(crate) fn try_current(
         &self,
         id: Id<'d, ID>,
-    ) -> Result<Bound<'_, 'd, ID, Tag, E, F>, net::Open> {
+    ) -> Result<Bound<'_, 'd, ID, Tag, E, F>, connect::Open> {
         let row = self.entries.get(id.index().into_usize());
         match row.map(|entry| entry.state.get()) {
             Some(
@@ -120,7 +118,7 @@ where
                 id,
                 tag,
             }),
-            _ => Err(net::Open::Transport(Open::Unknown)),
+            _ => Err(connect::Open::Transport(Open::Unknown)),
         }
     }
 

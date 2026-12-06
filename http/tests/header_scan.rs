@@ -1,130 +1,98 @@
 pub mod common;
 
-use common::wire::scan;
-use sark_http::field::scan::Bytes;
+use common::wire::scan::{LANE_OFFSETS, LENGTHS, STARTS};
+use sark_http::field::scan::{
+    Bytes,
+    Outcome::{Found, Invalid, Partial},
+};
 
 #[test]
-fn name_matches_reference() {
-    let name = b"Content-Type-Header-Long-Enough-To-Span-Several-Simd-Lanes";
-    for &byte in &[b':', b'\r', b' ', b'\t', b'@', b'/', 0u8, 0x80] {
-        for pos in 0..name.len() {
-            let mut v = name.to_vec();
-            v[pos] = byte;
-            for &start in &[0usize, 1, 7, 15, 16, 17, 31] {
-                assert!(
-                    (Bytes::new(&v).name(start)) == (scan::name(&v, start)),
-                    "byte={byte:#x} pos={pos} start={start}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn name_lane_boundaries() {
-    for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 48, 64, 65] {
-        let valid = vec![b'a'; len];
-        assert!(
-            (Bytes::new(&valid).name(0)) == (scan::name(&valid, 0)),
-            "all-valid len={len}"
-        );
-        for pos in [0, len / 2, len.saturating_sub(1)] {
-            if len == 0 {
+fn classifies_lane_octets() {
+    for &len in LENGTHS {
+        let mut line = vec![b'a'; len];
+        line.extend_from_slice(b"\r\n");
+        for at in 0..len {
+            if at != len / 2 && at + 1 != len && !LANE_OFFSETS.contains(&at) {
                 continue;
             }
-            for &byte in b":\r " {
-                let mut v = valid.clone();
-                v[pos] = byte;
+            for byte in 0..=u8::MAX {
+                line[at] = byte;
+                let name = match byte {
+                    b':' | b'\r' => Found((at, byte)),
+                    _ if byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte) => {
+                        Found((len, b'\r'))
+                    }
+                    _ => Invalid {
+                        offset: at,
+                        actual: byte,
+                    },
+                };
+                let value = match byte {
+                    b'\r' => Invalid {
+                        offset: at + 1,
+                        actual: line[at + 1],
+                    },
+                    b'\t' | 0x20..=0x7e | 0x80..=0xff => Found(len),
+                    _ => Invalid {
+                        offset: at,
+                        actual: byte,
+                    },
+                };
+                let field = Bytes::new(&line);
                 assert!(
-                    (Bytes::new(&v).name(0)) == (scan::name(&v, 0)),
-                    "len={len} pos={pos} byte={byte:#x}"
+                    field.name(0) == name,
+                    "name len={len} at={at} byte={byte:#x}"
+                );
+                assert!(
+                    field.value(0) == value,
+                    "value len={len} at={at} byte={byte:#x}"
                 );
             }
+            line[at] = b'a';
         }
     }
 }
 
 #[test]
-fn name_all_bytes_in_lanes() {
-    for len in [17usize, 32, 33, 48, 65, 80, 81, 128, 129] {
-        for pos in [0, 7, 15, 16, 23, 31, 32, 47, 48, 63, len - 1] {
-            if pos >= len {
+fn resumes_at_offset() {
+    for &len in LENGTHS {
+        let mut line = vec![b'a'; len];
+        line.extend_from_slice(b"\r\n\x7f");
+        for &start in STARTS {
+            if start > len {
                 continue;
             }
-            for byte in 0u8..=u8::MAX {
-                let mut input = vec![b'a'; len];
-                input[pos] = byte;
-                input.push(b':');
-                assert!(
-                    (Bytes::new(&input).name(0)) == (scan::name(&input, 0)),
-                    "len={len} pos={pos} byte={byte:#x}"
-                );
+            if start > 0 {
+                line[start - 1] = 0x7f;
             }
-        }
-    }
-}
-
-#[test]
-fn value_matches_reference() {
-    for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 81, 145] {
-        let visible = vec![b'a'; len];
-        for &start in &[0usize, 1, 7, 15, 16, 17, 31] {
+            assert!(Bytes::new(&line[..len]).name(start) == Partial);
+            assert!(Bytes::new(&line[..len + 1]).value(start) == Partial);
+            let field = Bytes::new(&line);
+            assert!(field.name(start) == Found((len, b'\r')));
+            assert!(field.value(start) == Found(len));
+            line[len] = 0x7f;
+            let field = Bytes::new(&line);
             assert!(
-                (Bytes::new(&visible).value(start)) == (scan::value(&visible, start)),
-                "visible len={len} start={start}"
+                field.name(start)
+                    == Invalid {
+                        offset: len,
+                        actual: 0x7f
+                    }
             );
-        }
-        for pos in [0, len / 2, len.saturating_sub(1)] {
-            if len == 0 {
-                continue;
-            }
-            for &byte in &[b'\t', b'\n', b'\r', 0, 0x1f, 0x7f, 0x80] {
-                let mut value = visible.clone();
-                value[pos] = byte;
-                if byte == b'\r' && pos + 1 < len {
-                    value[pos + 1] = b'\n';
-                }
-                assert!(
-                    (Bytes::new(&value).value(0)) == (scan::value(&value, 0)),
-                    "len={len} pos={pos} byte={byte:#x}"
-                );
+            assert!(
+                field.value(start)
+                    == Invalid {
+                        offset: len,
+                        actual: 0x7f
+                    }
+            );
+            line[len] = b'\r';
+            if start > 0 {
+                line[start - 1] = b'a';
             }
         }
     }
-}
-
-#[test]
-fn value_all_bytes_in_lanes() {
-    for len in [17usize, 32, 33, 48, 65, 81, 145] {
-        for pos in [
-            0,
-            7,
-            15,
-            16,
-            23,
-            31,
-            32,
-            47,
-            48,
-            63,
-            79,
-            80,
-            143,
-            144,
-            len - 1,
-        ] {
-            if pos >= len {
-                continue;
-            }
-            for byte in 0u8..=u8::MAX {
-                let mut input = vec![b'a'; len];
-                input[pos] = byte;
-                input.extend_from_slice(b"\r\n");
-                assert!(
-                    (Bytes::new(&input).value(0)) == (scan::value(&input, 0)),
-                    "len={len} pos={pos} byte={byte:#x}"
-                );
-            }
-        }
-    }
+    let field = Bytes::new(b"a\r\n");
+    assert!(field.name(4) == Partial);
+    assert!(field.value(4) == Partial);
 }
