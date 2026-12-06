@@ -1,6 +1,5 @@
 use crate::{
-    server::date,
-    session::{self, Empty, extend, fragment},
+    session::{self, extend, fragment},
     wire::{self, InputError, head::Header, parsing::Rejection, recv},
 };
 use core::{borrow::Borrow, num::NonZero, ops::ControlFlow, pin::Pin, ptr};
@@ -9,7 +8,7 @@ use dope::{
     manifold::network::{listener::conn, wire::Spec},
 };
 use o3::{buffer::storage, mem::slot};
-use sark_core::{life::sequence, manifold::Content, route};
+use sark_core::{life::sequence, route};
 use sark_http::{
     field::head::Flags,
     h1::{
@@ -27,7 +26,7 @@ pub struct Value<T, V> {
 }
 
 impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
-    Value<Tag, Header<Source, Token, Raw, A, P, Flags>>
+    Value<Tag, Header<Source, Token, Raw, A, P>>
 {
     pub fn scan<const NEGOTIATE: bool, Q, H, Line>(
         mut place: slot::raw::Vacant<'_, Self>,
@@ -116,20 +115,12 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
         D,
     >(
         core: Pin<&mut D>,
-        mut header: slot::Occupied<'_, Header<Source, Token, Raw, A, P, Flags>>,
+        mut header: slot::Occupied<'_, Header<Source, Token, Raw, A, P>>,
         input: &'input mut crate::Cursor<'cursor, 'fresh>,
         tag: Tag,
-        state: *mut D::Request,
-        turn: &mut session::raw::Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
-        life: &mut L,
-        clock: &date::Clock,
-        id: conn::Id<'d, ID>,
-        app: &'env D::State,
-        native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    ) -> ControlFlow<
-        session::Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    >
+        scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+        native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
         'd: 'a + 'w,
         ID: Identity,
@@ -138,8 +129,7 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
         D: session::raw::Head<'env, 'd, ID, W, L, OP, Tag = Tag, Admission = A>,
         D::Schema: route::Schema<RawParams = P, RawHeaders = Raw>,
         D::Storage: wire::raw::Storage<D::Schema, D::Line, Source = Source, Token = Token>,
-        Source:
-            session::Check<'d, D::State, D::Guard, D::Method> + Borrow<D::Input<recv::Buffer>>,
+        Source: session::Check<'d, D::State, D::Guard, D::Method> + Borrow<D::Input<recv::Buffer>>,
         (Source, &'input mut crate::Cursor<'cursor, 'fresh>): session::raw::ReadHead<
                 'input,
                 'cursor,
@@ -153,6 +143,9 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
             >,
         wire::Failure: From<A::Error>,
     {
+        let state = scope.state;
+        let turn = unsafe { &mut *scope.turn };
+        let life = &mut *scope.life;
         let selected = state.cast::<Self>();
         let base = header.cursor.next();
         let end = match <D::Storage as wire::raw::Storage<D::Schema, D::Line>>::resume::<A, NEGOTIATE>(
@@ -170,9 +163,7 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
                         ptr::addr_of_mut!((*selected).tag).write(tag);
                     }
                 }
-                return ControlFlow::Break(unsafe {
-                    turn.pause_head(state, input, native, life, id)
-                });
+                return ControlFlow::Break(unsafe { turn.pause_head(state, input, native, life) });
             }
             Err(error) => {
                 if RESIDENT {
@@ -180,7 +171,7 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
                 }
                 drop(header);
                 return ControlFlow::Break(unsafe {
-                    turn.reject_head(state, input, life, id, (), error, native)
+                    turn.reject_head(state, input, life, (), error, native)
                 });
             }
         };
@@ -202,17 +193,16 @@ impl<Tag: Copy, Source, Token, Raw: Copy, A: head::Admission + Copy, P>
             D::finish_head::<false, _>(
                 core,
                 (source, input),
-                end,
-                raw,
-                permit,
-                canon,
-                params,
+                session::raw::Scanned {
+                    end,
+                    fields: raw,
+                    params,
+                    permit,
+                    canonical: canon,
+                },
                 state,
                 turn,
                 life,
-                clock,
-                id,
-                app,
                 native,
             )
         }
@@ -226,22 +216,18 @@ impl<Tag: Copy> Value<Tag, recv::Buffer> {
         app: Pin<&mut D>,
         empty: Tag,
         input: &mut crate::Cursor<'_, '_>,
-        state: *mut D::Request,
-        turn: &mut session::raw::Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
-        life: &mut L,
-        clock: &date::Clock,
-        id: conn::Id<'d, ID>,
-        native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    ) -> ControlFlow<
-        session::Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    >
+        scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+        native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
         ID: Identity,
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
         D: session::Dispatch<'d, ID, W, L>,
     {
+        let state = scope.state;
+        let turn = unsafe { &mut *scope.turn };
+        let life = &mut *scope.life;
         let selected = state.cast::<Value<Tag, recv::Buffer>>();
         let Value { tag, value: source } = unsafe { &mut *selected };
         let reason = 'read: {
@@ -253,18 +239,14 @@ impl<Tag: Copy> Value<Tag, recv::Buffer> {
                 Err(error) => error,
                 Ok(false) => {
                     return ControlFlow::Break(unsafe {
-                        turn.pause_head(state, input, native, life, id)
+                        turn.pause_head(state, input, native, life)
                     });
                 }
                 Ok(true) => {
                     let consumed = fragment.len();
                     *tag = empty;
                     let source = unsafe { ptr::read(source) };
-                    return unsafe {
-                        Self::route(
-                            app, source, consumed, input, state, turn, life, clock, id, native,
-                        )
-                    };
+                    return unsafe { Self::route(app, source, consumed, input, scope, native) };
                 }
             }
         };
@@ -272,7 +254,7 @@ impl<Tag: Copy> Value<Tag, recv::Buffer> {
         unsafe {
             ptr::drop_in_place(source);
         }
-        ControlFlow::Break(unsafe { turn.reject_line(state, input, reason, native, life, id) })
+        ControlFlow::Break(unsafe { turn.reject_line(state, input, reason, native, life) })
     }
 
     unsafe fn route<'out, 'a, 'w, 'd: 'a + 'w, ID, W, L, D>(
@@ -280,35 +262,22 @@ impl<Tag: Copy> Value<Tag, recv::Buffer> {
         source: recv::Buffer,
         consumed: usize,
         input: &mut crate::Cursor<'_, '_>,
-        state: *mut D::Request,
-        turn: &mut session::raw::Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
-        life: &mut L,
-        clock: &date::Clock,
-        id: conn::Id<'d, ID>,
-        native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    ) -> ControlFlow<
-        session::Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    >
+        scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+        native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
         ID: Identity,
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
         D: session::Dispatch<'d, ID, W, L>,
     {
+        let state = scope.state;
+        let turn = unsafe { &mut *scope.turn };
+        let life = &mut *scope.life;
         match line::Request::try_parse(source, D::METHODS) {
             Ok(ControlFlow::Continue(request)) => {
                 input.consume_max(consumed);
-                app.route_stored(
-                    request,
-                    input,
-                    unsafe { &mut *state },
-                    turn,
-                    life,
-                    clock,
-                    id,
-                    native,
-                )
+                app.route_stored(request, input, unsafe { &mut *state }, turn, life, native)
             }
             error => {
                 drop(error);
@@ -319,7 +288,6 @@ impl<Tag: Copy> Value<Tag, recv::Buffer> {
                         Rejection::Close(canned::BAD_REQUEST),
                         native,
                         life,
-                        id,
                     )
                 })
             }
@@ -334,27 +302,23 @@ impl<Tag: Copy> Value<Tag, Prefix> {
         app: Pin<&mut D>,
         empty: Tag,
         input: &mut crate::Cursor<'_, '_>,
-        state: *mut D::Request,
-        turn: &mut session::raw::Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
-        life: &mut L,
-        clock: &date::Clock,
-        id: conn::Id<'d, ID>,
-        native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    ) -> ControlFlow<
-        session::Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    >
+        scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+        native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
         ID: Identity,
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
         D: session::Dispatch<'d, ID, W, L>,
     {
+        let state = scope.state;
+        let turn = unsafe { &mut *scope.turn };
+        let life = &mut *scope.life;
         let selected = state.cast::<Value<Tag, Prefix>>();
         let Value { tag, value: prefix } = unsafe { &mut *selected };
         let bytes = prefix.as_ref();
         let reason = 'read: {
-            if line::try_partial(bytes).is_err() {
+            if line::Request::try_partial(bytes).is_err() {
                 break 'read Rejection::Close(canned::BAD_REQUEST);
             }
             let fragment = match fragment(bytes, input.as_ref()) {
@@ -385,13 +349,13 @@ impl<Tag: Copy> Value<Tag, Prefix> {
                     if done {
                         return unsafe {
                             Value::<Tag, recv::Buffer>::route(
-                                app, source, consumed, input, state, turn, life, clock, id, native,
+                                app, source, consumed, input, scope, native,
                             )
                         };
                     }
                     session::Request::pending_line(unsafe { &mut *state }, source);
                     return ControlFlow::Break(unsafe {
-                        turn.pause_head(state, input, native, life, id)
+                        turn.pause_head(state, input, native, life)
                     });
                 }
             }
@@ -400,6 +364,6 @@ impl<Tag: Copy> Value<Tag, Prefix> {
         unsafe {
             ptr::drop_in_place(prefix);
         }
-        ControlFlow::Break(unsafe { turn.reject_line(state, input, reason, native, life, id) })
+        ControlFlow::Break(unsafe { turn.reject_line(state, input, reason, native, life) })
     }
 }

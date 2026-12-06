@@ -11,18 +11,18 @@ use common::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{Error, event::Event, machine::Connection},
     frame::{
         Ack, Block,
         numbers::{ErrorCode, SettingId},
     },
 };
+use sark_http::field::metadata::block::Response;
 use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn retains_setting_failure() {
-    let mut conn = Connection::<ClientRole>::try_new().expect("client connection");
+    let mut conn = Connection::<Response>::try_new().expect("client connection");
     Session::new(&mut conn)
         .try_event()
         .expect("decode input")
@@ -42,7 +42,7 @@ fn retains_setting_failure() {
 #[test]
 fn resets_bad_length() {
     for (length, expected) in LENGTHS {
-        let mut conn = Connection::<ClientRole>::try_new().expect("client connection");
+        let mut conn = Connection::<Response>::try_new().expect("client connection");
         Session::new(&mut conn).try_prime().expect("peer preface");
         let id = Session::new(&mut conn).try_open().expect("request");
         let (key, _) = conn.status().streams().get(id).expect("request stream");
@@ -52,25 +52,15 @@ fn resets_bad_length() {
         ])
         .try_encode()
         .expect("response block");
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(id.into_u32(), &block)
-                    .try_headers(Boundary::More, Block::End)
-                    .expect("response headers"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(id.into_u32(), &block).try_headers(Boundary::More, Block::End))
             .expect("response ingress");
         assert!(matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::Head { .. })
         ));
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(id.into_u32(), BODY)
-                    .try_padded(Boundary::End, 2)
-                    .expect("response DATA"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(id.into_u32(), BODY).try_padded(Boundary::End, 2))
             .expect("DATA ingress");
         if expected == BODY.len() as u64 {
             assert!(
@@ -87,6 +77,6 @@ fn resets_bad_length() {
                 Some((id, ErrorCode::ProtocolError))
             );
         }
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }

@@ -3,7 +3,6 @@ pub mod common;
 use common::protocol::{Session, conn::Controls, session::Frame};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ServerRole,
     conn::{
         Error,
         config::{Config, Settings},
@@ -12,11 +11,12 @@ use sark_h2::{
     },
     frame::{Ack, Block},
 };
+use sark_http::field::metadata::block::Plan;
 use sark_http::field::metadata::hpack::decode;
 
 #[test]
 fn bad_index_zero() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+    let mut conn = Session::<Plan>::try_connect().expect("connection");
     let frame = Frame::new(1, &[0x80])
         .try_headers(Boundary::End, Block::End)
         .expect("HEADERS");
@@ -24,12 +24,12 @@ fn bad_index_zero() {
         conn.ingress().ingest(&frame),
         Err(Error::Hpack(decode::Error::BadIndex))
     ));
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }
 
 #[test]
 fn rejects_large_update() {
-    let mut conn = Connection::<ServerRole>::with_config(Config {
+    let mut conn = Connection::<Plan>::with_config(Config {
         local_settings: Settings {
             header_table_size: 256,
             ..Settings::DEFAULT
@@ -54,12 +54,12 @@ fn rejects_large_update() {
             limit: 256
         }))
     ));
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }
 
 #[test]
 fn rejects_truncated_string() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+    let mut conn = Session::<Plan>::try_connect().expect("connection");
     let bytes = &[0x40, 0x0a, b'c', b'u', b's', b't', b'o', b'm'];
     let frame = Frame::new(1, bytes)
         .try_headers(Boundary::End, Block::End)
@@ -68,12 +68,12 @@ fn rejects_truncated_string() {
         conn.ingress().ingest(&frame),
         Err(Error::Hpack(decode::Error::NeedMore))
     ));
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }
 
 #[test]
 fn rejects_integer_overflow() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+    let mut conn = Session::<Plan>::try_connect().expect("connection");
     let mut bytes = vec![0xff; 13];
     bytes.push(0x7f);
     let frame = Frame::new(1, &bytes)
@@ -83,5 +83,5 @@ fn rejects_integer_overflow() {
         conn.ingress().ingest(&frame),
         Err(Error::Hpack(decode::Error::BadInteger(_)))
     ));
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }

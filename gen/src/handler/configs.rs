@@ -1,4 +1,7 @@
-use crate::{runtime::{H1, paths::Paths}, types::Lifetimes};
+use crate::{
+    runtime::{H1, paths::Paths},
+    types::Lifetimes,
+};
 
 pub(crate) struct Attrs {
     pub(crate) required_gzip: bool,
@@ -80,8 +83,7 @@ pub(crate) fn build(
                 Some(_) if attrs.required_gzip => quote!(#ns_h1::route::Mode::RequiredGzip),
                 Some(_) if retained => quote!(#ns_h1::route::Mode::Gzip),
                 Some(output) => {
-                    let lifetime =
-                        syn::Lifetime::new("'static", proc_macro2::Span::call_site());
+                    let lifetime = syn::Lifetime::new("'static", proc_macro2::Span::call_site());
                     let ty = Lifetimes::new(output).response(&lifetime, None, &[]);
                     quote! {
                         match <#ty as #ns_http::payload::response::dispatch::Emit<

@@ -106,6 +106,28 @@ impl Sink for Reply<'_> {
 
 pub mod saturate;
 
+pub struct Limited(pub Cell<Option<server::Error>>);
+
+impl Sink for Limited {
+    fn capacity(&self, _: usize) -> Result<usize, server::Error> {
+        Ok(4)
+    }
+
+    fn message(
+        &self,
+        _: server::Message<'_>,
+        out: &mut server::Response<'_>,
+    ) -> Result<ControlFlow<()>, server::Error> {
+        out.try_text("ok")?;
+        out.try_text("!")?;
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn failed(&self, error: server::Error) {
+        self.0.set(Some(error));
+    }
+}
+
 pub struct Authorized<'a> {
     pub openings: &'a Cell<usize>,
     pub messages: &'a Cell<usize>,

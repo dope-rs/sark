@@ -28,9 +28,7 @@ fn admission_and_retirement() {
     pair.run(
         move |context, listener| {
             let bank = Bank::try_new(server.connections.count(), server.limits)?;
-            let retired = server.try_serve(&bank, context, listener, failures::Close, |native| {
-                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
-                }).expect("gRPC server runtime");
+            let retired = server.try_serve(&bank, context, listener, failures::Close).expect("gRPC server runtime");
             assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
             Ok::<_, alloc::Error>(())
         },
@@ -96,9 +94,7 @@ fn tiny_input_progress() {
         pair.run(
             move |context, listener| {
                 let bank = Bank::try_new(server.connections.count(), server.limits)?;
-                let retired = server.try_serve(&bank, context, listener, failures::Close, |native| {
-                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
-                }).expect("gRPC server runtime");
+                let retired = server.try_serve(&bank, context, listener, failures::Close).expect("gRPC server runtime");
                 assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
                 Ok::<_, alloc::Error>(())
             },
@@ -392,21 +388,23 @@ fn sender_cancel_progress() {
 
 #[test]
 fn cancel_before_refill() {
-    use common::grpc::native::{CANCELLATION_RESPONSES, DEFAULT_SETTINGS, Peer};
+    use common::grpc::native::{
+        CANCELLATION_RESPONSES, DEFAULT_SETTINGS, Peer, SIBLING_END, SIBLING_PREFIX,
+    };
     use dope::core::io::socket::Listener;
     use sark_grpc::client::config::{Input, Limits};
     use sark_h2::frame::{Ack, payload::Payload};
 
     let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native H2 peer");
     let limits = Limits::default()
-        .try_calls(3)
-        .expect("three calls")
+        .try_calls(4)
+        .expect("four calls")
         .try_bytes(2)
         .expect("two-byte messages")
         .try_input(Input::try_new(3, 8, 2, 16, 2).expect("two retained response bytes"))
         .expect("bounded input");
     let mut retired = clients::Shutdown(None);
-    clients::Plan::new(listener.local_addr(), limits, 3).expect("client plan")
+    clients::Plan::new(listener.local_addr(), limits, 4).expect("client plan")
         .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
             fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
                 client.wait_active().await.expect("active connection");
@@ -420,22 +418,28 @@ fn cancel_before_refill() {
                     .await.expect("unfinished unary claim");
                 let mut waiting = client.poll_unary(b"/proof/Waiting", None, &metadata, &mut codec, &request)
                     .await.expect("pending unary claim");
+                let mut sibling = client.stream(b"/proof/Sibling", None, &metadata, Bytes, &request)
+                    .await.expect("independent streaming claim");
                 loop {
                     if peer.next(|frame| matches!(frame,
-                        Payload::Headers(head) if head.stream_id().into_u32() == 5,
+                        Payload::Headers(head) if head.stream_id().into_u32() == 7,
                     )).await {
                         break;
                     }
                 }
                 peer.write(CANCELLATION_RESPONSES).await;
-                loop {
-                    if peer.next(|frame| matches!(frame,
-                        Payload::Ping(ping) if ping.ack == Ack::Complete,
-                    )).await {
-                        break;
-                    }
-                }
+                while !peer.next(|frame| matches!(frame,
+                    Payload::Ping(ping) if ping.ack == Ack::Complete && ping.opaque == *b"cancels!",
+                )).await {}
                 assert!(fibers::TEST.poll_once(waiting.recv_raw()).await.is_none(), "queued input can be released");
+                peer.write(SIBLING_PREFIX).await;
+                while !peer.next(|frame| matches!(frame,
+                    Payload::Ping(ping) if ping.ack == Ack::Complete && ping.opaque == *b"siblings",
+                )).await {}
+                let headers = sibling.recv(Bytes).await.expect("independent headers");
+                assert!(matches!(&*headers, Decoded::Headers { .. }));
+                drop(headers);
+                assert!(fibers::TEST.poll_once(sibling.recv(Bytes)).await.is_none());
                 drop(queued);
                 drop(held);
                 let response = waiting.recv_raw().await.expect("queued cancellations release both bytes before refill")
@@ -443,6 +447,13 @@ fn cancel_before_refill() {
                 let mut cursor = response.cursor();
                 assert_eq!(cursor.remaining(), 2);
                 assert_eq!([cursor.get_u8(), cursor.get_u8()], *b"ok");
+                drop(response);
+                peer.write(SIBLING_END).await;
+                let body = sibling.recv(Bytes).await.expect("both data fragments");
+                assert!(matches!(&*body, Decoded::Message { message } if message == b"zy"));
+                drop(body);
+                let end = sibling.recv(Bytes).await.expect("independent trailers");
+                assert!(matches!(&*end, Decoded::Trailers { status } if status.code() == Code::Ok));
             })).expect("cancellation batch completes");
         }, &mut retired,
             |native| native.expect("native gRPC runtime"),
@@ -453,6 +464,52 @@ fn cancel_before_refill() {
         "unexpected client retirement: {:?}",
         retired.0
     );
+}
+
+#[test]
+fn native_send_backpressure() {
+    use common::grpc::native::{CANCELLATION_RESPONSES, DEFAULT_SETTINGS, Peer};
+    use dope::core::io::socket::Listener;
+    use dope::manifold::network::client::topology::plan;
+    use dope::net::link::egress::{Config, Credit, Entries, Resident};
+    use sark_h2::frame::payload::Payload;
+    use std::time::Duration;
+
+    let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native H2 peer");
+    let limits = config::Limits::default().try_calls(3).expect("three calls");
+    let mut channel = clients::Plan::new(listener.local_addr(), limits, 3).expect("client plan");
+    let retry = plan::Spec::new(Duration::from_millis(200), Duration::from_secs(1)).expect("retry");
+    let limit = Config::shared(Credit::new(Entries::new(1), Resident::new(u32::MAX)));
+    channel.setup = plan::Plan::new(1, retry.with_egress(limit)).expect("one native entry");
+    let mut retired = clients::Shutdown(None);
+    channel.enter_peer(listener, |cause| cause.eliminate(), |app, client, peer| {
+        fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
+            client.wait_active().await.expect("active connection");
+            let mut peer = Peer::accept(peer, DEFAULT_SETTINGS).await;
+            let mut calls = Vec::new();
+            let metadata = Metadata::new();
+            for body in [vec![], vec![b'x'], vec![]] {
+                calls.push(client.poll_unary(b"/proof/Send", None, &metadata, &mut Bytes, &body)
+                    .await.expect("queued unary request"));
+            }
+            for (stream, expected) in [(1, &b"\0\0\0\0\0"[..]), (3, b"\0\0\0\0\x01x"), (5, b"\0\0\0\0\0")] {
+                while !peer.next(|frame| match frame {
+                    Payload::Data(data) => {
+                        assert_eq!(data.stream_id().into_u32(), stream);
+                        assert_eq!(data.payload(), expected);
+                        true
+                    }
+                    _ => false,
+                }).await {}
+            }
+            peer.write(CANCELLATION_RESPONSES).await;
+            let mut last = calls.pop().expect("third request");
+            let response = last.recv_raw().await.expect("response after native refill")
+                .into_payload().expect("successful response");
+            assert_eq!(response.cursor().chunk(), b"ok");
+        })).expect("backpressured connection");
+    }, &mut retired, |native| native.expect("native runtime")).expect("client runtime");
+    assert!(retired.0.is_none());
 }
 
 #[test]

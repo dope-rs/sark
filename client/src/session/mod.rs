@@ -11,20 +11,15 @@ use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::{Errno, driver};
 use dope::manifold::client::app::connect::Full;
 use dope::manifold::client::app::failure::Observed;
-use dope::manifold::client::attempt::queue::mailbox::Domain;
 use dope::manifold::client::close::Request as _;
 use dope::manifold::client::conn::open::Exhaustion;
 use dope::manifold::client::{app, attempt, close, conn, session};
 use dope::manifold::network::conn::{egress, event};
 use dope::manifold::network::wire::{self, Spec, failure, open::Error, terminal};
 use dope::manifold::service::bindings::failures::{end, start};
-use dope::net::tcp::Tcp;
 use dope_fiber::reply;
-use driver::schedule::{self, app::Work, clock, ready};
-use dynamic::{
-    channel::{Failure, Outcome, Port},
-    origin::Index,
-};
+use driver::schedule::{self, app::Work, clock};
+use dynamic::channel::{Failure, Pending, Port};
 use o3::{base::cell::region, buffer::pool};
 
 use crate::{
@@ -68,10 +63,15 @@ impl<'s, ID: Identity, P, O> Connector<'s, ID, P, O> {
     }
 }
 
-type Current<'s, 'd, ID, P> = Result<
-    pools::Bound<'s, 'd, ID, <P as Kind<'d, ID>>::Tag, <P as Kind<'d, ID>>::Error, <P as Kind<'d, ID>>::Failure>,
-    net::Open,
+type Bound<'s, 'd, ID, P> = pools::Bound<
+    's,
+    'd,
+    ID,
+    <P as Kind<'d, ID>>::Tag,
+    <P as Kind<'d, ID>>::Error,
+    <P as Kind<'d, ID>>::Failure,
 >;
+type Current<'s, 'd, ID, P> = Result<Bound<'s, 'd, ID, P>, net::Open>;
 
 impl<'s, 'd: 's, ID: Identity + 'd, P, O> Connector<'s, ID, P, O>
 where
@@ -89,12 +89,7 @@ where
     {
         match current.take() {
             Some(current) => current,
-            None => self
-                .root
-                .protocol()
-                .transport
-                .pool
-                .try_current(id),
+            None => self.root.protocol().transport.pool.try_current(id),
         }
     }
 
@@ -104,7 +99,7 @@ where
         state: &mut State<'d>,
         id: conn::Id<'d, ID>,
         close: &impl close::Request,
-    ) -> Option<pools::Bound<'s, 'd, ID, P::Tag, P::Error, P::Failure>>
+    ) -> Option<Bound<'s, 'd, ID, P>>
     where
         P: Route<'s, 'd, ID>,
     {
@@ -136,25 +131,17 @@ where
         P: Route<'s, 'd, ID>,
     {
         let (_, state, _, _) = conn.parts();
-        match self.fail_current(current, state, id, close) {
-            Some(current) => {
-                conn.direct();
-                let (_, _, reuse, _) = conn.parts();
-                net::publish(
-                    self.root,
-                    &current,
-                    [Some(Err(error))],
-                    Completion::Complete,
-                    None,
-                    reuse,
-                    close,
-                    driver,
-                );
-            }
-            None => {
-                drop(error);
-                conn.direct();
-            }
+        let current = self.fail_current(current, state, id, close);
+        conn.direct();
+        if let Some(current) = current {
+            self.root.protocol().transport.publish(
+                &current,
+                [Some(Err(error))],
+                Completion::Complete,
+                conn.as_mut(),
+                close,
+                driver,
+            );
         }
     }
 }
@@ -175,7 +162,7 @@ impl<'s, 'd: 's, ID: Identity + 'd, P: Route<'s, 'd, ID>, O> Maintain<'d>
         if net.pool.len() != 0 && net.waiters.has_io() && work.permit().is_some() {
             net.waiters.wake_io();
         }
-        if self.root.can_wake(region) && work.permit().is_some() {
+        if self.root.can_wake() && work.permit().is_some() {
             net.waiters.wake_next();
         }
     }
@@ -238,8 +225,6 @@ where
         id: conn::Id<'d, ID>,
         _: &mut Self::ConnState,
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) {
         self.root.protocol().transport.pool.failed(
@@ -257,7 +242,7 @@ where
         _: &mut Option<conn::Transmit>,
         driver: &mut driver::Local<'d>,
     ) {
-        net::Pool::finish_close(self, proof, driver.region_token());
+        pools::Pool::finish_close(self, proof, driver.region_token());
     }
 
     fn clear_recv(
@@ -284,7 +269,7 @@ where
 
     fn progress(
         &self,
-        region: &region::Token<region::Identity<'d>>,
+        _: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
         _: Option<&mut schedule::Waits<'d>>,
     ) -> ControlFlow<()> {
@@ -297,7 +282,7 @@ where
             reply::Work::Idle
                 if net.waiters.has_drain()
                     || (net.pool.len() != 0 && net.waiters.has_io())
-                    || self.root.can_wake(region) =>
+                    || self.root.can_wake() =>
             {
                 ControlFlow::Break(())
             }
@@ -397,20 +382,14 @@ where
     }
 }
 
-impl<'s, 'w, 'd: 's + 'w, ID: Identity + 'd, O, W>
-    app::Failed<'w, 'd, W, ID, &'s Domain<'d, Tcp, Index<ID>, Outcome<'d, ID>, ID>>
+impl<'s, 'w, 'd: 's + 'w, ID: Identity + 'd, O, W> app::Failed<'w, 'd, W, ID, &'s Pending<'d, ID>>
     for Connector<'s, ID, Port<'d, ID>, O>
 where
     W: wire::Spec + 'd,
 {
     fn failed(
         &mut self,
-        attempt: attempt::Completion<
-            '_,
-            'd,
-            ID,
-            &'s Domain<'d, Tcp, Index<ID>, Outcome<'d, ID>, ID>,
-        >,
+        attempt: attempt::Completion<'_, 'd, ID, &'s Pending<'d, ID>>,
         cause: attempt::ConnectFault,
         _: &mut driver::Local<'d>,
     ) {
@@ -419,19 +398,13 @@ where
 }
 
 impl<'s, 'w, 'd: 's + 'w, ID: Identity + 'd, O, W>
-    app::Exhausted<'w, 'd, W, ID, &'s Domain<'d, Tcp, Index<ID>, Outcome<'d, ID>, ID>>
-    for Connector<'s, ID, Port<'d, ID>, O>
+    app::Exhausted<'w, 'd, W, ID, &'s Pending<'d, ID>> for Connector<'s, ID, Port<'d, ID>, O>
 where
     W: wire::Spec + 'd,
 {
     fn exhaust(
         &mut self,
-        attempt: attempt::Completion<
-            '_,
-            'd,
-            ID,
-            &'s Domain<'d, Tcp, Index<ID>, Outcome<'d, ID>, ID>,
-        >,
+        attempt: attempt::Completion<'_, 'd, ID, &'s Pending<'d, ID>>,
         cause: Exhaustion,
         _: &mut driver::Local<'d>,
     ) {

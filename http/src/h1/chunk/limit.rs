@@ -26,6 +26,10 @@ impl Framing {
 }
 
 impl Limit {
+    pub const fn body_bytes(&self) -> usize {
+        self.body_bytes
+    }
+
     pub const NO_CONTENT: Self = Self {
         body_bytes: 0,
         framing: Framing {

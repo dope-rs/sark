@@ -1,8 +1,9 @@
 use crate::{
+    conn::io::replies::Pending,
     frame::ErrorCode,
     manifold::{
         self,
-        encoder::{self, Encoder},
+        encoder::{self, Encoder, pending::Initial},
         requests,
         server::{self, deadline, deadline::State, failure, session::retire},
     },
@@ -31,7 +32,12 @@ use sark_http::{
     field::metadata::{block, section::storage::Bytes},
     payload::response::{Method, status},
 };
-use std::{borrow::BorrowMut, convert::Infallible, mem::MaybeUninit, ops::ControlFlow};
+use std::{borrow::BorrowMut, convert::Infallible, ops::ControlFlow};
+
+type BufferedRequest<'a, 'd, Q> = (
+    <<Q as route::Schema>::Head as request::Projection<Q>>::Data<Bytes>,
+    slot::Occupied<'a, flow::raw::Buffered<'d, <Q as route::Schema>::Body, (), Infallible>>,
+);
 
 #[derive(Clone, Copy, Debug)]
 pub enum InputWork {
@@ -83,7 +89,9 @@ where
             Boundary::More => Transition::BodyProgress,
             Boundary::End => Transition::InputFinished,
         };
-        self.deadline.transition(id, change, self.now).map_err(Error::code)
+        self.deadline
+            .transition(id, change, self.now)
+            .map_err(Error::code)
     }
 
     pub fn admitted<G>(
@@ -103,7 +111,9 @@ where
             Boundary::More => Transition::HeadAdmitted,
             Boundary::End => Transition::InputAdmitted,
         };
-        self.deadline.transition(id, change, self.now).map_err(Error::code)?;
+        self.deadline
+            .transition(id, change, self.now)
+            .map_err(Error::code)?;
         let flow = Id::new(self.handle, id.stream_id());
         self.life.observe(Event::HeadAdmitted(flow));
         if matches!(boundary, Boundary::End) {
@@ -117,11 +127,15 @@ where
         input: &server::raw::Input<'_, 'd, A, O::Retention, G, ID>,
         length: Option<usize>,
         max: usize,
-        limit: usize,
+        buffers: &server::raw::Buffers<'d>,
         boundary: Boundary,
     ) -> Result<admit::Start, ErrorCode> {
-        let plan = admit::Plan::new(C::INTAKE.retention(), max, admit::Length::from_option(length));
-        match plan.try_start(limit, boundary) {
+        let plan = admit::Plan::new(
+            C::INTAKE.retention(),
+            max,
+            admit::Length::from_option(length),
+        );
+        match plan.try_start(buffers.request.bytes, boundary) {
             Ok(start) => Ok(start),
             Err(error) => {
                 if boundary == Boundary::End {
@@ -134,11 +148,10 @@ where
 
     pub fn fail_start<'input, const CLOSE: bool, G: credit::Origin>(
         &mut self,
-        root: server::raw::Input<'input, 'd, A, O::Retention, G, ID>,
-        input: credit::raw::Loan<&'input mut MaybeUninit<A::Incoming>, G>,
+        root: server::raw::Vacant<'input, 'd, A, O::Retention, G, ID>,
         code: ErrorCode,
     ) {
-        let mut root = root.vacant(input.into_vacant());
+        let mut root = root.vacant();
         root.reserve();
         if CLOSE {
             self.close(code);
@@ -175,7 +188,7 @@ where
         &'a mut self,
         id: requests::Id,
         method: Method,
-        output: slot::raw::Vacant<'s, encoder::Pending<'d, O::Retention>>,
+        output: slot::raw::Vacant<'s, Pending<'d, Initial<O::Retention>>>,
         state: response::State,
     ) -> Encoder<'a, 's, 'd, A::Plan, (), O, id::Handle<id::Driver<'d>, ID>> {
         Encoder::new::<O, id::Handle<id::Driver<'d>, ID>>(
@@ -191,28 +204,11 @@ where
         &mut self,
         id: requests::Id,
         method: Method,
-        body: slot::Occupied<
-            'body,
-            flow::raw::Receiver<
-                'd,
-                Q::Body,
-                (),
-                Infallible,
-                admit::Buffered,
-                <Q::Body as flow::raw::Buffer<'d>>::Parts,
-            >,
-        >,
-        head: <Q::Head as request::Projection<Q>>::Data<Bytes>,
+        (head, body): BufferedRequest<'body, 'd, Q>,
         app: &S,
         storage: Storage,
-        output: slot::raw::Vacant<'out, encoder::Pending<'d, O::Retention>>,
-    ) -> Result<
-        (
-            slot::Occupied<'out, encoder::Pending<'d, O::Retention>>,
-            Storage::Owner,
-        ),
-        Result<ErrorCode, crate::conn::Error>,
-    >
+        output: slot::raw::Vacant<'out, Pending<'d, Initial<O::Retention>>>,
+    ) -> encoder::Output<'out, 'd, O::Retention, Storage::Owner, encoder::DispatchError>
     where
         R: Route<S, Request = Q>
             + for<'value> Invoke<
@@ -226,7 +222,10 @@ where
         'd: 'body,
         Q::Body: flow::raw::Buffer<'d> + 'body,
     {
-        match self.deadline.transition(id, Transition::ResponseReady, self.now) {
+        match self
+            .deadline
+            .transition(id, Transition::ResponseReady, self.now)
+        {
             Err(error) => {
                 let code = error.code();
                 self.close(code);
@@ -325,38 +324,42 @@ where
             retire::removed(self.h3, self.deadline, self.now, self.conn, id, false)
         };
         Id::new(self.handle, id.stream_id()).retire(self.life, Rejected);
-        if let Err(error) = retired {
-            self.close(error.code());
+        if let Err(code) = retired {
+            self.close(code);
         }
     }
 
     pub(in crate::manifold) fn send<'pending>(
         &mut self,
-        owner: slot::Occupied<'pending, encoder::Pending<'d, O::Retention>>,
+        owner: encoder::Reply<'pending, 'd, O::Retention>,
         id: requests::Id,
-    ) -> Result<
-        ControlFlow<slot::Occupied<'pending, encoder::Pending<'d, O::Retention>>, response::State>,
-        ErrorCode,
-    > {
+    ) -> Result<ControlFlow<encoder::Reply<'pending, 'd, O::Retention>, response::State>, ErrorCode>
+    {
         use deadline::Error;
         use life::exchange::Id;
         let flow = Id::new(self.handle, id.stream_id());
-        let sent = encoder::Pending::send(owner, self.h3.h3_mut(), id, self.life, flow)
+        let sent = Pending::send::<O::Retention, _, _, _>(owner, self.h3.h3_mut(), id.target())
             .map_err(|error| failure::response(self.life, self.handle, id, error))?;
-        if matches!(&sent, ControlFlow::Continue(response::State::Streaming)) {
-            self.deadline.transition(id, Transition::ResponseCommitted, self.now)
+        let (initial, charge) = match sent {
+            ControlFlow::Break(owner) => return Ok(ControlFlow::Break(owner)),
+            ControlFlow::Continue(sent) => sent,
+        };
+        let state = initial.into_inner().committed(charge, self.life, flow);
+        if matches!(state, response::State::Streaming) {
+            self.deadline
+                .transition(id, Transition::ResponseCommitted, self.now)
                 .map_err(Error::code)?;
         }
-        Ok(sent)
+        Ok(ControlFlow::Continue(state))
     }
 
     pub(in crate::manifold) fn status<'s>(
         &mut self,
-        owner: slot::raw::Vacant<'s, encoder::Pending<'d, O::Retention>>,
+        owner: slot::raw::Vacant<'s, Pending<'d, Initial<O::Retention>>>,
         id: requests::Id,
         method: Method,
         code: status::Code,
-    ) -> Result<slot::Occupied<'s, encoder::Pending<'d, O::Retention>>, ErrorCode> {
+    ) -> Result<encoder::Reply<'s, 'd, O::Retention>, ErrorCode> {
         self.encoder(id, method, owner, response::State::Complete(Rejected))
             .status(code)
             .map_err(|error| failure::response(self.life, self.handle, id, error))

@@ -1,3 +1,5 @@
+use crate::block::Initial;
+use o3::buffer::{resident::State, storage::Shared};
 use sark_core::{life::session, manifold::stream::Section};
 use sark_http::field::metadata::section::rules;
 
@@ -28,9 +30,9 @@ impl Header {
         conn: &machine::Connection<'d, R, F, C, A, E>,
     ) -> Option<Self>
     where
-        R: crate::Role,
+        R: Initial,
         F: rules::Policy,
-        C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
+        C: session::Storage + Into<Shared<State<'d>>>,
         A: rules::Push,
         E: event::Evidence,
     {
@@ -50,10 +52,12 @@ impl Header {
             }
         };
         let exchange = match action {
-            Action::Deliver => match conn.state.active_streams.store.find(pending.stream_id) {
-                Some((key, _)) => Some(key),
-                None => None,
-            },
+            Action::Deliver => conn
+                .state
+                .active_streams
+                .store
+                .find(pending.stream_id)
+                .map(|entry| entry.0),
             Action::Reset(_) => None,
         };
         Some(Self {

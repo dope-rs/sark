@@ -12,7 +12,6 @@ use sark_http::method::Method;
 use crate::common::client::{
     config::Config as _,
     runtime::{
-        self, Error,
         cases::{Flavor, request::Step, stream::Exchange},
         origins, pools,
     },
@@ -29,22 +28,22 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn try_run<R>(
+    pub fn run<R: std::fmt::Debug>(
         flavor: Flavor,
         addr: SocketAddr,
         check: impl for<'d> FnOnce(Result<(Capture, Capture), Exchange<'d>>) -> R,
         report: &mut impl Report<Event = crate::common::Reported>,
-    ) -> Result<R, Error<R, Step>> {
+    ) -> R {
         let config = flavor
             .try_config(addr)
-            .map_err(|error| Error::build(runtime::Failure::Host(error)))?
+            .expect("HTTP host")
             .timeout(Duration::from_secs(2))
             .request_pool(2, 4096)
             .queue_bytes(4096)
             .inflight(2);
         match flavor {
             Flavor::Fixed => pools::Plan::new(addr, config, 1, 2)
-                .map_err(|error| Error::build(runtime::Failure::Plan(error)))?
+                .expect("HTTP client plan")
                 .enter(
                     (),
                     |mut app| {
@@ -66,12 +65,13 @@ impl Capture {
                                 Self::try_capture(app.app, &mut get)?,
                             ))
                         })();
-                        Ok(check(result))
+                        Ok::<R, Step>(check(result))
                     },
                     report,
-                ),
+                )
+                .expect("pipeline setup"),
             Flavor::OnDemand => origins::Plan::new(config, 1, 2, 1)
-                .map_err(|error| Error::build(runtime::Failure::DynamicPort(error)))?
+                .expect("on-demand HTTP client plan")
                 .enter(
                     (),
                     |app| {
@@ -92,7 +92,7 @@ impl Capture {
                                 Self::try_capture(app.app, &mut get)?,
                             ))
                         })();
-                        Ok(check(result))
+                        check(result)
                     },
                     report,
                 ),

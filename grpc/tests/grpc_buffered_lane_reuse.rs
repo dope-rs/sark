@@ -41,9 +41,7 @@ fn cancel_and_reuse() {
         move |context, listener| {
             let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
             let retired = settings
-                .try_serve(&bank, context, listener, failures::Close, |native| {
-                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
-                })
+                .try_serve(&bank, context, listener, failures::Close)
                 .expect("server");
             assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
             Ok::<_, alloc::Error>(())
@@ -66,7 +64,7 @@ fn cancel_and_reuse() {
             peer.try_flush().expect("request headers");
             'admitted: loop {
                 peer.try_read().expect("admission response");
-                while let Some(event) = peer.client.next() {
+                while let Some(event) = peer.client.next_event() {
                     let admitted = matches!(event.get(),
                         Event::Ping { ack: Ack::Complete, opaque } if *opaque == *b"admitted");
                     event.discard();

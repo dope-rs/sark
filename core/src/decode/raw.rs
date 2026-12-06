@@ -20,6 +20,23 @@ pub struct Buffered<Tag, H, B, Prefix = ()> {
     pub body: B,
 }
 
+type Started<'a, O, Done, Open> = ControlFlow<
+    credit::raw::Loan<slot::Occupied<'a, Done>, O>,
+    credit::raw::Loan<slot::Occupied<'a, Open>, O>,
+>;
+
+type BodyStart<'a, 'd, C, I, R, O> = Started<
+    'a,
+    O,
+    flow::raw::Receiver<'d, C, I, R, admit::Buffered>,
+    flow::raw::Receiver<'d, C, I, R>,
+>;
+
+pub type Finished<'d, T, H, C, I, R> =
+    Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Finished>, Id<'d>>;
+
+type RequestStart<'a, O, Done, Open> = Result<Started<'a, O, Done, Open>, route::Reject>;
+
 impl<Tag, H, B, Prefix> Buffered<Tag, H, B, Prefix> {
     const fn assert_fit<Root, Next>() {
         assert!(size_of::<Root>() >= size_of::<Self>());
@@ -35,9 +52,9 @@ impl<Tag, H, B, Prefix> Buffered<Tag, H, B, Prefix> {
         assert!(offset_of!(Self, body) == offset_of!(Buffered<Tag, H, Next, Prefix>, body));
     }
 
-    pub fn body<'a, O: credit::Origin>(
-        mut owner: credit::raw::Loan<&'a mut Self, O>,
-    ) -> credit::raw::Loan<&'a mut B, O> {
+    pub fn body<O: credit::Origin>(
+        mut owner: credit::raw::Loan<&mut Self, O>,
+    ) -> credit::raw::Loan<&mut B, O> {
         let pointer = owner.as_mut_ptr();
         // SAFETY: this initialized field retains the exclusive product's origin.
         unsafe {
@@ -81,10 +98,7 @@ impl<'d, T: Copy, H, C: flow::raw::Buffer<'d>, I: Copy, R: Copy, P>
     pub unsafe fn start<'a, Root, O: credit::Origin>(
         input: credit::raw::Loan<&'a mut MaybeUninit<Root>, O>,
         start: admit::Start,
-    ) -> ControlFlow<
-        credit::raw::Loan<slot::Occupied<'a, flow::raw::Receiver<'d, C, I, R, admit::Buffered>>, O>,
-        credit::raw::Loan<slot::Occupied<'a, flow::raw::Receiver<'d, C, I, R>>, O>,
-    > {
+    ) -> BodyStart<'a, 'd, C, I, R, O> {
         const { Self::assert_fit::<Root, flow::raw::Receiver<'d, C, I, R, admit::Buffered>>() };
         let mut input = input.into_vacant();
         let pointer = input.as_mut_ptr();
@@ -218,7 +232,7 @@ impl<'d, T: Copy, H, C: flow::raw::Codec<'d>, I: Copy, R: Copy>
         Id<'d>,
     >
 {
-    pub fn buffered<'a>(
+    pub fn try_from_body<'a>(
         mut output: slot::raw::Vacant<'a, Self>,
         fields: H,
         id: Id<'d>,
@@ -281,19 +295,7 @@ impl<'d, T: Copy, H, C: flow::raw::Codec<'d>, I: Copy, R: Copy>
         id: Id<'d>,
         start: admit::Start,
         [open, finished]: [T; 2],
-    ) -> Result<
-        ControlFlow<
-            credit::raw::Loan<
-                slot::Occupied<
-                    'a,
-                    Buffered<T, H, flow::raw::Receiver<'d, C, I, R, admit::Finished>, Id<'d>>,
-                >,
-                O,
-            >,
-            credit::raw::Loan<slot::Occupied<'a, Self>, O>,
-        >,
-        route::Reject,
-    > {
+    ) -> RequestStart<'a, O, Finished<'d, T, H, C, I, R>, Self> {
         const { Self::assert_fit::<Root, flow::raw::Receiver<'d, C, I, R, admit::Finished>>() };
         let mut output = output.reborrow().into_vacant();
         let root = output.as_mut_ptr();
@@ -327,12 +329,7 @@ impl<'d, T: Copy, H, C: flow::raw::Codec<'d>, I: Copy, R: Copy>
                 }
             }
             admit::Start::Finished(track) => {
-                let pointer = root.cast::<Buffered<
-                    T,
-                    H,
-                    flow::raw::Receiver<'d, C, I, R, admit::Finished>,
-                    Id<'d>,
-                >>();
+                let pointer = root.cast::<Finished<'d, T, H, C, I, R>>();
                 // SAFETY: the full root admits this exact Finished product.
                 let body = flow::raw::Receiver::<'d, C, I, R, admit::Finished>::buffered(
                     unsafe {

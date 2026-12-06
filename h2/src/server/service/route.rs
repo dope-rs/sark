@@ -1,24 +1,21 @@
 use crate::{
     conn::{config, event},
     server::{
-        self, app,
+        self, app, response,
         runtime::input,
-        service::{self, BytesBody, Connection, Request, select},
+        service::{self, BytesBody, Connection, Request},
         state::Projection,
         task::{self, response::Deadline, timers, works},
     },
     stream,
 };
 use dope::{
-    core::driver::{
-        self,
-        route::Identity,
-        schedule::{app::Work, clock, ready},
-    },
+    core::driver::{self, route::Identity, schedule::clock},
     manifold::network::{listener::conn::Id, wire},
 };
 use o3::{alloc, buffer::resident::bound};
 use sark_core::{
+    body,
     decode::{self, Decode},
     life::{self, mode::Disabled},
     manifold::{self, schedule, server::drain, stream::Boundary},
@@ -121,18 +118,12 @@ where
     }
 
     unsafe fn drive<'s, 'w, 'work, W, M, P>(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         state: &mut Self::State,
-        native: &mut Connection<'d, Self::Fields, Self::Evidence>,
-        mut source: Option<&mut input::raw::Source<'s, 'w, 'd, W>>,
+        (native, mut source): app::raw::Ingress<'_, 's, 'w, 'd, Self::Fields, Self::Evidence, W>,
         _: &mut Self::Work,
-        limits: &Self::Config,
-        work: Work<'work, 'd>,
-        owner: Id<'d, ID>,
-        wake: ready::Target<'d>,
+        turn: task::raw::Turn<'_, 'work, 'd, Id<'d, ID>, M, P, Self::Config>,
         _: &mut driver::Local<'d>,
-        _: &mut M,
-        report: &mut P,
         egress: schedule::Egress,
     ) -> Result<drain::Progress, app::Error<Self::Failure>>
     where
@@ -143,43 +134,30 @@ where
     {
         let mut mode = Disabled;
         let mut turn = task::raw::Turn {
-            owner,
-            work,
-            wake,
+            owner: turn.owner,
+            limits: turn.limits,
+            work: turn.work,
+            wake: turn.wake,
             mode: &mut mode,
-            report,
+            report: turn.report,
+        };
+        let mut router = works::Router {
+            core: self,
+            registry: &mut (),
+            index: &mut (),
         };
         if matches!(egress, schedule::Egress::Released) {
-            let (rows, _) = unsafe { state.parts_mut() };
-            while let Some(wake) = native.poll_wake() {
-                rows.wake(wake);
-            }
-            rows.wake_egress();
+            state.flow_wakes(native);
+            state.requests.wake_egress();
             if native.has_event() || native.is_blocked() {
-                works::pump::<_, _, _, _, Self, 7, true, false>(
-                    state,
-                    native,
-                    self.as_mut(),
-                    &mut (),
-                    &mut (),
-                    limits,
-                    &mut turn,
-                );
+                router.pump::<_, _, _, _, 7, true, false>(state, native, &mut turn);
             } else {
-                works::pump::<_, _, _, _, Self, 7, false, false>(
-                    state,
-                    native,
-                    self.as_mut(),
-                    &mut (),
-                    &mut (),
-                    limits,
-                    &mut turn,
-                );
+                router.pump::<_, _, _, _, 7, false, false>(state, native, &mut turn);
             }
         }
         let mut total = drain::Progress::default();
         loop {
-            let mut events = drain::Events::new(work);
+            let mut events = drain::Events::new(turn.work);
             let mut parsed = Ok(Poll::Ready(()));
             while let Some(mut ready) =
                 unsafe { input::raw::Source::next(source.as_deref_mut(), native, &mut parsed) }
@@ -197,18 +175,82 @@ where
                         let native = unsafe {
                             ready.finish::<false>(matches!(boundary, Boundary::End).then_some(key))
                         };
-                        let result = select::begin(
-                            self.as_ref().get_ref(),
-                            head,
-                            state,
-                            native,
-                            key,
-                            boundary,
-                            owner,
-                            permit,
-                            limits,
-                            turn.report,
-                        )?;
+                        let route = router.core.as_ref().get_ref();
+                        let (head, length) = match route.try_head(head) {
+                            Ok(head) => head,
+                            Err(error) => {
+                                if let Err(code) = unsafe {
+                                    response::raw::Status::<service::raw::Phase>::queue::<
+                                        _,
+                                        (),
+                                        _,
+                                        _,
+                                        _,
+                                        7,
+                                        false,
+                                    >(
+                                        &mut state.requests,
+                                        native,
+                                        key,
+                                        turn.limits.max_outbound_bytes,
+                                        error.status(),
+                                        turn.mode,
+                                    )
+                                } {
+                                    let code = match state.requests.entry(key) {
+                                        Some(entry) => match unsafe {
+                                            service::raw::close(
+                                                entry.into_inner(),
+                                                &mut state.body_credit,
+                                                native,
+                                            )
+                                        } {
+                                            Ok(()) => code,
+                                            Err(error) => error.code(),
+                                        },
+                                        None => code,
+                                    };
+                                    native.streams().cancel(key, code);
+                                }
+                                continue;
+                            }
+                        };
+                        let direct = (matches!(boundary, Boundary::End)
+                            && !state.requests.has_runnable())
+                        .then_some(permit);
+                        let mut opening =
+                            works::events::Opening::new(state, native, &mut turn, key, boundary);
+                        let start = match opening.body::<body::Segmented, false>(length, usize::MAX)
+                        {
+                            Ok(start) => start,
+                            Err(code) => {
+                                drop(head);
+                                native.streams().cancel(key, code);
+                                continue;
+                            }
+                        };
+                        let result = unsafe {
+                            <Self as task::raw::Select<'d, ID, 7, false>>::start::<
+                                service::raw::Phase,
+                                (),
+                                Request,
+                                body::Segmented,
+                                H,
+                                H,
+                                _,
+                                _,
+                                _,
+                                (),
+                            >(
+                                &mut opening,
+                                head.into(),
+                                start,
+                                [service::raw::Phase::Open, service::raw::Phase::Ready],
+                                direct,
+                                &route.handler,
+                                (),
+                            )
+                        }?;
                         if let ControlFlow::Break(code) = result {
                             native.streams().cancel(key, code);
                         }
@@ -222,33 +264,16 @@ where
                         let native = unsafe {
                             ready.finish::<false>(matches!(boundary, Boundary::End).then_some(key))
                         };
-                        let (rows, account) = unsafe { state.parts_mut() };
-                        if let Some(selected) = rows.entry(key) {
-                            let selected =
-                                works::receive::<
-                                    _,
-                                    _,
-                                    _,
-                                    _,
-                                    Self,
-                                    7,
-                                    1,
-                                    false,
-                                >(
-                                    selected.into_inner(),
-                                    account,
-                                    native,
-                                    [data],
-                                    boundary,
-                                    self.as_mut(),
-                                    &mut (),
-                                    &mut (),
-                                    limits,
-                                    &mut turn,
-                                );
-                            rows.account(selected);
-                        } else {
-                            drop(data);
+                        if let Some(selected) = state.requests.entry(key) {
+                            let selected = router.receive::<_, _, _, _, 7, 1, false>(
+                                selected.into_inner(),
+                                &mut state.body_credit,
+                                native,
+                                [data],
+                                boundary,
+                                &mut turn,
+                            );
+                            state.requests.account(selected);
                         }
                     }
                     event::Event::Trailers {
@@ -260,61 +285,43 @@ where
                         let native = unsafe {
                             ready.finish::<false>(matches!(boundary, Boundary::End).then_some(key))
                         };
-                        if matches!(boundary, Boundary::End) {
-                            let (rows, account) = unsafe { state.parts_mut() };
-                            if let Some(selected) = rows.entry(key) {
-                                let selected =
-                                    works::receive::<
-                                        _,
-                                        _,
-                                        _,
-                                        _,
-                                        Self,
-                                        7,
-                                        0,
-                                        false,
-                                    >(
-                                        selected.into_inner(),
-                                        account,
-                                        native,
-                                        [],
-                                        Boundary::End,
-                                        self.as_mut(),
-                                        &mut (),
-                                        &mut (),
-                                        limits,
-                                        &mut turn,
-                                    );
-                                rows.account(selected);
-                            }
+                        if matches!(boundary, Boundary::End)
+                            && let Some(selected) = state.requests.entry(key)
+                        {
+                            let selected = router.receive::<_, _, _, _, 7, 0, false>(
+                                selected.into_inner(),
+                                &mut state.body_credit,
+                                native,
+                                [],
+                                Boundary::End,
+                                &mut turn,
+                            );
+                            state.requests.account(selected);
                         }
                         drop(head);
                     }
                     event::Event::StreamReset { stream_id: sid, .. } => {
                         let key = *sid;
-                        let native = unsafe { ready.finish::<true>(Some(key)) };
-                        let (rows, account) = unsafe { state.parts_mut() };
-                        if let Some(selected) = rows.entry(key) {
-                            if let Err(error) = unsafe {
-                                service::raw::close(selected.into_inner(), account, native)
-                            } {
-                                native.streams().cancel(key, error.code());
+                        let native = ready.discard();
+                        if let Some(selected) = state.requests.entry(key)
+                            && let Err(error) = unsafe {
+                                service::raw::close(
+                                    selected.into_inner(),
+                                    &mut state.body_credit,
+                                    native,
+                                )
                             }
+                        {
+                            native.streams().cancel(key, error.code());
                         }
                     }
-                    event::Event::GoAway { debug, .. } => unsafe {
-                        ptr::drop_in_place(debug);
-                        ready.finish::<false>(None);
-                    },
-                    event::Event::PushPromise { head, .. } => unsafe {
-                        ptr::drop_in_place(head);
-                        ready.finish::<false>(None);
-                    },
-                    event::Event::PrefaceComplete
+                    event::Event::GoAway { .. }
+                    | event::Event::PushPromise { .. }
+                    | event::Event::PrefaceComplete
                     | event::Event::SettingsApplied
                     | event::Event::SettingsAck
                     | event::Event::Ping { .. } => {
-                        unsafe { ready.finish::<false>(None) };
+                        ready.discard();
                     }
                     event::Event::EgressRetired { write } => match *write {},
                 }
@@ -324,28 +331,16 @@ where
                 other => other,
             };
             let mut progress = events.finish();
-            {
-                let (rows, _) = unsafe { state.parts_mut() };
-                while let Some(wake) = native.poll_wake() {
-                    rows.wake(wake);
-                }
-            }
-            if works::pump::<_, _, _, _, Self, 7, false, false>(
-                    state,
-                    native,
-                    self.as_mut(),
-                    &mut (),
-                    &mut (),
-                    limits,
-                    &mut turn,
-                )
+            state.flow_wakes(native);
+            if router
+                .pump::<_, _, _, _, 7, false, false>(state, native, &mut turn)
                 .turns
                 != 0
             {
                 progress.record();
             }
-            if native.has_event() || unsafe { state.parts_mut() }.0.has_runnable() {
-                wake.wake();
+            if native.has_event() || state.requests.has_runnable() {
+                turn.wake.wake();
             }
             total.merge(progress);
             match parsed {
@@ -360,7 +355,7 @@ where
     }
 
     fn activity(state: &Self::State) -> schedule::Quiescence {
-        if state.parts().0.is_empty() {
+        if state.requests.is_empty() {
             schedule::Quiescence::Quiet
         } else {
             schedule::Quiescence::Busy
@@ -380,19 +375,19 @@ where
     ) where
         M: life::Mode<Id<'d, ID>, stream::Key>,
     {
-        let (rows, account) = unsafe { state.parts_mut() };
-        if !rows.is_empty() {
-            for at in 0..rows.capacity() {
-                let Some(key) = rows.key_at(at) else { continue };
-                if let Some(entry) = rows.entry(key) {
-                    if let Err(error) =
-                        unsafe { service::raw::close(entry.into_inner(), account, native) }
-                    {
-                        native.streams().cancel(key, error.code());
-                    }
+        if !state.requests.is_empty() {
+            for at in 0..state.requests.capacity() {
+                let Some(entry) = state.requests.entry_at_mut(at) else {
+                    continue;
+                };
+                let key = entry.key();
+                if let Err(error) = unsafe {
+                    service::raw::close(entry.into_inner(), &mut state.body_credit, native)
+                } {
+                    native.streams().cancel(key, error.code());
                 }
             }
         }
-        rows.clear();
+        state.requests.clear();
     }
 }

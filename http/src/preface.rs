@@ -1,4 +1,4 @@
-pub const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub const CLIENT: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 #[derive(Debug, Default)]
 pub struct Prefix(u8);
@@ -16,42 +16,51 @@ pub enum Read {
 pub struct Mismatch {
     prefix: Prefix,
     offset: u8,
+    expected: u8,
     actual: u8,
 }
 
 impl AsRef<[u8]> for Prefix {
     fn as_ref(&self) -> &[u8] {
-        &CLIENT_PREFACE[..self.0 as usize]
+        &CLIENT[..self.0 as usize]
     }
 }
 
 impl Prefix {
-    pub fn read(self, bytes: &[u8]) -> Result<(usize, Read), Mismatch> {
+    pub fn read<'a>(
+        self,
+        chunks: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<(usize, Read), Mismatch> {
         let offset = self.0 as usize;
-        let expected = &CLIENT_PREFACE[offset..];
-        let count = expected.len().min(bytes.len());
-        for (index, (&expected, &actual)) in expected.iter().zip(bytes).enumerate() {
+        let mut matched = offset;
+        let expected = CLIENT.iter().enumerate().skip(offset);
+        for ((index, &expected), &actual) in expected.zip(chunks.into_iter().flatten()) {
             if actual != expected {
                 return Err(Mismatch {
                     prefix: self,
-                    offset: (offset + index) as u8,
+                    offset: index as u8,
+                    expected,
                     actual,
                 });
             }
+            matched = index + 1;
         }
-        let matched = offset + count;
-        let read = if matched == CLIENT_PREFACE.len() {
+        let next = if matched == CLIENT.len() {
             Read::Complete(Complete(()))
         } else {
             Read::Pending(Self(matched as u8))
         };
-        Ok((count, read))
+        Ok((matched - offset, next))
     }
 }
 
 impl Mismatch {
     pub fn into_parts(self) -> (Prefix, usize, u8, u8) {
-        let offset = self.offset as usize;
-        (self.prefix, offset, CLIENT_PREFACE[offset], self.actual)
+        (
+            self.prefix,
+            self.offset as usize,
+            self.expected,
+            self.actual,
+        )
     }
 }

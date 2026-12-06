@@ -9,7 +9,6 @@ use common::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ServerRole,
     conn::{
         config::{Config, Validated},
         machine::Connection,
@@ -17,6 +16,7 @@ use sark_h2::{
     hpack::encode::{Encoder, Mode},
     stream::Id,
 };
+use sark_http::field::metadata::block::Plan;
 
 #[test]
 fn validates_dropped_value() {
@@ -25,7 +25,7 @@ fn validates_dropped_value() {
         (Mode::Shortest, 0, true),
         (Mode::Plain, 4096, false),
     ] {
-        let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+        let mut conn: Connection<Plan, Stable> = Validated::new(Config::default())
             .expect("configuration")
             .open()
             .expect("connection");
@@ -48,14 +48,14 @@ fn validates_dropped_value() {
                     .expect("discard malformed request");
             }
             assert!(!conn.status().streams().get(id).is_some());
-            assert!(conn.next().is_none());
+            assert!(conn.next_event().is_none());
         }
     }
 }
 
 #[test]
 fn validates_indexed_value() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("connection");
+    let mut conn = Connection::<Plan>::try_new().expect("connection");
     Session::new(&mut conn).try_prime().expect("preface");
     let mut encoder = Encoder::try_new(4096).expect("encoder");
     for number in [1, 3] {
@@ -73,6 +73,6 @@ fn validates_indexed_value() {
                 .expect("reject malformed retained value");
         }
         assert!(!conn.status().streams().get(id).is_some());
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }

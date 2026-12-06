@@ -38,11 +38,17 @@ impl Gzip {
         Plan::try_header::<N, E>(segments, hint, Some(&self.1), checks)
     }
 
-    pub fn decode<'a, I>(&mut self, segments: I, output: write::raw::Spare<'_>) -> Result<(), Failure>
+    pub fn decode<'a, I>(
+        &mut self,
+        segments: I,
+        output: write::raw::Spare<'_>,
+    ) -> Result<(), Failure>
     where
         I: Iterator<Item = &'a [u8]>,
     {
-        let plan = self.try_plan::<0, _, Infallible>(segments, 0, &[]).map_err(Checked::into_work)?;
+        let plan = self
+            .try_plan::<0, _, Infallible>(segments, 0, &[])
+            .map_err(Checked::into_work)?;
         self.decode_exact(plan, output)
     }
 
@@ -127,10 +133,8 @@ impl Gzip {
                     for check in checks {
                         check.check().map_err(Checked::Check)?;
                     }
-                    let step =
-                        Chunk::next::<N, E>(cursor, &mut segments, checks).map_err(|error| {
-                            error.failed::<D>(written)
-                        })?;
+                    let step = Chunk::next::<N, E>(cursor, &mut segments, checks)
+                        .map_err(|error| error.failed::<D>(written))?;
                     let chunk = match step {
                         Step::Chunk(chunk) => chunk,
                         Step::End(end) => {
@@ -212,9 +216,7 @@ impl Gzip {
                     }
                     input
                         .header::<N, E>(&mut segments, Some(&self.1), checks)
-                        .map_err(|error| {
-                            error.failed::<D>(written)
-                        })?;
+                        .map_err(|error| error.failed::<D>(written))?;
                 }
             }
             start = written;

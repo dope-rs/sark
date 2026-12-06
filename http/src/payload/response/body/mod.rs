@@ -37,7 +37,7 @@ pub trait Body<'d, Ranges: Copy + 'd = ()>: Sized + Sealed {
 
     fn as_slice(&self) -> Option<&[u8]>;
 
-    fn segments(&self) -> impl Iterator<Item: AsRef<[u8]>> + FusedIterator {
+    fn segments(&self) -> impl FusedIterator<Item: AsRef<[u8]>> {
         self.as_slice()
             .filter(|body| !<[u8]>::is_empty(body))
             .into_iter()
@@ -142,7 +142,7 @@ impl<'d, Ranges: Copy + 'd> Body<'d, Ranges> for String {
     const INLINE: bool = true;
 
     fn len(&self) -> usize {
-        self.as_bytes().len()
+        String::len(self)
     }
     fn as_slice(&self) -> Option<&[u8]> {
         Some(self.as_bytes())
@@ -198,7 +198,7 @@ where
     }
 }
 
-impl<'d, 'input, 'bytes, Ranges: Copy + 'd> Body<'d, Ranges> for &'input mut &'bytes [u8] {
+impl<'d, Ranges: Copy + 'd> Body<'d, Ranges> for &mut &[u8] {
     type Bound = bound::Unbounded;
     type Storage = storage::NonEmpty<storage::Shared>;
     type Prepared = Option<Self::Storage>;
@@ -248,7 +248,7 @@ impl<'d, 'input, 'ranges, 'bytes, Ranges: Copy + 'd, N: buffer::raw::Length> Bod
         self.contiguous()
     }
 
-    fn segments(&self) -> impl Iterator<Item: AsRef<[u8]>> + FusedIterator {
+    fn segments(&self) -> impl FusedIterator<Item: AsRef<[u8]>> {
         hold::raw::Set::iter(&**self)
     }
 
@@ -286,7 +286,7 @@ impl<'d, Ranges: Copy + 'd> Body<'d, Ranges> for segments::raw::Data<'d, (), Ran
         segments::raw::Data::contiguous(self)
     }
 
-    fn segments(&self) -> impl Iterator<Item: AsRef<[u8]>> + FusedIterator {
+    fn segments(&self) -> impl FusedIterator<Item: AsRef<[u8]>> {
         segments::raw::Iter::from(self)
     }
 
@@ -295,8 +295,8 @@ impl<'d, Ranges: Copy + 'd> Body<'d, Ranges> for segments::raw::Data<'d, (), Ran
     }
 }
 
-impl<'input, 'd, Inline: Copy, Ranges: Copy + 'd> Body<'d, Ranges>
-    for &'input mut Option<segments::raw::Data<'d, Inline, Ranges>>
+impl<'d, Inline: Copy, Ranges: Copy + 'd> Body<'d, Ranges>
+    for &mut Option<segments::raw::Data<'d, Inline, Ranges>>
 {
     type Bound = bound::Unbounded;
     type Storage = Self;
@@ -317,7 +317,7 @@ impl<'input, 'd, Inline: Copy, Ranges: Copy + 'd> Body<'d, Ranges>
         }
     }
 
-    fn segments(&self) -> impl Iterator<Item: AsRef<[u8]>> + FusedIterator {
+    fn segments(&self) -> impl FusedIterator<Item: AsRef<[u8]>> {
         self.iter().flat_map(IntoIterator::into_iter)
     }
 
@@ -345,8 +345,8 @@ impl<'input, 'd, Ranges: Copy + 'd> Body<'d, Ranges> for segments::raw::View<'in
     }
 }
 
-impl<'input, 'd, Ranges: Copy + 'd> Body<'d, Ranges>
-    for buffer::raw::Input<&'input mut storage::Shared<resident::State<'d>>, Range<usize>>
+impl<'d, Ranges: Copy + 'd> Body<'d, Ranges>
+    for buffer::raw::Input<&mut storage::Shared<resident::State<'d>>, Range<usize>>
 {
     type Bound = bound::Unbounded;
     type Storage = storage::NonEmpty<storage::Shared<resident::State<'d>>>;

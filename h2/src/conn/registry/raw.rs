@@ -13,16 +13,18 @@ use crate::{
     stream,
 };
 use core::{mem, num::NonZero, ptr};
-use sark_http::field::metadata::block::Content;
 use o3::{
-    alloc, base::num::bounded, depot,
+    alloc,
+    base::num::bounded,
+    depot,
     depot::{
         arena::slab,
         index::{Initialized, Stored},
-        map::{self, flat},
+        map,
         queue::{indexed::keyed, links},
     },
 };
+use sark_http::field::metadata::block::{Content, Initial};
 
 pub(crate) fn decode_key(
     stored: Stored<stream::Key>,
@@ -52,14 +54,14 @@ pub(crate) enum Begin {
     Inactive,
 }
 
-pub(crate) struct Streams<R: crate::Role> {
+pub(crate) struct Streams<R: Initial> {
     pub(crate) store: Store<R>,
     pub(in crate::conn) send_wakes: keyed::Fifo<stream::Key, Send>,
     pub(in crate::conn) pending_reset: Option<stream::Key>,
     pub(in crate::conn) reset_count: usize,
 }
 
-impl<R: crate::Role> Streams<R> {
+impl<R: Initial> Streams<R> {
     pub(crate) fn try_new(plan: map::Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
             store: Store::try_new(plan)?,
@@ -177,7 +179,8 @@ impl<R: crate::Role> Streams<R> {
             else {
                 break;
             };
-            let Some(slot) = slab::raw::Occupied::at(&mut self.store.streams, key.slot.get()) else {
+            let Some(slot) = slab::raw::Occupied::at(&mut self.store.streams, key.slot.get())
+            else {
                 break;
             };
             let State::Reset(reset, owner) = &slot.get().state else {
@@ -249,7 +252,7 @@ impl<R: crate::Role> Streams<R> {
 
 const _: () = assert!(core::mem::size_of::<Association>() == 0);
 
-struct Plane<'a, R: crate::Role>(&'a mut Streams<R>);
+struct Plane<'a, R: Initial>(&'a mut Streams<R>);
 
 struct Wake<'a> {
     entry: slab::raw::Occupied<'a, Row>,
@@ -282,7 +285,7 @@ unsafe impl<'a> depot::raw::KeyFinish<false, Send> for Wake<'a> {
 }
 
 // SAFETY: the plane retains this exclusive registry and its paired FIFO.
-unsafe impl<R: crate::Role> depot::raw::KeySource<Send> for Plane<'_, R> {
+unsafe impl<R: Initial> depot::raw::KeySource<Send> for Plane<'_, R> {
     type Key = stream::Key;
 
     fn fifo(&self) -> &keyed::Fifo<stream::Key, Send> {
@@ -290,7 +293,7 @@ unsafe impl<R: crate::Role> depot::raw::KeySource<Send> for Plane<'_, R> {
     }
 }
 
-unsafe impl<'a, R: crate::Role> depot::raw::KeyPlane<Send> for Plane<'a, R> {
+unsafe impl<'a, R: Initial> depot::raw::KeyPlane<Send> for Plane<'a, R> {
     type Slot = Wake<'a>;
 
     fn select(live: depot::raw::Proof<(Self, links::Index), Initialized<Send>>) -> Self::Slot {
@@ -329,7 +332,7 @@ unsafe impl depot::raw::KeyOwner<Send> for Wake<'_> {
     }
 }
 
-pub(in crate::conn) struct Transition<'a, I = map::Found<&'a mut flat::Table<stream::Key>>> {
+pub(in crate::conn) struct Transition<'a, I = map::Found<&'a mut map::raw::Flat<stream::Key>>> {
     index: I,
     wake: Wake<'a>,
     count: &'a mut usize,
@@ -340,14 +343,14 @@ pub(in crate::conn) trait Remove {
     fn remove(self, key: stream::Key) -> Self::Output;
 }
 
-impl Remove for map::Found<&mut flat::Table<stream::Key>> {
+impl Remove for map::Found<&mut map::raw::Flat<stream::Key>> {
     type Output = ();
     fn remove(self, _: stream::Key) {
         self.remove();
     }
 }
 
-impl Remove for &mut flat::Table<stream::Key> {
+impl Remove for &mut map::raw::Flat<stream::Key> {
     type Output = Result<(), conn::Error>;
     fn remove(self, key: stream::Key) -> Self::Output {
         self.occupied(u64::from(key.id().into_u32()), |entry| *entry == key)
@@ -358,7 +361,7 @@ impl Remove for &mut flat::Table<stream::Key> {
 }
 
 impl<'a> Transition<'a> {
-    pub(crate) fn find<R: crate::Role>(
+    pub(crate) fn find<R: Initial>(
         store: &'a mut Store<R>,
         wakes: &'a mut keyed::Fifo<stream::Key, Send>,
         history: &History<R>,
@@ -374,8 +377,8 @@ impl<'a> Transition<'a> {
         Self::found(index, &mut store.streams, &mut store.counts, wakes, history)
     }
 
-    pub(super) fn found<R: crate::Role>(
-        index: map::Found<&'a mut flat::Table<stream::Key>>,
+    pub(super) fn found<R: Initial>(
+        index: map::Found<&'a mut map::raw::Flat<stream::Key>>,
         streams: &'a mut slab::Store<Row>,
         counts: &'a mut Counts<R>,
         fifo: &'a mut keyed::Fifo<stream::Key, Send>,
@@ -394,8 +397,8 @@ impl<'a> Transition<'a> {
     }
 }
 
-impl<'a> Transition<'a, &'a mut flat::Table<stream::Key>> {
-    fn checked<R: crate::Role>(
+impl<'a> Transition<'a, &'a mut map::raw::Flat<stream::Key>> {
+    fn checked<R: Initial>(
         store: &'a mut Store<R>,
         fifo: &'a mut keyed::Fifo<stream::Key, Send>,
         key: stream::Key,
@@ -411,7 +414,7 @@ impl<'a> Transition<'a, &'a mut flat::Table<stream::Key>> {
 
     /// # Safety
     /// This key remains active under the same exclusive connection loan.
-    pub(in crate::conn) unsafe fn selected<R: crate::Role>(
+    pub(in crate::conn) unsafe fn selected<R: Initial>(
         store: &'a mut Store<R>,
         fifo: &'a mut keyed::Fifo<stream::Key, Send>,
         key: stream::Key,

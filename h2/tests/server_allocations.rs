@@ -14,7 +14,6 @@ use o3::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{
         config::{Config, Validated, capacity},
         event::Event,
@@ -22,6 +21,7 @@ use sark_h2::{
     },
     frame::Ack,
 };
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::field::metadata::section::rules;
 
 #[global_allocator]
@@ -36,7 +36,7 @@ fn scoped_retains_payload() {
                 .get_mut()
                 .try_budget(if controls { 25 } else { len }, token.proof())
                 .expect("final payload and control prefix budget");
-            let mut client = Connection::<ClientRole>::try_new().expect("client");
+            let mut client = Connection::<Response>::try_new().expect("client");
             let stream = client
                 .streams()
                 .headers()
@@ -48,10 +48,11 @@ fn scoped_retains_payload() {
             })
             .expect("server config");
             let mut server: Connection<
-                ServerRole,
+                Plan,
                 rules::RetainRaw,
                 storage::Shared<resident::State<'_>>,
             > = plan.open().expect("server");
+            server.ingress().try_bind(budget).expect("bind DATA budget");
             let _ = server
                 .ingress()
                 .ingest_owned(storage::Shared::<resident::State<'_>>::from(
@@ -103,14 +104,17 @@ fn scoped_retains_payload() {
                 for index in 0..if controls { 4 } else { 2 } {
                     let mut consumed = 0;
                     assert!(
-                        server
-                            .ingress()
-                            .borrow_scope(&input, &budget, &mut consumed)
-                            .expect("retain the final DATA range within budget")
-                            .is_ready()
+                        // SAFETY: input retains the pool owner and this server is bound to budget.
+                        unsafe {
+                            server
+                                .ingress()
+                                .borrow_scope(&input, &budget, &mut consumed)
+                        }
+                        .expect("retain the final DATA range within budget")
+                        .is_ready()
                     );
                     assert!(consumed > 0);
-                    let mut event = server.next().expect("scoped frame");
+                    let mut event = server.next_event().expect("scoped frame");
                     match unsafe { event.get_mut() } {
                         Event::SettingsAck => {
                             assert_eq!(index, 0);
@@ -166,7 +170,7 @@ fn scoped_retains_payload() {
                 ),
                 (before.0 - debit, before.1 - debit)
             );
-            assert!(server.next().is_none());
+            assert!(server.next_event().is_none());
             drop(input);
             drop(owner);
             assert_eq!(pool.available(), usize::from(!shared));

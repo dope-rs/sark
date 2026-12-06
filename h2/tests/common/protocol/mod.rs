@@ -3,7 +3,7 @@ use core::{iter, ptr};
 use o3::buffer::{resident, storage::Shared};
 use sark_core::{life::session::Storage, manifold::stream::Boundary};
 use sark_h2::{
-    ClientRole, Endpoint, Role, ServerRole,
+    Endpoint,
     conn::{
         Build, Error,
         config::{self, Config, Validated, capacity::Payload},
@@ -12,6 +12,7 @@ use sark_h2::{
     },
     stream::{Id, Key},
 };
+use sark_http::field::metadata::block::{Initial, Plan, Response};
 use sark_http::{
     field::{
         self,
@@ -21,15 +22,21 @@ use sark_http::{
         },
     },
     payload::response::status::Code,
-    preface::CLIENT_PREFACE,
+    preface::CLIENT,
 };
 
 use crate::common::{INITIAL_SETTINGS, headers::entry};
 
+type Next<T> = Result<Option<T>, Error>;
+type OpenStream<'d> = (
+    Connection<'d, Plan, RetainRaw, Shared<resident::State<'d>>>,
+    Key,
+);
+
 pub struct Session<
     'a,
     'd,
-    R: Role,
+    R: Initial,
     A: Push = RejectPush,
     P: Policy = RetainRaw,
     C: Storage = Shared,
@@ -39,7 +46,13 @@ pub struct Session<
     conn: &'a mut Connection<'d, R, P, C, A>,
 }
 
-impl<'a, 'd, R: Role, P: Policy, C: Storage, A: Push> Session<'a, 'd, R, A, P, C>
+#[derive(Debug)]
+pub enum FeedError<E> {
+    Encode(E),
+    Ingress(Error),
+}
+
+impl<'a, 'd, R: Initial, P: Policy, C: Storage, A: Push> Session<'a, 'd, R, A, P, C>
 where
     C: Into<Shared<resident::State<'d>>>,
 {
@@ -47,18 +60,26 @@ where
         Self { conn }
     }
 
-    pub fn try_next(
-        self,
-    ) -> Result<Option<ready::raw::Incoming<'a, 'd, R, P, C, A, event::Retirement>>, Error> {
+    pub fn try_feed<E>(self, frame: Result<Vec<u8>, E>) -> Result<(), FeedError<E>> {
+        let frame = frame.map_err(FeedError::Encode)?;
+        let _ = self
+            .conn
+            .ingress()
+            .ingest(&frame)
+            .map_err(FeedError::Ingress)?;
+        Ok(())
+    }
+
+    pub fn try_next(self) -> Next<ready::raw::Incoming<'a, 'd, R, P, C, A, event::Retirement>> {
         while !self.conn.has_event() {
             if self.conn.ingress().resume()?.is_pending() {
                 return Ok(None);
             }
         }
-        Ok(self.conn.next())
+        Ok(self.conn.next_event())
     }
 
-    pub fn try_event(self) -> Result<Option<Event<'d, R, Selected<P>, P::Block>>, Error> {
+    pub fn try_event(self) -> Next<Event<'d, R, Selected<P>, P::Block>> {
         let Some(mut incoming) = self.try_next()? else {
             return Ok(None);
         };
@@ -106,7 +127,7 @@ where
         let conn = self.conn;
         conn.transfer().drain(usize::MAX);
         if matches!(Endpoint::of::<R>(), Endpoint::Server) {
-            let _ = conn.ingress().ingest(CLIENT_PREFACE)?;
+            let _ = conn.ingress().ingest(CLIENT)?;
         }
         let _ = conn.ingress().ingest(INITIAL_SETTINGS)?;
         Session::new(&mut *conn).try_drain()?;
@@ -115,7 +136,7 @@ where
     }
 }
 
-impl<'d, R: Role, A: Push> Session<'_, 'd, R, A> {
+impl<'d, R: Initial, A: Push> Session<'_, 'd, R, A> {
     pub fn try_connect() -> Result<Connection<'d, R, RetainRaw, Shared, A>, ReplyError> {
         let mut conn =
             Connection::<R, RetainRaw, Shared, A>::try_new().map_err(ReplyError::Config)?;
@@ -136,8 +157,8 @@ pub mod session;
 
 pub mod trailers;
 
-impl<'d> Session<'_, 'd, ServerRole> {
-    pub fn try_trailers() -> Result<Connection<'d, ServerRole>, config::Error> {
+impl<'d> Session<'_, 'd, Plan> {
+    pub fn try_trailers() -> Result<Connection<'d, Plan>, config::Error> {
         Connection::with_config(Config {
             stream_capacity: 4,
             payload_capacity: Payload::new(1, 1).map_err(config::Error::PayloadCapacity)?,
@@ -152,7 +173,7 @@ pub enum OpenError {
     Protocol(Error),
 }
 
-impl Session<'_, '_, ClientRole> {
+impl Session<'_, '_, Response> {
     pub fn try_open(self) -> Result<Id, OpenError> {
         use sark_core::manifold::stream::Boundary;
 
@@ -172,16 +193,8 @@ impl Session<'_, '_, ClientRole> {
 
 pub mod preface;
 
-impl<'d> Session<'_, 'd, ServerRole, RejectPush, RetainRaw, Shared<resident::State<'d>>> {
-    pub fn try_request(
-        budget: resident::Budget<'d>,
-    ) -> Result<
-        (
-            Connection<'d, ServerRole, RetainRaw, Shared<resident::State<'d>>>,
-            Key,
-        ),
-        ReplyError,
-    > {
+impl<'d> Session<'_, 'd, Plan, RejectPush, RetainRaw, Shared<resident::State<'d>>> {
+    pub fn try_request(budget: resident::Budget<'d>) -> Result<OpenStream<'d>, ReplyError> {
         Self::try_fields(
             budget,
             [
@@ -198,14 +211,8 @@ impl<'d> Session<'_, 'd, ServerRole, RejectPush, RetainRaw, Shared<resident::Sta
         budget: resident::Budget<'d>,
         fields: impl field::Source,
         boundary: Boundary,
-    ) -> Result<
-        (
-            Connection<'d, ServerRole, RetainRaw, Shared<resident::State<'d>>>,
-            Key,
-        ),
-        ReplyError,
-    > {
-        let mut client = Connection::<ClientRole>::try_new().map_err(ReplyError::Config)?;
+    ) -> Result<OpenStream<'d>, ReplyError> {
+        let mut client = Connection::<Response>::try_new().map_err(ReplyError::Config)?;
         client
             .streams()
             .headers()
@@ -217,13 +224,7 @@ impl<'d> Session<'_, 'd, ServerRole, RejectPush, RetainRaw, Shared<resident::Sta
     pub fn try_input<'wire>(
         budget: resident::Budget<'d>,
         input: impl IntoIterator<Item = &'wire [u8]>,
-    ) -> Result<
-        (
-            Connection<'d, ServerRole, RetainRaw, Shared<resident::State<'d>>>,
-            Key,
-        ),
-        ReplyError,
-    > {
+    ) -> Result<OpenStream<'d>, ReplyError> {
         let plan = Validated::new(Config::default()).map_err(ReplyError::Config)?;
         let mut server = plan.open().map_err(ReplyError::Build)?;
         server
@@ -250,7 +251,7 @@ impl<'d> Session<'_, 'd, ServerRole, RejectPush, RetainRaw, Shared<resident::Sta
     }
 }
 
-impl<'d, P: Policy, C: Storage> Session<'_, 'd, ServerRole, RejectPush, P, C>
+impl<'d, P: Policy, C: Storage> Session<'_, 'd, Plan, RejectPush, P, C>
 where
     C: Into<Shared<resident::State<'d>>>,
 {
@@ -275,7 +276,7 @@ where
     }
 }
 
-impl<P: Policy, A: Push> Session<'_, '_, ClientRole, A, P> {
+impl<P: Policy, A: Push> Session<'_, '_, Response, A, P> {
     pub fn try_start(self) -> Result<(), Error> {
         self.conn
             .streams()

@@ -13,7 +13,6 @@ pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{
         Error, Protocol, config,
         config::{Config, Settings},
@@ -28,13 +27,14 @@ use sark_h2::{
     stream,
     stream::Id,
 };
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::field::{self, metadata::map::record::Entry};
 
 #[test]
 fn reuses_resource_capacity() {
     let mut local = Settings::DEFAULT;
     local.max_concurrent_streams = Some(10);
-    let mut conn = Connection::<ServerRole>::with_config(config::Config {
+    let mut conn = Connection::<Plan>::with_config(config::Config {
         local_settings: local,
         recv_window_target: 65_535,
         stream_capacity: 1,
@@ -46,23 +46,13 @@ fn reuses_resource_capacity() {
         .expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, frame::Block::End))
         .expect("protocol scenario precondition");
     Session::new(&mut conn).try_drain().expect("drain input");
     conn.transfer().drain(usize::MAX);
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(3, &block)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(3, &block).try_headers(Boundary::End, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         (Wire::new(conn.output().0)
@@ -84,13 +74,8 @@ fn reuses_resource_capacity() {
         .expect("protocol scenario precondition");
     assert_eq!(conn.status().streams().active_len(), 0);
     conn.transfer().drain(usize::MAX);
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(5, &block)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(5, &block).try_headers(Boundary::End, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         conn.status()
@@ -102,7 +87,7 @@ fn reuses_resource_capacity() {
 
 #[test]
 fn reuses_peer_limit() {
-    let mut conn = Connection::<ClientRole>::with_config(config::Config {
+    let mut conn = Connection::<Response>::with_config(config::Config {
         local_settings: Settings::DEFAULT,
         recv_window_target: 65_535,
         stream_capacity: 2,
@@ -112,12 +97,10 @@ fn reuses_peer_limit() {
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Controls::new(Ack::Required)
-                .try_settings(&[(SettingId::MaxConcurrentStreams as u16, 1)])
-                .expect("protocol fixture"),
+    Session::new(&mut conn)
+        .try_feed(
+            Controls::new(Ack::Required)
+                .try_settings(&[(SettingId::MaxConcurrentStreams as u16, 1)]),
         )
         .expect("protocol scenario precondition");
     Session::new(&mut conn).try_drain().expect("drain input");
@@ -142,13 +125,8 @@ fn reuses_peer_limit() {
     let response = Fields::new(&[Entry::new(b":status", b"200")])
         .try_encode()
         .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &response)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &response).try_headers(Boundary::End, frame::Block::End))
         .expect("protocol scenario precondition");
     Session::new(&mut conn).try_drain().expect("drain input");
     assert!(
@@ -165,7 +143,7 @@ fn reuses_peer_limit() {
 fn zero_limit_keeps_slots() {
     let mut local = Settings::DEFAULT;
     local.max_concurrent_streams = Some(0);
-    let mut conn = Connection::<ServerRole>::with_config(config::Config {
+    let mut conn = Connection::<Plan>::with_config(config::Config {
         local_settings: local,
         recv_window_target: 65_535,
         stream_capacity: 1,
@@ -175,15 +153,13 @@ fn zero_limit_keeps_slots() {
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(
                 1,
                 &Fields::new(&GET).try_encode().expect("protocol fixture"),
             )
-            .try_headers(Boundary::End, frame::Block::End)
-            .expect("protocol fixture"),
+            .try_headers(Boundary::End, frame::Block::End),
         )
         .expect("protocol scenario precondition");
     assert_eq!(conn.status().streams().active_len(), 0);
@@ -200,16 +176,11 @@ fn zero_limit_keeps_slots() {
 
 #[test]
 fn goaway_tracks_peer_id() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -218,13 +189,8 @@ fn goaway_tracks_peer_id() {
             .is_some(),
         "scenario emits the expected event"
     );
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(3, &block)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(3, &block).try_headers(Boundary::End, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -233,13 +199,8 @@ fn goaway_tracks_peer_id() {
             .is_some(),
         "scenario emits the expected event"
     );
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(5, &block)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(5, &block).try_headers(Boundary::End, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -262,7 +223,7 @@ fn goaway_tracks_peer_id() {
 
 #[test]
 fn window_update_expands() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
         .streams()
@@ -279,13 +240,8 @@ fn window_update_expands() {
         .map(|(_, value)| value.send_window())
         .expect("protocol scenario precondition")
         .value();
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Control::new(id.into_u32())
-                .try_window(1000)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Control::new(id.into_u32()).try_window(1000))
         .expect("protocol scenario precondition");
     let after = conn
         .status()
@@ -299,16 +255,11 @@ fn window_update_expands() {
 
 #[test]
 fn server_rejects_push() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_headers(Boundary::More, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -333,16 +284,11 @@ fn server_rejects_push() {
 
 #[test]
 fn reset_emits_and_evicts() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_headers(Boundary::More, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -376,7 +322,7 @@ fn reset_emits_and_evicts() {
 
 #[test]
 fn rejects_peer_parity() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     assert!(matches!(

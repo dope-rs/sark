@@ -2,19 +2,16 @@ use dope::core::dope_sys::io::reactor::event::Report;
 use std::{convert::Infallible, time::Duration};
 
 use dope::core::BranchError;
-use dope::core::driver::life::{Core, creation};
+use dope::core::driver::life::Core;
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::{self, errors};
 use dope::core::executor::task::time::sleep;
-use dope::core::executor::{self, session::Session};
+use dope::core::executor::{self, session::Observed};
 use dope::core::io::socket;
 use dope::core::io::socket::Listener;
 use dope::core::io::socket::option::Switch;
-use dope::core::topology::lending::{
-    self,
-    Error::{Build, Run},
-};
+use dope::core::topology::lending::Error::{Build, Run};
 use dope::manifold::BuildError;
 use dope::manifold::app::env::quota::PerIp;
 use dope::manifold::network::listener::config::Prepared;
@@ -22,7 +19,6 @@ use dope::manifold::network::listener::{Domain, ExecutionError, Watch, conn::Id,
 use dope::manifold::network::wire;
 use dope::manifold::timing;
 use dope::net::tcp;
-use dope::runtime::process::failure::bus;
 use dope::runtime::random::HashState;
 use dope_test::{
     harness::{
@@ -34,7 +30,6 @@ use dope_test::{
 use o3::base::cell::region::Token;
 use sark_core::{deadline::config::Config, life, life::mode, manifold::stream::Boundary};
 use sark_h2::{
-    ClientRole,
     conn::{self, config, machine::Connection},
     server::{
         self,
@@ -43,6 +38,7 @@ use sark_h2::{
     },
     stream,
 };
+use sark_http::field::metadata::block::Response;
 use sark_http::field::{self, Lower, Value};
 
 use crate::common::h2::{apps::*, facts::*, peer::Peer, *};
@@ -68,15 +64,6 @@ impl Server {
         config: server::Config,
         task_cap: usize,
         client: impl FnOnce(&mut Peer<'_, '_>),
-        finish: impl for<'cause> FnOnce(
-            Result<
-                Result<
-                    Result<(), ExecutionError>,
-                    lending::Error<Install, Result<(), ExecutionError>, bus::Fault>,
-                >,
-                creation::Cause<'cause, &'cause Infallible>,
-            >,
-        ) + Send,
         checked: impl FnOnce(Result<(), Failure>) + Send,
     ) -> Result<Result<(), peer::Error>, BranchError<Error, run::Error<Infallible>>> {
         Pair::bind()
@@ -87,7 +74,6 @@ impl Server {
                         context,
                         listener,
                         mode::Disabled,
-                        finish,
                     )
                 },
                 |address| {
@@ -167,34 +153,31 @@ pub trait RunMode: Sized {
         session: &mut Core<'env, 'd, Q, R>,
         state: &State,
         task_cap: usize,
-    ) -> Result<
-        Result<(), ExecutionError>,
-        lending::Error<Install, Result<(), ExecutionError>, Q::Error>,
-    > {
+    ) -> executor::session::LoanResult<Install, Result<(), ExecutionError>, Q::Error> {
         let (plan, timers) = self.into_parts(plan, task_cap);
         Token::scope(|brand| {
             let fiber = sark_fiber::Config::new(task_cap);
             let mut watch = Watch::new();
-            let hash = HashState::new(&session.driver(), Domain::for_listener(ROUTE));
+            let driver = session.driver();
+            let hash = HashState::new(driver, Domain::for_listener(ROUTE));
             let (pending, prepared) = plan
-                .prepare_in(wire::Identity, hash, &mut session.driver())
+                .prepare_in(wire::Identity, hash, driver)
                 .map_err(|cause| Build(BuildError::Create(cause)))?;
-            let due = timers;
             let router = H2TaskApp::try_h2(
                 brand,
                 state,
                 fiber,
                 pending,
-                prepared.binding(session.driver().driver_ref()),
+                prepared.binding(driver.driver_ref()),
             )
             .map_err(|cause| Build(BuildError::Factory(cause)))?
-            .with_timer(due);
+            .with_timer(timers);
             let outcome = {
                 let (watch, wait) = watch.split();
                 let listener = prepared
-                    .build(router, watch, &mut session.driver())
+                    .build(router, watch, driver)
                     .map_err(|cause| Build(BuildError::Create(cause)))?;
-                Session::run_for(session, listener, Duration::from_secs(2), |app| {
+                Observed::run_for(session, listener, Duration::from_secs(2), |app| {
                     app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                 })
             };
@@ -254,20 +237,10 @@ impl Server {
         context: C,
         listener: Listener,
         mode: impl RunMode,
-        finish: impl for<'cause> FnOnce(
-            Result<
-                Result<
-                    Result<(), ExecutionError>,
-                    lending::Error<
-                        Install,
-                        Result<(), ExecutionError>,
-                        <C::Shutdown as executor::Startup>::Error,
-                    >,
-                >,
-                creation::Cause<'cause, &'cause Infallible>,
-            >,
-        ),
-    ) -> Result<(), Failure> {
+    ) -> Result<(), Failure>
+    where
+        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
+    {
         let plan = self
             .try_plan(listener.local_addr())
             .map_err(Failure::Config)?
@@ -286,7 +259,7 @@ impl Server {
             (),
             &mut reports,
             |(), _, session| mode.run(plan, session, state, *task_cap),
-            finish,
+            |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
         );
         let (invalid, timer) = state.observed();
         if invalid || timer.is_some() {
@@ -311,7 +284,7 @@ impl<'a> Request<'a> {
 
     pub fn try_start(
         self,
-        client: &mut Connection<'_, ClientRole>,
+        client: &mut Connection<'_, Response>,
         boundary: Boundary,
     ) -> Result<stream::Id, BranchError<field::Error, conn::Error>> {
         let fields = self.try_headers().map_err(BranchError::First)?;

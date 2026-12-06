@@ -9,8 +9,8 @@ use dope::core::executor::{
     session::{self, Session},
 };
 
+use dope::core::driver::route::KeyTag;
 use dope::core::topology::lending;
-use dope::core::{client::provider, driver::route::KeyTag};
 use dope::manifold::app::env;
 use dope::manifold::client::conn::engine::Machine;
 use dope::manifold::network::wire;
@@ -22,7 +22,7 @@ use dope_test::{fibers, harness::GUARD};
 use sark_client::protocol::response;
 use sark_client::{Ready, Stream, channel, config, request, session::Connector};
 
-use crate::common::client::runtime::{Error, Failure, WaitError, cases::stream::Exchange};
+use crate::common::client::runtime::{Failure, WaitError, cases::stream::Exchange};
 
 type Network = env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>;
 
@@ -74,38 +74,36 @@ impl Plan {
 
     pub fn enter<
         C: executor::Build,
-        R,
-        E,
+        R: std::fmt::Debug,
         Report: event::Report<Event = crate::common::Reported>,
     >(
         self,
         context: C,
         run: impl for<'borrow, 'app, 'env, 's, 'd> FnOnce(
             Scope<'borrow, 'app, 'env, 's, 'd, Report, C::Shutdown>,
-        ) -> Result<R, E>,
+        ) -> R,
         report: &mut Report,
-    ) -> Result<R, provider::Error<(), Failure, R, E, C::Shutdown>> {
+    ) -> R
+    where
+        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
+    {
         let Self { http, address } = self;
-        let plan = http
-            .plan(BACKOFF.0, BACKOFF.1)
-            .map_err(|error| provider::Error::build(Failure::Plan(error)))?;
+        let plan = http.plan(BACKOFF.0, BACKOFF.1).expect("client plan");
         let layout = Needs::from_tree(&(&http, &plan))
             .and_then(|needs| needs.resolve::<timing::Balanced>())
-            .map_err(|error| provider::Error::build(Failure::Claim(error)))?;
+            .expect("client resources");
+        let mut place = Default::default();
         let exec = context
-            .try_build(layout)
-            .map_err(|cause| provider::Error::Create {
-                operation: (),
-                cause,
-            })?;
-        provider::Error::completed(exec.run(
+            .try_build(layout, &mut place)
+            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
+        exec.observe(
             (),
             (http, plan, address, run),
             |(http, plan, address, run), _, core| {
                 let port = http
-                    .try_build(&mut core.driver())
+                    .try_build(core.driver())
                     .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
-                let hash = HashState::new(&core.driver(), health::Domain::DEFAULT);
+                let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
                 let snapshot = service::Snapshot::from_one(
                     service::Revision::new(1),
                     service::Endpoint::new(address, address),
@@ -119,7 +117,7 @@ impl Plan {
                         failures::Root,
                         app,
                         snapshot,
-                        &mut core.driver(),
+                        core.driver(),
                     )
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
                 Session::run_for(core, pool, GUARD, |app| {
@@ -129,38 +127,35 @@ impl Plan {
                 .map_err(lending::Error::Run)
             },
             report,
-        ))
+            super::completed,
+        )
     }
 
-    pub fn enter_at<R, E, Report: event::Report<Event = crate::common::Reported>>(
+    pub fn enter_at<R: std::fmt::Debug, Report: event::Report<Event = crate::common::Reported>>(
         self,
         offset: time::Duration,
         run: impl for<'borrow, 'app, 'env, 's, 'd> FnOnce(
             Clock<'borrow, 'app, 'env, 's, 'd, Report>,
-        ) -> Result<R, E>,
+        ) -> R,
         report: &mut Report,
-    ) -> Result<R, Error<R, E>> {
+    ) -> R {
         let Self { http, address } = self;
-        let plan = http
-            .plan(BACKOFF.0, BACKOFF.1)
-            .map_err(|error| provider::Error::build(Failure::Plan(error)))?;
+        let plan = http.plan(BACKOFF.0, BACKOFF.1).expect("client plan");
         let layout = Needs::from_tree(&(&http, &plan))
             .and_then(|needs| needs.resolve::<timing::Balanced>())
-            .map_err(|error| provider::Error::build(Failure::Claim(error)))?;
-        let exec =
-            ().try_build(layout)
-                .map_err(|cause| provider::Error::Create {
-                    operation: (),
-                    cause,
-                })?;
-        provider::Error::completed(exec.run(
+            .expect("client resources");
+        let mut place = Default::default();
+        let exec = ()
+            .try_build(layout, &mut place)
+            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
+        exec.observe(
             (),
             (http, plan, address, offset, run),
             |(http, plan, address, offset, run), _, core| {
                 let port = http
-                    .try_build(&mut core.driver())
+                    .try_build(core.driver())
                     .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
-                let hash = HashState::new(&core.driver(), health::Domain::DEFAULT);
+                let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
                 let snapshot = service::Snapshot::from_one(
                     service::Revision::new(1),
                     service::Endpoint::new(address, address),
@@ -174,7 +169,7 @@ impl Plan {
                         failures::Root,
                         app,
                         snapshot,
-                        &mut core.driver(),
+                        core.driver(),
                     )
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
                 let start = core
@@ -191,7 +186,8 @@ impl Plan {
                 .map_err(lending::Error::Run)
             },
             report,
-        ))
+            super::completed,
+        )
     }
 }
 
@@ -233,7 +229,7 @@ where
 
     pub fn drain<P: ?Sized + 'app>(
         &mut self,
-        stream: &mut Stream<'app, 'd, P, KeyTag<0>>,
+        stream: &mut Stream<'app, 'd, P, KeyTag<0>, wire::terminal::Error<'d, wire::Identity>>,
     ) -> Result<(usize, Option<u16>, usize), Exchange<'d>> {
         let mut status = None;
         let mut body = 0;

@@ -1,13 +1,9 @@
-use o3::mem;
 use sark_core::manifold::stream::Boundary;
 use sark_http::{
     field::metadata::{
         block,
         hpack::decode::Admission,
-        section::{
-            rules,
-            state::{Selected, decode::Final},
-        },
+        section::{rules, state::decode::Final},
     },
     payload::response::Method,
 };
@@ -21,27 +17,14 @@ use crate::{
 
 use crate::conn::machine::decoder::complete;
 
-fn refuse<R: crate::Role>(
-    opening: history::Peer<'_, R>,
-    outbound: &mut outputs::Outbound<'_>,
-    id: stream::Id,
-    error: numbers::ErrorCode,
-) -> Result<(), conn::Error> {
-    opening.commit();
-    outbound.reset(id, error)
-}
-
-pub(super) fn fresh<'d, R: crate::Role, F: rules::Policy, E: event::Evidence>(
+pub(super) fn fresh<'d, R: block::Initial, F: rules::Policy, E: event::Evidence>(
     vacant: registry::Vacant<'_>,
     opening: history::Peer<'_, R>,
     decoded: (Final<F, R>, Admission),
-    slot: mem::raw::Vacant<'_, event::Event<'d, R, Selected<F>, F::Block, E>>,
-    local: &config::Settings,
-    peer: &config::Settings,
+    slot: super::Slot<'_, 'd, R, F, E>,
+    (peer, local): (&config::Settings, &config::Settings),
     boundary: Boundary,
-    queued: bool,
     outbound: &mut outputs::Outbound<'d>,
-    id: stream::Id,
 ) -> Result<(), conn::Error> {
     let open = |framing: block::Framing| {
         let (content, left) = complete::content(framing, Method::Other, boundary)?;
@@ -50,7 +33,7 @@ pub(super) fn fresh<'d, R: crate::Role, F: rules::Policy, E: event::Evidence>(
             peer.initial_window_size,
             local.initial_window_size,
             left,
-            queued && matches!(boundary, Boundary::End),
+            matches!(boundary, Boundary::End),
         ))
     };
     let cause = 'open: {
@@ -61,7 +44,11 @@ pub(super) fn fresh<'d, R: crate::Role, F: rules::Policy, E: event::Evidence>(
                     Err(cause) => break 'open cause,
                 };
                 opening.commit();
-                slot.insert((key, boundary, head).into());
+                slot.insert(event::Event::Head {
+                    stream_id: key,
+                    head,
+                    boundary,
+                });
             }
             (Final::Other(head, framing), Admission::Admitted) => {
                 let key = match open(framing) {
@@ -69,7 +56,11 @@ pub(super) fn fresh<'d, R: crate::Role, F: rules::Policy, E: event::Evidence>(
                     Err(cause) => break 'open cause,
                 };
                 opening.commit();
-                slot.insert((key, boundary, head).into());
+                slot.insert(event::Event::Trailers {
+                    stream_id: key,
+                    head,
+                    boundary,
+                });
             }
             (head, _) => {
                 drop(head);
@@ -78,17 +69,17 @@ pub(super) fn fresh<'d, R: crate::Role, F: rules::Policy, E: event::Evidence>(
         }
         return Ok(());
     };
-    refuse(opening, outbound, id, cause)
+    outbound.reset(opening.commit(), cause)
 }
 
-pub(super) fn commit_push<'d, R: crate::Role, F: rules::Policy, E: event::Evidence>(
+pub(super) fn commit_push<'d, R: block::Initial, F: rules::Policy, E: event::Evidence>(
     stream: stream::Nonzero,
     promised: stream::Nonzero,
     assoc: registry::raw::Association,
     outbound: &mut outputs::Outbound<'d>,
     state: &mut state::State<R>,
     decoded: (Final<F, R>, Admission),
-    slot: mem::raw::Vacant<'_, event::Event<'d, R, Selected<F>, F::Block, E>>,
+    slot: super::Slot<'_, 'd, R, F, E>,
 ) -> Result<(), conn::Error> {
     let state::State {
         local,
@@ -139,12 +130,12 @@ pub(super) fn commit_push<'d, R: crate::Role, F: rules::Policy, E: event::Eviden
                 numbers::ErrorCode::ProtocolError
             };
             drop(decoded);
-            return refuse(opening, outbound, target, error);
+            return outbound.reset(opening.commit(), error);
         }
         registry::Admission::Open(vacant, opening) if !goaway => (vacant, opening),
         registry::Admission::Open(_, opening) => {
             drop(decoded);
-            return refuse(opening, outbound, target, numbers::ErrorCode::RefusedStream);
+            return outbound.reset(opening.commit(), numbers::ErrorCode::RefusedStream);
         }
     };
     let (head, framing) = match decoded {
@@ -152,7 +143,7 @@ pub(super) fn commit_push<'d, R: crate::Role, F: rules::Policy, E: event::Eviden
         (Final::Other(head, framing), Admission::Admitted) => (head, framing),
         (head, _) => {
             drop(head);
-            return refuse(opening, outbound, target, numbers::ErrorCode::ProtocolError);
+            return outbound.reset(opening.commit(), numbers::ErrorCode::ProtocolError);
         }
     };
     let mut life = stream::Lifecycle::reserved();

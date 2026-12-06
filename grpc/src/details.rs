@@ -19,7 +19,7 @@ use sark_h2::{conn, stream};
 use sark_http::{
     field::{
         base64,
-        metadata::{lower::plain, map, packed::prefix},
+        metadata::{lower::plain, map},
         text::percent::{self, decoder},
     },
     payload::response::status,
@@ -31,7 +31,7 @@ use crate::{
     message, metadata,
     protocol::{
         request::timeout,
-        section::{owner::fold::Failure, seal},
+        section::{Failure, seal},
     },
     status::repr::Repr,
 };
@@ -45,12 +45,7 @@ pub enum Diagnostic<'a> {
     },
     RichStatus(&'a RichStatus),
     SectionCapacity,
-    SectionPrefix {
-        actual: usize,
-        required: usize,
-    },
     SectionStored(Fault),
-    FoldPrefix(&'a prefix::Error),
     TextBounds {
         capacity: usize,
         source: &'a ops::Range<usize>,
@@ -167,7 +162,6 @@ impl<'a> From<&'a Status> for Diagnostic<'a> {
                 },
                 seal::Error::Fold(Failure::Capacity) => Self::SectionCapacity,
                 seal::Error::Fold(Failure::Timeout(error)) => Self::Timeout(error),
-                seal::Error::Fold(Failure::Prefix(error)) => Self::FoldPrefix(error),
                 seal::Error::Fold(Failure::Message(error)) => match error {
                     decoder::Error::Bounds {
                         capacity,
@@ -178,10 +172,6 @@ impl<'a> From<&'a Status> for Diagnostic<'a> {
                         source,
                         destination: *dst,
                     },
-                },
-                seal::Error::Prefix { actual, required } => Self::SectionPrefix {
-                    actual: *actual,
-                    required: *required,
                 },
                 seal::Error::Stored(fault) => Self::SectionStored(*fault),
             },

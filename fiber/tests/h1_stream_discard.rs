@@ -1,6 +1,3 @@
-use common::server::MAX_CONNECTIONS;
-use sark_fiber::server::Serve as _;
-use std::convert::Infallible;
 pub mod common;
 
 use std::{net::Shutdown, thread, time::Duration};
@@ -15,19 +12,7 @@ use dope_test::harness::peer;
 fn large_body_reuses_conn() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            StreamDiscardDispatch::serve(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| serve(plan, context, listener),
         |bind| {
             let total: usize = 8 * 1024 * 1024;
             let socket = peer::Peer::at(bind)
@@ -59,19 +44,7 @@ fn large_body_reuses_conn() {
 fn body_tail_pipelines() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            StreamDiscardDispatch::serve(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| serve(plan, context, listener),
         |bind| {
             let total: usize = 256 * 1024;
             let socket = peer::Peer::at(bind)
@@ -106,19 +79,7 @@ fn body_tail_pipelines() {
 fn small_body_is_inline() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            StreamDiscardDispatch::serve(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| serve(plan, context, listener),
         |bind| {
             let socket = peer::Peer::at(bind)
                 .try_read(Duration::from_secs(5))
@@ -149,19 +110,7 @@ fn small_body_is_inline() {
 fn deep_pipeline_drains() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            StreamDiscardDispatch::serve(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| serve(plan, context, listener),
         |bind| {
             const DEPTH: usize = 8;
             const BODY_LEN: usize = 1024 * 1024;
@@ -201,19 +150,7 @@ fn deep_pipeline_drains() {
 fn peer_close_stays_live() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
-        |context, listener| {
-            StreamDiscardDispatch::serve(
-                plan.with_bound(listener),
-                context,
-                (),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
-            Ok::<(), Infallible>(())
-        },
+        |context, listener| serve(plan, context, listener),
         |bind| {
             let total: usize = 4 * 1024 * 1024;
             let socket = peer::Peer::at(bind)

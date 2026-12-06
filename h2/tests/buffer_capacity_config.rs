@@ -1,5 +1,4 @@
 use sark_h2::{
-    ServerRole,
     conn::{
         config,
         config::{Config, Settings, capacity},
@@ -7,6 +6,7 @@ use sark_h2::{
     },
     frame::numbers,
 };
+use sark_http::field::metadata::block::Plan;
 
 #[test]
 fn payload_bounds() {
@@ -58,7 +58,7 @@ fn payload_bounds() {
 #[test]
 fn config_checks_bounds() {
     assert!(matches!(
-        config::Validated::<ServerRole>::new(Config {
+        config::Validated::<Plan>::new(Config {
             recv_window_target: 0x8000_0000,
             ..Config::default()
         }),
@@ -68,7 +68,7 @@ fn config_checks_bounds() {
         })
     ));
     assert!(matches!(
-        config::Validated::<ServerRole>::new(Config {
+        config::Validated::<Plan>::new(Config {
             local_settings: Settings {
                 initial_window_size: 0x8000_0000,
                 ..Settings::DEFAULT
@@ -82,7 +82,7 @@ fn config_checks_bounds() {
     ));
     assert!((numbers::Limit::new(16_383)).is_none());
     assert!(matches!(
-        config::Validated::<ServerRole>::new(Config {
+        config::Validated::<Plan>::new(Config {
             hpack_encoder: capacity::Encoder {
                 header_list: usize::MAX,
                 ..capacity::Encoder::default()
@@ -93,7 +93,7 @@ fn config_checks_bounds() {
     ));
     let list = usize::MAX - 12;
     assert!(matches!(
-        config::Validated::<ServerRole>::new(Config {
+        config::Validated::<Plan>::new(Config {
             hpack_encoder: capacity::Encoder {
                 header_list: list,
                 ..capacity::Encoder::default()
@@ -103,14 +103,14 @@ fn config_checks_bounds() {
         Err(config::Error::HpackWireOverflow { list: actual }) if actual == list
     ));
     assert!(matches!(
-        config::Validated::<ServerRole>::new(Config {
+        config::Validated::<Plan>::new(Config {
             outbound_capacity: 1,
             ..Config::default()
         }),
         Err(config::Error::OutboundTooSmall { .. })
     ));
     assert!(matches!(
-        config::Validated::<ServerRole>::new(Config {
+        config::Validated::<Plan>::new(Config {
             inbound_capacity: usize::MAX,
             ..Config::default()
         }),
@@ -119,14 +119,14 @@ fn config_checks_bounds() {
     let payload = (capacity::Payload::default().with_arena(u32::MAX as usize + 1))
         .expect("the arena must represent a count wider than the retained limit");
     assert!(matches!(
-        config::Validated::<ServerRole>::new(Config {
+        config::Validated::<Plan>::new(Config {
             payload_capacity: payload,
             ..Config::default()
         }),
         Err(config::Error::RetentionCount(_))
     ));
     assert!(matches!(
-        config::Validated::<ServerRole>::new(Config {
+        config::Validated::<Plan>::new(Config {
             outbound_capacity: usize::MAX,
             ..Config::default()
         }),
@@ -140,11 +140,11 @@ fn config_checks_bounds() {
 
 #[test]
 fn config_proof_reuses() {
-    let config = (config::Validated::<ServerRole>::new(Config::default()))
+    let config = (config::Validated::<Plan>::new(Config::default()))
         .expect("the default server configuration must be valid");
-    let first: Connection<ServerRole> =
+    let first: Connection<Plan> =
         (config.open()).expect("the first proof copy must construct a connection");
-    let second: Connection<ServerRole> =
+    let second: Connection<Plan> =
         (config.open()).expect("the second proof copy must construct a connection");
     assert_eq!(
         (

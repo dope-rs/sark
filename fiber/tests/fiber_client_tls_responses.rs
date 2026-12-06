@@ -33,17 +33,19 @@ fn payload_has_no_prefix() {
                     .expect("TLS server config"),
             );
             let errors = Cell::new(Vec::new());
-            TlsDispatch::serve_with(
+            let mut reports = server::Plan::try_reports(&plan).expect("retirement plan");
+            let _done = TlsDispatch::serve_with(
                 plan.with_bound(listener),
                 wire,
                 context,
                 server::State(&errors),
                 Config::new(server::MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             let errors = errors.into_inner();
             assert!(errors.is_empty(), "TLS server errors: {errors:?}");
             Ok::<(), Infallible>(())
@@ -96,9 +98,7 @@ fn payload_has_no_prefix() {
                 },
                 &mut Shutdown,
             )
-            .unwrap_or_else(|cause| {
-                panic!("{}: {:?}", "run TLS stream client topology", cause.cause())
-            });
+            .expect("run TLS stream client topology");
         },
     );
     result.as_ref().expect("TLS client/server harness");
@@ -117,17 +117,19 @@ fn lanes_reuse_connection() {
                         .expect("TLS server config"),
                 );
                 let errors = Cell::new(Vec::new());
-                TlsDispatch::serve_with(
+                let mut reports = server::Plan::try_reports(&plan).expect("retirement plan");
+                let _done = TlsDispatch::serve_with(
                     plan.with_bound(listener),
                     wire,
                     context,
                     server::State(&errors),
                     Config::new(server::MAX_CONNECTIONS),
-                    &mut (),
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("server execution");
+                    &mut reports,
+                    crate::common::expect,
+                );
+                common::client::Shutdown
+                    .try_observe(reports)
+                    .expect("native reclamation");
                 let errors = errors.into_inner();
                 assert!(errors.is_empty(), "TLS server errors: {errors:?}");
                 Ok::<(), Infallible>(())
@@ -165,9 +167,7 @@ fn lanes_reuse_connection() {
                     },
                     &mut Shutdown,
                 )
-                .unwrap_or_else(|cause| {
-                    panic!("{}: {:?}", "run chunked TLS client topology", cause.cause())
-                });
+                .expect("run chunked TLS client topology");
             },
         );
         result
@@ -197,8 +197,7 @@ fn reuses_connection() {
                 },
             )
         };
-        let ((), served) = thread::Join::scope(server, process::STACK, |join| {
-            let result = (|| {
+        let served = thread::Join::scope(server, process::STACK, |join| {
         Plan::new(
             addr,
             config::Config::try_new("test.local").expect("HTTP host allocation").timeout(Duration::from_secs(5)).inflight(1),
@@ -224,9 +223,8 @@ fn reuses_connection() {
                 assert!(result.is_ok(), "multi-lane TLS responses");
             },
 &mut Shutdown,
-).unwrap_or_else(|cause| panic!("{}: {:?}", "run multi-lane TLS client topology", cause.cause()));
-        })();
-            (result, join.finish())
+).expect("run multi-lane TLS client topology");
+            join.finish()
         }).expect("raw TLS server thread");
         served.expect("TLS server execution");
     }
@@ -251,8 +249,7 @@ fn keeps_pipeline_order() {
             },
         )
     };
-    let ((), served) = thread::Join::scope(server, process::STACK, |join| {
-        let result = (|| {
+    let served = thread::Join::scope(server, process::STACK, |join| {
     Plan::new(
         addr,
         config::Config::try_new("test.local").expect("HTTP host allocation").timeout(Duration::from_secs(5))
@@ -300,9 +297,8 @@ fn keeps_pipeline_order() {
             assert!(result.is_ok(), "pipelined TLS responses");
         },
 &mut Shutdown,
-).unwrap_or_else(|cause| panic!("{}: {:?}", "run pipelined TLS client topology", cause.cause()));
-    })();
-        (result, join.finish())
+).expect("run pipelined TLS client topology");
+        join.finish()
     }).expect("raw TLS server thread");
     served.expect("TLS server execution");
 }

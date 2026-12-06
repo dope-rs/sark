@@ -3,7 +3,8 @@ use std::hint;
 use dope_test::alloc::Tracker;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{Code, Status, metadata::Metadata, protocol::request};
-use sark_h2::{ClientRole, conn::machine::Connection};
+use sark_h2::conn::machine::Connection;
+use sark_http::field::metadata::block::Response;
 use sark_http::field::metadata::{map::Owned, packed::prefix::Prefix};
 
 pub mod common;
@@ -13,7 +14,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn request_reuse_is_zero() {
-    let mut conn = Connection::<ClientRole>::try_new().expect("valid client connection");
+    let mut conn = Connection::<Response>::try_new().expect("valid client connection");
     conn.transfer().drain(usize::MAX);
     let mut metadata = Metadata::new();
     metadata

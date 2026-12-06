@@ -9,7 +9,7 @@ use sark_client::{Failure, protocol::response};
 use sark_http::method::Method;
 
 use crate::common::client::runtime::{
-    self, Error, WaitError,
+    WaitError,
     cases::{Flavor, request::Step},
     origins, pools,
 };
@@ -76,11 +76,11 @@ impl<'a> Stream<'a> {
         }
     }
 
-    pub fn try_run<R, C>(
+    pub fn run<R: std::fmt::Debug, C>(
         self,
         check: C,
         report: &mut impl Report<Event = crate::common::Reported>,
-    ) -> Result<R, Error<R, Step>>
+    ) -> R
     where
         C: for<'d> FnOnce(Result<u16, Exchange<'d>>) -> R,
     {
@@ -92,7 +92,7 @@ impl<'a> Stream<'a> {
             scenario,
         } = self;
         match flavor {
-            Flavor::Fixed => pools::Plan::new(addr, config, capacity.get(), 2).map_err(|error| Error::build(runtime::Failure::Plan(error)))?
+            Flavor::Fixed => pools::Plan::new(addr, config, capacity.get(), 2).expect("HTTP client plan")
                 .enter((), move |mut app| -> Result<_, Step> {
                     let client = app.handle;
                     app.wait().map_err(Step::Wait)?;
@@ -123,11 +123,11 @@ impl<'a> Stream<'a> {
                             })).map_err(Exchange::Drive)?
                         }
                     })();
-                    Ok::<R, Step>(check(outcome))
+                    Ok(check(outcome))
                 }, report,
-                ),
-            Flavor::OnDemand => origins::Plan::new(config, capacity.get(), 2, 1).map_err(|error| Error::build(runtime::Failure::DynamicPort(error)))?
-                .enter((), move |app| -> Result<_, Step> {
+                ).expect("HTTP stream setup"),
+            Flavor::OnDemand => origins::Plan::new(config, capacity.get(), 2, 1).expect("on-demand HTTP client plan")
+                .enter((), move |app| {
                     let client = app.handle;
                     let outcome = (|| match scenario {
                         Scenario::Interleave { first, second, gap } => {
@@ -156,7 +156,7 @@ impl<'a> Stream<'a> {
                             })).map_err(Exchange::Drive)?
                         }
                     })();
-                    Ok::<R, Step>(check(outcome))
+                    check(outcome)
                 }, report,
                 ),
         }

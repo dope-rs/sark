@@ -1,12 +1,12 @@
 use std::convert::Infallible;
 
+use crate::protocol::codec::Codec;
 use dope::core::driver::route::Identity;
 use dope::manifold::client::conn;
 use dope::manifold::client::session::Input;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::terminal;
 use o3::base::cell::region;
-use crate::protocol::codec::Codec;
 
 use crate::{
     channel::Port,
@@ -32,8 +32,7 @@ pub trait Kind<'d, ID: Identity> {
     );
 }
 
-impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w> Kind<'d, ID>
-    for Port<'w, 'd, ID, W, F>
+impl<'w, 'd, ID: Identity, W: wire::Spec + 'w, F: 'w> Kind<'d, ID> for Port<'w, 'd, ID, W, F>
 where
     F: report::raw::Policy<terminal::Error<'w, W>>,
 {
@@ -57,9 +56,7 @@ where
     }
 }
 
-impl<'d, ID: Identity> Kind<'d, ID>
-    for channel::Port<'d, ID>
-{
+impl<'d, ID: Identity> Kind<'d, ID> for channel::Port<'d, ID> {
     type Error = Infallible;
     type Failure = report::Never;
     type State = <report::Never as report::raw::Policy<Infallible>>::State<'d>;

@@ -18,7 +18,7 @@ pub type Lower<T> = storage::Lower<T, ()>;
 /// Requires successful field admission at compile time.
 /// Invalid input fails during constant evaluation.
 #[macro_export]
-macro_rules! field_literal {
+macro_rules! literal {
     ($value:expr $(,)?) => {
         const {
             match $value {
@@ -32,7 +32,7 @@ macro_rules! field_literal {
 use metadata::map::record;
 use storage::encoded;
 
-pub use crate::field_literal as literal;
+pub use crate::literal;
 use crate::payload::{
     compress::dynamic,
     response::{
@@ -63,10 +63,6 @@ impl Indexing {
             1 => Some(Self::Never),
             _ => None,
         }
-    }
-
-    pub(in crate::field) const fn from_never(never: bool) -> Self {
-        if never { Self::Never } else { Self::Allowed }
     }
 }
 

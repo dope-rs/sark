@@ -1,7 +1,7 @@
 //! Exact, protocol-neutral exchange deadline scheduling.
 
 use core::cmp;
-use std::{mem, ops::Add, ptr::NonNull};
+use std::{mem, ops::Add};
 
 use o3::depot::{capacity, heap, map};
 
@@ -192,7 +192,7 @@ pub trait Book<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord = WakeReason>
 /// One-allocation total, ingress, work, and wake agenda. Separate ingress and
 /// work lanes allow duplex body receipt and application work to overlap.
 pub struct Agenda<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord = WakeReason> {
-    heap: sealed::Tree<K, Scheduled<P, W>, Lane<P, W>, NonNull<Lane<P, W>>>,
+    heap: sealed::Resident<K, Scheduled<P, W>, Lane<P, W>>,
 }
 
 #[derive(Clone, Copy)]

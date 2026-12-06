@@ -69,7 +69,15 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
         value: record::Span<'_>,
         indexing: field::Indexing,
     ) -> Result<(), Self::Rejected> {
-        lower::push::<P, A>(self, &mut writer.lease, scratch, rule, name, value, indexing)
+        lower::push::<P, A>(
+            self,
+            &mut writer.lease,
+            scratch,
+            rule,
+            name,
+            value,
+            indexing,
+        )
     }
 
     fn finish(

@@ -7,8 +7,8 @@ use crate::{
                 task::{
                     body,
                     h2::{
-                        field_type, find_case, input::task_input, product, request::response_storage,
-                        selected_parts, selected_row,
+                        field_type, find_case, input::task_input, product,
+                        request::response_storage, selected_row,
                     },
                 },
             },
@@ -28,21 +28,20 @@ pub(super) fn task_events(
 ) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
-    let turn = names.local("__turn");
+    let [router, current] = names.locals(["__http_router", "__current"]);
+    let turn = quote!(#current.turn);
     let core = &paths.core;
     let phase = format_ident!("{}H2IncomingPhase", spec.name);
     let duplex = context.plan.duplex.ty(paths, true);
     let (def, _) = task_input(paths, context)?;
-    let [input, pointer, ledger, data, boundary] =
-        names.locals(["__input", "__pointer", "__ledger", "__data", "__boundary"]);
-    let [conn, registry, index, limits] =
-        names.locals(["__connection", "__registry", "__index", "__limits"]);
-    let [row, value] = names.locals(["__selected_row", "__selected_value"]);
+    let [pointer, data, boundary] = names.locals(["__pointer", "__data", "__boundary"]);
+    let input = quote!(#current.row);
+    let ledger = quote!(#current.ledger);
+    let conn = quote!(#current.native);
+    let row = names.local("__selected_row");
     let [this, storage] = names.locals(["this", "__storage"]);
-    let [f_tasks, f_makers, f_state, f_timer] =
-        ["tasks", "task_producers", "state", "timer"].map(local);
+    let f_tasks = local("tasks");
     let count = names.ident("__DATA");
-    let identity = names.ident("__ID");
     let quotas = super::quotas(context.plan.quotas.len(), &this);
     let take = selected_row(spec, &input);
     let mut arms = TokenStream::new();
@@ -59,35 +58,27 @@ pub(super) fn task_events(
             let task = serve::Task::new(item, task);
             let case = flat::case(&flat::name(spec, true), &task.phase("Future"));
             let quota = task.quota_args();
-            let maker = syn::Index::from(producer.slot);
+            let handler = super::super::handler(paths, &this, producer.slot);
             let codec = quote!(<#schema as #core::route::Own<'d,::core::convert::Infallible,::core::convert::Infallible>>::Codec);
             let finished = format_ident!("{}Build", item.prepared);
             for (variant, done) in [(&open, false), (&finished, true)] {
-                let layout = product(&def, find_case(&def, variant)?);
-                let selected = if done {
-                    selected_parts(spec, &input, &quote!(#layout))
-                } else {
-                    selected_parts(spec, &input, &quote!(Self::Incoming))
-                };
                 let call = if done {
+                    let layout = product(&def, find_case(&def, variant)?);
                     quote! {
-                        <Self as #h2::server::task::raw::Worker<'d,#identity>>::closed::<_, #schema, #codec, #phase, _, _, _, #case, true, #count>(
-                            #row,#value,#data,#boundary,#ledger,#conn,#storage,#turn.mode);
+                        #storage.closed::<#layout,_,_,_,#count>(#input,#data,#boundary,#ledger,#conn,#turn.mode);
                         #core::manifold::schedule::ControlTurn::idle()
                     }
                 } else {
                     quote! {
-                        #storage.consume::<Self::Incoming, #schema, #codec, #phase, _, _, _, _, _, _, #quota, true, #count>(
-                            #row,#value.into_uninit(),#phase::#finished,#data,#boundary,#ledger,#core::body::DEFAULT_BUILD_STEP_BUDGET,#conn,
-                            &#this.#f_makers.#maker,#this.#f_state,#this.#f_timer,#limits,#turn.mode)
+                        #storage.consume::<Self::Incoming, #schema, #codec, #phase, _, _, _, _, _, _, #quota, #count>(
+                            #current,#phase::#finished,#data,#boundary,#handler)
                     }
                 };
                 arms.extend(quote!(#phase::#variant=>{
-                    #selected
-                    let #this=self.as_mut().project();
+                    let #this=#router.core.as_mut().project();
                     let #storage=#h2::server::task::raw::Streams {
-                        scope:#this.#f_tasks.scope(),table:#registry,index:#index,quota:#quotas,
-                        connection:#turn.owner,key:#row.key(),parent:#turn.wake.into(),tag:#case::Value,
+                        scope:#this.#f_tasks.reborrow(),table:#router.registry,index:#router.index,quota:#quotas,
+                        connection:#turn.owner,key:#input.key(),parent:#turn.wake.into(),tag:#case::Value,
                     };
                     unsafe{#call}
                 }));
@@ -106,7 +97,7 @@ pub(super) fn task_events(
                 for (variant, done) in [(&open, false), (&finished, true)] {
                     let h = field_type(find_case(&def, variant)?, "head")?;
                     arms.extend(quote!(#phase::#variant=>{#take unsafe{
-                        #h2::server::response::opening::raw::Duplex::<'d,#phase,#h,#h2::conn::event::Buf<'d>>::receive::<Self::Incoming,_,_,_,#count,#done>(
+                        #h2::server::response::opening::raw::Duplex::<'d,#phase,#h,#h2::conn::event::raw::Buf<'d>>::receive::<Self::Incoming,_,_,_,#count,#done>(
                             #row,#phase::#finished,#data,#boundary,#conn,#turn.owner,#turn.mode);
                     } #core::manifold::schedule::ControlTurn::idle()}));
                 }
@@ -114,8 +105,8 @@ pub(super) fn task_events(
                 let h = field_type(find_case(&def, &open)?, "head")?;
                 let codec = quote!(<#schema as #core::route::Schema>::Body);
                 arms.extend(quote!{
-                    #phase::#open=>{unsafe{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::receive::< _, _, _, _, _, #codec, #h, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, 9, true, #count, 1>(
-                        #conn,#turn.owner,#limits,#input,#phase::#finished,[#phase::#finished],#data,#boundary,#ledger,#turn.mode)};
+                    #phase::#open=>{unsafe{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::receive::< _, _, _, _, _, #codec, #h, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, 9, true, #count, true>(
+                        #conn,#input,#phase::#finished,#data,#boundary,#ledger,#turn)};
                         #core::manifold::schedule::ControlTurn::idle()}
                     #phase::#finished=>{<Self::Incoming as #h2::server::task::raw::Incoming<'d>>::output::< _, _, _, 9, #count, false>(#input,#data,#boundary,#turn.owner,#turn.mode);
                         #core::manifold::schedule::ControlTurn::idle()}
@@ -139,7 +130,7 @@ pub(super) fn task_events(
                 let h = field_type(selected, "head")?;
                 let call = if item.kind == spec::Kind::Duplex {
                     quote! {#take unsafe{
-                        #h2::server::response::opening::raw::Duplex::<'d,#phase,#h,#h2::conn::event::Buf<'d>>::receive::<Self::Incoming,_,_,_,#count,#done>(
+                        #h2::server::response::opening::raw::Duplex::<'d,#phase,#h,#h2::conn::event::raw::Buf<'d>>::receive::<Self::Incoming,_,_,_,#count,#done>(
                             #row,#phase::#finished,#data,#boundary,#conn,#turn.owner,#turn.mode);
                     }}
                 } else if done {
@@ -148,8 +139,8 @@ pub(super) fn task_events(
                     }}
                 } else {
                     quote! {unsafe{
-                        <Self::Incoming as #h2::server::task::raw::Incoming<'d>>::receive::< _, _, _, _, _, #codec, #h, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, 9, true, #count, 0>(
-                            #conn,#turn.owner,#limits,#input,#phase::#finished,[],#data,#boundary,#ledger,#turn.mode);
+                        <Self::Incoming as #h2::server::task::raw::Incoming<'d>>::receive::< _, _, _, _, _, #codec, #h, #phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, 9, true, #count, false>(
+                            #conn,#input,#phase::#finished,#data,#boundary,#ledger,#turn);
                     }}
                 };
                 arms.extend(quote!(#phase::#variant=>{#call #core::manifold::schedule::ControlTurn::idle()}));
@@ -184,7 +175,7 @@ pub(super) fn task_events(
             (format_ident!("Duplex"), false),
         ] {
             arms.extend(quote!{#phase::#variant=>{#take unsafe{
-                #h2::server::response::active::raw::DuplexState::<#phase,#core::duplex::input::State<'d,#duplex,#h2::conn::event::Buf<'d>>>::receive::<Self::Incoming,_,_,_,#count,#head>(#row,#data,#boundary,#conn,#turn.owner,#turn.mode);
+                #h2::server::response::active::raw::DuplexState::<#phase,#core::duplex::input::State<'d,#duplex,#h2::conn::event::raw::Buf<'d>>>::receive::<Self::Incoming,_,_,_,#count,#head>(#row,#data,#boundary,#conn,#turn.owner,#turn.mode);
             } #core::manifold::schedule::ControlTurn::idle()}});
         }
     }
@@ -206,7 +197,7 @@ pub(super) fn task_response(
 ) -> syn::Result<TokenStream> {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
-    let turn = names.local("__turn");
+    let [router, turn] = names.locals(["__http_router", "__turn"]);
     let core = &paths.core;
     let http = &paths.http;
     let state = spec.state.ty();
@@ -216,15 +207,14 @@ pub(super) fn task_response(
     let (def, _) = task_input(paths, context)?;
     let [input, pointer, this, storage] =
         names.locals(["__input", "__pointer", "this", "__storage"]);
-    let [conn, registry, index, key] =
-        names.locals(["__connection", "__registry", "__index", "__key"]);
+    let [conn, key] = names.locals(["__connection", "__key"]);
     let row = names.local("__selected_row");
     let [f_state, f_tasks] = ["state", "tasks"].map(local);
     let quotas = super::quotas(context.plan.quotas.len(), &this);
     let (out_p, out_e) = if context.exec.queued().next().is_some() {
         (
-            quote!(let #this=self.as_mut().project();),
-            quote!(::core::ops::ControlFlow::Continue((#this.#f_tasks, #quotas, #registry, #index))),
+            quote!(let #this=#router.core.as_mut().project();),
+            quote!(::core::ops::ControlFlow::Continue((#this.#f_tasks, #quotas, &mut *#router.registry, &mut *#router.index))),
         )
     } else {
         (
@@ -248,12 +238,11 @@ pub(super) fn task_response(
             serve::Mode::Sync | serve::Mode::Stream { .. } => {
                 let ready = format_ident!("{}Ready", item.prepared);
                 let codec = quote!(<#schema as #core::route::Schema>::Body);
-                let source =
-                    response_storage(context, item, h2, &key, &registry, &index, &this, &storage);
+                let source = response_storage(context, item, &key, &this, &storage);
                 arms.extend(quote!{
                     #phase::#open=>{#idle}
                     #phase::#ready=>{#source unsafe{<Self as #h2::server::task::raw::Select<'d, #identity, 9>>::respond::<#phase, ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>, #schema, #codec, #route, #state, _, _, _, _, _>(
-                        #input,#conn,#turn.owner,#this,#storage,#turn.mode,#turn.report)}}
+                        #input,#conn,#this,#storage,#turn)}}
                 });
             }
             serve::Mode::Fiber {
@@ -276,16 +265,16 @@ pub(super) fn task_response(
                 for (variant, finished) in [(&open, false), (&closed, true)] {
                     let call = if item.entry.mode.is_upgrade() {
                         quote! {
-                            #h2::server::response::opening::raw::Duplex::<'d,#phase,#head,#h2::conn::event::Buf<'d>>::reject::<Self::Incoming,_,_,_,_>(
-                                #row,#http::payload::response::status::Code::INTERNAL_SERVER_ERROR,#phase::Status,#conn,#turn.owner,#turn.mode,#turn.report)
+                            #h2::server::response::opening::raw::Duplex::<'d,#phase,#head,#h2::conn::event::raw::Buf<'d>>::reject::<Self::Incoming,_,_,_,_>(
+                                #row,#http::payload::response::status::Code::INTERNAL_SERVER_ERROR,#conn,#turn.owner,#turn.mode,#turn.report)
                         }
                     } else {
                         quote! {
-                            #h2::server::response::opening::raw::Duplex::<'d, #phase, #head, #h2::conn::event::Buf<'d>>::open::<Self::Incoming, #ctor, #duplex, #schema, #route, #state, _, _, _, _, #family, #finished>(
-                                #row,#phase::Status,#phase::DuplexHead,#phase::Duplex,#this,#conn,#turn.owner,#turn.mode,#turn.report)
+                            #h2::server::response::opening::raw::Duplex::<'d, #phase, #head, #h2::conn::event::raw::Buf<'d>>::open::<Self::Incoming, #ctor, #duplex, #schema, #route, #state, _, _, _, _, #family, #finished>(
+                                #row,#phase::DuplexHead,#phase::Duplex,#this,#conn,#turn)
                         }
                     };
-                    arms.extend(quote!(#phase::#variant=>{#take let #this=*self.as_ref().project_ref().#f_state;unsafe{#call}}));
+                    arms.extend(quote!(#phase::#variant=>{#take let #this=*#router.core.as_ref().project_ref().#f_state;unsafe{#call}}));
                 }
             }
         }
@@ -300,9 +289,9 @@ pub(super) fn task_response(
     if def.variants.iter().any(|v| v.ident == "Task") {
         let id = names.ident("__ID");
         arms.extend(
-            quote!(#phase::Task=>{#take let #this=self.as_mut().project();unsafe{
+            quote!(#phase::Task=>{#take let #this=#router.core.as_mut().project();unsafe{
                 <#queued as #h2::server::task::raw::Queued<'d, #id, Self>>::write(
-                    #turn,#row,#conn,#registry,#index,#this.#f_tasks,#quotas)
+                    #turn,#row,#conn,#router.registry,#router.index,#this.#f_tasks,#quotas)
             }}),
         );
     }
@@ -311,8 +300,8 @@ pub(super) fn task_response(
     }
     if def.variants.iter().any(|v| v.ident == "Duplex") {
         arms.extend(quote!{
-            #phase::DuplexHead=>{#take unsafe{#h2::server::response::active::raw::DuplexState::<#phase,#core::duplex::input::State<'d,#duplex,#h2::conn::event::Buf<'d>>>::head::<Self::Incoming,_,_,_,_>(#row,#phase::Duplex,#conn,#turn.owner,#turn.mode,#turn.report)}}
-            #phase::Duplex=>{#take unsafe{#h2::server::response::active::raw::DuplexState::<#phase,#core::duplex::input::State<'d,#duplex,#h2::conn::event::Buf<'d>>>::send::<Self::Incoming,_,_,_,_>(#row,#conn,#turn.owner,#turn.mode,#turn.report)}}
+            #phase::DuplexHead=>{#take unsafe{#h2::server::response::active::raw::DuplexState::<#phase,#core::duplex::input::State<'d,#duplex,#h2::conn::event::raw::Buf<'d>>>::head::<Self::Incoming,_,_,_,_>(#row,#phase::Duplex,#conn,#turn.owner,#turn.mode,#turn.report)}}
+            #phase::Duplex=>{#take unsafe{#h2::server::response::active::raw::DuplexState::<#phase,#core::duplex::input::State<'d,#duplex,#h2::conn::event::raw::Buf<'d>>>::send::<Self::Incoming,_,_,_,_>(#row,#conn,#turn.owner,#turn.mode,#turn.report)}}
         });
     }
     let dispatch = quote!(match unsafe{#pointer.cast::<#phase>().as_ptr().read()}{#arms});

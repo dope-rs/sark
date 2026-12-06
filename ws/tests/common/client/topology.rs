@@ -1,9 +1,8 @@
-use dope::core::dope_sys::io::reactor::event;
 use std::{net, time};
 
+use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, demands, errors};
-use dope::core::driver::{life::creation::Cause, route::KeyTag};
 use dope::core::executor::{
     Build as _,
     session::{self, Session},
@@ -23,8 +22,8 @@ use dope::manifold::service::{bindings::failures, discover, health, sync};
 use dope::manifold::{service, timing};
 use dope::net::tcp;
 use dope::runtime::random::HashState;
-use dope_test::harness::GUARD;
-use o3::{alloc, buffer::storage::Shared};
+use dope_test::{harness::GUARD, reclaim::Events};
+use o3::buffer::storage::Shared;
 use sark_ws::{
     client,
     client::{
@@ -89,7 +88,7 @@ impl Plan {
         self
     }
 
-    pub fn enter<H, M, R, Report: event::Report<Event = crate::common::Reported>>(
+    pub fn enter<H, M, R>(
         self,
         handler: H,
         run: impl for<'app, 'env, 'life, 'd> FnOnce(
@@ -115,13 +114,10 @@ impl Plan {
                     side::Disabled,
                     failures::Root,
                 >,
-                Report,
+                Events,
             >,
         ) -> R,
-        policy: &mut Report,
-        finish: impl for<'cause> FnOnce(
-            Result<Result<Result<R, session::Error<R>>, Error>, Cause<'cause, &'cause alloc::Error>>,
-        ) -> R,
+        reports: &mut Events,
     ) -> Result<R, Error>
     where
         for<'life, 'd> Logic<'life, 'd, H, M>: Parser<
@@ -159,11 +155,11 @@ impl Plan {
             layout,
             port,
             (handler, run, address, backoff),
-            policy,
+            reports,
             |(handler, run, address, backoff), storage, core| {
                 let port = storage.pinned().get_ref();
                 let hash =
-                    HashState::new(&core.driver(), health::Domain::DEFAULT);
+                    HashState::new(core.driver(), health::Domain::DEFAULT);
                 let set = service::Snapshot::from_one(
                     service::Revision::new(1),
                     service::Endpoint::new(address, address),
@@ -176,11 +172,16 @@ impl Plan {
                 let pool = plan.bind(wire, hash)
                     .watch::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>, 16>(
                         ingress::Plan::none(), failures::Root, logic,
-                        set, port.demand(), &mut core.driver(),
+                        set, port.demand(), core.driver(),
                     ).map_err(Error::Build)?;
-                Ok(Session::run_for(core, pool, GUARD, run))
+                Ok::<_, Error>(Session::run_for(core, pool, GUARD, run))
             },
-            finish,
+            |native| {
+                native
+                    .expect("native WebSocket runtime")
+                    .expect("WebSocket connector")
+                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
+            },
         ))
     }
 }

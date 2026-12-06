@@ -3,7 +3,6 @@ use std::time;
 
 use dope::{
     core::{
-        client::provider,
         driver::{
             route::KeyTag,
             schedule::clock,
@@ -21,7 +20,7 @@ use dope_test::harness::GUARD;
 use dynamic::channel;
 use sark_client::{config, dynamic, session::Connector};
 
-use crate::common::client::runtime::{Error, Failure};
+use crate::common::client::runtime::Failure;
 
 type Handle<'app, 's, 'd> = dynamic::Handle<'app, 'd, Connector<'s, KeyTag<0>, channel::Port<'d>>>;
 
@@ -44,33 +43,33 @@ impl Plan {
 
     pub fn enter<
         C: executor::Build,
-        R,
-        E,
+        R: std::fmt::Debug,
         Report: event::Report<Event = crate::common::Reported>,
     >(
         self,
         context: C,
         run: impl for<'borrow, 'app, 'life, 's, 'd> FnOnce(
             Scope<'borrow, 'app, 'life, 's, 'd, Report, C::Shutdown>,
-        ) -> Result<R, E>,
+        ) -> R,
         report: &mut Report,
-    ) -> Result<R, provider::Error<(), Failure, R, E, C::Shutdown>> {
+    ) -> R
+    where
+        <C::Shutdown as executor::Startup>::Error: std::fmt::Debug,
+    {
         let Self { http, layout } = self;
+        let mut place = Default::default();
         let exec = context
-            .try_build(layout)
-            .map_err(|cause| provider::Error::Create {
-                operation: (),
-                cause,
-            })?;
-        provider::Error::completed(exec.run(
+            .try_build(layout, &mut place)
+            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
+        exec.observe(
             (),
             (),
             |(), _, session| {
                 let port = http
-                    .try_build(&mut session.driver())
+                    .try_build(session.driver())
                     .map_err(|error| lending::Error::Build(Failure::DynamicPort(error)))?;
                 let client = port
-                    .try_bind(&mut session.driver())
+                    .try_bind(session.driver())
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
                 Session::run_for(session, client, GUARD, |app| {
                     let handle = app.root_client();
@@ -79,33 +78,32 @@ impl Plan {
                 .map_err(lending::Error::Run)
             },
             report,
-        ))
+            super::completed,
+        )
     }
 
-    pub fn enter_at<R, E, Report: event::Report<Event = crate::common::Reported>>(
+    pub fn enter_at<R: std::fmt::Debug, Report: event::Report<Event = crate::common::Reported>>(
         self,
         offset: time::Duration,
         run: impl for<'borrow, 'app, 'life, 's, 'd> FnOnce(
             Clock<'borrow, 'app, 'life, 's, 'd, Report>,
-        ) -> Result<R, E>,
+        ) -> R,
         report: &mut Report,
-    ) -> Result<R, Error<R, E>> {
+    ) -> R {
         let Self { http, layout } = self;
-        let exec =
-            ().try_build(layout)
-                .map_err(|cause| provider::Error::Create {
-                    operation: (),
-                    cause,
-                })?;
-        provider::Error::completed(exec.run(
+        let mut place = Default::default();
+        let exec = ()
+            .try_build(layout, &mut place)
+            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
+        exec.observe(
             (),
             (),
             |(), _, session| {
                 let port = http
-                    .try_build(&mut session.driver())
+                    .try_build(session.driver())
                     .map_err(|error| lending::Error::Build(Failure::DynamicPort(error)))?;
                 let client = port
-                    .try_bind(&mut session.driver())
+                    .try_bind(session.driver())
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
                 let start = session
                     .driver()
@@ -121,7 +119,8 @@ impl Plan {
                 .map_err(lending::Error::Run)
             },
             report,
-        ))
+            super::completed,
+        )
     }
 }
 

@@ -9,8 +9,8 @@ use common::{
     nested::Node,
     schema::{
         self, Escaped, Exact, INVALID_IGNORED_VALUES, NON_STRING_FIELDS, NULL_TEXT_DUPLICATE,
-        NullableText, Ordered, PLAIN_SEQUENCE_ESCAPED, RAW_SEQUENCE, RawSequence, SAME_LENGTH_NAMES,
-        SEQUENCE, Scalars, Sequence,
+        NullableText, Ordered, PLAIN_SEQUENCE_ESCAPED, RAW_SEQUENCE, RawSequence,
+        SAME_LENGTH_NAMES, SEQUENCE, Scalars, Sequence,
     },
 };
 use dope_test::alloc::Tracker;
@@ -21,7 +21,7 @@ use o3::{
 use sark_json::{
     Error,
     parsing::{self, Decode, Request},
-    segment::{Decoder},
+    segment::Decoder,
     writing::TryEncode,
 };
 
@@ -60,8 +60,9 @@ fn ignored_value_grammar() {
 #[test]
 fn rejects_text_no_alloc() {
     for input in NON_STRING_FIELDS {
-        let mut decoder = Decoder::<OwnedItem>::new(vec![Shared::<resident::State<'_>>::from(input)])
-            .expect("decoder");
+        let mut decoder =
+            Decoder::<OwnedItem>::new(vec![Shared::<resident::State<'_>>::from(input)])
+                .expect("decoder");
         let error = Tracker::fail_after(0, || {
             loop {
                 match decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())) {
@@ -122,11 +123,13 @@ fn optional_presence() {
             Poll::Ready(Ok(ControlFlow::Break(((), schema::Option { value })))) if value == expected
         ));
     }
-    let mut decoder =
-        Decoder::<NullableText>::new(vec![Shared::<resident::State<'_>>::from(NULL_TEXT_DUPLICATE)])
-            .expect("nullable decoder");
+    let mut decoder = Decoder::<NullableText>::new(vec![Shared::<resident::State<'_>>::from(
+        NULL_TEXT_DUPLICATE,
+    )])
+    .expect("nullable decoder");
     assert!(matches!(
-        Tracker::fail_after(0, || decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(()))),
+        Tracker::fail_after(0, || decoder
+            .poll(NonZero::<usize>::MAX, ControlFlow::Break(()))),
         Poll::Ready(Ok(ControlFlow::Break(((), NullableText { name: None })))),
     ));
 }

@@ -1,9 +1,11 @@
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{config, machine::Connection},
     frame::{HEADER_LEN, controls::Settings, layout::Header, numbers::SettingId},
 };
-use sark_http::{field::metadata::block::Connect, preface::CLIENT_PREFACE};
+use sark_http::{
+    field::metadata::block::{Connect, Plan, Response},
+    preface::CLIENT,
+};
 
 fn settings(bytes: &[u8]) -> Settings<'_> {
     let header = Header::parse(bytes).expect("initial frame header");
@@ -28,10 +30,10 @@ fn exchanges_role_settings() {
                     ..config::Config::default()
                 };
                 let mut client =
-                    Connection::<ClientRole>::with_config(plan).expect("client configuration");
+                    Connection::<Response>::with_config(plan).expect("client configuration");
                 let mut server =
-                    Connection::<ServerRole>::with_config(plan).expect("server configuration");
-                let request = settings(&client.output().0[CLIENT_PREFACE.len()..]);
+                    Connection::<Plan>::with_config(plan).expect("server configuration");
+                let request = settings(&client.output().0[CLIENT.len()..]);
                 let reply = settings(server.output().0);
                 for (sent, count) in [(&request, 6), (&reply, 5)] {
                     assert_eq!(

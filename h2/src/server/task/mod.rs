@@ -1,27 +1,17 @@
 //! Generated-task HTTP/2 execution with pre-FIN request construction.
 
-use crate::{
-    conn::{event, machine},
-    stream,
-};
+use crate::{server::Connection, stream};
 use core::convert::Infallible;
 use dope::{
     core::driver::route::Identity,
     manifold::network::listener::{conn, handler},
     net::link::egress::data,
 };
-use o3::{
-    alloc,
-    buffer::{resident, segments, storage::Shared},
-    mem::slot,
-};
+use o3::{alloc, buffer::segments, mem::slot};
 use sark_core::life::{self, exchange, mode};
 use sark_core::{body::flow, decode, route};
+use sark_http::owner::{self, cause};
 use sark_http::request::Id;
-use sark_http::{
-    field::metadata::section::rules,
-    owner::{self, cause},
-};
 
 pub(in crate::server) mod input;
 pub mod raw;
@@ -29,15 +19,6 @@ pub mod registry;
 pub mod response;
 pub mod timers;
 pub mod works;
-
-type Connection<'d, F, E = event::Retirement> = machine::Connection<
-    'd,
-    crate::ServerRole,
-    F,
-    Shared<resident::State<'d>>,
-    rules::RejectPush,
-    E,
->;
 
 type Product<'d, Tag, Q, Phase> = decode::raw::Buffered<
     Tag,

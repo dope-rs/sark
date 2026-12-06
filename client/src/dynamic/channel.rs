@@ -11,19 +11,24 @@ use dope::manifold;
 use dope::manifold::app::creation;
 use dope::manifold::client::attempt::queue::mailbox;
 use dope::manifold::client::conn::engine;
-use dope::manifold::client::{attempt, close, conn, port, session};
+use dope::manifold::client::{attempt, close, conn, port, session, session::codec::staging, side};
 use dope::manifold::network::conn::egress::metadata::arena;
 use dope::manifold::network::wire;
+use dope::manifold::service::bindings::failures;
 use dope::net::tcp;
 use dope_fiber::reply;
 use dynamic::origin;
-use o3::{alloc, buffer::segments, depot::queue::tagged};
+use o3::{
+    alloc,
+    buffer::segments,
+    depot::queue::{links, tagged},
+};
 use session::ingress;
 
 use crate::{
     config::{self, report},
     dynamic,
-    exchange::{net, protocol::Protocol, request},
+    exchange::{net, net::pools, protocol::Protocol, request},
     session::{Connector, open},
 };
 
@@ -102,11 +107,13 @@ impl From<alloc::Error> for CreateError {
     }
 }
 
+pub(crate) type Pending<'d, ID> =
+    mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, Outcome<'d, ID>, ID>;
+
 pub struct Port<'d, ID: Identity = KeyTag<0>> {
     limit: Capacity,
     pub(crate) protocol: Protocol<'d, ID, origin::Index<ID>>,
-    pub(crate) origins: origin::Registry<ID>,
-    pub(crate) pending: mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, Outcome<'d, ID>, ID>,
+    pub(crate) pending: Pending<'d, ID>,
 }
 
 impl<ID: Identity> settings::Resource for Plan<ID> {
@@ -156,12 +163,7 @@ impl<'d, ID: Identity> Port<'d, ID> {
 
     pub(crate) fn fail<'s>(
         &self,
-        attempt: &attempt::Completion<
-            '_,
-            'd,
-            ID,
-            &'s mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, Outcome<'d, ID>, ID>,
-        >,
+        attempt: &attempt::Completion<'_, 'd, ID, &'s Pending<'d, ID>>,
         error: Failure,
     ) {
         if let Ok((origin, waiter)) = attempt.try_settle(Outcome::Failed(error)) {
@@ -184,22 +186,18 @@ impl<'d, ID: Identity> Port<'d, ID> {
     {
         let limit = self.limit;
         let app = Connector::bind(self, open::Never);
-        let ingress = session::codec::staging::Storage::try_new(
-            &self.protocol.codec,
-            self.protocol.ingress,
-            limit,
-            driver,
-        )?;
+        let ingress =
+            staging::Storage::try_new(&self.protocol.codec, self.protocol.ingress, limit, driver)?;
         engine::Machine::prepare(
             wire::Identity,
-            ingress,
-            dope::manifold::service::bindings::failures::Root,
-            app,
+            (ingress, failures::Root, app),
             &self.pending,
-            dope::manifold::client::side::Disabled,
-            dope::manifold::client::side::Capacities::standard(limit),
-            self.protocol.io.config(),
-            None,
+            side::Disabled,
+            (
+                side::Capacities::standard(limit),
+                self.protocol.io.config(),
+                None,
+            ),
             driver,
         )
     }
@@ -220,8 +218,11 @@ impl<ID: Identity> Plan<ID> {
             response_segments: parts,
         } = self.plan;
         let egress = arena::Store::try_lanes(staging.retained(), staging.capacity())?;
-        let ready = net::Tagged::try_new(net, self.origins, &driver.regions().0)
-            .map_err(CreateError::Queue)?;
+        tagged::Domain::<[links::raw::Chain], _, _>::try_from(
+            net.arena().lane_count(),
+            self.origins,
+        )
+        .map_err(|cause| CreateError::Queue(cause.into()))?;
         let lanes = num::NonZero::<usize>::MIN.saturating_add(self.origins.get() as usize - 1);
         let active = queue::Queue::try_new(driver.driver_ref(), self.timers, lanes)
             .map_err(creation::Error::Wake)?;
@@ -237,8 +238,8 @@ impl<ID: Identity> Plan<ID> {
         let slots = staging.capacity().count();
         let decode = decode.try_build(builder)?;
         let io = port::Port::try_new(egress, builder.region())?;
-        let pool = net::Pool::try_new(ready, report::Never, builder.region(), replies)?;
-        let transport = net::Transport::new(pool, active, [], net);
+        let pool = pools::Pool::try_new(origins, report::Never, builder.region(), replies)?;
+        let net = net::Transport::new(pool, active, [], net);
         let requests = request::Request::try_new(requests).map_err(CreateError::Requests)?;
         let pending = mailbox::Domain::try_new(slots, builder)?;
         Ok(Port {
@@ -248,12 +249,11 @@ impl<ID: Identity> Plan<ID> {
                 codec,
                 decode,
                 ingress,
-                transport,
+                transport: net,
                 requests,
                 response_segments: parts,
                 timer: builder.timer(),
             },
-            origins,
             pending,
         })
     }

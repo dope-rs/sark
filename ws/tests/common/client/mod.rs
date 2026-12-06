@@ -1,13 +1,10 @@
 pub mod topology;
-use dope::core::dope_sys::io::reactor::event;
 use std::{cell, net, task::Poll};
 
-use dope::core::driver::life::creation;
+use dope::core::executor::drive;
 use dope::core::executor::task::{PollFn, wait};
-use dope::core::executor::{drive, session};
 
-use dope_test::fibers;
-use o3::alloc;
+use dope_test::{fibers, reclaim::Events};
 use sark_ws::{
     client,
     client::{headers, mode},
@@ -86,23 +83,7 @@ impl Probe {
         self
     }
 
-    pub fn run<Report: event::Report<Event = crate::common::Reported>>(
-        self,
-        goal: Goal<'_>,
-        policy: &mut Report,
-        finish: impl for<'cause> FnOnce(
-            Result<
-                Result<
-                    Result<
-                        Result<Observation, Failure>,
-                        session::Error<Result<Observation, Failure>>,
-                    >,
-                    topology::Error,
-                >,
-                creation::Cause<'cause, &'cause alloc::Error>,
-            >,
-        ) -> Result<Observation, Failure>,
-    ) -> Result<Observation, Failure> {
+    pub fn run(self, goal: Goal<'_>, reports: &mut Events) -> Result<Observation, Failure> {
         let state = cell::Cell::new(Observation::default());
         let hook = Capture {
             state: &state,
@@ -110,7 +91,7 @@ impl Probe {
             remove_headers: self.remove_headers,
         };
         let result = topology::Plan::new(self.address, self.config, 1, 16)
-            .enter::<_, mode::Observe, _, _>(
+            .enter::<_, mode::Observe, _>(
                 hook,
                 |app| {
                     let closing = matches!(goal, Goal::Close);
@@ -152,8 +133,7 @@ impl Probe {
                         .map_err(Failure::Guard)?;
                     Ok(state.take())
                 },
-                policy,
-                finish,
+                reports,
             );
         result.map_err(Failure::Topology)?
     }

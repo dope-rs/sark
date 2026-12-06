@@ -17,6 +17,7 @@ use dope::{
         topology::lending,
     },
     manifold::{app::creation, timing::interval},
+    runtime::process::Shutdown,
 };
 type ID = KeyTag<2>;
 
@@ -35,11 +36,9 @@ pub struct Tick<'d> {
 // The interval's Resume proof covers timer retirement and subsequent release.
 unsafe impl<'d> lending::raw::Resume<'d> for Tick<'d> {}
 
-pub struct Guard<'app, 'd: 'app>(Bound<'app, 'd, Tick<'d>, route::Target<'d, ID>>);
-
 impl<'d> Provider<'d> for Tick<'d> {
     type Client<'app>
-        = Guard<'app, 'd>
+        = Bound<'app, 'd, Self, route::Target<'d, ID>>
     where
         Self: 'app,
         'd: 'app;
@@ -50,7 +49,7 @@ impl<'d> Provider<'d> for Tick<'d> {
         'd: 'app,
     {
         let (provider, bound) = context.into_parts();
-        Guard(bound.bind(provider.get_ref().target))
+        bound.bind(provider.get_ref().target)
     }
 }
 
@@ -66,21 +65,14 @@ impl<'d> Tick<'d> {
         })
     }
 
-    pub fn serve<Q: executor::Startup>(
+    pub fn serve(
         self,
         app: impl executor::raw::App<'d>,
-        core: &mut Core<'_, 'd, Q, impl Report<Event = crate::common::Reported>>,
-    ) -> (
-        Result<
-            Result<(), drive::Error>,
-            lending::Error<Infallible, Result<(), drive::Error>, Q::Error>,
-        >,
-        bool,
+        core: &mut Core<'_, 'd, Shutdown<'_>, impl Report<Event = crate::common::Reported>>,
     ) {
         let target = self.target;
-        Session::lend(core, self, |core, head| {
-            let guard = head.root_client();
-            let matched = *guard.0 == target;
+        let (result, matched) = Session::lend(core, self, |core, head| {
+            let matched = *head.root_client() == target;
             let done = match Session::admit(core, head, None) {
                 Ok(session) => session
                     .with_app::<clock::Bound<clock::Span>, _, Infallible, _, drive::Error>(
@@ -91,6 +83,10 @@ impl<'d> Tick<'d> {
                 Err(failed) => failed,
             };
             (done, matched)
-        })
+        });
+        assert!(matched, "client must retain the installed interval route");
+        result
+            .expect("provider session")
+            .expect("HTTP listener drive");
     }
 }

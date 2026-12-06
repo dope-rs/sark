@@ -77,18 +77,12 @@ fn fixed_scalar_capacity() {
         let mut writer = Writer::exact(out.reborrow());
         let got = match HEADERS.fields::<Code>(&mut writer, Code::OK, &ENTRIES) {
             Err(error) => Err(output::Error::Wire(error)),
-            Ok(_) => {
-                let prepared = HEADERS.stage(&mut writer, source.len());
-                match prepared {
-                    Err(error) => Err(error),
-                    Ok(tail) => {
-                        drop(tail);
-                        HEADERS
-                            .compressed(&mut writer, zipped.len())
-                            .map(|()| writer.len())
-                    }
-                }
-            }
+            Ok(_) => match HEADERS.stage(&mut writer, source.len()) {
+                Err(error) => Err(error),
+                Ok(_) => HEADERS
+                    .compressed(&mut writer, zipped.len())
+                    .map(|()| writer.written()),
+            },
         };
         assert_eq!(got, wanted, "capacity {capacity}");
         assert_eq!(actual, expected, "capacity {capacity}");

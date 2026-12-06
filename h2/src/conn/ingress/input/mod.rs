@@ -1,12 +1,12 @@
 use std::num::NonZero;
 
+use crate::block::Initial;
 use o3::{
     alloc,
     buffer::{
         hold, pool, resident,
         segments::{self, queue},
         storage,
-        write::consume::Consume as _,
     },
     mem,
 };
@@ -46,14 +46,14 @@ pub(in crate::conn) struct Plan {
 }
 
 pub(crate) enum Frame<'a, C: session::Storage> {
-    Queued(queue::Drain<'a, queue::Fifo<C>>),
+    Queued(queue::Drain<'a, C>),
     Borrowed {
         consumed: &'a mut usize,
         total: usize,
     },
 }
 
-pub(crate) struct Data<'a, 'd, S, B, C: session::Storage, E: event::Evidence, K: crate::Role> {
+pub(crate) struct Data<'a, 'd, S, B, C: session::Storage, E: event::Evidence, K: Initial> {
     pub(crate) frame: Frame<'a, C>,
     pub(crate) event: mem::raw::Vacant<'a, event::Event<'d, K, S, B, E>>,
     pub(crate) payload: event::raw::DataPayload<'d>,
@@ -157,7 +157,7 @@ pub(crate) trait Source<'d, C: session::Storage> {
         Ok((start + 1, len - required))
     }
 
-    fn prepare_data<'a, S, B, E: event::Evidence, K: crate::Role>(
+    fn prepare_data<'a, S, B, E: event::Evidence, K: Initial>(
         &'a mut self,
         event: mem::raw::Vacant<'a, event::Event<'d, K, S, B, E>>,
         start: usize,
@@ -250,7 +250,7 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
     ) -> Result<NonZero<usize>, conn::Error> {
         let have = self.bytes.len();
         let total = if self.preface == ingress::PrefacePhase::Magic {
-            preface::CLIENT_PREFACE.len()
+            preface::CLIENT.len()
         } else {
             let prefix = self.bytes.prefix(3);
             let mut bytes = prefix.fragments().flatten().chain(incoming.iter()).copied();
@@ -278,22 +278,21 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
         match self.preface {
             ingress::PrefacePhase::Established => Ok(Preface::Established),
             ingress::PrefacePhase::Magic => {
-                let mut preface = [0; preface::CLIENT_PREFACE.len()];
-                let Some(source) = self.read()? else {
+                let Ok(source) = queue::Drain::try_new(&mut self.bytes, preface::CLIENT.len())
+                else {
                     return Ok(Preface::Missing);
                 };
-                source.copy(&mut preface);
-                preface::Prefix::default().read(&preface).map_err(|cause| {
-                    let (_, offset, expected, actual) = cause.into_parts();
-                    conn::Error::BadPreface {
-                        offset,
-                        expected,
-                        actual,
-                    }
-                })?;
-                self.bytes
-                    .try_consume(preface::CLIENT_PREFACE.len())
-                    .map_err(conn::Error::Consume)?;
+                preface::Prefix::default()
+                    .read(source.fragments())
+                    .map_err(|cause| {
+                        let (_, offset, expected, actual) = cause.into_parts();
+                        conn::Error::BadPreface {
+                            offset,
+                            expected,
+                            actual,
+                        }
+                    })?;
+                source.commit();
                 self.preface = ingress::PrefacePhase::InitialSettings;
                 Ok(Preface::Progress)
             }

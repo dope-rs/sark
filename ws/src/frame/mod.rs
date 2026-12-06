@@ -129,7 +129,7 @@ impl<'a> Frames<'a> {
         let last = if data.len() <= chunk.get() {
             full
         } else {
-            (data.len() - 1) % chunk.get() + 1
+            (data.len() - 1) % chunk + 1
         };
         let head = Header::try_new(opcode, data.len() <= chunk.get(), full)?.width;
         let last = if last == full {
@@ -153,9 +153,8 @@ impl<'a> Frames<'a> {
         if self.data.len() <= self.chunk.get() {
             return (num::NonZero::<usize>::MIN, wire, wire);
         }
-        let count =
-            num::NonZero::<usize>::MIN.saturating_add((self.data.len() - 1) / self.chunk.get());
-        let last = (self.data.len() - 1) % self.chunk.get() + 1;
+        let count = num::NonZero::<usize>::MIN.saturating_add((self.data.len() - 1) / self.chunk);
+        let last = (self.data.len() - 1) % self.chunk + 1;
         (count, wire, last + usize::from(self.last) + 4)
     }
 

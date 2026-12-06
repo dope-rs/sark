@@ -6,15 +6,15 @@ use common::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{event::Event, machine::Connection},
     frame::Block,
 };
 use sark_http::field::Indexing;
+use sark_http::field::metadata::block::{Plan, Response};
 
 #[test]
 fn forwards_never_indexed() {
-    let mut source = Connection::<ServerRole>::try_new().expect("source connection");
+    let mut source = Connection::<Plan>::try_new().expect("source connection");
     Session::new(&mut source)
         .try_prime()
         .expect("source preface");
@@ -34,7 +34,7 @@ fn forwards_never_indexed() {
     };
     drop(source);
 
-    let mut forward = Connection::<ClientRole>::try_new().expect("forwarding connection");
+    let mut forward = Connection::<Response>::try_new().expect("forwarding connection");
     Session::new(&mut forward)
         .try_prime()
         .expect("forwarding preface");
@@ -43,7 +43,7 @@ fn forwards_never_indexed() {
         .headers()
         .request(&held, Boundary::End)
         .expect("forward retained fields");
-    let mut target = Connection::<ServerRole>::try_new().expect("target connection");
+    let mut target = Connection::<Plan>::try_new().expect("target connection");
     Session::new(&mut target)
         .try_prime()
         .expect("target preface");

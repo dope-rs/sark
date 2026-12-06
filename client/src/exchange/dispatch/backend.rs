@@ -1,4 +1,4 @@
-use std::convert;
+use std::{convert, num::NonZero};
 
 use crate::{Error, RequestError, capacity, reply};
 use dope::core::driver;
@@ -56,7 +56,9 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
 
     fn requests(self) -> &'app Request;
 
-    fn segments(self) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>;
+    fn segments(
+        self,
+    ) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>;
 
     fn timer(self) -> timer::Timer<'d>;
 
@@ -82,7 +84,7 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
 
     fn cancel(self, entry: &mut queue::Registration<'app, 'd, Self::Lanes>);
 
-    fn cancel_connecting(self, connecting: Self::Connecting);
+    fn cancel_dial(self, dial: Self::Connecting);
 
     fn connect(
         self,
@@ -113,7 +115,9 @@ where
         &self.port.protocol.requests
     }
 
-    fn segments(self) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
+    fn segments(
+        self,
+    ) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
         self.port.protocol.response_segments.get()
     }
 
@@ -186,8 +190,8 @@ where
         self.port.protocol.transport.waiters.cancel(entry);
     }
 
-    fn cancel_connecting(self, connecting: Self::Connecting) {
-        match connecting {}
+    fn cancel_dial(self, dial: Self::Connecting) {
+        match dial {}
     }
 }
 
@@ -198,7 +202,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
     type Mailbox = mailbox::Error<'d, ID>;
     type Stream = crate::Stream<'app, 'd, B, ID>;
     type Route = origin::Key<'app, ID>;
-    type Lanes = std::num::NonZero<usize>;
+    type Lanes = NonZero<usize>;
     type Connecting =
         mailbox::Lease<'app, 'd, tcp::Tcp, origin::Index<ID>, channel::Outcome<'d, ID>, ID>;
 
@@ -210,7 +214,9 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
         &self.port.protocol.requests
     }
 
-    fn segments(self) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
+    fn segments(
+        self,
+    ) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
         self.port.protocol.response_segments.get()
     }
 
@@ -223,11 +229,12 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
         request: &request::Admitted<'_>,
         headers: Headers<'_>,
     ) -> PreparedFor<'app, 'd, Self> {
-        let (origin, encoded) =
-            self.port
-                .origins
-                .encode(&self.port.protocol.requests, request, headers)?;
-        Ok((origin, encoded))
+        let protocol = &self.port.protocol;
+        protocol
+            .transport
+            .pool
+            .origins
+            .encode(&protocol.requests, request, headers)
     }
 
     fn admit(
@@ -262,11 +269,11 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
                 return Err(Error::Connect(error));
             }
         };
-        let connecting = vacant.start(
+        let dial = vacant.start(
             origin.index(),
             attempt::StreamTarget::new(&origin.address(), option::Set::EMPTY),
         );
-        Ok(Admit::Dial(connecting, encoded))
+        Ok(Admit::Dial(dial, encoded))
     }
 
     fn try_register(
@@ -330,8 +337,8 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity + 'd> Backend<'app, 'd>
         self.port.protocol.transport.waiters.cancel(entry);
     }
 
-    fn cancel_connecting(self, connecting: Self::Connecting) {
-        if let mailbox::Cancellation::Settled(outcome) = connecting.cancel() {
+    fn cancel_dial(self, dial: Self::Connecting) {
+        if let mailbox::Cancellation::Settled(outcome) = dial.cancel() {
             self.port.reclaim(outcome);
         }
     }

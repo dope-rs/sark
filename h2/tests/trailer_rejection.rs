@@ -31,12 +31,10 @@ fn rejects_complete() {
     let mut enc = Encoder::try_new(4096).expect("HPACK encoder");
     enc.set_mode(Mode::Plain);
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &capacity::Fields::new(Id::FIRST_CLIENT, &trailers::REQUEST)
-                .try_headers(&mut enc, Boundary::More)
-                .expect("initial request fixture"),
+    Session::new(&mut conn)
+        .try_feed(
+            capacity::Fields::new(Id::FIRST_CLIENT, &trailers::REQUEST)
+                .try_headers(&mut enc, Boundary::More),
         )
         .expect("initial request");
     {
@@ -111,12 +109,10 @@ fn rejects_fragments() {
         .expect("protocol fixture");
     let mut enc = Encoder::try_new(4096).expect("HPACK encoder");
     enc.set_mode(Mode::Plain);
-    let _ = conn
-        .ingress()
-        .ingest(
-            &capacity::Fields::new(Id::FIRST_CLIENT, &trailers::REQUEST)
-                .try_headers(&mut enc, Boundary::More)
-                .expect("initial request fixture"),
+    Session::new(&mut conn)
+        .try_feed(
+            capacity::Fields::new(Id::FIRST_CLIENT, &trailers::REQUEST)
+                .try_headers(&mut enc, Boundary::More),
         )
         .expect("initial request");
     let held = Session::new(&mut conn)
@@ -137,7 +133,7 @@ fn rejects_fragments() {
         .ingress()
         .ingest(&first)
         .expect("begin decode-only trailer block");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 
     let tail = Frame::new(1, &block[split..])
         .try_continue(Block::End)

@@ -333,7 +333,10 @@ impl Spec {
         if !mounts.is_empty()
             && !(matches!(scope, StateScope::Driver) && matches!(driver, Driver::Present))
         {
-            return Err(syn::Error::new_spanned(&name, "FILES requires application state with the driver lifetime `'_`"));
+            return Err(syn::Error::new_spanned(
+                &name,
+                "FILES requires application state with the driver lifetime `'_`",
+            ));
         }
         let mut inline = false;
         for (service, guards) in &routes {

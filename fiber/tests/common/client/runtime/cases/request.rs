@@ -7,7 +7,7 @@ use sark_http::method::Method;
 
 use crate::common::client::{
     Shutdown,
-    runtime::{self, Error, WaitError, cases::Flavor, origins, pools},
+    runtime::{WaitError, cases::Flavor, origins, pools},
 };
 
 #[derive(Debug)]
@@ -51,7 +51,7 @@ impl<'a> Request<'a> {
         Self::new(flavor, addr, config, Method::GET, path, &[], &[])
     }
 
-    pub fn try_run<R, C>(self, check: C) -> Result<R, Error<R, Step>>
+    pub fn run<R: std::fmt::Debug, C>(self, check: C) -> R
     where
         C: for<'scope, 'd> FnOnce(
             Result<Scoped<'scope, 'd>, Failure<Infallible, mailbox::Error<'d>>>,
@@ -68,7 +68,7 @@ impl<'a> Request<'a> {
         } = self;
         match flavor {
             Flavor::Fixed => pools::Plan::new(addr, config, 1, 1)
-                .map_err(|error| Error::build(runtime::Failure::Plan(error)))?
+                .expect("HTTP client plan")
                 .enter(
                     (),
                     move |mut app| -> Result<_, Step> {
@@ -81,12 +81,12 @@ impl<'a> Request<'a> {
                             ))
                             .map_err(Step::Drive)?
                             .map_err(Failure::widen);
-                        Ok::<R, Step>(check(outcome))
+                        Ok(check(outcome))
                     },
                     &mut Shutdown,
                 ),
             Flavor::OnDemand => origins::Plan::new(config, 1, 1, 1)
-                .map_err(|error| Error::build(runtime::Failure::DynamicPort(error)))?
+                .expect("on-demand HTTP client plan")
                 .enter(
                     (),
                     move |app| -> Result<_, Step> {
@@ -97,10 +97,11 @@ impl<'a> Request<'a> {
                                 &client, method, path, headers, body,
                             ))
                             .map_err(Step::Drive)?;
-                        Ok::<R, Step>(check(outcome))
+                        Ok(check(outcome))
                     },
                     &mut Shutdown,
                 ),
         }
+        .expect("HTTP request execution")
     }
 }

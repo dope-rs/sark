@@ -1,9 +1,9 @@
+use crate::block::Plan;
 use crate::{
-    ServerRole,
     conn::{event, machine, machine::streams},
     frame::numbers,
     server::{
-        app, response,
+        app, payload, response,
         task::{input::reject, timers::Transitions},
     },
     stream,
@@ -30,14 +30,16 @@ pub struct DuplexState<Tag, I> {
     pub input: I,
 }
 
-impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D, event::Buf<'d>>> {
+impl<'d, Tag: Copy, D: duplex::Session<'d>>
+    DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>
+{
     /// # Safety
     /// This is the selected live Duplex output and its original held stream.
     pub unsafe fn receive<'row, I, C: Copy, F, M, const DATA: usize, const HEAD: bool>(
         mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
-        carrier: &mut machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
+        carrier: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
         owner: C,
         mode: &mut M,
     ) where
@@ -63,7 +65,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
             let duplex = &mut unsafe {
                 &mut *row
                     .as_mut_ptr()
-                    .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>()
+                    .cast::<DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>>()
                     .as_ptr()
             }
             .input;
@@ -73,7 +75,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
                         PushError::Buffer(rejected) => {
                             let (data, error) = rejected.into_parts();
                             data.discard();
-                            error.code()
+                            payload::Error::Segments(error).code()
                         }
                         PushError::Finished(data) => {
                             data.discard();
@@ -87,10 +89,10 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
                     break 'applied Err(code);
                 }
             }
-            if DATA == 0 {
-                if let Err(error) = duplex.finish() {
-                    break 'applied Err(finish(error));
-                }
+            if DATA == 0
+                && let Err(error) = duplex.finish()
+            {
+                break 'applied Err(finish(error));
             }
             Ok(())
         };
@@ -112,12 +114,11 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
                 unsafe {
                     vacant
                         .as_mut_ptr()
-                        .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>()
+                        .cast::<DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>>()
                         .as_ptr()
                         .drop_in_place();
                     carrier.streams().unhold(key);
                 }
-                drop(vacant);
                 call.retire(mode, life::Outcome::Rejected);
             }
         }
@@ -127,7 +128,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
     /// This exact selected Duplex owns the connection's established duplex hold.
     pub unsafe fn send<'row, I, F, Owner: Copy, M, P>(
         mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
-        carrier: &mut machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
+        carrier: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
         owner: Owner,
         mode: &mut M,
         report: &mut P,
@@ -148,7 +149,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
         let key = row.key();
         let pointer = row
             .as_mut_ptr()
-            .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>();
+            .cast::<DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>>();
         let step = {
             let duplex = unsafe { &mut (*pointer.as_ptr()).input };
             let mut bytes = [];
@@ -282,7 +283,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
                 ..
             } => {
                 unsafe { pointer.as_ptr().drop_in_place() };
-                drop(row.into_uninit());
+                row.into_uninit();
                 unsafe { carrier.streams().unhold(key) };
                 exchange::Id::new(owner, key).retire(mode, life::Outcome::Completed);
                 return ControlTurn::from_step(DataTurn::Complete, WorkClass::Data);
@@ -293,7 +294,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
             ) => numbers::ErrorCode::InternalError,
         };
         unsafe { pointer.as_ptr().drop_in_place() };
-        drop(row.into_uninit());
+        row.into_uninit();
         unsafe { carrier.streams().unhold(key) };
 
         reject::raw::close::<_, _, _, _, true>(carrier, exchange::Id::new(owner, key), code, mode);
@@ -305,7 +306,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
     pub unsafe fn head<'row, I, F, Owner: Copy, M, P>(
         mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
         duo_tag: Tag,
-        carrier: &mut machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
+        carrier: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
         owner: Owner,
         mode: &mut M,
         report: &mut P,
@@ -319,7 +320,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
         let key = row.key();
         let pointer = row
             .as_mut_ptr()
-            .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>();
+            .cast::<DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>>();
         let call = exchange::Id::new(owner, key);
         match carrier.streams().headers().try_commit(key) {
             Ok(ControlFlow::Break(_)) => {
@@ -340,7 +341,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>> DuplexState<Tag, input::State<'d, D,
             }
             Err(error) => {
                 unsafe { pointer.as_ptr().drop_in_place() };
-                drop(row.into_uninit());
+                row.into_uninit();
                 unsafe { carrier.streams().unhold(key) };
                 let code = response::raw::reported(owner, key, error, mode, report);
 
@@ -359,8 +360,8 @@ const fn finish(error: FinishError) -> numbers::ErrorCode {
 
 const _: () = {
     assert!(
-        size_of::<input::State<'static, duplex::Never, event::Buf<'static>>>()
-            <= size_of::<event::Buf<'static>>()
+        size_of::<input::State<'static, duplex::Never, event::raw::Buf<'static>>>()
+            <= size_of::<event::raw::Buf<'static>>()
                 + size_of::<duplex::machine::Machine<'static, duplex::Never>>()
                 + 8
     );

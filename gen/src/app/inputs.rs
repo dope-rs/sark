@@ -225,10 +225,16 @@ fn parse_service(input: parse::ParseStream<'_>) -> syn::Result<Entry> {
     let path = input.parse::<syn::LitStr>()?;
     if method == "FILES" {
         if let Some(protocol) = protocol {
-            return Err(syn::Error::new_spanned(protocol, "FILES cannot name a protocol"));
+            return Err(syn::Error::new_spanned(
+                protocol,
+                "FILES cannot name a protocol",
+            ));
         }
         if !path.value().starts_with('/') {
-            return Err(syn::Error::new_spanned(path, "FILES requires an absolute mount prefix"));
+            return Err(syn::Error::new_spanned(
+                path,
+                "FILES requires an absolute mount prefix",
+            ));
         }
         input.parse::<syn::Token![=>]>()?;
         return Ok(Entry::Files(path, input.parse()?));

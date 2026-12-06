@@ -60,26 +60,10 @@ fn response_arm(
         response,
         output,
         quotas,
-        life,
         exchange,
-        date,
-        ctx,
-        driver,
-        polling,
+        turn,
     ] = names.locals([
-        "member",
-        "parent",
-        "child",
-        "id",
-        "response",
-        "output",
-        "quotas",
-        "lifecycle",
-        "exchange",
-        "date",
-        "ctx",
-        "driver",
-        "poll_future",
+        "member", "parent", "child", "id", "response", "output", "quotas", "exchange", "turn",
     ]);
     let activate = names.ident("__ACTIVATE_ONLY");
     let (_, quota) = flat::quota(task.quota(), quote!(#quotas));
@@ -111,10 +95,8 @@ fn response_arm(
                 #output.complete::<
                     #activate, #fresh, #streams, _, #identity, #wire, #mode, Self,
                     #future, _, #route, _, _, _, _>(
-                    #member, #child, #id, #response,
-                    #parent, #case, #stream, #quota,
-                    #life, #exchange,
-                    #date, #ctx, #driver, #polling,
+                    #member, (#child, #id, #response), (#parent, #case, #stream),
+                    #quota, #exchange, #turn,
                 )
             }
         }
@@ -134,35 +116,16 @@ fn stream_arm(
     let end = flat::end(task);
     let end_case = flat::case(&phase, &end);
     let variant = if ended { end } else { task.phase("Body") };
-    let [
-        member,
-        parent,
-        child,
-        output,
-        quotas,
-        life,
-        exchange,
-        ctx,
-        driver,
-    ] = names.locals([
-        "member",
-        "parent",
-        "child",
-        "output",
-        "quotas",
-        "lifecycle",
-        "exchange",
-        "ctx",
-        "driver",
+    let [member, parent, child, output, quotas, exchange, turn] = names.locals([
+        "member", "parent", "child", "output", "quotas", "exchange", "turn",
     ]);
     let activate = names.ident("__ACTIVATE_ONLY");
     let (_, quota) = flat::quota(task.quota(), quote!(#quotas));
     if ended {
         return quote! {
             #project::#variant {} => unsafe {
-                #output.active.poll_end::<#activate, _, _, _, _, _, _, _>(
-                    #member, #quota, #life, &mut #output.session, #exchange,
-                    &mut #output.connection, #ctx, #driver,
+                #output.poll_end::<#activate, _, _, _, _, _, _, _>(
+                    #member, #quota, #exchange, #turn,
                 )
             },
         };
@@ -179,10 +142,8 @@ fn stream_arm(
             let #child = ::core::ptr::NonNull::from(unsafe { #child.get_unchecked_mut() });
             let #counter = ::core::ptr::NonNull::from(#counter);
             unsafe {
-                #output.active.poll::<#activate, #fresh, _, #stream, #kind, _, _, _, _, _, _, _>(
-                    #member, #child, #counter, #parent, #end_case,
-                    #quota, #life, &mut #output.session, #exchange,
-                    &mut #output.connection, #ctx, #driver,
+                #output.poll_stream::<#activate, #fresh, _, #stream, #kind, _, _, _, _, _, _, _>(
+                    #member, (#child, #counter), (#parent, #end_case), #quota, #exchange, #turn,
                 )
             }
         }
@@ -290,30 +251,24 @@ pub(super) fn methods(
     let activate = names.ident("__ACTIVATE_ONLY");
     let [
         this,
-        date,
         output,
-        ctx,
-        driver,
         life,
         active,
         tasks,
         quotas,
         exchange,
-        polling,
+        turn,
         member,
         id_value,
     ] = names.locals([
         "this",
-        "date",
         "output",
-        "ctx",
-        "driver",
         "lifecycle",
         "active",
         "tasks",
         "quotas",
         "exchange",
-        "poll_future",
+        "turn",
         "member",
         "id",
     ]);
@@ -338,14 +293,11 @@ pub(super) fn methods(
     let poll = if enabled {
         quote! {
             let mut #this = self.project();
-            let mut #tasks = #this.#f_tasks.as_mut().scope();
+            let mut #tasks = #this.#f_tasks.as_mut().reborrow();
             #output.poll::<
                 #activate, { ::core::primitive::u32::MAX as ::core::primitive::usize },
                 #identity, #wire, #mode, Self,
-            >(
-                &mut #tasks, #quota, #life, #date,
-                #ctx, #driver, #polling,
-            )
+            >(&mut #tasks, #quota, #turn)
         }
     } else {
         quote!(::core::ops::ControlFlow::Continue(()))
@@ -353,7 +305,7 @@ pub(super) fn methods(
     let close = if enabled {
         quote! {
             let mut #this = self.project();
-            let mut #tasks = #this.#f_tasks.as_mut().scope();
+            let mut #tasks = #this.#f_tasks.as_mut().reborrow();
             #output.cancel::<
                 { ::core::primitive::u32::MAX as ::core::primitive::usize },
                 #wire, #mode, Self,
@@ -374,6 +326,7 @@ pub(super) fn methods(
     };
     let id = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #identity>);
     let ex_id = quote!(#core::life::exchange::Id<#id, u64>);
+    let turn_ty = quote!(#h1::session::output::raw::Turn<'_, 'd, #mode, #native>);
     let response = quote!(#h1::session::output::raw::Response<
         'd, Self::Activity, <#mode as #core::life::sequence::Mode<#id>>::Session,
     >);
@@ -383,10 +336,7 @@ pub(super) fn methods(
 
         fn poll<const #activate: bool>(
             self: ::core::pin::Pin<&mut Self>,
-            #output: &mut #response, #life: &mut #mode,
-            #date: &#h1::server::date::Clock, #ctx: &mut #native,
-            #driver: &mut #fiber::dope::core::driver::Local<'d>,
-            #polling: bool,
+            #output: &mut #response, #turn: &mut #turn_ty,
         ) -> ::core::ops::ControlFlow<()> { #poll }
 
         fn cancel(
@@ -397,10 +347,7 @@ pub(super) fn methods(
         fn poll_slot<const #activate: bool>(
             mut #member: #http::o3::depot::arena::slab::raw::Anchored<'_, Self::Task, #identity>,
             #output: &mut #response,
-            #quotas: &mut Self::Quotas, #life: &mut #mode,
-            #date: &#h1::server::date::Clock, #ctx: &mut #native,
-            #driver: &mut #fiber::dope::core::driver::Local<'d>,
-            #polling: bool, #exchange: #ex_id,
+            #quotas: &mut Self::Quotas, #turn: &mut #turn_ty, #exchange: #ex_id,
         ) -> ::core::ops::ControlFlow<()> { #selected }
 
         fn cancel_slot(

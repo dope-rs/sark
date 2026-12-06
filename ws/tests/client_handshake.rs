@@ -126,7 +126,10 @@ fn splits_keep_admission() {
     let mut fields = Admission::default();
     for (split, byte) in head.iter().enumerate() {
         let mut progress = parser.progress();
-        while let Some(field) = progress.read::<upgrade::Error>().expect("response fragment") {
+        while let Some(field) = progress
+            .read::<upgrade::Error>()
+            .expect("response fragment")
+        {
             fields
                 .push(field.name(), field.value())
                 .expect("upgrade field");
@@ -137,7 +140,10 @@ fn splits_keep_admission() {
             .expect("append head");
     }
     let mut progress = parser.progress();
-    while let Some(field) = progress.read::<upgrade::Error>().expect("complete response") {
+    while let Some(field) = progress
+        .read::<upgrade::Error>()
+        .expect("complete response")
+    {
         fields
             .push(field.name(), field.value())
             .expect("upgrade field");

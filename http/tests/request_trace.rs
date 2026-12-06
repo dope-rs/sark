@@ -2,14 +2,13 @@ pub mod common;
 
 use std::convert::Infallible;
 
-use common::head::trace::{CONTEXTS, REPLACEMENTS, Read as _};
+use common::head::trace::{Build, CONTEXTS, REPLACEMENTS, Read as _};
 use dope_test::alloc::Tracker;
-use o3::buffer::storage;
 use sark_http::h1::{
     head::{
         Limit, ParseError,
         request::{
-            Parts, offers,
+            offers,
             trace::{self, Context, Owned},
         },
     },
@@ -69,14 +68,19 @@ fn replace_before_host() {
             );
             let mut context = None;
             let mut parser = sark_http::h1::head::request::scan::State::new(
-                head.as_ref().bytes(), Limit::DEFAULT,
+                head.as_ref().bytes(),
+                Limit::DEFAULT,
             );
-            while let Some(field) = parser.read_borrowed::<Infallible>().expect("rewritten syntax") {
+            while let Some(field) = parser
+                .read_borrowed::<Infallible>()
+                .expect("rewritten syntax")
+            {
                 if field.name().eq_ignore_ascii_case(b"traceparent") {
                     context = Context::parse(field.value());
                 }
             }
-            let sark_http::h1::head::request::scan::Progress::Complete(parsed) = parser.finish() else {
+            let sark_http::h1::head::request::scan::Progress::Complete(parsed) = parser.finish()
+            else {
                 panic!("complete rewrite");
             };
             let parsed = parsed.into_route();
@@ -128,20 +132,12 @@ fn exact_capacity_failure() {
 #[test]
 fn duplicate_lines() {
     let wire = b"GET / HTTP/1.1\r\nHost: example.test\r\ntraceparent: x\r\ntraceparent: y\r\n\r\n";
-    let mut bytes = storage::Owned::try_with(wire.len()).expect("test capacity");
-    bytes.try_extend(wire).expect("test input fits");
-    let result = Parts::traced(bytes, Limit::DEFAULT);
-    let cause = result.err().expect("duplicate trace fields");
-    let cause = match cause {
-        ParseError::Sink(cause) => Some(cause),
-        _ => None,
-    }
-    .expect("exact trace duplicate");
-    assert_eq!(
-        cause.first.get(wire),
-        Some(b"traceparent: x\r\n".as_slice())
-    );
-    assert_eq!(cause.next.get(wire), Some(b"traceparent: y\r\n".as_slice()));
+    assert!(matches!(
+        Owned::try_read(wire, 0),
+        Err(Build::Parse(ParseError::Sink(cause)))
+            if cause.first.get(wire) == Some(b"traceparent: x\r\n".as_slice())
+                && cause.next.get(wire) == Some(b"traceparent: y\r\n".as_slice())
+    ));
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use common::protocol::Session;
 use o3::buffer::resident::bound;
 use sark_h2::server::service;
+use sark_http::field::metadata::block::Response;
 
 pub mod common;
 
@@ -12,7 +13,6 @@ use dope_test::harness::{peer::Peer, server::Pair};
 use o3::base::time::Positive;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{event::Event, machine::Connection},
     frame::numbers::ErrorCode,
 };
@@ -45,7 +45,7 @@ fn reset_completes_drain() {
                 let socket = Peer::at(address)
                     .try_read(Duration::from_secs(2))
                     .expect("connect H2 peer");
-                let mut client = Connection::<ClientRole>::try_new().expect("H2 client");
+                let mut client = Connection::<Response>::try_new().expect("H2 client");
                 let stream = client
                     .streams()
                     .headers()

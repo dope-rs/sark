@@ -3,14 +3,13 @@ use std::mem;
 use sark_http::{
     field,
     field::metadata::{Metadata, block},
-    payload::response::status,
 };
 
 use crate::{
     Reason, metadata,
     protocol::{
         fields,
-        section::{self, owner::Valid, seal},
+        section::{self, Valid},
     },
 };
 
@@ -59,13 +58,8 @@ impl Head {
     }
 
     pub(crate) fn from_owner(fields: section::Owner) -> Result<Self, crate::Status> {
-        use section::View;
-
-        let fields = Valid::try_from::<block::Response>(fields, block::Kind::Initial)?;
-        if View::<Valid>::new(&fields).code().is_some()
-            || View::<Valid>::new(&fields).is_present(seal::Field::First)
-            || View::<Valid>::new(&fields).is_present(seal::Field::Second)
-        {
+        let fields = Valid::admit::<block::Response>(fields, block::Kind::Initial)?;
+        if fields.header().has_status() {
             return Err(crate::Status::new(
                 crate::Code::Internal,
                 Reason::EarlyStatus,
@@ -74,21 +68,12 @@ impl Head {
         Ok(Self { fields })
     }
 
-    pub(crate) fn http_status(&self) -> status::Code {
-        // SAFETY: Head admits Response fields, which require a valid HTTP status.
-        // Its frozen owner retains that nonzero value in the complete prefix.
-        unsafe {
-            self.fields
-                .bytes()
-                .as_ptr()
-                .add(seal::HTTP_STATUS)
-                .cast::<status::Code>()
-                .read_unaligned()
-        }
+    pub(crate) fn is_grpc(&self) -> bool {
+        self.fields.header().grpc
     }
 
-    pub(crate) fn is_grpc(&self) -> bool {
-        section::View::<Valid>::new(&self.fields).is_grpc()
+    pub(in crate::protocol) fn owner(&self) -> &Valid {
+        &self.fields
     }
 
     pub fn metadata(&self) -> metadata::View<'_> {

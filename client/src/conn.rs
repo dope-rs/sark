@@ -1,4 +1,4 @@
-use std::{convert::Infallible, mem::size_of, num::NonZero, ops};
+use std::{convert::Infallible, mem::size_of, ops};
 
 use crate::{capacity, exchange::net};
 use dope::core::{Errno, driver::schedule::app};
@@ -8,10 +8,7 @@ use dope::manifold::network::conn::egress::reserve::exact;
 use dope::manifold::network::conn::event;
 use dope_fiber::reply::{self, usage::Footprint};
 use o3::base::cell::region;
-use o3::{
-    depot::{arena::pool, queue::indexed::lanes::entry},
-    mem::rc,
-};
+use o3::{depot::arena::pool, mem::rc};
 
 /// A connection cause whose owner can be retained without copying its payload.
 pub trait Detail: Sized {
@@ -69,7 +66,6 @@ impl<E> ops::Deref for Cause<'_, E> {
 pub enum Error<D = Infallible> {
     Classified(Kind),
     Park(event::ParkError),
-    Ready(entry::Error<NonZero<u32>>),
     Retain(rc::Error),
     Ingress(receive::Failure),
     Egress(exact::Failure),
@@ -133,7 +129,7 @@ impl<D> Error<D> {
         match self {
             Self::Classified(kind) => *kind,
             Self::Park(_) => Kind::Receive,
-            Self::Ready(_) | Self::Retain(_) | Self::Ingress(_) | Self::Egress(_) => {
+            Self::Retain(_) | Self::Ingress(_) | Self::Egress(_) => {
                 Kind::Local(close::LocalOrigin::ResourceFailure)
             }
             Self::Receive { .. } | Self::Transmit { wire: None, .. } => Kind::Transport,
@@ -147,7 +143,6 @@ impl<D> Error<D> {
             Self::Transmit { wire, .. } => wire.as_ref(),
             Self::Classified(_)
             | Self::Park(_)
-            | Self::Ready(_)
             | Self::Retain(_)
             | Self::Ingress(_)
             | Self::Egress(_)
@@ -162,7 +157,6 @@ impl Error<Infallible> {
         match self {
             Self::Classified(kind) => Error::Classified(kind),
             Self::Park(error) => Error::Park(error),
-            Self::Ready(error) => Error::Ready(error),
             Self::Retain(error) => Error::Retain(error),
             Self::Ingress(error) => Error::Ingress(error),
             Self::Egress(error) => Error::Egress(error),
@@ -186,7 +180,6 @@ impl<D: Detail> Error<D> {
         Ok(match self {
             Self::Classified(kind) => Self::Classified(*kind),
             Self::Park(error) => Self::Park(*error),
-            Self::Ready(error) => Self::Ready(*error),
             Self::Retain(error) => Self::Retain(*error),
             Self::Ingress(error) => Self::Ingress(*error),
             Self::Egress(error) => Self::Egress(*error),

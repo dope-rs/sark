@@ -32,10 +32,7 @@ fn data_before_fin() {
     conn.reply().finish(Id::ZERO).expect("finish");
     let data = conn.events().poll_write().expect("write").expect("data");
     assert_eq!(data.boundary(), Boundary::More);
-    assert_eq!(
-        data.try_bytes().expect("H3 wire bytes"),
-        b"\x00\x04body"
-    );
+    assert_eq!(data.try_bytes().expect("H3 wire bytes"), b"\x00\x04body");
     let end = conn.events().poll_write().expect("write").expect("finish");
     assert_eq!(end.boundary(), Boundary::End);
     assert!(end.try_bytes().expect("H3 wire bytes").is_empty());

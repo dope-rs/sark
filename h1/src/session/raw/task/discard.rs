@@ -1,5 +1,5 @@
 use crate::{
-    session::{self, Empty},
+    session::{self},
     wire::{self, body::Complete},
 };
 use core::{mem::MaybeUninit, ops::ControlFlow, pin::Pin, ptr};
@@ -12,7 +12,6 @@ use sark_core::{
     body::{admit, credit, flow},
     decode,
     life::{self, exchange, sequence},
-    manifold::Content,
     route,
 };
 
@@ -53,26 +52,12 @@ pub(super) unsafe fn cancel<'d, R, Tag, B, Frame, ID, L>(
 
 pub(super) unsafe fn finish<'env, 'd, 'out, 'a, 'w, const OP: usize, D, ID, W, L, B, Frame>(
     app: Pin<&mut D>,
-    selected: *mut session::raw::DiscardedTaskInput<
-        'd,
-        D::Tag,
-        D::Schema,
-        conn::Id<'d, ID>,
-        B,
-        Frame,
-    >,
-    state: *mut D::Request,
-    turn: &mut session::raw::Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
+    scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
     input: &mut crate::Cursor<'_, '_>,
-    life: &mut L,
     exchange: exchange::Id<conn::Id<'d, ID>, u64>,
     complete: Complete,
-    empty: D::Tag,
-    native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-) -> ControlFlow<
-    session::Completion,
-    Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
->
+    native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
 where
     'd: 'a + 'w,
     ID: Identity,
@@ -82,6 +67,16 @@ where
     D: super::Task<'env, 'd, ID, W, L, OP>,
     D::Schema: route::Own<'d, Codec = ()>,
 {
+    let session::raw::RequestScope { state, turn, life } = scope;
+    let turn = unsafe { &mut *turn };
+    let selected = state.cast::<session::raw::DiscardedTaskInput<
+        'd,
+        D::Tag,
+        D::Schema,
+        conn::Id<'d, ID>,
+        B,
+        Frame,
+    >>();
     let target = unsafe {
         ptr::addr_of_mut!(
             (*state.cast::<session::raw::DiscardedTaskFinished<
@@ -102,7 +97,7 @@ where
     } = unsafe { &mut *selected };
     life.observe(life::Event::InputFinished(exchange));
     let mut event = life.body(exchange);
-    *tag = empty;
+    *tag = D::EMPTY_TAG;
     unsafe {
         ptr::drop_in_place(ingress);
     }
@@ -127,9 +122,7 @@ where
             exchange.retire(life, life::Outcome::Rejected);
             turn.writer.capture = Default::default();
             turn.writer.output.reason = Some(reason);
-            return ControlFlow::Break(unsafe {
-                turn.idle(state, input, native, life, exchange.connection())
-            });
+            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
         }
     };
     let fields = unsafe { ptr::read(fields) };
@@ -137,20 +130,19 @@ where
     let request = <D::Schema as route::Own<'d>>::finish(fields, owner, (), id);
     credit::Mutation::BuildReady.record(&mut event);
     drop(event);
-    unsafe {
-        super::install::<OP, true, D, ID, W, L, _>(
-            app,
-            state,
-            turn,
-            input,
-            life,
-            (),
-            exchange,
-            id,
-            response,
-            complete.consumed,
-            request,
-            native,
-        )
-    }
+    let message = session::raw::Message {
+        exchange,
+        id,
+        response,
+    };
+    super::install::<OP, true, D, ID, W, L>(
+        app,
+        turn,
+        life,
+        input,
+        message,
+        complete.consumed,
+        request,
+    );
+    ControlFlow::Break(unsafe { turn.idle(state, input, native, life) })
 }

@@ -9,10 +9,7 @@ use sark_http::field::metadata::{
 use crate::{
     conn::{
         self,
-        io::{
-            ingress::Parts,
-            write::feedback::Feedback,
-        },
+        io::{ingress::Parts, write::feedback::Feedback},
     },
     qpack::{
         self,

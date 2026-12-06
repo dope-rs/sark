@@ -12,8 +12,9 @@ use common::{
 };
 use dope::{
     core::{
+        dope_sys::io::reactor::event::Reclaimed,
         driver::route::{FrameworkTag, Tag, kind},
-        io::{Reclaimed, socket::Backlog},
+        io::socket::Backlog,
     },
     manifold::app::env::quota,
 };
@@ -55,7 +56,7 @@ fn opening_has_one_owner() {
             },
             process::STACK,
             |join| {
-                let result = (|| {
+                let allocation = {
                     let proof = rc::Rc::new(cell::Cell::new(None));
                     let sink = rc::Rc::clone(&proof);
                     let auth = headers::Field::new("Authorization", String::from("Bearer token"))
@@ -63,7 +64,7 @@ fn opening_has_one_owner() {
                     let config = client::Config::new("127.0.0.1", "/ws");
                     let config = config.expect("WebSocket configuration");
                     let opened = topology::Plan::new(addr, config, 1, 16)
-                        .enter::<_, mode::Observe, _, _>(
+                        .enter::<_, mode::Observe, _>(
                             Meter { proof: sink, auth },
                             |app| {
                                 let handle = app.root_client();
@@ -75,14 +76,6 @@ fn opening_has_one_owner() {
                                 Ok::<_, fibers::Run>(())
                             },
                             &mut retired,
-                            |native| {
-                                native
-                                    .expect("native WebSocket runtime")
-                                    .expect("WebSocket connector")
-                                    .unwrap_or_else(|error| {
-                                        panic!("WebSocket session: {:?}", error.cause())
-                                    })
-                            },
                         );
                     opened
                         .as_ref()
@@ -90,8 +83,8 @@ fn opening_has_one_owner() {
                         .as_ref()
                         .expect("WebSocket operation");
                     proof.take().expect("handshake allocation proof")
-                })();
-                (result, join.finish())
+                };
+                (allocation, join.finish())
             },
         )
         .expect("allocation probe server");
@@ -146,7 +139,8 @@ fn codec_round_trip() -> Result<(), Failure> {
                     sock,
                     ctx,
                     |app, wait| {
-                        app.drive_until(wait).expect("WebSocket drive");
+                        let exit = app.drive_until(wait).expect("WebSocket drive");
+                        assert!(exit.is_continue());
                     },
                     &mut reports,
                     |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
@@ -156,25 +150,14 @@ fn codec_round_trip() -> Result<(), Failure> {
                     "WebSocket reply: {:?}",
                     failures.borrow()
                 );
-                assert!(
-                    reports.events().expect("valid reclamation").is_empty(),
-                    "unexpected reports server operations: {reports:?}"
-                );
+                reports.assert_empty();
                 Ok::<(), convert::Infallible>(())
             },
             |addr| {
                 let mut retired = reclaim::Events(Vec::new());
                 let config = client::Config::new("127.0.0.1", "/ws");
                 let config = config.expect("WebSocket configuration");
-                let seen =
-                    Probe::new(addr, config).run(Goal::Echo("ping"), &mut retired, |native| {
-                        native
-                            .expect("native WebSocket runtime")
-                            .expect("WebSocket connector")
-                            .unwrap_or_else(|error| {
-                                panic!("WebSocket session: {:?}", error.cause())
-                            })
-                    })?;
+                let seen = Probe::new(addr, config).run(Goal::Echo("ping"), &mut retired)?;
                 assert_eq!(seen.reply(), Some("pong"));
                 let retired = retired.0;
                 assert!(

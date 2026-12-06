@@ -1,13 +1,9 @@
-use std::{borrow::Borrow, ops};
+use std::ops;
 
-use o3::buffer::{
-    self,
-    pool::{self, owners},
-};
+use o3::buffer::pool::{self, owners};
 
 use crate::{
     field::scan::Match,
-    h1::head::line,
     request::{RangeError, span},
 };
 
@@ -34,17 +30,10 @@ impl<'a, const WIRE: bool> Entries<'a, WIRE> {
 
 impl<'a> Entries<'a, true> {
     pub(crate) fn decoded(bytes: &'a [u8], offset: usize) -> Self {
-        Self { rest: bytes, origin: bytes.as_ptr().addr().wrapping_sub(offset) }
-    }
-
-    pub(crate) fn line<S: buffer::raw::Source, P: Borrow<line::Parts>>(
-        request: &'a line::Request<S, P>,
-    ) -> Option<Self> {
-        let span = request.plan().query_span()?;
-        let source = request.source();
-        // SAFETY: the line or its snapshot preserves the same bytes and compact offsets.
-        let rest = unsafe { source.get_unchecked(span.start()..span.end()) };
-        Some(Self::from_source(source, rest))
+        Self {
+            rest: bytes,
+            origin: bytes.as_ptr().addr().wrapping_sub(offset),
+        }
     }
 
     pub fn target<S>(

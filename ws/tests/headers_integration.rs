@@ -5,7 +5,7 @@ use dope_test::reclaim;
 use std::{io::Read, net::TcpListener, str};
 
 use common::{app, client::Probe, upgrade::OWNED_HEADERS};
-use dope::core::io::Reclaimed;
+use dope::core::dope_sys::io::reactor::event::Reclaimed;
 use sark_http::field;
 use sark_ws::{client, client::headers};
 
@@ -85,7 +85,7 @@ fn owned_headers_are_unique() {
     {
         let sock = TcpListener::bind("127.0.0.1:0").expect("bind handshake probe");
         let addr = sock.local_addr().expect("handshake probe address");
-        let ((), req) = thread::Join::scope(
+        let req = thread::Join::scope(
             move || {
                 let (mut stream, _) = sock.accept().expect("accept handshake probe");
                 let req = app::Upgrade::new(&stream).try_head().expect("request head");
@@ -97,37 +97,27 @@ fn owned_headers_are_unique() {
             },
             process::STACK,
             |join| {
-                let result = (|| {
-                    let config = {
-                        let agent = String::from("sark\tcafé");
-                        let name = String::from("X-Configured");
-                        let value = String::from("config");
-                        let config = client::Config::new("[::1]:443", "/ws/%2F?q=%0D%0A");
-                        let config = config.expect("endpoint");
-                        let config = config.user_agent(agent.as_str());
-                        let config = config.expect("agent");
-                        let config = config.with_header(name.as_str(), value.as_str());
-                        let config = config.expect("header");
-                        let config = config.with_header("X-Removed", "gone");
-                        config.expect("header")
-                    };
-                    let probe = Probe::new(addr, config)
-                        .with_headers(vec![("X-Dynamic".into(), "handler".into())]);
-                    let probe = probe.expect("headers");
-                    drop(probe.omit(vec!["x-removed".into()]).run(
-                        Goal::Open,
-                        &mut retired,
-                        |native| {
-                            native
-                                .expect("native WebSocket runtime")
-                                .expect("WebSocket connector")
-                                .unwrap_or_else(|error| {
-                                    panic!("WebSocket session: {:?}", error.cause())
-                                })
-                        },
-                    ));
-                })();
-                (result, join.finish())
+                let config = {
+                    let agent = String::from("sark\tcafé");
+                    let name = String::from("X-Configured");
+                    let value = String::from("config");
+                    let config = client::Config::new("[::1]:443", "/ws/%2F?q=%0D%0A");
+                    let config = config.expect("endpoint");
+                    let config = config.user_agent(agent.as_str());
+                    let config = config.expect("agent");
+                    let config = config.with_header(name.as_str(), value.as_str());
+                    let config = config.expect("header");
+                    let config = config.with_header("X-Removed", "gone");
+                    config.expect("header")
+                };
+                let probe = Probe::new(addr, config)
+                    .with_headers(vec![("X-Dynamic".into(), "handler".into())]);
+                let probe = probe.expect("headers");
+                probe
+                    .omit(vec!["x-removed".into()])
+                    .run(Goal::Open, &mut retired)
+                    .expect("opening handshake");
+                join.finish()
             },
         )
         .expect("handshake probe");

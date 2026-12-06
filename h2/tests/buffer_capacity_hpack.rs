@@ -9,7 +9,6 @@ pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{
         DataBlock, Error,
         config::{Config, Settings},
@@ -24,6 +23,7 @@ use sark_h2::{
     hpack::encode::Encoder,
     stream::Id,
 };
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::field::{self, metadata::map::record::Entry};
 
 use crate::common::{
@@ -38,13 +38,13 @@ use crate::common::{
 
 #[test]
 fn rejection_keeps_hpack() {
-    let mut client = Connection::<ClientRole>::try_new().expect("construct the HPACK client");
+    let mut client = Connection::<Response>::try_new().expect("construct the HPACK client");
     let id = client
         .streams()
         .headers()
         .request(POST, Boundary::More)
         .expect("capacity fixture");
-    let mut server = Connection::<ServerRole>::with_config(Config {
+    let mut server = Connection::<Plan>::with_config(Config {
         outbound_capacity: 64,
         ..Config::default()
     })
@@ -366,9 +366,7 @@ fn oversize_keeps_encoder() {
         )
         .expect("request stream");
         writer.finish().expect("finish the admitted stream");
-        let error = result
-            .err()
-            .expect("an oversized block cannot become temporary pressure");
+        let error = result.expect_err("an oversized block cannot become temporary pressure");
         assert!(!error.is_pressure());
         let Error::HeaderWire(cause) = error else {
             panic!("expected exact wire capacity error: {error:?}");
@@ -416,7 +414,7 @@ fn oversize_keeps_encoder() {
 
 #[test]
 fn reset_commits_hpack_once() {
-    let mut server = Connection::<ServerRole>::with_config(Config {
+    let mut server = Connection::<Plan>::with_config(Config {
         outbound_capacity: 60,
         ..Config::default()
     })
@@ -439,13 +437,8 @@ fn reset_commits_hpack_once() {
         Entry::new(b":path", b"/"),
         Entry::new(b"x-base", b"good"),
     ];
-    let _ = server
-        .ingress()
-        .ingest(
-            &capacity::Fields::new(Id::FIRST_CLIENT, &valid)
-                .try_encode(&mut encoder)
-                .expect("capacity fixture"),
-        )
+    Session::new(&mut server)
+        .try_feed(capacity::Fields::new(Id::FIRST_CLIENT, &valid).try_encode(&mut encoder))
         .expect("ingest the initial valid header block");
     Session::new(&mut server).try_drain().expect("drain input");
 
@@ -501,7 +494,7 @@ fn reset_commits_hpack_once() {
 
 #[test]
 fn refusal_advances_hpack() {
-    let mut server = Connection::<ServerRole>::with_config(Config {
+    let mut server = Connection::<Plan>::with_config(Config {
         stream_capacity: 1,
         recv_window_target: 65_535,
         ..Config::default()
@@ -518,19 +511,14 @@ fn refusal_advances_hpack() {
         Entry::new(b":path", b"/"),
         Entry::new(b"x-base", b"good"),
     ];
-    let _ = server
-        .ingress()
-        .ingest(
-            &capacity::Fields::new(Id::FIRST_CLIENT, &base)
-                .try_encode(&mut encoder)
-                .expect("capacity fixture"),
-        )
+    Session::new(&mut server)
+        .try_feed(capacity::Fields::new(Id::FIRST_CLIENT, &base).try_encode(&mut encoder))
         .expect("ingest the admitted header block");
     assert!(matches!(
         Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Head { stream_id: sid, .. }) if sid.id() == Id::FIRST_CLIENT
     ));
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
 
     let refused = [
         Entry::new(b":method", b"GET"),
@@ -565,17 +553,12 @@ fn refusal_advances_hpack() {
         Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Ping { ack: Ack::Required, opaque }) if opaque == *b"refused!"
     ));
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
     server.transfer().drain(usize::MAX);
-    let _ = server
-        .ingress()
-        .ingest(
-            &Frame::new(id.into_u32(), b"in flight")
-                .try_data(Boundary::More)
-                .expect("late refused DATA"),
-        )
+    Session::new(&mut server)
+        .try_feed(Frame::new(id.into_u32(), b"in flight").try_data(Boundary::More))
         .expect("discard late refused DATA");
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
     assert_eq!(
         Wire::new(server.output().0).try_reset().expect("reset"),
         Some((id, ErrorCode::StreamClosed))
@@ -593,12 +576,10 @@ fn refusal_advances_hpack() {
         .expect("finish the admitted stream");
     server.transfer().drain(usize::MAX);
 
-    let _ = server
-        .ingress()
-        .ingest(
-            &capacity::Fields::new(Id::new(5).expect("construct stream five"), &base)
-                .try_encode(&mut encoder)
-                .expect("capacity fixture"),
+    Session::new(&mut server)
+        .try_feed(
+            capacity::Fields::new(Id::new(5).expect("construct stream five"), &base)
+                .try_encode(&mut encoder),
         )
         .expect("decode the header block after refusal");
     let mut found = false;
@@ -622,7 +603,7 @@ fn refusal_advances_hpack() {
 fn fragments_precede_reset() {
     let mut settings = Settings::DEFAULT;
     settings.max_concurrent_streams = Some(0);
-    let mut server = Connection::<ServerRole>::with_config(Config {
+    let mut server = Connection::<Plan>::with_config(Config {
         local_settings: settings,
         recv_window_target: 65_535,
         ..Config::default()
@@ -671,5 +652,5 @@ fn fragments_precede_reset() {
             .expect("capacity fixture"),
         1
     );
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
 }

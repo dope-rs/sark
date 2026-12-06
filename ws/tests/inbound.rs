@@ -85,17 +85,16 @@ fn direct_borrow() {
 fn ping_retry() -> Result<(), &'static str> {
     let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
     let wire = [0x89, 2, b'o', b'k'];
-    let Some(inbound::Prepared::Required(need)) = input.try_prepare(&wire)
-        .map_err(|_| "ping admission")?
+    let Some(inbound::Prepared::Required(_)) =
+        input.try_prepare(&wire).map_err(|_| "ping admission")?
     else {
         return Err("ping kind");
     };
-    drop(need);
     if input.required() != Some(wire.len()) {
         return Err("ping pending");
     }
-    let Some(inbound::Prepared::Required(need)) = input.try_prepare(&wire)
-        .map_err(|_| "ping retry")?
+    let Some(inbound::Prepared::Required(need)) =
+        input.try_prepare(&wire).map_err(|_| "ping retry")?
     else {
         return Err("ping retry kind");
     };
@@ -109,17 +108,16 @@ fn ping_retry() -> Result<(), &'static str> {
 fn close_retry() -> Result<(), &'static str> {
     let mut input = inbound::Inbound::<inbound::ServerPeer>::new(usize::MAX);
     let wire = [0x88, 5, 0x03, 0xe8, b'b', b'y', b'e'];
-    let Some(inbound::Prepared::Required(need)) = input.try_prepare(&wire)
-        .map_err(|_| "close admission")?
+    let Some(inbound::Prepared::Required(_)) =
+        input.try_prepare(&wire).map_err(|_| "close admission")?
     else {
         return Err("close kind");
     };
-    drop(need);
     if input.required() != Some(wire.len()) {
         return Err("close pending");
     }
-    let Some(inbound::Prepared::Required(need)) = input.try_prepare(&wire)
-        .map_err(|_| "close retry")?
+    let Some(inbound::Prepared::Required(need)) =
+        input.try_prepare(&wire).map_err(|_| "close retry")?
     else {
         return Err("close retry kind");
     };

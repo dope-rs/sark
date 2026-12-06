@@ -9,13 +9,11 @@ use std::pin::Pin;
 use dope_test::alloc::Tracker;
 use o3::{base::cell::region, buffer::resident};
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{
-    ClientRole, ServerRole,
-    conn::{
-        config::{Config, Validated},
-        machine::Connection,
-    },
+use sark_h2::conn::{
+    config::{Config, Validated},
+    machine::Connection,
 };
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::field::metadata::section::rules;
 
 use crate::common::headers::{Authority, Generated};
@@ -25,14 +23,14 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn writes_generated() {
-    let mut client = Connection::<ClientRole>::try_new().expect("client allocation");
+    let mut client = Connection::<Response>::try_new().expect("client allocation");
     client
         .streams()
         .headers()
         .request(Generated(b"direct%value"), Boundary::End)
         .expect("matching generated length");
 
-    let mut server = Connection::<ServerRole>::try_new().expect("server allocation");
+    let mut server = Connection::<Plan>::try_new().expect("server allocation");
     let _ = server
         .ingress()
         .ingest(client.output().0)
@@ -55,7 +53,7 @@ fn writes_generated() {
 
 #[test]
 fn fragment_has_no_alloc() {
-    let mut conn: Connection<ServerRole, rules::Discard> = Validated::new(Config::default())
+    let mut conn: Connection<Plan, rules::Discard> = Validated::new(Config::default())
         .expect("default H2 configuration")
         .open()
         .expect("server allocation");
@@ -74,7 +72,6 @@ fn fragment_has_no_alloc() {
         .expect("second fragment");
     Session::new(&mut conn)
         .try_finish()
-        .ok()
         .expect("request must accept a terminal response");
 
     let (first, second) = Frames::try_new(3)
@@ -89,7 +86,6 @@ fn fragment_has_no_alloc() {
             .expect("second fragment");
         Session::new(&mut conn)
             .try_finish()
-            .ok()
             .expect("request must accept a terminal response");
     });
     assert_eq!(count, 0);
@@ -103,7 +99,7 @@ fn atomic_has_no_alloc() {
             .get_mut()
             .try_budget(Config::default().inbound_capacity, token.proof())
             .expect("ingress capacity");
-        let mut conn: Connection<ServerRole, rules::Discard, Shared<resident::State<'_>>> =
+        let mut conn: Connection<Plan, rules::Discard, Shared<resident::State<'_>>> =
             Validated::new(Config::default())
                 .expect("default H2 configuration")
                 .open()
@@ -152,7 +148,7 @@ fn atomic_has_no_alloc() {
 
 #[test]
 fn owners_have_no_alloc() {
-    let mut conn: Connection<ServerRole, rules::Discard> = Validated::new(Config::default())
+    let mut conn: Connection<Plan, rules::Discard> = Validated::new(Config::default())
         .expect("default H2 configuration")
         .open()
         .expect("server allocation");
@@ -170,7 +166,6 @@ fn owners_have_no_alloc() {
     }
     Session::new(&mut conn)
         .try_finish()
-        .ok()
         .expect("request must accept a terminal response");
 
     let frames = Frames::try_new(3)
@@ -184,7 +179,6 @@ fn owners_have_no_alloc() {
         }
         Session::new(&mut conn)
             .try_finish()
-            .ok()
             .expect("request must accept a terminal response");
     });
     assert_eq!(count, 0);
@@ -192,7 +186,7 @@ fn owners_have_no_alloc() {
 
 #[test]
 fn borrowed_allocates_two() {
-    let mut conn: Connection<ServerRole, rules::Discard> = Validated::new(Config::default())
+    let mut conn: Connection<Plan, rules::Discard> = Validated::new(Config::default())
         .expect("default H2 configuration")
         .open()
         .expect("server allocation");
@@ -210,7 +204,6 @@ fn borrowed_allocates_two() {
     }
     Session::new(&mut conn)
         .try_finish()
-        .ok()
         .expect("request must accept a terminal response");
 
     let frames = Frames::try_new(3)
@@ -224,7 +217,6 @@ fn borrowed_allocates_two() {
         }
         Session::new(&mut conn)
             .try_finish()
-            .ok()
             .expect("request must accept a terminal response");
     });
     assert_eq!(count, 2);
@@ -232,7 +224,7 @@ fn borrowed_allocates_two() {
 
 #[test]
 fn push_has_no_alloc() {
-    let mut conn = Connection::<ClientRole, rules::RetainRaw, Shared, Authority>::try_new()
+    let mut conn = Connection::<Response, rules::RetainRaw, Shared, Authority>::try_new()
         .expect("push client allocation");
     Session::new(&mut conn)
         .try_prime()

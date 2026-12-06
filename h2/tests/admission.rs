@@ -1,15 +1,15 @@
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{Admission, Error, config, machine::Connection},
     frame::numbers::ErrorCode,
     stream::Id,
 };
+use sark_http::field::metadata::block::Response;
 use sark_http::field::{self, Entry, Pseudo, Value};
 
 #[test]
 fn preserves_full_registry() {
-    let mut conn = Connection::<ClientRole>::with_config(config::Config {
+    let mut conn = Connection::<Response>::with_config(config::Config {
         stream_capacity: 1,
         ..config::Config::default()
     })

@@ -122,8 +122,8 @@ pub(super) fn push<P: rules::Plan, A: rules::Push>(
                 .ok_or(Error::Layout([start, name.len(), len]))?;
             let value_at = start + storage::Tag::PREFIX_LEN;
             let (first, second) = value.parts();
-            let append = pool::Append::try_prefixed(lease, prefix, [first, second])
-                .map_err(Error::Write)?;
+            let append =
+                pool::Append::try_prefixed(lease, prefix, [first, second]).map_err(Error::Write)?;
             let keep = if known == head::Name::Path && tag == storage::Tag::PATH {
                 state.path(value, value_at)
             } else {
@@ -131,12 +131,7 @@ pub(super) fn push<P: rules::Plan, A: rules::Push>(
             };
             if keep == rules::Retention::Retain {
                 append.commit();
-                state.store(
-                    known,
-                    rules::Store::Tagged(tag),
-                    value_at..end,
-                    lease,
-                );
+                state.store(known, rules::Store::Tagged(tag), value_at..end, lease);
             }
         }
     }

@@ -3,16 +3,17 @@ use common::{
     hpack::Fields,
     protocol::{rules::Request, session::Frame},
 };
-use sark_h2::{ServerRole, conn::event::Event, stream::Id};
+use sark_h2::{conn::event::Event, stream::Id};
 pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{frame::Block, hpack::encode::Encoder};
+use sark_http::field::metadata::block::Plan;
 use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn continues_after_failure() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let bad = Fields::new(&[
         Entry::new(b":scheme", b"http"),
         Entry::new(b":path", b"/"),
@@ -20,24 +21,14 @@ fn continues_after_failure() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &bad)
-                .try_headers(Boundary::End, Block::End)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &bad).try_headers(Boundary::End, Block::End))
         .expect("invalid request HEADERS frame fits ingress");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 
     let good = Request::new(&[]).try_encode().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(3, &good)
-                .try_headers(Boundary::End, Block::End)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(3, &good).try_headers(Boundary::End, Block::End))
         .expect("valid request HEADERS frame fits ingress");
     let ev = Session::new(&mut conn)
         .try_event()
@@ -53,7 +44,7 @@ fn continues_after_failure() {
 
 #[test]
 fn keeps_dynamic_updates() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let mut encoder = Encoder::try_new(4096).expect("HPACK encoder capacity");
     let bad = Fields::new(&[
         Entry::new(b":method", b"GET"),
@@ -64,15 +55,10 @@ fn keeps_dynamic_updates() {
     ])
     .try_with(&mut encoder)
     .expect("HPACK table");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &bad)
-                .try_headers(Boundary::End, Block::End)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &bad).try_headers(Boundary::End, Block::End))
         .expect("invalid dynamic-table HEADERS frame fits ingress");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 
     let good = Fields::new(&[
         Entry::new(b":method", b"GET"),
@@ -82,13 +68,8 @@ fn keeps_dynamic_updates() {
     ])
     .try_with(&mut encoder)
     .expect("HPACK table");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(3, &good)
-                .try_headers(Boundary::End, Block::End)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(3, &good).try_headers(Boundary::End, Block::End))
         .expect("valid dynamic-table HEADERS frame fits ingress");
     let (id, headers) = match Session::new(&mut conn)
         .try_event()

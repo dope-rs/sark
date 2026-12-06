@@ -1,6 +1,6 @@
 //! Protocol-neutral task capabilities owned by a multiplexed application.
 
-use dope_core::executor::task::storage::fixed::schedule;
+use dope_core::{driver::schedule::clock::timer::Timer, executor::task::storage::fixed::schedule};
 use sark_http::request;
 use std::{convert::Infallible, pin::Pin};
 
@@ -9,6 +9,12 @@ mod error;
 pub mod response;
 
 pub use error::Error;
+
+pub struct Handler<'a, 'env, 'd, K, S> {
+    pub make: &'a K,
+    pub state: &'a &'env S,
+    pub timer: &'a Timer<'d>,
+}
 
 #[pin_project::pin_project]
 #[repr(C)]

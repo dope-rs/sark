@@ -1,3 +1,4 @@
+use crate::block::{Initial, Response};
 use o3::buffer::storage;
 use sark_core::{life::session, manifold::schedule};
 use sark_http::field::metadata::section::rules;
@@ -14,7 +15,7 @@ use crate::{
 pub struct Control<
     'a,
     'd,
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy = rules::RetainRaw,
     C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
@@ -26,13 +27,13 @@ pub struct Control<
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Control<'static, 'static, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Control<'static, 'static, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Control<'static, 'static, Response>>() == size_of::<usize>());
+    assert!(align_of::<Control<'static, 'static, Response>>() == align_of::<usize>());
 };
 
 impl<'d, R, F, C, A, E> Control<'_, 'd, R, F, C, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<o3::buffer::storage::Shared<o3::buffer::resident::State<'d>>>,
     A: rules::Push,

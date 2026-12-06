@@ -34,26 +34,13 @@ pub(super) fn build(
         "__Buffer",
         "__H3_ID",
     ]);
-    let [
-        root,
-        input,
-        ledger,
-        segments,
-        native,
-        head,
-        boundary,
-        limit,
-        this,
-        code,
-    ] = names.locals([
+    let [root, ledger, buffers, native, head, boundary, this, code] = names.locals([
         "__root",
-        "__input",
         "__ledger",
-        "__segments",
+        "__buffers",
         "__native",
         "__head",
         "__boundary",
-        "__limit",
         "this",
         "__head_status",
     ]);
@@ -66,9 +53,9 @@ pub(super) fn build(
         .collect();
     let reject = quote! {
         if ::core::matches!(#boundary, #core::manifold::stream::Boundary::End) {
-            #native.input_end(&#root);
+            #native.input_end(#root.input());
         }
-        #root.vacant(#input.into_vacant()).status(#code, #native);
+        #root.vacant().status(#code, #native);
     };
     let mut select = parser.parse(
         paths,
@@ -86,13 +73,13 @@ pub(super) fn build(
     {
         select = quote! {
             let #code = #rejected: { #select };
-            return #native.fail_start::<false, _>(#root, #input, #code);
+            return #native.fail_start::<false, _>(#root, #code);
         };
     }
     if !context.plan.entries.is_empty() {
         select = quote! {
             let #code = #closed: { #select };
-            #native.fail_start::<true, _>(#root, #input, #code);
+            #native.fail_start::<true, _>(#root, #code);
         };
     }
     let state = context
@@ -115,22 +102,14 @@ pub(super) fn build(
                 #http::field::metadata::section::state::Selected<Self::Plan>,
                 #http::field::metadata::block::Plan,
             >,
-            #root: #h3::manifold::server::raw::Input<
+            #root: #h3::manifold::server::raw::Vacant<
                 #loan, 'd, Self, #observer::Retention, #origin, #identity,
             >,
-            #input: #core::body::credit::raw::Loan<
-                &#loan mut ::core::mem::MaybeUninit<Self::Incoming>, #origin,
-            >,
             #ledger: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-            #segments: &#core::o3::buffer::segments::raw::Header<
-                #core::o3::buffer::storage::NonEmpty<
-                    #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
-                >,
-            >,
+            #buffers: &#h3::manifold::server::raw::Buffers<'d>,
             #native: &mut #h3::manifold::server::task::ingress::head::Head<
                 '_, #scope, 'd, Self, #observer, #deadline, #buffer, #identity,
             >,
-            #limit: usize,
             #boundary: #core::manifold::stream::Boundary,
         )
         where
@@ -170,12 +149,11 @@ fn h3_entry(
         root,
         input,
         ledger,
-        segments,
+        buffers,
         native,
         head,
         length,
         boundary,
-        limit,
         this,
         start,
         initial,
@@ -185,12 +163,11 @@ fn h3_entry(
         "__root",
         "__input",
         "__ledger",
-        "__segments",
+        "__buffers",
         "__native",
         "__head",
         "__content_length",
         "__boundary",
-        "__limit",
         "this",
         "__start",
         "__initial",
@@ -208,7 +185,7 @@ fn h3_entry(
         };
         quote! {
             let #start = match #native.start::<#buffer, _>(
-                &#root, #length, <#route>::MAX_BODY, #limit, #boundary,
+                #root.input(), #length, <#route>::MAX_BODY, #buffers, #boundary,
             ) {
                 ::core::result::Result::Ok(#start) => #start,
                 ::core::result::Result::Err(#code) => break #rejected #code,
@@ -219,8 +196,8 @@ fn h3_entry(
         quote! {
             let mut #initial = ::core::mem::MaybeUninit::uninit();
             let #head = match #native.encoder(
-                #root.id(),
-                #root.method(),
+                #root.input().id(),
+                #root.input().method(),
                 #http::o3::mem::slot::raw::Vacant::new(&mut #initial),
                 #core::manifold::task::response::State::Complete(#core::life::Outcome::Rejected),
             ).admit::<#schema, #guard, #state>(#head, &#method, #this)
@@ -229,11 +206,11 @@ fn h3_entry(
                     <<#schema as #core::route::Schema>::Head
                         as #core::request::Read<#schema>>::project(#head),
                 ::core::ops::ControlFlow::Break(::core::result::Result::Ok(#response)) => {
-                    return #root.vacant(#input.into_vacant()).guarded(#response, #native);
+                    return #root.vacant().guarded(#response, #native);
                 }
                 ::core::ops::ControlFlow::Break(::core::result::Result::Err(#response)) => {
-                    let #code = #root.id();
-                    let mut #root = #root.vacant(#input.into_vacant());
+                    let #code = #root.input().id();
+                    let mut #root = #root.vacant();
                     #root.reserve();
                     let #code = #native.error(#code, #response);
                     return #root.reject_input(#code, #native);
@@ -248,13 +225,13 @@ fn h3_entry(
             let family = family.index();
             quote! {
                 #h3::manifold::server::raw::Duplex::open::<#route, #state, #schema, _, _, _, #family, Self, _, _, _>(
-                    #root, #input, #head, #length, #boundary, #this, #native, #segments,
+                    #root, #head, #length, #boundary, #this, #native, #buffers,
                 )
             }
         }
         serve::Mode::Duplex { .. } => quote! {
             drop(#head);
-            #root.vacant(#input.into_vacant()).status(
+            #root.vacant().status(
                 #http::payload::response::status::Code::INTERNAL_SERVER_ERROR,
                 #native,
             )
@@ -279,6 +256,7 @@ fn h3_entry(
             let own = quote!(<#schema as #core::route::Own<'d, (), ::core::convert::Infallible>>);
             quote! {
                 const { <Self::Incoming>::__LAYOUT };
+                let (#root, #input) = #root.into_parts();
                 let mut #vacant = #input.into_vacant();
                 let #id = match self.#f_core.#f_ids.try_next() {
                     ::core::result::Result::Ok(#id) => #id,
@@ -304,11 +282,11 @@ fn h3_entry(
                     ) };
                     match #result {
                         ::core::result::Result::Ok(::core::ops::ControlFlow::Continue(#owner)) => {
-                            drop(#owner.into_uninit());
+                            #owner.into_uninit();
                             ::core::result::Result::Ok(())
                         }
                         ::core::result::Result::Ok(::core::ops::ControlFlow::Break(#owner)) => {
-                            drop(#owner.into_uninit());
+                            #owner.into_uninit();
                             ::core::result::Result::Ok(())
                         }
                         ::core::result::Result::Err(#error) => ::core::result::Result::Err(#error),
@@ -336,7 +314,7 @@ fn h3_entry(
                 const { <Self::Incoming>::__LAYOUT };
                 unsafe {
                     #root.open_buffer::<#stream, #route, #state, #schema, _, _, _, _>(
-                        #input, #start, #head, [#raw::#open, #raw::#ready],
+                        #start, #head, [#raw::#open, #raw::#ready],
                         #this, #ledger, #native,
                     )
                 }
@@ -345,7 +323,7 @@ fn h3_entry(
     };
     quote! {
         #admit
-        if let ::core::result::Result::Err(#code) = #native.admitted(&#root, #boundary) {
+        if let ::core::result::Result::Err(#code) = #native.admitted(#root.input(), #boundary) {
             break #closed #code;
         }
         #guarded

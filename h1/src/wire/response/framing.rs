@@ -2,10 +2,7 @@ use std::fmt::NumBuffer;
 
 use sark_http::{
     field,
-    h1::{
-        codec::numbers::Wire as _,
-        head::response::Server,
-    },
+    h1::{codec::numbers::Wire as _, head::response::Server},
     payload::response::{Content, headers, status},
 };
 

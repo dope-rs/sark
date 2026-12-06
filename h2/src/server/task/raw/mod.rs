@@ -12,12 +12,12 @@ use crate::server::task::{
     works::{self, queued_flow},
 };
 pub use incoming::Incoming;
-pub use queued::Queued;
+pub use queued::{Batch, Queued};
 pub use removed::Removed;
 pub use requests::Requests;
 pub use select::Select;
 pub use streams::Streams;
-pub use turn::Turn;
+pub use turn::{Guarded, Turn};
 pub use worker::Worker;
 
 use crate::{
@@ -33,13 +33,9 @@ use crate::{
 };
 use dope::{
     core::{
-        driver::{
-            route::Identity,
-            schedule::app::{self, step::Flow},
-        },
+        driver::{route::Identity, schedule::app::step::Flow},
         executor::task::{
             Stream,
-            context::Context,
             storage::fixed::{
                 self,
                 schedule::{self, ready::owned},
@@ -50,14 +46,14 @@ use dope::{
 };
 use o3::{
     base::num::Epoch,
-    depot::{arena::slab::external, map::direct, queue::indexed::lanes::entry},
+    depot::{arena::slab::external, queue::indexed::lanes::entry},
     mem::{Lease, lease, slot},
 };
 use sark_core::{
     body::{self, credit},
     life::{self, exchange, mode, owners},
     manifold::{
-        schedule::{ControlTurn, DataTurn, Records, Runtime, WorkClass},
+        schedule::{ControlTurn, DataTurn, WorkClass},
         task,
     },
 };
@@ -65,6 +61,60 @@ use sark_http::{
     field::metadata::section::rules, owner::cause, payload::response::dispatch::chunk::Chunk,
 };
 use std::{convert::Infallible, fmt::Debug, pin::Pin, task::Poll};
+
+pub struct Input<'a, 'account, R, O: credit::Origin, C, T> {
+    pub row: R,
+    pub ledger: &'a mut credit::raw::Ledger<'account, O>,
+    pub native: &'a mut C,
+    pub turn: &'a mut T,
+}
+
+pub type Current<
+    'a,
+    'account,
+    'row,
+    'value,
+    'meta,
+    'work,
+    'd,
+    I,
+    O,
+    F,
+    E,
+    Owner,
+    M,
+    P,
+    const N: usize,
+> = Input<
+    'a,
+    'account,
+    Selected<'row, 'value, I, O, N>,
+    O,
+    Connection<'d, F, E>,
+    Turn<'meta, 'work, 'd, Owner, M, P>,
+>;
+
+pub type Selected<'row, 'value, I, O, const N: usize> = credit::raw::Loan<
+    slot::Occupied<'value, sark_core::manifold::schedule::Entry<'row, stream::Key, I, N>>,
+    O,
+>;
+
+pub type Ready<'plane, 'turn, 'd, F, ID, Case = ()> =
+    schedule::raw::Item<'plane, 'turn, 'd, F, server::Target<'d, ID>, server::Target<'d, ID>, Case>;
+
+pub type Dequeued<'a, 'd, Flat, ID, Case = ()> = Lease<
+    schedule::raw::Record<
+        'a,
+        'd,
+        Flat,
+        server::Target<'d, ID>,
+        owned::Dequeued<'a, 'd, server::Target<'d, ID>>,
+        Case,
+    >,
+    lease::Open,
+>;
+
+type Pool<'d, Flat, ID> = schedule::Pool<'d, Flat, ID, server::Target<'d, ID>>;
 
 /// # Safety
 /// Only the held Body selected by the original committed stream may resume.
@@ -81,43 +131,26 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
         >,
     );
 
-    unsafe fn poll_body<
-        'plane,
-        'call,
-        'turn,
-        I,
-        M,
-        P,
-        F,
-        S,
-        Case: Copy,
-        Tag: Copy,
-        const N: usize,
-    >(
-        turn: &mut Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-        mut selected: Lease<
-            schedule::raw::Record<
-                'plane,
-                'd,
-                Self,
-                server::Target<'d, ID>,
-                owned::Dequeued<'plane, 'd, server::Target<'d, ID>>,
-                Case,
-            >,
-            lease::Open,
+    /// # Safety
+    /// The case must name this dequeued body and the tags must select its chunk and end rows.
+    unsafe fn poll_body<'plane, 'call, 'turn, I, M, P, F, S, Case, Tag: Copy, const N: usize>(
+        batch: &mut Batch<
+            '_,
+            '_,
+            '_,
+            'd,
+            I,
+            ID,
+            F,
+            M,
+            P,
+            fixed::Id<'_, 'd, ID, external::Key<Epoch>>,
         >,
-        mut context: Context<'call, 'd>,
-        permit: app::Permit<'turn, 'd>,
+        item: Ready<'plane, 'turn, 'd, Self, ID, Case>,
+        driver: &'call mut dope::core::driver::Local<'d>,
         quota: [&mut u32; N],
         body_tag: Tag,
         end_tag: Tag,
-        sent: &mut bool,
-        requests: &mut Runtime<stream::Key, I, crate::conn::DataBlock, 9>,
-        account: &mut credit::raw::Account,
-        table: &mut registry::Table,
-        index: &mut direct::Table<stream::Key, fixed::Id<'_, 'd, ID, external::Key<Epoch>>>,
-        carrier: &mut Connection<'d, F>,
-        limits: &server::Config,
     ) -> (Flow, ControlTurn<crate::conn::DataBlock>)
     where
         I: Incoming<'d>,
@@ -127,7 +160,7 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
         'd: 'call,
         'turn: 'call,
         S: Stream<'d>,
-        Case: schedule::raw::Variant<Self, Value = task::Body<Case, S>>,
+        Case: Copy + schedule::raw::Variant<Self, Value = task::Body<Case, S>>,
         S::Item: TryInto<Chunk<'d>>,
         <S::Item as TryInto<Chunk<'d>>>::Error: Debug,
     {
@@ -136,16 +169,21 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
         const {
             assert!(N <= 1);
         }
+        let (mut selected, mut context, permit) = item.into_parts(driver);
+        let book = &mut *batch.book;
+        let carrier = &mut *batch.native;
+        let turn = &mut *batch.turn;
+        let table = &mut *batch.table;
+        let index = &mut *batch.index;
         let output = {
             let mut value = selected.parts_mut().0.value();
             // SAFETY: these are disjoint fields of the retained initialized Body.
             // Only stream is pinned; it stays at its original address until Drop.
             let value = unsafe { value.as_mut().get_unchecked_mut() };
-            let admitted = context.admitted(permit);
             if value.held {
-                drop(admitted);
                 Poll::Pending
             } else {
+                let admitted = context.admitted(permit);
                 match unsafe { admitted.advance(Pin::new_unchecked(&mut value.stream)) } {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Some(item)) => {
@@ -164,7 +202,7 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
             Poll::Ready(item) => item,
         };
         let queue = selected.parts_mut().0.owners();
-        *sent = true;
+        batch.sent = true;
         let control = if let Some(item) = item {
             let mut entry = selected.into_parts().0.idle();
             let target = *entry.target();
@@ -189,37 +227,20 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
                         numbers::ErrorCode::InternalError,
                     );
                     binding.discard();
-                    let _ = entry.discard();
-                    for left in quota {
-                        *left += 1;
-                    }
+                    task::Quota::new(quota).discard(entry);
                     call.retire(turn.mode, life::Outcome::Rejected);
                     return (Flow::Yield, ControlTurn::idle());
                 }
             };
-            let blocked = (carrier.queued() >= limits.max_outbound_bytes)
+            let blocked = (carrier.queued() >= turn.limits.max_outbound_bytes)
                 .then_some(crate::conn::DataBlock::Egress);
-            let mut vacant = match {
-                let requests: &mut Records<stream::Key, I, 9> = requests;
-                requests.try_vacant(stream, ())
-            } {
-                Ok((vacant, ())) => vacant,
+            let mut vacant = match book.requests.try_vacant(stream) {
+                Ok(vacant) => vacant,
                 Err(failure) => {
                     drop(chunk);
-                    retire(
-                        requests,
-                        account,
-                        carrier,
-                        turn.owner,
-                        stream,
-                        turn.mode,
-                        reject::raw::rejected(failure),
-                    );
+                    book.retire(carrier, stream, turn, reject::raw::rejected(failure));
                     binding.discard();
-                    let _ = entry.discard();
-                    for left in quota {
-                        *left += 1;
-                    }
+                    task::Quota::new(quota).discard(entry);
                     identify(turn.owner, stream).retire(turn.mode, life::Outcome::Rejected);
                     return (Flow::Yield, ControlTurn::idle());
                 }
@@ -243,35 +264,20 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
                     owner::Change::StagingAcquired(cause::Acquire::StreamChunk),
                 ));
             }
-            drop(binding);
             drop(entry);
             control
         } else {
-            let stream = selected.parts_mut().0.target().stream();
-            let binding = table.entry(index, stream);
-            let target = selected.into_parts().0.discard();
-            for left in quota {
-                *left += 1;
-            }
-            if let Some(binding) = binding {
+            let stream = task::Quota::new(quota)
+                .discard(selected.into_parts().0)
+                .stream();
+            if let Some(binding) = table.entry(index, stream) {
                 binding.discard();
-                let blocked = (carrier.queued() >= limits.max_outbound_bytes)
+                let blocked = (carrier.queued() >= turn.limits.max_outbound_bytes)
                     .then_some(crate::conn::DataBlock::Egress);
-                let mut vacant = match {
-                    let requests: &mut Records<stream::Key, I, 9> = requests;
-                    requests.try_vacant(target.stream(), ())
-                } {
-                    Ok((vacant, ())) => vacant,
+                let mut vacant = match book.requests.try_vacant(stream) {
+                    Ok(vacant) => vacant,
                     Err(failure) => {
-                        retire(
-                            requests,
-                            account,
-                            carrier,
-                            turn.owner,
-                            stream,
-                            turn.mode,
-                            reject::raw::rejected(failure),
-                        );
+                        book.retire(carrier, stream, turn, reject::raw::rejected(failure));
                         identify(turn.owner, stream).retire(turn.mode, life::Outcome::Rejected);
                         return (Flow::Yield, ControlTurn::idle());
                     }
@@ -293,62 +299,30 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
 }
 
 pub(in crate::server) unsafe fn release_request<
-    'row,
-    'value,
-    'd,
     I,
     B,
     O,
     Owner: Copy,
     M,
+    const N: usize,
     const LIVE: bool,
 >(
-    row: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
-    value: credit::raw::Loan<slot::Occupied<'value, B>, O>,
+    row: entry::raw::Slot<'_, stream::Key, I, N, LIVE>,
+    value: credit::raw::Loan<slot::Occupied<'_, B>, O>,
     ledger: &mut credit::raw::Ledger<'_, O>,
-    owner: Owner,
+    call: exchange::Id<Owner, stream::Key>,
     mode: &mut M,
-) -> Result<(), credit::Error>
+    code: numbers::ErrorCode,
+) -> numbers::ErrorCode
 where
     B: body::Release,
     O: credit::Origin,
     M: life::Mode<Owner, stream::Key, Observer: Transitions>,
 {
-    let call = identify(owner, row.key());
-    let vacant = row.into_uninit();
-    let result = value.release().try_abandon(ledger, &mut mode.body(call));
-    drop(vacant);
-    result
-}
-
-pub(in crate::server) fn retire<'d, I, C: Copy, F, M, const N: usize>(
-    rows: &mut Runtime<stream::Key, I, crate::conn::DataBlock, N>,
-    account: &mut credit::raw::Account,
-    conn: &mut Connection<'d, F>,
-    owner: C,
-    key: stream::Key,
-    mode: &mut M,
-    code: numbers::ErrorCode,
-) where
-    I: Incoming<'d>,
-    F: rules::Policy,
-    M: life::Mode<C, stream::Key>,
-{
-    match rows.entry(key) {
-        Some(entry) => unsafe {
-            response::raw::entry::<_, _, _, _, N, true, false>(
-                entry.into_inner(),
-                account,
-                conn,
-                owner,
-                key,
-                mode,
-                code,
-            )
-        },
-        None => {
-            response::raw::retire::<_, _, _, _, true, false>(conn, owner, key, mode, code);
-        }
+    row.into_uninit();
+    match value.release().try_abandon(ledger, &mut mode.body(call)) {
+        Ok(()) => code,
+        Err(error) => server::payload::Error::Body(body::Error::Credit(error)).code(),
     }
 }
 
@@ -375,10 +349,7 @@ pub(in crate::server) fn release<'slot, 'reg, 'd, ID, T, Flat, Queue, const N: u
     Queue: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
 {
     task.discard();
-    drop(vacant);
-    for left in quota {
-        *left += 1;
-    }
+    task::Quota::new(quota).release(vacant);
 }
 
 pub enum Outcome {

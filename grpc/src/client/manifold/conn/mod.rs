@@ -1,20 +1,19 @@
 use dope::core::driver::schedule::ready::wake::table;
-use o3::base::Either;
 use o3::buffer::storage::Shared;
-use std::{convert::Infallible, mem, ops};
+use std::{mem, ops};
 
+use crate::client::Requests;
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::ready;
 use dope::core::{driver, driver::Seed};
-use dope::manifold::client::app::request;
 use dope::manifold::client::session::response;
 use dope::manifold::client::{close, conn};
-use dope::manifold::network::conn::egress::pair;
-use o3::buffer::{pool, resident, segments};
+use o3::buffer::{pool, resident};
 
 use crate::client::{
     config, io,
     manifold::{channel::Port, error, settings},
+    receive::assemble::sealed::ingest,
     session,
     state::plan,
 };
@@ -64,13 +63,7 @@ impl<'d, ID: Identity> State<'d, ID> {
 
     pub(in crate::client::manifold) fn drain(
         &mut self,
-        requests: &mut request::Requests<
-            '_,
-            '_,
-            'd,
-            Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>,
-            ID,
-        >,
+        requests: &mut Requests<'_, '_, 'd, ID>,
         waiters: &table::Table<'d>,
     ) {
         let conn = requests.connection();
@@ -150,13 +143,13 @@ impl<'d> Pending<'d> {
         let item = pending.get_mut();
         if let Some(active) = state.phase.get_mut(conn) {
             let output = active.has_output();
-            let result = active.session.ingest(item, &shared.completion_waiters);
+            let result = ingest(&mut active.session, item, &shared.completion_waiters);
             if !output && active.has_output() {
                 active.wake();
             }
             match result {
-                Ok(()) => {
-                    if matches!(item, Self::Owner(_)) || active.session.ingress.pending.is_some() {
+                Ok(read) => {
+                    if matches!(item, Self::Owner(_)) || read.is_pending() {
                         pending.block();
                     } else if active.session.ingress.closed
                         && active.session.calls.responses().next().is_none()

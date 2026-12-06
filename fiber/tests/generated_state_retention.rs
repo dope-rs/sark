@@ -12,7 +12,7 @@ use dope::manifold::network::wire;
 use dope::{
     core::{
         driver::route::KeyTag,
-        executor::{Build as _, session::Session},
+        executor::{Build as _, session::Observed},
     },
     manifold::{network::listener, timing::interval::Interval},
     runtime::random::HashState,
@@ -41,17 +41,17 @@ fn retains_generic_body() {
                     },
                 };
                 let mut reports = server::Plan::try_reports(&plan).expect("retirement plan");
-                generics::App::serve(
+                let _done = generics::App::serve(
                     plan.with_bound(listener),
                     context,
                     state,
                     sark_fiber::Config::new(server::MAX_CONNECTIONS),
                     &mut reports,
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("server execution");
-                client::Shutdown.try_observe(reports).expect("native reclamation");
+                    crate::common::expect,
+                );
+                client::Shutdown
+                    .try_observe(reports)
+                    .expect("native reclamation");
                 assert_eq!(encoded.get(), 1);
                 Ok::<(), Infallible>(())
             },
@@ -76,13 +76,11 @@ fn retains_scoped_body() {
                     .with_bound(listener)
                     .prepare()
                     .expect("server resources");
-                let exec = match context.try_build(layout) {
-                    Ok(native) => native,
-                    Err(error) => panic!("driver creation: {:?}", error.kind()),
-                };
-                exec.run(
+                context.run(
+                    layout,
                     (),
                     (),
+                    &mut reports,
                     |(), _, session| {
                         let first = String::from("scoped ");
                         let second = String::from("response");
@@ -99,12 +97,10 @@ fn retains_scoped_body() {
                         };
                         Token::scope(|brand| {
                             let (install, deadline) = plan.into_install(wire::Identity);
-                            let hash = HashState::new(
-                                &session.driver(),
-                                listener::Domain::for_listener(0),
-                            );
+                            let hash =
+                                HashState::new(session.driver(), listener::Domain::for_listener(0));
                             let prepared = install
-                                .prepare(hash, &mut session.driver())
+                                .prepare(hash, session.driver())
                                 .expect("listener preparation");
                             let binding = prepared.binding(session.driver().driver_ref());
                             let app = generics::ScopedApp::try_new(
@@ -120,29 +116,24 @@ fn retains_scoped_body() {
                             let mut watch = listener::Watch::new();
                             let (watcher, wait) = watch.split();
                             let listener = prepared
-                                .build(app, watcher, &mut session.driver())
+                                .build(app, watcher, session.driver())
                                 .expect("listener build");
-                            let date = Interval::<KeyTag<1>>::every_second(&mut session.driver())
+                            let date = Interval::<KeyTag<1>>::every_second(session.driver())
                                 .expect("Date interval");
                             let root = Root::new(listener, &clock, date);
-                            let done = Session::run(session, root, |app| app.drive_until(wait));
-                            watch
-                                .finish(done)
-                                .as_ref()
-                                .map_err(|error| error.cause())
-                                .expect("session")
-                                .as_ref()
-                                .expect("drive");
+                            let done = Observed::run(session, root, |app| app.drive_until(wait));
+                            let (drive, shutdown) = watch.finish(done).expect("session");
+                            assert!(shutdown.is_none(), "{shutdown:?}");
+                            let _requested = drive.expect("drive");
                         });
                         assert_eq!(encoded.get(), 1);
                         assert_eq!(state.observed.get(), Some("independent"));
                     },
-                    &mut reports,
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("driver retirement");
-                client::Shutdown.try_observe(reports).expect("native reclamation");
+                    |native| native.expect("driver retirement"),
+                );
+                client::Shutdown
+                    .try_observe(reports)
+                    .expect("native reclamation");
                 Ok::<(), Infallible>(())
             },
             |address| {
@@ -170,17 +161,17 @@ fn retains_state_to_finish() {
                     encoded: &encoded,
                 };
                 let mut reports = server::Plan::try_reports(&plan).expect("retirement plan");
-                task::App::serve(
+                let _done = task::App::serve(
                     plan.with_bound(listener),
                     context,
                     state,
                     sark_fiber::Config::new(server::MAX_CONNECTIONS),
                     &mut reports,
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect("server execution");
-                client::Shutdown.try_observe(reports).expect("native reclamation");
+                    crate::common::expect,
+                );
+                client::Shutdown
+                    .try_observe(reports)
+                    .expect("native reclamation");
                 assert_eq!(encoded.get(), task::CASES.len());
                 Ok::<(), Infallible>(())
             },

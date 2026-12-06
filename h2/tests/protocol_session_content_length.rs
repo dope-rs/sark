@@ -13,19 +13,19 @@ use common::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{event::Event, machine::Connection},
     frame::{Block, numbers::ErrorCode},
     stream::Id,
 };
-use sark_http::{field::metadata::map::record::Entry, preface::CLIENT_PREFACE};
+use sark_http::field::metadata::block::{Plan, Response};
+use sark_http::{field::metadata::map::record::Entry, preface::CLIENT};
 
 #[test]
 fn counts_unpadded_data() {
     for (length, expected) in LENGTHS {
         for trailers in [false, true] {
-            let mut conn = Connection::<ServerRole>::try_new().expect("server");
-            let _ = conn.ingress().ingest(CLIENT_PREFACE).expect("peer preface");
+            let mut conn = Connection::<Plan>::try_new().expect("server");
+            let _ = conn.ingress().ingest(CLIENT).expect("peer preface");
             Session::new(&mut conn)
                 .try_event()
                 .expect("decode input")
@@ -48,13 +48,8 @@ fn counts_unpadded_data() {
             ])
             .try_encode()
             .expect("request block");
-            let _ = conn
-                .ingress()
-                .ingest(
-                    &Frame::new(1, &block)
-                        .try_headers(Boundary::More, Block::End)
-                        .expect("request headers"),
-                )
+            Session::new(&mut conn)
+                .try_feed(Frame::new(1, &block).try_headers(Boundary::More, Block::End))
                 .expect("request ingress");
             let prefix = Frame::new(1, &BODY[..2])
                 .try_padded(Boundary::More, 3)
@@ -73,26 +68,16 @@ fn counts_unpadded_data() {
             } else {
                 Boundary::End
             };
-            let _ = conn
-                .ingress()
-                .ingest(
-                    &Frame::new(1, &BODY[2..])
-                        .try_padded(boundary, 2)
-                        .expect("padded suffix"),
-                )
+            Session::new(&mut conn)
+                .try_feed(Frame::new(1, &BODY[2..]).try_padded(boundary, 2))
                 .expect("suffix ingress");
             if trailers && expected >= BODY.len() as u64 {
                 assert!(
                     matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Data { ref data, boundary: Boundary::More, .. }
                        ) if data.contiguous() == Some(&BODY[2..]))
                 );
-                let _ = conn
-                    .ingress()
-                    .ingest(
-                        &Frame::new(1, &[])
-                            .try_headers(Boundary::End, Block::End)
-                            .expect("trailer frame"),
-                    )
+                Session::new(&mut conn)
+                    .try_feed(Frame::new(1, &[]).try_headers(Boundary::End, Block::End))
                     .expect("trailer ingress");
             }
             let event = Session::new(&mut conn)
@@ -126,7 +111,7 @@ fn counts_unpadded_data() {
                         if data.contiguous() == Some(&BODY[2..])
                 ));
             }
-            assert!(conn.next().is_none());
+            assert!(conn.next_event().is_none());
         }
     }
 }
@@ -134,7 +119,7 @@ fn counts_unpadded_data() {
 #[test]
 fn initial_end_is_empty() {
     for (length, empty) in EMPTY_LENGTHS {
-        let mut server = Session::<ServerRole>::try_connect().expect("client preface");
+        let mut server = Session::<Plan>::try_connect().expect("client preface");
         let request = Fields::new(&[
             GET[0],
             GET[1],
@@ -144,15 +129,10 @@ fn initial_end_is_empty() {
         ])
         .try_encode()
         .expect("request block");
-        let _ = server
-            .ingress()
-            .ingest(
-                &Frame::new(1, &request)
-                    .try_headers(Boundary::End, Block::End)
-                    .expect("request headers"),
-            )
+        Session::new(&mut server)
+            .try_feed(Frame::new(1, &request).try_headers(Boundary::End, Block::End))
             .expect("request ingress");
-        let mut conn = Session::<ClientRole>::try_connect().expect("peer preface");
+        let mut conn = Session::<Response>::try_connect().expect("peer preface");
         let stream = Session::new(&mut conn).try_open().expect("request");
         let block = Fields::new(&[
             Entry::new(b":status", b"200"),
@@ -160,13 +140,8 @@ fn initial_end_is_empty() {
         ])
         .try_encode()
         .expect("response block");
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(stream.into_u32(), &block)
-                    .try_headers(Boundary::End, Block::End)
-                    .expect("response headers"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(stream.into_u32(), &block).try_headers(Boundary::End, Block::End))
             .expect("response ingress");
         let request = Session::new(&mut server).try_event().expect("decode input");
         let response = Session::new(&mut conn)
@@ -204,8 +179,8 @@ fn initial_end_is_empty() {
                 }
             ));
         }
-        assert!(server.next().is_none());
-        assert!(conn.next().is_none());
+        assert!(server.next_event().is_none());
+        assert!(conn.next_event().is_none());
     }
 }
 
@@ -213,40 +188,30 @@ fn initial_end_is_empty() {
 fn empty_ignores_length() {
     for (request, response) in EMPTY_RESPONSES {
         for body in [None, Some(&[][..]), Some(BODY)] {
-            let mut conn = Session::<ClientRole>::try_connect().expect("peer preface");
+            let mut conn = Session::<Response>::try_connect().expect("peer preface");
             let stream = conn
                 .streams()
                 .headers()
                 .request(request, Boundary::End)
                 .expect("request");
             let block = Fields::new(response).try_encode().expect("response block");
-            let _ = conn
-                .ingress()
-                .ingest(
-                    &Frame::new(stream.into_u32(), &block)
-                        .try_headers(
-                            if body.is_some() {
-                                Boundary::More
-                            } else {
-                                Boundary::End
-                            },
-                            Block::End,
-                        )
-                        .expect("response headers"),
-                )
+            Session::new(&mut conn)
+                .try_feed(Frame::new(stream.into_u32(), &block).try_headers(
+                    if body.is_some() {
+                        Boundary::More
+                    } else {
+                        Boundary::End
+                    },
+                    Block::End,
+                ))
                 .expect("response ingress");
             assert!(matches!(
                 Session::new(&mut conn).try_event().expect("decode input"),
                 Some(Event::Head { .. })
             ));
             if let Some(body) = body {
-                let _ = conn
-                    .ingress()
-                    .ingest(
-                        &Frame::new(stream.into_u32(), body)
-                            .try_padded(Boundary::End, 2)
-                            .expect("terminal DATA"),
-                    )
+                Session::new(&mut conn)
+                    .try_feed(Frame::new(stream.into_u32(), body).try_padded(Boundary::End, 2))
                     .expect("DATA ingress");
                 let event = Session::new(&mut conn)
                     .try_event()
@@ -268,7 +233,7 @@ fn empty_ignores_length() {
                     ));
                 }
             }
-            assert!(conn.next().is_none());
+            assert!(conn.next_event().is_none());
         }
     }
 }
@@ -276,7 +241,7 @@ fn empty_ignores_length() {
 #[test]
 fn rejects_forbidden_length() {
     for (request, status, length) in FORBIDDEN_LENGTHS {
-        let mut conn = Session::<ClientRole>::try_connect().expect("peer preface");
+        let mut conn = Session::<Response>::try_connect().expect("peer preface");
         let stream = conn
             .streams()
             .headers()
@@ -288,13 +253,8 @@ fn rejects_forbidden_length() {
         ])
         .try_encode()
         .expect("response block");
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(stream.into_u32(), &block)
-                    .try_headers(Boundary::More, Block::End)
-                    .expect("response headers"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(stream.into_u32(), &block).try_headers(Boundary::More, Block::End))
             .expect("response ingress");
         assert!(matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
@@ -303,7 +263,7 @@ fn rejects_forbidden_length() {
                 ..
             })
         ));
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }
 
@@ -311,7 +271,7 @@ fn rejects_forbidden_length() {
 fn connect_retains_tunnel() {
     for status in CONNECT_STATUSES {
         for trailers in [false, true] {
-            let mut conn = Session::<ClientRole>::try_connect().expect("peer preface");
+            let mut conn = Session::<Response>::try_connect().expect("peer preface");
             let stream = conn
                 .streams()
                 .headers()
@@ -323,12 +283,9 @@ fn connect_retains_tunnel() {
             ])
             .try_encode()
             .expect("response block");
-            let _ = conn
-                .ingress()
-                .ingest(
-                    &Frame::new(stream.into_u32(), &block)
-                        .try_headers(Boundary::More, Block::End)
-                        .expect("successful CONNECT"),
+            Session::new(&mut conn)
+                .try_feed(
+                    Frame::new(stream.into_u32(), &block).try_headers(Boundary::More, Block::End),
                 )
                 .expect("response ingress");
             assert!(matches!(
@@ -340,13 +297,8 @@ fn connect_retains_tunnel() {
             } else {
                 Boundary::End
             };
-            let _ = conn
-                .ingress()
-                .ingest(
-                    &Frame::new(stream.into_u32(), BODY)
-                        .try_padded(boundary, 2)
-                        .expect("tunnel DATA"),
-                )
+            Session::new(&mut conn)
+                .try_feed(Frame::new(stream.into_u32(), BODY).try_padded(boundary, 2))
                 .expect("tunnel ingress");
             assert!(matches!(
                 Session::new(&mut conn).try_event().expect("decode input"),
@@ -354,12 +306,9 @@ fn connect_retains_tunnel() {
                     if actual == boundary && data.contiguous() == Some(BODY)
             ));
             if trailers {
-                let _ = conn
-                    .ingress()
-                    .ingest(
-                        &Frame::new(stream.into_u32(), &[])
-                            .try_headers(Boundary::End, Block::End)
-                            .expect("tunnel trailers"),
+                Session::new(&mut conn)
+                    .try_feed(
+                        Frame::new(stream.into_u32(), &[]).try_headers(Boundary::End, Block::End),
                     )
                     .expect("trailer ingress");
                 assert!(matches!(
@@ -370,7 +319,7 @@ fn connect_retains_tunnel() {
                     })
                 ));
             }
-            assert!(conn.next().is_none());
+            assert!(conn.next_event().is_none());
         }
     }
 }
@@ -380,8 +329,8 @@ fn connect_before_response() {
     use common::headers::entry;
     use sark_http::field::literal;
 
-    let mut client = Connection::<ClientRole>::try_new().expect("client");
-    let mut server = Connection::<ServerRole>::try_new().expect("server");
+    let mut client = Connection::<Response>::try_new().expect("client");
+    let mut server = Connection::<Plan>::try_new().expect("server");
     Session::new(&mut client)
         .try_prime()
         .expect("server preface");
@@ -408,26 +357,21 @@ fn connect_before_response() {
         Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Head { .. })
     ));
-    let _ = server
-        .ingress()
-        .ingest(
-            &Frame::new(id.into_u32(), BODY)
-                .try_data(Boundary::End)
-                .expect("tunnel DATA"),
-        )
+    Session::new(&mut server)
+        .try_feed(Frame::new(id.into_u32(), BODY).try_data(Boundary::End))
         .expect("DATA before any response");
     assert!(matches!(
         Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Data { data, boundary: Boundary::End, .. })
             if data.contiguous() == Some(BODY)
     ));
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
 }
 
 #[test]
 fn failed_connect_length() {
     for length in [b"3".as_slice(), b"4".as_slice()] {
-        let mut conn = Session::<ClientRole>::try_connect().expect("peer preface");
+        let mut conn = Session::<Response>::try_connect().expect("peer preface");
         let stream = conn
             .streams()
             .headers()
@@ -439,25 +383,15 @@ fn failed_connect_length() {
         ])
         .try_encode()
         .expect("failure response");
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(stream.into_u32(), &block)
-                    .try_headers(Boundary::More, Block::End)
-                    .expect("response HEADERS"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(stream.into_u32(), &block).try_headers(Boundary::More, Block::End))
             .expect("response ingress");
         assert!(matches!(
             Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::Head { .. })
         ));
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(stream.into_u32(), BODY)
-                    .try_data(Boundary::End)
-                    .expect("response DATA"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(stream.into_u32(), BODY).try_data(Boundary::End))
             .expect("response body ingress");
         let event = Session::new(&mut conn)
             .try_event()
@@ -476,6 +410,6 @@ fn failed_connect_length() {
                 }
             ));
         }
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }

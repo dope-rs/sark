@@ -51,8 +51,7 @@ pub(crate) async fn inspect(request: Inspected) -> Reply<'d> {
         (Some(b"kept"), 0, None) => b"empty",
         (Some(b"kept"), 1, None) => b"body",
         (Some(b"kept"), 1, Some(encoding))
-            if Ok(encoding)
-                == Qualities::try_parse(fields::ENCODING_VALUE) =>
+            if Ok(encoding) == Qualities::try_parse(fields::ENCODING_VALUE) =>
         {
             b"encoded"
         }
@@ -84,10 +83,7 @@ pub(crate) async fn tracked(request: Tracked, calls: &Cell<usize>) -> Reply<'d> 
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn built(
-    request: JsonReq,
-    calls: &Cell<usize>,
-) -> Reply<'d> {
+pub(crate) async fn built(request: JsonReq, calls: &Cell<usize>) -> Reply<'d> {
     calls.set(calls.get() + 1);
     Reply {
         status: if request.body.value.as_slice() == b"ok" {
@@ -109,10 +105,7 @@ async fn tracked_tuple(_request: Tracked, calls: &(Cell<usize>,)) -> Reply<'d> {
 }
 
 #[sark_fiber::handler(impl built)]
-async fn built_tuple(
-    request: JsonReq,
-    calls: &(Cell<usize>,),
-) -> Reply<'d> {
+async fn built_tuple(request: JsonReq, calls: &(Cell<usize>,)) -> Reply<'d> {
     calls.0.set(calls.0.get() + 1);
     Reply {
         status: if request.body.value.as_slice() == b"ok" {
@@ -123,4 +116,3 @@ async fn built_tuple(
         body: fixed::Body::new(b"ok"),
     }
 }
-

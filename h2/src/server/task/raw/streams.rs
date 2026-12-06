@@ -3,11 +3,7 @@ use crate::{
     frame::numbers::{self, ErrorCode},
     server::{
         self, payload, response,
-        task::{
-            self, Connection, identify, registry,
-            input::reject,
-            timers::Transitions,
-        },
+        task::{self, Connection, identify, input::reject, registry, timers::Transitions},
     },
     stream,
 };
@@ -34,8 +30,7 @@ use o3::{
 use sark_core::{
     body::{self, admit, credit, flow},
     deadline::timeline::Transition,
-    decode,
-    life,
+    decode, life,
     manifold::{
         schedule::ControlTurn,
         stream::Boundary,
@@ -47,7 +42,7 @@ use sark_http::{field::metadata::section::rules, request::Id};
 use std::{convert::Infallible, num::NonZero, pin::Pin, task::Poll};
 
 pub struct Streams<'slot, 'brand, 'd, F, ID: Identity + 'd, Case, Q> {
-    pub scope: Scope<'brand, Pin<&'slot mut schedule::Pool<'d, F, ID, server::Target<'d, ID>>>>,
+    pub scope: Scope<'brand, Pin<&'slot mut super::Pool<'d, F, ID>>>,
     pub table: &'slot mut registry::Table,
     pub index:
         &'slot mut direct::Table<stream::Key, fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
@@ -108,9 +103,7 @@ where
             Err(error) => {
                 drop(source);
                 drop(binding);
-                return Err(ErrorCode::from(
-                    Error::Admission(error).rejection(),
-                ));
+                return Err(ErrorCode::from(Error::Admission(error).rejection()));
             }
         };
         let target = binding.target();
@@ -138,6 +131,8 @@ where
     Flat: Storage<'d, Quotas = [u32; TOTAL]>,
     Case: Copy,
 {
+    /// # Safety
+    /// The row must own this finished product and the case and quota must identify its future.
     pub unsafe fn finished<
         'row,
         'value,
@@ -163,11 +158,8 @@ where
             O,
         >,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        budget: NonZero<usize>,
         carrier: &mut Connection<'d, F>,
-        maker: &K,
-        app: &&'env S,
-        timer: &Timer<'d>,
+        handler: sark_core::manifold::task::Handler<'_, 'env, 'd, K, S>,
         mode: &mut M,
     ) -> ControlTurn<DataBlock>
     where
@@ -192,10 +184,15 @@ where
         let call = identify(self.connection, key);
         let mut evidence = mode.body(call);
         let receiver = decode::raw::Buffered::body(value.reborrow());
-        let part = match flow::raw::Codec::step_closed(receiver, ledger, &mut evidence, budget) {
+        let part = match flow::raw::Codec::step_closed(
+            receiver,
+            ledger,
+            &mut evidence,
+            body::DEFAULT_BUILD_STEP_BUDGET,
+        ) {
             Poll::Pending => {
                 drop(evidence);
-                drop(value.into_uninit());
+                value.into_uninit();
                 let mut row = unsafe { row.assume_init() };
                 row.move_to_back(Index::at::<7>());
                 return ControlTurn::idle();
@@ -204,12 +201,8 @@ where
                 drop(evidence);
                 M::diagnostic(mode, &error);
                 let code = ErrorCode::from(C::reject(&error));
-                let code = match unsafe {
-                    task::raw::release_request(row, value, ledger, self.connection, mode)
-                } {
-                    Ok(()) => code,
-                    Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
-                };
+                let code =
+                    unsafe { task::raw::release_request(row, value, ledger, call, mode, code) };
                 self.reset(carrier, key, code, mode);
                 drop(error);
                 return ControlTurn::idle();
@@ -217,8 +210,7 @@ where
             Poll::Ready(Ok(part)) => part,
         };
         let id = value.prefix;
-        let request =
-            decode::raw::Buffered::request::<Q, _, _>(value, part, ledger, &mut evidence);
+        let request = decode::raw::Buffered::request::<Q, _, _>(value, part, ledger, &mut evidence);
         drop(evidence);
         if let Some(observer) = mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::HandlerStarted);
@@ -228,7 +220,7 @@ where
             Err(error) => {
                 self.reset(carrier, key, error.code(), mode);
                 drop(request);
-                drop(row.into_uninit());
+                row.into_uninit();
                 return ControlTurn::idle();
             }
         };
@@ -244,13 +236,18 @@ where
         match admitted {
             Ok(admitted) => {
                 let target = binding.target();
-                let (id, state) =
-                    admitted.start(self.tag, *maker, (request, *app, *timer), id, target);
+                let (id, state) = admitted.start(
+                    self.tag,
+                    *handler.make,
+                    (request, *handler.state, *handler.timer),
+                    id,
+                    target,
+                );
                 Return::return_item(state, ());
                 if QUOTA != 0 {
                     self.quota[INDEX] -= 1;
                 }
-                drop(binding.insert(id));
+                binding.insert(id);
                 mode.observe(life::Event::TaskAdmitted(call));
             }
             Err(error) => {
@@ -261,10 +258,12 @@ where
                 reject::raw::close::<_, _, _, _, true>(carrier, call, code, mode);
             }
         }
-        drop(row.into_uninit());
+        row.into_uninit();
         ControlTurn::idle()
     }
 
+    /// # Safety
+    /// This row must contain the open product; done_tag must identify its finished variant.
     pub unsafe fn consume<
         'row,
         'value,
@@ -281,23 +280,30 @@ where
         M,
         const INDEX: usize,
         const QUOTA: usize,
-        const LIVE: bool,
         const DATA: usize,
     >(
         self,
-        row: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
-        mut value: credit::raw::Loan<slot::raw::Vacant<'value, I>, O>,
+        current: super::Current<
+            '_,
+            '_,
+            'row,
+            'value,
+            '_,
+            '_,
+            'd,
+            I,
+            O,
+            F,
+            event::Retirement,
+            conn::Id<'d, ID>,
+            M,
+            impl Sized,
+            9,
+        >,
         done_tag: Tag,
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        budget: NonZero<usize>,
-        carrier: &mut Connection<'d, F>,
-        maker: &K,
-        app: &&'env S,
-        timer: &Timer<'d>,
-        limits: &server::Config,
-        mode: &mut M,
+        handler: sark_core::manifold::task::Handler<'_, 'env, 'd, K, S>,
     ) -> ControlTurn<crate::conn::DataBlock>
     where
         I: task::raw::Incoming<'d>,
@@ -314,27 +320,34 @@ where
         const {
             assert!(DATA <= 1);
         }
+        let super::Input {
+            row: mut input,
+            ledger,
+            native: carrier,
+            turn,
+        } = current;
+        let metadata = input.as_mut_ptr();
+        let pointer = unsafe { (*metadata.as_ptr()).as_mut_ptr() };
+        let mut value = unsafe { input.project(pointer) }.into_uninit();
+        let row = unsafe { metadata.as_ptr().read() };
+        let limits = turn.limits;
+        let mode = &mut *turn.mode;
         let key = row.key();
         let call = identify(self.connection, key);
         if DATA != 0 {
-            if let Some(observer) = mode.observer() {
-                Transitions::transition(observer, call.stream(), Transition::BodyProgress);
-            }
-            if matches!(boundary, Boundary::End) {
-                mode.observe(life::Event::InputFinished(call));
-            }
+            super::incoming::progress(call, boundary, mode);
         }
-        let mut evidence = mode.body(call);
-        for data in data {
-            let (source, permit) = data.into_parts();
-            let result = {
+        let code = 'receive: {
+            let mut evidence = mode.body(call);
+            for data in data {
+                let (source, permit) = data.into_parts();
                 let mut borrowed = value.reborrow();
                 let product = borrowed
                     .as_mut_ptr()
                     .cast::<task::Product<'d, Tag, Q, admit::Open>>();
-                let max = unsafe { (*product.as_ptr()).body.bound() };
                 let borrowed = unsafe { borrowed.project(product) };
-                unsafe {
+                let max = borrowed.body.bound();
+                let joined = unsafe {
                     flow::raw::Receiver::join(
                         &mut decode::raw::Buffered::body(borrowed),
                         ledger,
@@ -344,102 +357,73 @@ where
                         limits.request(max),
                         limits.connection(),
                     )
-                }
-            };
-            match result {
-                Ok(()) => drop(permit),
-                Err(flow::PushError::Body(error)) => {
-                    drop(permit);
-                    drop(evidence);
-                    M::diagnostic(mode, &error);
-                    let code = payload::Error::Body(error).code();
-                    let product = value
-                        .as_mut_ptr()
-                        .cast::<task::Product<'d, Tag, Q, admit::Open>>();
-                    let value = unsafe { value.project(product) };
-                    let code = match unsafe {
-                        task::raw::release_request(row, value, ledger, self.connection, mode)
-                    } {
-                        Ok(()) => code,
-                        Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
-                    };
-                    self.reset(carrier, key, code, mode);
-                    return ControlTurn::idle();
-                }
-                Err(flow::PushError::Codec(error)) => {
-                    drop(evidence);
-                    M::diagnostic(mode, error.error());
-                    let code = ErrorCode::from(C::reject_join(error.error()));
-                    drop(error);
-                    drop(permit);
-                    let product = value
-                        .as_mut_ptr()
-                        .cast::<task::Product<'d, Tag, Q, admit::Open>>();
-                    let value = unsafe { value.project(product) };
-                    let code = match unsafe {
-                        task::raw::release_request(row, value, ledger, self.connection, mode)
-                    } {
-                        Ok(()) => code,
-                        Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
-                    };
-                    self.reset(carrier, key, code, mode);
-                    return ControlTurn::idle();
+                };
+                match joined {
+                    Ok(()) => drop(permit),
+                    Err(flow::PushError::Body(error)) => {
+                        drop(permit);
+                        drop(evidence);
+                        M::diagnostic(mode, &error);
+                        break 'receive payload::Error::Body(error).code();
+                    }
+                    Err(flow::PushError::Codec(error)) => {
+                        drop(evidence);
+                        M::diagnostic(mode, error.error());
+                        let code = ErrorCode::from(C::reject_join(error.error()));
+                        drop(error);
+                        drop(permit);
+                        break 'receive code;
+                    }
                 }
             }
-        }
-        if DATA != 0 && matches!(boundary, Boundary::More) {
-            let mut borrowed = value.reborrow();
-            let product = borrowed
-                .as_mut_ptr()
-                .cast::<task::Product<'d, Tag, Q, admit::Open>>();
-            let progress = flow::raw::Codec::poll_open(
-                decode::raw::Buffered::body(unsafe { borrowed.project(product) }),
-                ledger,
-                &mut evidence,
-                budget,
-            );
+            if DATA != 0 && matches!(boundary, Boundary::More) {
+                let product = value
+                    .as_mut_ptr()
+                    .cast::<task::Product<'d, Tag, Q, admit::Open>>();
+                let mut value = unsafe { value.project(product) };
+                let progress = flow::raw::Codec::poll_open(
+                    decode::raw::Buffered::body(value.reborrow()),
+                    ledger,
+                    &mut evidence,
+                    body::DEFAULT_BUILD_STEP_BUDGET,
+                );
+                drop(evidence);
+                unsafe {
+                    use crate::server::task::input::admit::raw::opened;
+                    opened::<ID, I, Flat, Case, C, _, _, _, _, true>(
+                        row, value, progress, ledger, carrier, self, mode,
+                    )
+                };
+                return ControlTurn::idle();
+            }
+            let result =
+                unsafe { task::Product::<'d, Tag, Q, admit::Open>::close(&mut value, done_tag) };
             drop(evidence);
-            let product = value
-                .as_mut_ptr()
-                .cast::<task::Product<'d, Tag, Q, admit::Open>>();
-            let value = unsafe { value.project(product) };
-            unsafe {
-                use crate::server::task::input::admit::raw::opened;
-                opened::<ID, I, Flat, Case, C, _, _, _, _, LIVE>(
-                    row, value, progress, ledger, carrier, self, mode,
-                )
-            };
-            return ControlTurn::idle();
-        }
-        if let Err(error) =
-            unsafe { task::Product::<'d, Tag, Q, admit::Open>::close(&mut value, done_tag) }
-        {
-            let product = value
-                .as_mut_ptr()
-                .cast::<task::Product<'d, Tag, Q, admit::Open>>();
-            let value = unsafe { value.project(product) };
-            drop(evidence);
-            M::diagnostic(mode, &error);
-            let code = payload::Error::Body(error).code();
-            let code = match unsafe {
-                task::raw::release_request(row, value, ledger, self.connection, mode)
-            } {
-                Ok(()) => code,
-                Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
-            };
-            self.reset(carrier, key, code, mode);
-            return ControlTurn::idle();
-        }
-        let target = value
+            match result {
+                Ok(()) => {
+                    let target = value
+                        .as_mut_ptr()
+                        .cast::<task::Product<'d, Tag, Q, admit::Finished>>();
+                    let value = unsafe { value.project(target) };
+                    return unsafe {
+                        self.finished::<I, Q, C, Tag, O, Future, S, K, F, M, INDEX, QUOTA, true>(
+                            row, value, ledger, carrier, handler, mode,
+                        )
+                    };
+                }
+                Err(error) => {
+                    M::diagnostic(mode, &error);
+                    payload::Error::Body(error).code()
+                }
+            }
+        };
+        let product = value
             .as_mut_ptr()
-            .cast::<task::Product<'d, Tag, Q, admit::Finished>>();
-        let value = unsafe { value.project(target) };
-        drop(evidence);
-        unsafe {
-            self.finished::<I, Q, C, Tag, O, Future, S, K, F, M, INDEX, QUOTA, LIVE>(
-                row, value, ledger, budget, carrier, maker, app, timer, mode,
-            )
-        }
+            .cast::<task::Product<'d, Tag, Q, admit::Open>>();
+        let value = unsafe { value.project(product) };
+        let code = unsafe { task::raw::release_request(row, value, ledger, call, mode, code) };
+        self.reset(carrier, key, code, mode);
+        ControlTurn::idle()
     }
 }
 
@@ -449,6 +433,35 @@ where
     ID: Identity + 'd,
     Flat: Storage<'d>,
 {
+    /// # Safety
+    /// The selected row must contain the initialized finished request B for this stream.
+    pub unsafe fn closed<
+        B: body::Release,
+        O: credit::Origin,
+        F: rules::Policy,
+        M,
+        const DATA: usize,
+    >(
+        self,
+        input: super::Selected<'_, '_, impl super::Incoming<'d>, O, 9>,
+        data: [event::raw::DataPayload<'d>; DATA],
+        boundary: Boundary,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        carrier: &mut Connection<'d, F>,
+        mode: &mut M,
+    ) where
+        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+    {
+        let call = identify(self.connection, self.key);
+        if let Some(code) = unsafe {
+            super::incoming::discard_finished::<B, _, _, _, _, 9, DATA>(
+                input, data, boundary, ledger, call, mode,
+            )
+        } {
+            self.reset(carrier, call.stream(), code, mode);
+        }
+    }
+
     pub(in crate::server) fn reset<F, M>(
         self,
         carrier: &mut Connection<'d, F>,
@@ -460,13 +473,7 @@ where
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
     {
         let call = identify(self.connection, key);
-        response::raw::retire::<_, _, _, _, true, false>(
-            carrier,
-            self.connection,
-            key,
-            mode,
-            code,
-        );
+        response::raw::retire::<_, _, _, _, true, false>(carrier, self.connection, key, mode, code);
         if let Some(task) = self.table.take_stream(self.index, key) {
             unsafe { task.cancel::<Flat, M>(self.scope, self.quota, call, mode) };
         }

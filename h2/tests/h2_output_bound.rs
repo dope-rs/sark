@@ -1,15 +1,13 @@
 use common::protocol::Session;
 use o3::buffer::resident::bound;
 use sark_h2::server::service;
+use sark_http::field::metadata::block::Response;
 
 use std::{cell::Cell, convert::Infallible, io::Read, time::Duration};
 
 use dope_test::harness::server::Pair;
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{
-    ClientRole,
-    conn::{config::Config, event::Event, machine::Connection},
-};
+use sark_h2::conn::{config::Config, event::Event, machine::Connection};
 
 pub mod common;
 
@@ -40,7 +38,7 @@ fn rejects_oversized_owner() {
             let mut socket = address
                 .try_connect(Duration::from_secs(3))
                 .expect("H2 peer connection");
-            let mut client = Connection::<ClientRole>::try_new().expect("H2 client");
+            let mut client = Connection::<Response>::try_new().expect("H2 client");
             client
                 .try_request(b"/bound", b"0", Boundary::End)
                 .expect("request oversized response");
@@ -82,7 +80,7 @@ fn accepts_bounded_owner() {
             let mut socket = address
                 .try_connect(Duration::from_secs(3))
                 .expect("H2 peer connection");
-            let mut client = Connection::<ClientRole>::try_new().expect("H2 client");
+            let mut client = Connection::<Response>::try_new().expect("H2 client");
             let stream = client
                 .try_request(b"/bound", b"0", Boundary::End)
                 .expect("request bounded response");
@@ -113,7 +111,7 @@ fn flushes_wrapped_output() {
     receiver
         .set_read_timeout(Some(timeout))
         .expect("receive timeout");
-    let mut client = Connection::<ClientRole>::with_config(Config {
+    let mut client = Connection::<Response>::with_config(Config {
         outbound_capacity: 128,
         ..Config::default()
     })

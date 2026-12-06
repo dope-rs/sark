@@ -151,7 +151,11 @@ fn finish_wakes_sender() {
             |native| native.expect("native gRPC runtime"),
         )
         .expect("client runtime");
-    assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
+    assert!(
+        retired.0.is_none(),
+        "unexpected client retirement: {:?}",
+        retired.0
+    );
     assert!(finished, "finish failed after releasing its queued owner");
     assert!(
         quiet,

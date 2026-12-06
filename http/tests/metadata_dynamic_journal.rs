@@ -42,8 +42,14 @@ fn delta_searches_future() {
         let query = draft.query(Entry::new(b"b", b"2"));
         assert_eq!(query.exact_index(), None);
     }
-    let mut query = draft.query(Entry::new(b"e", b"5"));
+    let mut query = draft.query(Entry::new(b"e", b"55"));
+    let protected = delta::Position::Staged(1);
+    assert_eq!(
+        query.try_admit(protected),
+        Err(delta::Error::Eviction(protected))
+    );
     assert!(query.try_insert() == Err(delta::Failure::Entries { len: 2, limit: 2 }));
+    assert_eq!(draft.query(Entry::new(b"c", b"3")).exact_index(), Some(1));
 
     draft.finish().apply();
     assert!(

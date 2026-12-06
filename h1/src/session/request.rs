@@ -1,7 +1,5 @@
 use crate::{
-    Cursor,
-    server::date,
-    session::{self, Completion, Empty},
+    Cursor, session,
     wire::{Failure, InputError, parsing, recv},
 };
 use dope::{
@@ -9,7 +7,7 @@ use dope::{
     manifold::network::{listener::conn, wire},
 };
 use o3::buffer::write::Sink as _;
-use sark_core::{life::sequence, manifold::Content};
+use sark_core::life::sequence;
 use sark_http::{
     field::scan,
     h1::{
@@ -29,15 +27,10 @@ pub trait Request {
         &mut self,
         app: Pin<&mut D>,
         input: &mut Cursor<'_, '_>,
-        turn: &mut session::raw::Turn<'_, 'd, D::Activity, L::Session, D::Switch, L::Response>,
+        turn: &mut session::Turn<'_, 'd, D, ID, W, L>,
         life: &mut L,
-        clock: &date::Clock,
-        id: conn::Id<'d, ID>,
-        native: Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    ) -> ControlFlow<
-        Completion,
-        Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-    >
+        native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
         ID: Identity,
         W: wire::Spec + 'd,
@@ -45,15 +38,15 @@ pub trait Request {
         D: session::Dispatch<'d, ID, W, L, Request = Self>,
         Self: Sized,
     {
-        let reason = match line::Request::parse_with(&mut *input, D::METHODS) {
-            Ok(Some(request)) => {
-                return app.route(request, self, turn, life, clock, id, native);
+        let reason = match line::Request::try_parse(&mut *input, D::METHODS) {
+            Ok(ControlFlow::Continue(request)) => {
+                return app.route(request, self, turn, life, native);
             }
-            Ok(None) => {
+            Ok(ControlFlow::Break(input)) => {
                 let bytes = input.as_ref();
                 if bytes.len() > head::MAX_BYTES {
                     parsing::Rejection::Close(canned::PAYLOAD_TOO_LARGE)
-                } else if line::try_partial(bytes).is_err() {
+                } else if line::Request::try_partial(bytes).is_err() {
                     parsing::Rejection::Close(canned::BAD_REQUEST)
                 } else {
                     let capacity = NonZero::new(bytes.len()).unwrap_or(NonZero::<usize>::MIN);
@@ -61,7 +54,7 @@ pub trait Request {
                         Ok(source) => {
                             self.pending_line(source);
                             return ControlFlow::Break(unsafe {
-                                turn.pause_head(self, input, native, life, id)
+                                turn.pause_head(self, input, native, life)
                             });
                         }
                         Err(cause) => {
@@ -72,7 +65,7 @@ pub trait Request {
             }
             Err(_) => parsing::Rejection::Close(canned::BAD_REQUEST),
         };
-        ControlFlow::Break(unsafe { turn.reject_line(self, input, reason, native, life, id) })
+        ControlFlow::Break(unsafe { turn.reject_line(self, input, reason, native, life) })
     }
 }
 

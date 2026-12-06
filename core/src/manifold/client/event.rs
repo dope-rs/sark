@@ -37,4 +37,3 @@ pub enum Shutdown {
 
 const _: () = assert!(core::mem::size_of::<Shutdown>() == core::mem::size_of::<bool>());
 const _: () = assert!(core::mem::align_of::<Shutdown>() == core::mem::align_of::<bool>());
-

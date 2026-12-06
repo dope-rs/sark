@@ -111,7 +111,7 @@ fn emit_incoming(paths: &Paths, input: &syn::ItemEnum) -> syn::Result<TokenStrea
                 field
                     .ident
                     .as_ref()
-                    .is_some_and(|id| id == "content_length")
+                    .is_some_and(|id| id == "nonempty_content_length")
             }) =>
             {
                 let head = field_type(variant, "head")?;
@@ -195,6 +195,7 @@ pub(super) fn incoming_definition(
             type BodyState = #state_b;
             fn state(#argument: &Self::BodyState) -> #core::manifold::task::response::State { #state }
             const HEAD: Self::HeadTag = #phase_t::Head;
+            const STATUS: Self::HeadTag = #phase_t::Status;
             const BODY: Self::BodyTag = #phase_t::Body;
         }
     })
@@ -262,7 +263,7 @@ fn reset_definition(
         let op = match label.as_str() {
             "Status" | "End" | "Task" => quote! {
                 #retire
-                drop(#input_v.into_uninit());
+                #input_v.into_uninit();
                 return Ok(());
             },
             "Body" => quote! {
@@ -299,12 +300,11 @@ fn reset_definition(
                     field
                         .ident
                         .as_ref()
-                        .is_some_and(|name| name == "content_length")
+                        .is_some_and(|name| name == "nonempty_content_length")
                 }) =>
             {
                 quote! {
-                    let #input_v = unsafe { #input_v.project(#ptr_v.cast::<#selected>()) };
-                    drop(#input_v);
+                    unsafe { #input_v.project(#ptr_v.cast::<#selected>()) };
                 }
             }
             _ => quote! {
@@ -322,7 +322,7 @@ fn reset_definition(
         fn reset<#owner_t: Copy, #fields, #evidence, #origin, #mode_t, const #local: bool, const #closed: bool>(
             mut #input_v: #core::body::credit::raw::Loan<#core::o3::mem::slot::Occupied<'_, Self>, #origin>,
              #ledger_v: &mut #core::body::credit::raw::Ledger<'_, #origin>,
-             #conn_v: &mut #h2::conn::machine::Connection<'d,#h2::ServerRole,#fields,
+             #conn_v: &mut #h2::conn::machine::Connection<'d,#http::field::metadata::block::Plan,#fields,
                 #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,#http::field::metadata::section::rules::RejectPush,#evidence>,
              #owner_v: #owner_t, #key_v: #h2::stream::Key,  #mode_v: &mut #mode_t, #code_v: #h2::frame::numbers::ErrorCode,
         ) -> Result<(), #h2::server::payload::Error>

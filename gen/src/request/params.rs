@@ -11,15 +11,18 @@ pub(super) struct Expansion {
 
 impl Expansion {
     pub(super) fn try_new(
-        paths: &Paths,
+        declaration: &fields::Declaration<'_>,
         fields: &[(&fields::Path, types::ValueKind)],
-        vis: &syn::Visibility,
-        schema: &syn::Ident,
         inner: &syn::Ident,
         raw: &syn::Ident,
-        symbols: &types::Generics,
         view_fields: &mut Vec<proc_macro2::TokenStream>,
     ) -> syn::Result<Self> {
+        let fields::Declaration {
+            paths,
+            vis,
+            schema,
+            symbols,
+        } = *declaration;
         let ns_core = &paths.core;
         let ns_http = &paths.http;
         let [v_params, v_err, v_rqst, v_caps] =

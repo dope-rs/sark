@@ -1,3 +1,4 @@
+use crate::block::Plan;
 use crate::{
     conn::{DataBlock, event, machine::streams},
     server::{
@@ -38,15 +39,7 @@ pub(in crate::server) unsafe fn head<
     const COMMIT: bool,
 >(
     mut output: response::raw::Output<'row, 'd, I, N, LIVE, true, TAGGED>,
-    mut writer: streams::Writer<
-        '_,
-        'd,
-        crate::ServerRole,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-    >,
+    mut writer: streams::Writer<'_, 'd, Plan, F, Shared<resident::State<'d>>, rules::RejectPush, E>,
     progress: Result<ControlFlow<crate::conn::DataBlock>, crate::conn::Error>,
     owner: C,
     end: ControlFlow<life::Outcome, T>,
@@ -64,7 +57,6 @@ where
     let call = identify(owner, output.key());
     match progress {
         Ok(ControlFlow::Break(block)) => {
-            drop(writer);
             return ControlTurn::blocked(block).apply(output.retain());
         }
         Err(error) => {
@@ -133,7 +125,6 @@ where
             }
             match unsafe { task.resume(call.stream()) } {
                 Ok(()) => {
-                    drop(writer);
                     drop(output);
                     ControlTurn::idle()
                 }
@@ -165,15 +156,7 @@ pub(in crate::server) unsafe fn send<
     const TASK: bool,
 >(
     mut output: response::raw::Output<'row, 'd, I, N, LIVE, false, TAGGED>,
-    mut writer: streams::Writer<
-        '_,
-        'd,
-        crate::ServerRole,
-        F,
-        Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-    >,
+    mut writer: streams::Writer<'_, 'd, Plan, F, Shared<resident::State<'d>>, rules::RejectPush, E>,
     owner: C,
     end: ControlFlow<life::Outcome, T>,
     mode: &mut M,
@@ -199,11 +182,9 @@ where
     );
     match result {
         Ok(ControlFlow::Break(block)) => {
-            drop(writer);
             ControlTurn::from_step(DataTurn::Blocked(block), WorkClass::Data).apply(output.retain())
         }
         Ok(ControlFlow::Continue(_)) if !output.pending().is_empty() => {
-            drop(writer);
             ControlTurn::from_step(DataTurn::Progress(WorkClass::Data), WorkClass::Data)
                 .apply(output.retain())
         }
@@ -230,7 +211,6 @@ where
             }
             ControlFlow::Continue(task) => match unsafe { task.resume(call.stream()) } {
                 Ok(()) => {
-                    drop(writer);
                     drop(output);
                     ControlTurn::from_step(DataTurn::Idle, WorkClass::Data)
                 }
@@ -295,7 +275,7 @@ pub(in crate::server) unsafe fn commit<
     prepared: streams::Writer<
         'carrier,
         'd,
-        crate::ServerRole,
+        Plan,
         F,
         Shared<resident::State<'d>>,
         rules::RejectPush,

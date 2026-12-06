@@ -110,7 +110,6 @@ fn folds_scalar_until_fin() {
                 sark_h2::frame::numbers::ErrorCode::ProtocolError
             );
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 mixed scalar/raw/task runtime")
@@ -135,7 +134,6 @@ fn rejects_atomically() {
                         Observed::new(Log(&log, |cause: &dyn fmt::Debug| {
                             eprintln!("lifecycle diagnostic: {cause:?}");
                         })),
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                     )
                     .map(|()| facts = log.into_inner())
             },
@@ -217,7 +215,6 @@ fn retains_segmented_json() {
             );
             assert_eq!(response, b"retained");
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 task runtime")
@@ -258,7 +255,6 @@ fn direct_stream_fin() {
             );
             assert!(body.is_empty());
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 direct stream and native retirement")
@@ -312,7 +308,6 @@ fn dispatches_route_tree() {
             }
             assert_eq!(body, b"ok");
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 route tree")
@@ -364,7 +359,6 @@ fn retains_indexed_header() {
             );
             assert_eq!(response, RETAINED_NAME);
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 retained indexed header runtime")
@@ -397,7 +391,6 @@ fn projects_segmented_owner() {
             );
             assert_eq!(response, b"first-second");
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 segmented sync runtime")
@@ -434,7 +427,6 @@ fn trailers_dispatch_once() {
             let (_, response) = peer.try_response(stream).expect("H2 peer response");
             assert_eq!(response, b"retained");
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 trailer task runtime")
@@ -453,9 +445,7 @@ fn guard_precedes_body() {
             move |context, listener| {
                 {
                     let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                    let result = server.try_run(context, listener, mode::Disabled, |native| {
-                        assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
-                    });
+                    let result = server.try_run(context, listener, mode::Disabled);
                     result.map(|()| server.state.guard_counts())
                 }
                 .map(|actual| assert_eq!(actual, Some((3, 1))))
@@ -487,7 +477,8 @@ fn guard_precedes_body() {
                         .try_start(peer.client, Boundary::End)
                         .expect("guarded task");
                     peer.try_flush().expect("guarded head");
-                    peer.try_statuses(&[stream], status).expect("guarded status");
+                    peer.try_statuses(&[stream], status)
+                        .expect("guarded status");
                 }
             },
             |result| result.expect("H2 server"),

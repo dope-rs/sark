@@ -2,7 +2,6 @@ use dope::core::dope_sys::io::reactor::event;
 use dope_tls::rustls;
 use std::{cell::Cell, net::SocketAddr, rc::Rc, time};
 
-use dope::core::driver;
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{KeyTag, table};
 use dope::core::driver::settings::claim::Needs;
@@ -10,8 +9,9 @@ use dope::core::driver::storage;
 use dope::core::executor;
 use dope::core::executor::{
     Build as _,
-    session::{self, Session},
+    session::{self, Observed},
 };
+use dope::core::{client::provider, driver};
 
 use dope::core::topology::lending;
 use dope::manifold::app::env;
@@ -31,7 +31,7 @@ use dope_test::{
 use dope_tls::{tls, tls::endpoint};
 use sark_client::{Ready, channel, config, config::report, request, session::Connector};
 
-use crate::common::client::runtime::{self, Failure, WaitError};
+use crate::common::client::runtime::{Failure, WaitError};
 
 type Network = env::Bundle<tcp::Tcp, tls::Tls<rustls::ClientConnection>, timing::Balanced>;
 
@@ -178,35 +178,31 @@ impl Plan {
             Scope<'borrow, 'app, 'env, 's, 'w, 'd, Report>,
         ) -> R,
         report: &mut Report,
-    ) -> Result<R, runtime::Error<R, Error<R>>> {
+    ) -> Result<R, Error<R>> {
         let Self {
             http,
             tls,
             address,
             endpoint,
         } = self;
-        let plan = http
-            .plan(BACKOFF.0, BACKOFF.1)
-            .map_err(|error| runtime::Error::build(Failure::Plan(error)))?;
+        let plan = http.plan(BACKOFF.0, BACKOFF.1).expect("client plan");
         let layout = Needs::from_tree(&(&http, &plan))
             .and_then(|needs| needs.resolve::<timing::Balanced>())
-            .map_err(|error| runtime::Error::build(Failure::Claim(error)))?;
+            .expect("client resources");
         let failures = OpenFailures::new();
         let consumer = failures.clone();
-        let exec =
-            ().try_build(layout)
-                .map_err(|cause| runtime::Error::Create {
-                    operation: (),
-                    cause,
-                })?;
-        let value = runtime::Error::completed(exec.run(
+        let mut place = Default::default();
+        let exec = ()
+            .try_build(layout, &mut place)
+            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
+        let value = exec.observe(
             storage::Value::new(tls),
             (http, address, endpoint, plan, consumer, run),
             |(http, address, endpoint, plan, consumer, run), storage, core| {
                 let port = http
-                    .try_build(&mut core.driver())
+                    .try_build(core.driver())
                     .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
-                let hash = HashState::new(&core.driver(), health::Domain::DEFAULT);
+                let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
                 let snapshot = service::Snapshot::from_one(
                     service::Revision::new(1),
                     service::Endpoint::new(address, address),
@@ -223,18 +219,19 @@ impl Plan {
                         failures::Root,
                         app,
                         snapshot,
-                        &mut core.driver(),
+                        core.driver(),
                     )
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
-                Session::run_for(core, pool, GUARD, |app| {
+                Observed::run_for(core, pool, GUARD, |app| {
                     let handle = app.root_client();
-                    Ok(run(Scope { app, handle }))
+                    Ok::<R, std::convert::Infallible>(run(Scope { app, handle }))
                 })
                 .map_err(lending::Error::Run)
             },
             report,
-        ))?;
-        failures.finish(value).map_err(runtime::Error::Output)
+            |report, outcome| provider::finish(report, outcome, crate::common::expect),
+        );
+        failures.finish(value)
     }
 }
 

@@ -38,7 +38,7 @@ unsafe impl buffer::raw::Initializer for &Frame<'_> {
                 Some(bytes) => {
                     body.cast::<[u8; 4]>().write(bytes);
                     mask::raw::xor::<false>(
-                        mask::Key::new(bytes),
+                        u32::from_ne_bytes(bytes),
                         body.add(4),
                         self.payload.as_ptr(),
                         len,

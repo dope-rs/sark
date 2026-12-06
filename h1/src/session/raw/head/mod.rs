@@ -1,15 +1,17 @@
+mod admission;
 mod body;
+pub(in crate::session) use admission::Consumption;
+pub use admission::{Parsed, RequestScope, Resources, Scanned};
 mod execute;
 
 use crate::{
-    server::{date, deadline},
-    session::{self, Empty},
+    server::deadline,
+    session::{self, Native, Turn},
     wire::{
         self,
         body::{Complete, Payload},
         head::Connection,
         parsing::Rejection,
-        response::Context,
     },
 };
 use core::{borrow::Borrow, ops::ControlFlow, pin::Pin, ptr};
@@ -24,38 +26,16 @@ use o3::{
 };
 use sark_core::{
     body::{admit, flow, ingress},
-    life::{exchange, sequence},
-    manifold::Content,
+    life::sequence,
     route::{self, guard},
 };
 use sark_http::{
-    h1::{
-        chunk, field, framing,
-        head::{self, request::Fields},
-    },
+    h1::{chunk, framing, head},
     request,
 };
 
-type Turn<'turn, 'd, D, ID, W, L> = session::raw::Turn<
-    'turn,
-    'd,
-    <D as session::Dispatch<'d, ID, W, L>>::Activity,
-    <L as sequence::Mode<conn::Id<'d, ID>>>::Session,
-    <D as session::Dispatch<'d, ID, W, L>>::Switch,
-    <L as sequence::Mode<conn::Id<'d, ID>>>::Response,
->;
-
-type Native<'out, 'a, 'w, 'd, D, ID, W, L> = Empty<
-    'out,
-    'a,
-    'w,
-    'd,
-    ID,
-    W,
-    Content<'d, <D as session::Dispatch<'d, ID, W, L>>::Frame>,
-    <L as sequence::Mode<conn::Id<'d, ID>>>::TransportTag,
-    <D as session::Dispatch<'d, ID, W, L>>::Mode,
->;
+type BufferedRequest<'d, Tag, R, ID, B, Parser> =
+    session::raw::BufferedInput<'d, Tag, R, conn::Id<'d, ID>, B, Parser>;
 
 /// Static route selection and access to its existing application fields.
 pub trait Head<'env, 'd, ID, W, L, const OP: usize>:
@@ -78,6 +58,19 @@ where
     type Date<'stamp>;
     type Input<S: buffer::raw::Source>;
     const WANT_DATE: bool;
+    const EMPTY_TAG: Self::Tag;
+    const FIXED_TAG: Self::Tag;
+    const CHUNKED_TAG: Self::Tag;
+    const LIMIT: &'static chunk::Limit;
+
+    fn input_route<T>(fixed: T, chunked: T) -> session::raw::InputRoute<Self::Tag, T> {
+        session::raw::InputRoute {
+            limits: Self::LIMIT,
+            empty: Self::EMPTY_TAG,
+            fixed: (Self::FIXED_TAG, fixed),
+            chunked: (Self::CHUNKED_TAG, chunked),
+        }
+    }
 
     fn wire(input: *const [u8]) -> Self::Wire;
     fn date<'stamp>(stamp: Option<&'stamp [u8; 29]>) -> Self::Date<'stamp>;
@@ -96,19 +89,16 @@ where
     >(
         self: Pin<&mut Self>,
         origin: O,
-        end: field::End,
-        fields: <Self::Schema as request::Fields>::RawHeaders,
-        permit: Self::Admission,
-        headers: Fields,
-        params: <Self::Schema as route::Schema>::RawParams,
+        scanned: Scanned<
+            <Self::Schema as request::Fields>::RawHeaders,
+            <Self::Schema as route::Schema>::RawParams,
+            Self::Admission,
+        >,
         state: *mut Self::Request,
         turn: &mut Turn<'_, 'd, Self, ID, W, L>,
         life: &mut L,
-        clock: &date::Clock,
-        id: conn::Id<'d, ID>,
-        app: &'env Self::State,
         native: Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> ControlFlow<session::Completion, Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
+    ) -> session::Step<Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
         'd: 'a + 'w,
         O: session::raw::ReadHead<
@@ -144,31 +134,14 @@ where
         P,
         O,
     >(
-        origin: O,
-        end: field::End,
-        mut fields: R::RawHeaders,
-        params: R::RawParams,
+        mut parsed: Parsed<O, R::RawHeaders, R::RawParams>,
         framing: framing::Admission,
-        layout: request::Layout,
-        response: Context,
-        date: Self::Date<'_>,
-        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        start: usize,
-        state: *mut Self::Request,
-        turn: &mut Turn<'_, 'd, Self, ID, W, L>,
-        life: &mut L,
-        id: conn::Id<'d, ID>,
-        app: &'env Self::State,
-        gzip: Zip,
-        reserve: P,
-        quota: [&mut u32; Q],
+        scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
+        message: super::Message<conn::Id<'d, ID>, ()>,
+        resources: Resources<'env, '_, Self::State, Self::Date<'_>, Zip, P, Q>,
         maximum: usize,
-        limits: &chunk::Limit,
-        empty: Self::Tag,
-        tag_fix: Self::Tag,
-        tag_dyn: Self::Tag,
         mut native: Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> ControlFlow<session::Completion, Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
+    ) -> session::Step<Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
         'd: 'a + 'w,
         L: deadline::Mode<'d, ID, TransportTag: 'd>,
@@ -226,7 +199,11 @@ where
                 P::Permit,
             >,
     {
-        let turn_ptr = ptr::from_mut(turn);
+        let state = scope.state;
+        let turn_ptr = scope.turn;
+        let life = &mut *scope.life;
+        let exchange = message.exchange;
+        let response = message.response;
         let turn = unsafe { &mut *turn_ptr };
         let denied = 'head: {
             let mut proof = life.body(exchange);
@@ -236,8 +213,8 @@ where
             let frame_in = match session::raw::admit_head::<EMPTY, R, O::Wire>(
                 framing.body(),
                 maximum,
-                &mut fields,
-                origin.head(),
+                &mut parsed.fields,
+                parsed.origin.head(),
                 &mut proof,
             ) {
                 Ok(body) => body,
@@ -246,6 +223,11 @@ where
             let mut scan = Default::default();
             let (consumed, received) = if EMPTY {
                 drop(proof);
+                let start = if FRESH {
+                    parsed.end.wire_len().get() as usize
+                } else {
+                    0
+                };
                 (start, Payload::Empty)
             } else {
                 let progress = unsafe {
@@ -256,47 +238,28 @@ where
                         Self::Tag,
                         Self::Request,
                         R,
-                        session::raw::BufferedInput<'d, Self::Tag, R, conn::Id<'d, ID>, usize, ()>,
+                        BufferedRequest<'d, Self::Tag, R, ID, usize, ()>,
                         Self::Line,
                         O,
                         _,
                         _,
                     >(
-                        &mut *state,
-                        &origin,
-                        end.wire_len(),
-                        layout,
-                        params,
-                        fields,
-                        response,
-                        exchange,
-                        (),
-                        start,
-                        frame_in,
-                        maximum,
-                        limits,
-                        &mut scan,
-                        empty,
-                        tag_fix,
-                        tag_dyn,
-                        (),
-                        (),
-                        proof,
+                        &mut *state, &parsed, message, super::Decode { frame: frame_in, scan: &mut scan }, Self::input_route((), ()), proof,
                     )
                 };
                 match progress {
                     Ok(Some(complete)) => complete,
                     pending @ Ok(None) => {
                         drop(pending);
-                        let (input, source) = origin.into_parts();
+                        let (input, source) = parsed.origin.into_parts();
                         input.consume_max(usize::MAX);
                         drop(source);
                         turn.writer.capture = Default::default();
                         return ControlFlow::Break(if framing.expectation().is_continue() {
                             native.get_mut().truncate(turn.writer.checkpoint);
-                            turn.interim(input, native, life, id)
+                            turn.interim(input, native, life)
                         } else {
-                            unsafe { turn.idle(state, input, native, life, id) }
+                            unsafe { turn.idle(state, input, native, life) }
                         });
                     }
                     Err(error) => break 'head error,
@@ -320,16 +283,22 @@ where
                     P,
                     O,
                 >(
-                    origin, end, layout, params, fields, received, scan, start, consumed, maximum,
-                    state, turn_ptr, life, id, exchange, response, app, date, gzip, reserve, quota,
+                    parsed,
+                    body::Received {
+                        payload: received,
+                        scan,
+                        consumed,
+                    },
+                    maximum,
+                    scope,
+                    message,
+                    resources,
                     native,
                 )
             };
         };
-        let (input, source) = origin.into_parts();
-        ControlFlow::Break(unsafe {
-            turn.reject(state, input, life, id, exchange, source, denied, native)
-        })
+        let (input, source) = parsed.origin.into_parts();
+        ControlFlow::Break(unsafe { scope.reject(input, exchange, source, denied, native) })
     }
 
     /// # Safety
@@ -349,24 +318,13 @@ where
         Zip,
         P,
     >(
-        selected: slot::Occupied<
-            '_,
-            session::raw::BufferedInput<'d, Self::Tag, R, conn::Id<'d, ID>, B, Parser>,
-        >,
+        selected: slot::Occupied<'_, BufferedRequest<'d, Self::Tag, R, ID, B, Parser>>,
         progress: Result<Option<Complete>, E>,
         input: &mut crate::Cursor<'_, '_>,
-        state: *mut Self::Request,
-        turn: &mut Turn<'_, 'd, Self, ID, W, L>,
-        life: &mut L,
-        id: conn::Id<'d, ID>,
-        app: &'env Self::State,
-        gzip: Zip,
-        clock: &date::Clock,
-        reserve: P,
-        quota: [&mut u32; Q],
-        empty: Self::Tag,
+        scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
+        resources: Resources<'env, '_, Self::State, (), Zip, P, Q>,
         mut native: Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> ControlFlow<session::Completion, Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
+    ) -> session::Step<Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
         'd: 'a + 'w,
         L: deadline::Mode<'d, ID, TransportTag: 'd>,
@@ -395,54 +353,60 @@ where
                 P::Permit,
             >,
     {
+        let state = scope.state;
+        let turn = unsafe { &mut *scope.turn };
+        let life = &mut *scope.life;
         let mut storage = selected.into_uninit();
         let exchange = unsafe { (*storage.get_mut().as_mut_ptr()).exchange };
         let Some(complete) = (unsafe {
-            turn.receive.resume::<Self::Tag, B, Parser, E, R, _, _>(
+            turn.resume_input::<Self::Tag, B, Parser, E, R, _>(
                 &mut storage,
                 progress,
                 input,
-                &mut turn.writer.output.reason,
-                &mut turn.progress.body,
                 life,
                 exchange,
-                empty,
+                Self::EMPTY_TAG,
             )
         }) else {
-            drop(storage);
-            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
+            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
         };
         let response = unsafe { (*storage.get_mut().as_mut_ptr()).response };
         let stamp = if Self::WANT_DATE {
-            Some(clock.load())
+            Some(turn.clock.load())
         } else {
             None
         };
-        let date = match &stamp {
-            Some(stamp) => Some(stamp.as_bytes()),
-            None => None,
-        };
+        let date = stamp.as_ref().map(|stamp| stamp.as_bytes());
         let selected = storage.get_mut().as_mut_ptr();
         let Some(body) = (unsafe {
-            session::raw::complete_parts::<Self::Tag, B, Parser, R, ID, W, Self::Frame, Self::Mode, L>(
+            session::raw::complete_parts::<
+                Self::Tag,
+                B,
+                Parser,
+                R,
+                ID,
+                W,
+                Self::Frame,
+                Self::Mode,
+                L,
+                _,
+            >(
                 storage,
                 complete.body_len,
                 life,
                 exchange,
-                empty,
-                &mut turn.writer.output.reason,
-                turn.writer.checkpoint,
-                &mut turn.writer.capture,
+                Self::EMPTY_TAG,
+                &mut turn.writer,
                 &mut native,
             )
         }) else {
-            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
+            return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
         };
         let head: slot::Occupied<'_, session::raw::HeadData<R, storage::Shared>> = unsafe {
             slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request.head).cast())
                 .assume_init()
         };
-        let target = match reserve.reserve(&quota) {
+        let target = match resources.stream.reserve(&resources.quota) {
             Ok(permit) => permit,
             Err(reason) => {
                 drop(body);
@@ -454,7 +418,7 @@ where
                     &mut turn.writer.output.reason,
                 );
                 turn.writer.rewind(&mut native);
-                return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
+                return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
             }
         };
         let value = match flow::raw::Receiver::complete(body) {
@@ -470,7 +434,7 @@ where
                 );
                 turn.writer.rewind(&mut native);
                 drop(target);
-                return ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) });
+                return ControlFlow::Break(unsafe { turn.idle(state, input, native, life) });
             }
         };
         unsafe {
@@ -478,21 +442,25 @@ where
                 native,
                 head,
                 value,
-                input,
-                Self::wire(&[]),
-                state,
-                turn,
-                life,
-                id,
-                exchange,
-                response,
-                app,
-                Self::date(date),
-                gzip,
-                quota,
-                target,
-                complete.consumed,
-                0,
+                Consumption {
+                    input,
+                    wire: Self::wire(&[]),
+                    consumed: complete.consumed,
+                    discard: 0,
+                },
+                scope,
+                super::Message {
+                    exchange,
+                    response,
+                    id: (),
+                },
+                Resources {
+                    app: resources.app,
+                    date: Self::date(date),
+                    gzip: resources.gzip,
+                    stream: target,
+                    quota: resources.quota,
+                },
             )
         }
     }

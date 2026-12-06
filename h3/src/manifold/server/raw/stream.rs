@@ -12,7 +12,7 @@ use crate::manifold::{
 use dope::core::{
     driver::{
         self,
-        schedule::{app::step, clock, ready},
+        schedule::{app::step, ready},
     },
     executor::task::{Fiber, storage::fixed::schedule},
 };
@@ -53,9 +53,7 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
             B,
         >,
         life: &mut O,
-        build: bool,
-        parent: ready::Target<'d>,
-        now: clock::Moment<'d>,
+        parent: Option<ready::Target<'d>>,
     ) -> step::Flow
     where
         F: Fiber<'d, Output = V>,
@@ -71,12 +69,13 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
         B: Retain<'d>,
         Auth: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     {
+        let now = driver.driver_ref().clock().now();
         let (mut selected, mut context, permit) = selected.into_parts(driver);
         let mut future = selected.parts_mut().0.value();
         let admitted = context.admitted(permit);
         let Poll::Ready(value) = (unsafe { admitted.invoke(future.as_mut().fiber()).0 }) else {
             let requeue = context.into_requeue();
-            return pending::<true, _, _, _, ID>(selected, requeue, life, build, parent);
+            return pending::<true, _, _, _, ID>(selected, requeue, life, parent);
         };
         let request = future.as_ref().get_ref().id;
         let queue = selected.parts_mut().0.owners();
@@ -85,14 +84,14 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
         let empty = unsafe { selected.clear() };
         let _ = context.into_requeue();
         let mut entry = empty.idle();
-        if build {
+        if let Some(parent) = parent {
             parent.wake();
         }
         match conns.run(target.connection(), |access| {
             let (state, mut conn) = match access {
                 Ok(access) => access,
                 Err(_) => {
-                    let flow = flow(queue, build);
+                    let flow = flow(queue, parent.is_some());
                     drop(value);
                     quota.release(entry);
                     return Err(flow);
@@ -141,11 +140,11 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
                                 cancel.err(),
                             );
                         }
-                        if let Err(error) = native.deadline.transition(
-                            id,
-                            Transition::ResponseReady,
-                            native.now,
-                        ) {
+                        if let Err(error) =
+                            native
+                                .deadline
+                                .transition(id, Transition::ResponseReady, native.now)
+                        {
                             drop(value);
                             quota.release(entry);
                             drop(task);
@@ -189,9 +188,7 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
                                         root,
                                         id,
                                         owner,
-                                        task,
-                                        entry,
-                                        quota,
+                                        (task, entry, quota),
                                         &mut native,
                                     )
                                 };
@@ -228,7 +225,7 @@ pub trait Stream<'d, R, const ID: u8>: server::raw::Application<'d, ID> {
             conn.set_deadline(state.deadline());
             Ok(())
         }) {
-            Ok(()) => flow(queue, build),
+            Ok(()) => flow(queue, parent.is_some()),
             Err(flow) => flow,
         }
     }

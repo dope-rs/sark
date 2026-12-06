@@ -227,19 +227,20 @@ impl<'req, 'd, S, Kind> dispatch::Transaction<'req, 'd, S, (), Kind> for Capture
             return Err((error, self));
         }
         self.body.resize(limit, 0);
-        let written = match encoded::write::<EXACT, _, _>(body, write::raw::Slice::new(&mut self.body)) {
-            Ok(written) => written,
-            Err(error) => {
-                return Err((
-                    if EXACT {
-                        Error::Exact(error)
-                    } else {
-                        Error::Bounded(error)
-                    },
-                    self,
-                ));
-            }
-        };
+        let written =
+            match encoded::write::<EXACT, _, _>(body, write::raw::Slice::new(&mut self.body)) {
+                Ok(written) => written,
+                Err(error) => {
+                    return Err((
+                        if EXACT {
+                            Error::Exact(error)
+                        } else {
+                            Error::Bounded(error)
+                        },
+                        self,
+                    ));
+                }
+            };
         if !EXACT {
             self.body.truncate(written);
         }

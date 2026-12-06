@@ -16,7 +16,7 @@ use o3::buffer::storage::Shared;
 use sark_json::{
     Error,
     parsing::{self, Decode, Request},
-    segment::{Decoder},
+    segment::Decoder,
 };
 
 #[test]

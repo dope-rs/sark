@@ -45,7 +45,9 @@ pub fn with_wire(paths: &[&str], wire: &[u8], run: impl FnOnce(net::SocketAddr))
     .expect("spawn response peer");
 }
 
-pub fn with_get(routes: &[(&str, &[u8])], fallback: &[u8], run: impl FnOnce(net::SocketAddr)) {
+pub(crate) type Route<'a> = (&'a str, &'a [u8]);
+
+pub fn with_get(routes: &[Route<'_>], fallback: &[u8], run: impl FnOnce(net::SocketAddr)) {
     peer::AcceptScript::with(
         |acceptor| {
             serve(acceptor, |request| {

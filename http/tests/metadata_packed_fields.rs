@@ -41,13 +41,14 @@ fn generated_is_atomic() -> Result<(), map::Error> {
             .write_slice(&b"short"[..written])
             .map_err(map::Error::Write)?;
         assert_eq!(
-            writer.write_slice(&b"short"[written..]).map_err(|error| error.into_parts()),
+            writer
+                .write_slice(&b"short"[written..])
+                .map_err(|error| error.into_parts()),
             Err((
                 NonZero::new(5 - written).expect("nonempty write"),
                 4 - written
             )),
         );
-        drop(writer);
         assert_eq!(fields.as_bytes(), stable);
     }
 
@@ -64,7 +65,9 @@ fn generated_is_atomic() -> Result<(), map::Error> {
 
     let mut writer = fields.try_entry(b"x-generated", 5, field::Indexing::Allowed)?;
     assert_eq!(
-        writer.write_slice(b"longer").map_err(|error| error.into_parts()),
+        writer
+            .write_slice(b"longer")
+            .map_err(|error| error.into_parts()),
         Err((NonZero::new(6).expect("nonempty"), 5)),
     );
     writer.write_slice(b"exact").map_err(map::Error::Write)?;

@@ -1,15 +1,7 @@
-use std::{
-    convert,
-    mem::{MaybeUninit, replace},
-    ptr,
-};
+use std::convert;
 
-use o3::{
-    buffer::{self, hold, resident, segments, storage, storage::inline},
-    mem,
-};
+use o3::buffer::hold;
 use sark_core::{
-    duplex::input,
     life::{self, exchange, owners::Projection},
     manifold::stream::Boundary,
 };
@@ -26,7 +18,7 @@ use sark_http::{
     owner::{self, cause},
 };
 
-use crate::{conn::outputs::payloads, frame, frame::numbers, server::payload, stream};
+use crate::{conn::outputs::payloads, frame, frame::numbers, stream};
 
 /// Smallest contiguous prefix owner that can always join one retained DATA
 /// body without first consuming protocol state.
@@ -46,7 +38,7 @@ const _: () = assert!(size_of::<Option<Rejected>>() == 3);
 #[derive(Debug)]
 pub enum Event<
     'd,
-    R: crate::Role,
+    R: block::Initial,
     S = Selected<rules::RetainRaw>,
     B = packed::Decoded,
     E: Evidence = Retirement,
@@ -97,30 +89,6 @@ pub enum Event<
         promised_stream_id: stream::Key,
         head: RetainedHead<B, S, ()>,
     },
-}
-
-impl<'d, S, B, E: Evidence, R: crate::Role> From<(stream::Key, Boundary, RetainedHead<B, S, R>)>
-    for Event<'d, R, S, B, E>
-{
-    fn from((key, boundary, head): (stream::Key, Boundary, RetainedHead<B, S, R>)) -> Self {
-        Self::Head {
-            stream_id: key,
-            head,
-            boundary,
-        }
-    }
-}
-
-impl<'d, S, B, E: Evidence, R: crate::Role> From<(stream::Key, Boundary, RetainedHead<B, S, ()>)>
-    for Event<'d, R, S, B, E>
-{
-    fn from((key, boundary, head): (stream::Key, Boundary, RetainedHead<B, S, ()>)) -> Self {
-        Self::Trailers {
-            stream_id: key,
-            head,
-            boundary,
-        }
-    }
 }
 
 #[doc(hidden)]
@@ -186,150 +154,4 @@ const _: () = {
     assert!(size_of::<Option<convert::Infallible>>() == 0);
 };
 
-#[derive(Debug)]
-pub struct Buf<'d> {
-    pub(in crate::conn) root: MaybeUninit<
-        mem::raw::Owner<
-            segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-        >,
-    >,
-    pub(in crate::conn) key: segments::raw::Key,
-}
-
 pub mod raw;
-
-impl<'d> Buf<'d> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            root: MaybeUninit::uninit(),
-            key: segments::raw::Key::EMPTY,
-        }
-    }
-
-    /// # Safety
-    /// The two disjoint keys belong to this same native connection's segments::raw::Header.
-    unsafe fn append(&mut self, source: &mut Self) -> Result<(), segments::Error> {
-        if source.key.is_empty() {
-            return Ok(());
-        }
-        if self.key.is_empty() {
-            self.root.write(unsafe { source.root.assume_init_read() });
-            self.key = replace(&mut source.key, segments::raw::Key::EMPTY);
-            return Ok(());
-        }
-        unsafe {
-            self.key
-                .try_join(self.root.assume_init_ref().get(), &mut source.key)?;
-            source.root.assume_init_drop();
-        }
-        Ok(())
-    }
-
-    /// # Safety
-    /// TAKE=false consumes all byte ownership and requires suppressing this Buf's Drop.
-    unsafe fn data<const TAKE: bool>(
-        &mut self,
-    ) -> Option<segments::raw::Data<'d, convert::Infallible, convert::Infallible>> {
-        if self.key.is_empty() {
-            return None;
-        }
-        let root = unsafe { self.root.assume_init_read() };
-        let key = if TAKE {
-            replace(&mut self.key, segments::raw::Key::EMPTY)
-        } else {
-            unsafe { ptr::read(&self.key) }
-        };
-        Some(unsafe { key.into_data(root) })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.key.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        if self.key.is_empty() {
-            0
-        } else {
-            unsafe { self.root.assume_init_ref().get().len(&self.key) }
-        }
-    }
-
-    pub fn count(&self) -> segments::Count {
-        if self.key.is_empty() {
-            segments::Count::EMPTY
-        } else {
-            unsafe { self.root.assume_init_ref().get().count(&self.key) }
-        }
-    }
-
-    pub fn contiguous(&self) -> Option<&[u8]> {
-        if self.key.is_empty() {
-            Some(&[])
-        } else {
-            unsafe { self.root.assume_init_ref().get().contiguous(&self.key) }
-        }
-    }
-
-    pub fn copy_prefix<const CAP: usize, L: buffer::raw::Length>(
-        &mut self,
-        bytes: &mut inline::Bytes<CAP, L>,
-    ) {
-        let whole = self.len();
-        let mut output = bytes.fit(whole);
-        let amount = output.as_mut().len();
-        if amount == 0 {
-            return;
-        }
-        unsafe {
-            self.key
-                .copy_prefix(self.root.assume_init_ref().get(), output.as_mut(), whole);
-            if amount == whole {
-                self.root.assume_init_drop();
-            }
-        }
-        output.commit();
-    }
-}
-
-impl Drop for Buf<'_> {
-    fn drop(&mut self) {
-        if !self.key.is_empty() {
-            unsafe {
-                self.key.clear(self.root.assume_init_ref().get());
-                self.root.assume_init_drop();
-            }
-        }
-    }
-}
-
-impl<'d> input::Buf<'d> for Buf<'d> {
-    type Input = raw::DataPayload<'d>;
-    type Error = payload::Error;
-    type Receipt = ();
-
-    fn state(&self) -> input::Buffer {
-        if self.is_empty() {
-            input::Buffer::Empty
-        } else {
-            input::Buffer::Queued
-        }
-    }
-
-    fn push(&mut self, input: Self::Input) -> Result<(), mem::Rejected<Self::Input, Self::Error>> {
-        // SAFETY: the private H2 Input issuer and its selected event retain this exact native Header.
-        unsafe { input.try_append(self) }.map_err(|rejected| {
-            let (input, error) = rejected.into_parts();
-            mem::Rejected::new(input, payload::Error::Segments(error))
-        })
-    }
-
-    fn take(&mut self) -> input::Take<'d, Self::Receipt> {
-        match unsafe { self.data::<true>() } {
-            None => input::Take::Empty,
-            Some(input) => input::Take::Item {
-                input: input.into_inline(),
-                receipt: (),
-            },
-        }
-    }
-}

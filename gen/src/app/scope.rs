@@ -38,10 +38,10 @@ impl Scope {
                 spec::State::Declared { generics, .. } => generics.parameters.as_slice(),
                 _ => &[],
             }
-                .iter()
-                .chain(spec.state_generics.parameters.iter())
-                .cloned()
-                .collect(),
+            .iter()
+            .chain(spec.state_generics.parameters.iter())
+            .cloned()
+            .collect(),
             ..syn::Generics::default()
         };
         imports.bind(&generics);
@@ -62,7 +62,10 @@ impl Scope {
         }
         match &mut spec.state {
             spec::State::Declared {
-                state, generics, constructors: ctors, ..
+                state,
+                generics,
+                constructors: ctors,
+                ..
             } => {
                 imports.visit_type_mut(state);
                 for family in [generics, ctors] {
@@ -74,7 +77,9 @@ impl Scope {
                     }
                 }
             }
-            spec::State::Setup { source, generics, .. } => {
+            spec::State::Setup {
+                source, generics, ..
+            } => {
                 imports.visit_type_mut(source);
                 for param in &mut generics.parameters {
                     imports.visit_generic_param_mut(param);
@@ -111,7 +116,9 @@ impl Scope {
             imports,
             inline: matches!(spec.state, spec::State::Setup { .. }),
             application: match &spec.state {
-                spec::State::Declared { application: app, .. } => Some(app.clone()),
+                spec::State::Declared {
+                    application: app, ..
+                } => Some(app.clone()),
                 _ => None,
             },
         }

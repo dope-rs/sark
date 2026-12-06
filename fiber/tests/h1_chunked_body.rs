@@ -23,16 +23,14 @@ fn empty_chunked_routes() {
         |context, listener| {
             let failures = Default::default();
             let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            ChunkedDispatch::serve(
+            let _done = ChunkedDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(&failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
                 &mut reports,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("serve");
+                crate::common::expect,
+            );
             reports.events().expect("retirement");
             assert!(failures.take().is_empty());
             Ok::<(), Infallible>(())
@@ -127,16 +125,14 @@ fn chunked_body_contracts() {
             |context, listener| {
                 let failures = &Default::default();
                 let mut reports = Plan::try_reports(&plan).expect(name);
-                ChunkedDispatch::serve(
+                let _done = ChunkedDispatch::serve(
                     plan.with_bound(listener),
                     context,
                     retained::State(failures),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
                     &mut reports,
-                )
-                .as_ref()
-                .map_err(|error| error.cause())
-                .expect(name);
+                    |_, outcome| outcome.map_err(|failure| failure.cause).expect(name),
+                );
                 reports.events().expect(name);
                 let failures = failures.take();
                 assert!(failures.is_empty(), "{name}: retention: {failures:?}");
@@ -212,11 +208,7 @@ fn chunked_body_contracts() {
                                 (200, UPLOAD.len().to_string().into_bytes())
                             );
                             peer.socket.read_wait(Some(Duration::from_millis(25)))?;
-                            let waiting = peer
-                                .socket
-                                .read(&mut [0; 1])
-                                .err().expect("close must wait for the body");
-                            assert_eq!(waiting, peer::Error::TimedOut);
+                            assert_eq!(peer.socket.read(&mut [0; 1]), Err(peer::Error::TimedOut));
                             peer.socket.read_wait(Some(Duration::from_secs(5)))?;
                             if complete {
                                 peer.socket.write_all(UPLOAD)?;
@@ -417,8 +409,7 @@ fn chunked_body_contracts() {
                             let mut peer = Peer::try_connect(bind)?;
                             peer.socket.write_all(&request[..split])?;
                             peer.socket.read_wait(Some(Duration::from_millis(25)))?;
-                            let waiting = peer.socket.read(&mut [0; 1]).err().expect("incomplete JSON");
-                            assert_eq!(waiting, peer::Error::TimedOut);
+                            assert_eq!(peer.socket.read(&mut [0; 1]), Err(peer::Error::TimedOut));
                             peer.socket.read_wait(Some(Duration::from_secs(5)))?;
                             peer.socket.write_all(&request[split..])?;
                             let (status, body) = peer.try_response()?;

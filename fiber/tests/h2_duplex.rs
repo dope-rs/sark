@@ -12,14 +12,11 @@ use common::h2::{
 
 use dope_test::harness::server::Pair;
 use sark_core::{life::mode::Observed, manifold::stream::Boundary};
-use sark_h2::{
-    ClientRole,
-    conn::{
-        config::{self, Settings},
-        machine::Connection,
-    },
+use sark_h2::conn::{
+    config::{self, Settings},
+    machine::Connection,
 };
-use sark_http::field::metadata::block::Connect;
+use sark_http::field::metadata::block::{Connect, Response};
 
 #[test]
 fn classic_header_owner_fin() {
@@ -51,12 +48,7 @@ fn prove_h2_duplex(connect: Connect, input: &'static [u8], expected: &'static [u
             |context, listener| {
                 let log = Cell::new(Vec::new());
                 let server = Server::new(config, 8, State::default());
-                let result = server.try_run(
-                    context,
-                    listener,
-                    Observed::new(Log(&log, diagnose)),
-                    |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
-                );
+                let result = server.try_run(context, listener, Observed::new(Log(&log, diagnose)));
                 assert_eq!(
                     server.state.header.get(),
                     Some(*b"retained-after-pseudo-fields")
@@ -65,7 +57,7 @@ fn prove_h2_duplex(connect: Connect, input: &'static [u8], expected: &'static [u
             },
             |address| {
                 let mut socket = Peer::try_open(address, Duration::from_secs(3)).expect("H2 peer");
-                let mut client = Connection::<ClientRole>::with_config(config::Config {
+                let mut client = Connection::<Response>::with_config(config::Config {
                     local_settings: Settings {
                         enable_connect_protocol: connect,
                         ..Settings::DEFAULT
@@ -162,12 +154,7 @@ fn duplex_backpressure() {
             |context, listener| {
                 let log = Cell::new(Vec::new());
                 Server::new(config, 8, State::default())
-                    .try_run(
-                        context,
-                        listener,
-                        Observed::new(Log(&log, diagnose)),
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
-                    )
+                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
                     .map(|()| facts = log.into_inner())
             },
             |address| {
@@ -240,12 +227,7 @@ fn static_burst_no_owner() {
             |context, listener| {
                 let log = Cell::new(Vec::new());
                 Server::new(config, BURST, State::default())
-                    .try_run(
-                        context,
-                        listener,
-                        Observed::new(Log(&log, diagnose)),
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
-                    )
+                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
                     .map(|()| facts = log.into_inner())
             },
             move |address| {
@@ -305,12 +287,7 @@ fn large_owner_direct() {
             |context, listener| {
                 let log = Cell::new(Vec::new());
                 Server::new(config, 1, State::try_body().expect("large response owner"))
-                    .try_run(
-                        context,
-                        listener,
-                        Observed::new(Log(&log, diagnose)),
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
-                    )
+                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
                     .map(|()| facts = log.into_inner())
             },
             move |address| {

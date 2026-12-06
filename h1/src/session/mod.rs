@@ -1,6 +1,6 @@
 use crate::{
     pump,
-    server::{date, deadline},
+    server::deadline,
     switch::{self, Engine},
     wire::{head::Connection, recv},
 };
@@ -40,11 +40,13 @@ pub mod output;
 pub mod raw;
 mod request;
 mod turn;
+pub use turn::Worker;
 mod upgrade;
 mod writer;
 
 pub use check::Check;
-pub use dispatch::Dispatch;
+use dispatch::Scope;
+pub use dispatch::{Dispatch, Native, Step, Turn};
 pub use request::Request;
 use request::{extend, fragment};
 pub use writer::Writer;
@@ -171,9 +173,7 @@ where
 {
     pub fn notify<'w, const ACTIVATE: bool, const N: usize, ID, W, L, D>(
         &mut self,
-        app: Pin<&mut D>,
-        life: &mut L,
-        clock: &&date::Clock,
+        worker: &mut Worker<'_, D, L>,
         ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
         driver: &mut driver::Local<'d>,
         scratch: [&mut Vec<u8>; N],
@@ -190,7 +190,7 @@ where
             assert!(N <= 1 && N <= T::SCRATCH);
         }
         let id = ctx.id();
-        let now = life.begin(driver.driver_ref().clock().now());
+        let now = worker.life.begin(driver.driver_ref().clock().now());
         let progress = if ACTIVATE {
             match self.transitions.raw_mut() {
                 Ok(raw) => {
@@ -207,9 +207,9 @@ where
                 Err(switch::Mode::Switching(_)) => Default::default(),
                 Err(switch::Mode::Http) => {
                     if self.response.reason.is_some() || self.can_resume() {
-                        turn::send(self, app, life, *clock, ctx, driver, true)
+                        turn::send(self, worker, id, ctx, driver, true)
                     } else {
-                        turn::activate(&mut self.response, app, life, *clock, ctx, driver, true);
+                        turn::activate(&mut self.response, worker, ctx, driver, true);
                         Default::default()
                     }
                 }
@@ -217,9 +217,9 @@ where
         } else if matches!(self.transitions.mode(), switch::Mode::Raw(_)) {
             Default::default()
         } else {
-            turn::send(self, app, life, *clock, ctx, driver, false)
+            turn::send(self, worker, id, ctx, driver, false)
         };
-        let deadline = life.finish(id, now, progress.head, progress.body);
+        let deadline = worker.life.finish(id, now, progress.head, progress.body);
         if let Err(cause) = deadline.try_apply(ctx, now) {
             ctx.reject(conn::Failure::Deadline(cause));
         }
@@ -227,9 +227,7 @@ where
 
     pub fn receive_head<'scope, 'w, const N: usize, ID, W, L, D>(
         &mut self,
-        mut app: Pin<&mut D>,
-        life: &mut L,
-        clock: &&date::Clock,
+        worker: &mut Worker<'_, D, L>,
         mut ctx: conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
         mut head: scoped::Head<'scope, 'w, 'd, W>,
         driver: &mut driver::Local<'d>,
@@ -274,15 +272,7 @@ where
                 }
                 let bytes = head.input().as_ref();
                 let mut tail = pump::Tail::Empty;
-                let flow = self.receive(
-                    app.as_mut(),
-                    life,
-                    *clock,
-                    &mut ctx,
-                    bytes,
-                    driver,
-                    &mut tail,
-                );
+                let flow = self.receive(worker, &mut ctx, bytes, driver, &mut tail);
                 match (flow, tail) {
                     (Flow::Closed, _) => Outcome::CloseAfter,
                     (_, pump::Tail::Empty) => Outcome::Continue,
@@ -463,9 +453,7 @@ impl<'d, R: Request, A: output::Activity, S, T: Engine<'d>> Conn<'d, R, A, S, T>
 
     pub fn receive<'w, ID, W, L, D>(
         &mut self,
-        mut app: Pin<&mut D>,
-        life: &mut L,
-        clock: &date::Clock,
+        worker: &mut Worker<'_, D, L>,
         ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
         fresh: &[u8],
         driver: &mut driver::Local<'d>,
@@ -481,12 +469,12 @@ impl<'d, R: Request, A: output::Activity, S, T: Engine<'d>> Conn<'d, R, A, S, T>
             TryFrom<&'mode <D::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
     {
         let id = ctx.id();
-        let now = life.begin(driver.driver_ref().clock().now());
-        let (flow, progress) = turn::run(self, app.as_mut(), life, clock, ctx, fresh, driver, tail);
+        let now = worker.life.begin(driver.driver_ref().clock().now());
+        let (flow, progress) = turn::run(self, worker, id, ctx, fresh, driver, tail);
         if matches!(flow, Flow::Admitted) {
-            turn::activate(&mut self.response, app, life, clock, ctx, driver, true);
+            turn::activate(&mut self.response, worker, ctx, driver, true);
         }
-        let root = life.finish(id, now, progress.head, progress.body);
+        let root = worker.life.finish(id, now, progress.head, progress.body);
         match (flow, root.try_apply(ctx, now)) {
             (Flow::Closed, _) => Flow::Closed,
             (flow, Ok(())) => flow,

@@ -46,9 +46,7 @@ pub(super) fn produces(
 }
 
 pub(super) fn build<'source, 'spec>(
-    paths: &Paths,
-    source: &'source serve::ProtocolPlan<'spec>,
-    exec: &serve::Execution<'source, 'spec>,
+    context: &handle::Context<'_, 'source, 'spec>,
     surface: Option<&handle::H1Plan<'source, 'spec>>,
     shape: &Shape,
     entry: Option<&Serving>,
@@ -59,6 +57,9 @@ pub(super) fn build<'source, 'spec>(
     flat::Flat,
     proc_macro2::TokenStream,
 ) {
+    let paths = context.paths;
+    let source = context.plan;
+    let exec = context.exec;
     let [f_tasks, f_makers, f_ids] = ["tasks", "task_producers", "ids"].map(local);
     let symbols = &source.spec.state_generics;
     let [n_bind, v_brand, v_ids] = symbols.locals(["__binding", "brand", "ids"]);
@@ -73,15 +74,15 @@ pub(super) fn build<'source, 'spec>(
     let ns_http = &paths.http;
     let ns_fiber = &paths.fiber;
     use proc_macro2::TokenStream;
-    use quote::{format_ident, quote};
+    use quote::quote;
     let spec = source.spec;
     let infer = spec.is_inferred();
     let v_makers = symbols.local("__makers");
     let schema = spec.route_plan.check_schema(paths, spec);
     let vis = &spec.vis;
     let api = &spec.name;
-    let name = format_ident!("{}Inner", api);
-    let core_id = format_ident!("{}Core", name);
+    let name = &context.name;
+    let core_id = &context.core_ident;
     let state_ty = spec.state.ty();
     let generics = &spec.state_generics;
     let ctor = spec.constructors();
@@ -228,9 +229,7 @@ pub(super) fn build<'source, 'spec>(
         }
     };
     let extras = match surface {
-        Some(plan) => h1::extras(
-            paths, plan, source, exec, &core_id, &name, &ids_prep, &direct_f, entry,
-        ),
+        Some(plan) => h1::extras(context, plan, &ids_prep, &direct_f, entry),
         None => h1::Extras::default(),
     };
     let h1::Extras {
@@ -246,9 +245,7 @@ pub(super) fn build<'source, 'spec>(
                 target: &TokenStream,
                 map: Option<&TokenStream>| {
         let mapped = map.map(|map| quote!(.map_err(#map)));
-        if !queued_b {
-            TokenStream::new()
-        } else {
+        queued_b.then(|| {
             quote! {
             let #v_tasks = #ns_fiber::o3::depot::capacity::Count::new(
                 #v_config.capacity().min(u32::MAX as usize) as u32,
@@ -259,7 +256,7 @@ pub(super) fn build<'source, 'spec>(
             >::try_owned(#v_tasks, #n_bind.owners())#mapped?;
             let #v_tasks = #ns_fiber::dope::core::executor::task::storage::Scope::new(#v_tasks, #v_brand);
             }
-        }
+        })
     };
     let [f_time, f_life, f_state] = ["timer", "lifecycle", "state"].map(local);
     let time_f = (fibers != 0).then(|| {
@@ -315,22 +312,43 @@ pub(super) fn build<'source, 'spec>(
     } else {
         (paths.h2(), paths.h3())
     };
+    let prepared_core =
+        |id: &TokenStream, wire: &TokenStream, target: &TokenStream, inline: &TokenStream| {
+            let fields = queued_f(inline);
+            quote! {
+                #core_id {
+                    #core_i #fields #time_i
+                    #f_state: #v_state,
+                    #f_mark: ::core::marker::PhantomData::<(
+                        #id, #wire, #ns_fiber::manifold::runtime::Prepared<#target>,
+                        fn(&#g_brand ()) -> &#g_brand (), #out_mark
+                    )>,
+                }
+            }
+        };
     let h2_ctors = h2.map(|h2| {
-        let fail = quote!(#h2::server::runtime::startup::Failure);
-        let never = quote!(::core::convert::Infallible);
+        let id = quote!(#g_id);
         let target = quote!(#h2::server::Target<'d, #g_id>);
         let binds = bind(
             &h2flat.inferred,
-            &quote!(#g_id),
+            &id,
             &target,
-            Some(&quote!(#fail::Router)),
+            Some(&quote!(#h2::server::runtime::startup::Failure::Router)),
         );
-        let fields = queued_f(&never);
+        let core = prepared_core(
+            &id,
+            &quote!(#g_wire),
+            &target,
+            &quote!(::core::convert::Infallible),
+        );
         h2::constructors(
-            paths, source, exec, h2, active, queued_b, &name, &core_id, &g_id, &g_wire, &g_mode,
-            &n_bind, &v_brand, &v_state, &v_config, &f_core, &f_life, &f_stamp, &f_state, &f_mark,
-            &g_brand, &l_env, &method_d, &brand, &time_i, &schema, &core_i, &ids_prep, &out_mark,
-            fail, never, target, binds, fields,
+            context,
+            h2,
+            &method_d,
+            &brand,
+            &schema,
+            (binds, &ids_prep),
+            core,
         )
     });
     let h3_ctor = h3.map(|h3| {
@@ -339,7 +357,7 @@ pub(super) fn build<'source, 'spec>(
         let target = quote!(#h3::manifold::server::Handle<'d, #h3_id>);
         let unit = quote!(());
         let never = quote!(::core::convert::Infallible);
-        let fields = queued_f(&unit);
+        let core = prepared_core(&id, &quote!(#ns_fiber::dope::manifold::network::wire::Identity), &target, &unit);
         let bind = bind(&h3flat.inferred, &id, &target, None);
         let (task_b, _) = exec.task_bounds(paths, spec, &unit, &never);
         let invoke_b = spec.invocations(
@@ -373,19 +391,7 @@ pub(super) fn build<'source, 'spec>(
                 #bind
                 #ids_prep
                 ::core::result::Result::Ok(#name {
-                    #f_core: #core_id {
-                        #core_i
-                        #fields
-                        #time_i
-                        #f_state: #v_state,
-                        #f_mark: ::core::marker::PhantomData::<(
-                            #id,
-                            #ns_fiber::dope::manifold::network::wire::Identity,
-                            #ns_fiber::manifold::runtime::Prepared<#target>,
-                            fn(&#g_brand ()) -> &#g_brand (),
-                            #out_mark
-                        )>,
-                    },
+                    #f_core: #core,
                     #f_life: #ns_core::life::mode::Disabled,
                     #f_stamp: (),
                 })

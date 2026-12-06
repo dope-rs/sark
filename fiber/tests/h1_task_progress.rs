@@ -1,4 +1,4 @@
-use dope::core::executor::{Build as _, session::Session};
+use dope::core::executor::{Build as _, session::Observed};
 use sark_fiber::server::Serve as _;
 use std::convert::Infallible;
 pub mod common;
@@ -37,16 +37,18 @@ fn waits_after_eof() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            Chain::serve(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = Chain::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -86,16 +88,18 @@ fn body_deadline() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            ChunkedDispatch::serve(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = ChunkedDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -199,13 +203,13 @@ fn head_deadline() {
     harness
         .run(
             |context, listener| {
-                HelloDispatch::serve(
+                let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+                let _done = HelloDispatch::serve(
                     plan.with_bound(listener), context, (),
-                    sark_fiber::Config::new(MAX_CONNECTIONS), &mut (),
-                )
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("server execution");
+                    sark_fiber::Config::new(MAX_CONNECTIONS), &mut reports,
+                    crate::common::expect,
+                );
+                common::client::Shutdown.try_observe(reports).expect("native reclamation");
                 Ok::<(), Infallible>(())
             },
             |bind| {
@@ -260,14 +264,15 @@ fn timer_floor_covers_all() {
                     .and_then(|needs| needs.apply_to(baseline))
                     .map_err(core::BranchError::Second)?;
                 assert!(layout.schedule().timers().count().get() > MAX_CONNECTIONS);
+                let mut reports = Plan::reports(layout);
                 context.run(
                     layout,
                     (),
                     (),
-                    &mut (),
+                    &mut reports,
                     |(), _, core| {
                         let (prepared, deadline) = plan
-                            .prepare_in(wire::Identity, &clock, &mut core.driver())
+                            .prepare_in(wire::Identity, &clock, core.driver())
                             .expect("listener preparation");
                         let app = HelloDispatch::try_new(
                             &(),
@@ -281,21 +286,20 @@ fn timer_floor_covers_all() {
                         let mut watch = Watch::new();
                         let (watched, wait) = watch.split();
                         let root = prepared
-                            .build(app, watched, &mut core.driver())
+                            .build(app, watched, core.driver())
                             .expect("listener build");
-                        let result = Session::run_for(core, root, Duration::from_secs(2), |app| {
+                        let result = Observed::run_for(core, root, Duration::from_secs(2), |app| {
                             app.drive_until(wait)
                         });
-                        watch
-                            .finish(result)
-                            .as_ref()
-                            .map_err(|error| error.cause())
-                            .expect("worker session")
-                            .as_ref()
-                            .expect("worker execution");
+                        let (drive, shutdown) = watch.finish(result).expect("worker session");
+                        assert!(shutdown.is_none(), "{shutdown:?}");
+                        let _requested = drive.expect("worker execution");
                     },
                     |native| native.expect("native lifecycle"),
                 );
+                common::client::Shutdown
+                    .try_observe(reports)
+                    .expect("native reclamation");
                 Ok::<_, BranchError<Error, Claim>>(())
             },
             |bind| {

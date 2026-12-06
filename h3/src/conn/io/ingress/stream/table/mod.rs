@@ -3,7 +3,7 @@ use o3::buffer::storage::Shared;
 use o3::{
     alloc,
     buffer::{resident, segments, storage::NonEmpty},
-    depot::map::{self, flat},
+    depot::map,
 };
 use sark_core::manifold::stream::Boundary;
 use sark_http::payload::response::Method;
@@ -106,7 +106,7 @@ pub(in crate::conn) enum Outgoing<'a, 'd> {
         method: Method,
     },
     New {
-        slot: map::Vacancy<&'a mut flat::Table<Entry<'d>>, u64>,
+        slot: map::Vacancy<&'a mut map::raw::Flat<Entry<'d>>, u64>,
         entry: Entry<'d>,
     },
 }
@@ -123,7 +123,7 @@ impl Outgoing<'_, '_> {
 }
 
 pub(in crate::conn) struct Table<'d> {
-    entries: flat::Table<Entry<'d>>,
+    entries: map::raw::Flat<Entry<'d>>,
     critical: CriticalSet<'d>,
     plan: map::Plan,
     limit: map::Plan,
@@ -135,7 +135,7 @@ impl<'d> Table<'d> {
         limit: map::Plan,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
-            entries: flat::Table::try_new(plan)?,
+            entries: map::raw::Flat::try_new(plan)?,
             critical: CriticalSet::default(),
             plan,
             limit,

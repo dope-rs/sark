@@ -43,9 +43,7 @@ fn sent_completes_drain() {
                         Positive::from_millis::<250>(),
                         Positive::from_secs::<10>(),
                     ))
-                    .try_run(context, listener, mode::Disabled, |native| {
-                        assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
-                    })
+                    .try_run(context, listener, mode::Disabled)
             },
             |address| {
                 let (mut socket, mut client) =
@@ -147,17 +145,13 @@ fn deadline_completes_drain() {
                             Positive::from_millis::<250>(),
                             Positive::from_secs::<10>(),
                         ));
-                    server
-                        .try_run(context, listener, timer, |native| {
-                            assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
-                        })
-                        .inspect(|()| {
-                            if streamed {
-                                assert_eq!(server.state.stream.polls.get(), 2);
-                                assert_eq!(server.state.stream.drops.get(), 1);
-                                assert!(!server.state.stream.moved.get());
-                            }
-                        })
+                    server.try_run(context, listener, timer).inspect(|()| {
+                        if streamed {
+                            assert_eq!(server.state.stream.polls.get(), 2);
+                            assert_eq!(server.state.stream.drops.get(), 1);
+                            assert!(!server.state.stream.moved.get());
+                        }
+                    })
                 },
                 |address| {
                     let (mut socket, mut client) =
@@ -279,7 +273,6 @@ fn releases_before_notify() {
                                 pool: &pool,
                                 released: &released,
                             }),
-                            |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                         )
                         .map(|()| (log.into_inner(), released.get()))
                 }

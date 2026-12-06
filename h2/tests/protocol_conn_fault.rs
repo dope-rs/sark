@@ -5,19 +5,19 @@ use sark_h2::{
     frame::numbers::{Length, Type},
     stream::Id,
 };
+use sark_http::field::metadata::block::Plan;
 
 use crate::common::{INITIAL_SETTINGS, protocol::preface::Preface};
 pub mod common;
 
 use sark_h2::{
-    ServerRole,
     conn::{Error, machine::Connection},
     frame::{Ack, layout::Header, numbers::Flags},
 };
 
 #[test]
 fn expands_conn_window() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_server(&mut conn)
         .expect("connection preface");
@@ -33,7 +33,7 @@ fn expands_conn_window() {
 
 #[test]
 fn rejects_zero_window() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_server(&mut conn)
         .expect("connection preface");
@@ -59,7 +59,7 @@ fn rejects_zero_window() {
 
 #[test]
 fn rejects_bad_hpack() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_server(&mut conn)
         .expect("connection preface");
@@ -84,7 +84,7 @@ fn rejects_bad_hpack() {
 
 #[test]
 fn ignores_unknown_frame() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_server(&mut conn)
         .expect("connection preface");
@@ -97,7 +97,7 @@ fn ignores_unknown_frame() {
         .ingress()
         .ingest(&bytes)
         .expect("valid protocol fixture must be accepted");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let ack = Controls::new(Ack::Complete)
         .try_settings(&[])
         .expect("protocol fixture");
@@ -106,9 +106,9 @@ fn ignores_unknown_frame() {
         .ingress()
         .ingest(&bytes[..split])
         .expect("fragmented unknown frame");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let _ = conn.ingress().resume().expect("incomplete frame resume");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let mut tail = bytes[split..].to_vec();
     tail.extend_from_slice(&ack);
     let _ = conn
@@ -119,5 +119,5 @@ fn ignores_unknown_frame() {
         Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::SettingsAck)
     ));
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }

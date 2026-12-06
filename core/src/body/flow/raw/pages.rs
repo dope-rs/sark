@@ -5,7 +5,6 @@ use crate::body::{
     ingress::{self, Error, PAGE, PAGE_BYTES, Ranges, Shape},
 };
 use core::{
-    marker::PhantomData,
     mem::{align_of, size_of, take},
     num::NonZero,
     ptr,
@@ -77,7 +76,6 @@ where
             length: body::Len(track.len()),
             scan,
             account: parts,
-            marker: PhantomData,
         })
     }
 
@@ -242,18 +240,12 @@ where
             account: credit,
             scan,
             source: codec,
-            ..
         } = receiver.value;
         let next = track
             .try_advance(source.as_ref().map_or(0, |source| source.len().get()))
             .map_err(PushError::Body)?;
         let change = credit
-            .reserve(
-                ledger.amount(),
-                Self::amount(&source, &parts),
-                rmax,
-                cmax,
-            )
+            .reserve(ledger.amount(), Self::amount(&source, &parts), rmax, cmax)
             .map_err(body::Error::Credit)
             .map_err(PushError::Body)?;
         Into::<credit::Amount>::into(change).reserved(event);
@@ -268,10 +260,7 @@ where
     C: flow::raw::Buffer<'d, Storage<(), ()> = Option<segments::raw::Data<'d>>>,
     P: Page<'d, C>,
 {
-    fn amount(
-        source: &Option<segments::raw::Data<'d>>,
-        parts: &C::Parts,
-    ) -> credit::Amount {
+    fn amount(source: &Option<segments::raw::Data<'d>>, parts: &C::Parts) -> credit::Amount {
         match source {
             Some(data) => C::retained::<(), ()>(source, data.len().get(), parts),
             None => credit::Amount::default(),

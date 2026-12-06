@@ -13,7 +13,6 @@ pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ServerRole,
     conn::{Error, Protocol},
     frame,
     frame::{
@@ -23,11 +22,12 @@ use sark_h2::{
     stream,
     stream::Id,
 };
+use sark_http::field::metadata::block::Plan;
 use sark_http::field::{self, metadata::map::record::Entry};
 
 #[test]
 fn idle_data_is_conn_error() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     assert!(matches!(
         conn.ingress()
             .ingest(&Frame::new(7, b"x").try_data(Boundary::More).expect("protocol fixture")),
@@ -37,7 +37,7 @@ fn idle_data_is_conn_error() {
 
 #[test]
 fn idle_reset_is_conn_error() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     assert!(matches!(
         conn.ingress()
             .ingest(&Control::new(7).try_reset(ErrorCode::Cancel).expect("protocol fixture")),
@@ -47,7 +47,7 @@ fn idle_reset_is_conn_error() {
 
 #[test]
 fn idle_window_errors() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     assert!(matches!(
         conn.ingress().ingest(&Control::new(7).try_window(100).expect("protocol fixture")),
         Err(Error::Protocol(Protocol::Idle(id))) if id == Id::new(7).expect("fixture domain")
@@ -64,7 +64,7 @@ fn reset_rejects_frames() {
         ("reset_data_emits_closed", true),
         ("reset_headers_close", false),
     ] {
-        let mut conn = Session::<ServerRole>::try_connect().expect(case);
+        let mut conn = Session::<Plan>::try_connect().expect(case);
         let _ = conn.ingress().ingest(&request).expect(case);
         assert!(
             Session::new(&mut conn)
@@ -120,7 +120,7 @@ fn closed_rejects_frames() {
         ("closed_data_emits_reset", true),
         ("closed_headers_emit_reset", false),
     ] {
-        let mut conn = Session::<ServerRole>::try_connect().expect(case);
+        let mut conn = Session::<Plan>::try_connect().expect(case);
         let _ = conn.ingress().ingest(&request).expect(case);
         assert!(
             Session::new(&mut conn)
@@ -166,21 +166,16 @@ fn closed_rejects_frames() {
             Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed)),
             "{case}"
         );
-        assert!(conn.next().is_none(), "{case}");
+        assert!(conn.next_event().is_none(), "{case}");
     }
 }
 
 #[test]
 fn closed_reset_is_ignored() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_headers(Boundary::More, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -189,13 +184,8 @@ fn closed_reset_is_ignored() {
             .is_some(),
         "scenario emits the expected event"
     );
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Control::new(1)
-                .try_reset(ErrorCode::Cancel)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Control::new(1).try_reset(ErrorCode::Cancel))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -213,15 +203,10 @@ fn closed_reset_is_ignored() {
     );
     conn.transfer().drain(usize::MAX);
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Control::new(1)
-                .try_reset(ErrorCode::Cancel)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Control::new(1).try_reset(ErrorCode::Cancel))
         .expect("protocol scenario precondition");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert!(conn.output().0.is_empty());
 }
 
@@ -235,7 +220,7 @@ fn remote_end_rejects() {
         ("remote_data_resets", true),
         ("remote_headers_reset", false),
     ] {
-        let mut conn = Session::<ServerRole>::try_connect().expect(case);
+        let mut conn = Session::<Plan>::try_connect().expect(case);
         let _ = conn.ingress().ingest(&request).expect(case);
         assert!(
             Session::new(&mut conn)
@@ -286,7 +271,7 @@ fn remote_end_rejects() {
 
 #[test]
 fn rejects_bad_reset_size() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let mut bytes = Vec::new();
     bytes.extend_from_slice(
         &Header {
@@ -310,7 +295,7 @@ fn rejects_bad_reset_size() {
 
 #[test]
 fn caps_continuations() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let cap = conn
         .status()
         .local()
@@ -318,13 +303,8 @@ fn caps_continuations() {
         .expect("protocol scenario precondition") as usize;
 
     let first = vec![0u8; cap - 1];
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &first)
-                .try_headers(Boundary::More, frame::Block::More)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &first).try_headers(Boundary::More, frame::Block::More))
         .expect("protocol scenario precondition");
 
     let flood = vec![0u8; 4096];

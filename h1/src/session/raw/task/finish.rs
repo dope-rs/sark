@@ -37,7 +37,7 @@ where
             body::DEFAULT_BUILD_STEP_BUDGET,
         ) {
             Poll::Pending => {
-                drop(loan.into_uninit());
+                loan.into_uninit();
                 return Ok(Poll::Pending);
             }
             Poll::Ready(Ok(part)) => part,

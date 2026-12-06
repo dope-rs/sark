@@ -14,7 +14,7 @@ use sark_core::{
     route,
 };
 use sark_http::{
-    field::head::{Flags, MAX_HEADER_LINE_BYTES},
+    field::head::MAX_HEADER_LINE_BYTES,
     h1::{
         field::{self, syntax},
         head::{
@@ -56,6 +56,14 @@ impl Line for Parts {
     }
 }
 
+pub type RouteHeader<R, S, L, A> = Header<
+    <S as Storage<R, L>>::Source,
+    <S as Storage<R, L>>::Token,
+    <R as sark_http::request::Fields>::RawHeaders,
+    A,
+    <R as route::Schema>::RawParams,
+>;
+
 pub trait Storage<R: route::Schema, L>: Seal<L> + Read<R> {
     const CAPTURE_WIRE: bool;
 
@@ -91,14 +99,7 @@ pub trait Storage<R: route::Schema, L>: Seal<L> + Read<R> {
     ) -> Result<(), head::Error<R::Error, E>>;
 
     fn resume<A: head::Admission, const NEGOTIATE: bool>(
-        header: &mut Header<
-            <Self as Storage<R, L>>::Source,
-            Self::Token,
-            R::RawHeaders,
-            A,
-            R::RawParams,
-            Flags,
-        >,
+        header: &mut RouteHeader<R, Self, L, A>,
         input: &[u8],
         base: usize,
     ) -> Result<Option<field::End>, head::Error<R::Error, A::Error>> {

@@ -5,10 +5,7 @@ use app::step;
 use dope::core::driver;
 use dope_quic::{
     conn::id,
-    runtime::{
-        mux,
-        mux::auth,
-    },
+    runtime::{mux, mux::auth},
     stream,
 };
 use driver::schedule::{app, ready};
@@ -116,8 +113,7 @@ where
                     this.router,
                     conns,
                     this.observer,
-                    build,
-                    parent,
+                    build.then_some(parent),
                     work,
                     driver,
                 ) {

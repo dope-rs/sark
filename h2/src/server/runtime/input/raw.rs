@@ -1,6 +1,7 @@
 use o3::buffer::storage::Shared;
 use std::{ptr::NonNull, task::Poll};
 
+use crate::block::Plan;
 use dope::manifold::app::receive;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::receive::scoped;
@@ -49,7 +50,7 @@ impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Source<'s, 'w, 'd, W> {
         mut source: Option<&mut Self>,
         conn: &'a mut machine::Connection<
             'd,
-            crate::ServerRole,
+            Plan,
             F,
             Shared<resident::State<'d>>,
             rules::RejectPush,
@@ -57,20 +58,12 @@ impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Source<'s, 'w, 'd, W> {
         >,
         parsed: &mut Result<Poll<()>, conn::Error>,
     ) -> Option<
-        ready::raw::Incoming<
-            'a,
-            'd,
-            crate::ServerRole,
-            F,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            E,
-        >,
+        ready::raw::Incoming<'a, 'd, Plan, F, Shared<resident::State<'d>>, rules::RejectPush, E>,
     > {
         let mut conn = NonNull::from(conn);
         loop {
             // SAFETY: only a returned event retains the exclusive connection loan.
-            if let Some(ready) = unsafe { conn.as_mut() }.next() {
+            if let Some(ready) = unsafe { conn.as_mut() }.next_event() {
                 return Some(ready);
             }
             let result = unsafe { Self::advance(source.as_deref_mut(), conn.as_mut()) };
@@ -85,7 +78,7 @@ impl<'s, 'w, 'd: 'w, W: wire::Spec + 'w> Source<'s, 'w, 'd, W> {
         source: Option<&mut Self>,
         conn: &mut machine::Connection<
             'd,
-            crate::ServerRole,
+            Plan,
             F,
             Shared<resident::State<'d>>,
             rules::RejectPush,

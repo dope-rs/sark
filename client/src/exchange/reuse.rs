@@ -100,7 +100,9 @@ impl<'d> Admission<'d> {
     ) -> Claim {
         match self {
             Self::Fresh | Self::Active => Claim::Ready,
-            Self::Idle(lease) if lease.is_live(*now.get_or_insert_with(|| clock.now())) => Claim::Ready,
+            Self::Idle(lease) if lease.is_live(*now.get_or_insert_with(|| clock.now())) => {
+                Claim::Ready
+            }
             Self::Idle(_) => Claim::Expired,
             Self::Reserved | Self::Sealed => Claim::Unavailable,
         }
@@ -158,13 +160,6 @@ impl Budget {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(super) enum Decision {
-    Reuse,
-    Retire,
-}
-
 #[derive(Default)]
 #[repr(transparent)]
 pub struct Reuse {
@@ -173,13 +168,9 @@ pub struct Reuse {
 
 impl Reuse {
     /// Records the current final response's bounded reuse decision.
-    pub(super) fn observe(&mut self, policy: Policy, control: framing::Control) -> Decision {
-        let budget = policy.admit(control);
-        self.pending = budget;
-        match budget {
-            Budget::Reusable(_) => Decision::Reuse,
-            Budget::Retired => Decision::Retire,
-        }
+    pub(super) fn keep_alive(&mut self, policy: Policy, control: framing::Control) -> bool {
+        self.pending = policy.admit(control);
+        matches!(self.pending, Budget::Reusable(_))
     }
 
     pub(super) fn reject(&mut self) {
@@ -192,4 +183,3 @@ impl Reuse {
 }
 
 const _: () = assert!(core::mem::size_of::<Reuse>() == core::mem::size_of::<time::Duration>());
-const _: () = assert!(core::mem::size_of::<Decision>() == core::mem::size_of::<bool>());

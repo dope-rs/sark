@@ -1,6 +1,6 @@
-use o3::buffer::raw::Input;
 use dope_core::executor::Build as _;
 use dope_test::reclaim::Events;
+use o3::buffer::raw::Input;
 pub mod common;
 
 use common::response::handoff::{Destination, Tasks};

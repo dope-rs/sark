@@ -1,14 +1,10 @@
 use core::ops::ControlFlow;
-use o3::mem;
 
 use sark_core::{
     life::session,
     manifold::stream::{Boundary, Section},
 };
-use sark_http::field::metadata::{
-    block,
-    section::{rules, state::Selected},
-};
+use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
     Endpoint, conn,
@@ -28,7 +24,7 @@ use crate::conn::machine::decoder::{
     fresh,
 };
 
-enum Opening<'s, 'h, R: crate::Role> {
+enum Opening<'s, 'h, R: block::Initial> {
     Open(registry::Vacant<'s>, history::Peer<'h, R>),
     Refuse(history::Peer<'h, R>),
     Reset(numbers::ErrorCode),
@@ -39,15 +35,12 @@ pub(super) fn handle<'a, 'd, R, F, C, A, E>(
     headers: &mut headers::Blocks<F, R>,
     state: &mut state::State<R>,
     egress: &mut outputs::Egress<'d>,
-    event: mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
+    event: super::Slot<'a, 'd, R, F, E>,
     stream: stream::Nonzero,
     mode: (Boundary, impl Into<frame::Block>),
-) -> Result<
-    ControlFlow<mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>>,
-    conn::Error,
->
+) -> super::Progress<'a, 'd, R, F, E>
 where
-    R: crate::Role,
+    R: block::Initial,
     F: rules::Policy,
     C: session::Storage,
     A: rules::Push,
@@ -192,7 +185,9 @@ where
                     );
                     opening.commit();
                 }
-                Opening::Refuse(opening) => opening.commit(),
+                Opening::Refuse(opening) => {
+                    opening.commit();
+                }
                 Opening::Reset(_) => {}
             }
             return Ok(ControlFlow::Break(event));
@@ -220,12 +215,9 @@ where
             opening,
             prepared,
             event,
-            local,
-            peer,
+            (peer, local),
             boundary,
-            matches!(Endpoint::of::<R>(), Endpoint::Server),
             &mut egress.outbound,
-            id,
         )?;
         outcome = Outcome::Done;
     }

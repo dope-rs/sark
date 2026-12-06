@@ -24,11 +24,11 @@ use sark_http::{
 
 mod input;
 mod receive;
-pub use input::Input;
+pub use input::{Input, InputRoute, Message, Partial};
 use input::{abandon_task, buffer_task};
 mod value;
 pub use receive::Receive;
-use receive::{append, complete_parts, discard, poll_buffered};
+use receive::{Decode, append, complete_parts, discard, poll_buffered};
 pub use value::Value;
 
 // SAFETY: shared access cannot advance either cursor. The borrowed slice and
@@ -51,9 +51,9 @@ impl<'d> Reserve<'d, 0> for () {
     }
 }
 
-impl<'pool, 'brand, 'store, 'd, const Q: usize, const N: usize, Flat, Domain, Case> Reserve<'d, Q>
+impl<'pool, 'brand, 'd, const Q: usize, const N: usize, Flat, Domain, Case> Reserve<'d, Q>
     for (
-        &'pool mut Scope<'brand, Pin<&'store mut Slab<'d, Flat, N, Domain, slab::Heap>>>,
+        &'pool mut Scope<'brand, Pin<&mut Slab<'d, Flat, N, Domain, slab::Heap>>>,
         Case,
     )
 {
@@ -89,19 +89,20 @@ type Scan<'d, C> = <BodyBuffer<'d, C> as flow::raw::Buffer<'d>>::Scan;
 type Parts<'d, C> = <BodyBuffer<'d, C> as flow::raw::Buffer<'d>>::Parts;
 type Credit<'d, C> = <BodyBuffer<'d, C> as flow::raw::Buffer<'d>>::Credit;
 type Body<'d, C, P, A, B = usize> = flow::raw::Receiver<'d, C, (), (), P, A, B>;
+type InputBody<'d, Q, P, B = usize> = Body<
+    'd,
+    <Q as route::Schema>::Body,
+    P,
+    <<Q as route::Schema>::Body as flow::raw::Buffer<'d>>::Parts,
+    B,
+>;
 
 type BufferedInput<'d, Tag, Q, K, B, Frame> = Product<
     Tag,
     K,
     (),
     HeadData<Q, storage::Shared>,
-    Body<
-        'd,
-        <Q as route::Schema>::Body,
-        admit::Open,
-        <<Q as route::Schema>::Body as flow::raw::Buffer<'d>>::Parts,
-        B,
-    >,
+    InputBody<'d, Q, admit::Open, B>,
     (),
     Pages<'d, <Q as route::Schema>::Body>,
     Frame,
@@ -188,19 +189,13 @@ pub unsafe trait Buffering<'d, Q: route::Schema>: Sized {
     type Parts: Default;
     type Work<Tag: Copy>: Copy;
 
+    /// # Safety
+    /// The selected slot and initialized pages belong to this admitted route and phase.
     unsafe fn initialize<'root, const BUILD: bool, Tag: Copy, B, Frame, K: Copy, E>(
         selected: *mut BufferedSlot<'d, Q, Self, Tag, K, B, Frame>,
-        pages: slot::Occupied<'root, Pages<'d, Self::Codec>>,
+        partial: Partial<'root, 'd, Self::Codec, B, Frame, Tag, Self::Work<Tag>>,
         head: HeadData<Q, storage::Shared>,
-        scan: Scan<'d, Self::Codec>,
-        track: admit::Track<admit::Open, B>,
-        response: Context,
-        exchange: exchange::Id<K, u64>,
-        id: Self::Id,
-        frame: Frame,
-        empty: Tag,
-        next_tag: Tag,
-        work_tag: Self::Work<Tag>,
+        message: Message<K, Self::Id>,
         event: E,
     ) -> Result<(), Rejection<'d>>
     where
@@ -302,8 +297,8 @@ where
     }
 }
 
-mod head;
-pub use head::Head;
+pub(in crate::session) mod head;
+pub use head::{Head, Parsed, RequestScope, Resources, Scanned};
 
 /// # Safety
 /// Move source into the matching phase at place, keeping id/context unchanged.

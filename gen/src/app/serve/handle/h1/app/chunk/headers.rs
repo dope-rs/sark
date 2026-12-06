@@ -31,7 +31,7 @@ pub(super) fn admission(
     let reject = quote! {
         let (input, source) = origin.into_parts();
         return ::core::ops::ControlFlow::Break(unsafe {
-            turn.reject_head(state, input, lifecycle, id, source, error, native)
+            turn.reject_head(state, input, lifecycle, source, error, native)
         });
     };
     let upgrade = item.entry.mode.is_upgrade().then(|| quote! {
@@ -57,12 +57,12 @@ pub(super) fn admission(
         _ => quote!(#http::payload::response::Method::Other),
     };
     let stamp = if guarded {
-        quote!(let stamp = clock.load(); let date = Some(stamp.as_bytes());)
+        quote!(let stamp = turn.clock.load(); let date = Some(stamp.as_bytes());)
     } else if matches!(&item.mode, Mode::Sync | Mode::Stream { .. }) {
         quote! {
             let stamp;
             let date = if #selected::WANT_DATE {
-                stamp = clock.load();
+                stamp = turn.clock.load();
                 Some(stamp.as_bytes())
             } else {
                 None
@@ -71,20 +71,21 @@ pub(super) fn admission(
     } else {
         TokenStream::new()
     };
-    let open = quote!(#core::life::sequence::Mode::open(lifecycle, &mut turn.writer.output.session, id));
+    let open = quote!(#core::life::sequence::Mode::open(lifecycle, &mut turn.writer.output.session, turn.id));
     let ids = tokens::local("ids");
-    let next_id = matches!(&item.mode, Mode::Fiber { .. }).then(|| quote! {
-        let request_id = match self.as_ref().project_ref().#ids.try_next() {
-            Ok(value) => value,
-            Err(_) => {
-                let (input, source) = origin.into_parts();
-                let exchange = #open;
-                return ::core::ops::ControlFlow::Break(unsafe {
-                    turn.reject(state, input, lifecycle, id, exchange, source,
-                        #http::h1::codec::canned::SERVICE_UNAVAILABLE.into(), native)
-                });
-            }
-        };
+    let next_id = matches!(&item.mode, Mode::Fiber { .. }).then(|| {
+        quote! {
+            let request_id = match self.as_ref().project_ref().#ids.try_next() {
+                Ok(value) => value,
+                Err(_) => {
+                    let (input, source) = origin.into_parts();
+                    let exchange = #open;
+                    return ::core::ops::ControlFlow::Break(unsafe {
+                        #h1::session::raw::RequestScope::new(state, turn, lifecycle).reject(input, exchange, source, #http::h1::codec::canned::SERVICE_UNAVAILABLE.into(), native)
+                    });
+                }
+            };
+        }
     });
     let guard = guarded.then(|| quote! {
         'guard: {
@@ -114,10 +115,12 @@ pub(super) fn admission(
                     ),
             };
             return ::core::ops::ControlFlow::Break(unsafe {
-                origin.finish_guard(state, turn, lifecycle, id, start, written)
+                origin.finish_guard(state, turn, lifecycle, start, written)
             });
         }
     });
+    let start = guarded
+        .then(|| quote!(let start = if #fresh { end.wire_len().get() as usize } else { 0 };));
     quote! {
         let head = origin.head();
         let parts = ::core::borrow::Borrow::<#http::h1::head::line::Parts>::borrow(head);
@@ -135,7 +138,7 @@ pub(super) fn admission(
             .with_connection(connection).with_coding(canonical.message.coding());
         #stamp
         #next_id
-        let start = if #fresh { end.wire_len().get() as usize } else { 0 };
+        #start
         #guard
         let exchange = #open;
     }
@@ -148,13 +151,11 @@ pub(super) fn body_call(
     fresh: &syn::Ident,
     generics: TokenStream,
     args: TokenStream,
-    tags: TokenStream,
 ) -> TokenStream {
     let route = &item.entry.route;
-    let limit = route::chunk_limit(paths, item);
     let call = |empty: bool, maximum: TokenStream| {
         quote! {
-            unsafe { #method::<#fresh, #empty, #generics>(#args, #maximum, #limit, #tags, native) }
+            unsafe { #method::<#fresh, #empty, #generics>(#args, #maximum, native) }
         }
     };
     let normal = call(item.is_bodyless(), quote!(<#route>::MAX_BODY));
@@ -189,7 +190,7 @@ pub(super) fn response_storage(
                 true,
                 quote!((&mut #pool, #case)),
                 quota,
-                quote!(let mut #pool = #this.#f_tasks.as_mut().scope();),
+                quote!(let mut #pool = #this.#f_tasks.as_mut().reborrow();),
                 quote!(&mut ()),
             )
         }
@@ -226,26 +227,15 @@ pub(super) fn head_entries(
     let tag = &plan.state.tag;
     let state = &plan.state.ty;
     let head_tag = format_ident!("{tag}Head{index:04}");
-    let [line, input, turn, life, clock, id, native, params, app] = names.locals([
-        "line",
-        "input",
-        "turn",
-        "lifecycle",
-        "clock",
-        "id",
-        "native",
-        "params",
-        "__head_application",
-    ]);
-    let f_state = tokens::local("state");
+    let [line, input, turn, life, native, params] =
+        names.locals(["line", "input", "turn", "lifecycle", "native", "params"]);
     let project = route::projection(paths, request, item.entry.mode.is_upgrade());
-    let storage = route::storage(paths, request, line_ty, &project);
     let accept = if item.entry.mode.is_upgrade() {
         quote!(#h1::sark_ws::upgrade::request::Admission)
     } else {
         quote!(())
     };
-    let header = route::ty(paths, &plan.state.header, request, &storage, &accept);
+    let header = quote!(#h1::wire::raw::RouteHeader<#request, #project, #line_ty, #accept>);
     let pending = quote!(#h1::session::raw::Value<#tag, #header>);
     let negot = if matches!(item.mode, Mode::Sync) {
         quote!({
@@ -255,7 +245,7 @@ pub(super) fn head_entries(
     } else {
         quote!(false)
     };
-    let common = quote!(#root, #turn, #life, #clock, #id, #app, #native);
+    let scope = quote!(#h1::session::raw::RequestScope::new(#root, #turn, #life));
     let raw = quote!(#h1::session::raw);
     let [identity, wire, mode] = names.idents(["__ID", "__W", "__M"]);
     let env = names.lifetime("env");
@@ -275,13 +265,13 @@ pub(super) fn head_entries(
                 #place, #head_tag, &#line, &mut #fields, &mut #permit, &mut #canon, #params,
             ) {
                 Ok(Some(end)) => #selected::finish_head::<true, _>(
-                    self, #line, end, #fields, #permit, #canon, #params, #common,
+                    self, #line, #raw::Scanned { end, fields: #fields, params: #params, permit: #permit, canonical: #canon }, #root, #turn, #life, #native,
                 ),
                 Ok(None) => ::core::ops::ControlFlow::Break(
-                    #turn.pause_head(#root, #line.into_source(), #native, #life, #id),
+                    #turn.pause_head(#root, #line.into_source(), #native, #life),
                 ),
                 Err(error) => ::core::ops::ControlFlow::Break(
-                    #turn.reject_head(#root, #line.into_source(), #life, #id, (), error, #native),
+                    #turn.reject_head(#root, #line.into_source(), #life, (), error, #native),
                 ),
             }
         }),
@@ -292,18 +282,18 @@ pub(super) fn head_entries(
             ) {
                 Ok(value) => value,
                 Err(error) => return ::core::ops::ControlFlow::Break(
-                    #turn.reject_head(#root, #input, #life, #id, (), error, #native),
+                    #turn.reject_head(#root, #input, #life, (), error, #native),
                 ),
             };
             <#pending>::read::<#negot, false, #index, #identity, #wire, #mode, Self>(
-                self, #occupied, #input, #head_tag, #common)
+                self, #occupied, #input, #head_tag, #scope, #native)
         }),
         quote!({
             let #place = ::core::ptr::addr_of_mut!((*#root.cast::<#pending>()).value)
                 .cast::<::core::mem::MaybeUninit<#header>>();
             let #occupied = #vacant::new(&mut *#place).assume_init();
             <#pending>::read::<#negot, true, #index, #identity, #wire, #mode, Self>(
-                self, #occupied, #input, 0 as #tag, #common)
+                self, #occupied, #input, 0 as #tag, #scope, #native)
         }),
     ]
     .map(|call| {
@@ -312,7 +302,6 @@ pub(super) fn head_entries(
                 assert!(::core::mem::size_of::<#state>() >= ::core::mem::size_of::<#pending>());
                 assert!(::core::mem::align_of::<#state>() >= ::core::mem::align_of::<#pending>());
             }
-            let #app = *self.as_ref().project_ref().#f_state;
             return unsafe { #call };
         }
     })
@@ -336,7 +325,6 @@ pub(super) fn select_head(
     let [
         turn,
         life,
-        id,
         native,
         input,
         line,
@@ -347,7 +335,6 @@ pub(super) fn select_head(
     ] = names.locals([
         "turn",
         "lifecycle",
-        "id",
         "native",
         "input",
         "line",
@@ -383,14 +370,14 @@ pub(super) fn select_head(
                 None => {
                     unsafe { #root.write(#state::Unrouted { header }); }
                     return ::core::ops::ControlFlow::Break(unsafe {
-                        #turn.pause_head(#root, #input, #native, #life, #id)
+                        #turn.pause_head(#root, #input, #native, #life)
                     });
                 }
             },
             Err(error) => #h1::wire::parsing::Rejection::cold(error),
         };
         ::core::ops::ControlFlow::Break(unsafe {
-            #turn.reject_line(#root, #input, reason, #native, #life, #id)
+            #turn.reject_line(#root, #input, reason, #native, #life)
         })
     }
 }

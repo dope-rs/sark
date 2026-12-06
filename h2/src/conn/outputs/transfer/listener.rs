@@ -1,5 +1,6 @@
 use std::{convert::Infallible, mem::MaybeUninit, ptr};
 
+use crate::block::Plan;
 use dope::{
     core::{
         driver::{self, route::Identity},
@@ -48,7 +49,7 @@ use crate::{
 pub(crate) fn finish<'d, ID: Identity, W, F, E, B, G, M>(
     carrier: &mut machine::Connection<
         'd,
-        crate::ServerRole,
+        Plan,
         F,
         Shared<resident::State<'d>>,
         rules::RejectPush,

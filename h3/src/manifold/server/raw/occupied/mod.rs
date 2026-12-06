@@ -1,9 +1,10 @@
 use crate::{
+    conn::io::replies::Pending,
     conn::io::write::plan::Plan,
     frame::ErrorCode,
     manifold::{
         self,
-        encoder::Pending,
+        encoder::{self, pending::Initial},
         owners::Projection,
         requests::{self, Tag},
         server::{
@@ -19,13 +20,10 @@ use dope_quic::{
     stream::{Recv, Retain, release},
     wire::stream,
 };
-use o3::{
-    depot::{
-        self,
-        arena::hash::{self, runtime::entry::Live},
-        queue::links,
-    },
-    mem::slot,
+use o3::depot::{
+    self,
+    arena::hash::{self, runtime::entry::Live},
+    queue::links,
 };
 use sark_core::{
     deadline::timeline::Transition,
@@ -41,8 +39,18 @@ use std::{ops::ControlFlow, ptr};
 mod book;
 mod entry;
 pub(in crate::manifold) use book::Book;
+pub use book::Buffers;
 pub(super) use book::{Payload, Queue, Reserved, Slot};
 pub(in crate::manifold) use entry::Entry;
+
+pub(in crate::manifold) type RequestEntry<'d, A, M, const ID: u8> = Entry<
+    <A as server::raw::Application<'d, ID>>::Incoming,
+    Code,
+    server::raw::Duplex<'d, <A as sark_core::duplex::Application<'d>>::Duplex>,
+    <A as server::raw::Application<'d, ID>>::Task,
+    Pending<'d, Initial<M>>,
+    Plan<Chunk<'d>>,
+>;
 
 pub struct Occupied<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> {
     pub(in crate::manifold) entry: Live<'a, Slot<'d, A, M, ID>, Tag>,
@@ -133,7 +141,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         mut self,
         tag: *mut u8,
         id: requests::Id,
-        owner: slot::Occupied<'pending, Pending<'d, M>>,
+        owner: encoder::Reply<'pending, 'd, M>,
         closing: bool,
         native: &mut head::Head<'_, '_, 'd, A, L, E, B, ID>,
     ) -> ControlFlow<()>
@@ -168,26 +176,10 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     /// A resident response already occupies the root payload.
     pub(super) unsafe fn stream<'plane, const RESIDENT: bool, T, S, L, D, B, const N: usize>(
         mut self,
-        root: *mut server::raw::Entry<
-            A::Incoming,
-            Code,
-            server::raw::Duplex<'d, A::Duplex>,
-            A::Task,
-            Pending<'d, M>,
-            Plan<Chunk<'d>>,
-        >,
+        root: *mut RequestEntry<'d, A, M, ID>,
         id: requests::Id,
-        owner: slot::Occupied<'_, Pending<'d, M>>,
-        task: A::Task,
-        mut entry: schedule::raw::Record<
-            'plane,
-            'd,
-            A::Queued,
-            server::Handle<'d, ID>,
-            schedule::raw::Attached<'plane, 'd, server::Handle<'d, ID>>,
-            T,
-        >,
-        quota: task::Quota<'_, N>,
+        owner: encoder::Reply<'_, 'd, M>,
+        installed: super::streams::Installed<'plane, '_, 'd, A::Task, A::Queued, T, ID, N>,
         native: &mut head::Head<'_, '_, 'd, A, L, D, B, ID>,
     ) -> ControlFlow<()>
     where
@@ -197,6 +189,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         D: deadline::State<'d>,
         B: Recv,
     {
+        let (task, mut entry, quota) = installed;
         let outcome = match native.send(owner, id) {
             Ok(ControlFlow::Break(owner)) => {
                 unsafe {
@@ -232,7 +225,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         self,
         tag: *mut u8,
         id: requests::Id,
-        reply: slot::Occupied<'_, Pending<'d, M>>,
+        reply: encoder::Reply<'_, 'd, M>,
         closing: bool,
         native: &mut head::Head<'_, '_, 'd, A, L, D, B, ID>,
     ) -> ControlFlow<()>
@@ -244,7 +237,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     {
         let cancel = ingress::cancelled(native, id);
         if !matches!(cancel, Ok(false)) {
-            Pending::discard(reply, native.h3.h3_mut(), id);
+            Pending::discard(reply, native.h3.h3_mut().reply(), id.target());
             return self.finish(native, id, closing, Ok(Outcome::Cancelled), cancel.err());
         }
         unsafe { self.send_reply::<RESIDENT, _, _, _>(tag, id, reply, closing, native) }
@@ -264,8 +257,9 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         let mut selected = self;
         selected.entry.get_mut().entry = Entry::Responding(code);
         selected.queue::<false, false>();
-        if let Err(error) =
-            native.deadline.transition(id, Transition::ResponseReady, native.now)
+        if let Err(error) = native
+            .deadline
+            .transition(id, Transition::ResponseReady, native.now)
         {
             native.close(error.code());
         }
@@ -273,7 +267,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
 
     pub fn guarded<'scope, L, D, B>(
         mut self,
-        reply: slot::Occupied<'_, Pending<'d, M>>,
+        reply: encoder::Reply<'_, 'd, M>,
         native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
     ) where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
@@ -282,8 +276,9 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
         B: Recv,
     {
         let id = self.id();
-        if let Err(error) =
-            native.deadline.transition(id, Transition::ResponseReady, native.now)
+        if let Err(error) = native
+            .deadline
+            .transition(id, Transition::ResponseReady, native.now)
         {
             let code = error.code();
             native.h3.h3_mut().reply().discard(id.target());
@@ -438,8 +433,8 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
             None => retire::retained(native.deadline, id, native.now),
         };
         Id::new(native.handle, id.stream_id()).retire(native.life, outcome);
-        if let Err(error) = retired {
-            manifold::close_connection_scoped(native.conn, error.code());
+        if let Err(code) = retired {
+            manifold::close_connection_scoped(native.conn, code);
         }
         if let Some(code) = cancel {
             if let Err(discard) =

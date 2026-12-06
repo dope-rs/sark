@@ -6,12 +6,12 @@ use crate::{
         config::{Call, Limits},
         input,
         output::Phase,
-        runtime::{run::Failure, state},
+        runtime::state,
     },
 };
 use dope::core::driver::schedule::clock;
 use o3::{
-    base::{cell::region, time::Positive},
+    base::cell::region,
     buffer,
     depot::{
         self,
@@ -22,12 +22,11 @@ use o3::{
 };
 use sark_core::{
     deadline::Book as _,
-    manifold::{self, schedule, server::drain, stream::Boundary},
+    manifold::{schedule, server::drain, stream::Boundary},
 };
 use sark_h2::{
     conn::{self, event},
     frame::numbers::ErrorCode,
-    server::app,
     stream::Key,
 };
 use sark_http::field::metadata::section::rules::RawSelection;
@@ -73,93 +72,6 @@ where
     for<'value> &'value P::Item: buffer::raw::Initializer,
     T: Default + From<metadata::Decoded>,
 {
-    /// # Safety
-    /// The bitmap, connection, limits and owner belong to this connection's leased store.
-    pub(in crate::server) unsafe fn initial<G, E, O, D>(
-        &mut self,
-        readyset: &Marked,
-        native: &mut Connection<'d, E, impl RawSelection>,
-        limits: &Limits,
-        now: clock::Moment<'d>,
-        key: Key,
-        boundary: Boundary,
-        raw: section::Owner,
-        owner: O,
-        report: &mut D,
-    ) -> Result<(), Failure>
-    where
-        O: Copy,
-        E: event::Evidence,
-        G: call::raw::Application<'d, Call = call::raw::State<'d, Route, P, Code, T>>,
-        D: app::Diagnostic<Failure, O>,
-    {
-        let ready = match readyset.try_entry(index::Ordinal::new(manifold::raw::Key::slot(key))) {
-            Ok(ready) => ready,
-            Err(cause) => return Err(Failure::Readiness { key, cause }),
-        };
-        let head = request::Head::from_owner(raw);
-        let active = self.rows.len();
-        let limit = self.rows.capacity();
-        let full = active >= limit;
-        let selected = match self.rows.select(key) {
-            Ok(selected) => selected,
-            Err(schedule::Insert::Occupied { .. }) => {
-                native.streams().cancel(key, ErrorCode::InternalError);
-                return Ok(());
-            }
-            Err(schedule::Insert::Excluded { .. } | schedule::Insert::Full { .. }) => {
-                native.streams().cancel(key, ErrorCode::InternalError);
-                let failure = if full {
-                    Failure::Capacity {
-                        stream: key,
-                        active,
-                        limit,
-                    }
-                } else {
-                    Failure::Occupied { stream: key }
-                };
-                report.diagnostic(owner, app::Error::Application(failure));
-                return Ok(());
-            }
-        };
-        let vacant = match selected {
-            ControlFlow::Break(entry) => {
-                let code = match head {
-                    Err(error) => error.code(),
-                    Ok(_) if full => Code::ResourceExhausted,
-                    Ok(_) => Code::Internal,
-                };
-                Self::fail(&mut self.io, entry, ready, native, code);
-                return Ok(());
-            }
-            ControlFlow::Continue(vacant) => vacant,
-        };
-        let head = match head {
-            Ok(head) => head,
-            Err(error) => {
-                call::raw::State::reject(vacant, error.code());
-                return Ok(());
-            }
-        };
-        let deadline = match head.timeout() {
-            Some(timeout) => match Positive::try_new(timeout) {
-                Ok(timeout) => self.io.try_deadline(key, now, timeout),
-                Err(_) => Err(Code::DeadlineExceeded),
-            },
-            None => Ok(()),
-        };
-        if let Err(code) = deadline {
-            call::raw::State::reject(vacant, code);
-            return Ok(());
-        }
-        region::Token::scope(|token| {
-            unsafe {
-                G::begin_call(head, limits, token.bind(vacant), token.bind(ready), boundary)
-            };
-        });
-        Ok(())
-    }
-
     unsafe fn ready(readyset: &Marked, key: Key) -> Ready<'_> {
         unsafe {
             depot::raw::Project::project(
@@ -190,7 +102,7 @@ where
         ready.clear(set::Id::at::<2>());
     }
 
-    fn fail<E: event::Evidence>(
+    pub(super) fn fail<E: event::Evidence>(
         io: &mut state::raw::Io<'d>,
         mut entry: Row<'_, 'd, Route, P, T>,
         ready: Ready<'_>,

@@ -6,13 +6,29 @@ pub use response::Response;
 
 use std::num::NonZero;
 
-use dope::net::link::egress::data;
+use dope::{core::driver, manifold::network::listener::conn, net::link::egress::data};
 use o3::{
     buffer::{self, hold, storage::inline},
     depot::arena::slab,
 };
 
-use crate::session::output::{CRLF, Frame, Framing, PREFIX_CAPACITY, Parts};
+use sark_core::manifold::Content;
+
+use crate::{
+    server::date,
+    session::output::{CRLF, Frame, Framing, PREFIX_CAPACITY, Parts},
+};
+
+pub struct Turn<'a, 'd, L, Native> {
+    pub(in crate::session) life: &'a mut L,
+    pub(in crate::session) clock: &'a date::Clock,
+    pub(in crate::session) ctx: &'a mut Native,
+    pub(in crate::session) driver: &'a mut driver::Local<'d>,
+    pub(in crate::session) polling: bool,
+}
+
+pub type Drive<'a, 'ctx, 'w, 'd, ID, W, B, K, M, L> =
+    Turn<'a, 'd, L, conn::Ctx<'ctx, 'w, 'd, ID, W, Content<'d, B>, K, M>>;
 
 pub(super) fn prefix(len: NonZero<usize>) -> inline::Bytes<PREFIX_CAPACITY> {
     let digits = (len.ilog2() / 4 + 1) as usize;

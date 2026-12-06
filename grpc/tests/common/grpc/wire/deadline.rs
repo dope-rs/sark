@@ -18,7 +18,7 @@ impl Response {
         while reply.code.is_none() && reply.reset.is_none() {
             peer.try_flush()?;
             peer.try_read()?;
-            while let Some(mut event) = peer.client.next() {
+            while let Some(mut event) = peer.client.next_event() {
                 let fields = match unsafe { event.get_mut() } {
                     Event::Data {
                         stream_id: key,

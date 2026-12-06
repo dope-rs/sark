@@ -1,8 +1,13 @@
 use core::{num::NonZero, ops, ptr};
 
+use o3::base::num::bounded;
 use sark_http::field::{
     base64::{self, Decoder, Encoded},
-    metadata::{block, map::record, packed::prefix::Prefix},
+    metadata::{
+        block,
+        map::record,
+        packed::{self, prefix::Prefix},
+    },
     scan::Match,
     text::percent::decoder,
 };
@@ -12,12 +17,9 @@ use crate::{
     metadata,
     protocol::section::{
         JOINED, Seal,
-        owner::{
-            check::Field,
-            fold::{Capacity, Failure, Fold, NameLen},
-        },
         part::{End, Part},
-        seal,
+        seal::{self, Field},
+        sealed::{Capacity, Failure, Fold},
     },
 };
 
@@ -42,6 +44,13 @@ enum Join {
     Capacity,
 }
 
+type NameLen = bounded::raw::U32<0, { JOINED - 1 }>;
+
+const _: () = {
+    assert!(NameLen::new(JOINED - 1).is_some());
+    assert!(NameLen::new(JOINED).is_none());
+};
+
 /// An admitted field on the exact exclusive owner, consumed by one dispatch.
 struct Current<'a, 'lease> {
     fold: &'a mut Fold<'lease>,
@@ -51,40 +60,31 @@ struct Current<'a, 'lease> {
 
 pub(super) fn field<C: block::Initial>(
     fold: &mut Fold<'_>,
-    seal: &mut Seal,
+    seal: &mut Seal<'_>,
     limit: usize,
 ) -> Result<(), Failure> {
-    let bytes = fold.lease.as_slice();
-    // SAFETY: the sole caller's fields loop admits read < limit == lease.len().
-    // Field dispatch preserves that extent until finish truncates the lease.
-    let bytes = unsafe { bytes.get_unchecked(fold.read..) };
-    let prefix = Prefix::try_read(bytes).map_err(Failure::Prefix)?;
-    let name_len = NameLen::new(prefix.name_len()).ok_or(Capacity)?;
-    let start = fold
-        .read
-        .checked_add(Prefix::LEN)
-        .and_then(|start| start.checked_add(name_len.into_usize()))
-        .ok_or(Capacity)?;
-    let next = start
-        .checked_add(prefix.value_len() as usize)
-        .filter(|end| *end <= limit)
-        .ok_or(Capacity)?;
+    // SAFETY: the input Owner admits every untagged record. Each fold writes at
+    // most through its own end, preserving the unread suffix until final truncation.
+    let mut bytes = unsafe { fold.bytes.get_unchecked(fold.read..) };
+    let (entry, _) = unsafe { packed::raw::take::<0>(&mut bytes) };
+    let name_len = NameLen::new(entry.name.len() as u32).ok_or(Capacity)?;
+    let next = limit - bytes.len();
+    let start = next - entry.value.len();
+    let kind = seal
+        .field::<C>(
+            record::Span::from_slice(entry.name),
+            record::Span::from_slice(entry.value),
+        )
+        .map_err(Failure::Timeout)?;
+    if seal.has_fault() {
+        fold.read = next;
+        return Ok(());
+    }
     let field = Current {
         fold: &mut *fold,
         value: start..next,
         name_len,
     };
-    let kind = seal
-        .field::<C>(
-            record::Span::from_slice(field.name()),
-            record::Span::from_slice(field.value()),
-            prefix.indexing(),
-        )
-        .map_err(Failure::Timeout)?;
-    if seal.has_fault() {
-        field.fold.read = next;
-        return Ok(());
-    }
     let result = match kind {
         Field::Ignore | Field::GrpcStatus | Field::Encoding => Ok(()),
         Field::Text | Field::ContentType => match metadata::Metadata::check_ascii(field.value()) {
@@ -112,24 +112,12 @@ pub(super) fn field<C: block::Initial>(
 }
 
 impl Current<'_, '_> {
-    fn name(&self) -> &[u8] {
-        let name = self.fold.read + Prefix::LEN;
-        // SAFETY: admission proves read + Prefix::LEN <= value.start <= lease.len().
-        // The exclusive owner cannot resize or change read during this dispatch.
-        unsafe {
-            self.fold
-                .lease
-                .as_slice()
-                .get_unchecked(name..self.value.start)
-        }
-    }
-
     fn value(&self) -> &[u8] {
         // SAFETY: admission retains this exact range in the unchanged exclusive lease.
-        unsafe { self.fold.lease.as_slice().get_unchecked(self.value.clone()) }
+        unsafe { self.fold.bytes.get_unchecked(self.value.clone()) }
     }
 
-    fn copy(mut self, capture: Capture, seal: &mut Seal) -> Result<(), Failure> {
+    fn copy(mut self, capture: Capture, seal: &mut Seal<'_>) -> Result<(), Failure> {
         let head_len = Prefix::LEN + self.name_len.into_usize();
         let end = self.fold.written + (self.value.end - self.fold.read);
         self.compact(Extent::Field);
@@ -137,7 +125,12 @@ impl Current<'_, '_> {
         self.capture(range, capture, seal)
     }
 
-    fn binary(mut self, field: Binary, capture: Capture, seal: &mut Seal) -> Result<(), Failure> {
+    fn binary(
+        mut self,
+        field: Binary,
+        capture: Capture,
+        seal: &mut Seal<'_>,
+    ) -> Result<(), Failure> {
         if let Some(first) = Match::find(b',', self.value()) {
             match capture {
                 Capture::None => {}
@@ -156,7 +149,7 @@ impl Current<'_, '_> {
         let head_len = Prefix::LEN + self.name_len.into_usize();
         let dst = self.fold.written + head_len;
         self.compact(Extent::Header);
-        let len = Decoder::new(self.fold.lease.as_mut_slice())
+        let len = Decoder::new(self.fold.bytes)
             .decode(self.value.clone(), dst)
             .map_err(|error| Failure::Binary { field, error })?;
         self.prefix(len, Packing::Plain)?;
@@ -172,7 +165,7 @@ impl Current<'_, '_> {
         self.compact(Extent::Header);
         loop {
             let Some(at) = split else {
-                let len = Decoder::new(self.fold.lease.as_mut_slice())
+                let len = Decoder::new(self.fold.bytes)
                     .decode(source..self.value.end, output)
                     .map_err(Join::Base64)?;
                 output += len;
@@ -180,7 +173,7 @@ impl Current<'_, '_> {
             };
             let next = source + at.get();
             let comma = next - 1;
-            let bytes = self.fold.lease.as_slice();
+            let bytes = &*self.fold.bytes;
             // SAFETY: Match admits 0 < at <= value.end - source on this exact tail.
             // The fixed admitted field extent gives source <= comma < next <= lease.len().
             let tail = unsafe { bytes.get_unchecked(next..self.value.end) };
@@ -195,17 +188,12 @@ impl Current<'_, '_> {
             let part = Part::try_new(raw, end).ok_or(Join::Capacity)?;
             let part_len = part.encoded_len();
             let dst = output + part_len;
-            let len = Decoder::new(self.fold.lease.as_mut_slice())
+            let len = Decoder::new(self.fold.bytes)
                 .decode(source..comma, dst)
                 .map_err(Join::Base64)?;
             // SAFETY: successful decoding admits dst within the same exclusive lease,
             // including empty output; the preceding output..dst header therefore fits.
-            let prefix = unsafe {
-                self.fold
-                    .lease
-                    .as_mut_slice()
-                    .get_unchecked_mut(output..dst)
-            };
+            let prefix = unsafe { self.fold.bytes.get_unchecked_mut(output..dst) };
             part.write(prefix).ok_or(Join::Capacity)?;
             output += part_len + len;
             source = next;
@@ -220,15 +208,14 @@ impl Current<'_, '_> {
         Ok(())
     }
 
-    fn message(mut self, seal: &mut Seal) -> Result<(), Failure> {
+    fn message(mut self, seal: &mut Seal<'_>) -> Result<(), Failure> {
         let head_len = Prefix::LEN + self.name_len.into_usize();
         let dst = self.fold.written + head_len;
         self.compact(Extent::Header);
-        let written =
-            decoder::Decoder::new(self.fold.lease.as_mut_slice(), self.value.clone(), dst)
-                .map(decoder::Decoder::decode)
-                .map_err(Failure::Message)?
-                .range();
+        let written = decoder::Decoder::new(self.fold.bytes, self.value.clone(), dst)
+            .map(decoder::Decoder::decode)
+            .map_err(Failure::Message)?
+            .range();
         if let Err(Capacity) = self.prefix(written.len(), Packing::Plain) {
             seal.fault(Fault::Message);
             return Ok(());
@@ -242,7 +229,7 @@ impl Current<'_, '_> {
             Extent::Field => self.value.end,
         };
         let len = end - self.fold.read;
-        let bytes = self.fold.lease.as_mut_slice().as_mut_ptr();
+        let bytes = self.fold.bytes.as_mut_ptr();
         // SAFETY: field() admits read <= value.start <= value.end <= lease.len().
         // Each completed field preserves written <= next read: plain copies retain
         // length, base64 and percent repair shrink, and joined Part+payload fits
@@ -263,7 +250,7 @@ impl Current<'_, '_> {
             Packing::Plain => {}
             Packing::Joined => name_len |= JOINED,
         }
-        let bytes = self.fold.lease.as_mut_slice().as_mut_ptr();
+        let bytes = self.fold.bytes.as_mut_ptr();
         // SAFETY: written <= read and the admitted header has Prefix::LEN >= 8 bytes.
         // Decoding preserves this exclusive lease and writes the prefix before advancing written.
         let bytes = unsafe { &mut *bytes.add(self.fold.written).cast::<[u8; 8]>() };
@@ -276,17 +263,17 @@ impl Current<'_, '_> {
         self,
         range: ops::Range<usize>,
         capture: Capture,
-        seal: &mut Seal,
+        seal: &mut Seal<'_>,
     ) -> Result<(), Failure> {
         match capture {
             Capture::None => {}
             Capture::First => {
                 let span = seal::Span::from_range(range.clone()).ok_or(Capacity)?;
-                seal.set_first(span);
+                seal.header.first = span;
             }
             Capture::Second => {
                 let span = seal::Span::from_range(range.clone()).ok_or(Capacity)?;
-                seal.set_second(span);
+                seal.header.second = span;
             }
         }
         self.fold.written = range.end;

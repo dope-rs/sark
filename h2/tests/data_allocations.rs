@@ -7,14 +7,12 @@ use std::ops::ControlFlow;
 use dope_test::alloc::Tracker;
 use o3::buffer::{segments, storage::Shared};
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{
-    ClientRole, ServerRole,
-    conn::{
-        config::Config,
-        event::Event,
-        machine::{Connection, streams},
-    },
+use sark_h2::conn::{
+    config::Config,
+    event::Event,
+    machine::{Connection, streams},
 };
+use sark_http::field::metadata::block::{Plan, Response};
 
 pub mod common;
 
@@ -83,7 +81,7 @@ fn segments_are_zero_alloc() {
 
 #[test]
 fn key_send_is_zero_alloc() {
-    let mut client = Connection::<ClientRole>::try_new().expect("client connection");
+    let mut client = Connection::<Response>::try_new().expect("client connection");
     let key = client
         .streams()
         .headers()
@@ -98,7 +96,7 @@ fn key_send_is_zero_alloc() {
     assert_eq!(allocs, 0);
     assert!(matches!(sent, ControlFlow::Continue(4)));
 
-    let mut server = Connection::<ServerRole>::try_new().expect("server connection");
+    let mut server = Connection::<Plan>::try_new().expect("server connection");
     let _ = server
         .ingress()
         .ingest(client.output().0)

@@ -32,12 +32,9 @@ use crate::{
     output::Output,
 };
 
-pub(super) fn start(
-    label: &str,
-) -> Result<
-    (),
-    Error<settings::Error, BranchError<plan::Error, BranchError<Option<io::Error>, io::Error>>>,
-> {
+type Setup = BranchError<plan::Error, BranchError<Option<io::Error>, io::Error>>;
+
+pub(super) fn start(label: &str) -> Result<(), Error<settings::Error, Setup>> {
     let input::Redis { bind, upstream } = input::Redis::try_parse().map_err(Error::Input)?;
     let server = listener::Config::<KeyTag<HTTP_LISTENER_ID>, Throughput>::tcp(
         bind,
@@ -74,10 +71,7 @@ impl Server {
     fn run<'run>(
         self,
         context: process::Context<'run>,
-    ) -> Result<
-        executor::Requested<process::Shutdown<'run>>,
-        BranchError<plan::Error, BranchError<Option<io::Error>, io::Error>>,
-    > {
+    ) -> Result<executor::Requested<process::Shutdown<'run>>, Setup> {
         let Self {
             server,
             upstream,
@@ -96,15 +90,15 @@ impl Server {
                 Plan::new(),
             )
             .map_err(BranchError::First)?;
-        let mut output = Output::default();
-        let result = crate::App::serve(
+        crate::App::serve(
             server.plan::<KeyTag<DATE_UPDATER_ID>>(),
             context,
             assembly,
             sark_fiber::Config::new(MAX_CONNECTIONS),
-            &mut output,
-        );
-        output.finish(result).map_err(BranchError::Second)
+            &mut Output::default(),
+            Output::finish,
+        )
+        .map_err(BranchError::Second)
     }
 }
 

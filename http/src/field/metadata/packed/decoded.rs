@@ -5,11 +5,7 @@ use o3::{
     alloc,
     buffer::{pool, pool::owners, storage::Shared, write},
 };
-use packed::{
-    RangeIter, Record,
-    prefix::Prefix,
-    sealed::{self, Iter},
-};
+use packed::{RangeIter, Record, prefix::Prefix};
 use write::{SpareExt as _, edit};
 
 use crate::{
@@ -62,9 +58,9 @@ impl<S: AsRef<[u8]>, const PREFIX: usize> Decoded<S, PREFIX> {
         }
     }
 
-    pub fn iter(&self) -> Iter<'_> {
-        Iter {
-            current: sealed::records(self),
+    pub fn iter(&self) -> packed::raw::Iter<'_> {
+        packed::raw::Iter {
+            current: packed::raw::records(self),
         }
     }
 
@@ -108,12 +104,10 @@ impl<const PREFIX: usize> Decoded<storage::Bytes, PREFIX> {
 }
 
 impl<const PREFIX: usize> metadata::Metadata for Decoded<pool::Span, PREFIX> {
-    type Iter<'a> = Iter<'a>;
+    type Iter<'a> = packed::raw::Iter<'a>;
 
     fn fields(&self) -> Self::Iter<'_> {
-        Iter {
-            current: sealed::records(self),
-        }
+        self.iter()
     }
 }
 
@@ -148,7 +142,7 @@ impl<const PREFIX: usize> Eq for Decoded<pool::Span, PREFIX> {}
 
 impl<'a, const PREFIX: usize> IntoIterator for &'a Decoded<pool::Span, PREFIX> {
     type Item = Entry<'a>;
-    type IntoIter = Iter<'a>;
+    type IntoIter = packed::raw::Iter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()

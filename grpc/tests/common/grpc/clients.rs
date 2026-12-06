@@ -98,7 +98,7 @@ pub enum Failure<T = ()> {
 
 pub struct Plan {
     storage: settings::Settings,
-    setup: Setup,
+    pub setup: Setup,
     peers: service::Snapshot<service::Endpoint<net::SocketAddr, net::SocketAddr>>,
 }
 
@@ -171,7 +171,7 @@ impl Plan {
                     peers,
                     wire::Identity,
                     failures::Root,
-                    &mut core.driver(),
+                    core.driver(),
                 )?;
                 Ok::<_, creation::Error>(Session::run_for(core, root, GUARD, |app| {
                     let handle = app.provide(pin::Pin::new(&port));
@@ -247,9 +247,9 @@ impl Plan {
                     peers,
                     wire::Identity,
                     failures::Root,
-                    &mut core.driver(),
+                    core.driver(),
                 )?;
-                let hash = HashState::new(&core.driver(), listener::Domain::for_listener(1));
+                let hash = HashState::new(core.driver(), listener::Domain::for_listener(1));
                 let watch = listener::Watch::new();
                 let native = server::Listener::<KeyTag<1>, tcp::Tcp, wire::Identity, _>::adopt(
                     &local,
@@ -266,7 +266,7 @@ impl Plan {
                     failed,
                     hash,
                     &watch,
-                    &mut core.driver(),
+                    core.driver(),
                 )?;
                 let peer = native.handle();
                 Ok::<_, creation::Error>(Session::run_for(

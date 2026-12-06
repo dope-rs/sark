@@ -97,7 +97,7 @@ struct Server {
 }
 
 fn serve<'run>(
-    (input, limits): (Server, config::Config<impl ready::Policy + 'run>),
+    (input, limits): (Server, config::Config<impl ready::Policy + 'static>),
     context: process::Context<'run>,
 ) -> Result<executor::Requested<process::Shutdown<'run>>, Setup> {
     let Server {
@@ -121,13 +121,12 @@ fn serve<'run>(
             Duration::from_secs(30),
         )
         .map_err(|error| BranchError::First(BranchError::Second(error)))?;
-    let mut output = Output::default();
-    let result = sark::serve! {
+    sark::serve! {
         plan: server.plan::<KeyTag<DATE_UPDATER_ID>>(),
         context,
         provider: assembly,
         config: sark_fiber::Config::new(MAX_CONNECTIONS),
-        report: &mut output,
+        report: (&mut Output::default(), Output::finish),
         routes: {
             GET "/users/:id" => request(path)
             async(capacity = MAX_CONNECTIONS, body = discarded)
@@ -145,7 +144,7 @@ fn serve<'run>(
                 let key = text::key(request.id)?;
                 let result = async {
                     let id = text::id(key.as_bytes())?;
-                    let name = std::str::from_utf8(request.name.as_slice()).map_err(text::Error::Text)?;
+                    let name = std::str::from_utf8(request.name.as_slice())?;
                     let tx = Builder::new(*pg).begin().await?;
                     let changed = async {
                         User::rename(tx.query(), id, name).await?;
@@ -153,9 +152,13 @@ fn serve<'run>(
                     }.await;
                     let user = match (changed, tx.rollback().await) {
                         (Ok(row), Ok(())) => row,
-                        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
-                        (Err(operation), Err(rollback)) => {
-                            return Err(text::Error::Rollback { operation, rollback });
+                        (Err(error), Ok(())) => return Err(error.into()),
+                        (Ok(row), Err(error)) => {
+                            drop(row);
+                            return Err(error.into());
+                        }
+                        (Err(ref operation), Err(ref rollback)) => {
+                            return Err(text::Error::rollback(operation, rollback));
                         }
                     };
                     text::one("inside-tx user ", user.decode()?)
@@ -171,8 +174,8 @@ fn serve<'run>(
                 text::reply(text::EMPTY, result)
             },
         }
-    };
-    output.finish(result).map_err(BranchError::Second)
+    }
+    .map_err(BranchError::Second)
 }
 
 fn prepare(
@@ -233,12 +236,12 @@ fn start() -> Result<(), Error<config::Error, Setup>> {
         input::PickPolicy::RoundRobin => {
             let limits = config::Config::<ready::RoundRobin>::new(caps)?;
             let (layout, server) = prepare(input)?;
-            layout.run([(server, limits)], |input, ctx| serve(input, ctx)).map_err(Error::Run)
+            layout.run([(server, limits)], serve).map_err(Error::Run)
         }
         input::PickPolicy::LeastInflight => {
             let limits = config::Config::<ready::LeastLoad>::new(caps)?;
             let (layout, server) = prepare(input)?;
-            layout.run([(server, limits)], |input, ctx| serve(input, ctx)).map_err(Error::Run)
+            layout.run([(server, limits)], serve).map_err(Error::Run)
         }
     }
 }

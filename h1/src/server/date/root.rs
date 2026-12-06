@@ -1,4 +1,4 @@
-use dope::{core::driver::route::Identity, manifold::timing::interval, core::control};
+use dope::{core::control, core::driver::route::Identity, manifold::timing::interval};
 
 use crate::server::date::Clock;
 

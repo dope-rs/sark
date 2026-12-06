@@ -406,16 +406,14 @@ fn field_paths_are_packed() {
     Encoder::new()
         .encode(0, [literal!(entry(b":method", b"GET"))], &mut method)
         .expect("fixed QPACK test contract must hold");
-    let error = limited
-        .decode(&method)
-        .err()
-        .expect("field capacity must reject");
+    let error = decoder::Error::FieldCapacity {
+        available: 2,
+        required: 3,
+    };
     assert_eq!(
-        error,
-        decoder::Error::FieldCapacity {
-            available: 2,
-            required: 3,
-        }
+        limited.decode(&method).err().as_ref(),
+        Some(&error),
+        "field capacity must reject"
     );
     assert_eq!(
         conn::Error::Qpack(error).code::<false>(),
@@ -435,17 +433,15 @@ fn field_paths_are_packed() {
         .expect("fixed QPACK test contract must hold");
     let mut limited = decoder::Decoder::try_new(64).expect("fixed QPACK test contract must hold");
     let (_, (allocs, _)) = Tracker::usage(|| {
-        let error = limited
-            .decode(&encoded)
-            .err()
-            .expect("literal capacity must reject");
+        let error = decoder::Error::LiteralCapacity {
+            written: 21,
+            additional: 1,
+            maximum: 21,
+        };
         assert_eq!(
-            error,
-            decoder::Error::LiteralCapacity {
-                written: 21,
-                additional: 1,
-                maximum: 21,
-            }
+            limited.decode(&encoded).err().as_ref(),
+            Some(&error),
+            "literal capacity must reject"
         );
         assert_eq!(
             conn::Error::Qpack(error).code::<false>(),
@@ -597,16 +593,16 @@ fn split_literal_capacity() {
         }
         let error = Receive::new(&mut conn)
             .borrowed(Id::ZERO, &wire[value..], Boundary::End)
-            .and_then(|()| next_event(&mut conn).map(|_| ()))
-            .err()
-            .expect("split literal exceeds field budget");
+            .and_then(|()| next_event(&mut conn))
+            .err();
         assert_eq!(
             error,
-            conn::Error::Qpack(decoder::Error::LiteralCapacity {
+            Some(conn::Error::Qpack(decoder::Error::LiteralCapacity {
                 written,
                 additional: extra,
                 maximum
-            })
+            })),
+            "split literal exceeds field budget"
         );
     }
 }

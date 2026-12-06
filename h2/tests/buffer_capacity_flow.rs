@@ -1,5 +1,6 @@
 use crate::common::capacity::POST;
 use common::protocol::Session;
+use sark_http::field::metadata::block::Response;
 use std::ops::ControlFlow;
 
 use sark_h2::{
@@ -11,7 +12,6 @@ pub mod common;
 use o3::buffer::storage::Shared;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{
         Error,
         config::{Config, Settings},
@@ -24,7 +24,7 @@ use crate::common::capacity;
 
 #[test]
 fn rejected_data_is_atomic() {
-    let mut client = Connection::<ClientRole>::with_config(Config {
+    let mut client = Connection::<Response>::with_config(Config {
         outbound_capacity: 128,
         ..Config::default()
     })
@@ -214,7 +214,7 @@ fn window_batch_is_atomic() {
     let active = server.status().streams().get(id);
     assert!((active.map(|(_, value)| value.recv_window())) == (Some(flow)));
     assert!((active.map(|(_, value)| value.state())) == (state));
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
 
     server.transfer().drain(usize::MAX);
     let _ = server

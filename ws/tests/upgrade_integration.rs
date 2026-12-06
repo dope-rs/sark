@@ -16,7 +16,10 @@ pub mod common;
 #[test]
 fn eof_retains_phase() {
     for (opened, tail) in [
-        (false, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: web".as_slice()),
+        (
+            false,
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: web".as_slice(),
+        ),
         (true, b"\x81\x04po".as_slice()),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind peer");
@@ -42,12 +45,7 @@ fn eof_retains_phase() {
                     address,
                     client::Config::new("localhost", "/").expect("endpoint"),
                 )
-                .run(Goal::Close, &mut retired, |native| {
-                    native
-                        .expect("native WebSocket runtime")
-                        .expect("WebSocket connector")
-                        .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
-                })
+                .run(Goal::Close, &mut retired)
                 .expect("client execution");
                 assert_eq!(seen.is_open(), opened);
                 assert!(matches!(
@@ -86,12 +84,7 @@ fn framing_blocks_open() {
                 address,
                 client::Config::new("localhost", "/").expect("endpoint"),
             )
-            .run(Goal::Close, &mut retired, |native| {
-                native
-                    .expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
-            })
+            .run(Goal::Close, &mut retired)
             .expect("client execution");
             assert!(!seen.is_open());
             assert!(matches!(
@@ -100,7 +93,12 @@ fn framing_blocks_open() {
                     framing::Error::ForbiddenResponseFraming
                 )))
             ));
-            assert!(retired.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)));
+            assert!(
+                retired
+                    .0
+                    .iter()
+                    .all(|event| matches!(event, Reclaimed::Shutdown))
+            );
             join.finish()
         },
     )
@@ -130,21 +128,15 @@ fn interim_upgrade() {
                 .write_all(&head)
                 .expect("write response and first frame atomically");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
-        }, process::STACK, |join| {
-            let result = (|| {
+        }, process::STACK, |_| {
             let config = client::Config::new("127.0.0.1", "/ws");
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
                 Goal::Message,
                 &mut retired,
-                |native| native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
             ).expect("client execution");
             assert!(seen.is_open());
             assert_eq!(seen.reply(), Some("pong"));
-        })();
-            (result, join.finish())
         })
         .expect("coalesced response probe");
     };
@@ -170,22 +162,16 @@ fn bad_accept_blocks_frame() {
             .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: A3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x04pong")
             .expect("write wrong response and frame atomically");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
-        }, process::STACK, |join| {
-            let result = (|| {
+        }, process::STACK, |_| {
             let config = client::Config::new("127.0.0.1", "/ws");
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
                 Goal::Close,
                 &mut retired,
-                |native| native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
             ).expect("client execution");
             assert!(!seen.is_open());
             assert_eq!(seen.reply(), None);
             assert!(matches!(seen.close(), Some(client::CloseReason::Protocol)));
-        })();
-            (result, join.finish())
         })
         .expect("wrong accept response probe");
     };
@@ -216,23 +202,17 @@ fn bad_field_blocks_open() {
                 .write_all(b"\r\n\r\n")
                 .expect("finish malformed response");
             while stream.read(&mut [0; 64]).expect("client close") != 0 {}
-        }, process::STACK, |join| {
-            let result = (|| {
+        }, process::STACK, |_| {
             let config = client::Config::new("127.0.0.1", "/ws");
             let config = config.expect("endpoint");
             let seen = Probe::new(addr, config).run(
                 Goal::Close,
                 &mut retired,
-                |native| native.expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause())),
             ).expect("client execution");
             assert!(matches!(
                 seen.close(),
                 Some(client::CloseReason::Decode(client::Fault::Head(_)))
             ));
-        })();
-            (result, join.finish())
         })
         .expect("malformed response probe");
     };
@@ -262,30 +242,27 @@ fn interim_cumulative_limit() {
             assert_eq!(stream.read(&mut [0; 1]).expect("rejected opening"), 0);
         },
         process::STACK,
-        |join| {
-            let result = (|| {
-                let mut retired = reclaim::Events(Vec::new());
-                let seen = Probe::new(
-                    addr,
-                    client::Config::new("localhost", "/").expect("endpoint"),
-                )
-                .run(Goal::Close, &mut retired, |native| {
-                    native
-                        .expect("native WebSocket runtime")
-                        .expect("WebSocket connector")
-                        .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
-                })
-                .expect("client execution");
-                assert!(matches!(
-                    seen.close(),
-                    Some(client::CloseReason::Decode(client::Fault::Head(
-                        ParseError::Boundary(Boundary::TooLarge { .. })
-                    )))
-                ));
-                assert!(!seen.is_open());
-                assert!(retired.0.iter().all(|event| matches!(event, Reclaimed::Shutdown)));
-            })();
-            (result, join.finish())
+        |_| {
+            let mut retired = reclaim::Events(Vec::new());
+            let seen = Probe::new(
+                addr,
+                client::Config::new("localhost", "/").expect("endpoint"),
+            )
+            .run(Goal::Close, &mut retired)
+            .expect("client execution");
+            assert!(matches!(
+                seen.close(),
+                Some(client::CloseReason::Decode(client::Fault::Head(
+                    ParseError::Boundary(Boundary::TooLarge { .. })
+                )))
+            ));
+            assert!(!seen.is_open());
+            assert!(
+                retired
+                    .0
+                    .iter()
+                    .all(|event| matches!(event, Reclaimed::Shutdown))
+            );
         },
     )
     .expect("interim peer");

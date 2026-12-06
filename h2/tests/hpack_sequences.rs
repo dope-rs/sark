@@ -2,7 +2,8 @@ pub mod common;
 
 use common::protocol::{Session, session::Frame};
 use sark_core::manifold::stream::Boundary;
-use sark_h2::{ClientRole, ServerRole, conn::event::Event, frame::Block};
+use sark_h2::{conn::event::Event, frame::Block};
+use sark_http::field::metadata::block::{Plan, Response};
 
 #[test]
 fn request_plain() {
@@ -56,7 +57,7 @@ fn request_plain() {
         ],
     ];
     for examples in cases {
-        let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+        let mut conn = Session::<Plan>::try_connect().expect("connection");
         for (index, ((example, wire), expected)) in examples.into_iter().zip(expected).enumerate() {
             let frame = Frame::new(1 + index as u32 * 2, wire)
                 .try_headers(Boundary::End, Block::End)
@@ -146,7 +147,7 @@ fn response_plain() {
         ],
     ];
     for examples in cases {
-        let mut conn = Session::<ClientRole>::try_connect().expect("connection");
+        let mut conn = Session::<Response>::try_connect().expect("connection");
         for ((example, wire), expected) in examples.into_iter().zip(expected) {
             let id = Session::new(&mut conn).try_open().expect("request stream");
             let frame = Frame::new(id.into_u32(), wire)

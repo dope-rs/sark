@@ -132,7 +132,10 @@ fn rejects_response_pseudo_fields() {
     let name = block::Name::classify(b"content-type").head();
     gate.accept_name(name);
     gate.accept_value(name, Span::from_slice(b"text/plain"));
-    assert_eq!(block::Response::finish(&gate).validation(), Validation::Malformed);
+    assert_eq!(
+        block::Response::finish(&gate).validation(),
+        Validation::Malformed
+    );
     gate.accept_value(head::Name::Status, Span::from_slice(b"200"));
     assert_eq!(
         block::Response::finish(&gate).validation(),
@@ -145,7 +148,10 @@ fn rejects_response_pseudo_fields() {
         block::Version::Two,
     );
     gate.accept_name(head::Name::Status);
-    assert_eq!(block::Response::finish(&gate).validation(), Validation::Malformed);
+    assert_eq!(
+        block::Response::finish(&gate).validation(),
+        Validation::Malformed
+    );
     gate.accept_value(head::Name::Status, Span::from_slice(b"200"));
     assert_eq!(gate.accept_name(head::Name::Method), Validation::Malformed);
 }

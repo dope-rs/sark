@@ -13,15 +13,17 @@ use sark_h3::conn::{
 };
 use sark_http::field::metadata::{
     block::Connect,
-    section::{rules, state::Selected},
+    section::{self, rules, state::Selected},
 };
 
 use crate::common::message::capacity::Capacity as _;
 
+type Queued<'d, P, H> = Event<'d, Selected<P>, <P as section::Policy>::Block, Token, Id, H>;
+
 /// Exhaustive event adapter for deterministic tests.
 pub(crate) fn next_event<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
     conn: &mut conn::Connection<'d, P, A, H>,
-) -> Result<Option<Event<'d, Selected<P>, P::Block, Token, Id, H>>, conn::Error> {
+) -> Result<Option<Queued<'d, P, H>>, conn::Error> {
     loop {
         match conn.events().poll_token()? {
             Step::Item(event) => return Ok(Some(event)),

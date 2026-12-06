@@ -12,8 +12,8 @@ use dope::core::Errno;
 use dope::core::executor::task::time::budget;
 use dope::manifold::client::attempt;
 use dope::manifold::client::close::LocalOrigin;
+use dope::manifold::client::conn::open::Exhaustion;
 use dope::manifold::network::conn::event;
-use dope::manifold::network::conn::pool::change::opening::Exhaustion;
 use dope_test::alloc::Tracker;
 use sark_client::{
     Error, Failure, Safety, conn, connect,

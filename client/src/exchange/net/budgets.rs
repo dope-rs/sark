@@ -1,7 +1,5 @@
 //! Per-lane HTTP response budgets and checked arena totals.
 
-use std::num::NonZero;
-
 use crate::protocol::codec::output;
 use dope_fiber::reply::{layout, usage};
 use o3::depot::capacity;
@@ -50,9 +48,5 @@ impl Plan {
             report_capacity: reports,
             arena,
         })
-    }
-
-    pub(super) const fn capacity(&self) -> NonZero<u32> {
-        self.arena.lane_count()
     }
 }

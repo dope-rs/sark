@@ -76,11 +76,8 @@ impl<'d, H: block::Initial, const ID: u8> handler::Handler<'d, ID, Buffer<'d>, i
         _: id::Handle<id::Driver<'d>, ID>,
         change: Change<clock::Moment<'d>>,
     ) -> Disposition {
-        match change {
-            Change::Established(_) => {
-                self.get_mut().ready = true;
-            }
-            _ => {}
+        if matches!(change, Change::Established(_)) {
+            self.get_mut().ready = true;
         }
         Disposition::Accept
     }

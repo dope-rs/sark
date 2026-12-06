@@ -68,14 +68,14 @@ fn ready<C: Copy, L: sequence::Mode<C>, const FRESH: bool, const SLOTS: usize>(
     if FRESH {
         life.observe(life::Event::TaskPollReady(exchange));
     }
-    if !FRESH || SLOTS != 0 {
-        if let Some(observer) = life.observer() {
-            life::Observer::audit(
-                observer,
-                exchange.connection(),
-                Snapshot::default().task_slots(SLOTS),
-            );
-        }
+    if (!FRESH || SLOTS != 0)
+        && let Some(observer) = life.observer()
+    {
+        life::Observer::audit(
+            observer,
+            exchange.connection(),
+            Snapshot::default().task_slots(SLOTS),
+        );
     }
 }
 

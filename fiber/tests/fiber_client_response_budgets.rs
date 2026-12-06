@@ -1,7 +1,6 @@
 use common::client::runtime::{cases::Flavor, origins, peer, peer::Conn, pools};
 use dope::core::executor::drive;
 use dope_test::harness::peer::AcceptScript;
-use std::convert::Infallible;
 pub mod common;
 
 use std::time::Duration;
@@ -22,15 +21,11 @@ fn response_at_cap_succeeds() {
     peer::with_body("", b"Hello, World!", |addr| {
         for flavor in FLAVORS {
             let config = Config::new(addr.to_string()).wire_limit("Hello, World!".len());
-            Request::get(flavor, addr, config, "/")
-                .try_run(|result| {
-                    let response = result.expect("HTTP response");
-                    assert_eq!(response.status().as_u16(), 200);
-                    assert!(response.chunks().flatten().eq(b"Hello, World!"));
-                })
-                .unwrap_or_else(|cause| {
-                    panic!("{}: {:?}", "HTTP request execution", cause.cause())
-                });
+            Request::get(flavor, addr, config, "/").run(|result| {
+                let response = result.expect("HTTP response");
+                assert_eq!(response.status().as_u16(), 200);
+                assert!(response.chunks().flatten().eq(b"Hello, World!"));
+            });
         }
     });
 }
@@ -40,18 +35,14 @@ fn response_over_cap_errors() {
     peer::with_body("", &[b'x'; 4096], |addr| {
         for flavor in FLAVORS {
             let config = Config::new(addr.to_string()).wire_limit(1024);
-            Request::get(flavor, addr, config, "/")
-                .try_run(|outcome| {
-                    let error = outcome.err().expect("over-cap response must fail");
-                    assert!(matches!(
-                        error.cause(),
-                        Error::Protocol(protocol::Error::BodyLimit)
-                    ));
-                    assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                })
-                .unwrap_or_else(|cause| {
-                    panic!("{}: {:?}", "HTTP request execution", cause.cause())
-                });
+            Request::get(flavor, addr, config, "/").run(|outcome| {
+                let error = outcome.err().expect("over-cap response must fail");
+                assert!(matches!(
+                    error.cause(),
+                    Error::Protocol(protocol::Error::BodyLimit)
+                ));
+                assert_eq!(error.safety(), Safety::PossiblyCommitted);
+            });
         }
     });
 }
@@ -63,26 +54,20 @@ fn queue_limit_at_delivery() {
             let config = Config::new(addr.to_string())
                 .wire_limit(4096)
                 .queue_bytes(64);
-            Request::get(flavor, addr, config, "/")
-                .try_run(|outcome| {
-                    let error = outcome
-                        .err()
-                        .expect("response queue must reject an oversized live reply");
-                    assert!(matches!(
-                        error.cause(),
-                        Error::Capacity(capacity::Error::ResponseCapacity(
-                            Capacity::Limit {
-                                resource: Resource::Bytes,
-                                limit,
-                                ..
-                            }
-                        )) if limit.get() == 64
-                    ));
-                    assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                })
-                .unwrap_or_else(|cause| {
-                    panic!("{}: {:?}", "HTTP request execution", cause.cause())
-                });
+            Request::get(flavor, addr, config, "/").run(|outcome| {
+                let error = outcome
+                    .err()
+                    .expect("response queue must reject an oversized live reply");
+                assert!(matches!(
+                    error.cause(),
+                    Error::Capacity(capacity::Error::ResponseCapacity(Capacity::Limit {
+                        resource: Resource::Bytes,
+                        limit: 64,
+                        ..
+                    }))
+                ));
+                assert_eq!(error.safety(), Safety::PossiblyCommitted);
+            });
         }
     });
 }
@@ -95,26 +80,22 @@ fn wire_memory_at_ingress() {
                 .wire_limit(4096)
                 .wire_memory(256)
                 .queue_bytes(8192);
-            Request::get(flavor, addr, config, "/")
-                .try_run(|outcome| {
-                    let error = outcome
-                        .err()
-                        .expect("response ingress must honor its resident capacity");
-                    let budget = match error.cause() {
-                        Error::Protocol(protocol::Error::Retention(hold::Error::Account(
-                            account::Cause::Budget(budget),
-                        ))) => Some(budget),
-                        _ => None,
-                    }
-                    .expect("response retention must report its exact budget failure");
-                    let (need, spare) = budget.into_parts();
-                    assert!(need.get() > 256);
-                    assert!(spare <= 256);
-                    assert_eq!(error.safety(), Safety::PossiblyCommitted);
-                })
-                .unwrap_or_else(|cause| {
-                    panic!("{}: {:?}", "HTTP request execution", cause.cause())
-                });
+            Request::get(flavor, addr, config, "/").run(|outcome| {
+                let error = outcome
+                    .err()
+                    .expect("response ingress must honor its resident capacity");
+                let budget = match error.cause() {
+                    Error::Protocol(protocol::Error::Retention(hold::Error::Account(
+                        account::Cause::Budget(budget),
+                    ))) => Some(budget),
+                    _ => None,
+                }
+                .expect("response retention must report its exact budget failure");
+                let (need, spare) = budget.into_parts();
+                assert!(need.get() > 256);
+                assert!(spare <= 256);
+                assert_eq!(error.safety(), Safety::PossiblyCommitted);
+            });
         }
     });
 }
@@ -153,39 +134,42 @@ fn staging_ceiling_closes() {
                 match flavor {
                     Flavor::Fixed => pools::Plan::new(server.addr(), config, 1, 1)
                         .expect("fixed client plan")
-                        .enter(server.completion(),
-|mut app| Ok::<_, Infallible>({
+                        .enter(
+                            server.completion(),
+                            |mut app| {
                                 app.wait().expect("active endpoint");
                                 let client = app.handle;
                                 let checked = &mut checked;
                                 let result = app.app.drive(dope_fiber::fiber!('_ => async move {
-                                    Pending::staging(
-                                        sark_client::Request::send_with(&client, Method::GET, "/", &[], &[])
-                                            .await.map_err(Failure::widen),
-                                        checked,
+                                    let response = sark_client::Request::send_with(
+                                        &client, Method::GET, "/", &[], &[],
                                     ).await;
+                                    Pending::staging(response.map_err(Failure::widen), checked).await;
                                 }));
                                 std::assert_matches!(result, Err(drive::Error::Shutdown));
-                            }),
-&mut Sockets,
-).unwrap_or_else(|cause| panic!("{}: {:?}", "fixed HTTP request execution", cause.cause())),
+
+                            },
+                            &mut Sockets,
+                        ),
                     Flavor::OnDemand => origins::Plan::new(config, 1, 1, 1)
                         .expect("on-demand client plan")
-                        .enter(server.completion(),
-|mut app| Ok::<_, Infallible>({
+                        .enter(
+                            server.completion(),
+                            |app| {
                                 let client = app.handle;
                                 let checked = &mut checked;
                                 let result = app.app.drive(dope_fiber::fiber!('_ => async move {
-                                    Pending::staging(
-                                        sark_client::Request::send_with(&client, Method::GET, "/", &[], &[]).await,
-                                        checked,
+                                    let response = sark_client::Request::send_with(
+                                        &client, Method::GET, "/", &[], &[],
                                     ).await;
+                                    Pending::staging(response, checked).await;
                                 }));
                                 std::assert_matches!(result, Err(drive::Error::Shutdown));
-                            }),
-&mut Sockets,
-).unwrap_or_else(|cause| panic!("{}: {:?}", "on-demand HTTP request execution", cause.cause())),
-                }
+
+                            },
+                            &mut Sockets,
+                        ),
+                };
                 assert!(checked, "the exact staging failure was observed");
                 server
                     .finish()
@@ -240,25 +224,18 @@ fn timeout_retry() {
                         .timeout(total)
                         .limit(Stage::Head, head);
                     let method = if post { Method::POST } else { Method::GET };
-                    Request::new(flavor, addr, config, method, "/", &[], &[])
-                        .try_run(|outcome| {
-                            if retry {
-                                assert_eq!(
-                                    outcome.expect("retried response").status().as_u16(),
-                                    200
-                                );
-                            } else {
-                                let failure = outcome.err().expect("terminal timeout");
-                                assert!(matches!(failure.cause(), Error::Timeout(error)
+                    Request::new(flavor, addr, config, method, "/", &[], &[]).run(|outcome| {
+                        if retry {
+                            assert_eq!(outcome.expect("retried response").status().as_u16(), 200);
+                        } else {
+                            let failure = outcome.err().expect("terminal timeout");
+                            assert!(matches!(failure.cause(), Error::Timeout(error)
                                     if error.phase() == timeout::Phase::Head
                                         && error.elapsed() == elapsed));
-                                assert_eq!(failure.attempt(), 1);
-                                assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                            }
-                        })
-                        .unwrap_or_else(|cause| {
-                            panic!("{}: {:?}", "HTTP request execution", cause.cause())
-                        });
+                            assert_eq!(failure.attempt(), 1);
+                            assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                        }
+                    });
                     server
                         .finish()
                         .expect("peer thread")

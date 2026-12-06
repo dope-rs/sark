@@ -22,10 +22,7 @@ use dope::{
     },
     manifold::network::listener::conn,
 };
-use o3::{
-    depot::{array::Index, map::direct},
-    mem::{Lease, lease},
-};
+use o3::depot::{array::Index, map::direct};
 use sark_core::{
     body::credit,
     life,
@@ -59,153 +56,140 @@ pub enum Guarded {
 const _: () = assert!(std::mem::size_of::<PlainGraph>() == 1);
 const _: () = assert!(std::mem::size_of::<GuardedGraph>() == 1);
 
-pub(in crate::server) fn receive<
-    'd,
-    ID: Identity + 'd,
-    F,
-    M,
-    P,
-    R,
-    const N: usize,
-    const DATA: usize,
-    const TASK: bool,
->(
-    selected: Entry<'_, stream::Key, R::Incoming, N>,
-    account: &mut credit::raw::Account,
-    conn: &mut Connection<'d, F, R::Evidence>,
-    data: [event::raw::DataPayload<'d>; DATA],
-    boundary: Boundary,
-    mut router: Pin<&mut R>,
-    registry: &mut R::Registry,
-    index: &mut R::Index,
-    limits: &server::Config,
-    turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-) -> ControlTurn<crate::conn::DataBlock>
-where
-    F: rules::Policy,
-    M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-    P: task::raw::Diagnostics<conn::Id<'d, ID>, M, R::Evidence, TASK>,
-    R: task::raw::Select<'d, ID, N, TASK>,
-{
-    account.scope(|mut ledger| {
-        let mut selected = mem::ManuallyDrop::new(selected);
-        let input = unsafe { ledger.bind_mut(&mut *selected).into_slot() };
-        let mut protocol = unsafe { ledger.bind_mut(&mut *conn) };
-        R::data(
-            router.as_mut(),
-            input,
-            &mut ledger,
-            unsafe { protocol.as_mut_ptr().as_mut() },
-            data,
-            boundary,
-            registry,
-            index,
-            limits,
-            turn,
-        )
-    })
+/// The running worker and the registration authorities for this connection.
+pub struct Router<'a, R, S, X> {
+    pub core: Pin<&'a mut R>,
+    pub registry: &'a mut S,
+    pub index: &'a mut X,
 }
 
-pub(in crate::server) fn pump<
-    'd,
-    ID: Identity + 'd,
-    F,
-    M,
-    P,
-    R,
-    const N: usize,
-    const ROUND: bool,
-    const TASK: bool,
->(
-    book: &mut task::raw::Requests<R::Incoming, N>,
-    conn: &mut Connection<'d, F, R::Evidence>,
-    mut router: Pin<&mut R>,
-    registry: &mut R::Registry,
-    index: &mut R::Index,
-    limits: &server::Config,
-    turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-) -> Report
-where
-    F: rules::Policy,
-    M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-    P: task::raw::Diagnostics<conn::Id<'d, ID>, M, R::Evidence, TASK>,
-    R: task::raw::Select<'d, ID, N, TASK>,
-{
-    let mut round = book.requests.round::<ROUND>();
-    while let Some((entry, advance)) = round.next() {
-        if conn.queued() >= limits.max_outbound_bytes {
-            break;
-        }
-        let Some(_permit) = turn.work.permit() else {
-            break;
-        };
-        let turn = book.body_credit.scope(|mut ledger| {
-            let mut entry = mem::ManuallyDrop::new(entry);
-            let input = unsafe { ledger.bind_mut(&mut *entry).into_slot() };
-            let mut protocol = unsafe { ledger.bind_mut(&mut *conn) };
-            unsafe {
-                R::select::<_, _, _, _, 0>(
-                    router.as_mut(),
-                    input,
-                    &mut ledger,
-                    protocol.as_mut_ptr().as_mut(),
-                    registry,
-                    index,
-                    limits,
-                    turn,
-                )
-            }
-        });
-        advance.account(turn);
-    }
-    round.finish().1
-}
-
-pub(in crate::server::task) fn lane<
-    'd,
-    ID: Identity + 'd,
-    F,
-    M,
-    P,
-    R,
-    const N: usize,
-    const LANE: usize,
-    const TASK: bool,
->(
-    book: &mut task::raw::Requests<R::Incoming, N>,
-    conn: &mut Connection<'d, F, R::Evidence>,
-    mut router: Pin<&mut R>,
-    registry: &mut R::Registry,
-    index: &mut R::Index,
-    limits: &server::Config,
-    turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-) where
-    F: rules::Policy,
-    M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-    P: task::raw::Diagnostics<conn::Id<'d, ID>, M, R::Evidence, TASK>,
-    R: task::raw::Select<'d, ID, N, TASK>,
-{
-    let Some(selected) = book.requests.front(Index::<N>::at::<LANE>()) else {
-        return;
-    };
-    let turn = book.body_credit.scope(|mut ledger| {
-        let mut selected = mem::ManuallyDrop::new(selected);
-        let input = unsafe { ledger.bind_mut(&mut *selected).into_slot() };
-        let mut protocol = unsafe { ledger.bind_mut(&mut *conn) };
-        unsafe {
-            R::select::<_, _, _, _, LANE>(
-                router.as_mut(),
-                input,
-                &mut ledger,
-                protocol.as_mut_ptr().as_mut(),
-                registry,
-                index,
-                limits,
+impl<R, S, X> Router<'_, R, S, X> {
+    pub(in crate::server) fn receive<
+        'd,
+        ID: Identity + 'd,
+        F,
+        M,
+        P,
+        const N: usize,
+        const DATA: usize,
+        const TASK: bool,
+    >(
+        &mut self,
+        selected: Entry<'_, stream::Key, R::Incoming, N>,
+        account: &mut credit::raw::Account,
+        conn: &mut Connection<'d, F, R::Evidence>,
+        data: [event::raw::DataPayload<'d>; DATA],
+        boundary: Boundary,
+        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
+    ) -> ControlTurn<crate::conn::DataBlock>
+    where
+        F: rules::Policy,
+        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+        P: task::raw::Diagnostics<conn::Id<'d, ID>, M, R::Evidence, TASK>,
+        R: task::raw::Select<'d, ID, N, TASK, Registry = S, Index = X>,
+    {
+        account.scope(|mut ledger| {
+            let mut selected = mem::ManuallyDrop::new(selected);
+            let row = unsafe { ledger.bind_mut(&mut *selected).into_slot() };
+            let input = task::raw::Input {
+                row,
+                ledger: &mut ledger,
+                native: conn,
                 turn,
-            )
+            };
+            R::data(self, input, data, boundary)
+        })
+    }
+
+    fn select<'d, ID: Identity + 'd, F, M, P, const N: usize, const LANE: usize, const TASK: bool>(
+        &mut self,
+        selected: Entry<'_, stream::Key, R::Incoming, N>,
+        account: &mut credit::raw::Account,
+        conn: &mut Connection<'d, F, R::Evidence>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
+    ) -> ControlTurn<crate::conn::DataBlock>
+    where
+        F: rules::Policy,
+        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+        P: task::raw::Diagnostics<conn::Id<'d, ID>, M, R::Evidence, TASK>,
+        R: task::raw::Select<'d, ID, N, TASK, Registry = S, Index = X>,
+    {
+        account.scope(|mut ledger| {
+            let mut selected = mem::ManuallyDrop::new(selected);
+            let row = unsafe { ledger.bind_mut(&mut *selected).into_slot() };
+            let input = task::raw::Input {
+                row,
+                ledger: &mut ledger,
+                native: conn,
+                turn,
+            };
+            unsafe { R::select::<_, _, _, _, LANE>(self, input) }
+        })
+    }
+
+    pub(in crate::server) fn pump<
+        'd,
+        ID: Identity + 'd,
+        F,
+        M,
+        P,
+        const N: usize,
+        const ROUND: bool,
+        const TASK: bool,
+    >(
+        &mut self,
+        book: &mut task::raw::Requests<R::Incoming, N>,
+        conn: &mut Connection<'d, F, R::Evidence>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
+    ) -> Report
+    where
+        F: rules::Policy,
+        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+        P: task::raw::Diagnostics<conn::Id<'d, ID>, M, R::Evidence, TASK>,
+        R: task::raw::Select<'d, ID, N, TASK, Registry = S, Index = X>,
+    {
+        let mut round = book.requests.round::<ROUND>();
+        while let Some((entry, advance)) = round.next_entry() {
+            if conn.queued() >= turn.limits.max_outbound_bytes {
+                break;
+            }
+            let Some(_permit) = turn.work.permit() else {
+                break;
+            };
+            let turn =
+                self.select::<_, _, _, _, N, 0, TASK>(entry, &mut book.body_credit, conn, turn);
+            advance.account(turn);
         }
-    });
-    book.requests.account(turn);
+        round.finish().1
+    }
+
+    pub(in crate::server::task) fn lane<
+        'd,
+        ID: Identity + 'd,
+        F,
+        M,
+        P,
+        const N: usize,
+        const LANE: usize,
+        const TASK: bool,
+    >(
+        &mut self,
+        book: &mut task::raw::Requests<R::Incoming, N>,
+        conn: &mut Connection<'d, F, R::Evidence>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
+    ) where
+        F: rules::Policy,
+        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+        P: task::raw::Diagnostics<conn::Id<'d, ID>, M, R::Evidence, TASK>,
+        R: task::raw::Select<'d, ID, N, TASK, Registry = S, Index = X>,
+    {
+        let Some(selected) = book.requests.front(Index::<N>::at::<LANE>()) else {
+            return;
+        };
+        let turn =
+            self.select::<_, _, _, _, N, LANE, TASK>(selected, &mut book.body_credit, conn, turn);
+        book.requests.account(turn);
+    }
 }
 
 pub(in crate::server::task) fn queued_flow<'d, ID: Identity + 'd>(
@@ -234,17 +218,7 @@ pub(in crate::server::task) fn pending<
     V: schedule::raw::Variant<Flat>,
     T,
 >(
-    mut selected: Lease<
-        schedule::raw::Record<
-            'plane,
-            'd,
-            Flat,
-            server::Target<'d, ID>,
-            owned::Dequeued<'plane, 'd, server::Target<'d, ID>>,
-            V,
-        >,
-        lease::Open,
-    >,
+    mut selected: task::raw::Dequeued<'plane, 'd, Flat, ID, V>,
     requeue: context::Requeue,
     index: &direct::Table<stream::Key, T>,
     owner: conn::Id<'d, ID>,

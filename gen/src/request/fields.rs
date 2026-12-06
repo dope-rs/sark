@@ -2,6 +2,13 @@ use syn::ext::IdentExt as _;
 
 use crate::{macros::tokens::local, request::bodies, types};
 
+pub(super) struct Declaration<'a> {
+    pub(super) paths: &'a crate::runtime::paths::Paths,
+    pub(super) vis: &'a syn::Visibility,
+    pub(super) schema: &'a syn::Ident,
+    pub(super) symbols: &'a types::Generics,
+}
+
 struct FieldAttr {
     name: syn::LitStr,
     default: Option<syn::LitStr>,

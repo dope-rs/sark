@@ -1,20 +1,10 @@
-use o3::buffer::{
-    storage,
-    write::{self, Init as _, Sink as _, consume},
-};
+use o3::buffer::write::{self, Init as _, Sink as _, consume};
 
 use crate::{frame, inbound};
 
-enum Target<'a> {
-    Inline(write::raw::Slice<'a, &'a mut usize>),
-    Owned(&'a mut storage::Owned),
-}
-
 /// The application may write only within its admitted response budget.
 pub struct Response<'a> {
-    target: Target<'a>,
-    pub(super) written: usize,
-    pub(super) user: usize,
+    pub(super) write: write::raw::Slice<'a, &'a mut usize>,
 }
 
 impl<'a> Response<'a> {
@@ -22,92 +12,42 @@ impl<'a> Response<'a> {
     pub const FORBIDDEN: &'static [u8] =
         b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
-    pub(super) fn new(write: write::raw::Slice<'a, &'a mut usize>) -> Self {
-        let user = write.remaining();
-        Self {
-            target: Target::Inline(write),
-            written: 0,
-            user,
-        }
-    }
-
-    pub(super) fn owned(owner: &'a mut storage::Owned) -> Self {
-        let user = owner.capacity() - owner.len();
-        Self {
-            target: Target::Owned(owner),
-            written: 0,
-            user,
-        }
-    }
-
     pub fn try_text(&mut self, text: &str) -> Result<(), consume::Error> {
-        self.put(0x1, text.as_bytes(), self.user)
+        self.put(0x1, text.as_bytes())
     }
 
     pub fn try_binary(&mut self, data: &[u8]) -> Result<(), consume::Error> {
-        self.put(0x2, data, self.user)
+        self.put(0x2, data)
     }
 
     /// Writes the complete opening response into already reserved output.
     pub fn upgrade_into(
-        write: write::raw::Slice<'a, &'a mut usize>,
+        mut write: write::raw::Slice<'a, &'a mut usize>,
         accept: &[u8; 28],
-    ) -> Result<usize, consume::Error> {
-        let mut out = Self::new(write);
-        out.upgrade(accept)?;
-        Ok(out.written)
-    }
-
-    pub(super) fn put_raw(&mut self, src: &[u8]) -> Result<(), consume::Error> {
-        match &mut self.target {
-            Target::Inline(write) => write.write_slice(src)?,
-            Target::Owned(owner) => owner.write_slice(src)?,
-        }
-        self.written += src.len();
-        self.user = self.user.saturating_sub(src.len());
-        Ok(())
-    }
-
-    pub(super) fn upgrade(&mut self, accept: &[u8; 28]) -> Result<(), consume::Error> {
+    ) -> Result<(), consume::Error> {
         const PREFIX: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ";
         const SUFFIX: &[u8] = b"\r\n\r\n";
-        consume::Error::check(PREFIX.len() + accept.len() + SUFFIX.len(), self.available())?;
-        self.put_raw(PREFIX)?;
-        self.put_raw(accept)?;
-        self.put_raw(SUFFIX)
+        consume::Error::check(
+            PREFIX.len() + accept.len() + SUFFIX.len(),
+            write.remaining(),
+        )?;
+        write.write_slices([PREFIX, accept, SUFFIX])
     }
 
-    fn put(&mut self, opcode: u8, data: &[u8], room: usize) -> Result<(), consume::Error> {
-        let frame = frame::Frame::server(opcode, data);
-        let required = frame.wire_len();
-        consume::Error::check(required, room)?;
-        match &mut self.target {
-            Target::Inline(write) => write.try_init(&frame)?,
-            Target::Owned(owner) => owner.try_init(&frame)?,
-        }
-        self.written += required;
-        self.user = self.user.saturating_sub(required);
-        Ok(())
+    fn put(&mut self, opcode: u8, data: &[u8]) -> Result<(), consume::Error> {
+        self.write.try_init(&frame::Frame::server(opcode, data))
     }
 
-    fn available(&self) -> usize {
-        match &self.target {
-            Target::Inline(write) => write.remaining(),
-            Target::Owned(owner) => owner.capacity() - owner.len(),
-        }
-    }
-
-    pub(super) fn reserve(&mut self) {
-        self.user = self
-            .available()
-            .saturating_sub(frame::MAX_SERVER_CONTROL_WIRE);
-    }
-
-    pub(crate) fn reply(&mut self, reply: inbound::Reply<'_>) -> Result<(), consume::Error> {
-        self.put(reply.opcode(), reply.payload(), self.available())
+    pub(super) fn try_reply<'p>(
+        &mut self,
+        pending: inbound::Required<'_, 'p, inbound::ClientPeer>,
+    ) -> Result<inbound::Event<'p>, consume::Error> {
+        let reply = pending.reply();
+        self.put(reply.opcode(), reply.payload())?;
+        Ok(pending.commit())
     }
 
     pub(super) fn close_code(&mut self, code: u16) -> Result<(), consume::Error> {
-        self.put(0x8, &code.to_be_bytes(), self.available())
+        self.put(0x8, &code.to_be_bytes())
     }
 }

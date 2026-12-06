@@ -15,8 +15,8 @@ use sark_http::{
         text,
     },
     method,
-    request::Tag,
     payload::response::status::Code,
+    request::Tag,
 };
 
 pub mod raw;

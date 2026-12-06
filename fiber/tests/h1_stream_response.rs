@@ -23,7 +23,7 @@ use common::{
 use dope::{
     core::{
         driver::route::KeyTag,
-        executor::{Build as _, session::Session},
+        executor::{Build as _, session::Observed},
     },
     manifold::network::wire,
     manifold::{network::listener, timing::interval::Interval},
@@ -44,17 +44,17 @@ fn pending_chunks_complete() {
     pair.run(
         |context, listener| {
             let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            StreamPendingDispatch::serve(
+            let _done = StreamPendingDispatch::serve(
                 plan.with_bound(listener),
                 context,
                 (),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
                 &mut reports,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
-            client::Shutdown.try_observe(reports).expect("native reclamation");
+                crate::common::expect,
+            );
+            client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             Ok::<(), Infallible>(())
         },
         |bind| {
@@ -66,7 +66,7 @@ fn pending_chunks_complete() {
             let wire = peer::request_to_eof(bind, &requests, Duration::from_secs(2))
                 .expect("pipeline followed by pending stream and EOF");
             let (fixed, resp) = wire.split_at(DEPTH * RESPONSE_BYTES);
-            for reply in fixed.chunks_exact(RESPONSE_BYTES) {
+            for reply in fixed.as_chunks::<RESPONSE_BYTES>().0 {
                 assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
                 assert!(reply.ends_with(b"\r\n\r\nok"));
             }
@@ -94,12 +94,10 @@ fn fixed_stream_pipeline() {
     pair.run(
         |context, listener| {
             let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-            StreamPendingDispatch::serve(
+            let _done = StreamPendingDispatch::serve(
                 plan.with_bound(listener), context, (), Config::new(MAX_CONNECTIONS), &mut reports,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("serve");
+                crate::common::expect,
+            );
             client::Shutdown.try_observe(reports).expect("native reclamation");
             Ok::<(), Infallible>(())
         },
@@ -141,16 +139,14 @@ fn streams_response() {
         .run(
             |context, listener| {
                 let mut reports = Plan::try_reports(&server).expect("retirement plan");
-                StreamDispatch::<_>::serve(
+                let _done = StreamDispatch::<_>::serve(
                     server.with_bound(listener),
                     context,
                     State(|result| result.expect("stream response")),
                     sark_fiber::Config::new(MAX_CONNECTIONS),
                     &mut reports,
-                )
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("server execution");
+                    crate::common::expect,
+                );
                     client::Shutdown.try_observe(reports).expect("native reclamation");
                 Ok::<(), Infallible>(())
             },
@@ -223,7 +219,7 @@ fn streams_response() {
         |context, listener| {
             let invoked = Cell::new(false);
             let mut reports = Plan::try_reports(&server).expect("retirement plan");
-            StreamDispatch::<_>::serve(
+            let _done = StreamDispatch::<_>::serve(
                     server.with_bound(listener),
                     context,
                     State(|result| {
@@ -232,10 +228,8 @@ fn streams_response() {
                     }),
                     sark_fiber::Config::new(0),
                     &mut reports,
-                )
-                    .as_ref()
-                    .map_err(|error| error.cause())
-                    .expect("server execution");
+                    crate::common::expect,
+                );
                     client::Shutdown.try_observe(reports).expect("native reclamation");
             assert!(!invoked.get());
             Ok::<(), Infallible>(())
@@ -280,20 +274,11 @@ fn late_failure_closes() {
                 let samples = Cell::new(Vec::new());
                 let mut reports = Plan::try_reports(&plan).expect("retirement plan");
                 let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
-                let built = context.try_build(layout);
-                let exec = match built {
-                    Ok(exec) => exec,
-                    Err(ref cause) => {
-                        assert!(built.is_ok(), "driver creation: {:?}", cause.kind());
-                        return Ok::<_, Infallible>(());
-                    }
-                };
-                let result = exec.run(
-                    (), (),
+                context.run(layout, (), (), &mut reports,
                     |(), _, session| Token::scope(|brand| {
                         let (install, deadline) = plan.into_install(wire::Identity);
-                        let hash = HashState::new(&session.driver(), listener::Domain::for_listener(0));
-                        let prepared = install.prepare(hash, &mut session.driver()).expect("listener preparation");
+                        let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
+                        let prepared = install.prepare(hash, session.driver()).expect("listener preparation");
                         let binding = prepared.binding(session.driver().driver_ref());
                         let app = StreamFailureDispatch::try_new(
                             brand, &state, Config::new(MAX_CONNECTIONS),
@@ -302,17 +287,16 @@ fn late_failure_closes() {
                         ).expect("stream app");
                         let mut watch = listener::Watch::new();
                         let (watched, wait) = watch.split();
-                        let listener = prepared.build(app, watched, &mut session.driver()).expect("listener build");
-                        let date = Interval::<KeyTag<1>>::every_second(&mut session.driver()).expect("Date interval");
+                        let listener = prepared.build(app, watched, session.driver()).expect("listener build");
+                        let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                         let root = run::Root::new(listener, &clock, date);
-                        let outcome = Session::run(session, root, |app| app.drive_until(wait));
-                        watch.finish(outcome)
-                            .as_ref().map_err(|error| error.cause())
-                            .expect("session").as_ref().expect("drive");
+                        let outcome = Observed::run(session, root, |app| app.drive_until(wait));
+                        let (drive, shutdown) = watch.finish(outcome).expect("session");
+                        assert!(shutdown.is_none(), "{shutdown:?}");
+                        let _requested = drive.expect("drive");
                     }),
-                    &mut reports,
-                );
-                result.as_ref().map_err(|error| error.cause()).expect("retirement");
+                    |native| native.expect("retirement"),
+        );
                 client::Shutdown.try_observe(reports).expect("native reclamation");
                 assert_eq!(trace.polls.get(), if method == "HEAD" || version == "HTTP/1.0" { 0 } else { 4 });
                 assert_eq!(trace.drops.get(), 1);

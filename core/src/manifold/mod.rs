@@ -2,8 +2,8 @@ use core::{convert::Infallible, marker::PhantomData, mem};
 
 use o3::buffer::{resident::bound, segments, storage};
 use sark_http::{
-    payload::{compress, fixed},
     payload::response::{declared, dispatch},
+    payload::{compress, fixed},
     request,
 };
 
@@ -79,8 +79,8 @@ impl<D: declared::Spec, State> Route<State> for D {
     const DECLARATION: Option<Declaration<Self>> = Some(Declaration(PhantomData));
 }
 
-impl<'d, 'body, D: declared::Spec, State, Ranges: Copy + 'd>
-    Invoke<'d, State, &'body mut crate::body::Len, Ranges> for D
+impl<'d, D: declared::Spec, State, Ranges: Copy + 'd>
+    Invoke<'d, State, &mut crate::body::Len, Ranges> for D
 {
     type Response<'req>
         = declared::Reply<D>

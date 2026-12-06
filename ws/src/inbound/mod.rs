@@ -327,16 +327,6 @@ pub enum Event<'payload> {
     Ping(&'payload [u8]),
 }
 
-impl<'payload> Required<'_, 'payload, ClientPeer> {
-    pub(crate) fn try_reply(
-        self,
-        response: &mut crate::server::Response<'_>,
-    ) -> Result<Event<'payload>, o3::buffer::write::consume::Error> {
-        response.reply(self.reply())?;
-        Ok(self.commit())
-    }
-}
-
 impl<'payload, P: Peer> Required<'_, 'payload, P> {
     pub(crate) fn reply(&self) -> Reply<'payload> {
         match &self.kind {

@@ -93,16 +93,14 @@ fn discard_keeps_pipeline() -> Result<(), Error> {
         |context, listener| {
             let failures = Cell::new(Vec::new());
             let mut reports = Plan::try_reports(&plan).expect("native claims");
-            ChunkedDispatch::<'_>::serve(
+            let _done = ChunkedDispatch::<'_>::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(&failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
                 &mut reports,
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                crate::common::expect,
+            );
             Shutdown.try_observe(reports).expect("native reclamation");
             let failures = failures.into_inner();
             assert!(failures.is_empty(), "retention: {failures:?}");
@@ -204,7 +202,7 @@ fn first_poll_drops_request() {
                         .map_err(Rejected::discard)
                         .expect("admitted body");
                         let mut place = MaybeUninit::uninit();
-                        let mut input = Buffered::buffered(
+                        let mut input = Buffered::try_from_body(
                             slot::raw::Vacant::new(&mut place),
                             ((), ()),
                             id,
@@ -298,8 +296,8 @@ fn first_poll_drops_request() {
                 let output: slot::raw::Vacant<'_, Request<'_>> = unsafe {
                     slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*root).request).cast())
                 };
-                let mut input =
-                    Buffered::buffered(output, ((), ()), id, body, ()).expect("buffered input");
+                let mut input = Buffered::try_from_body(output, ((), ()), id, body, ())
+                    .expect("buffered input");
                 // SAFETY: these fields are disjoint from the initialized request.
                 unsafe {
                     ptr::addr_of_mut!((*root).response)
@@ -320,7 +318,7 @@ fn first_poll_drops_request() {
                 );
                 if cancel {
                     let address = ptr::from_ref(&*input);
-                    drop(input.into_uninit());
+                    input.into_uninit();
                     // SAFETY: every field is initialized; cancellation consumes this same product.
                     let input = unsafe { slot::raw::Vacant::new(&mut place).assume_init() };
                     assert_eq!(address, ptr::from_ref(&input.request));

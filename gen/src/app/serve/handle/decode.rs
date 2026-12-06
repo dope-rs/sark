@@ -87,8 +87,7 @@ impl Decode {
         let scope = spec.scope(entries.iter().map(|item| item.entry));
         let params = scope.declaration();
         let args = scope.application();
-        let ctx_b =
-            spec.scope_bounds(paths, &scope, entries.iter().map(|item| item.entry));
+        let ctx_b = spec.scope_bounds(paths, &scope, entries.iter().map(|item| item.entry));
         let env = symbols.lifetime("env");
         let head_out = quote!(#head_ty #args);
         let state_ty = spec.state.ty();

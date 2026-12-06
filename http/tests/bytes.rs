@@ -31,7 +31,10 @@ fn narrow_unsigned_bounds() {
     assert_eq!(Ascii::new(b"255x").parse_u8(), Err(IntError::InvalidByte));
     assert_eq!(Ascii::new(b"256x").parse_u8(), Err(IntError::Overflow));
     assert_eq!(Ascii::new(b"65535").parse_u16(), Ok(u16::MAX));
-    assert_eq!(Ascii::new(b"65535x").parse_u16(), Err(IntError::InvalidByte));
+    assert_eq!(
+        Ascii::new(b"65535x").parse_u16(),
+        Err(IntError::InvalidByte)
+    );
     assert_eq!(Ascii::new(b"65536x").parse_u16(), Err(IntError::Overflow));
 }
 

@@ -18,9 +18,7 @@ use crate::{
     conn::io::ingress::schedule,
     manifold::{
         self, requests,
-        server::{
-            self, Session, deadline::State, failure, rotation, task::ingress::item::Item,
-        },
+        server::{self, Session, deadline::State, failure, rotation, task::ingress::item::Item},
     },
 };
 
@@ -119,11 +117,11 @@ where
                         manifold::close_connection_scoped(conn, error.code());
                         break 'receive mux::Disposition::Accept;
                     }
-                    if let Err(error) = state.deadline.transition(
-                        id,
-                        timeline::Transition::AwaitingHead,
-                        now,
-                    ) {
+                    if let Err(error) =
+                        state
+                            .deadline
+                            .transition(id, timeline::Transition::AwaitingHead, now)
+                    {
                         life.diagnostic(&error);
                         manifold::close_connection_scoped(conn, error.code());
                         break 'receive mux::Disposition::Accept;

@@ -1,5 +1,5 @@
 use dope_quic::wire::stream::{Id, Kind};
-use o3::depot::map::{self, flat};
+use o3::depot::map;
 
 use crate::{
     conn::{
@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub(in crate::conn::io::ingress::stream) struct Unclassified<'a, 'd> {
-    pub(super) entry: map::Found<&'a mut flat::Table<Entry<'d>>>,
+    pub(super) entry: map::Found<&'a mut map::raw::Flat<Entry<'d>>>,
     pub(super) critical: &'a mut CriticalSet<'d>,
     pub(super) active: usize,
     pub(super) limit: usize,

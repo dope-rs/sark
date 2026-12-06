@@ -64,20 +64,17 @@ fn contiguous_coalesces() {
         ))
         .expect("second nonempty segment"),
     )
-    .ok()
     .expect("two segments");
     let track = Plan::new(Retention::Retained, 5, Length::Known(5))
         .try_admit(5, 5)
         .expect("body admission");
     let body = track
         .try_body::<body::Contiguous, (), ()>(source.expect("nonempty source"))
-        .ok()
         .expect("body storage");
     let mut storage = MaybeUninit::uninit();
     let body = slot::raw::Vacant::new(&mut storage).insert(body);
     let failure = Tracker::fail_after(0, || flow::raw::Receiver::complete(body))
-        .err()
-        .expect("coalescing must reject the exhausted allocation");
+        .expect_err("coalescing must reject the exhausted allocation");
     let (body, error) = failure.into_parts();
     assert!(matches!(error, storage::AllocError::Exhausted(_)));
     let owner = flow::raw::Receiver::complete(body)
@@ -93,7 +90,6 @@ fn discarded_keeps_len() {
         .expect("discarded admission");
     let body = track
         .try_empty::<(), (), ()>(Default::default())
-        .ok()
         .expect("discarded body");
     let mut storage = MaybeUninit::uninit();
     let body = slot::raw::Vacant::new(&mut storage).insert(body);
@@ -115,7 +111,6 @@ fn retained_moves_storage() {
         .expect("retained admission");
     let body = track
         .try_body::<body::Contiguous, (), ()>(source)
-        .ok()
         .expect("retained storage");
     let mut storage = MaybeUninit::uninit();
     let body = slot::raw::Vacant::new(&mut storage).insert(body);
@@ -135,8 +130,7 @@ fn failure_keeps_borrow() {
     let failure = Tracker::fail_after(0, || {
         <body::Contiguous as flow::raw::Buffer<'_>>::ranges(ranges, Default::default(), 5)
     })
-    .err()
-    .expect("borrowed normalization allocation");
+    .expect_err("borrowed normalization allocation");
     assert!(matches!(
         failure,
         owned::Error::Build(storage::BuildError::Exhausted(_))

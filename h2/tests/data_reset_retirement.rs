@@ -77,7 +77,7 @@ fn retires_rejected_data() {
         hold::Charge::from_commit(2 * RETAINED_BODY.len(), 2 * body.resident(), 2)
     );
     assert!(server.status().flow().send_window() == credit);
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
 }
 
 #[test]

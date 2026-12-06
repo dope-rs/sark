@@ -26,16 +26,18 @@ fn heterogeneous_routes() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            MixedStorageApp::serve(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = MixedStorageApp::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())
@@ -68,16 +70,18 @@ fn quota_is_reusable() {
     pair.run(
         |context, listener| {
             let failures = &Default::default();
-            GlobalBudgetApp::serve(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = GlobalBudgetApp::serve(
                 plan.with_bound(listener),
                 context,
                 retained::State(failures),
                 sark_fiber::Config::new(1),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             let failures = failures.take();
             assert!(failures.is_empty(), "retention: {failures:?}");
             Ok::<(), Infallible>(())

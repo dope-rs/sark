@@ -30,7 +30,7 @@ impl<'a, 'spec> Task<'a, 'spec> {
     }
 
     pub(in crate::app::serve) fn phase(self, phase: &str) -> syn::Ident {
-        quote::format_ident!("Task{:04}{}", self.spec.slot, phase)
+        quote::format_ident!("{phase}{}", self.spec.slot)
     }
 
     pub(in crate::app::serve) fn is_queued(self) -> bool {

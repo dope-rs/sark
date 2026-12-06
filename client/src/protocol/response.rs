@@ -128,5 +128,6 @@ const _: () = assert!(
         == core::mem::size_of::<Shared<resident::State<'static>>>()
 );
 const _: () = assert!(
-    core::mem::size_of::<Data<'static>>() == core::mem::size_of::<Shared<resident::State<'static>>>()
+    core::mem::size_of::<Data<'static>>()
+        == core::mem::size_of::<Shared<resident::State<'static>>>()
 );

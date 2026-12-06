@@ -1,5 +1,5 @@
 use crate::body::{self, admit, flow};
-use core::{marker::PhantomData, num::NonZero};
+use core::num::NonZero;
 use o3::{buffer::segments, mem::Rejected};
 
 /// Linear length proof coupled to its admission phase.
@@ -27,6 +27,10 @@ impl<P, B: admit::Extent> Track<P, B> {
 
     pub const fn len(&self) -> usize {
         self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     pub const fn retention(&self) -> admit::Retention {
@@ -165,10 +169,7 @@ impl<B: admit::Extent> Track<admit::Finished, B> {
     pub fn try_body<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy>(
         self,
         source: segments::raw::Data<'d, I, R>,
-    ) -> Result<
-        flow::raw::Receiver<'d, C, I, R, admit::Buffered, C::Parts>,
-        Rejected<(Self, segments::raw::Data<'d, I, R>), body::Error>,
-    > {
+    ) -> flow::raw::Admission<'d, C, (Self, segments::raw::Data<'d, I, R>), I, R> {
         let len = self.len();
         if let Err(error) = self.try_storage(source.len().get()) {
             return Err(Rejected::new((self, source), error));
@@ -179,17 +180,13 @@ impl<B: admit::Extent> Track<admit::Finished, B> {
             length: body::Len(len),
             scan: C::Scan::default(),
             account,
-            marker: PhantomData,
         })
     }
 
     pub fn try_empty<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy>(
         self,
         scan: C::Scan,
-    ) -> Result<
-        flow::raw::Receiver<'d, C, I, R, admit::Buffered, C::Parts>,
-        Rejected<Self, body::Error>,
-    > {
+    ) -> flow::raw::Admission<'d, C, Self, I, R> {
         if let Err(error) = self.try_storage(0) {
             return Err(Rejected::new(self, error));
         }
@@ -198,7 +195,6 @@ impl<B: admit::Extent> Track<admit::Finished, B> {
             length: body::Len(self.len()),
             scan,
             account: C::Parts::default(),
-            marker: PhantomData,
         })
     }
 }

@@ -110,10 +110,10 @@ fn retains_commitment() {
             origins::Plan::new(config, 1, 1, 1)
                 .expect("reconnect plan")
                 .enter((),
-|app| Ok::<_, Infallible>({
+|app| {
                         let handle = app.handle;
                         let mut observed = 0;
-                        let failure = app
+                        let result = app
                             .app
                             .drive(handle.process_observed(
                                 Method::GET,
@@ -142,20 +142,20 @@ fn retains_commitment() {
                                 },
                                 |_, _, _| Ok::<_, process::Error<Infallible>>(()),
                             ))
-                            .expect("drive reconnect")
-                            .err()
-                            .expect("closed listener");
+                            .expect("drive reconnect");
                         assert_eq!(observed, 2);
-                        assert_eq!(failure.attempt(), 3);
-                        assert_eq!(failure.safety(), Safety::PossiblyCommitted);
-                        assert!(matches!(failure.cause(), Error::Connect(
+                        assert!(result.as_ref().is_err_and(|failure| {
+                            assert_eq!(failure.attempt(), 3);
+                            assert_eq!(failure.safety(), Safety::PossiblyCommitted);
+                            matches!(failure.cause(), Error::Connect(
                             connect::Error::Attempt(attempt::ConnectFault::Transport(
                                 event::ConnectError::Connect(errno)
                             ))
-                        ) if errno.is_refused()));
-                    }),
+                            ) if errno.is_refused())
+                        }), "closed listener");
+                    },
 &mut Shutdown,
-).unwrap_or_else(|cause| panic!("{}: {:?}", "client shutdown", cause.cause()));
+);
         },
     )
     .expect("spawn committed peer");
@@ -173,22 +173,15 @@ fn post_is_not_replayed() {
                     let config = Config::new(address.to_string())
                         .retry(policy)
                         .timeout(Duration::from_secs(3));
-                    effect(flavor, address, config)
-                        .try_run(|result| {
-                            let failure = result.err().expect("a response-free close must fail");
-                            assert!(failure.safety() == Safety::PossiblyCommitted);
-                            assert!(matches!(failure.cause(),
+                    effect(flavor, address, config).run(|result| {
+                        let failure = result.err().expect("a response-free close must fail");
+                        assert!(failure.safety() == Safety::PossiblyCommitted);
+                        assert!(matches!(failure.cause(),
                             Error::Transport(error) if error.kind() == conn::Kind::RemoteEof));
-                        })
-                        .unwrap_or_else(|cause| {
-                            panic!("{}: {:?}", "HTTP request execution", cause.cause())
-                        });
+                    });
                 },
                 STACK,
-                |join| {
-                    let result = (|| Post::Disconnect.serve(&mut acceptor))();
-                    (result, join.finish())
-                },
+                |join| (Post::Disconnect.serve(&mut acceptor), join.finish()),
             )
             .expect("client worker");
             served.expect("peer exchange");
@@ -207,17 +200,10 @@ fn scoped_timeouts_commit() {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
                     .timeout(Duration::from_millis(50));
-                effect(flavor, address, config)
-                    .try_run(|result| assert_timeout(result))
-                    .unwrap_or_else(|cause| {
-                        panic!("{}: {:?}", "timed POST execution", cause.cause())
-                    });
+                effect(flavor, address, config).run(|result| assert_timeout(result));
             },
             STACK,
-            |join| {
-                let result = (|| Post::Timeout.serve(&mut acceptor))();
-                (result, join.finish())
-            },
+            |join| (Post::Timeout.serve(&mut acceptor), join.finish()),
         )
         .expect("client worker");
         served.expect("peer exchange");
@@ -241,60 +227,37 @@ fn stream_failure_commits() {
                         .enter(
                             (),
                             |mut app| {
-                                Ok::<_, Infallible>({
-                                    app.wait().expect("fixed stream failure readiness");
-                                    let response = app
-                                        .app
-                                        .drive(app.handle.stream(
-                                            Method::POST,
-                                            "/effect",
-                                            b"effect",
-                                        ))
-                                        .expect("fixed stream failure driver")
-                                        .expect("fixed response stream");
-                                    assert_invalid_head(app.app, response);
-                                })
+                                app.wait().expect("fixed stream failure readiness");
+                                let response = app
+                                    .app
+                                    .drive(app.handle.stream(Method::POST, "/effect", b"effect"))
+                                    .expect("fixed stream failure driver")
+                                    .expect("fixed response stream");
+                                assert_invalid_head(app.app, response);
                             },
                             &mut Shutdown,
-                        )
-                        .unwrap_or_else(|cause| {
-                            panic!("{}: {:?}", "fixed stream failure shutdown", cause.cause())
-                        }),
+                        ),
                     Flavor::OnDemand => origins::Plan::new(config, 1, 1, 1)
                         .expect("on-demand stream failure topology")
                         .enter(
                             (),
                             |app| {
-                                Ok::<_, Infallible>({
-                                    let response = app
-                                        .app
-                                        .drive(app.handle.stream(
-                                            Method::POST,
-                                            "/effect",
-                                            b"effect",
-                                        ))
-                                        .expect("on-demand stream failure driver")
-                                        .expect("on-demand response stream");
-                                    assert_invalid_head(app.app, response);
-                                })
+                                let response = app
+                                    .app
+                                    .drive(app.handle.stream(Method::POST, "/effect", b"effect"))
+                                    .expect("on-demand stream failure driver")
+                                    .expect("on-demand response stream");
+                                assert_invalid_head(app.app, response);
                             },
                             &mut Shutdown,
-                        )
-                        .unwrap_or_else(|cause| {
-                            panic!(
-                                "{}: {:?}",
-                                "on-demand stream failure shutdown",
-                                cause.cause()
-                            )
-                        }),
+                        ),
                 }
             },
             STACK,
             |join| {
-                let result = (|| {
+                let result =
                     Post::Reply(b"HTTP/1.1 200 OK\r\nBad Name: value\r\nContent-Length: 0\r\n\r\n")
-                        .serve(&mut acceptor)
-                })();
+                        .serve(&mut acceptor);
                 (result, join.finish())
             },
         )
@@ -321,23 +284,21 @@ fn redirect_failure_commits() {
                 let config = Config::new(address.to_string())
                     .retry(AGGRESSIVE)
                     .timeout(Duration::from_millis(200));
-                effect(flavor, address, config)
-                    .try_run(|result| {
-                        let failure = result.err().expect("redirect follow must fail");
-                        assert!(failure.safety() == Safety::PossiblyCommitted);
-                        assert!(matches!(
-                            failure.cause(),
-                            Error::Request(RequestError::CrossOrigin)
-                        ));
-                    })
-                    .unwrap_or_else(|cause| {
-                        panic!("{}: {:?}", "HTTP request execution", cause.cause())
-                    });
+                effect(flavor, address, config).run(|result| {
+                    let failure = result.err().expect("redirect follow must fail");
+                    assert!(failure.safety() == Safety::PossiblyCommitted);
+                    assert!(matches!(
+                        failure.cause(),
+                        Error::Request(RequestError::CrossOrigin)
+                    ));
+                });
             },
             STACK,
             |join| {
-                let result = (|| Post::Reply(response.as_bytes()).serve(&mut acceptor))();
-                (result, join.finish())
+                (
+                    Post::Reply(response.as_bytes()).serve(&mut acceptor),
+                    join.finish(),
+                )
             },
         )
         .expect("client worker");
@@ -357,27 +318,21 @@ fn scoped_capacity_commits() {
                     .retry(AGGRESSIVE)
                     .wire_limit(4)
                     .timeout(Duration::from_secs(3));
-                effect(flavor, address, config)
-                    .try_run(|result| {
-                        let failure = result.err().expect("scoped request must fail");
-                        assert!(failure.safety() == Safety::PossiblyCommitted);
-                        assert!(matches!(
-                            failure.cause(),
-                            Error::Protocol(protocol::Error::BodyLimit)
-                        ));
-                    })
-                    .unwrap_or_else(|cause| {
-                        panic!("{}: {:?}", "scoped request execution", cause.cause())
-                    });
+                effect(flavor, address, config).run(|result| {
+                    let failure = result.err().expect("scoped request must fail");
+                    assert!(failure.safety() == Safety::PossiblyCommitted);
+                    assert!(matches!(
+                        failure.cause(),
+                        Error::Protocol(protocol::Error::BodyLimit)
+                    ));
+                });
             },
             STACK,
             |join| {
-                let result = (|| {
-                    Post::Reply(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlarge",
-                    )
-                    .serve(&mut acceptor)
-                })();
+                let result = Post::Reply(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlarge",
+                )
+                .serve(&mut acceptor);
                 (result, join.finish())
             },
         )

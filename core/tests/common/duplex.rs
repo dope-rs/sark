@@ -12,7 +12,7 @@ use sark_core::duplex::{self, input, machine};
 pub struct Buf(pub VecDeque<storage::NonEmpty<storage::Shared>>);
 
 pub fn commit<'turn, 'out, 'd, D, L>(
-    prepared: Result<Option<machine::Emission<'turn, 'out, 'd, D, L>>, machine::Violation>,
+    prepared: machine::Prepared<'turn, 'out, 'd, D, L>,
 ) -> machine::Transaction<(), ()>
 where
     D: duplex::Session<'d>,
@@ -28,7 +28,8 @@ where
                     after: emission.commit(),
                 }
             } else {
-                machine::Transaction::Rejected(emission.reject(()))
+                emission.reject(());
+                machine::Transaction::Rejected(())
             }
         }
     }

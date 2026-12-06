@@ -4,13 +4,11 @@ use dope::manifold::client::attempt::queue::mailbox;
 use dope::manifold::client::{app, attempt, conn};
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::terminal;
-use dope::net::tcp;
-use o3::base::cell::region;
 
 use crate::{
     channel::Port,
     config::report,
-    dynamic::{channel, origin},
+    dynamic::channel,
     exchange::{
         net::{self, PoolTag, pools::Connection},
         protocol::Protocol,
@@ -37,7 +35,7 @@ pub(crate) trait Route<'s, 'd, ID: Identity>:
 {
     type Receipt;
 
-    fn can_wake(&self, region: &region::Token<region::Identity<'d>>) -> bool;
+    fn can_wake(&self) -> bool;
 
     fn protocol(&self) -> &Protocol<'d, ID, Self::Tag, Self::Error, Self::Failure>;
 
@@ -62,9 +60,9 @@ where
 {
     type Receipt = ();
 
-    fn can_wake(&self, region: &region::Token<region::Identity<'d>>) -> bool {
+    fn can_wake(&self) -> bool {
         let net = &self.protocol.transport;
-        net.pool.ready.has_ready(region) && net.waiters.has_active()
+        !net.pool.origins.is_empty() && net.waiters.has_active()
     }
 
     fn protocol(&self) -> &Protocol<'d, ID, (), terminal::Error<'w, W>, F> {
@@ -93,10 +91,9 @@ where
 }
 
 impl<'s, 'd: 's, ID: Identity + 's> Route<'s, 'd, ID> for channel::Port<'d, ID> {
-    type Receipt =
-        &'s mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, channel::Outcome<'d, ID>, ID>;
+    type Receipt = &'s channel::Pending<'d, ID>;
 
-    fn can_wake(&self, _: &region::Token<region::Identity<'d>>) -> bool {
+    fn can_wake(&self) -> bool {
         let source = &self.pending;
         (source.has_room() || source.is_exhausted()) && self.protocol.transport.waiters.has_active()
     }

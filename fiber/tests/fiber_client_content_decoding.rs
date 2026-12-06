@@ -25,15 +25,14 @@ fn decodes_gzip_body() {
                     Config::new(addr.to_string()).decode(Policy::Strict),
                     "/",
                 )
-                .try_run(|result| {
+                .run(|result| {
                     let response = result.expect("HTTP response");
                     assert_eq!(response.status().as_u16(), 200);
                     assert!(response.chunks().flatten().eq(expected.iter()));
                     assert_eq!(response.count().into_raw(), u32::from(!expected.is_empty()));
                     assert!(response.headers().get("content-encoding").is_none());
                     assert!(response.headers().get("content-length").is_none());
-                })
-                .unwrap_or_else(|cause| panic!("{}: {:?}", "HTTP request execution", cause.cause()));
+                });
             }
         });
     }
@@ -75,26 +74,26 @@ fn decodes_fragmented_gzip() {
                         .plain_memory(payload.len())
                 };
                 Request::get(flavor, server.addr(), config(), "/fragmented")
-                    .try_run(|result| {
+                    .run(|result| {
                             let response = result.expect("fragmented response");
                             assert!(response.chunks().flatten().eq(payload.iter()));
                             assert!(response.headers().get("content-encoding").is_none());
                         },
-).unwrap_or_else(|cause| panic!("{}: {:?}", "fragmented-gzip execution", cause.cause()));
+);
                 Request::get(
                     flavor,
                     server.addr(),
                     config(),
                     "/checksum",
                 )
-                .try_run(|result| {
+                .run(|result| {
                     let failure = result.err().expect("corrupt fragmented gzip");
                     assert!(matches!(failure.cause(),
                         Error::Decompression(inflate::DecodeError::Stream(cause))
                             if cause.error() == (inflate::Error::Checksum { expected: crc ^ 1, actual: crc })
                     ));
                 },
-).unwrap_or_else(|cause| panic!("{}: {:?}", "corrupt fragmented-gzip execution", cause.cause()));
+);
             }
             server
                 .stop()
@@ -115,7 +114,7 @@ fn strict_rejects_bad_gzip() {
                 Config::new(addr.to_string()).decode(Policy::Strict),
                 "/",
             )
-            .try_run(|outcome| {
+            .run(|outcome| {
                 let failure = outcome.err().expect("strict must reject invalid gzip");
                 assert_eq!(failure.safety(), Safety::PossiblyCommitted);
                 assert!(matches!(
@@ -126,8 +125,7 @@ fn strict_rejects_bad_gzip() {
                             ..
                         })
                 ));
-            })
-            .unwrap_or_else(|cause| panic!("{}: {:?}", "HTTP request execution", cause.cause()));
+            });
         }
     });
 }
@@ -140,14 +138,14 @@ fn rejects_false_zero_size() {
     peer::with_body(GZIP, &encoded, |addr| {
         for flavor in FLAVORS {
             Request::get(flavor, addr, Config::new(addr.to_string()), "/")
-                .try_run(|result| {
+                .run(|result| {
                         let failure = result.err().expect("false zero gzip size");
                         assert!(matches!(failure.cause(),
                             Error::Decompression(inflate::DecodeError::Stream(cause))
                                 if matches!(cause.error(), inflate::Error::Length { expected: 0, actual: 1 })
                         ));
                     },
-).unwrap_or_else(|cause| panic!("{}: {:?}", "zero-size gzip execution", cause.cause()));
+);
         }
     });
 }
@@ -160,18 +158,14 @@ fn rejects_decode_bomb() {
             let config = Config::new(addr.to_string())
                 .decode(Policy::Strict)
                 .plain_limit(4096);
-            Request::get(flavor, addr, config, "/")
-                .try_run(|outcome| {
-                    let failure = outcome.err().expect("decompression bomb must be rejected");
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Decompression(inflate::DecodeError::SizeLimit { actual, limit })
-                            if *actual == 1024 * 1024 && *limit == 4096
-                    ));
-                })
-                .unwrap_or_else(|cause| {
-                    panic!("{}: {:?}", "HTTP request execution", cause.cause())
-                });
+            Request::get(flavor, addr, config, "/").run(|outcome| {
+                let failure = outcome.err().expect("decompression bomb must be rejected");
+                assert!(matches!(
+                    failure.cause(),
+                    Error::Decompression(inflate::DecodeError::SizeLimit { actual, limit })
+                        if *actual == 1024 * 1024 && *limit == 4096
+                ));
+            });
         }
     });
 }
@@ -186,40 +180,32 @@ fn honors_decode_memory() {
                 .decode(Policy::Strict)
                 .plain_limit(limit)
                 .plain_memory(1024);
-            Request::get(flavor, addr, strict, "/")
-                .try_run(|outcome| {
-                    let failure = outcome.err().expect("strict decoded capacity must fail");
-                    assert!(matches!(
-                        failure.cause(),
-                        Error::Decompression(inflate::DecodeError::Allocation {
-                            requested,
-                            available,
-                            cause: o3::buffer::storage::AllocError::Budget(cause),
-                        }) if *requested == limit && *available == 1024
-                            && cause.into_parts().0.get() == *requested
-                            && cause.into_parts().1 == *available
-                    ));
-                })
-                .unwrap_or_else(|cause| {
-                    panic!("{}: {:?}", "HTTP request execution", cause.cause())
-                });
+            Request::get(flavor, addr, strict, "/").run(|outcome| {
+                let failure = outcome.err().expect("strict decoded capacity must fail");
+                assert!(matches!(
+                    failure.cause(),
+                    Error::Decompression(inflate::DecodeError::Allocation {
+                        requested,
+                        available,
+                        cause: o3::buffer::storage::AllocError::Budget(cause),
+                    }) if *requested == limit && *available == 1024
+                        && cause.into_parts().0.get() == *requested
+                        && cause.into_parts().1 == *available
+                ));
+            });
 
             let lenient = Config::new(addr.to_string())
                 .decode(Policy::Lenient)
                 .plain_limit(limit)
                 .plain_memory(1024);
-            Request::get(flavor, addr, lenient, "/")
-                .try_run(|result| {
-                    let response = result.expect("retained gzip response");
-                    assert!(response.chunks().flatten().eq(encoded));
-                    assert_eq!(
-                        response.headers().get("content-encoding"),
-                        Some(b"gzip".as_slice())
-                    );
-                })
-                .unwrap_or_else(|cause| {
-                    panic!("{}: {:?}", "lenient gzip execution", cause.cause())
-                });
+            Request::get(flavor, addr, lenient, "/").run(|result| {
+                let response = result.expect("retained gzip response");
+                assert!(response.chunks().flatten().eq(encoded));
+                assert_eq!(
+                    response.headers().get("content-encoding"),
+                    Some(b"gzip".as_slice())
+                );
+            });
         }
     });
 }
@@ -235,12 +221,11 @@ fn lenient_keeps_bad_gzip() {
                 Config::new(addr.to_string()).decode(Policy::Lenient),
                 "/",
             )
-            .try_run(|result| {
+            .run(|result| {
                 let response = result.expect("lenient response");
                 assert_eq!(response.status().as_u16(), 200);
                 assert!(response.chunks().flatten().eq(raw));
-            })
-            .unwrap_or_else(|cause| panic!("{}: {:?}", "lenient request execution", cause.cause()));
+            });
         }
     });
 }
@@ -276,17 +261,10 @@ fn transfer_content_codings() {
                 Config::new(addr.to_string()).decode(Policy::Strict),
                 "/",
             )
-            .try_run(|result| {
+            .run(|result| {
                 let response = result.expect("transfer-coded response");
                 assert!(response.chunks().flatten().eq(body));
                 assert_eq!(response.headers().get("content-encoding"), coding);
-            })
-            .unwrap_or_else(|cause| {
-                panic!(
-                    "{}: {:?}",
-                    "transfer-coded request execution",
-                    cause.cause()
-                )
             });
         });
     }
@@ -304,7 +282,7 @@ fn transfer_content_codings() {
                 Config::new(addr.to_string()).decode(Policy::Strict),
                 "/",
             )
-            .try_run(|result| {
+            .run(|result| {
                 let response = result.expect("nested-coded response");
                 assert!(response.chunks().flatten().eq(NESTED));
                 assert_eq!(response.headers().get("content-encoding"), Some(coding));
@@ -312,9 +290,6 @@ fn transfer_content_codings() {
                     response.headers().get("content-length"),
                     Some(NESTED.len().to_string().as_bytes()),
                 );
-            })
-            .unwrap_or_else(|cause| {
-                panic!("{}: {:?}", "nested-coded request execution", cause.cause())
             });
         });
     }
@@ -348,16 +323,13 @@ fn empty_gzip_framing() {
                 &[],
                 &[],
             )
-            .try_run(|result| {
+            .run(|result| {
                 let response = result.expect("body-free coded response");
                 assert_eq!(response.len(), 0);
                 assert_eq!(
                     response.headers().get("content-encoding"),
                     Some(b"gzip".as_slice()),
                 );
-            })
-            .unwrap_or_else(|cause| {
-                panic!("{}: {:?}", "body-free request execution", cause.cause())
             });
         });
     }
@@ -368,7 +340,7 @@ fn empty_gzip_framing() {
             Config::new(addr.to_string()).decode(Policy::Strict),
             "/",
         )
-        .try_run(|result| {
+        .run(|result| {
             assert!(matches!(
                 result.err().expect("empty coded entity").cause(),
                 Error::Decompression(inflate::DecodeError::Stream(error))
@@ -377,8 +349,7 @@ fn empty_gzip_framing() {
                         ..
                     })
             ));
-        })
-        .unwrap_or_else(|cause| panic!("{}: {:?}", "empty coded entity execution", cause.cause()));
+        });
     });
 }
 
@@ -396,7 +367,7 @@ fn member_limit() {
                         .plain_limit(limit),
                     "/",
                 )
-                .try_run(|result| {
+                .run(|result| {
                     if limit == 7 && policy == Policy::Strict {
                         assert!(matches!(
                             result.err().expect("member limit").cause(),
@@ -418,9 +389,6 @@ fn member_limit() {
                             assert!(response.headers().get("content-encoding").is_none());
                         }
                     }
-                })
-                .unwrap_or_else(|cause| {
-                    panic!("{}: {:?}", "member limit execution", cause.cause())
                 });
             }
         }

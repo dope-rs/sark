@@ -26,14 +26,14 @@ use sark_h2::{
     conn::event,
     frame::numbers::ErrorCode,
     server::{
-        self, app,
+        app,
         runtime::input,
         task::{self, timers},
     },
     stream::Key,
 };
 use sark_http::field::metadata::section::rules::RawSelection;
-use std::{mem::take, ops::ControlFlow, pin::Pin, ptr::NonNull, task::Poll};
+use std::{mem::take, ops::ControlFlow, ptr::NonNull, task::Poll};
 
 mod events;
 mod io;
@@ -62,7 +62,7 @@ impl<'d, G, Route, P: Iterator, T> Active<'_, 'd, G, Route, P, T> {
         parent: ready::Target<'d>,
     ) {
         while let Some(wake) = native.poll_wake() {
-            let http = unsafe { book.parts_mut() }.0.wake(wake);
+            let http = book.wake(wake);
             let count = match &mut self.storage {
                 storage::raw::Lazy::Cold(_) => 0,
                 storage::raw::Lazy::Ready(store) => store.rows.wake(wake),
@@ -126,16 +126,17 @@ where
     /// Source and native are the same pair admitted by the enclosing drive.
     pub unsafe fn drive<'s, 'w, ID, C, W, M, D>(
         &mut self,
-        mut core: Pin<&mut C>,
+        router: &mut task::works::Router<'_, C, C::Registry, C::Index>,
         book: &mut task::raw::Requests<C::Incoming, 9>,
-        registry: &mut C::Registry,
-        index: &mut C::Index,
-        native: &mut Connection<'d, event::Retirement, Destination>,
-        mut source: Option<&mut input::raw::Source<'s, 'w, 'd, W>>,
+        (native, mut source): (
+            &mut Connection<'d, event::Retirement, Destination>,
+            Option<&mut input::raw::Source<'s, 'w, 'd, W>>,
+        ),
         graph: &mut C::Work,
-        http: &server::Config,
-        turn: &mut task::raw::Turn<'_, '_, 'd, Id<'d, ID>, M, D>,
-        driver: &mut Local<'d>,
+        (turn, driver): (
+            &mut task::raw::Turn<'_, '_, 'd, Id<'d, ID>, M, D>,
+            &mut Local<'d>,
+        ),
         egress: schedule::Egress,
     ) -> Result<drain::Progress, app::Error<Failure>>
     where
@@ -150,24 +151,13 @@ where
         use sark_h2::server::task::works::{events::raw::Routes as _, raw::Schedule as _};
 
         if matches!(egress, schedule::Egress::Released) {
-            unsafe { book.parts_mut() }.0.wake_egress();
+            book.wake_egress();
             self.released();
         }
         self.wake(book, native, turn.wake);
         let mut progress = drain::Progress::default();
-        let mut ran = drain::Progress::default();
-        let mut selected = graph.admit::<_, _, _, true>(
-            core.as_mut(),
-            book,
-            registry,
-            index,
-            native,
-            http,
-            turn,
-            driver,
-            true,
-            &mut ran,
-        );
+        let (mut selected, ran) =
+            graph.admit::<_, _, _, true>(router, book, native, turn, driver, true);
         progress.merge(ran);
         loop {
             if matches!(selected, task::raw::Outcome::Idle) {
@@ -203,18 +193,8 @@ where
                                 now,
                                 storage,
                             };
-                            match unsafe {
-                                route.receive(
-                                    ready,
-                                    &mut events,
-                                    book,
-                                    core.as_mut(),
-                                    registry,
-                                    index,
-                                    http,
-                                    turn,
-                                )
-                            }? {
+                            match unsafe { route.receive(ready, &mut events, book, router, turn) }?
+                            {
                                 ControlFlow::Continue(Some(store)) => break store,
                                 ControlFlow::Continue(None) => {}
                                 ControlFlow::Break(()) => break 'service,
@@ -259,19 +239,8 @@ where
                                     now,
                                     storage: &mut *store,
                                 };
-                                if unsafe {
-                                    route.receive(
-                                        ready,
-                                        &mut events,
-                                        book,
-                                        core.as_mut(),
-                                        registry,
-                                        index,
-                                        http,
-                                        turn,
-                                    )
-                                }?
-                                .is_break()
+                                if unsafe { route.receive(ready, &mut events, book, router, turn) }?
+                                    .is_break()
                                 {
                                     break 'work;
                                 }
@@ -305,7 +274,7 @@ where
                         continue;
                     }
                     while let Some(wake) = native.poll_wake() {
-                        let http = unsafe { book.parts_mut() }.0.wake(wake);
+                        let http = book.wake(wake);
                         if store.rows.wake(wake) != 0 || http != 0 {
                             turn.wake.wake();
                         }
@@ -338,19 +307,15 @@ where
             let ran = events.finish();
             progress.merge(ran);
             self.wake(book, native, turn.wake);
-            let mut advance = drain::Progress::default();
-            selected = graph.admit::<_, _, _, true>(
-                core.as_mut(),
+            let advance;
+            (selected, advance) = graph.admit::<_, _, _, true>(
+                router,
                 book,
-                registry,
-                index,
                 native,
-                http,
                 turn,
                 driver,
                 !matches!(parsed, Ok(Poll::Pending))
                     || matches!(self.activity(), schedule::Quiescence::Busy),
-                &mut advance,
             );
             progress.merge(advance);
             if progress.is_exhausted() {

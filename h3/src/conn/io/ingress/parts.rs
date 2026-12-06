@@ -4,10 +4,7 @@ use dope_quic::wire::{
     stream::{Id, Kind},
     varint,
 };
-use sark_http::field::metadata::{
-    block,
-    section::{rules, state::Selected},
-};
+use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
     conn::{
@@ -26,10 +23,7 @@ pub(super) struct Parts<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Init
     pub(super) qpack: &'a mut conn::QpackState,
     pub(super) session: &'a mut conn::SessionState,
     pub(super) queues: &'a mut write::Queues<'d>,
-    pub(super) ingress: &'a mut conn::IngressState<
-        'd,
-        event::Event<'d, Selected<P>, P::Block, event::Token, Id, H>,
-    >,
+    pub(super) ingress: &'a mut conn::IngressState<'d, event::Queued<'d, P, H>>,
     pub(super) push: marker::PhantomData<fn() -> A>,
 }
 

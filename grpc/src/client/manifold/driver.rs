@@ -1,7 +1,7 @@
 use dope::manifold::app::Maintain;
 use dope::manifold::client::app::SendEvents;
 use dope::manifold::network::conn::egress::metadata::Queue;
-use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, ops::ControlFlow};
+use std::{mem::MaybeUninit, num::NonZero, ops::ControlFlow};
 
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::app::Work;
@@ -21,15 +21,14 @@ use dope::manifold::client::session::{
     response::{self, work},
 };
 use dope::manifold::client::{app, attempt, close, conn};
-use dope::manifold::network::{
-    conn::egress::{self, pair},
-    wire,
-};
+use dope::manifold::network::{conn::egress, wire};
 use o3::{
-    base::{Either, cell::region},
-    buffer::{self, hold, pool, resident, segments, storage::Shared, write::consume::scope},
+    base::cell::region,
+    buffer::{self, hold, resident, storage::Shared, write::consume::scope},
     mem::{quota, slot},
 };
+
+use crate::client::Output;
 
 use crate::client::manifold::{channel::Port, conn::Pending, error};
 
@@ -47,8 +46,7 @@ impl<'port, 'd: 'port, ID: Identity> Driver<'port, 'd, ID> {
     }
 }
 
-impl<'port, 'd: 'port, ID: Identity + 'd>
-    SendEvents<'d, Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>, ID>
+impl<'port, 'd: 'port, ID: Identity + 'd> SendEvents<'d, Output<'d>, ID>
     for &mut Driver<'port, 'd, ID>
 {
     fn sent(
@@ -66,10 +64,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd>
 
     fn cancel(
         self,
-        _: slot::Occupied<
-            '_,
-            Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>,
-        >,
+        _: slot::Occupied<'_, Output<'d>>,
         token: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let state = self.port.shared.get_mut(token);
@@ -84,7 +79,7 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Application<'
     type Continuation = resume::Retained;
     type Connect = Full;
     type Failure = Observed;
-    type Send = Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>;
+    type Send = Output<'d>;
     type Requests = request::Enabled;
 
     fn send_events(&mut self) -> Option<impl SendEvents<'d, Self::Send, ID>> {
@@ -112,8 +107,6 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> app::Application<'
         conn: conn::Id<'d, ID>,
         _: &mut Self::ConnState,
         _: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) {
         let state = self.port.shared.get_mut(driver.state_token());
@@ -203,12 +196,14 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'port, 'd, ID, Self, W>,
-        id: conn::Id<'d, ID>,
+        (id, _, _): (
+            conn::Id<'d, ID>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !conn.next(work, false)? {
@@ -228,7 +223,6 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
             let mut head = MaybeUninit::uninit();
             let retained = self.retain(
                 selected.view(),
-                count,
                 budget,
                 id,
                 close,
@@ -258,12 +252,14 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'port, 'd, ID, Self, W>,
-        id: conn::Id<'d, ID>,
+        (id, _, _): (
+            conn::Id<'d, ID>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if conn.admit(work).is_pending() {
@@ -282,7 +278,6 @@ impl<'port, 'd: 'port, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'p
             let mut head = MaybeUninit::uninit();
             let retained = self.retain(
                 view,
-                count,
                 budget,
                 id,
                 close,
@@ -328,31 +323,20 @@ impl<'port, 'd: 'port, ID: Identity> Driver<'port, 'd, ID> {
     fn retain<'a, S: hold::raw::Retain<'d>>(
         &self,
         view: buffer::View<'_, S>,
-        count: NonZero<usize>,
         budget: &resident::Budget<'d>,
         conn: conn::Id<'d, ID>,
         close: &impl close::Request,
         driver: &mut driver::Local<'d>,
-        mut place: slot::raw::Vacant<'a, Shared<resident::State<'d>>>,
+        place: slot::raw::Vacant<'a, Shared<resident::State<'d>>>,
     ) -> Option<slot::Occupied<'a, Shared<resident::State<'d>>>> {
         let state = self.port.shared.get_mut(driver.state_token());
         let session = state.get_mut(conn)?;
-        let error = match session.connection.ingress().try_bind(*budget) {
-            Ok(()) => {
-                let retained = if sark_h2::INGRESS_RETENTION.can_share(count, &view) {
-                    S::try_retain(view, budget, place.get_mut())
-                } else {
-                    S::try_copy(view, budget, place.get_mut())
-                };
-                match retained {
-                    Ok(()) => {
-                        // SAFETY: Retain wrote this exact vacant slot once on success.
-                        // Its original local is exclusive, unpinned, and has no other destructor.
-                        return Some(unsafe { place.assume_init() });
-                    }
-                    Err(cause) => error::Error::Retention(cause),
-                }
-            }
+        let mut ingress = session.connection.ingress();
+        let error = match ingress.try_bind(*budget) {
+            Ok(()) => match ingress.hold(view, budget, place) {
+                Ok(owner) => return Some(owner),
+                Err(cause) => error::Error::Retention(cause),
+            },
             Err(cause) => error::Error::Protocol(cause.into()),
         };
         state.fail(conn, error);

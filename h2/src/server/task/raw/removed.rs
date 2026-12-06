@@ -1,14 +1,8 @@
-use crate::{
-    server::{self, task::registry},
-    stream,
-};
+use crate::{server::task::registry, stream};
 use dope::{
     core::{
         driver::route::Identity,
-        executor::task::storage::{
-            Scope,
-            fixed::{self, schedule},
-        },
+        executor::task::storage::{Scope, fixed},
     },
     manifold::network::listener::conn,
 };
@@ -38,25 +32,17 @@ impl<'brand, 'd, ID: Identity + 'd> Removed<'_, fixed::Id<'brand, 'd, ID, extern
     /// This removed task belongs to the initialized scope and its original quotas.
     pub unsafe fn cancel<Flat: task::Storage<'d>, M: life::Mode<conn::Id<'d, ID>, stream::Key>>(
         self,
-        mut entries: Scope<
-            'brand,
-            Pin<&mut schedule::Pool<'d, Flat, ID, server::Target<'d, ID>, server::Target<'d, ID>>>,
-        >,
+        mut entries: Scope<'brand, Pin<&mut super::Pool<'d, Flat, ID>>>,
         quotas: &mut Flat::Quotas,
         call: exchange::Id<conn::Id<'d, ID>, stream::Key>,
         mode: &mut M,
     ) {
         let target = {
             let entry = unsafe {
-                depot::raw::Proof::<_, Initialized<()>>::new((
-                    entries.as_mut(),
-                    &self.task,
-                ))
+                depot::raw::Proof::<_, Initialized<()>>::new((entries.as_mut(), &self.task))
             }
             .into();
-            let target = Flat::cancel(entry, quotas);
-            drop(self);
-            target
+            Flat::cancel(entry, quotas)
         };
         if target.report.is_pending() {
             mode.observe(life::Event::TaskCancelled(call));

@@ -1,5 +1,6 @@
 use std::{convert::Infallible, ops::ControlFlow, ptr::NonNull};
 
+use crate::block::{Initial, Plan, Response};
 use o3::{
     buffer::{resident, segments, storage},
     mem::slot,
@@ -26,7 +27,7 @@ use crate::{
 pub struct Set<
     'a,
     'd,
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy = rules::RetainRaw,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
@@ -38,15 +39,15 @@ pub struct Set<
 const _: () = {
     use core::mem::{align_of, size_of};
 
-    assert!(size_of::<Set<'_, '_, crate::ClientRole>>() == size_of::<usize>());
-    assert!(align_of::<Set<'_, '_, crate::ClientRole>>() == align_of::<usize>());
+    assert!(size_of::<Set<'_, '_, Response>>() == size_of::<usize>());
+    assert!(align_of::<Set<'_, '_, Response>>() == align_of::<usize>());
 };
 
 pub(super) fn finish<'d, R, F, C, A, E>(
     writer: Writer<'_, 'd, R, F, C, A, E>,
 ) -> Result<(), conn::Error>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -68,7 +69,7 @@ pub(super) fn reset<'d, V: event::Evidence, R, F, C, A, E>(
     error: numbers::ErrorCode,
 ) -> Option<V::Retired>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -93,7 +94,7 @@ pub(super) fn publish<'d, R, F, C, A, E>(
     writer: &mut Writer<'_, 'd, R, F, C, A, E, true>,
 ) -> Result<ControlFlow<Full, stream::Sending>, conn::Error>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -107,7 +108,7 @@ where
 
 impl<'a, 'd, R, F, C, A, E> Set<'a, 'd, R, F, C, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -196,8 +197,7 @@ where
     }
 }
 
-impl<'d, F, E>
-    Set<'_, 'd, crate::ServerRole, F, storage::Shared<resident::State<'d>>, rules::RejectPush, E>
+impl<'d, F, E> Set<'_, 'd, Plan, F, storage::Shared<resident::State<'d>>, rules::RejectPush, E>
 where
     F: rules::Policy,
     E: event::Evidence,
@@ -261,10 +261,11 @@ where
         O: credit::Origin,
         M: life::Mode<C, stream::Key>,
     {
-        if LOCAL && !CLOSED {
-            if let Some(write) = self.retire(key, code) {
-                write.release(mode, owner, cause::Staging::Reset);
-            }
+        if LOCAL
+            && !CLOSED
+            && let Some(write) = self.retire(key, code)
+        {
+            write.release(mode, owner, cause::Staging::Reset);
         }
         if HEAD {
             let _ = self.headers().discard(key);

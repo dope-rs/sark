@@ -30,20 +30,21 @@ pub async fn use_std(request: headers::Request) -> Reply<'d> {
 
 #[sark_fiber::handler]
 pub async fn keep_nested() -> Reply<'d> {
-    let nested = |value| {
-        if value {
-            return true;
+    let nested = |body: &[u8]| {
+        if body == b"early" {
+            return status::Code::OK;
         }
-        false
+        status::Code::INTERNAL_SERVER_ERROR
     };
-    if nested(true) {
+    let status = nested(b"early");
+    if status == status::Code::OK {
         return Reply {
-            status: status::Code::OK,
+            status,
             body: fixed::Body::new(b"early"),
         };
     }
     Reply {
-        status: status::Code::INTERNAL_SERVER_ERROR,
+        status,
         body: fixed::Body::new(b"tail"),
     }
 }

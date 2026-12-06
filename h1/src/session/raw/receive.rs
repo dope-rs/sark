@@ -6,7 +6,6 @@ use crate::{
         body::{Complete, Payload},
         head::Connection,
         parsing::Rejection,
-        response::Context,
     },
 };
 use core::{num::NonZero, ptr, task::Poll};
@@ -23,11 +22,14 @@ use sark_core::{
     manifold::Content,
     route,
 };
-use sark_http::{
-    h1::{chunk, framing},
-    payload::fixed,
-    request,
-};
+use sark_http::h1::framing;
+
+pub(super) type Received<'ranges, 'slot, 'd, C> = (usize, Payload<'ranges, 'slot, 'd, C>);
+
+pub(super) struct Decode<'s, S> {
+    pub(super) frame: framing::RequestBody<admit::Bound<NonZero<usize>>>,
+    pub(super) scan: &'s mut S,
+}
 
 #[derive(Default)]
 pub struct Receive {
@@ -61,39 +63,28 @@ impl Receive {
     >(
         &'ranges mut self,
         state: &'root mut Root,
-        origin: &O,
-        head_len: NonZero<u32>,
-        layout: request::Layout,
-        params: Q::RawParams,
-        raw: Q::RawHeaders,
-        response: Context,
-        exchange: exchange::Id<K, u64>,
-        id: P::Id,
-        start: usize,
-        framing: framing::RequestBody<admit::Bound<NonZero<usize>>>,
-        maximum: usize,
-        limits: &chunk::Limit,
-        scan: &mut session::raw::Scan<'d, P::Codec>,
-        empty: Tag,
-        tag_fix: Tag,
-        tag_dyn: Tag,
-        work_fix: P::Work<Tag>,
-        work_dyn: P::Work<Tag>,
+        head: &session::raw::Parsed<O, Q::RawHeaders, Q::RawParams>,
+        message: session::raw::Message<K, P::Id>,
+        decoder: Decode<'_, session::raw::Scan<'d, P::Codec>>,
+        route: session::raw::InputRoute<Tag, P::Work<Tag>>,
         proof: E,
-    ) -> Result<Option<(usize, Payload<'ranges, 'root, 'd, P::Codec>)>, Rejection<'d>>
+    ) -> Result<Option<Received<'ranges, 'root, 'd, P::Codec>>, Rejection<'d>>
     where
         Q: route::Schema,
         P: session::raw::Buffering<'d, Q>,
         E: credit::Evidence,
         O: session::raw::ReadHead<'input, 'cursor, 'fresh, FRESH, Q, Q::Head, Line>,
     {
-        let input = origin.input();
+        let head_len = head.end.wire_len();
+        let start = if FRESH { head_len.get() as usize } else { 0 };
+        let input = head.origin.input();
+        let Decode { frame, scan } = decoder;
         let Self {
             chunked, ranges, ..
         } = self;
         let root = ptr::from_mut(state);
         let intake = <session::raw::BodyBuffer<'d, P::Codec> as flow::raw::Buffer<'d>>::INTAKE;
-        let complete = match framing {
+        let complete = match frame {
             framing::RequestBody::Empty => (start, Payload::Empty),
             framing::RequestBody::Fixed(bound) if !FULL && intake == body::Intake::Discard => {
                 (start, Payload::Inline(bound))
@@ -142,12 +133,22 @@ impl Receive {
                         .map_err(wire::Failure::Fixed)?;
                         // SAFETY: begin initialized this same slot before returning Ok.
                         let pages = unsafe { pages.assume_init() };
-                        let fields = unsafe { origin.retained(head_len, layout, params, raw) }?;
+                        let fields = unsafe { head.retained::<FRESH, Q, Line>() }?;
                         let track = admit::Track::new(bound, intake.retention());
                         unsafe {
                             P::initialize::<BUILD, Tag, _, _, _, _>(
-                                selected, pages, fields, *scan, track, response, exchange, id,
-                                frame, empty, tag_fix, work_fix, proof,
+                                selected,
+                                session::raw::Partial {
+                                    pages,
+                                    scan: *scan,
+                                    track,
+                                    frame,
+                                    empty: route.empty,
+                                    phase: route.fixed,
+                                },
+                                fields,
+                                message,
+                                proof,
                             )
                         }?;
                         return Ok(None);
@@ -164,8 +165,7 @@ impl Receive {
                     chunked.decode::<P::Codec>(
                         input,
                         start,
-                        maximum,
-                        limits,
+                        route.limits,
                         scan,
                         pages.get_mut(),
                         ranges,
@@ -181,7 +181,8 @@ impl Receive {
                         (consumed, payload)
                     }
                     None => {
-                        let fields = unsafe { origin.retained(head_len, layout, params, raw) }?;
+                        let fields = unsafe { head.retained::<FRESH, Q, Line>() }?;
+                        let maximum = route.limits.body_bytes();
                         let track =
                             admit::Plan::new(intake.retention(), maximum, admit::Length::Unknown)
                                 .try_open(maximum)
@@ -189,17 +190,16 @@ impl Receive {
                         unsafe {
                             P::initialize::<BUILD, Tag, _, _, _, _>(
                                 selected,
-                                pages,
+                                session::raw::Partial {
+                                    pages,
+                                    scan: *scan,
+                                    track,
+                                    frame: (),
+                                    empty: route.empty,
+                                    phase: route.chunked,
+                                },
                                 fields,
-                                *scan,
-                                track,
-                                response,
-                                exchange,
-                                id,
-                                (),
-                                empty,
-                                tag_dyn,
-                                work_dyn,
+                                message,
                                 proof,
                             )
                         }?;
@@ -211,25 +211,23 @@ impl Receive {
         drop(proof);
         Ok(Some(complete))
     }
+}
 
+impl<'d, A, S, T: crate::switch::Engine<'d>, C, K: Copy> session::raw::Turn<'_, 'd, A, S, T, C, K> {
     /// # Safety
     /// The storage is the live input whose decoder returned this progress.
-    pub(super) unsafe fn resume<
-        'd,
+    pub(super) unsafe fn resume_input<
         Tag: Copy,
         B: admit::Extent,
         Frame,
         E,
         Q: route::Schema,
-        K: Copy,
         L: sequence::Mode<K>,
     >(
         &mut self,
         storage: &mut slot::raw::Vacant<'_, session::raw::BufferedInput<'d, Tag, Q, K, B, Frame>>,
         progress: Result<Option<Complete>, E>,
         input: &mut crate::Cursor<'_, '_>,
-        deferred: &mut Option<fixed::Body<'d>>,
-        wire_len: &mut deadline::Body,
         life: &mut L,
         exchange: exchange::Id<K, u64>,
         empty: Tag,
@@ -238,7 +236,7 @@ impl Receive {
         E: From<ingress::Error>,
         wire::Failure: From<E>,
     {
-        let Self { ranges, .. } = self;
+        let ranges = &mut self.receive.ranges;
         let selected = storage.get_mut().as_mut_ptr();
         let session::raw::Input {
             tag,
@@ -273,11 +271,11 @@ impl Receive {
                 }
                 ranges.clear();
                 life.diagnostic(&error);
-                *deferred = Some(error.body());
+                self.writer.output.reason = Some(error.body());
                 return None;
             }
         };
-        *wire_len = deadline::Body::Progress;
+        self.progress.body = deadline::Body::Progress;
         if complete.is_none() {
             input.consume_max(usize::MAX);
         }
@@ -290,17 +288,17 @@ impl Receive {
             life.reject(exchange);
             unsafe { ptr::drop_in_place(ingress) };
             ranges.clear();
-            *deferred = Some(failure.body());
+            self.writer.output.reason = Some(failure.body());
             return None;
         }
         drop(event);
         complete
     }
+}
 
-    pub(super) fn advance<const HEAD: bool, K: Copy, L: sequence::Mode<K>>(
+impl Receive {
+    pub(super) fn advance(
         &mut self,
-        life: &mut L,
-        exchange: exchange::Id<K, u64>,
         rest: &mut crate::Cursor<'_, '_>,
         connect: &mut Connection,
         consumed: usize,
@@ -316,9 +314,6 @@ impl Receive {
         }
         self.ranges.clear();
         *connect = connect.join(next);
-        if HEAD {
-            life.observe(life::Event::InputFinished(exchange));
-        }
         Ok(())
     }
 }
@@ -379,6 +374,7 @@ pub(super) unsafe fn complete_parts<
     F,
     M,
     L,
+    A,
 >(
     mut storage: slot::raw::Vacant<
         'slot,
@@ -388,16 +384,9 @@ pub(super) unsafe fn complete_parts<
     life: &mut L,
     exchange: exchange::Id<conn::Id<'d, ID>, u64>,
     empty: Tag,
-    deferred: &mut Option<fixed::Body<'d>>,
-    mark: usize,
-    capture: &mut L::Response,
+    writer: &mut session::Writer<'_, 'd, A, L::Session, L::Response>,
     native: &mut Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
-) -> Option<
-    slot::Occupied<
-        'slot,
-        session::raw::Body<'d, Q::Body, admit::Buffered, <Q::Body as flow::raw::Buffer<'d>>::Parts>,
-    >,
->
+) -> Option<slot::Occupied<'slot, super::InputBody<'d, Q, admit::Buffered>>>
 where
     ID: Identity,
     W: Spec + 'd,
@@ -417,10 +406,8 @@ where
     } = unsafe { &mut *selected };
     life.observe(life::Event::InputFinished(exchange));
     *tag = empty;
-    let owner: slot::Occupied<
-        '_,
-        session::raw::Body<'d, Q::Body, admit::Open, <Q::Body as flow::raw::Buffer<'d>>::Parts, B>,
-    > = unsafe { slot::raw::Vacant::new(&mut *ptr::from_mut(body).cast()).assume_init() };
+    let owner: slot::Occupied<'_, super::InputBody<'d, Q, admit::Open, B>> =
+        unsafe { slot::raw::Vacant::new(&mut *ptr::from_mut(body).cast()).assume_init() };
     let body = match flow::raw::Receiver::buffer(owner, body_len) {
         Ok(body) => body,
         Err(rejected) => {
@@ -434,7 +421,7 @@ where
                 life,
                 exchange,
                 Rejection::Failed(wire::Failure::Admission(error)),
-                deferred,
+                &mut writer.output.reason,
             );
             unsafe {
                 ptr::drop_in_place(fields);
@@ -442,8 +429,7 @@ where
             unsafe {
                 ptr::drop_in_place(ingress);
             }
-            native.get_mut().truncate(mark);
-            *capture = Default::default();
+            writer.rewind(native);
             return None;
         }
     };
@@ -483,8 +469,6 @@ pub(super) unsafe fn poll_buffered<'d, Tag: Copy, R: route::Own<'d>, K: Copy>(
             session::raw::TaskRequest<'d, R, session::raw::Parts<'d, R::Codec>>,
         > = slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request).cast())
             .assume_init();
-        Ok(Poll::Ready(decode::raw::Buffered::finish::<R>(
-            owner, part,
-        )))
+        Ok(Poll::Ready(decode::raw::Buffered::finish::<R>(owner, part)))
     }
 }

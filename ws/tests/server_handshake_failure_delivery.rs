@@ -13,7 +13,7 @@ use common::{
     protocol::Payload as _,
     upgrade::server::{BAD_KEY, BAD_PATH, with_headers},
 };
-use dope_test::harness::server::Pair;
+use dope_test::{harness::server::Pair, reclaim::Events};
 use sark_http::h1::head::ParseError;
 use sark_ws::{server, upgrade};
 
@@ -40,9 +40,9 @@ fn rejection_cause_once() {
                 bound,
                 ctx,
                 |app, wait| {
-                    app.drive_until(wait).expect("server drive");
+                    assert!(app.drive_until(wait).expect("server drive").is_continue());
                 },
-                &mut (),
+                &mut Events::default(),
                 |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
             );
             assert_eq!(messages.get(), 0);
@@ -116,9 +116,9 @@ fn opening_policy() {
                     bound,
                     context,
                     |app, wait| {
-                        app.drive_until(wait).expect("server drive");
+                        assert!(app.drive_until(wait).expect("server drive").is_continue());
                     },
-                    &mut (),
+                    &mut Events::default(),
                     |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
                 );
                 assert_eq!(openings.get(), 3);

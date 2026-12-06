@@ -75,17 +75,19 @@ fn https_streams_large_body() {
                     .expect("TLS server config"),
             );
 
-            support::Routes::serve_with(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = support::Routes::serve_with(
                 plan.with_bound(listener),
                 wire,
                 ready,
                 state,
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             let failures = failures.into_inner();
             assert!(failures.is_empty(), "TLS failures: {failures:?}");
             Ok::<(), Infallible>(())
@@ -118,16 +120,18 @@ fn modes_reuse_connections() {
             let failures = Cell::new(Vec::new());
             let state = server::State(&failures);
 
-            support::Routes::serve(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = support::Routes::serve(
                 plan,
                 ready,
                 state,
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             let failures = failures.into_inner();
             assert!(failures.is_empty(), "TLS failures: {failures:?}");
             Ok::<(), Infallible>(())
@@ -143,16 +147,18 @@ fn modes_reuse_connections() {
             let failures = Cell::new(Vec::new());
             let state = server::State(&failures);
 
-            support::Routes::serve(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = support::Routes::serve(
                 plan.with_bound(listener),
                 ready,
                 state,
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             let failures = failures.into_inner();
             assert!(failures.is_empty(), "TLS failures: {failures:?}");
             Ok::<(), Infallible>(())
@@ -173,17 +179,19 @@ fn modes_reuse_connections() {
                     .expect("TLS server config"),
             );
 
-            support::Routes::serve_with(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = support::Routes::serve_with(
                 plan,
                 wire,
                 ready,
                 state,
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             let failures = failures.into_inner();
             assert!(failures.is_empty(), "TLS failures: {failures:?}");
             Ok::<(), Infallible>(())
@@ -204,17 +212,19 @@ fn modes_reuse_connections() {
                     .expect("TLS server config"),
             );
 
-            support::Routes::serve_with(
+            let mut reports = Plan::try_reports(&plan).expect("retirement plan");
+            let _done = support::Routes::serve_with(
                 plan.with_bound(listener),
                 wire,
                 ready,
                 state,
                 sark_fiber::Config::new(MAX_CONNECTIONS),
-                &mut (),
-            )
-            .as_ref()
-            .map_err(|error| error.cause())
-            .expect("server execution");
+                &mut reports,
+                crate::common::expect,
+            );
+            common::client::Shutdown
+                .try_observe(reports)
+                .expect("native reclamation");
             let failures = failures.into_inner();
             assert!(failures.is_empty(), "TLS failures: {failures:?}");
             Ok::<(), Infallible>(())

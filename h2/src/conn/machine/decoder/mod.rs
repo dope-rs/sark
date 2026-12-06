@@ -1,11 +1,12 @@
 use core::{iter, mem::MaybeUninit, ops::ControlFlow, task::Poll};
 
+use crate::block::Initial;
 use o3::{
     buffer::{self, hold, resident, storage},
-    mem,
+    mem::{self, slot},
 };
 use sark_core::manifold::stream::Boundary;
-use sark_http::field::metadata::section::{rules, state::Selected};
+use sark_http::field::metadata::section::{self, rules, state::Selected};
 
 use crate::{
     conn,
@@ -21,10 +22,15 @@ use crate::{
 mod admit;
 mod chain;
 mod complete;
+mod control;
 mod frames;
 mod fresh;
 pub mod raw;
 mod settings;
+
+type Slot<'a, 'd, R, F, E> =
+    mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, <F as section::Policy>::Block, E>>;
+type Progress<'a, 'd, R, F, E> = Result<ControlFlow<Slot<'a, 'd, R, F, E>>, conn::Error>;
 
 struct Complete;
 
@@ -39,13 +45,12 @@ pub(in crate::conn::machine) fn scope<'a, 'd, R, F, A, E, S>(
     headers: &mut headers::Blocks<F, R>,
     state: &mut state::State<R>,
     egress: &mut outputs::Egress<'d>,
-    mut event: mem::raw::Vacant<'a, event::Event<'d, R, Selected<F>, F::Block, E>>,
-    source: &S,
-    budget: &resident::Budget<'d>,
+    mut event: Slot<'a, 'd, R, F, E>,
+    (source, budget): (&S, &resident::Budget<'d>),
     consumed: &mut usize,
 ) -> Result<Poll<()>, conn::Error>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     A: rules::Push,
     E: event::Evidence,
@@ -107,9 +112,8 @@ where
                     conn::Error::ParseError(numbers::ParseError::BadType(error.actual))
                 })?;
                 if header.length == numbers::Length::ZERO && header.stream_id.is_zero() {
-                    frames::acknowledge::<R, F, storage::Shared<resident::State<'d>>, E>(
-                        headers, state, event, header,
-                    )?;
+                    settings::acknowledge(headers, state, header)?;
+                    event.insert(event::Event::SettingsAck);
                     *consumed += frame::HEADER_LEN;
                     return Ok(Poll::Ready(()));
                 }
@@ -134,22 +138,16 @@ where
         let view = buffer::View::new(source)
             .try_get(*consumed..end)
             .map_err(hold::Error::from)?;
-        let choice = crate::INGRESS_RETENTION.can_share(view.len(), &view);
-        let mut owner = MaybeUninit::<storage::Shared<resident::State<'d>>>::uninit();
-        if choice {
-            S::try_retain(view, budget, &mut owner)?;
-        } else {
-            S::try_copy(view, budget, &mut owner)?;
-        }
-        // SAFETY: the successful Retain operation initialized this owner once.
+        let mut place = MaybeUninit::uninit();
+        let owner = raw::retain(view, budget, slot::raw::Vacant::new(&mut place))?;
         input
-            .push(unsafe { owner.assume_init() })
+            .push(owner.into_inner())
             .map_err(input::Full::reject)?;
         *consumed = end;
     }
 }
 
-pub(in crate::conn::machine) fn prepare<R: crate::Role>(
+pub(in crate::conn::machine) fn prepare<R: Initial>(
     state: &mut state::State<R>,
     egress: &mut outputs::Egress<'_>,
     blocked: &mut bool,

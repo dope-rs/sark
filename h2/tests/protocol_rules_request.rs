@@ -10,12 +10,12 @@ use sark_h2::{
     conn::{Error::Header, event::Event},
     stream::Id,
 };
+use sark_http::field::metadata::block::Plan;
 use sark_http::field::metadata::lower::Error::SinkProgress;
 use std::num::NonZero;
 pub mod common;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ServerRole,
     conn::{
         config::{Config, Validated},
         machine::Connection,
@@ -28,7 +28,7 @@ use crate::common::protocol::rules::Declared;
 
 #[test]
 fn rejects_invalid_name() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let [method, scheme, path, _] = hpack::GET;
     let block = Fields::new(&[method, scheme, path, Entry::new(b":foo", b"bar")])
         .try_encode()
@@ -37,7 +37,7 @@ fn rejects_invalid_name() {
         .try_headers(Boundary::End, Block::End)
         .expect("protocol wire fixture");
     let _ = conn.ingress().ingest(&frame).expect("request ingress");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert_eq!(
         Wire::new(conn.output().0)
             .try_reset()
@@ -48,7 +48,7 @@ fn rejects_invalid_name() {
 
 #[test]
 fn rejects_missing_path() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let [method, scheme, _, host] = hpack::GET;
     let block = Fields::new(&[method, scheme, host])
         .try_encode()
@@ -62,7 +62,7 @@ fn rejects_missing_path() {
         .expect("missing-path HEADERS frame fits ingress");
     let stream = Id::new(1).expect("fixture domain");
     assert!(!conn.status().streams().get(stream).is_some());
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert_eq!(
         Wire::new(conn.output().0)
             .try_reset()
@@ -84,7 +84,7 @@ fn request_field_policy() {
         (bad_host, false),
         (lengths, false),
     ] {
-        let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+        let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
         let block = Request::new(extra).try_encode().expect("protocol fixture");
         let frame = Frame::new(1, &block)
             .try_headers(Boundary::End, Block::End)
@@ -107,7 +107,7 @@ fn request_field_policy() {
 
 #[test]
 fn retains_declared_fields() {
-    let mut conn: Connection<ServerRole, Declared> = Validated::new(Config::default())
+    let mut conn: Connection<Plan, Declared> = Validated::new(Config::default())
         .expect("default H2 configuration must be valid")
         .open()
         .expect("declared-field plan accepts default configuration");
@@ -151,7 +151,7 @@ fn retains_declared_fields() {
 /// Never-indexed x-name bytes exercise the declared tag's direct writer.
 #[test]
 fn rejects_tagged_value() {
-    let mut conn: Connection<ServerRole, Declared> = Validated::new(Config::default())
+    let mut conn: Connection<Plan, Declared> = Validated::new(Config::default())
         .expect("configuration")
         .open()
         .expect("connection");
@@ -171,14 +171,14 @@ fn rejects_tagged_value() {
         .ingress()
         .ingest(&frame)
         .expect("malformed request rejected");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert_eq!(
         Wire::new(conn.output().0).try_reset().expect("wire"),
         Some((Id::new(1).expect("stream"), ErrorCode::ProtocolError)),
     );
     drop(conn);
 
-    let mut conn: Connection<ServerRole, Declared> = Validated::new(Config {
+    let mut conn: Connection<Plan, Declared> = Validated::new(Config {
         local_settings: {
             use sark_h2::conn::config::Settings;
             Settings {
@@ -198,15 +198,14 @@ fn rejects_tagged_value() {
         .try_headers(Boundary::End, Block::More)
         .expect("partial path");
     let _ = conn.ingress().ingest(&first).expect("full tagged lease");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let last = Frame::new(1, &block[59..])
         .try_continue(Block::End)
         .expect("last path byte");
     let error = conn
         .ingress()
         .ingest(&last)
-        .err()
-        .expect("tagged capacity failure");
+        .expect_err("tagged capacity failure");
     let Header(SinkProgress {
         cause,
         stored,
@@ -220,13 +219,13 @@ fn rejects_tagged_value() {
     assert_eq!(left, 1);
     assert_eq!(input, [1, 0, 0]);
     assert_eq!(cause.into_parts(), (NonZero::<usize>::MIN, 0));
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }
 
 #[test]
 fn accepts_header_limit() {
     let max = Request::new(&[]).size();
-    let mut conn: Connection<ServerRole> = Settings::limited(max)
+    let mut conn: Connection<Plan> = Settings::limited(max)
         .try_connect()
         .expect("header limit fixture");
     let frame = Frame::new(
@@ -256,7 +255,7 @@ fn accepts_header_limit() {
 fn rejects_header_limit() {
     let extra = [(b"x-name".as_slice(), b"retained-after-limit".as_slice())];
     let max = Request::new(&extra).size() - 1;
-    let mut conn: Connection<ServerRole> = Settings::limited(max)
+    let mut conn: Connection<Plan> = Settings::limited(max)
         .try_connect()
         .expect("header limit fixture");
     let mut block = Fields::new(&hpack::GET)
@@ -274,7 +273,7 @@ fn rejects_header_limit() {
         .ingress()
         .ingest(&frame)
         .expect("oversized HEADERS frame fits ingress");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let rst = Wire::new(conn.output().0)
         .try_reset()
         .expect("protocol wire fixture")

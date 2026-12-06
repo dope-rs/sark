@@ -1,4 +1,3 @@
-use std::convert::Infallible;
 use std::{
     os::fd::AsFd as _,
     time::{Duration, Instant},
@@ -115,75 +114,66 @@ fn saturates_each_lane() {
                 .enter(
                     (),
                     |mut app| {
-                        Ok::<_, Infallible>({
-                            let client = app.handle;
-                            app.wait().expect("saturation client readiness");
-                            let started = Instant::now();
-                            while client.connections() != lanes {
-                                assert!(
-                                    started.elapsed() < GUARD,
-                                    "all client lanes must become active"
-                                );
-                                app.app
-                                    .drive(fibers::Yield::new())
-                                    .expect("lane readiness driver");
-                            }
-
-                            let batch = lanes * SATURATION_INFLIGHT;
-                            for _ in 0..SATURATION_WAVES {
-                                let streams = app
-                                    .app
-                                    .drive(fibers::TEST.poll_once(
-                                        dope_fiber::fiber!('_ => async move {
-                                            let mut streams = Vec::with_capacity(batch);
-                                            for _ in 0..batch {
-                                                streams.push(
-                                                    client.stream_get(SATURATION_PATH)
-                                                        .await
-                                                        .expect("saturation response stream"),
-                                                );
-                                            }
-                                            let overflow = fibers::TEST
-                                                .poll_once(client.stream_get(SATURATION_PATH))
-                                                .await;
-                                            assert!(
-                                                overflow.is_none(),
-                                                "saturated response lane must keep overflow pending"
-                                            );
-                                            dope::core::executor::task::Ready::new(streams).await
-                                        }),
-                                    ))
-                                    .expect("saturation admission driver")
-                                    .expect("batch and overflow must complete before driving I/O");
-                                for mut stream in streams {
-                                    assert_eq!(
-                                        app.drain(&mut stream).expect("saturation response"),
-                                        (0, Some(200), 2)
-                                    );
-                                }
-                            }
-
-                            let mut tail = app
-                                .app
-                                .drive(fibers::TEST.poll_once(client.stream_get(SATURATION_PATH)))
-                                .expect("tail admission driver")
-                                .expect("released response lane must admit immediately")
-                                .expect("tail response stream");
-                            assert_eq!(
-                                app.drain(&mut tail).expect("saturation tail response"),
-                                (0, Some(200), 2)
+                        let client = app.handle;
+                        app.wait().expect("saturation client readiness");
+                        let started = Instant::now();
+                        while client.connections() != lanes {
+                            assert!(
+                                started.elapsed() < GUARD,
+                                "all client lanes must become active"
                             );
-                        })
+                            app.app
+                                .drive(fibers::Yield::new())
+                                .expect("lane readiness driver");
+                        }
+
+                        let batch = lanes * SATURATION_INFLIGHT;
+                        for _ in 0..SATURATION_WAVES {
+                            let streams = app
+                                .app
+                                .drive(fibers::TEST.poll_once(
+                                    dope_fiber::fiber!('_ => async move {
+                                        let mut streams = Vec::with_capacity(batch);
+                                        for _ in 0..batch {
+                                            streams.push(
+                                                client.stream_get(SATURATION_PATH)
+                                                    .await
+                                                    .expect("saturation response stream"),
+                                            );
+                                        }
+                                        let overflow = fibers::TEST
+                                            .poll_once(client.stream_get(SATURATION_PATH))
+                                            .await;
+                                        assert!(
+                                            overflow.is_none(),
+                                            "saturated response lane must keep overflow pending"
+                                        );
+                                        dope::core::executor::task::Ready::new(streams).await
+                                    }),
+                                ))
+                                .expect("saturation admission driver")
+                                .expect("batch and overflow must complete before driving I/O");
+                            for mut stream in streams {
+                                assert_eq!(
+                                    app.drain(&mut stream).expect("saturation response"),
+                                    (0, Some(200), 2)
+                                );
+                            }
+                        }
+
+                        let mut tail = app
+                            .app
+                            .drive(fibers::TEST.poll_once(client.stream_get(SATURATION_PATH)))
+                            .expect("tail admission driver")
+                            .expect("released response lane must admit immediately")
+                            .expect("tail response stream");
+                        assert_eq!(
+                            app.drain(&mut tail).expect("saturation tail response"),
+                            (0, Some(200), 2)
+                        );
                     },
                     &mut Shutdown,
-                )
-                .unwrap_or_else(|cause| {
-                    panic!(
-                        "{}: {:?}",
-                        "fixed saturation client topology must install, drive, and shut down",
-                        cause.cause()
-                    )
-                });
+                );
 
                 server
                     .finish()

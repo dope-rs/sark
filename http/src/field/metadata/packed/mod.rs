@@ -9,20 +9,19 @@ use crate::field::{
 
 mod decoded;
 pub mod prefix;
-pub mod sealed;
+pub mod raw;
 
 pub use decoded::Decoded;
 use prefix::Prefix;
 use record::Entry;
-use sealed::Iter;
 
 pub struct RangeIter<'a> {
-    current: Iter<'a>,
+    current: raw::Iter<'a>,
     offset: usize,
 }
 
 impl<'a> RangeIter<'a> {
-    pub(in crate::field::metadata) fn new(current: Iter<'a>, offset: usize) -> Self {
+    pub(in crate::field::metadata) fn new(current: raw::Iter<'a>, offset: usize) -> Self {
         Self { current, offset }
     }
 }

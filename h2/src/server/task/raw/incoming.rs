@@ -2,27 +2,20 @@ use crate::{
     conn::event,
     frame::numbers::{self, ErrorCode},
     server::{
-        self, RequestHead,
+        RequestHead,
         app::Response,
         payload, response,
         task::{Connection, identify, timers::Transitions},
     },
     stream,
 };
-use o3::{
-    depot::{array::Index, queue::indexed::lanes::entry},
-    mem::slot,
-};
+use o3::{depot::array::Index, mem::slot};
 use sark_core::{
     body::{self, admit, credit, flow},
     deadline::timeline::Transition,
     decode,
     life::{self, exchange},
-    manifold::{
-        schedule::{ControlTurn, Entry},
-        stream::Boundary,
-        task::response::State,
-    },
+    manifold::{schedule::ControlTurn, stream::Boundary, task::response::State},
     request,
     route::{self, guard},
 };
@@ -34,14 +27,68 @@ use std::{
     ptr::{self, NonNull},
 };
 
+pub(super) fn progress<C: Copy, M>(
+    call: exchange::Id<C, stream::Key>,
+    boundary: Boundary,
+    mode: &mut M,
+) where
+    M: life::Mode<C, stream::Key, Observer: Transitions>,
+{
+    if let Some(observer) = mode.observer() {
+        Transitions::transition(observer, call.stream(), Transition::BodyProgress);
+    }
+    if matches!(boundary, Boundary::End) {
+        mode.observe(life::Event::InputFinished(call));
+    }
+}
+
+pub(super) unsafe fn discard_finished<
+    'd,
+    B: body::Release,
+    I,
+    O: credit::Origin,
+    C: Copy,
+    M,
+    const N: usize,
+    const DATA: usize,
+>(
+    mut input: super::Selected<'_, '_, I, O, N>,
+    data: [event::raw::DataPayload<'d>; DATA],
+    boundary: Boundary,
+    ledger: &mut credit::raw::Ledger<'_, O>,
+    call: exchange::Id<C, stream::Key>,
+    mode: &mut M,
+) -> Option<ErrorCode>
+where
+    M: life::Mode<C, stream::Key, Observer: Transitions>,
+{
+    const { assert!(DATA <= 1) };
+    if DATA == 0 {
+        input.into_uninit();
+        return None;
+    }
+    progress(call, boundary, mode);
+    for data in data {
+        data.discard();
+    }
+    let original = input.as_mut_ptr();
+    let pointer = unsafe { (*original.as_ptr()).as_mut_ptr() }.cast::<B>();
+    let value = unsafe { input.project(pointer) };
+    let row = unsafe { original.as_ptr().read() };
+    Some(unsafe {
+        super::release_request(row, value, ledger, call, mode, ErrorCode::ProtocolError)
+    })
+}
+
 /// # Safety
-/// The native Head and Body layouts match this original row's selected variants.
+/// HEAD, BODY and STATUS must select the corresponding layouts of this row.
 pub unsafe trait Incoming<'d>: Sized {
     type HeadTag: Copy;
     type BodyTag: Copy;
     type BodyState;
     fn state(value: &Self::BodyState) -> State;
     const HEAD: Self::HeadTag;
+    const STATUS: Self::HeadTag;
     const BODY: Self::BodyTag;
 
     fn reset<C: Copy, F, E, O, M, const LOCAL: bool, const CLOSED: bool>(
@@ -74,21 +121,15 @@ pub unsafe trait Incoming<'d>: Sized {
         const N: usize,
         const TASK: bool,
         const DATA: usize,
-        const READY: usize,
+        const ADMIT: bool,
     >(
         carrier: &mut Connection<'d, F, E>,
-        owner: Owner,
-        limits: &server::Config,
-        mut selected: credit::raw::Loan<
-            slot::Occupied<'_, entry::raw::Slot<'_, stream::Key, Self, N, true>>,
-            O,
-        >,
+        mut selected: super::Selected<'_, '_, Self, O, N>,
         done_tag: Tag,
-        ready: [Tag; READY],
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        mode: &mut M,
+        turn: &mut super::Turn<'_, '_, 'd, Owner, M, impl Sized>,
     ) where
         F: rules::Policy,
         E: event::Evidence,
@@ -98,17 +139,20 @@ pub unsafe trait Incoming<'d>: Sized {
     {
         use crate::server::task::input::reject::raw::close;
         const {
-            assert!(DATA <= 1 && READY <= 1);
+            assert!(DATA <= 1);
             assert!(
-                READY == 0
+                !ADMIT
                     || offset_of!(decode::raw::Buffered<Tag,H,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered>,Prefix>,body)
                         == offset_of!(decode::raw::Buffered<Tag,H,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered,C::Parts>,Prefix>,body)
             );
         }
+        let owner = turn.owner;
+        let mode = &mut *turn.mode;
+        let limits = turn.limits;
         let original = selected.as_mut_ptr();
         let pointer = unsafe { (*original.as_ptr()).as_mut_ptr() };
         let mut root = unsafe { selected.project(pointer.cast::<Self>()) }.into_uninit();
-        let metadata = unsafe { original.as_ptr().read() };
+        let mut metadata = unsafe { original.as_ptr().read() };
         let storage = root.as_mut_ptr();
         let selected = storage.cast::<decode::raw::Buffered<
             Tag,
@@ -133,12 +177,7 @@ pub unsafe trait Incoming<'d>: Sized {
                 .into_slot()
         };
         if DATA != 0 {
-            if let Some(observer) = mode.observer() {
-                Transitions::transition(observer, call.stream(), Transition::BodyProgress);
-            }
-            if matches!(boundary, Boundary::End) {
-                mode.observe(life::Event::InputFinished(call));
-            }
+            progress(call, boundary, mode);
         }
         let (receiver, code) = 'receive: {
             let mut evidence = mode.body(call);
@@ -190,12 +229,10 @@ pub unsafe trait Incoming<'d>: Sized {
             }
             if DATA != 0 && matches!(boundary, Boundary::More) {
                 drop(evidence);
-                drop(receiver.into_uninit());
-                drop(root);
-                drop(unsafe { metadata.assume_init() });
+                receiver.into_uninit();
                 return;
             }
-            drop(receiver.into_uninit());
+            receiver.into_uninit();
             let body = match unsafe {
                 decode::raw::Buffered::<
                     Tag,
@@ -227,41 +264,29 @@ pub unsafe trait Incoming<'d>: Sized {
             if TASK {
                 unsafe { ptr::addr_of_mut!((*selected.as_ptr()).tag).write(done_tag) };
             }
-            for tag in ready {
-                let body = body.admit(ledger, &mut evidence);
-                drop(body.into_uninit());
+            if ADMIT {
+                body.admit(ledger, &mut evidence).into_uninit();
                 credit::Mutation::BuildReady.record(&mut evidence);
-                drop(evidence);
-                drop(root);
-                unsafe { ptr::addr_of_mut!((*selected.as_ptr()).tag).write(tag) };
-                let mut metadata = unsafe { metadata.assume_init() };
-                metadata.move_to_back(if carrier.queued() >= limits.max_outbound_bytes {
-                    Index::<N>::at::<4>()
-                } else {
-                    Index::<N>::at::<0>()
-                });
-                if let Some(observer) = mode.observer() {
-                    Transitions::transition(observer, call.stream(), Transition::ResponseReady);
-                }
-                return;
+            } else {
+                body.into_uninit();
             }
             drop(evidence);
-            drop(body.into_uninit());
-            drop(root);
             if !TASK {
                 unsafe { ptr::addr_of_mut!((*selected.as_ptr()).tag).write(done_tag) };
             }
-            let mut metadata = unsafe { metadata.assume_init() };
-            if !TASK {
+            if ADMIT || !TASK {
                 metadata.move_to_back(if carrier.queued() >= limits.max_outbound_bytes {
                     Index::<N>::at::<4>()
                 } else {
                     Index::<N>::at::<0>()
                 });
             }
+            if ADMIT && let Some(observer) = mode.observer() {
+                Transitions::transition(observer, call.stream(), Transition::ResponseReady);
+            }
             return;
         };
-        let vacant = metadata.into_uninit();
+        metadata.into_uninit();
         let prefix = unsafe {
             slot::raw::Vacant::new(
                 &mut *ptr::addr_of_mut!((*selected.as_ptr()).prefix)
@@ -282,8 +307,6 @@ pub unsafe trait Incoming<'d>: Sized {
             Ok(()) => code,
             Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
         };
-        drop(root);
-        drop(vacant);
         if TASK {
             close::<_, _, _, _, true>(carrier, call, code, mode);
         } else {
@@ -304,10 +327,7 @@ pub unsafe trait Incoming<'d>: Sized {
         const TASK: bool,
         const DATA: usize,
     >(
-        mut input: credit::raw::Loan<
-            slot::Occupied<'_, entry::raw::Slot<'_, stream::Key, Self, N, true>>,
-            O,
-        >,
+        input: super::Selected<'_, '_, Self, O, N>,
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
         ledger: &mut credit::raw::Ledger<'_, O>,
@@ -321,36 +341,12 @@ pub unsafe trait Incoming<'d>: Sized {
         M: life::Mode<C, stream::Key, Observer: Transitions>,
     {
         use crate::server::task::input::reject::raw::close;
-        const {
-            assert!(DATA <= 1);
-        }
         let key = input.key();
         let call = identify(owner, key);
-        if DATA != 0 {
-            if let Some(observer) = mode.observer() {
-                Transitions::transition(observer, call.stream(), Transition::BodyProgress);
-            }
-            if matches!(boundary, Boundary::End) {
-                mode.observe(life::Event::InputFinished(call));
-            }
-        }
-        for data in data {
-            data.discard();
-        }
-        if DATA == 0 {
-            drop(input.into_uninit());
+        let Some(code) = (unsafe {
+            discard_finished::<B, _, _, _, _, N, DATA>(input, data, boundary, ledger, call, mode)
+        }) else {
             return;
-        }
-        let original = input.as_mut_ptr();
-        let pointer = unsafe { (*original.as_ptr()).as_mut_ptr() }.cast::<B>();
-        let input = unsafe { input.project(pointer) };
-        let row = unsafe { original.as_ptr().read() };
-        let vacant = row.into_uninit();
-        let released = input.release().try_abandon(ledger, &mut mode.body(call));
-        drop(vacant);
-        let code = match released {
-            Ok(()) => numbers::ErrorCode::ProtocolError,
-            Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
         };
         if TASK {
             close::<_, _, _, _, true>(carrier, call, code, mode);
@@ -360,7 +356,7 @@ pub unsafe trait Incoming<'d>: Sized {
     }
 
     fn output<O, C: Copy, M, const N: usize, const DATA: usize, const OBSERVE: bool>(
-        input: credit::raw::Loan<slot::Occupied<'_, Entry<'_, stream::Key, Self, N>>, O>,
+        input: super::Selected<'_, '_, Self, O, N>,
         data: [event::raw::DataPayload<'d>; DATA],
         boundary: Boundary,
         owner: C,
@@ -374,32 +370,24 @@ pub unsafe trait Incoming<'d>: Sized {
         }
         if OBSERVE && DATA != 0 {
             let call = identify(owner, input.key());
-            if let Some(observer) = mode.observer() {
-                Transitions::transition(observer, call.stream(), Transition::BodyProgress);
-            }
-            if matches!(boundary, Boundary::End) {
-                mode.observe(life::Event::InputFinished(call));
-            }
+            progress(call, boundary, mode);
         }
         for data in data {
             data.discard();
         }
-        drop(input.into_uninit());
+        input.into_uninit();
     }
 
     /// # Safety
     /// The row owns the guarded Buffered product and its original credit loan.
     unsafe fn guard_end<'row, 'value, Q, C, G, S, Tag: Copy, O, F, Owner: Copy, M, P>(
-        selected: credit::raw::Loan<slot::Occupied<'value, Entry<'row, stream::Key, Self, 9>>, O>,
+        selected: super::Selected<'row, 'value, Self, O, 9>,
         method: &Method,
         ready: Tag,
         app: &S,
         ledger: &mut credit::raw::Ledger<'_, O>,
         carrier: &mut Connection<'d, F>,
-        owner: Owner,
-        limits: &server::Config,
-        mode: &mut M,
-        report: &mut P,
+        turn: &mut super::Turn<'_, '_, 'd, Owner, M, P>,
     ) -> (
         ControlFlow<numbers::ErrorCode>,
         ControlTurn<crate::conn::DataBlock>,
@@ -430,11 +418,8 @@ pub unsafe trait Incoming<'d>: Sized {
                 Owner,
                 M,
                 P,
-                9,
-                true,
                 false,
-                false,
-            >(selected, method, app, ledger, carrier, owner, mode, report)
+            >(selected, method, app, ledger, carrier, turn)
         } {
             Ok(selected) => selected,
             Err(control) => return (control, ControlTurn::idle()),
@@ -463,17 +448,17 @@ pub unsafe trait Incoming<'d>: Sized {
             )))
         };
         let mut row = unsafe { metadata.as_ptr().read() };
-        let call = identify(owner, row.key());
-        let mut evidence = mode.body(call);
+        let call = identify(turn.owner, row.key());
+        let mut evidence = turn.mode.body(call);
         let body = body.admit(ledger, &mut evidence);
         drop(evidence);
-        drop(body.into_uninit());
-        row.move_to_back(if carrier.queued() >= limits.max_outbound_bytes {
+        body.into_uninit();
+        row.move_to_back(if carrier.queued() >= turn.limits.max_outbound_bytes {
             Index::at::<4>()
         } else {
             Index::at::<0>()
         });
-        if let Some(observer) = mode.observer() {
+        if let Some(observer) = turn.mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::ResponseReady);
         }
         (ControlFlow::Continue(()), ControlTurn::idle())

@@ -50,7 +50,15 @@ impl Machine {
             .map(|(method, routes)| {
                 (
                     method,
-                    Self::intern(StateKey { depth: 0, routes, mount: None }, &mut keys, &mut queue),
+                    Self::intern(
+                        StateKey {
+                            depth: 0,
+                            routes,
+                            mount: None,
+                        },
+                        &mut keys,
+                        &mut queue,
+                    ),
                 )
             })
             .collect();

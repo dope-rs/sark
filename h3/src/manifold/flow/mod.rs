@@ -143,7 +143,7 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>
                 match self.admit(target, write)? {
                     admit::Outcome::Admitted(admitted) => {
                         let charge = if O::ENABLED {
-                            admitted.get().get().retained()
+                            admitted.get().retained()
                         } else {
                             Default::default()
                         };

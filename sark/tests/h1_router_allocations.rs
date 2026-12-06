@@ -2,13 +2,13 @@ use sark::core::body::flow;
 use std::{mem::MaybeUninit, num::NonZero, task::Poll};
 
 use dope::core::driver::{self, schedule::ready::task::owner};
-use dope_test::scope;
-use o3::{buffer::{resident, segments, storage::Shared}, mem::slot};
+use dope_test::{harness::Executor, reclaim::Events};
+use o3::{
+    buffer::{resident, segments, storage::Shared},
+    mem::slot,
+};
 use sark::{
-    core::{
-        body::admit::Finished,
-        route,
-    },
+    core::{body::admit::Finished, route},
     http::{
         h1::target::Target,
         request,
@@ -24,7 +24,10 @@ use sark::core::body::admit::{Length, Plan, Retention};
 
 #[test]
 fn retained_metadata() {
-    use sark::core::{request::raw::{Parsed, Read}, route::raw::PathCapture};
+    use sark::core::{
+        request::{Read, raw::Parsed},
+        route::raw::PathCapture,
+    };
 
     let wire = b"POST http://origin.example/echo/item-42?q=1 HTTP/1.1\r\nHost: ignored.example\r\nContent-Length: 13\r\n\r\nborrowed-body";
     let hlen = wire
@@ -48,11 +51,9 @@ fn retained_metadata() {
     let target =
         request::Target::from_span(Form::Path, path).expect("representable request target");
     let layout = Layout::new(target, Some(auth), Some(path));
-    let mut reports = Vec::new();
-    scope::Driver::new(Default::default()).run(
-        (),
-        scope::Run::new(|_, mut session| {
-            let driver = session.driver();
+    let mut reports = Events::default();
+    Executor((), Default::default())
+        .try_run(&mut reports, |driver| {
             let binding = driver::Binding::new(
                 driver.driver_ref().timer(),
                 owner::Capacity::new(NonZero::<u32>::MIN),
@@ -70,7 +71,11 @@ fn retained_metadata() {
                 .expect("body range");
             let head = Head::bind(request.project(0..hlen).expect("head range"), layout)
                 .expect("request layout");
-            let body = track.try_body(segments::raw::Data::new(Shared::<resident::State<'_>>::from(tail)).expect("nonempty body"))
+            let body = track
+                .try_body(
+                    segments::raw::Data::new(Shared::<resident::State<'_>>::from(tail))
+                        .expect("nonempty body"),
+                )
                 .expect("body admission");
             // SAFETY: this head retains the validated wire; ParamReq has no headers,
             // and its only capture is `item-42` at 6..13 within `/echo/item-42`.
@@ -81,27 +86,29 @@ fn retained_metadata() {
                     (),
                 )
             };
-            let head = <<ParamReq<'static> as route::Schema>::Head as
-                Read<ParamReq<'static>>>::project(parsed);
+            let head =
+                <<ParamReq<'static> as route::Schema>::Head as Read<ParamReq<'static>>>::project(
+                    parsed,
+                );
             let mut storage = MaybeUninit::uninit();
             let id = ids.try_next().expect("request id");
             let fields = <ParamReq<'static> as route::Own<'_>>::fields(head, id)
                 .expect("retained request fields");
-            let mut body = flow::raw::Body::<
-                <ParamReq<'static> as route::Own<'_>>::Codec, (), (), Finished, _,
-            >::buffered(
-                slot::raw::Vacant::new(&mut storage),
-                <<ParamReq<'static> as route::Own<'_>>::Codec as flow::raw::Codec<'_>>::context(id),
-                body,
-            ).expect("retained request body");
+            let mut body = flow::raw::Receiver::<
+                <ParamReq<'static> as route::Own<'_>>::Codec,
+                (),
+                (),
+                Finished,
+                _,
+            >::buffered(slot::raw::Vacant::new(&mut storage), id, body)
+            .expect("retained request body");
             let part = match body.get_mut().poll(NonZero::<usize>::MAX) {
                 Poll::Ready(output) => Some(output),
                 Poll::Pending => None,
-            }.expect("non-JSON request must be immediately ready")
-                .expect("retained body conversion");
-            let output =
-                <<ParamReq<'static> as route::Own<'_>>::Codec as flow::raw::Codec<'_>>::finish(body, part);
-            let req = <ParamReq<'static> as route::Own<'_>>::finish(fields, output, blen, id);
+            }
+            .expect("non-JSON request must be immediately ready")
+            .expect("retained body conversion");
+            let req = <ParamReq<'static> as route::Own<'_>>::finish(fields, body, part, id);
 
             assert_eq!(req.id.as_slice(), b"item-42");
             assert_eq!(req.payload.as_slice(), b"borrowed-body");
@@ -110,17 +117,7 @@ fn retained_metadata() {
                 ptr.wrapping_add(path.start() + 6)
             );
             assert_eq!(req.payload.as_slice().as_ptr(), ptr.wrapping_add(hlen));
-        }),
-        |event| reports.push(event),
-        |result| {
-            result
-                .as_ref()
-                .map_err(scope::Error::cause)
-                .expect("identity driver scope");
-        },
-    );
-    assert!(
-        reports.is_empty(),
-        "unexpected identity-scope I/O: {reports:?}"
-    );
+        })
+        .expect("identity driver scope");
+    reports.assert_empty();
 }

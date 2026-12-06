@@ -48,16 +48,9 @@ impl RouteSpec<'_, Mode<'_>> {
 
 pub(in crate::app::serve) enum Mode<'a> {
     Sync,
-    Fiber {
-        task: TaskSpec,
-        fiber: Fiber<'a>,
-    },
-    Stream {
-        task: TaskSpec,
-    },
-    Duplex {
-        family: duplex::Id,
-    },
+    Fiber { task: TaskSpec, fiber: Fiber<'a> },
+    Stream { task: TaskSpec },
+    Duplex { family: duplex::Id },
 }
 
 pub(in crate::app::serve) struct Fiber<'a> {
@@ -322,9 +315,7 @@ pub(super) fn build(
     let plan = ProtocolPlan::new(spec);
     let exec = Execution::new(paths, &plan);
     let h1 = match &h1 {
-        H1::Available(clear) => {
-            Some(handle::H1Plan::new(paths, &plan, clear.as_ref()))
-        }
+        H1::Available(clear) => Some(handle::H1Plan::new(paths, &plan, clear.as_ref())),
         H1::Missing => None,
     };
     let defs = spec

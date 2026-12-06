@@ -1,11 +1,12 @@
 use crate::common::nested::Empty;
 pub mod common;
 use o3::buffer::{storage, write};
-use sark_http::payload::response::encoded::Plan;
+use sark_http::payload::response::encoded;
 use sark_json::{
     parsing,
     writing::{Body, TrySize, Write as _},
 };
+use std::num::NonZero;
 
 use crate::common::encode::*;
 
@@ -20,31 +21,21 @@ fn escapes_adjacent() {
 
 #[test]
 fn rejects_overflow() {
-    let plan = Plan::try_exact(Body::new(Length::<0>))
-        .map_err(|rejected| rejected.discard())
-        .expect("size");
-    let error = plan
-        .write(&mut write::raw::Slice::new(&mut []))
-        .expect_err("overflow must report the exact sink failure");
-    assert!(
-        matches!(error, storage::BuildError::Build(_)),
-        "unexpected overflow failure: {error:?}"
+    let error = encoded::write::<true, _, _>(Body::new(0u64), write::raw::Slice::new(&mut []))
+        .expect_err("one digit requires one byte");
+    assert_eq!(
+        error,
+        storage::BuildError::Build(write::consume::Error::new(NonZero::<usize>::MIN, 0))
     );
-    if let storage::BuildError::Build(error) = error {
-        let (required, room) = error.into_parts();
-        assert_eq!((required.get(), room), (1, 0));
-    }
 }
 
 #[test]
 fn empty_view_exact() {
     let value = <Empty as parsing::Request>::decode(b"{}").expect("decode empty JSON object");
-    let plan = Plan::try_exact(Body::new(value))
-        .map_err(|rejected| rejected.discard())
-        .expect("size");
-    assert_eq!(plan.limit(), 2);
+    let body = Body::new(value);
+    assert_eq!(encoded::Source::<true>::try_limit(&body).expect("size"), 2);
     let mut bytes = [0; 2];
-    plan.write(&mut write::raw::Slice::new(&mut bytes))
+    encoded::write::<true, _, _>(body, write::raw::Slice::new(&mut bytes))
         .expect("write exact empty JSON object");
     assert_eq!(&bytes, b"{}");
 }

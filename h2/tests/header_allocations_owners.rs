@@ -9,14 +9,14 @@ pub mod common;
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::Shared;
 use sark_h2::{
-    ServerRole,
     conn::{
         config::{Config, Validated},
         machine::Connection,
     },
     frame::{Ack, payload::Ping},
 };
-use sark_http::{field::metadata::section::rules, preface::CLIENT_PREFACE};
+use sark_http::field::metadata::block::Plan;
+use sark_http::{field::metadata::section::rules, preface::CLIENT};
 
 use crate::common::INITIAL_SETTINGS;
 
@@ -26,8 +26,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn run_has_no_alloc() {
     let config = (Validated::new(Config::default())).expect("default H2 configuration");
-    let mut conn: Connection<ServerRole, rules::Discard> =
-        (config.open()).expect("server allocation");
+    let mut conn: Connection<Plan, rules::Discard> = (config.open()).expect("server allocation");
     Session::new(&mut conn)
         .try_prime()
         .expect("client preface and settings");
@@ -41,10 +40,9 @@ fn run_has_no_alloc() {
     let _ = (conn.ingress().ingest_from(&mut warm))
         .as_ref()
         .expect("warm owner run");
-    assert!(warm.next().is_none());
+    assert_eq!(warm.len(), 0);
     Session::new(&mut conn)
         .try_finish()
-        .ok()
         .expect("request must accept a terminal response");
 
     let mut frames = Frames::try_new(3)
@@ -59,7 +57,6 @@ fn run_has_no_alloc() {
             .expect("measured owner run");
         Session::new(&mut conn)
             .try_finish()
-            .ok()
             .expect("request must accept a terminal response");
     });
     assert!(frames.next().is_none());
@@ -69,8 +66,7 @@ fn run_has_no_alloc() {
 #[test]
 fn run_combines_owners() {
     let config = (Validated::new(Config::default())).expect("default H2 configuration");
-    let mut conn: Connection<ServerRole, rules::Discard> =
-        (config.open()).expect("server allocation");
+    let mut conn: Connection<Plan, rules::Discard> = (config.open()).expect("server allocation");
     Session::new(&mut conn)
         .try_prime()
         .expect("client preface and settings");
@@ -93,15 +89,13 @@ fn run_combines_owners() {
     assert!(source.next().is_none());
     Session::new(&mut conn)
         .try_finish()
-        .ok()
         .expect("request must accept a terminal response");
 }
 
 #[test]
 fn feed_releases_owners() {
     let config = (Validated::new(Config::default())).expect("default H2 configuration");
-    let mut conn: Connection<ServerRole, rules::Discard> =
-        (config.open()).expect("server allocation");
+    let mut conn: Connection<Plan, rules::Discard> = (config.open()).expect("server allocation");
     Session::new(&mut conn)
         .try_prime()
         .expect("client preface and settings");
@@ -130,15 +124,13 @@ fn feed_releases_owners() {
     );
     Session::new(&mut conn)
         .try_finish()
-        .ok()
         .expect("request must accept a terminal response");
 }
 
 #[test]
 fn run_releases_before_pull() {
     let config = (Validated::new(Config::default())).expect("default H2 configuration");
-    let mut conn: Connection<ServerRole, rules::Discard> =
-        (config.open()).expect("server allocation");
+    let mut conn: Connection<Plan, rules::Discard> = (config.open()).expect("server allocation");
     Session::new(&mut conn)
         .try_prime()
         .expect("client preface and settings");
@@ -172,17 +164,15 @@ fn run_releases_before_pull() {
     );
     Session::new(&mut conn)
         .try_finish()
-        .ok()
         .expect("request must accept a terminal response");
 }
 
 #[test]
 fn run_stops_when_blocked() {
     let config = (Validated::new(Config::default())).expect("single-event server config");
-    let mut conn: Connection<ServerRole, rules::Discard> =
-        (config.open()).expect("server allocation");
+    let mut conn: Connection<Plan, rules::Discard> = (config.open()).expect("server allocation");
     conn.transfer().drain(usize::MAX);
-    let _ = (conn.ingress().ingest(CLIENT_PREFACE))
+    let _ = (conn.ingress().ingest(CLIENT))
         .as_ref()
         .expect("client preface");
     Session::new(&mut conn).try_drain().expect("drain input");
@@ -255,7 +245,6 @@ fn run_stops_when_blocked() {
     assert_eq!(pulls.get(), owners);
     Session::new(&mut conn)
         .try_finish()
-        .ok()
         .expect("request must accept a terminal response");
 
     let _ = (conn.ingress().ingest_from(&mut source))
@@ -277,10 +266,9 @@ fn run_stops_when_blocked() {
 #[test]
 fn blocked_keeps_owner() {
     let config = (Validated::new(Config::default())).expect("single-event server config");
-    let mut conn: Connection<ServerRole, rules::Discard> =
-        (config.open()).expect("server allocation");
+    let mut conn: Connection<Plan, rules::Discard> = (config.open()).expect("server allocation");
     conn.transfer().drain(usize::MAX);
-    let _ = (conn.ingress().ingest(CLIENT_PREFACE))
+    let _ = (conn.ingress().ingest(CLIENT))
         .as_ref()
         .expect("client preface");
     Session::new(&mut conn).try_drain().expect("drain input");
@@ -341,6 +329,5 @@ fn blocked_keeps_owner() {
     );
     Session::new(&mut conn)
         .try_finish()
-        .ok()
         .expect("request must accept a terminal response");
 }

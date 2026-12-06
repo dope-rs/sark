@@ -7,9 +7,12 @@ use std::{
 
 use dope::core::{
     Backend, BranchError, Errno,
-    dope_sys::io::{file::Entries, socket::option::Source as _},
+    dope_sys::io::{
+        file::Entries,
+        socket::{addr, option::Source as _},
+    },
     driver,
-    io::socket::Addr,
+    io::socket::View,
 };
 
 #[pin_project::pin_project]
@@ -67,7 +70,7 @@ impl Listener for Entries<'_, Backend> {
             }
             // SAFETY: this is the unique owner returned by the successful dup above.
             let copied = unsafe { OwnedFd::from_raw_fd(copied) };
-            let local = Addr::local(copied.as_fd())
+            let local = View::local(copied.as_fd(), &mut addr::Storage::empty())
                 .ok()
                 .and_then(|local| local.into_std().ok());
             if local == Some(address) && Backend::is_listening(copied.as_fd()).unwrap_or(false) {

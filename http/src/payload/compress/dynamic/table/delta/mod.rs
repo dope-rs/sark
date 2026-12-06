@@ -1,7 +1,4 @@
-use crate::{
-    field::metadata::block,
-    payload::compress::dynamic::{ENTRY_OVERHEAD, hash, mode, table, table::state::Size},
-};
+use crate::payload::compress::dynamic::{ENTRY_OVERHEAD, hash, mode, table, table::state::Size};
 
 mod borrow;
 pub mod buffer;
@@ -25,8 +22,8 @@ pub enum Position {
 }
 
 impl Position {
-    fn older_than(self, protected: Self) -> bool {
-        match (self, protected) {
+    fn is_older(self, oldest: Self) -> bool {
+        match (self, oldest) {
             (Self::Base(relative), Self::Base(bound)) => relative > bound,
             (Self::Base(_), Self::Staged(_)) => true,
             (Self::Staged(_), Self::Base(_)) => false,
@@ -36,17 +33,7 @@ impl Position {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Admission {
-    Name { actual: usize, limit: usize },
-    Value { actual: usize, limit: usize },
-    Entries { len: usize, limit: usize },
-    Bytes { required: usize, limit: usize },
-    Length { name: usize, value: usize },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
-    Add { current: usize, additional: usize },
     Remove { current: usize, removed: usize },
     Counter { position: Position, current: u32 },
     Missing(Position),
@@ -58,7 +45,6 @@ pub enum Failure {
     Length { name: usize, value: usize },
     Capacity { required: usize, limit: usize },
     Name { actual: usize, limit: usize },
-    Value { actual: usize, limit: usize },
     Entries { len: usize, limit: usize },
     Bytes { required: usize, limit: usize },
     Fault(Fault),
@@ -66,136 +52,53 @@ pub enum Failure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    Length { name: usize, value: usize },
-    Capacity { required: usize, limit: usize },
-    Name { actual: usize, limit: usize },
-    Value { actual: usize, limit: usize },
-    Entries { len: usize, limit: usize },
-    Bytes { required: usize, limit: usize },
-    Fault(Fault),
+    Insert(Failure),
     Eviction(Position),
-}
-
-impl From<Admission> for Failure {
-    fn from(cause: Admission) -> Self {
-        match cause {
-            Admission::Name { actual, limit } => Self::Name { actual, limit },
-            Admission::Value { actual, limit } => Self::Value { actual, limit },
-            Admission::Entries { len, limit } => Self::Entries { len, limit },
-            Admission::Bytes { required, limit } => Self::Bytes { required, limit },
-            Admission::Length { name, value } => Self::Length { name, value },
-        }
-    }
-}
-
-impl From<Admission> for Error {
-    fn from(cause: Admission) -> Self {
-        Self::from(Failure::from(cause))
-    }
 }
 
 impl From<Failure> for Error {
     fn from(failure: Failure) -> Self {
-        match failure {
-            Failure::Length { name, value } => Self::Length { name, value },
-            Failure::Capacity { required, limit } => Self::Capacity { required, limit },
-            Failure::Name { actual, limit } => Self::Name { actual, limit },
-            Failure::Value { actual, limit } => Self::Value { actual, limit },
-            Failure::Entries { len, limit } => Self::Entries { len, limit },
-            Failure::Bytes { required, limit } => Self::Bytes { required, limit },
-            Failure::Fault(fault) => Self::Fault(fault),
-        }
+        Self::Insert(failure)
     }
 }
 
-/// A bounded, move-only transaction over a direct dynamic table.
-/// Search sees staged entries without mutating `table`; dropping rolls back in O(1).
-struct Change {
-    evicted: Evictions,
-}
-
 #[derive(Clone, Copy)]
-struct Evictions {
+struct Change {
     size: usize,
     base: u32,
     staged: u32,
 }
 
-struct Eviction {
-    position: Position,
-    next: Evictions,
-}
-
 struct Insertion<'a> {
-    change: &'a mut Change,
-    next: Evictions,
+    probe: &'a hash::Probe<'a>,
     size: Size,
-    proof: block::Name,
 }
 
 impl Change {
     fn new(table: &table::Table<mode::Direct>, pending: &mut buffer::Storage) -> Self {
         pending.clear();
         Self {
-            evicted: Evictions {
-                size: table.current_size(),
-                base: 0,
-                staged: 0,
-            },
+            size: table.current_size(),
+            base: 0,
+            staged: 0,
         }
-    }
-
-    /// Inserts after evicting the oldest entries required by the table limit.
-    fn try_insert<'a>(
-        &'a mut self,
-        table: &table::Table<mode::Direct>,
-        pending: &buffer::Storage,
-        probe: hash::Probe<'_>,
-    ) -> Result<Insertion<'a>, Failure> {
-        let (size, available, proof) = Self::prepare(table, probe)?;
-        let next = self.evicted.evict(table, pending, available)?.added(size);
-        Ok(Insertion {
-            change: self,
-            next,
-            size,
-            proof,
-        })
-    }
-
-    /// Inserts only when every required eviction is accepted and storage fits.
-    fn try_admit<'a>(
-        &'a mut self,
-        table: &table::Table<mode::Direct>,
-        pending: &buffer::Storage,
-        probe: hash::Probe<'_>,
-        protected: Position,
-    ) -> Result<Insertion<'a>, Error> {
-        let (size, available, proof) = Self::prepare(table, probe)?;
-        let next = self
-            .evicted
-            .try_evict(table, pending, available, protected)?
-            .added(size);
-        Ok(Insertion {
-            change: self,
-            next,
-            size,
-            proof,
-        })
     }
 
     /// Returns the entry's relative index in the prospective table.
     fn relative(&self, pending: &buffer::Storage, relative: usize) -> Option<usize> {
-        pending.len().checked_sub(self.evicted.staged as usize)?.checked_add(relative)
+        pending
+            .len()
+            .checked_sub(self.staged as usize)?
+            .checked_add(relative)
     }
 
-    fn base_len(&self, table: &table::Table<mode::Direct>) -> Option<usize> {
-        table.entry_count().checked_sub(self.evicted.base as usize)
+    fn base_len(&self, table: &table::Table<mode::Direct>) -> usize {
+        table.entry_count().saturating_sub(self.base as usize)
     }
+}
 
-    fn prepare(
-        table: &table::Table<mode::Direct>,
-        probe: hash::Probe<'_>,
-    ) -> Result<(Size, usize, block::Name), Failure> {
+impl<'a> Insertion<'a> {
+    fn new(probe: &'a hash::Probe<'a>, limit: usize) -> Result<(Self, usize), Failure> {
         let field = probe.field();
         let name = field.name.len();
         let value = field.value.len();
@@ -205,40 +108,36 @@ impl Change {
         let Some(size) = data.checked_add(ENTRY_OVERHEAD) else {
             return Err(Failure::Length { name, value });
         };
-        let limit = table.max_size();
-        let Some(available) = limit.checked_sub(size) else {
+        let Some(room) = limit.checked_sub(size) else {
             return Err(Failure::Capacity {
                 required: size,
                 limit,
             });
         };
-        let proof = block::Name::classify(field.name);
-        Ok((Size::from_data(data as u32), available, proof))
+        Ok((
+            Self {
+                probe,
+                size: Size::from_data(data as u32),
+            },
+            room,
+        ))
     }
 }
 
-impl Insertion<'_> {
-    fn commit(self, ready: buffer::Ready<'_, '_>) {
-        ready.commit();
-        self.change.evicted = self.next;
+impl Change {
+    fn added(mut self, size: Size) -> Self {
+        self.size += size.get();
+        self
     }
-}
 
-impl Evictions {
     fn evict(
         mut self,
         table: &table::Table<mode::Direct>,
         records: &buffer::Storage,
-        available: usize,
+        room: usize,
     ) -> Result<Self, Failure> {
-        while self.size > available {
-            let Some(eviction) = self.next(table, records)? else {
-                return Err(Failure::Fault(Fault::Exhausted {
-                    size: self.size,
-                    limit: available,
-                }));
-            };
-            self = eviction.next;
+        while self.size > room {
+            self.evict_one(table, records, room)?;
         }
         Ok(self)
     }
@@ -247,30 +146,24 @@ impl Evictions {
         mut self,
         table: &table::Table<mode::Direct>,
         records: &buffer::Storage,
-        available: usize,
-        protected: Position,
+        room: usize,
+        oldest: Position,
     ) -> Result<Self, Error> {
-        while self.size > available {
-            let Some(eviction) = self.next(table, records)? else {
-                return Err(Error::Fault(Fault::Exhausted {
-                    size: self.size,
-                    limit: available,
-                }));
-            };
-            let position = eviction.position;
-            if !position.older_than(protected) {
+        while self.size > room {
+            let position = self.evict_one(table, records, room)?;
+            if !position.is_older(oldest) {
                 return Err(Error::Eviction(position));
             }
-            self = eviction.next;
         }
         Ok(self)
     }
 
-    fn next(
-        self,
+    fn evict_one(
+        &mut self,
         table: &table::Table<mode::Direct>,
         records: &buffer::Storage,
-    ) -> Result<Option<Eviction>, Failure> {
+        limit: usize,
+    ) -> Result<Position, Failure> {
         let base = self.base as usize;
         let count = table.entry_count();
         let (position, size, current) = if base < count {
@@ -285,20 +178,22 @@ impl Evictions {
         } else if (self.staged as usize) < records.len() {
             let ordinal = self.staged as usize;
             let position = Position::Staged(ordinal);
-            let size = records
-                .get(ordinal)
-                .map(|item| item.1.get())
+            let size = raw::size(records, ordinal)
+                .map(Size::get)
                 .ok_or(Fault::Missing(position))
                 .map_err(Failure::Fault)?;
             (position, size, self.staged)
         } else {
-            return Ok(None);
+            return Err(Failure::Fault(Fault::Exhausted {
+                size: self.size,
+                limit,
+            }));
         };
         let counter = current
             .checked_add(1)
             .ok_or(Fault::Counter { position, current })
             .map_err(Failure::Fault)?;
-        let size = self
+        self.size = self
             .size
             .checked_sub(size)
             .ok_or(Fault::Remove {
@@ -306,18 +201,11 @@ impl Evictions {
                 removed: size,
             })
             .map_err(Failure::Fault)?;
-        let mut next = Self { size, ..self };
         match position {
-            Position::Base(_) => next.base = counter,
-            Position::Staged(_) => next.staged = counter,
+            Position::Base(_) => self.base = counter,
+            Position::Staged(_) => self.staged = counter,
         }
-        Ok(Some(Eviction { position, next }))
-    }
-
-    fn added(mut self, size: Size) -> Self {
-        // Both callers evict to limit - size.get() before adding the admitted size.
-        self.size += size.get();
-        self
+        Ok(position)
     }
 }
 

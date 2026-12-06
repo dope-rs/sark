@@ -2,7 +2,10 @@ pub mod common;
 
 use common::{
     capacity::Upload,
-    protocol::conn::{Control, Controls},
+    protocol::{
+        Session,
+        conn::{Control, Controls},
+    },
 };
 use sark_h2::{
     conn::{Error, config::Config},
@@ -19,13 +22,8 @@ fn rejects_window_overflow() {
         .try_connect()
         .expect("open request stream");
     let initial = server.status().peer().initial_window_size;
-    let _ = server
-        .ingress()
-        .ingest(
-            &Control::new(stream.into_u32())
-                .try_window(1)
-                .expect("window update"),
-        )
+    Session::new(&mut server)
+        .try_feed(Control::new(stream.into_u32()).try_window(1))
         .expect("one extra byte of stream credit");
     let wire = Controls::new(Ack::Required)
         .try_settings(&[
@@ -36,8 +34,7 @@ fn rejects_window_overflow() {
     let error = wire
         .chunks(2)
         .try_for_each(|chunk| server.ingress().ingest(chunk).map(|_| ()))
-        .err()
-        .expect("the intermediate window exceeds the protocol maximum");
+        .expect_err("the intermediate window exceeds the protocol maximum");
     assert_eq!(
         error,
         Error::Adjust(flow::Adjust {
@@ -49,7 +46,7 @@ fn rejects_window_overflow() {
     assert_eq!(error.code(), ErrorCode::FlowControl);
     assert_eq!(server.status().peer().initial_window_size, initial);
     assert!(server.queued() == 0);
-    assert!(server.next().is_none());
+    assert!(server.next_event().is_none());
 }
 
 #[test]

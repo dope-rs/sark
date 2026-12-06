@@ -1,18 +1,13 @@
 use crate::{
-    ServerRole,
-    conn::{event, machine},
+    conn::event,
     frame::numbers,
     server::{
-        self, ParsedHead, RequestHead, app,
+        Connection, ParsedHead, RequestHead, app,
         task::{self, timers::Transitions},
     },
     stream,
 };
-use o3::{
-    buffer::{resident, storage::Shared},
-    depot::array::Index,
-    mem::slot,
-};
+use o3::{depot::array::Index, mem::slot};
 use sark_core::{
     body::{admit, credit, flow},
     deadline::timeline::Transition,
@@ -50,27 +45,14 @@ pub trait Guarded: Sized {
         Owner: Copy,
         M,
         P,
-        const N: usize,
-        const TASK: bool,
-        const LOCAL: bool,
     >(
-        selected: credit::raw::Loan<slot::Occupied<'value, Entry<'row, stream::Key, I, N>>, O>,
+        selected: task::raw::Selected<'row, 'value, I, O, 9>,
         method: &Method,
         next: Tag,
         app: &S,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        carrier: &mut machine::Connection<
-            'd,
-            ServerRole,
-            F,
-            Shared<resident::State<'d>>,
-            rules::RejectPush,
-            E,
-        >,
-        owner: Owner,
-        limits: &server::Config,
-        mode: &mut M,
-        report: &mut P,
+        carrier: &mut Connection<'d, F, E>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
     ) -> ControlFlow<numbers::ErrorCode>
     where
         I: task::raw::Incoming<'d>,
@@ -81,44 +63,32 @@ pub trait Guarded: Sized {
         F: rules::Policy,
         E: event::Evidence,
         M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-        P: task::raw::Diagnostics<Owner, M, E, TASK>,
+        P: task::raw::Diagnostics<Owner, M, E, true>,
     {
         use crate::server::task::input::guard::raw::{check, project_request};
-        if !TASK
-            && (carrier.queued() >= limits.max_outbound_bytes
-                || !carrier.streams().headers().is_ready())
-        {
-            let mut metadata = mem::ManuallyDrop::new(selected.into_uninit());
-            let mut row = unsafe { metadata.as_mut_ptr().as_mut().assume_init_read() };
-            row.move_to_back(Index::at::<4>());
-            return ControlFlow::Continue(());
-        }
         let selected = match unsafe {
-            check::<I, Q, Self, Prefix, Tag, G, S, O, F, E, Owner, M, P, N, TASK, LOCAL, false>(
-                selected, method, app, ledger, carrier, owner, mode, report,
+            check::<I, Q, Self, Prefix, Tag, G, S, O, F, E, Owner, M, P, false>(
+                selected, method, app, ledger, carrier, turn,
             )
         } {
             Ok(selected) => selected,
             Err(control) => return control,
         };
-        let selected = unsafe { project_request::<I, Q, Self, Prefix, Tag, O, N>(selected, next) };
-        drop(selected.into_uninit());
+        let selected = unsafe { project_request::<I, Q, Self, Prefix, Tag, O, 9>(selected, next) };
+        selected.into_uninit();
         ControlFlow::Continue(())
     }
 
     /// # Safety
     /// The selected row holds this body and the declared guarded and projected head layouts.
     unsafe fn check_duplex<'d, 'row, 'value, I, Q, G, S, Tag: Copy, O, F, Owner: Copy, M, P>(
-        input: credit::raw::Loan<slot::Occupied<'value, Entry<'row, stream::Key, I, 9>>, O>,
+        input: task::raw::Selected<'row, 'value, I, O, 9>,
         method: &Method,
         app: &S,
         next: Tag,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        carrier: &mut machine::Connection<'d, ServerRole, F, Shared<resident::State<'d>>>,
-        owner: Owner,
-        limits: &server::Config,
-        mode: &mut M,
-        report: &mut P,
+        carrier: &mut Connection<'d, F>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
     ) -> ControlFlow<numbers::ErrorCode>
     where
         I: task::raw::Incoming<'d, HeadTag = Tag, BodyTag = Tag, BodyState = State>,
@@ -137,25 +107,9 @@ pub trait Guarded: Sized {
             assert!(align_of::<I>() >= align_of::<Next<'d, Tag, Q, Self>>());
         }
         let input = match unsafe {
-            check::<
-                I,
-                Q,
-                Self,
-                (),
-                Tag,
-                G,
-                S,
-                O,
-                F,
-                event::Retirement,
-                Owner,
-                M,
-                P,
-                9,
-                true,
-                false,
-                true,
-            >(input, method, app, ledger, carrier, owner, mode, report)
+            check::<I, Q, Self, (), Tag, G, S, O, F, event::Retirement, Owner, M, P, true>(
+                input, method, app, ledger, carrier, turn,
+            )
         } {
             Ok(input) => input,
             Err(control) => return control,
@@ -167,7 +121,8 @@ pub trait Guarded: Sized {
         let previous = target.cast::<Duplex<'d, Tag, ParsedHead<Q>, Self>>();
         let head = unsafe { ptr::addr_of!((*previous.as_ptr()).head).read() };
         let head = <Q::Head as request::Read<Q>>::project(head);
-        let length = unsafe { ptr::addr_of!((*previous.as_ptr()).content_length).read() };
+        let nonempty =
+            unsafe { ptr::addr_of!((*previous.as_ptr()).nonempty_content_length).read() };
         unsafe {
             ptr::copy(
                 ptr::addr_of!((*previous.as_ptr()).body),
@@ -175,16 +130,16 @@ pub trait Guarded: Sized {
                 1,
             );
             ptr::addr_of_mut!((*target.as_ptr()).head).write(head);
-            ptr::addr_of_mut!((*target.as_ptr()).content_length).write(length);
+            ptr::addr_of_mut!((*target.as_ptr()).nonempty_content_length).write(nonempty);
             ptr::addr_of_mut!((*target.as_ptr()).tag).write(next);
         }
-        let call = exchange::Id::new(owner, row.key());
-        row.move_to_back(if carrier.queued() >= limits.max_outbound_bytes {
+        let call = exchange::Id::new(turn.owner, row.key());
+        row.move_to_back(if carrier.queued() >= turn.limits.max_outbound_bytes {
             Index::at::<4>()
         } else {
             Index::at::<0>()
         });
-        if let Some(observer) = mode.observer() {
+        if let Some(observer) = turn.mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::ResponseReady);
         }
         ControlFlow::Continue(())
@@ -203,7 +158,7 @@ impl Guarded for () {
     }
 }
 
-impl Guarded for event::Buf<'_> {
+impl Guarded for event::raw::Buf<'_> {
     fn release<O: credit::Origin, C: Copy, M: life::Mode<C, stream::Key>>(
         input: credit::raw::Loan<slot::Occupied<'_, Self>, O>,
         _: &mut credit::raw::Ledger<'_, O>,

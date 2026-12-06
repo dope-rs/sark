@@ -317,16 +317,14 @@ fn initial_capacity_zero() {
         ..Default::default()
     })
     .expect("connection");
-    let error = Receive::new(&mut conn)
+    let result = Receive::new(&mut conn)
         .owned(
             Id::new(2).expect("encoder id"),
             b"\x02\x41x\x01y".to_vec(),
             Boundary::More,
         )
-        .and_then(|()| next_event(&mut conn).map(|_| ()))
-        .err()
-        .expect("capacity instruction required");
-    assert_eq!(error.code::<false>(), ErrorCode::QpackEncoderStream);
+        .and_then(|()| next_event(&mut conn));
+    assert!(result.is_err_and(|error| error.code::<false>() == ErrorCode::QpackEncoderStream));
 }
 
 #[test]
@@ -352,11 +350,11 @@ fn bounded_payload_error() {
             b"\x01\x00".to_vec(),
             Boundary::More,
         )
-        .and_then(|()| next_event(&mut conn).map(|_| ()))
-        .err()
-        .expect("bounded settings integer");
-    assert!(matches!(error, Error::Parse(ParseError::PayloadInteger(cause)) if cause == short));
-    assert_eq!(error.code::<false>(), ErrorCode::Payload);
+        .and_then(|()| next_event(&mut conn))
+        .err();
+    let expected = Error::Parse(ParseError::PayloadInteger(short));
+    assert_eq!(expected.code::<false>(), ErrorCode::Payload);
+    assert_eq!(error, Some(expected), "bounded settings integer");
 }
 
 #[test]
@@ -367,12 +365,10 @@ fn reserved_frames() {
             Err(ParseError::ReservedFrame { .. })
         ));
         let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
-        let error = Receive::new(&mut conn)
+        let result = Receive::new(&mut conn)
             .owned(Id::ZERO, vec![kind, 0], Boundary::More)
-            .and_then(|()| next_event(&mut conn).map(|_| ()))
-            .err()
-            .expect("reserved frame type");
-        assert_eq!(error.code::<false>(), ErrorCode::FrameUnexpected);
+            .and_then(|()| next_event(&mut conn));
+        assert!(result.is_err_and(|error| error.code::<false>() == ErrorCode::FrameUnexpected));
     }
     assert!(matches!(
         Payload::parse(&[0x21, 0], 256),

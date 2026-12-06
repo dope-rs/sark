@@ -1,7 +1,7 @@
 use core::convert::Infallible;
 
 use crate::h1::{
-    field,
+    field::{self, syntax},
     head::{Limit, ParseError, Semantic, line, tail::Tail},
 };
 
@@ -10,7 +10,10 @@ pub(super) trait Kind: Clone + Copy {
     type Fields: Clone + Copy + Default;
     type Parts: Clone + Copy;
 
-    fn start<E>(self, bytes: &[u8]) -> Result<line::Progress<Self::Start>, ParseError<E>>;
+    fn start<const CLOSED: bool, E>(
+        self,
+        bytes: &[u8],
+    ) -> Result<line::Progress<Self::Start>, ParseError<E>>;
 
     fn fields(start: Self::Start) -> u32;
 
@@ -68,7 +71,7 @@ impl<K: Kind> State<K> {
             match &mut self.phase {
                 Phase::Start { kind, limit } => {
                     let bounded = owner.len().min(limit.bytes());
-                    let progress = kind.start(&owner[..bounded])?;
+                    let progress = kind.start::<false, E>(&owner[..bounded])?;
                     match progress {
                         line::Progress::Complete(start) => {
                             self.phase = Self::fields(start, *limit).phase;
@@ -97,7 +100,7 @@ impl<K: Kind> State<K> {
                         *cursor = next;
                         return Ok(None);
                     };
-                    let progress = kind.start(prefix)?;
+                    let progress = kind.start::<true, E>(prefix)?;
                     let line::Progress::Complete(start) = progress else {
                         return Err(ParseError::invalid());
                     };
@@ -119,7 +122,7 @@ impl<K: Kind> State<K> {
                         field::Progress::Field(line) => {
                             let token = bounded
                                 .get(line.start()..)
-                                .ok_or(ParseError::Field(field::syntax::Error::Invalid))?;
+                                .ok_or(ParseError::Field(syntax::Error::Invalid))?;
                             let field = line.bind(token).map_err(ParseError::Field)?;
                             let admitted =
                                 K::observe(start, *fields, &field).map_err(ParseError::Semantic)?;

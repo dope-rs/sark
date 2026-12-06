@@ -19,7 +19,7 @@ use o3::{
 use sark_http::h1::head::response;
 
 use crate::{
-    exchange::{Reuse, net, request},
+    exchange::{Reuse, request},
     protocol::{
         codec::{Codec, End, chunks, output::Completion, state::Framing},
         response::Event,
@@ -112,28 +112,32 @@ where
     fn decode<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
-        id: conn::Id<'d, ID>,
+        (id, _, _): (
+            conn::Id<'d, ID>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &conn::Closing,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if !conn.next(work, false)? {
             return Ok(false);
         }
-        let codec = &self.root.protocol().codec;
+        let protocol = self.root.protocol();
+        let codec = &protocol.codec;
+        let transport = &protocol.transport;
         let limit = conn.limit();
         let mut current = None;
         let (storage, state, _, _) = conn.parts();
         let data = match mem::replace(&mut state.framing, Framing::Head) {
             Framing::Head => {
                 if storage.head.is_none() && !storage.source.as_ref().is_empty() {
-                    let pool = &self.root.protocol().transport.pool;
-                    let found = pool.try_current(id);
+                    let found = transport.pool.try_current(id);
                     let request = found.as_ref().ok().and_then(|current| {
-                        current.lane()
+                        current
+                            .lane()
                             .front_tag(driver.region_token())
                             .copied()
                             .map(request::Kind::transition)
@@ -171,17 +175,9 @@ where
                 };
                 consumed.commit();
                 conn.direct();
-                let (_, _, reuse, _) = conn.parts();
-                net::publish(
-                    self.root,
-                    &current,
-                    [Some(event)],
-                    done,
-                    control,
-                    reuse,
-                    close,
-                    driver,
-                );
+                let reuse = conn.as_mut();
+                transport.observe_head(&current, reuse, control);
+                transport.publish(&current, [Some(event)], done, reuse, close, driver);
                 return Ok(true);
             }
             Framing::Sized { left } => codec.sized(state, &mut storage.source, budget, left),
@@ -232,10 +228,7 @@ where
                 };
                 consumed.commit();
                 conn.direct();
-                let (_, _, reuse, _) = conn.parts();
-                net::publish(
-                    self.root, &current, events, done, None, reuse, close, driver,
-                );
+                transport.publish(&current, events, done, conn.as_mut(), close, driver);
                 return Ok(true);
             }
         };
@@ -262,14 +255,11 @@ where
         };
         consumed.commit();
         conn.direct();
-        let (_, _, reuse, _) = conn.parts();
-        net::publish(
-            self.root,
+        transport.publish(
             &current,
             [Some(Ok(Event::Data(data)))],
             done,
-            None,
-            reuse,
+            conn.as_mut(),
             close,
             driver,
         );
@@ -279,18 +269,21 @@ where
     fn decode_eof<A: work::Admission>(
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
-        id: conn::Id<'d, ID>,
+        (id, _, _): (
+            conn::Id<'d, ID>,
+            ready::Target<'d>,
+            Queue<'_, 'd, Self::Send>,
+        ),
         budget: &resident::Budget<'d>,
         work: &mut A,
         close: &impl close::Request,
-        _: ready::Target<'d>,
-        _: Queue<'_, 'd, Self::Send>,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         if conn.admit(work).is_pending() {
             return Ok(false);
         }
-        let codec = &self.root.protocol().codec;
+        let protocol = self.root.protocol();
+        let codec = &protocol.codec;
         let (storage, state, _, _) = conn.parts();
         let mut current = None;
         match codec.end(storage, state, budget) {
@@ -300,14 +293,11 @@ where
             Ok(End::Complete(data)) => match self.current(&mut current, id) {
                 Ok(current) => {
                     conn.clear(codec);
-                    let (_, _, reuse, _) = conn.parts();
-                    net::publish(
-                        self.root,
+                    protocol.transport.publish(
                         &current,
                         [data.map(|data| Ok(Event::Data(data)))],
                         Completion::Complete,
-                        None,
-                        reuse,
+                        conn.as_mut(),
                         close,
                         driver,
                     );
@@ -318,26 +308,20 @@ where
                     conn.clear(codec);
                 }
             },
-            Err(error) => match self.fail_current(&mut current, state, id, close) {
-                Some(current) => {
-                    conn.clear(codec);
-                    let (_, _, reuse, _) = conn.parts();
-                    net::publish(
-                        self.root,
+            Err(error) => {
+                let current = self.fail_current(&mut current, state, id, close);
+                conn.clear(codec);
+                if let Some(current) = current {
+                    protocol.transport.publish(
                         &current,
                         [Some(Err(error))],
                         Completion::Complete,
-                        None,
-                        reuse,
+                        conn.as_mut(),
                         close,
                         driver,
                     );
                 }
-                None => {
-                    drop(error);
-                    conn.clear(codec);
-                }
-            },
+            }
         }
         Ok(true)
     }

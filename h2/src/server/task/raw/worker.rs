@@ -4,12 +4,8 @@ use crate::{
     server::{
         self, ParsedHead,
         app::Response,
-        payload, response,
-        task::{
-            self, Connection, Product, identify, input::seed,
-            timers::Transitions,
-            works,
-        },
+        response,
+        task::{self, Connection, Product, identify, input::seed, timers::Transitions, works},
     },
     stream,
 };
@@ -34,14 +30,12 @@ use o3::{
 };
 use sark_core::{
     body::{self, admit, credit, flow},
-    deadline::timeline::Transition,
     decode,
     life::{self, exchange},
     manifold::{
-        schedule::{ControlTurn, Entry},
+        schedule::ControlTurn,
         server::drain::Progress,
-        stream::Boundary,
-        task::{Storage,response::State},
+        task::{Storage, response::State},
     },
     request,
     route::{self, guard},
@@ -51,7 +45,7 @@ use sark_http::{
     method::Method,
     request::{Id, Seq},
 };
-use std::{convert::Infallible, fmt::Debug, mem, num::NonZero, ops::ControlFlow, pin::Pin, ptr};
+use std::{convert::Infallible, fmt::Debug, mem, ops::ControlFlow, pin::Pin, ptr};
 
 pub trait Worker<'d, ID: Identity + 'd>:
     task::raw::Select<'d, ID, 9, Evidence = event::Retirement> + Sized
@@ -102,22 +96,32 @@ pub trait Worker<'d, ID: Identity + 'd>:
     );
 
     fn released<F, M>(
-        mut self: Pin<&mut Self>,
+        router: &mut works::Router<'_, Self, Self::Registry, Self::Index>,
         conn: &mut Connection<'d, F>,
-        tasks: &mut Self::Registry,
-        index: &mut Self::Index,
-        owner: conn::Id<'d, ID>,
-        key: stream::Key,
+        call: exchange::Id<conn::Id<'d, ID>, stream::Key>,
         code: numbers::ErrorCode,
         mode: &mut M,
     ) where
         F: rules::Policy,
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
     {
-        response::raw::retire::<_, _, _, _, true, false>(conn, owner, key, mode, code);
-        let call = exchange::Id::new(owner, key);
-        if let Some(task) = Self::take_task(tasks, index, key) {
-            Self::cancel(self.as_mut(), task, call, mode);
+        response::raw::retire::<_, _, _, _, true, false>(
+            conn,
+            call.connection(),
+            call.stream(),
+            mode,
+            code,
+        );
+        Self::reject(router, call, mode);
+    }
+
+    fn reject<M: life::Mode<conn::Id<'d, ID>, stream::Key>>(
+        router: &mut works::Router<'_, Self, Self::Registry, Self::Index>,
+        call: exchange::Id<conn::Id<'d, ID>, stream::Key>,
+        mode: &mut M,
+    ) {
+        if let Some(task) = Self::take_task(router.registry, router.index, call.stream()) {
+            router.core.as_mut().cancel(task, call, mode);
         }
         call.retire(mode, life::Outcome::Rejected);
     }
@@ -129,7 +133,6 @@ pub trait Worker<'d, ID: Identity + 'd>:
         requests: &mut task::raw::Requests<Self::Incoming, 9>,
         table: &mut Self::Registry,
         index: &mut Self::Index,
-        limits: &server::Config,
         driver: &mut Local<'d>,
     ) -> (Progress, bool)
     where
@@ -138,38 +141,48 @@ pub trait Worker<'d, ID: Identity + 'd>:
         F: rules::Policy;
 
     fn begin<M, P>(
-        self: Pin<&mut Self>,
+        router: &mut works::Router<'_, Self, Self::Registry, Self::Index>,
         head: Head<Self::Plan>,
-        requests: &mut task::raw::Requests<Self::Incoming, 9>,
-        carrier: &mut Connection<'d, Self::Plan>,
-        key: stream::Key,
-        boundary: Boundary,
+        opening: &mut works::events::Opening<
+            '_,
+            '_,
+            '_,
+            'd,
+            Self::Incoming,
+            Self::Plan,
+            event::Retirement,
+            conn::Id<'d, ID>,
+            M,
+            P,
+        >,
         permit: Permit<'_, 'd>,
-        tasks: &mut Self::Registry,
-        index: &mut Self::Index,
-        limits: &server::Config,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
     ) -> Result<ControlFlow<numbers::ErrorCode>, crate::conn::Error>
     where
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>;
 
     fn begin_prefix<M, P, const PREFIX: usize, S: rules::RawSelection>(
-        self: Pin<&mut Self>,
+        router: &mut works::Router<'_, Self, Self::Registry, Self::Index>,
         head: Head<rules::RetainRaw<PREFIX, S>>,
-        requests: &mut task::raw::Requests<Self::Incoming, 9>,
-        carrier: &mut Connection<'d, rules::RetainRaw<PREFIX, S>>,
-        key: stream::Key,
-        boundary: Boundary,
+        opening: &mut works::events::Opening<
+            '_,
+            '_,
+            '_,
+            'd,
+            Self::Incoming,
+            rules::RetainRaw<PREFIX, S>,
+            event::Retirement,
+            conn::Id<'d, ID>,
+            M,
+            P,
+        >,
         permit: Permit<'_, 'd>,
-        tasks: &mut Self::Registry,
-        index: &mut Self::Index,
-        limits: &server::Config,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
     ) -> Result<ControlFlow<numbers::ErrorCode>, crate::conn::Error>
     where
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>;
+    /// # Safety
+    /// The selected row and product must share the original open input and credit account.
     unsafe fn open<
         'row,
         'value,
@@ -188,7 +201,6 @@ pub trait Worker<'d, ID: Identity + 'd>:
         row: entry::raw::Slot<'row, stream::Key, Self::Incoming, 9, LIVE>,
         mut value: credit::raw::Loan<slot::Occupied<'value, Product<'d, Tag, Q, admit::Open>>, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        budget: NonZero<usize>,
         carrier: &mut Connection<'d, F>,
         storage: task::raw::Streams<'slot, 'brand, 'd, Flat, ID, Case, &'slot mut Flat::Quotas>,
         mode: &mut M,
@@ -207,7 +219,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
                 decode::raw::Buffered::body(value.reborrow()),
                 ledger,
                 &mut evidence,
-                budget,
+                body::DEFAULT_BUILD_STEP_BUDGET,
             )
         };
         unsafe {
@@ -218,80 +230,30 @@ pub trait Worker<'d, ID: Identity + 'd>:
         };
     }
 
-    unsafe fn closed<
-        'row,
-        'value,
-        'slot,
-        'brand,
-        Flat,
-        Q,
-        C,
-        Tag: Copy,
-        O,
-        F,
-        M,
-        Case: Copy,
-        const LIVE: bool,
-        const DATA: usize,
-    >(
-        row: entry::raw::Slot<'row, stream::Key, Self::Incoming, 9, LIVE>,
-        value: credit::raw::Loan<slot::Occupied<'value, Product<'d, Tag, Q, admit::Finished>>, O>,
-        data: [event::raw::DataPayload<'d>; DATA],
-        boundary: Boundary,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        carrier: &mut Connection<'d, F>,
-        storage: task::raw::Streams<'slot, 'brand, 'd, Flat, ID, Case, &'slot mut Flat::Quotas>,
-        mode: &mut M,
-    ) where
-        O: credit::Origin,
-        Q: route::Own<'d, Infallible, Infallible, Codec = C>,
-        C: flow::raw::Codec<'d>,
-        F: rules::Policy,
-        Flat: Storage<'d>,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-    {
-        const {
-            assert!(DATA <= 1);
-        }
-        if DATA == 0 {
-            drop(value.into_uninit());
-            drop(unsafe { row.assume_init() });
-            return;
-        }
-        let key = row.key();
-        let call = identify(storage.connection, key);
-        if let Some(observer) = mode.observer() {
-            Transitions::transition(observer, call.stream(), Transition::BodyProgress);
-        }
-        if matches!(boundary, Boundary::End) {
-            mode.observe(life::Event::InputFinished(call));
-        }
-        for data in data {
-            data.discard();
-        }
-        let code = match unsafe {
-            task::raw::release_request(row, value, ledger, storage.connection, mode)
-        } {
-            Ok(()) => numbers::ErrorCode::ProtocolError,
-            Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
-        };
-        storage.reset(carrier, key, code, mode);
-    }
-
+    /// # Safety
+    /// The selected open row must contain this generated guard, head and receiver layout.
     unsafe fn guard_open<'row, 'value, Q, C, G, S, Tag: Copy, O, F, M, P>(
-        mut input: credit::raw::Loan<
-            slot::Occupied<'value, Entry<'row, stream::Key, Self::Incoming, 9>>,
+        current: super::Current<
+            '_,
+            '_,
+            'row,
+            'value,
+            '_,
+            '_,
+            'd,
+            Self::Incoming,
             O,
+            F,
+            event::Retirement,
+            conn::Id<'d, ID>,
+            M,
+            P,
+            9,
         >,
         method: &Method,
         app: &S,
         ids: &Seq<'d>,
         recv: Tag,
-        status: Tag,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        carrier: &mut Connection<'d, F>,
-        limits: &server::Config,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
     ) -> ControlFlow<numbers::ErrorCode>
     where
         Self::Incoming: task::raw::Incoming<'d, HeadTag = Tag, BodyTag = Tag, BodyState = State>,
@@ -304,6 +266,12 @@ pub trait Worker<'d, ID: Identity + 'd>:
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
     {
+        let super::Input {
+            row: mut input,
+            ledger,
+            native: carrier,
+            turn,
+        } = current;
         let metadata = input.as_mut_ptr();
         let pointer = unsafe { (*metadata.as_ptr()).as_mut_ptr() }.cast::<decode::raw::Buffered<
             Tag,
@@ -312,33 +280,30 @@ pub trait Worker<'d, ID: Identity + 'd>:
             mem::MaybeUninit<response::Head<'d>>,
         >>();
         let len = unsafe { &*ptr::addr_of!((*pointer.as_ptr()).body) }.len();
-        match unsafe {
-            seed::raw::request::<
+        let input = match unsafe {
+            task::input::guard::raw::check::<
                 Self::Incoming,
                 Q,
-                C,
+                flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible>,
+                mem::MaybeUninit<response::Head<'d>>,
+                Tag,
                 G,
                 S,
-                Tag,
                 O,
                 F,
+                event::Retirement,
                 conn::Id<'d, ID>,
                 M,
                 P,
                 false,
-            >(
-                input,
-                method,
-                app,
-                ids,
-                recv,
-                status,
-                ledger,
-                carrier,
-                turn.owner,
-                limits,
-                turn.mode,
-                turn.report,
+            >(input, method, app, ledger, carrier, turn)
+        } {
+            Ok(input) => input,
+            Err(control) => return control,
+        };
+        match unsafe {
+            seed::raw::request::<Self::Incoming, Q, C, Tag, O, F, conn::Id<'d, ID>, M, P, false>(
+                input, ids, recv, ledger, carrier, turn,
             )
         } {
             Ok(Some(input)) => {
@@ -354,6 +319,8 @@ pub trait Worker<'d, ID: Identity + 'd>:
         }
     }
 
+    /// # Safety
+    /// The selected finished row and task destination must match this guarded route.
     unsafe fn guard_end<
         'row,
         'value,
@@ -377,23 +344,28 @@ pub trait Worker<'d, ID: Identity + 'd>:
         const INDEX: usize,
         const QUOTA: usize,
     >(
-        input: credit::raw::Loan<
-            slot::Occupied<'value, Entry<'row, stream::Key, Self::Incoming, 9>>,
+        current: super::Current<
+            '_,
+            '_,
+            'row,
+            'value,
+            '_,
+            '_,
+            'd,
+            Self::Incoming,
             O,
+            F,
+            event::Retirement,
+            conn::Id<'d, ID>,
+            M,
+            P,
+            9,
         >,
         method: &Method,
         ids: &Seq<'d>,
         recv: Tag,
-        status: Tag,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        budget: NonZero<usize>,
-        carrier: &mut Connection<'d, F>,
         storage: task::raw::Streams<'task, 'brand, 'd, Flat, ID, Case, &'task mut [u32; TOTAL]>,
-        maker: &K,
-        app: &&'env S,
-        timer: &Timer<'d>,
-        limits: &server::Config,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
+        handler: sark_core::manifold::task::Handler<'_, 'env, 'd, K, S>,
     ) -> (
         ControlFlow<numbers::ErrorCode>,
         ControlTurn<crate::conn::DataBlock>,
@@ -415,33 +387,36 @@ pub trait Worker<'d, ID: Identity + 'd>:
         M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
         P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
     {
-        let mut input = match unsafe {
-            seed::raw::request::<
+        let super::Input {
+            row: input,
+            ledger,
+            native: carrier,
+            turn,
+        } = current;
+        let input = match unsafe {
+            task::input::guard::raw::check::<
                 Self::Incoming,
                 Q,
-                C,
+                flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible, admit::Buffered>,
+                mem::MaybeUninit<response::Head<'d>>,
+                Tag,
                 G,
                 S,
-                Tag,
                 O,
                 F,
+                event::Retirement,
                 conn::Id<'d, ID>,
                 M,
                 P,
-                true,
-            >(
-                input,
-                method,
-                *app,
-                ids,
-                recv,
-                status,
-                ledger,
-                carrier,
-                turn.owner,
-                limits,
-                turn.mode,
-                turn.report,
+                false,
+            >(input, method, *handler.state, ledger, carrier, turn)
+        } {
+            Ok(input) => input,
+            Err(control) => return (control, ControlTurn::idle()),
+        };
+        let mut input = match unsafe {
+            seed::raw::request::<Self::Incoming, Q, C, Tag, O, F, conn::Id<'d, ID>, M, P, true>(
+                input, ids, recv, ledger, carrier, turn,
             )
         } {
             Ok(Some(input)) => input,
@@ -457,7 +432,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         let turn = unsafe {
             storage
                 .finished::<Self::Incoming, Q, C, Tag, O, Future, S, K, F, M, INDEX, QUOTA, true>(
-                    row, value, ledger, budget, carrier, maker, app, timer, turn.mode,
+                    row, value, ledger, carrier, handler, turn.mode,
                 )
         };
         (ControlFlow::Continue(()), turn)

@@ -3,7 +3,6 @@ pub mod common;
 use common::protocol::Session;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ServerRole,
     conn::{event::Event, machine::Connection},
     frame::{
         Ack, Block,
@@ -13,7 +12,8 @@ use sark_h2::{
     hpack::encode::Encoder,
     stream::Id,
 };
-use sark_http::{field::metadata::map::record::Entry, preface::CLIENT_PREFACE};
+use sark_http::field::metadata::block::Plan;
+use sark_http::{field::metadata::map::record::Entry, preface::CLIENT};
 
 #[test]
 fn reads_split_headers() {
@@ -33,7 +33,7 @@ fn reads_split_headers() {
         )
         .expect("HPACK table");
     assert!(block.len() > 2);
-    let mut wire = CLIENT_PREFACE.to_vec();
+    let mut wire = CLIENT.to_vec();
     wire.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
     let first = Headers::new(
         Id::FIRST_CLIENT,
@@ -55,7 +55,7 @@ fn reads_split_headers() {
             .expect("test operation must succeed");
     }
     for width in [1, 2, 3, 5, 8, 9, 13, 32, 128] {
-        let server = Connection::<ServerRole>::try_new();
+        let server = Connection::<Plan>::try_new();
         let mut server = server.expect("test operation must succeed");
         for part in wire.chunks(width) {
             assert!(
@@ -77,7 +77,7 @@ fn reads_split_headers() {
 
 #[test]
 fn skips_split_extensions() {
-    let mut wire = CLIENT_PREFACE.to_vec();
+    let mut wire = CLIENT.to_vec();
     wire.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
     wire.extend_from_slice(&[0, 0, 4, 254, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
     (Ping {
@@ -88,7 +88,7 @@ fn skips_split_extensions() {
     .as_ref()
     .expect("test operation must succeed");
     for width in 1..=17 {
-        let server = Connection::<ServerRole>::try_new();
+        let server = Connection::<Plan>::try_new();
         let mut server = server.expect("test operation must succeed");
         for part in wire.chunks(width) {
             assert!(

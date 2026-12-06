@@ -17,7 +17,8 @@ use o3::{
     depot::{capacity, queue::resident},
 };
 use port::error;
-use sark_h2::{ClientRole, conn::config::Validated};
+use sark_h2::conn::config::Validated;
+use sark_http::field::metadata::block::Response;
 
 use crate::{
     client::{
@@ -75,7 +76,7 @@ impl<ID: route::Identity> Settings<ID> {
     }
 
     pub fn try_new(
-        carrier: Validated<ClientRole>,
+        carrier: Validated<Response>,
         limits: config::Limits,
         waiters: usize,
     ) -> Result<Self, Error> {
@@ -161,7 +162,7 @@ impl Layout {
     /// Application owners can still exhaust the resident budget; storage build
     /// adds the actual native receive allowance.
     fn new(
-        carrier: Validated<ClientRole>,
+        carrier: Validated<Response>,
         limits: config::Limits,
         waiters: usize,
     ) -> Result<Self, Error> {

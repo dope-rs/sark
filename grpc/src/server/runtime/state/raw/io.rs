@@ -8,7 +8,6 @@ use o3::{
     buffer::{
         self, resident, segments,
         storage::{self, NonEmpty, Shared},
-        write,
     },
     depot::{self, capacity::Count, queue::pool},
     mem,
@@ -136,7 +135,10 @@ impl<'d> Io<'d> {
         let next = match lane.front_mut() {
             Some(mut front) => {
                 let chunk = front.get_mut();
-                let next = input.deframer.next(chunk, self.segments.get());
+                // SAFETY: this RPC store allocated its frame pool separately from the native H2 input.
+                let next = unsafe {
+                    message::raw::next(&mut input.deframer, [&mut *chunk], self.segments.get())
+                };
                 if chunk.is_empty() {
                     front.pop();
                 }
@@ -149,8 +151,8 @@ impl<'d> Io<'d> {
             Err(error) => return Err(error.code()),
         };
         if let Some(frame) = next {
-            let frame = match frame.into_plain() {
-                Ok(frame) => frame,
+            let frame = match frame {
+                Ok(frame) => frame.take(),
                 Err(_) => return Err(Code::Internal),
             };
             let mut messages =
@@ -238,7 +240,9 @@ impl<'d> Io<'d> {
         if len as usize > limits.bytes() {
             return Err(Code::ResourceExhausted);
         }
-        let wire = len as usize + message::HEADER_LEN;
+        let wire = (len as usize)
+            .checked_add(message::HEADER_LEN)
+            .ok_or(Code::ResourceExhausted)?;
         let output = limits.output();
         if wire > output.wire_bytes() {
             return Err(Code::ResourceExhausted);
@@ -258,12 +262,31 @@ impl<'d> Io<'d> {
                 Err(Code::ResourceExhausted)
             };
         }
-        let written = match unsafe { encode(pending, value, len) } {
-            Ok(written) => written,
-            Err(_) => return Err(Code::ResourceExhausted),
-        };
+        // SAFETY: this call owns the original empty response slot.
+        let inline = unsafe { pending.spare() };
+        if wire <= inline.len() {
+            // SAFETY: the header and exact body fit the slot; both are written before publication.
+            unsafe {
+                encode::raw::frame(value, inline.as_mut_ptr(), len);
+                pending.commit(wire);
+            }
+        } else {
+            let Ok(mut owner) = storage::Owned::try_with(wire) else {
+                return Err(Code::ResourceExhausted);
+            };
+            // SAFETY: this fresh allocation has exactly wire bytes. Its header makes the
+            // initialized allocation nonempty even when the message body has zero bytes.
+            let owned = unsafe {
+                encode::raw::frame(value, owner.as_mut_ptr().cast(), len);
+                buffer::raw::Target::set_len(&mut owner, wire);
+                buffer::raw::Source::nonempty(owner)
+            };
+            let shared = NonEmpty::<Shared>::from(owned);
+            let shared = NonEmpty::<Shared<resident::State<'_>>>::from(shared);
+            *pending = response::raw::Pending::Retained(segments::raw::Data::from(shared));
+        }
         self.output_messages += 1;
-        self.output_bytes += written;
+        self.output_bytes = required;
         Ok(true)
     }
 
@@ -294,31 +317,4 @@ impl<'d> Io<'d> {
         }
         *pending = response::raw::Pending::Empty;
     }
-}
-
-/// # Safety
-/// The final field is Empty and exclusive; value fits limit before publication or credit.
-unsafe fn encode<I: buffer::raw::Initializer>(
-    pending: &mut response::raw::Pending<'_>,
-    value: I,
-    limit: u32,
-) -> Result<usize, storage::AllocError> {
-    'inline: {
-        let bytes = unsafe { pending.spare() };
-        let mut target = match write::Prefix::<_, { message::HEADER_LEN }>::try_new(bytes, limit) {
-            Ok(target) => target,
-            Err(_) => break 'inline,
-        };
-        let header = unsafe { encode::raw::frame(value, target.body()) };
-        let written = target.prepend(header).len().get();
-        unsafe { pending.commit(written) };
-        return Ok(written);
-    }
-    let mut target = write::Prefix::<storage::Owned, { message::HEADER_LEN }>::try_with(limit)?;
-    let header = unsafe { encode::raw::frame(value, target.body()) };
-    let shared = storage::NonEmpty::<storage::Shared>::from(target.prepend(header));
-    let written = shared.len().get();
-    let shared = storage::NonEmpty::<storage::Shared<resident::State<'_>>>::from(shared);
-    *pending = response::raw::Pending::Retained(segments::raw::Data::from(shared));
-    Ok(written)
 }

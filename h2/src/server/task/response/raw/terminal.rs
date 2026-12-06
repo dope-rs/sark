@@ -5,8 +5,9 @@ use crate::{
         app::Response,
         response::encode,
         task::{
-            self, Connection, identify, registry, response,
+            self, Connection, identify,
             input::{finish, reject, start, write},
+            registry, response,
             timers::Transitions,
             works::{self, queued_flow},
         },
@@ -14,29 +15,24 @@ use crate::{
     stream,
 };
 use dope::core::{
-    driver::{
-        route::Identity,
-        schedule::app::{self, step::Flow},
-    },
+    driver::{Local, route::Identity, schedule::app::step::Flow},
     executor::task::{
         Fiber,
-        context::Context,
-        storage::fixed::{self, schedule, schedule::ready::owned},
+        storage::fixed::{self, schedule},
     },
 };
 use dope::manifold::network::listener::conn;
 use o3::{
     base::num::Epoch,
-    depot::{arena::slab::external, map::direct, queue::indexed::lanes::entry},
-    mem::{Lease, lease, slot},
+    depot::{arena::slab::external, queue::indexed::lanes::entry},
+    mem::slot,
 };
 use sark_core::{
-    body::credit,
     deadline::timeline::Transition,
     life::{self, exchange},
     manifold::{
-        schedule::{ControlTurn, DataTurn, Records, Runtime, WorkClass},
-        task::{Body, Head, response::StreamSlot},
+        schedule::ControlTurn,
+        task::{Body, Head, Quota, response::StreamSlot},
     },
 };
 use sark_http::{
@@ -84,8 +80,7 @@ where
         turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
         carrier: &mut Connection<'d, F>,
         mut vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
-        id: Id<'d>,
-        complete: Reply,
+        head: Head<impl Copy, Reply, Id<'d>>,
         binding: registry::Entry<'reg, Task>,
         incoming: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
         quota: [&mut u32; N],
@@ -100,10 +95,12 @@ where
         F: rules::Policy,
     {
         const { assert!(N <= 1) };
+        let Head { id, completed, .. } = head;
         let owner = turn.owner;
         let key = incoming.key();
         let call = identify(owner, key);
-        let mut output = unsafe { response::raw::Output::empty(incoming, life::Outcome::Completed) };
+        let mut output =
+            unsafe { response::raw::Output::empty(incoming, life::Outcome::Completed) };
         let code = 'unwritten: {
             let (writer, code) = 'unprepared: {
                 let encoder = unsafe {
@@ -114,7 +111,7 @@ where
                         Self::place(vacant.borrow::<Self::Case>()),
                     )
                 };
-                let (ready, receipt) = match Reply::consume(complete, encoder) {
+                let (ready, receipt) = match Reply::consume(completed, encoder) {
                     Ok(Ok((ready, owner))) => (ready, owner.map(Into::<Self::Receipt>::into)),
                     Ok(Err((writer, ref error))) => {
                         drop(output);
@@ -130,9 +127,8 @@ where
                         finish::raw::complete(output, ready, vacant, binding, quota, turn)
                     };
                 };
-                let source = unsafe {
-                    Self::held::<_, _, _, N, LIVE>(receipt, vacant, binding, quota)
-                };
+                let source =
+                    unsafe { Self::held::<_, _, _, N, LIVE>(receipt, vacant, binding, quota) };
                 let (writer, progress) = ready.commit();
                 let progress = progress.map(|step| step.map_break(DataBlock::from));
                 return unsafe {
@@ -159,6 +155,9 @@ where
         ControlTurn::idle()
     }
 
+    /// # Safety
+    /// The selected future, registry, quota and request store belong to the same worker and stream.
+    /// The two tags identify its parked head and corresponding request row.
     unsafe fn poll_stream<
         'plane,
         'call,
@@ -169,35 +168,28 @@ where
         P,
         F,
         V,
-        Case: Copy,
-        HeadCase: Copy,
+        Case,
+        HeadCase,
         NativeTag: Copy,
         const N: usize,
     >(
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-        mut selected: Lease<
-            schedule::raw::Record<
-                'plane,
-                'd,
-                Flat,
-                server::Target<'d, ID>,
-                owned::Dequeued<'plane, 'd, server::Target<'d, ID>>,
-                Case,
-            >,
-            lease::Open,
+        batch: &mut task::raw::Batch<
+            '_,
+            '_,
+            '_,
+            'd,
+            I,
+            ID,
+            F,
+            M,
+            P,
+            fixed::Id<'_, 'd, ID, external::Key<Epoch>>,
         >,
-        mut context: Context<'call, 'd>,
-        permit: app::Permit<'turn, 'd>,
+        item: task::raw::Ready<'plane, 'turn, 'd, Flat, ID, Case>,
+        driver: &'call mut Local<'d>,
         head_tag: HeadCase,
         task_tag: NativeTag,
         quota: [&mut u32; N],
-        sent: &mut bool,
-        requests: &mut Runtime<stream::Key, I, DataBlock, 9>,
-        account: &mut credit::raw::Account,
-        table: &mut registry::Table,
-        index: &mut direct::Table<stream::Key, fixed::Id<'_, 'd, ID, external::Key<Epoch>>>,
-        carrier: &mut Connection<'d, F>,
-        limits: &server::Config,
     ) -> (Flow, ControlTurn<DataBlock>)
     where
         ID: Identity + 'd,
@@ -207,14 +199,15 @@ where
         F: rules::Policy,
         'd: 'call,
         'turn: 'call,
-        Case: schedule::raw::Variant<Flat, Value = schedule::raw::Future<Case, V, Id<'d>>>,
+        Case: Copy + schedule::raw::Variant<Flat, Value = schedule::raw::Future<Case, V, Id<'d>>>,
         V: Fiber<'d, Output = Reply>,
-        HeadCase:
-            schedule::raw::Variant<Flat, Value = Head<HeadCase, Reply, Id<'d>>>,
+        HeadCase: Copy + schedule::raw::Variant<Flat, Value = Head<HeadCase, Reply, Id<'d>>>,
     {
         const {
             assert!(N <= 1);
         }
+        let (mut selected, mut context, permit) = item.into_parts(driver);
+        let turn = &mut *batch.turn;
         let (request, output) = {
             let value = selected.parts_mut().0.value();
             let request = value.as_ref().get_ref().id;
@@ -224,7 +217,7 @@ where
         let output = match output {
             Poll::Pending => {
                 let requeue = context.into_requeue();
-                return works::pending(selected, requeue, index, turn.owner, turn.mode);
+                return works::pending(selected, requeue, batch.index, turn.owner, turn.mode);
             }
             Poll::Ready(output) => output,
         };
@@ -233,41 +226,28 @@ where
         // SAFETY: The final vacancy retains the pinned storage while Future ends before Context.
         let task_row = unsafe { selected.into_parts().0.clear() };
         let _ = context.into_requeue();
-        *sent = true;
-        let Some(binding) = table.entry(index, stream) else {
+        batch.sent = true;
+        let Some(binding) = batch.table.entry(batch.index, stream) else {
             drop(start::raw::park(task_row, head_tag, output, request));
             return (queued_flow(queue, turn.owner, false), ControlTurn::idle());
         };
-        let blocked = (carrier.queued() >= limits.max_outbound_bytes
-            || !carrier.streams().headers().is_ready())
-        .then_some(DataBlock::Egress);
-        let mut vacant = match {
-            let requests: &mut Records<stream::Key, I, 9> = requests;
-            requests.try_vacant(stream, ())
-        } {
-            Ok((vacant, ())) => vacant,
+        let blocked = batch.native.queued() >= turn.limits.max_outbound_bytes
+            || !batch.native.streams().headers().is_ready();
+        let mut vacant = match batch.book.requests.try_vacant(stream) {
+            Ok(vacant) => vacant,
             Err(failure) => {
-                task::raw::retire(
-                    requests,
-                    account,
-                    carrier,
-                    turn.owner,
-                    stream,
-                    turn.mode,
-                    reject::raw::rejected(failure),
-                );
+                batch
+                    .book
+                    .retire(batch.native, stream, turn, reject::raw::rejected(failure));
                 binding.discard();
-                let _ = start::raw::park(task_row, head_tag, output, request).discard();
-                for left in quota {
-                    *left += 1;
-                }
+                Quota::new(quota).discard(start::raw::park(task_row, head_tag, output, request));
                 let call = identify(turn.owner, stream);
                 turn.mode.observe(life::Event::TaskCancelled(call));
                 call.retire(turn.mode, life::Outcome::Rejected);
                 return (Flow::Yield, ControlTurn::idle());
             }
         };
-        if blocked.is_none() {
+        if !blocked {
             let call = identify(turn.owner, stream);
             turn.mode.observe(life::Event::TaskPollReady(call));
             if let Some(observer) = turn.mode.observer() {
@@ -276,7 +256,17 @@ where
             // SAFETY: Head and registry loan belong to this same completed task and output row.
             let control = unsafe {
                 Self::complete(
-                    turn, carrier, task_row, request, output, binding, vacant, quota,
+                    turn,
+                    batch.native,
+                    task_row,
+                    Head {
+                        tag: (),
+                        completed: output,
+                        id: request,
+                    },
+                    binding,
+                    vacant,
+                    quota,
                 )
             };
             return (queued_flow(queue, turn.owner, false), control);
@@ -290,18 +280,13 @@ where
                 .write(task_tag);
         }
         let incoming = unsafe { vacant.assume_init() };
-        let control = ControlTurn::from_step(
-            blocked.map_or(DataTurn::Progress(WorkClass::Control), DataTurn::Blocked),
-            WorkClass::Control,
-        )
-        .apply(incoming);
+        let control = ControlTurn::blocked(DataBlock::Egress).apply(incoming);
         entry.target().report.finish();
         let call = identify(turn.owner, stream);
         turn.mode.observe(life::Event::TaskPollReady(call));
         if let Some(observer) = turn.mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::ResponseReady);
         }
-        drop(binding);
         drop(entry);
         (queued_flow(queue, turn.owner, false), control)
     }
@@ -347,9 +332,8 @@ where
     type Receipt = (Infallible, Infallible);
 
     fn place(
-        vacant: slot::raw::Vacant<'_, Flat>,
+        _: slot::raw::Vacant<'_, Flat>,
     ) -> impl StreamSlot<Reply::Stream, Owner = Option<impl Into<Self::Receipt>>> {
-        drop(vacant)
     }
 
     unsafe fn held<'slot, ID, Task, Q, const N: usize, const LIVE: bool>(

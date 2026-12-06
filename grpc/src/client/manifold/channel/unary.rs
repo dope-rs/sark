@@ -26,7 +26,7 @@ enum Phase<'target, 'app, 'life, 'd: 'app, P: ?Sized + 'app, M, ID: Identity> {
     },
     Calling {
         call: handle::Call<'app, 'life, 'd, P, receive::UnaryKey, false, ID>,
-        lease: table::Registration<'life, 'd>,
+        lease: Option<table::Registration<'life, 'd>>,
     },
 }
 
@@ -121,7 +121,7 @@ where
                             lease.clear();
                             this.phase = Phase::Calling {
                                 call: started,
-                                lease: table::Registration::new(),
+                                lease: None,
                             };
                         }
                         task::Poll::Ready(Err(error)) => {
@@ -134,7 +134,7 @@ where
                 Phase::Calling { call, lease } => {
                     let result = call.poll_receive(token, Some((lease, &wake)), &mut this.codec);
                     if result.is_ready() {
-                        lease.clear();
+                        *lease = None;
                     }
                     return result;
                 }

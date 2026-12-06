@@ -1,6 +1,7 @@
 use std::{borrow::Borrow, convert::Infallible, num::NonZero};
 
 use line::error;
+use o3::buffer;
 
 use crate::{
     h1::{
@@ -43,7 +44,7 @@ pub(in crate::h1::head::request) struct Start {
 pub(in crate::h1::head::request) struct Kind;
 
 impl Start {
-    pub(super) fn try_new<S: o3::buffer::raw::Source, P: Borrow<line::Parts>>(
+    pub(super) fn try_new<S: buffer::raw::Source, P: Borrow<line::Parts>>(
         line: line::Request<S, P>,
         limit: Limit,
     ) -> Result<Self, ParseError<Infallible>> {
@@ -53,14 +54,10 @@ impl Start {
         Self::from(line).map_err(ParseError::Boundary)
     }
 
-    pub(super) fn from<S: o3::buffer::raw::Source, P: Borrow<line::Parts>>(
+    pub(super) fn from<S: buffer::raw::Source, P: Borrow<line::Parts>>(
         line: line::Request<S, P>,
     ) -> Result<Self, Boundary> {
-        let fields = line.end();
-        let fields = u32::try_from(fields).map_err(|_| Boundary::TooLarge {
-            actual: fields,
-            limit: u32::MAX as usize,
-        })?;
+        let fields = Boundary::fields(line.end())?;
         Ok(Self {
             target: line.target_span(),
             plan: line.plan(),
@@ -110,8 +107,11 @@ impl state::Kind for Kind {
     type Fields = Fields;
     type Parts = Plan;
 
-    fn start<E>(self, bytes: &[u8]) -> Result<line::Progress<Start>, ParseError<E>> {
-        let progress = match line::Request::progress(bytes) {
+    fn start<const CLOSED: bool, E>(
+        self,
+        bytes: &[u8],
+    ) -> Result<line::Progress<Start>, ParseError<E>> {
+        let progress = match line::Request::progress::<CLOSED>(bytes) {
             Ok(progress) => progress,
             Err(error::Request::Syntax) => return Err(ParseError::invalid()),
             Err(error::Request::Target(cause)) => {

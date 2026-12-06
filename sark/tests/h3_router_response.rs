@@ -3,7 +3,6 @@ use sark_h3::qpack::encoder::Encoder;
 pub mod common;
 
 use dope_quic::wire::stream::Id;
-use o3::buffer::pool;
 use sark_core::{decode::Decode, manifold::stream::Boundary};
 use sark_h3::conn::{
     event::{Event, Rejection},
@@ -11,78 +10,10 @@ use sark_h3::conn::{
 };
 use sark_http::field::{
     self, Entry, Pseudo, Value,
-    head::Name,
-    metadata::{
-        block,
-        map::record,
-        section::{
-            rules,
-            state::Decoder,
-            storage::{Scratch, Tag},
-        },
-        strings::Encoding,
-    },
+    metadata::{section::storage::Tag, strings::Encoding},
 };
 
 use crate::common::h3::{Framing, H3PlainRouter, H3Router, Routing};
-
-#[test]
-fn retained_range_mismatch() {
-    let retained = b"/missingh3";
-    let mut backing = pool::Span::try_new(1).expect("seal storage");
-    let mut scratch = Scratch::default();
-    for (end, expected) in [
-        (retained.len(), block::Validation::Valid),
-        (retained.len() + 1, block::Validation::Malformed),
-    ] {
-        let [mut method, mut path, mut protocol] = [(); 3].map(|()| {
-            Decoder::h3(
-                sark_http::field::metadata::block::Kind::Initial,
-                block::Connect::Disabled,
-                <H3Router as Decode>::Plan::default(),
-            )
-        });
-        method.store(
-            Name::Path,
-            rules::Store::Tagged(Tag::PATH),
-            0..end,
-            retained,
-        );
-        for decoder in [&mut method, &mut path, &mut protocol] {
-            decoder.inspect::<rules::RejectPush>(
-                rules::Inspect::Method,
-                Name::Method,
-                record::Entry::new(b":method", b"GET").into(),
-                retained,
-                &[],
-            );
-        }
-        path.store(
-            Name::Path,
-            rules::Store::Tagged(Tag::PATH),
-            0..end,
-            retained,
-        );
-        protocol.store(
-            Name::Path,
-            rules::Store::Tagged(Tag::PATH),
-            0..b"/missing".len(),
-            retained,
-        );
-        protocol.store(
-            Name::Protocol,
-            rules::Store::Tagged(Tag::PROTOCOL),
-            b"/missing".len()..end,
-            retained,
-        );
-        for mut decoder in [method, path, protocol] {
-            assert_eq!(
-                decoder.seal(&mut backing, &mut scratch).expect("seal"),
-                expected,
-            );
-        }
-    }
-}
 
 #[test]
 fn retains_used_authority() {

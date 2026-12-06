@@ -11,11 +11,7 @@ use crate::{
     },
 };
 use dope::{
-    core::driver::{
-        Local,
-        route::Identity,
-        schedule::{app::Work, clock, ready},
-    },
+    core::driver::{Local, route::Identity, schedule::clock},
     manifold::network::{listener::conn::Id, wire},
 };
 use o3::{
@@ -36,7 +32,7 @@ use sark_h2::{
         app,
         runtime::input,
         state::Projection,
-        task::{response::Deadline, timers},
+        task::{self, response::Deadline, timers},
     },
     stream::Key,
 };
@@ -111,16 +107,10 @@ where
     unsafe fn drive<'s, 'w, 'work, W, M, D>(
         self: Pin<&mut Self>,
         state: &mut Self::State,
-        native: &mut Connection<'d, event::Ignore>,
-        mut source: Option<&mut input::raw::Source<'s, 'w, 'd, W>>,
+        (native, mut source): app::raw::Ingress<'_, 's, 'w, 'd, Self::Fields, Self::Evidence, W>,
         _: &mut (),
-        _: &(),
-        work: Work<'work, 'd>,
-        owner: Id<'d, ID>,
-        wake: ready::Target<'d>,
+        turn: task::raw::Turn<'_, 'work, 'd, Id<'d, ID>, M, D, ()>,
         driver: &mut Local<'d>,
-        _: &mut M,
-        report: &mut D,
         egress: schedule::Egress,
     ) -> Result<drain::Progress, app::Error<Failure>>
     where
@@ -130,6 +120,13 @@ where
         D: app::Diagnostic<Failure, Id<'d, ID>>,
     {
         use crate::server::output::raw;
+        let task::raw::Turn {
+            work,
+            owner,
+            wake,
+            report,
+            ..
+        } = turn;
 
         if matches!(egress, schedule::Egress::Released) {
             state.released();

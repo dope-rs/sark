@@ -22,25 +22,13 @@ use crate::{
         owners::Projection,
         requests,
         server::{
+            self,
             deadline::{self, State},
             failure,
+            task::ingress::head,
         },
     },
 };
-
-pub(in crate::manifold) enum Retire {
-    Target(manifold::Error),
-    Schedule(deadline::Error),
-}
-
-impl Retire {
-    pub(in crate::manifold) fn code(self) -> frame::ErrorCode {
-        match self {
-            Self::Target(error) => error.code(),
-            Self::Schedule(error) => error.code(),
-        }
-    }
-}
 
 pub(in crate::manifold) fn removed<'d, P, E, const ID: u8, R>(
     h3: &mut manifold::Session<'d, P, block::Plan>,
@@ -49,7 +37,7 @@ pub(in crate::manifold) fn removed<'d, P, E, const ID: u8, R>(
     quic: &mut scope::Access<'_, 'd, ID, R>,
     id: requests::Id,
     discard: bool,
-) -> Result<(), Retire>
+) -> Result<(), frame::ErrorCode>
 where
     P: rules::Policy,
     E: State<'d>,
@@ -63,8 +51,10 @@ pub(in crate::manifold) fn retained<'d, E: State<'d>>(
     deadline: &mut E,
     id: requests::Id,
     now: clock::Moment<'d>,
-) -> Result<(), Retire> {
-    deadline.transition(id, timeline::Transition::Retired, now).map_err(Retire::Schedule)
+) -> Result<(), frame::ErrorCode> {
+    deadline
+        .transition(id, timeline::Transition::Retired, now)
+        .map_err(deadline::Error::code)
 }
 
 pub(super) fn slot<'d, P: rules::Policy, const ID: u8, R>(
@@ -72,27 +62,29 @@ pub(super) fn slot<'d, P: rules::Policy, const ID: u8, R>(
     quic: &mut scope::Access<'_, 'd, ID, R>,
     id: requests::Id,
     discard: bool,
-) -> Result<(), Retire>
+) -> Result<(), frame::ErrorCode>
 where
     R: stream::Recv,
 {
-    let resident = h3.bind(quic, id.local()).map_err(Retire::Target)?;
+    let resident = h3.bind(quic, id.local()).map_err(|error| error.code())?;
     if discard {
         let eof = quic
-            .registry().try_recv_eof(resident)
-            .map_err(|error| Retire::Target(error.into()))?;
+            .registry()
+            .try_recv_eof(resident)
+            .map_err(|error| manifold::Error::from(error).code())?;
         h3.ingress()
             .reject(quic, id.stream_id())
-            .map_err(Retire::Target)?;
+            .map_err(|error| error.code())?;
         if !eof {
             let code = errors::Code::from_u16(frame::ErrorCode::RequestCancelled.wire_code());
-            quic.sender().try_stop(resident, code)
-                .map_err(|error| Retire::Target(error.into()))?;
+            quic.sender()
+                .try_stop(resident, code)
+                .map_err(|error| manifold::Error::from(error).code())?;
         }
     }
     let rejected = schedule::Status::new(h3.h3()).is_rejected(id.stream_id());
-    let bound =
-        Bound::try_new(quic, resident, id.slot()).map_err(|error| Retire::Target(error.into()))?;
+    let bound = Bound::try_new(quic, resident, id.slot())
+        .map_err(|error| manifold::Error::from(error).code())?;
     if rejected {
         bound.unbind();
     } else {
@@ -101,24 +93,23 @@ where
     Ok(())
 }
 
-pub(in crate::manifold) fn duplex<'d, P, E, const ID: u8, O, R>(
-    result: Result<(), frame::ErrorCode>,
-    h3: &mut manifold::Session<'d, P, block::Plan>,
-    deadline: &mut E,
-    sink: &mut O,
-    quic: &mut scope::Access<'_, 'd, ID, R>,
-    handle: id::Handle<id::Driver<'d>, ID>,
-    now: clock::Moment<'d>,
+pub(in crate::manifold) fn duplex<'d, A, E, const ID: u8, O, R>(
+    native: &mut head::Head<'_, '_, 'd, A, O, E, R, ID>,
     id: requests::Id,
+    result: Result<(), frame::ErrorCode>,
 ) -> ControlFlow<()>
 where
-    P: rules::Policy,
+    A: server::raw::Application<'d, ID>,
     E: State<'d>,
     O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
         + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
     O::Retention: release::Mode,
     R: stream::Retain<'d>,
 {
+    let h3 = &mut *native.h3;
+    let quic = &mut *native.conn;
+    let sink = &mut *native.life;
+    let handle = native.handle;
     let stream = id.stream_id();
     let closed: Result<(), manifold::Error> = 'close: {
         if let Err(error) = h3.ingress().reject(quic, stream) {
@@ -153,13 +144,13 @@ where
     } else {
         life::Outcome::Rejected
     };
-    let retired = removed(h3, deadline, now, quic, id, false);
+    let retired = removed(h3, native.deadline, native.now, quic, id, false);
     exchange::Id::new(handle, stream).retire(sink, outcome);
     if let Err(error) = closed {
         manifold::close_connection_scoped(quic, error.code());
     }
-    if let Err(error) = retired {
-        manifold::close_connection_scoped(quic, error.code());
+    if let Err(code) = retired {
+        manifold::close_connection_scoped(quic, code);
     }
     if result.is_ok() && !quic.view().output().lifecycle.state.is_closing() {
         ControlFlow::Continue(())

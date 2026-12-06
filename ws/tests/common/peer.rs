@@ -10,10 +10,7 @@ use std::{
 };
 
 use dope::core::dope_sys::io::reactor::event;
-use dope::core::executor::{
-    self, session,
-    task::PollFn,
-};
+use dope::core::executor::{self, session, task::PollFn};
 use dope_test::fibers;
 use sark_ws::{frame, mask};
 
@@ -45,7 +42,10 @@ pub trait Peer: Sized {
                 app,
                 PollFn::new(|cx| match run() {
                     Err(Read::Io(error))
-                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        ) =>
                     {
                         cx.wake();
                         Poll::Pending

@@ -2,21 +2,19 @@ use o3::depot::index::set;
 use o3::mem::slot;
 use std::{cell::Cell, fmt::Debug, iter, num::NonZero, time::Duration};
 
-use dope::core::BranchError;
-use dope::core::client::provider::Error;
+use dope::core::client::provider;
 use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
-use dope::core::driver::settings::{self, errors};
-use dope::core::executor::{self, session::Session};
+use dope::core::driver::settings;
+use dope::core::executor::{self, session::Observed};
 use dope::core::io::socket::Listener;
 use dope::core::topology::lending::Error::{Build, Run};
 use dope::manifold::app::creation;
 use dope::manifold::app::receive::limits::Budget;
 use dope::manifold::network::{
-    listener::{ExecutionError, Watch, conn::Id, handler::failures::Close},
+    listener::{Watch, conn::Id, handler::failures::Close},
     wire,
 };
 use dope_test::reclaim::Reports;
-use o3::alloc;
 use o3::base::cell::region::{self, Token};
 use o3::buffer::hold::limits::Bound;
 use sark_core::life::{exchange, mode};
@@ -28,7 +26,7 @@ use sark_grpc::server::{
     config::{Call, Limits},
     runtime::{run::Failure, state},
 };
-use sark_h1::server::{listener::bind, run::prepare};
+use sark_h1::server::listener::bind;
 use sark_h2::conn::config;
 use sark_h2::frame::numbers::ErrorCode;
 use sark_h2::server::{
@@ -152,7 +150,10 @@ unsafe impl<'d> call::raw::Application<'d> for OwnedRpc {
     ) {
         let () = unsafe { Self::Call::route(&mut call) };
         let result = match unsafe { Self::Call::complete::<()>(&mut call, &mut ready, &mut io) } {
-            Ok(()) => unsafe { Self::Call::unary(&mut call, &mut io, &[8u8, 1], limits) },
+            Ok(()) => {
+                let reply = b"\x08\x01\x12\x14abcdefghijklmnopqrst";
+                unsafe { Self::Call::unary(&mut call, &mut io, reply, limits) }
+            }
             Err(code) => Err(code),
         };
         if let Err(code) = result {
@@ -164,8 +165,6 @@ unsafe impl<'d> call::raw::Application<'d> for OwnedRpc {
 
 #[derive(Debug)]
 pub enum Setup {
-    Prepare(BranchError<prepare::Error, errors::Claim>),
-    Bank(alloc::Error),
     Limits(server::ConfigError),
     Protocol(config::Error),
     Listener(creation::Error),
@@ -176,20 +175,20 @@ impl OwnedRpc {
     pub fn run<C: executor::Build>(
         context: C,
         listener: Listener,
-    ) -> Result<
-        (Snapshot, Result<usize, Unexpected>, Reports<1>),
-        Error<(), Setup, (), ExecutionError, C::Shutdown>,
-    > {
+    ) -> (Snapshot, Result<usize, Unexpected>, Reports<1>)
+    where
+        <C::Shutdown as executor::Startup>::Error: Debug,
+    {
         let plan = Plan::new(listener.local_addr(), Duration::from_secs(2))
             .build()
             .gated_scoped();
         let (plan, clock, layout) = plan
             .with_bound(listener)
             .prepare()
-            .map_err(|cause| Error::build(Setup::Prepare(cause)))?;
+            .expect("prepare listener");
         let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let bank = Bank::<OwnedRpc>::try_new(NonZero::<u32>::MIN, Limits::default())
-            .map_err(|cause| Error::build(Setup::Bank(cause)))?;
+        let bank =
+            Bank::<OwnedRpc>::try_new(NonZero::<u32>::MIN, Limits::default()).expect("gRPC bank");
         let counters = Duplex::default();
         let state = State {
             counters: &counters,
@@ -197,11 +196,11 @@ impl OwnedRpc {
             hold_output_on_finish: false,
         };
         let failed = Cell::new(Ok(0));
-        let native = context.try_build(layout).map_err(|cause| Error::Create {
-            operation: (),
-            cause,
-        })?;
-        let result = native.run(
+        let mut place = Default::default();
+        let native = context
+            .try_build(layout, &mut place)
+            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
+        native.observe(
             (),
             (),
             |(), _, session| {
@@ -212,7 +211,7 @@ impl OwnedRpc {
                     let h2 = App::plain(&bank, protocol, Construction(&failed))
                         .map_err(|cause| Build(Setup::Protocol(cause)))?;
                     let (prepared, deadline) = plan
-                        .prepare_in(wire::Identity, &clock, &mut session.driver())
+                        .prepare_in(wire::Identity, &clock, session.driver())
                         .map_err(|cause| Build(Setup::Listener(cause)))?;
                     let binding = prepared.binding(session.driver().driver_ref());
                     let budget = Budget::new(Bound::new(4096), 0);
@@ -231,9 +230,9 @@ impl OwnedRpc {
                     let outcome = {
                         let (watch, wait) = watch.split();
                         let root = prepared
-                            .build(app, watch, &mut session.driver())
+                            .build(app, watch, session.driver())
                             .map_err(|cause| Build(Setup::Listener(cause)))?;
-                        Session::run_for(session, root, Duration::from_secs(2), |app| {
+                        Observed::run_for(session, root, Duration::from_secs(2), |app| {
                             app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                         })
                     };
@@ -241,9 +240,9 @@ impl OwnedRpc {
                 })
             },
             &mut reports,
+            |reports, outcome| provider::finish(reports, outcome, crate::common::expect),
         );
-        Error::completed(result)?;
-        Ok((counters.snapshot(), failed.into_inner(), reports))
+        (counters.snapshot(), failed.into_inner(), reports)
     }
 }
 
@@ -254,25 +253,25 @@ sark_fiber::define_cleartext_route! {
 }
 
 impl OwnedRpc {
-    pub fn run_plain<C: executor::Build>(
-        context: C,
-        listener: Listener,
-    ) -> Result<Reports<1>, Error<(), Setup, (), ExecutionError, C::Shutdown>> {
+    pub fn run_plain<C: executor::Build>(context: C, listener: Listener) -> Reports<1>
+    where
+        <C::Shutdown as executor::Startup>::Error: Debug,
+    {
         let plan = Plan::new(listener.local_addr(), Duration::from_secs(2))
             .build()
             .scoped::<true>();
         let (plan, clock, layout) = plan
             .with_bound(listener)
             .prepare()
-            .map_err(|cause| Error::build(Setup::Prepare(cause)))?;
+            .expect("prepare listener");
         let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-        let bank = Bank::<OwnedRpc>::try_new(NonZero::<u32>::MIN, Limits::default())
-            .map_err(|cause| Error::build(Setup::Bank(cause)))?;
-        let native = context.try_build(layout).map_err(|cause| Error::Create {
-            operation: (),
-            cause,
-        })?;
-        let result = native.run(
+        let bank =
+            Bank::<OwnedRpc>::try_new(NonZero::<u32>::MIN, Limits::default()).expect("gRPC bank");
+        let mut place = Default::default();
+        let native = context
+            .try_build(layout, &mut place)
+            .unwrap_or_else(|error| panic!("driver creation: {:?}", error.kind()));
+        native.observe(
             (),
             (),
             |(), _, session| {
@@ -282,7 +281,7 @@ impl OwnedRpc {
                 let h2 = App::plain(&bank, protocol, Close)
                     .map_err(|cause| Build(Setup::Protocol(cause)))?;
                 let (prepared, deadline) = plan
-                    .prepare_in(wire::Identity, &clock, &mut session.driver())
+                    .prepare_in(wire::Identity, &clock, session.driver())
                     .map_err(|cause| Build(Setup::Listener(cause)))?;
                 let binding = prepared.binding(session.driver().driver_ref());
                 let budget = Budget::new(Bound::new(4096), 0);
@@ -300,17 +299,17 @@ impl OwnedRpc {
                 let outcome = {
                     let (watch, wait) = watch.split();
                     let root = prepared
-                        .build(app, watch, &mut session.driver())
+                        .build(app, watch, session.driver())
                         .map_err(|cause| Build(Setup::Listener(cause)))?;
-                    Session::run_for(session, root, Duration::from_secs(2), |app| {
+                    Observed::run_for(session, root, Duration::from_secs(2), |app| {
                         app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                     })
                 };
                 watch.finish(outcome).map_err(Run)
             },
             &mut reports,
+            |reports, outcome| provider::finish(reports, outcome, crate::common::expect),
         );
-        Error::completed(result)?;
-        Ok(reports)
+        reports
     }
 }

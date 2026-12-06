@@ -75,7 +75,7 @@ impl Random {
         Self(seed)
     }
     pub fn bytes(&mut self, bound: NonZero<usize>) -> Vec<u8> {
-        let len = self.advance() % bound.get();
+        let len = self.advance() % bound;
         iter::repeat_with(|| b'a' + (self.advance() % 26) as u8)
             .take(len)
             .collect()

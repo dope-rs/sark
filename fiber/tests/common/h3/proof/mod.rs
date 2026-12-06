@@ -32,7 +32,7 @@ use dope::{
 use dope_quic::conn::life::options::Options;
 use dope_quic::runtime::{
     endpoint::{config::Config, server::Plan},
-    receive, routing,
+    routing,
 };
 use dope_quic::rustls::ServerConfig;
 use dope_quic::{
@@ -333,13 +333,7 @@ impl Network {
         tls: ServerConfig,
         options: Options,
         endpoint: Config,
-    ) -> Result<
-        (
-            Plan<'g, LISTENER, receive::Retained, routing::Plain>,
-            net::UdpSocket,
-        ),
-        sessions::Error<'g>,
-    > {
+    ) -> sessions::Planned<'g, routing::Plain, net::UdpSocket> {
         use sessions::Error;
         let plan = Plan::new(address, tls, options, endpoint).map_err(Error::Endpoint)?;
         Ok((plan, port))

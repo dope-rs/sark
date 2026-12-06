@@ -69,6 +69,7 @@ unsafe impl<'d> task::raw::Incoming<'d> for Incoming<'d> {
     type BodyTag = Phase;
     type BodyState = ();
     const HEAD: Phase = Phase::Head;
+    const STATUS: Phase = Phase::Status;
     const BODY: Phase = Phase::Body;
     fn state(_: &()) -> State {
         State::Complete(life::Outcome::Completed)
@@ -105,7 +106,7 @@ unsafe impl<'d> task::raw::Incoming<'d> for Incoming<'d> {
             }
             Phase::Status => {
                 response::raw::retire::<_, _, _, _, LOCAL, CLOSED>(conn, owner, key, mode, code);
-                drop(input.into_uninit());
+                input.into_uninit();
                 return Ok(());
             }
             Phase::Head => {
@@ -154,18 +155,15 @@ pub(super) unsafe fn close<'d, F: rules::Policy, E: event::Evidence>(
         let key = entry.key();
         let pointer = NonNull::from(entry.get_mut());
         let value = unsafe { input.project(pointer) };
-        let vacant = unsafe { metadata.as_ptr().read() }.into_uninit();
-        let result =
-            <Incoming<'d> as task::raw::Incoming<'d>>::reset::<_, _, _, _, _, false, false>(
-                value,
-                &mut ledger,
-                conn,
-                (),
-                key,
-                &mut mode::Disabled,
-                numbers::ErrorCode::NoError,
-            );
-        drop(vacant);
-        result
+        unsafe { metadata.as_ptr().read() }.into_uninit();
+        <Incoming<'d> as task::raw::Incoming<'d>>::reset::<_, _, _, _, _, false, false>(
+            value,
+            &mut ledger,
+            conn,
+            (),
+            key,
+            &mut mode::Disabled,
+            numbers::ErrorCode::NoError,
+        )
     })
 }

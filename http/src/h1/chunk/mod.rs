@@ -209,7 +209,11 @@ impl Framer {
                             } => {
                                 wire = end;
                                 self.phase = ControlFlow::Break(trailers);
-                                break 'scan M::complete(input, consumed.saturating_add(pos), bytes);
+                                break 'scan M::complete(
+                                    input,
+                                    consumed.saturating_add(pos),
+                                    bytes,
+                                );
                             }
                         }
                     }

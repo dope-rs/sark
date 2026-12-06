@@ -1,3 +1,4 @@
+use crate::block::Plan;
 use crate::{
     conn::{DataBlock, event, machine::streams},
     frame::numbers::{self, ErrorCode},
@@ -47,10 +48,11 @@ use std::{
 };
 
 /// # Safety
-/// The original row owns its input loans and final output; TASK has a disjoint output prefix.
-/// Work and idle-header admissions retain this connection loan.
-pub(in crate::server) unsafe fn execute<
+/// Input fields retain their original loans through response consumption.
+/// TASK has a disjoint output prefix; the final output layout is admitted.
+pub(in crate::server::task) unsafe fn complete_buffered<
     'row,
+    'value,
     'd,
     I,
     Q,
@@ -58,7 +60,6 @@ pub(in crate::server) unsafe fn execute<
     Route,
     S,
     H,
-    V,
     F,
     E,
     Owner: Copy,
@@ -71,26 +72,21 @@ pub(in crate::server) unsafe fn execute<
 >(
     mut row: entry::raw::Slot<'row, stream::Key, I, N, LIVE>,
     head: H,
-    mut value: V,
+    body: slot::Occupied<
+        'value,
+        flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered, C::Parts>,
+    >,
     carrier: &mut Connection<'d, F, E>,
-    owner: Owner,
     app: &S,
     storage: A,
-    mode: &mut M,
-    report: &mut P,
+    turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
 ) -> ControlTurn<crate::conn::DataBlock>
 where
     I: task::raw::Incoming<'d>,
     Q: route::Schema<Body = C>,
     C: flow::raw::Buffer<'d>,
     H: Borrow<RequestHead<Q>>,
-    V: BorrowMut<<C as flow::raw::Codec<'d>>::Output<Infallible, Infallible>>,
     Route: manifold::Route<S, Request = Q>,
-    for<'v> Q: route::Project<
-            'd,
-            &'v mut <C as flow::raw::Codec<'d>>::Output<Infallible, Infallible>,
-            Infallible,
-        >,
     for<'v> Route: manifold::Invoke<
             'd,
             S,
@@ -110,8 +106,30 @@ where
         assert!(size_of::<I>() >= size_of::<response::raw::HeadLayout<'d, I::HeadTag>>());
         assert!(align_of::<I>() >= align_of::<response::raw::HeadLayout<'d, I::HeadTag>>());
     }
+    let owner = turn.owner;
+    let mode = &mut *turn.mode;
+    let report = &mut *turn.report;
     let key = row.key();
     let call = identify(owner, key);
+    let mut value = match flow::raw::Receiver::complete(body) {
+        Ok(value) => value,
+        Err(rejected) => {
+            let (body, _error) = rejected.into_parts();
+            let code = ErrorCode::RefusedStream;
+            if TASK {
+                drop(head);
+                drop(body);
+                row.into_uninit();
+            } else {
+                row.into_uninit();
+                drop(head);
+                drop(body);
+            }
+            drop(storage);
+            reject::raw::close::<_, _, _, _, TASK>(carrier, call, code, mode);
+            return ControlTurn::idle();
+        }
+    };
     let mut local = mem::MaybeUninit::<response::Head<'d>>::uninit();
     let dest = if TASK {
         unsafe { response::raw::HeadLayout::<I::HeadTag>::head::<I>(row.as_mut_ptr()) }
@@ -159,14 +177,13 @@ where
             drop(error);
             drop(value);
             drop(target);
-            drop(row.into_uninit());
+            row.into_uninit();
         } else {
-            let vacant = row.into_uninit();
+            row.into_uninit();
             drop(head);
             drop(error);
             drop(value);
             drop(target);
-            drop(vacant);
         }
         reject::raw::close::<_, _, _, _, TASK>(
             carrier,
@@ -179,7 +196,7 @@ where
     drop(head);
     drop(value);
     if TASK {
-        drop(target.into_uninit());
+        target.into_uninit();
     } else {
         let dest = unsafe { response::raw::HeadLayout::<I::HeadTag>::head::<I>(row.as_mut_ptr()) };
         unsafe { dest.as_ptr().write(target.into_inner()) };
@@ -222,94 +239,6 @@ where
     }
 }
 
-/// # Safety
-/// Input fields retain their original loans through response consumption.
-/// TASK has a disjoint output prefix; the final output layout is admitted.
-pub(in crate::server::task) unsafe fn complete_buffered<
-    'row,
-    'value,
-    'd,
-    I,
-    Q,
-    C,
-    Route,
-    S,
-    H,
-    F,
-    E,
-    Owner: Copy,
-    M,
-    P,
-    A,
-    const N: usize,
-    const LIVE: bool,
-    const TASK: bool,
->(
-    row: entry::raw::Slot<'row, stream::Key, I, N, LIVE>,
-    head: H,
-    body: slot::Occupied<
-        'value,
-        flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered, C::Parts>,
-    >,
-    carrier: &mut Connection<'d, F, E>,
-    owner: Owner,
-    app: &S,
-    storage: A,
-    mode: &mut M,
-    report: &mut P,
-) -> ControlTurn<crate::conn::DataBlock>
-where
-    I: task::raw::Incoming<'d>,
-    Q: route::Schema<Body = C>,
-    C: flow::raw::Buffer<'d>,
-    H: Borrow<RequestHead<Q>>,
-    Route: manifold::Route<S, Request = Q>,
-    for<'v> Q: route::Project<
-            'd,
-            &'v mut <C as flow::raw::Codec<'d>>::Output<Infallible, Infallible>,
-            Infallible,
-        >,
-    for<'v> Route: manifold::Invoke<
-            'd,
-            S,
-            &'v mut <C as flow::raw::Codec<'d>>::Output<Infallible, Infallible>,
-            Infallible,
-        >,
-    F: rules::Policy,
-    E: event::Evidence,
-    M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-    P: task::raw::Diagnostics<Owner, M, E, TASK>,
-    A: StreamSlot<Route::Stream<'d>>,
-    A::Owner: response::raw::Stored<'d, Owner>,
-{
-    let call = identify(owner, row.key());
-    let value = match flow::raw::Receiver::complete(body) {
-        Ok(value) => value,
-        Err(rejected) => {
-            let (body, _error) = rejected.into_parts();
-            let code = ErrorCode::RefusedStream;
-            if TASK {
-                drop(head);
-                drop(body);
-                drop(row.into_uninit());
-            } else {
-                let vacant = row.into_uninit();
-                drop(head);
-                drop(body);
-                drop(vacant);
-            }
-            drop(storage);
-            reject::raw::close::<_, _, _, _, TASK>(carrier, call, code, mode);
-            return ControlTurn::idle();
-        }
-    };
-    unsafe {
-        execute::<I, Q, C, Route, S, _, _, F, E, Owner, M, P, A, N, LIVE, TASK>(
-            row, head, value, carrier, owner, app, storage, mode, report,
-        )
-    }
-}
-
 pub(in crate::server::task) unsafe fn complete<
     'slot,
     'reg,
@@ -330,7 +259,7 @@ pub(in crate::server::task) unsafe fn complete<
     ready: streams::Writer<
         '_,
         'd,
-        crate::ServerRole,
+        Plan,
         F,
         Shared<resident::State<'d>>,
         rules::RejectPush,

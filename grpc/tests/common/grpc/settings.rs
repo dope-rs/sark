@@ -1,17 +1,13 @@
 use std::{cell::Cell, convert::Infallible, fmt, net};
 
 use crate::common::grpc::session::App;
-use dope::core::driver::life::creation::Cause;
 use dope::core::driver::route::{FrameworkTag, Identity, KeyTag, Tag, kind, table::conn};
 use dope::core::driver::settings::{self, claim::Needs, errors};
-use dope::core::executor::{
-    self,
-    session::{self, Session},
-};
+use dope::core::executor::{self, session::Observed};
 use dope::core::io::socket::{self, Listener, option};
 use dope::manifold;
 use dope::manifold::app::env::quota;
-use dope::manifold::network::listener::{ExecutionError, config::Flights};
+use dope::manifold::network::listener::config::Flights;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::timing;
 use dope::net::tcp;
@@ -23,7 +19,6 @@ use sark_grpc::server::{
     config::Limits,
     runtime::{run, state},
 };
-use sark_h2::conn::config;
 use sark_h2::server::{
     self,
     app::{self, Fault},
@@ -92,23 +87,9 @@ impl Settings {
         context: C,
         listener: Listener,
         report: R,
-        finish: impl for<'cause> FnOnce(
-            Result<
-                Result<
-                    Result<
-                        Result<(), ExecutionError>,
-                        session::Error<
-                            Result<(), ExecutionError>,
-                            <C::Shutdown as executor::Startup>::Error,
-                        >,
-                    >,
-                    manifold::BuildError<config::Error>,
-                >,
-                Cause<'cause, &'cause Infallible>,
-            >,
-        ),
     ) -> Result<Vec<crate::common::Reported>, Error>
     where
+        <C::Shutdown as executor::Startup>::Error: fmt::Debug,
         for<'d> R:
             Fault<'d, wire::Identity, run::Failure, KeyTag<H2>, runtime::Build<state::Error>>,
     {
@@ -131,23 +112,23 @@ impl Settings {
                 let (install, protocol) = plan.into_install(wire::Identity);
                 let app =
                     App::plain(bank, protocol, report).map_err(manifold::BuildError::Factory)?;
-                let hash = HashState::new(&core.driver(), listener::Domain::for_listener(H2));
+                let hash = HashState::new(core.driver(), listener::Domain::for_listener(H2));
                 let prepared = install
-                    .prepare(hash, &mut core.driver())
+                    .prepare(hash, core.driver())
                     .map_err(manifold::BuildError::Create)?;
                 let mut watch = listener::Watch::new();
                 let result = {
                     let (watch, wait) = watch.split();
                     let native = prepared
-                        .build(app, watch, &mut core.driver())
+                        .build(app, watch, core.driver())
                         .map_err(manifold::BuildError::Create)?;
-                    Session::run(core, native, |app| {
+                    Observed::run(core, native, |app| {
                         app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                     })
                 };
                 Ok::<_, manifold::BuildError<_>>(watch.finish(result))
             },
-            finish,
+            |native| assert!(matches!(&native, Ok(Ok(Ok((Ok(()), None))))), "{native:?}"),
         );
         reports.into_events().map_err(Error::Reclaim)
     }

@@ -1,5 +1,9 @@
 use sark_http::{
-    h1::{field, framing, head, head::request::{Parts, scan}, switch},
+    h1::{
+        field, framing, head,
+        head::request::{Parts, scan},
+        switch,
+    },
     payload::response::Method,
 };
 
@@ -42,7 +46,9 @@ fn upgrade_selection() {
 fn retention_length() {
     let method = "M".repeat(257);
     let target = format!("/{}", "p".repeat(4096));
-    let wire = format!("{method} {target} HTTP/1.1\r\nHost: example.test\r\nConnection: upgrade\r\nUpgrade: h2c, websocket\r\nUpgrade: chat/1\r\n\r\n");
+    let wire = format!(
+        "{method} {target} HTTP/1.1\r\nHost: example.test\r\nConnection: upgrade\r\nUpgrade: h2c, websocket\r\nUpgrade: chat/1\r\n\r\n"
+    );
     let mut seen = Vec::new();
     let mut parser = scan::State::new(wire.as_bytes(), head::Limit::DEFAULT);
     while let Some(field) = parser.read_borrowed::<()>().expect("parser operation") {

@@ -1,5 +1,5 @@
 use dope::core::dope_sys::io::reactor::event::Report;
-use std::{convert::Infallible, net::SocketAddr, num::NonZero, time::Duration};
+use std::{net::SocketAddr, num::NonZero, time::Duration};
 
 use dope::core::{
     driver::schedule::clock,
@@ -11,7 +11,7 @@ use sark_http::method::Method;
 use self::stream::Exchange;
 use crate::common::client::{
     Shutdown,
-    runtime::{Error, Failure, WaitError, origins, pools},
+    runtime::{origins, pools},
 };
 
 pub mod events;
@@ -56,7 +56,7 @@ impl Flavor {
         Ok(())
     }
 
-    fn pair<'app, 'd: 'app, D: executor::raw::App<'d>, C: Request<'app, 'd>>(
+    fn fetch_pair<'app, 'd: 'app, D: executor::raw::App<'d>, C: Request<'app, 'd>>(
         app: &mut session::App<'_, '_, 'd, D, Shutdown>,
         client: &C,
         start: clock::Deadline<'d>,
@@ -77,90 +77,80 @@ impl Flavor {
         Ok(codes)
     }
 
-    pub fn try_gets<R>(
+    pub fn gets(
         self,
         addr: SocketAddr,
         config: Config,
         capacity: NonZero<usize>,
         first: &[&str],
-        second: &[&str],
-        gap: Option<Duration>,
-        check: impl for<'d> FnOnce(Result<Vec<u16>, Exchange<'d>>) -> R,
-    ) -> Result<R, Error<R>> {
+        after: Option<(Duration, &[&str])>,
+    ) -> Vec<u16> {
+        let count = first.len() + after.map_or(0, |(_, paths)| paths.len());
         match self {
             Self::Fixed => pools::Plan::new(addr, config, capacity.get(), 1)
-                .map_err(|error| Error::build(Failure::Plan(error)))?
+                .expect("HTTP client plan")
                 .enter(
                     (),
                     |mut app| {
-                        let result = (|| {
-                            app.wait().map_err(Exchange::Wait)?;
-                            let mut codes = Vec::with_capacity(first.len() + second.len());
-                            Self::fetch(app.app, &app.handle, first, &mut codes)?;
-                            if let Some(gap) = gap {
-                                let sleep = app.handle.sleep(gap).map_err(Exchange::Timer)?;
-                                app.app.drive(sleep).map_err(Exchange::Drive)?;
-                            }
-                            Self::fetch(app.app, &app.handle, second, &mut codes)?;
-                            Ok(codes)
-                        })();
-                        Ok::<R, Infallible>(check(result))
+                        app.wait().expect("fixed connector ready");
+                        let mut codes = Vec::with_capacity(count);
+                        Self::fetch(app.app, &app.handle, first, &mut codes)
+                            .expect("batch response");
+                        if let Some((gap, second)) = after {
+                            let sleep = app.handle.sleep(gap).expect("inter-request timer");
+                            app.app.drive(sleep).expect("inter-request delay");
+                            Self::fetch(app.app, &app.handle, second, &mut codes)
+                                .expect("batch response");
+                        }
+                        codes
                     },
                     &mut Shutdown,
                 ),
             Self::OnDemand => origins::Plan::new(config, 1, 1, 1)
-                .map_err(|error| Error::build(Failure::DynamicPort(error)))?
+                .expect("on-demand HTTP client plan")
                 .enter(
                     (),
                     |app| {
-                        let result = (|| {
-                            let mut codes = Vec::with_capacity(first.len() + second.len());
-                            Self::fetch(app.app, &app.handle, first, &mut codes)?;
-                            if let Some(gap) = gap {
-                                let sleep = app.handle.sleep(gap).map_err(Exchange::Timer)?;
-                                app.app.drive(sleep).map_err(Exchange::Drive)?;
-                            }
-                            Self::fetch(app.app, &app.handle, second, &mut codes)?;
-                            Ok(codes)
-                        })();
-                        Ok::<R, Infallible>(check(result))
+                        let mut codes = Vec::with_capacity(count);
+                        Self::fetch(app.app, &app.handle, first, &mut codes)
+                            .expect("batch response");
+                        if let Some((gap, second)) = after {
+                            let sleep = app.handle.sleep(gap).expect("inter-request timer");
+                            app.app.drive(sleep).expect("inter-request delay");
+                            Self::fetch(app.app, &app.handle, second, &mut codes)
+                                .expect("batch response");
+                        }
+                        codes
                     },
                     &mut Shutdown,
                 ),
         }
     }
 
-    pub fn try_pair<R>(
-        self,
-        addr: SocketAddr,
-        config: Config,
-        gap: Duration,
-        check: impl for<'d> FnOnce(Result<[u16; 2], Exchange<'d>>) -> R,
-    ) -> Result<R, Error<R>> {
+    pub fn pair(self, addr: SocketAddr, config: Config, gap: Duration) -> [u16; 2] {
         let offset = Duration::from_millis(1);
         match self {
             Self::Fixed => pools::Plan::new(addr, config, 1, 1)
-                .map_err(|error| Error::build(Failure::Plan(error)))?
+                .expect("HTTP client plan")
                 .enter_at(
                     offset,
                     |app| {
-                        let result = (|| {
-                            app.app
-                                .drive_on(app.start, app.handle.wait_active())
-                                .map_err(Exchange::Drive)?
-                                .map_err(|error| Exchange::Wait(WaitError::Connector(error)))?;
-                            Self::pair(app.app, &app.handle, app.start, gap)
-                        })();
-                        Ok::<R, Infallible>(check(result))
+                        app.app
+                            .drive_on(app.start, app.handle.wait_active())
+                            .expect("fixed connector drive")
+                            .expect("fixed connector ready");
+                        Self::fetch_pair(app.app, &app.handle, app.start, gap)
+                            .expect("batch response")
                     },
                     &mut Shutdown,
                 ),
             Self::OnDemand => origins::Plan::new(config, 1, 1, 1)
-                .map_err(|error| Error::build(Failure::DynamicPort(error)))?
+                .expect("on-demand HTTP client plan")
                 .enter_at(
                     offset,
                     |app| {
-                        Ok::<R, Infallible>(check(Self::pair(app.app, &app.handle, app.start, gap)))
+                        Self::fetch_pair(app.app, &app.handle, app.start, gap)
+                            .expect("batch response")
                     },
                     &mut Shutdown,
                 ),

@@ -49,9 +49,7 @@ fn commits_complete_records() {
     assert!(matches!(rejected, Err(plain::Error::Layout([0, 2, 1]))));
     let mut field = writer.try_field().expect("record");
     field.write_slice(b"nv").expect("payload");
-    field
-        .finish(1, Indexing::Allowed)
-        .expect("complete field");
+    field.finish(1, Indexing::Allowed).expect("complete field");
     let decoded = <packed::Decoded as storage::Block>::from(writer.finish());
     let mut fields = decoded.iter();
     let field = fields.next().expect("committed field");
@@ -74,9 +72,7 @@ fn retains_frozen_slot() {
         let mut writer = Writer::<Kept>::try_new(lease).expect("seal prefix");
         let mut field = writer.try_field().expect("record");
         field.write_slice(b"nv").expect("payload");
-        field
-            .finish(1, Indexing::Allowed)
-            .expect("field");
+        field.finish(1, Indexing::Allowed).expect("field");
         let decoded = <Kept as storage::Block>::from(writer.finish());
         let (field, range) = decoded.ranges().next().expect("retained field");
         assert_eq!(range, 36..37);

@@ -34,7 +34,7 @@ use crate::{
         requests,
         server::{
             self,
-            deadline::{Expire, State},
+            deadline::State,
             failure,
             rotation::{self, Expired, Failure},
             session,
@@ -249,9 +249,8 @@ where
             }
         };
         let span = Id::new(self.handle, stream);
-        let stop = match self.state.requests.stop::<_, _, true>(
+        let stop = match self.state.stop::<_, _, true>(
             id,
-            &mut self.state.h3,
             self.app.as_mut(),
             self.life,
             self.conn,
@@ -280,11 +279,11 @@ where
             manifold::close_connection_scoped(self.conn, error.code());
             return;
         }
-        if let Err(error) = self
+        if let Err(code) = self
             .state
             .finish(self.conn, id, self.life, span, Cancelled, self.now)
         {
-            manifold::close_connection_scoped(self.conn, error.code());
+            manifold::close_connection_scoped(self.conn, code);
         }
     }
 
@@ -343,16 +342,8 @@ where
         match state.expire_due(router.as_mut(), life, conn, handle, now) {
             Ok(Drive::Idle) => {}
             Ok(Drive::Progress) => return,
-            Err(Expire::Target(error) | Expire::Credit(error) | Expire::Stop(error)) => {
-                manifold::close_connection_scoped(conn, error.code());
-                return;
-            }
-            Err(Expire::Request(error)) => {
-                manifold::close_connection_scoped(conn, error.code());
-                return;
-            }
-            Err(Expire::Schedule(error)) => {
-                manifold::close_connection_scoped(conn, error.code());
+            Err(code) => {
+                manifold::close_connection_scoped(conn, code);
                 return;
             }
         }

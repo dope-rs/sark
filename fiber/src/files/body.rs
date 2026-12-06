@@ -124,21 +124,17 @@ impl<'d> task::Stream<'d> for Body<'_, 'd> {
         let (this, cx) = call.into_parts();
         let this = this.get_mut();
         let ticket = match mem::replace(&mut this.stage, Stage::Done) {
-            Stage::Read(request) => match this.port.try_request(request) {
-                Ok(ticket) => ticket,
-                Err(error) => {
-                    return Poll::Ready(Some(Err(Error::Admission(error.into_parts().1))));
-                }
+            Stage::Read(request) => this
+                .port
+                .try_request(request, Some(cx.completion()))
+                .map_err(|error| Error::Admission(error.into_parts().1))?,
+            Stage::Wait(ticket) => match ticket.poll::<false>(Some(cx.completion())) {
+                read::Poll::Pending(ticket) => ticket,
+                read::Poll::Ready(ready) => return Poll::Ready(Some(this.complete(ready))),
             },
-            Stage::Wait(ticket) => ticket,
             Stage::Done => return Poll::Ready(None),
         };
-        match ticket.poll::<false>(Some(cx.completion())) {
-            read::Poll::Pending(ticket) => {
-                this.stage = Stage::Wait(ticket);
-                Poll::Pending
-            }
-            read::Poll::Ready(ready) => Poll::Ready(Some(this.complete(ready))),
-        }
+        this.stage = Stage::Wait(ticket);
+        Poll::Pending
     }
 }

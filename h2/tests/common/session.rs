@@ -4,7 +4,7 @@ use dope::core::driver::route::{FrameworkTag, KeyTag, Tag, kind};
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::driver::settings::errors;
-use dope::core::executor::{Build, session::Session};
+use dope::core::executor::{Build, session::Observed};
 use dope::core::io::socket::Listener;
 use dope::core::topology::lending;
 use dope::manifold;
@@ -41,30 +41,27 @@ where
             let app = App::try_sync(route, protocol, failures::Close)
                 .map_err(manifold::BuildError::Factory)
                 .map_err(lending::Error::Build)?;
-            let hash = HashState::new(&session.driver(), listener::Domain::for_listener(ROUTE));
+            let hash = HashState::new(session.driver(), listener::Domain::for_listener(ROUTE));
             let prepared = install
-                .prepare(hash, &mut session.driver())
+                .prepare(hash, session.driver())
                 .map_err(manifold::BuildError::Create)
                 .map_err(lending::Error::Build)?;
             let mut watch = listener::Watch::new();
             let result = {
                 let (watch, wait) = watch.split();
                 let native = prepared
-                    .build(app, watch, &mut session.driver())
+                    .build(app, watch, session.driver())
                     .map_err(manifold::BuildError::Create)
                     .map_err(lending::Error::Build)?;
-                Session::run_for(session, native, Duration::from_secs(2), |app| {
+                Observed::run_for(session, native, Duration::from_secs(2), |app| {
                     app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
                 })
             };
             watch.finish(result).map_err(lending::Error::Run)
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
+        |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
     );
-    assert!(
-        matches!(reports.events(), Ok([])),
-        "H2 server reclamation: {reports:?}"
-    );
+    reports.assert_empty();
     Ok(())
 }
 

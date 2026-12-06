@@ -132,9 +132,7 @@ fn accept_capacity() {
     pair.run(
         move |context, listener| {
             let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
-            let retired = settings.try_serve(&bank, context, listener, failures::Close, |native| {
-                    assert!(matches!(&native, Ok(Ok(Ok(Ok(()))))), "{native:?}");
-                }).expect("server runtime");
+            let retired = settings.try_serve(&bank, context, listener, failures::Close).expect("server runtime");
             assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
             Ok::<_, alloc::Error>(())
         },
@@ -149,7 +147,7 @@ fn accept_capacity() {
             let mut refused = false;
             while !refused {
                 peer.try_read().expect("capacity response");
-                while let Some(item) = peer.client.next() {
+                while let Some(item) = peer.client.next_event() {
                     if let Event::StreamReset { stream_id: id, error, .. } = item.get() {
                         assert_eq!(id.id(), second);
                         assert_eq!(*error, ErrorCode::RefusedStream);
@@ -172,7 +170,7 @@ fn accept_capacity() {
             let mut wire = Vec::new();
             let status = 'complete: loop {
                 peer.try_read().expect("accepted call response");
-                while let Some(item) = peer.client.next() {
+                while let Some(item) = peer.client.next_event() {
                     let status = 'event: {
                         let fields = match item.get() {
                             Event::Data { stream_id: id, data, .. } if id.id() == first => {

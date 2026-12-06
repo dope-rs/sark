@@ -38,7 +38,7 @@ impl<'d> Store<'d> {
     ) -> Result<event::raw::DataPayload<'d>, conn::Error> {
         let permit = self.try_permit()?;
         let mut payload = event::raw::DataPayload {
-            bytes: event::Buf::new(),
+            bytes: segments::raw::Retained::new(),
             permit,
         };
         unsafe {
@@ -46,8 +46,7 @@ impl<'d> Store<'d> {
                 &bytes,
                 policy,
                 crate::INGRESS_RETENTION,
-                &mut payload.bytes.root,
-                &mut payload.bytes.key,
+                &mut payload.bytes,
             )?;
         }
         Ok(payload)
@@ -61,7 +60,7 @@ impl<'d> Store<'d> {
     ) -> Result<event::raw::DataPayload<'d>, conn::Error> {
         let permit = self.try_permit()?;
         let mut payload = event::raw::DataPayload {
-            bytes: event::Buf::new(),
+            bytes: segments::raw::Retained::new(),
             permit,
         };
         unsafe {
@@ -69,8 +68,7 @@ impl<'d> Store<'d> {
                 view,
                 budget,
                 choice,
-                &mut payload.bytes.root,
-                &mut payload.bytes.key,
+                &mut payload.bytes,
             )?;
         }
         Ok(payload)

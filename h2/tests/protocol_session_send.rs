@@ -7,6 +7,7 @@ use common::{
     },
 };
 use sark_http::field;
+use sark_http::field::metadata::block::{Plan, Response};
 use std::ops::ControlFlow;
 
 use crate::common::headers::entry;
@@ -15,7 +16,6 @@ pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{DataBlock, Error, config::Config, machine::Connection},
     frame,
     frame::{Ack, numbers::SettingId},
@@ -25,7 +25,7 @@ use sark_h2::{
 
 #[test]
 fn bad_data_keeps_credit() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     let id = conn
         .streams()
         .headers()
@@ -69,7 +69,7 @@ fn bad_data_keeps_credit() {
 
 #[test]
 fn stalled_data_chunks() {
-    let mut conn = Connection::<ClientRole>::with_config(Config {
+    let mut conn = Connection::<Response>::with_config(Config {
         outbound_capacity: 16_393,
         ..Config::default()
     })
@@ -134,7 +134,7 @@ fn stalled_data_chunks() {
 
 #[test]
 fn window_resumes_data() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
         .streams()
@@ -196,16 +196,11 @@ fn window_resumes_data() {
 
 #[test]
 fn settings_adjust_window() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_headers(Boundary::More, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -214,13 +209,8 @@ fn settings_adjust_window() {
             .is_some(),
         "scenario emits the expected event"
     );
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(3, &block)
-                .try_headers(Boundary::More, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(3, &block).try_headers(Boundary::More, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)

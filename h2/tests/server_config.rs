@@ -14,6 +14,7 @@ use sark_h2::{
     frame,
     server::{self, runtime},
 };
+use sark_http::field::metadata::block::{Plan, Response};
 
 pub mod common;
 
@@ -36,10 +37,7 @@ fn receive_layout() {
 
 #[test]
 fn preserves_protocol() {
-    use sark_h2::{
-        ServerRole,
-        conn::config::{Config, Validated},
-    };
+    use sark_h2::conn::config::{Config, Validated};
 
     let protocol = Config {
         stream_capacity: 3,
@@ -50,14 +48,14 @@ fn preserves_protocol() {
         .expect("server plan")
         .with_config(protocol);
     let machine = plan.build().expect("server headroom");
-    let admitted = Validated::<ServerRole>::new(machine).expect("connection admission");
+    let admitted = Validated::<Plan>::new(machine).expect("connection admission");
     assert_eq!(admitted.stream_count().get(), 3);
     let machine = plan
         .with_streams(NonZero::<usize>::MIN.saturating_add(511))
         .build()
         .expect("server headroom");
     assert_eq!(machine.recv_window_target, 8192);
-    let admitted = Validated::<ServerRole>::new(machine).expect("connection admission");
+    let admitted = Validated::<Plan>::new(machine).expect("connection admission");
     assert_eq!(admitted.stream_count().get(), 512);
 }
 
@@ -66,7 +64,6 @@ fn receives_after_partial() {
     use o3::buffer::storage;
     use sark_core::manifold::stream::Boundary;
     use sark_h2::{
-        ClientRole, ServerRole,
         conn::{event::Event, machine::Connection},
         frame::{layout::Header, numbers},
     };
@@ -77,8 +74,8 @@ fn receives_after_partial() {
         .build()
         .expect("receive capacity");
     let size = machine.local_settings.max_frame_size.into_usize();
-    let mut server = Connection::<ServerRole>::with_config(machine).expect("server");
-    let mut client = Connection::<ClientRole>::try_new().expect("client");
+    let mut server = Connection::<Plan>::with_config(machine).expect("server");
+    let mut client = Connection::<Response>::try_new().expect("client");
     let stream = client
         .streams()
         .headers()

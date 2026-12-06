@@ -1,8 +1,11 @@
 //! HTTP/1 head syntax, framing, and admission.
 
-use core::mem;
+use core::{convert::Infallible, mem};
+
+use o3::buffer::storage;
 
 use crate::{
+    field::{head, scan::Match},
     h1::{
         field::{self, syntax},
         framing, switch, target,
@@ -25,7 +28,7 @@ pub const MAX_BYTES: usize = 64 * 1024;
 pub trait Admission: Default {
     type Error;
 
-    const MAX_BYTES: usize = crate::h1::head::MAX_BYTES;
+    const MAX_BYTES: usize = MAX_BYTES;
     const FIELDS: bool = true;
 
     fn field(&mut self, _: &[u8], _: &[u8], _: span::Span) -> Result<(), Self::Error> {
@@ -34,13 +37,13 @@ pub trait Admission: Default {
 }
 
 impl Admission for () {
-    type Error = core::convert::Infallible;
+    type Error = Infallible;
     const FIELDS: bool = false;
 }
 
 #[derive(Debug)]
 pub enum Error<E, A> {
-    Storage(o3::buffer::storage::AllocError),
+    Storage(storage::AllocError),
     Syntax(syntax::Error),
     Name {
         offset: usize,
@@ -66,7 +69,7 @@ pub enum Error<E, A> {
     Field {
         start: usize,
         available: usize,
-        cause: crate::field::head::Error,
+        cause: head::Error,
     },
     Header(E),
     Admission(A),
@@ -99,7 +102,7 @@ pub fn through_end<'a>(retained: &[u8], incoming: &'a [u8]) -> Option<&'a [u8]> 
         }
     }
     let mut rest = incoming;
-    while let Some(found) = crate::field::scan::Match::find(b'\r', rest) {
+    while let Some(found) = Match::find(b'\r', rest) {
         rest = found.suffix();
         if let Some(tail) = rest.strip_prefix(&END[1..]) {
             return Some(&incoming[..incoming.len() - tail.len()]);
@@ -113,6 +116,18 @@ pub enum Boundary {
     Invalid,
     TooLarge { actual: usize, limit: usize },
     Span(span::Error),
+}
+
+impl Boundary {
+    fn fields(end: usize) -> Result<u32, Self> {
+        match u32::try_from(end) {
+            Ok(end) => Ok(end),
+            Err(_) => Err(Self::TooLarge {
+                actual: end,
+                limit: u32::MAX as usize,
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -156,14 +171,14 @@ impl<E> ParseError<E> {
     }
 }
 
-impl<E, A> From<o3::buffer::storage::AllocError> for Error<E, A> {
-    fn from(error: o3::buffer::storage::AllocError) -> Self {
+impl<E, A> From<storage::AllocError> for Error<E, A> {
+    fn from(error: storage::AllocError) -> Self {
         Self::Storage(error)
     }
 }
 
-impl<E, A> From<core::convert::Infallible> for Error<E, A> {
-    fn from(never: core::convert::Infallible) -> Self {
+impl<E, A> From<Infallible> for Error<E, A> {
+    fn from(never: Infallible) -> Self {
         match never {}
     }
 }

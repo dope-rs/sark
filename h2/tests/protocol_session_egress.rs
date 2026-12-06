@@ -6,9 +6,9 @@ use common::{
         session::{Authority, Frame},
     },
 };
-use sark_h2::ClientRole;
 use sark_h2::conn::event::Event;
 use sark_http::field;
+use sark_http::field::metadata::block::{Plan, Response};
 
 use crate::common::headers::{self, entry};
 
@@ -19,7 +19,6 @@ use std::ops::ControlFlow;
 
 use sark_core::manifold::{client::io, stream::Boundary};
 use sark_h2::{
-    ServerRole,
     conn::{Error, machine::streams::Writer},
     frame,
     frame::{
@@ -32,16 +31,11 @@ use sark_h2::{
 
 #[test]
 fn reset_removes_stream() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_headers(Boundary::More, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -57,13 +51,8 @@ fn reset_removes_stream() {
             .is_some()
     );
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Control::new(1)
-                .try_reset(ErrorCode::Cancel)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Control::new(1).try_reset(ErrorCode::Cancel))
         .expect("protocol scenario precondition");
     let ev = Session::new(&mut conn)
         .try_event()
@@ -91,7 +80,7 @@ fn reset_removes_stream() {
 
 #[test]
 fn first_local_stream() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
         .streams()
@@ -115,7 +104,7 @@ fn first_local_stream() {
 
 #[test]
 fn next_local_stream() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     let id1 = conn
         .streams()
@@ -133,16 +122,11 @@ fn next_local_stream() {
 
 #[test]
 fn response_emits_headers() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::End, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         Session::new(&mut conn)
@@ -176,17 +160,15 @@ fn response_emits_headers() {
 
 #[test]
 fn trailers_emit_final() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(
                 1,
                 &Fields::new(&GET).try_encode().expect("protocol fixture"),
             )
-            .try_headers(Boundary::End, frame::Block::End)
-            .expect("protocol fixture"),
+            .try_headers(Boundary::End, frame::Block::End),
         )
         .expect("protocol scenario precondition");
     let event = Session::new(&mut conn).try_event().expect("decode input");
@@ -254,7 +236,7 @@ fn trailers_emit_final() {
 
 #[test]
 fn trailers_close_request() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
         .streams()
@@ -291,7 +273,7 @@ fn trailers_close_request() {
 
 #[test]
 fn rejects_bad_trailers() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     let id = conn
         .streams()
         .headers()
@@ -334,16 +316,14 @@ fn rejects_bad_trailers() {
 
 #[test]
 fn rejects_bad_response() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(
                 1,
                 &Fields::new(&GET).try_encode().expect("protocol fixture"),
             )
-            .try_headers(Boundary::More, frame::Block::End)
-            .expect("protocol fixture"),
+            .try_headers(Boundary::More, frame::Block::End),
         )
         .expect("protocol scenario precondition");
     assert!(

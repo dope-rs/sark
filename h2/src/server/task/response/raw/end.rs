@@ -22,7 +22,7 @@ use o3::{
 };
 use sark_core::{
     life::{self, exchange},
-    manifold::task::{Body, Storage},
+    manifold::task::{Body, Quota, Storage},
 };
 use std::{convert::Infallible, pin::Pin};
 
@@ -72,7 +72,7 @@ where
         let Some(task) = self.2.entry(self.3, key) else {
             return Err((self, numbers::ErrorCode::InternalError));
         };
-        let mut entries = self.0.as_mut().scope();
+        let mut entries = self.0.as_mut().reborrow();
         let entry: schedule::raw::Record<
             '_,
             'd,
@@ -93,7 +93,7 @@ where
         mode: &mut M,
     ) {
         if let Some(task) = self.2.take_stream(self.3, call.stream()) {
-            unsafe { task.cancel(self.0.scope(), self.1, call, mode) };
+            unsafe { task.cancel(self.0.reborrow(), self.1, call, mode) };
         }
     }
 }
@@ -117,7 +117,6 @@ where
 {
     unsafe fn resume(mut self, _: stream::Key) -> Result<(), (Self, numbers::ErrorCode)> {
         self.0.value().clear_held();
-        drop(self.1);
         self.0.wake();
         Ok(())
     }
@@ -128,10 +127,7 @@ where
         mode: &mut M,
     ) {
         self.1.discard();
-        let target = self.0.discard();
-        for left in self.2 {
-            *left += 1;
-        }
+        let target = Quota::new(self.2).discard(self.0);
         if target.report.is_pending() {
             mode.observe(life::Event::TaskCancelled(call));
         }

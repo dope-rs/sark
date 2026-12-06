@@ -1,10 +1,17 @@
 mod cursor;
 pub mod error;
 mod version;
-use std::{borrow::Borrow, num::NonZero};
+use std::{
+    borrow::Borrow,
+    num::NonZero,
+    ops::{ControlFlow, Deref},
+};
 
 pub(in crate::h1::head) use cursor::Cursor;
-use o3::buffer::{bytes::window::Snapshot, storage};
+use o3::{
+    buffer::{self, View, bytes::window::Snapshot, storage, write::Sink},
+    mem::Rejected,
+};
 pub use version::Version;
 
 use crate::{
@@ -12,7 +19,8 @@ use crate::{
     h1::target,
     method,
     payload::response::status::Code,
-    request::span,
+    request::{query::Entries, span},
+    uri::path,
 };
 
 #[derive(Clone, Copy)]
@@ -60,117 +68,157 @@ pub struct Request<S, P = Parts> {
 #[derive(Clone, Copy)]
 pub struct Response<'a> {
     reason: &'a [u8],
-    end: usize,
     version: Version,
     status: Code,
 }
 
-pub fn try_partial(bytes: &[u8]) -> Result<(), error::Request> {
-    Cursor::pending(bytes)?;
-    Ok(())
-}
-
-impl<S: o3::buffer::raw::Source> Request<S> {
+impl<S: buffer::raw::Source> Request<S> {
     pub fn parse(source: S) -> Result<Option<Self>, error::Request> {
         Self::parse_with(source, method::Known::ALL)
     }
 
     pub fn parse_with(source: S, methods: u8) -> Result<Option<Self>, error::Request> {
-        let bytes = source.as_ref();
-        let Some((mend, matched)) = parse_method(bytes, methods)? else {
-            return Ok(None);
-        };
-        let Some(start) = mend.checked_add(1) else {
-            return Ok(None);
-        };
-        let Some(tail) = bytes.get(start..) else {
-            return Ok(None);
-        };
-        let Some(method) = bytes.get(..mend) else {
-            return Ok(None);
-        };
-        let Some((len, plan)) =
-            target::Target::parse_prefix(method, tail, start).map_err(error::Request::Target)?
-        else {
-            return Ok(None);
-        };
-        let target = match span::Span::checked(start, len) {
-            Ok(target) => target,
-            Err(cause) => return Err(error::Request::Span(cause)),
-        };
-        let Some(off) = target.end().checked_add(1) else {
-            return Ok(None);
-        };
-        let Some(suffix) = bytes.get(off..off + 10) else {
-            return Ok(None);
-        };
-        let Some(version) = Version::parse(suffix) else {
-            return Err(error::Request::Syntax);
-        };
-        if suffix[8] != b'\r' || suffix[9] != b'\n' {
-            return Err(error::Request::Syntax);
+        match Self::try_parse(source, methods) {
+            Ok(ControlFlow::Continue(request)) => Ok(Some(request)),
+            Ok(ControlFlow::Break(_)) => Ok(None),
+            Err(rejected) => Err(rejected.discard()),
         }
-        Ok(Some(Request {
-            source,
-            parts: Parts {
-                target,
-                plan,
-                version,
-                matched,
-            },
-        }))
+    }
+
+    pub fn try_parse(
+        source: S,
+        methods: u8,
+    ) -> Result<ControlFlow<S, Self>, Rejected<S, error::Request>> {
+        use method::Known::{Connect, Delete, Get, Head, Options, Patch, Post, Put};
+
+        let bytes = source.as_ref();
+        let prefix = if methods & Get.bit() != 0
+            && let Some(tail) = bytes.strip_prefix(b"GET ")
+        {
+            Some((Get, tail))
+        } else if methods & Post.bit() != 0
+            && let Some(tail) = bytes.strip_prefix(b"POST ")
+        {
+            Some((Post, tail))
+        } else if methods & Put.bit() != 0
+            && let Some(tail) = bytes.strip_prefix(b"PUT ")
+        {
+            Some((Put, tail))
+        } else if methods & Patch.bit() != 0
+            && let Some(tail) = bytes.strip_prefix(b"PATCH ")
+        {
+            Some((Patch, tail))
+        } else if methods & Delete.bit() != 0
+            && let Some(tail) = bytes.strip_prefix(b"DELETE ")
+        {
+            Some((Delete, tail))
+        } else if methods & Head.bit() != 0
+            && let Some(tail) = bytes.strip_prefix(b"HEAD ")
+        {
+            Some((Head, tail))
+        } else if methods & Options.bit() != 0
+            && let Some(tail) = bytes.strip_prefix(b"OPTIONS ")
+        {
+            Some((Options, tail))
+        } else if methods & Connect.bit() != 0
+            && let Some(tail) = bytes.strip_prefix(b"CONNECT ")
+        {
+            Some((Connect, tail))
+        } else {
+            None
+        };
+        let (method, tail, matched) = if let Some((known, tail)) = prefix {
+            (Some(known), tail, Some(known))
+        } else {
+            let Some(end) = Match::find2(b' ', b'\r', bytes) else {
+                return Ok(ControlFlow::Break(source));
+            };
+            let method = end.prefix();
+            if end.byte() != b' ' || field::Error::name(method).is_err() {
+                return Err(Rejected::new(source, error::Request::Syntax));
+            }
+            (target::Target::method(method), end.suffix(), None)
+        };
+        let start = bytes.len() - tail.len();
+        let (len, ranges, shape);
+        let cause = 'target: {
+            if tail.first() == Some(&b'/') && method != Some(Connect) {
+                let scan = match path::Scan::new(tail).prefix() {
+                    path::Outcome::Complete(scan) => scan,
+                    path::Outcome::Incomplete => return Ok(ControlFlow::Break(source)),
+                    path::Outcome::Invalid(cause) => break 'target target::Error::Path(cause),
+                };
+                len = scan.end();
+                ranges = match target::Ranges::try_new(scan, start) {
+                    Ok(ranges) => ranges,
+                    Err(cause) => break 'target cause,
+                };
+                shape = target::Shape::ORIGIN;
+            } else {
+                let Some(end) = Match::find2(b' ', b'\r', tail) else {
+                    return Ok(ControlFlow::Break(source));
+                };
+                if end.byte() == b'\r' {
+                    break 'target target::Error::InvalidTarget;
+                }
+                len = end.start();
+                target::Target { ranges, shape } =
+                    match target::Target::at(method, end.prefix(), start) {
+                        Ok(target) => target,
+                        Err(cause) => break 'target cause,
+                    };
+            }
+            let target = match span::Span::checked(start, len) {
+                Ok(target) => target,
+                Err(cause) => return Err(Rejected::new(source, error::Request::Span(cause))),
+            };
+            let Some(suffix) = tail.get(len + 1..).and_then(<[u8]>::first_chunk::<10>) else {
+                return Ok(ControlFlow::Break(source));
+            };
+            let version = match suffix {
+                [version @ .., b'\r', b'\n'] => Version::parse(version),
+                _ => None,
+            };
+            let Some(version) = version else {
+                return Err(Rejected::new(source, error::Request::Syntax));
+            };
+            return Ok(ControlFlow::Continue(Self {
+                source,
+                parts: Parts {
+                    target,
+                    plan: target::Target { ranges, shape },
+                    version,
+                    matched,
+                },
+            }));
+        };
+        Err(Rejected::new(source, error::Request::Target(cause)))
     }
 }
 
 impl<'a> Request<&'a [u8]> {
-    pub(in crate::h1::head) fn progress(bytes: &'a [u8]) -> Result<Progress<Self>, error::Request> {
-        match Self::parse(bytes)? {
-            Some(request) => Ok(Progress::Complete(request)),
-            None => Cursor::pending(bytes).map(Progress::Partial),
+    pub fn try_partial(bytes: &[u8]) -> Result<(), error::Request> {
+        Cursor::pending(bytes)?;
+        Ok(())
+    }
+
+    pub(in crate::h1::head) fn progress<const CLOSED: bool>(
+        bytes: &'a [u8],
+    ) -> Result<Progress<Self>, error::Request> {
+        match Self::try_parse(bytes, method::Known::ALL) {
+            Ok(ControlFlow::Continue(request)) => Ok(Progress::Complete(request)),
+            Ok(ControlFlow::Break(_)) if CLOSED => Err(error::Request::Syntax),
+            Ok(ControlFlow::Break(bytes)) => Cursor::pending(bytes).map(Progress::Partial),
+            Err(rejected) => Err(rejected.discard()),
         }
     }
 }
 
-fn parse_method(
-    bytes: &[u8],
-    methods: u8,
-) -> Result<Option<(usize, Option<method::Known>)>, error::Request> {
-    if let Some(known) = parse_known(bytes, methods) {
-        return Ok(Some((known.0, Some(known.1))));
-    }
-    let Some(end) = Match::find2(b' ', b'\r', bytes) else {
-        return Ok(None);
-    };
-    if end.start() == 0
-        || end.byte() == b'\r'
-        || !end.prefix().iter().copied().all(field::Error::is_name_byte)
-    {
-        return Err(error::Request::Syntax);
-    }
-    Ok(Some((end.start(), None)))
-}
+impl<S, P: Borrow<Parts>> Deref for Request<S, P> {
+    type Target = Parts;
 
-fn parse_known(bytes: &[u8], methods: u8) -> Option<(usize, method::Known)> {
-    use method::Known;
-
-    if methods & Known::Get.bit() != 0 && bytes.starts_with(b"GET ") {
-        Some((3, Known::Get))
-    } else if methods & Known::Post.bit() != 0 && bytes.starts_with(b"POST ") {
-        Some((4, Known::Post))
-    } else if methods & Known::Put.bit() != 0 && bytes.starts_with(b"PUT ") {
-        Some((3, Known::Put))
-    } else if methods & Known::Patch.bit() != 0 && bytes.starts_with(b"PATCH ") {
-        Some((5, Known::Patch))
-    } else if methods & Known::Delete.bit() != 0 && bytes.starts_with(b"DELETE ") {
-        Some((6, Known::Delete))
-    } else if methods & Known::Head.bit() != 0 && bytes.starts_with(b"HEAD ") {
-        Some((4, Known::Head))
-    } else if methods & Known::Options.bit() != 0 && bytes.starts_with(b"OPTIONS ") {
-        Some((7, Known::Options))
-    } else if methods & Known::Connect.bit() != 0 && bytes.starts_with(b"CONNECT ") {
-        Some((7, Known::Connect))
-    } else {
-        None
+    fn deref(&self) -> &Parts {
+        self.parts.borrow()
     }
 }
 
@@ -184,11 +232,7 @@ impl<S, P> Request<S, P> {
     }
 }
 
-impl<S: o3::buffer::raw::Source, P: Borrow<Parts>> Request<S, P> {
-    pub(crate) fn source(&self) -> &[u8] {
-        self.source.as_ref()
-    }
-
+impl<S: buffer::raw::Source, P: Borrow<Parts>> Request<S, P> {
     pub fn request(&self) -> Request<&[u8], &Parts> {
         Request {
             source: self.source.as_ref(),
@@ -205,7 +249,7 @@ impl<S: o3::buffer::raw::Source, P: Borrow<Parts>> Request<S, P> {
     }
 
     fn parts(&self) -> (&[u8], &[u8]) {
-        let target = self.parts.borrow().target;
+        let target = self.target;
         let source = self.source.as_ref();
         // SAFETY: Request's private constructors admit a nonempty method, its
         // space, the target, and the following version in this exact source.
@@ -219,59 +263,21 @@ impl<S: o3::buffer::raw::Source, P: Borrow<Parts>> Request<S, P> {
         }
     }
 
-    pub fn metadata(&self) -> &Parts {
-        self.parts.borrow()
-    }
-
-    pub fn target_span(&self) -> span::Span {
-        self.parts.borrow().target
-    }
-
-    pub fn version(&self) -> Version {
-        self.parts.borrow().version
-    }
-
-    pub fn end(&self) -> usize {
-        self.parts.borrow().target.end() + 11
-    }
-
-    pub fn matched(&self) -> Option<method::Known> {
-        self.parts.borrow().matched
-    }
-
-    pub fn plan(&self) -> target::Target {
-        self.parts.borrow().plan
-    }
-
     pub fn path(&self) -> Option<&[u8]> {
-        self.parts.borrow().plan.route_path(self.source.as_ref())
+        self.plan.route_path(self.source.as_ref())
     }
 
-    pub fn query(&self) -> Option<crate::request::query::Entries<'_, true>> {
-        crate::request::query::Entries::line(self)
+    pub fn query(&self) -> Option<Entries<'_, true>> {
+        let span = self.plan.query_span()?;
+        // SAFETY: the line and its snapshots retain the admitted range in this exact source.
+        let rest = unsafe { self.as_ref().get_unchecked(span.start()..span.end()) };
+        Some(Entries::decoded(rest, span.start()))
     }
 
     pub fn authority(&self) -> Option<&[u8]> {
-        self.parts
-            .borrow()
-            .plan
+        self.plan
             .authority()
             .and_then(|span| span.get(self.source.as_ref()))
-    }
-
-    /// Retains this exact input and line proof in one append-only allocation.
-    pub fn try_line_snapshot<const MAX: usize>(
-        &self,
-        capacity: NonZero<usize>,
-    ) -> Result<Request<Snapshot<MAX>>, storage::AllocError> {
-        // SAFETY: Request's private constructor admitted the complete version
-        // and CRLF through end() in this exact immutable source.
-        let line = unsafe { self.source.as_ref().get_unchecked(..self.end()) };
-        let source = Snapshot::try_copy(line, capacity)?;
-        Ok(Request {
-            source,
-            parts: *self.metadata(),
-        })
     }
 
     pub fn try_snapshot<const MAX: usize>(
@@ -281,39 +287,24 @@ impl<S: o3::buffer::raw::Source, P: Borrow<Parts>> Request<S, P> {
         let source = Snapshot::try_copy(self.source.as_ref(), capacity)?;
         Ok(Request {
             source,
-            parts: *self.metadata(),
+            parts: **self,
         })
     }
 }
 
 impl<const MAX: usize> Request<Snapshot<MAX>> {
-    pub fn try_parse(
-        source: Snapshot<MAX>,
-        methods: u8,
-    ) -> Result<
-        std::ops::ControlFlow<Snapshot<MAX>, Self>,
-        o3::mem::Rejected<Snapshot<MAX>, error::Request>,
-    > {
-        let parts = match Request::parse_with(source.as_ref(), methods) {
-            Ok(Some(request)) => request.parts,
-            Ok(None) => return Ok(std::ops::ControlFlow::Break(source)),
-            Err(error) => return Err(o3::mem::Rejected::new(source, error)),
-        };
-        Ok(std::ops::ControlFlow::Continue(Self { source, parts }))
-    }
-
-    pub fn view(&self) -> o3::buffer::View<'_, Snapshot<MAX>> {
-        o3::buffer::View::new(&self.source)
+    pub fn view(&self) -> View<'_, Snapshot<MAX>> {
+        View::new(&self.source)
     }
 }
 
-impl<S: o3::buffer::raw::Source, P> AsRef<[u8]> for Request<S, P> {
+impl<S: buffer::raw::Source, P> AsRef<[u8]> for Request<S, P> {
     fn as_ref(&self) -> &[u8] {
         self.source.as_ref()
     }
 }
 
-impl<const MAX: usize> o3::buffer::write::Sink for Request<Snapshot<MAX>> {
+impl<const MAX: usize> Sink for Request<Snapshot<MAX>> {
     type Error = storage::AllocError;
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
@@ -327,7 +318,7 @@ impl<const MAX: usize> o3::buffer::write::Sink for Request<Snapshot<MAX>> {
 
 // SAFETY: the private Snapshot retains the exact initialized source; shared access
 // preserves its prefix, and every write::Sink operation only appends.
-unsafe impl<const MAX: usize> o3::buffer::raw::Source for Request<Snapshot<MAX>> {}
+unsafe impl<const MAX: usize> buffer::raw::Source for Request<Snapshot<MAX>> {}
 
 impl<S> Borrow<Parts> for Request<S> {
     fn borrow(&self) -> &Parts {
@@ -337,51 +328,58 @@ impl<S> Borrow<Parts> for Request<S> {
 
 impl<S> From<Request<S>> for Parts {
     fn from(owner: Request<S>) -> Self {
-        let Request { source, parts } = owner;
-        drop(source);
-        parts
+        owner.parts
     }
 }
 
-impl<S: o3::buffer::raw::Source, P: Borrow<Parts>> From<(&Request<S, P>, NonZero<usize>)>
-    for Parts
-{
+impl<S: buffer::raw::Source, P: Borrow<Parts>> From<(&Request<S, P>, NonZero<usize>)> for Parts {
     fn from((line, _): (&Request<S, P>, NonZero<usize>)) -> Self {
-        *line.metadata()
+        **line
     }
 }
 
-impl<S: o3::buffer::raw::Source, P: Borrow<Parts>, const MAX: usize>
+impl<S: buffer::raw::Source, P: Borrow<Parts>, const MAX: usize>
     TryFrom<(&Request<S, P>, NonZero<usize>)> for Request<Snapshot<MAX>>
 {
     type Error = storage::AllocError;
 
     fn try_from((line, capacity): (&Request<S, P>, NonZero<usize>)) -> Result<Self, Self::Error> {
-        line.try_line_snapshot(capacity)
+        // SAFETY: this immutable source contains the complete admitted line through its CRLF.
+        let prefix = unsafe { line.as_ref().get_unchecked(..line.end()) };
+        Ok(Self {
+            source: Snapshot::try_copy(prefix, capacity)?,
+            parts: **line,
+        })
     }
 }
 
 impl Response<'_> {
     pub fn parse(bytes: &[u8]) -> Result<Option<Response<'_>>, error::Response> {
-        Self::progress(bytes).map(|progress| match progress {
+        Self::progress::<false>(bytes).map(|progress| match progress {
             Progress::Complete(response) => Some(response),
             Progress::Partial(_) => None,
         })
     }
 
-    pub(in crate::h1::head) fn progress(
+    pub(in crate::h1::head) fn progress<const CLOSED: bool>(
         bytes: &[u8],
     ) -> Result<Progress<Response<'_>>, error::Response> {
-        let Some(end) = Match::find(b'\r', bytes) else {
-            return Ok(Progress::Partial(Cursor::at(bytes.len())));
+        let line = if CLOSED {
+            bytes
+                .split_last_chunk::<2>()
+                .ok_or(error::Response::Syntax)?
+                .0
+        } else {
+            let Some(end) = Match::find(b'\r', bytes) else {
+                return Ok(Progress::Partial(Cursor::at(bytes.len())));
+            };
+            match end.suffix().first() {
+                None => return Ok(Progress::Partial(Cursor::at(end.start()))),
+                Some(b'\n') => end.prefix(),
+                Some(_) => return Err(error::Response::Syntax),
+            }
         };
-        let Some(next) = end.suffix().first() else {
-            return Ok(Progress::Partial(Cursor::at(end.start())));
-        };
-        if *next != b'\n' {
-            return Err(error::Response::Syntax);
-        }
-        parse_response(end.prefix(), end.start()).map(Progress::Complete)
+        parse_response(line).map(Progress::Complete)
     }
 }
 
@@ -399,34 +397,27 @@ impl<'a> Response<'a> {
     }
 
     pub const fn end(&self) -> usize {
-        self.end
+        self.reason.len() + 15
     }
 }
 
-fn parse_response(line: &[u8], end: usize) -> Result<Response<'_>, error::Response> {
-    let version = Version::parse(line).ok_or(error::Response::Syntax)?;
-    if line.get(8) != Some(&b' ') || line.get(12) != Some(&b' ') {
+fn parse_response(line: &[u8]) -> Result<Response<'_>, error::Response> {
+    let Some((version, [b' ', a, b, c, b' ', reason @ ..])) = line.split_first_chunk::<8>() else {
+        return Err(error::Response::Syntax);
+    };
+    let version = Version::parse(version).ok_or(error::Response::Syntax)?;
+    let [a, b, c] = [a, b, c].map(|digit| digit.wrapping_sub(b'0'));
+    if a > 9 || b > 9 || c > 9 || !reason.iter().copied().all(field::Error::is_text) {
         return Err(error::Response::Syntax);
     }
-    let digits = line.get(9..12).ok_or(error::Response::Syntax)?;
-    let text = line.get(13..).ok_or(error::Response::Syntax)?;
-    if !digits.iter().all(u8::is_ascii_digit)
-        || !text.iter().copied().all(crate::field::Error::is_text)
-    {
-        return Err(error::Response::Syntax);
-    }
-    let status = u16::from(digits[0] - b'0') * 100
-        + u16::from(digits[1] - b'0') * 10
-        + u16::from(digits[2] - b'0');
+    let status = u16::from(a) * 100 + u16::from(b) * 10 + u16::from(c);
     let status = Code::from_u16(status).map_err(error::Response::Status)?;
-    let end = end.checked_add(2).ok_or(error::Response::Syntax)?;
     Ok(Response {
-        reason: text,
-        end,
+        reason,
         version,
         status,
     })
 }
 
 const _: () = assert!(core::mem::size_of::<Request<&[u8]>>() <= 10 * core::mem::size_of::<usize>());
-const _: () = assert!(core::mem::size_of::<Response<'_>>() <= 4 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<Response<'_>>() <= 3 * core::mem::size_of::<usize>());

@@ -1,14 +1,16 @@
 use crate::{
     server::deadline,
     session,
-    switch,
     wire::{self, body::Complete},
 };
 use core::{
     ptr::{self, NonNull},
     task::Poll,
 };
-use dope::{core::driver::route::Identity, manifold::network::listener::conn};
+use dope::{
+    core::driver::route::Identity,
+    manifold::network::{listener::conn, wire::Spec},
+};
 use sark_core::{
     body::{self, admit, credit, flow, ingress},
     decode,
@@ -17,12 +19,10 @@ use sark_core::{
 };
 use sark_http::payload::fixed;
 
-pub(super) unsafe fn poll<'d, const BUILD: bool, R, Tag, ID, B, Frame, E, A, T, L>(
+pub(super) unsafe fn poll<'d, const BUILD: bool, R, Tag, ID, B, Frame, E, D, W, L>(
     progress: Result<Option<Complete>, E>,
     input: &mut crate::Cursor<'_, '_>,
-    selected: *mut session::raw::TaskInput<'d, Tag, R, conn::Id<'d, ID>, B, Frame>,
-    turn: &mut session::raw::Turn<'_, 'd, A, L::Session, T, L::Response>,
-    life: &mut L,
+    scope: &mut session::Scope<'_, '_, 'd, D, ID, W, L>,
     exchange: exchange::Id<conn::Id<'d, ID>, u64>,
     empty: Tag,
     work_tag: Tag,
@@ -35,10 +35,16 @@ where
     B: admit::Extent,
     E: From<ingress::Error>,
     wire::Failure: From<E>,
-    T: switch::Engine<'d>,
+    D: session::Dispatch<'d, ID, W, L>,
+    W: Spec + 'd,
     L: sequence::Mode<conn::Id<'d, ID>>,
 {
     use dope::core::BranchError::{First, Second};
+    let selected = scope
+        .state
+        .cast::<session::raw::TaskInput<'d, Tag, R, conn::Id<'d, ID>, B, Frame>>();
+    let turn = unsafe { &mut *scope.turn };
+    let life = &mut *scope.life;
     let target = unsafe {
         ptr::addr_of_mut!(
             (*selected.cast::<session::raw::TaskFinished<'d, Tag, R, conn::Id<'d, ID>>>()).request
@@ -178,7 +184,7 @@ where
                 body::DEFAULT_BUILD_STEP_BUDGET,
             ) {
                 Poll::Pending => {
-                    drop(loan.into_uninit());
+                    loan.into_uninit();
                     unsafe {
                         ptr::addr_of_mut!(
                             (*selected

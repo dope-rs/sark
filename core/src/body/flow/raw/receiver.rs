@@ -1,3 +1,4 @@
+use super::{Buffered, Segments, Transition};
 use crate::body::{
     self, Intake, admit,
     credit::{self, Balance},
@@ -5,7 +6,6 @@ use crate::body::{
 };
 use core::{
     convert::Infallible,
-    marker::PhantomData,
     mem::{MaybeUninit, align_of, offset_of, size_of},
     num::NonZero,
     ops::Deref,
@@ -18,6 +18,8 @@ use o3::{
 };
 use sark_http::request::Id;
 use sark_json::segment;
+
+type Seed<T, O, E> = Result<T, (credit::Release<O>, E)>;
 
 #[repr(C)]
 pub struct Receiver<
@@ -33,9 +35,6 @@ pub struct Receiver<
     pub scan: <C::Buffer as flow::raw::Buffer<'d>>::Scan,
     pub(in crate::body) length: P::Track<B>,
     pub(in crate::body) account: A,
-    pub(in crate::body) marker: PhantomData<
-        fn(C, segments::raw::Data<'d, I, R>, P, B) -> (C, segments::raw::Data<'d, I, R>, P, B),
-    >,
 }
 
 impl<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy, P: admit::Phase, A, B: admit::Extent> Deref
@@ -72,7 +71,6 @@ impl<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy, A: Default> From<admit::Emp
             length: body::Len(0),
             scan: C::Scan::default(),
             account: A::default(),
-            marker: PhantomData,
         }
     }
 }
@@ -112,7 +110,7 @@ impl<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy>
 {
     pub fn complete<'a>(
         mut owner: slot::Occupied<'a, Self>,
-    ) -> Result<C::Completed<'a, I, R>, Rejected<slot::Occupied<'a, Self>, C::Error>>
+    ) -> Transition<C::Completed<'a, I, R>, slot::Occupied<'a, Self>, C::Error>
     where
         'd: 'a,
         C: 'a,
@@ -134,28 +132,24 @@ impl<'d, C: flow::raw::Buffer<'d>, B: admit::Extent>
     pub fn buffer<'a>(
         mut owner: slot::Occupied<'a, Self>,
         exact: usize,
-    ) -> Result<
-        slot::Occupied<'a, Receiver<'d, C, (), (), admit::Buffered, C::Parts>>,
-        Rejected<slot::Occupied<'a, Self>, body::Error>,
-    > {
+    ) -> Transition<slot::Occupied<'a, Buffered<'d, C>>, slot::Occupied<'a, Self>> {
         if let Err(error) = owner.get_mut().length.try_exact(exact) {
             return Err(Rejected::new(owner, error));
         }
-        let mut output = owner.into_uninit();
-        let pointer = output.get_mut().as_mut_ptr();
-        // SAFETY: this sole vacancy admits the same prefix and its shorter completed layout.
-        if let Err(error) = unsafe { Self::into_body_at(pointer) } {
-            // SAFETY: rejection wrote nothing and retains the original initialized body.
-            return Err(Rejected::new(unsafe { output.assume_init() }, error));
-        }
-        drop(output);
+        let pointer = {
+            let mut output = owner.into_uninit();
+            let pointer = output.get_mut().as_mut_ptr();
+            // SAFETY: this sole vacancy admits the same prefix and its shorter completed layout.
+            if let Err(error) = unsafe { Self::into_body_at(pointer) } {
+                // SAFETY: rejection wrote nothing and retains the original initialized body.
+                return Err(Rejected::new(unsafe { output.assume_init() }, error));
+            }
+            pointer
+        };
         // SAFETY: the transition initialized the complete successor in this same backing.
         Ok(unsafe {
-            slot::raw::Vacant::new(
-                &mut *pointer
-                    .cast::<MaybeUninit<Receiver<'d, C, (), (), admit::Buffered, C::Parts>>>(),
-            )
-            .assume_init()
+            slot::raw::Vacant::new(&mut *pointer.cast::<MaybeUninit<Buffered<'d, C>>>())
+                .assume_init()
         })
     }
 }
@@ -183,17 +177,16 @@ where
         loan: &mut credit::raw::Loan<&mut Self, O>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
-        source: Option<segments::raw::Data<'d, I, Infallible>>,
+        source: Segments<'d, I, Infallible>,
         root: &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
         rmax: credit::Limits,
         cmax: credit::Limits,
-    ) -> Result<(), PushError<Option<segments::raw::Data<'d, I, Infallible>>, C::JoinError>> {
+    ) -> Result<(), PushError<Segments<'d, I, Infallible>, C::JoinError>> {
         let Self {
             length: track,
             account: credit,
             scan,
             source: codec,
-            ..
         } = loan.value;
         let next = track
             .try_advance(source.as_ref().map_or(0, |source| source.len().get()))
@@ -234,7 +227,6 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>, A> Receiver<'d, C, I, R, adm
             length: track,
             mut scan,
             account: credit,
-            ..
         } = body;
         let pointer = output.get_mut().as_mut_ptr();
         // SAFETY: the selected root retains the full final receiver vacancy.
@@ -248,7 +240,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>, A> Receiver<'d, C, I, R, adm
         unsafe {
             Self::write_tail(pointer, track, scan, credit);
         }
-        drop(codec.into_uninit());
+        codec.into_uninit();
         // SAFETY: all fields are initialized in this original final destination.
         Ok(unsafe { output.assume_init() })
     }
@@ -284,7 +276,6 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Buffer<'d>, A: Copy, B: admit::Extent>
         unsafe {
             ptr::addr_of_mut!((*output).length).write(body::Len(len));
             ptr::addr_of_mut!((*output).account).write(account);
-            ptr::addr_of_mut!((*output).marker).write(PhantomData);
         }
         Ok(())
     }
@@ -293,7 +284,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Buffer<'d>, A: Copy, B: admit::Extent>
 impl<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy, P: admit::Phase, A, B: admit::Extent>
     Receiver<'d, C, I, R, P, A, B>
 {
-    // SAFETY: the target owns all four vacant fields disjoint from its source.
+    // SAFETY: the target owns the vacant fields disjoint from its source.
     pub(super) unsafe fn write_tail(
         target: *mut Self,
         length: P::Track<B>,
@@ -304,7 +295,6 @@ impl<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy, P: admit::Phase, A, B: admit
             ptr::addr_of_mut!((*target).length).write(length);
             ptr::addr_of_mut!((*target).account).write(account);
             ptr::addr_of_mut!((*target).scan).write(scan);
-            ptr::addr_of_mut!((*target).marker).write(PhantomData);
         }
     }
 }
@@ -319,7 +309,7 @@ impl<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy, P: admit::Phase, B: admit::E
         previous: usize,
         output: usize,
         context: Id<'d>,
-    ) -> Result<*mut MaybeUninit<P::Storage<'d, C, I, R>>, (credit::Release<O>, C::SeedError)>
+    ) -> Seed<*mut C::Open<I, R>, O, C::SeedError>
     where
         S: admit::Phase<
                 Track<B> = P::Track<B>,
@@ -353,10 +343,11 @@ impl<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy, P: admit::Phase, B: admit::E
         // SAFETY: the target field is exclusively owned and admits the open codec.
         let vacant =
             unsafe { slot::raw::Vacant::new(&mut *field.cast::<MaybeUninit<C::Open<I, R>>>()) };
-        match C::seed::<I, R>(vacant, context, source, &mut scan) {
-            Ok(codec) => drop(codec.into_uninit()),
+        let codec = match C::seed::<I, R>(vacant, context, source, &mut scan) {
+            Ok(codec) => codec,
             Err(error) => return Err((credit::Release::new(credit.into(), loan.origin), error)),
-        }
+        };
+        codec.into_uninit();
         // SAFETY: both phases put the saved fields outside the whole destination codec.
         unsafe { Self::write_tail(target, length, scan, credit) };
         Ok(field.cast())
@@ -374,7 +365,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>, B: admit::Extent>
         previous: usize,
         output: usize,
         context: Id<'d>,
-    ) -> Result<(), (credit::Release<O>, C::SeedError)> {
+    ) -> Seed<(), O, C::SeedError> {
         unsafe { Self::seed_from::<admit::Open, _, _>(loan, previous, output, context) }?;
         Ok(())
     }
@@ -389,12 +380,12 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>> Receiver<'d, C, I, R, admit:
         previous: usize,
         output: usize,
         context: Id<'d>,
-    ) -> Result<(), (credit::Release<O>, C::SeedError)> {
+    ) -> Seed<(), O, C::SeedError> {
         let field =
             unsafe { Self::seed_from::<admit::Buffered, _, _>(loan, previous, output, context) }?;
-        // SAFETY: seed_from left the sole open codec in the finished field, disjoint from its initialized tail.
-        let codec = unsafe { C::close_at::<I, R>(slot::raw::Vacant::new(&mut *field)) };
-        drop(codec.into_uninit());
+        // SAFETY: the open codec occupies the original finished field, whose full layout this call owns.
+        let codec = unsafe { C::close_at::<I, R>(slot::raw::Vacant::new(&mut *field.cast())) };
+        codec.into_uninit();
         Ok(())
     }
 }
@@ -430,7 +421,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>, A: Copy, B: admit::Extent>
                 &mut *ptr::addr_of_mut!((*target).source).cast(),
             ))
         };
-        drop(codec.into_uninit());
+        codec.into_uninit();
         // SAFETY: the codec occupies only its field; its saved tail is now initialized once.
         unsafe {
             Receiver::<'d, C, I, R, admit::Finished, A>::write_tail(

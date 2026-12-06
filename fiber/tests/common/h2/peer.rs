@@ -14,7 +14,6 @@ use o3::alloc;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{Status, metadata::Metadata, protocol::request};
 use sark_h2::{
-    ClientRole,
     conn::{
         self, config,
         event::Event,
@@ -27,6 +26,7 @@ use sark_h2::{
     },
     stream::Id,
 };
+use sark_http::field::metadata::block::Response;
 use sark_http::field::metadata::map::Owned;
 
 #[derive(Debug)]
@@ -63,10 +63,10 @@ pub enum Error {
 
 pub struct Peer<'a, 'd, W = TcpStream> {
     pub socket: &'a mut W,
-    pub client: &'a mut Connection<'d, ClientRole>,
+    pub client: &'a mut Connection<'d, Response>,
 }
 impl<'a, 'd, W: io::Write> Peer<'a, 'd, W> {
-    pub fn new(socket: &'a mut W, client: &'a mut Connection<'d, ClientRole>) -> Self {
+    pub fn new(socket: &'a mut W, client: &'a mut Connection<'d, Response>) -> Self {
         Self { socket, client }
     }
 
@@ -119,8 +119,8 @@ impl<'a, 'd, W: io::Write> Peer<'a, 'd, W> {
 
 impl<'d> Peer<'_, 'd> {
     pub fn try_event(
-        client: &mut Connection<'d, ClientRole>,
-    ) -> Result<Option<Event<'d, ClientRole>>, Error> {
+        client: &mut Connection<'d, Response>,
+    ) -> Result<Option<Event<'d, Response>>, Error> {
         while !client.has_event() {
             if client
                 .ingress()
@@ -131,7 +131,7 @@ impl<'d> Peer<'_, 'd> {
                 return Ok(None);
             }
         }
-        let Some(mut incoming) = client.next() else {
+        let Some(mut incoming) = client.next_event() else {
             unreachable!("event")
         };
         // SAFETY: move the event once, then clear its old cell before native access.
@@ -160,9 +160,9 @@ impl<'d> Peer<'_, 'd> {
     pub fn try_connect(
         addr: SocketAddr,
         timeout: Duration,
-    ) -> Result<(TcpStream, Connection<'d, ClientRole>), Error> {
+    ) -> Result<(TcpStream, Connection<'d, Response>), Error> {
         let socket = Self::try_open(addr, timeout).map_err(Error::Io)?;
-        let client = Connection::<ClientRole>::try_new().map_err(Error::Config)?;
+        let client = Connection::<Response>::try_new().map_err(Error::Config)?;
         Ok((socket, client))
     }
     pub fn try_open(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
@@ -241,11 +241,11 @@ impl<'d> Peer<'_, 'd> {
     pub fn try_fragment(&mut self, fragment: NonZero<usize>) -> Result<(), Error> {
         let (stream, client) = (&mut *self.socket, &mut *self.client);
         use sark_h2::frame::{self, layout, numbers, payload};
-        use sark_http::preface::CLIENT_PREFACE;
+        use sark_http::preface::CLIENT;
 
         let fragment = fragment.get();
         let output = client.output().0;
-        let mut offset = CLIENT_PREFACE.len();
+        let mut offset = CLIENT.len();
         let mut frame = None;
         while offset < output.len() {
             let header = layout::Header::parse(&output[offset..]).map_err(Error::Parse)?;
@@ -429,7 +429,7 @@ impl<'d> Peer<'_, 'd> {
             let mut result = self.client.ingress().ingest(&input[..read]);
             loop {
                 let mut drained = false;
-                while let Some(event) = self.client.next() {
+                while let Some(event) = self.client.next_event() {
                     drained = true;
                     let (stream, fields, boundary) = match *event.get() {
                         Event::Head {

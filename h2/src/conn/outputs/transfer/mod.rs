@@ -1,20 +1,24 @@
 use dope::{
-    core::io::transfer,
-    manifold::network::conn::egress::{NonEmpty, pair, reserve::demand},
+    core::{driver::route::Identity, io::transfer},
+    manifold::{
+        client::app::request,
+        network::conn::egress::{NonEmpty, pair, reserve::demand},
+    },
 };
 use o3::{
+    base::Either,
     buffer::{
         bytes::window::reserve,
         pool,
         write::{self, Sink, consume},
     },
     depot::queue::group,
-    mem::{Lease, Return},
+    mem::Return,
 };
 use sark_core::manifold::client::io;
 
+use crate::block::{Initial, Response};
 use crate::{
-    ClientRole,
     conn::{
         machine::ops::state,
         outputs::{self, Payload, limits, payloads},
@@ -25,9 +29,13 @@ use crate::{
 
 pub(crate) mod listener;
 
+type Send<'d> = Either<pool::Cursor, pair::Source<Payload<'d>>>;
+type Requests<'a, 't, 'd, ID> = request::Requests<'a, 't, 'd, Send<'d>, ID>;
+type Submitted = Result<Result<(), request::Refusal>, io::Failure>;
+
 #[must_use = "dropping a prepared write keeps H2 egress unchanged"]
 pub struct Prepared<'a, 'd> {
-    state: &'a mut state::State<ClientRole>,
+    state: &'a mut state::State<Response>,
     selected: Selected<'a, 'd>,
     prefix: pool::Cursor,
 }
@@ -39,15 +47,9 @@ struct Pending<'a> {
     barrier: &'a mut outputs::Barrier,
 }
 
-pub struct Prefix<'a, 'd> {
-    state: &'a mut state::State<ClientRole>,
-    pending: Pending<'a>,
-    source: Option<(payloads::Data, group::Vacancy<'a, payloads::Shared<'d>, 1>)>,
-}
+struct Prefix<'a, 'd>(Option<(payloads::Data, group::Vacancy<'a, payloads::Shared<'d>, 1>)>);
 
-pub struct Body<'a, 'd> {
-    state: &'a mut state::State<ClientRole>,
-    pending: Pending<'a>,
+struct Body<'a, 'd> {
     slot: group::Vacancy<'a, payloads::Shared<'d>, 1>,
     kind: payloads::Kind,
 }
@@ -67,7 +69,7 @@ pub(crate) struct Tail<'a> {
 
 impl<'a, 'd> Prepared<'a, 'd> {
     pub(in crate::conn) fn new(
-        state: &'a mut state::State<ClientRole>,
+        state: &'a mut state::State<Response>,
         outbound: &'a mut outputs::Outbound<'d>,
         mut prefix: pool::Cursor,
     ) -> Result<Self, io::Reject> {
@@ -109,7 +111,7 @@ impl<'a, 'd> Prepared<'a, 'd> {
         })
     }
 
-    pub fn try_bind(self) -> Result<io::Offer<Prefix<'a, 'd>, Body<'a, 'd>>, io::Failure> {
+    pub fn try_submit<ID: Identity>(self, requests: &mut Requests<'_, '_, 'd, ID>) -> Submitted {
         let Selected {
             bytes,
             head,
@@ -124,32 +126,20 @@ impl<'a, 'd> Prepared<'a, 'd> {
             barrier,
         };
         match payload {
-            None => Prefix {
-                state: self.state,
-                pending,
-                source: None,
+            None => Prefix(None).submit(self.prefix, requests, self.state, pending),
+            Some((payloads::Shared::Prefix(data), slot)) => {
+                Prefix(Some((data, slot))).submit(self.prefix, requests, self.state, pending)
             }
-            .bind(self.prefix),
-            Some((payloads::Shared::Prefix(data), slot)) => Prefix {
-                state: self.state,
-                pending,
-                source: Some((data, slot)),
-            }
-            .bind(self.prefix),
             Some((payloads::Shared::Data { data, body }, slot)) => Body {
-                state: self.state,
-                pending,
                 slot,
                 kind: payloads::Kind::Data(data),
             }
-            .bind(self.prefix, body),
+            .submit(self.prefix, body, requests, self.state, pending),
             Some((payloads::Shared::Wire { stream, mark, body }, slot)) => Body {
-                state: self.state,
-                pending,
                 slot,
                 kind: payloads::Kind::Wire { stream, mark },
             }
-            .bind(self.prefix, body),
+            .submit(self.prefix, body, requests, self.state, pending),
         }
     }
 }
@@ -167,32 +157,44 @@ impl<'a> Pending<'a> {
 }
 
 impl<'a, 'd> Prefix<'a, 'd> {
-    fn bind(self, prefix: pool::Cursor) -> Result<io::Offer<Self, Body<'a, 'd>>, io::Failure> {
-        match NonEmpty::try_new(prefix) {
-            Ok(value) => Ok(io::Offer::Prefix(Lease::open(self, value))),
+    fn submit<ID: Identity>(
+        self,
+        prefix: pool::Cursor,
+        requests: &mut Requests<'_, '_, 'd, ID>,
+        state: &mut state::State<Response>,
+        pending: Pending<'_>,
+    ) -> Submitted {
+        let value = match NonEmpty::try_new(prefix) {
+            Ok(value) => value,
             Err(rejected) => {
                 let cause = rejected.discard();
                 self.restore();
-                Err(io::Failure::Prefix(cause))
+                return Err(io::Failure::Prefix(cause));
             }
-        }
+        };
+        Ok(requests
+            .admit_with::<1, _, _>(self, value)
+            .map(|(owner, ready)| {
+                owner.commit(state, pending);
+                ready.push();
+            }))
     }
 
     fn restore(self) {
-        if let Some((source, slot)) = self.source {
+        if let Some((source, slot)) = self.0 {
             slot.restore(payloads::Shared::Prefix(source));
         }
     }
 
-    pub fn commit(self) {
-        let credit = match self.source {
+    fn commit(self, state: &mut state::State<Response>, pending: Pending<'_>) {
+        let credit = match self.0 {
             Some((data, vacancy)) => {
                 drop(vacancy);
                 Some(data.credit)
             }
             None => None,
         };
-        self.state.commit_write((credit, self.pending.commit()));
+        state.commit_write((credit, pending.commit()));
     }
 }
 
@@ -205,19 +207,28 @@ impl Return for Prefix<'_, '_> {
 }
 
 impl<'a, 'd> Body<'a, 'd> {
-    fn bind(
+    fn submit<ID: Identity>(
         self,
         prefix: pool::Cursor,
         body: Payload<'d>,
-    ) -> Result<io::Offer<Prefix<'a, 'd>, Self>, io::Failure> {
-        match pair::Source::try_new(prefix, body) {
-            Ok(value) => Ok(io::Offer::Body(Lease::open(self, value))),
+        requests: &mut Requests<'_, '_, 'd, ID>,
+        state: &mut state::State<Response>,
+        pending: Pending<'_>,
+    ) -> Submitted {
+        let value = match pair::Source::try_new(prefix, body) {
+            Ok(value) => value,
             Err(rejected) => {
                 let (_, body, cause) = rejected.into_parts();
                 self.restore(body);
-                Err(io::Failure::Body(cause))
+                return Err(io::Failure::Body(cause));
             }
-        }
+        };
+        Ok(requests
+            .admit_with::<2, _, _>(self, value)
+            .map(|(owner, ready)| {
+                owner.commit(state, pending);
+                ready.push();
+            }))
     }
 
     fn restore(self, body: Payload<'d>) {
@@ -228,14 +239,14 @@ impl<'a, 'd> Body<'a, 'd> {
         self.slot.restore(payload);
     }
 
-    pub fn commit(self) {
+    fn commit(self, state: &mut state::State<Response>, pending: Pending<'_>) {
         let credit = match self.kind {
             payloads::Kind::Data(data) => Some(data.credit),
             payloads::Kind::Wire { .. } => None,
         };
-        let tail = self.pending.commit();
+        let tail = pending.commit();
         drop(self.slot);
-        self.state.commit_write((credit, tail));
+        state.commit_write((credit, tail));
     }
 }
 
@@ -323,7 +334,7 @@ impl<'a, 'd> Selected<'a, 'd> {
     }
 }
 
-pub(in crate::conn) fn take_write<'d, R: crate::Role>(
+pub(in crate::conn) fn take_write<'d, R: Initial>(
     outbound: &mut outputs::Outbound<'d>,
     state: &mut state::State<R>,
     write: &mut [u8],

@@ -14,4 +14,3 @@ pub enum Failure {
     Reserve(exact::Failure),
     Drive(crate::Status),
 }
-

@@ -1,5 +1,5 @@
 use consume::Consume;
-use o3::buffer::write::consume;
+use o3::buffer::write::{Sink as _, consume};
 use sark_http::h1::head::{Limit, ParseError, request};
 
 use crate::{
@@ -54,10 +54,12 @@ pub(super) fn check(state: &mut ConnState, chunk: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+type Admitted<'a> = (&'a [u8], [u8; 28], Opening<'a>);
+
 pub(super) fn admit<'input>(
     path: &str,
     input: &'input [u8],
-) -> Result<Option<(&'input [u8], [u8; 28], Opening<'input>)>, Error> {
+) -> Result<Option<Admitted<'input>>, Error> {
     let mut fields = Admission::<&'input [u8]>::default();
     let mut parser = request::scan::State::new(input, Limit::DEFAULT.with_bytes(MAX_BYTES));
     while let Some(field) = parser.read_borrowed().map_err(Error::Open)? {
@@ -103,7 +105,7 @@ pub(super) fn upgrade(
     if let Err(error) = user.opening(opening) {
         return reject(out, Response::FORBIDDEN, error, user);
     }
-    out.upgrade(accept)?;
+    Response::upgrade_into(out.write.reborrow(), accept)?;
     Ok(Phase::Active)
 }
 
@@ -113,7 +115,7 @@ fn reject(
     cause: Error,
     user: &impl Sink,
 ) -> Result<Phase, consume::Error> {
-    let result = out.put_raw(response);
+    let result = out.write.write_slice(response);
     user.failed(cause);
     result?;
     Ok(Phase::Closed)

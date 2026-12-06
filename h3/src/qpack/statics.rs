@@ -1,7 +1,6 @@
 //! The fixed QPACK field index.
 use sark_http::field::{
-    self,
-    Origin,
+    self, Origin,
     metadata::{
         block::table,
         map::record::{self, Entry},
@@ -11,9 +10,7 @@ use sark_http::field::{
 /// Names and value validity are admitted once by the shared HTTP table owner.
 pub(crate) const STATIC: Table<'_> = Table(field::literal!(table::Table::try_new(ENTRIES)));
 
-pub(super) fn field<F: Origin>(
-    field: Entry<'_>,
-) -> Option<record::Match<Index, Index>> {
+pub(super) fn field<F: Origin>(field: Entry<'_>) -> Option<record::Match<Index, Index>> {
     match const { STATIC.0.declared::<F, false>() } {
         Some(found) => found.map(|item| record::Match {
             exact: item.exact.map(Index::from_usize),

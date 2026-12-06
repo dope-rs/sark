@@ -14,7 +14,7 @@ use crate::client::{
 pub(super) struct Recv<'a, 'd, C, D> {
     cap: Option<&'a mut C>,
     codec: D,
-    slot: table::Registration<'a, 'd>,
+    slot: Option<table::Registration<'a, 'd>>,
 }
 
 impl<'a, 'd, C, D> Recv<'a, 'd, C, D> {
@@ -22,12 +22,12 @@ impl<'a, 'd, C, D> Recv<'a, 'd, C, D> {
         Self {
             cap: Some(cap),
             codec,
-            slot: table::Registration::new(),
+            slot: None,
         }
     }
 
     fn complete(&mut self) {
-        self.slot.clear();
+        self.slot = None;
         self.cap = None;
     }
 }

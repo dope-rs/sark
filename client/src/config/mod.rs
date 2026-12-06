@@ -1,5 +1,9 @@
 use std::time;
 
+use crate::{
+    protocol::{codec::Codec, retry},
+    reply,
+};
 use dope::manifold::client::port;
 use o3::{
     alloc::{self, StrExt as _},
@@ -7,10 +11,6 @@ use o3::{
     depot::capacity,
 };
 use reply::decode::Policy;
-use crate::{
-    protocol::{codec::Codec, retry},
-    reply,
-};
 
 use crate::exchange::{net, request};
 

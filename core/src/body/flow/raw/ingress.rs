@@ -1,15 +1,15 @@
+use super::{Admission, Loan, Segments, Transition};
 use crate::body::{
     self, admit, credit,
     flow::{self, PushError},
     ingress::{Error, Ranges, Shape},
 };
-use core::{marker::PhantomData, num::NonZero, ptr};
+use core::{num::NonZero, ptr};
 use o3::{
-    buffer::segments,
+    buffer::segments::assembly,
     mem::{Rejected, slot},
 };
 use sark_http::h1::chunk::Boundary;
-use segments::assembly;
 
 pub trait Ingress<'d, C: flow::raw::Buffer<'d>>: Sized {
     fn retained_len(&self) -> usize;
@@ -21,7 +21,7 @@ pub trait Ingress<'d, C: flow::raw::Buffer<'d>>: Sized {
         source: slot::Occupied<'a, Self>,
         scan: C::Scan,
         len: usize,
-    ) -> Result<C::Completed<'a, (), ()>, Rejected<slot::Occupied<'a, Self>, C::Error>>
+    ) -> Transition<C::Completed<'a, (), ()>, slot::Occupied<'a, Self>, C::Error>
     where
         C: 'a,
         'd: 'a;
@@ -60,16 +60,13 @@ pub trait Ingress<'d, C: flow::raw::Buffer<'d>>: Sized {
         source: slot::Occupied<'a, Self>,
         track: admit::Track<admit::Finished, B>,
         scan: C::Scan,
-    ) -> Result<
-        flow::raw::Receiver<'d, C, (), (), admit::Buffered, C::Parts>,
-        Rejected<slot::Occupied<'a, Self>, body::Error>,
-    >;
+    ) -> Admission<'d, C, slot::Occupied<'a, Self>>;
 
     fn append_to<B: admit::Extent, E: credit::Evidence>(
         &mut self,
         receiver: &mut flow::raw::Receiver<'d, C, (), (), admit::Open, C::Parts, B>,
         event: &mut E,
-    ) -> Result<(), PushError<Option<segments::raw::Data<'d>>, assembly::Error>>
+    ) -> Result<(), PushError<Segments<'d>, assembly::Error>>
     where
         C: flow::raw::Buffer<'d>;
 
@@ -80,15 +77,12 @@ pub trait Ingress<'d, C: flow::raw::Buffer<'d>>: Sized {
         E: credit::Evidence,
     >(
         &mut self,
-        receiver: &mut credit::raw::Loan<
-            &mut flow::raw::Receiver<'d, D, (), (), admit::Open, C::Credit, B>,
-            O,
-        >,
+        receiver: &mut Loan<'_, 'd, D, (), (), admit::Open, O, B>,
         ledger: &mut credit::raw::Ledger<'_, O>,
         event: &mut E,
         rmax: credit::Limits,
         cmax: credit::Limits,
-    ) -> Result<(), PushError<Option<segments::raw::Data<'d>>, D::PushError>>;
+    ) -> Result<(), PushError<Segments<'d>, D::PushError>>;
 }
 
 impl<'d, C> Ingress<'d, C> for ()
@@ -105,7 +99,7 @@ where
         mut source: slot::Occupied<'a, Self>,
         scan: C::Scan,
         len: usize,
-    ) -> Result<C::Completed<'a, (), ()>, Rejected<slot::Occupied<'a, Self>, C::Error>>
+    ) -> Transition<C::Completed<'a, (), ()>, slot::Occupied<'a, Self>, C::Error>
     where
         C: 'a,
         'd: 'a,
@@ -140,10 +134,7 @@ where
         source: slot::Occupied<'a, Self>,
         track: admit::Track<admit::Finished, B>,
         scan: C::Scan,
-    ) -> Result<
-        flow::raw::Receiver<'d, C, (), (), admit::Buffered, C::Parts>,
-        Rejected<slot::Occupied<'a, Self>, body::Error>,
-    > {
+    ) -> Admission<'d, C, slot::Occupied<'a, Self>> {
         if let Err(error) = track.try_storage(0) {
             return Err(Rejected::new(source, error));
         }
@@ -153,7 +144,6 @@ where
             length: body::Len(track.len()),
             scan,
             account: (),
-            marker: PhantomData,
         })
     }
 
@@ -161,7 +151,7 @@ where
         &mut self,
         _: &mut flow::raw::Receiver<'d, C, (), (), admit::Open, (), B>,
         _: &mut E,
-    ) -> Result<(), PushError<Option<segments::raw::Data<'d>>, assembly::Error>>
+    ) -> Result<(), PushError<Segments<'d>, assembly::Error>>
     where
         C: flow::raw::Buffer<'d>,
     {
@@ -175,15 +165,12 @@ where
         E: credit::Evidence,
     >(
         &mut self,
-        _: &mut credit::raw::Loan<
-            &mut flow::raw::Receiver<'d, D, (), (), admit::Open, C::Credit, B>,
-            O,
-        >,
+        _: &mut Loan<'_, 'd, D, (), (), admit::Open, O, B>,
         _: &mut credit::raw::Ledger<'_, O>,
         _: &mut E,
         _: credit::Limits,
         _: credit::Limits,
-    ) -> Result<(), PushError<Option<segments::raw::Data<'d>>, D::PushError>> {
+    ) -> Result<(), PushError<Segments<'d>, D::PushError>> {
         Ok(())
     }
 }

@@ -34,12 +34,7 @@ fn records_exchange_life() {
             |context, listener| {
                 let log = Cell::new(Vec::new());
                 Server::new(config, 8, State::default())
-                    .try_run(
-                        context,
-                        listener,
-                        Observed::new(Log(&log, diagnose)),
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
-                    )
+                    .try_run(context, listener, Observed::new(Log(&log, diagnose)))
                     .map(|()| facts = log.into_inner())
             },
             |address| {
@@ -160,7 +155,6 @@ fn close_pending_in_order() {
                             log: Log(&log, diagnose),
                             state: &observed,
                         }),
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                     )
                     .map(|()| (facts, credit) = (log.into_inner(), observed.into_inner()))
             },
@@ -272,7 +266,6 @@ fn reset_pending_owner() {
                             log: Log(&log, diagnose),
                             state: &observed,
                         }),
-                        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
                     )
                     .map(|()| {
                         assert!(server.state.body.take().is_none(), "guard consumed owner");
@@ -359,9 +352,7 @@ fn rejects_oversized_body() {
             move |context, listener| {
                 {
                     let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                    let result = server.try_run(context, listener, mode::Disabled, |native| {
-                        assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
-                    });
+                    let result = server.try_run(context, listener, mode::Disabled);
                     result.map(|()| server.state.guard_counts())
                 }
                 .map(|actual| assert_eq!(actual, Some((0, 0))))
@@ -403,9 +394,7 @@ fn rejects_finished_body() {
             move |context, listener| {
                 {
                     let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                    let result = server.try_run(context, listener, mode::Disabled, |native| {
-                        assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
-                    });
+                    let result = server.try_run(context, listener, mode::Disabled);
                     result.map(|()| server.state.guard_counts())
                 }
                 .map(|actual| assert_eq!(actual, Some((0, 0))))

@@ -9,17 +9,17 @@ use common::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{event::Event, machine::Connection},
     frame::{Ack, Block, numbers::ErrorCode},
     hpack::encode::Encoder,
 };
+use sark_http::field::metadata::block::Response;
 use sark_http::field::metadata::map::record::Entry;
 
 #[test]
 fn keeps_initial_phase() {
     for chunk in [NonZero::<usize>::MAX, NonZero::<usize>::MIN] {
-        let mut conn = Connection::<ClientRole>::try_new().expect("client");
+        let mut conn = Connection::<Response>::try_new().expect("client");
         Session::new(&mut conn)
             .try_event()
             .expect("decode input")
@@ -82,14 +82,14 @@ fn keeps_initial_phase() {
                 ..
             }) if data.contiguous() == Some(b"body".as_slice()))
         );
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }
 
 #[test]
 fn informational_cannot_end() {
     for chunk in [NonZero::<usize>::MAX, NonZero::<usize>::MIN] {
-        let mut conn = Connection::<ClientRole>::try_new().expect("client");
+        let mut conn = Connection::<Response>::try_new().expect("client");
         Session::new(&mut conn).try_prime().expect("peer preface");
         let mut encoder = Encoder::try_new(4096).expect("peer encoder");
         for status in [b"103", b"200"] {
@@ -138,7 +138,7 @@ fn informational_cannot_end() {
 #[test]
 fn data_needs_final() {
     for interim in [false, true] {
-        let mut conn = Connection::<ClientRole>::try_new().expect("client");
+        let mut conn = Connection::<Response>::try_new().expect("client");
         Session::new(&mut conn)
             .try_event()
             .expect("decode input")
@@ -158,9 +158,8 @@ fn data_needs_final() {
                 .expect("decode input")
                 .expect("informational event");
         }
-        let _ = conn
-            .ingress()
-            .ingest(&Controls::new(Ack::Complete).try_ping([7; 8]).expect("ping"))
+        Session::new(&mut conn)
+            .try_feed(Controls::new(Ack::Complete).try_ping([7; 8]))
             .expect("occupy the event slot");
         let before = conn.status().flow().recv_window().value();
         let data = Frame::new(stream.into_u32(), b"bad")
@@ -183,6 +182,6 @@ fn data_needs_final() {
         );
         assert_eq!(conn.status().flow().recv_window().value(), before - 6);
         assert!(!conn.status().streams().get(stream).is_some());
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }

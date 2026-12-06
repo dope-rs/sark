@@ -11,6 +11,7 @@ use sark_h2::{
     frame::numbers::{Length, Type},
 };
 use sark_http::field;
+use sark_http::field::metadata::block::Plan;
 
 use crate::common::headers::entry;
 
@@ -21,7 +22,6 @@ use sark_core::manifold::{
     stream::Boundary,
 };
 use sark_h2::{
-    ServerRole,
     conn::{Error, event::Event},
     frame,
     frame::{
@@ -34,7 +34,7 @@ use sark_h2::{
 
 #[test]
 fn rapid_reset_is_distinct() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     let mut id = 1u32;
     let mut hit = false;
@@ -73,7 +73,7 @@ fn rapid_reset_is_distinct() {
 
 #[test]
 fn ping_flood_is_bounded() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     conn.transfer().drain(usize::MAX);
     let ping = Controls::new(Ack::Required)
         .try_ping([1, 2, 3, 4, 5, 6, 7, 8])
@@ -110,17 +110,12 @@ fn ping_flood_is_bounded() {
 
 #[test]
 fn completions_stay_bounded() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     let mut id = 1u32;
     for _ in 0..1000 {
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(id, &block)
-                    .try_headers(Boundary::End, frame::Block::End)
-                    .expect("protocol fixture"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(id, &block).try_headers(Boundary::End, frame::Block::End))
             .expect("complete request HEADERS fit ingress");
         Session::new(&mut conn).try_drain().expect("drain input");
         conn.streams()
@@ -139,16 +134,11 @@ fn completions_stay_bounded() {
 
 #[test]
 fn late_reset_frames() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("primed server");
+    let mut conn = Session::<Plan>::try_connect().expect("primed server");
     let block = Fields::new(&GET).encode_never();
     for id in (1..=513).step_by(2) {
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(id, &block)
-                    .try_headers(Boundary::More, frame::Block::End)
-                    .expect("request frame"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(id, &block).try_headers(Boundary::More, frame::Block::End))
             .expect("admitted request");
         let key = match Session::new(&mut conn).try_event().expect("decode input") {
             Some(Event::Head { stream_id: key, .. }) => key,
@@ -162,13 +152,8 @@ fn late_reset_frames() {
     assert_eq!(conn.status().streams().active_len(), 0);
 
     let window = conn.status().flow().recv_window().value();
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, b"x")
-                .try_padded(Boundary::More, 7)
-                .expect("late padded DATA"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, b"x").try_padded(Boundary::More, 7))
         .expect("closed DATA keeps connection flow control");
     assert_eq!(conn.status().flow().recv_window().value(), window - 9);
     assert_eq!(
@@ -177,23 +162,15 @@ fn late_reset_frames() {
     );
     conn.transfer().drain(usize::MAX);
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &INDEXED_AUTHORITY[..2])
-                .try_headers(Boundary::End, frame::Block::More)
-                .expect("late HEADERS"),
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(1, &INDEXED_AUTHORITY[..2]).try_headers(Boundary::End, frame::Block::More),
         )
         .expect("closed HEADERS keep HPACK state");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &INDEXED_AUTHORITY[2..])
-                .try_continue(frame::Block::End)
-                .expect("late CONTINUATION"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &INDEXED_AUTHORITY[2..]).try_continue(frame::Block::End))
         .expect("closed CONTINUATION updates HPACK table");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert_eq!(
         Wire::new(conn.output().0).try_reset().expect("reset frame"),
         Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed))
@@ -203,13 +180,8 @@ fn late_reset_frames() {
         .try_encode()
         .expect("request pseudo headers");
     block.extend_from_slice(FIRST_DYNAMIC);
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(515, &block)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("indexed request frame"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(515, &block).try_headers(Boundary::End, frame::Block::End))
         .expect("later request uses the closed stream's HPACK update");
     let head = match Session::new(&mut conn).try_event().expect("decode input") {
         Some(Event::Head { head, .. }) => head.into_parts().0,
@@ -223,7 +195,7 @@ fn late_reset_frames() {
 
 #[test]
 fn rejects_declared_size() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let mut hdr = Vec::new();
     hdr.extend_from_slice(
         &Header {
@@ -246,7 +218,7 @@ fn rejects_declared_size() {
 
 #[test]
 fn rejects_unknown_size() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let big: u32 = 16_777_000;
     let mut hdr = vec![(big >> 16) as u8, (big >> 8) as u8, big as u8, 0xFF, 0x00];
     hdr.extend_from_slice(&0u32.to_be_bytes());
@@ -262,15 +234,10 @@ fn rejects_unknown_size() {
 
 #[test]
 fn rejects_empty_followup() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_headers(Boundary::More, frame::Block::More)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::More))
         .expect("open header block fits ingress");
     assert!(matches!(
         conn.ingress()
@@ -281,14 +248,9 @@ fn rejects_empty_followup() {
 
 #[test]
 fn caps_continuations() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &[])
-                .try_headers(Boundary::More, frame::Block::More)
-                .expect("protocol fixture"),
-        )
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &[]).try_headers(Boundary::More, frame::Block::More))
         .expect("open empty header block fits ingress");
     let frame = Frame::new(1, &[0x00])
         .try_continue(frame::Block::More)
@@ -313,31 +275,21 @@ fn caps_continuations() {
 
 #[test]
 fn default_caps_streams() {
-    let mut conn = Session::<ServerRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
     assert_eq!(conn.status().local().max_concurrent_streams, Some(256));
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     let mut id = 1u32;
     for _ in 0..256 {
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(id, &block)
-                    .try_headers(Boundary::More, frame::Block::End)
-                    .expect("protocol fixture"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(id, &block).try_headers(Boundary::More, frame::Block::End))
             .expect("admitted stream HEADERS fit ingress");
         Session::new(&mut conn).try_drain().expect("drain input");
         id += 2;
     }
     assert_eq!(conn.status().streams().active_len(), 256);
     conn.transfer().drain(usize::MAX);
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(id, &block)
-                .try_headers(Boundary::More, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(id, &block).try_headers(Boundary::More, frame::Block::End))
         .expect("refused stream HEADERS fit ingress");
     let rst = Wire::new(conn.output().0)
         .try_reset()

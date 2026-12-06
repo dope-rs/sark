@@ -65,8 +65,7 @@ impl Node {
         const OPEN: &str = r#"{"children":["#;
         const CLOSE: &str = "]}";
         let depth = depth.get();
-        let mut input =
-            String::with_capacity(depth * (OPEN.len() + CLOSE.len()) + siblings.len());
+        let mut input = String::with_capacity(depth * (OPEN.len() + CLOSE.len()) + siblings.len());
         for _ in 0..depth {
             input.push_str(OPEN);
         }

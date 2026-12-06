@@ -2,7 +2,6 @@ use core::{convert::Infallible, ops};
 
 use o3::{alloc, buffer::storage::Shared};
 use sark_h2::{
-    Role,
     conn::{config, config::Config, machine::Connection},
     frame::{self, numbers::ParseError},
     stream::Id,
@@ -194,7 +193,7 @@ impl Settings {
             },
         }
     }
-    pub fn try_connect<'d, R: Role, A: Push>(
+    pub fn try_connect<'d, R: block::Initial, A: Push>(
         self,
     ) -> Result<Connection<'d, R, rules::RetainRaw, Shared, A>, ReplyError> {
         let mut conn = Connection::<R, rules::RetainRaw, Shared, A>::with_config(self.config)

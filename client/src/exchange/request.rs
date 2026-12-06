@@ -2,13 +2,13 @@
 
 use std::{fmt, mem, ops, time};
 
-use o3::{
-    alloc,
-    buffer::{pool, write::Sink as _},
-};
 use crate::{
     Error, Failure, RequestError, capacity,
     protocol::{redirect, retry},
+};
+use o3::{
+    alloc,
+    buffer::{pool, write::Sink as _},
 };
 use sark_http::{
     field, method,

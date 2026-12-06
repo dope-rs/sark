@@ -20,14 +20,14 @@ fn counts_discarded_total() {
                 .try_open(usize::MAX)
                 .expect("admitted body");
             open.advance(counted).expect("discarded prefix");
-            let (body, finished) = BodyStorage::<()>::start(&mut storage, open, &ledger);
-            drop(body.into_uninit());
+            let body = BodyStorage::<()>::start(&mut storage, open, &ledger);
+            body.into_uninit();
+            let finished = storage.as_mut_ptr();
             // SAFETY: both phase layouts belong to the same full root; its body loan ended.
             let error = unsafe {
                 flow::raw::Receiver::<'_, (), (), Infallible>::close_exact(finished.cast(), 2)
             }
-            .err()
-            .expect("short total must reject completion");
+            .expect_err("short total must reject completion");
             assert_eq!(
                 error,
                 if counted == 3 {
@@ -39,7 +39,7 @@ fn counts_discarded_total() {
                     }
                 }
             );
-            // SAFETY: BodyStorage::start retains both full layouts at this base.
+            // SAFETY: The original union retains both full layouts at this base.
             unsafe {
                 flow::raw::Receiver::<'_, (), (), Infallible>::close_exact(finished.cast(), 3)
             }
@@ -67,7 +67,7 @@ fn counts_discarded_total() {
 fn retained_keeps_credit() {
     Account::new().scope(|mut ledger| {
         let mut storage = MaybeUninit::uninit();
-        let (mut body, finished) = BodyStorage::<Segmented>::start(
+        let mut body = BodyStorage::<Segmented>::start(
             &mut storage,
             BodyStorage::retained(3).expect("admitted body"),
             &ledger,
@@ -78,13 +78,13 @@ fn retained_keeps_credit() {
             }
             .is_ok()
         );
-        drop(body.into_uninit());
+        body.into_uninit();
+        let finished = storage.as_mut_ptr();
         // SAFETY: the issuing union owns both layouts and no narrow body loan remains.
         let error = unsafe {
             flow::raw::Receiver::<'_, Segmented, (), Infallible>::close_exact(finished.cast(), 2)
         }
-        .err()
-        .expect("retained total must match the stored bytes");
+        .expect_err("retained total must match the stored bytes");
         assert_eq!(error, body::Error::SegmentMismatch);
         assert_eq!(
             unsafe { &*finished.cast::<flow::raw::Receiver<'_, Segmented, (), Infallible>>() }

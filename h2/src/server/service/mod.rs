@@ -1,22 +1,18 @@
 //! Synchronous handlers compiled into the canonical HTTP/2 router path.
 
-use crate::conn::machine;
-use o3::buffer::{resident, segments, storage::Shared};
+use crate::server::Connection;
+use o3::buffer::segments;
 use sark_core::{
     body::{self, admit, flow},
     decode,
     request::Head,
 };
-use sark_http::field::metadata::{
-    packed,
-    section::{rules, storage::Bytes},
-};
+use sark_http::field::metadata::{packed, section::storage::Bytes};
 use std::convert::Infallible;
 
 pub mod raw;
 mod request;
 mod route;
-mod select;
 
 pub use request::Request;
 pub use route::Route;
@@ -33,11 +29,3 @@ type Ready<'d> = flow::raw::Receiver<
     <body::Segmented as flow::raw::Buffer<'d>>::Parts,
 >;
 type Product<B> = decode::raw::Buffered<raw::Phase, Fields, B, ()>;
-type Connection<'d, F, E> = machine::Connection<
-    'd,
-    crate::ServerRole,
-    F,
-    Shared<resident::State<'d>>,
-    rules::RejectPush,
-    E,
->;

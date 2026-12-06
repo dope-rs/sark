@@ -1,50 +1,32 @@
-use crate::{
-    app::serve,
-    runtime::paths::{Path, Paths},
-};
+use crate::{app::serve::handle::Context, macros::tokens::local, runtime::paths::Path};
 use proc_macro2::TokenStream;
 use quote::quote;
 
 pub(super) fn constructors(
-    paths: &Paths,
-    source: &serve::ProtocolPlan<'_>,
-    exec: &serve::Execution<'_, '_>,
+    context: &Context<'_, '_, '_>,
     h2: &Path,
-    active: bool,
-    queued_b: bool,
-    name: &syn::Ident,
-    core_id: &syn::Ident,
-    g_id: &syn::Ident,
-    g_wire: &syn::Ident,
-    g_mode: &syn::Ident,
-    n_bind: &syn::Ident,
-    v_brand: &syn::Ident,
-    v_state: &syn::Ident,
-    v_config: &syn::Ident,
-    f_core: &syn::Ident,
-    f_life: &syn::Ident,
-    f_stamp: &syn::Ident,
-    f_state: &syn::Ident,
-    f_mark: &syn::Ident,
-    g_brand: &syn::Lifetime,
-    l_env: &syn::Lifetime,
     method_d: &Option<TokenStream>,
     brand: &Option<TokenStream>,
-    time_i: &Option<TokenStream>,
     schema: &TokenStream,
-    core_i: &TokenStream,
-    ids_prep: &TokenStream,
-    out_mark: &TokenStream,
-    fail: TokenStream,
-    never: TokenStream,
-    target: TokenStream,
-    binds: TokenStream,
-    fields: TokenStream,
+    (binds, ids_prep): (Option<TokenStream>, &TokenStream),
+    core: TokenStream,
 ) -> TokenStream {
+    let paths = context.paths;
+    let source = context.plan;
+    let exec = context.exec;
+    let name = &context.name;
     let spec = source.spec;
     let symbols = &spec.state_generics;
+    let [g_id, g_wire, g_mode] = symbols.idents(["__ID", "__W", "__M"]);
+    let [n_bind, v_brand, v_state, v_config] =
+        symbols.locals(["__binding", "brand", "state", "config"]);
+    let [g_brand, l_env] = symbols.lives(["brand", "env"]);
+    let [f_core, f_life, f_stamp] = ["core", "lifecycle", "stamp"].map(local);
+    let fail = quote!(#h2::server::runtime::startup::Failure);
+    let never = quote!(::core::convert::Infallible);
     let ns_core = &paths.core;
     let ns_fiber = &paths.fiber;
+    let http = &paths.http;
     let vis = &spec.vis;
     let state_ty = spec.state.ty();
     let ctor = spec.constructors();
@@ -94,8 +76,8 @@ pub(super) fn constructors(
         &never,
         false,
     );
-    let brand_v = active.then(|| quote!(#v_brand,));
-    let (quota, registry, reg_ty) = if queued_b {
+    let brand_v = brand.as_ref().map(|_| quote!(#v_brand,));
+    let (quota, registry, reg_ty) = if binds.is_some() {
         (
             quote!(#v_quota),
             quote!(#h2::server::task::registry::Table::new(#v_quota)),
@@ -107,7 +89,7 @@ pub(super) fn constructors(
     let plan = quote!(#h2::server::Plan<
             #ns_fiber::dope::manifold::app::receive::limits::Budget,
             #h2::server::Config,
-            #h2::conn::config::Validated<#h2::ServerRole>,
+            #h2::conn::config::Validated<#http::field::metadata::block::Plan>,
         >);
     let common = quote! {
         'd: #l_env, #( #lives: #l_env, )*
@@ -229,14 +211,7 @@ pub(super) fn constructors(
             let #v_reg = #registry;
             let #v_proto = #v_proto.try_connect::<#connect>().map_err(#fail::Protocol)?;
             Ok((
-                #core_id {
-                    #core_i #fields #time_i
-                    #f_state: #v_state,
-                    #f_mark: ::core::marker::PhantomData::<(
-                        #g_id, #g_wire, #ns_fiber::manifold::runtime::Prepared<#target>,
-                        fn(&#g_brand ()) -> &#g_brand (), #out_mark
-                    )>,
-                },
+                #core,
                 #v_proto, #v_reg, #v_mode, #v_fault,
             ))
         }

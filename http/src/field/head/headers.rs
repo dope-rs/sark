@@ -244,7 +244,11 @@ impl Known {
                 match tail {
                     [b'\r', b'\n', ..] => {
                         scan.message = scan.message.try_length(value).map_err(Error::Message)?;
-                        Ok(Some(Bounds::new(raw.len() - tail.len(), start, start + len)))
+                        Ok(Some(Bounds::new(
+                            raw.len() - tail.len(),
+                            start,
+                            start + len,
+                        )))
                     }
                     [] | [b'\r'] => Ok(None),
                     _ => Err(Error::ContentLength(IntError::InvalidByte)),

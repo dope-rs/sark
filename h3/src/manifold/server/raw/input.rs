@@ -3,9 +3,7 @@ use crate::{
     manifold::{
         requests::{self, Error},
         server::{
-            self,
-            deadline,
-            failure,
+            self, deadline, failure,
             task::ingress::head::{self, InputWork},
         },
     },
@@ -15,7 +13,7 @@ use dope_quic::{
     stream::{Recv, Retain, release},
     wire::stream,
 };
-use o3::{buffer::segments, mem::slot};
+use o3::mem::slot;
 use sark_core::{
     body::{
         self,
@@ -30,13 +28,16 @@ use sark_core::{
 };
 use sark_http::{field::metadata::section::storage::Bytes, payload::response::Method};
 use std::{
-    convert::Infallible,
-    fmt::Debug,
-    marker::PhantomData,
-    mem::MaybeUninit,
-    ops::ControlFlow,
-    ptr::{self, NonNull},
+    convert::Infallible, fmt::Debug, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow, ptr,
 };
+
+pub(super) type Body<'d, Q, P> = flow::raw::Receiver<'d, <Q as Schema>::Body, (), Infallible, P>;
+
+pub(super) type Buffered<'d, T, Q, P> = decode::raw::Buffered<
+    T,
+    <<Q as Schema>::Head as request::Projection<Q>>::Data<Bytes>,
+    Body<'d, Q, P>,
+>;
 
 pub struct Input<
     'a,
@@ -71,7 +72,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     ) -> Option<requests::Id> {
         use crate::manifold::server::raw::Entry;
         let id = self.id();
-        drop(input.into_uninit());
+        input.into_uninit();
         unsafe {
             ptr::addr_of_mut!((*self.slot).entry)
                 .cast::<Entry>()
@@ -93,170 +94,9 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
 
     pub fn vacant(
         self,
-        input: credit::raw::Loan<slot::raw::Vacant<'a, A::Incoming>, O>,
+        _: credit::raw::Loan<slot::raw::Vacant<'a, A::Incoming>, O>,
     ) -> server::raw::Occupied<'a, 'd, A, M, ID> {
-        drop(input);
         self.live
-    }
-
-    /// # Safety
-    /// Both tags name the admitted full products in this incoming root.
-    pub unsafe fn open_buffer<'scope, const STREAM: bool, R, S, Q, T: Copy, L, D, B>(
-        self,
-        mut input: credit::raw::Loan<&'a mut MaybeUninit<A::Incoming>, O>,
-        start: Start,
-        head: <Q::Head as request::Projection<Q>>::Data<Bytes>,
-        [open, ready]: [T; 2],
-        app: &S,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
-    ) where
-        R: Route<S, Request = Q>
-            + for<'value> Invoke<
-                'd,
-                S,
-                &'value mut <Q::Body as flow::raw::Codec<'d>>::Output<(), Infallible>,
-                Infallible,
-            >,
-        Q: Schema,
-        Q::Body: flow::raw::Buffer<'d>,
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
-    {
-        let pointer = input.as_mut_ptr().cast::<A::Incoming>();
-        match unsafe {
-            decode::raw::Buffered::<
-                T,
-                <Q::Head as request::Projection<Q>>::Data<Bytes>,
-                flow::raw::Receiver<'d, Q::Body, (), Infallible>,
-            >::start(input, start)
-        } {
-            ControlFlow::Continue(body) => {
-                let place = pointer
-                    .cast::<decode::raw::Buffered<
-                        T,
-                        <Q::Head as request::Projection<Q>>::Data<Bytes>,
-                        flow::raw::Receiver<'d, Q::Body, (), Infallible>,
-                    >>()
-                    .as_ptr();
-                // SAFETY: the body is initialized and these fields are disjoint in the admitted root.
-                unsafe {
-                    ptr::addr_of_mut!((*place).head).write(head);
-                    ptr::addr_of_mut!((*place).tag).write(open);
-                }
-                let input = unsafe { body.project(pointer) };
-                let _ = self.wait::<true>(input, InputWork::NeedInput);
-            }
-            ControlFlow::Break(body) => {
-                if STREAM {
-                    let place = pointer
-                        .cast::<decode::raw::Buffered<
-                            T,
-                            <Q::Head as request::Projection<Q>>::Data<Bytes>,
-                            flow::raw::Receiver<'d, Q::Body, (), Infallible, admit::Buffered>,
-                        >>()
-                        .as_ptr();
-                    // SAFETY: the complete Buffered layout was admitted before initialization.
-                    unsafe {
-                        ptr::addr_of_mut!((*place).head).write(head);
-                        ptr::addr_of_mut!((*place).tag).write(ready);
-                    }
-                    let input = unsafe { body.project(pointer) };
-                    let _ = self.wait::<true>(input, InputWork::PollRequired);
-                } else {
-                    unsafe {
-                        self.respond::<true, R, S, Q, L, D, B>(body, head, app, ledger, native)
-                    }
-                }
-            }
-        }
-    }
-
-    /// # Safety
-    /// Body and tag select this route's complete admitted buffered product.
-    pub unsafe fn push_buffer<'scope, const STREAM: bool, R, S, Q, T: Copy, L, D, B>(
-        self,
-        mut input: credit::raw::Loan<slot::Occupied<'a, A::Incoming>, O>,
-        body: NonNull<flow::raw::Receiver<'d, Q::Body, (), Infallible>>,
-        ready: T,
-        app: &S,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
-        source: Option<segments::raw::Data<'d, (), Infallible>>,
-        bytes: usize,
-        boundary: Boundary,
-        request: credit::Limits,
-        total: credit::Limits,
-    ) where
-        R: Route<S, Request = Q>
-            + for<'value> Invoke<
-                'd,
-                S,
-                &'value mut <Q::Body as flow::raw::Codec<'d>>::Output<(), Infallible>,
-                Infallible,
-            >,
-        Q: Schema,
-        Q::Body: flow::raw::Buffer<'d>,
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Retain<'d>,
-    {
-        use flow::PushError;
-        use life::exchange::Id;
-        let id = self.id();
-        let result = {
-            let mut event = native.life.body(Id::new(native.handle, id.stream_id()));
-            let root = native.h3.h3.ingress.segments.get();
-            unsafe {
-                flow::raw::Receiver::join(
-                    &mut input.reborrow().project(body),
-                    ledger,
-                    &mut event,
-                    source,
-                    root,
-                    request,
-                    total,
-                )
-            }
-        };
-        match result {
-            Ok(()) => {}
-            Err(PushError::Body(error)) => {
-                let code = ErrorCode::from(&error);
-                return self.push_error(input, ledger, native, error, code);
-            }
-            Err(PushError::Codec(error)) => {
-                let code = ErrorCode::from(<Q::Body as flow::raw::Buffer<'d>>::reject_join(
-                    error.error(),
-                ));
-                return self.push_error(input, ledger, native, error, code);
-            }
-        }
-        if let Err(error) = native
-            .h3
-            .ingress()
-            .consumed(native.conn, id.stream_id(), bytes)
-        {
-            let _ = self.wait::<false>(input, InputWork::NeedInput);
-            return native.close(error.code());
-        }
-        if let Err(code) = native.progress(id, bytes, boundary) {
-            let _ = self.wait::<false>(input, InputWork::NeedInput);
-            return native.close(code);
-        }
-        if boundary == Boundary::More {
-            let _ = self.wait::<false>(input, InputWork::NeedInput);
-            return;
-        }
-        native
-            .life
-            .observe(Event::InputFinished(Id::new(native.handle, id.stream_id())));
-        unsafe {
-            self.finish_body::<STREAM, R, S, Q, T, L, D, B>(input, ready, app, ledger, native);
-        }
     }
 
     /// # Safety
@@ -284,20 +124,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         B: Recv,
     {
         let mut input = input.into_uninit();
-        if let Err(error) = unsafe {
-            decode::raw::Buffered::<
-                T,
-                <Q::Head as request::Projection<Q>>::Data<Bytes>,
-                flow::raw::Receiver<'d, Q::Body, (), Infallible>,
-            >::buffer(&mut input)
-        } {
+        if let Err(error) = unsafe { Buffered::<'d, T, Q, admit::Open>::buffer(&mut input) } {
             return self.end_error(unsafe { input.assume_init() }, ledger, native, error);
         }
-        let pointer = input.as_mut_ptr().cast::<decode::raw::Buffered<
-            T,
-            <Q::Head as request::Projection<Q>>::Data<Bytes>,
-            flow::raw::Receiver<'d, Q::Body, (), Infallible, admit::Buffered>,
-        >>();
+        let pointer = input
+            .as_mut_ptr()
+            .cast::<Buffered<'d, T, Q, admit::Buffered>>();
         if STREAM {
             unsafe { ptr::addr_of_mut!((*pointer.as_ptr()).tag).write(ready) };
             let input = unsafe { input.assume_init() };
@@ -366,7 +198,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         let id = self.id();
         drop(error);
         let Some(resident) = native.reject_input(id, code) else {
-            drop(input.into_uninit());
+            input.into_uninit();
             unsafe {
                 ptr::addr_of_mut!((*self.slot).entry)
                     .cast::<Entry>()
@@ -417,10 +249,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
     /// Body is the initialized buffered field of this root, and head belongs to the same request.
     pub unsafe fn respond<'scope, const INITIAL: bool, R, S, Q, L, D, B>(
         self,
-        body: credit::raw::Loan<
-            slot::Occupied<'_, flow::raw::Receiver<'d, Q::Body, (), Infallible, admit::Buffered>>,
-            O,
-        >,
+        body: credit::raw::Loan<slot::Occupied<'_, Body<'d, Q, admit::Buffered>>, O>,
         head: <Q::Head as request::Projection<Q>>::Data<Bytes>,
         app: &S,
         ledger: &mut credit::raw::Ledger<'_, O>,
@@ -450,8 +279,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         let response = native.dispatch::<R, S, Q, ()>(
             id,
             self.method(),
-            body,
-            head,
+            (head, body),
             app,
             (),
             slot::raw::Vacant::new(&mut output),
@@ -475,6 +303,164 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                 Projection::new(native.life, native.handle).reset(native.conn, id.target(), code);
                 native.retired(id, false);
             }
+        }
+    }
+}
+
+impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::Origin, const ID: u8>
+    server::raw::Vacant<'a, 'd, A, M, O, ID>
+{
+    pub fn input(&self) -> &Input<'a, 'd, A, M, O, ID> {
+        &self.root
+    }
+
+    pub fn vacant(self) -> server::raw::Occupied<'a, 'd, A, M, ID> {
+        self.root.vacant(self.body.into_vacant())
+    }
+
+    /// # Safety
+    /// Both tags name the admitted full products in this incoming root.
+    pub unsafe fn open_buffer<'scope, const STREAM: bool, R, S, Q, T: Copy, L, D, B>(
+        self,
+        start: Start,
+        head: <Q::Head as request::Projection<Q>>::Data<Bytes>,
+        [open, ready]: [T; 2],
+        app: &S,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+    ) where
+        R: Route<S, Request = Q>
+            + for<'value> Invoke<
+                'd,
+                S,
+                &'value mut <Q::Body as flow::raw::Codec<'d>>::Output<(), Infallible>,
+                Infallible,
+            >,
+        Q: Schema,
+        Q::Body: flow::raw::Buffer<'d>,
+        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
+            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        D: deadline::State<'d>,
+        B: Recv,
+    {
+        let (root, mut input) = self.into_parts();
+        let pointer = input.as_mut_ptr().cast::<A::Incoming>();
+        match unsafe { Buffered::<'d, T, Q, admit::Open>::start(input, start) } {
+            ControlFlow::Continue(body) => {
+                let place = pointer.cast::<Buffered<'d, T, Q, admit::Open>>().as_ptr();
+                // SAFETY: the body is initialized and these fields are disjoint in the admitted root.
+                unsafe {
+                    ptr::addr_of_mut!((*place).head).write(head);
+                    ptr::addr_of_mut!((*place).tag).write(open);
+                }
+                let input = unsafe { body.project(pointer) };
+                let _ = root.wait::<true>(input, InputWork::NeedInput);
+            }
+            ControlFlow::Break(body) => {
+                if STREAM {
+                    let place = pointer
+                        .cast::<Buffered<'d, T, Q, admit::Buffered>>()
+                        .as_ptr();
+                    // SAFETY: the complete Buffered layout was admitted before initialization.
+                    unsafe {
+                        ptr::addr_of_mut!((*place).head).write(head);
+                        ptr::addr_of_mut!((*place).tag).write(ready);
+                    }
+                    let input = unsafe { body.project(pointer) };
+                    let _ = root.wait::<true>(input, InputWork::PollRequired);
+                } else {
+                    unsafe {
+                        root.respond::<true, R, S, Q, L, D, B>(body, head, app, ledger, native)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::Origin, const ID: u8>
+    server::raw::Receiver<'a, 'd, A, M, O, ID>
+{
+    /// # Safety
+    /// Body and tag select this route's complete admitted buffered product.
+    pub unsafe fn push_buffer<'scope, const STREAM: bool, R, S, Q, T: Copy, L, D, B>(
+        self,
+        ready: T,
+        app: &S,
+        ledger: &mut credit::raw::Ledger<'_, O>,
+        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        server::raw::Data { source, boundary }: server::raw::Data<'d>,
+        buffers: &server::raw::Buffers<'d>,
+    ) where
+        R: Route<S, Request = Q>
+            + for<'value> Invoke<
+                'd,
+                S,
+                &'value mut <Q::Body as flow::raw::Codec<'d>>::Output<(), Infallible>,
+                Infallible,
+            >,
+        Q: Schema,
+        Q::Body: flow::raw::Buffer<'d>,
+        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
+            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
+        D: deadline::State<'d>,
+        B: Retain<'d>,
+    {
+        use flow::PushError;
+        let bytes = source.as_ref().map_or(0, |data| data.len().get());
+        use life::exchange::Id;
+        let (bound, mut input) = self.into_parts();
+        let id = bound.id();
+        let product = input.as_mut_ptr().cast::<Buffered<'d, T, Q, admit::Open>>();
+        let result = {
+            let mut event = native.life.body(Id::new(native.handle, id.stream_id()));
+            let root = native.h3.h3.ingress.segments.get();
+            unsafe {
+                flow::raw::Receiver::join(
+                    &mut decode::raw::Buffered::body(input.reborrow().project(product)),
+                    ledger,
+                    &mut event,
+                    source,
+                    root,
+                    buffers.request,
+                    buffers.connection,
+                )
+            }
+        };
+        match result {
+            Ok(()) => {}
+            Err(PushError::Body(error)) => {
+                let code = ErrorCode::from(&error);
+                return bound.push_error(input, ledger, native, error, code);
+            }
+            Err(PushError::Codec(error)) => {
+                let code = ErrorCode::from(<Q::Body as flow::raw::Buffer<'d>>::reject_join(
+                    error.error(),
+                ));
+                return bound.push_error(input, ledger, native, error, code);
+            }
+        }
+        if let Err(error) = native
+            .h3
+            .ingress()
+            .consumed(native.conn, id.stream_id(), bytes)
+        {
+            let _ = bound.wait::<false>(input, InputWork::NeedInput);
+            return native.close(error.code());
+        }
+        if let Err(code) = native.progress(id, bytes, boundary) {
+            let _ = bound.wait::<false>(input, InputWork::NeedInput);
+            return native.close(code);
+        }
+        if boundary == Boundary::More {
+            let _ = bound.wait::<false>(input, InputWork::NeedInput);
+            return;
+        }
+        native
+            .life
+            .observe(Event::InputFinished(Id::new(native.handle, id.stream_id())));
+        unsafe {
+            bound.finish_body::<STREAM, R, S, Q, T, L, D, B>(input, ready, app, ledger, native);
         }
     }
 }

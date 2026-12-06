@@ -1,8 +1,5 @@
 use dope_quic::wire::{stream::Id, varint::VarInt};
-use o3::{
-    alloc,
-    depot::map::{self, flat},
-};
+use o3::{alloc, depot::map};
 use sark_http::payload::response::Method;
 
 use crate::qpack::identity::Identity;
@@ -41,7 +38,7 @@ pub enum Error {
 /// Lifetime push IDs: published promises on servers, promised or received IDs on clients.
 pub(in crate::conn) struct History {
     plan: map::Plan,
-    entries: Option<flat::Table<Entry>>,
+    entries: Option<map::raw::Flat<Entry>>,
     retained: usize,
     limit: usize,
 }
@@ -170,7 +167,10 @@ impl History {
 }
 
 pub(in crate::conn) struct Prepared<'a> {
-    slot: map::Entry<map::Found<&'a mut flat::Table<Entry>>, map::Vacancy<&'a mut flat::Table<Entry>, u64>>,
+    slot: map::Entry<
+        map::Found<&'a mut map::raw::Flat<Entry>>,
+        map::Vacancy<&'a mut map::raw::Flat<Entry>, u64>,
+    >,
     id: u64,
     fields: (Identity, Method),
     retained: &'a mut usize,
@@ -196,12 +196,12 @@ impl Prepared<'_> {
 }
 
 fn entries(
-    store: &mut Option<flat::Table<Entry>>,
+    store: &mut Option<map::raw::Flat<Entry>>,
     plan: map::Plan,
-) -> Result<&mut flat::Table<Entry>, Error> {
+) -> Result<&mut map::raw::Flat<Entry>, Error> {
     Ok(match store {
         Some(entries) => entries,
-        empty @ None => empty.insert(flat::Table::try_new(plan).map_err(Error::Allocation)?),
+        empty @ None => empty.insert(map::raw::Flat::try_new(plan).map_err(Error::Allocation)?),
     })
 }
 

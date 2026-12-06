@@ -255,11 +255,12 @@ fn default_port_is_same() {
         "http://EXAMPLE.test:00080/start?next=2",
     ] {
         let machine = Machine::new(2, &base, "/start", Method::GET, &[]).expect("redirect machine");
-        let machine = match machine.response(status::Code::FOUND, &fields(Some(location.as_bytes()))) {
-            Ok(Action::Follow(machine)) => Some(machine),
-            _ => None,
-        }
-        .expect("absolute redirect");
+        let machine =
+            match machine.response(status::Code::FOUND, &fields(Some(location.as_bytes()))) {
+                Ok(Action::Follow(machine)) => Some(machine),
+                _ => None,
+            }
+            .expect("absolute redirect");
         assert!(machine.is_base());
     }
 }
@@ -283,7 +284,10 @@ fn aliases_reuse_initial_origin() {
     }
     assert_eq!(machine.origin_form(), "/final");
     let failure = machine
-        .response(status::Code::FOUND, &fields(Some(b"http://[0:0:0:0:0:0:0:1]:00080/start")))
+        .response(
+            status::Code::FOUND,
+            &fields(Some(b"http://[0:0:0:0:0:0:0:1]:00080/start")),
+        )
         .err()
         .expect("same IPv6 resource");
     assert!(matches!(
@@ -390,11 +394,12 @@ fn history_marks_commitment() {
     assert!(initial.safety() == Safety::BeforeSubmit);
 
     let location = b"/next".as_slice();
-    let followed = match initial.response(status::Code::TEMPORARY_REDIRECT, &fields(Some(location))) {
-        Ok(Action::Follow(followed)) => Some(followed),
-        _ => None,
-    }
-    .expect("307 must be followed");
+    let followed =
+        match initial.response(status::Code::TEMPORARY_REDIRECT, &fields(Some(location))) {
+            Ok(Action::Follow(followed)) => Some(followed),
+            _ => None,
+        }
+        .expect("307 must be followed");
     assert!(followed.safety() == Safety::PossiblyCommitted);
 
     let failure = (followed.response(status::Code::TEMPORARY_REDIRECT, &fields(None)))

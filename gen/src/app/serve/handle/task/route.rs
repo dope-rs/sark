@@ -38,28 +38,15 @@ pub(super) fn h3_push(
         "__Buffer",
         "__H3_ID",
     ]);
-    let [
-        root,
-        input,
-        ledger,
-        native,
-        source,
-        bytes,
-        boundary,
-        request,
-        conn,
-    ] = names.locals([
+    let [root, input, ledger, native, source, buffers] = names.locals([
         "__root",
         "__input",
         "__ledger",
         "__native",
         "__source",
-        "__bytes",
-        "__boundary",
-        "__request",
-        "__connection",
+        "__buffers",
     ]);
-    let [body, pointer, error, code] = names.locals(["__body", "__pointer", "__error", "__code"]);
+    let [pointer, error, code] = names.locals(["__pointer", "__error", "__code"]);
     let mut arms = TokenStream::new();
     let mut ended = Vec::new();
     for item in context.plan.entries.iter().filter(|item| {
@@ -95,7 +82,7 @@ pub(super) fn h3_push(
                 unsafe {
                     #root.push_task::<#own::Codec, _, #own::Fields, _, _, _>(
                         #raw::#end_tag,
-                        #ledger, #native, #source, #bytes, #boundary, #request, #conn,
+                        #ledger, #native, #source, #buffers,
                     )
                 }
             }
@@ -106,12 +93,10 @@ pub(super) fn h3_push(
             quote! {
                 const { <Self::Incoming>::__LAYOUT };
                 let #this = self.#f_core.#f_state;
-                let #body = ::core::ptr::NonNull::from(#body);
-                let (#root, #input) = #root.into_parts();
                 unsafe {
                     #root.push_buffer::<#stream, #route, #state, #schema, _, _, _, _>(
-                        #input, #body, #raw::#tag, #this, #ledger, #native,
-                        #source, #bytes, #boundary, #request, #conn,
+                        #raw::#tag, #this, #ledger, #native,
+                        #source, #buffers,
                     )
                 }
             }
@@ -119,9 +104,8 @@ pub(super) fn h3_push(
         if task || item.kind == spec::Kind::Stream {
             ended.push(quote!(#incoming::#finished { .. }));
         }
-        let field = (!task).then(|| quote!(body: #body,));
         arms.extend(quote! {
-            #incoming::#open { #field .. } => { #invoke }
+            #incoming::#open { .. } => { #invoke }
         });
     }
     if !ended.is_empty() {
@@ -153,11 +137,8 @@ pub(super) fn h3_push(
             #native: &mut #h3::manifold::server::task::ingress::head::Head<
                 '_, #scope, 'd, Self, #observer, #deadline, #buffer, #id,
             >,
-            #source: Option<#core::o3::buffer::segments::raw::Data<'d, (), ::core::convert::Infallible>>,
-            #bytes: usize,
-            #boundary: #core::manifold::stream::Boundary,
-            #request: #core::body::credit::Limits,
-            #conn: #core::body::credit::Limits,
+            #source: #h3::manifold::server::raw::Data<'d>,
+            #buffers: &#h3::manifold::server::raw::Buffers<'d>,
         )
         where
             Self: #loan,
@@ -215,15 +196,8 @@ pub(super) fn h3_poll(
         "__body",
         "this",
     ]);
-    let [f_core, f_state, f_tasks, f_quotas, f_makers, f_timer] = [
-        "core",
-        "state",
-        "tasks",
-        "quotas",
-        "task_producers",
-        "timer",
-    ]
-    .map(tokens::local);
+    let [f_core, f_state, f_tasks, f_quotas] =
+        ["core", "state", "tasks", "quotas"].map(tokens::local);
     let mut arms = TokenStream::new();
     for item in &context.plan.entries {
         if let serve::Mode::Fiber { task, fiber: kind } = &item.mode {
@@ -238,7 +212,7 @@ pub(super) fn h3_poll(
             let open = Stage::Receiving(Phase::Open).name(item);
             let task = serve::Task::new(item, task);
             let case = flat::case(queued, &task.phase("Future"));
-            let maker = syn::Index::from(kind.slot);
+            let handler = super::handler(paths, &this, kind.slot);
             let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
             arms.extend(quote! {
                 #incoming::#open { body: #body, .. } => {
@@ -255,8 +229,8 @@ pub(super) fn h3_poll(
                     unsafe {
                         #root.poll_task::<#schema, _, _, _, _, _, _, _, _, _, #count>(
                             #pointer.cast::<#layout>(), #ledger, #native, #budget,
-                            #parent, #this.#f_tasks, #quota, #case::Value, &#this.#f_makers.#maker,
-                            #this.#f_state, #this.#f_timer,
+                            #h3::manifold::server::raw::Tasks { scope: #this.#f_tasks.reborrow(), quota: #quota, parent: #parent.into(), tag: #case::Value },
+                            #handler,
                         )
                     }
                 }
@@ -292,14 +266,16 @@ pub(super) fn h3_poll(
                     }
                 } else {
                     let case = flat::case(queued, &task.phase("Body"));
-                    let (count, quota) =
-                        flat::quota(task.quota(), quote!(#this.#f_quotas));
+                    let (count, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
+                    let storage = names.local("__storage");
                     quote! {
                         let #this = self.as_mut().project().#f_core.project();
                         let #app = *#this.#f_state;
-                        unsafe { #h3::manifold::server::raw::Streams::<_, _, _, #count>::open::<#route, #state, #schema, _, _, _, _, Self, _, _>(
-                            #root, #input, #app, #this.#f_tasks.scope(), #quota,
-                            #parent.into(), #case::Value, #ledger, #native,
+                        let #storage = #h3::manifold::server::raw::Tasks::<_, _, _, #count> {
+                            scope: #this.#f_tasks.reborrow(), quota: #quota, parent: #parent.into(), tag: #case::Value,
+                        };
+                        unsafe { #storage.open::<#route, #state, #schema, _, _, _, _, Self, _, _>(
+                            #root, #input, #app, #ledger, #native,
                         ) }
                     }
                 };

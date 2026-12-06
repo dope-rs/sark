@@ -112,26 +112,21 @@ impl<'call, B> Call<'call, B> {
                 let response;
                 let attempt;
                 {
-                    let mut retries;
-                    let mut scope;
-                    {
-                        let now = clock::Clock::now().await;
-                        retries = protocol::retry::State::new(
-                            backend.requests().retry(),
-                            request.method(),
-                        )
-                        .with_prior(request.safety());
-                        let limit = backend.requests().dispatch();
-                        scope = budget.scope(now, limit);
-                    }
+                    let mut retries = protocol::retry::State::new(
+                        backend.requests().retry(),
+                        request.method(),
+                    )
+                    .with_prior(request.safety());
                     loop {
                         let dispatched = {
+                            let limit = backend.requests().dispatch();
+                            let now = clock::Clock::now().await;
+                            let mut scope = budget.scope(now, limit);
                             let check = scope.checkpoint();
                             scope
                                 .timeout(Dispatch::new(backend, &request, headers, check))
                                 .await
                         };
-                        drop(scope);
                         let result = match dispatched {
                             Ok(dispatched) => dispatched,
                             Err(elapsed) => {
@@ -185,10 +180,6 @@ impl<'call, B> Call<'call, B> {
                             )));
                         }
                         retries = backoff.start();
-                        scope = {
-                            let limit = backend.requests().dispatch();
-                            budget.scope(clock::Clock::now().await, limit)
-                        };
                     }
                 }
                 if FOLLOW
@@ -234,18 +225,16 @@ impl<'call, B> Call<'call, B> {
                 request.method(),
             )
             .with_prior(request.safety());
-            let mut scope = {
-                let limit = backend.requests().dispatch();
-                budget.scope(clock::Clock::now().await, limit)
-            };
             loop {
                 let dispatched = {
+                    let limit = backend.requests().dispatch();
+                    let now = clock::Clock::now().await;
+                    let mut scope = budget.scope(now, limit);
                     let check = scope.checkpoint();
                     scope
                         .timeout(Dispatch::new(backend, &request, headers, check))
                         .await
                 };
-                drop(scope);
                 let result = match dispatched {
                     Ok(dispatched) => dispatched,
                     Err(elapsed) => {
@@ -275,10 +264,6 @@ impl<'call, B> Call<'call, B> {
                             )));
                         }
                         retries = backoff.start();
-                        scope = {
-                            let limit = backend.requests().dispatch();
-                            budget.scope(clock::Clock::now().await, limit)
-                        };
                     }
                 }
             }

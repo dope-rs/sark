@@ -18,7 +18,6 @@ pub mod common;
 use o3::buffer::storage::Shared;
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{
         config::{Config, Validated},
         machine::Connection,
@@ -37,7 +36,7 @@ use crate::common::protocol::rules::{Authority, Stable};
 
 #[test]
 fn survives_table_churn() {
-    let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+    let mut conn: Connection<block::Plan, Stable> = Validated::new(Config::default())
         .expect("default H2 configuration must be valid")
         .open()
         .expect("stable server plan accepts default configuration");
@@ -55,13 +54,8 @@ fn survives_table_churn() {
     ])
     .try_with(&mut encoder)
     .expect("HPACK table");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &first)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &first).try_headers(Boundary::End, frame::Block::End))
         .expect("first HEADERS frame fits ingress");
     let event = Session::new(&mut conn)
         .try_event()
@@ -87,12 +81,9 @@ fn survives_table_churn() {
         ])
         .try_with(&mut encoder)
         .expect("HPACK table");
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(1 + index * 2, &block)
-                    .try_headers(Boundary::End, frame::Block::End)
-                    .expect("protocol wire fixture"),
+        Session::new(&mut conn)
+            .try_feed(
+                Frame::new(1 + index * 2, &block).try_headers(Boundary::End, frame::Block::End),
             )
             .expect("churn HEADERS frame fits ingress");
         assert!(matches!(
@@ -129,7 +120,7 @@ fn survives_table_churn() {
 
 #[test]
 fn keeps_connect_authority() {
-    let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+    let mut conn: Connection<block::Plan, Stable> = Validated::new(Config::default())
         .expect("default H2 configuration must be valid")
         .open()
         .expect("stable server plan accepts default configuration");
@@ -142,13 +133,8 @@ fn keeps_connect_authority() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_headers(Boundary::More, frame::Block::End)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End))
         .expect("CONNECT HEADERS frame fits ingress");
     let event = Session::new(&mut conn).try_event().expect("decode input");
     let Some(Event::Head { head, .. }) = event else {
@@ -179,22 +165,17 @@ fn survives_direct_splits() {
     .encode_never();
 
     for split in 1..block.len() {
-        let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+        let mut conn: Connection<block::Plan, Stable> = Validated::new(Config::default())
             .expect("default H2 configuration must be valid")
             .open()
             .expect("stable server plan accepts default configuration");
         Session::new(&mut conn)
             .try_prime()
             .expect("protocol fixture");
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(1, &block[..split])
-                    .try_headers(Boundary::End, frame::Block::More)
-                    .expect("protocol wire fixture"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &block[..split]).try_headers(Boundary::End, frame::Block::More))
             .expect("partial HEADERS frame fits ingress");
-        assert!(conn.next().is_none(), "split {split}");
+        assert!(conn.next_event().is_none(), "split {split}");
         let mut tail = Vec::new();
         Continuation::new(
             Id::new(1).expect("fixture domain"),
@@ -238,7 +219,7 @@ fn survives_indexed_splits() {
     let name = b"stable-indexed-owner";
 
     for split in 1.. {
-        let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+        let mut conn: Connection<block::Plan, Stable> = Validated::new(Config::default())
             .expect("default H2 configuration must be valid")
             .open()
             .expect("stable server plan accepts default configuration");
@@ -259,15 +240,10 @@ fn survives_indexed_splits() {
             break;
         }
 
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(1, &block[..split])
-                    .try_headers(Boundary::End, frame::Block::More)
-                    .expect("protocol wire fixture"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &block[..split]).try_headers(Boundary::End, frame::Block::More))
             .expect("partial indexed HEADERS frame fits ingress");
-        assert!(conn.next().is_none(), "split {split}");
+        assert!(conn.next_event().is_none(), "split {split}");
         let mut tail = Vec::new();
         Continuation::new(
             Id::new(1).expect("fixture domain"),
@@ -303,12 +279,9 @@ fn survives_indexed_splits() {
             ])
             .try_with(&mut encoder)
             .expect("HPACK table");
-            let _ = conn
-                .ingress()
-                .ingest(
-                    &Frame::new(1 + index * 2, &churn)
-                        .try_headers(Boundary::End, frame::Block::End)
-                        .expect("protocol wire fixture"),
+            Session::new(&mut conn)
+                .try_feed(
+                    Frame::new(1 + index * 2, &churn).try_headers(Boundary::End, frame::Block::End),
                 )
                 .expect("table-churn HEADERS frame fits ingress");
             assert!(matches!(
@@ -329,7 +302,7 @@ fn survives_indexed_splits() {
 
 #[test]
 fn retains_split_integer() {
-    let mut conn: Connection<ServerRole, Stable> = Validated::new(Config::default())
+    let mut conn: Connection<block::Plan, Stable> = Validated::new(Config::default())
         .expect("configuration")
         .open()
         .expect("connection");
@@ -337,13 +310,8 @@ fn retains_split_integer() {
     let mut encoder = Encoder::try_new(4096).expect("encoder");
     let (warm, indexed) = encoder.try_wide().expect("HPACK wide index");
     assert_eq!(&indexed[indexed.len() - 2..], &[0xff, 0x00]);
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &warm)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("warm headers"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &warm).try_headers(Boundary::End, frame::Block::End))
         .expect("warm table");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -376,7 +344,7 @@ fn retains_split_integer() {
 
 #[test]
 fn validates_push_method() {
-    let mut conn: Connection<ClientRole, Discard> = Validated::new(Config::default())
+    let mut conn: Connection<block::Response, Discard> = Validated::new(Config::default())
         .expect("default H2 configuration must be valid")
         .open()
         .expect("discarding client plan accepts default configuration");
@@ -395,16 +363,11 @@ fn validates_push_method() {
     .try_encode()
     .expect("protocol fixture");
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_push(2, frame::Block::End)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_push(2, frame::Block::End))
         .expect("invalid-method PUSH_PROMISE fits ingress");
 
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()
@@ -418,7 +381,7 @@ fn validates_push_method() {
 
 #[test]
 fn validates_push_authority() {
-    let mut conn: Connection<ClientRole, Discard, Shared, Authority> =
+    let mut conn: Connection<block::Response, Discard, Shared, Authority> =
         Validated::new(Config::default())
             .expect("default H2 configuration must be valid")
             .open()
@@ -438,16 +401,11 @@ fn validates_push_authority() {
     .try_encode()
     .expect("protocol fixture");
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_push(2, frame::Block::End)
-                .expect("protocol wire fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_push(2, frame::Block::End))
         .expect("foreign-authority PUSH_PROMISE fits ingress");
 
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()

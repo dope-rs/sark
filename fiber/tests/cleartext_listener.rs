@@ -8,81 +8,99 @@ use std::{
 };
 
 use common::{
-    h2::{plain::OwnedRpc, peer::Peer, tls::UNARY},
+    h2::{peer::Peer, plain::OwnedRpc, tls::UNARY},
     route::body::tunnels::{WEBSOCKET_FRAMES, WEBSOCKET_OPENING, WEBSOCKET_REPLY},
     server::peer::{Endpoint as _, Receive as _, Response as _},
 };
 use dope_test::harness::server::Pair;
-use sark_http::preface::CLIENT_PREFACE;
+use sark_http::preface::CLIENT;
+
+const GRPC_REPLY: &[u8] = b"\0\0\0\0\x18\x08\x01\x12\x14abcdefghijklmnopqrst";
 
 #[test]
 fn selects_protocol_owners() {
-    Pair::bind().expect("listener").run(
-        |context, listener| {
-            let result = OwnedRpc::run(context, listener);
-            let (snapshot, failed, reports) = result.as_ref()
-                .map_err(|cause| cause.cause()).expect("shared server");
-            assert_eq!(failed.as_ref().expect("construction"), &1);
-            assert!(reports.events().expect("reclamation").is_empty());
-            assert_eq!(snapshot.capability, 1);
-            assert_eq!(snapshot.after_finish, 1);
-            assert_eq!(snapshot.dropped, 1);
-            assert!(snapshot.websocket_failures.is_empty(), "{snapshot:?}");
-            Ok::<_, Infallible>(())
-        },
-        |address| {
-            let (mut wire, mut client) = Peer::try_connect(address, Duration::from_secs(3))
-                .expect("H2 peer");
-            for round in 0..2 {
-                let (fields, body) = Peer::new(&mut wire, &mut client)
-                    .try_rpc(UNARY, &[0; 5]).expect("H2 reply");
-                assert!(fields.iter().any(|field| field.name == b":status" && field.value == b"200"));
-                assert!(fields.iter().any(|field| field.name == b"grpc-status" && field.value == b"0"));
-                assert_eq!(body, [0, 0, 0, 0, 2, 8, 1]);
-                if round == 0 {
-                    for (path, suffix) in [
-                        ("/stream", b"5\r\nalpha\r\n5\r\n-beta\r\n6\r\n-gamma\r\n0\r\n\r\n".as_slice()),
-                        ("/empty", b"\r\n\r\n0\r\n\r\n".as_slice()),
-                    ] {
-                        let response = address.try_get(path).expect("gated stream completes");
+    Pair::bind()
+        .expect("listener")
+        .run(
+            |context, listener| {
+                let (snapshot, failed, reports) = OwnedRpc::run(context, listener);
+                assert_eq!(failed.as_ref().expect("construction"), &1);
+                reports.assert_empty();
+                assert_eq!(snapshot.capability, 1);
+                assert_eq!(snapshot.after_finish, 1);
+                assert_eq!(snapshot.dropped, 1);
+                assert!(snapshot.websocket_failures.is_empty(), "{snapshot:?}");
+                Ok::<_, Infallible>(())
+            },
+            |address| {
+                let (mut wire, mut client) =
+                    Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer");
+                for round in 0..2 {
+                    let (fields, body) = Peer::new(&mut wire, &mut client)
+                        .try_rpc(UNARY, &[0; 5])
+                        .expect("H2 reply");
+                    assert!(
+                        fields
+                            .iter()
+                            .any(|field| field.name == b":status" && field.value == b"200")
+                    );
+                    assert!(
+                        fields
+                            .iter()
+                            .any(|field| field.name == b"grpc-status" && field.value == b"0")
+                    );
+                    assert_eq!(body.as_slice(), GRPC_REPLY);
+                    if round == 0 {
+                        for (path, suffix) in [
+                            (
+                                "/stream",
+                                b"5\r\nalpha\r\n5\r\n-beta\r\n6\r\n-gamma\r\n0\r\n\r\n".as_slice(),
+                            ),
+                            ("/empty", b"\r\n\r\n0\r\n\r\n".as_slice()),
+                        ] {
+                            let response = address.try_get(path).expect("gated stream completes");
+                            assert_eq!(response.status_line(), b"HTTP/1.1 200 OK");
+                            assert!(response.ends_with(suffix));
+                        }
+                        let response = address.try_get("/wait").expect("H1 while H2 bank is full");
                         assert_eq!(response.status_line(), b"HTTP/1.1 200 OK");
-                        assert!(response.ends_with(suffix));
+                        assert!(response.ends_with(b"waited"));
+                        assert_eq!(
+                            address
+                                .try_request(&[&[WEBSOCKET_OPENING, WEBSOCKET_FRAMES].concat()])
+                                .expect("WebSocket while H2 bank is full"),
+                            WEBSOCKET_REPLY
+                        );
+                        let mut rejected =
+                            Peer::try_open(address, Duration::from_secs(3)).expect("second H2");
+                        rejected.write_all(CLIENT).expect("second preface");
+                        assert_eq!(rejected.read(&mut [0]).expect("late build closes"), 0);
+                        let mut pending = Peer::try_open(address, Duration::from_secs(3))
+                            .expect("unselected connection");
+                        pending.write_all(b"PRI").expect("partial preface");
+                        pending.shutdown(Shutdown::Write).expect("partial EOF");
+                        assert_eq!(pending.read(&mut [0]).expect("no selected output"), 0);
                     }
-                    let response = address.try_get("/wait").expect("H1 while H2 bank is full");
-                    assert_eq!(response.status_line(), b"HTTP/1.1 200 OK");
-                    assert!(response.ends_with(b"waited"));
-                    assert_eq!(address.try_request(&[&[WEBSOCKET_OPENING, WEBSOCKET_FRAMES].concat()])
-                        .expect("WebSocket while H2 bank is full"), WEBSOCKET_REPLY);
-                    let mut rejected = Peer::try_open(address, Duration::from_secs(3))
-                        .expect("second H2");
-                    rejected.write_all(CLIENT_PREFACE).expect("second preface");
-                    assert_eq!(rejected.read(&mut [0]).expect("late build closes"), 0);
-                    let mut pending = Peer::try_open(address, Duration::from_secs(3))
-                        .expect("unselected connection");
-                    pending.write_all(b"PRI").expect("partial preface");
-                    pending.shutdown(Shutdown::Write).expect("partial EOF");
-                    assert_eq!(pending.read(&mut [0]).expect("no selected output"), 0);
                 }
-            }
-            wire.shutdown(Shutdown::Write).expect("H2 EOF");
-            wire.read_to_end(&mut Vec::new()).expect("H2 retirement");
-            let mut pending = Peer::try_open(address, Duration::from_secs(3)).expect("prefix peer");
-            pending.write_all(b"P").expect("partial preface");
-            let (output, elapsed) = pending.try_to_close().expect("input deadline");
-            assert!(output.is_empty());
-            assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
-        },
-    ).expect("shared cleartext listener");
+                wire.shutdown(Shutdown::Write).expect("H2 EOF");
+                wire.read_to_end(&mut Vec::new()).expect("H2 retirement");
+                let mut pending =
+                    Peer::try_open(address, Duration::from_secs(3)).expect("prefix peer");
+                pending.write_all(b"P").expect("partial preface");
+                let (output, elapsed) = pending.try_to_close().expect("input deadline");
+                assert!(output.is_empty());
+                assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+            },
+        )
+        .expect("shared cleartext listener");
 }
 
 #[test]
 fn selects_plain_protocols() {
     Pair::bind().expect("plain listener").run(
         |context, listener| {
-            let result = OwnedRpc::run_plain(context, listener);
-            let reports = result.as_ref()
-                .map_err(|cause| cause.cause()).expect("plain server");
-            assert!(reports.events().expect("reclamation").is_empty());
+            let reports = OwnedRpc::run_plain(context, listener);
+            reports.assert_empty();
             Ok::<_, Infallible>(())
         },
         |address| {
@@ -129,7 +147,7 @@ fn selects_plain_protocols() {
                 .try_rpc(UNARY, &[0; 5]).expect("H2 reply");
             assert!(fields.iter().any(|field| field.name == b":status" && field.value == b"200"));
             assert!(fields.iter().any(|field| field.name == b"grpc-status" && field.value == b"0"));
-            assert_eq!(body, [0, 0, 0, 0, 2, 8, 1]);
+            assert_eq!(body.as_slice(), GRPC_REPLY);
             wire.shutdown(Shutdown::Write).expect("H2 EOF");
             wire.read_to_end(&mut Vec::new()).expect("H2 retirement");
         },

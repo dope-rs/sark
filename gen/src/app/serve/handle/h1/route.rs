@@ -57,27 +57,6 @@ pub(super) fn storage(
     quote!(<#project as #h1::wire::raw::Storage<#request, #line>>)
 }
 
-pub(super) fn ty(
-    paths: &Paths,
-    name: &TokenStream,
-    request: &TokenStream,
-    storage: &TokenStream,
-    admit: &TokenStream,
-) -> TokenStream {
-    let core = &paths.core;
-    let http = &paths.http;
-    quote!(
-        #name<
-            #storage::Source,
-            #storage::Token,
-            <#request as #http::request::Fields>::RawHeaders,
-            #admit,
-            <#request as #core::route::Schema>::RawParams,
-            #http::field::head::Flags
-        >
-    )
-}
-
 pub(super) fn line_owner(paths: &Paths) -> TokenStream {
     let core = &paths.core;
     let h1 = &paths.h1;

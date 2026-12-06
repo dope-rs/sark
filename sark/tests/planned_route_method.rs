@@ -10,10 +10,10 @@ use sark_core::{
     route,
 };
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{event::Event, machine::Connection},
     frame::numbers::ErrorCode,
 };
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::field::{
     self, Entry, Lower, Pseudo, Value, metadata::section::storage::Tag, text::IntError,
 };
@@ -40,7 +40,10 @@ fn admitted_content_length() {
             ),
             Entry::pseudo(Pseudo::Path, Value::try_bytes(path).expect("path")),
             Entry::new(length, field::literal!(Value::try_bytes(b"7, 7"))),
-            Entry::new(length, Value::try_bytes(last.unwrap_or(b"")).expect("length")),
+            Entry::new(
+                length,
+                Value::try_bytes(last.unwrap_or(b"")).expect("length"),
+            ),
         ];
         if reversed {
             fields.swap(0, 3);
@@ -50,18 +53,35 @@ fn admitted_content_length() {
         } else {
             (&fields[..4], Boundary::End)
         };
-        let mut client = Connection::<ClientRole>::try_new().expect("client");
+        let mut client = Connection::<Response>::try_new().expect("client");
         let mut server =
-            Connection::<ServerRole, <ProbeRouter as Decode<'_>>::Plan>::try_new().expect("server");
-        client.streams().headers().request(fields, boundary).expect("request");
+            Connection::<Plan, <ProbeRouter as Decode<'_>>::Plan>::try_new().expect("server");
+        client
+            .streams()
+            .headers()
+            .request(fields, boundary)
+            .expect("request");
         let (first, second) = client.output();
         for bytes in [first, second] {
             let _ = server.ingress().ingest(bytes).expect("request ingress");
         }
-        while server.has_event() || server.ingress().resume().expect("request ingress").is_ready() {
-            let Some(mut incoming) = server.next() else { continue };
+        while server.has_event()
+            || server
+                .ingress()
+                .resume()
+                .expect("request ingress")
+                .is_ready()
+        {
+            let Some(mut incoming) = server.next_event() else {
+                continue;
+            };
             // SAFETY: move the head once and release the original slot with its terminal notice.
-            let Event::Head { stream_id: id, head, boundary } = (unsafe { incoming.get_mut() }) else {
+            let Event::Head {
+                stream_id: id,
+                head,
+                boundary,
+            } = (unsafe { incoming.get_mut() })
+            else {
                 incoming.discard();
                 continue;
             };
@@ -73,7 +93,10 @@ fn admitted_content_length() {
                 continue 'case;
             }
             assert_ne!(last, Some(b"08".as_slice()));
-            let retained = head.fields().iter_from(0).expect("fields")
+            let retained = head
+                .fields()
+                .iter_from(0)
+                .expect("fields")
                 .any(|field| field.expect("complete field record").0 == Tag::PATH);
             assert_eq!(retained, reversed);
             let result = router.try_head(head);
@@ -96,7 +119,7 @@ fn admitted_content_length() {
             let _ = client.ingress().ingest(bytes).expect("response ingress");
         }
         loop {
-            if let Some(incoming) = client.next() {
+            if let Some(incoming) = client.next_event() {
                 if let Event::StreamReset { error, .. } = incoming.get() {
                     assert_eq!(*error, ErrorCode::ProtocolError);
                     incoming.discard();

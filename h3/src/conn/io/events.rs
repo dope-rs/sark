@@ -1,9 +1,6 @@
 use dope_quic::wire::stream::Id;
 use sark_core::manifold::stream::Boundary;
-use sark_http::field::metadata::{
-    block,
-    section::{self, rules, state::Selected},
-};
+use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
     conn,
@@ -14,9 +11,6 @@ use crate::{
     },
     frame::Prefix,
 };
-
-type Event<'d, P, H> =
-    event::Event<'d, Selected<P>, <P as section::Policy>::Block, event::Token, Id, H>;
 
 #[repr(transparent)]
 pub struct Events<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> {
@@ -35,7 +29,7 @@ where
     A: rules::Push,
     H: block::Initial,
 {
-    pub fn poll_token(self) -> Result<Step<Event<'d, P, H>>, conn::Error> {
+    pub fn poll_token(self) -> Result<Step<event::Queued<'d, P, H>>, conn::Error> {
         let conn = self.conn;
         if let Some(event) = Events::new(conn).pop()? {
             return Ok(Step::Item(event));
@@ -52,7 +46,7 @@ where
         }
     }
 
-    fn pop(self) -> Result<Option<Event<'d, P, H>>, conn::Error> {
+    fn pop(self) -> Result<Option<event::Queued<'d, P, H>>, conn::Error> {
         let conn = self.conn;
         let Some(front) = conn.ingress.events.front_entry() else {
             return Ok(None);

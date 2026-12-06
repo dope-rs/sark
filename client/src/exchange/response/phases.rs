@@ -33,7 +33,10 @@ impl<'app, 'd, S> Head<'app, 'd, S> {
 /// Reads until the response head is complete.
 #[must_use = "a response head is not read unless this fiber is polled"]
 pub(crate) struct Head<'app, 'd, S> {
-    state: mem::raw::Storage<(S, &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>)>,
+    state: mem::raw::Storage<(
+        S,
+        &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+    )>,
 }
 
 impl<'app, 'd, S: Events<'d>> Fiber<'d> for Head<'app, 'd, S> {

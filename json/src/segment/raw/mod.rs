@@ -140,7 +140,7 @@ impl<'d, S, E: Copy> Phase<'d, S, E> {
         boundary: ControlFlow<E, W>,
         context: C,
         credit: &mut Released,
-    ) -> Poll<Result<ControlFlow<(E, T), W>, parsing::Error<'d>>>
+    ) -> Poll<segment::Progress<'d, E, T, W>>
     where
         T: Decode<C, State<'d> = S>,
         S: Materialize<'d, T>,
@@ -302,7 +302,7 @@ pub(super) fn boxed<'d, T: Decode<C>, C: Copy>(
         values,
         context,
     );
-    drop(entry.into_uninit());
+    entry.into_uninit();
     // SAFETY: initialize wrote every field in this unchanged allocation.
     unsafe { output.assume_init() }
 }
@@ -359,12 +359,12 @@ unsafe fn materialize<'d, S: Materialize<'d, T>, T, E, W>(
     state: &mut S,
     end: E,
     budget: NonZero<usize>,
-) -> Poll<Result<ControlFlow<(E, T), W>, parsing::Error<'d>>> {
+) -> Poll<segment::Progress<'d, E, T, W>> {
     let value = ptr::from_mut(state).cast::<MaybeUninit<S>>();
     let owner = unsafe { slot::raw::Vacant::new(&mut *value).assume_init() };
     let output = match S::step(owner, budget) {
         Outcome::Pending(owner) => {
-            drop(owner.into_uninit());
+            owner.into_uninit();
             return Poll::Pending;
         }
         Outcome::Ready(value) => Poll::Ready(Ok(ControlFlow::Break((end, value)))),

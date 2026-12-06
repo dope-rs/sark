@@ -9,36 +9,34 @@ use common::{
 pub mod common;
 
 use sark_h2::{
-    ClientRole,
     conn::{Association, Error, Protocol},
     frame,
     frame::numbers::ErrorCode,
     stream::Id,
 };
+use sark_http::field::metadata::block::Response;
 use sark_http::field::metadata::map::record::Entry;
 
 use crate::common::protocol::session::Authority;
 
 #[test]
 fn push_requires_policy() {
-    let mut conn = Session::<ClientRole>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response>::try_connect().expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(
                 1,
                 &Fields::new(&GET).try_encode().expect("protocol fixture"),
             )
-            .try_push(2, frame::Block::End)
-            .expect("protocol fixture"),
+            .try_push(2, frame::Block::End),
         )
         .expect("protocol scenario precondition");
 
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()
@@ -88,19 +86,14 @@ fn rejects_invalid_promises() {
             ]),
         ),
     ] {
-        let mut conn = Session::<ClientRole, Authority>::try_connect().expect(case);
+        let mut conn = Session::<Response, Authority>::try_connect().expect(case);
         Session::new(&mut conn).try_start().expect(case);
         let block = fields.try_encode().expect(case);
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(1, &block)
-                    .try_push(2, frame::Block::End)
-                    .expect(case),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &block).try_push(2, frame::Block::End))
             .expect(case);
 
-        assert!(conn.next().is_none(), "{case}");
+        assert!(conn.next_event().is_none(), "{case}");
         assert_eq!(
             Wire::new(conn.output().0).try_reset().expect(case),
             Some((promised, ErrorCode::ProtocolError)),
@@ -112,7 +105,7 @@ fn rejects_invalid_promises() {
 
 #[test]
 fn rejects_push_on_idle() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     assert!(matches!(
         conn.ingress()
@@ -126,5 +119,5 @@ fn rejects_push_on_idle() {
             .get(Id::new(2).expect("fixture domain"))
             .is_some()
     );
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }

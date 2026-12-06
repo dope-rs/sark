@@ -319,12 +319,7 @@ impl<'a> Cursor<'a> {
         checksum.update(&[
             first, second, method, flags, head_4, head_5, head_6, head_7, head_8, head_9,
         ]);
-        self.header_tail::<N, E, 1>(
-            segments,
-            flags,
-            std::array::from_mut(&mut checksum),
-            checks,
-        )?;
+        self.header_tail::<N, E, 1>(segments, flags, std::array::from_mut(&mut checksum), checks)?;
         let offset = self.consumed;
         let low = self.byte::<N, E>(segments, Part::HeaderChecksum, checks)?;
         let high = self.byte::<N, E>(segments, Part::HeaderChecksum, checks)?;

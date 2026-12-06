@@ -1,14 +1,10 @@
-use sark_http::h1::head::line;
 pub mod common;
 
 use std::num::NonZero;
 
-use o3::buffer::{self, bytes::window::Snapshot};
+use o3::buffer::{self, bytes::scope::Source, bytes::window::Snapshot};
 use sark_h1::View;
-use sark_http::{
-    owner::handoff::{Selection, Slot},
-    payload::response::Body as _,
-};
+use sark_http::h1::head::line;
 
 #[test]
 fn retains_selected_head() {
@@ -24,22 +20,13 @@ fn retains_selected_head() {
         } else {
             View::Borrowed(&bytes[128..896])
         };
-        let body = {
-            let source = &input.as_slice()[64..576];
-            let slot = Slot::ready(None).with_head(input);
-            let Selection::Head(selected) = source.try_resolve(&slot).expect("head selection")
-            else {
-                panic!("guard source");
-            };
-            let body = selected
-                .try_prefix(selected.as_slice().len())
-                .expect("retained head selection");
-            assert_eq!(body.as_slice().as_ptr() == source.as_ptr(), buffered);
-            body
-        };
+        let source = &input.as_slice()[64..576];
+        let selected = input.select(source).expect("head selection");
+        let body = selected.try_prefix(source.len()).expect("retained head");
+        assert_eq!(body.as_ref().as_ptr() == source.as_ptr(), buffered);
         drop(owner);
         bytes.fill(0);
-        assert_eq!(body.as_slice(), &[b'b'; 512]);
+        assert_eq!(body.as_ref(), &[b'b'; 512]);
     }
 }
 

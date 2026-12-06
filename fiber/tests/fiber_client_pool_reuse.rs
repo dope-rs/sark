@@ -1,7 +1,6 @@
 use common::client::Shutdown;
 use common::client::runtime::peer;
 use dope_test::harness::peer::AcceptScript;
-use std::convert::Infallible;
 pub mod common;
 
 use std::{num::NonZero, time::Duration};
@@ -27,17 +26,13 @@ fn survives_peer_close() {
                 })
             },
             |server| {
-                let codes = Flavor::Fixed
-                    .try_gets(
-                        server.addr(),
-                        Config::try_new("127.0.0.1").expect("HTTP host allocation"),
-                        NonZero::new(capacity).expect("client capacity"),
-                        paths,
-                        &[],
-                        None,
-                        |result| result.expect("batch response"),
-                    )
-                    .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
+                let codes = Flavor::Fixed.gets(
+                    server.addr(),
+                    Config::try_new("127.0.0.1").expect("HTTP host allocation"),
+                    NonZero::new(capacity).expect("client capacity"),
+                    paths,
+                    None,
+                );
                 assert_eq!(codes.len(), paths.len());
                 assert!(codes.iter().all(|&code| code == 200), "{codes:?}");
                 server
@@ -54,22 +49,18 @@ fn survives_peer_close() {
 fn reuses_one_slot() {
     for flavor in FLAVORS {
         let count = peer::counted(&[SATURATION_RESPONSE, SATURATION_LAST_RESPONSE], |addr| {
-            let codes = flavor
-                .try_gets(
-                    addr,
-                    flavor
-                        .try_config(addr)
-                        .expect("HTTP host allocation")
-                        .timeout(Duration::from_secs(2))
-                        .inflight(1)
-                        .request_pool(2, 1024),
-                    NonZero::new(1).expect("client capacity"),
-                    &["/first", "/second"],
-                    &[],
-                    None,
-                    |result| result.expect("batch response"),
-                )
-                .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
+            let codes = flavor.gets(
+                addr,
+                flavor
+                    .try_config(addr)
+                    .expect("HTTP host allocation")
+                    .timeout(Duration::from_secs(2))
+                    .inflight(1)
+                    .request_pool(2, 1024),
+                NonZero::new(1).expect("client capacity"),
+                &["/first", "/second"],
+                None,
+            );
             assert_eq!(codes, [200, 200]);
         });
         assert_eq!(count, 1);
@@ -100,21 +91,18 @@ fn rejects_excess_response() {
             .enter(
                 (),
                 |mut app| {
-                    Ok::<_, Infallible>({
-                        app.wait().expect("active endpoint");
-                        let client = app.handle;
-                        app.app
-                            .drive(dope_fiber::fiber!('_ => async move {
-                                let first = client.get("/first").await.expect("first response");
-                                let second = client.get("/second").await.expect("second response");
-                                [first.status().as_u16(), second.status().as_u16()]
-                            }))
-                            .expect("sequential requests")
-                    })
+                    app.wait().expect("active endpoint");
+                    let client = app.handle;
+                    app.app
+                        .drive(dope_fiber::fiber!('_ => async move {
+                            let first = client.get("/first").await.expect("first response");
+                            let second = client.get("/second").await.expect("second response");
+                            [first.status().as_u16(), second.status().as_u16()]
+                        }))
+                        .expect("sequential requests")
                 },
                 &mut Shutdown,
-            )
-            .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
+            );
             assert_eq!(codes, [200, 201]);
         },
     );
@@ -136,19 +124,13 @@ fn http10_needs_persistence() {
                 ],
                 |addr| {
                     let paths = &["/first", "/second"];
-                    let codes = flavor
-                        .try_gets(
-                            addr,
-                            flavor.try_config(addr).expect("HTTP host allocation"),
-                            NonZero::new(1).expect("client capacity"),
-                            paths,
-                            &[],
-                            None,
-                            |result| result.expect("batch response"),
-                        )
-                        .unwrap_or_else(|cause| {
-                            panic!("{}: {:?}", "client scenario", cause.cause())
-                        });
+                    let codes = flavor.gets(
+                        addr,
+                        flavor.try_config(addr).expect("HTTP host allocation"),
+                        NonZero::new(1).expect("client capacity"),
+                        paths,
+                        None,
+                    );
                     assert_eq!(codes, [200, 200]);
                 },
             );
@@ -166,14 +148,12 @@ fn bounds_peer_timeout() {
                 .expect("HTTP host allocation")
                 .timeout(Duration::from_secs(2))
                 .idle_timeout(Duration::from_millis(100));
-            let codes = flavor.try_gets(addr,
+            let codes = flavor.gets(addr,
 config,
 NonZero::new(1).expect("client capacity"),
 &["/first"],
-&["/second"],
-Some(Duration::from_millis(300)),
-|result| result.expect("batch response"),
-).unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
+Some((Duration::from_millis(300), &["/second"])),
+);
             assert_eq!(codes, [200, 200]);
         });
         assert_eq!(count, 2);
@@ -188,18 +168,15 @@ fn clock_governs_reuse() {
             (Duration::from_secs(10), 2),
         ] {
             let count = peer::counted(&[SATURATION_RESPONSE, SATURATION_LAST_RESPONSE], |addr| {
-                let codes = flavor
-                    .try_pair(
-                        addr,
-                        flavor
-                            .try_config(addr)
-                            .expect("HTTP host allocation")
-                            .timeout(Duration::from_secs(1))
-                            .idle_timeout(Duration::from_secs(10)),
-                        gap,
-                        |result| result.expect("batch response"),
-                    )
-                    .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
+                let codes = flavor.pair(
+                    addr,
+                    flavor
+                        .try_config(addr)
+                        .expect("HTTP host allocation")
+                        .timeout(Duration::from_secs(1))
+                        .idle_timeout(Duration::from_secs(10)),
+                    gap,
+                );
                 assert_eq!(codes, [200, 200]);
             });
             assert_eq!(count, expected);
@@ -211,21 +188,17 @@ fn clock_governs_reuse() {
 fn zero_disables_reuse() {
     for flavor in FLAVORS {
         let count = peer::counted(&[SATURATION_RESPONSE, SATURATION_LAST_RESPONSE], |addr| {
-            let codes = flavor
-                .try_gets(
-                    addr,
-                    flavor
-                        .try_config(addr)
-                        .expect("HTTP host allocation")
-                        .timeout(Duration::from_secs(2))
-                        .idle_timeout(Duration::ZERO),
-                    NonZero::new(1).expect("client capacity"),
-                    &["/first", "/second"],
-                    &[],
-                    None,
-                    |result| result.expect("batch response"),
-                )
-                .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
+            let codes = flavor.gets(
+                addr,
+                flavor
+                    .try_config(addr)
+                    .expect("HTTP host allocation")
+                    .timeout(Duration::from_secs(2))
+                    .idle_timeout(Duration::ZERO),
+                NonZero::new(1).expect("client capacity"),
+                &["/first", "/second"],
+                None,
+            );
             assert_eq!(codes, [200, 200]);
         });
         assert_eq!(count, 2);
@@ -247,17 +220,13 @@ fn missing_hint_resets() {
                     .expect("HTTP host allocation")
                     .timeout(Duration::from_secs(3))
                     .idle_timeout(Duration::from_millis(1_800));
-                let codes = flavor
-                    .try_gets(
-                        addr,
-                        config,
-                        NonZero::new(1).expect("client capacity"),
-                        &["/hint", "/reset"],
-                        &["/after-gap"],
-                        Some(Duration::from_millis(1_200)),
-                        |result| result.expect("batch response"),
-                    )
-                    .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
+                let codes = flavor.gets(
+                    addr,
+                    config,
+                    NonZero::new(1).expect("client capacity"),
+                    &["/hint", "/reset"],
+                    Some((Duration::from_millis(1_200), &["/after-gap"])),
+                );
                 assert_eq!(codes, [200, 200, 200]);
             },
         );
@@ -268,20 +237,16 @@ fn missing_hint_resets() {
 #[test]
 fn recovers_silent_close() {
     peer::with_wire(&[], SATURATION_RESPONSE, |addr| {
-        let codes = Flavor::Fixed
-            .try_gets(
-                addr,
-                Config::try_new("127.0.0.1")
-                    .expect("HTTP host allocation")
-                    .timeout(Duration::from_secs(2))
-                    .idle_timeout(Duration::from_secs(30)),
-                NonZero::new(2).expect("client capacity"),
-                &["/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8"],
-                &[],
-                None,
-                |result| result.expect("batch response"),
-            )
-            .unwrap_or_else(|cause| panic!("{}: {:?}", "client scenario", cause.cause()));
+        let codes = Flavor::Fixed.gets(
+            addr,
+            Config::try_new("127.0.0.1")
+                .expect("HTTP host allocation")
+                .timeout(Duration::from_secs(2))
+                .idle_timeout(Duration::from_secs(30)),
+            NonZero::new(2).expect("client capacity"),
+            &["/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8"],
+            None,
+        );
         assert_eq!(codes, [200; 8]);
     });
 }

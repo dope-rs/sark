@@ -42,17 +42,17 @@ fn setters_and_owner() {
         Flags::default(),
     );
     assert!(
-        cursor.scan::<Request, head::Admission, false>(
-            &mut raw,
-            &mut permit,
-            &mut canon,
-            &mut flags,
-            &input,
-            line.version(),
-        )
-        .ok()
-        .flatten()
-        .is_none()
+        cursor
+            .scan::<Request, head::Admission, false>(
+                &mut raw,
+                &mut permit,
+                &mut canon,
+                &mut flags,
+                &input,
+                line.version(),
+            )
+            .expect("valid field scan")
+            .is_none()
     );
     let source = line
         .try_snapshot(NonZero::new(input.len()).expect("nonempty line"))
@@ -70,8 +70,7 @@ fn setters_and_owner() {
                 slice::from_ref(byte),
                 base,
             )
-            .ok()
-            .flatten()
+            .expect("valid field scan")
             .is_none()
         );
     }
@@ -81,8 +80,7 @@ fn setters_and_owner() {
         b"\r\n\r\n",
         base,
     )
-    .ok()
-    .flatten()
+    .expect("valid field scan")
     .expect("head end");
     assert_eq!(end.wire_len().get() as usize, header.source.as_ref().len());
     header
@@ -122,16 +120,16 @@ fn captured_list_members() {
         let mut cursor = Cursor::after(&line, 128).expect("field start");
         let (mut raw, mut permit, mut canon, mut flags) =
             ((), (), Fields::default(), Flags::default());
-        let result = cursor.scan::<Request, (), false>(
-            &mut raw,
-            &mut permit,
-            &mut canon,
-            &mut flags,
-            &wire[..split],
-            line.version(),
-        )
-        .ok()
-        .expect("fields");
+        let result = cursor
+            .scan::<Request, (), false>(
+                &mut raw,
+                &mut permit,
+                &mut canon,
+                &mut flags,
+                &wire[..split],
+                line.version(),
+            )
+            .expect("fields");
         if result.is_none() {
             let source = line
                 .try_snapshot(NonZero::new(split).expect("nonempty prefix"))
@@ -144,8 +142,7 @@ fn captured_list_members() {
                     &wire[split..],
                     base,
                 )
-                .ok()
-                .flatten()
+                .expect("valid field scan")
                 .is_some()
             );
         }
@@ -167,17 +164,17 @@ fn bad_field_rejects() {
     let mut cursor = Cursor::after(&line, 128).expect("field start");
     let (mut raw, mut permit, mut canon, mut flags) = ((), (), Fields::default(), Flags::default());
     assert!(
-        cursor.scan::<Request, (), false>(
-            &mut raw,
-            &mut permit,
-            &mut canon,
-            &mut flags,
-            bytes,
-            line.version(),
-        )
-        .ok()
-        .flatten()
-        .is_none()
+        cursor
+            .scan::<Request, (), false>(
+                &mut raw,
+                &mut permit,
+                &mut canon,
+                &mut flags,
+                bytes,
+                line.version(),
+            )
+            .expect("valid field scan")
+            .is_none()
     );
     let source = line
         .try_snapshot(NonZero::new(bytes.len()).expect("nonempty prefix"))
@@ -277,8 +274,7 @@ fn upgrade_order() {
                             canon.routing.connection(),
                             &[],
                         )
-                        .err()
-                        .expect("invalid opening");
+                        .expect_err("invalid opening");
                     Error::Admission(error)
                 }
                 Ok(None) => panic!("invalid opening did not fail"),
@@ -312,16 +308,16 @@ fn transfer_coding() {
             let mut cursor = Cursor::after(&line, 128).expect("field start");
             let (mut raw, mut permit, mut canon, mut flags) =
                 ((), (), Fields::default(), Flags::default());
-            let result = cursor.scan::<Request, (), false>(
-                &mut raw,
-                &mut permit,
-                &mut canon,
-                &mut flags,
-                &wire[..split],
-                line.version(),
-            )
-            .ok()
-            .expect("valid coding");
+            let result = cursor
+                .scan::<Request, (), false>(
+                    &mut raw,
+                    &mut permit,
+                    &mut canon,
+                    &mut flags,
+                    &wire[..split],
+                    line.version(),
+                )
+                .expect("valid coding");
             if result.is_none() {
                 let source = line
                     .try_snapshot(NonZero::new(split).expect("nonempty prefix"))
@@ -334,8 +330,7 @@ fn transfer_coding() {
                         &wire[split..],
                         base,
                     )
-                    .ok()
-                    .flatten()
+                    .expect("valid field scan")
                     .is_some()
                 );
                 canon = header.canonical;
@@ -357,16 +352,16 @@ fn http10_ignores_upgrade() {
         let mut cursor = Cursor::after(&line, 128).expect("field start");
         let (mut raw, mut permit, mut canon, mut flags) =
             ((), (), Fields::default(), Flags::default());
-        let result = cursor.scan::<Request, (), false>(
-            &mut raw,
-            &mut permit,
-            &mut canon,
-            &mut flags,
-            &wire[..split],
-            line.version(),
-        )
-        .ok()
-        .expect("HTTP/1.0 fields");
+        let result = cursor
+            .scan::<Request, (), false>(
+                &mut raw,
+                &mut permit,
+                &mut canon,
+                &mut flags,
+                &wire[..split],
+                line.version(),
+            )
+            .expect("HTTP/1.0 fields");
         if result.is_none() {
             let source = line
                 .try_snapshot(NonZero::new(split).expect("nonempty prefix"))
@@ -379,8 +374,7 @@ fn http10_ignores_upgrade() {
                     &wire[split..],
                     base,
                 )
-                .ok()
-                .flatten()
+                .expect("valid field scan")
                 .is_some()
             );
             assert_eq!(header.source.request().version(), Version::Ten);
@@ -395,17 +389,17 @@ fn http10_ignores_upgrade() {
     let mut cursor = Cursor::after(&line, 128).expect("field start");
     let (mut raw, mut permit, mut canon, mut flags) = ((), (), Fields::default(), Flags::default());
     assert!(
-        cursor.scan::<Request, (), false>(
-            &mut raw,
-            &mut permit,
-            &mut canon,
-            &mut flags,
-            bytes,
-            line.version(),
-        )
-        .ok()
-        .flatten()
-        .is_none()
+        cursor
+            .scan::<Request, (), false>(
+                &mut raw,
+                &mut permit,
+                &mut canon,
+                &mut flags,
+                bytes,
+                line.version(),
+            )
+            .expect("valid field scan")
+            .is_none()
     );
     let source = line
         .try_snapshot(NonZero::new(bytes.len()).expect("nonempty prefix"))
@@ -496,17 +490,17 @@ fn excludes_trailing() {
         let (mut raw, mut permit, mut canon, mut flags) =
             ((), (), Fields::default(), Flags::default());
         assert!(
-            cursor.scan::<Request, (), false>(
-                &mut raw,
-                &mut permit,
-                &mut canon,
-                &mut flags,
-                first,
-                line.version(),
-            )
-            .ok()
-            .flatten()
-            .is_none()
+            cursor
+                .scan::<Request, (), false>(
+                    &mut raw,
+                    &mut permit,
+                    &mut canon,
+                    &mut flags,
+                    first,
+                    line.version(),
+                )
+                .expect("valid field scan")
+                .is_none()
         );
         let source = line
             .try_snapshot(NonZero::new(first.len()).expect("nonempty prefix"))
@@ -519,8 +513,7 @@ fn excludes_trailing() {
                 next,
                 base,
             )
-            .ok()
-            .flatten()
+            .expect("valid field scan")
             .is_some()
         );
         assert_eq!(header.source.as_ref(), OWNED);
@@ -542,17 +535,17 @@ fn storage_before_fields() {
         let (mut raw, mut permit, mut canon, mut flags) =
             ((), (), Fields::default(), Flags::default());
         assert!(
-            cursor.scan::<Request, (), false>(
-                &mut raw,
-                &mut permit,
-                &mut canon,
-                &mut flags,
-                bytes,
-                line.version(),
-            )
-            .ok()
-            .flatten()
-            .is_none()
+            cursor
+                .scan::<Request, (), false>(
+                    &mut raw,
+                    &mut permit,
+                    &mut canon,
+                    &mut flags,
+                    bytes,
+                    line.version(),
+                )
+                .expect("valid field scan")
+                .is_none()
         );
         let source = line
             .try_snapshot(NonZero::new(bytes.len()).expect("nonempty prefix"))

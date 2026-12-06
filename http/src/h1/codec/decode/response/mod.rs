@@ -10,7 +10,11 @@ use crate::{
         framing,
         head::{Limit, ParseError, response},
     },
-    payload::response::{Method, Response, headers::{List, list}, status},
+    payload::response::{
+        Method, Response,
+        headers::{List, list},
+        status,
+    },
 };
 
 mod head;
@@ -54,15 +58,15 @@ impl Decoder {
     }
 
     pub fn collect<'field>(&self, buf: &[u8]) -> Parsed<Head<List<'field>>, list::Error> {
-        let mut source = response::State::new(
-            buf,
-            self.request,
-            Limit::RESPONSE.with_bytes(buf.len()),
-        );
+        let mut source =
+            response::State::new(buf, self.request, Limit::RESPONSE.with_bytes(buf.len()));
         let mut parser = source.progress();
         let mut fields = List::new();
         while let Some(field) = parser.read().map_err(Error::Head)? {
-            fields.try_entry(field).map_err(ParseError::Sink).map_err(Error::Head)?;
+            fields
+                .try_entry(field)
+                .map_err(ParseError::Sink)
+                .map_err(Error::Head)?;
         }
         let Some(plan) = parser.parts() else {
             return Ok(None);

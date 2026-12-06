@@ -2,7 +2,6 @@ mod declared;
 mod response;
 
 use crate::{
-    Cursor,
     route::PolicyOf,
     server::deadline,
     session::{self, output, upgrade},
@@ -11,7 +10,6 @@ use crate::{
         self,
         head::Connection,
         output::{Encoder, Headers, Mode, Written, copied},
-        response::Context,
     },
 };
 use core::{
@@ -29,7 +27,7 @@ use dope::{
 use o3::mem::slot;
 use sark_core::{
     duplex::{self, machine},
-    life::{self, exchange, response::Capture, sequence},
+    life::{self, response::Capture, sequence},
     manifold::{self, Invoke, task::response::StreamSlot},
     route::{self, Project},
 };
@@ -75,21 +73,10 @@ pub trait Execute<
         native: super::Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
         source: slot::Occupied<'_, Source>,
         value: Value,
-        input: *mut Cursor<'_, '_>,
-        wire: Self::Wire,
-        state: *mut Self::Request,
-        turn: *mut super::Turn<'_, 'd, Self, ID, W, L>,
-        life: &mut L,
-        id: conn::Id<'d, ID>,
-        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        response: Context,
-        app: &'env Self::State,
-        date: Self::Date<'_>,
-        gzip: Zip,
-        quota: [&mut u32; QUOTA],
-        target: A,
-        consumed: usize,
-        discard: usize,
+        advance: super::Consumption<'_, '_, Self::Wire>,
+        scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
+        message: session::raw::Message<conn::Id<'d, ID>, ()>,
+        resources: super::Resources<'env, '_, Self::State, Self::Date<'_>, Zip, A, QUOTA>,
     ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
     where
         'd: 'a + 'w,
@@ -156,27 +143,28 @@ where
         mut native: super::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
         source: slot::Occupied<'_, Source>,
         mut value: Value,
-        cursor: *mut crate::Cursor<'_, '_>,
-        wire: D::Wire,
-        state: *mut D::Request,
-        turn_ptr: *mut super::Turn<'_, 'd, D, ID, W, L>,
-        life: &mut L,
-        id: conn::Id<'d, ID>,
-        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        response: Context,
-        app: &'env D::State,
-        date: D::Date<'_>,
-        gzip: &'zip mut Zip,
-        quota: [&mut u32; Q],
-        target: A,
-        mut consumed: usize,
-        discard: usize,
+        mut advance: super::Consumption<'_, '_, D::Wire>,
+        scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+        message: session::raw::Message<conn::Id<'d, ID>, ()>,
+        resources: super::Resources<'env, '_, D::State, D::Date<'_>, &'zip mut Zip, A, Q>,
     ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
         'd: 'a + 'w,
         O: request::Source,
         Source: session::raw::Origin<D::Schema, D::Storage, O>,
     {
+        let cursor = advance.input;
+        let turn_ptr = scope.turn;
+        let life = &mut *scope.life;
+        let exchange = message.exchange;
+        let response = message.response;
+        let super::Resources {
+            app,
+            date,
+            gzip,
+            stream: target,
+            quota,
+        } = resources;
         let (turn, input);
         let mut native = 'failed: {
             let kept;
@@ -236,16 +224,15 @@ where
                                         declared::repeat(
                                             native.get_mut().header(),
                                             writer.checkpoint,
-                                            &*wire,
-                                            &mut consumed,
+                                            &*advance.wire,
+                                            &mut advance.consumed,
                                             &mut (*turn_ptr).remaining,
                                         )
                                     };
                                 }
                                 break 'borrowed;
                             }
-                            reply = match dispatch::Emit::<'_, 'd, D::Route>::into_exact(reply)
-                            {
+                            reply = match dispatch::Emit::<'_, 'd, D::Route>::into_exact(reply) {
                                 Ok(reply) => {
                                     let result = headers.exact(
                                         native.get_mut().header(),
@@ -283,8 +270,6 @@ where
                     drop(value);
                     kept =
                         <Source as session::raw::Origin<D::Schema, D::Storage, O>>::release(source);
-                    // SAFETY: writing the borrowed reply ended its input and writer borrows.
-                    (turn, input) = unsafe { (&mut *turn_ptr, &mut *cursor) };
                     break 'inline native;
                 };
                 if !HEAD
@@ -308,7 +293,7 @@ where
                             life,
                             exchange,
                             input,
-                            consumed,
+                            advance.consumed,
                             response.connection(),
                         )
                         .is_break()
@@ -324,32 +309,16 @@ where
                                 native,
                                 [body],
                                 kept,
-                                state,
-                                turn,
-                                input,
-                                life,
-                                id,
-                                exchange,
-                                response.connection(),
-                                consumed,
-                                discard,
+                                scope,
+                                message,
+                                advance,
                             )
                         };
                     }
                     Written::External(native) => {
                         return ControlFlow::Break(unsafe {
                             response::external::<HEAD, ID, W, L, D, _>(
-                                native,
-                                kept,
-                                state,
-                                turn,
-                                input,
-                                life,
-                                id,
-                                exchange,
-                                response.connection(),
-                                consumed,
-                                discard,
+                                native, kept, scope, message, advance,
                             )
                         });
                     }
@@ -361,16 +330,7 @@ where
                         drop(kept);
                         return ControlFlow::Break(unsafe {
                             response::stream::<HEAD, ID, W, L, D, _>(
-                                native,
-                                member,
-                                state,
-                                turn,
-                                input,
-                                life,
-                                id,
-                                exchange,
-                                response.connection(),
-                                consumed,
+                                native, member, scope, message, advance,
                             )
                         });
                     }
@@ -391,20 +351,14 @@ where
                     native,
                     [],
                     kept,
-                    state,
-                    turn,
-                    input,
-                    life,
-                    id,
-                    exchange,
-                    response.connection(),
-                    consumed,
-                    discard,
+                    scope,
+                    message,
+                    advance,
                 )
             };
         };
         turn.writer.rewind(&mut native);
-        ControlFlow::Break(unsafe { turn.idle(state, input, native, life, id) })
+        ControlFlow::Break(unsafe { turn.idle(scope.state, input, native, life) })
     }
 }
 
@@ -447,21 +401,10 @@ where
         native: super::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
         source: slot::Occupied<'_, Source>,
         mut value: Value,
-        input: *mut crate::Cursor<'_, '_>,
-        _: D::Wire,
-        state: *mut D::Request,
-        turn: *mut super::Turn<'_, 'd, D, ID, W, L>,
-        life: &mut L,
-        id: conn::Id<'d, ID>,
-        exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        response: Context,
-        app: &'env D::State,
-        _: D::Date<'_>,
-        _: (),
-        _: [&mut u32; 0],
-        _: (),
-        consumed: usize,
-        _: usize,
+        advance: super::Consumption<'_, '_, D::Wire>,
+        scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
+        message: session::raw::Message<conn::Id<'d, ID>, ()>,
+        resources: super::Resources<'env, '_, D::State, D::Date<'_>, (), (), 0>,
     ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
     where
         'd: 'a + 'w,
@@ -471,23 +414,13 @@ where
         let result = upgrade::open::<D::Route, D::State, O, _>(
             Borrow::<session::raw::HeadData<D::Schema, O>>::borrow(&*source),
             BorrowMut::<V>::borrow_mut(&mut value),
-            app,
+            resources.app,
         );
         drop(value);
         let source = <Source as session::raw::Origin<D::Schema, D::Storage, O>>::release(source);
         unsafe {
             upgrade::connect::<HEAD, FAMILY, OP, ID, W, L, D, _>(
-                result,
-                state,
-                &mut *turn,
-                &mut *input,
-                life,
-                id,
-                exchange,
-                response,
-                consumed,
-                source,
-                native,
+                result, scope, message, advance, source, native,
             )
         }
     }

@@ -1,4 +1,5 @@
 use o3::buffer::storage::Shared;
+use sark_http::field::metadata::block::Response;
 use sark_http::field::metadata::section::rules;
 
 use common::{
@@ -16,7 +17,6 @@ pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole,
     conn::{
         Error, Protocol, config,
         config::{Config, Settings},
@@ -35,14 +35,13 @@ use crate::common::protocol::session::Authority;
 fn accepts_push_before_ack() {
     let mut local = Settings::DEFAULT;
     local.enable_push = config::Push::Disabled;
-    let mut conn = Connection::<ClientRole, rules::RetainRaw, Shared, Authority>::with_config(
-        config::Config {
+    let mut conn =
+        Connection::<Response, rules::RetainRaw, Shared, Authority>::with_config(config::Config {
             local_settings: local,
             recv_window_target: 65_535,
             ..Config::default()
-        },
-    )
-    .expect("protocol scenario precondition");
+        })
+        .expect("protocol scenario precondition");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
@@ -61,13 +60,8 @@ fn accepts_push_before_ack() {
     .try_encode()
     .expect("protocol fixture");
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_push(2, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_push(2, frame::Block::End))
         .expect("protocol scenario precondition");
 
     assert!(matches!(
@@ -87,7 +81,7 @@ fn accepts_push_before_ack() {
 fn rejects_push_after_ack() {
     let mut local = Settings::DEFAULT;
     local.enable_push = config::Push::Disabled;
-    let mut conn = Connection::<ClientRole>::with_config(Config {
+    let mut conn = Connection::<Response>::with_config(Config {
         local_settings: local,
         recv_window_target: 65_535,
         ..Config::default()
@@ -96,13 +90,8 @@ fn rejects_push_after_ack() {
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Controls::new(Ack::Complete)
-                .try_settings(&[])
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Controls::new(Ack::Complete).try_settings(&[]))
         .expect("protocol scenario precondition");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -139,20 +128,19 @@ fn rejects_push_after_ack() {
             .get(Id::new(2).expect("fixture domain"))
             .is_none()
     );
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }
 
 #[test]
 fn push_respects_capacity() {
-    let mut conn = Connection::<ClientRole, rules::RetainRaw, Shared, Authority>::with_config(
-        config::Config {
+    let mut conn =
+        Connection::<Response, rules::RetainRaw, Shared, Authority>::with_config(config::Config {
             local_settings: Settings::DEFAULT,
             recv_window_target: 65_535,
             stream_capacity: 2,
             ..Config::default()
-        },
-    )
-    .expect("protocol scenario precondition");
+        })
+        .expect("protocol scenario precondition");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
@@ -163,21 +151,11 @@ fn push_respects_capacity() {
     conn.transfer().drain(usize::MAX);
 
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block[..1])
-                .try_push(2, frame::Block::More)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block[..1]).try_push(2, frame::Block::More))
         .expect("protocol scenario precondition");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block[1..])
-                .try_continue(frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block[1..]).try_continue(frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(matches!(
         conn
@@ -188,13 +166,8 @@ fn push_respects_capacity() {
     ));
 
     Session::new(&mut conn).try_drain().expect("drain input");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_push(4, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_push(4, frame::Block::End))
         .expect("protocol scenario precondition");
     assert!(
         (Wire::new(conn.output().0)
@@ -226,27 +199,17 @@ fn all_push_hpack_splits() {
     .expect("protocol fixture");
 
     for split in 0..=block.len() {
-        let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+        let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
         Session::new(&mut conn)
             .try_start()
             .expect("protocol scenario precondition");
 
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(1, &block[..split])
-                    .try_push(2, frame::Block::More)
-                    .expect("protocol fixture"),
-            )
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &block[..split]).try_push(2, frame::Block::More))
             .expect("protocol scenario precondition");
-        assert!(conn.next().is_none());
-        let _ = conn
-            .ingress()
-            .ingest(
-                &Frame::new(1, &block[split..])
-                    .try_continue(frame::Block::End)
-                    .expect("protocol fixture"),
-            )
+        assert!(conn.next_event().is_none());
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &block[split..]).try_continue(frame::Block::End))
             .expect("protocol scenario precondition");
 
         let (pushed, headers) = match Session::new(&mut conn)

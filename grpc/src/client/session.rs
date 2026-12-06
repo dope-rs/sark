@@ -1,28 +1,19 @@
-use std::{convert::Infallible, iter, task};
+use std::{iter, task};
 
 use dope::core::driver::schedule::ready::wake::table;
-use dope::{
-    core::driver::route::Identity,
-    manifold::{client::app::request, network::conn::egress::pair},
-};
+use dope::{core::driver::route::Identity, manifold::client::app::request};
 use o3::{
     alloc,
-    base::Either,
-    buffer::{pool, resident, segments, storage::Shared},
+    buffer::{pool, storage::Shared},
     depot,
-    mem::Return as _,
 };
-use sark_core::manifold::{
-    client::io::{Offer, Reject},
-    schedule,
-    stream::Boundary,
-};
+use sark_core::manifold::{client::io::Reject, schedule, stream::Boundary};
 use sark_h2::{conn, frame::numbers::ErrorCode, stream};
 
 use crate::client::{
-    Connection,
+    Connection, Requests,
     io::{Failure, Flush},
-    receive,
+    receive::assemble::{Assembler, sealed::ingest},
     state::{calls, plan, ticket::Ticket},
 };
 use crate::{
@@ -44,20 +35,14 @@ pub(in crate::client) struct State<'d> {
     pub(in crate::client) connection: Connection<'d>,
     pub(in crate::client) calls: calls::Store<'d>,
     pub(in crate::client) egress: pool::Pool,
-    pub(in crate::client) ingress: receive::Assembler<'d>,
+    pub(in crate::client) ingress: Assembler<'d>,
 }
 
 impl<'d> State<'d> {
     pub(in crate::client) fn flush<ID: Identity>(
         &mut self,
         prefix: pool::Cursor,
-        requests: &mut request::Requests<
-            '_,
-            '_,
-            'd,
-            Either<pool::Cursor, pair::Source<segments::raw::Data<'d, (), Infallible>>>,
-            ID,
-        >,
+        requests: &mut Requests<'_, '_, 'd, ID>,
         waiters: &table::Table<'d>,
     ) -> Result<Flush, Failure> {
         let before = self.connection.queued();
@@ -69,53 +54,12 @@ impl<'d> State<'d> {
                     return Err(Failure::Prepare(cause));
                 }
             };
-            let ready = match prepared.try_bind().map_err(Failure::Payload)? {
-                Offer::Prefix(lease) => {
-                    let (owner, value) = lease.into_parts();
-                    match requests.admit_left(value) {
-                        Ok(request::Admission::Ready(ready)) => {
-                            owner.commit();
-                            ready
-                        }
-                        Err(value) => {
-                            owner.return_item(value);
-                            return Ok(Flush::Exhausted);
-                        }
-                        Ok(request::Admission::Saturated(value)) => {
-                            owner.return_item(value);
-                            return Ok(Flush::Saturated);
-                        }
-                        Ok(request::Admission::Rejected(rejected)) => {
-                            let (value, cause) = rejected.into_parts();
-                            owner.return_item(value);
-                            return Err(Failure::Reserve(cause));
-                        }
-                    }
-                }
-                Offer::Body(lease) => {
-                    let (owner, value) = lease.into_parts();
-                    match requests.admit_right(value) {
-                        Ok(request::Admission::Ready(ready)) => {
-                            owner.commit();
-                            ready
-                        }
-                        Err(value) => {
-                            owner.return_item(value);
-                            return Ok(Flush::Exhausted);
-                        }
-                        Ok(request::Admission::Saturated(value)) => {
-                            owner.return_item(value);
-                            return Ok(Flush::Saturated);
-                        }
-                        Ok(request::Admission::Rejected(rejected)) => {
-                            let (value, cause) = rejected.into_parts();
-                            owner.return_item(value);
-                            return Err(Failure::Reserve(cause));
-                        }
-                    }
-                }
-            };
-            ready.push();
+            match prepared.try_submit(requests).map_err(Failure::Payload)? {
+                Ok(()) => {}
+                Err(request::Refusal::Exhausted) => return Ok(Flush::Exhausted),
+                Err(request::Refusal::Saturated) => return Ok(Flush::Saturated),
+                Err(request::Refusal::Rejected(cause)) => return Err(Failure::Reserve(cause)),
+            }
         }
         self.drive(before, waiters).map_err(Failure::Drive)?;
         Ok(Flush::Written)
@@ -137,7 +81,7 @@ impl<'d> State<'d> {
                 max_message_len: limits.bytes(),
             },
             egress: pool::Pool::try_from(limits.layout()).map_err(Create::Output)?,
-            ingress: receive::Assembler::try_new(limits).map_err(Create::Ingress)?,
+            ingress: Assembler::try_new(limits).map_err(Create::Ingress)?,
         })
     }
 
@@ -207,8 +151,7 @@ impl<'d> State<'d> {
         let call = self.start_reply::<T>(path, peer, metadata)?;
         if let Err(status) = self.calls.send(
             &mut self.connection,
-            &mut self.ingress.claims,
-            &mut self.ingress.fault,
+            &mut self.ingress,
             call.0,
             payload,
             Boundary::End,
@@ -218,18 +161,6 @@ impl<'d> State<'d> {
             return task::Poll::Ready(Err(status));
         }
         task::Poll::Ready(Ok(call))
-    }
-
-    pub(in crate::client) fn ingest<I>(
-        &mut self,
-        source: &mut I,
-        waiters: &table::Table<'d>,
-    ) -> Result<(), crate::Status>
-    where
-        I: Iterator<Item = Shared<resident::State<'d>>>,
-    {
-        self.ingress
-            .drive(&mut self.calls, &mut self.connection, source, waiters)
     }
 
     pub(in crate::client) fn drive(
@@ -242,13 +173,8 @@ impl<'d> State<'d> {
         } else {
             schedule::Egress::Unchanged
         };
-        self.calls.drive(
-            &mut self.connection,
-            egress,
-            &mut self.ingress.claims,
-            &mut self.ingress.fault,
-            waiters,
-        )
+        self.calls
+            .drive(&mut self.connection, egress, &mut self.ingress, waiters)
     }
 
     pub(in crate::client) fn cancel(
@@ -257,8 +183,9 @@ impl<'d> State<'d> {
         waiters: &table::Table<'d>,
     ) -> Option<calls::Target> {
         self.ingress.discard(stream);
+        let entry = self.calls.records.entry(stream)?.into_inner();
         self.ingress
-            .cancel(&mut self.calls, &mut self.connection, stream, waiters)
+            .cancel(entry, &self.calls.requests, &mut self.connection, waiters)
     }
 
     pub(in crate::client) fn send<D: crate::Codec>(
@@ -274,8 +201,7 @@ impl<'d> State<'d> {
         };
         if let Err(status) = self.calls.send(
             &mut self.connection,
-            &mut self.ingress.claims,
-            &mut self.ingress.fault,
+            &mut self.ingress,
             stream,
             payload,
             Boundary::More,
@@ -292,13 +218,9 @@ impl<'d> State<'d> {
         stream: stream::Key,
         waiters: &table::Table<'d>,
     ) -> Result<(), crate::Status> {
-        let result = self.calls.end(
-            &mut self.connection,
-            &mut self.ingress.claims,
-            &mut self.ingress.fault,
-            stream,
-            waiters,
-        );
+        let result = self
+            .calls
+            .end(&mut self.connection, &mut self.ingress, stream, waiters);
         if result.is_err() {
             self.cancel(stream, waiters);
         }
@@ -312,12 +234,7 @@ impl<'d> State<'d> {
         if (self.ingress.pending.is_some()
             || self.connection.has_event()
             || self.connection.is_blocked())
-            && let Err(status) = self.ingress.drive(
-                &mut self.calls,
-                &mut self.connection,
-                &mut iter::empty(),
-                waiters,
-            )
+            && let Err(status) = ingest(self, &mut iter::empty(), waiters)
         {
             self.ingress.fault.store(status);
         }

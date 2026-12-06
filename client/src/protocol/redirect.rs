@@ -226,11 +226,7 @@ impl<'a> Machine<'a> {
     /// Statuses outside 301, 302, 303, 307, and 308 are final responses.
     /// Looks up the location only when that status requires a redirect.
     /// Redirects to another origin fail before any request is replayed.
-    pub fn response(
-        self,
-        status: status::Code,
-        fields: &[u8],
-    ) -> Result<Action<'a>, Failure> {
+    pub fn response(self, status: status::Code, fields: &[u8]) -> Result<Action<'a>, Failure> {
         let Some(rewrite) = Rewrite::select(status, &self.method) else {
             return Ok(Action::Complete);
         };

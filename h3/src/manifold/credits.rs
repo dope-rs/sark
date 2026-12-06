@@ -7,10 +7,7 @@ use dope_quic::{
     stream,
     wire::stream::Id,
 };
-use o3::{
-    alloc,
-    depot::map::{self, flat},
-};
+use o3::{alloc, depot::map};
 
 use crate::manifold::Credit;
 
@@ -22,13 +19,13 @@ pub(super) struct Entry {
 /// Fixed, connection-lifetime bridge between QUIC's linear receive-credit
 /// proofs and HTTP/3's byte-oriented parser progress.
 pub(super) struct Ledger {
-    entries: flat::Table<Entry>,
+    entries: map::raw::Flat<Entry>,
 }
 
 impl Ledger {
     pub(super) fn try_new(plan: map::Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
-            entries: flat::Table::try_new(plan)?,
+            entries: map::raw::Flat::try_new(plan)?,
         })
     }
 

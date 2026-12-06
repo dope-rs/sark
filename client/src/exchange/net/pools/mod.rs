@@ -2,21 +2,19 @@ use std::{cell::Cell, convert::Infallible, marker, num::NonZero};
 
 use crate::{
     config::report,
-    conn,
     exchange::{
-        net::{self, ReadyQueue as _, Responses},
+        net::{self, Responses},
         reuse,
     },
     session::{Connector, route::Route},
 };
 use dope::{
-    core::driver::{self, route::Identity, schedule::app},
+    core::driver::{route::Identity, schedule::app},
     manifold::{
         client::{
             close,
             conn::{Id, Retired},
-            deadline,
-            port::{self, error::Open},
+            port::error::Open,
             session::Input,
         },
         network::conn::egress,
@@ -26,8 +24,7 @@ use dope_fiber::reply::{self, recv::attach};
 use o3::{
     alloc::{self, array},
     base::{cell::region, time::Positive},
-    buffer::pool,
-    depot::{arena::slab, queue::indexed::lanes::entry},
+    depot,
 };
 
 mod sealed;
@@ -49,15 +46,16 @@ struct Entry<'d, ID: Identity, Tag: Copy, S> {
     report: S,
 }
 
+type Entries<T> = array::raw::Block<depot::raw::Node<T>, NonZero<u32>>;
+
 pub(crate) struct Pool<'d, ID: Identity, Tag, E = Infallible, F = report::Never>
 where
     Tag: net::PoolTag<'d, ID>,
     F: report::raw::Policy<E>,
 {
-    entries: array::raw::Block<Entry<'d, ID, Tag, F::State<'d>>, NonZero<u32>>,
-    pub(crate) ready: Tag::Ready,
+    entries: Entries<Entry<'d, ID, Tag, F::State<'d>>>,
+    pub(crate) origins: Tag::Origins,
     live: Cell<u32>,
-    failure: Cell<Option<entry::Error<NonZero<u32>>>>,
     responses: Responses<'d, F::Stored>,
     reports: F::Pool,
     policy: marker::PhantomData<fn(E) -> F>,
@@ -69,20 +67,25 @@ where
     F: report::raw::Policy<E>,
 {
     pub(crate) fn try_new(
-        ready: Tag::Ready,
+        origins: Tag::Origins,
         reports: F::Pool,
         token: &region::Token<region::Identity<'d>>,
         replies: Responses<'d, F::Stored>,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
-            entries: array::raw::Block::try_new(replies.capacity(), ())?.repeat_with(|| Entry {
-                admission: Cell::new(reuse::Admission::Sealed),
-                state: Cell::new(State::Vacant),
-                report: F::vacant(token),
+            entries: array::raw::Block::try_new(replies.capacity(), ())?.init(|index| {
+                depot::raw::Node::vacant(
+                    Entry {
+                        admission: Cell::new(reuse::Admission::Sealed),
+                        state: Cell::new(State::Vacant),
+                        report: F::vacant(token),
+                    },
+                    index as u32,
+                    u32::MAX,
+                )
             }),
-            ready,
+            origins,
             live: Cell::new(0),
-            failure: Cell::new(None),
             responses: replies,
             reports,
             policy: marker::PhantomData,
@@ -147,7 +150,7 @@ where
         match (entry.state.get(), input) {
             (State::Ready(position, tag), Input::Yield | Input::Blocked) => {
                 entry.state.set(State::Receiving(position, tag));
-                self.ready.remove(token, bound.connection());
+                bound.remove();
                 None
             }
             (State::Receiving(position, tag), Input::Empty | Input::Partial) => {
@@ -233,96 +236,16 @@ where
         entry.state.set(State::Vacant);
     }
 
-    /// Visits ready slots once and preserves FIFO on report exhaustion.
-    pub(in crate::exchange::net) fn acquire(
-        &self,
-        driver: &mut driver::Local<'d>,
-        tag: Tag,
-        io: &port::Port<'d, pool::Cursor, ID>,
-    ) -> net::Acquire<Bound<'_, 'd, ID, Tag, E, F>, F::Stored> {
-        if self.responses.is_exhausted() {
-            return net::Acquire::Reply(attach::Error::IdentityExhausted);
-        }
-        let mut now = None;
-        let mut first = None;
-        let mut blocked = false;
-        loop {
-            if first
-                .is_some_and(|index| self.ready.front(driver.region_token(), tag) == Some(index))
-            {
-                break;
-            }
-            if let Some(cause) = self.failure.get() {
-                return net::Acquire::Failed(conn::Error::Ready(cause));
-            }
-            let Some(index) = self.ready.pop_front(driver.region_token(), tag) else {
-                break;
-            };
-            let Some(bound) = self
-                .entries
-                .get(index)
-                .and_then(|row| self.ready_bound(row))
-            else {
-                continue;
-            };
-            let entry = bound.entry();
-            match entry
-                .admission
-                .get()
-                .claim(&mut now, driver.driver_ref().clock())
-            {
-                reuse::Claim::Ready => {}
-                reuse::Claim::Expired => {
-                    let id = bound.close(driver.region_token());
-                    io.close(
-                        id,
-                        close::Directive::reconnect(close::Reason::Timeout(
-                            deadline::Kind::Lifetime,
-                        )),
-                    );
-                    continue;
-                }
-                reuse::Claim::Unavailable => continue,
-            }
-            let reply = bound.lane();
-            match reply.admission(driver.region_token()) {
-                Err(slab::Vacancy::IdentityExhausted) => {
-                    return net::Acquire::Reply(attach::Error::IdentityExhausted);
-                }
-                Err(slab::Vacancy::Full) => continue,
-                Ok(_) => {}
-            }
-            match bound.arm(driver.region_token()) {
-                report::Arm::Ready => {
-                    return net::Acquire::Ready(bound);
-                }
-                report::Arm::Failed(error) => return net::Acquire::Failed(error),
-                report::Arm::Exhausted => {
-                    blocked = true;
-                    bound.enqueue(driver.region_token());
-                    first.get_or_insert(index);
-                }
-            }
-        }
-        if let Some(cause) = self.failure.get() {
-            net::Acquire::Failed(conn::Error::Ready(cause))
-        } else if blocked {
-            net::Acquire::FailureReport
-        } else {
-            net::Acquire::Pending
-        }
-    }
-
-    pub(in crate::exchange::net) fn arm(
-        &self,
+    pub(in crate::exchange::net) fn arm<'s>(
+        &'s self,
         token: &mut region::Token<region::Identity<'d>>,
         id: Id<'d, ID>,
-    ) -> net::Arm<Bound<'_, 'd, ID, Tag, E, F>, F::Stored> {
+    ) -> net::Arm<Bound<'s, 'd, ID, Tag, E, F>, F::Detail<'s>>
+    where
+        E: 's,
+    {
         if self.responses.is_exhausted() {
             return net::Arm::Reply(attach::Error::IdentityExhausted);
-        }
-        if let Some(cause) = self.failure.get() {
-            return net::Arm::Failed(conn::Error::Ready(cause));
         }
         let Some(bound) = self
             .entries

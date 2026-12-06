@@ -205,7 +205,7 @@ impl<'d> Claims<'d> {
         drop(metadata);
         drop(deframer);
         if let Cancel::Complete(slot) = cancel {
-            table::Table::wake_one(sealed::slot(waiters, slot));
+            sealed::slot(waiters, slot).wake();
         }
         Some(target)
     }
@@ -261,7 +261,7 @@ impl<'d> Claims<'d> {
         };
         let ready = slot.insert(Delivery { value, charge });
         *claim = Completion::Ready(ready);
-        table::Table::wake_one(sealed::slot(waiters, key.slot()));
+        sealed::slot(waiters, key.slot()).wake();
         Ok(())
     }
 
@@ -343,7 +343,7 @@ impl<'d> Claims<'d> {
             }
             Stream::Open { tail, .. } => *tail = terminal,
         }
-        table::Table::wake_one(sealed::slot(waiters, key.slot(self.offset)));
+        sealed::slot(waiters, key.slot(self.offset)).wake();
         Ok(())
     }
 

@@ -1,10 +1,11 @@
+use crate::block::Initial;
 use core::convert::Infallible;
 use dynamic::{hash, mode, plan};
 use o3::{
     buffer::{bytes::window::reserve, pool, segments, storage::inline, write::consume},
     depot::{capacity::Count, queue::group::capacity},
 };
-use sark_http::{payload::compress::dynamic, preface::CLIENT_PREFACE};
+use sark_http::{payload::compress::dynamic, preface::CLIENT};
 
 use crate::conn::{self, build};
 
@@ -86,7 +87,7 @@ const _: () = {
 };
 
 impl<'d> Egress<'d> {
-    pub(crate) fn try_new<R: crate::Role>(
+    pub(crate) fn try_new<R: Initial>(
         initial: limits::Initial<R>,
         payloads: Count,
         table: plan::Plan<mode::Direct>,
@@ -104,7 +105,7 @@ impl<'d> Egress<'d> {
 }
 
 impl<'d> Outbound<'d> {
-    pub(crate) fn try_new<R: crate::Role>(
+    pub(crate) fn try_new<R: Initial>(
         initial: limits::Initial<R>,
         payloads: Count,
     ) -> Result<Self, build::Outbound> {
@@ -208,7 +209,7 @@ impl<'d> Outbound<'d> {
         self.bytes.capacity() - limits::Capacity::RESET_SLACK
     }
 
-    fn initialize<R: crate::Role>(
+    fn initialize<R: Initial>(
         &mut self,
         settings: inline::Bytes<42>,
         target: flow::Target,
@@ -231,7 +232,7 @@ impl<'d> Outbound<'d> {
             .wire_bytes()
         });
         let preface: &[u8] = match crate::Endpoint::of::<R>() {
-            Endpoint::Client => CLIENT_PREFACE,
+            Endpoint::Client => CLIENT,
             Endpoint::Server => &[],
         };
         let window = match window.as_ref() {

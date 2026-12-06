@@ -35,7 +35,8 @@ pub(super) fn expand(
     let bounds = &generics.predicates;
     let [inline, ranges] = generics.idents(["__SarkInline", "__SarkRanges"]);
     let [admitted, context, timer] = generics.locals(["__request", "__state", "__timer"]);
-    let args = input.arguments(&admitted, &context, &timer);
+    let [request, state_arg] = input.arguments(&admitted, &context);
+    let args = [request, state_arg, input.timer.then_some(&timer)];
     let schema = matches!(input.request, Request::Argument)
         .then(|| quote!(#inline: Copy + 'd, #ranges: Copy + 'd,));
     fun.sig.generics = syn::parse_quote!(<'req, #(#call_lts,)* 'd, #(#params,)* #schema>);
@@ -44,7 +45,6 @@ pub(super) fn expand(
         fun,
         syn::parse_quote!(<#req as #ns_core::route::Own<'d, #inline, #ranges>>::Ready),
         syn::parse_quote!(&'req #state),
-        syn::parse_quote!(#ns_fiber::driver::schedule::clock::timer::Timer<'d>),
     );
     let captures = fun
         .sig

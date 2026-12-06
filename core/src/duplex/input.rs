@@ -194,10 +194,7 @@ where
         &'turn mut self,
         prefix: o3::buffer::write::raw::Stage<'turn, 'out, L>,
         scratch: &mut Vec<u8>,
-    ) -> (
-        Result<Option<machine::Emission<'turn, 'out, 'd, D, L>>, machine::Violation>,
-        Feed<B::Receipt>,
-    ) {
+    ) -> (machine::Prepared<'turn, 'out, 'd, D, L>, Feed<B::Receipt>) {
         let feed = self.feed();
         (self.raw.prepare(prefix, scratch), feed)
     }

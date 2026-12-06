@@ -1,12 +1,13 @@
 use core::marker;
 
+use crate::block::{Initial, Response};
 use conn::{config, event, ingress, outputs};
 use o3::buffer::{resident, segments, storage};
 use sark_core::{life::session, manifold::schedule};
 use sark_http::field::metadata::section::rules;
 
 use crate::{
-    ClientRole, conn,
+    conn,
     frame::{self, numbers},
     hpack::encode,
     stream,
@@ -22,7 +23,7 @@ use ops::state;
 
 pub struct Connection<
     'd,
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy = rules::RetainRaw,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
@@ -44,7 +45,7 @@ const _: () = {
 
 impl<'d, R, F, C, A, E> Connection<'d, R, F, C, A, E>
 where
-    R: crate::Role,
+    R: Initial,
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
     A: rules::Push,
@@ -105,7 +106,7 @@ where
         self.egress.headers.hpack()
     }
 
-    pub fn next(&mut self) -> Option<ready::raw::Incoming<'_, 'd, R, F, C, A, E>> {
+    pub fn next_event(&mut self) -> Option<ready::raw::Incoming<'_, 'd, R, F, C, A, E>> {
         ready::raw::Incoming::new(self)
     }
 
@@ -122,24 +123,24 @@ where
     }
 }
 
-impl<'d, F, C> Connection<'d, ClientRole, F, C>
+impl<'d, F, C> Connection<'d, Response, F, C>
 where
     F: rules::Policy,
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
 {
     pub fn cancel(&mut self, stream: stream::Key, reason: numbers::ErrorCode) {
         self.streams().cancel(stream, reason);
-        if let Some(pending) = self.ingress.event.occupied() {
-            if matches!(
+        if let Some(pending) = self.ingress.event.occupied()
+            && matches!(
                 pending.get(),
                 event::Event::Head { stream_id, .. }
                     | event::Event::Trailers { stream_id, .. }
                     | event::Event::Data { stream_id, .. }
                     | event::Event::StreamReset { stream_id, .. }
                     if *stream_id == stream
-            ) {
-                pending.clear();
-            }
+            )
+        {
+            pending.clear();
         }
     }
 }

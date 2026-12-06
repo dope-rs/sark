@@ -1,78 +1,74 @@
 use dope::core::driver::schedule::ready::wake::table;
 use sark_core::manifold::stream::{Boundary, Section};
-use sark_h2::stream;
 
 use crate::client::receive::Response;
-use crate::client::receive::assemble::{Assembler, Pending};
+use crate::client::receive::assemble::{Admission, Assembler, Pending, unknown_event};
 use crate::{
-    Reason,
     client::{Connection, state::calls},
-    protocol::{response, section},
+    protocol::{
+        response,
+        section::{self, Valid},
+    },
 };
 
-pub(super) fn trailers<'d>(
+pub(super) fn ingest<'d, const TRAILING: bool>(
     input: &mut Assembler<'d>,
-    calls: &mut calls::Store<'d>,
+    grant: Admission<'_, 'd>,
     conn: &mut Connection<'d>,
     waiters: &table::Table<'d>,
-    stream: stream::Key,
-    fields: section::Owner,
-) -> Result<bool, crate::Status> {
-    let response = calls
-        .records
-        .get(stream)
-        .and_then(|record| record.response.as_ref())
-        .ok_or_else(|| crate::Status::new(crate::Code::Internal, Reason::EventUnknown))?;
-    let mode = response.target.mode();
-    let http = response.http_status;
-    if !input.claims.try_ready(mode)? {
-        input.pending = Some(Pending::Trailers { stream, fields });
-        return Ok(true);
-    }
-    let status = match crate::Status::from_owner(fields, Section::Trailing, http) {
-        Ok(status) => status,
-        Err(status) => return input.reset(calls, conn, waiters, stream, status),
-    };
-    input.complete(calls, waiters, stream, status)?;
-    Ok(false)
-}
-
-pub(super) fn ingest<'d>(
-    input: &mut Assembler<'d>,
-    calls: &mut calls::Store<'d>,
-    conn: &mut Connection<'d>,
-    waiters: &table::Table<'d>,
-    stream: stream::Key,
     fields: section::Owner,
     boundary: Boundary,
 ) -> Result<bool, crate::Status> {
-    let response = calls
-        .response_mut(stream)
-        .ok_or_else(|| crate::Status::new(crate::Code::Internal, Reason::EventUnknown))?;
+    let Admission {
+        mut entry,
+        requests,
+        ready,
+    } = grant;
+    let stream = entry.key();
+    let response = entry
+        .get_mut()
+        .response
+        .as_mut()
+        .ok_or_else(unknown_event)?;
     let mode = response.target.mode();
-    if !input.claims.try_ready(mode)?
-        && (mode == calls::ResponseMode::Streaming || matches!(boundary, Boundary::End))
+    if !ready
+        && (TRAILING || mode == calls::ResponseMode::Streaming || matches!(boundary, Boundary::End))
     {
-        input.pending = Some(Pending::Head {
-            stream,
-            fields,
-            boundary,
+        input.pending = Some(if TRAILING {
+            Pending::Trailers { stream, fields }
+        } else {
+            Pending::Head {
+                stream,
+                fields,
+                boundary,
+            }
         });
         return Ok(true);
     }
-    if matches!(boundary, Boundary::End) {
-        let status = match crate::Status::from_owner(fields, Section::Initial, None) {
-            Ok(status) => status,
-            Err(status) => return input.reset(calls, conn, waiters, stream, status),
+    if TRAILING || matches!(boundary, Boundary::End) {
+        let (section, http) = if TRAILING {
+            (Section::Trailing, response.http_status)
+        } else {
+            (Section::Initial, None)
         };
-        input.complete(calls, waiters, stream, status)?;
+        match crate::Status::from_owner(fields, section, http) {
+            Ok(status) => input.complete(entry, waiters, status)?,
+            Err(status) => input.reject(entry, requests, conn, waiters, status)?,
+        }
         return Ok(false);
     }
     let head = match response::Head::from_owner(fields) {
         Ok(head) => head,
-        Err(status) => return input.reset(calls, conn, waiters, stream, status),
+        Err(status) if !ready => {
+            input.pending = Some(Pending::Reset { stream, status });
+            return Ok(true);
+        }
+        Err(status) => {
+            input.reject(entry, requests, conn, waiters, status)?;
+            return Ok(false);
+        }
     };
-    let status = head.http_status();
+    let status = Valid::http(&head);
     if status.is_info() {
         return Ok(false);
     }

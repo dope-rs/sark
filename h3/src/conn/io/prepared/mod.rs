@@ -1,10 +1,11 @@
-pub(in crate::conn::io) mod sealed;
+mod sealed;
 mod section;
 
+use dope_quic::stream::send::Buffer;
 use o3::{
     buffer::hold::{self, evidence},
     depot::{capacity, queue::ring},
-    mem::slot,
+    mem::{Rejected, slot},
 };
 use sark_core::manifold::stream::Boundary;
 
@@ -13,7 +14,7 @@ pub(in crate::conn) use section::Section;
 use crate::{
     conn::io::{
         replies,
-        write::{self, Entry, Permit, Stage as _, budget},
+        write::{self, Entry, Stage as _, budget},
     },
     conn::{self, output::WriteCharge},
     frame, stream,
@@ -86,65 +87,43 @@ impl<'a, 'd> Prepared<'a, 'd> {
                 boundary
             },
         );
-        let [retained] = match (qpack, trailing) {
-            (None, None) => match Permit::new(queues, [(target, fields)]) {
-                Ok(permit) => {
-                    commit.clear();
-                    permit.commit::<evidence::On>()
-                }
-                Err(rejected) => {
-                    let error = rejected.discard();
-                    commit.discard();
-                    return Err(error);
-                }
-            },
-            (Some(qpack), None) => match Permit::new(queues, [qpack, (target, fields)]) {
-                Ok(permit) => {
-                    commit.clear();
-                    permit.commit::<evidence::On>()
-                }
-                Err(rejected) => {
-                    let error = rejected.discard();
-                    commit.discard();
-                    return Err(error);
-                }
-            },
-            (None, Some(trailing)) => {
-                match Permit::new(queues, [(target, fields), (target, trailing)]) {
-                    Ok(permit) => {
-                        commit.clear();
-                        permit.commit::<evidence::On>()
-                    }
-                    Err(rejected) => {
-                        let error = rejected.discard();
-                        commit.discard();
-                        return Err(error);
-                    }
-                }
-            }
+        let written = match (qpack, trailing) {
+            (None, None) => publish(queues, [(target, fields)]),
+            (Some(qpack), None) => publish(queues, [qpack, (target, fields)]),
+            (None, Some(trailing)) => publish(queues, [(target, fields), (target, trailing)]),
             (Some(qpack), Some(trailing)) => {
-                match Permit::new(queues, [qpack, (target, fields), (target, trailing)]) {
-                    Ok(permit) => {
-                        commit.clear();
-                        permit.commit::<evidence::On>()
-                    }
-                    Err(rejected) => {
-                        let error = rejected.discard();
-                        commit.discard();
-                        return Err(error);
-                    }
-                }
+                publish(queues, [qpack, (target, fields), (target, trailing)])
             }
         };
-        Ok(retained)
+        match written {
+            Ok([retained]) => {
+                commit.clear();
+                Ok(retained)
+            }
+            Err(error) => {
+                commit.discard();
+                Err(error)
+            }
+        }
     }
 
-    pub(crate) fn defer<'out>(
+    pub(crate) fn defer<'out, I>(
         mut self,
-        body: Option<replies::Data<'d>>,
+        output: slot::raw::Vacant<'out, replies::Pending<'d, I>>,
+        initial: I,
+        body: Option<Buffer<'d>>,
         boundary: Boundary,
-        output: slot::raw::Vacant<'out, replies::Pending<'d>>,
-    ) -> Result<slot::Occupied<'out, replies::Pending<'d>>, conn::Error> {
+    ) -> Result<slot::Occupied<'out, replies::Pending<'d, I>>, conn::Error> {
+        let body = match body {
+            Some(body) => match replies::Data::try_new(body) {
+                Ok(body) => Some(body),
+                Err((error, _)) => {
+                    self.discard();
+                    return Err(conn::Error::Reply(error));
+                }
+            },
+            None => None,
+        };
         let charge = self.fields.content.charge();
         if let Err(error) = self.stage(charge, body.as_ref()) {
             self.discard();
@@ -152,7 +131,9 @@ impl<'a, 'd> Prepared<'a, 'd> {
         }
         let Section { content, qpack, .. } = self.fields;
         qpack.defer();
-        Ok(sealed::write(output, content, charge, body, boundary))
+        Ok(sealed::write(
+            output, initial, content, charge, body, boundary,
+        ))
     }
 
     pub(crate) fn discard(self) {
@@ -194,11 +175,11 @@ impl<'a, 'd> Prepared<'a, 'd> {
             return Ok(());
         };
         if self.pending.as_ref().is_none_or(ring::Fifo::is_empty) {
-            let rejected = match Permit::new(self.queues, [(target, prefix)]) {
-                Ok(permit) => {
-                    permit.commit::<evidence::Off>();
-                    return Ok(());
-                }
+            let rejected = match self
+                .queues
+                .try_write::<evidence::Off, _, 1>([(target, prefix)])
+            {
+                Ok([]) => return Ok(()),
                 Err(rejected) => rejected,
             };
             let ([(_, owner)], error) = rejected.into_parts();
@@ -212,4 +193,13 @@ impl<'a, 'd> Prepared<'a, 'd> {
             .check(prefix.charge(), budget::WriteClass::Critical)?;
         sealed::queue_encoder(self, prefix)
     }
+}
+
+fn publish<'d, const N: usize>(
+    queues: &mut write::Queues<'d>,
+    entries: [(stream::Target, Entry<'d>); N],
+) -> Result<[hold::Charge; 1], conn::Error> {
+    queues
+        .try_write::<evidence::On, _, N>(entries)
+        .map_err(Rejected::discard)
 }

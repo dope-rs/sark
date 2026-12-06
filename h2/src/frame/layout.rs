@@ -1,5 +1,7 @@
 //! Frame header layout and header-bearing payload fields.
 
+use std::mem::MaybeUninit;
+
 use o3::{
     buffer,
     buffer::{segments::queue, write},
@@ -37,14 +39,9 @@ impl Header {
     }
 
     pub(crate) fn assemble<C: buffer::raw::Segment>(
-        mut source: queue::Array<'_, C, HEADER_LEN>,
+        source: queue::Array<'_, C, HEADER_LEN>,
     ) -> Result<Self, Unknown> {
-        if let Some(bytes) = source.contiguous() {
-            return Self::read(bytes);
-        }
-        let mut bytes = [0; HEADER_LEN];
-        source.copy(&mut bytes);
-        Self::read(&bytes)
+        Self::read(source.read(&mut MaybeUninit::uninit()))
     }
 
     /// Decodes a header whose complete wire length is already proved.

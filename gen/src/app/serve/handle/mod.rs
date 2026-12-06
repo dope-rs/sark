@@ -1,5 +1,8 @@
 use crate::{
-    app::{inputs::Serving, serve::{self, app}},
+    app::{
+        inputs::Serving,
+        serve::{self, app},
+    },
     runtime::paths::Paths,
 };
 
@@ -16,6 +19,7 @@ use head::plan;
 use task::body;
 
 pub(super) struct Context<'view, 'source, 'spec> {
+    pub(super) paths: &'view Paths,
     pub(super) plan: &'source serve::ProtocolPlan<'spec>,
     pub(super) name: syn::Ident,
     pub(super) core_ident: syn::Ident,
@@ -33,12 +37,14 @@ fn guard_type(guards: &[syn::TypePath]) -> Option<proc_macro2::TokenStream> {
 
 impl<'view, 'source, 'spec> Context<'view, 'source, 'spec> {
     fn new(
+        paths: &'view Paths,
         plan: &'source serve::ProtocolPlan<'spec>,
         exec: &'view serve::Execution<'source, 'spec>,
     ) -> Self {
         let name = quote::format_ident!("{}Inner", plan.spec.name);
         let core = quote::format_ident!("{}Core", name);
         Self {
+            paths,
             plan,
             name,
             core_ident: core,
@@ -54,7 +60,7 @@ pub(super) fn build<'source, 'spec>(
     h1: Option<&H1Plan<'source, 'spec>>,
     entry: Option<&Serving>,
 ) -> syn::Result<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
-    let context = Context::new(plan, exec);
+    let context = Context::new(paths, plan, exec);
     let dispatch = dispatch::Dispatch::build(paths, &context);
     let head = plan::build(
         paths,
@@ -64,11 +70,10 @@ pub(super) fn build<'source, 'spec>(
         context.plan.duplex.connect(),
     );
     let body = body::build(paths, &context)?;
-    let (app, direct, h2_queue, h3_queue, entry) =
-        app::build(paths, plan, exec, h1, &dispatch.shape, entry);
+    let (app, direct, h2_queue, h3_queue, entry) = app::build(&context, h1, &dispatch.shape, entry);
     let tasks = tasks::Tasks::build(paths, &context, &h3_queue);
     let neutral = task::build(
-        paths, &context, &dispatch, &head, &tasks, &body, &h2_queue, &h3_queue,
+        &context, &dispatch, &head, &tasks, &body, &h2_queue, &h3_queue,
     )?;
     let duplex = plan.duplex.definitions(paths, h1.is_some());
     let h1 = h1.map(|plan| h1::build(paths, &context, plan, &dispatch, &head.names, &direct));

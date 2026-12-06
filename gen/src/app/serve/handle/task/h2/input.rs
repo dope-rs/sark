@@ -59,12 +59,12 @@ fn request_cases(
         ] {
             let variant = format_ident!("{name}{suffix}");
             let body = if kind == Kind::Duplex {
-                quote!(#h2::conn::event::Buf<'d>)
+                quote!(#h2::conn::event::raw::Buf<'d>)
             } else {
                 quote!(#core::body::flow::raw::Receiver<'d, #buffer, #inline, #inline, #phase,
                     <#buffer as #core::body::flow::raw::Buffer<'d>>::Credit>)
             };
-            let length = (kind == Kind::Duplex).then(|| quote!(content_length: Option<usize>,));
+            let length = (kind == Kind::Duplex).then(|| quote!(nonempty_content_length: bool,));
             let prefix = if kind == Kind::Duplex {
                 &dup_pre
             } else {
@@ -128,8 +128,8 @@ fn request_cases(
                     #variant {
                         #dup_pre
                         head: #project,
-                        content_length: Option<usize>,
-                        body: #h2::conn::event::Buf<'d>,
+                        nonempty_content_length: bool,
+                        body: #h2::conn::event::raw::Buf<'d>,
                     }
                 })?);
             }
@@ -250,7 +250,7 @@ pub(super) fn task_input(
             .push(syn::parse2(quote!(#duplex: #core::duplex::Session<'d>))?);
         for name in [format_ident!("DuplexHead"), format_ident!("Duplex")] {
             input.variants.push(syn::parse2(quote!(#name {
-                input: #core::duplex::input::State<'d, #duplex, #h2::conn::event::Buf<'d>>,
+                input: #core::duplex::input::State<'d, #duplex, #h2::conn::event::raw::Buf<'d>>,
             }))?);
         }
     }

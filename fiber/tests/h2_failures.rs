@@ -81,7 +81,6 @@ fn length_credit() {
             let (_, response) = peer.try_response(next).expect("H2 peer response");
             assert_eq!(response, b"large");
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 streaming length and credit E2E")
@@ -115,7 +114,6 @@ fn pre_fin_credit() {
             let (_, response) = peer.try_response(streamed).expect("H2 peer response");
             assert_eq!(response, b"large");
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 pre-FIN chunk-credit E2E")
@@ -132,9 +130,7 @@ fn reset_reuses_slot() {
                 move |context, listener| {
                     let server = Server::new(config, 1, State::default());
                     server
-                        .try_run(context, listener, mode::Disabled, |native| {
-                            assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}")
-                        })
+                        .try_run(context, listener, mode::Disabled)
                         .inspect(|()| {
                             if streamed {
                                 assert!(server.state.stream.polls.get() >= 2);
@@ -257,7 +253,6 @@ fn route_rollback() {
                 .expect("cancel second route task");
             peer.try_flush().expect("H2 peer flush");
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 transactional admission runtime")
@@ -300,7 +295,6 @@ fn reset_body_credit() {
             let (_, response) = peer.try_response(next).expect("H2 peer response");
             assert_eq!(response, b"large");
         },
-        |native| assert!(matches!(&native, Ok(Ok(Ok(())))), "{native:?}"),
         |result| result.expect("H2 server"),
     )
     .expect("H2 pending reset runtime")

@@ -17,16 +17,24 @@ use crate::client::{
         channel,
         conn::{Phase, State},
         error,
-        ops::{Upload, cancels},
+        ops::{
+            Upload,
+            cancels::{self, sealed},
+        },
     },
     receive,
     state::ticket::{Consume, Ticket},
 };
 
 type Wait<'a, 'target, 'd> = Option<(
-    &'a mut table::Registration<'target, 'd>,
+    &'a mut Option<table::Registration<'target, 'd>>,
     &'a wake::Waker<'d>,
 )>;
+
+type Halves<'app, 'life, 'd, P, ID> = (
+    Call<'app, 'life, 'd, P, (), true, ID>,
+    Call<'app, 'life, 'd, P, receive::StreamKey, false, ID>,
+);
 
 #[must_use]
 pub struct Call<'app, 'life, 'd: 'app, P: ?Sized + 'app, K, const SEND: bool, ID: Identity>
@@ -45,12 +53,10 @@ where
     cancels::Key: From<(stream::Key, K)>,
 {
     fn drop(&mut self) {
-        if let Some(call) = self.call.take() {
-            let stream = call.0;
-            self.port
-                .shared
-                .cancels
-                .push(self.connection, call.into(), stream);
+        if let Some(ready) = sealed::release(self)
+            && let Some(target) = ready.get()
+        {
+            target.wake();
         }
     }
 }
@@ -66,10 +72,7 @@ where
         conn: conn::Id<'d, ID>,
         call: (stream::Key, K),
     ) -> Self {
-        handle
-            .port
-            .shared
-            .register(state, conn, call.into(), call.0);
+        sealed::register(handle.port.shared.drain(state), conn, call.into(), call.0);
         Self {
             port: handle.port,
             connection: conn,
@@ -235,7 +238,9 @@ where
             return task::Poll::Ready(Err(error));
         }
         if let Some((lease, wake)) = wait {
-            table::Table::try_keep(pending, lease, wake).map_err(error::Error::Completion)?;
+            pending
+                .try_keep(lease, wake)
+                .map_err(error::Error::Completion)?;
         }
         task::Poll::Pending
     }
@@ -337,15 +342,7 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
 impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity>
     Call<'app, 'life, 'd, P, receive::StreamKey, true, ID>
 {
-    pub fn split(
-        mut self,
-    ) -> Result<
-        (
-            Call<'app, 'life, 'd, P, (), true, ID>,
-            Call<'app, 'life, 'd, P, receive::StreamKey, false, ID>,
-        ),
-        error::Error,
-    > {
+    pub fn split(mut self) -> Result<Halves<'app, 'life, 'd, P, ID>, error::Error> {
         let (stream, reply) = self.call.take().ok_or_else(|| {
             error::Error::Protocol(crate::Status::new(
                 crate::Code::Internal,
@@ -429,18 +426,13 @@ impl<'app, 'life, 'd: 'app, P: ?Sized + 'app, ID: Identity, D: crate::Codec> Fib
         let wake = context.completion();
         let driver = context.driver();
         let token = driver.state_token();
-        let slot = match this.response {
-            Some(slot) => slot,
-            None => match owner.poll_finish(token) {
-                task::Poll::Ready(Ok(())) => this.response.insert(table::Registration::new()),
-                task::Poll::Ready(Err(error)) => {
-                    *this.call = None;
-                    return task::Poll::Ready(Err(error));
-                }
-                task::Poll::Pending => return task::Poll::Pending,
-            },
-        };
-        let result = owner.poll_receive(token, Some((slot, &wake)), this.codec);
+        if this.response.is_none()
+            && let Err(error) = task::ready!(owner.poll_finish(token))
+        {
+            *this.call = None;
+            return task::Poll::Ready(Err(error));
+        }
+        let result = owner.poll_receive(token, Some((&mut *this.response, &wake)), this.codec);
         if result.is_ready() {
             *this.call = None;
             *this.response = None;

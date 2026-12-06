@@ -6,9 +6,6 @@ use crate::{
 };
 
 /// Retains the original table and journal through the transaction.
-///
-///
-///
 pub struct Draft<T: delta::raw::Source> {
     pub(super) owner: T,
     pub(super) change: delta::Change,
@@ -30,7 +27,7 @@ impl<T: delta::raw::Source> Draft<T> {
     pub fn is_newest(&self, field: Entry<'_>) -> bool {
         let (table, pending) = self.owner.parts();
         let newest = match pending.len().checked_sub(1) {
-            Some(last) => pending.get(last).map(|(entry, _)| entry),
+            Some(last) => delta::raw::get(pending, last),
             None => table.field(0),
         };
         newest.is_some_and(|entry| {
@@ -44,16 +41,12 @@ impl<T: delta::raw::Source> Draft<T> {
 
     pub fn staged<'a>(&'a self, needle: hash::Needle<'a>) -> impl Iterator<Item = usize> + 'a {
         let (_, pending) = self.owner.parts();
-        pending.needle(needle, self.change.evicted.staged as usize)
+        pending.needle(needle, self.change.staged as usize)
     }
 
     pub fn base<'a>(&'a self, needle: hash::Needle<'a>) -> impl Iterator<Item = usize> + 'a {
         let (table, _) = self.owner.parts();
-        let retained = match self.change.base_len(table) {
-            Some(len) => len,
-            None => 0,
-        };
-        table.view().needle(needle, retained)
+        table.view().needle(needle, self.change.base_len(table))
     }
 
     pub fn needle_index(&self, name: &[u8]) -> Option<usize> {

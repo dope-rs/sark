@@ -1,12 +1,16 @@
 use std::{convert::Infallible, mem::ManuallyDrop, ptr};
 
-use dope_quic::{stream::send, wire::stream::Id};
+use dope_quic::{
+    stream::{release, send},
+    wire::stream::Id,
+};
 use o3::{
     buffer::{
         hold::{self, evidence},
         storage::inline,
     },
     depot::{self, arena::linked, capacity, queue::group},
+    mem::Rejected,
 };
 
 use sark_core::manifold::stream::Boundary;
@@ -17,13 +21,13 @@ pub(crate) mod budget;
 mod credit;
 mod entry;
 pub(in crate::conn) mod feedback;
-mod permit;
 pub(crate) mod plan;
 
 pub(in crate::conn) use credit::Credit;
 pub(in crate::conn) use entry::Entry;
 pub(crate) use entry::Stage;
-pub(in crate::conn) use permit::Permit;
+
+type Batch<T, const N: usize> = [(stream::Target, T); N];
 
 pub(crate) struct Queues<'d> {
     pub(crate) writes: group::Ledger<output::Write<'d>, 2>,
@@ -39,7 +43,7 @@ pub(crate) enum Gate {
 
 #[must_use = "the front retains its write until consumed"]
 pub(crate) struct Front<'q, 'd> {
-    source: group::Front<'q, output::Write<'d>, 2, false>,
+    source: group::Front<'q, output::Write<'d>, 2>,
     class: budget::WriteClass,
     budget: &'q mut budget::WriteBudget,
 }
@@ -87,13 +91,91 @@ impl<'d> Queues<'d> {
         target: stream::Target,
         entry: impl Stage<'d>,
     ) -> Result<(), conn::Error> {
-        match Permit::new(self, [(target, entry)]) {
-            Ok(permit) => {
-                permit.commit::<evidence::Off>();
-                Ok(())
+        let [] = self
+            .try_write::<evidence::Off, _, 1>([(target, entry)])
+            .map_err(Rejected::discard)?;
+        Ok(())
+    }
+
+    pub(in crate::conn) fn try_write<M: release::Mode, T: Stage<'d>, const N: usize>(
+        &mut self,
+        entries: Batch<T, N>,
+    ) -> Result<M::Projection, Rejected<Batch<T, N>, conn::Error>> {
+        let lane = budget::WriteClass::Regular.lane();
+        let mut rest = entries.iter();
+        let first = rest.next().map(|item| (&item.1, item.1.class()));
+        let added = usize::from(
+            first
+                .as_ref()
+                .is_some_and(|item| item.1 == budget::WriteClass::Regular),
+        ) + rest
+            .clone()
+            .filter(|item| item.1.class() == budget::WriteClass::Regular)
+            .count();
+        if added != 0 {
+            let queued = self.writes.lane_len(lane);
+            if queued
+                .checked_add(added)
+                .is_none_or(|count| count > self.regular_write_limit)
+            {
+                return Err(Rejected::new(
+                    entries,
+                    conn::Error::QueueRegular {
+                        queued,
+                        additional: added,
+                        limit: self.regular_write_limit,
+                    },
+                ));
             }
-            Err(rejected) => Err(rejected.discard()),
         }
+        let mut regular = output::WriteCharge::default();
+        let mut critical = output::WriteCharge::default();
+        if let Some((entry, class)) = first {
+            *match class {
+                budget::WriteClass::Regular => &mut regular,
+                budget::WriteClass::Critical => &mut critical,
+            } = entry.charge();
+        }
+        for (_, entry) in rest {
+            let class = entry.class();
+            let charge = match class {
+                budget::WriteClass::Regular => &mut regular,
+                budget::WriteClass::Critical => &mut critical,
+            };
+            *charge = match class.try_add(*charge, entry.charge()) {
+                Ok(next) => next,
+                Err(error) => return Err(Rejected::new(entries, error)),
+            };
+        }
+        let change = match self.write_budget.try_reserve(regular, critical) {
+            Ok(change) => change,
+            Err(error) => return Err(Rejected::new(entries, error)),
+        };
+        let slots = match group::Batch::new(&mut self.writes).and_then(|slot| {
+            slot.bind(
+                entries
+                    .each_ref()
+                    .map(|(target, entry)| (entry.class().lane(), target.stream_id().get())),
+            )
+        }) {
+            Ok(slots) => slots,
+            Err(error) => return Err(Rejected::new(entries, conn::Error::Egress(error))),
+        };
+        change.commit();
+        let mut retained = hold::Charge::default();
+        slots.insert_with(entries, |lane, write| {
+            if M::ENABLED && lane == budget::WriteClass::Regular.lane() {
+                let charge = write.retained();
+                retained.logical_bytes += charge.logical_bytes;
+                retained.resident_bytes += charge.resident_bytes;
+                retained.owners += charge.owners;
+            }
+        });
+        Ok(if M::ENABLED {
+            retained.into()
+        } else {
+            M::Projection::default()
+        })
     }
 
     pub(crate) fn has_write(&self, feedback: &State) -> bool {
@@ -140,7 +222,7 @@ impl<'d> Queues<'d> {
 
 // SAFETY: the admitted Write fixes its exact counts and remains in this slot.
 unsafe impl<'q, 'd> send::raw::Batch<'d> for Front<'q, 'd> {
-    type Admitted = group::Front<'q, output::Write<'d>, 2, true>;
+    type Admitted = group::Detached<'q, output::Write<'d>, 2>;
     type Error = Infallible;
 
     fn demand(&self) -> Result<(usize, usize, usize, capacity::Count), Infallible> {
@@ -159,11 +241,12 @@ unsafe impl<'q, 'd> send::raw::Batch<'d> for Front<'q, 'd> {
         nodes: linked::raw::Reserve<send::Buffer<'d>, linked::raw::Bound<'_, send::Buffer<'d>>>,
     ) -> send::Boundary {
         let mut front = ManuallyDrop::new(owner);
-        let boundary = match front.get().boundary() {
+        let write = front.get_mut();
+        let boundary = match write.boundary() {
             Boundary::More => send::Boundary::More,
             Boundary::End => send::Boundary::End,
         };
-        let value = ptr::from_mut(front.get_mut());
+        let value = ptr::from_mut(write);
         let mut nodes = ManuallyDrop::new(nodes);
         // SAFETY: this same initialized owner consumes each field exactly once.
         // The admitted DATA length is unchanged; publication has no fallible step.

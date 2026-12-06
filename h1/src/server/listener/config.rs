@@ -5,7 +5,6 @@ use dope::core::driver::route::table::conn;
 use dope::core::driver::settings;
 use dope::core::io::socket;
 use dope::core::io::socket::option::Switch;
-use dope::manifold::app::env;
 use dope::manifold::network::listener;
 use dope::manifold::network::listener::{config, handler};
 use dope::manifold::network::wire::Spec;
@@ -70,7 +69,7 @@ where
         bound: Option<socket::Listener>,
         wire: R,
         deadline: impl policies::Policy<'d, ListenerId>,
-    ) -> listener::Install<'w, ListenerId, env::Bundle<tcp::Tcp, W, P>, R> {
+    ) -> super::Install<'w, ListenerId, W, P, R> {
         let timing = match deadline.timeout(self.head_timeout) {
             Some(timeout) => handler::Timing::Timeout(timeout),
             None => handler::Timing::Managed,

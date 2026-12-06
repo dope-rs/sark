@@ -78,7 +78,7 @@ impl Request {
         permit: A,
         canon: Fields,
         flags: Flags,
-    ) -> Header<line::Request<Buffer>, (), (), A, (), Flags> {
+    ) -> Header<line::Request<Buffer>, (), (), A, ()> {
         Header {
             source,
             cursor,

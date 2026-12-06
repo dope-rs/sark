@@ -2,6 +2,7 @@ use core::marker;
 
 use o3::base::marker::ThreadBound;
 
+use crate::block::Initial;
 use crate::{Endpoint, stream};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -11,19 +12,19 @@ pub(crate) enum Past {
 }
 
 #[must_use]
-pub(crate) struct Peer<'a, R: crate::Role> {
+pub(crate) struct Peer<'a, R: Initial> {
     history: &'a mut History<R>,
     id: stream::Nonzero,
 }
 
-pub(crate) struct History<R: crate::Role> {
+pub(crate) struct History<R: Initial> {
     role: marker::PhantomData<R>,
     next_local_id: stream::IdGen,
     last_peer_id: stream::Id,
     _thread: ThreadBound,
 }
 
-impl<R: crate::Role> History<R> {
+impl<R: Initial> History<R> {
     pub(crate) fn new() -> Self {
         let first = match crate::Endpoint::of::<R>() {
             Endpoint::Server => stream::Nonzero::FIRST_SERVER,
@@ -77,8 +78,10 @@ impl<R: crate::Role> History<R> {
     }
 }
 
-impl<R: crate::Role> Peer<'_, R> {
-    pub(crate) fn commit(self) {
-        self.history.last_peer_id = self.id.get();
+impl<R: Initial> Peer<'_, R> {
+    pub(crate) fn commit(self) -> stream::Id {
+        let id = self.id.get();
+        self.history.last_peer_id = id;
+        id
     }
 }

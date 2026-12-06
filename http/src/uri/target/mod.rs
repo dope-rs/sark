@@ -2,7 +2,7 @@
 
 use std::{fmt, num, str};
 
-use o3::alloc::{self, StrExt as _, array};
+use o3::alloc;
 
 use crate::uri::{self, path};
 
@@ -35,33 +35,15 @@ pub struct Absolute<'a> {
 
 impl<'a> Absolute<'a> {
     pub fn parse(value: &'a str) -> Result<Self, Error> {
-        let bytes = value.as_bytes();
-        let colon = bytes
-            .iter()
-            .position(|byte| *byte == b':')
-            .ok_or(Error::Colon)?;
-        // SAFETY: the located ASCII ':' ends this UTF-8 prefix inside the same input.
-        let scheme = unsafe { raw::slice(value, 0..colon) };
+        let (scheme, rest) = value.split_once(':').ok_or(Error::Colon)?;
         uri::Scheme::validate(scheme.as_bytes()).map_err(Error::Scheme)?;
-        let start = colon.checked_add(3).ok_or(Error::Length)?;
-        if bytes.get(colon..start) != Some(b"://") {
-            return Err(Error::Separator {
-                colon,
-                len: bytes.len(),
-            });
-        }
-        let rest = bytes.get(start..).ok_or(Error::Length)?;
-        let len = match rest
-            .iter()
-            .position(|byte| matches!(*byte, b'/' | b'?' | b'#'))
-        {
-            Some(len) => len,
-            None => rest.len(),
-        };
-        let end = start.checked_add(len).ok_or(Error::Length)?;
-        let raw = value.get(start..end).ok_or(Error::Length)?;
+        let rest = rest.strip_prefix("//").ok_or(Error::Separator {
+            colon: scheme.len(),
+            len: value.len(),
+        })?;
+        let (raw, tail) = raw::split_authority(rest);
         let parsed = authority(raw)?;
-        let origin = Origin::from_uri(value.get(end..).ok_or(Error::Length)?)?;
+        let origin = Origin::from_uri(tail)?;
         Ok(Self {
             scheme,
             parsed,
@@ -122,34 +104,75 @@ impl<'a> Origin<'a> {
     }
 
     fn validated(value: &'a str, slash: Slash) -> Result<Self, Error> {
-        let plan = path::Scan::new(value.as_bytes())
-            .complete()
-            .map_err(Error::Origin)?;
         Ok(Self {
             value,
-            path_end: narrow(plan.path_end())?,
+            path_end: path_end(value)?,
             slash,
         })
     }
 
-    fn len(self) -> Result<usize, Error> {
-        let prefix = match self.slash {
-            Slash::Present => 0,
-            Slash::Insert => 1,
-        };
-        self.value.len().checked_add(prefix).ok_or(Error::Length)
-    }
-
-    fn append_to(self, output: &mut String) {
+    fn prefix(self) -> &'a str {
         match self.slash {
-            Slash::Present => {}
-            Slash::Insert => output.push('/'),
+            Slash::Present => "",
+            Slash::Insert => "/",
         }
-        output.push_str(self.value);
     }
 
     fn path_end(self) -> usize {
         self.path_end as usize + usize::from(self.slash == Slash::Insert)
+    }
+}
+
+impl<'a> From<&'a Target> for Origin<'a> {
+    fn from(target: &'a Target) -> Self {
+        let relative = Relative::from_target(target);
+        Self {
+            value: relative.value,
+            path_end: relative.path_end,
+            slash: Slash::Present,
+        }
+    }
+}
+
+fn authority(raw: &str) -> Result<uri::Authority<'_>, Error> {
+    if raw.as_bytes().contains(&b'@') {
+        return Err(Error::UserInfo);
+    }
+    uri::Authority::parse(raw.as_bytes()).map_err(Error::Authority)
+}
+
+fn path_end(value: &str) -> Result<u32, Error> {
+    let scan = path::Scan::new(value.as_bytes())
+        .complete()
+        .map_err(Error::Origin)?;
+    narrow(scan.path_end())
+}
+
+fn narrow(value: usize) -> Result<u32, Error> {
+    if value > u32::MAX as usize {
+        return Err(Error::Index { value });
+    }
+    Ok(value as u32)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Head {
+    scheme: Option<num::NonZero<u32>>,
+    host: u32,
+    end: u32,
+}
+
+impl Head {
+    fn new(scheme: Option<num::NonZero<u32>>, host: usize, end: usize) -> Result<Self, Error> {
+        Ok(Self {
+            scheme,
+            host: narrow(host)?,
+            end: narrow(end)?,
+        })
+    }
+
+    fn start(self) -> usize {
+        self.scheme.map_or(0, |end| end.get() as usize + 3)
     }
 }
 
@@ -160,30 +183,19 @@ impl<'a> Origin<'a> {
 #[derive(Debug)]
 pub struct Target {
     value: Box<str>,
-    scheme_end: Option<num::NonZero<u32>>,
-    host_end: u32,
-    authority_end: u32,
+    head: Head,
     path_end: u32,
 }
 
 impl Target {
     pub fn parse(value: &str) -> Result<Self, Error> {
-        let parsed = Absolute::parse(value)?;
-        let start = parsed.scheme().len() + 3;
-        let end = value.len() - parsed.origin().value.len();
-        // SAFETY: parsing retained these authority boundaries in this exact immutable input.
-        let raw = unsafe { raw::slice(value, start..end) };
-        pack(
-            Some(parsed.scheme()),
-            raw,
-            parsed.authority(),
-            parsed.origin(),
-        )
+        raw::absolute(value)
     }
 
     pub fn new(raw: &str, origin: Origin<'_>) -> Result<Self, Error> {
-        let parsed = authority(raw)?;
-        pack(None, raw, parsed, origin)
+        let host = authority(raw)?.host().len();
+        let head = Head::new(None, host, raw.len())?;
+        Self::join(head, "", raw, origin)
     }
 
     pub fn from_host(
@@ -192,13 +204,12 @@ impl Target {
         origin: Origin<'_>,
     ) -> Result<Self, Error> {
         let brackets = !host.starts_with('[') && host.contains(':');
-        // A str fits in isize::MAX, leaving room for brackets and a decimal u16 port.
-        let authority_len = host.len() + usize::from(brackets) * 2;
+        let length = host.len() + usize::from(brackets) * 2;
         let host_end = if brackets {
             if !uri::Authority::is_ip(host.as_bytes()) {
                 return Err(Error::Authority(uri::Error::InvalidHost));
             }
-            authority_len
+            length
         } else {
             if host.is_empty() && port.is_some() {
                 return Err(Error::Authority(uri::Error::InvalidHost));
@@ -211,56 +222,50 @@ impl Target {
         };
         let mut digits = fmt::NumBuffer::new();
         let port = port.map(|port| port.get().format_into(&mut digits));
-        let end = authority_len + port.map_or(0, |port| port.len() + 1);
-        let capacity = end.checked_add(origin.len()?).ok_or(Error::Length)?;
+        let end = length + port.map_or(0, |port| port.len() + 1);
+        let (left, right) = if brackets { ("[", "]") } else { ("", "") };
+        let sep = if port.is_some() { ":" } else { "" };
+        let bytes = [
+            left,
+            host,
+            right,
+            sep,
+            port.unwrap_or_default(),
+            origin.prefix(),
+            origin.value,
+        ];
+        let output = raw::Parts::new(&bytes)?;
         let path_end = end.checked_add(origin.path_end()).ok_or(Error::Length)?;
-        let bounds = plan::Bounds::new(0, host_end, end, path_end)?;
-        let mut value = buffer(capacity)?;
-        if brackets {
-            value.push('[');
-        }
-        value.push_str(host);
-        if brackets {
-            value.push(']');
-        }
-        if let Some(port) = port {
-            value.push(':');
-            value.push_str(port);
-        }
-        origin.append_to(&mut value);
-        // SAFETY: every measured host, port, and origin byte filled the exact capacity.
-        Ok(bounds.build(unsafe { raw::boxed(value) }))
+        let head = Head::new(None, host_end, end)?;
+        let path_end = narrow(path_end)?;
+        let value = output.try_copy()?;
+        Ok(Self {
+            value,
+            head,
+            path_end,
+        })
     }
 
     pub fn scheme_str(&self) -> Option<&str> {
-        self.scheme_end.map(|end| {
-            // SAFETY: admission retains the ASCII scheme prefix in this immutable owner.
-            unsafe { raw::slice(&self.value, 0..end.get() as usize) }
-        })
+        raw::scheme(self)
     }
 
     /// Copies the admitted bytes and offsets without parsing again.
     pub fn try_clone(&self) -> Result<Self, alloc::Exhausted> {
-        let value = self.value.try_to_owned()?;
         Ok(Self {
-            // SAFETY: StrExt copies this exact UTF-8 allocation with length equal to capacity.
-            value: unsafe { raw::boxed(value) },
-            scheme_end: self.scheme_end,
-            host_end: self.host_end,
-            authority_end: self.authority_end,
+            value: raw::clone(&self.value)?,
+            head: self.head,
             path_end: self.path_end,
         })
     }
 
     pub fn authority(&self) -> &str {
-        // SAFETY: construction retains these authority boundaries in this immutable owner.
-        unsafe { raw::slice(&self.value, self.start()..self.authority_end as usize) }
+        raw::authority(self)
     }
 
     /// The host spelling in the authority, including IPv6 brackets.
     pub fn host_raw(&self) -> &str {
-        // SAFETY: construction retains this authority host range on ASCII boundaries.
-        unsafe { raw::slice(&self.value, self.start()..self.host_end as usize) }
+        raw::host(self)
     }
 
     pub fn host(&self) -> &str {
@@ -271,31 +276,44 @@ impl Target {
     }
 
     pub fn path(&self) -> &str {
-        let range = self.authority_end as usize..self.path_end as usize;
-        // SAFETY: admission retains the complete ASCII path between these boundaries.
-        unsafe { raw::slice(&self.value, range) }
+        raw::path(self)
     }
 
     pub fn path_query(&self) -> &str {
-        // SAFETY: the admitted ASCII authority ends at this immutable owner's origin.
-        unsafe { raw::slice(&self.value, self.authority_end as usize..self.value.len()) }
+        raw::origin(self)
     }
 
     pub fn query(&self) -> Option<&str> {
-        let end = self.path_end as usize;
-        (end != self.value.len()).then(|| {
-            // SAFETY: an admitted nonterminal path boundary contains its ASCII query separator.
-            unsafe { raw::slice(&self.value, end + 1..self.value.len()) }
-        })
+        raw::query(self)
     }
 
     pub fn retarget(self, raw: &str) -> Result<Self, Error> {
         let parsed = authority(raw)?;
-        pack(self.scheme_str(), raw, parsed, Origin::from(&self))
+        let start = self.head.start();
+        let head = Head::new(
+            self.head.scheme,
+            start + parsed.host().len(),
+            start + raw.len(),
+        )?;
+        Self::join(head, raw::prefix(&self), raw, Origin::from(&self))
     }
 
     pub fn with_origin(&self, origin: Origin<'_>) -> Result<Self, Error> {
-        pack(self.scheme_str(), self.authority(), self.parts(), origin)
+        Self::join(self.head, raw::head(self), "", origin)
+    }
+
+    fn join(head: Head, prefix: &str, raw: &str, origin: Origin<'_>) -> Result<Self, Error> {
+        let end = head.end as usize;
+        let bytes = [prefix, raw, origin.prefix(), origin.value];
+        let output = raw::Parts::new(&bytes)?;
+        let path_end = end.checked_add(origin.path_end()).ok_or(Error::Length)?;
+        let path_end = narrow(path_end)?;
+        let value = output.try_copy()?;
+        Ok(Self {
+            value,
+            head,
+            path_end,
+        })
     }
 
     /// Removes dot segments while retaining the admitted component syntax.
@@ -304,35 +322,14 @@ impl Target {
         if !relative.has_dots() {
             return Ok(self);
         }
-        relative.materialize(&self)
-    }
-
-    fn start(&self) -> usize {
-        match self.scheme_end {
-            Some(end) => end.get() as usize + 3,
-            None => 0,
-        }
+        raw::resolve(relative, &self)
     }
 
     /// Borrows the authority components proved when this target was admitted.
     pub fn parts(&self) -> uri::Authority<'_> {
         let host = self.host_raw().as_bytes();
-        let port = (self.host_end != self.authority_end).then(|| {
-            let range = self.host_end as usize + 1..self.authority_end as usize;
-            // SAFETY: admission places ':' after the host and proves this ASCII port range.
-            unsafe { raw::slice(&self.value, range) }.as_bytes()
-        });
+        let port = raw::port(self);
         uri::Authority::new(host, port)
-    }
-}
-
-impl<'a> From<&'a Target> for Origin<'a> {
-    fn from(target: &'a Target) -> Self {
-        Self {
-            value: target.path_query(),
-            path_end: target.path_end - target.authority_end,
-            slash: Slash::Present,
-        }
     }
 }
 
@@ -367,53 +364,6 @@ impl PartialEq for Target {
 }
 
 impl Eq for Target {}
-
-fn authority(raw: &str) -> Result<uri::Authority<'_>, Error> {
-    if raw.as_bytes().contains(&b'@') {
-        return Err(Error::UserInfo);
-    }
-    uri::Authority::parse(raw.as_bytes()).map_err(Error::Authority)
-}
-
-fn pack(
-    scheme: Option<&str>,
-    raw: &str,
-    parsed: uri::Authority<'_>,
-    origin: Origin<'_>,
-) -> Result<Target, Error> {
-    let start = match scheme {
-        Some(scheme) => scheme.len().checked_add(3).ok_or(Error::Length)?,
-        None => 0,
-    };
-    let end = start.checked_add(raw.len()).ok_or(Error::Length)?;
-    let capacity = end.checked_add(origin.len()?).ok_or(Error::Length)?;
-    let host_end = start + parsed.host().len();
-    let path_end = end.checked_add(origin.path_end()).ok_or(Error::Length)?;
-    let bounds = plan::Bounds::new(scheme.map_or(0, str::len), host_end, end, path_end)?;
-    let mut value = buffer(capacity)?;
-    if let Some(scheme) = scheme {
-        value.push_str(scheme);
-        value.push_str("://");
-    }
-    value.push_str(raw);
-    origin.append_to(&mut value);
-    // SAFETY: the scheme, authority, and origin filled the exact measured capacity.
-    Ok(bounds.build(unsafe { raw::boxed(value) }))
-}
-
-fn narrow(value: usize) -> Result<u32, Error> {
-    if value > u32::MAX as usize {
-        return Err(Error::Index { value });
-    }
-    Ok(value as u32)
-}
-
-fn buffer(capacity: usize) -> Result<String, Error> {
-    array::Plan::try_new(capacity)
-        .map_err(|_| Error::Length)?
-        .try_string()
-        .map_err(Error::Allocation)
-}
 
 const _: () = assert!(core::mem::size_of::<Absolute<'_>>() <= 9 * core::mem::size_of::<usize>());
 const _: () = assert!(core::mem::size_of::<Slash>() == core::mem::size_of::<bool>());

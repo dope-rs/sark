@@ -1,8 +1,8 @@
 use crate::{
+    conn::io::replies::Pending,
     frame::ErrorCode,
     manifold::{
-        self, Phase,
-        encoder::Pending,
+        Phase,
         requests::{self, Error, exchange::Stop},
         server::{
             self, deadline, failure, rotation, session::retire, startup, task::ingress::head,
@@ -45,9 +45,13 @@ pub(in crate::manifold) struct Book<
 > {
     pub(in crate::manifold) entries: entries::Entries<'d, A, M, ID>,
     pub(in crate::manifold) body_credit: credit::raw::Account,
-    pub(in crate::manifold::server::raw) request: credit::Limits,
+    pub(in crate::manifold::server::raw) buffers: Buffers<'d>,
+}
+
+pub struct Buffers<'d> {
+    pub(in crate::manifold::server) request: credit::Limits,
     pub(in crate::manifold::server::raw) connection: credit::Limits,
-    pub(in crate::manifold) segments: mem::raw::Owner<
+    pub(in crate::manifold::server::raw) segments: mem::raw::Owner<
         segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
     >,
 }
@@ -58,19 +62,20 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
         Ok(Self {
             entries: entries::Entries::try_new(plan.requests)?,
             body_credit: credit::raw::Account::new(),
-            request: plan.request,
-            connection: plan.connection,
-            segments: segments::raw::Header::try_new(segments::Plan {
-                segments: cap,
-                chains: cap / 2,
-            })?,
+            buffers: Buffers {
+                request: plan.request,
+                connection: plan.connection,
+                segments: segments::raw::Header::try_new(segments::Plan {
+                    segments: cap,
+                    chains: cap / 2,
+                })?,
+            },
         })
     }
 
     pub(in crate::manifold) fn begin<'scope, O, L, D, B>(
         &mut self,
-        owner: Option<requests::Identity>,
-        index: Option<u32>,
+        (owner, index): (Option<requests::Identity>, Option<u32>),
         boundary: Boundary,
         head: RetainedHead<<A::Plan as section::Policy>::Block, Selected<A::Plan>, block::Plan>,
         app: &A,
@@ -95,12 +100,14 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
             Phase::Stopped => {
                 if boundary == Boundary::End {
                     if let Err(error) =
-                        native.deadline.transition(id, Transition::InputFinished, native.now)
+                        native
+                            .deadline
+                            .transition(id, Transition::InputFinished, native.now)
                     {
                         return native.close(error.code());
                     }
                     live.remove();
-                    if let Err(error) = retire::removed(
+                    if let Err(code) = retire::removed(
                         native.h3,
                         native.deadline,
                         native.now,
@@ -108,7 +115,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                         id,
                         false,
                     ) {
-                        native.close(error.code());
+                        native.close(code);
                     }
                 }
                 return;
@@ -121,18 +128,15 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                 .reject_input(ErrorCode::RequestRejected, native);
         }
         reserved.entry.entry.get_mut().method = head.control().method();
-        let segments = self.segments.get();
         self.body_credit.scope(|mut ledger| {
-            let (root, input) = reserved.input(&ledger);
+            let root = reserved.input(&ledger);
             A::h3_begin(
                 app,
                 head,
                 root,
-                input,
                 &mut ledger,
-                segments,
+                &self.buffers,
                 native,
-                self.request.bytes,
                 boundary,
             );
         });
@@ -203,7 +207,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     let task = unsafe { ptr::from_mut(task).read() };
                     let initial = unsafe { server::raw::take_slot(place, initial) };
                     let _ = A::discard_task(app.as_mut(), task);
-                    Pending::discard(initial, native.h3.h3_mut(), id);
+                    Pending::discard(initial, native.h3.h3_mut().reply(), id.target());
                 }
                 Entry::Chunk(chunk, task) | Entry::FinalChunk(chunk, task) => {
                     selected.idle();
@@ -215,7 +219,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                 Entry::Response(initial) | Entry::Closing(initial) => {
                     selected.idle();
                     let initial = unsafe { server::raw::take_slot(place, initial) };
-                    Pending::discard(initial, native.h3.h3_mut(), id);
+                    Pending::discard(initial, native.h3.h3_mut().reply(), id.target());
                 }
                 Entry::Finishing => {
                     selected.idle();
@@ -247,7 +251,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     let proof = native.life.body(flow);
                     selected.remove();
                     drop(proof);
-                    if let Err(error) = retire::removed(
+                    if let Err(code) = retire::removed(
                         native.h3,
                         native.deadline,
                         native.now,
@@ -255,7 +259,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                         id,
                         false,
                     ) {
-                        native.close(error.code());
+                        native.close(code);
                     }
                     return;
                 }
@@ -272,15 +276,24 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
             false,
         );
         flow.retire(native.life, outcome);
-        if let Err(error) = retired {
-            native.close(error.code());
+        if let Err(code) = retired {
+            native.close(code);
         }
     }
+}
 
+impl<
+    'd,
+    A: server::raw::Application<'d, ID>,
+    L: rotation::Policy<'d>,
+    E,
+    M: release::Mode,
+    const ID: u8,
+> server::Session<'d, A, ID, L, E, M>
+{
     pub(in crate::manifold) fn stop<'scope, O, B, const SEND_STOP: bool>(
         &mut self,
         id: requests::Id,
-        h3: &mut manifold::Session<'d, A::Plan, block::Plan>,
         mut app: Pin<&mut A>,
         life: &mut O,
         conn: &mut scope::Access<'scope, 'd, ID, B>,
@@ -292,9 +305,9 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
         B: Recv,
     {
         use crate::manifold::server::raw::Entry;
-        self.body_credit.scope(|mut ledger| {
+        self.requests.body_credit.scope(|mut ledger| {
             let proof = life.body(flow);
-            let mut selected = self.entries.entry(id)?;
+            let mut selected = self.requests.entries.entry(id)?;
             let slot = selected.entry.as_ptr();
             let place = unsafe { ptr::addr_of_mut!((*slot).entry) };
             let finished;
@@ -332,7 +345,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     let task = unsafe { ptr::from_mut(task).read() };
                     let initial = unsafe { server::raw::take_slot(place, initial) };
                     let _ = A::discard_task(app.as_mut(), task);
-                    Pending::discard(initial, h3.h3_mut(), id);
+                    Pending::discard(initial, self.h3.h3_mut().reply(), id.target());
                 }
                 Entry::Chunk(chunk, task) | Entry::FinalChunk(chunk, task) => {
                     drop(proof);
@@ -354,7 +367,7 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     selected.idle();
                     finished = unsafe { ptr::addr_of!((*slot).finished).read() };
                     let initial = unsafe { server::raw::take_slot(place, initial) };
-                    Pending::discard(initial, h3.h3_mut(), id);
+                    Pending::discard(initial, self.h3.h3_mut().reply(), id.target());
                 }
                 Entry::Finishing => {
                     drop(proof);
@@ -366,7 +379,6 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
                     unsafe { server::raw::stop(place) };
                 }
                 Entry::Stopped => {
-                    drop(selected);
                     drop(proof);
                     if SEND_STOP {
                         server::raw::stop_stream(conn, resident, id.stream_id());

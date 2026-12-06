@@ -1,6 +1,6 @@
 use crate::{
     Cursor, View,
-    session::{self, Completion, Empty, Full, Request, output},
+    session::{self, Completion, Request, output},
     switch::Engine,
     wire::{self, head::Connection, output::Written, recv},
 };
@@ -15,13 +15,10 @@ use dope::{
     net::link::egress::data,
 };
 use o3::buffer::{self, storage, write::Sink};
-use sark_core::{
-    life::{
-        self, exchange,
-        response::{Capture, Record},
-        sequence,
-    },
-    manifold::Content,
+use sark_core::life::{
+    self, exchange,
+    response::{Capture, Record},
+    sequence,
 };
 use sark_http::{h1::head::line, payload::response::dispatch::Sync, request};
 
@@ -47,14 +44,20 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
             L::Session,
             impl Engine<'d>,
             L::Response,
+            conn::Id<'d, ID>,
         >,
         life: &mut L,
-        id: conn::Id<'d, ID>,
         consumed: usize,
-        written: Written<
+        written: crate::wire::output::Encoded<
+            'out,
+            'a,
+            'w,
             'd,
-            Empty<'out, 'a, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
-            Full<'out, 'a, 'w, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
+            ID,
+            W,
+            F,
+            L::TransportTag,
+            M,
             (Infallible, Infallible),
         >,
     ) -> Completion
@@ -69,7 +72,7 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
         L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
     {
         let (input, source) = self.into_parts();
-        let exchange = life.open(&mut turn.writer.output.session, id);
+        let exchange = life.open(&mut turn.writer.output.session, turn.id);
         life.observe(life::Event::HeadAdmitted(exchange));
         let mut native = match written {
             Written::Inline(native) => {
@@ -80,7 +83,7 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
                     &mut turn.writer.capture,
                 );
                 if advance(turn, input, life, exchange, consumed, source).is_continue() {
-                    return unsafe { turn.idle(state, input, native, life, id) };
+                    return unsafe { turn.idle(state, input, native, life) };
                 }
                 native
             }
@@ -94,14 +97,9 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
                 );
                 if advance(turn, input, life, exchange, consumed, source).is_continue() {
                     if Sink::write_slice(&mut native.get_mut().header(), body.as_slice()).is_err() {
-                        return turn.complete(
-                            input,
-                            write::raw::Output::stage(native, body),
-                            life,
-                            id,
-                        );
+                        return turn.complete(input, write::raw::Output::stage(native, body), life);
                     }
-                    return unsafe { turn.idle(state, input, native, life, id) };
+                    return unsafe { turn.idle(state, input, native, life) };
                 }
                 native
             }
@@ -122,12 +120,12 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
                         linked,
                     );
                     if advance(turn, input, life, exchange, consumed, source).is_continue() {
-                        return turn.complete(input, native, life, id);
+                        return turn.complete(input, native, life);
                     }
                     write::raw::Output::clear(native)
                 } else {
                     if advance(turn, input, life, exchange, consumed, source).is_continue() {
-                        return turn.complete(input, native, life, id);
+                        return turn.complete(input, native, life);
                     }
                     write::raw::Output::clear(native)
                 }
@@ -142,7 +140,7 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
             }
         };
         turn.writer.rewind(&mut native);
-        unsafe { turn.idle(state, input, native, life, id) }
+        unsafe { turn.idle(state, input, native, life) }
     }
 }
 
@@ -198,6 +196,7 @@ fn advance<'d, ID: Identity, L: sequence::Mode<conn::Id<'d, ID>>, Source>(
         L::Session,
         impl Engine<'d>,
         L::Response,
+        conn::Id<'d, ID>,
     >,
     input: &mut Cursor<'_, '_>,
     life: &mut L,

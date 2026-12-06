@@ -1,12 +1,12 @@
 use common::protocol::Session;
 use common::protocol::conn::{Control, Controls};
 use sark_h2::{conn::event::Event, stream::Id};
+use sark_http::field::metadata::block::{Plan, Response};
 
 use crate::common::{INITIAL_SETTINGS, protocol::preface::Preface};
 pub mod common;
 
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::machine::Connection,
     frame,
     frame::{
@@ -18,7 +18,7 @@ use sark_h2::{
 
 #[test]
 fn replies_to_ping() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_server(&mut conn)
         .expect("connection preface");
@@ -48,7 +48,7 @@ fn replies_to_ping() {
 
 #[test]
 fn accepts_ping_ack() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_server(&mut conn)
         .expect("connection preface");
@@ -73,7 +73,7 @@ fn accepts_ping_ack() {
 
 #[test]
 fn emits_goaway() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
     conn.control().goaway(ErrorCode::ProtocolError);
     let out = conn.output().0;
@@ -85,7 +85,7 @@ fn emits_goaway() {
 
 #[test]
 fn receives_goaway() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_server(&mut conn)
         .expect("connection preface");
@@ -118,7 +118,7 @@ fn receives_goaway() {
 
 #[test]
 fn drain_advances() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     let total = conn.output().0.len();
     assert!(total > 0);
     conn.transfer().drain(5);
@@ -129,7 +129,7 @@ fn drain_advances() {
 
 #[test]
 fn ping_appends_frame() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     let before = conn.output().0.len();
     conn.control()
         .ping([7u8; 8])
@@ -144,7 +144,7 @@ fn ping_appends_frame() {
 
 #[test]
 fn client_replies_to_ping() {
-    let mut conn = Connection::<ClientRole>::try_new().expect("client fixture");
+    let mut conn = Connection::<Response>::try_new().expect("client fixture");
     Preface::new(INITIAL_SETTINGS)
         .try_client(&mut conn)
         .expect("connection preface");

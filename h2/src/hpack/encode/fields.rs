@@ -3,8 +3,7 @@ use o3::buffer::write::{self, consume};
 use sark_http::{
     self, field,
     field::{
-        Entry, Lower,
-        Origin,
+        Entry, Lower, Origin,
         metadata::{block::Connect, integer, map::record},
     },
     payload::{compress::dynamic, response},
@@ -88,7 +87,7 @@ impl<W: write::Sink> Sink<'_, W> {
     }
 
     pub(super) fn finish(self) {
-        drop(self.draft.finish());
+        self.draft.finish();
     }
 
     fn field<F: Origin>(&mut self, source: F) -> Result<(), Error<W::Error>> {

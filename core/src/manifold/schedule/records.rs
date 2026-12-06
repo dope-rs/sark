@@ -35,7 +35,7 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.len() == 0
+        self.slots.is_empty()
     }
 
     pub fn contains(&self, stream: K) -> bool {

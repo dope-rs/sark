@@ -220,7 +220,7 @@ where
                     return Ok(receive::Outcome::Continue);
                 };
                 let partial = !prefix.as_ref().is_empty();
-                match take(prefix).read(head.input().as_ref()) {
+                match take(prefix).read([head.input().as_ref()]) {
                     Ok((_, preface::Read::Pending(matched))) => {
                         *prefix = matched;
                         if !partial

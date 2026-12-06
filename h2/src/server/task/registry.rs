@@ -57,7 +57,7 @@ impl Table {
                     continue;
                 };
                 R::cancel(router.as_mut(), task, exchange::Id::new(owner, key), mode);
-                if !requests.parts().0.contains(key) {
+                if !requests.requests.contains(key) {
                     exchange::Id::new(owner, key).retire(mode, life::Outcome::Cancelled);
                 }
             }

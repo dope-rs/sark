@@ -92,7 +92,7 @@ impl Reply {
         let mut sent = false;
         while !finished {
             peer.try_read().map_err(Error::Peer)?;
-            while let Some(mut received) = peer.client.next() {
+            while let Some(mut received) = peer.client.next_event() {
                 let result = match unsafe { received.get_mut() } {
                     event::Event::Ping {
                         ack: Ack::Complete,

@@ -75,5 +75,9 @@ fn shares_event_slab() {
         }, &mut retired,
             |native| native.expect("native gRPC runtime"),
         ).expect("runtime");
-    assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
+    assert!(
+        retired.0.is_none(),
+        "unexpected client retirement: {:?}",
+        retired.0
+    );
 }

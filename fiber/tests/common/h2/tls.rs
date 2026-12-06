@@ -373,13 +373,8 @@ pub struct Rpc;
 // SAFETY: the native issuer pairs each selected call with its ready entry and IO root;
 // respond consumes the original Input and returns the selected output initialized.
 unsafe impl<'d> call::raw::Application<'d> for Rpc {
-    type Call = call::raw::State<
-        'd,
-        request::Head,
-        iter::Take<iter::Repeat<[u8; 0]>>,
-        Code,
-        metadata::Decoded,
-    >;
+    type Call =
+        call::raw::State<'d, request::Head, iter::RepeatN<[u8; 0]>, Code, metadata::Decoded>;
 
     unsafe fn begin_call<'id>(
         head: request::Head,
@@ -433,7 +428,7 @@ unsafe impl<'d> call::raw::Application<'d> for Rpc {
                         Some(b"0") => (0, Code::Ok),
                         _ => (0, Code::InvalidArgument),
                     };
-                    let messages = iter::repeat([]).take(count);
+                    let messages = iter::repeat_n([], count);
                     drop(head);
                     drop(trailers);
                     match code {

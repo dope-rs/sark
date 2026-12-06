@@ -1,8 +1,8 @@
 use dope_manifold::network::conn::egress::pair;
+use dope_net::link::egress::load;
 use o3::{
     base::num::bounded,
-    buffer::{bytes, pool, write::consume},
-    mem::{self, Return, lease},
+    buffer::{bytes::bounded::MAX, pool, write::consume},
 };
 
 /// Bytes removed from protocol staging by one committed write.
@@ -22,8 +22,8 @@ pub enum Reject {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Capacity(consume::Error),
-    Overflow(bounded::Overflow<{ bytes::bounded::MAX as u32 }>),
-    Body(dope_net::link::egress::load::Error),
+    Overflow(bounded::Overflow<{ MAX as u32 }>),
+    Body(load::Error),
 }
 
 const _: () = {
@@ -33,11 +33,6 @@ const _: () = {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    Prefix(dope_net::link::egress::load::Error),
+    Prefix(load::Error),
     Body(pair::Error),
-}
-
-pub enum Offer<P: Return, B: Return> {
-    Prefix(mem::Lease<P, lease::Open>),
-    Body(mem::Lease<B, lease::Open>),
 }

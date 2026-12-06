@@ -14,12 +14,11 @@ use crate::{
     message, metadata,
 };
 
-mod assemble;
+pub(in crate::client) mod assemble;
 pub(crate) mod budget;
 mod claims;
 mod sealed;
 
-pub(in crate::client) use assemble::Assembler;
 pub(crate) use claims::Error;
 pub(in crate::client) use claims::{Claims, Fault};
 use claims::{Completion, EventTag, Node, Stream, Tail};

@@ -3,10 +3,7 @@ use std::ops::ControlFlow;
 
 use o3::{
     buffer::storage,
-    depot::{
-        self,
-        arena::linked::{self, fifo},
-    },
+    depot::{self, arena::linked::fifo},
 };
 use sark_core::manifold::{schedule, stream::Boundary};
 use sark_h2::{
@@ -19,11 +16,14 @@ use crate::{
     Reason,
     client::{
         Connection,
-        receive::{self, budget},
+        receive::{self, assemble::Assembler, budget},
     },
     message, metadata,
 };
 use sark_http::payload::response::status;
+
+mod sealed;
+pub(in crate::client) use sealed::Record;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(in crate::client) enum ResponseMode {
@@ -61,10 +61,26 @@ pub(in crate::client) struct Response<'d> {
     pub(in crate::client) message: Option<Buffered<'d>>,
 }
 
-pub(in crate::client) struct Record<'d> {
-    pub(in crate::client) response: Option<Response<'d>>,
-    pub(in crate::client) requests: fifo::Fifo,
-    pub(in crate::client) boundary: Boundary,
+pub(in crate::client) fn cancel<'d>(
+    entry: schedule::Entry<'_, stream::Key, Record<'d>>,
+    requests: &depot::raw::Arena<Pending>,
+    conn: &mut Connection<'d>,
+) -> Option<Response<'d>> {
+    conn.cancel(entry.key(), ErrorCode::Cancel);
+    let mut record = entry.remove();
+    sealed::clear(&mut record, requests);
+    record.response
+}
+
+pub(in crate::client) fn finish<'d>(
+    mut entry: schedule::Entry<'_, stream::Key, Record<'d>>,
+) -> Option<Response<'d>> {
+    let record = entry.get_mut();
+    let reply = record.response.take()?;
+    if matches!(record.boundary, Boundary::End) && record.requests.is_empty() {
+        entry.unlink::<true>();
+    }
+    Some(reply)
 }
 
 pub(in crate::client) struct Store<'d> {
@@ -95,13 +111,6 @@ impl<'d> Store<'d> {
         Ok(())
     }
 
-    pub(in crate::client) fn response_mut(
-        &mut self,
-        stream: stream::Key,
-    ) -> Option<&mut Response<'d>> {
-        self.records.get_mut(stream)?.response.as_mut()
-    }
-
     pub(in crate::client) fn charges(&self) -> impl Iterator<Item = &budget::Charge> {
         self.responses()
             .filter_map(|response| Some(&response.message.as_ref()?.charge))
@@ -114,34 +123,11 @@ impl<'d> Store<'d> {
         })
     }
 
-    pub(in crate::client) fn finish(&mut self, stream: stream::Key) -> Option<Response<'d>> {
-        let mut entry = self.records.entry(stream)?;
-        let record = entry.get_mut();
-        let reply = record.response.take()?;
-        if matches!(record.boundary, Boundary::End) && record.requests.is_empty() {
-            entry.discard();
-        }
-        Some(reply)
-    }
-
-    pub(in crate::client) fn cancel(
-        &mut self,
-        conn: &mut Connection<'d>,
-        stream: stream::Key,
-    ) -> Option<Record<'d>> {
-        let entry = self.records.entry(stream)?;
-        conn.cancel(stream, ErrorCode::Cancel);
-        let mut record = entry.into_inner().remove();
-        clear(&self.requests, &mut record.requests);
-        Some(record)
-    }
-
     pub(in crate::client) fn drive(
         &mut self,
         conn: &mut Connection<'d>,
         egress: schedule::Egress,
-        input: &mut receive::Claims<'d>,
-        fault: &mut receive::Fault,
+        input: &mut Assembler<'d>,
         waiters: &table::Table<'d>,
     ) -> Result<schedule::Report, crate::Status> {
         while let Some(wake) = conn.poll_wake() {
@@ -159,7 +145,7 @@ impl<'d> Store<'d> {
             left -= 1;
             let key = current.key();
             let record = current.get_mut();
-            let turn = match (unsafe { self.requests.queue(&mut record.requests) }).front_entry() {
+            let turn = match sealed::queue(record, &self.requests).front_entry() {
                 None => Ok(ControlFlow::Continue(true)),
                 Some(mut front) => match front.get_mut().turn(conn, key) {
                     Ok(ControlFlow::Continue(true)) => {
@@ -187,11 +173,13 @@ impl<'d> Store<'d> {
                     current.activate(schedule::Activation::data(Some(block)));
                 }
                 Err(terminal) => {
-                    clear(&self.requests, &mut record.requests);
+                    sealed::clear(record, &self.requests);
                     let failure = match conn.streams().try_cancel(key, ErrorCode::InternalError) {
                         Ok(()) => {
                             let record = current.into_inner().remove();
-                            input.cancel(record.response, waiters, fault);
+                            input
+                                .claims
+                                .cancel(record.response, waiters, &mut input.fault);
                             crate::Status::from(terminal)
                         }
                         Err(error) => {
@@ -210,8 +198,7 @@ impl<'d> Store<'d> {
     pub(in crate::client) fn end(
         &mut self,
         conn: &mut Connection<'d>,
-        input: &mut receive::Claims<'d>,
-        fault: &mut receive::Fault,
+        input: &mut Assembler<'d>,
         stream: stream::Key,
         waiters: &table::Table<'d>,
     ) -> Result<(), crate::Status> {
@@ -226,25 +213,16 @@ impl<'d> Store<'d> {
             }
             return Ok(());
         }
-        if let Some(back) = record.requests.back() {
-            match unsafe { self.requests.back_mut(back) } {
-                Pending::Message { boundary, .. } => *boundary = Boundary::End,
-                Pending::End => {}
+        if let Some(back) = sealed::back(record, &mut self.requests) {
+            if let Pending::Message { boundary, .. } = back {
+                *boundary = Boundary::End;
             }
             record.boundary = Boundary::End;
             entry.activate(schedule::Activation::data(None));
-            self.drive(conn, schedule::Egress::Unchanged, input, fault, waiters)?;
+            self.drive(conn, schedule::Egress::Unchanged, input, waiters)?;
             return Ok(());
         }
-        let sent = {
-            let mut writer = streams::Writer::new(conn, stream)?;
-            let sent = writer.send_parts(&[], &[], Boundary::End, streams::Limit::QUANTUM)?;
-            if matches!(sent, ControlFlow::Continue(_)) {
-                writer.finish()?;
-            }
-            sent
-        };
-        match sent {
+        match Pending::end(conn, stream)? {
             ControlFlow::Continue(_) => {
                 record.boundary = Boundary::End;
                 if record.response.is_none() {
@@ -252,13 +230,8 @@ impl<'d> Store<'d> {
                 }
             }
             ControlFlow::Break(block) => {
-                let permit = self.requests.permit().ok_or_else(|| {
-                    crate::Status::new(crate::Code::ResourceExhausted, Reason::PendingRequests)
-                })?;
-                let claim = permit.claim(Pending::End);
-                linked::raw::Live::push_back(unsafe {
-                    depot::raw::Proof::new((claim, &mut record.requests))
-                });
+                let permit = sealed::try_permit(&mut self.requests)?;
+                sealed::append(record, permit.claim(Pending::End));
                 record.boundary = Boundary::End;
                 entry.activate(schedule::Activation::data(Some(block)));
             }
@@ -269,8 +242,7 @@ impl<'d> Store<'d> {
     pub(in crate::client) fn send(
         &mut self,
         conn: &mut Connection<'d>,
-        input: &mut receive::Claims<'d>,
-        fault: &mut receive::Fault,
+        input: &mut Assembler<'d>,
         stream: stream::Key,
         mut body: storage::Shared,
         boundary: Boundary,
@@ -314,32 +286,24 @@ impl<'d> Store<'d> {
                 Err(error) => return Err(error.into()),
             }
         };
-        let permit = self.requests.permit().ok_or_else(|| {
-            crate::Status::new(crate::Code::ResourceExhausted, Reason::PendingRequests)
-        })?;
-        let item = Pending::Message {
-            header,
-            body,
-            total,
-            pos: used,
-            boundary,
-        };
-        let claim = permit.claim(item);
-        linked::raw::Live::push_back(unsafe {
-            depot::raw::Proof::new((claim, &mut record.requests))
-        });
+        let permit = sealed::try_permit(&mut self.requests)?;
+        sealed::append(
+            record,
+            permit.claim(Pending::Message {
+                header,
+                body,
+                total,
+                pos: used,
+                boundary,
+            }),
+        );
         record.boundary = boundary;
         entry.activate(schedule::Activation::data(wait));
         if queued {
-            self.drive(conn, schedule::Egress::Unchanged, input, fault, waiters)?;
+            self.drive(conn, schedule::Egress::Unchanged, input, waiters)?;
         }
         Ok(())
     }
-}
-
-pub(super) fn clear(requests: &depot::raw::Arena<Pending>, queue: &mut fifo::Fifo) {
-    let mut queue = unsafe { requests.queue(queue) };
-    while queue.pop_front().is_some() {}
 }
 
 const _: () = {
@@ -366,6 +330,18 @@ pub(in crate::client) enum Pending {
 }
 
 impl Pending {
+    fn end<'d>(
+        conn: &mut Connection<'d>,
+        key: stream::Key,
+    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
+        let mut writer = streams::Writer::new(conn, key)?;
+        let sent = writer.send_parts(&[], &[], Boundary::End, streams::Limit::QUANTUM)?;
+        if matches!(sent, ControlFlow::Continue(_)) {
+            writer.finish()?;
+        }
+        Ok(sent)
+    }
+
     pub(in crate::client::state) fn turn<'d>(
         &mut self,
         conn: &mut Connection<'d>,
@@ -385,14 +361,7 @@ impl Pending {
                 };
                 streams::Writer::try_parts(conn, key, prefix, body, offset, *boundary)?
             }
-            Self::End => {
-                let mut writer = streams::Writer::new(conn, key)?;
-                let sent = writer.send_parts(&[], &[], Boundary::End, streams::Limit::QUANTUM)?;
-                if matches!(sent, ControlFlow::Continue(_)) {
-                    writer.finish()?;
-                }
-                sent
-            }
+            Self::End => Self::end(conn, key)?,
         };
         match (sent, self) {
             (ControlFlow::Continue(_), Self::End) => Ok(ControlFlow::Continue(true)),

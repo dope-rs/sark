@@ -1,10 +1,10 @@
 use o3::buffer::{hold, pool::Pool, storage::Shared};
 use sark_core::life::{self, audit};
 use sark_h2::{
-    ServerRole,
     conn::{self, config, machine::Connection},
     stream::{Id, Key},
 };
+use sark_http::field::metadata::block::Plan;
 use sark_http::owner;
 use std::{fmt, ops::ControlFlow};
 
@@ -54,7 +54,7 @@ pub trait Ingress {
     fn try_chunks(&mut self, frame: &[u8; 14]) -> Result<(), conn::Error>;
 }
 
-impl Ingress for Connection<'_, ServerRole> {
+impl Ingress for Connection<'_, Plan> {
     fn try_owned(&mut self, bytes: &[u8]) -> Result<(), conn::Error> {
         let _ = self.ingress().ingest_owned(Shared::try_copy(bytes)?)?;
         Ok(())

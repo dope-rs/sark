@@ -7,22 +7,24 @@ pub(super) mod raw;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error(compact::Error);
 
-pub(super) struct Search<'field, Q: compact::raw::Query, const N: usize>
-{
+pub(super) struct Search<'field, Q: compact::raw::Query, const N: usize> {
     entries: compact::raw::Iter<Q>,
     field: [&'field [u8]; N],
     retained: usize,
 }
 
-impl<'field, Q: compact::raw::Query, const N: usize> Search<'field, Q, N>
-{
+impl<'field, Q: compact::raw::Query, const N: usize> Search<'field, Q, N> {
     pub(super) fn new(owner: Q, hash: u64, field: [&'field [u8]; N], retained: usize) -> Self {
         let entries = if retained == 0 {
             compact::raw::Iter::empty(owner, hash)
         } else {
             owner.scan(hash)
         };
-        Self { entries, field, retained }
+        Self {
+            entries,
+            field,
+            retained,
+        }
     }
 }
 
@@ -35,7 +37,9 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         for (relative, entry) in self.entries.by_ref() {
             if relative < self.retained
-                && [entry.name, entry.value].into_iter().zip(self.field)
+                && [entry.name, entry.value]
+                    .into_iter()
+                    .zip(self.field)
                     .all(|(actual, expected)| actual.is_equal(expected))
             {
                 return Some(relative);

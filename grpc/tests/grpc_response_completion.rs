@@ -32,7 +32,7 @@ fn bad_status_stays_local() {
         b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x03\0\x01\0\0\0\x01\0\0\0\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
         b"\0\0\x04\x03\0\0\0\0\x01\0\0\0\x0b\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
         b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x01\x01\0\0\0\x01x\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
-        b"\0\07\x01\x05\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\x0dgrpc-encoding\x04gzip\0\x0bgrpc-status\x010\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
+        b"\0\0\x37\x01\x05\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\x0dgrpc-encoding\x04gzip\0\x0bgrpc-status\x010\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
     ];
     for (case, wire) in wires.into_iter().enumerate() {
         let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native peer");
@@ -95,7 +95,6 @@ fn bad_status_stays_local() {
                     let mut cursor = response.cursor();
                     assert_eq!(cursor.remaining(), 1);
                     assert_eq!(cursor.get_u8(), b'x');
-                    drop(cursor);
                     drop(response);
                     let next = client.open_bidi(b"/proof/Reuse", None, &metadata).await.expect("returned call slot");
                     drop(next);
@@ -103,7 +102,11 @@ fn bad_status_stays_local() {
             }, &mut retired,
                 |native| native.expect("native gRPC runtime"),
             ).expect("runtime");
-        assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
+        assert!(
+            retired.0.is_none(),
+            "unexpected client retirement: {:?}",
+            retired.0
+        );
     }
 }
 
@@ -144,5 +147,9 @@ fn terminal_event_pressure() {
         }, &mut retired,
             |native| native.expect("native gRPC runtime"),
         ).expect("runtime");
-    assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
+    assert!(
+        retired.0.is_none(),
+        "unexpected client retirement: {:?}",
+        retired.0
+    );
 }

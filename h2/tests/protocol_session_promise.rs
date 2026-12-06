@@ -1,4 +1,5 @@
 use o3::buffer::storage::Shared;
+use sark_http::field::metadata::block::Response;
 use sark_http::field::metadata::section::rules;
 
 use common::{
@@ -16,7 +17,7 @@ pub mod common;
 
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, Endpoint,
+    Endpoint,
     conn::{Association, Error, Protocol, config::Config, machine::Connection},
     frame,
     frame::{Ack, numbers::ErrorCode},
@@ -29,7 +30,7 @@ use crate::common::protocol::session::Authority;
 
 #[test]
 fn push_registers_stream() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
 
     let id = conn
         .streams()
@@ -46,13 +47,8 @@ fn push_registers_stream() {
     ])
     .try_encode()
     .expect("protocol fixture");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(id.into_u32(), &block)
-                .try_push(2, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(id.into_u32(), &block).try_push(2, frame::Block::End))
         .expect("protocol scenario precondition");
 
     let ev = Session::new(&mut conn)
@@ -93,8 +89,7 @@ fn rejects_push_on_tunnel() {
     let block = Fields::new(&GET).try_encode().expect("push fixture");
     for status in [None, Some(b"200"), Some(b"403")] {
         for partial in [false, true] {
-            let mut conn =
-                Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+            let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
             let id = conn
                 .streams()
                 .headers()
@@ -111,12 +106,10 @@ fn rejects_push_on_tunnel() {
                 let response = Fields::new(&[Entry::new(b":status", status)])
                     .try_encode()
                     .expect("response fixture");
-                let _ = conn
-                    .ingress()
-                    .ingest(
-                        &Frame::new(id.into_u32(), &response)
-                            .try_headers(Boundary::More, frame::Block::End)
-                            .expect("response frame"),
+                Session::new(&mut conn)
+                    .try_feed(
+                        Frame::new(id.into_u32(), &response)
+                            .try_headers(Boundary::More, frame::Block::End),
                     )
                     .expect("CONNECT response");
                 assert!(matches!(
@@ -151,12 +144,10 @@ fn rejects_push_on_tunnel() {
             } else {
                 let _ = result.expect("unconnected stream accepts push");
                 if partial {
-                    let _ = conn
-                        .ingress()
-                        .ingest(
-                            &Frame::new(id.into_u32(), &block[split..])
-                                .try_continue(frame::Block::End)
-                                .expect("continuation frame"),
+                    Session::new(&mut conn)
+                        .try_feed(
+                            Frame::new(id.into_u32(), &block[split..])
+                                .try_continue(frame::Block::End),
                         )
                         .expect("complete push");
                 }
@@ -171,10 +162,9 @@ fn rejects_push_on_tunnel() {
 
 #[test]
 fn push_resumes_event() {
-    let mut conn = Connection::<ClientRole, rules::RetainRaw, Shared, Authority>::with_config(
-        Config::default(),
-    )
-    .expect("protocol scenario precondition");
+    let mut conn =
+        Connection::<Response, rules::RetainRaw, Shared, Authority>::with_config(Config::default())
+            .expect("protocol scenario precondition");
     Session::new(&mut conn)
         .try_prime()
         .expect("protocol fixture");
@@ -231,7 +221,7 @@ fn push_resumes_event() {
 
 #[test]
 fn accepts_push_on_open() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     conn.streams()
         .headers()
         .request([field::literal!(entry(b":method", b"GET"))], Boundary::More)
@@ -246,15 +236,13 @@ fn accepts_push_on_open() {
             == (Some(stream::State::Open))
     );
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(
+    Session::new(&mut conn)
+        .try_feed(
+            Frame::new(
                 1,
                 &Fields::new(&GET).try_encode().expect("protocol fixture"),
             )
-            .try_push(2, frame::Block::End)
-            .expect("protocol fixture"),
+            .try_push(2, frame::Block::End),
         )
         .expect("protocol scenario precondition");
 
@@ -277,7 +265,7 @@ fn accepts_push_on_open() {
 
 #[test]
 fn rejects_content_push() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
@@ -292,25 +280,15 @@ fn rejects_content_push() {
     .expect("protocol fixture");
     let split = block.len() / 2;
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block[..split])
-                .try_push(2, frame::Block::More)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block[..split]).try_push(2, frame::Block::More))
         .expect("protocol scenario precondition");
-    assert!(conn.next().is_none());
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block[split..])
-                .try_continue(frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    assert!(conn.next_event().is_none());
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block[split..]).try_continue(frame::Block::End))
         .expect("protocol scenario precondition");
 
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     assert!(
         (Wire::new(conn.output().0)
             .try_reset()
@@ -331,7 +309,7 @@ fn rejects_content_push() {
 
 #[test]
 fn accepts_empty_head_push() {
-    let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+    let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
     Session::new(&mut conn)
         .try_start()
         .expect("protocol scenario precondition");
@@ -345,13 +323,8 @@ fn accepts_empty_head_push() {
     .try_encode()
     .expect("protocol fixture");
 
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(1, &block)
-                .try_push(2, frame::Block::End)
-                .expect("protocol fixture"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(1, &block).try_push(2, frame::Block::End))
         .expect("protocol scenario precondition");
 
     assert!(
@@ -374,13 +347,8 @@ fn accepts_empty_head_push() {
     ])
     .try_encode()
     .expect("HEAD response block");
-    let _ = conn
-        .ingress()
-        .ingest(
-            &Frame::new(2, &response)
-                .try_headers(Boundary::End, frame::Block::End)
-                .expect("HEAD response frame"),
-        )
+    Session::new(&mut conn)
+        .try_feed(Frame::new(2, &response).try_headers(Boundary::End, frame::Block::End))
         .expect("HEAD response ingress");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -394,18 +362,13 @@ fn post_goaway_refuses_push() {
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     let promised = Id::new(2).expect("fixture domain");
     for split in [0, block.len() / 2] {
-        let mut conn = Session::<ClientRole, Authority>::try_connect().expect("protocol fixture");
+        let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
         Session::new(&mut conn)
             .try_start()
             .expect("request fixture");
         if split != 0 {
-            let _ = conn
-                .ingress()
-                .ingest(
-                    &Frame::new(1, &block[..split])
-                        .try_push(2, frame::Block::More)
-                        .expect("protocol fixture"),
-                )
+            Session::new(&mut conn)
+                .try_feed(Frame::new(1, &block[..split]).try_push(2, frame::Block::More))
                 .expect("partial PUSH_PROMISE");
         }
         conn.control().goaway(ErrorCode::NoError);
@@ -420,7 +383,7 @@ fn post_goaway_refuses_push() {
         .expect("protocol fixture");
         let _ = conn.ingress().ingest(&wire).expect("refused push");
         assert!(!conn.status().streams().get(promised).is_some());
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
         assert_eq!(
             Wire::new(conn.output().0)
                 .try_reset()
@@ -441,6 +404,6 @@ fn post_goaway_refuses_push() {
                 endpoint: Endpoint::Client,
             })) if actual == promised && last == promised
         ));
-        assert!(conn.next().is_none());
+        assert!(conn.next_event().is_none());
     }
 }

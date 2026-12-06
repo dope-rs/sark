@@ -1,14 +1,12 @@
 use sark_core::manifold::schedule::Quiescence;
-use sark_h2::{
-    ServerRole,
-    conn::machine::{Connection, ops::Drain},
-};
+use sark_h2::conn::machine::{Connection, ops::Drain};
+use sark_http::field::metadata::block::Plan;
 
 #[test]
 fn drains_gracefully() {
     use sark_h2::frame::{layout::Header, numbers::Type};
 
-    let mut conn = Connection::<ServerRole>::try_new().expect("server carrier");
+    let mut conn = Connection::<Plan>::try_new().expect("server carrier");
     conn.transfer().drain(usize::MAX);
     assert!(matches!(
         conn.control().drain(Quiescence::Busy),
@@ -40,7 +38,7 @@ fn drains_gracefully() {
 fn changes_mode() {
     use sark_h2::frame::numbers::ErrorCode;
 
-    let mut conn = Connection::<ServerRole>::try_new().expect("server carrier");
+    let mut conn = Connection::<Plan>::try_new().expect("server carrier");
     conn.transfer().drain(usize::MAX);
     conn.control().goaway(ErrorCode::NoError);
     let bytes = conn.queued();

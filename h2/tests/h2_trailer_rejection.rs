@@ -20,7 +20,7 @@ use sark_h2::{
     hpack::encode::{Encoder, Mode},
     stream::Id,
 };
-use sark_http::{field::metadata::map::record::Entry, preface::CLIENT_PREFACE};
+use sark_http::{field::metadata::map::record::Entry, preface::CLIENT};
 
 use crate::common::{
     INITIAL_SETTINGS,
@@ -53,7 +53,7 @@ fn rejects_split_trailers() {
             encoder.set_mode(Mode::Plain);
 
             let mut first = Vec::new();
-            first.extend_from_slice(CLIENT_PREFACE);
+            first.extend_from_slice(CLIENT);
             first.extend_from_slice(INITIAL_SETTINGS);
             first.extend_from_slice(
                 &Frame::new(1, &encoder.try_request().expect("HPACK request"))

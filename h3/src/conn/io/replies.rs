@@ -1,4 +1,4 @@
-use std::{num::NonZero, ops::ControlFlow};
+use std::num::NonZero;
 
 use dope_quic::{
     stream::{release, send::Buffer},
@@ -24,7 +24,7 @@ use crate::{
         self,
         io::{
             Prepared,
-            prepared::{Section, sealed},
+            prepared::Section,
             write::{self, Entry, budget, plan::Plan},
         },
         output,
@@ -71,12 +71,13 @@ impl<'d> Data<'d> {
 }
 
 /// Ordinary response owners whose initial QPACK references remain unpublished.
-pub struct Pending<'d> {
+pub struct Pending<'d, I> {
+    pub(super) initial: I,
     pub(super) fields: Entry<'d>,
     pub(super) trailing: Option<Entry<'d>>,
 }
 
-impl<'d> Pending<'d> {
+impl<'d, I> Pending<'d, I> {
     pub(crate) fn discard<P: rules::Policy, A: rules::Push, H: block::Initial>(
         owner: slot::Occupied<'_, Self>,
         reply: Reply<'_, 'd, P, A, H>,
@@ -84,43 +85,6 @@ impl<'d> Pending<'d> {
     ) {
         reply.discard(target);
         drop(owner);
-    }
-
-    pub(crate) fn send<
-        's,
-        M: release::Mode,
-        P: rules::Policy,
-        A: rules::Push,
-        H: block::Initial,
-    >(
-        owner: slot::Occupied<'s, Self>,
-        reply: Reply<'_, 'd, P, A, H>,
-        target: stream::Target,
-    ) -> Result<ControlFlow<slot::Occupied<'s, Self>, M::Projection>, conn::Error> {
-        let conn = reply.conn;
-        let stream = target.stream_id().get();
-        let limit = conn.qpack.published();
-        let initial = conn.qpack.qpack_encoder.initial(stream);
-        if initial.as_ref().is_some_and(|head| !head.is_ready(limit)) {
-            return Ok(ControlFlow::Break(owner));
-        }
-        match sealed::enqueue::<M>(owner, &mut conn.queues, target) {
-            Ok(retained) => {
-                if let Some(initial) = initial {
-                    initial.publish();
-                }
-                Ok(ControlFlow::Continue(retained))
-            }
-            Err((owner, error)) => {
-                if conn.queues.is_pressure(&error) {
-                    Ok(ControlFlow::Break(owner))
-                } else {
-                    drop(initial);
-                    Self::discard(owner, Reply::new(conn), target);
-                    Err(error)
-                }
-            }
-        }
     }
 }
 
@@ -191,8 +155,8 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Reply<'a, 'd, 
         input: T,
     ) -> Result<M::Projection, (conn::Error, T)> {
         let conn = self.conn;
-        let ([(_, input)], error) = match write::Permit::new(&mut conn.queues, [(target, input)]) {
-            Ok(permit) => return Ok(permit.commit::<M>()),
+        let ([(_, input)], error) = match conn.queues.try_write::<M, _, 1>([(target, input)]) {
+            Ok(retained) => return Ok(retained),
             Err(rejected) => rejected.into_parts(),
         };
         let error = if conn.queues.is_pressure(&error) {

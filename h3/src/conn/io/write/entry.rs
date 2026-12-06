@@ -116,7 +116,7 @@ impl<'d> Stage<'d> for frame::Prefix {
     }
 }
 
-impl<'d> Stage<'d> for ring::Front<'_, ring::Fifo<(frame::Prefix, u64)>> {
+impl<'d> Stage<'d> for ring::raw::Front<'_, (frame::Prefix, u64)> {
     fn class(&self) -> budget::WriteClass {
         budget::WriteClass::Critical
     }

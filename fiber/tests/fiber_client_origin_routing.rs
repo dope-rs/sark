@@ -1,4 +1,3 @@
-use std::convert::Infallible;
 pub mod common;
 
 use std::{io, net::TcpListener, str, time::Duration};
@@ -13,7 +12,7 @@ use common::client::{
 };
 use dope_test::harness::peer::{AcceptScript, Stream};
 use o3::buffer::raw::Chunks as _;
-use sark_client::config::Config;
+use sark_client::{Request as _, config::Config};
 use sark_http::method::Method;
 
 #[test]
@@ -44,16 +43,16 @@ fn rejects_secret_replay() {
             origins::Plan::new(Config::new(redirect.addr().to_string()), 2, 1, 2)
                 .expect("dynamic client plan")
                 .enter((),
-|mut app| Ok::<_, Infallible>({
+                    |app| {
                         let failure = app.app
                             .drive(app.handle.send_with(Method::POST, "/start", &SECRETS, SECRET_BODY))
                             .expect("drive HTTP request")
                             .err()
                             .expect("cross-origin redirect must fail");
                         assert!(matches!(failure.cause(), sark_client::Error::Request(sark_client::RequestError::CrossOrigin)));
-                    }),
+                    },
 &mut Shutdown,
-).unwrap_or_else(|cause| panic!("{}: {:?}", "client scope", cause.cause()));
+);
             target.set_nonblocking(true).expect("observe redirect target");
             std::assert_matches!(target.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock);
             redirect.stop().expect("peer thread").expect("stop redirect origin");
@@ -80,25 +79,22 @@ fn rejects_before_dial() {
     .expect("dynamic client plan")
     .enter(
         (),
-        |mut app| {
-            Ok::<_, Infallible>({
-                for (headers, body) in [(&SECRETS[2..], &[][..]), (&[][..], SECRET_BODY)] {
-                    let failure = app
-                        .app
-                        .drive(app.handle.send_with(Method::POST, &path, headers, body))
-                        .expect("drive HTTP request")
-                        .err()
-                        .expect("cross-origin request must fail");
-                    assert!(matches!(
-                        failure.cause(),
-                        sark_client::Error::Request(sark_client::RequestError::CrossOrigin)
-                    ));
-                }
-            })
+        |app| {
+            for (headers, body) in [(&SECRETS[2..], &[][..]), (&[][..], SECRET_BODY)] {
+                let failure = app
+                    .app
+                    .drive(app.handle.send_with(Method::POST, &path, headers, body))
+                    .expect("drive HTTP request")
+                    .err()
+                    .expect("cross-origin request must fail");
+                assert!(matches!(
+                    failure.cause(),
+                    sark_client::Error::Request(sark_client::RequestError::CrossOrigin)
+                ));
+            }
         },
         &mut Shutdown,
-    )
-    .unwrap_or_else(|cause| panic!("{}: {:?}", "client scope", cause.cause()));
+    );
     for listener in [origin, target] {
         listener.set_nonblocking(true).expect("observe peer");
         std::assert_matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock);
@@ -136,19 +132,16 @@ fn alias_reuses_origin() {
             .expect("one dynamic origin")
             .enter(
                 (),
-                |mut app| {
-                    Ok::<_, Infallible>({
-                        let response = app
-                            .app
-                            .drive(app.handle.send(Method::GET, &path, &[]))
-                            .expect("drive HTTP request")
-                            .expect("same-origin redirect response");
-                        assert!(response.chunks().flatten().eq(b"arrived"));
-                    })
+                |app| {
+                    let response = app
+                        .app
+                        .drive(app.handle.send(Method::GET, &path, &[]))
+                        .expect("drive HTTP request")
+                        .expect("same-origin redirect response");
+                    assert!(response.chunks().flatten().eq(b"arrived"));
                 },
                 &mut Shutdown,
-            )
-            .unwrap_or_else(|cause| panic!("{}: {:?}", "client scope", cause.cause()));
+            );
             server.stop().expect("peer thread").expect("stop origin");
         },
     )
@@ -188,21 +181,18 @@ fn routes_each_origin() {
                         .expect("dynamic client plan")
                         .enter(
                             (),
-                            |mut app| {
-                                Ok::<_, Infallible>({
-                                    for (path, expected) in paths.iter().zip([b"A", b"B", b"A"]) {
-                                        let response = app
-                                            .app
-                                            .drive(app.handle.send(Method::GET, path, &[]))
-                                            .expect("drive HTTP request")
-                                            .expect("HTTP response");
-                                        assert!(response.chunks().flatten().eq(expected));
-                                    }
-                                })
+                            |app| {
+                                for (path, expected) in paths.iter().zip([b"A", b"B", b"A"]) {
+                                    let response = app
+                                        .app
+                                        .drive(app.handle.send(Method::GET, path, &[]))
+                                        .expect("drive HTTP request")
+                                        .expect("HTTP response");
+                                    assert!(response.chunks().flatten().eq(expected));
+                                }
                             },
                             &mut Shutdown,
-                        )
-                        .unwrap_or_else(|cause| panic!("{}: {:?}", "client scope", cause.cause()));
+                        );
                     first
                         .stop()
                         .expect("peer thread")

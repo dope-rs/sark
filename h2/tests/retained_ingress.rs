@@ -7,7 +7,6 @@ use o3::{
 };
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{
         Error,
         config::{Config, Validated, capacity},
@@ -16,6 +15,7 @@ use sark_h2::{
     },
     frame::Ack,
 };
+use sark_http::field::metadata::block::{Plan, Response};
 use sark_http::field::metadata::section::rules;
 pub mod common;
 
@@ -38,7 +38,7 @@ fn slices_owner() {
     let pooled = lease.freeze();
     let expected = pooled.as_ref().as_ptr() as usize + 9;
     let retained = pooled.into_shared();
-    let mut server = Connection::<ServerRole>::try_new().expect("server allocation");
+    let mut server = Connection::<Plan>::try_new().expect("server allocation");
     let _ = server
         .ingress()
         .ingest(&wire[..start])
@@ -74,7 +74,7 @@ fn reuses_retained_owners() {
             .get_mut()
             .try_budget(65 * 512, token.proof())
             .expect("body budget");
-        let mut client = Connection::<ClientRole>::try_new().expect("client");
+        let mut client = Connection::<Response>::try_new().expect("client");
         let stream = client
             .streams()
             .headers()
@@ -85,7 +85,7 @@ fn reuses_retained_owners() {
             ..Config::default()
         })
         .expect("server config");
-        let mut server: Connection<ServerRole, rules::RetainRaw, Shared<resident::State<'_>>> =
+        let mut server: Connection<Plan, rules::RetainRaw, Shared<resident::State<'_>>> =
             plan.open().expect("server");
         server.ingress().try_bind(budget).expect("bind authority");
         let _ = server
@@ -209,7 +209,7 @@ fn preserves_owners() {
     let split = offset + 4;
     let first = Shared::try_copy(&wire[..split]).expect("first retained owner");
     let second = Shared::try_copy(&wire[split..]).expect("second retained owner");
-    let mut server = Connection::<ServerRole>::try_new().expect("server allocation");
+    let mut server = Connection::<Plan>::try_new().expect("server allocation");
 
     let _ = server
         .ingress()
@@ -412,7 +412,7 @@ fn retains_fragments() {
 
 fn try_wire() -> Result<(Vec<u8>, usize), retain::Error> {
     use common::retain::Error;
-    let mut client = Connection::<ClientRole>::try_new().map_err(Error::Config)?;
+    let mut client = Connection::<Response>::try_new().map_err(Error::Config)?;
     let stream = client
         .streams()
         .headers()

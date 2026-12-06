@@ -41,36 +41,27 @@ fn handshake_error_survives() -> Result<(), Failure> {
             .expect("read timeout");
         assert_eq!(stream.read(&mut [0; 1]).expect("closed handshake"), 0);
     };
-    thread::Join::scope(peer, process::STACK, |join| {
-        let result = (|| {
-            let config = client::Config::new("localhost", "/");
-            let config = config.expect("endpoint");
-            let probe = Probe::new(address, config)
-                .with_headers(vec![("X-Large".into(), "x".repeat(16 * 1024))]);
-            let probe = probe.expect("headers");
-            let mut retired = reclaim::Events::default();
-            let seen = probe.run(Goal::Close, &mut retired, |native| {
-                native
-                    .expect("native WebSocket runtime")
-                    .expect("WebSocket connector")
-                    .unwrap_or_else(|error| panic!("WebSocket session: {:?}", error.cause()))
-            })?;
-            retired.assert_stop();
-            assert!(matches!(
-                seen.close(),
-                Some(client::CloseReason::Handshake(client::Error::Header(
-                    headers::Error::Length {
-                        additional: 16384,
-                        maximum: 16384,
-                        ..
-                    }
-                )))
-            ));
-            Ok::<_, Failure>(())
-        })();
-        (result, join.finish())
+    thread::Join::scope(peer, process::STACK, |_| {
+        let config = client::Config::new("localhost", "/");
+        let config = config.expect("endpoint");
+        let probe = Probe::new(address, config)
+            .with_headers(vec![("X-Large".into(), "x".repeat(16 * 1024))]);
+        let probe = probe.expect("headers");
+        let mut retired = reclaim::Events::default();
+        let seen = probe.run(Goal::Close, &mut retired)?;
+        retired.assert_stop();
+        assert!(matches!(
+            seen.close(),
+            Some(client::CloseReason::Handshake(client::Error::Header(
+                headers::Error::Length {
+                    additional: 16384,
+                    maximum: 16384,
+                    ..
+                }
+            )))
+        ));
+        Ok::<_, Failure>(())
     })
-    .expect("peer")
-    .0?;
+    .expect("peer")?;
     Ok(())
 }

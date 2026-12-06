@@ -1,3 +1,4 @@
+use crate::block::Initial;
 use sark_http::field::metadata::{
     hpack::decode,
     lower,
@@ -6,18 +7,18 @@ use sark_http::field::metadata::{
 
 use crate::conn::ingress::headers::Pending;
 
-pub(super) struct Active<P: rules::Policy, K: crate::Role> {
+pub(super) struct Active<P: rules::Policy, K: Initial> {
     pub(super) pending: Pending,
     pub(super) source: Source<P, K>,
     pub(super) wire_len: usize,
 }
 
-pub(super) enum Source<P: rules::Policy, K: crate::Role> {
+pub(super) enum Source<P: rules::Policy, K: Initial> {
     Store(decode::Block<P, K>),
     Discard(decode::Discard, storage::Scratch),
 }
 
-impl<P: rules::Policy, K: crate::Role> Active<P, K> {
+impl<P: rules::Policy, K: Initial> Active<P, K> {
     pub(super) fn decode<'a, A: rules::Push>(
         self,
         parts: impl IntoIterator<Item = &'a [u8]>,

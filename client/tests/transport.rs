@@ -5,7 +5,10 @@ use common::cause::Detail;
 use dope::{core::Errno, manifold::client::deadline};
 use dope_test::alloc::Tracker;
 use o3::{
-    depot::{arena::pool::{self, shared}, capacity::Count},
+    depot::{
+        arena::pool::{self, shared},
+        capacity::Count,
+    },
     mem::rc,
 };
 use sark_client::{Error, Failure, Safety, conn};
@@ -17,7 +20,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn retains_detail() {
     let drops = Cell::new(0);
     let message = String::from("peer sent a fatal alert");
-    let store = (pool::recycle::Store::<shared::Resident<_>>::try_new(Count::new(1))).expect("cause store allocation");
+    let store = (pool::recycle::Store::<shared::Resident<_>>::try_new(Count::new(1)))
+        .expect("cause store allocation");
     let vacancy = (store.vacancy()).expect("reserved connection report");
     let slot = vacancy.reserve();
 

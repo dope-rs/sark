@@ -1,11 +1,11 @@
 use common::protocol::Session;
 use common::protocol::conn::Controls;
 use sark_h2::{conn::event::Event, stream::Id};
-use sark_http::preface::CLIENT_PREFACE;
+use sark_http::field::metadata::block::{Plan, Response};
+use sark_http::preface::CLIENT;
 pub mod common;
 
 use sark_h2::{
-    ClientRole, ServerRole,
     conn::{Error, config, machine::Connection},
     frame,
     frame::{Ack, layout::Header, numbers::SettingId},
@@ -13,7 +13,7 @@ use sark_h2::{
 
 #[test]
 fn server_starts_settings() {
-    let conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let conn = Connection::<Plan>::try_new().expect("server fixture");
     let out = conn.output().0;
     let h = Header::parse(out).expect("valid protocol fixture must be accepted");
     assert!((h.kind) == (frame::numbers::Type::Settings));
@@ -22,11 +22,11 @@ fn server_starts_settings() {
 
 #[test]
 fn client_starts_frames() {
-    let conn = Connection::<ClientRole>::try_new().expect("client fixture");
+    let conn = Connection::<Response>::try_new().expect("client fixture");
     let out = conn.output().0;
-    assert!(out.len() >= CLIENT_PREFACE.len());
-    assert_eq!(&out[..CLIENT_PREFACE.len()], CLIENT_PREFACE);
-    let after = &out[CLIENT_PREFACE.len()..];
+    assert!(out.len() >= CLIENT.len());
+    assert_eq!(&out[..CLIENT.len()], CLIENT);
+    let after = &out[CLIENT.len()..];
     let h = Header::parse(after).expect("valid protocol fixture must be accepted");
     assert!((h.kind) == (frame::numbers::Type::Settings));
     assert!(h.flags.0 == 0);
@@ -34,7 +34,7 @@ fn client_starts_frames() {
 
 #[test]
 fn client_starts_event() {
-    let mut conn = Connection::<ClientRole>::try_new().expect("client fixture");
+    let mut conn = Connection::<Response>::try_new().expect("client fixture");
     let ev = Session::new(&mut conn)
         .try_event()
         .expect("decode input")
@@ -44,10 +44,10 @@ fn client_starts_event() {
 
 #[test]
 fn server_accepts_preface() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     let _ = conn
         .ingress()
-        .ingest(CLIENT_PREFACE)
+        .ingest(CLIENT)
         .expect("valid protocol fixture must be accepted");
     let ev = Session::new(&mut conn)
         .try_event()
@@ -58,42 +58,46 @@ fn server_accepts_preface() {
 
 #[test]
 fn server_rejects_preface() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
-    let mut bad = CLIENT_PREFACE.to_vec();
-    *bad.last_mut()
-        .expect("valid protocol fixture must be accepted") = b'X';
-    assert!(matches!(
-        conn.ingress().ingest(&bad),
-        Err(Error::BadPreface {
-            offset: 23,
-            expected: b'\n',
-            actual: b'X',
-        })
-    ));
+    for offset in [0, CLIENT.len() - 1] {
+        let mut conn = Connection::<Plan>::try_new().expect("server fixture");
+        let mut bad = CLIENT.to_vec();
+        bad[offset] = b'X';
+        let split = bad.len() - 1;
+        let _ = conn
+            .ingress()
+            .ingest(&bad[..split])
+            .expect("partial preface");
+        assert!(conn.next_event().is_none());
+        assert!(matches!(
+            conn.ingress().ingest(&bad[split..]),
+            Err(Error::BadPreface { offset: at, expected, actual: b'X' })
+                if at == offset && expected == CLIENT[offset]
+        ));
+    }
 }
 
 #[test]
 fn server_waits_for_preface() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
-    let partial = &CLIENT_PREFACE[..23];
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
+    let partial = &CLIENT[..23];
     let _ = conn
         .ingress()
         .ingest(partial)
         .expect("valid protocol fixture must be accepted");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 }
 
 #[test]
 fn server_joins_preface() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     let _ = conn
         .ingress()
-        .ingest(&CLIENT_PREFACE[..10])
+        .ingest(&CLIENT[..10])
         .expect("valid protocol fixture must be accepted");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let _ = conn
         .ingress()
-        .ingest(&CLIENT_PREFACE[10..])
+        .ingest(&CLIENT[10..])
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -103,11 +107,11 @@ fn server_joins_preface() {
 
 #[test]
 fn server_blocks_early_ping() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
     let _ = conn
         .ingress()
-        .ingest(CLIENT_PREFACE)
+        .ingest(CLIENT)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -126,7 +130,7 @@ fn server_blocks_early_ping() {
 
 #[test]
 fn client_blocks_early_ping() {
-    let mut conn = Connection::<ClientRole>::try_new().expect("client fixture");
+    let mut conn = Connection::<Response>::try_new().expect("client fixture");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PrefaceComplete)
@@ -145,9 +149,9 @@ fn client_blocks_early_ping() {
 
 #[test]
 fn server_accepts_push_one() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
-    let mut preface = CLIENT_PREFACE.to_vec();
+    let mut preface = CLIENT.to_vec();
     preface.extend_from_slice(
         &Controls::new(Ack::Required)
             .try_settings(&[(SettingId::EnablePush as u16, 1)])
@@ -167,17 +171,17 @@ fn server_accepts_push_one() {
 
 #[test]
 fn client_push_starts_off() {
-    let conn = Connection::<ClientRole>::try_new().expect("client fixture");
+    let conn = Connection::<Response>::try_new().expect("client fixture");
     assert!((conn.status().peer().enable_push) == (config::Push::Disabled));
 }
 
 #[test]
 fn rejects_initial_ack() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
     let _ = conn
         .ingress()
-        .ingest(CLIENT_PREFACE)
+        .ingest(CLIENT)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -196,11 +200,11 @@ fn rejects_initial_ack() {
 
 #[test]
 fn rejects_initial_unknown() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
     let _ = conn
         .ingress()
-        .ingest(CLIENT_PREFACE)
+        .ingest(CLIENT)
         .expect("valid protocol fixture must be accepted");
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
@@ -216,12 +220,12 @@ fn rejects_initial_unknown() {
 
 #[test]
 fn joins_initial_settings() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
     let settings = Controls::new(Ack::Required)
         .try_settings(&[])
         .expect("protocol fixture");
-    let mut first = CLIENT_PREFACE.to_vec();
+    let mut first = CLIENT.to_vec();
     first.extend_from_slice(&settings[..4]);
     let _ = conn
         .ingress()
@@ -231,7 +235,7 @@ fn joins_initial_settings() {
         Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::PrefaceComplete)
     ));
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
 
     let _ = conn
         .ingress()
@@ -245,11 +249,11 @@ fn joins_initial_settings() {
 
 #[test]
 fn parses_pipeline() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server fixture");
+    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
     conn.transfer().drain(usize::MAX);
 
     let mut feed = Vec::new();
-    feed.extend_from_slice(CLIENT_PREFACE);
+    feed.extend_from_slice(CLIENT);
     feed.extend_from_slice(
         &Controls::new(Ack::Required)
             .try_settings(&[])
@@ -286,8 +290,8 @@ fn parses_pipeline() {
 
 #[test]
 fn preserves_initial_frame() {
-    let mut conn = Connection::<ServerRole>::try_new().expect("server");
-    let mut wire = CLIENT_PREFACE.to_vec();
+    let mut conn = Connection::<Plan>::try_new().expect("server");
+    let mut wire = CLIENT.to_vec();
     wire.extend_from_slice(
         &Controls::new(Ack::Required)
             .try_ping([0; 8])

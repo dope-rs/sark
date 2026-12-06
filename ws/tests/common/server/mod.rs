@@ -145,12 +145,12 @@ impl Plan {
                 >::new(config, wire::Identity)
                 .with_bound(Some(bound))
                 .with_timing(timing);
-                let hash = HashState::new(&core.driver(), listener::Domain::for_listener(0));
-                let prepared = install.prepare(hash, &mut core.driver())?;
+                let hash = HashState::new(core.driver(), listener::Domain::for_listener(0));
+                let prepared = install.prepare(hash, core.driver())?;
                 let mut watch = listener::Watch::new();
                 let result = {
                     let (watch, wait) = watch.split();
-                    let native = prepared.build(app, watch, &mut core.driver())?;
+                    let native = prepared.build(app, watch, core.driver())?;
                     Session::run_for(core, native, GUARD, |app| body(app, wait))
                 };
                 Ok((result, watch.error()))

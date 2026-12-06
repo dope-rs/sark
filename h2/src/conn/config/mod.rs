@@ -122,7 +122,7 @@ impl Settings {
         Ok(())
     }
 
-    fn wire<R: crate::Role>(&self) -> inline::Bytes<42> {
+    fn wire<R: block::Initial>(&self) -> inline::Bytes<42> {
         let mut bytes = inline::Bytes::from([0; 42]);
         let params = [
             Some(Self::param(
@@ -215,7 +215,7 @@ impl Default for Config {
 }
 
 #[derive(Clone, Copy)]
-pub struct Validated<R: crate::Role> {
+pub struct Validated<R: block::Initial> {
     pub(super) local: Settings,
     pub(super) recv_window_target: flow::Target,
     pub(super) streams: map::Plan,
@@ -235,7 +235,7 @@ pub(super) struct BufferPlans {
     pub(super) ingress: queue::Capacity,
 }
 
-impl<R: crate::Role> Validated<R> {
+impl<R: block::Initial> Validated<R> {
     pub fn open<'d, F, C, A, E>(self) -> Result<machine::Connection<'d, R, F, C, A, E>, conn::Build>
     where
         F: rules::Policy,

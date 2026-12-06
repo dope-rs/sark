@@ -15,16 +15,12 @@ use dope::{
         port::{self, Slot, error::Write},
     },
 };
-use dope_fiber::reply::{self, recv, usage::Usage};
+use dope_fiber::reply::{self, recv};
 use o3::{buffer::pool, mem::slot};
 
 use crate::{
     config::report,
-    exchange::{
-        net,
-        request::{Encoded, Kind},
-        response::phases,
-    },
+    exchange::{net, request::Encoded, response::phases},
 };
 
 #[must_use = "the response stream must be consumed to observe the response"]
@@ -37,17 +33,7 @@ pub struct Stream<
     F: report::raw::Policy<E> = report::Never,
 > {
     conn: conn::Id<'d, ID>,
-    reply: Option<
-        reply::raw::Receiver<
-            &'app reply::raw::Arena<
-                'd,
-                net::Outcome<'d, <F as report::raw::Policy<E>>::Stored>,
-                Usage,
-                net::Outcome<'d, <F as report::raw::Policy<E>>::Stored>,
-                Kind,
-            >,
-        >,
-    >,
+    reply: Option<reply::raw::Receiver<&'app net::Responses<'d, F::Stored>>>,
     io: &'app port::Port<'d, pool::Cursor, ID>,
     state: client::Bound<'app, 'd, B, NonZero<u8>>,
 }

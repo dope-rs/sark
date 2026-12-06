@@ -20,7 +20,10 @@ impl Bytes {
 
 impl Codec for Bytes {
     type Encode = Vec<u8>;
-    type Decode<'a, 'd> = Vec<u8> where 'd: 'a;
+    type Decode<'a, 'd>
+        = Vec<u8>
+    where
+        'd: 'a;
     type Owned<'d> = Vec<u8>;
 
     fn encode<S: encode::Sink>(
@@ -38,10 +41,7 @@ impl Codec for Bytes {
         Ok(Self::read(input))
     }
 
-    fn decode_frame<'d>(
-        &mut self,
-        frame: message::Frame<'d>,
-    ) -> Result<Self::Owned<'d>, Status> {
+    fn decode_frame<'d>(&mut self, frame: message::Frame<'d>) -> Result<Self::Owned<'d>, Status> {
         Ok(Self::read(&frame))
     }
 }

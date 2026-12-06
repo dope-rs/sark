@@ -7,7 +7,10 @@ use o3::{
 };
 
 use crate::{
-    field::{self, metadata::packed::{Decoded, prefix}},
+    field::{
+        self,
+        metadata::packed::{Decoded, prefix},
+    },
     payload::compress::dynamic::ENTRY_OVERHEAD,
     request::query::Entries,
 };
@@ -99,10 +102,7 @@ pub struct Fields {
 }
 
 impl Fields {
-    pub fn target(
-        &self,
-        range: ops::Range<usize>,
-    ) -> Option<Entries<'_, true>> {
+    pub fn target(&self, range: ops::Range<usize>) -> Option<Entries<'_, true>> {
         Entries::target(&self.storage, range)
     }
 
@@ -133,7 +133,6 @@ impl Bytes {
     ) -> Self {
         Self { storage }
     }
-
 }
 
 impl AsRef<[u8]> for Bytes {
@@ -317,7 +316,8 @@ impl<B: Block> Writer<B> {
             limit.max(prefix)
         } else {
             let covered = ENTRY_OVERHEAD - prefix::Prefix::LEN;
-            limit.checked_add(prefix.saturating_sub(covered))
+            limit
+                .checked_add(prefix.saturating_sub(covered))
                 .ok_or((limit, pool::LayoutError::CapacityTooLarge))?
         };
         pool::Layout::new(base.slots() as usize, capacity).map_err(|error| (capacity, error))

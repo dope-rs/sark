@@ -2,19 +2,20 @@ use std::convert::Infallible;
 
 use dope::{
     core::driver::{self, route::Identity, schedule::app},
-    manifold::client::conn,
+    manifold::client::{close, conn, deadline, port},
 };
-use dope_fiber::reply::{self, order::Depth};
+use dope_fiber::reply::{self, order::Depth, recv::attach};
 use o3::{
     base::cell::region,
-    depot::{self, arena::slab},
+    buffer::pool,
+    depot::{self, arena::slab, queue::links},
 };
 
 use crate::{
     capacity,
     config::report,
     exchange::net::{
-        self, Lane, ReadyQueue as _,
+        self, Lane,
         pools::{Entry, Pool, State, sealed::row},
     },
     exchange::reuse,
@@ -36,22 +37,96 @@ pub(crate) struct Bound<
 impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<E>>
     Bound<'s, 'd, ID, Tag, E, F>
 {
+    /// Visits ready slots once and preserves FIFO on report exhaustion.
+    pub(in crate::exchange::net) fn acquire(
+        owner: &'s Pool<'d, ID, Tag, E, F>,
+        driver: &mut driver::Local<'d>,
+        tag: Tag,
+        io: &port::Port<'d, pool::Cursor, ID>,
+    ) -> net::Acquire<Self, F::Detail<'s>>
+    where
+        E: 's,
+    {
+        if owner.responses.is_exhausted() {
+            return net::Acquire::Reply(attach::Error::IdentityExhausted);
+        }
+        let mut now = None;
+        let mut first = None;
+        let mut blocked = false;
+        let head = tag.head(&owner.origins);
+        while let Some(index) = head.first() {
+            if first == Some(index) {
+                break;
+            }
+            let entry = unsafe { owner.entries.get_unchecked(index.get()) };
+            unsafe { head.detach_hook::<true, 0, _>(&owner.entries[..], index, entry.hook()) }
+                .0
+                .idle();
+            let Some(bound) = owner.ready_bound(entry) else {
+                continue;
+            };
+            match entry
+                .admission
+                .get()
+                .claim(&mut now, driver.driver_ref().clock())
+            {
+                reuse::Claim::Ready => {}
+                reuse::Claim::Expired => {
+                    let id = bound.close(driver.region_token());
+                    io.close(
+                        id,
+                        close::Directive::reconnect(close::Reason::Timeout(
+                            deadline::Kind::Lifetime,
+                        )),
+                    );
+                    continue;
+                }
+                reuse::Claim::Unavailable => continue,
+            }
+            let reply = bound.lane();
+            match reply.admission(driver.region_token()) {
+                Err(slab::Vacancy::IdentityExhausted) => {
+                    return net::Acquire::Reply(attach::Error::IdentityExhausted);
+                }
+                Err(slab::Vacancy::Full) => continue,
+                Ok(_) => {}
+            }
+            match bound.arm(driver.region_token()) {
+                report::Arm::Ready => {
+                    return net::Acquire::Ready(bound);
+                }
+                report::Arm::Failed(error) => return net::Acquire::Failed(error),
+                report::Arm::Exhausted => {
+                    blocked = true;
+                    bound.enqueue();
+                    first.get_or_insert(index);
+                }
+            }
+        }
+        if blocked {
+            net::Acquire::FailureReport
+        } else {
+            net::Acquire::Pending
+        }
+    }
+
     pub(crate) fn maintain(
         owner: &'s Pool<'d, ID, Tag, E, F>,
         work: app::Work<'_, 'd>,
         token: &mut region::Token<region::Identity<'d>>,
     ) -> Option<Tag> {
         let lane = owner.responses.maintain(work, token)?.index();
-        owner
-            .ready_bound(row(&owner.entries, lane))?
-            .available(token)
+        let entry = row(&owner.entries, lane);
+        owner.ready_bound(entry)?.available(token)
     }
 
     pub(in crate::exchange::net) const fn connection(&self) -> conn::Id<'d, ID> {
         self.id
     }
 
-    pub(in crate::exchange::net::pools) fn entry(&self) -> &'s Entry<'d, ID, Tag, F::State<'d>> {
+    pub(in crate::exchange::net::pools) fn entry(
+        &self,
+    ) -> &'s depot::raw::Node<Entry<'d, ID, Tag, F::State<'d>>> {
         row(
             &self.owner.entries,
             reply::raw::LaneIndex::from_conn(self.id.lane()),
@@ -72,7 +147,10 @@ impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<
     pub(in crate::exchange::net::pools) fn arm(
         &self,
         token: &mut region::Token<region::Identity<'d>>,
-    ) -> report::Arm<F::Stored> {
+    ) -> report::Arm<F::Detail<'s>>
+    where
+        E: 's,
+    {
         unsafe { F::arm(&self.owner.reports, &self.entry().report, token) }
     }
 
@@ -152,26 +230,41 @@ impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<
         {
             return None;
         }
-        Some(self.enqueue(token))
+        Some(self.enqueue())
     }
 
-    pub(in crate::exchange::net::pools) fn enqueue(
-        &self,
-        token: &mut region::Token<region::Identity<'d>>,
-    ) -> Tag {
-        let tag = self.tag;
-        if self.owner.failure.get().is_none()
-            && let Err(cause) = self.owner.ready.push_back(token, self.id, tag)
-        {
-            self.owner.failure.set(Some(cause));
+    pub(in crate::exchange::net::pools) fn enqueue(&self) -> Tag {
+        let index = links::Index::from(self.id.index());
+        let hook = self.entry().hook();
+        if !index.is_linked(hook) {
+            unsafe {
+                self.tag.head(&self.owner.origins).link_back::<0, _>(
+                    &self.owner.entries[..],
+                    index,
+                    hook,
+                );
+            }
         }
-        tag
+        self.tag
     }
 
-    pub(in crate::exchange::net) fn seal(&self, token: &mut region::Token<region::Identity<'d>>) {
-        let entry = self.entry();
-        entry.admission.set(reuse::Admission::Sealed);
-        self.owner.ready.remove(token, self.id);
+    pub(in crate::exchange::net::pools) fn remove(&self) {
+        let index = links::Index::from(self.id.index());
+        let hook = self.entry().hook();
+        if index.is_linked(hook) {
+            unsafe {
+                self.tag
+                    .head(&self.owner.origins)
+                    .detach_hook::<false, 0, _>(&self.owner.entries[..], index, hook)
+            }
+            .0
+            .idle();
+        }
+    }
+
+    pub(in crate::exchange::net) fn seal(&self) {
+        self.entry().admission.set(reuse::Admission::Sealed);
+        self.remove();
     }
 
     pub(in crate::exchange::net) fn close(
@@ -183,8 +276,7 @@ impl<'s, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<
         if matches!(entry.state.get(), State::Ready(..) | State::Receiving(..)) {
             entry.state.set(State::Closing(id, self.tag));
             self.lane().deactivate(token);
-            entry.admission.set(reuse::Admission::Sealed);
-            self.owner.ready.remove(token, self.id);
+            self.seal();
         }
         id
     }

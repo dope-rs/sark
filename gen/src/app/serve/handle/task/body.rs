@@ -121,17 +121,15 @@ impl Stage {
     }
 
     pub(super) fn name<M>(self, item: &serve::RouteSpec<'_, M>) -> syn::Ident {
-        let (family, phase) = match self {
-            Self::Buffered(phase) => ("Buffered", phase),
-            Self::BufferedFinish => return format_ident!("{}BufferedFinish", item.prepared),
-            Self::Ready => return format_ident!("{}BufferedReady", item.prepared),
-            Self::Receiving(phase) => ("Receiving", phase),
+        let suffix = match self {
+            Self::Buffered(Phase::Open) => return item.prepared.clone(),
+            Self::Buffered(Phase::Finished) => "BufferedFinished",
+            Self::BufferedFinish => "BufferedFinish",
+            Self::Ready => "BufferedReady",
+            Self::Receiving(Phase::Open) => "ReceivingOpen",
+            Self::Receiving(Phase::Finished) => "ReceivingFinished",
         };
-        let suffix = match phase {
-            Phase::Open => "Open",
-            Phase::Finished => "Finished",
-        };
-        format_ident!("{}{family}{suffix}", item.prepared)
+        format_ident!("{}{suffix}", item.prepared)
     }
 
     pub(super) fn product<M>(
@@ -471,11 +469,14 @@ fn define_h3<M>(
                 #(#tags)*
             }
         },
-        (ty, quote! {
-            const { <Self::Incoming>::__LAYOUT };
-            let mut input = input;
-            match *input { #(#release)* }
-        }),
+        (
+            ty,
+            quote! {
+                const { <Self::Incoming>::__LAYOUT };
+                let mut input = input;
+                match *input { #(#release)* }
+            },
+        ),
     )
 }
 

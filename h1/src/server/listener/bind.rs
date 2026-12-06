@@ -3,8 +3,8 @@
 use dope::core::driver;
 use dope::core::driver::route::Identity;
 use dope::manifold::network::listener::handler;
-use dope::net::link::egress::data;
 use dope::manifold::network::wire;
+use dope::net::link::egress::data;
 use o3::alloc;
 use sark_core::duplex;
 
@@ -25,8 +25,14 @@ pub trait Bind<'w, 'd: 'w, ID: Identity>: Sized {
     type Input;
     type Egress: data::raw::Payload<'d> + 'd;
     type Error;
-    type Application<'c, D>: handler::Application<'w, 'd, ID, Wire = Self::Wire, Input = Self::Input, Egress = Self::Egress>
-        + duplex::Application<'d>
+    type Application<'c, D>: handler::Application<
+            'w,
+            'd,
+            ID,
+            Wire = Self::Wire,
+            Input = Self::Input,
+            Egress = Self::Egress,
+        > + duplex::Application<'d>
     where
         'd: 'c,
         D: policies::Policy<'d, ID>;

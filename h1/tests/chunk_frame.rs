@@ -1,7 +1,10 @@
 pub mod common;
 
 use common::body::chunks;
-use dope::{core::io::transfer, net::link::egress::data::{self, Offset}};
+use dope::{
+    core::io::transfer,
+    net::link::egress::data::{self, Offset},
+};
 use dope_test::alloc::Tracker;
 use o3::buffer::{self, Residency, hold, resident, storage};
 use sark_h1::session::output::Frame;
@@ -62,10 +65,9 @@ fn retains_chunk_owner() {
     let owner = storage::Shared::try_copy(source).expect("chunk owner");
     let resident = owner.resident();
     let pointer = owner.as_ref().as_ptr();
-    let chunk = Chunk::try_new(storage::Shared::<resident::State<'_>>::from(owner)).expect("non-empty chunk");
-    let ((body, end), allocs) = Tracker::count(|| {
-        (Frame::chunk(chunk), Frame::terminator())
-    });
+    let chunk = Chunk::try_new(storage::Shared::<resident::State<'_>>::from(owner))
+        .expect("non-empty chunk");
+    let ((body, end), allocs) = Tracker::count(|| (Frame::chunk(chunk), Frame::terminator()));
     assert_eq!(allocs, 0);
     assert_eq!(
         body.charge(),

@@ -47,19 +47,18 @@ fn server_bidi_admission() {
     peer.finished.insert(5);
     let finish = Pump::new(&mut peer, &mut conn).event(Id::new(5).expect("server stream"));
     for (raw, result) in [(1, append), (5, finish)] {
-        let error = result.err().expect("server-initiated bidirectional stream");
-        assert_eq!(error, Error::RequestStream { stream_id: raw });
+        let error = Error::RequestStream { stream_id: raw };
         assert_eq!(error.code::<false>(), ErrorCode::StreamCreation);
+        assert_eq!(result, Err(error), "server-initiated bidirectional stream");
     }
     let reset =
         Receive::new(&mut conn).reset(Id::new(9).expect("server stream"), None, Code::from_u16(0));
     let stop =
         Receive::new(&mut conn).stop(Id::new(13).expect("server stream"), None, Code::from_u16(0));
     for (raw, result) in [(9, reset), (13, stop)] {
-        let (error, charge) = result.err().expect("server-initiated bidirectional stream");
-        assert_eq!(error, Error::RequestStream { stream_id: raw });
+        let error = Error::RequestStream { stream_id: raw };
         assert_eq!(error.code::<false>(), ErrorCode::StreamCreation);
-        assert!(charge.is_empty());
+        assert_eq!(result, Err((error, Default::default())));
     }
     assert!(next_event(&mut conn).expect("no events").is_none());
     Send::new(&mut conn)
@@ -130,21 +129,16 @@ fn push_id_retirement() {
                     .is_ok()
             );
         }
-        let error = Receive::new(&mut conn)
-            .borrowed(
-                Id::new(7).expect("second push stream"),
-                &prefix,
-                Boundary::More,
-            )
-            .err()
-            .expect("push id reuse");
-        assert_eq!(
-            error,
-            Error::Push(push::Error::Duplicate {
-                push_id: VarInt::MAX
-            })
+        let result = Receive::new(&mut conn).borrowed(
+            Id::new(7).expect("second push stream"),
+            &prefix,
+            Boundary::More,
         );
+        let error = Error::Push(push::Error::Duplicate {
+            push_id: VarInt::MAX,
+        });
         assert_eq!(error.code::<false>(), ErrorCode::Id);
+        assert_eq!(result, Err(error), "push id reuse");
     }
 }
 
@@ -194,25 +188,20 @@ fn push_history_capacity() {
         next_event(&mut conn).expect("push headers"),
         Some(Event::PushHeaders { push_id: 0, .. })
     ));
-    let error = Receive::new(&mut conn)
-        .owned(
-            Id::new(7).expect("second push stream"),
-            VarInt::new(1)
-                .expect("push id")
-                .try_stream(&[])
-                .expect("push prefix"),
-            Boundary::More,
-        )
-        .err()
-        .expect("connection push history capacity");
-    assert_eq!(
-        error,
-        Error::Push(push::Error::Capacity {
-            push_id: 1,
-            capacity: 1
-        })
+    let result = Receive::new(&mut conn).owned(
+        Id::new(7).expect("second push stream"),
+        VarInt::new(1)
+            .expect("push id")
+            .try_stream(&[])
+            .expect("push prefix"),
+        Boundary::More,
     );
+    let error = Error::Push(push::Error::Capacity {
+        push_id: 1,
+        capacity: 1,
+    });
     assert_eq!(error.code::<false>(), ErrorCode::ExcessiveLoad);
+    assert_eq!(result, Err(error), "connection push history capacity");
 }
 
 #[test]
@@ -295,9 +284,9 @@ fn promise_fields_match() {
             Boundary::More,
         );
         if raw == 8 {
-            let error = result.err().expect("different promise fields");
-            assert_eq!(error, Error::Push(push::Error::Mismatch { push_id: 0 }));
+            let error = Error::Push(push::Error::Mismatch { push_id: 0 });
             assert_eq!(error.code::<false>(), ErrorCode::GeneralProtocol);
+            assert_eq!(result, Err(error), "different promise fields");
         } else {
             result.expect("same decompressed fields");
             assert!(matches!(

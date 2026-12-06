@@ -7,7 +7,8 @@ use dope_test::alloc::Tracker;
 use o3::{alloc, buffer::storage::Shared};
 use sark_core::manifold::stream::Boundary;
 use sark_h2::hpack::encode::{self, Encoder, Mode};
-use sark_h2::{ServerRole, conn::Error, frame::Block};
+use sark_h2::{conn::Error, frame::Block};
+use sark_http::field::metadata::block::Plan;
 use sark_http::field::metadata::{hpack::decode, integer::PrefixedInt, map::record::Entry};
 
 #[global_allocator]
@@ -63,12 +64,12 @@ fn huffman_allocation_error() {
     let wire = Literal::new(field.name, field.value)
         .try_encode(false)
         .expect("literal");
-    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+    let mut conn = Session::<Plan>::try_connect().expect("connection");
     let first = Frame::new(1, &[])
         .try_headers(Boundary::End, Block::More)
         .expect("HEADERS");
     let _ = conn.ingress().ingest(&first).expect("header storage");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let last = Frame::new(1, &wire)
         .try_continue(Block::End)
         .expect("CONTINUATION");
@@ -86,12 +87,12 @@ fn huffman_allocation_error() {
 fn fragment_alloc_error() {
     let field = GET[3];
     let wire = Literal::new(field.name, field.value).encode_plain(false);
-    let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+    let mut conn = Session::<Plan>::try_connect().expect("connection");
     let first = Frame::new(1, &[])
         .try_headers(Boundary::End, Block::More)
         .expect("HEADERS");
     let _ = conn.ingress().ingest(&first).expect("header storage");
-    assert!(conn.next().is_none());
+    assert!(conn.next_event().is_none());
     let part = Frame::new(1, &wire[..3])
         .try_continue(Block::More)
         .expect("CONTINUATION");
@@ -115,7 +116,7 @@ fn index_alloc_error() {
                     .try_encode(0x20, &mut update)
                     .is_ok()
             );
-            let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+            let mut conn = Session::<Plan>::try_connect().expect("connection");
             let first = Frame::new(1, &update)
                 .try_headers(Boundary::End, Block::More)
                 .expect("HEADERS");
@@ -123,7 +124,7 @@ fn index_alloc_error() {
                 .ingress()
                 .ingest(&first)
                 .expect("header storage and table limit");
-            assert!(conn.next().is_none());
+            assert!(conn.next_event().is_none());
             let chain = if chunk == INDEXED_AUTHORITY.len() {
                 Block::End
             } else {
@@ -147,7 +148,7 @@ fn index_alloc_error() {
 #[test]
 fn rejects_missing_name() {
     for chunk in [MISSING_INDEXED_NAME.len(), 1] {
-        let mut conn = Session::<ServerRole>::try_connect().expect("connection");
+        let mut conn = Session::<Plan>::try_connect().expect("connection");
         let first = Frame::new(1, &[])
             .try_headers(Boundary::End, Block::More)
             .expect("HEADERS");

@@ -88,7 +88,7 @@ impl<'a, 'd, I: Copy, R: Copy + 'd> Policy<'d, R>
     }
 }
 
-impl<'a, 'frame, 'd, Ranges: Copy + 'd> Policy<'d, Ranges> for &'a mut &'frame [u8] {
+impl<'frame, 'd, Ranges: Copy + 'd> Policy<'d, Ranges> for &mut &'frame [u8] {
     type Part = &'frame [u8];
 
     fn count(&self) -> segments::Count {
@@ -145,6 +145,10 @@ pub struct Len(usize);
 impl Len {
     pub const fn len(&self) -> usize {
         self.0
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.0 == 0
     }
 }
 
