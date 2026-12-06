@@ -263,7 +263,14 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Bo
         }
     }
 
-    pub(in crate::manifold) fn stop<'scope, L: rotation::Policy<'d>, E, O, B, const SEND_STOP: bool>(
+    pub(in crate::manifold) fn stop<
+        'scope,
+        L: rotation::Policy<'d>,
+        E,
+        O,
+        B,
+        const SEND_STOP: bool,
+    >(
         state: &mut server::Session<'d, A, ID, L, E, M>,
         id: requests::Id,
         mut app: Pin<&mut A>,
