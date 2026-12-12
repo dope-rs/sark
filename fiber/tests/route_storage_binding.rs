@@ -1,5 +1,6 @@
 pub mod common;
 
+use dope::manifold::network::listener::native::Fixed;
 use std::{cell::Cell, hint, num::NonZero, time::Duration};
 
 use dope::core::driver::{Binding, route::KeyTag, schedule::ready::task::owner, settings};
@@ -32,18 +33,18 @@ fn listener_prepares() {
     let failures = Cell::new(Vec::new());
     let state = State(&failures);
     Executor((), settings::Config::for_profile::<Throughput>())
-        .try_clean(|core| {
+        .try_clean(|core, _: &mut (), _| {
             let clock = date::Clock::new().expect("HTTP date clock");
             let owners = owner::Capacity::new(NonZero::<u32>::MIN);
             for fail in [true, false] {
                 Token::scope(|brand| {
                     let binding = Binding::new(core.driver_ref().timer(), owners);
                     let build = || {
-                        GlobalBudgetApp::try_new::<wire::Identity, KeyTag<0>, _, _>(
+                        GlobalBudgetApp::try_new::<wire::Identity, KeyTag<0>, Fixed, _, _>(
                             brand,
                             &state,
                             Config::new(1),
-                            Disabled,
+                            Disabled(()),
                             binding,
                             policies::HeadOnly,
                             &clock,

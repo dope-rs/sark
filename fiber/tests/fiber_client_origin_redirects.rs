@@ -8,14 +8,14 @@ use common::client::{
     config::FLAVORS,
     routes::*,
     runtime::{
-        cases::{Flavor, Request},
+        cases::Request,
         peer,
     },
 };
 use dope::{core::platform::thread, runtime::process};
 use dope_test::harness::{GUARD, peer::TcpAcceptor};
 use sark_client::config::Config;
-use sark_client::{Error, RequestError, Safety, protocol::redirect};
+use sark_client::{Error, Safety, protocol::redirect};
 use sark_http::{method::Known, payload::response::status};
 
 const TO_B: &[u8] =
@@ -26,41 +26,24 @@ const MISSING: &[u8] =
 
 #[test]
 fn follows_origin_redirects() -> Result<(), peer::Run> {
-    let cases: &[(&[(&str, &[u8])], &[u8])] = &[
-        (&[
-            ("/start", b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
-            ("/final", b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\narrived"),
-        ], b"arrived"),
-        (&[
-            ("/a", TO_B),
-            ("/b", b"HTTP/1.1 301 Moved Permanently\r\nLocation: /c\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
-            ("/c", b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndone"),
-        ], b"done"),
-        (&[
-            ("/dir/start", b"HTTP/1.1 302 Found\r\nLocation: next\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
-            ("/dir/next", KEEP_OK),
-        ], b"ok"),
-        (&[
-            ("/item?step=1", b"HTTP/1.1 302 Found\r\nLocation: ?step=2\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
-            ("/item?step=2", KEEP_OK),
-        ], b"ok"),
+    let routes: &[(&str, &[u8])] = &[
+        ("/dir/start", b"HTTP/1.1 302 Found\r\nLocation: next\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
+        ("/dir/next", b"HTTP/1.1 301 Moved Permanently\r\nLocation: /item?step=1\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
+        ("/item?step=1", b"HTTP/1.1 302 Found\r\nLocation: ?step=2\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"),
+        ("/item?step=2", KEEP_OK),
     ];
-    for &(routes, expected) in cases {
-        let path = routes[0].0;
-        peer::Reply::Get(routes, MISSING).run(|addr| {
-            for flavor in FLAVORS {
-                flavor
-                    .get(addr, path)
-                    .run(|result| {
-                        let response = result.expect("redirect response");
-                        assert_eq!(response.status(), status::Code::OK, "{path}");
-                        assert!(response.chunks().flatten().eq(expected), "{path}");
-                    })
-                    .expect("drive request fixture");
-            }
-        })?;
-    }
-    Ok(())
+    peer::Reply::Get(routes, MISSING).run(|addr| {
+        for flavor in FLAVORS {
+            flavor
+                .get(addr, "/dir/start")
+                .run(|result| {
+                    let response = result.expect("redirect response");
+                    assert_eq!(response.status(), status::Code::OK);
+                    assert!(response.chunks().flatten().eq(b"ok"));
+                })
+                .expect("drive request fixture");
+        }
+    })
 }
 
 #[test]
@@ -80,25 +63,6 @@ fn redirect_loop_rejected() -> Result<(), peer::Run> {
                 })
                 .expect("drive request fixture");
         }
-    })
-}
-
-#[test]
-fn rejects_cross_origin() -> Result<(), peer::Run> {
-    peer::Reply::Get(&[("/start", CROSS_ORIGIN)], MISSING).run(|addr| {
-        Flavor::Fixed
-            .get(addr, "/start")
-            .run(|outcome| {
-                let failure = outcome
-                    .err()
-                    .expect("cross-origin redirect must be rejected");
-                assert!(failure.safety() == Safety::PossiblyCommitted);
-                assert!(matches!(
-                    failure.cause(),
-                    Error::Request(RequestError::CrossOrigin)
-                ));
-            })
-            .expect("drive request fixture");
     })
 }
 

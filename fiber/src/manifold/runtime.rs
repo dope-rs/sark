@@ -25,9 +25,9 @@ pub trait Storage {
 }
 
 #[doc(hidden)]
-pub struct Direct;
+pub struct Direct<N>(marker::PhantomData<fn() -> N>);
 
-impl Storage for Direct {
+impl<N> Storage for Direct<N> {
     type Target = ();
     type Protocol<Bound> = Bound;
 

@@ -16,7 +16,6 @@ use dope::core::{
     driver::{self, route::Identity, schedule::app::Work},
     io::transfer,
 };
-use dope::manifold::client::port::Drain;
 use dope::manifold::{
     app::receive::Failure,
     client::{
@@ -49,7 +48,7 @@ where
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        Drain::discard(self.root.io.retire(id, work, driver.region_token()))
+        self.root.io.discard(id, work, driver.region_token())
     }
 
     fn quarantine(
@@ -71,6 +70,8 @@ where
     type Codec = Codec;
     type Pending = Infallible;
 
+    const DRIVER_ADMISSION: bool = true;
+
     fn codec(&self) -> &Self::Codec {
         &self.root.codec
     }
@@ -79,16 +80,13 @@ where
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
         output: Destination<'_, 'd, Shared, ID>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &resident::Budget<'d, ID::Path>,
+        _: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, Failure> {
         let id = output.id();
         let sink = output.queue();
-        if !conn.next(work, false)? {
-            return Ok(false);
-        }
         let (storage, parser, state, pending) = conn.parts();
         let port = self.root;
         let region = driver.region_token();
@@ -230,14 +228,11 @@ where
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
         output: Destination<'_, 'd, Shared, ID>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &resident::Budget<'d, ID::Path>,
+        _: &mut A,
         close: &impl close::Request,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, Failure> {
-        if conn.admit(work).is_pending() {
-            return Ok(false);
-        }
         let (storage, parser, state, pending) = conn.parts();
         if let Some(error) = storage.eof(parser) {
             let mut sender = Sender::new(

@@ -1,6 +1,5 @@
 use o3::buffer::{segments, write};
 pub mod branches;
-pub mod chunked;
 pub mod fields;
 pub mod retained;
 pub mod stacks;
@@ -10,8 +9,10 @@ use core::{convert::Infallible, marker::PhantomData};
 
 use sark_fiber::{
     driver::route::{Identity, KeyTag},
-    sark_http::payload::{fixed, response::status::Code},
+    sark_http::payload::response::status::Code,
 };
+
+use crate::common::support::Fixed;
 
 #[sark_fiber::request]
 pub struct Request {
@@ -19,22 +20,16 @@ pub struct Request {
     req: usize,
 }
 
-#[sark_fiber::response(raw)]
-pub struct Response<'d> {
-    status: Code,
-    body: fixed::Body<'d>,
-}
-
 #[sark_fiber::handler]
-pub(crate) fn show<'d>(request: Request) -> Response<'d> {
-    Response {
-        status: if request.req == 0 {
+pub(crate) fn show<'d>(request: Request) -> Fixed<'d> {
+    Fixed::new(
+        if request.req == 0 {
             Code::NOT_FOUND
         } else {
             Code::OK
         },
-        body: fixed::Body::new(b"ok"),
-    }
+        b"ok",
+    )
 }
 
 #[sark_fiber::request]

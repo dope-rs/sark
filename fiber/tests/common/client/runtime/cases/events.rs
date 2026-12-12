@@ -36,14 +36,14 @@ impl Capture {
         app.wait().map_err(Exchange::Wait)?;
         let mut stream = app
             .app
-            .drive(app.handle.stream_get(path))
+            .drive((), app.handle.stream_get(path))
             .map_err(Exchange::Drive)?
             .map_err(Exchange::from)?;
         let mut status = None;
         let mut body = Vec::new();
         let mut trailers = 0;
         let mut info = 0;
-        while let Some(event) = app.app.drive(&mut stream).map_err(Exchange::Drive)? {
+        while let Some(event) = app.app.drive((), &mut stream).map_err(Exchange::Drive)? {
             match event.map_err(Exchange::from)? {
                 Event::Informational(_) => info += 1,
                 Event::Head(head) => status = Some(head.status().as_u16()),

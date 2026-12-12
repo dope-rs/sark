@@ -68,7 +68,7 @@ fn processing_bound() {
                             let handle = app.handle;
                             let result = app
                                 .app
-                                .drive(handle.process(
+                                .drive((), handle.process(
                                     Method::GET,
                                     "/",
                                     &[],
@@ -112,7 +112,7 @@ fn processing_bound() {
                                 None
                             };
                             for _ in 0..2 {
-                                let next = app.app.drive(handle.get("/reuse"))
+                                let next = app.app.drive((), handle.get("/reuse"))
                                     .expect("drive reuse").expect("reused response");
                                 assert_eq!(next.contiguous(), Some(b"decoded".as_slice()));
                                 if let Some(response) = held.take() {
@@ -161,7 +161,7 @@ fn recovers_process_attempt() {
                                 app.wait().expect("fixed client readiness");
                                 let (response, attempt) = app
                                     .app
-                                    .drive(handle.observed(
+                                    .drive((), handle.observed(
                                         Method::GET,
                                         "/retry",
                                         &[],
@@ -188,7 +188,7 @@ fn recovers_process_attempt() {
                                 let handle = app.handle;
                                 let result = app
                                     .app
-                                    .drive(handle.observed(
+                                    .drive((), handle.observed(
                                         Method::GET,
                                         "/retry",
                                         &[],
@@ -290,9 +290,9 @@ fn pending_process_cancels() {
                             let handle = app.handle;
                             let mut called = false;
                             let mut retries = 0;
-                            let failure = app
+                            let Err(failure) = app
                                 .app
-                                .drive(handle.observed(
+                                .drive((), handle.observed(
                                     Method::POST,
                                     "/cancel",
                                     &[],
@@ -304,8 +304,9 @@ fn pending_process_cancels() {
                                     },
                                 ))
                                 .expect("drive pending process")
-                                .err()
-                                .expect("pending timeout");
+                            else {
+                                unreachable!("timeout");
+                            };
                             assert!(!called);
                             assert_eq!(retries, 0);
                             assert_eq!(failure.attempt(), 1);
@@ -314,7 +315,7 @@ fn pending_process_cancels() {
                                 if cause.phase() == phase && cause.elapsed() == elapsed));
                             let next = app
                                 .app
-                                .drive(handle.get("/reuse"))
+                                .drive((), handle.get("/reuse"))
                                 .expect("drive replacement")
                                 .expect("replacement response");
                             assert_eq!(next.contiguous(), Some(b"ok".as_slice()));
@@ -375,11 +376,11 @@ fn manual_completion_checks() {
                     .timeout(total);
                 origins::Plan::new(config, 1, 1, 1)
                     .expect("client plan")
-                    .enter_at(offset,
-|app| {
+                    .enter_at(
+                        offset,
+                        |app, start| {
                             let handle = app.handle;
-                            let start = app.start;
-                            let failure = app.app.drive_on(start, handle.get("/decode"))
+                            let failure = app.app.drive(start, handle.get("/decode"))
                                 .expect("drive cached response")
                                 .err().expect("expired decode or completed checksum error");
                             assert_eq!(failure.attempt(), 1);
@@ -393,7 +394,7 @@ fn manual_completion_checks() {
                                 assert!(matches!(failure.cause(), Error::Timeout(cause)
                                     if cause.phase() == Phase::Decode && cause.elapsed() == Elapsed::Budget));
                             }
-                            let failure = app.app.drive_on(start, handle.get("/expired"))
+                            let failure = app.app.drive(start, handle.get("/expired"))
                                 .expect("drive expired dispatch")
                                 .err().expect("expired dispatch must not submit");
                             assert_eq!(failure.attempt(), 1);
@@ -402,7 +403,7 @@ fn manual_completion_checks() {
                                 if cause.phase() == Phase::Dispatch && cause.elapsed() == Elapsed::Budget));
                             let fresh = start.try_add(start.into_raw().elapsed())
                                 .expect("fresh manual sample");
-                            let response = app.app.drive_on(fresh, handle.get("/reuse"))
+                            let response = app.app.drive(fresh, handle.get("/reuse"))
                                 .expect("drive reuse").expect("reused response");
                             assert_eq!(response.contiguous(), Some(b"decoded".as_slice()));
                         },

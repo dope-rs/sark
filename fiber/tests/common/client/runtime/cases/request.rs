@@ -60,12 +60,15 @@ impl<'a> Request<'a> {
                         app.wait().map_err(diagnostic)?;
                         let outcome = app
                             .app
-                            .drive(app.handle.send_with(
-                                self.method,
-                                self.path,
-                                self.headers,
-                                self.body,
-                            ))
+                            .drive(
+                                (),
+                                app.handle.send_with(
+                                    self.method,
+                                    self.path,
+                                    self.headers,
+                                    self.body,
+                                ),
+                            )
                             .map_err(diagnostic)?
                             .map_err(Failure::widen);
                         check(outcome);
@@ -79,12 +82,15 @@ impl<'a> Request<'a> {
                     (),
                     |app| {
                         app.app
-                            .drive(app.handle.send_with(
-                                self.method,
-                                self.path,
-                                self.headers,
-                                self.body,
-                            ))
+                            .drive(
+                                (),
+                                app.handle.send_with(
+                                    self.method,
+                                    self.path,
+                                    self.headers,
+                                    self.body,
+                                ),
+                            )
                             .map_err(diagnostic)
                             .map(check)
                     },

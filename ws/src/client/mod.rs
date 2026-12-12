@@ -16,7 +16,7 @@ use dope::manifold::network::conn::event;
 use dope::net::link::egress::{self, lane, load};
 use o3::{
     alloc,
-    base::cell::{local, region},
+    base::cell::region,
     buffer::{resident::staging, storage, write::consume::scope},
 };
 use sark_http::{
@@ -219,11 +219,11 @@ pub trait Handler<'d> {
     fn handshake(
         &mut self,
         req: headers::Request<'_>,
-        local: local::Access<'_, region::Identity<'d>>,
+        local: &mut region::Token<region::Identity<'d>>,
     ) -> Result<headers::Encoded, Error>;
-    fn open(&mut self, local: local::Access<'_, region::Identity<'d>>);
-    fn message(&mut self, msg: Message<'_>, local: local::Access<'_, region::Identity<'d>>);
-    fn close(&mut self, closed: Closed, local: local::Access<'_, region::Identity<'d>>);
+    fn open(&mut self, local: &mut region::Token<region::Identity<'d>>);
+    fn message(&mut self, msg: Message<'_>, local: &mut region::Token<region::Identity<'d>>);
+    fn close(&mut self, closed: Closed, local: &mut region::Token<region::Identity<'d>>);
 }
 
 /// Activation failure retaining the caller's exact registration error.

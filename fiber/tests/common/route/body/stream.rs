@@ -20,12 +20,11 @@ use sark_fiber::fiber::{IntoStream, IterStream};
 use sark_http::{
     field::{self, Value},
     literal,
-    payload::response::status,
 };
 
 use crate::common::{
     chunks::{Chunks, Counted, Trace},
-    route::body::OwnedReply,
+    support::Reply,
 };
 
 #[sark_fiber::request]
@@ -110,14 +109,17 @@ sark_fiber::define_route! {
 
 #[sark_fiber::handler]
 pub(crate) fn pending() -> Stream<Chunks<Chunk<'d>>, [field::Entry<'d, Application>; 1]> {
-    Stream::new(Some(Chunks::new(
-        [
-            Chunk::from(b"alpha"),
-            Chunk::from(b"-beta"),
-            Chunk::from(b"-gamma"),
-        ],
-        None,
-    )))
+    Stream::new(Some(
+        Chunks::new(
+            [
+                Chunk::from(b"alpha"),
+                Chunk::from(b"-beta"),
+                Chunk::from(b"-gamma"),
+            ],
+            None,
+        )
+        .end_on_last(true),
+    ))
     .headers([field::Entry::new(
         sark_fiber::header_name!("content-type"),
         literal!(Value::try_bytes(b"text/plain")),
@@ -220,11 +222,8 @@ pub(crate) async fn later<'a>(state: &Failure<'a>) -> Stream<Chunks<Result<Chunk
 }
 
 #[sark_fiber::handler]
-pub(crate) fn next() -> OwnedReply {
-    OwnedReply {
-        status: status::Code::OK,
-        body: b"next".to_vec(),
-    }
+pub(crate) fn next() -> Reply {
+    Reply::ok(b"next".to_vec())
 }
 
 sark_fiber::define_route! {

@@ -185,9 +185,7 @@ fn bad_text() {
         }
         .expect("invalid continuation retry must be admitted for validation");
         let range = frame.range();
-        let error = (frame.prepare(&bad[range]))
-            .err()
-            .expect("invalid continuation retry must be rejected");
+        let error = (frame.prepare(&bad[range])).err().expect("invalid continuation retry must be rejected");
         assert!(
             error
                 == inbound::Fault::Text(fragment::Utf8 {
@@ -237,8 +235,7 @@ fn fragment_retry() {
         _ => None,
     }
     .expect("fragment");
-    let (_, usage) = Tracker::usage(|| first.commit());
-    assert_eq!(usage, (0, 0));
+    Tracker::no_alloc(|| first.commit());
 
     assert_eq!(
         Tracker::fail_after(0, || input.try_prepare(TEXT_SUFFIX)).err(),
@@ -252,8 +249,7 @@ fn fragment_retry() {
         _ => None,
     }
     .expect("message");
-    let (event, usage) = Tracker::usage(|| last.commit());
-    assert_eq!(usage, (0, 0));
+    let event = Tracker::no_alloc(|| last.commit());
     assert!(matches!(
         event,
         fragment::Message::JoinedText(text) if text == "€abcdefghijklmnop"

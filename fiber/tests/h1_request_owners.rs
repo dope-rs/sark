@@ -1,13 +1,12 @@
-use std::convert::Infallible;
 pub mod common;
 
 use std::{thread, time::Duration};
 
 use common::{
-    h1::retained::{self, Echo, NESTED, Post},
-    route::body::retained::EchoDispatch,
+    h1::retained::{Echo, EchoDispatch, NESTED, Post},
+    route::body::retained,
     route::chunked::peer::Peer,
-    server::{MAX_CONNECTIONS, Plan},
+    server::{MAX_CONNECTIONS, Plan, Retained},
 };
 
 #[test]
@@ -15,18 +14,13 @@ fn pipeline_keeps_bytes() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-let failures = &Default::default();
-    Plan::try_serve::<EchoDispatch, _>(
-        plan.with_bound(listener),
-        context,
-        retained::State(failures),
-        sark_fiber::Config::new(MAX_CONNECTIONS),
-    )
-    .expect("server claims and reclamation");
-    let failures = failures.take();
-    assert!(failures.is_empty(), "retention: {failures:?}");
-    Ok::<(), Infallible>(())
-},
+            Retained::default().serve::<retained::EchoDispatch>(
+                plan,
+                context,
+                listener,
+                MAX_CONNECTIONS,
+            )
+        },
         |bind| {
         let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");
 
@@ -63,17 +57,7 @@ fn retains_request_parts() {
         let (pair, plan) = Plan::isolated().expect("isolated listener");
         pair.run(
             |context, listener| {
-                let failures = &Default::default();
-                Plan::try_serve::<retained::EchoDispatch, _>(
-                    plan.with_bound(listener),
-                    context,
-                    retained::State(failures),
-                    sark_fiber::Config::new(MAX_CONNECTIONS),
-                )
-                .expect("server claims and reclamation");
-                let failures = failures.take();
-                assert!(failures.is_empty(), "retention: {failures:?}");
-                Ok::<(), Infallible>(())
+                Retained::default().serve::<EchoDispatch>(plan, context, listener, MAX_CONNECTIONS)
             },
             |bind| {
                 let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");
@@ -120,17 +104,7 @@ fn body_transfer() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let failures = &Default::default();
-            Plan::try_serve::<retained::EchoDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                retained::State(failures),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server claims and reclamation");
-            let failures = failures.take();
-            assert!(failures.is_empty(), "retention: {failures:?}");
-            Ok::<(), Infallible>(())
+            Retained::default().serve::<EchoDispatch>(plan, context, listener, MAX_CONNECTIONS)
         },
         |bind| {
             let payload = vec![b'x'; 16 * 1024];
@@ -154,18 +128,8 @@ fn listener_admission() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-let failures = &Default::default();
-    Plan::try_serve::<retained::EchoDispatch, _>(
-        plan.with_bound(listener),
-        context,
-        retained::State(failures),
-        sark_fiber::Config::new(TASKS),
-    )
-    .expect("server claims and reclamation");
-    let failures = failures.take();
-    assert!(failures.is_empty(), "retention: {failures:?}");
-    Ok::<(), Infallible>(())
-},
+            Retained::default().serve::<EchoDispatch>(plan, context, listener, TASKS)
+        },
         |bind| {
         let head = b"POST /retained/id?q=query HTTP/1.1\r\nHost: x\r\nx-echo-marker: marker\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n";
         let mut sockets = Vec::with_capacity(MAX_CONNECTIONS);
@@ -194,17 +158,7 @@ fn json_transfer() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let failures = &Default::default();
-            Plan::try_serve::<retained::EchoDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                retained::State(failures),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server claims and reclamation");
-            let failures = failures.take();
-            assert!(failures.is_empty(), "retention: {failures:?}");
-            Ok::<(), Infallible>(())
+            Retained::default().serve::<EchoDispatch>(plan, context, listener, MAX_CONNECTIONS)
         },
         |bind| {
             let mut peer = Peer::try_open(bind, Duration::from_secs(3)).expect("connect");

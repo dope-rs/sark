@@ -1,5 +1,6 @@
 pub mod common;
 
+use dope_test::harness::Executor;
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -19,7 +20,7 @@ use common::{
 use dope::{
     core::{
         driver::route::KeyTag,
-        executor::{Build as _, session::OBSERVE},
+        executor::{session::OBSERVE},
     },
     manifold::network::wire,
     manifold::{network::listener, timing::interval::Interval},
@@ -263,11 +264,10 @@ fn late_failure_closes() {
                 let samples = Cell::new(Vec::new());
                 let mut reports = Plan::try_reports(&plan).expect("retirement plan");
                 let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("resources");
-                context.run(layout, (), (), &mut reports,
-                    |(), _, session| Token::scope(|brand| {
+                Executor(context, layout).try_run(&mut reports, |session, domains, root| Token::scope(|brand| {
                         let (install, deadline) = plan.into_install(wire::Identity);
                         let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
-                        let prepared = install.prepare(hash, session.driver()).expect("listener preparation");
+                        let prepared = install.prepare(hash, session.driver(), root.split().1.split().1.rank::<0>()).expect("listener preparation");
                         let binding = prepared.binding(session.driver().driver_ref());
                         let app = StreamFailureDispatch::try_new(
                             brand, &state, Config::new(MAX_CONNECTIONS),
@@ -276,16 +276,15 @@ fn late_failure_closes() {
                         ).expect("stream app");
                         let mut watch = listener::Watch::new();
                         let (watched, wait) = watch.split();
-                        let listener = prepared.build(app, watched, session.driver()).expect("listener build");
+                        let listener = prepared.build(app, watched, session.driver(), domains).expect("listener build");
                         let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                         let root = run::Root::new(listener, &clock, date);
-                        let outcome = OBSERVE.run(session, root, |app| app.drive_until(wait));
+                        let outcome = OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
                         let (drive, shutdown) = watch.finish(outcome).expect("session");
                         assert!(shutdown.is_none(), "{shutdown:?}");
                         let _ = drive.expect("drive");
                     }),
-                    |native| native.expect("retirement"),
-        );
+                ).expect("retirement");
                 client::Shutdown.try_observe(reports).expect("native reclamation");
                 assert_eq!(trace.polls.get(), if method == "HEAD" || version == "HTTP/1.0" { 0 } else { 4 });
                 assert_eq!(trace.drops.get(), 1);

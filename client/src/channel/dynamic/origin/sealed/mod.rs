@@ -2,7 +2,7 @@ use std::{cell, marker, net, num::NonZero};
 
 use dope::core::driver::route::Identity;
 use o3::{
-    alloc::{self, VecExt as _, array},
+    alloc::{VecExt as _, array},
     depot::queue::links,
 };
 use sark_http::uri;
@@ -32,9 +32,9 @@ impl<ID: Identity> Registry<ID> {
         let count = len
             .checked_next_power_of_two()
             .ok_or(BuildError::BucketCapacity { capacity })?;
-        let buckets = array::raw::Block::try_new(count, ())
-            .map_err(BuildError::Allocation)?
-            .repeat_with(|| cell::Cell::new(None));
+        let buckets =
+            array::raw::Block::try_new(count, ()).map_err(BuildError::Allocation)?;
+        let buckets = array::raw::Fill::new(buckets).blank();
         Ok(Self {
             entries: cell::UnsafeCell::new(entries),
             buckets,
@@ -76,9 +76,9 @@ impl<ID: Identity> Registry<ID> {
             // Vec header never borrows those elements, grows, or removes storage.
             let entries = unsafe { &mut *self.entries.get() };
             let len = entries.len();
-            if len == entries.capacity() {
+            let Some(vacant) = entries.vacant() else {
                 return Err(Error::Origin(OriginError::Capacity));
-            }
+            };
             let origin = Authority::try_copy(uri, port)
                 .map_err(OriginError::Allocation)
                 .map_err(Error::Origin)?;
@@ -90,9 +90,7 @@ impl<ID: Identity> Registry<ID> {
                 value: NonZero::<u32>::MIN.saturating_add(len as u32),
                 driver: marker::PhantomData,
             };
-            // SAFETY: len < capacity under this uninterrupted loan. Vacant writes
-            // only the spare end and publishes Vec::len for its normal Drop.
-            unsafe { alloc::raw::Vacant::new(entries) }.insert(Registered {
+            vacant.insert(Registered {
                 ready: links::raw::Chain::new(),
                 hash,
                 index,

@@ -38,6 +38,14 @@ impl Phase {
             elapsed,
         }
     }
+
+    pub(crate) const fn failure<E, M>(self, elapsed: budget::Elapsed) -> crate::Failure<E, M> {
+        let safety = match self {
+            Self::Dispatch | Self::Backoff => crate::Safety::BeforeSubmit,
+            Self::Head | Self::Body | Self::Decode => crate::Safety::PossiblyCommitted,
+        };
+        crate::Failure::new(crate::Error::Timeout(self.expire(elapsed)), safety)
+    }
 }
 
 const _: () = {

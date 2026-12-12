@@ -6,7 +6,7 @@ use sark_core::{
     deadline::Phase,
     life::{Event, Outcome, audit},
 };
-use sark_http::owner::Change;
+use sark_http::owner::{Change, cause::Staging};
 
 use crate::common::h3::proof::{ConnKey, Endpoint, Metric, charge};
 
@@ -59,6 +59,7 @@ pub(super) struct Response {
     pub staging: hold::Charge,
     pub transport: hold::Charge,
     pub handed: hold::Charge,
+    pub discarded: hold::Charge,
     pub linked: hold::Charge,
     pub materialized: usize,
 }
@@ -178,8 +179,18 @@ impl Entry {
                         .try_add(effect.charge())
                         .map_err(Error::Charge)?;
                 }
-                Change::StagingReleased(_) => {
-                    charge::remove(&mut ledger.response.staging, effect.charge())?
+                Change::StagingReleased(cause) => {
+                    charge::remove(&mut ledger.response.staging, effect.charge())?;
+                    match cause {
+                        Staging::Reset | Staging::Closed | Staging::PeerRetired => {
+                            ledger.response.discarded = ledger
+                                .response
+                                .discarded
+                                .try_add(effect.charge())
+                                .map_err(Error::Charge)?
+                        }
+                        Staging::TransportAccepted | Staging::Buffered => {}
+                    }
                 }
                 Change::TransportReleased(_) => {
                     charge::remove(&mut ledger.response.transport, effect.charge())?
@@ -290,6 +301,26 @@ impl Trace {
         )));
     }
 
+    pub fn is_immediate(&self, stream: Id) -> bool {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ExchangeOpened(id) if id.stream() == stream => Some(0),
+                Event::HeadAdmitted(id) if id.stream() == stream => Some(1),
+                Event::InputFinished(id) if id.stream() == stream => Some(2),
+                Event::ResponseCommitted { exchange, .. } if exchange.stream() == stream => Some(3),
+                Event::RequestOwnerScopeClosed(id) if id.stream() == stream => Some(4),
+                Event::Terminal {
+                    exchange,
+                    outcome: Outcome::Completed,
+                } if exchange.stream() == stream => Some(5),
+                Event::ExchangeRetired(id) if id.stream() == stream => Some(6),
+                Event::Terminal { exchange, .. } if exchange.stream() == stream => Some(7),
+                _ => None,
+            })
+            .eq(0..7)
+    }
+
     pub fn owners(&self, required: audit::Capability) -> Result<(), Verification> {
         if self
             .audits
@@ -393,6 +424,11 @@ impl Trace {
         }
         let mut linked = 0;
         for ledger in ledgers.values() {
+            let settled = ledger
+                .response
+                .handed
+                .try_add(ledger.response.discarded)
+                .map_err(|error| Verification::Ledger(Error::Charge(error)))?;
             for (property, actual, expected) in [
                 (Metric::Opened, ledger.request.opened, 1),
                 (Metric::ReservedBytes, ledger.credit.reserved_bytes, 0),
@@ -445,10 +481,9 @@ impl Trace {
                     Verification::RepeatedTask,
                 ),
                 (
-                    ledger.response.linked.logical_bytes <= ledger.response.handed.logical_bytes
-                        && ledger.response.linked.resident_bytes
-                            <= ledger.response.handed.resident_bytes
-                        && ledger.response.linked.owners <= ledger.response.handed.owners,
+                    ledger.response.linked.logical_bytes <= settled.logical_bytes
+                        && ledger.response.linked.resident_bytes <= settled.resident_bytes
+                        && ledger.response.linked.owners <= settled.owners,
                     Verification::UnhandedOwner,
                 ),
             ] {

@@ -1,9 +1,6 @@
 use sark_http::h1::head::{Admission as _, Limit, ParseError, request::scan};
 use sark_ws::upgrade::{self, request::Admission};
 
-pub const BAD_KEY: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: bad\r\nSec-WebSocket-Version: 13\r\n\r\n";
-pub const BAD_PATH: &[u8] = b"GET /other HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-
 #[derive(PartialEq, Eq)]
 pub enum Error {
     Decode(ParseError<upgrade::Error>),

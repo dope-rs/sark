@@ -1,5 +1,5 @@
 use cartel_redis::protocol::parser::frame::{Groups, Scored};
-use o3::buffer::write::Sink;
+use o3::buffer::write::Init;
 use sark_http::payload::response::exact::Overflow;
 use sark_json::writing::{TryEncode, TrySize};
 
@@ -32,7 +32,7 @@ impl TrySize for Scores<'_, '_, '_> {
 }
 
 impl TryEncode for Scores<'_, '_, '_> {
-    fn try_write<W: Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
+    fn try_write<W: Init>(&self, writer: &mut W) -> Result<(), W::Error> {
         writer.write_slice(b"[")?;
         for (i, row) in self.0.iter().enumerate() {
             if i != 0 {

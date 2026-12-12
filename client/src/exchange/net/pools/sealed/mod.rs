@@ -1,4 +1,4 @@
-use std::num::NonZero;
+use std::{marker::PhantomData, num::NonZero};
 
 use dope::{
     core::driver::route::Identity,
@@ -15,12 +15,13 @@ use crate::{
     conn::connect,
     exchange::net::{
         self,
-        pools::{Bound, Pool, State},
+        pools::{Pool, State},
         reuse,
     },
 };
 
 pub(super) mod bound;
+pub(super) mod claim;
 
 /// The lane comes from this pool's response arena or its admitted connection.
 /// Both arrays retain their original common extent.
@@ -39,7 +40,7 @@ pub(crate) struct Connection<
 > {
     owner: &'s Pool<'d, ID, Tag, E, F>,
     id: Id<'d, ID>,
-    token: &'turn mut region::Token<region::Identity<'d>>,
+    turn: PhantomData<&'turn mut region::Token<region::Identity<'d>>>,
 }
 
 impl<'s, 'turn, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::Policy<E>>
@@ -67,29 +68,29 @@ impl<'s, 'turn, 'd, ID: Identity, Tag: net::PoolTag<'d, ID>, E, F: report::raw::
     pub(crate) fn reserve(
         owner: &'s Pool<'d, ID, Tag, E, F>,
         id: Id<'d, ID>,
-        token: &'turn mut region::Token<region::Identity<'d>>,
+        _token: &'turn mut region::Token<region::Identity<'d>>,
     ) -> Result<Self, connect::Open> {
         let entry = owner
             .entries
             .get(id.index().into_usize())
             .ok_or(connect::Open::Transport(Open::Unknown))?;
         match entry.state.get() {
-            State::Admitted(position) if position == id => Ok(Self { owner, id, token }),
+            State::Admitted(position) if position == id => Ok(Self {
+                owner,
+                id,
+                turn: PhantomData,
+            }),
             State::Vacant | State::Admitted(_) => Err(connect::Open::Transport(Open::Unknown)),
             _ => Err(connect::Open::Transport(Open::Occupied)),
         }
     }
 
     pub(crate) fn connect(self, tag: Tag, access: reuse::Admission<'d>) {
-        let bound = Bound {
-            owner: self.owner,
-            id: self.id,
-            tag,
-        };
+        let bound = self.owner.bind(reply::raw::LaneIndex::from_conn(self.id.lane()), tag);
         let entry = bound.entry();
         entry.state.set(State::Ready(self.id, tag));
         self.owner.live.set(self.owner.live.get() + 1);
-        bound.lane().activate(self.token);
+        bound.lane().activate();
         entry.admission.set(access);
         if access.can_queue() {
             bound.enqueue();

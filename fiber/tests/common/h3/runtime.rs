@@ -14,7 +14,10 @@ use dope_quic::{
     runtime::{endpoint, endpoint::client, receive, routing},
     wire::stream::Id,
 };
-use sark_h3::{frame, manifold::server::startup::Plan};
+use sark_h3::{
+    frame,
+    manifold::{self, server::startup::Plan},
+};
 
 use crate::common::h3::{
     Client,
@@ -194,10 +197,18 @@ where
                     .any(|request| request.dispatch == Dispatch::AfterFailure)
             {
                 Some(Dispatch::AfterFailure)
+            } else if proof.replies.finished[0]
+                && proof
+                    .requests
+                    .iter()
+                    .any(|request| request.dispatch == Dispatch::AfterResponse)
+            {
+                Some(Dispatch::AfterResponse)
             } else {
                 None
             }
         };
+        let mut credit = false;
         if let Some(dispatch) = followup {
             let Some(handle) = this.client.sole() else {
                 return Err(Failure::Scenario(
@@ -206,9 +217,18 @@ where
             };
             this.client.connections(clock.now()).run(handle, |conn| {
                 let (link, mut net) = conn.map_err(Failure::Access)?;
-                if let Err(error) = link.try_send(proof, &mut net, dispatch) {
-                    proof.fail(error);
-                    return Ok(());
+                match link.try_send(proof, &mut net, dispatch) {
+                    Ok(()) => {}
+                    Err(Failure::Flush(manifold::Error::QuicStream(stream::Error::PeerLimit)))
+                        if dispatch == Dispatch::AfterResponse =>
+                    {
+                        credit = true;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        proof.fail(error);
+                        return Ok(());
+                    }
                 }
                 match proof.write() {
                     Ok(mut proof) => proof.cancel.followup = true,
@@ -225,7 +245,7 @@ where
             }
             proof.cancel.request.is_some() && !proof.network.failures.done.get()
         };
-        Ok(if pending {
+        Ok(if pending || credit {
             control::Flow::More
         } else {
             control::Flow::Idle
@@ -242,7 +262,12 @@ pub(crate) struct RunPlan<'g, 'a, Q: routing::LocalRoute, P> {
     pub(crate) task_capacity: slots::Slots,
 }
 
-impl<Q: routing::LocalRoute, P> settings::Resource for RunPlan<'_, '_, Q, P> {
+impl<'g, Q: routing::LocalRoute, P> settings::Resource for RunPlan<'g, '_, Q, P> {
+    type Domains = (
+        <Plan<'g, LISTENER, receive::Retained, Q> as settings::Resource>::Domains,
+        <endpoint::Plan<DIALER, receive::Copied> as settings::Resource>::Domains,
+    );
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         let needs = self.plan.include_in(needs)?;
         let needs = self.client.as_ref().include_in(needs)?;

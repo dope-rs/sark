@@ -2,10 +2,9 @@ use std::{cell::Cell, ops::ControlFlow};
 
 use dope_test::harness::observe::VecCellExt as _;
 use sark::{Guard, Head};
-use sark_http::{
-    o3::buffer::resident::bound,
-    payload::{fixed, response::status},
-};
+use sark_http::{o3::buffer::resident::bound, payload::response::status};
+
+use crate::common::support::Fixed;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -20,7 +19,7 @@ pub struct AccessLog;
 impl<'a> Guard<State<'a>> for AccessLog {
     type Egress<'d> = bound::AtMost<0>;
     type Reply<'req, 'd, Ranges: Copy + 'd>
-        = Reply<'d>
+        = Fixed<'d>
     where
         'd: 'req,
         State<'a>: 'req;
@@ -43,7 +42,7 @@ pub struct Deny;
 impl<'a> Guard<State<'a>> for Deny {
     type Egress<'d> = bound::AtMost<0>;
     type Reply<'req, 'd, Ranges: Copy + 'd>
-        = Reply<'d>
+        = Fixed<'d>
     where
         'd: 'req,
         State<'a>: 'req;
@@ -56,41 +55,28 @@ impl<'a> Guard<State<'a>> for Deny {
         'd: 'req,
         State<'a>: 'req,
     {
-        ControlFlow::Break(Reply {
-            status: status::Code::UNAUTHORIZED,
-            body: fixed::Body::new(b""),
-        })
+        ControlFlow::Break(Fixed::new(status::Code::UNAUTHORIZED, b""))
     }
 }
 
-#[sark_fiber::response(raw)]
-pub struct Reply<'d> {
-    status: status::Code,
-    body: fixed::Body<'d>,
-}
-
 #[sark_fiber::handler]
-pub(crate) fn log_pass<'a>(state: &State<'a>) -> Reply<'d> {
+#[skip(date)]
+pub(crate) fn log_pass<'a>(state: &State<'a>) -> Fixed<'d> {
     state.0.push(Event::LogPass);
-    Reply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"log-pass"),
-    }
+    Fixed::ok(b"log-pass")
 }
 
 #[sark_fiber::handler]
-pub(crate) fn open<'a>(state: &State<'a>) -> Reply<'d> {
+pub(crate) fn open<'a>(state: &State<'a>) -> Fixed<'d> {
     state.0.push(Event::Open);
-    Reply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"open"),
-    }
+    Fixed::ok(b"open")
 }
 
 sark_fiber::define_route! {
     pub(crate) GuardDispatch: State<'a> => {
         scope "" guard (AccessLog,) => [
             GET "/log-pass" => log_pass,
+            GET "/declared" => crate::common::route::baseline::Full,
         ],
         scope "/protected" guard (Deny,) => [
             GET "/secret" => open,

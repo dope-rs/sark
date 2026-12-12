@@ -12,10 +12,11 @@ use common::h3::{
 use dope_test::harness::observe::VecCellExt as _;
 use o3::base::time::Positive;
 use sark_core::{
-    deadline::{Phase, config},
+    deadline::{Phase, config, control},
     life::{
         Event, Outcome,
         audit::Capability,
+        mode,
         session::{self, Disabled},
     },
     manifold::stream::Boundary,
@@ -26,10 +27,7 @@ use sark_h3::{
         options::{self, Egress},
     },
     frame,
-    manifold::{
-        self,
-        server::{Config, deadline, failure::Quiet},
-    },
+    manifold::{self, server::Config},
 };
 use sark_http::field::{Entry, Lower, Value};
 use sark_http::literal;
@@ -41,9 +39,10 @@ fn compressed_fields() {
     request.head.method = b"GET";
     request.head.fields = Some(&Spec::METADATA);
     request.expect.field = Some((b"content-type", b"text/plain"));
-    Scenario::new("generated-head-through-native-dispatch", [request])
+    let proof = Scenario::new("generated-head-through-native-dispatch", [request])
         .run()
         .expect("H3 scenario");
+    assert!(proof.is_immediate(0));
 }
 
 #[test]
@@ -52,7 +51,8 @@ fn folds_scalar_until_fin() {
         literal!(Lower::try_bytes(b"x-end")),
         literal!(Value::try_bytes(b"yes")),
     )];
-    let mut trailer = Spec::new(b"/decimal", b"7").serves(b"7");
+    let mut trailer =
+        Spec::new(b"/decimal", b"18446744073709551615").serves(b"18446744073709551615");
     trailer.data.trailers = Some(&trailers);
     let proof = Scenario::new(
         "mixed-scalar-raw-and-task-completion",
@@ -123,7 +123,7 @@ fn sync_rejection() {
         let proof = Scenario::new("response-preparation-rejected", [request]).try_run_with(
             Network::plain,
             Disabled,
-            deadline::Disabled,
+            control::Disabled,
             |error| assert!(cause.replace(Some(format!("{error:?}"))).is_none()),
             Probe::no_fields,
             |outcome| outcome.expect("response preparation rejected"),
@@ -260,7 +260,7 @@ fn classic_rejects_length() {
 
 #[test]
 fn static_response() {
-    let mut declared = Spec::new(b"/pipeline", b"").serves(b"ok");
+    let mut declared = Spec::new(b"/lean", b"").serves(b"ok");
     declared.head.method = b"GET";
     declared.expect.field = Some((b"content-type", b"text/plain"));
     let proof = Scenario::new(
@@ -357,6 +357,29 @@ fn stop_reserved() {
     let conn = proof.exchange(0).expect("reserved request").connection();
     assert!(proof.replies.streams[1].map(|(other, _)| other) == Some(conn));
     assert!(proof.is_pre_task(0, false, Outcome::Cancelled));
+}
+
+#[test]
+fn stop_before_headers() {
+    let mut request = Spec::new(b"/", b"");
+    request.head.wire = Some(&[]);
+    request.data.boundary = Boundary::More;
+    request.expect.error = Some(frame::ErrorCode::RequestCancelled);
+    let reported = Cell::new(false);
+    let proof = Scenario::new(
+        "stop before request bytes",
+        [request, Spec::quick(Dispatch::AfterFailure)],
+    )
+    .cancel(CancelAction::StopSending, Readiness::ClientOpened, false)
+    .try_run_with(
+        Network::plain,
+        Disabled,
+        control::Disabled,
+        |_| reported.set(true),
+        |probe| Ok(mode::Disabled(probe)),
+        |outcome| outcome.expect("pre-admission stop"),
+    );
+    assert!(proof.cancel.issued && proof.cancel.followup && !reported.get());
 }
 
 #[test]
@@ -461,7 +484,7 @@ fn stream_observation() {
     let proof = Scenario::new("custom-stream-observer", [request]).try_run_with(
         Network::plain,
         Disabled,
-        deadline::Disabled,
+        control::Disabled,
         |_| {},
         |probe| {
             Ok(Stream {
@@ -515,9 +538,9 @@ fn response_failure() {
         .try_run_with(
             Network::plain,
             Disabled,
-            deadline::Disabled,
+            control::Disabled,
             |cause| errors.push(format!("{cause:?}")),
-            |probe| Ok(Quiet::new(probe)),
+            |probe| Ok(mode::Disabled(probe)),
             |outcome| outcome.expect("quiet response failure"),
         );
         assert_eq!(errors.take(), [cause]);
@@ -671,7 +694,7 @@ fn drain_rejects_new_stream() {
         .linked(1)
         .policies(
             session::Config::new(Positive::from_secs::<1>(), Positive::from_secs::<5>()),
-            deadline::Disabled,
+            control::Disabled,
         )
         .expect("H3 scenario");
     assert_eq!(
@@ -763,7 +786,7 @@ fn rejected_ingress() {
         request.expect.connection_closed = true;
         let cause = Cell::new(None);
         Scenario::new("invalid-ingress-closes", [request])
-            .observed(Default::default(), Disabled, deadline::Disabled, |error| {
+            .observed(Default::default(), Disabled, control::Disabled, |error| {
                 assert!(cause.replace(Some(format!("{error:?}"))).is_none())
             })
             .expect("H3 scenario");
@@ -877,7 +900,7 @@ fn concurrent_bodies() {
         let mut protocol = options::Config::default();
         protocol.qpack.decoder.table_bytes = table;
         Scenario::echoes(name, &bulk, copies, chunk)
-            .observed(protocol, Disabled, deadline::Disabled, |_| {})
+            .observed(protocol, Disabled, control::Disabled, |_| {})
             .expect("H3 scenario");
     }
 }
@@ -911,6 +934,7 @@ fn pending_head() {
     for (action, fixed, slots, wire, resident) in [
         (Some(CancelAction::StopSending), false, 2, max, max),
         (Some(CancelAction::RequestCancelled), false, 2, max, max),
+        (Some(CancelAction::Qpack), false, 2, max, max),
         (Some(CancelAction::QpackAcknowledgment), false, 2, max, max),
         (Some(CancelAction::QpackIncrement), false, 8, 900, max),
         (None, false, 2, max, max),

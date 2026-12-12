@@ -1,3 +1,5 @@
+use dope_test::harness::Executor;
+use o3::{base::cell::region::Seed, buffer::resident};
 use dope::core::dope_sys::io::reactor::event::Report;
 use std::{convert::Infallible, fmt::Debug, time::Duration};
 
@@ -34,7 +36,12 @@ use dope_test::{
     reclaim,
 };
 use o3::base::cell::region::Token;
-use sark_core::{deadline::config::Config, life, life::mode, manifold::stream::Boundary};
+use sark_core::{
+    deadline::{config::Config, control},
+    life,
+    life::mode,
+    manifold::stream::Boundary,
+};
 use sark_h2::{
     conn::{self, config, machine::Connection},
     server::{
@@ -80,7 +87,7 @@ impl Server {
                     Self::new(config, task_cap, State::default()).try_run(
                         context,
                         listener,
-                        mode::Disabled,
+                        mode::Disabled(()),
                     )
                 },
                 |address| {
@@ -144,6 +151,8 @@ impl Server {
     }
 }
 
+type ListenerEnd = (Result<(), ExecutionError>, Option<session::Shutdown>);
+
 pub trait RunMode: Sized {
     type Mode: for<'d> Transport<'d, KeyTag<ROUTE>>;
     type Deadlines: for<'d> timers::Policy<'d>;
@@ -160,10 +169,11 @@ pub trait RunMode: Sized {
         session: &mut Core<'env, 'd, Q, R>,
         state: &State,
         task_cap: usize,
-    ) -> Result<
-        (Result<(), ExecutionError>, Option<session::Shutdown>),
-        lending::Error<Install, Infallible, Q::Error>,
-    > {
+        grant: (
+            &'d mut resident::Domain,
+            Seed<'d, ((), ())>,
+        ),
+    ) -> Result<ListenerEnd, lending::Error<Install, Infallible, Q::Error>> {
         let (plan, timers) = self.into_parts(plan, task_cap);
         Token::scope(|brand| {
             let fiber = sark_fiber::Config::new(task_cap);
@@ -171,7 +181,12 @@ pub trait RunMode: Sized {
             let driver = session.driver();
             let hash = HashState::new(driver, Domain::for_listener(ROUTE));
             let (pending, prepared) = plan
-                .prepare_in(wire::Identity, hash, driver)
+                .prepare_in(
+                    wire::Identity,
+                    hash,
+                    driver,
+                    grant.1.split().1.split().1.rank::<ROUTE>(),
+                )
                 .map_err(|cause| Build(BuildError::Create(cause)))?;
             let router = H2TaskApp::try_h2(
                 brand,
@@ -185,10 +200,11 @@ pub trait RunMode: Sized {
             let outcome = {
                 let (watch, wait) = watch.split();
                 let listener = prepared
-                    .build(router, watch, driver)
+                    .build(router, watch, driver, grant.0)
                     .map_err(|cause| Build(BuildError::Create(cause)))?;
-                OBSERVE.run_for(session, listener, Duration::from_secs(2), |app| {
-                    app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
+                OBSERVE.run(session, listener, Duration::from_secs(2), |app| {
+                    app.drive_until((), wait)
+                        .map(|exit| exit.map_continue(|_| ()))
                 })
             };
             watch.finish(outcome).map_err(Run)
@@ -198,14 +214,14 @@ pub trait RunMode: Sized {
 
 impl RunMode for mode::Disabled {
     type Mode = Self;
-    type Deadlines = timers::Disabled;
+    type Deadlines = control::Disabled;
 
     fn into_parts(
         self,
         plan: Plan<KeyTag<ROUTE>>,
         limit: usize,
     ) -> (Tasks<Plan<KeyTag<ROUTE>>>, Self::Deadlines) {
-        (plan.tasks(limit), timers::Disabled)
+        (plan.tasks(limit), control::Disabled)
     }
 }
 
@@ -227,7 +243,7 @@ where
     O: for<'d> life::Observer<Id<'d, KeyTag<ROUTE>>, stream::Key>,
 {
     type Mode = Self;
-    type Deadlines = timers::Disabled;
+    type Deadlines = control::Disabled;
 
     fn into_parts(
         self,
@@ -236,7 +252,7 @@ where
     ) -> (Tasks<Plan<KeyTag<ROUTE>>, Self>, Self::Deadlines) {
         (
             plan.tasks(limit).observe(self.into_inner()),
-            timers::Disabled,
+            control::Disabled,
         )
     }
 }
@@ -264,17 +280,14 @@ impl Server {
             state, task_cap, ..
         } = self;
         let mut reports = Plan::reports(layout);
-        context.run(
-            layout,
-            (),
-            (),
-            &mut reports,
-            |(), _, session| mode.run(plan, session, state, *task_cap),
-            |native| match native {
-                Ok(Ok((Ok(()), None))) => Ok(()),
-                failure => Err(Failure::Native(format!("{failure:?}"))),
-            },
-        )?;
+        let native = Executor(context, layout)
+            .try_run(&mut reports, |session, domains, seed| {
+                mode.run(plan, session, state, *task_cap, (domains, seed))
+            });
+        match native {
+            Ok(Ok((Ok(()), None))) => Ok(()),
+            failure => Err(Failure::Native(format!("{failure:?}"))),
+        }?;
         let (invalid, timer) = state.observed();
         if invalid || timer.is_some() {
             return Err(Failure::Handler { invalid, timer });

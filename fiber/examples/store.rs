@@ -1,4 +1,5 @@
 use std::{
+    mem::MaybeUninit,
     io,
     net::SocketAddr,
     num::{ParseFloatError, ParseIntError},
@@ -9,19 +10,18 @@ use std::{
 use cartel_redis::protocol::parser::frame::Plan;
 use cartel_redis::{
     Bytes,
-    client::{plan, settings},
+    client::{self, plan, settings},
     protocol::parser::frame,
     value::reply,
 };
-use clap::Parser as _;
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::route::table::conn;
 use dope::core::platform::affinity::Cpu;
-use dope::core::{BranchError, executor};
+use dope::core::{BranchError, client::provider, executor};
 use dope::manifold::service;
 use dope::runtime::process;
 use o3::mem::Rejected;
-use sark_fiber::Throughput;
+use sark_fiber::{Throughput, server::Place};
 use sark_h1::server::listener;
 use sark_http::payload::response::status;
 use sark_json::{
@@ -82,28 +82,48 @@ impl Server {
             upstream,
             config,
         } = self;
-        let redis = plan::Plan::<REDIS_CONNECTOR_ID>::new(config);
         let snapshot = service::Snapshot::from_one(
             service::Revision::new(1),
             service::Endpoint::new(upstream, upstream),
         );
-        let assembly = redis
-            .assemble(
-                snapshot,
-                settings::DEFAULT_BACKOFF,
-                Duration::from_secs(30),
-                Plan::new(),
-            )
-            .map_err(BranchError::First)?;
-        crate::App::serve(
-            server.plan::<KeyTag<DATE_UPDATER_ID>>(),
-            context,
-            assembly,
-            sark_fiber::Config::new(MAX_CONNECTIONS),
-            &mut Output::default(),
-            Output::finish,
+        let assembly = client::Node::<REDIS_CONNECTOR_ID, _, _>::new(
+            config,
+            snapshot,
+            settings::DEFAULT_BACKOFF,
+            Duration::from_secs(30),
+            Plan::new(),
         )
-        .map_err(BranchError::Second)
+        .map_err(BranchError::First)?;
+        let plan = server.plan::<KeyTag<DATE_UPDATER_ID>>();
+        let mut place = Default::default();
+        let mut close = MaybeUninit::uninit();
+        let mut failure = None;
+        let mut output = Output::default();
+        let result = crate::provider::prepare(&plan, &assembly, context, &mut place).and_then(
+            |(clock, native)| {
+                let result = native.run(
+                    (),
+                    (plan, assembly),
+                    |(plan, assembly), _storage, core, (source, input): &mut (_, _), root| {
+                        let (routes, listener) = root.split().1.split();
+                        let (_, client) = routes.split().0.split();
+                        let result = crate::App::serve(
+                            plan,
+                            assembly,
+                            sark_fiber::Config::new(MAX_CONNECTIONS),
+                            &clock,
+                            core,
+                            (source, client.rank::<REDIS_CONNECTOR_ID>()),
+                            (input, listener.rank::<HTTP_LISTENER_ID>()),
+                        );
+                        Place::retain(result, &mut failure)
+                    },
+                    &mut output,
+                );
+                provider::Failure::resolve(result, &mut close)
+            },
+        );
+        output.finish(result).map_err(BranchError::Second)
     }
 }
 

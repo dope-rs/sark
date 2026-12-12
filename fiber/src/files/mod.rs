@@ -1,81 +1,104 @@
-mod body;
+pub mod body;
+mod cache;
+mod response;
+pub use response::Response;
 
-use std::{borrow::Cow, num::NonZero, path::PathBuf};
+use std::{num::NonZero, ops::ControlFlow, path::PathBuf, task::Poll};
 
 use dope::{
     core::{
         BranchError, Errno,
         dope_sys::io::file::Kind,
         driver::{
-            self,
             route::KeyTag,
-            settings::{Domain, Resource, Routes, claim, errors},
-            storage::{Exhausted, Resident},
+            settings::{Resource, claim, errors},
         },
-        executor::task::Fiber,
+        executor::task::{Fiber, PollFn},
         io::fs,
     },
-    manifold::file::read::{self, Operation},
+    manifold::file::read::{self, Opening},
 };
 use fs::{
     open,
-    path::{self, Component, Relative, RelativeOpenError},
+    path::{self, Component, Name, Relative, RelativeOpenError},
 };
-use o3::buffer::resident::bound::Unbounded;
 use o3::{
     alloc::VecExt as _,
+    base::cell::region,
     buffer::{
         resident,
         storage::{self, alloc},
     },
-    mem::{Rejected, credit},
+    mem::{Rejected, credit, rc},
 };
-use sark_http::payload;
 use sark_http::{
-    field::{self, Value, head::Qualities, text::Ascii},
+    field::{Value, head::Qualities, text::Ascii},
     literal,
-    payload::response::{
-        dispatch::{Emit, Polled, Transaction},
-        status::Code,
-    },
+    payload::response::status::Code,
 };
 
-pub use body::Body;
+use body::{Body, Method, Mode};
+use response::{Mime, content_type, mime};
 
-pub const CHUNK_BYTES: usize = 16 * 1024;
+pub const CHUNK: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(16 * 1024 - 1);
+pub const CHUNK_BYTES: usize = CHUNK.get();
 
 pub struct Layout<const ROUTE: u8> {
     reader: read::Layout<KeyTag<ROUTE>>,
-    bytes: Resident,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Budgets<'d> {
+    pub stream: resident::Budget<'d>,
+    cache: Option<resident::Budget<'d>>,
 }
 
 impl<const ROUTE: u8> Layout<ROUTE> {
     pub fn try_new(count: NonZero<u32>, bytes: usize) -> Result<Self, read::CreateError> {
         Ok(Self {
             reader: read::Layout::try_new(count)?,
-            bytes: Resident::bytes(bytes),
+            bytes,
         })
     }
 
-    pub fn install<'d>(
+    pub fn install<'d, P, N>(
         &self,
-        driver: &mut driver::Local<'d>,
-    ) -> Result<(read::Port<'d>, resident::Budget<'d>), BranchError<read::CreateError, Exhausted>>
-    {
-        let port = self.reader.try_port().map_err(BranchError::First)?;
-        let budget = driver
-            .storage()
-            .budget(self.bytes)
+        seed: region::Seed<'d, P, N>,
+        domains: &'d mut <Self as Resource>::Domains,
+    ) -> Result<
+        (read::Storage<'d, KeyTag<ROUTE>>, Budgets<'d>),
+        BranchError<read::CreateError, resident::Reuse>,
+    > {
+        let storage = self.reader.try_storage().map_err(BranchError::First)?;
+        let (seed, leaf) = seed.split();
+        let stream = domains
+            .0
+            .try_budget(self.bytes, seed)
+            .map_err(BranchError::Second)?
+            .any();
+        let cache = domains
+            .1
+            .first_mut()
+            .map(|domain| {
+                domain
+                    .try_budget(cache::CAPACITY, leaf)
+                    .map(resident::Budget::any)
+            })
+            .transpose()
             .map_err(BranchError::Second)?;
-        Ok((port, budget))
+        Ok((storage, Budgets { stream, cache }))
     }
 }
 
 impl<const ROUTE: u8> Resource for Layout<ROUTE> {
+    type Domains = (
+        resident::Domain,
+        [resident::Domain; cache::SUPPORTED as usize],
+    );
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        self.reader
-            .include_in(needs)?
-            .include(claim::Claim::new(Routes::EMPTY).domains(Domain::ONE))
+        self.reader.include_in(needs)
     }
 }
 
@@ -99,19 +122,30 @@ enum Coding {
 }
 
 impl Coding {
+    const GZIP: Value<&'static [u8]> = literal!(Value::try_bytes(b"gzip"));
+    const BR: Value<&'static [u8]> = literal!(Value::try_bytes(b"br"));
+    const SUFFIX_LEN: usize = 3;
+    const MAX_LEN: usize = if Self::GZIP.get().len() > Self::BR.get().len() {
+        Self::GZIP.get().len()
+    } else {
+        Self::BR.get().len()
+    };
+
     fn suffix<'a>(self) -> Option<Component<'a>> {
+        const GZIP: &[u8; Coding::SUFFIX_LEN] = b".gz";
+        const BR: &[u8; Coding::SUFFIX_LEN] = b".br";
         match self {
             Self::Identity => None,
-            Self::Gzip => Some(literal!(Component::parse_bytes(b".gz"))),
-            Self::Br => Some(literal!(Component::parse_bytes(b".br"))),
+            Self::Gzip => Some(literal!(Component::parse_bytes(GZIP))),
+            Self::Br => Some(literal!(Component::parse_bytes(BR))),
         }
     }
 
     fn encoding<'a>(self) -> Option<Value<&'a [u8]>> {
         match self {
             Self::Identity => None,
-            Self::Gzip => Some(literal!(Value::try_bytes(b"gzip"))),
-            Self::Br => Some(literal!(Value::try_bytes(b"br"))),
+            Self::Gzip => Some(Self::GZIP),
+            Self::Br => Some(Self::BR),
         }
     }
 }
@@ -132,12 +166,14 @@ impl<const PRECOMPRESSED: bool> Directory<PRECOMPRESSED> {
     pub fn install<'p, 'd>(
         self,
         port: &'p read::Port<'d>,
-        budget: resident::Budget<'d>,
+        budgets: Budgets<'d>,
     ) -> Result<Mount<'p, 'd, PRECOMPRESSED>, open::Error> {
+        let dir = fs::Dir::open(&self.0)?;
         Ok(Mount {
-            directory: fs::Dir::open(&self.0)?,
+            cache: cache::Cache::try_new(&dir, budgets.cache),
+            directory: dir,
             port,
-            budget,
+            budget: budgets.stream,
         })
     }
 }
@@ -146,6 +182,7 @@ pub struct Mount<'p, 'd, const PRECOMPRESSED: bool = false> {
     directory: fs::Dir,
     port: &'p read::Port<'d>,
     budget: resident::Budget<'d>,
+    cache: Option<Box<cache::Cache<'d>>>,
 }
 
 #[crate::request]
@@ -160,7 +197,10 @@ impl<'p, 'd, const PRECOMPRESSED: bool> Mount<'p, 'd, PRECOMPRESSED> {
     pub fn serve<const HEAD: bool>(
         &self,
         request: Request<'d>,
-    ) -> impl Fiber<'d, Output = Response<'p, 'd>> {
+    ) -> impl Fiber<'d, Output = Response<'p, 'd, HEAD>>
+    where
+        Method<HEAD>: Mode<'p, 'd>,
+    {
         crate::fiber! { 'd => async move {
             match self.try_serve::<HEAD>(request).await {
                 Ok(response) => response,
@@ -172,44 +212,85 @@ impl<'p, 'd, const PRECOMPRESSED: bool> Mount<'p, 'd, PRECOMPRESSED> {
     pub fn try_serve<const HEAD: bool>(
         &self,
         request: Request<'d>,
-    ) -> impl Fiber<'d, Output = Result<Response<'p, 'd>, Error>> {
+    ) -> impl Fiber<'d, Output = Result<Response<'p, 'd, HEAD>, Error>>
+    where
+        Method<HEAD>: Mode<'p, 'd>,
+    {
+        let Request { file, encoding, .. } = request;
         crate::fiber! { 'd => async move {
-            let (file, mime, coding) = {
-                let Request { file, encoding, .. } = request;
-                let name = decode(file.as_ref())?;
-                let path = Relative::parse(&name).map_err(Error::Path)?;
-                let qualities = encoding.unwrap_or_default();
-                let identity = (qualities.identity(), Coding::Identity);
-                let mut choices = if PRECOMPRESSED {
-                    [
-                        identity,
-                        (qualities.gzip(), Coding::Gzip),
-                        (qualities.br(), Coding::Br),
-                    ].into()
-                } else {
-                    o3::depot::array::copy::Vec::from_one(identity)
-                };
-                if PRECOMPRESSED {
-                    choices.sort_unstable();
-                }
-                loop {
-                    let Some((1.., coding)) = choices.pop() else {
-                        return Err(Error::NotAcceptable);
-                    };
-                    let suffix = coding.suffix();
-                    let open = match self.opening(path, suffix) {
-                        Err(Error::Confine(RelativeOpenError::Length { .. })) if suffix.is_some() => continue,
-                        request => request?,
-                    };
-                    match open.await? {
-                        Err(read::Error::System(Errno::NOT_FOUND)) if suffix.is_some() => continue,
-                        result => break (result.map_err(Error::Open)?, content_type(&name), coding),
+            let absent = (0, Coding::Identity);
+            let raw = file.as_ref();
+            let fill = if let Some(cache) = &self.cache && raw.len() <= usize::from(u8::MAX) {
+                let now = PollFn::new(|context| {
+                    Poll::Ready(context.driver().driver_ref().clock().now())
+                })
+                .await;
+                match cache.find(raw, encoding, now) {
+                    cache::Lookup::Hit(entry) => {
+                        return Ok(Response {
+                            status: Code::OK,
+                            body: Method::<HEAD>::memory(entry.data, entry.length),
+                            mime: entry.mime,
+                            coding: entry.coding,
+                        });
                     }
+                    cache::Lookup::Miss(key) => Some((cache, key)),
+                    cache::Lookup::Unavailable => None,
                 }
+            } else {
+                None
             };
-            let metadata = Operation::new(self.port, read::Metadata::new(file)).await;
-            let body = Body::new::<HEAD>(metadata, self.port, self.budget)?;
-            Ok(Response { status: Code::OK, body, mime, coding })
+            let ((mut open, mut coding, mut next, mut last), mime, direct) =
+                match Relative::parse_until::<b'%'>(raw) {
+                    ControlFlow::Break(first) => {
+                        let path = Relative::parse_owned(decode(raw, first)?).map_err(Error::Path)?;
+                        let mime = Mime::Value(content_type(path.leaf()));
+                        (self.select(path, encoding)?, mime, false)
+                    }
+                    ControlFlow::Continue(path) => {
+                        let path = path.map_err(Error::Path)?;
+                        let mime = Mime::Leaf(path.leaf());
+                        let direct = path.leaf().len() == raw.len();
+                        (self.select(path, encoding)?, mime, direct)
+                    }
+                };
+            loop {
+                let mut retry = None;
+                if let Some(opened) = Opening::new(self.port, open).await?.finish(&mut retry)? {
+                    let mime = mime.resolve();
+                    let opened = if !HEAD && direct && let Some((cache, key)) = fill
+                        && opened.1.is_regular()
+                    {
+                        let (file, kind, length) = opened;
+                        match cache.prepare(file, length) {
+                            Ok((request, _filling)) => {
+                                let data = cache::read(self.port, request, length).await?;
+                                let asset = cache::Asset { data, length, mime, coding };
+                                cache.publish(key, &asset);
+                                let body = Method::<HEAD>::memory(asset.data, length);
+                                return Ok(Response { status: Code::OK, body, mime, coding });
+                            }
+                            Err(file) => (file, kind, length),
+                        }
+                    } else {
+                        opened
+                    };
+                    let body = regular::<HEAD>(opened, self.port, self.budget)?;
+                    return Ok(Response { status: Code::OK, body, mime, coding });
+                }
+                let choice = if let Some(other) = last.take() {
+                    let (first, second) = prefer(next, other);
+                    next = second;
+                    first
+                } else {
+                    std::mem::replace(&mut next, absent)
+                };
+                let (1.., selected) = choice else { return Err(Error::NotAcceptable); };
+                coding = selected;
+                let Some(request) = retry else { unreachable!("retry"); };
+                open = request;
+                open.try_suffix(coding.suffix()).map_err(Error::Confine)?;
+            }
         } }
     }
 
@@ -220,37 +301,82 @@ impl<'p, 'd, const PRECOMPRESSED: bool> Mount<'p, 'd, PRECOMPRESSED> {
         impl Fiber<'d, Output = Result<Option<Body<'p, 'd>>, Error>> + use<'p, 'd, PRECOMPRESSED>,
         Error,
     > {
-        let open = self.opening(Relative::parse(name).map_err(Error::Path)?, None)?;
+        let open = self
+            .opening(Relative::parse(name).map_err(Error::Path)?, None)
+            .map_err(|error| Error::Confine(error.discard()))?;
         let port = self.port;
         let budget = self.budget;
         Ok(crate::fiber! { 'd => async move {
-            let file = open.await?.map_err(Error::Open)?;
-            let metadata = Operation::new(port, read::Metadata::new(file)).await;
-            Body::new::<false>(metadata, port, budget)
+            let Some(opened) = Opening::new(port, open).await?.finish(&mut None)? else {
+                unreachable!("identity")
+            };
+            regular::<false>(opened, port, budget)
         } })
     }
 
-    fn opening(
+    fn select<T: Name>(
         &self,
-        path: Relative<'_>,
+        path: Relative<T>,
+        encoding: Option<Qualities>,
+    ) -> Result<(fs::raw::OpenRequest, Coding, Choice, Option<Choice>), Error> {
+        let identity = (encoding.unwrap_or_default().identity(), Coding::Identity);
+        let absent = (0, Coding::Identity);
+        let (choice, next, last) = if PRECOMPRESSED && let Some(weights) = encoding {
+            let (sidecar, other) =
+                prefer((weights.br(), Coding::Br), (weights.gzip(), Coding::Gzip));
+            let (first, second) = prefer(sidecar, identity);
+            (first, second, Some(other))
+        } else {
+            (identity, absent, None)
+        };
+        let (1.., coding) = choice else {
+            return Err(Error::NotAcceptable);
+        };
+        match self.opening(path, coding.suffix()) {
+            Ok(open) => Ok((open, coding, next, last)),
+            Err(rejected) => {
+                let (path, cause) = rejected.into_parts();
+                if !matches!(cause, RelativeOpenError::Length { .. }) || coding == Coding::Identity
+                {
+                    return Err(Error::Confine(cause));
+                }
+                if identity.0 == 0 {
+                    return Err(Error::NotAcceptable);
+                }
+                let open = self
+                    .opening(path, None)
+                    .map_err(|error| Error::Confine(error.discard()))?;
+                Ok((open, Coding::Identity, absent, None))
+            }
+        }
+    }
+
+    fn opening<T: Name>(
+        &self,
+        path: Relative<T>,
         suffix: Option<Component<'_>>,
-    ) -> Result<Operation<'p, 'd, fs::raw::OpenRequest<()>>, Error> {
-        let request = path
-            .open(
-                &self.directory,
-                suffix,
-                open::Options::new(open::Access::Read).nonblock(),
-            )
-            .map_err(Error::Confine)?;
-        Ok(Operation::new(self.port, request))
+    ) -> Result<fs::raw::OpenRequest, Rejected<Relative<T>, RelativeOpenError>> {
+        path.open(
+            &self.directory,
+            suffix,
+            open::Options::new(open::Access::Read).nonblock(),
+        )
     }
 }
 
-fn decode(name: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
-    let Some(first) = name.iter().position(|&byte| byte == b'%') else {
-        return Ok(Cow::Borrowed(name));
-    };
-    let mut decoded = Vec::try_new(name.len())
+type Choice = (u16, Coding);
+
+fn prefer(left: Choice, right: Choice) -> (Choice, Choice) {
+    if left >= right {
+        (left, right)
+    } else {
+        (right, left)
+    }
+}
+
+fn decode(name: &[u8], first: usize) -> Result<Vec<u8>, Error> {
+    const ESCAPE_REDUCTION: usize = 2;
+    let mut decoded = Vec::try_new(name.len() + Coding::SUFFIX_LEN + 1 - ESCAPE_REDUCTION)
         .map_err(|cause| Error::Confine(RelativeOpenError::Allocation(cause)))?;
     decoded.extend_from_slice(&name[..first]);
     let mut bytes = name[first..].iter().copied();
@@ -269,20 +395,21 @@ fn decode(name: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
             byte
         });
     }
-    Ok(Cow::Owned(decoded))
+    Ok(decoded)
 }
 
-pub struct Response<'p, 'd> {
-    status: Code,
-    body: Option<Body<'p, 'd>>,
-    mime: Value<&'d [u8]>,
-    coding: Coding,
-}
-
-impl Response<'_, '_> {
-    pub const fn status(&self) -> Code {
-        self.status
+fn regular<'p, 'd, const HEAD: bool>(
+    (file, kind, length): (fs::File, Kind, fs::Len),
+    port: &'p read::Port<'d>,
+    budget: resident::Budget<'d>,
+) -> Result<Option<<Method<HEAD> as Mode<'p, 'd>>::Body>, Error>
+where
+    Method<HEAD>: Mode<'p, 'd>,
+{
+    if !kind.is_regular() {
+        return Err(Error::Kind(kind));
     }
+    Method::<HEAD>::prepare(file, length, port, budget)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +435,7 @@ pub enum Error {
         observed: fs::Offset,
     },
     Copy(alloc::Error<credit::Error>),
+    Retain(rc::Error),
 }
 
 impl<T> From<Rejected<T, read::Admission>> for Error {
@@ -316,8 +444,27 @@ impl<T> From<Rejected<T, read::Admission>> for Error {
     }
 }
 
+impl From<read::Admission> for Error {
+    fn from(error: read::Admission) -> Self {
+        Self::Admission(error)
+    }
+}
+
+impl From<read::OpenError> for Error {
+    fn from(error: read::OpenError) -> Self {
+        match error {
+            read::OpenError::Open(cause) => Self::Open(cause),
+            read::OpenError::Metadata(cause) => Self::Metadata(cause),
+            read::OpenError::Closed => Self::Admission(read::Admission::Closed),
+        }
+    }
+}
+
 impl Error {
-    pub fn response<'p, 'd>(self) -> Response<'p, 'd> {
+    pub fn response<'p, 'd, const HEAD: bool>(self) -> Response<'p, 'd, HEAD>
+    where
+        Method<HEAD>: Mode<'p, 'd>,
+    {
         let status = match self {
             Self::Path(_) | Self::Kind(_) | Self::Escape | Self::EscapedSeparator => {
                 Code::NOT_FOUND
@@ -329,61 +476,14 @@ impl Error {
             Self::Admission(read::Admission::Full) | Self::Buffer(_) | Self::Copy(_) => {
                 Code::SERVICE_UNAVAILABLE
             }
+            Self::Retain(_) => Code::SERVICE_UNAVAILABLE,
             _ => Code::INTERNAL_SERVER_ERROR,
         };
         Response {
             status,
             body: None,
-            mime: literal!(Value::try_bytes(b"text/plain")),
+            mime: literal!(mime(b"text/plain")),
             coding: Coding::Identity,
         }
-    }
-}
-
-impl<'p, 'req, 'd, D, R: Copy + 'd> Emit<'req, 'd, D, R> for Response<'p, 'd> {
-    type Kind = Polled<true>;
-    type Stream = Body<'p, 'd>;
-    type Bound = Unbounded;
-
-    const BODY: payload::Kind = payload::Kind::Stream;
-
-    fn consume<W: Transaction<'req, 'd, Self::Stream, R, Self::Kind>>(self, writer: W) -> W::Done {
-        writer.stream::<Code>(
-            self.status,
-            (
-                [
-                    field::Entry::new(crate::header_name!("content-type"), self.mime),
-                    field::Entry::new(
-                        crate::header_name!("vary"),
-                        literal!(Value::try_bytes(b"accept-encoding")),
-                    ),
-                ],
-                self.coding
-                    .encoding()
-                    .map(|value| field::Entry::new(crate::header_name!("content-encoding"), value)),
-            ),
-            self.body,
-        )
-    }
-}
-
-fn content_type<'d>(name: &[u8]) -> Value<&'d [u8]> {
-    let dot = name.iter().rposition(|&byte| byte == b'.');
-    let ext = dot.and_then(|i| name.get(i + 1..)).unwrap_or_default();
-    match ext {
-        b"html" | b"htm" => literal!(Value::try_bytes(b"text/html; charset=utf-8")),
-        b"css" => literal!(Value::try_bytes(b"text/css; charset=utf-8")),
-        b"js" | b"mjs" => {
-            literal!(Value::try_bytes(b"application/javascript; charset=utf-8"))
-        }
-        b"json" => literal!(Value::try_bytes(b"application/json")),
-        b"svg" => literal!(Value::try_bytes(b"image/svg+xml")),
-        b"webp" => literal!(Value::try_bytes(b"image/webp")),
-        b"woff2" => literal!(Value::try_bytes(b"font/woff2")),
-        b"png" => literal!(Value::try_bytes(b"image/png")),
-        b"jpg" | b"jpeg" => literal!(Value::try_bytes(b"image/jpeg")),
-        b"ico" => literal!(Value::try_bytes(b"image/x-icon")),
-        b"txt" => literal!(Value::try_bytes(b"text/plain; charset=utf-8")),
-        _ => literal!(Value::try_bytes(b"application/octet-stream")),
     }
 }

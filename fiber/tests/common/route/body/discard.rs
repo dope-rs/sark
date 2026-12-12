@@ -1,7 +1,6 @@
 use sark_fiber::request::BodyLen;
-use sark_http::payload::response::status;
 
-use crate::common::route::body::OwnedReply;
+use crate::common::support::Reply;
 
 pub const PING: &[u8] = b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\n";
 
@@ -13,13 +12,10 @@ pub struct UpReq {
 
 #[sark_fiber::handler]
 #[max_body(16 * 1024 * 1024)]
-pub(crate) fn up(req: UpReq) -> OwnedReply {
+pub(crate) fn up(req: UpReq) -> Reply {
     let mut body = Vec::new();
     body.extend_from_slice(req.payload.len().to_string().as_bytes());
-    OwnedReply {
-        status: status::Code::OK,
-        body,
-    }
+    Reply::ok(body)
 }
 
 sark_fiber::define_route! {

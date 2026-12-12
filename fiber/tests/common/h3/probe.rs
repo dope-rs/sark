@@ -10,10 +10,14 @@ use o3::buffer::hold::{self, evidence};
 use sark_core::{
     body::credit,
     life,
-    life::{audit, endpoint, exchange, mode::Observed},
+    life::{
+        audit, endpoint, exchange,
+        mode::{Disabled, Observed},
+        session::report::{Cause, Event, Report, Scope, Sink},
+    },
 };
 use sark_h3::{
-    conn::options,
+    conn::{self, options},
     manifold::server::{self, failure},
 };
 use sark_http::owner::{Change, Effect, cause};
@@ -79,13 +83,19 @@ impl<D> failure::Packet for Stream<'_, D> {
     fn receive(&mut self, from: SocketAddr, len: usize, error: errors::Receive) {
         failure::Packet::receive(&mut self.probe, from, len, error);
     }
+
+    fn endpoint(&mut self, event: failure::Endpoint<'_>) {
+        failure::Packet::endpoint(&mut self.probe, event);
+    }
 }
 
-impl<I: Copy, D: Fn(&dyn fmt::Debug), const ID: u8> failure::Sink<id::Handle<I, ID>>
-    for Stream<'_, D>
+impl<'a, I: Copy, D: Fn(&dyn fmt::Debug), const ID: u8> Report<id::Handle<I, ID>, Id, conn::Error>
+    for Stream<'a, D>
 {
-    fn failure(&mut self, event: failure::Event<'_, id::Handle<I, ID>>) {
-        self.probe.failure(event);
+    type Sink = Probe<'a, D>;
+
+    fn sink(&mut self) -> Option<&mut Self::Sink> {
+        Some(&mut self.probe)
     }
 }
 
@@ -111,8 +121,7 @@ impl<D> Probe<'_, D> {
         Ok(Observed::new(self))
     }
 
-    pub fn limit_uni(self, streams: u64) -> Result<failure::Quiet<Self>, Failure> {
-        use sark_h3::manifold::server::failure::Quiet;
+    pub fn limit_uni(self, streams: u64) -> Result<Disabled<Self>, Failure> {
         {
             let mut proof = self.0.write()?;
             if streams == 1 {
@@ -125,7 +134,7 @@ impl<D> Probe<'_, D> {
                 .try_build()
                 .map_err(Failure::Params)?;
         }
-        Ok(Quiet::new(self))
+        Ok(Disabled(self))
     }
 
     pub fn qpack(self) -> Result<Observed<Self>, Failure> {
@@ -158,17 +167,45 @@ impl<D> failure::Packet for Probe<'_, D> {
             "E2E QUIC packet from {from}, {len} bytes: {error:?}",
         )));
     }
+
+    fn endpoint(&mut self, event: failure::Endpoint<'_>) {
+        match event {
+            failure::Endpoint::Certificate(_) => self.0.reject(),
+            failure::Endpoint::Rejected(error) => self.0.fail(Failure::Rejected(error)),
+            failure::Endpoint::Receive(error) => self.0.fail(Failure::Socket(error)),
+            failure::Endpoint::Submit(error) => self.0.fail(Failure::Submit(error)),
+        }
+    }
 }
 
-impl<I: Copy, D: Fn(&dyn fmt::Debug), const ID: u8> failure::Sink<id::Handle<I, ID>>
+impl<I: Copy, D: Fn(&dyn fmt::Debug), const ID: u8> Report<id::Handle<I, ID>, Id, conn::Error>
     for Probe<'_, D>
 {
-    fn failure(&mut self, event: failure::Event<'_, id::Handle<I, ID>>) {
-        match event {
-            failure::Event::Create { error, .. } => self
+    type Sink = Self;
+
+    fn sink(&mut self) -> Option<&mut Self> {
+        Some(self)
+    }
+}
+
+impl<I: Copy, D: Fn(&dyn fmt::Debug), const ID: u8> Sink<id::Handle<I, ID>, Id, conn::Error>
+    for Probe<'_, D>
+{
+    fn report<A: fmt::Debug + ?Sized>(
+        &mut self,
+        event: Event<'_, id::Handle<I, ID>, Id, conn::Error, A>,
+    ) {
+        let (scope, error): (_, &dyn fmt::Debug) = match &event {
+            Event::Failure(scope, Cause::Protocol(error)) => (*scope, error),
+            Event::Failure(scope, Cause::External(error)) => (*scope, error),
+            Event::Failure(scope, Cause::Deadline(phase)) => (*scope, phase),
+            Event::Closed(..) => return,
+        };
+        match scope {
+            Scope::Construction => self
                 .0
                 .fail(Failure::Scenario(format!("E2E H3 setup: {error:?}"))),
-            failure::Event::Connection { conn, error } => {
+            Scope::Connection(conn) => {
                 self.1(error);
                 let expected = self.0.read().map(|proof| {
                     proof
@@ -188,16 +225,8 @@ impl<I: Copy, D: Fn(&dyn fmt::Debug), const ID: u8> failure::Sink<id::Handle<I, 
                     Err(error) => self.0.fail(error),
                 }
             }
-            failure::Event::Certificate(_) => self.0.reject(),
-            failure::Event::Transmit { error, .. } => self.0.fail(Failure::Transmit(error)),
-            failure::Event::Rejected(error) => self.0.fail(Failure::Rejected(error)),
-            failure::Event::Receive(error) => self.0.fail(Failure::Socket(error)),
-            failure::Event::Submit(error) => self.0.fail(Failure::Submit(error)),
-            failure::Event::Response {
-                conn,
-                stream,
-                error,
-            } => {
+            Scope::Exchange(exchange) => {
+                let (conn, stream) = (exchange.connection(), exchange.stream());
                 self.1(error);
                 let expected = self.0.read().map(|proof| {
                     proof

@@ -1,7 +1,6 @@
 use std::{convert::Infallible, mem};
 
 use dope::core::driver::{self, route::Identity, schedule::app::Work};
-use dope::manifold::client::port::Drain;
 use dope::manifold::{
     app::receive,
     client::{Destination, close, close::Request as _, conn, session, session::response::work},
@@ -35,8 +34,10 @@ where
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        let port = &self.root.protocol().io;
-        Drain::discard(port.retire(id, work, driver.region_token()))
+        self.root
+            .protocol()
+            .io
+            .discard(id, work, driver.region_token())
     }
 
     fn quarantine(
@@ -60,6 +61,8 @@ where
     type Codec = Codec;
     type Pending = Infallible;
 
+    const DRIVER_ADMISSION: bool = true;
+
     fn codec(&self) -> &Self::Codec {
         &self.root.protocol().codec
     }
@@ -68,15 +71,12 @@ where
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
         output: Destination<'_, 'd, Self::Send, ID>,
-        budget: &resident::Budget<'d>,
-        work: &mut A,
+        budget: &resident::Budget<'d, ID::Path>,
+        _: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         let id = output.id();
-        if !conn.next(work, false)? {
-            return Ok(false);
-        }
         let protocol = self.root.protocol();
         let codec = &protocol.codec;
         let net = &protocol.transport;
@@ -222,15 +222,12 @@ where
         &mut self,
         conn: &mut session::Connection<'w, 'd, ID, Self, W>,
         output: Destination<'_, 'd, Self::Send, ID>,
-        budget: &resident::Budget<'d>,
-        work: &mut A,
+        budget: &resident::Budget<'d, ID::Path>,
+        _: &mut A,
         close: &impl close::Request,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         let id = output.id();
-        if conn.admit(work).is_pending() {
-            return Ok(false);
-        }
         let protocol = self.root.protocol();
         let codec = &protocol.codec;
         let (storage, state, _, _) = conn.parts();

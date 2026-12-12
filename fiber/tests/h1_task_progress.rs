@@ -1,4 +1,5 @@
-use dope::core::executor::{Build as _, session::OBSERVE};
+use dope_test::harness::Executor;
+use dope::core::executor::{session::OBSERVE};
 use std::convert::Infallible;
 pub mod common;
 
@@ -11,12 +12,11 @@ use std::{
 
 use common::{
     client,
-    h1::retained,
     route::{
         chunked::{apps::ChunkedDispatch, peer::Peer},
         glue::{hello::HelloDispatch, timer::Chain},
     },
-    server::{self, MAX_CONNECTIONS, Plan, peer::Receive as _},
+    server::{self, MAX_CONNECTIONS, Plan, Retained, peer::Receive as _},
 };
 use dope::core;
 use dope::core::BranchError;
@@ -37,17 +37,7 @@ fn waits_after_eof() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let failures = &Default::default();
-            Plan::try_serve::<Chain, _>(
-                plan.with_bound(listener),
-                context,
-                retained::State(failures),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server claims and reclamation");
-            let failures = failures.take();
-            assert!(failures.is_empty(), "retention: {failures:?}");
-            Ok::<(), Infallible>(())
+            Retained::default().serve::<Chain>(plan, context, listener, MAX_CONNECTIONS)
         },
         |bind| {
             let mut stream = TcpStream::connect(bind).expect("connect");
@@ -83,17 +73,7 @@ fn body_deadline() {
     let plan = Plan::new(pair.addr(), HEAD_TIMEOUT).build();
     pair.run(
         |context, listener| {
-            let failures = &Default::default();
-            Plan::try_serve::<ChunkedDispatch, _>(
-                plan.with_bound(listener),
-                context,
-                retained::State(failures),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server claims and reclamation");
-            let failures = failures.take();
-            assert!(failures.is_empty(), "retention: {failures:?}");
-            Ok::<(), Infallible>(())
+            Retained::default().serve::<ChunkedDispatch>(plan, context, listener, MAX_CONNECTIONS)
         },
         |address| {
             for (head, dribble) in [
@@ -256,19 +236,20 @@ fn timer_floor_covers_all() {
                     .map_err(core::BranchError::Second)?;
                 assert!(layout.schedule().timers().count().get() > MAX_CONNECTIONS);
                 let mut reports = Plan::reports(layout);
-                context.run(
-                    layout,
-                    (),
-                    (),
-                    &mut reports,
-                    |(), _, core| {
+                Executor(context, layout)
+                    .try_run(&mut reports, |core, domains, root| {
                         let (prepared, deadline) = plan
-                            .prepare_in(wire::Identity, &clock, core.driver())
+                            .prepare_in(
+                                wire::Identity,
+                                &clock,
+                                core.driver(),
+                                root.split().1.split().1.rank::<0>(),
+                            )
                             .expect("listener preparation");
                         let app = HelloDispatch::try_new(
                             &(),
                             sark_fiber::Config::new(MAX_CONNECTIONS),
-                            Disabled,
+                            Disabled(()),
                             prepared.binding(core.driver().driver_ref()),
                             deadline,
                             &clock,
@@ -277,17 +258,16 @@ fn timer_floor_covers_all() {
                         let mut watch = Watch::new();
                         let (watched, wait) = watch.split();
                         let root = prepared
-                            .build(app, watched, core.driver())
+                            .build(app, watched, core.driver(), domains)
                             .expect("listener build");
-                        let result = OBSERVE.run_for(core, root, Duration::from_secs(2), |app| {
-                            app.drive_until(wait)
+                        let result = OBSERVE.run(core, root, Duration::from_secs(2), |app| {
+                            app.drive_until((), wait)
                         });
                         let (drive, shutdown) = watch.finish(result).expect("worker session");
                         assert!(shutdown.is_none(), "{shutdown:?}");
                         let _ = drive.expect("worker execution");
-                    },
-                    |native| native.expect("native lifecycle"),
-                );
+                    })
+                    .expect("native lifecycle");
                 client::Shutdown
                     .try_observe(reports)
                     .expect("native reclamation");

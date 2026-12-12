@@ -1,12 +1,13 @@
 //! Bounded, driver-owned HTTP origins discovered at request time.
 
-use std::{marker::PhantomData, mem, num};
+use std::{mem, num};
+use dope::manifold::network::client::topology::plan::Layout;
 
 use crate::conn::connect;
 use dope::core::client::provider::Bind;
 use dope::core::driver;
 use dope::core::driver::route::table::conn::Capacity;
-use dope::core::driver::route::{Identity, KeyTag};
+use dope::core::driver::route::{Identity, KeyTag, lease};
 use dope::core::driver::schedule::ready::wake::queue;
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, errors};
@@ -24,12 +25,14 @@ use dope::net::tcp;
 use dope_fiber::reply;
 use o3::{
     alloc,
-    buffer::segments,
+    base::cell::region,
+    buffer::{resident, segments},
     depot::queue::{links, tagged},
+    mem::slot,
 };
 
 use crate::{
-    channel::Protocol,
+    channel::{Exchange, Protocol},
     config::{self, report},
     exchange::{
         net::{self, pools, reuse},
@@ -69,9 +72,7 @@ pub struct Plan<ID: Identity = KeyTag<0>> {
     timers: usize,
     origins: num::NonZero<u32>,
     plan: config::Plan,
-    claim: claim::Claim,
-    limit: Capacity,
-    route: crate::Covariant<ID>,
+    layout: Layout<ID, { u32::MAX as usize }>,
 }
 
 #[derive(Debug)]
@@ -116,6 +117,7 @@ impl From<alloc::Error> for CreateError {
 }
 
 type Mailbox<'d, ID> = mailbox::Domain<'d, tcp::Tcp, origin::Index<ID>, Outcome<'d, ID>, ID>;
+type Domains = (resident::Domain, resident::Domain);
 
 pub struct Port<'d, ID: Identity = KeyTag<0>> {
     limit: Capacity,
@@ -124,9 +126,10 @@ pub struct Port<'d, ID: Identity = KeyTag<0>> {
 }
 
 impl<ID: Identity> settings::Resource for Plan<ID> {
+    type Domains = (resident::Domain, Domains);
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        let needs = needs.include(self.claim)?;
-        needs.include(claim::Claim::new(settings::Routes::EMPTY).domains(settings::Domain::ONE))
+        self.layout.include_in(needs)
     }
 }
 
@@ -137,23 +140,17 @@ impl<ID: Identity> Plan<ID> {
         timers: usize,
         origins: usize,
     ) -> Result<Self, CreateError> {
-        use dope::manifold::network::client::topology::plan::Layout;
-
         if origins == 0 || origins > u32::MAX as usize {
             return Err(CreateError::OriginCapacity { actual: origins });
         }
         let origins = num::NonZero::<u32>::MIN.saturating_add(origins as u32 - 1);
         let plan = config::Plan::from_config::<report::Never>(config, capacity, capacity)?;
         let layout = Layout::<ID, { u32::MAX as usize }>::new(capacity)?;
-        let claim = layout.claim()?;
-        let limit = layout.connections();
         Ok(Self {
             timers,
             origins,
             plan,
-            claim,
-            limit,
-            route: PhantomData,
+            layout,
         })
     }
 }
@@ -182,6 +179,8 @@ impl<'d, ID: Identity> Port<'d, ID> {
 }
 
 impl<'d, ID: Identity + 'd> Bind<'d, ()> for Port<'d, ID> {
+    type Key = ID;
+    type Domains = Domains;
     type Error = creation::Error;
     type Root<'s>
         = engine::Machine<
@@ -198,7 +197,7 @@ impl<'d, ID: Identity + 'd> Bind<'d, ()> for Port<'d, ID> {
 
     fn bind<'s>(
         &'s self,
-        (): (),
+        ((), domains, seed): ((), &'d mut Self::Domains, region::Seed<'d, ID::Path>),
         driver: &mut driver::Local<'d>,
     ) -> Result<Self::Root<'s>, Self::Error>
     where
@@ -206,8 +205,16 @@ impl<'d, ID: Identity + 'd> Bind<'d, ()> for Port<'d, ID> {
     {
         let limit = self.limit;
         let app = Connector::bind(self, open::Never);
-        let ingress =
-            staging::Storage::try_new(&self.protocol.codec, self.protocol.ingress, limit, driver)?;
+        let (origin, leaf) = seed.split();
+        let (route, stage) = lease::Claim::new(leaf);
+        let ingress = staging::Storage::try_new::<ID, _, _, _>(
+            &self.protocol.codec,
+            self.protocol.ingress,
+            limit,
+            origin,
+            stage,
+            domains,
+        )?;
         engine::Machine::prepare(
             wire::Identity,
             (ingress, failures::Root, app),
@@ -218,6 +225,7 @@ impl<'d, ID: Identity + 'd> Bind<'d, ()> for Port<'d, ID> {
                 self.protocol.io.config(),
                 None,
             ),
+            route,
             driver,
         )
     }
@@ -302,10 +310,13 @@ where
 }
 
 impl<ID: Identity> Plan<ID> {
-    pub fn try_build<'d>(
+    pub fn try_build<'p, 'd, P, N>(
         self,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Port<'d, ID>, CreateError> {
+        place: &'p mut mem::MaybeUninit<Port<'d, ID>>,
+        seed: region::Seed<'d, P, N>,
+        domain: &'d mut resident::Domain,
+    ) -> Result<slot::Occupied<'p, Port<'d, ID>>, CreateError> {
         let config::Plan {
             codec,
             decode,
@@ -327,27 +338,29 @@ impl<ID: Identity> Plan<ID> {
         let replies = reply::raw::Storage::try_new(net.arena(), driver.regions().0.proof())
             .and_then(reply::raw::Storage::try_arena)?;
         let builder = &mut driver.storage();
-        let parts = segments::raw::Header::try_new(config::Plan::SEGMENTS)?;
+        let segments = segments::raw::Header::try_new(config::Plan::SEGMENTS)?;
         let slots = staging.capacity().count();
-        let decode = decode.try_build(builder)?;
+        let decode = decode.try_build(builder, seed, domain)?;
         let io = port::Port::try_new(egress, builder.region())?;
         let pool = pools::Pool::try_new(origins, report::Never, builder.region(), replies)?;
         let net = net::Transport::new(pool, active, [], net);
         let requests = request::Request::try_new(requests).map_err(CreateError::Requests)?;
-        let pending = mailbox::Domain::try_new(slots, builder)?;
-        Ok(Port {
-            limit: self.limit,
+        let pending = mailbox::Domain::try_new(slots)?;
+        Ok(slot::Vacant::new(place).insert(Port {
+            limit: self.layout.connections(),
             protocol: Protocol {
                 io,
                 codec,
-                decode,
                 ingress,
                 transport: net,
-                requests,
-                response_segments: parts,
-                timer: builder.timer(),
+                exchange: Exchange {
+                    decode,
+                    requests,
+                    segments,
+                    timer: builder.timer(),
+                },
             },
             pending,
-        })
+        }))
     }
 }

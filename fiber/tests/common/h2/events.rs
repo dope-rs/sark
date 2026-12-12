@@ -2,16 +2,18 @@ use std::{cell::Cell, fmt};
 
 use dope::{
     core::driver::route::{Identity, KeyTag},
-    manifold::network::{listener::conn, wire},
+    manifold::network::{
+        listener::conn,
+        wire::{self, open, terminal},
+    },
 };
 use dope_test::harness::{observe::VecCellExt as _, signals::Progress};
 use o3::buffer::{hold, pool};
-use sark_core::life::{self, audit, exchange};
-use sark_h2::{
-    frame::numbers,
-    server::app::{self, Fault},
-    stream,
+use sark_core::life::{
+    self, audit,
+    session::report::{Cause, Event, Scope, Sink},
 };
+use sark_h2::{conn::Error, server::app::link, stream};
 pub struct Log<'a, 'name>(
     pub &'a Cell<Vec<(&'name str, u64)>>,
     pub &'a mut Vec<String>,
@@ -33,57 +35,58 @@ impl Progress for Count<'_, '_> {
 
 pub struct Faults<'a>(pub &'a mut Vec<String>);
 
-impl<'d> app::Response<exchange::Id<conn::Id<'d, KeyTag<0>>, stream::Key>> for Faults<'_> {
-    type Target = Self;
-
-    fn target(&mut self) -> Option<&mut Self> {
-        Some(self)
-    }
-
-    fn response<E: fmt::Debug + ?Sized>(
-        target: &mut Self::Target,
-        call: exchange::Id<conn::Id<'d, KeyTag<0>>, stream::Key>,
-        cause: &E,
+impl<'d> Sink<conn::Id<'d, KeyTag<0>>, stream::Key, Error> for Faults<'_> {
+    fn report<A: fmt::Debug + ?Sized>(
+        &mut self,
+        event: Event<'_, conn::Id<'d, KeyTag<0>>, stream::Key, Error, A>,
     ) {
-        let id = call.connection();
-        let stream = call.stream();
-        assert_eq!(id.index().get(), 0);
-        assert_eq!(stream.id().into_u32(), 1 + 2 * target.0.len() as u32);
-        target.0.push(format!("{cause:?}"));
+        let (scope, cause) = match event {
+            Event::Failure(scope, cause) => (scope, cause),
+            Event::Closed(_, close) => {
+                assert!(close.owners.is_empty(), "{close:?}");
+                return;
+            }
+        };
+        let text = match cause {
+            Cause::Deadline(phase) => format!("{phase:?}"),
+            Cause::Protocol(error) => format!("{error:?}"),
+            Cause::External(error) => format!("{error:?}"),
+        };
+        match scope {
+            Scope::Construction => self.0.push(format!("construction: {text}")),
+            Scope::Connection(_) => self.0.push(format!("connection: {text}")),
+            Scope::Exchange(call) => {
+                assert_eq!(call.connection().index().get(), 0);
+                assert_eq!(
+                    call.stream().id().into_u32(),
+                    1 + 2 * self.0.len() as u32
+                );
+                self.0.push(text);
+            }
+        }
     }
 }
 
-impl<'d, E: fmt::Debug> app::Diagnostic<E, conn::Id<'d, KeyTag<0>>> for Faults<'_> {
-    fn diagnostic(&mut self, _: conn::Id<'d, KeyTag<0>>, cause: app::Error<E>) {
-        self.0.push(format!("diagnostic: {cause:?}"));
-    }
-}
-
-impl<'d> app::Response<conn::Id<'d, KeyTag<0>>> for Faults<'_> {
-    type Target = Self;
-
-    fn target(&mut self) -> Option<&mut Self> {
-        Some(self)
+impl<'d, B: fmt::Debug> link::Wire<'d, wire::Identity, KeyTag<0>, B> for Faults<'_> {
+    fn open<'w>(&mut self, cause: open::Error<'w, wire::Identity>)
+    where
+        'd: 'w,
+    {
+        match *cause.cause() {}
     }
 
-    fn response<E: fmt::Debug + ?Sized>(
-        target: &mut Self::Target,
+    fn wire<'w>(
+        &mut self,
         _: conn::Id<'d, KeyTag<0>>,
-        cause: &E,
-    ) {
-        target.0.push(format!("output: {cause:?}"));
+        cause: terminal::Error<'w, wire::Identity>,
+    ) where
+        'd: 'w,
+    {
+        match *cause.causes().0 {}
     }
-}
 
-impl<'d, E: fmt::Debug, B: fmt::Debug> Fault<'d, wire::Identity, E, KeyTag<0>, B> for Faults<'_> {
     fn construction(&mut self, cause: B) {
         self.0.push(format!("construction: {cause:?}"));
-    }
-
-    fn failed(&mut self, _: conn::Id<'d, KeyTag<0>>, cause: app::Error<E>) -> numbers::ErrorCode {
-        let code = numbers::ErrorCode::from(&cause);
-        self.0.push(format!("failed: {cause:?}"));
-        code
     }
 }
 

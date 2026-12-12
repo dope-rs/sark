@@ -5,7 +5,7 @@ use std::task;
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready::wake;
 use dope::manifold::client::{conn, conn::open};
-use o3::base::cell::{local, region};
+use o3::base::cell::region;
 
 use crate::client::{self, channel, plan};
 
@@ -49,7 +49,7 @@ impl<'d, B: ?Sized, ID: Identity> Driver<'_, '_, 'd, B, ID> {
     /// Enqueues text, retaining this driver's waiter while capacity is exhausted.
     pub fn poll_text(
         &mut self,
-        local: local::Access<'_, region::Identity<'d>>,
+        local: &mut region::Token<region::Identity<'d>>,
         data: &str,
         wake: wake::Waker<'d>,
     ) -> task::Poll<Result<(), client::Error>> {
@@ -61,9 +61,10 @@ impl<'d, B: ?Sized, ID: Identity> Driver<'_, '_, 'd, B, ID> {
                 return task::Poll::Ready(Err(error));
             }
         };
-        match port.try_commit(local.into_inner(), plan) {
+        match port.try_commit(local, plan) {
             Err(client::Error::Admission(_)) => {
-                port.shared.set_waiter(plan.batch(), wake);
+                port.shared.send_plan.set(Some(plan.batch()));
+                port.shared.send_waiter.set(wake);
                 task::Poll::Pending
             }
             result => {

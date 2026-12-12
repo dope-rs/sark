@@ -47,17 +47,20 @@ impl<'app, 'd, B: Backend<'app, 'd>> Drop for Dispatch<'_, '_, 'app, 'd, B> {
 }
 
 impl<'scope, 'request, 'app, 'd, B: Backend<'app, 'd>> Dispatch<'scope, 'request, 'app, 'd, B> {
-    pub(crate) const fn new(
+    pub(crate) fn timed<'timer>(
         backend: B,
         request: &'scope Admitted<'request>,
         headers: Headers<'request>,
-        check: Check<'d, budget::Elapsed>,
-    ) -> Self {
-        Self {
+        scope: &'timer mut budget::Scope<'_, 'd>,
+    ) -> budget::Timeout<'timer, 'd, Self>
+    where
+        Self: 'timer,
+    {
+        scope.timeout(Self {
             backend,
-            check,
+            check: scope.checkpoint(),
             state: Some(State::Prepare { request, headers }),
-        }
+        })
     }
 }
 

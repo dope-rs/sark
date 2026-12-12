@@ -3,8 +3,8 @@ use std::{convert::Infallible, net, time};
 use dope::core::driver::life::{creation::Cause, domain};
 use dope::core::driver::result::Refused;
 use dope::core::driver::route::KeyTag;
+use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, demands, errors};
-use dope::core::driver::{settings, storage};
 use dope::core::executor::{
     Build as _, Kind,
     session::{self, OBSERVE},
@@ -49,14 +49,8 @@ pub enum Error {
     Plan(channel::PlanError),
     Build(creation::Error),
     Refused(Refused),
-    Cleanup {
-        primary: storage::Failure,
-        cleanup: storage::Failure,
-    },
-    Release {
-        primary: storage::Removal,
-        cleanup: storage::Mapping,
-    },
+    Cleanup { primary: String, cleanup: String },
+    Release { primary: String, cleanup: String },
     Domain(domain::Cause<alloc::Error>),
     Session(session::Error<Infallible>),
     Shutdown(session::Shutdown),
@@ -66,8 +60,14 @@ impl From<Cause<'_, &alloc::Error>> for Error {
     fn from(cause: Cause<'_, &alloc::Error>) -> Self {
         match cause {
             Cause::Create(Kind::Refused(error)) => Self::Refused(error.clone()),
-            Cause::Create(Kind::Cleanup { primary, cleanup }) => Self::Cleanup { primary, cleanup },
-            Cause::Create(Kind::Release { primary, cleanup }) => Self::Release { primary, cleanup },
+            Cause::Create(Kind::Cleanup(primary, cleanup)) => Self::Cleanup {
+                primary: format!("{primary:?}"),
+                cleanup: format!("{cleanup:?}"),
+            },
+            Cause::Create(Kind::Release(primary, cleanup)) => Self::Release {
+                primary: format!("{primary:?}"),
+                cleanup: format!("{cleanup:?}"),
+            },
             Cause::Domain(error) => Self::Domain(error.map_storage(Clone::clone)),
         }
     }
@@ -176,12 +176,14 @@ impl Plan {
             })
             .and_then(|needs| needs.resolve::<timing::Balanced>())
             .map_err(Error::Claim)?;
-        ().run(
-            layout,
+        let mut place = domain::Place::default();
+        let native = ().try_build(layout, &mut place)
+            .map_err(|cause| Error::from(Cause::Create(cause.kind())))?
+            .try_run(
             port,
             (handler, run, address, backoff),
-            reports,
-            |(handler, run, address, backoff), storage, core| {
+            |(handler, run, address, backoff), storage, core, domains, seed| {
+                let (origin, leaf) = seed.split().1.split().1.rank::<0>().split();
                 let port = storage.pinned().get_ref();
                 let hash =
                     HashState::new(core.driver(), health::Domain::DEFAULT);
@@ -194,20 +196,19 @@ impl Plan {
                     .map_err(Error::Plan)?;
                 let logic = Logic::<_, M>::new(port, handler);
                 let wire = wire::Identity;
-                let pool = plan.bind(wire, hash)
+                let pool = plan.bind(wire, hash, origin, leaf, domains)
                     .watch::<_, _, _, _, sync::Preserve, _, env::Bundle<tcp::Tcp, wire::Identity, timing::Balanced>, 16>(
                         ingress::Plan::none(), failures::Root, logic,
                         set, port.demand(), core.driver(),
                     ).map_err(Error::Build)?;
-                Ok::<_, Error>(OBSERVE.run_for(core, pool, GUARD, run))
+                Ok::<_, Error>(OBSERVE.run(core, pool, GUARD, run))
             },
-            |native| {
-                let (value, shutdown) = native.map_err(Error::from)??.map_err(Error::Session)?;
-                match shutdown {
-                    Some(error) => Err(Error::Shutdown(error)),
-                    None => Ok(value),
-                }
-            },
-        )
+            reports,
+        ).map_err(|cause| Error::from(Cause::Domain(cause.cause().map_storage(|rejected| &rejected.cause))))?;
+        let (value, shutdown) = native?.map_err(Error::Session)?;
+        match shutdown {
+            Some(error) => Err(Error::Shutdown(error)),
+            None => Ok(value),
+        }
     }
 }

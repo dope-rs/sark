@@ -38,14 +38,14 @@ fn payload_has_no_prefix() {
                     app.wait().expect("TLS client readiness");
                     let stream = app
                         .app
-                        .drive(client.stream_get("/xml"))
+                        .drive((),client.stream_get("/xml"))
                         .expect("TLS stream driver");
                     assert!(stream.is_ok(), "TLS response stream");
                     let mut stream = stream.ok().expect("checked TLS response stream");
                     let mut hints = 0;
                     let mut streamed = Vec::new();
                     let mut tails = 0;
-                    while let Some(event) = app.app.drive(&mut stream).expect("TLS event driver") {
+                    while let Some(event) = app.app.drive((),&mut stream).expect("TLS event driver") {
                         assert!(event.is_ok(), "TLS response event");
                         match event.ok().expect("checked TLS response event") {
                             Event::Head(head) => assert_eq!(head.status(), status::Code::OK),
@@ -62,7 +62,7 @@ fn payload_has_no_prefix() {
                     assert_eq!(streamed, XML);
                     let response = app
                         .app
-                        .drive(client.get("/xml"))
+                        .drive((),client.get("/xml"))
                         .expect("TLS buffered driver");
                     assert!(response.is_ok(), "TLS buffered response");
                     let response = response.ok().expect("checked TLS buffered response");
@@ -102,7 +102,7 @@ fn lanes_reuse_connection() {
                         app.wait().expect("TLS client readiness");
                         let result = app
                             .app
-                            .drive(dope_fiber::fiber!('_ => async move {
+                            .drive((),dope_fiber::fiber!('_ => async move {
                                 for _ in 0..4 {
                                     let response = client.get("/chunk").await?;
                                     assert_eq!(response.status(), status::Code::OK);
@@ -177,7 +177,7 @@ fn reuses_connection() {
         .enter(|mut app| {
                 let client = app.handle;
                 app.wait().expect("TLS client readiness");
-                let result = app.app.drive(dope_fiber::fiber!('_ => async move {
+                let result = app.app.drive((),dope_fiber::fiber!('_ => async move {
                     for path in MARKETS_PATHS {
                         let response = client.get(path).await?;
                         assert_eq!(response.status(), status::Code::OK);
@@ -230,7 +230,7 @@ fn keeps_pipeline_order() {
     .enter(|mut app| {
             let client = app.handle;
             app.wait().expect("TLS client readiness");
-            let result = app.app.drive(dope_fiber::fiber!('_ => async move {
+            let result = app.app.drive((),dope_fiber::fiber!('_ => async move {
                 let mut head = client.stream_with(Method::HEAD, "/head", &[], &[]).await?;
                 let mut get = client.stream_get("/get").await?;
                 let mut hints = 0;

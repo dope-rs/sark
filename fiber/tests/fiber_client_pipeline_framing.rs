@@ -89,7 +89,7 @@ fn orders_informational() -> Result<(), peer::Run> {
                 |app| {
                     let response = app
                         .app
-                        .drive(app.handle.get("/continue-buffered"))
+                        .drive((),app.handle.get("/continue-buffered"))
                         .expect("drive HTTP request")
                         .expect("HTTP response");
                     assert_eq!(response.status().as_u16(), 200);

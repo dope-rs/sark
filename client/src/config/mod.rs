@@ -1,7 +1,10 @@
 use std::time;
 
 use crate::{
-    protocol::{codec::Codec, retry},
+    protocol::{
+        codec::{Codec, Limits},
+        retry,
+    },
     reply,
 };
 use dope::{
@@ -20,31 +23,44 @@ use crate::exchange::{net, request};
 mod decode;
 mod error;
 mod guard;
-mod limits;
 #[doc(hidden)]
 pub mod report;
-mod response;
-mod stage;
 
 pub(crate) use decode::Decode;
 pub use error::Error;
 pub(crate) use guard::Guard;
-pub use stage::Stage;
 
 pub const DEFAULT_REQUEST_SLOTS: u32 = 256;
 pub const DEFAULT_REQUEST_CAPACITY: u32 = 64 * 1024;
 
 const DEFAULT_REQUEST_TIMEOUT: time::Duration = time::Duration::from_secs(15);
 const DEFAULT_HEAD_TIMEOUT: time::Duration = time::Duration::from_secs(5);
+const SEGMENTS: u32 = 16 * 1024;
+
+/// Request stages with optional caps inside the total timeout.
+#[derive(Clone, Copy, Debug)]
+pub enum Stage {
+    Dispatch,
+    Head,
+    Decode,
+}
 
 pub struct Config {
     host: String,
     decode: Decode,
     request: request::Policy,
-    limits: limits::Limits,
-    response: response::Response,
+    wire: Limits,
+    wire_memory: usize,
+    transport: Transport,
     request_slots: u32,
     request_capacity: u32,
+}
+
+struct Transport {
+    idle_timeout: time::Duration,
+    max_inflight: usize,
+    queue_capacity: usize,
+    retained_failures: usize,
 }
 
 pub(super) struct Plan {
@@ -69,8 +85,14 @@ impl Config {
                 head_timeout: DEFAULT_HEAD_TIMEOUT,
                 decode_timeout: time::Duration::MAX,
             },
-            limits: limits::Limits::default(),
-            response: response::Response::default(),
+            wire: Limits::DEFAULT,
+            wire_memory: Limits::DEFAULT.head_bytes() + Limits::DEFAULT.body_bytes(),
+            transport: Transport {
+                idle_timeout: time::Duration::from_secs(30),
+                max_inflight: 256,
+                queue_capacity: 64 * 1024 * 1024,
+                retained_failures: 1,
+            },
             request_slots: DEFAULT_REQUEST_SLOTS,
             request_capacity: DEFAULT_REQUEST_CAPACITY,
         }
@@ -86,12 +108,12 @@ impl Config {
     }
 
     pub fn head_limit(mut self, bytes: usize) -> Self {
-        self.response.head_limit = bytes;
+        self.wire = Limits::new(bytes, self.wire.body_bytes());
         self
     }
 
     pub fn wire_limit(mut self, bytes: usize) -> Self {
-        self.response.body_limit = bytes;
+        self.wire = Limits::new(self.wire.head_bytes(), bytes);
         self
     }
 
@@ -101,7 +123,7 @@ impl Config {
     }
 
     pub fn wire_memory(mut self, bytes: usize) -> Self {
-        self.response.resident_capacity = bytes;
+        self.wire_memory = bytes;
         self
     }
 
@@ -112,7 +134,7 @@ impl Config {
 
     /// Sets the logical response bytes available to each connection lane.
     pub fn queue_bytes(mut self, bytes: usize) -> Self {
-        self.response.queue_capacity = bytes;
+        self.transport.queue_capacity = bytes;
         self
     }
 
@@ -122,7 +144,7 @@ impl Config {
     }
 
     pub fn idle_timeout(mut self, idle: time::Duration) -> Self {
-        self.limits.idle_timeout = idle;
+        self.transport.idle_timeout = idle;
         self
     }
 
@@ -147,14 +169,14 @@ impl Config {
     }
 
     pub fn inflight(mut self, max: usize) -> Self {
-        self.limits.max_inflight = max;
+        self.transport.max_inflight = max;
         self
     }
 
     /// Sets the number of returned exact wire failures that may remain alive
     /// without reducing the configured live-connection admission ceiling.
     pub fn failures(mut self, capacity: usize) -> Self {
-        self.limits.retained_wire_failures = capacity;
+        self.transport.retained_failures = capacity;
         self
     }
 
@@ -167,7 +189,7 @@ impl Config {
 
 impl Plan {
     pub(super) const SEGMENTS: segments::Plan = {
-        let segments = response::SEGMENTS.get() as usize;
+        let segments = SEGMENTS as usize;
         segments::Plan {
             segments,
             chains: segments / 2,
@@ -183,17 +205,18 @@ impl Plan {
             host,
             decode,
             request,
-            limits,
-            response,
+            wire,
+            wire_memory: memory,
+            transport: limits,
             request_slots: slots,
             request_capacity: cap,
         } = config;
-        let codec = response.codec();
-        let reports = F::capacity(conns, limits.retained_wire_failures)?;
+        let codec = Codec::new(wire);
+        let reports = F::capacity(conns, limits.retained_failures)?;
         let network = net::Plan::new(
             lanes,
             limits.max_inflight,
-            response.queue_capacity,
+            limits.queue_capacity,
             codec.output_bound(),
             limits.idle_timeout,
             reports,
@@ -215,8 +238,8 @@ impl Plan {
             codec,
             decode,
             ingress: ingress::Plan::local(
-                ingress::Bytes::new(response.resident_capacity),
-                capacity::Count::new(response::SEGMENTS.get()),
+                ingress::Bytes::new(memory),
+                capacity::Count::new(SEGMENTS),
             ),
             staging,
             requests: request::Plan {

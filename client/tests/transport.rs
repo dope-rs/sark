@@ -21,7 +21,7 @@ fn retains_detail() {
     let drops = Cell::new(0);
     let message = String::from("peer sent a fatal alert");
     let store = Store::<Resident<_>>::try_new(Count::new(1)).expect("cause store allocation");
-    let vacancy = store.vacancy().expect("reserved connection report");
+    let vacancy = store.vacancies().vacancy().expect("reserved connection report");
     let slot = vacancy.reserve();
 
     let (owners, cost) = Tracker::usage(|| -> Result<_, rc::Error> {
@@ -34,7 +34,7 @@ fn retains_detail() {
     });
     let (first, second) = owners.expect("second connection cause must retain");
     assert_eq!(cost, (0, 0));
-    assert!(store.vacancy().is_none());
+    assert!(store.vacancies().vacancy().is_none());
     let first = Failure::<_>::new(Error::Transport(first), Safety::PossiblyCommitted);
     let second = Failure::<_>::new(Error::Transport(second), Safety::PossiblyCommitted);
 
@@ -52,7 +52,7 @@ fn retains_detail() {
         assert_eq!(drops.get(), 0);
     }
     assert_eq!(drops.get(), 0);
-    assert!(store.vacancy().is_none());
+    assert!(store.vacancies().vacancy().is_none());
     {
         let second = second;
         assert!(second.safety() == Safety::PossiblyCommitted);
@@ -61,7 +61,7 @@ fn retains_detail() {
     assert_eq!(drops.get(), 1);
 
     assert!(
-        store.vacancy().map(|vacancy| vacancy.reserve()).is_some(),
+        store.vacancies().vacancy().map(|vacancy| vacancy.reserve()).is_some(),
         "the final cause recycles its reservation"
     );
 }
@@ -69,9 +69,7 @@ fn retains_detail() {
 #[test]
 fn receive_is_exact() {
     let errno = Errno::NO_BUFFER_SPACE;
-    let (error, cost) = Tracker::usage(|| conn::Error::<()>::receive(errno));
-
-    assert_eq!(cost, (0, 0));
+    let error = Tracker::no_alloc(|| conn::Error::<()>::receive(errno));
     assert!(error.kind() == conn::Kind::Transport);
     assert!(matches!(&error, conn::Error::Receive { errno: actual } if *actual == errno));
     assert!(error.detail().is_none());

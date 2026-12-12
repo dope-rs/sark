@@ -1,15 +1,16 @@
+use dope_test::harness::Executor;
 use dope::core::{
     Errno,
     dope_sys::io::reactor::{complete::flags::Flow, event::Reclaimed},
     driver::route::{KeyTag, Route, Tag},
-    executor::{Build as _, session::PROPAGATE},
+    executor::session::PROPAGATE,
     io::event::net::accept,
 };
 use dope_test::reclaim::Reports;
+use sark_fiber::server::Place;
 pub mod common;
 
 use o3::base::Either;
-use sark_fiber::server::Serve as _;
 use std::{cell::Cell, convert::Infallible, time::Duration};
 
 use common::{
@@ -114,21 +115,20 @@ fn accept_failure_finishes() {
             worker.run(|context| {
                 let calls = Cell::new(0);
                 let mut reports = Plan::try_reports(&plan).expect("retirement plan");
-                let matched = App::serve(
-                    plan.with_bound(listener),
-                    context,
-                    __W(&calls),
-                    sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                    &mut reports,
-                    |_, result| {
-                        matches!(result, Err(provider::Diagnostic {
+                let mut place = Place::default();
+                let matched = {
+                    let result = place.run::<App, _, _, _>(
+                        plan.with_bound(listener), context, __W(&calls),
+                        sark_fiber::Config::new(server::MAX_CONNECTIONS),
+                        &mut reports,
+                    );
+                    matches!(result.as_ref().map_err(provider::Failure::diagnostic), Err(provider::Diagnostic {
                         cause: provider::Cause::Output(ExecutionError::Accept {
                             cause: AcceptError::Completion(cause),
                             drive: None,
                         }), ..
                     }) if *cause == FAILURE)
-                    },
-                );
+                };
                 assert!(matched);
                 assert_accept(reports, KeyTag::<HTTP_LISTENER_ID>::ROUTE);
                 Ok::<(), Infallible>(())
@@ -210,12 +210,10 @@ fn observes_both_listeners() {
             let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
             let calls = Cell::new(0);
             let state = __W(&calls);
-            ().run(
-                layout,
-                (),
-                (),
-                &mut reports,
-                |(), _, session| {
+            Executor((), layout)
+                .try_run(&mut reports, |session, (h1, h2): &mut (_, _), root| {
+                    let (routes, key1) = root.split().1.split();
+                    let (_, key2) = routes.split().0.split();
                     let mut h1_watch = Watch::new();
                     let mut h2_watch = Watch::new();
                     let expected = AcceptError::Completion(FAILURE);
@@ -224,12 +222,14 @@ fn observes_both_listeners() {
                             let driver = session.driver();
                             let (install, deadline) = first.into_install(wire::Identity);
                             let hash = HashState::new(driver, Domain::for_listener(0));
-                            let prepared = install.prepare(hash, driver).expect("H1 storage");
-                            let h1_app = App::try_new::<wire::Identity, KeyTag<0>, _, _>(
+                            let prepared = install
+                                .prepare(hash, driver, key1.rank::<0>())
+                                .expect("H1 storage");
+                            let h1_app = App::try_new::<wire::Identity, KeyTag<0>, _, _, _>(
                                 h1_brand,
                                 &state,
                                 sark_fiber::Config::new(server::MAX_CONNECTIONS),
-                                Disabled,
+                                Disabled(()),
                                 prepared.binding(driver.driver_ref()),
                                 deadline,
                                 &clock,
@@ -237,7 +237,7 @@ fn observes_both_listeners() {
                             .expect("H1 application");
                             let (h1_sink, mut h1_wait) = h1_watch.split();
                             let native = prepared
-                                .build(h1_app, h1_sink, driver)
+                                .build(h1_app, h1_sink, driver, h1)
                                 .expect("H1 listener");
                             let date =
                                 Interval::<KeyTag<1>>::every_second(driver).expect("Date interval");
@@ -245,7 +245,7 @@ fn observes_both_listeners() {
                             let hash = HashState::new(driver, Domain::for_listener(2));
                             let (pending, prepared) = second
                                 .tasks(1)
-                                .prepare_in(wire::Identity, hash, driver)
+                                .prepare_in(wire::Identity, hash, driver, key2.rank::<2>())
                                 .expect("H2 storage");
 
                             let h2_app = App::try_h2(
@@ -258,7 +258,7 @@ fn observes_both_listeners() {
                             .expect("H2 application");
                             let (h2_sink, mut h2_wait) = h2_watch.split();
                             let second = prepared
-                                .build(h2_app, h2_sink, driver)
+                                .build(h2_app, h2_sink, driver, h2)
                                 .expect("H2 listener");
                             let h1_wait = PollFn::new(move |cx| h1_wait.poll(cx.completion()));
                             let h2_wait = PollFn::new(move |cx| {
@@ -270,8 +270,8 @@ fn observes_both_listeners() {
                                 result
                             });
                             let done =
-                                PROPAGATE.run(session, Listeners::new(first, second), |app| {
-                                    app.drive_until(Race::new(h1_wait, h2_wait))
+                                PROPAGATE.run(session, Listeners::new(first, second), (), |app| {
+                                    app.drive_until((), Race::new(h1_wait, h2_wait))
                                 });
                             let result = done
                                 .as_ref()
@@ -288,9 +288,8 @@ fn observes_both_listeners() {
                     let watches = [&h1_watch, &h2_watch];
                     assert_eq!(watches[selected].error(), Some(expected));
                     assert!(watches[1 - selected].error().is_none());
-                },
-                |native| native.expect("combined driver"),
-            );
+                })
+                .expect("combined driver");
             let route = [<KeyTag<0> as Tag>::ROUTE, <KeyTag<2> as Tag>::ROUTE][selected];
             assert_accept(reports, route);
         })

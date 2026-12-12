@@ -45,10 +45,8 @@ fn rejects_secret_replay() {
                 .enter((),
                     |app| {
                         let failure = app.app
-                            .drive(app.handle.send_with(Method::POST, "/start", &SECRETS, SECRET_BODY))
-                            .expect("drive HTTP request")
-                            .err()
-                            .expect("cross-origin redirect must fail");
+                            .drive((),app.handle.send_with(Method::POST, "/start", &SECRETS, SECRET_BODY))
+                            .expect("drive HTTP request").err().expect("cross-origin redirect must fail");
                         assert!(matches!(failure.cause(), sark_client::Error::Request(sark_client::RequestError::CrossOrigin)));
                     },
                     &mut Shutdown,
@@ -84,10 +82,8 @@ fn rejects_before_dial() {
             for (headers, body) in [(&SECRETS[2..], &[][..]), (&[][..], SECRET_BODY)] {
                 let failure = app
                     .app
-                    .drive(app.handle.send_with(Method::POST, &path, headers, body))
-                    .expect("drive HTTP request")
-                    .err()
-                    .expect("cross-origin request must fail");
+                    .drive((),app.handle.send_with(Method::POST, &path, headers, body))
+                    .expect("drive HTTP request").err().expect("cross-origin request must fail");
                 assert!(matches!(
                     failure.cause(),
                     sark_client::Error::Request(sark_client::RequestError::CrossOrigin)
@@ -137,7 +133,7 @@ fn alias_reuses_origin() {
                 |app| {
                     let response = app
                         .app
-                        .drive(app.handle.send(Method::GET, &path, &[]))
+                        .drive((),app.handle.send(Method::GET, &path, &[]))
                         .expect("drive HTTP request")
                         .expect("same-origin redirect response");
                     assert!(response.chunks().flatten().eq(b"arrived"));
@@ -188,17 +184,15 @@ fn routes_each_origin() {
                                 for (path, expected) in paths.iter().zip([b"A", b"B", b"A"]) {
                                     let response = app
                                         .app
-                                        .drive(app.handle.send(Method::GET, path, &[]))
+                                        .drive((),app.handle.send(Method::GET, path, &[]))
                                         .expect("drive HTTP request")
                                         .expect("HTTP response");
                                     assert!(response.chunks().flatten().eq(expected));
                                 }
                                 let full = app
                                     .app
-                                    .drive(app.handle.get("http://third.invalid/"))
-                                    .expect("drive origin admission")
-                                    .err()
-                                    .expect("third origin exceeds capacity");
+                                    .drive((),app.handle.get("http://third.invalid/"))
+                                    .expect("drive origin admission").err().expect("third origin exceeds capacity");
                                 assert!(matches!(
                                     full.cause(),
                                     sark_client::Error::Origin(sark_client::OriginError::Capacity)

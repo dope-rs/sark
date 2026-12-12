@@ -15,30 +15,30 @@ mod parser;
 pub(super) struct Opening {
     head: response::raw::State,
     fields: Result<Admission, upgrade::Error>,
-    offset: usize,
+    offset: u32,
 }
 
 pub(super) fn start() -> Progress {
     Progress::Connecting(after(0))
 }
 
-fn after(offset: usize) -> Opening {
+fn after(offset: u32) -> Opening {
     Opening {
         head: response::raw::State::new(
             Method::Other,
-            Limit::RESPONSE.with_bytes(headers::MAX_BYTES - offset),
+            Limit::RESPONSE.with_bytes(headers::MAX_BYTES - offset as usize),
         ),
         fields: Ok(Admission::default()),
         offset,
     }
 }
 
-type Accepted = (NonZero<usize>, [u8; 28]);
+type Accepted = (NonZero<u32>, [u8; 28]);
 
 fn read(open: &mut Opening, source: &[u8]) -> Result<Option<Accepted>, Fault> {
     loop {
         // SAFETY: preceding complete heads bound the offset in this source.
-        let input = unsafe { source.get_unchecked(open.offset..) };
+        let input = unsafe { source.get_unchecked(open.offset as usize..) };
         // SAFETY: Storage pairs this head with the same append-only prefix
         // and resets its progress before replacing or discarding input.
         while let Some(field) = unsafe { open.head.read_from(input) }.map_err(Fault::Head)? {
@@ -52,8 +52,7 @@ fn read(open: &mut Opening, source: &[u8]) -> Result<Option<Accepted>, Fault> {
             return Ok(None);
         };
         let head = head.admit().map_err(Fault::Framing)?;
-        let wire =
-            NonZero::<usize>::MIN.saturating_add(open.offset + head.wire_len().get() as usize - 1);
+        let wire = head.wire_len().saturating_add(open.offset);
         if head.status().is_info() && head.status() != Code::SWITCHING_PROTOCOLS {
             *open = after(wire.get());
             continue;

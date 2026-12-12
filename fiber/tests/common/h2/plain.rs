@@ -1,4 +1,4 @@
-use std::{cell::Cell, fmt::Debug, iter, num::NonZero, time::Duration};
+use std::{cell::Cell, fmt::Debug, iter, mem::MaybeUninit, num::NonZero, time::Duration};
 
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings::{self, errors};
@@ -9,28 +9,30 @@ use dope::core::{BranchError, client::provider};
 use dope::manifold::app::creation;
 use dope::manifold::app::receive::limits::Budget;
 use dope::manifold::network::{
-    listener::{Watch, conn::Id, handler::failures::Close},
-    wire,
+    listener::{Watch, conn::Id},
+    wire::{self, open, terminal},
 };
 use dope_test::reclaim::Reports;
 use o3::alloc;
 use o3::base::cell::region::{self, Token};
 use o3::buffer::hold::limits::Bound;
 use o3::depot::index::set;
-use sark_core::life::{exchange, mode};
+use sark_core::life::{
+    mode,
+    session::report::{Event, On, Scope, Sink},
+};
 use sark_fiber::Config;
 use sark_grpc::server::{
     Bank, call,
     config::{Call, Limits},
-    runtime::{run::Failure, state},
+    runtime::state,
 };
 use sark_grpc::{Code, protocol::request};
 use sark_h1::server::{listener::bind, run::prepare};
-use sark_h2::conn::config;
-use sark_h2::frame::numbers::ErrorCode;
+use sark_h2::conn::{self, config};
 use sark_h2::server::{
     self,
-    app::{self, Fault},
+    app::link,
     runtime::{self, app::App},
 };
 use sark_h2::stream::Key;
@@ -44,8 +46,6 @@ use crate::common::{
 #[derive(Debug)]
 pub enum Unexpected {
     Response,
-    Diagnostic,
-    Output,
     Drive,
     Construction(runtime::Build<state::Error>),
 }
@@ -60,43 +60,36 @@ impl Construction<'_> {
     }
 }
 
-impl<'d> app::Response<exchange::Id<Id<'d, KeyTag<0>>, Key>> for Construction<'_> {
-    type Target = Self;
-
-    fn target(&mut self) -> Option<&mut Self> {
-        Some(self)
-    }
-
-    fn response<E: Debug + ?Sized>(
-        target: &mut Self::Target,
-        _: exchange::Id<Id<'d, KeyTag<0>>, Key>,
-        _: &E,
+impl<'d> Sink<Id<'d, KeyTag<0>>, Key, conn::Error> for Construction<'_> {
+    fn report<A: Debug + ?Sized>(
+        &mut self,
+        event: Event<'_, Id<'d, KeyTag<0>>, Key, conn::Error, A>,
     ) {
-        target.record(Unexpected::Response);
+        match event {
+            Event::Failure(Scope::Exchange(_), _) => self.record(Unexpected::Response),
+            Event::Failure(..) => self.record(Unexpected::Drive),
+            Event::Closed(_, close) => assert!(close.owners.is_empty(), "{close:?}"),
+        }
     }
 }
 
-impl<'d> app::Diagnostic<Failure, Id<'d, KeyTag<0>>> for Construction<'_> {
-    fn diagnostic(&mut self, _: Id<'d, KeyTag<0>>, _: app::Error<Failure>) {
-        self.record(Unexpected::Diagnostic);
-    }
-}
-
-impl<'d> app::Response<Id<'d, KeyTag<0>>> for Construction<'_> {
-    type Target = Self;
-
-    fn target(&mut self) -> Option<&mut Self> {
-        Some(self)
-    }
-
-    fn response<E: Debug + ?Sized>(target: &mut Self::Target, _: Id<'d, KeyTag<0>>, _: &E) {
-        target.record(Unexpected::Output);
-    }
-}
-
-impl<'d> Fault<'d, wire::Identity, Failure, KeyTag<0>, runtime::Build<state::Error>>
+impl<'d> link::Wire<'d, wire::Identity, KeyTag<0>, runtime::Build<state::Error>>
     for Construction<'_>
 {
+    fn open<'w>(&mut self, cause: open::Error<'w, wire::Identity>)
+    where
+        'd: 'w,
+    {
+        match *cause.cause() {}
+    }
+
+    fn wire<'w>(&mut self, _: Id<'d, KeyTag<0>>, cause: terminal::Error<'w, wire::Identity>)
+    where
+        'd: 'w,
+    {
+        match *cause.causes().0 {}
+    }
+
     fn construction(&mut self, cause: runtime::Build<state::Error>) {
         if matches!(cause, runtime::Build::App(state::Error::Connections { capacity }) if capacity.get() == 1)
         {
@@ -107,12 +100,6 @@ impl<'d> Fault<'d, wire::Identity, Failure, KeyTag<0>, runtime::Build<state::Err
         } else {
             self.record(Unexpected::Construction(cause));
         }
-    }
-
-    fn failed(&mut self, _: Id<'d, KeyTag<0>>, cause: app::Error<Failure>) -> ErrorCode {
-        let code = ErrorCode::from(&cause);
-        self.record(Unexpected::Drive);
-        code
     }
 }
 
@@ -195,70 +182,71 @@ impl OwnedRpc {
         let native = context
             .try_build(layout, &mut place)
             .map_err(|error| Error::Native(format!("driver: {:?}", error.kind())))?;
-        let _done = native
-            .observe(
-                (),
-                (),
-                |(), _, session| {
-                    Token::scope(|brand| {
-                        let protocol = server::Plan::new(
-                            CONFIG,
-                            settings::Receive::fixed::<64, { 32 << 10 }>(),
+        let result = native.run(
+            (),
+            (),
+            |(), _, session, domains, root| {
+                let seed = root.split().1.split().1.rank::<0>();
+                Token::scope(|brand| {
+                    let protocol =
+                        server::Plan::new(CONFIG, settings::Receive::fixed::<64, { 32 << 10 }>())
+                            .map_err(|cause| Build(Setup::Limits(cause)))?;
+                    let budget = Budget::new(Bound::new(4096), 0);
+                    let mut watch = Watch::new();
+                    let (guard, wait) = watch.split();
+                    let outcome = if let Some((state, failed)) = observed {
+                        let h2 = App::plain(&bank, protocol, On(Construction(failed)))
+                            .map_err(|cause| Build(Setup::Protocol(cause)))?;
+                        let (prepared, deadline) = plan
+                            .prepare_in(wire::Identity, &clock, session.driver(), seed)
+                            .map_err(|cause| Build(Setup::Listener(cause)))?;
+                        let h1 = ConnectDispatch::try_new(
+                            brand,
+                            state,
+                            Config::new(MAX_CONNECTIONS).with_budget(budget),
+                            mode::Disabled(()),
+                            prepared.binding(session.driver().driver_ref()),
+                            deadline,
+                            &clock,
                         )
-                        .map_err(|cause| Build(Setup::Limits(cause)))?;
-                        let budget = Budget::new(Bound::new(4096), 0);
-                        let mut watch = Watch::new();
-                        let (guard, wait) = watch.split();
-                        let outcome = if let Some((state, failed)) = observed {
-                            let h2 = App::plain(&bank, protocol, Construction(failed))
-                                .map_err(|cause| Build(Setup::Protocol(cause)))?;
-                            let (prepared, deadline) = plan
-                                .prepare_in(wire::Identity, &clock, session.driver())
-                                .map_err(|cause| Build(Setup::Listener(cause)))?;
-                            let h1 = ConnectDispatch::try_new(
-                                brand,
-                                state,
-                                Config::new(MAX_CONNECTIONS).with_budget(budget),
-                                mode::Disabled,
-                                prepared.binding(session.driver().driver_ref()),
-                                deadline,
-                                &clock,
-                            )
-                            .map_err(|cause| Build(Setup::App(cause)))?;
-                            let root = prepared
-                                .build(h2.cleartext(h1, budget), guard, session.driver())
-                                .map_err(|cause| Build(Setup::Listener(cause)))?;
-                            OBSERVE.run_for(session, root, Duration::from_secs(2), |app| {
-                                app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
-                            })
-                        } else {
-                            let h2 = App::plain(&bank, protocol, Close)
-                                .map_err(|cause| Build(Setup::Protocol(cause)))?;
-                            let (prepared, deadline) = plan
-                                .prepare_in(wire::Identity, &clock, session.driver())
-                                .map_err(|cause| Build(Setup::Listener(cause)))?;
-                            let h1 = PlainDispatch::try_new(
-                                &(),
-                                Config::new(MAX_CONNECTIONS),
-                                mode::Disabled,
-                                prepared.binding(session.driver().driver_ref()),
-                                deadline,
-                                &clock,
-                            )
-                            .map_err(|cause| Build(Setup::App(cause)))?;
-                            let root = prepared
-                                .build(h2.cleartext(h1, budget), guard, session.driver())
-                                .map_err(|cause| Build(Setup::Listener(cause)))?;
-                            OBSERVE.run_for(session, root, Duration::from_secs(2), |app| {
-                                app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
-                            })
-                        };
-                        watch.finish(outcome).map_err(Run)
-                    })
-                },
-                &mut reports,
-                |report, result| provider::Diagnostic::finish(report, result, Plan::finish),
-            )
+                        .map_err(|cause| Build(Setup::App(cause)))?;
+                        let root = prepared
+                            .build(h2.cleartext(h1, budget), guard, session.driver(), domains)
+                            .map_err(|cause| Build(Setup::Listener(cause)))?;
+                        OBSERVE.run(session, root, Duration::from_secs(2), |app| {
+                            app.drive_until((), wait)
+                                .map(|exit| exit.map_continue(|_| ()))
+                        })
+                    } else {
+                        let h2 = App::plain(&bank, protocol, ())
+                            .map_err(|cause| Build(Setup::Protocol(cause)))?;
+                        let (prepared, deadline) = plan
+                            .prepare_in(wire::Identity, &clock, session.driver(), seed)
+                            .map_err(|cause| Build(Setup::Listener(cause)))?;
+                        let h1 = PlainDispatch::try_new(
+                            &(),
+                            Config::new(MAX_CONNECTIONS),
+                            mode::Disabled(()),
+                            prepared.binding(session.driver().driver_ref()),
+                            deadline,
+                            &clock,
+                        )
+                        .map_err(|cause| Build(Setup::App(cause)))?;
+                        let root = prepared
+                            .build(h2.cleartext(h1, budget), guard, session.driver(), domains)
+                            .map_err(|cause| Build(Setup::Listener(cause)))?;
+                        OBSERVE.run(session, root, Duration::from_secs(2), |app| {
+                            app.drive_until((), wait)
+                                .map(|exit| exit.map_continue(|_| ()))
+                        })
+                    };
+                    watch.finish(outcome).map_err(Run)
+                })
+            },
+            &mut reports,
+        );
+        provider::Failure::resolve(result, &mut MaybeUninit::uninit())
+            .map_err(Plan::failure)
             .map_err(Error::Native)?;
         Ok(reports)
     }

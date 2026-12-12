@@ -6,7 +6,7 @@ use dope::core::driver::{
     schedule::{clock::timer::Timer, ready::wake},
     storage::{Claimless, Context, Create, Plan},
 };
-use dope::core::executor::task::{Fiber, PollFn, time::sleep::Sleep};
+use dope::core::executor::task::{self, Fiber, PollFn, context::PollCall, time::sleep::Sleep};
 use dope_quic::{
     conn::{scope, stream::Error},
     errors::Code,
@@ -27,11 +27,11 @@ use sark_http::{
     field, literal,
     method::Method,
     payload::{
-        fixed,
+        Kind,
         response::{
             self, Encoded, Output,
             dispatch::{
-                Stream,
+                Emit, Polled, Source, Stream, Transaction,
                 chunk::{self, Chunk},
             },
             exact, headers, status,
@@ -47,6 +47,7 @@ use crate::common::h3::proof::{
         BodyReq, EmptyReq, JsonReq, LargeJsonReq, NamedPathReq, SegmentReq, StreamReq, TreeReq,
     },
 };
+use crate::common::support::{Fixed, Reply, Text};
 
 pub(crate) struct StoragePlan {
     pub(crate) cancel_dropped: rc::Rc<cell::Cell<usize>>,
@@ -101,26 +102,15 @@ pub(crate) struct MetadataReq {
     length: Option<usize>,
 }
 
-#[sark_fiber::response(raw)]
-#[header("content-type", "text/plain")]
-pub(crate) struct Metadata<'d> {
-    status: status::Code,
-    body: fixed::Body<'d>,
-}
-
 #[sark_fiber::handler]
-pub(crate) fn metadata(request: MetadataReq) -> Metadata<'d> {
-    let body = fixed::Body::new(
+pub(crate) fn metadata(request: MetadataReq) -> Text<'d> {
+    let body: &[u8] =
         if request.authority == b"x" && request.name == b"alice" && request.length == Some(0) {
             b"hello-h3"
         } else {
             b"missing-header"
-        },
-    );
-    Metadata {
-        status: status::Code::OK,
-        body,
-    }
+        };
+    Text::new(status::Code::OK, body)
 }
 
 pub const FAIR_REQUESTS: usize = SATURATED_ROUTE_REQUESTS + 1;
@@ -157,21 +147,18 @@ pub(crate) struct State<'d> {
 }
 
 impl State<'_> {
-    fn fail<'d>(&self, error: Failure) -> FairReply<'d> {
+    fn fail<'d>(&self, error: Failure) -> Fixed<'d> {
         self.errors.record(error);
-        FairReply {
-            status: status::Code::INTERNAL_SERVER_ERROR,
-            body: fixed::Body::new(b"fixture failure"),
-        }
+        Fixed::new(status::Code::INTERNAL_SERVER_ERROR, b"fixture failure")
     }
 
-    fn sleep<'d>(&self, timer: Timer<'d>, duration: Duration) -> Result<Sleep<'d>, FairReply<'d>> {
+    fn sleep<'d>(&self, timer: Timer<'d>, duration: Duration) -> Result<Sleep<'d>, Fixed<'d>> {
         timer
             .sleep(duration)
             .map_err(|error| self.fail(Failure::Sleep(error)))
     }
 
-    fn preserved<'d>(&self, before: *const u8, after: *const u8) -> Result<(), FairReply<'d>> {
+    fn preserved<'d>(&self, before: *const u8, after: *const u8) -> Result<(), Fixed<'d>> {
         if before != after {
             return Err(self.fail(Failure::Owner {
                 before: before as usize,
@@ -184,7 +171,7 @@ impl State<'_> {
     fn segments<'d, Ranges: Copy + 'd, B: body::Policy<'d, Ranges>>(
         &self,
         payload: &B,
-    ) -> Result<[*const u8; 2], FairReply<'d>> {
+    ) -> Result<[*const u8; 2], Fixed<'d>> {
         if payload.count() != segments::Count::TWO {
             return Err(self.fail(Failure::Counter(
                 Metric::Segments,
@@ -208,21 +195,9 @@ impl State<'_> {
 
 #[sark_fiber::response(raw)]
 #[header("x-sark-e2e", "owner")]
-pub(crate) struct Reply<B> {
+pub(crate) struct OwnerReply<B> {
     pub(crate) status: status::Code,
     pub(crate) body: B,
-}
-
-#[sark_fiber::response(raw)]
-pub(crate) struct RawReply<'d> {
-    pub(crate) status: status::Code,
-    pub(crate) body: request::Bytes<'d>,
-}
-
-#[sark_fiber::response(raw)]
-pub(crate) struct FairReply<'d> {
-    pub(crate) status: status::Code,
-    pub(crate) body: fixed::Body<'d>,
 }
 
 pub(crate) struct Deny;
@@ -230,7 +205,7 @@ pub(crate) struct Deny;
 impl<'state> Guard<State<'state>> for Deny {
     type Egress<'d> = bound::AtMost<0>;
     type Reply<'req, 'd, Ranges: Copy + 'd>
-        = FairReply<'d>
+        = Fixed<'d>
     where
         'd: 'req,
         State<'state>: 'req;
@@ -251,10 +226,7 @@ impl<'state> Guard<State<'state>> for Deny {
                 path: head.path().map(<[u8]>::to_vec),
             }));
         }
-        ControlFlow::Break(FairReply {
-            status: status::Code::UNAUTHORIZED,
-            body: fixed::Body::new(b"denied"),
-        })
+        ControlFlow::Break(Fixed::new(status::Code::UNAUTHORIZED, b"denied"))
     }
 }
 
@@ -271,8 +243,8 @@ pub(crate) struct JsonReply<'d> {
 }
 
 #[sark_fiber::handler]
-pub(crate) fn body_h<#[body] B>(req: BodyReq) -> Reply<B> {
-    Reply {
+pub(crate) fn body_h<#[body] B>(req: BodyReq) -> OwnerReply<B> {
+    OwnerReply {
         status: status::Code::OK,
         body: req.payload,
     }
@@ -282,12 +254,12 @@ pub(crate) fn body_h<#[body] B>(req: BodyReq) -> Reply<B> {
 pub(crate) fn segmented_h<#[body] B>(
     req: SegmentReq,
     state: &State<'_>,
-) -> Result<Reply<B>, FairReply<'d>> {
+) -> Result<OwnerReply<B>, Fixed<'d>> {
     state.segments(&req.payload)?;
     if req.payload.as_slice().is_some() {
         return Err(state.fail(Failure::Coalesced));
     }
-    Ok(Reply {
+    Ok(OwnerReply {
         status: status::Code::OK,
         body: req.payload,
     })
@@ -298,14 +270,11 @@ pub(crate) async fn async_raw_h<'d>(
     req: BodyReq,
     state: &State<'_>,
     timer: Timer<'_>,
-) -> Result<RawReply<'d>, FairReply<'d>> {
+) -> Result<Reply<request::Bytes<'d>>, Fixed<'d>> {
     let ingress = req.payload.as_slice().as_ptr();
     state.sleep(timer, Duration::from_millis(10))?.await;
     state.preserved(ingress, req.payload.as_slice().as_ptr())?;
-    Ok(RawReply {
-        status: status::Code::OK,
-        body: req.payload,
-    })
+    Ok(Reply::ok(req.payload))
 }
 
 #[derive(Debug)]
@@ -316,6 +285,7 @@ pub enum StreamError<'d> {
 }
 
 #[sark_fiber::handler]
+#[skip(date)]
 pub(crate) async fn stream_h<'d>(
     req: StreamReq,
     state: &State<'_>,
@@ -341,23 +311,23 @@ pub(crate) async fn stream_h<'d>(
         .stream
         .resident
         .set(chunk.as_ref().map_or(0, Residency::resident));
-    let two = req.kind.as_slice() == b"two_park";
-    let terminal = req.kind.as_slice() == b"terminal";
+    let kind = req.kind.as_slice();
+    let extra = matches!(kind, b"two_park" | b"terminal" | b"eof");
     let chunks = chunk
         .into_iter()
         .map(Ok)
-        .chain((0..if two || terminal { 2 } else { 0 }).map(|_| {
+        .chain((0..if extra { 2 } else { 0 }).map(|_| {
             let mut body = Vec::with_capacity(8192);
             body.resize(697, b'x');
             let body = storage::Shared::try_from(&mut body).map_err(StreamError::Allocation)?;
             Chunk::try_new(storage::Shared::<resident::State<'_>>::from(body))
                 .map_err(StreamError::Empty)
         }))
-        .chain((req.kind.as_slice() == b"fail").then_some(Err(StreamError::Read("read-failed"))));
+        .chain((kind == b"fail").then_some(Err(StreamError::Read("read-failed"))));
     Stream::new(Some(
         Chunks::new(chunks, Some(rc::Rc::clone(&state.stream)))
-            .park(req.kind.as_slice() == b"park" || two)
-            .end_on_last(terminal),
+            .park(matches!(kind, b"park" | b"two_park"))
+            .end_on_last(kind == b"terminal"),
     ))
     .with_status(if req.kind.as_slice() == b"info" {
         status::Code::EARLY_HINTS
@@ -370,6 +340,52 @@ pub(crate) async fn stream_h<'d>(
 pub(crate) fn direct_stream<'d>(state: &State<'_>) -> Stream<Chunks<Chunk<'d>>> {
     let chunks = Chunks::new([Chunk::from(b"direct")], Some(rc::Rc::clone(&state.stream)));
     Stream::new(Some(chunks.end_on_last(true)))
+}
+
+pub(crate) const RESIDENT: &[u8; 4097] = &[b'r'; 4097];
+
+pub(crate) struct Resident<'d>(Option<Chunk<'d>>);
+pub(crate) struct Cached<'d>(Chunk<'d>);
+
+impl<'d> From<Chunk<'d>> for Resident<'d> {
+    fn from(body: Chunk<'d>) -> Self {
+        Self(Some(body))
+    }
+}
+
+impl Source for Resident<'_> {
+    fn length(&self) -> u64 {
+        RESIDENT.len() as u64
+    }
+}
+
+impl<'d> task::Stream<'d> for Resident<'d> {
+    type Item = Chunk<'d>;
+
+    fn is_final(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn poll_next(call: PollCall<'_, '_, 'd, Self>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(call.into_parts().0.get_mut().0.take())
+    }
+}
+
+impl<'req, 'd, D, R: Copy + 'd> Emit<'req, 'd, D, R> for Cached<'d> {
+    type Kind = Polled<true>;
+    type Stream = Resident<'d>;
+    type Bound = bound::Unbounded;
+
+    const BODY: Kind = Kind::Stream;
+
+    fn consume<W: Transaction<'req, 'd, Self::Stream, R, Self::Kind>>(self, writer: W) -> W::Done {
+        writer.resident::<status::Code>(status::Code::OK, (), self.0)
+    }
+}
+
+#[sark_fiber::handler]
+pub(crate) fn resident_h<'d>() -> Cached<'d> {
+    Cached(Chunk::from(RESIDENT))
 }
 
 pub(crate) struct QpackFields(rc::Rc<Trace>);
@@ -427,6 +443,7 @@ pub(crate) async fn short_h(state: &State<'_>) -> Output<QpackFields, Short, Enc
 }
 
 #[sark_fiber::handler]
+#[skip(date)]
 pub(crate) async fn qpack_h<'d>(
     req: BodyReq,
     state: &State<'_>,
@@ -440,6 +457,7 @@ pub(crate) async fn qpack_h<'d>(
 }
 
 #[sark_fiber::handler]
+#[skip(date)]
 pub(crate) async fn qpack_fixed_h<'d>(
     req: BodyReq,
     state: &State<'_>,
@@ -452,29 +470,22 @@ pub(crate) async fn qpack_fixed_h<'d>(
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn save_raw_h(
-    req: BodyReq,
-    state: &State<'_>,
-) -> Result<FairReply<'_>, FairReply<'d>> {
+pub(crate) async fn save_raw_h(req: BodyReq, state: &State<'_>) -> Result<Fixed<'_>, Fixed<'d>> {
     if state.saved.replace(Some(req.payload)).is_some() {
         return Err(state.fail(Failure::SavedOccupied));
     }
-    Ok(FairReply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"saved"),
-    })
+    Ok(Fixed::ok(b"saved"))
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn replay_raw_h(state: &State<'_>) -> Result<RawReply<'_>, FairReply<'d>> {
+pub(crate) async fn replay_raw_h(
+    state: &State<'_>,
+) -> Result<Reply<request::Bytes<'_>>, Fixed<'d>> {
     let body = state
         .saved
         .take()
         .ok_or_else(|| state.fail(Failure::SavedMissing))?;
-    Ok(RawReply {
-        status: status::Code::OK,
-        body,
-    })
+    Ok(Reply::ok(body))
 }
 
 #[sark_fiber::handler]
@@ -482,7 +493,7 @@ pub(crate) async fn async_json_h<'d>(
     req: JsonReq,
     state: &State<'_>,
     timer: Timer<'_>,
-) -> Result<JsonReply<'d>, FairReply<'d>> {
+) -> Result<JsonReply<'d>, Fixed<'d>> {
     let ingress = req.body.value.as_slice().as_ptr();
     state.sleep(timer, Duration::from_millis(10))?.await;
     state.preserved(ingress, req.body.value.as_slice().as_ptr())?;
@@ -498,14 +509,11 @@ pub(crate) async fn async_json_h<'d>(
 pub(crate) async fn large_json_h(
     req: LargeJsonReq,
     state: &State<'_>,
-) -> Result<FairReply<'d>, FairReply<'d>> {
+) -> Result<Fixed<'d>, Fixed<'d>> {
     if req.body.value != 1 {
         return Err(state.fail(Failure::Value(req.body.value)));
     }
-    Ok(FairReply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"large"),
-    })
+    Ok(Fixed::ok(b"large"))
 }
 
 #[sark_fiber::handler]
@@ -513,7 +521,7 @@ pub(crate) async fn nested_json_h(
     req: TreeReq,
     state: &State<'_>,
     timer: Timer<'_>,
-) -> Result<FairReply<'d>, FairReply<'d>> {
+) -> Result<Fixed<'d>, Fixed<'d>> {
     let [first, second] = req.body.items.as_slice() else {
         return Err(state.fail(Failure::Counter(
             Metric::NestedItems,
@@ -531,18 +539,13 @@ pub(crate) async fn nested_json_h(
     let ingress = first.value.as_slice().as_ptr();
     state.sleep(timer, Duration::from_millis(10))?.await;
     state.preserved(ingress, first.value.as_slice().as_ptr())?;
-    Ok(FairReply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"nested"),
-    })
+    Ok(Fixed::ok(b"nested"))
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn quick_h() -> FairReply<'d> {
-    FairReply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"quick"),
-    }
+#[skip(date)]
+pub(crate) async fn quick_h() -> Fixed<'d> {
+    Fixed::ok(b"quick")
 }
 
 pub(crate) struct CancelGuard<'a>(&'a cell::Cell<usize>);
@@ -554,16 +557,10 @@ impl Drop for CancelGuard<'_> {
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn cancel_h(
-    state: &State<'_>,
-    timer: Timer<'_>,
-) -> Result<FairReply<'_>, FairReply<'d>> {
+pub(crate) async fn cancel_h(state: &State<'_>, timer: Timer<'_>) -> Result<Fixed<'_>, Fixed<'d>> {
     let _guard = CancelGuard(&state.cancel_dropped);
     state.sleep(timer, Duration::from_secs(30))?.await;
-    Ok(FairReply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"unexpected"),
-    })
+    Ok(Fixed::ok(b"unexpected"))
 }
 
 #[sark_fiber::handler]
@@ -571,16 +568,13 @@ pub(crate) async fn async_segmented_h(
     mut req: SegmentReq,
     state: &State<'_>,
     timer: Timer<'_>,
-) -> Result<FairReply<'d>, FairReply<'d>> {
+) -> Result<Fixed<'d>, Fixed<'d>> {
     let [first, second] = state.segments(&&mut req.payload)?;
     state.sleep(timer, Duration::from_millis(10))?.await;
     let [left, right] = state.segments(&&mut req.payload)?;
     state.preserved(first, left)?;
     state.preserved(second, right)?;
-    Ok(FairReply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"segmented"),
-    })
+    Ok(Fixed::ok(b"segmented"))
 }
 
 pub(crate) fn fairness_gate<'state, 'd: 'state>(
@@ -608,46 +602,31 @@ pub(crate) fn fairness_gate<'state, 'd: 'state>(
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn fair_a_h(state: &State<'_>) -> FairReply<'_> {
+pub(crate) async fn fair_a_h(state: &State<'_>) -> Fixed<'_> {
     fairness_gate(state).await;
-    FairReply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"a"),
-    }
+    Fixed::ok(b"a")
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn fair_b_h(state: &State<'_>) -> FairReply<'_> {
+pub(crate) async fn fair_b_h(state: &State<'_>) -> Fixed<'_> {
     fairness_gate(state).await;
-    FairReply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"b"),
-    }
+    Fixed::ok(b"b")
 }
 
 #[sark_fiber::handler]
-pub(crate) fn named_path_h(
-    req: NamedPathReq,
-    state: &State<'_>,
-) -> Result<FairReply<'d>, FairReply<'d>> {
+pub(crate) fn named_path_h(req: NamedPathReq, state: &State<'_>) -> Result<Fixed<'d>, Fixed<'d>> {
     if req.team_id != b"alpha" || req.user_id != b"beta" {
         return Err(state.fail(Failure::Route {
             team: req.team_id.to_vec(),
             user: req.user_id.to_vec(),
         }));
     }
-    Ok(FairReply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"named-h3"),
-    })
+    Ok(Fixed::ok(b"named-h3"))
 }
 
 #[sark_fiber::handler]
-pub(crate) fn guarded_h() -> FairReply<'d> {
-    FairReply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"unreachable"),
-    }
+pub(crate) fn guarded_h() -> Fixed<'d> {
+    Fixed::ok(b"unreachable")
 }
 
 pub const DUPLEX_INITIAL: &[u8] = &[0x62; 68];
@@ -727,6 +706,8 @@ pub(crate) SrvApp: State<'_> => {
         GET "/metadata" => request(header) metadata,
         POST "/decimal" => request(query) crate::common::route::baseline::sum,
         GET "/pipeline" => crate::common::route::baseline::Full,
+        GET "/lean" => crate::common::route::skip::Lean,
+        GET "/no-date" => async(capacity = 1, body = discarded) crate::common::route::skip::no_date,
         POST "/body" => body_h,
         HEAD "/body" => body_h,
         POST "/segmented" => segmented_h,
@@ -753,6 +734,7 @@ pub(crate) SrvApp: State<'_> => {
         CONNECT("sark-start") "/duplex/start" => duplex_start_h,
         POST "/direct/stream" => stream(capacity = 1) direct_stream,
         HEAD "/direct/stream" => stream(capacity = 1) direct_stream,
+        POST "/resident" => stream(capacity = 1) resident_h,
         POST "/async/stream/:kind" => request(path) async stream(capacity = 1, body = contiguous) stream_h,
         HEAD "/async/stream/:kind" => request(path) async stream(capacity = 1, body = contiguous) stream_h,
         POST "/async/qpack" => async stream(capacity = 1, body = contiguous) qpack_h,

@@ -17,13 +17,9 @@ use crate::{
     Client, Error, Failure, Request, Safety, channel,
     config::report,
     exchange::capacity,
-    exchange::timeout,
-    exchange::{
-        Dispatch,
-        backend::Backend,
-        response::{decode, phases},
-    },
-    process, protocol, reply,
+    exchange::timeout::Phase,
+    exchange::{Dispatch, backend::Backend, response::phases},
+    process, reply,
     session::Kind,
 };
 
@@ -78,7 +74,7 @@ where
     Self: Backend<'app, 'd>,
 {
     fn host(&self) -> &'app str {
-        (*self).requests().host()
+        (*self).exchange().requests.host()
     }
 }
 
@@ -109,7 +105,7 @@ where
     type Stream = S;
 
     fn sleep(&self, duration: Duration) -> Result<sleep::Sleep<'d>, sleep::Error> {
-        sleep::Sleep::new((*self).timer(), duration)
+        sleep::Sleep::new((*self).exchange().timer, duration)
     }
 
     fn stream_with<'r>(
@@ -123,29 +119,17 @@ where
         dope_fiber::fiber!('d => async move {
             let (backend, mut budget, headers, request) =
                 call.prepare(clock::Clock::now().await, 0)?;
-            let mut retries = protocol::retry::State::new(
-                backend.requests().retry(),
-                request.method(),
-            )
-            .with_prior(request.safety());
+            let mut retries = backend.exchange().requests.retries(&request);
             loop {
                 let dispatched = {
-                    let limit = backend.requests().dispatch();
+                    let limit = backend.exchange().requests.dispatch();
                     let now = clock::Clock::now().await;
                     let mut scope = budget.scope(now, limit);
-                    let check = scope.checkpoint();
-                    scope
-                        .timeout(Dispatch::new(backend, &request, headers, check))
-                        .await
+                    Dispatch::timed(backend, &request, headers, &mut scope).await
                 };
                 let result = match dispatched {
-                    Ok(dispatched) => dispatched,
-                    Err(elapsed) => {
-                        return Err(retries.finish(Failure::new(
-                            Error::Timeout(timeout::Phase::Dispatch.expire(elapsed)),
-                            Safety::BeforeSubmit,
-                        )));
-                    }
+                    Ok(result) => result,
+                    Err(elapsed) => return Err(retries.finish(Phase::Dispatch.failure(elapsed))),
                 };
                 match result {
                     Ok(mut stream) => {
@@ -161,10 +145,7 @@ where
                         };
                         drop(failure);
                         if let Err(elapsed) = budget.sleep(backoff.delay()).await {
-                            return Err(backoff.finish(Failure::new(
-                                Error::Timeout(timeout::Phase::Backoff.expire(elapsed)),
-                                Safety::BeforeSubmit,
-                            )));
+                            return Err(backoff.finish(Phase::Backoff.failure(elapsed)));
                         }
                         retries = backoff.start();
                     }
@@ -264,7 +245,7 @@ where
                     Err(process::Error::Work(error)) => Ok(Err(error)),
                     Err(process::Error::Elapsed(elapsed)) => Err(elapsed),
                 }
-                .map_err(|elapsed| decode::expired(elapsed).attempted(attempt).widen())
+                .map_err(|elapsed| Phase::Decode.failure(elapsed).attempted(attempt))
             },
         )
     }

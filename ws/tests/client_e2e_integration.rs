@@ -32,11 +32,7 @@ fn retains_terminal_cause() -> Result<(), Failure> {
         let address = listener.local_addr().expect("peer address");
         let peer = move || {
             let (mut stream, _) = listener.accept().expect("accept client");
-            let request = app::Upgrade::new(&stream).try_head().expect("upgrade head");
-            let accept = app::Head::new(&request).try_accept().expect("upgrade key");
-            app::Upgrade::new(&stream)
-                .try_respond(&accept)
-                .expect("upgrade response");
+            app::Upgrade::new(&stream).try_open().expect("upgrade");
             stream.write_all(wire).expect("malformed frame");
             io::copy(&mut stream, &mut io::sink()).expect("client terminates");
         };
@@ -69,15 +65,7 @@ fn outbound_retains_layout() {
     let address = listener.local_addr().expect("peer address");
     let peer = move || {
         let (mut stream, _) = listener.accept().expect("accept client");
-        let request = app::Upgrade::new(&stream)
-            .try_head()
-            .expect("WebSocket operation");
-        let accept = app::Head::new(&request)
-            .try_accept()
-            .expect("WebSocket operation");
-        app::Upgrade::new(&stream)
-            .try_respond(&accept)
-            .expect("WebSocket operation");
+        app::Upgrade::new(&stream).try_open().expect("upgrade");
         let mut frames = Vec::new();
         for (index, payload) in FRAGMENTS.chunks(126).enumerate() {
             let (fin, opcode, actual) = stream.try_client(&mut frames).expect("client frame");
@@ -133,7 +121,7 @@ fn outbound_retains_layout() {
                     drop(driver);
                     drop(alias.try_driver().expect("released egress driver"));
                     for data in [FRAGMENTS.as_slice(), &[]] {
-                        app.drive(handle.send_binary(data))
+                        app.drive((), handle.send_binary(data))
                             .expect("send driver")
                             .expect("WebSocket operation");
                     }
@@ -164,9 +152,7 @@ fn controls_wait_capacity() {
             let (req, mut buf) = stream
                 .try_head(&mut Vec::new())
                 .expect("read client handshake");
-            let accept = app::Head::new(&req)
-                .try_accept()
-                .expect("client WebSocket key");
+            let accept = app::Upgrade::try_key(&req).expect("client WebSocket key");
             let head = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n",
                 str::from_utf8(&accept).expect("ASCII accept")
@@ -275,16 +261,7 @@ fn borrowed_handler_retires() {
     let address = listener.local_addr().expect("borrowed peer address");
     let peer = move || {
         let (mut stream, _) = listener.accept().expect("accept borrowed client");
-        let request = app::Upgrade::new(&stream)
-            .try_head()
-            .expect("WebSocket operation");
-        app::Upgrade::new(&stream)
-            .try_respond(
-                &app::Head::new(&request)
-                    .try_accept()
-                    .expect("WebSocket operation"),
-            )
-            .expect("WebSocket operation");
+        app::Upgrade::new(&stream).try_open().expect("upgrade");
         stream
             .write_all(b"\x8a\x04loan\x88\x02\x03\xe8")
             .expect("send borrowed events");

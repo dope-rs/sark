@@ -1,4 +1,4 @@
-use std::{cell::Cell, convert::Infallible, marker, num::NonZero};
+use std::{cell::Cell, convert::Infallible, marker, num::NonZero, ops};
 
 use crate::{
     config::report,
@@ -18,7 +18,7 @@ use dope::{
         network::conn::egress,
     },
 };
-use dope_fiber::reply::{self, recv::attach};
+use dope_fiber::reply;
 use o3::{
     alloc::{self, array},
     base::{cell::region, time::Positive},
@@ -26,7 +26,7 @@ use o3::{
 };
 
 mod sealed;
-pub(crate) use sealed::{Connection, bound::Bound};
+pub(crate) use sealed::{Connection, bound::Bound, claim::Claim};
 
 #[derive(Clone, Copy)]
 enum State<P, T> {
@@ -42,6 +42,15 @@ struct Entry<'d, ID: Identity, Tag: Copy, S> {
     admission: Cell<reuse::Admission<'d>>,
     state: Cell<State<Id<'d, ID>, Tag>>,
     report: S,
+}
+
+impl<'d, ID: Identity, Tag: Copy, S> Entry<'d, ID, Tag, S> {
+    fn ready(&self) -> Option<(Id<'d, ID>, Tag)> {
+        match self.state.get() {
+            State::Ready(id, tag) => Some((id, tag)),
+            _ => None,
+        }
+    }
 }
 
 type Entries<T> = array::raw::Block<depot::raw::Node<T>, NonZero<u32>>;
@@ -70,18 +79,27 @@ where
         token: &region::Token<region::Identity<'d>>,
         replies: Responses<'d, F::Stored>,
     ) -> Result<Self, alloc::Error> {
+        let mut fill = array::raw::Fill::new(array::raw::Block::try_new(replies.capacity(), ())?);
+        let entries = loop {
+            fill = match fill.next() {
+                ops::ControlFlow::Continue(vacant) => {
+                    let index = vacant.index();
+                    let node = depot::raw::Node::vacant(
+                        Entry {
+                            admission: Cell::new(reuse::Admission::Sealed),
+                            state: Cell::new(State::Vacant),
+                            report: F::vacant(token),
+                        },
+                        index as u32,
+                        u32::MAX,
+                    );
+                    vacant.insert(node)
+                }
+                ops::ControlFlow::Break(block) => break block,
+            };
+        };
         Ok(Self {
-            entries: array::raw::Block::try_new(replies.capacity(), ())?.init(|index| {
-                depot::raw::Node::vacant(
-                    Entry {
-                        admission: Cell::new(reuse::Admission::Sealed),
-                        state: Cell::new(State::Vacant),
-                        report: F::vacant(token),
-                    },
-                    index as u32,
-                    u32::MAX,
-                )
-            }),
+            entries,
             origins,
             live: Cell::new(0),
             responses: replies,
@@ -106,43 +124,29 @@ where
         &self,
         id: Id<'d, ID>,
     ) -> Result<Bound<'_, 'd, ID, Tag, E, F>, connect::Open> {
-        let row = self.entries.get(id.index().into_usize());
+        let index = reply::raw::LaneIndex::from_conn(id.lane());
+        let row = self.entries.get(index.get());
         match row.map(|entry| entry.state.get()) {
             Some(
                 State::Ready(pos, tag)
                 | State::Receiving(pos, tag)
                 | State::Closing(pos, tag)
                 | State::Drained(pos, tag),
-            ) if pos == id => Ok(Bound {
-                owner: self,
-                id,
-                tag,
-            }),
+            ) if pos == id => Ok(self.bind(index, tag)),
             _ => Err(connect::Open::Transport(Open::Unknown)),
         }
     }
 
-    fn ready_bound(
-        &self,
-        entry: &Entry<'d, ID, Tag, F::State<'d>>,
-    ) -> Option<Bound<'_, 'd, ID, Tag, E, F>> {
-        match entry.state.get() {
-            State::Ready(id, tag) => Some(Bound {
-                owner: self,
-                id,
-                tag,
-            }),
-            _ => None,
+    fn bind(&self, index: reply::raw::LaneIndex, tag: Tag) -> Bound<'_, 'd, ID, Tag, E, F> {
+        Bound {
+            owner: self,
+            index,
+            tag,
         }
     }
 
     /// Blocked input must settle before registration can resume.
-    pub(crate) fn input(
-        &self,
-        token: &mut region::Token<region::Identity<'d>>,
-        id: Id<'d, ID>,
-        input: Input,
-    ) -> Option<Tag> {
+    pub(crate) fn input(&self, id: Id<'d, ID>, input: Input) -> Option<Tag> {
         let bound = self.try_current(id).ok()?;
         let entry = bound.entry();
         match (entry.state.get(), input) {
@@ -153,7 +157,7 @@ where
             }
             (State::Receiving(position, tag), Input::Empty | Input::Partial) => {
                 entry.state.set(State::Ready(position, tag));
-                bound.available(token)
+                bound.available()
             }
             _ => None,
         }
@@ -193,7 +197,6 @@ where
             return egress::Cleared::Done;
         };
         let entry = bound.entry();
-        let position = bound.connection();
         let tag = bound.tag;
         let reply = bound.lane();
         bound.close(token);
@@ -203,7 +206,7 @@ where
         let progress = F::retire(&entry.report, token, reply, work, reason);
         match progress {
             reply::Progress::Complete(_) => {
-                entry.state.set(State::Drained(position, tag));
+                entry.state.set(State::Drained(id, tag));
                 egress::Cleared::Done
             }
             reply::Progress::Pending(_) => egress::Cleared::Retry,
@@ -232,33 +235,5 @@ where
         }
         F::clear(&entry.report, token);
         entry.state.set(State::Vacant);
-    }
-
-    pub(in crate::exchange::net) fn arm<'s>(
-        &'s self,
-        token: &mut region::Token<region::Identity<'d>>,
-        id: Id<'d, ID>,
-    ) -> net::Arm<Bound<'s, 'd, ID, Tag, E, F>, F::Detail<'s>>
-    where
-        E: 's,
-    {
-        if self.responses.is_exhausted() {
-            return net::Arm::Reply(attach::Error::IdentityExhausted);
-        }
-        let Some(bound) = self
-            .entries
-            .get(id.index().into_usize())
-            .and_then(|row| self.ready_bound(row))
-        else {
-            return net::Arm::Missing;
-        };
-        if bound.connection() != id {
-            return net::Arm::Missing;
-        }
-        match bound.arm(token) {
-            report::Arm::Ready => net::Arm::Ready(bound),
-            report::Arm::Exhausted => net::Arm::FailureReport(bound),
-            report::Arm::Failed(error) => net::Arm::Failed(error),
-        }
     }
 }

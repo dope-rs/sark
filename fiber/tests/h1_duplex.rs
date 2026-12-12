@@ -1,5 +1,6 @@
 pub mod common;
 
+use dope_test::harness::Executor;
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -29,7 +30,6 @@ use dope::{
     core::{
         driver::route::{FrameworkTag, KeyTag, Tag, kind},
         executor::{
-            Build as _,
             session::{OBSERVE, PROPAGATE},
         },
     },
@@ -72,20 +72,16 @@ fn serve(
     let events = Cell::new(Vec::new());
     let audit = Cell::new(None);
     let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-    ().run(
-        layout,
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
+    Executor((), layout)
+        .try_run(&mut reports, |session, domains, root| {
             Token::scope(|brand| {
                 let (install, deadline) = plan.into_install(wire::Identity);
                 let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                 let prepared = install
-                    .prepare(hash, session.driver())
+                    .prepare(hash, session.driver(), root.split().1.split().1.rank::<0>())
                     .expect("listener preparation");
                 let binding = prepared.binding(session.driver().driver_ref());
-                let router = ConnectDispatch::try_new::<wire::Identity, _, _, _>(
+                let router = ConnectDispatch::try_new::<wire::Identity, _, _, _, _>(
                     brand,
                     &state,
                     Config::new(server::MAX_CONNECTIONS)
@@ -102,13 +98,13 @@ fn serve(
                 .expect("duplex app");
                 let watch = listener::Watch::new();
                 let listener = prepared
-                    .build(router, &watch, session.driver())
+                    .build(router, &watch, session.driver(), domains)
                     .expect("listener build");
                 let date =
                     Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                 let root = run::Root::new(listener, &clock, date);
                 PROPAGATE
-                    .run_for(session, root, Duration::from_secs(5), |app| {
+                    .run(session, root, Duration::from_secs(5), |app| {
                         Peer::at(address)
                             .with(client, |peer| {
                                 fibers::TEST
@@ -128,9 +124,8 @@ fn serve(
                     .expect("runtime");
                 assert!(watch.error().is_none(), "listener accept");
             })
-        },
-        |native| native.expect("server"),
-    );
+        })
+        .expect("server");
     client::Shutdown
         .try_observe(reports)
         .expect("native reclamation");
@@ -468,34 +463,33 @@ fn runs_scoped_duplex() {
                 |context, listener| {
                     let (plan, clock, layout) = plan.with_bound(listener).prepare().expect("server resources");
                     let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-                    context.run(layout, (), (), &mut reports,
-                                |(), _, session| {
+                    Executor(context, layout).try_run(&mut reports, |session, domains, root| {
                                     let state = DUPLEX_STATE;
                                     let config = Config::new(server::MAX_CONNECTIONS)
                                         .with_budget(Budget::new(Bound::new(4096), 0));
                                     let (install, deadline) = plan.into_install(wire::Identity);
                                     let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
-                                    let prepared = install.prepare(hash, session.driver()).expect("listener preparation");
+                                    let prepared = install.prepare(hash, session.driver(), root.split().1.split().1.rank::<0>()).expect("listener preparation");
                                     let binding = prepared.binding(session.driver().driver_ref());
                                     let mut watch = listener::Watch::new();
                                     let (watcher, wait) = watch.split();
                                     match kind {
                                         Kind::Multiple => {
-                                                let app = MultiDuplexApplication::try_new(&state, config, mode::Disabled, binding, deadline, &clock).expect("duplex app");
-                                                let listener = prepared.build(app, watcher, session.driver()).expect("listener build");
+                                                let app = MultiDuplexApplication::try_new(&state, config, mode::Disabled(()), binding, deadline, &clock).expect("duplex app");
+                                                let listener = prepared.build(app, watcher, session.driver(), domains).expect("listener build");
                                                 let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                                                 let root = run::Root::new(listener, &clock, date);
-                                                let done = OBSERVE.run(session, root, |app| app.drive_until(wait));
+                                                let done = OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
                                                 let (drive, shutdown) = watch.finish(done).expect("session");
                                                 assert!(shutdown.is_none(), "{shutdown:?}");
                                                 let _ = drive.expect("drive");
                                         }
                                         Kind::Single => {
-                                                let app = SingleDuplexApplication::try_new(&state, config, mode::Disabled, binding, deadline, &clock).expect("duplex app");
-                                                let listener = prepared.build(app, watcher, session.driver()).expect("listener build");
+                                                let app = SingleDuplexApplication::try_new(&state, config, mode::Disabled(()), binding, deadline, &clock).expect("duplex app");
+                                                let listener = prepared.build(app, watcher, session.driver(), domains).expect("listener build");
                                                 let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                                                 let root = run::Root::new(listener, &clock, date);
-                                                let done = OBSERVE.run(session, root, |app| app.drive_until(wait));
+                                                let done = OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
                                                 let (drive, shutdown) = watch.finish(done).expect("session");
                                                 assert!(shutdown.is_none(), "{shutdown:?}");
                                                 let _ = drive.expect("drive");
@@ -505,11 +499,11 @@ fn runs_scoped_duplex() {
                                             let state = branches::State {
                                                 bytes: bytes.as_bytes(), source: Cell::new(0), driver: PhantomData,
                                             };
-                                                let app = branches::App::try_new(&state, config, mode::Disabled, binding, deadline, &clock).expect("duplex app");
-                                                let listener = prepared.build(app, watcher, session.driver()).expect("listener build");
+                                                let app = branches::App::try_new(&state, config, mode::Disabled(()), binding, deadline, &clock).expect("duplex app");
+                                                let listener = prepared.build(app, watcher, session.driver(), domains).expect("listener build");
                                                 let date = Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
                                                 let root = run::Root::new(listener, &clock, date);
-                                                let done = OBSERVE.run(session, root, |app| app.drive_until(wait));
+                                                let done = OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
                                                 let (drive, shutdown) = watch.finish(done).expect("session");
                                                 assert!(shutdown.is_none(), "{shutdown:?}");
                                                 let _ = drive.expect("drive");
@@ -517,8 +511,7 @@ fn runs_scoped_duplex() {
                                         }
                                     }
                                 },
-                                |native| native.expect("driver retirement"),
-        );
+                    ).expect("driver retirement");
                             client::Shutdown.try_observe(reports).expect("native reclamation");
                     Ok::<(), Infallible>(())
                 },

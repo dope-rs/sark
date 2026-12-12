@@ -1,23 +1,21 @@
-use std::{mem, num::NonZero};
+use std::num::NonZero;
 
 use codec::storage::{Access, Edit};
 use dope::{
     core::io::transfer,
     manifold::client::session::codec::{self, staging::Buffered},
 };
-use o3::buffer::{
-    self, hold, resident, resident::staging, segments, storage, write::consume::scope,
-};
+use o3::buffer::{self, hold, resident, resident::staging, storage, write::consume::scope};
 use sark_http::{
     h1::{framing, head::response, switch},
-    payload::response::{Method, status::Code},
+    payload::response::status::Code,
 };
 
 use crate::protocol::{
     Error,
     response::{Data, Event, Fields, Head},
 };
-use chunks::{Chunks, Next};
+use chunks::Chunks;
 use output::Completion;
 use state::{Content, Framing, State};
 
@@ -55,7 +53,7 @@ impl<S> Access<S> for Storage<S> {
 impl<R> Storage<R> {
     pub(crate) fn read_head<'d>(
         &mut self,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, R::Payer>,
     ) -> Result<Option<ParsedHead<'_, 'd, R>>, Error>
     where
         R: hold::raw::Retain<'d> + buffer::raw::Consume,
@@ -170,7 +168,7 @@ impl Codec {
         &self,
         state: &mut State<'d>,
         source: &'a mut R,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, R::Payer>,
         left: NonZero<usize>,
     ) -> Result<Option<(Consumed<'a, R>, Data<'d>, Completion)>, Error>
     where
@@ -204,7 +202,7 @@ impl Codec {
         &self,
         state: &mut State<'d>,
         source: &'a mut R,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, R::Payer>,
         received: usize,
         content: Content,
     ) -> Result<Option<(Consumed<'a, R>, Data<'d>)>, Error>
@@ -241,7 +239,7 @@ impl Codec {
         &self,
         storage: &Storage<R>,
         state: &mut State<'d>,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, R::Payer>,
     ) -> Result<End<'d>, Error>
     where
         R: hold::raw::Retain<'d>,
@@ -273,124 +271,11 @@ impl Codec {
         state.framing = Framing::Head;
         Ok(End::Complete(data))
     }
-
-    pub fn complete<'a, 'd>(
-        &self,
-        method: Method,
-        source: storage::Shared,
-        budget: resident::Budget<'d>,
-        pool: &'a segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    ) -> Result<crate::reply::Scoped<'a, 'd>, crate::Error> {
-        let mut state = State::new(budget);
-        let mut storage = Storage { source, head: None };
-        let mut body = loop {
-            if storage.head.is_none() && !storage.source.as_ref().is_empty() {
-                storage.head = Some(response::raw::State::new(method, self.limits.head()));
-            }
-            let Some((consumed, parts, fields)) =
-                storage.read_head(&budget).map_err(crate::Error::Protocol)?
-            else {
-                self.end(&storage, &mut state, &budget)
-                    .map_err(crate::Error::Protocol)?;
-                storage.head = None;
-                storage.source.clear();
-                return Err(crate::reply::Scoped::missing_head());
-            };
-            let admitted = self.admit_head(&mut state, parts, fields);
-            consumed.commit();
-            let (event, _, _) = admitted.map_err(crate::Error::Protocol)?;
-            if let Some(body) = crate::reply::Scoped::try_head(pool, event)? {
-                break body;
-            }
-        };
-
-        loop {
-            match mem::replace(&mut state.framing, Framing::Head) {
-                Framing::Head => {
-                    if storage.head.is_none() && !storage.source.as_ref().is_empty() {
-                        storage.head = Some(response::raw::State::new(method, self.limits.head()));
-                    }
-                    if let Some((consumed, parts, fields)) =
-                        storage.read_head(&budget).map_err(crate::Error::Protocol)?
-                    {
-                        let admitted = self.admit_head(&mut state, parts, fields);
-                        consumed.commit();
-                        let (event, _, _) = admitted.map_err(crate::Error::Protocol)?;
-                        body.accept(event)?;
-                        continue;
-                    }
-                }
-                Framing::Sized { left } => {
-                    if let Some((consumed, data, _)) = self
-                        .sized(&mut state, &mut storage.source, &budget, left)
-                        .map_err(crate::Error::Protocol)?
-                    {
-                        consumed.commit();
-                        body.accept(Event::Data(data))?;
-                        continue;
-                    }
-                }
-                Framing::Chunked(chunks) => {
-                    match chunks
-                        .read(&mut state, &mut storage.source, &budget)
-                        .map_err(crate::Error::Protocol)?
-                    {
-                        Next::Wait => {}
-                        Next::More(consumed) => {
-                            consumed.commit();
-                            continue;
-                        }
-                        Next::Data(consumed, data) => {
-                            consumed.commit();
-                            for data in data.into_iter().flatten() {
-                                body.accept(Event::Data(data))?;
-                            }
-                            continue;
-                        }
-                        Next::Done(consumed, data, trailers) => {
-                            consumed.commit();
-                            if let Some(data) = data {
-                                body.accept(Event::Data(data))?;
-                            }
-                            if let Some(trailers) = trailers {
-                                body.accept(Event::Trailers(trailers))?;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                Framing::UntilEof { received, content } => {
-                    if let Some((consumed, data)) = self
-                        .until_eof(&mut state, &mut storage.source, &budget, received, content)
-                        .map_err(crate::Error::Protocol)?
-                    {
-                        consumed.commit();
-                        body.accept(Event::Data(data))?;
-                        continue;
-                    }
-                }
-            }
-            let ended = self
-                .end(&storage, &mut state, &budget)
-                .map_err(crate::Error::Protocol)?;
-            storage.head = None;
-            storage.source.clear();
-            match ended {
-                End::Empty => {}
-                End::Complete(data) => {
-                    if let Some(data) = data {
-                        body.accept(Event::Data(data))?;
-                    }
-                }
-            }
-            return Ok(body);
-        }
-    }
 }
 
 impl codec::Codec for Codec {
     type Staging = Buffered;
-    type State<'d> = State<'d>;
+    type State<'d, P: resident::Payer> = State<'d>;
     type Storage<S> = Storage<S>;
 
     fn staging(&self) -> Result<staging::Plan, staging::Error> {
@@ -400,12 +285,19 @@ impl codec::Codec for Codec {
         )
     }
 
-    fn input<'d, S>(&self, source: S, budget: resident::Budget<'d>) -> (Storage<S>, State<'d>) {
-        let state = State::new(budget);
-        (Storage { source, head: None }, state)
+    fn input<'d, S, P: resident::Payer>(
+        &self,
+        source: S,
+        _: resident::Budget<'d, P>,
+    ) -> (Storage<S>, State<'d>) {
+        (Storage { source, head: None }, State::new())
     }
 
-    fn restart<'a, 'd, S>(&self, storage: &'a mut Storage<S>, _: &State<'d>) -> Edit<'a, S> {
+    fn restart<'a, 'd, S, P: resident::Payer>(
+        &self,
+        storage: &'a mut Storage<S>,
+        _: &State<'d>,
+    ) -> Edit<'a, S> {
         storage.head = None;
         storage.edit()
     }
@@ -420,7 +312,7 @@ pub(crate) enum End<'d> {
 
 fn retain_prefix<'a, 'd, R: hold::raw::Retain<'d> + buffer::raw::Consume>(
     source: &'a mut R,
-    budget: &resident::Budget<'d>,
+    budget: &resident::Budget<'d, R::Payer>,
     take: NonZero<usize>,
 ) -> Result<(storage::Shared<resident::State<'d>>, Consumed<'a, R>), Error> {
     let consumed = buffer::raw::Input::from(source)

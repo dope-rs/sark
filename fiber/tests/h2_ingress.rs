@@ -1,4 +1,5 @@
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope_test::harness::Executor;
+use dope::core::executor::{session::PROPAGATE};
 pub mod common;
 
 use std::{cell::Cell, net::SocketAddr, time::Duration};
@@ -44,12 +45,8 @@ fn ingress_yields() {
     let mut reports = Plan::reports(layout);
     let facts = Cell::new(Vec::new());
     let mut causes = Vec::new();
-    ().run(
-        layout,
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
+    Executor((), layout)
+        .try_run(&mut reports, |session, domains, root| {
             Token::scope(|brand| {
                 let wire = wire::Identity;
                 {
@@ -59,7 +56,7 @@ fn ingress_yields() {
                     let (pending, prepared) = plan
                         .tasks(8)
                         .observe(Log(&facts, &mut causes))
-                        .prepare_in(wire, hash, driver)
+                        .prepare_in(wire, hash, driver, root.split().1.split().1.rank::<0>())
                         .expect("H2 storage");
 
                     let router = H2TaskApp::try_h2(
@@ -70,10 +67,12 @@ fn ingress_yields() {
                         prepared.binding(driver.driver_ref()),
                     )
                     .expect("H2 application");
-                    let listener = prepared.build(router, &watch, driver).expect("H2 listener");
+                    let listener = prepared
+                        .build(router, &watch, driver, domains)
+                        .expect("H2 listener");
 
                     PROPAGATE
-                        .run_for(session, listener, Duration::from_secs(5), |app| {
+                        .run(session, listener, Duration::from_secs(5), |app| {
                             let (mut flood_io, mut flood) =
                                 Peer::try_connect(address, Duration::from_secs(5))
                                     .expect("H2 peer connection");
@@ -129,9 +128,8 @@ fn ingress_yields() {
                         .expect("runtime");
                 };
             })
-        },
-        |result| result.expect("H2 topology"),
-    );
+        })
+        .expect("H2 topology");
     assert_eq!(server.state.observed(), (false, None), "{causes:?}");
     reports.assert_empty();
 }

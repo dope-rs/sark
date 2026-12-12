@@ -61,16 +61,10 @@ fn bounded_skips_exact_size() {
         bytes: b"true",
         ..Counted::default()
     };
-    let response = writing::Body::new(&counts)
-        .try_response()
-        .map_err(|rejected| rejected.discard())
-        .expect("upper bound");
+    let response = writing::Response::new(&counts, counts.bytes.len());
     let mut bytes = [0; 4];
     let (status, len) = <_ as Emit<'_, '_, ()>>::consume(response, SliceSink(&mut bytes, None))
         .expect("bounded body");
     assert_eq!((status, &bytes[..len]), (Code::OK, b"true".as_slice()));
-    assert_eq!(
-        (counts.sizes.get(), counts.bounds.get(), counts.writes.get()),
-        (0, 1, 1)
-    );
+    assert_eq!((counts.sizes.get(), counts.writes.get()), (0, 1));
 }

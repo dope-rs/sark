@@ -1,5 +1,5 @@
 use dope::core::dope_sys::io::reactor::event;
-use std::{fmt::Debug, time};
+use std::{fmt::Debug, mem::MaybeUninit, time};
 
 use dope::{
     core::{
@@ -56,25 +56,29 @@ impl Plan {
         <C::Shutdown as executor::Startup>::Error: Debug,
     {
         let Self { http, layout } = self;
-        super::executor(context, layout, &mut Default::default())?.observe(
-            (),
-            (),
-            |(), _, session| {
-                let port = http
-                    .try_build(session.driver())
-                    .map_err(|error| lending::Error::Build(Failure::DynamicPort(error)))?;
-                let client = port
-                    .bind((), session.driver())
-                    .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
-                PROPAGATE
-                    .run_for(session, client, GUARD, |app| {
-                        let handle = app.root_client();
-                        run(Scope { app, handle })
-                    })
-                    .map_err(lending::Error::Run)
-            },
-            report,
-            super::completed,
+        super::completed(
+            super::executor(context, layout, &mut Default::default())?.run(
+                (),
+                (),
+                |(), _, session, (domain, inner): &mut (_, _), root| {
+                    let (outer, routes) = root.split();
+                    let key = routes.split().1.rank::<0>();
+                    let mut place = MaybeUninit::uninit();
+                    let port = http
+                        .try_build(session.driver(), &mut place, outer, domain)
+                        .map_err(|error| lending::Error::Build(Failure::DynamicPort(error)))?;
+                    let client = port
+                        .bind(((), inner, key), session.driver())
+                        .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
+                    PROPAGATE
+                        .run(session, client, GUARD, |app| {
+                            let handle = app.root_client();
+                            run(Scope { app, handle })
+                        })
+                        .map_err(lending::Error::Run)
+                },
+                report,
+            ),
         )
     }
 
@@ -82,20 +86,24 @@ impl Plan {
         self,
         offset: time::Duration,
         run: impl for<'borrow, 'app, 'life, 's, 'd> FnOnce(
-            Clock<'borrow, 'app, 'life, 's, 'd, Report>,
+            Scope<'borrow, 'app, 'life, 's, 'd, Report>,
+            clock::Deadline<'d>,
         ) -> R,
         report: &mut Report,
     ) -> Result<R, String> {
         let Self { http, layout } = self;
-        super::executor((), layout, &mut Default::default())?.observe(
+        super::completed(super::executor((), layout, &mut Default::default())?.run(
             (),
             (),
-            |(), _, session| {
+            |(), _, session, (domain, inner): &mut (_, _), root| {
+                let (outer, routes) = root.split();
+                let key = routes.split().1.rank::<0>();
+                let mut place = MaybeUninit::uninit();
                 let port = http
-                    .try_build(session.driver())
+                    .try_build(session.driver(), &mut place, outer, domain)
                     .map_err(|error| lending::Error::Build(Failure::DynamicPort(error)))?;
                 let client = port
-                    .bind((), session.driver())
+                    .bind(((), inner, key), session.driver())
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
                 let start = session
                     .driver()
@@ -105,15 +113,14 @@ impl Plan {
                     .try_add(offset)
                     .map_err(|error| lending::Error::Build(Failure::Clock(error)))?;
                 PROPAGATE
-                    .run_at(session, client, start, GUARD, |app| {
+                    .run(session, client, (start, GUARD), |app| {
                         let handle = app.root_client();
-                        run(Clock { app, handle, start })
+                        run(Scope { app, handle }, start)
                     })
                     .map_err(lending::Error::Run)
             },
             report,
-            super::completed,
-        )
+        ))
     }
 }
 
@@ -129,18 +136,4 @@ pub struct Scope<
 > {
     pub app: &'borrow mut session::App<'app, 'life, 'd, Root<'s, 'd>, Report, Q>,
     pub handle: Handle<'app, 'd, <Root<'s, 'd> as lending::Root<'d>>::Provider>,
-}
-
-/// Logical-clock on-demand client bound to one application lifetime.
-pub struct Clock<
-    'borrow,
-    'app: 'borrow,
-    'life: 'd,
-    's: 'app,
-    'd: 's,
-    Report: event::Report<Event = crate::common::Reported>,
-> {
-    pub app: &'borrow mut session::App<'app, 'life, 'd, Root<'s, 'd>, Report>,
-    pub handle: Handle<'app, 'd, <Root<'s, 'd> as lending::Root<'d>>::Provider>,
-    pub start: clock::Deadline<'d>,
 }

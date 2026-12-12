@@ -106,7 +106,7 @@ impl Probe {
                         Goal::Open => return Ok(state.take()),
                         Goal::Echo(data) => {
                             let handle = app.root_client();
-                            app.drive(handle.send_text(data))
+                            app.drive((), handle.send_text(data))
                                 .map_err(Failure::Runtime)?
                                 .map_err(Failure::Client)?;
                         }

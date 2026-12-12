@@ -18,3 +18,6 @@ pin-project.workspace = true
 
 [dev-dependencies]
 dope-test.workspace = true
+
+[lints]
+workspace = true

@@ -16,7 +16,7 @@ use sark::http::{
         },
     },
 };
-use sark_json::writing::{Size, TryEncode, TryMaxSize};
+use sark_json::writing::{Size, TryEncode};
 
 #[derive(Debug)]
 pub enum Error {
@@ -103,9 +103,12 @@ impl<'req, 'd, Ranges: Copy + 'd> Transaction<'req, 'd, Never, Ranges> for Slice
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done {
         self.fields(&headers)?;
-        let limit = body
-            .try_limit()
-            .map_err(|error| Error::Size(error.into()))?;
+        use encoded::raw::Prepared as _;
+
+        let (limit, body) = body
+            .try_prepare()
+            .map_err(|error| Error::Size(error.discard().into()))?
+            .into_parts();
         let target = write::raw::Slice::new(self.0)
             .try_limit(limit, 0)
             .map_err(storage::BuildError::Capacity)
@@ -192,7 +195,6 @@ pub struct Unsigned {
 pub struct Counted<'a> {
     pub bytes: &'a [u8],
     pub sizes: Cell<usize>,
-    pub bounds: Cell<usize>,
     pub writes: Cell<usize>,
 }
 
@@ -200,15 +202,6 @@ impl Size for &Counted<'_> {
     fn json_size(&self) -> usize {
         self.sizes.set(self.sizes.get() + 1);
         self.bytes.len()
-    }
-}
-
-impl TryMaxSize for &Counted<'_> {
-    type Error = exact::Overflow;
-
-    fn try_max_size(&self) -> Result<usize, Self::Error> {
-        self.bounds.set(self.bounds.get() + 1);
-        Ok(self.bytes.len())
     }
 }
 

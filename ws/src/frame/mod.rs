@@ -248,6 +248,12 @@ impl Plan {
     }
 }
 
+impl From<Plan> for usize {
+    fn from(value: Plan) -> Self {
+        value.wire_len
+    }
+}
+
 impl<'p> Frame<'p> {
     /// Server responses supply fixed text/binary opcodes, a two-byte close, or
     /// an admitted inbound control request. Those callers retain the opcode
@@ -266,7 +272,7 @@ impl<'p> Frame<'p> {
 
     pub fn encode(self, dst: &mut [u8]) -> Result<usize, BindError> {
         let mut output = write::raw::Slice::new(dst);
-        sealed::try_write(&self, &mut output)?;
+        write::Init::try_init(&mut output, &self)?;
         Ok(output.len())
     }
 

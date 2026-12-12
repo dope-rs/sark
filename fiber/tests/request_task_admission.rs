@@ -1,4 +1,4 @@
-use dope::core::executor::Build as _;
+use dope_test::harness::Executor;
 use std::convert::Infallible;
 pub mod common;
 
@@ -32,7 +32,7 @@ use sark_fiber::{
 use sark_h1::{session::raw::Input, wire::response};
 use sark_http::{
     h1::head::line::Version,
-    payload::response::{Method, status::Code},
+    payload::response::status::Code,
     request::{Id, Seq},
 };
 
@@ -62,12 +62,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn empty_input_has_no_owner() {
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
-        &mut Shutdown,
-        |(), _, scope| {
+    Executor((), settings::Config::default())
+        .try_run(&mut Shutdown, |scope, _: &mut (), _| {
             let driver = scope.driver();
             let timer = driver.driver_ref().timer();
             let calls = Cell::new(0);
@@ -80,9 +76,8 @@ fn empty_input_has_no_owner() {
             assert_eq!(calls.get(), 0);
             drop(task);
             assert_eq!(calls.get(), 0);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
 }
 
 #[test]
@@ -151,12 +146,8 @@ fn first_poll_drops_request() {
         >,
         Id<'d>,
     >;
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
-        &mut Shutdown,
-        |(), _, scope| {
+    Executor((), settings::Config::default())
+        .try_run(&mut Shutdown, |scope, _: &mut (), _| {
             let (_, driver, control) = scope.split();
             let core = driver.driver_ref();
             let timer = core.timer();
@@ -199,7 +190,7 @@ fn first_poll_drops_request() {
                         .expect("admitted body");
                         let mut place = MaybeUninit::uninit();
                         let mut input = Buffered::try_buffered(
-                            slot::raw::Vacant::new(&mut place),
+                            slot::Vacant::new(&mut place),
                             ((), ()),
                             id,
                             body,
@@ -289,15 +280,14 @@ fn first_poll_drops_request() {
                 >::uninit();
                 let root = place.as_mut_ptr();
                 // SAFETY: the request field is vacant in this complete native product.
-                let output: slot::raw::Vacant<'_, Request<'_>> = unsafe {
-                    slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*root).request).cast())
-                };
+                let output =
+                    unsafe { slot::raw::Adopt::vacant(ptr::addr_of_mut!((*root).request)) };
                 let mut input =
                     Buffered::try_buffered(output, ((), ()), id, body, ()).expect("buffered input");
                 // SAFETY: these fields are disjoint from the initialized request.
                 unsafe {
                     ptr::addr_of_mut!((*root).response)
-                        .write(response::Context::new(Method::Other, Version::Eleven));
+                        .write(response::Context::new(Version::Eleven));
                     ptr::addr_of_mut!((*root).exchange).write(exchange::Id::new(0, 0));
                     ptr::addr_of_mut!((*root).account).write(());
                     ptr::addr_of_mut!((*root).ingress).write(());
@@ -316,9 +306,10 @@ fn first_poll_drops_request() {
                     let address = ptr::from_ref(&*input);
                     input.into_uninit();
                     // SAFETY: every field is initialized; cancellation consumes this same product.
-                    let input = unsafe { slot::raw::Vacant::new(&mut place).assume_init() };
+                    let input =
+                        unsafe { slot::raw::Init::assume_init(slot::Vacant::new(&mut place)) };
                     assert_eq!(address, ptr::from_ref(&input.request));
-                    unsafe { Input::cancel_buf(input, 0, &mut mode::Disabled) };
+                    unsafe { Input::cancel_buf(input, 0, &mut mode::Disabled(())) };
                     // SAFETY: cancellation leaves this Copy tag initialized as Empty.
                     assert_eq!(unsafe { place.as_ptr().cast::<u8>().read() }, 0);
                     assert_eq!(calls.0.get(), 0);
@@ -343,8 +334,7 @@ fn first_poll_drops_request() {
                     }
                     Err(error) => {
                         assert!(!success);
-                        let reject =
-                            <<JsonReq as Own<'_>>::Codec as flow::raw::Codec<'_>>::reject(&error);
+                        let reject = flow::raw::Failure::reject(&error);
                         assert_eq!(reject.status(), Code::BAD_REQUEST);
                         continue;
                     }
@@ -366,7 +356,6 @@ fn first_poll_drops_request() {
                 assert_eq!(reply.status, Code::OK);
                 assert_eq!(calls.0.get(), 1);
             }
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
 }

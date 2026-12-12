@@ -2,12 +2,7 @@ use o3::buffer::write::{Sink as _, consume, consume::Consume};
 
 use crate::{
     inbound,
-    server::{
-        self,
-        app::{Sink, opening},
-        output::Output,
-        sources,
-    },
+    server::{self, app::Sink, output::Output, sources},
 };
 
 pub(in crate::server) struct Frames<'a, H> {
@@ -20,20 +15,12 @@ impl<'a, H: Sink> Frames<'a, H> {
         Self { user, limit }
     }
 
-    pub(in crate::server) fn append<P>(&self, state: &mut server::ConnState<P>, chunk: &[u8]) {
+    pub(in crate::server) fn append(&self, state: &mut server::ConnState, chunk: &[u8]) {
         let buffered = state.acc.remaining();
         if let Err(error) = consume::Error::check(chunk.len(), server::WS_MAX_ACC - buffered) {
-            if matches!(
-                state.phase,
-                server::Phase::Handshake | server::Phase::Opening
-            ) {
-                self.user.failed(opening::too_large(buffered + chunk.len()));
-                state.phase = server::Phase::Closed;
-            } else {
-                state.phase = server::Phase::MessageTooBig;
-                state.acc.clear();
-                self.user.failed(server::Error::Capacity(error));
-            }
+            state.phase = server::Phase::MessageTooBig;
+            state.acc.clear();
+            self.user.failed(server::Error::Capacity(error));
             return;
         }
         if let Err(error) = state.acc.write_slice(chunk) {
@@ -42,11 +29,7 @@ impl<'a, H: Sink> Frames<'a, H> {
         }
     }
 
-    pub(in crate::server) fn pump<P>(
-        &self,
-        state: &mut server::ConnState<P>,
-        out: &mut Output<'_>,
-    ) {
+    pub(in crate::server) fn pump(&self, state: &mut server::ConnState, out: &mut Output<'_>) {
         match state.phase {
             server::Phase::Active => self.drive(state, out),
             server::Phase::Rejected(code) if out.response.close_code(code as u16).is_ok() => {
@@ -62,11 +45,7 @@ impl<'a, H: Sink> Frames<'a, H> {
         }
     }
 
-    pub(in crate::server) fn drive<P>(
-        &self,
-        state: &mut server::ConnState<P>,
-        out: &mut Output<'_>,
-    ) {
+    pub(in crate::server) fn drive(&self, state: &mut server::ConnState, out: &mut Output<'_>) {
         let bytes = match state.acc.try_as_mut() {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -83,10 +62,10 @@ impl<'a, H: Sink> Frames<'a, H> {
         }
     }
 
-    pub(in crate::server) fn chunk<P>(
+    pub(in crate::server) fn chunk(
         &self,
         temp: &mut Vec<u8>,
-        state: &mut server::ConnState<P>,
+        state: &mut server::ConnState,
         chunk: &[u8],
         out: &mut Output<'_>,
     ) -> server::Phase {
@@ -145,43 +124,40 @@ impl<'a, H: Sink> Frames<'a, H> {
 
     pub(in crate::server) fn consume(
         &self,
-        frame: inbound::Admission<'_, inbound::ClientPeer>,
-        payload: &[u8],
+        ready: inbound::Prepared<'_, '_, inbound::ClientPeer>,
         out: &mut Output<'_>,
-    ) -> Result<sources::Mask, server::Error> {
-        Ok(
-            match frame.prepare(payload).map_err(server::Error::Frame)? {
-                inbound::Prepared::Message(message) => {
-                    let result = match self.user.capacity(message.len()) {
-                        Ok(capacity) => out.try_message(capacity, message, self.user),
-                        Err(error) => Err(error),
-                    };
-                    match result {
-                        Ok(Some(next)) => sources::Mask::Commit(next),
-                        Ok(None) => sources::Mask::Restore,
-                        Err(error) => {
-                            self.user.failed(error);
-                            sources::Mask::Commit(server::Phase::Closed)
-                        }
+    ) -> sources::Mask {
+        match ready {
+            inbound::Prepared::Message(message) => {
+                let result = match self.user.capacity(message.len()) {
+                    Ok(capacity) => out.try_message(capacity, message, self.user),
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(Some(next)) => sources::Mask::Commit(next),
+                    Ok(None) => sources::Mask::Restore,
+                    Err(error) => {
+                        self.user.failed(error);
+                        sources::Mask::Commit(server::Phase::Closed)
                     }
                 }
-                inbound::Prepared::Fragment(fragment) => {
-                    fragment.commit();
-                    sources::Mask::Commit(server::Phase::Active)
-                }
-                inbound::Prepared::Pong(pong) => {
-                    pong.commit();
-                    sources::Mask::Commit(server::Phase::Active)
-                }
-                inbound::Prepared::Required(need) => {
-                    let next = match out.response.try_reply(need) {
-                        Ok(inbound::Event::Close(_)) => server::Phase::Closed,
-                        Ok(inbound::Event::Ping(_)) => server::Phase::Active,
-                        Err(_) => return Ok(sources::Mask::Restore),
-                    };
-                    sources::Mask::Commit(next)
-                }
-            },
-        )
+            }
+            inbound::Prepared::Fragment(fragment) => {
+                fragment.commit();
+                sources::Mask::Commit(server::Phase::Active)
+            }
+            inbound::Prepared::Pong(pong) => {
+                pong.commit();
+                sources::Mask::Commit(server::Phase::Active)
+            }
+            inbound::Prepared::Required(need) => {
+                let next = match out.response.try_reply(need) {
+                    Ok(inbound::Event::Close(_)) => server::Phase::Closed,
+                    Ok(inbound::Event::Ping(_)) => server::Phase::Active,
+                    Err(_) => return sources::Mask::Restore,
+                };
+                sources::Mask::Commit(next)
+            }
+        }
     }
 }

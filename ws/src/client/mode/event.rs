@@ -1,7 +1,7 @@
 use dope::manifold::network::conn::egress::metadata::Queue;
 use dope::{core::driver::route::Identity, manifold::client::conn};
 use o3::{
-    base::cell::{local::Access, region},
+    base::cell::region,
     buffer::storage,
 };
 
@@ -41,7 +41,7 @@ impl<'d, H: client::Handler<'d>, ID: Identity> Event<'d, H, ID> for mode::Local 
         req: headers::Request<'_>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<headers::Encoded, client::Error> {
-        handler.handshake(req, Access::new(region))
+        handler.handshake(req, region)
     }
 
     fn open(
@@ -51,7 +51,7 @@ impl<'d, H: client::Handler<'d>, ID: Identity> Event<'d, H, ID> for mode::Local 
         _: Queue<'_, 'd, storage::Shared>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        handler.open(Access::new(region));
+        handler.open(region);
     }
 
     fn message(
@@ -59,7 +59,7 @@ impl<'d, H: client::Handler<'d>, ID: Identity> Event<'d, H, ID> for mode::Local 
         msg: client::Message<'_>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        handler.message(msg, Access::new(region));
+        handler.message(msg, region);
     }
 
     fn close(
@@ -67,7 +67,7 @@ impl<'d, H: client::Handler<'d>, ID: Identity> Event<'d, H, ID> for mode::Local 
         closed: client::Closed,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
-        handler.close(closed, Access::new(region));
+        handler.close(closed, region);
     }
 }
 

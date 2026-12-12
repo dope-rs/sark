@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use dope::runtime::process;
 use sark_fiber::Config;
-use sark_http::payload::response::status;
+use sark_http::payload::{fixed, response::status::Code};
 
 use crate::common::{Topology, client::tls::Keys, server};
 
@@ -10,27 +10,66 @@ pub const KEYS: Keys = Keys::new(&[7; 32]);
 pub const BIG_LEN: usize = 512 * 1024;
 
 #[sark_fiber::response(raw)]
-pub struct Reply {
-    status: status::Code,
-    body: Vec<u8>,
+pub struct Reply<B = Vec<u8>> {
+    status: Code,
+    body: B,
+}
+
+impl<B> Reply<B> {
+    pub fn new(status: Code, body: B) -> Self {
+        Self { status, body }
+    }
+
+    pub fn ok(body: B) -> Self {
+        Self::new(Code::OK, body)
+    }
+}
+
+#[sark_fiber::response(raw)]
+pub struct Fixed<'d> {
+    pub(crate) status: Code,
+    body: fixed::Body<'d>,
+}
+
+impl<'d> Fixed<'d> {
+    pub fn new(status: Code, bytes: &'d [u8]) -> Self {
+        Self {
+            status,
+            body: fixed::Body::new(bytes),
+        }
+    }
+
+    pub fn ok(bytes: &'d [u8]) -> Self {
+        Self::new(Code::OK, bytes)
+    }
+}
+
+#[sark_fiber::response(raw)]
+#[header("content-type", "text/plain")]
+pub struct Text<'d> {
+    status: Code,
+    body: fixed::Body<'d>,
+}
+
+impl<'d> Text<'d> {
+    pub const fn new(status: Code, bytes: &'d [u8]) -> Self {
+        Self {
+            status,
+            body: fixed::Body::new(bytes),
+        }
+    }
 }
 
 #[sark_fiber::handler]
 pub(crate) fn hello() -> Reply {
-    Reply {
-        status: status::Code::OK,
-        body: b"hello".to_vec(),
-    }
+    Reply::ok(b"hello".to_vec())
 }
 
 #[sark_fiber::handler]
 pub(crate) fn big() -> Reply {
     let mut body = Vec::new();
     body.resize(BIG_LEN, b'x');
-    Reply {
-        status: status::Code::OK,
-        body,
-    }
+    Reply::ok(body)
 }
 
 sark_fiber::define_route! {

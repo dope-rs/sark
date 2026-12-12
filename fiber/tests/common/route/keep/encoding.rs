@@ -1,5 +1,7 @@
+use o3::mem::Rejected;
 use std::cell::Cell;
 
+use dope::manifold::network::listener::conn::write::HEADER_CAPACITY;
 use o3::buffer::{
     resident::bound,
     write::{Sink, consume},
@@ -9,7 +11,7 @@ use sark_http::{
     literal,
     payload::{
         Kind, fixed,
-        response::{Encode, bounded, dispatch, exact, headers::Application, status::Code},
+        response::{Encode, bounded, dispatch, encoded, exact, headers::Application, status::Code},
     },
 };
 
@@ -52,6 +54,9 @@ struct Fields<'a> {
     encoding: u8,
 }
 
+const PADDING: usize =
+    HEADER_CAPACITY + 1 - b"HTTP/1.1 200 OK\r\nx-padding: \r\nContent-Length: ".len();
+
 impl field::Source<Application> for Fields<'_> {
     fn emit<'field, Out: field::Sink<'field, Application>>(
         &'field self,
@@ -70,6 +75,10 @@ impl field::Source<Application> for Fields<'_> {
             (3, _) => (
                 literal!(Lower::try_header(b"cache-control")),
                 literal!(field::Value::try_bytes(b"public, max-age=60")),
+            ),
+            (4, _) => (
+                literal!(Lower::try_header(b"x-padding")),
+                literal!(field::Value::try_bytes(&[b'x'; PADDING])),
             ),
             _ => (
                 literal!(Lower::try_header(b"x-drift")),
@@ -103,8 +112,8 @@ impl exact::Body for Counted<'_> {
 }
 
 impl bounded::Body for Counted<'_> {
-    fn max_len(&self) -> usize {
-        self.bytes.len().saturating_mul(2).max(1)
+    fn prepare(self) -> impl encoded::raw::Prepared {
+        (self.bytes.len().saturating_mul(2).max(1), self)
     }
 }
 
@@ -118,16 +127,19 @@ impl Encode for Overflow<'_> {
 }
 
 impl exact::TryBody for Overflow<'_> {
-    fn try_len(&self) -> Result<usize, exact::Overflow> {
+    fn try_prepare(self) -> Result<impl encoded::raw::Prepared, Rejected<Self, exact::Overflow>> {
         self.0.set(self.0.get() + 1);
-        exact::Overflow::try_add(usize::MAX, self.1)
+        match exact::Overflow::try_add(usize::MAX, self.1) {
+            Ok(len) => Ok((len, self)),
+            Err(error) => Err(Rejected::new(self, error)),
+        }
     }
 }
 
 impl bounded::Body for Overflow<'_> {
-    fn max_len(&self) -> usize {
+    fn prepare(self) -> impl encoded::raw::Prepared {
         self.0.set(self.0.get() + 1);
-        usize::MAX
+        (usize::MAX, self)
     }
 }
 

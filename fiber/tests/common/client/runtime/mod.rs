@@ -1,4 +1,4 @@
-use dope::core::client::Provider;
+use dope::core::{BranchError, client::Provider};
 use dope::core::driver::{
     life::domain, route::KeyTag, schedule::clock, settings, settings::claim::Needs,
 };
@@ -7,15 +7,14 @@ use dope::manifold::app::creation;
 use dope::manifold::network::{client::topology::plan, wire};
 use dope::manifold::timing::Balanced;
 use dope_test::fibers;
-use o3::alloc;
+use o3::{alloc, base::cell::region::Seed, buffer::resident, mem::credit};
 use sark_client::{
     channel::{self, dynamic},
     config::{self, report::Class},
 };
-use std::{fmt::Debug, time::Duration};
+use std::{convert::Infallible, fmt::Debug, mem, time::Duration};
 
 type Handle<'app, 'd, C> = <C as Provider<'d>>::Client<'app>;
-
 const MAX_CONNECTIONS: usize = u32::MAX as usize;
 
 fn topology<W: wire::Spec, F: Class>(
@@ -53,11 +52,25 @@ pub enum Failure {
     Connector(creation::Error),
 }
 
-fn completed<T: Debug, E: Debug, Report>(
-    _: &mut Report,
-    native: Result<Result<T, E>, (domain::Unmap, &Result<T, E>)>,
-) -> Result<T, String> {
-    native.map_err(diagnostic)?.map_err(diagnostic)
+impl Failure {
+    pub fn exhaust(
+        domain: &mut resident::Domain,
+    ) -> Result<(), BranchError<resident::Reuse, credit::Error>> {
+        Seed::scope(domain, |seed, domain| {
+            let budget = domain.try_budget(1, seed).map_err(BranchError::First)?;
+            let charge = budget.any().try_charge(1).map_err(BranchError::Second)?;
+            mem::forget(charge);
+            Ok(())
+        })
+    }
+}
+
+type Native<T, Q> = Result<T, domain::Error<Infallible, T, Q>>;
+
+fn completed<T: Debug, E: Debug, Q>(native: Native<Result<T, E>, Q>) -> Result<T, String> {
+    native
+        .map_err(|error| diagnostic((error.failure(), error.output())))?
+        .map_err(diagnostic)
 }
 
 pub mod calls;

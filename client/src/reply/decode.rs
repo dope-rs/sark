@@ -10,9 +10,15 @@ use sark_http::{
 
 use crate::reply::Scoped;
 
-mod policy;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Policy {
+    #[default]
+    Strict,
+    Lenient,
+}
 
-pub use policy::Policy;
+const _: () = assert!(size_of::<Policy>() == 1);
 
 /// Reusable response content decoder bound to one resident domain.
 pub struct Decoder<'d> {

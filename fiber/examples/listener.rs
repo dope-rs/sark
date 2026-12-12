@@ -5,7 +5,7 @@ use dope::{
     core::executor::{self, Startup},
     manifold::app::receive,
 };
-use sark_fiber::{Config, Throughput, server::Serve};
+use sark_fiber::{Config, Throughput, server::{Place, Serve}};
 use sark_h1::server::{listener, run};
 
 use crate::output::Output;
@@ -27,16 +27,18 @@ pub(super) fn serve<A, C>(
     tasks: usize,
 ) -> Result<executor::Requested<C::Shutdown>, BranchError<Option<io::Error>, io::Error>>
 where
-    A: Serve<(), Config = Config, Input = receive::Coupled>,
+    A: Serve<(), Config = Config, Input = receive::Delivery<receive::Borrowed, false, true>>,
     C: executor::Build,
     <C::Shutdown as Startup>::Error: fmt::Debug,
 {
-    A::serve(
+    let mut place = Place::default();
+    let mut output = Output::default();
+    let result = place.run::<A, _, _, _>(
         plan,
         context,
         (),
         Config::new(tasks),
-        &mut Output::default(),
-        Output::finish,
-    )
+        &mut output,
+    );
+    output.finish(result)
 }

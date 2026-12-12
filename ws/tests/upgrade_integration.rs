@@ -26,12 +26,11 @@ fn eof_retains_phase() {
         thread::Join::scope(
             move || {
                 let (mut stream, _) = listener.accept().expect("accept client");
-                let request = app::Upgrade::new(&stream).try_head().expect("request head");
+                let upgrade = app::Upgrade::new(&stream);
                 if opened {
-                    let accept = app::Head::new(&request).try_accept().expect("upgrade key");
-                    app::Upgrade::new(&stream)
-                        .try_respond(&accept)
-                        .expect("upgrade response");
+                    upgrade.try_open().expect("upgrade");
+                } else {
+                    upgrade.try_head().expect("request head");
                 }
                 stream.write_all(tail).expect("partial input");
                 stream.shutdown(Shutdown::Write).expect("peer EOF");
@@ -108,7 +107,7 @@ fn interim_upgrade() {
         thread::Join::scope(move || {
             let (mut stream, _) = sock.accept().expect("accept coalesced response probe");
             let req = app::Upgrade::new(&stream).try_head().expect("request head");
-            let accept = app::Head::new(&req).try_accept().expect("opening accept");
+            let accept = app::Upgrade::try_key(&req).expect("opening accept");
             stream
                 .write_all(b"HTTP/1.1 103 Early Hints\r\nSec-WebSocket-Accept: ignored\r\n")
                 .expect("partial informational head");
@@ -175,7 +174,7 @@ fn bad_field_blocks_open() {
         thread::Join::scope(move || {
             let (mut stream, _) = sock.accept().expect("accept malformed response probe");
             let req = app::Upgrade::new(&stream).try_head().expect("request head");
-            let accept = app::Head::new(&req).try_accept().expect("opening accept");
+            let accept = app::Upgrade::try_key(&req).expect("opening accept");
             stream
             .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Nul: safe\0shadow\r\nSec-WebSocket-Accept: ")
             .expect("write malformed response");

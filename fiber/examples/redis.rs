@@ -1,13 +1,14 @@
 use std::process::{ExitCode, Termination};
 
 use cartel_redis::{Bytes, value::reply};
-use o3::buffer::write::{Sink, consume};
+use o3::buffer::write::{Init, Sink, consume};
 use sark_http::payload::response::{Encode, exact, status::Code};
 use sark_json::writing::{Size, Write as _};
 
 mod error;
 pub mod input;
 mod output;
+mod provider;
 pub mod store;
 
 const MAX_CONNECTIONS: usize = 1024;
@@ -32,7 +33,7 @@ impl exact::Body for Visits {
 }
 
 impl Encode for Visits {
-    fn encode<W: Sink<Error = consume::Error>>(self, out: &mut W) -> Result<(), consume::Error> {
+    fn encode<W: Init<Error = consume::Error>>(self, out: &mut W) -> Result<(), consume::Error> {
         out.write_slice(b"Visits: ")?;
         out.put_i64(self.0)?;
         out.write_slice(b"\n")
@@ -82,14 +83,14 @@ sark::define_route! {
     App: cartel_redis::client::Node<REDIS_CONNECTOR_ID> => {
         GET "/" => async(capacity = MAX_CONNECTIONS, body = discarded)
         async |_: (), redis| {
-            redis.command(&[b"INCR", VISIT_KEY]).await
-                .map(|visits: i64| Response { status: Code::OK, body: Visits(visits) })
+            redis.incr(VISIT_KEY).await
+                .map(|visits| Response { status: Code::OK, body: Visits(visits) })
                 .map_err(Error::from)
         },
         GET "/reset" => async(capacity = MAX_CONNECTIONS, body = discarded)
         async |_: (), redis| {
-            redis.command(&[b"DEL", VISIT_KEY]).await
-                .map(|_: u64| Response { status: Code::OK, body: Line(b"reset".as_slice()) })
+            redis.del(&[VISIT_KEY]).await
+                .map(|_| Response { status: Code::OK, body: Line(b"reset".as_slice()) })
                 .map_err(Error::from)
         },
     }

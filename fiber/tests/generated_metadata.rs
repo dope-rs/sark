@@ -10,6 +10,35 @@ use common::{
 };
 
 #[test]
+fn declared_room() {
+    use common::route::{baseline::Full, skip::Lean};
+    use o3::buffer::write::{Sink as _, raw::Slice};
+    use sark_h1::wire::response::Context;
+    use sark_http::{
+        h1::head::line::Version,
+        payload::response::declared::Spec as _,
+    };
+
+    const DATE: &[u8; 29] = b"Mon, 07 Dec 2026 00:00:00 GMT";
+    const WIRE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nContent-Length: 2\r\nDate: Mon, 07 Dec 2026 00:00:00 GMT\r\n\r\nok";
+    let response = Context::new(Version::Eleven);
+    for room in [WIRE.len() - 1, WIRE.len()] {
+        let mut bytes = [0xa5; WIRE.len() + 1];
+        let mut out = Slice::new(&mut bytes[..1 + room]);
+        out.write_slice(b"!").expect("preceding response");
+        let added = response.declared::<Full, _>(Lean::HEAD, DATE, out.reborrow());
+        if room == WIRE.len() {
+            assert_eq!(added, Some(2));
+            assert_eq!(out.into_mut().split_at(1), (b"!".as_slice(), WIRE));
+        } else {
+            assert_eq!(added, None);
+            assert_eq!(out.into_mut(), b"!");
+            assert!(bytes[1..].iter().all(|byte| *byte == 0xa5));
+        }
+    }
+}
+
+#[test]
 fn resumes_partial_pipeline() {
     use common::client::runtime::sockets::{Plain, Receive as _};
     use std::str;
@@ -47,8 +76,8 @@ fn resumes_partial_pipeline() {
                 assert!(head.starts_with(if full { "HTTP/1.1 " } else { "HTTP/1.0 " }));
                 assert_eq!(reply.parts(), (200, b"ok".as_slice()));
                 assert!(head.contains("\r\ncontent-type: text/plain\r\n"));
-                assert!(head.contains("\r\nvary: Accept-Encoding\r\n"));
-                assert_eq!(head.contains("\r\nServer: sark\r\n"), full);
+                assert!(!head.contains("\r\nvary: "));
+                assert!(!head.contains("\r\nServer: "));
                 assert_eq!(head.contains("\r\nDate: "), full);
                 assert_eq!(head.contains("\r\nConnection: keep-alive\r\n"), !full);
             }
@@ -155,17 +184,15 @@ fn selects_requested_fields() {
 
 #[test]
 fn skip_shapes_headers() {
-    use o3::buffer::{storage, write::SpareExt as _};
     use sark_http::{
         field::date::Stamp,
         h1::{
             codec::decode::response::Decoder,
             framing::ResponseBody,
-            head::{Limit, response},
         },
-        payload::{compress::inflate, response::Method},
+        payload::response::Method,
     };
-    use std::{iter, time::Duration};
+    use std::time::Duration;
 
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
@@ -205,59 +232,25 @@ fn skip_shapes_headers() {
             .expect("valid identity head").expect("complete identity head");
         assert_eq!(full.status.as_u16(), 200);
         assert!(full.payload == ResponseBody::Fixed(2));
-        for (name, value) in [("content-type", "text/plain"), ("server", "sark"), ("vary", "Accept-Encoding")] {
-            assert_eq!(full.fields.get(name).expect(name).as_bytes(), value.as_bytes());
-        }
+        assert_eq!(
+            full.fields.get("content-type").expect("content-type").as_bytes(),
+            b"text/plain"
+        );
+        assert!(full.fields.get("vary").is_none(), "tiny body never varies");
+        assert!(full.fields.get("server").is_none(), "no built-in Server");
         let date = full.fields.get("date").expect("identity Date").as_bytes();
         assert_eq!(date.len(), Stamp::LEN);
         assert!(!date.starts_with(b"Mon, 01 Jan 2000"), "live Date");
-        let gzip = wire[full.header_len.get() as usize..]
-            .strip_prefix(b"ok").expect("identity body before gzip response");
-
-        let head = response::State::new(gzip, Method::Other, Limit::RESPONSE)
-            .scan()
-            .expect("gzip head")
-            .expect("complete head")
-            .admit()
-            .expect("gzip framing");
-        let body = &gzip[head.wire_len().get() as usize..];
-        assert_eq!(head.status().as_u16(), 200);
-        assert_eq!(head.coding(), response::Coding::Gzip);
-        assert!(head.body() == ResponseBody::Fixed(body.len()));
-        assert!(!head.control().is_reusable());
-        let mut decoded = storage::Owned::try_with(2).expect("decoded body");
-        let mut spare = decoded.spare();
-        spare.fill(0);
-        inflate::Gzip::default()
-            .decode(iter::once(body), spare)
-            .expect("valid gzip body");
-        assert_eq!(decoded.as_ref(), b"ok");
-
-        let no_srv = String::from_utf8(bind.try_get("/no-server").expect("no-server response"))
-            .expect("utf8");
-        assert!(
-            !no_srv.contains("Server:"),
-            "no-server must omit Server: {no_srv:?}"
-        );
-        assert!(
-            no_srv.contains("Date: "),
-            "no-server keeps Date: {no_srv:?}"
-        );
-        assert!(
-            !no_srv.contains("Mon, 01 Jan 2000"),
-            "no-server must emit the live Date: {no_srv:?}"
-        );
-        assert!(
-            no_srv.ends_with("\r\n\r\nok"),
-            "no-server body must arrive: {no_srv:?}"
-        );
+        let rest = wire[full.header_len.get() as usize..]
+            .strip_prefix(b"ok").expect("first identity body");
+        let plain = Decoder::new(Method::Other).collect(rest)
+            .expect("valid second head").expect("complete second head");
+        assert!(plain.payload == ResponseBody::Fixed(2));
+        assert!(plain.fields.get("content-encoding").is_none(), "below the gzip minimum");
+        assert_eq!(&rest[plain.header_len.get() as usize..], b"ok");
 
         let no_date =
             String::from_utf8(bind.try_get("/no-date").expect("no-date response")).expect("utf8");
-        assert!(
-            no_date.contains("Server: sark\r\n"),
-            "no-date keeps Server: {no_date:?}"
-        );
         assert!(
             !no_date.contains("Date:"),
             "no-date must omit Date: {no_date:?}"

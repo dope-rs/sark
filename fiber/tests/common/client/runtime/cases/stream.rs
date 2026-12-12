@@ -97,11 +97,11 @@ impl Scenario<'_> {
         match self {
             Self::Interleave { first, second, gap } => {
                 let mut first = runtime
-                    .drive(client.stream_get(first))
+                    .drive((), client.stream_get(first))
                     .map_err(Exchange::Drive)?
                     .map_err(Exchange::from)?;
                 let event = runtime
-                    .drive(&mut first)
+                    .drive((), &mut first)
                     .map_err(Exchange::Drive)?
                     .ok_or(Exchange::Head(None))?
                     .map_err(|error| Exchange::Response(error.widen()))?;
@@ -110,13 +110,13 @@ impl Scenario<'_> {
                 }
                 if !gap.is_zero() {
                     let sleep = client.sleep(gap).map_err(Exchange::Timer)?;
-                    runtime.drive(sleep).map_err(Exchange::Drive)?;
+                    runtime.drive((), sleep).map_err(Exchange::Drive)?;
                 }
                 let second = runtime
-                    .drive(client.send_with(Method::GET, second, &[], &[]))
+                    .drive((), client.send_with(Method::GET, second, &[], &[]))
                     .map_err(Exchange::Drive)?
                     .map_err(Exchange::from)?;
-                while let Some(event) = runtime.drive(&mut first).map_err(Exchange::Drive)? {
+                while let Some(event) = runtime.drive((), &mut first).map_err(Exchange::Drive)? {
                     event.map_err(|error| Exchange::Response(error.widen()))?;
                 }
                 Ok(second.status().as_u16())
@@ -127,18 +127,21 @@ impl Scenario<'_> {
                 second,
                 body,
             } => runtime
-                .drive(dope_fiber::fiber!('_ => async move {
-                    let first = client.stream_get(first).await.map_err(Exchange::from)?;
-                    let ((), [allocs, frees]) = Tracker::counts(|| drop(first));
-                    if (allocs, frees) != (0, 0) {
-                        return Err(Exchange::Allocation { allocs, frees });
-                    }
-                    let second = client
-                        .send_with(method, second, &[], body)
-                        .await
-                        .map_err(Exchange::from)?;
-                    Ok(second.status().as_u16())
-                }))
+                .drive(
+                    (),
+                    dope_fiber::fiber!('_ => async move {
+                        let first = client.stream_get(first).await.map_err(Exchange::from)?;
+                        let ((), [allocs, frees]) = Tracker::counts(|| drop(first));
+                        if (allocs, frees) != (0, 0) {
+                            return Err(Exchange::Allocation { allocs, frees });
+                        }
+                        let second = client
+                            .send_with(method, second, &[], body)
+                            .await
+                            .map_err(Exchange::from)?;
+                        Ok(second.status().as_u16())
+                    }),
+                )
                 .map_err(Exchange::Drive)?,
         }
     }

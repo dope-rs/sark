@@ -1,5 +1,6 @@
 pub mod common;
 
+use dope_test::harness::Executor;
 use std::{cell::Cell, convert::Infallible, marker::PhantomData, time::Duration};
 
 use common::{
@@ -11,7 +12,7 @@ use dope::manifold::network::wire;
 use dope::{
     core::{
         driver::route::KeyTag,
-        executor::{Build as _, session::OBSERVE},
+        executor::{session::OBSERVE},
     },
     manifold::{network::listener, timing::interval::Interval},
     runtime::random::HashState,
@@ -71,12 +72,8 @@ fn retains_scoped_body() {
                     .with_bound(listener)
                     .prepare()
                     .expect("server resources");
-                context.run(
-                    layout,
-                    (),
-                    (),
-                    &mut reports,
-                    |(), _, session| {
+                Executor(context, layout)
+                    .try_run(&mut reports, |session, domains, root| {
                         let first = String::from("scoped ");
                         let second = String::from("response");
                         let encoded = Cell::new(0);
@@ -95,14 +92,18 @@ fn retains_scoped_body() {
                             let hash =
                                 HashState::new(session.driver(), listener::Domain::for_listener(0));
                             let prepared = install
-                                .prepare(hash, session.driver())
+                                .prepare(
+                                    hash,
+                                    session.driver(),
+                                    root.split().1.split().1.rank::<0>(),
+                                )
                                 .expect("listener preparation");
                             let binding = prepared.binding(session.driver().driver_ref());
                             let app = generics::ScopedApp::try_new(
                                 brand,
                                 &state,
                                 Config::new(server::MAX_CONNECTIONS),
-                                Disabled,
+                                Disabled(()),
                                 binding,
                                 deadline,
                                 &clock,
@@ -111,21 +112,21 @@ fn retains_scoped_body() {
                             let mut watch = listener::Watch::new();
                             let (watcher, wait) = watch.split();
                             let listener = prepared
-                                .build(app, watcher, session.driver())
+                                .build(app, watcher, session.driver(), domains)
                                 .expect("listener build");
                             let date = Interval::<KeyTag<1>>::every_second(session.driver())
                                 .expect("Date interval");
                             let root = Root::new(listener, &clock, date);
-                            let done = OBSERVE.run(session, root, |app| app.drive_until(wait));
+                            let done =
+                                OBSERVE.run(session, root, (), |app| app.drive_until((), wait));
                             let (drive, shutdown) = watch.finish(done).expect("session");
                             assert!(shutdown.is_none(), "{shutdown:?}");
                             let _ = drive.expect("drive");
                         });
                         assert_eq!(encoded.get(), 1);
                         assert_eq!(state.observed.get(), Some("independent"));
-                    },
-                    |native| native.expect("driver retirement"),
-                );
+                    })
+                    .expect("driver retirement");
                 client::Shutdown
                     .try_observe(reports)
                     .expect("native reclamation");

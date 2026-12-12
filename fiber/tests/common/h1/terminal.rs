@@ -2,10 +2,9 @@ use std::cell::Cell;
 
 use dope_test::fibers::Yield;
 use o3::buffer::write::{Sink, consume};
-use sark_http::payload::{
-    fixed,
-    response::{Encode, Encoded, Output, exact, status::Code},
-};
+use sark_http::payload::response::{Encode, Encoded, Output, exact, status::Code};
+
+use crate::common::support::Fixed;
 
 pub const CASES: [(&[u8], &[u8], usize); 2] = [
     (
@@ -42,28 +41,16 @@ pub(crate) async fn failed() -> Output<(), Incomplete, Encoded<true>> {
     Output::new(Code::OK, (), Incomplete)
 }
 
-#[sark_fiber::response(raw)]
-pub struct Reply<'d> {
-    status: Code,
-    body: fixed::Body<'d>,
-}
-
 #[sark_fiber::handler]
-pub(crate) async fn success() -> Reply<'d> {
+pub(crate) async fn success() -> Fixed<'d> {
     Yield::new().await;
-    Reply {
-        status: Code::OK,
-        body: fixed::Body::new(b"ok"),
-    }
+    Fixed::ok(b"ok")
 }
 
 #[sark_fiber::handler]
-pub(crate) fn next(state: &__W<'_>) -> Reply<'d> {
+pub(crate) fn next(state: &__W<'_>) -> Fixed<'d> {
     state.0.set(state.0.get() + 1);
-    Reply {
-        status: Code::OK,
-        body: fixed::Body::new(b"next"),
-    }
+    Fixed::ok(b"next")
 }
 
 sark_fiber::define_route! {

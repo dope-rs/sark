@@ -1,6 +1,6 @@
 use std::{num::NonZero, result, time::Duration};
 
-use crate::{Error, Failure, Safety, exchange::timeout, protocol, reply};
+use crate::{Error, Failure, Safety, exchange::timeout::Phase, reply};
 use dope::core::driver::schedule::clock::{Check, Moment};
 use dope::core::executor::task::{
     Fiber,
@@ -57,12 +57,13 @@ impl<'call, B> Call<'call, B> {
             headers,
             body,
         } = self;
-        let budget = budget::Budget::try_new(backend.timer(), now, backend.requests().timeout())
+        let exchange = backend.exchange();
+        let budget = budget::Budget::try_new(exchange.timer, now, exchange.requests.timeout())
             .map_err(Error::Timer)
             .map_err(|cause| Failure::new(cause, Safety::BeforeSubmit))?;
         let headers = Headers::try_new(headers)
             .map_err(|cause| Failure::new(Error::Request(cause), Safety::BeforeSubmit))?;
-        let request = Admitted::try_new(follows, backend.requests().origin(), path, method, body)
+        let request = Admitted::try_new(follows, exchange.requests.origin(), path, method, body)
             .map_err(|cause| Failure::new(cause.generalize(), Safety::BeforeSubmit))?;
         Ok((backend, budget, headers, request))
     }
@@ -78,43 +79,31 @@ impl<'call, B> Call<'call, B> {
         F: Finish<'app, 'd, B::Cause, B::Mailbox, O, PROCESS> + 'call,
     {
         dope_fiber::fiber!('d => async move {
-            let follows = if FOLLOW { self.backend.requests().redirects() } else { 0 };
+            let follows = if FOLLOW { self.backend.exchange().requests.redirects() } else { 0 };
             let (backend, mut budget, headers, mut request) =
                 self.prepare(clock::Clock::now().await, follows)?;
             loop {
                 let response;
                 let attempt;
                 {
-                    let mut retries = protocol::retry::State::new(
-                        backend.requests().retry(),
-                        request.method(),
-                    )
-                    .with_prior(request.safety());
+                    let mut retries = backend.exchange().requests.retries(&request);
                     loop {
                         let dispatched = {
-                            let limit = backend.requests().dispatch();
+                            let limit = backend.exchange().requests.dispatch();
                             let now = clock::Clock::now().await;
                             let mut scope = budget.scope(now, limit);
-                            let check = scope.checkpoint();
-                            scope
-                                .timeout(Dispatch::new(backend, &request, headers, check))
-                                .await
+                            Dispatch::timed(backend, &request, headers, &mut scope).await
                         };
                         let result = match dispatched {
-                            Ok(dispatched) => dispatched,
-                            Err(elapsed) => {
-                                return Err(retries.finish(Failure::new(
-                                    Error::Timeout(timeout::Phase::Dispatch.expire(elapsed)),
-                                    Safety::BeforeSubmit,
-                                )));
-                            }
+                            Ok(result) => result,
+                            Err(elapsed) => return Err(retries.finish(Phase::Dispatch.failure(elapsed))),
                         };
                         let failure = match result {
                             Err(rejected) => Failure::new(rejected, Safety::BeforeSubmit),
                             Ok(stream) => {
                                 let collected =
-                                    phases::Head::new(stream, backend.segments());
-                                match budget.timeout_for(backend.requests().head_timeout(), collected).await {
+                                    phases::Head::new(stream, &backend.exchange().segments);
+                                match budget.timeout_for(backend.exchange().requests.head_timeout(), collected).await {
                                     Ok(Ok((stream, assembly))) => {
                                         match budget.timeout(phases::Body::new(stream, assembly)).await {
                                             Ok(Ok(received)) => {
@@ -124,18 +113,12 @@ impl<'call, B> Call<'call, B> {
                                             }
                                             Ok(Err(failure)) => failure.widen(),
                                             Err(elapsed) => {
-                                                return Err(retries.finish(Failure::new(
-                                                    Error::Timeout(timeout::Phase::Body.expire(elapsed)),
-                                                    Safety::PossiblyCommitted,
-                                                )));
+                                                return Err(retries.finish(Phase::Body.failure(elapsed)));
                                             }
                                         }
                                     }
                                     Ok(Err(failure)) => failure.widen(),
-                                    Err(elapsed) => Failure::new(
-                                        Error::Timeout(timeout::Phase::Head.expire(elapsed)),
-                                        Safety::PossiblyCommitted,
-                                    ),
+                                    Err(elapsed) => Phase::Head.failure(elapsed),
                                 }
                             }
                         };
@@ -146,10 +129,7 @@ impl<'call, B> Call<'call, B> {
                         };
                         F::retire(&mut observe, failure);
                         if let Err(elapsed) = budget.sleep(backoff.delay()).await {
-                            return Err(backoff.finish(Failure::new(
-                                Error::Timeout(timeout::Phase::Backoff.expire(elapsed)),
-                                Safety::BeforeSubmit,
-                            )));
+                            return Err(backoff.finish(Phase::Backoff.failure(elapsed)));
                         }
                         retries = backoff.start();
                     }
@@ -162,19 +142,16 @@ impl<'call, B> Call<'call, B> {
                     request = next;
                     continue;
                 }
-                let duration = backend.requests().decode();
-                let mut scope = budget.scope(clock::Clock::now().await, duration);
+                let duration = backend.exchange().requests.decode();
+                let scope = budget.scope(clock::Clock::now().await, duration);
                 let bound = scope.checkpoint();
                 let check = if PROCESS || duration != Duration::MAX { Some(bound) } else { None };
-                let decode = decode::scoped::<B::Cause>(backend.decoder(), response, check);
-                let response = match scope.timeout(decode).await {
-                    Ok(response) => response,
-                    Err(elapsed) => Err(decode::expired(elapsed)),
-                }
+                let response = decode::scoped::<B::Cause>(&backend.exchange().decode, response, bound, check)
+                .await
                 .map_err(|failure| failure.attempted(attempt).widen())?;
                 if check.is_none() {
                     bound.check()
-                        .map_err(|elapsed| decode::expired(elapsed).attempted(attempt).widen())?;
+                        .map_err(|elapsed| Phase::Decode.failure(elapsed).attempted(attempt))?;
                 }
                 return finish.response(response, bound, attempt);
             }

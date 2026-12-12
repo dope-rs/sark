@@ -21,7 +21,14 @@ impl Fragmented {
     const BLOCK: usize = u16::MAX as usize;
     pub const WIRE: usize = 18 + Self::PLAIN + 5 * Self::PLAIN.div_ceil(Self::BLOCK);
 
-    pub fn new() -> Self {
+    pub fn bytes(&mut self, corrupt: bool) -> &[u8] {
+        self.0[Self::WIRE - 8] = Self::CRC as u8 ^ u8::from(corrupt);
+        &self.0
+    }
+}
+
+impl Default for Fragmented {
+    fn default() -> Self {
         let mut bytes = Vec::with_capacity(Self::WIRE);
         bytes.extend_from_slice(&DECODED[..10]);
         for start in (0..Self::PLAIN).step_by(Self::BLOCK) {
@@ -35,10 +42,5 @@ impl Fragmented {
         bytes.extend_from_slice(&Self::CRC.to_le_bytes());
         bytes.extend_from_slice(&(Self::PLAIN as u32).to_le_bytes());
         Self(bytes)
-    }
-
-    pub fn bytes(&mut self, corrupt: bool) -> &[u8] {
-        self.0[Self::WIRE - 8] = Self::CRC as u8 ^ u8::from(corrupt);
-        &self.0
     }
 }

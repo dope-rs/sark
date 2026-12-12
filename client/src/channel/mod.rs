@@ -2,9 +2,9 @@
 
 pub mod dynamic;
 mod protocol;
-pub(crate) use protocol::Protocol;
+pub(crate) use protocol::{Exchange, Protocol};
 
-use std::{cell::Cell, marker, num, time};
+use std::{cell::Cell, marker, mem::MaybeUninit, num, time};
 
 use dope::core::client;
 use dope::core::driver;
@@ -20,7 +20,11 @@ use dope::manifold::network::wire::{failure, terminal};
 use dope::manifold::service::bindings::failures::{end, start};
 use dope::net::link::egress;
 use dope_fiber::reply;
-use o3::{base::cell::region, buffer::segments};
+use o3::{
+    base::cell::region,
+    buffer::{resident, segments},
+    mem::slot,
+};
 use session::ingress;
 
 use crate::{
@@ -212,8 +216,10 @@ where
 }
 
 impl<ID: Identity, W: wire::Spec, F> settings::Resource for Plan<ID, W, F> {
+    type Domains = resident::Domain;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        needs.include(claim::Claim::new(settings::Routes::EMPTY).domains(settings::Domain::ONE))
+        Ok(needs)
     }
 }
 
@@ -242,10 +248,13 @@ where
 }
 
 impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
-    pub fn try_build<'w, 'd>(
+    pub fn try_build<'p, 'w, 'd, P, N>(
         self,
         driver: &mut driver::Local<'d>,
-    ) -> Result<Port<'w, 'd, ID, W, F>, creation::Error>
+        place: &'p mut MaybeUninit<Port<'w, 'd, ID, W, F>>,
+        seed: region::Seed<'d, P, N>,
+        domain: &'d mut resident::Domain,
+    ) -> Result<slot::Occupied<'p, Port<'w, 'd, ID, W, F>>, creation::Error>
     where
         Self: 'w,
         W: 'w,
@@ -272,26 +281,28 @@ impl<ID: Identity, W: wire::Spec, F> Plan<ID, W, F> {
             .and_then(reply::raw::Storage::try_arena)
             .map_err(creation::Error::Allocation)?;
         let builder = &mut driver.storage();
-        let parts = segments::raw::Header::try_new(config::Plan::SEGMENTS)
+        let segments = segments::raw::Header::try_new(config::Plan::SEGMENTS)
             .map_err(creation::Error::Allocation)?;
         let net = net::Transport::try_new(net, timers, reports, builder, replies)?;
-        let decode = decode.try_build(builder)?;
+        let decode = decode.try_build(builder, seed, domain)?;
         let io =
             port::Port::try_new(egress, builder.region()).map_err(creation::Error::Allocation)?;
         let requests = request::Request::try_new(requests).map_err(creation::Error::Exhausted)?;
-        Ok(Port {
+        Ok(slot::Vacant::new(place).insert(Port {
             protocol: Protocol {
                 io,
                 codec,
-                decode,
                 ingress,
                 transport: net,
-                requests,
-                response_segments: parts,
-                timer: builder.timer(),
+                exchange: Exchange {
+                    decode,
+                    requests,
+                    segments,
+                    timer: builder.timer(),
+                },
             },
             target,
             exhausted: Cell::new(None),
-        })
+        }))
     }
 }

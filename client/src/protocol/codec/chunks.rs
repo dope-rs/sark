@@ -2,7 +2,7 @@ use o3::buffer::storage::Shared;
 use std::ops::ControlFlow;
 
 use dope::core::io::transfer;
-use o3::buffer::{self, hold, resident, storage::Owned, write::consume};
+use o3::buffer::{self, hold, resident, storage::Owned};
 use sark_http::h1::{chunk::trailer, codec::decode::chunks};
 
 use crate::protocol::{
@@ -43,15 +43,26 @@ impl<'d> Chunks<'d> {
         }
     }
 
-    fn grow<T>(
+    fn append<'input, P>(
         budget: resident::Budget<'d>,
-        plan: &mut trailer::Plan<'_, 'd, T>,
-        error: consume::Error,
-    ) -> Result<(), Error> {
-        let (required, _) = error.into_parts();
-        let owner = Self::allocate(budget, plan.len() + required.get(), usize::MAX)?;
-        plan.try_grow(owner)
-            .map_err(|rejected| Error::TrailerStore(rejected.discard()))
+        mut plan: trailer::Plan<'input, 'd, P>,
+    ) -> Result<trailer::Append<'input, 'd, P>, (trailer::State<'d>, Error)> {
+        loop {
+            let rejected = match plan.try_append() {
+                Ok(append) => return Ok(append),
+                Err(rejected) => rejected,
+            };
+            let (retained, error) = rejected.into_parts();
+            plan = retained;
+            let (required, _) = error.into_parts();
+            let owner = match Self::allocate(budget, plan.len() + required.get(), usize::MAX) {
+                Ok(owner) => owner,
+                Err(error) => return Err((plan.cancel(), error)),
+            };
+            if let Err(rejected) = plan.try_grow(owner) {
+                return Err((plan.cancel(), Error::TrailerStore(rejected.discard())));
+            }
+        }
     }
 
     fn allocate(
@@ -69,14 +80,14 @@ impl<'d> Chunks<'d> {
             .min(maximum)
             .min(resident)
             .min(buffer::raw::Policy::available(budget).max(required));
-        Owned::try_allocate(&budget, capacity)
+        Owned::try_allocate(budget, capacity)
             .map_err(|error| Error::Retention(hold::Error::Resident(error.into())))
     }
 
     fn retain<R: hold::raw::Retain<'d>>(
         source: buffer::View<'_, R>,
         bytes: &[u8],
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, R::Payer>,
     ) -> Result<Option<Shared<resident::State<'d>>>, Error> {
         if bytes.is_empty() {
             return Ok(None);
@@ -92,7 +103,7 @@ impl<'d> Chunks<'d> {
         self,
         state: &mut State<'d>,
         source: &'a mut R,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, R::Payer>,
     ) -> Result<Next<'a, 'd, R>, Error>
     where
         R: hold::raw::Retain<'d> + buffer::raw::Consume,
@@ -114,7 +125,7 @@ impl<'d> Chunks<'d> {
                         Ok(trailer) => {
                             let count = trailer.consumed();
                             let owner = match Chunks::allocate(
-                                state.budget,
+                                budget.any(),
                                 trailer.len(),
                                 trailer::Pending::CAPACITY,
                             ) {
@@ -171,7 +182,7 @@ impl<'d> Chunks<'d> {
                                 Err(error) => break 'body error,
                             };
                             if !copied.is_empty()
-                                && let Err(error) = pending.extend(state.budget, copied)
+                                && let Err(error) = pending.extend(budget.any(), copied)
                             {
                                 break 'body error;
                             }
@@ -219,94 +230,62 @@ impl<'d> Chunks<'d> {
                 });
                 Err(error)
             }
-            Decoding::Trailers(trailers) => {
-                let plan = match trailers.prepare(source.as_ref()) {
-                    Ok(plan) => plan,
-                    Err(rejected) => {
-                        let (trailers, error) = rejected.into_parts();
-                        state.framing = Framing::Chunked(Chunks {
-                            decoder: Decoding::Trailers(trailers),
-                            pending,
-                        });
-                        return Err(Error::Trailer(error));
+            Decoding::Trailers(trailers) => 'trailers: {
+                let (trailers, error) = 'failure: {
+                    let plan = match trailers.prepare(source.as_ref()) {
+                        Ok(plan) => plan,
+                        Err(rejected) => {
+                            let (trailers, error) = rejected.into_parts();
+                            break 'failure (trailers, Error::Trailer(error));
+                        }
+                    };
+                    match plan {
+                        ControlFlow::Continue((plan, count)) => {
+                            let append = match Self::append(budget.any(), plan) {
+                                Ok(append) => append,
+                                Err(error) => break 'failure error,
+                            };
+                            state.framing = Framing::Chunked(Chunks {
+                                decoder: Decoding::Trailers(append.commit()),
+                                pending,
+                            });
+                            let Some(count) = count else {
+                                return Ok(Next::Wait);
+                            };
+                            break 'trailers buffer::raw::Input::from(source)
+                                .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+                                .map(Next::More)
+                                .map_err(Error::Input);
+                        }
+                        ControlFlow::Break((plan, count)) => {
+                            let append = match Self::append(budget.any(), plan) {
+                                Ok(append) => append,
+                                Err(error) => break 'failure error,
+                            };
+                            let data = match pending.finish() {
+                                Ok(data) => data,
+                                Err(error) => break 'failure (append.cancel().cancel(), error),
+                            };
+                            let owner = append.commit();
+                            let consumed = buffer::raw::Input::from(source)
+                                .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+                                .map_err(Error::Input)?;
+                            let fields = (!owner.is_empty())
+                                .then(|| response::Fields::admit(Shared::from(owner)));
+                            state.framing = Framing::Head;
+                            return Ok(Next::Done(
+                                consumed,
+                                data.map(response::Data::from_owner),
+                                fields,
+                            ));
+                        }
                     }
                 };
-                match plan {
-                    ControlFlow::Continue((mut plan, count)) => loop {
-                        match plan.try_append() {
-                            Ok(()) => {
-                                state.framing = Framing::Chunked(Chunks {
-                                    decoder: Decoding::Trailers(plan.cancel()),
-                                    pending,
-                                });
-                                let Some(count) = count else {
-                                    return Ok(Next::Wait);
-                                };
-                                return match buffer::raw::Input::from(source).try_prefix::<{
-                                    transfer::MAX_BYTES as u32
-                                }>(
-                                    0, count
-                                ) {
-                                    Ok(consumed) => Ok(Next::More(consumed)),
-                                    Err(error) => Err(Error::Input(error)),
-                                };
-                            }
-                            Err(error) => {
-                                if let Err(error) = Chunks::grow(state.budget, &mut plan, error) {
-                                    state.framing = Framing::Chunked(Chunks {
-                                        decoder: Decoding::Trailers(plan.cancel()),
-                                        pending,
-                                    });
-                                    return Err(error);
-                                }
-                            }
-                        }
-                    },
-                    ControlFlow::Break((mut plan, count)) => loop {
-                        let error = match plan.try_append() {
-                            Ok(append) => match pending.finish() {
-                                Ok(data) => {
-                                    let owner = append.commit();
-                                    let consumed = match buffer::raw::Input::from(source)
-                                        .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
-                                    {
-                                        Ok(consumed) => consumed,
-                                        Err(error) => {
-                                            drop(owner);
-                                            drop(data);
-                                            return Err(Error::Input(error));
-                                        }
-                                    };
-                                    let fields = (!owner.is_empty())
-                                        .then(|| response::Fields::admit(Shared::from(owner)));
-                                    state.framing = Framing::Head;
-                                    return Ok(Next::Done(
-                                        consumed,
-                                        data.map(response::Data::from_owner),
-                                        fields,
-                                    ));
-                                }
-                                Err(error) => {
-                                    plan = append.cancel();
-                                    error
-                                }
-                            },
-                            Err(rejected) => {
-                                let (retained, error) = rejected.into_parts();
-                                plan = retained;
-                                match Chunks::grow(state.budget, &mut plan, error) {
-                                    Ok(()) => continue,
-                                    Err(error) => error,
-                                }
-                            }
-                        };
-                        state.framing = Framing::Chunked(Chunks {
-                            decoder: Decoding::Trailers(plan.cancel()),
-                            pending,
-                        });
-                        return Err(error);
-                    },
-                }
+                state.framing = Framing::Chunked(Chunks {
+                    decoder: Decoding::Trailers(trailers),
+                    pending,
+                });
+                Err(error)
             }
         }
     }

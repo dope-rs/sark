@@ -107,7 +107,7 @@ fn rejects_excess_response() -> Result<(), peer::Run> {
                     app.wait().expect("active endpoint");
                     let client = app.handle;
                     app.app
-                        .drive(dope_fiber::fiber!('_ => async move {
+                        .drive((),dope_fiber::fiber!('_ => async move {
                             let first = client.get("/first").await.expect("first response");
                             let second = client.get("/second").await.expect("second response");
                             [first.status().as_u16(), second.status().as_u16()]

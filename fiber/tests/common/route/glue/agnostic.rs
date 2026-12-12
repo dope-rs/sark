@@ -1,22 +1,14 @@
 use sark_http::{
     field::{Entry, Lower, Pseudo, Value, head},
     literal,
-    payload::{fixed, response::status},
+    payload::response::status,
 };
 
-#[sark_fiber::response(raw)]
-#[header("content-type", "text/plain")]
-pub struct Reply<'d> {
-    pub status: status::Code,
-    pub body: fixed::Body<'d>,
-}
+use crate::common::support::Text;
 
 #[sark_fiber::handler]
-pub(crate) fn plain_h() -> Reply<'d> {
-    Reply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"ok"),
-    }
+pub(crate) fn plain_h() -> Text<'d> {
+    Text::new(status::Code::OK, b"ok")
 }
 
 /// Declares path fields opposite to positional route order to check binding by name.
@@ -31,15 +23,15 @@ pub struct PairReq {
 }
 
 #[sark_fiber::handler]
-pub(crate) fn pair_h(req: PairReq) -> Reply<'d> {
-    Reply {
-        status: if req.__sark_m == b"alpha" && req.req == b"beta" {
+pub(crate) fn pair_h(req: PairReq) -> Text<'d> {
+    Text::new(
+        if req.__sark_m == b"alpha" && req.req == b"beta" {
             status::Code::IM_A_TEAPOT
         } else {
             status::Code::BAD_REQUEST
         },
-        body: fixed::Body::new(b"named-pair"),
-    }
+        b"named-pair",
+    )
 }
 
 sark_fiber::define_route! {
@@ -55,7 +47,7 @@ pub const FIELDS: [Entry<'static>; 3] = [
     HTTPS,
     Entry::pseudo(
         Pseudo::Path,
-        literal!(Value::try_bytes(b"/users/beta/teams/alpha")),
+        literal!(Value::try_bytes(b"/users/beta/teams/alpha?next=/more")),
     ),
 ];
 

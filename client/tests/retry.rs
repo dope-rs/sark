@@ -69,17 +69,35 @@ fn attempt_failures_final() {
 }
 
 #[test]
-fn budget_is_final() {
-    let cause = timeout::Phase::Head.expire(budget::Elapsed::Budget);
-    let failure: Failure = Failure::new(Error::Timeout(cause), Safety::PossiblyCommitted);
-    let retry = State::new(AGGRESSIVE, &Method::GET);
-    let retry = retry
-        .retry_after(&failure)
-        .err()
-        .expect("absolute budget exhausted");
-    let failure = retry.finish(failure);
-    assert!(matches!(failure.cause(), Error::Timeout(error) if *error == cause));
-    assert_eq!(failure.attempt(), 1);
+fn timeouts_are_final() {
+    let terminal = |retry: State, cause, safety, expected, attempt| {
+        let failure: Failure = Failure::new(Error::Timeout(cause), safety);
+        let retry = retry.retry_after(&failure).err().expect("terminal timeout");
+        let failure = retry.finish(failure);
+        assert!(matches!(failure.cause(), Error::Timeout(error) if *error == cause));
+        assert_eq!(failure.attempt(), attempt);
+        assert_eq!(failure.safety(), expected);
+    };
+    terminal(
+        State::new(AGGRESSIVE, &Method::GET),
+        timeout::Phase::Head.expire(budget::Elapsed::Budget),
+        Safety::PossiblyCommitted,
+        Safety::PossiblyCommitted,
+        1,
+    );
+    let dispatch = timeout::Phase::Dispatch.expire(budget::Elapsed::Limit);
+    let stale: Failure = Failure::new(Error::NotConnected, Safety::BeforeSubmit);
+    for method in [Method::GET, Method::POST] {
+        for prior in [Safety::BeforeSubmit, Safety::PossiblyCommitted] {
+            let retry = State::new(AGGRESSIVE, &method)
+                .retry_after(&stale)
+                .ok()
+                .expect("second dispatch admitted")
+                .start()
+                .with_prior(prior);
+            terminal(retry, dispatch, Safety::BeforeSubmit, prior, 2);
+        }
+    }
 }
 
 #[test]
@@ -401,13 +419,12 @@ fn mailbox_preserves_cause() {
 
     let cause: mailbox::Error<'_> = mailbox::Error::Queue(Vacancy::IdentityExhausted);
     for method in [Method::GET, Method::POST] {
-        let (failure, cost) = Tracker::usage(|| {
+        let failure = Tracker::no_alloc(|| {
             Failure::<Errno, _>::new(
                 Error::Connect(connect::Error::Mailbox(cause)),
                 Safety::BeforeSubmit,
             )
         });
-        assert_eq!(cost, (0, 0));
         let retry = State::new(AGGRESSIVE, &method);
         let retry = retry.retry_after(&failure).err().expect("terminal failure");
         let (error, safety) = retry.finish(failure).into_parts();

@@ -1,3 +1,4 @@
+use dope_test::harness::Executor;
 use std::convert::Infallible;
 pub mod common;
 
@@ -22,7 +23,7 @@ use common::{
     server::{self, Plan},
 };
 use dope::core::driver::route::KeyTag;
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope::core::executor::{session::PROPAGATE};
 use dope::core::io::socket::Listener;
 use dope::manifold::network::{listener, wire};
 use dope::manifold::timing::interval::Interval;
@@ -52,16 +53,12 @@ fn retires_body() {
     let balance = Cell::new(None);
     let ready = LocalGate::new();
     let closed = LocalGate::new();
-    ().run(
-        layout,
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
+    Executor((), layout)
+        .try_run(&mut reports, |session, domains, root| {
             let (install, deadline) = plan.into_install(wire::Identity);
             let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
             let prepared = install
-                .prepare(hash, session.driver())
+                .prepare(hash, session.driver(), root.split().1.split().1.rank::<0>())
                 .expect("listener preparation");
             let binding = prepared.binding(session.driver().driver_ref());
             let router = KeepAliveDispatch::try_new(
@@ -80,13 +77,13 @@ fn retires_body() {
             .expect("observed app");
             let watch = listener::Watch::new();
             let listener = prepared
-                .build(router, &watch, session.driver())
+                .build(router, &watch, session.driver(), domains)
                 .expect("listener build");
             let date =
                 Interval::<KeyTag<1>>::every_second(session.driver()).expect("Date interval");
             let root = run::Root::new(listener, &clock, date);
             PROPAGATE
-                .run_for(session, root, Duration::from_secs(3), |app| {
+                .run(session, root, Duration::from_secs(3), |app| {
                     let mut socket = TcpStream::connect(address).expect("connect");
                     socket
                         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -113,9 +110,8 @@ fn retires_body() {
                 })
                 .expect("runtime");
             assert!(watch.error().is_none(), "listener accept");
-        },
-        |native| native.expect("server teardown"),
-    );
+        })
+        .expect("server teardown");
     client::Shutdown
         .try_observe(reports)
         .expect("native reclamation");
@@ -270,13 +266,12 @@ fn deadline_after_eof() {
         invalid: Cell::new(false),
         sleep: Cell::new(None),
     };
-    ().run(layout, (), (), &mut reports,
-        |(), _, session| {
+    Executor((), layout).try_run(&mut reports, |session, domains, root| {
             Token::scope(|brand| {
                 let (install, deadline) = plan.into_install(wire::Identity);
                 let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                 let prepared = install
-                    .prepare(hash, session.driver())
+                    .prepare(hash, session.driver(), root.split().1.split().1.rank::<0>())
                     .expect("listener preparation");
                 let binding = prepared.binding(session.driver().driver_ref());
                 let router = stacks::Routes::try_new(
@@ -291,14 +286,14 @@ fn deadline_after_eof() {
                 .expect("observed app");
                 let watch = listener::Watch::new();
                 let listener = prepared
-                    .build(router, &watch, session.driver())
+                    .build(router, &watch, session.driver(), domains)
                     .expect("listener build");
                 let date = Interval::<KeyTag<1>>::every_second(
                     session.driver(),
                 )
                 .expect("Date interval");
                 let root = run::Root::new(listener, &clock, date);
-                PROPAGATE.run_for(session, root, Duration::from_secs(3), |app| {
+                PROPAGATE.run(session, root, Duration::from_secs(3), |app| {
                         let mut socket = TcpStream::connect(address).expect("connect");
                         socket.write_all(b"GET /cancel HTTP/1.1\r\nHost: proof\r\nX-Proof-Challenge: cancellation\r\n\r\n").expect("request");
                         let waiting = fibers::TEST.try_wait(app, &Count { events: &events, step: Step::Pending }, 1);
@@ -318,8 +313,7 @@ fn deadline_after_eof() {
                 assert!(watch.error().is_none(), "listener accept");
             })
         },
-        |native| native.expect("server teardown"),
-        );
+    ).expect("server teardown");
     client::Shutdown
         .try_observe(reports)
         .expect("native reclamation");

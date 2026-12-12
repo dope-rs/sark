@@ -58,9 +58,7 @@ fn queue_limit_at_delivery() -> Result<(), peer::Run> {
                 .queue_bytes(64);
             Request::get(flavor, addr, config, "/")
                 .run(|outcome| {
-                    let error = outcome
-                        .err()
-                        .expect("response queue must reject an oversized live reply");
+                    let error = outcome.err().expect("response queue must reject an oversized live reply");
                     assert!(matches!(
                         error.cause(),
                         Error::Capacity(capacity::Error::ResponseCapacity(Capacity::Limit {
@@ -86,9 +84,7 @@ fn wire_memory_at_ingress() -> Result<(), peer::Run> {
                 .queue_bytes(8192);
             Request::get(flavor, addr, config, "/")
                 .run(|outcome| {
-                    let error = outcome
-                        .err()
-                        .expect("response ingress must honor its resident capacity");
+                    let error = outcome.err().expect("response ingress must honor its resident capacity");
                     let budget = match error.cause() {
                         Error::Protocol(protocol::Error::Retention(hold::Error::Account(
                             account::Cause::Budget(budget),
@@ -146,7 +142,7 @@ fn staging_ceiling_closes() {
                                 app.wait().expect("active endpoint");
                                 let client = app.handle;
                                 let checked = &mut checked;
-                                let result = app.app.drive(dope_fiber::fiber!('_ => async move {
+                                let result = app.app.drive((),dope_fiber::fiber!('_ => async move {
                                     let response = sark_client::Request::send_with(
                                         &client, Method::GET, "/", &[], &[],
                                     ).await;
@@ -164,7 +160,7 @@ fn staging_ceiling_closes() {
                             |app| {
                                 let client = app.handle;
                                 let checked = &mut checked;
-                                let result = app.app.drive(dope_fiber::fiber!('_ => async move {
+                                let result = app.app.drive((),dope_fiber::fiber!('_ => async move {
                                     let response = sark_client::Request::send_with(
                                         &client, Method::GET, "/", &[], &[],
                                     ).await;

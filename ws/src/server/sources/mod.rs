@@ -78,11 +78,13 @@ impl Frame for &mut [u8] {
     ) -> Result<(Mask, Self), Error> {
         let (frame, body, tail) = sealed::retained(selected);
         let mask = Key::new(frame.mask());
-        let result = frames.consume(frame, mask.apply(body), out);
+        let result = frame
+            .prepare(mask.apply(body))
+            .map(|ready| frames.consume(ready, out));
         if !matches!(result, Ok(Mask::Commit(_))) {
             mask.apply(body);
         }
-        Ok((result?, tail))
+        Ok((result.map_err(Error::Frame)?, tail))
     }
 }
 
@@ -106,6 +108,7 @@ impl Frame for &[u8] {
         Append::new(scratch)
             .try_init(&Key::new(frame.mask()).initializer(body))
             .map_err(Error::Reserve)?;
-        Ok((frames.consume(frame, scratch, out)?, tail))
+        let ready = frame.prepare(scratch).map_err(Error::Frame)?;
+        Ok((frames.consume(ready, out), tail))
     }
 }

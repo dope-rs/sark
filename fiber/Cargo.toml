@@ -14,6 +14,9 @@ autoexamples = false
 name = "download"
 
 [[example]]
+name = "hello"
+
+[[example]]
 name = "leaderboard"
 
 [[example]]
@@ -47,3 +50,6 @@ sark-json.workspace = true
 dope-tls.workspace = true
 cartel-redis.workspace = true
 cartel-pg.workspace = true
+
+[lints]
+workspace = true

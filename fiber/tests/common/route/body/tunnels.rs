@@ -9,14 +9,13 @@ use o3::buffer::{
 };
 use sark_core::duplex;
 use sark_h1::server::listener::failure::Policy;
-use sark_http::payload::response::status::Code;
 use sark_ws::{
     frame,
-    server::{Error, Message, Opening, Response, Session, app},
+    server::{Error, Message, Opening, Session, Single, app},
 };
 use std::convert::Infallible;
 
-use crate::common::{h1::retained, server};
+use crate::common::{h1::retained, server, support::Reply};
 
 pub struct State<'a> {
     pub counters: &'a Duplex,
@@ -106,6 +105,8 @@ pub(crate) fn echo<'state>(_: Connect, state: &'state State<'_>) -> Echo<'state>
 pub struct Websocket<'state>(&'state Duplex);
 
 impl app::Sink for Websocket<'_> {
+    type Capacity = frame::Plan;
+
     fn opening(&self, request: Opening<'_>) -> Result<(), Error> {
         self.0.activate();
         assert_eq!(request.authority, "x");
@@ -118,20 +119,9 @@ impl app::Sink for Websocket<'_> {
         }
     }
 
-    fn capacity(&self, payload: usize) -> Result<usize, Error> {
-        Ok(frame::Plan::new(0x1, true, payload, false)?.wire_len())
-    }
-
-    fn message(
-        &self,
-        message: Message<'_>,
-        out: &mut Response<'_>,
-    ) -> Result<ControlFlow<()>, Error> {
+    fn message(&self, message: Message<'_>, out: Single<'_>) -> Result<ControlFlow<()>, Error> {
         self.0.receive(1);
-        match message {
-            Message::Text(text) => out.try_text(text)?,
-            Message::Binary(bytes) => out.try_binary(bytes)?,
-        }
+        out.try_send(message)?;
         Ok(ControlFlow::Continue(()))
     }
 
@@ -159,14 +149,11 @@ pub const WEBSOCKET_FRAMES: &[u8] = b"\x81\x84\0\0\0\0echo\x88\x80\0\0\0\0";
 pub const WEBSOCKET_REPLY: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x04echo\x88\x00";
 
 #[sark_fiber::handler]
-pub(crate) async fn wait<'state>(state: &State<'state>, timer: Timer<'_>) -> super::OwnedReply {
+pub(crate) async fn wait<'state>(state: &State<'state>, timer: Timer<'_>) -> Reply {
     retained::State(&state.counters.timer_failures)
         .delay(timer, Duration::from_millis(50))
         .await;
-    super::OwnedReply {
-        status: Code::OK,
-        body: b"waited".to_vec(),
-    }
+    Reply::ok(b"waited".to_vec())
 }
 
 sark_fiber::define_cleartext_route! {

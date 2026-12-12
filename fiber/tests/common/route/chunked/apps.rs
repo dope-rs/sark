@@ -3,10 +3,12 @@ use std::time::Duration;
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::{segments, storage};
 use sark_fiber::request::BodyLen;
-use sark_http::{payload::response::status, request::Bytes};
+use sark_http::request::Bytes;
 
-use crate::common::h1::retained::{Failure, State};
-use crate::common::route::body::OwnedReply;
+use crate::common::{
+    h1::retained::{Failure, State},
+    support::Reply,
+};
 
 #[sark_fiber::request]
 pub struct SegmentedReq {
@@ -39,23 +41,11 @@ pub struct DiscardReq {
     pub len: BodyLen,
 }
 
-#[sark_fiber::response(raw)]
-pub struct Borrowed<B> {
-    pub status: status::Code,
-    pub body: B,
-}
-
-#[sark_fiber::response(raw)]
-pub struct HeldReply<'d> {
-    pub status: status::Code,
-    pub body: Bytes<'d>,
-}
-
 #[sark_fiber::handler]
 pub(crate) fn sync_segments<'state, #[body] B>(
     request: SegmentedReq,
     state: &State<'state>,
-) -> Borrowed<B> {
+) -> Reply<B> {
     let count = request.payload.count();
     let first = request.payload.segment(0);
     let second = request.payload.segment(1);
@@ -78,10 +68,7 @@ pub(crate) fn sync_segments<'state, #[body] B>(
             contiguous: whole.is_some(),
         });
     }
-    Borrowed {
-        status: status::Code::OK,
-        body: request.payload,
-    }
+    Reply::ok(request.payload)
 }
 
 #[sark_fiber::handler]
@@ -89,7 +76,7 @@ pub(crate) async fn async_segments<'state>(
     request: SegmentedReq,
     state: &State<'state>,
     timer: Timer<'_>,
-) -> OwnedReply {
+) -> Reply {
     match request.payload {
         Some(payload) => {
             let count = payload.count().get();
@@ -115,10 +102,7 @@ pub(crate) async fn async_segments<'state>(
             for segment in &payload {
                 body.extend_from_slice(segment);
             }
-            OwnedReply {
-                status: status::Code::OK,
-                body,
-            }
+            Reply::ok(body)
         }
         None => {
             state.0.push(Failure::Count {
@@ -126,10 +110,7 @@ pub(crate) async fn async_segments<'state>(
                 actual: segments::Count::new(0),
             });
             state.delay(timer, Duration::from_millis(15)).await;
-            OwnedReply {
-                status: status::Code::OK,
-                body: Vec::new(),
-            }
+            Reply::ok(Vec::new())
         }
     }
 }
@@ -139,14 +120,11 @@ pub(crate) async fn async_whole<'state>(
     request: WholeReq,
     state: &State<'state>,
     timer: Timer<'_>,
-) -> OwnedReply {
+) -> Reply {
     let pointer = request.payload.as_slice().as_ptr();
     state.delay(timer, Duration::from_millis(15)).await;
     state.pointer(pointer, request.payload.as_slice().as_ptr());
-    OwnedReply {
-        status: status::Code::OK,
-        body: request.payload.as_slice().to_vec(),
-    }
+    Reply::ok(request.payload.as_slice().to_vec())
 }
 
 #[sark_fiber::handler]
@@ -154,14 +132,11 @@ pub(crate) async fn async_json<'d, 'state>(
     request: JsonReq,
     state: &State<'state>,
     timer: Timer<'_>,
-) -> HeldReply<'d> {
+) -> Reply<Bytes<'d>> {
     let pointer = request.body.value.as_slice().as_ptr();
     state.delay(timer, Duration::from_millis(15)).await;
     state.pointer(pointer, request.body.value.as_slice().as_ptr());
-    HeldReply {
-        status: status::Code::OK,
-        body: request.body.value.into_inner(),
-    }
+    Reply::ok(request.body.value.into_inner())
 }
 
 #[sark_fiber::handler]
@@ -169,51 +144,38 @@ pub(crate) async fn async_discard<'state>(
     request: DiscardReq,
     state: &State<'state>,
     timer: Timer<'_>,
-) -> OwnedReply {
+) -> Reply {
     state.delay(timer, Duration::from_millis(5)).await;
-    OwnedReply {
-        status: status::Code::OK,
-        body: request.len.len().to_string().into_bytes(),
-    }
+    Reply::ok(request.len.len().to_string().into_bytes())
 }
 
 #[sark_fiber::handler]
-pub(crate) fn discard(request: DiscardReq) -> OwnedReply {
-    OwnedReply {
-        status: status::Code::OK,
-        body: request.len.len().to_string().into_bytes(),
-    }
+pub(crate) fn discard(request: DiscardReq) -> Reply {
+    Reply::ok(request.len.len().to_string().into_bytes())
 }
 
 #[sark_fiber::handler]
 #[max_body(super::wire::LARGE_BODY_LEN)]
-pub(crate) fn large_discard(_request: DiscardReq) -> OwnedReply {
-    OwnedReply {
-        status: status::Code::OK,
-        body: vec![b'x'; super::wire::LARGE_BODY_LEN],
-    }
+pub(crate) fn large_discard(_request: DiscardReq) -> Reply {
+    Reply::ok(vec![b'x'; super::wire::LARGE_BODY_LEN])
 }
 
 #[sark_fiber::handler]
-pub(crate) fn fixed_echo<#[body] B>(request: WholeReq) -> OwnedReply {
+pub(crate) fn fixed_echo<#[body] B>(request: WholeReq) -> Reply {
     let len = request.payload.len();
-    OwnedReply {
-        status: status::Code::OK,
-        body: request
+    Reply::ok(
+        request
             .payload
             .project(0, request.offset..len)
             .map(|body| body.as_ref().to_vec())
             .unwrap_or_default(),
-    }
+    )
 }
 
 #[sark_fiber::handler]
 #[max_body(5)]
-pub(crate) fn limited(request: DiscardReq) -> OwnedReply {
-    OwnedReply {
-        status: status::Code::OK,
-        body: request.len.len().to_string().into_bytes(),
-    }
+pub(crate) fn limited(request: DiscardReq) -> Reply {
+    Reply::ok(request.len.len().to_string().into_bytes())
 }
 
 sark_fiber::define_route! {

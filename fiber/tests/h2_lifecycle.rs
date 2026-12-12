@@ -361,7 +361,7 @@ fn rejects_oversized_body() {
             move |context, listener| {
                 {
                     let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                    let result = server.try_run(context, listener, mode::Disabled);
+                    let result = server.try_run(context, listener, mode::Disabled(()));
                     result.map(|()| server.state.guard_counts())
                 }
                 .map(|actual| assert_eq!(actual, Some((0, 0))))
@@ -402,7 +402,7 @@ fn rejects_finished_body() {
             move |context, listener| {
                 {
                     let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                    let result = server.try_run(context, listener, mode::Disabled);
+                    let result = server.try_run(context, listener, mode::Disabled(()));
                     result.map(|()| server.state.guard_counts())
                 }
                 .map(|actual| assert_eq!(actual, Some((0, 0))))

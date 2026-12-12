@@ -36,7 +36,7 @@ fn scoped_keeps_backing() -> Result<(), peer::Run> {
                     app.wait().expect("fixed client readiness");
                     let result = app
                         .app
-                        .drive(client.process(
+                        .drive((),client.process(
                             Method::GET,
                             "/retained",
                             &[],
@@ -65,7 +65,7 @@ fn scoped_keeps_backing() -> Result<(), peer::Run> {
                     };
                     check_scope(
                         app.app
-                            .drive(client.send(Method::GET, "/reuse", &[]))
+                            .drive((),client.send(Method::GET, "/reuse", &[]))
                             .expect("drive reuse")
                             .expect("reused response"),
                     );

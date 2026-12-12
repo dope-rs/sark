@@ -46,11 +46,11 @@ impl Flavor {
         {
             if let Some(gap) = gap {
                 let sleep = client.sleep(gap).map_err(Exchange::Timer)?;
-                app.drive(sleep).map_err(Exchange::Drive)?;
+                app.drive((), sleep).map_err(Exchange::Drive)?;
             }
             for path in paths {
                 let reply = app
-                    .drive(client.send_with(Method::GET, path, &[], &[]))
+                    .drive((), client.send_with(Method::GET, path, &[], &[]))
                     .map_err(Exchange::Drive)?
                     .map_err(Exchange::from)?;
                 codes.push(reply.status().as_u16());
@@ -72,7 +72,7 @@ impl Flavor {
         let mut codes = [0; 2];
         for (code, (path, now)) in codes.iter_mut().zip([("/first", start), ("/second", next)]) {
             let reply = app
-                .drive_on(now, client.send_with(Method::GET, path, &[], &[]))
+                .drive(now, client.send_with(Method::GET, path, &[], &[]))
                 .map_err(Exchange::Drive)?
                 .map_err(Exchange::from)?;
             *code = reply.status().as_u16();
@@ -118,14 +118,14 @@ impl Flavor {
                 .map_err(|error| diagnostic(Failure::Config(error)))?
                 .enter_at(
                     offset,
-                    |app| {
+                    |app, start| {
                         app.app
-                            .drive_on(app.start, app.handle.wait_active())
+                            .drive(start, app.handle.wait_active())
                             .map_err(Exchange::Drive)
                             .and_then(|ready| {
                                 ready.map_err(|error| Exchange::Wait(WaitError::Connector(error)))
                             })
-                            .and_then(|()| Self::fetch_pair(app.app, &app.handle, app.start, gap))
+                            .and_then(|()| Self::fetch_pair(app.app, &app.handle, start, gap))
                             .map_err(diagnostic)
                     },
                     &mut Shutdown,
@@ -134,8 +134,8 @@ impl Flavor {
                 .map_err(|error| diagnostic(Failure::DynamicPort(error)))?
                 .enter_at(
                     offset,
-                    |app| {
-                        Self::fetch_pair(app.app, &app.handle, app.start, gap).map_err(diagnostic)
+                    |app, start| {
+                        Self::fetch_pair(app.app, &app.handle, start, gap).map_err(diagnostic)
                     },
                     &mut Shutdown,
                 )?,

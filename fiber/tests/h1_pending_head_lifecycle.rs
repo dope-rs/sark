@@ -4,13 +4,13 @@ use std::{
     cell::Cell,
     convert::Infallible,
     io::{Read, Write},
-    net::TcpStream,
+    net::{Shutdown, TcpStream},
     thread,
     time::Duration,
 };
 
 use common::{
-    route::keep::events::{Log, REJECTED_REQUESTS},
+    route::keep::events::REJECTED_REQUESTS,
     server,
 };
 use sark_http::h1::head::MAX_BYTES;
@@ -48,24 +48,17 @@ fn rejects_head_once() {
     let mut events = Vec::new();
     pair.run(
         |context, listener| {
-            let audits = Cell::new(None);
-            let mut faults = Vec::new();
-            server::Plan::try_run(
+            let faults = server::Plan::try_observe::<&str>(
                 plan,
                 context,
                 listener,
-                Log::<&str>(
-                    Cell::from_mut(&mut events),
-                    &audits,
-                    Cell::from_mut(&mut faults),
-                ),
+                Cell::from_mut(&mut events),
             )
             .expect("prepare listener");
-            assert_eq!(audits.get(), None);
-            let mut pairs = faults.chunks_exact(2);
+            let (pairs, tail) = faults.as_chunks::<2>();
             assert!(!faults.is_empty(), "{faults:?}");
-            assert!(pairs.by_ref().all(|pair| pair[0] == pair[1]), "{faults:?}");
-            assert!(pairs.remainder().is_empty(), "{faults:?}");
+            assert!(pairs.iter().all(|[first, second]| first == second), "{faults:?}");
+            assert!(tail.is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },
         |address| {
@@ -128,4 +121,32 @@ fn rejects_head_once() {
         );
     }
     assert!(groups.next().is_none(), "unexpected request lifecycle");
+}
+
+#[test]
+fn closes_partial_head_at_eof() {
+    let (pair, plan) = server::Plan::isolated().expect("isolated listener");
+    let mut events = Vec::new();
+    pair.run(
+        |context, listener| {
+            server::Plan::try_observe::<&str>(plan, context, listener, Cell::from_mut(&mut events))
+                .expect("prepare listener");
+            Ok::<_, Infallible>(())
+        },
+        |address| {
+            let mut socket = TcpStream::connect(address).expect("connect");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("close deadline");
+            socket
+                .write_all(b"GET /missing HTTP/1.1\r\nHost: lo")
+                .expect("pending head");
+            thread::sleep(Duration::from_millis(20));
+            socket.shutdown(Shutdown::Write).expect("half close");
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).expect("prompt close");
+            assert!(response.is_empty(), "{response:?}");
+        },
+    )
+    .expect("observed H1 pair");
 }

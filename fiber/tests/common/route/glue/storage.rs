@@ -6,9 +6,11 @@ use dope_test::harness::observe::VecCellExt as _;
 use o3::base::num::Epoch;
 use sark::http::payload::response::dispatch::{Stream, chunk::Chunk};
 use sark_fiber::fiber::{IntoStream, IterStream};
-use sark_http::payload::{fixed, response::status};
 
-use crate::common::h1::retained::{Failure, State};
+use crate::common::{
+    h1::retained::{Failure, State},
+    support::Fixed,
+};
 
 #[derive(Clone, Copy)]
 pub struct Domain;
@@ -26,49 +28,31 @@ impl owner::Identity for Domain {
     }
 }
 
-#[sark_fiber::response(raw)]
-pub struct Output<'d> {
-    pub status: status::Code,
-    pub body: fixed::Body<'d>,
+#[sark_fiber::handler]
+pub(crate) fn sync_handler() -> Fixed<'d> {
+    Fixed::ok(b"sync")
 }
 
 #[sark_fiber::handler]
-pub(crate) fn sync_handler() -> Output<'d> {
-    Output {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"sync"),
-    }
-}
-
-#[sark_fiber::handler]
-pub(crate) async fn narrow_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
+pub(crate) async fn narrow_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Fixed<'d> {
     state.delay(timer, Duration::ZERO).await;
-    Output {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"narrow"),
-    }
+    Fixed::ok(b"narrow")
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn wide_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
+pub(crate) async fn wide_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Fixed<'d> {
     let padding = [7u8; 256];
     state.delay(timer, Duration::ZERO).await;
     if padding != [7; 256] {
         state.0.push(Failure::Padding(padding.to_vec()));
     }
-    Output {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"wide"),
-    }
+    Fixed::ok(b"wide")
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn held_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Output<'d> {
+pub(crate) async fn held_handler<'state>(state: &State<'state>, timer: Timer<'_>) -> Fixed<'d> {
     state.delay(timer, Duration::from_secs(30)).await;
-    Output {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"held"),
-    }
+    Fixed::ok(b"held")
 }
 
 #[sark_fiber::handler]
