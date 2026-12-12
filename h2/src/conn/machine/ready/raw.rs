@@ -15,7 +15,7 @@ use crate::{
 
 /// An admitted resident event with exclusive access to its connection.
 #[must_use]
-pub struct Incoming<'a, 'd, R, F, C, A, E>
+pub struct Incoming<'a, 'd, R, F, C, A, E, P = resident::Any>
 where
     R: Initial,
     F: rules::Policy,
@@ -23,11 +23,11 @@ where
     A: rules::Push,
     E: event::Evidence,
 {
-    conn: NonNull<machine::Connection<'d, R, F, C, A, E>>,
+    conn: NonNull<machine::Connection<'d, R, F, C, A, E, P>>,
     event: mem::raw::Occupied<'a, event::Event<'d, R, F, E>>,
 }
 
-impl<'d, 'a, R, F, C, A, E> Incoming<'a, 'd, R, F, C, A, E>
+impl<'d, 'a, R, F, C, A, E, P> Incoming<'a, 'd, R, F, C, A, E, P>
 where
     R: Initial,
     F: rules::Policy,
@@ -36,7 +36,7 @@ where
     E: event::Evidence,
 {
     pub(in crate::conn::machine) fn new(
-        conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
+        conn: &'a mut machine::Connection<'d, R, F, C, A, E, P>,
     ) -> Option<Self> {
         let conn = NonNull::from(conn);
         // SAFETY: this original root remains exclusively borrowed through event.
@@ -49,7 +49,7 @@ where
         self.event.get()
     }
 
-    pub fn discard(self) -> &'a mut machine::Connection<'d, R, F, C, A, E> {
+    pub fn discard(self) -> &'a mut machine::Connection<'d, R, F, C, A, E, P> {
         use sark_core::manifold::stream::Boundary;
         let notice = if matches!(crate::Endpoint::of::<R>(), crate::Endpoint::Server) {
             match self.event.get() {
@@ -101,7 +101,7 @@ where
     pub unsafe fn finish<const RESET: bool>(
         self,
         key: Option<stream::Key>,
-    ) -> &'a mut machine::Connection<'d, R, F, C, A, E> {
+    ) -> &'a mut machine::Connection<'d, R, F, C, A, E, P> {
         let Self { mut conn, event } = self;
         // SAFETY: the caller consumed all owned fields through this admitted place.
         drop(unsafe { event.into_uninit() });

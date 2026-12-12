@@ -13,6 +13,18 @@ mod types;
 
 use runtime::paths;
 
+#[proc_macro_attribute]
+pub fn field_index(
+    attr: proc_macro::TokenStream,
+    item: proc_macro::TokenStream,
+) -> proc_macro::TokenStream {
+    let method = syn::parse_macro_input!(attr as syn::Ident);
+    let item = syn::parse_macro_input!(item as syn::ItemConst);
+    macros::field_index(method, item)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 /// Produces a statically validated direct response header name.
 #[proc_macro]
 pub fn header_name(input: proc_macro::TokenStream) -> proc_macro::TokenStream {

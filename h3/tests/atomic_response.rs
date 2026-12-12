@@ -9,35 +9,41 @@ use crate::common::{atomic::Setup, field::entry};
 pub mod common;
 
 use dope_quic::wire::stream::Id;
+use o3::buffer::hold::evidence::On;
 use o3::buffer::{resident, segments, storage};
+use o3::mem::slot;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::conn::{
-    Error,
+    Error, Refusal,
     io::{Receive, Send, replies},
     output::Content,
 };
+use std::mem::MaybeUninit;
 
 #[test]
 fn rejects_partial_batch() {
     let mut conn = Setup::new(3, 2, usize::MAX)
         .try_build()
         .expect("egress configuration");
+    let mut draft = MaybeUninit::uninit();
     let prepared = conn
         .reply()
         .prepare(
-            Id::new(0).expect("stream id"),
+            Id::ZERO,
             [literal!(entry(b":status", b"200"))],
+            slot::Vacant::new(&mut draft),
         )
+        .map(slot::Occupied::into_inner)
         .expect("response head encodes");
 
     assert!(matches!(
         replies::Data::try_new(Buffer::Owned(b"body".to_vec()))
-            .map(|body| prepared.commit(Some(body), Boundary::End)),
-        Ok(Err(Error::BudgetWire {
+            .map(|body| prepared.commit::<On>(Some(body), Boundary::End)),
+        Ok(Err(Refusal::Fatal(Error::BudgetWire {
             retained: 0,
             additional: 11,
             limit: 2,
-        })),
+        }))),
     ));
     assert!(conn.events().poll_write().expect("write queue").is_none());
 }
@@ -47,19 +53,20 @@ fn keeps_rejected_owner() {
     let mut conn = Setup::new(2, usize::MAX, usize::MAX)
         .try_build()
         .expect("egress configuration");
+    let mut draft = MaybeUninit::uninit();
     let prepared = conn
         .reply()
         .prepare(
-            Id::new(0).expect("stream id"),
+            Id::ZERO,
             [literal!(entry(b":status", b"204"))],
+            slot::Vacant::new(&mut draft),
         )
+        .map(slot::Occupied::into_inner)
         .expect("response head encodes");
     let body = Vec::with_capacity(32);
     let pointer = body.as_ptr();
 
-    let (error, body) = replies::Data::try_new(Buffer::Owned(body))
-        .err()
-        .expect("empty DATA is rejected with its draft");
+    let (error, body) = replies::Data::try_new(Buffer::Owned(body)).err().expect("empty DATA is rejected with its draft");
     assert!(
         matches!(&body, Buffer::Owned(_)),
         "rejected draft retains its owned body"
@@ -68,7 +75,7 @@ fn keeps_rejected_owner() {
         assert_eq!(error, replies::Error::Empty);
         assert_eq!(body.as_ptr(), pointer);
         prepared
-            .commit(None, Boundary::End)
+            .commit::<On>(None, Boundary::End)
             .expect("recovered head must finish");
         assert!(matches!(
             conn.events()
@@ -84,7 +91,7 @@ fn keeps_rejected_owner() {
 
 #[test]
 fn releases_wire_credit() {
-    let stream = Id::new(0).expect("stream id");
+    let stream = Id::ZERO;
     let mut conn = Setup::new(8, 6, usize::MAX)
         .try_build()
         .expect("egress configuration");
@@ -115,7 +122,7 @@ fn releases_wire_credit() {
 
 #[test]
 fn tracks_resident_owner() {
-    let stream = Id::new(0).expect("stream id");
+    let stream = Id::ZERO;
     let mut conn = Setup::new(8, 6, 64)
         .try_build()
         .expect("egress configuration");
@@ -163,7 +170,7 @@ fn tracks_resident_owner() {
 fn keeps_body_on_pressure() {
     const BODY: [u8; 32] = [0x62; 32];
 
-    let stream = Id::new(0).expect("stream id");
+    let stream = Id::ZERO;
     for critical in [false, true] {
         let mut conn = Setup::new(2, usize::MAX, usize::MAX)
             .try_build()
@@ -187,11 +194,10 @@ fn keeps_body_on_pressure() {
         .expect("nonempty body");
         let pointer = body.front().as_ptr();
 
-        let (error, body) = conn
-            .reply()
-            .send(stream, body, Boundary::End)
-            .err()
-            .expect("full queue returns the exact body");
+        let Err((Refusal::Pressure(error), body)) = conn.reply().send(stream, body, Boundary::End)
+        else {
+            unreachable!("pressure");
+        };
         if critical {
             assert!(matches!(
                 error,
@@ -241,7 +247,7 @@ fn keeps_body_on_pressure() {
 fn static_owner_is_free() {
     const BODY: [u8; 256] = [0x73; 256];
 
-    let stream = Id::new(0).expect("stream id");
+    let stream = Id::ZERO;
     let mut conn = Setup::new(2, 1024, 2)
         .try_build()
         .expect("egress configuration");
@@ -274,32 +280,44 @@ fn static_owner_is_free() {
 
 #[test]
 fn stop_releases_target() {
-    let first = Id::new(0).expect("stream id");
+    let first = Id::ZERO;
     let second = Id::new(4).expect("stream id");
     let mut conn = Setup::new(5, usize::MAX, usize::MAX)
         .try_build()
         .expect("egress configuration");
+    let mut draft = MaybeUninit::uninit();
     let first_tx = conn
         .reply()
-        .prepare(first, [literal!(entry(b":status", b"200"))])
+        .prepare(
+            first,
+            [literal!(entry(b":status", b"200"))],
+            slot::Vacant::new(&mut draft),
+        )
+        .map(slot::Occupied::into_inner)
         .expect("first fixture response head must encode");
     let done =
         replies::Data::try_new(Buffer::Owned(b"first".to_vec())).map(|body| (first_tx, body));
     assert!(done.is_ok(), "fixture body fits one DATA frame");
     if let Ok((prepared, body)) = done {
-        let first_q = prepared
-            .commit(Some(body), Boundary::End)
+        let [first_q] = prepared
+            .commit::<On>(Some(body), Boundary::End)
             .expect("first prepared response commits");
+        let mut next = MaybeUninit::uninit();
         let next_tx = conn
             .reply()
-            .prepare(second, [literal!(entry(b":status", b"200"))])
+            .prepare(
+                second,
+                [literal!(entry(b":status", b"200"))],
+                slot::Vacant::new(&mut next),
+            )
+            .map(slot::Occupied::into_inner)
             .expect("second fixture response head must encode");
         let done =
             replies::Data::try_new(Buffer::Owned(b"second".to_vec())).map(|body| (next_tx, body));
         assert!(done.is_ok(), "fixture body fits one DATA frame");
         if let Ok((prepared, body)) = done {
-            let second_q = prepared
-                .commit(Some(body), Boundary::End)
+            let [second_q] = prepared
+                .commit::<On>(Some(body), Boundary::End)
                 .expect("second prepared response commits");
 
             assert!(

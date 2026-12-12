@@ -28,13 +28,12 @@ fn contains(attrs: &[syn::Attribute], name: &str) -> bool {
     attrs.iter().any(|attr| attr.path().is_ident(name))
 }
 
-fn is_only(attrs: &[syn::Attribute], name: &str) -> bool {
-    contains(attrs, name)
-        && !attrs.iter().any(|attr| {
-            SOURCES
-                .into_iter()
-                .any(|other| other != name && attr.path().is_ident(other))
-        })
+fn has_conflict(attrs: &[syn::Attribute], name: &str) -> bool {
+    attrs.iter().any(|attr| {
+        SOURCES
+            .into_iter()
+            .any(|other| other != name && attr.path().is_ident(other))
+    })
 }
 
 fn parse(attrs: &[syn::Attribute], name: &str) -> syn::Result<Option<FieldAttr>> {
@@ -160,6 +159,12 @@ pub(super) struct Fields {
     pub(super) body: bodies::Plan,
 }
 
+enum Body {
+    Raw,
+    Ascii,
+    Len,
+}
+
 impl Fields {
     pub(super) fn collect(
         body_id: &syn::Ident,
@@ -168,7 +173,7 @@ impl Fields {
     ) -> syn::Result<Self> {
         let [v_params, v_auth] = ["params", "__sark_authority"].map(local);
         named.named.iter().try_for_each(|field| {
-            if !is_only(&field.attrs, "authority") {
+            if !contains(&field.attrs, "authority") || has_conflict(&field.attrs, "authority") {
                 return Ok(());
             }
             let invalid = || syn::Error::new_spanned(&field.ty, "#[authority] requires Shared");
@@ -181,34 +186,29 @@ impl Fields {
                 _ => Err(invalid()),
             }
         })?;
-        let body =
-            named.named.iter_mut().try_fold(body, |body, field| {
-                if is_only(&field.attrs, "raw_body") {
-                    body.try_raw(
-                        body_id,
-                        field.ident.clone().ok_or_else(|| {
-                            syn::Error::new_spanned(&*field, "named field required")
-                        })?,
-                        &mut field.ty,
-                    )
-                } else if is_only(&field.attrs, "ascii_u64_body") {
-                    body.try_u64(
-                        field.ident.clone().ok_or_else(|| {
-                            syn::Error::new_spanned(&*field, "named field required")
-                        })?,
-                        &field.ty,
-                    )
-                } else if is_only(&field.attrs, "body_len") {
-                    body.try_len(
-                        field.ident.clone().ok_or_else(|| {
-                            syn::Error::new_spanned(&*field, "named field required")
-                        })?,
-                        &field.ty,
-                    )
-                } else {
-                    Ok(body)
-                }
-            })?;
+        let body = named.named.iter_mut().try_fold(body, |body, field| {
+            let kind = field.attrs.iter().find_map(|attr| {
+                [
+                    ("raw_body", Body::Raw),
+                    ("ascii_u64_body", Body::Ascii),
+                    ("body_len", Body::Len),
+                ]
+                .into_iter()
+                .find(|entry| attr.path().is_ident(entry.0))
+            });
+            let Some((_, kind)) = kind.filter(|entry| !has_conflict(&field.attrs, entry.0)) else {
+                return Ok(body);
+            };
+            let ident = field
+                .ident
+                .clone()
+                .ok_or_else(|| syn::Error::new_spanned(&*field, "named field required"))?;
+            match kind {
+                Body::Raw => body.try_raw(body_id, ident, &mut field.ty),
+                Body::Ascii => body.try_u64(ident, &field.ty),
+                Body::Len => body.try_len(ident, &field.ty),
+            }
+        })?;
         let mut headers = Vec::new();
         let mut queries = Vec::new();
         let mut paths = Vec::new();
@@ -267,45 +267,34 @@ impl Fields {
                     "request field must have exactly one request source attribute",
                 ));
             }
-            if let Some(FieldAttr {
-                name: header,
-                default,
-            }) = header
-            {
-                if headers.iter().any(|field: &Field| {
-                    field
-                        .name
-                        .value()
-                        .eq_ignore_ascii_case(header.value().as_str())
-                }) {
-                    return Err(syn::Error::new_spanned(
-                        &header,
-                        "duplicate request header name",
-                    ));
+            let is_hdr = header.is_some();
+            if let Some(FieldAttr { name, default }) = header.or(query) {
+                let (fields, kind) = if is_hdr {
+                    (&mut headers, "header")
+                } else {
+                    (&mut queries, "query")
+                };
+                if !fields.is_empty() {
+                    let value = name.value();
+                    let is_dup = if is_hdr {
+                        fields
+                            .iter()
+                            .any(|field: &Field| field.name.value().eq_ignore_ascii_case(&value))
+                    } else {
+                        fields
+                            .iter()
+                            .any(|field: &Field| field.name.value() == value)
+                    };
+                    if is_dup {
+                        return Err(syn::Error::new_spanned(
+                            &name,
+                            format!("duplicate request {kind} name"),
+                        ));
+                    }
                 }
-                headers.push(Field {
-                    ident: ident.clone(),
-                    name: header,
-                    default,
-                    ty: field.ty.clone(),
-                });
-            } else if let Some(FieldAttr {
-                name: query,
-                default,
-            }) = query
-            {
-                if queries
-                    .iter()
-                    .any(|field: &Field| field.name.value() == query.value())
-                {
-                    return Err(syn::Error::new_spanned(
-                        &query,
-                        "duplicate request query name",
-                    ));
-                }
-                queries.push(Field {
-                    ident: ident.clone(),
-                    name: query,
+                fields.push(Field {
+                    ident,
+                    name,
                     default,
                     ty: field.ty.clone(),
                 });

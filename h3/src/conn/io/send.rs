@@ -22,12 +22,7 @@ use crate::{
     conn,
     conn::{
         event,
-        io::{
-            Prepared, Stream,
-            prepared::Section,
-            replies,
-            write::{Entry, budget},
-        },
+        io::{Prepared, Stream, prepared::Section, replies, write::Entry},
         output, push,
     },
     frame,
@@ -85,7 +80,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
         let method = if !H::REQUEST { method } else { None };
         let outgoing = match conn
             .streams
-            .outgoing(conn.ingress.segments.get(), target, method)
+            .outgoing(&conn.ingress.segments, target, method)
         {
             Ok(outgoing) => outgoing,
             Err(error) => {
@@ -100,7 +95,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
             &mut conn.qpack.pending_encoder,
             capacity,
         );
-        let retained = pending.commit(None, boundary)?;
+        let [retained] = pending.commit::<evidence::On>(None, boundary)?;
         if let Some(outgoing) = outgoing {
             outgoing.commit();
         }
@@ -117,10 +112,9 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
         let target = target.into();
         let data = frame::Data::new(data).map_err(conn::Error::Parse)?;
         let prefix = frame::Prefix::try_encode(&data, data.encoded_len())?;
-        conn.queues.enqueue(
-            target,
-            Entry::single(budget::WriteClass::Regular, prefix, boundary),
-        )
+        conn.queues
+            .enqueue::<false>(target, Entry::single(prefix, boundary))
+            .map_err(Into::into)
     }
 
     pub fn owned(
@@ -140,7 +134,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
             .send_with::<evidence::Off, _>(target, (plan, boundary))
         {
             Ok([]) => Ok(()),
-            Err((error, _)) => Err(error),
+            Err((error, _)) => Err(error.into()),
         }
     }
 
@@ -218,8 +212,10 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
             &mut conn.qpack.pending_encoder,
             capacity,
         );
-        let retained = pending.commit(None, Boundary::More)?;
-        promise.commit();
+        let [retained] = pending.commit::<evidence::On>(None, Boundary::More)?;
+        if let Some(promise) = promise {
+            promise.commit();
+        }
         Ok(retained)
     }
 
@@ -229,7 +225,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
         self.conn
             .session
             .check_cancel(push_id.get(), event::Role::for_head::<H>())?;
-        self.control(frame::Control::cancel_push(push_id))
+        self.control(frame::Control::CancelPush, push_id)
     }
 
     pub fn goaway(self, id: u64) -> Result<(), conn::Error> {
@@ -247,7 +243,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
                 actual: id.get(),
             });
         }
-        Send::new(conn).control(frame::Control::goaway(id))?;
+        Send::new(conn).control(frame::Control::GoAway, id)?;
         conn.session.sent_goaway_id = Some(id.get());
         Ok(())
     }
@@ -269,16 +265,18 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Send<'a, 'd, P
                 actual: push_id.get(),
             });
         }
-        Send::new(conn).control(frame::Control::max_push_id(push_id))?;
+        Send::new(conn).control(frame::Control::MaxPushId, push_id)?;
         conn.session.max_push_id = Some(push_id.get());
         Ok(())
     }
 
-    fn control(self, control: frame::Control) -> Result<(), conn::Error> {
+    fn control(self, control: frame::Control, value: varint::VarInt) -> Result<(), conn::Error> {
         let conn = self.conn;
         let stream = conn.session.control.ok_or(conn::Error::ControlMissing)?;
-        let prefix = frame::Prefix::try_encode(&control, control.encoded_len())?;
-        conn.queues.enqueue(stream, prefix)
+        let prefix = control.pack(value);
+        conn.queues
+            .enqueue::<true>(stream, prefix)
+            .map_err(Into::into)
     }
 }
 

@@ -22,7 +22,7 @@ use crate::{
         registry::{self, history},
     },
     flow,
-    frame::{self, layout, numbers},
+    frame::{self, layout, numbers, payload},
     stream,
 };
 
@@ -75,7 +75,7 @@ impl<R: Initial> State<R> {
                 role: marker::PhantomData,
                 phase: Phase::Open,
                 acked: false,
-                goaway_received: None,
+                goaway: None,
                 peer_reset_count: Reset::ZERO,
             },
             active_streams: streams,
@@ -90,11 +90,11 @@ impl<R: Initial> State<R> {
         self.active_streams.poll_wake().map(schedule::Wake::Stream)
     }
 
-    pub(crate) fn commit_write(&mut self, (credit, mut tail): (Option<flow::Reserved>, Tail<'_>)) {
+    pub(crate) fn commit_write(&mut self, (credit, tail): (Option<flow::Reserved>, Tail<'_>)) {
         if let Some(credit) = credit {
             self.accept_write(credit);
         }
-        self.flush_resets(&mut tail);
+        tail.retry(&mut self.active_streams);
     }
 
     pub(crate) fn accept_write(&mut self, credit: flow::Reserved) {
@@ -118,49 +118,11 @@ impl<R: Initial> State<R> {
             active_streams: active,
             ..
         } = self;
-        let blocked = flow.send_window.available() == 0;
         let stream = active
             .store
             .active_mut(key)
             .map(|record| &mut record.send_window);
-        credit.cancel(&mut flow.send_window, stream);
-        if blocked && flow.send_window.available() != 0 {
-            flow.mark_open();
-        }
-    }
-
-    /// Drains a subset of the ledger's admitted byte totals and bounded record count.
-    pub(in crate::conn::machine) fn retire_write<E: event::Evidence>(
-        &mut self,
-        egress: &mut outputs::Egress<'_>,
-        id: stream::Id,
-    ) -> Option<E::Retired> {
-        if matches!(egress.headers.pending(), Some(key) if key.id() == id) {
-            egress.headers.abandon();
-        }
-        egress.outbound.payloads.retire::<R, E>(id, self)
-    }
-
-    /// Closes an active stream after its wire reset has committed.
-    pub(in crate::conn::machine) fn retire<E: event::Evidence>(
-        &mut self,
-        egress: &mut outputs::Egress<'_>,
-        key: stream::Key,
-    ) -> Option<E::Retired> {
-        let retired = self.retire_write::<E>(egress, key.id());
-        self.active_streams
-            .remove_key(key, matches!(Endpoint::of::<R>(), Endpoint::Server));
-        retired
-    }
-
-    pub(in crate::conn::machine) fn retire_reset<E: event::Evidence>(
-        &mut self,
-        egress: &mut outputs::Egress<'_>,
-        key: stream::Key,
-    ) -> Option<E::Retired> {
-        let retired = self.retire_write::<E>(egress, key.id());
-        self.flush_resets(&mut egress.outbound);
-        retired
+        flow.cancel(credit, stream);
     }
 
     /// Finishes a reset already committed through the original registry entry.
@@ -171,18 +133,23 @@ impl<R: Initial> State<R> {
         error: numbers::ErrorCode,
         notify: Option<events::Reset<'_, 'd, P, E, R>>,
     ) -> Result<(), conn::Error> {
-        let retired = self.retire_reset::<E>(egress, key);
-        let outbound = &mut egress.outbound;
+        let mut retired = None;
+        self.retire_reset::<E>(egress, key, &mut retired);
         if let Some(notify) = notify {
             notify.commit(key, error, retired);
         }
-        outbound.check()?;
+        egress.outbound.check()?;
         Ok(())
     }
 
-    pub(in crate::conn) fn flush_resets<T: outputs::Reset + ?Sized>(&mut self, outbound: &mut T) {
-        let barrier = self.active_streams.drain(outbound);
-        outbound.set_barrier(barrier);
+    pub(in crate::conn) fn retire_reset<E: event::Evidence>(
+        &mut self,
+        egress: &mut outputs::Egress<'_>,
+        key: stream::Key,
+        retired: &mut Option<E::Retired>,
+    ) {
+        egress.retire::<E>(key.id(), &mut self.flow, retired);
+        egress.outbound.tail().flush(&mut self.active_streams);
     }
 
     pub(in crate::conn::machine) fn receive<'a, 'd, C, P: Policy, E, I>(
@@ -197,18 +164,12 @@ impl<R: Initial> State<R> {
         E: event::Evidence,
         I: input::Source<'d, C>,
     {
-        use numbers::Flags;
-
         let proof = header.try_stream().map_err(conn::Error::ParseError)?;
         let (start, len) = input.unpadded(header)?;
         let content = start..start + len;
         let flow = header.length;
         let id = proof.get();
-        let boundary = if header.flags.contains(Flags::END_STREAM) {
-            Boundary::End
-        } else {
-            Boundary::More
-        };
+        let boundary = header.boundary();
         let total = frame::HEADER_LEN + flow.into_usize();
 
         let target = self.flow.recv_window_target;
@@ -258,61 +219,42 @@ impl<R: Initial> State<R> {
                     .reject(conn::Error::Transition(id, error));
             }
         };
-        let next = match next {
-            Ok(next) => match record.content.receive(
-                record.remaining,
-                len,
-                matches!(boundary, Boundary::End),
-            ) {
-                Ok(left) => Ok((next, left)),
-                Err(error) => Err(numbers::ErrorCode::from(error)),
-            },
-            Err(error) => Err(error),
-        };
-        let (next, left) = match next {
-            Ok(next) => next,
-            Err(error) => {
-                let receive = match flow::Endpoint::receive_data(recv, flow, target) {
-                    Ok(receive) => receive,
-                    Err(error) => {
-                        return input.prepare(total)?.reject(conn::Error::from(error));
-                    }
-                };
-                let frame = input.prepare(total)?;
-                egress
-                    .outbound
-                    .data_control(proof, receive.bump(), None, Some(error))?;
-                receive.commit();
-                frame.commit();
-                let retired = self.retire::<E>(egress, key);
-                events::Reset::new(event, None).commit(key, error, retired);
-                return Ok(());
-            }
-        };
+        let next = next.and_then(|next| {
+            record
+                .content
+                .receive(record.remaining, len, matches!(boundary, Boundary::End))
+                .map(|left| (next, left))
+                .map_err(numbers::ErrorCode::from)
+        });
         let conn = match flow::Endpoint::receive_data(recv, flow, target) {
             Ok(conn) => conn,
-            Err(error) => {
-                return input.prepare(total)?.reject(conn::Error::Receive(error));
-            }
+            Err(error) => return input.prepare(total)?.reject(error.into()),
         };
-        let stream = match flow::Endpoint::new(
-            &mut record.recv_window,
-            base,
-            (base / 2).max(1),
-            flow,
-            boundary,
-        ) {
-            Ok(stream) => stream,
-            Err(cause) => {
+        let next = next.and_then(|(next, left)| {
+            flow::Endpoint::new(
+                &mut record.recv_window,
+                base,
+                (base / 2).max(1),
+                flow,
+                boundary,
+            )
+            .map(|stream| (next, left, stream))
+            .map_err(|cause| conn::Error::Receive(cause).code())
+        });
+        let (next, left, stream) = match next {
+            Ok(next) => next,
+            Err(error) => {
                 let frame = input.prepare(total)?;
-                let error = conn::Error::Receive(cause).code();
                 egress
                     .outbound
                     .data_control(proof, conn.bump(), None, Some(error))?;
                 conn.commit();
                 frame.commit();
-                let retired = self.retire::<E>(egress, key);
+                let mut retired = None;
+                egress.retire::<E>(key.id(), &mut self.flow, &mut retired);
                 events::Reset::new(event, None).commit(key, error, retired);
+                self.active_streams
+                    .remove_key(key, matches!(Endpoint::of::<R>(), Endpoint::Server));
                 return Ok(());
             }
         };
@@ -369,6 +311,18 @@ impl Flow {
         }
     }
 
+    pub(in crate::conn) fn cancel(
+        &mut self,
+        credit: flow::Reserved,
+        stream: Option<&mut flow::Window>,
+    ) {
+        let blocked = self.send_window.available() == 0;
+        credit.cancel(&mut self.send_window, stream);
+        if blocked && self.send_window.available() != 0 {
+            self.mark_open();
+        }
+    }
+
     pub(in crate::conn::machine) fn mark_open(&mut self) {
         self.opened = ops::Opened::Ready;
     }
@@ -378,11 +332,16 @@ impl Flow {
     }
 }
 
+struct GoAway {
+    last: stream::Id,
+    error: numbers::ErrorCode,
+}
+
 pub struct Lifecycle<R: Initial> {
     role: marker::PhantomData<R>,
     phase: Phase,
     acked: bool,
-    pub(in crate::conn::machine) goaway_received: Option<numbers::ErrorCode>,
+    goaway: Option<GoAway>,
     pub(in crate::conn::machine) peer_reset_count: Reset,
 }
 
@@ -395,16 +354,16 @@ enum Phase {
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
-pub(in crate::conn::machine) struct Reset(u32);
+pub(in crate::conn::machine) struct Reset(u8);
 
 impl Reset {
     const ZERO: Self = Self(0);
 
     pub(in crate::conn::machine) fn next(self) -> Result<Self, conn::Error> {
         let actual = self.0 + 1;
-        if actual > conn::MAX_PEER_RESETS_PER_CONNECTION {
+        if u32::from(actual) > conn::MAX_PEER_RESETS_PER_CONNECTION {
             return Err(conn::Error::RapidReset {
-                actual,
+                actual: actual.into(),
                 limit: conn::MAX_PEER_RESETS_PER_CONNECTION,
             });
         }
@@ -414,7 +373,40 @@ impl Reset {
 
 impl<R: Initial> Lifecycle<R> {
     pub fn goaway(&self) -> Option<numbers::ErrorCode> {
-        self.goaway_received
+        self.goaway.as_ref().map(|value| value.error)
+    }
+
+    pub(in crate::conn::machine) fn receive<
+        'd,
+        C: session::Storage,
+        F: Policy,
+        E: event::Evidence,
+    >(
+        &mut self,
+        parsed: payload::GoAway<'_>,
+        input: &impl input::Source<'d, C>,
+        start: usize,
+        len: usize,
+    ) -> Result<event::Event<'d, R, F, E>, conn::Error> {
+        let last = parsed.last();
+        if let Some(previous) = &self.goaway
+            && last > previous.last
+        {
+            return Err(conn::Error::Protocol(conn::Protocol::GoAway {
+                last: previous.last,
+                actual: last,
+            }));
+        }
+        let debug = input.retain_data(start, len)?;
+        let value = self.goaway.insert(GoAway {
+            last,
+            error: parsed.error(),
+        });
+        Ok(event::Event::GoAway {
+            last_stream_id: value.last,
+            error: value.error,
+            debug,
+        })
     }
 
     pub fn is_goaway(&self) -> bool {
@@ -454,6 +446,7 @@ impl<R: Initial> Lifecycle<R> {
 }
 
 const _: () = {
+    assert!(conn::MAX_PEER_RESETS_PER_CONNECTION < u8::MAX as u32);
     assert!(size_of::<Phase>() == size_of::<bool>());
     assert!(size_of::<Lifecycle<Plan>>() == 3 * size_of::<u32>());
 };

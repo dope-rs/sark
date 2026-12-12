@@ -13,9 +13,8 @@ fn admits_pseudo_values() {
 #[test]
 fn reserves_framing() {
     let mut metadata = Metadata::new();
-    assert!(matches!(
-        metadata.push(b"content-length", b"0"),
-        Err(Error::ReservedName)
-    ));
-    assert!(metadata.is_empty());
+    for name in [b"content-length".as_slice(), b"grpc-status"] {
+        std::assert_matches!(metadata.push(name, b"0"), Err(Error::ReservedName));
+        assert!(metadata.is_empty());
+    }
 }

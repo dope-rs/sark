@@ -45,8 +45,10 @@ impl Length {
         self.0 as usize
     }
 
-    pub(crate) fn take(self, left: usize) -> Self {
-        Self(left.min(self.into_usize()) as u32)
+    /// # Safety
+    /// `value` fits the 24-bit frame length.
+    pub(crate) const unsafe fn from_proven(value: u32) -> Self {
+        Self(value)
     }
 
     pub(crate) const fn from_wire(high: u8, middle: u8, low: u8) -> Self {
@@ -78,8 +80,8 @@ impl Limit {
         self.0.into_usize()
     }
 
-    pub(crate) fn take(self, left: usize) -> Length {
-        Length(self.into_u32()).take(left)
+    pub(crate) const fn length(self) -> Length {
+        Length(self.into_u32())
     }
 }
 
@@ -160,6 +162,21 @@ pub enum Type {
 }
 
 impl Type {
+    pub(super) fn fixed<const N: usize>(self, payload: &[u8]) -> Result<&[u8; N], ParseError> {
+        let Ok(bytes) = payload.try_into() else {
+            return Err(self.size_error::<N>(payload.len()));
+        };
+        Ok(bytes)
+    }
+
+    pub(crate) const fn size_error<const N: usize>(self, actual: usize) -> ParseError {
+        ParseError::FrameSize {
+            kind: self,
+            actual,
+            expected: N,
+        }
+    }
+
     pub fn from_u8(byte: u8) -> Result<Self, u8> {
         match byte {
             0x0 => Ok(Self::Data),
@@ -245,16 +262,6 @@ impl ErrorCode {
             Self::EnhanceYourCalm => Reset::ResourceExhausted,
             Self::InadequateSecurity => Reset::InadequateSecurity,
             _ => Reset::Other,
-        }
-    }
-
-    pub fn from_reason(reason: Reset) -> Self {
-        match reason {
-            Reset::Cancelled => Self::Cancel,
-            Reset::Refused => Self::RefusedStream,
-            Reset::Internal | Reset::Other => Self::InternalError,
-            Reset::ResourceExhausted => Self::EnhanceYourCalm,
-            Reset::InadequateSecurity => Self::InadequateSecurity,
         }
     }
 

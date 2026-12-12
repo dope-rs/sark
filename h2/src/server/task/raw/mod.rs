@@ -25,9 +25,10 @@ use crate::{
     frame::numbers,
     server::{
         self, Target,
-        app::{Diagnostic, Response, respond},
+        app::respond,
+        lane::Plan,
         payload, response,
-        task::{Connection, Pool, identify, registry, timers::Transitions},
+        task::{Connection, Pool, identify, registry},
     },
     stream,
 };
@@ -43,13 +44,16 @@ use dope::{
 };
 use o3::{
     base::num::Epoch,
-    depot::{arena::slab::external, map::direct, queue::indexed::lanes::entry},
+    depot::{arena::slab::external, map::keyed::exact, queue::indexed::lanes::entry},
     mem::slot,
 };
 use sark_core::{
     body::{self, credit},
-    deadline::timeline::Transition,
-    life::{self, exchange, mode, owners},
+    deadline::{control::Transitions, timeline::Transition},
+    life::{
+        self, Mode as _, exchange, mode, owners,
+        session::report::{Report, Scope},
+    },
     manifold::{
         schedule::{ControlTurn, DataTurn, WorkClass},
         stream::Boundary,
@@ -57,10 +61,10 @@ use sark_core::{
     },
 };
 use sark_http::{
-    field::metadata::section::rules, method::Method, owner::cause,
+    method::Method, owner::cause,
     payload::response::dispatch::chunk::Chunk,
 };
-use std::{convert::Infallible, fmt::Debug, pin::Pin, task::Poll};
+use std::{fmt::Debug, pin::Pin, task::Poll};
 
 pub struct Guarded<'method, Tag> {
     pub method: &'method Method,
@@ -68,33 +72,20 @@ pub struct Guarded<'method, Tag> {
     pub admitted: [Tag; 2],
 }
 
-pub struct Batch<'a, 'meta, 'work, 'd, I, ID: Identity + 'd, F: rules::Policy, M, P, T> {
+pub struct Batch<'a, 'meta, 'work, 'd, I, X: Plan<'d>, T> {
     pub book: &'a mut Requests<I, 9>,
-    pub native: &'a mut Connection<'d, F>,
-    pub turn: &'a mut Turn<'meta, 'work, 'd, conn::Id<'d, ID>, M, P>,
+    pub native: &'a mut Connection<'d, X::Fields>,
+    pub turn: &'a mut Turn<'meta, 'work, 'd, X>,
     pub table: &'a mut registry::Table,
-    pub index: &'a mut direct::Table<stream::Key, T>,
+    pub index: &'a mut exact::Table<stream::Key, T>,
     pub sent: bool,
 }
 
-pub struct Input<
-    'a,
-    'account,
-    'meta,
-    'work,
-    'd,
-    R,
-    O: credit::Origin,
-    F: rules::Policy,
-    E: event::Evidence,
-    Owner,
-    M,
-    P,
-> {
+pub struct Input<'a, 'account, 'meta, 'work, 'd, R, O: credit::Origin, X: Plan<'d>> {
     pub row: R,
     pub ledger: &'a mut credit::raw::Ledger<'account, O>,
-    pub native: &'a mut Connection<'d, F, E>,
-    pub turn: &'a mut Turn<'meta, 'work, 'd, Owner, M, P>,
+    pub native: &'a mut Connection<'d, X::Fields, X::Evidence>,
+    pub turn: &'a mut Turn<'meta, 'work, 'd, X>,
 }
 
 /// # Safety
@@ -114,19 +105,8 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
 
     /// # Safety
     /// The case must name this dequeued body and the tags must select its chunk and end rows.
-    unsafe fn poll_body<'plane, 'call, 'turn, I, M, P, F, S, Case, Tag: Copy, const N: usize>(
-        batch: &mut Batch<
-            '_,
-            '_,
-            '_,
-            'd,
-            I,
-            ID,
-            F,
-            M,
-            P,
-            fixed::Id<'_, 'd, ID, external::Key<Epoch>>,
-        >,
+    unsafe fn poll_body<'plane, 'call, 'turn, I, X, S, Case, Tag: Copy, const N: usize>(
+        batch: &mut Batch<'_, '_, '_, 'd, I, X, fixed::Id<'_, 'd, ID, external::Key<Epoch>>>,
         item: schedule::raw::Item<'plane, 'turn, 'd, Self, Target<'d, ID>, Target<'d, ID>, Case>,
         driver: &'call mut Local<'d>,
         quota: [&mut u32; N],
@@ -135,9 +115,7 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
     ) -> (Flow, ControlTurn<crate::conn::DataBlock>)
     where
         I: Incoming<'d>,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy,
+        X: Plan<'d, Conn = conn::Id<'d, ID>>,
         'd: 'call,
         'turn: 'call,
         S: Stream<'d>,
@@ -169,7 +147,10 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Some(item)) => {
                         value.held = true;
-                        Poll::Ready(Some(item.try_into()))
+                        Poll::Ready(Some(
+                            item.try_into()
+                                .map(|chunk| (chunk, value.stream.is_final())),
+                        ))
                     }
                     Poll::Ready(None) => Poll::Ready(None),
                 }
@@ -193,11 +174,15 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
                 drop(entry);
                 return (queued_flow(queue, turn.owner, false), ControlTurn::idle());
             };
-            let chunk = match item {
+            let (chunk, last) = match item {
                 Ok(chunk) => chunk,
                 Err(error) => {
                     let call = identify(turn.owner, stream);
-                    respond(turn.mode, call, &error, turn.report);
+                    if X::Mode::ENABLED {
+                        turn.mode.diagnostic(&error);
+                    } else {
+                        turn.report.external(Scope::Exchange(call), &error);
+                    }
                     drop(error);
                     // SAFETY: The resumed Source returned its preceding output row before retirement.
                     response::raw::retire::<_, _, true, false>(
@@ -228,8 +213,8 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
             };
             let target = vacant.as_mut_ptr();
             let acquired = unsafe {
-                response::raw::BodyLayout::<Tag>::chunk::<_, conn::Id<'d, ID>, M>(
-                    target, body_tag, chunk,
+                response::raw::BodyLayout::<Tag>::chunk::<_, X::Conn, X::Mode>(
+                    target, body_tag, chunk, last,
                 )
             };
             let incoming = unsafe { vacant.assume_init() };
@@ -279,9 +264,13 @@ pub unsafe trait BodyResume<'d, ID: Identity + 'd>: Sized {
     }
 }
 
-fn progress<C: Copy, M>(call: exchange::Id<C, stream::Key>, boundary: Boundary, mode: &mut M)
+pub(in crate::server) fn progress<C: Copy, M>(
+    call: exchange::Id<C, stream::Key>,
+    boundary: Boundary,
+    mode: &mut M,
+)
 where
-    M: life::Mode<C, stream::Key, Observer: Transitions>,
+    M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
 {
     if let Some(observer) = mode.observer() {
         Transitions::transition(observer, call.stream(), Transition::BodyProgress);
@@ -302,14 +291,14 @@ unsafe fn discard_finished<
     const DATA: usize,
 >(
     mut input: server::Selected<'_, '_, I, O, N>,
-    data: [event::raw::DataPayload<'d>; DATA],
+    data: [event::DataPayload<'d>; DATA],
     boundary: Boundary,
     ledger: &mut credit::raw::Ledger<'_, O>,
     call: exchange::Id<C, stream::Key>,
     mode: &mut M,
 ) -> Option<numbers::ErrorCode>
 where
-    M: life::Mode<C, stream::Key, Observer: Transitions>,
+    M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
 {
     const { assert!(DATA <= 1) };
     if DATA == 0 {
@@ -343,9 +332,9 @@ pub(in crate::server) unsafe fn release_request<
     Owner: Copy,
     M,
     const N: usize,
-    const LIVE: bool,
+    Stage: entry::raw::Phase,
 >(
-    row: entry::raw::Slot<'_, stream::Key, I, N, LIVE>,
+    row: entry::raw::Slot<'_, stream::Key, I, N, Stage>,
     value: credit::raw::Loan<slot::Occupied<'_, B>, O>,
     ledger: &mut credit::raw::Ledger<'_, O>,
     call: exchange::Id<Owner, stream::Key>,
@@ -355,7 +344,7 @@ pub(in crate::server) unsafe fn release_request<
 where
     B: body::Release,
     O: credit::Origin,
-    M: life::Mode<Owner, stream::Key, Observer: Transitions>,
+    M: life::Mode<Owner, stream::Key, Observer: Transitions<stream::Key>>,
 {
     row.into_uninit();
     match value.release().try_abandon(ledger, &mut mode.body(call)) {
@@ -364,15 +353,11 @@ where
     }
 }
 
-pub(in crate::server) fn failure<C: Copy, M, P>(
-    turn: &mut Turn<'_, '_, '_, C, M, P>,
-    call: exchange::Id<C, stream::Key>,
+pub(in crate::server) fn failure<'d, X: Plan<'d>>(
+    turn: &mut Turn<'_, '_, 'd, X>,
+    call: exchange::Id<X::Conn, stream::Key>,
     error: &crate::conn::Error,
-) -> numbers::ErrorCode
-where
-    M: life::Mode<C, stream::Key>,
-    P: Response<exchange::Id<C, stream::Key>>,
-{
+) -> numbers::ErrorCode {
     let code = error.code();
     respond(turn.mode, call, error, turn.report);
     code
@@ -396,7 +381,7 @@ pub enum Outcome {
 }
 
 pub trait Diagnostics<C: Copy, M, E: event::Evidence, const TASK: bool>:
-    Response<exchange::Id<C, stream::Key>>
+    Report<C, stream::Key, crate::conn::Error>
 {
     type Retained;
     fn failure(
@@ -426,7 +411,7 @@ impl<C, M, P> Diagnostics<C, M, event::Retirement, true> for P
 where
     C: Copy,
     M: life::Mode<C, stream::Key>,
-    P: Response<exchange::Id<C, stream::Key>>,
+    P: Report<C, stream::Key, crate::conn::Error>,
 {
     type Retained = crate::conn::Error;
     fn after(
@@ -445,13 +430,11 @@ where
 
 impl<C: Copy, E: event::Evidence, P> Diagnostics<C, mode::Disabled, E, false> for P
 where
-    P: Diagnostic<Infallible, C>,
+    P: Report<C, stream::Key, crate::conn::Error>,
 {
     type Retained = ();
     fn after(&mut self, call: exchange::Id<C, stream::Key>, error: crate::conn::Error) {
-        use server::app::Error;
-
-        self.diagnostic(call.connection(), Error::Connection(error));
+        self.protocol(Scope::Exchange(call), &error);
     }
     fn retired(&mut self, _: &mut mode::Disabled, _: C, value: Option<E::Retired>) {
         drop(value);

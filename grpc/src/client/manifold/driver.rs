@@ -14,7 +14,7 @@ use dope::manifold::client::app::failure::Observed;
 use dope::manifold::client::app::{request, resume};
 use dope::manifold::client::close::Request as _;
 use dope::manifold::client::conn::open;
-use dope::manifold::client::port::{Drain, error::Open};
+use dope::manifold::client::port::error::Open;
 use dope::manifold::client::session::{
     self, codec,
     response::{self, work},
@@ -34,12 +34,14 @@ use crate::client::manifold::{channel::Port, conn::Pending, error};
 pub struct Driver<'port, 'd: 'port, ID: Identity> {
     port: &'port Port<'d, ID>,
     codec: codec::Bytes,
+    budget: resident::Budget<'d, ID::Path>,
 }
 
 impl<'port, 'd, ID: Identity> Driver<'port, 'd, ID> {
-    pub(super) fn new(port: &'port Port<'d, ID>) -> Self {
+    pub(super) fn new(port: &'port Port<'d, ID>, budget: resident::Budget<'d, ID::Path>) -> Self {
         Self {
             port,
+            budget,
             codec: codec::Bytes,
         }
     }
@@ -197,7 +199,7 @@ impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'port, 'd
         work: Work<'_, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> egress::Cleared {
-        Drain::discard(self.port.io.retire(conn, work, driver.region_token()))
+        self.port.io.discard(conn, work, driver.region_token())
     }
 
     fn quarantine(
@@ -219,6 +221,8 @@ impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'port, 'd
     type Codec = codec::Bytes;
     type Pending = Pending<'d>;
 
+    const DRIVER_ADMISSION: bool = true;
+
     fn codec(&self) -> &Self::Codec {
         &self.codec
     }
@@ -227,15 +231,12 @@ impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'port, 'd
         &mut self,
         conn: &mut session::Connection<'port, 'd, ID, Self, W>,
         output: Destination<'_, 'd, Self::Send, ID>,
-        budget: &resident::Budget<'d>,
-        work: &mut A,
+        budget: &resident::Budget<'d, ID::Path>,
+        _: &mut A,
         close: &conn::Closing,
         driver: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
         let id = output.id();
-        if !conn.next(work, false)? {
-            return Ok(false);
-        }
         let cause = 'decode: {
             let (storage, _, _, _) = conn.parts();
             let Some(count) = NonZero::new(storage.as_ref().len()) else {
@@ -254,7 +255,7 @@ impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'port, 'd
                 id,
                 close,
                 driver,
-                slot::raw::Vacant::new(&mut head),
+                slot::Vacant::new(&mut head),
             );
             selected.commit();
             let pending = conn.direct();
@@ -280,14 +281,11 @@ impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> session::Parser<'port, 'd
         &mut self,
         conn: &mut session::Connection<'port, 'd, ID, Self, W>,
         _: Destination<'_, 'd, Self::Send, ID>,
-        _: &resident::Budget<'d>,
-        work: &mut A,
+        _: &resident::Budget<'d, ID::Path>,
+        _: &mut A,
         _: &impl close::Request,
         _: &mut driver::Local<'d>,
     ) -> Result<bool, receive::Failure> {
-        if conn.admit(work).is_pending() {
-            return Ok(false);
-        }
         *conn.clear(&self.codec) = response::raw::Pending::default();
         Ok(true)
     }
@@ -312,20 +310,17 @@ impl<'d, ID: Identity> Driver<'_, 'd, ID> {
     fn retain<'a, S: hold::raw::Retain<'d>>(
         &self,
         view: buffer::View<'_, S>,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, S::Payer>,
         conn: conn::Id<'d, ID>,
         close: &impl close::Request,
         driver: &mut driver::Local<'d>,
-        place: slot::raw::Vacant<'a, Shared<resident::State<'d>>>,
+        place: slot::Vacant<'a, Shared<resident::State<'d>>>,
     ) -> Option<slot::Occupied<'a, Shared<resident::State<'d>>>> {
         let state = self.port.shared.get_mut(driver.state_token());
-        let mut ingress = state.get_mut(conn)?.session.connection.ingress();
-        let error = match ingress.try_bind(*budget) {
-            Ok(()) => match S::try_hold(view, budget, sark_h2::INGRESS_RETENTION, place) {
-                Ok(owner) => return Some(owner),
-                Err(cause) => error::Error::Retention(cause),
-            },
-            Err(cause) => error::Error::Protocol(cause.into()),
+        state.get_mut(conn)?;
+        let error = match view.try_hold(*budget, sark_h2::INGRESS_RETENTION, place) {
+            Ok(owner) => return Some(owner),
+            Err(cause) => error::Error::Retention(cause),
         };
         state.fail(conn, error);
         self.port.shared.wake_all();
@@ -380,7 +375,7 @@ impl<'port, 'd, ID: Identity + 'd, W: wire::Spec + 'd> app::Connected<'port, 'd,
         let conn = lifetime.connection();
         let seed = driver.driver_ref().random_seed();
         let state = self.port.shared.get_mut(driver.state_token());
-        if let Err(reason) = state.connect(lifetime, ready, seed) {
+        if let Err(reason) = state.connect(lifetime, ready, seed, self.budget) {
             close.request(close::Directive::reconnect(reason));
             return;
         }

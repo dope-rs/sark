@@ -1,23 +1,7 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use crate::{
-    app::{
-        serve::{Mode, RouteSpec},
-        spec::Entry,
-    },
-    runtime::paths::Paths,
-};
-
-pub(super) fn chunk_limit(paths: &Paths, item: &RouteSpec<'_, Mode<'_>>) -> TokenStream {
-    let http = &paths.http;
-    let route = &item.entry.route;
-    if item.is_bodyless() {
-        quote!(&#http::h1::chunk::Limit::NO_CONTENT)
-    } else {
-        quote!(&const { #http::h1::chunk::Limit::with_body(<#route>::MAX_BODY) })
-    }
-}
+use crate::{app::spec::Entry, runtime::paths::Paths};
 
 pub(super) fn line_type(paths: &Paths, request: &TokenStream, entry: &Entry) -> TokenStream {
     let core = &paths.core;

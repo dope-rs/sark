@@ -49,14 +49,14 @@ fn preserves_protocol() {
         .with_config(protocol);
     let machine = plan.build().expect("server headroom");
     let admitted = Validated::<Plan>::new(machine).expect("connection admission");
-    assert_eq!(admitted.stream_count().get(), 3);
+    assert_eq!(admitted.stream_count().capacity().get(), 3);
     let machine = plan
         .with_streams(NonZero::<usize>::MIN.saturating_add(511))
         .build()
         .expect("server headroom");
     assert_eq!(machine.recv_window_target, 8192);
     let admitted = Validated::<Plan>::new(machine).expect("connection admission");
-    assert_eq!(admitted.stream_count().get(), 512);
+    assert_eq!(admitted.stream_count().capacity().get(), 512);
 }
 
 #[test]

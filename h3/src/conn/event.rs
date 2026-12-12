@@ -58,7 +58,7 @@ pub enum Event<'d, I: Identity = Token, P: section::Policy = rules::RetainRaw, C
     /// Decoder feedback naming an abandoned field-section carrier. Resolve its
     /// application lifetime before further output; this is a wire identity.
     QpackCancelled {
-        stream_id: I::Cancellation,
+        cancel: I::Cancellation,
     },
     PushHeaders {
         message: Message<I>,
@@ -109,6 +109,39 @@ pub enum Origin {
     Wire,
 }
 
+#[derive(Clone, Copy)]
+pub struct Cancellation {
+    stream: Id,
+    settled: bool,
+}
+
+impl Cancellation {
+    pub(super) const fn retired(stream: Id) -> Self {
+        Self {
+            stream,
+            settled: false,
+        }
+    }
+
+    pub const fn stream(self) -> Id {
+        self.stream
+    }
+
+    pub(crate) const fn is_settled(self) -> bool {
+        self.settled
+    }
+
+    pub(super) fn claim(&mut self) -> Self {
+        mem::replace(
+            self,
+            Self {
+                settled: true,
+                ..*self
+            },
+        )
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Completion<I = Id> {
     More,
@@ -132,10 +165,8 @@ impl<P: section::Policy, H> Event<'_, Token, P, H> {
         origin: Origin,
     ) -> Result<(usize, usize), super::Error> {
         let mut held = Ok((0usize, 0usize));
-        for _ in 0..events.len() {
-            let Some(mut front) = events.front_entry() else {
-                break;
-            };
+        let mut scan = ring::raw::Scan::new(events);
+        while let Some(mut front) = scan.front() {
             let event = front.get_mut();
             let keep = event.stream_id() != Some(token)
                 || INPUT
@@ -150,8 +181,7 @@ impl<P: section::Policy, H> Event<'_, Token, P, H> {
                         _ => false,
                     };
             if keep {
-                let (event, vacancy) = front.take();
-                vacancy.push_back(event);
+                front.keep();
             } else {
                 held = match (held, event) {
                     (
@@ -342,7 +372,7 @@ impl Identity for Id {
 
 impl Identity for Token {
     type Packed = u64;
-    type Cancellation = Id;
+    type Cancellation = Cancellation;
 
     fn pack(self, boundary: Boundary) -> u64 {
         let marker = match boundary {

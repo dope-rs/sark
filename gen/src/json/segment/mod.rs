@@ -22,18 +22,16 @@ pub(super) fn decode(
 ) -> syn::Result<TokenStream> {
     let ns_json = &paths.json;
     let scoped = quote::format_ident!("{}Scoped", name);
+    let count = fields.len();
     let contract = quote::quote! {
-        const ORDER: #ns_json::segment::Order = #order;
-
-        fn fields<'d>() -> &'d [#ns_json::segment::Field<'d>] {
-            FIELDS
-        }
+        type Fields = #ns_json::segment::Fields<#count>;
+        const SCHEMA: <Self::Fields as #ns_json::segment::Layout>::Schema<'static> = SCHEMA;
     };
     let owned = emit(paths, name, fields, &contract, None, imports)?;
     let request = emit(paths, &scoped, fields, &contract, Some(marker), imports)?;
     Ok(quote::quote! {
         use super::{#name, #scoped};
-        const FIELDS: &[#ns_json::segment::Field<'_>] = &[#(#schema,)*];
+        const SCHEMA: &#ns_json::segment::Schema<'_, #count> = &#ns_json::segment::Schema::new(#order, [#(#schema,)*]);
         #owned
         #request
     })
@@ -50,6 +48,8 @@ fn emit(
     let ns_json = &paths.json;
     let ns_http = &paths.http;
     let request = marker.is_some();
+    let count = fields.len();
+    let table = quote::quote!(#ns_json::segment::Fields<#count>);
 
     let (imp, target, lives, context) = if request {
         (
@@ -67,15 +67,15 @@ fn emit(
         )
     };
     let marker = marker.map(|marker| quote::quote!(#marker: ::core::marker::PhantomData,));
-    let Some(field) = fields.first() else {
+    if fields.is_empty() {
         return Ok(quote::quote! {
             impl #imp #ns_json::segment::Decode<#context> for #target {
-                type State<'d> = #ns_json::segment::Ready<'d, Self>;
+                type State<'d> = #ns_json::segment::Ready<'d, Self, #table>;
 
                 #schema
 
                 fn start<'d>(
-                    document: #ns_json::segment::Document<'d>,
+                    document: #ns_json::segment::Document<'d, #table>,
                     _: #context,
                 ) -> Self::State<'d> {
                     #ns_json::segment::Ready::new(
@@ -97,37 +97,46 @@ fn emit(
     let state = quote::format_ident!("__{}SegmentedState", value);
     let phase = quote::format_ident!("__{}SegmentedPhase", value);
     let input = quote::format_ident!("__{}SegmentedInput", value);
+    let selected = quote::format_ident!("__{}SegmentedField", value);
     let compound = fields
         .iter()
         .any(|field| field.mode.nested || field.mode.seq);
     let admitted = fields
         .iter()
         .any(|field| field.mode.nested && !field.mode.seq);
-    let rejected = admitted.then(|| {
-        quote::quote! {
-            Admitted(#ns_json::segment::Document<'d>, #ns_json::segment::Admitted<'d>),
-        }
-    });
+    let rejected = admitted.then(|| quote::quote!(Admitted(#ns_json::segment::Admitted<'d>),));
+    let job_life = admitted.then(|| quote::quote!('d,));
     let worker = compound.then(|| {
         quote::quote! {
-            enum #input<'d, W> {
-                Document(#ns_json::segment::Document<'d>),
-                Project(#ns_json::segment::Project<'d>),
-                Worker(#ns_json::segment::Document<'d>, W),
+            enum #input<#job_life W> {
+                Select,
+                Worker(W),
                 #rejected
-                Released,
             }
         }
     });
     let phases = (0..fields.len())
         .map(|index| quote::format_ident!("Field{index}"))
         .collect::<Vec<_>>();
-    let first = quote::format_ident!("Field0");
-    let start = if field.mode.nested || field.mode.seq {
-        quote::quote!(#phase::#first(#input::Document(document)))
-    } else {
-        quote::quote!(#phase::#first(document))
-    };
+    let entries = phases
+        .iter()
+        .zip(fields)
+        .map(|(variant, field)| {
+            if field.mode.nested || field.mode.seq {
+                quote::quote!(#phase::#variant(#input::Select))
+            } else {
+                quote::quote!(#phase::#variant)
+            }
+        })
+        .collect::<Vec<_>>();
+    let first = &entries[0];
+    let patterns = phases.iter().zip(fields).map(|(variant, field)| {
+        if field.mode.nested || field.mode.seq {
+            quote::quote!(#phase::#variant(_))
+        } else {
+            quote::quote!(#phase::#variant)
+        }
+    });
     let stored = fields
         .iter()
         .map(|field| {
@@ -143,16 +152,13 @@ fn emit(
             Ok(ty)
         })
         .collect::<syn::Result<Vec<_>>>()?;
-    let scope = if compound {
-        lives.clone()
-    } else {
-        quote::quote!(<'d>)
-    };
+    let scope = compound.then_some(&lives);
     let slots = fields.iter().map(|f| &f.bind).collect::<Vec<_>>();
     let names = fields.iter().map(|f| &f.ident);
     let indices = (0..fields.len()).collect::<Vec<_>>();
-    let count = fields.len();
     let mut variants = Vec::with_capacity(count);
+    let mut setups = Vec::new();
+    let mut selects = Vec::new();
     let mut steps = Vec::with_capacity(count);
     let mut releases = Vec::with_capacity(count);
     let mut partial = Vec::new();
@@ -168,21 +174,23 @@ fn emit(
         name: &input,
         admitted,
     };
-    let mut tail = phases.iter().zip(fields).skip(1);
+    let address = fields.iter().any(|field| field.mode.seq).then(|| {
+        quote::quote! {
+            let phase_ptr = ::core::ptr::from_mut(&mut *phase);
+        }
+    });
+    let done = quote::quote!(#phase::Done);
     for (index, ((field, ty), current)) in fields.iter().zip(&stored).zip(&phases).enumerate() {
         let stage = quote::quote!(#phase::#current);
-        let next = match tail.next() {
-            Some((next, field)) if field.mode.nested || field.mode.seq => {
-                quote::quote!(#phase::#next(#input::Document(document)))
-            }
-            Some((next, _)) => quote::quote!(#phase::#next(document)),
-            None => quote::quote!(#phase::Done(document.release())),
-        };
+        let next = entries.get(index + 1).unwrap_or(&done);
         let slot = &field.bind;
         if field.mode.nested || field.mode.seq {
-            let child = nested.field(field, ty, index, &stage, &next)?;
+            let child = nested.field(field, ty, &quote::quote!(#selected::#current), &stage, next)?;
+            let ordinal = proc_macro2::Literal::usize_unsuffixed(index);
+            selects.push(quote::quote!(#current = #ordinal));
             let job = child.ty;
-            variants.push(quote::quote!(#current(#input<'d,#job>)));
+            variants.push(quote::quote!(#current(#input<#job_life #job>)));
+            setups.push(child.setup);
             steps.push(child.step);
             releases.push(child.release);
             let ident = &field.ident;
@@ -199,7 +207,7 @@ fn emit(
             partial.push(quote::quote! { if initialized > #index { #prefix } });
             complete.push(member);
         } else {
-            variants.push(quote::quote!(#current(#ns_json::segment::Document<'d>)));
+            variants.push(quote::quote!(#current));
             let value = value::scalar(
                 paths,
                 field,
@@ -208,7 +216,7 @@ fn emit(
                 quote::quote!(materializer.__context),
             )?;
             steps.push(quote::quote! {
-                #stage(document) => {
+                #stage => {
                     let #slot = match #value {
                         ::core::result::Result::Ok(value) => value,
                         ::core::result::Result::Err(error) => {
@@ -217,51 +225,103 @@ fn emit(
                         }
                     };
                     materializer.#slot.write(#slot);
-                    let document = unsafe { ::core::ptr::read(document) };
-                    unsafe { ::core::ptr::write(phase_ptr, #next); }
+                    *phase = #next;
                     let ::core::option::Option::Some(next) = ::core::num::NonZero::new(remaining.get() - 1) else {
                         return #ns_json::segment::Outcome::Pending(owner);
                     };
                     remaining = next;
                 }
             });
-            releases.push(quote::quote! {
-                #stage(document) => {
-                    if document.retire(budget).is_pending() {
-                        return ::core::task::Poll::Pending;
-                    }
-                }
-            });
+            releases.push(quote::quote!(#stage => {}));
         }
     }
+    let (storage, init, current, reset, poll, release, finish) = if compound {
+        (
+            quote::quote!(__document: #ns_json::segment::Project<'d, #table, #phase #scope, #selected>,),
+            quote::quote!(__document: document.project(#first),),
+            quote::quote!(match self.__document.stage() {
+                ::core::ops::ControlFlow::Continue(phase) => phase,
+                ::core::ops::ControlFlow::Break(field) => return field as ::core::primitive::usize,
+            }),
+            quote::quote!(self.__document.reset()),
+            quote::quote! {
+                let (document, phase) = match materializer.__document.parts() {
+                    ::core::ops::ControlFlow::Continue(parts) => parts,
+                    ::core::ops::ControlFlow::Break(field) => {
+                        match materializer.__document.advance(&mut remaining.get()) {
+                            ::core::result::Result::Ok(::core::task::Poll::Ready((phase, input))) => match field {
+                                #(#setups,)*
+                            },
+                            ::core::result::Result::Ok(::core::task::Poll::Pending) => {}
+                            ::core::result::Result::Err(error) => {
+                                materializer.__error = ::core::option::Option::Some(::core::result::Result::Err(error.into()));
+                            }
+                        }
+                        return #ns_json::segment::Outcome::Pending(owner);
+                    }
+                };
+            },
+            quote::quote!(if let ::core::ops::ControlFlow::Continue((_, phase)) = self.__document.parts()),
+            quote::quote!(materializer.__document.reset()),
+        )
+    } else {
+        (
+            quote::quote!(__document: #ns_json::segment::Document<'d, #table>, __stage: #phase,),
+            quote::quote!(__document: document, __stage: #first,),
+            quote::quote!(&self.__stage),
+            quote::quote!(self.__stage = #phase::Released),
+            quote::quote!(let (document, phase) = (&materializer.__document, &mut materializer.__stage);),
+            quote::quote!(let phase = &mut self.__stage;),
+            quote::quote!(materializer.__stage = #phase::Released),
+        )
+    };
+    let derive = compound.then(|| quote::quote!(#[derive(::core::default::Default)]));
+    let default = compound.then(|| quote::quote!(#[default]));
+    let tags = compound.then(|| {
+        quote::quote! {
+            #[derive(::core::clone::Clone, ::core::marker::Copy)]
+            enum #selected {
+                #(#selects,)*
+            }
+
+            impl ::core::convert::From<#selected> for ::core::primitive::usize {
+                fn from(field: #selected) -> Self {
+                    field as Self
+                }
+            }
+        }
+    });
     Ok(quote::quote! {
+        #derive
         enum #phase #scope {
             #(#variants,)*
-            Done(#ns_json::segment::Release<'d>),
-            Released,
+            Done,
+            #default Released,
         }
 
         #worker
 
+        #tags
+
         #[doc(hidden)]
         pub struct #state #lives {
             __context: #context,
-            __stage: #phase #scope,
+            #storage
             __error: ::core::option::Option<::core::result::Result<(), #ns_json::parsing::Error<'d>>>,
             #(#slots: ::core::mem::MaybeUninit<#stored>,)*
         }
 
         impl #lives #state #lives {
             fn initialized(&self) -> ::core::primitive::usize {
-                match &self.__stage {
-                    #(#phase::#phases(_) => #indices,)*
-                    #phase::Done(_) => #count,
+                match #current {
+                    #(#patterns => #indices,)*
+                    #phase::Done => #count,
                     #phase::Released => 0,
                 }
             }
 
             fn discard(&mut self, initialized: ::core::primitive::usize) {
-                self.__stage = #phase::Released;
+                #reset;
                 #(
                     if initialized == #indices { return; }
                     // SAFETY: retirement of the active input precedes destruction of its completed prefix.
@@ -303,15 +363,16 @@ fn emit(
                 }
                 let mut remaining = budget;
                 loop {
-                    let phase_ptr = ::core::ptr::addr_of_mut!(materializer.__stage);
-                    match &mut materializer.__stage {
+                    #poll
+                    #address
+                    match phase {
                         #(#steps,)*
-                        #phase::Done(release) => {
+                        #phase::Done => {
                             let mut next = remaining.get();
-                            if release.retire(&mut next).is_pending() {
+                            if materializer.__document.retire(&mut next).is_pending() {
                                 return #ns_json::segment::Outcome::Pending(owner);
                             }
-                            materializer.__stage = #phase::Released;
+                            #finish;
                             // SAFETY: Done followed the final successful field write. The
                             // Released phase disarms field destruction before the transfer.
                             return #ns_json::segment::Outcome::Ready(#value {
@@ -328,14 +389,15 @@ fn emit(
                 budget: &mut ::core::primitive::usize,
             ) -> ::core::task::Poll<()> {
                 self.__error.get_or_insert(::core::result::Result::Ok(()));
-                match &mut self.__stage {
-                    #(#releases,)*
-                    #phase::Done(release) => {
-                        if release.retire(budget).is_pending() {
-                            return ::core::task::Poll::Pending;
-                        }
+                #release {
+                    match phase {
+                        #(#releases,)*
+                        #phase::Done => {}
+                        #phase::Released => return ::core::task::Poll::Ready(()),
                     }
-                    #phase::Released => return ::core::task::Poll::Ready(()),
+                }
+                if self.__document.retire(budget).is_pending() {
+                    return ::core::task::Poll::Pending;
                 }
                 let initialized = self.initialized();
                 #(#partial)*
@@ -350,10 +412,10 @@ fn emit(
             type State<'d> = #state #lives;
             #schema
 
-            fn start<'d>(document: #ns_json::segment::Document<'d>, context: #context) -> Self::State<'d> {
+            fn start<'d>(document: #ns_json::segment::Document<'d, #table>, context: #context) -> Self::State<'d> {
                 #state {
                     __context: context,
-                    __stage: #start,
+                    #init
                     __error: ::core::option::Option::None,
                     #(#slots: ::core::mem::MaybeUninit::<#stored>::uninit(),)*
                 }

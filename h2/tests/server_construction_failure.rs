@@ -9,6 +9,7 @@ use dope::core::driver::route::KeyTag;
 use dope::core::driver::settings;
 use dope::manifold::network::listener::handler::failures::Build as _;
 use o3::alloc;
+use sark_core::life::session::report::On;
 use sark_h2::server::{
     self,
     runtime::{self, app},
@@ -19,7 +20,7 @@ use sark_h2::server::{
 fn reports_construction() {
     let calls = Cell::new(0);
     let observed = Cell::new(None);
-    let report = Construction(&observed);
+    let report = On(Construction(&observed));
     let plan = server::Plan::new(
         server::Config {
             max_request_body_bytes: 0,

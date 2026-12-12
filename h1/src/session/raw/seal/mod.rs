@@ -2,11 +2,12 @@ mod readhead;
 
 use crate::{
     Cursor, View,
-    session::{self, Completion, Request, output},
+    session::{self, Completion, Request, output::Activity},
     switch::Engine,
-    wire::{self, head::Connection, output::Written, recv::BODY_CAPACITY},
+    wire::{self, head::Connection, output},
 };
 use core::{borrow::Borrow, convert::Infallible, mem, ops::ControlFlow};
+use dope::manifold::network::conn::setup::Native;
 use dope::{
     core::driver::route::Identity,
     manifold::network::{
@@ -16,16 +17,19 @@ use dope::{
     },
     net::link::egress::data,
 };
-use o3::buffer::bytes::window::Snapshot;
-use o3::buffer::{self, storage, write::Sink};
+use o3::buffer::{self, write::Sink};
 use sark_core::life::{
     self, exchange,
     response::{Capture, Record},
     sequence,
 };
+use sark_core::manifold::Content;
 use sark_http::{h1::head::line, payload::response::dispatch::Sync, request};
 
-pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
+/// # Safety
+/// `input` borrows the unchanged bytes of the cursor returned by `into_parts`.
+/// Consuming the origin must leave those bytes in that cursor's ownership.
+pub unsafe trait Seal<'input, 'cursor, 'fresh> {
     type Wire: buffer::raw::Source;
     type Head: Borrow<line::Parts>;
     type Source;
@@ -36,14 +40,14 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
     fn into_parts(self) -> (&'input mut Cursor<'cursor, 'fresh>, Self::Source);
 
     /// # Safety
-    /// The encoded reply and the live request state belong to this turn.
-    unsafe fn finish_guard<'d, ID, W, F, M, L>(
+    /// The reply and any retained body belong to this exact output and request state.
+    unsafe fn finish_guard<'turn, 'd, ID, W, F, M, L>(
         self,
         state: *const impl Request,
         turn: &mut session::raw::Turn<
             '_,
             'd,
-            impl output::Activity,
+            impl Activity,
             L::Session,
             impl Engine<'d>,
             L::Response,
@@ -51,8 +55,21 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
         >,
         life: &mut L,
         consumed: usize,
-        written: Written<'_, '_, '_, 'd, ID, W, F, L::TransportTag, M, (Infallible, Infallible)>,
-    ) -> Completion
+        mut native: session::Slot<
+            '_,
+            'turn,
+            '_,
+            '_,
+            'd,
+            ID,
+            W,
+            Content<'d, F>,
+            L::TransportTag,
+            M,
+            impl Native<'d>,
+        >,
+        written: output::raw::Written<'d, (Infallible, Infallible)>,
+    ) -> Completion<'turn, 'd>
     where
         Self: Sized,
         'cursor: 'input,
@@ -67,39 +84,42 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
         let exchange = life.open(&mut turn.writer.output.session, turn.id);
         life.observe(life::Event::HeadAdmitted(exchange));
         let mut native = match written {
-            Written::Inline(native) => {
-                session::commit_inline(
+            output::raw::Written::Inline => {
+                session::commit_bytes(
                     life,
                     &mut turn.writer.output.session,
                     exchange,
                     &mut turn.writer.capture,
+                    None,
                 );
                 if advance(turn, input, life, exchange, consumed, source).is_continue() {
-                    return turn.idle(unsafe { &*state }, input, native, life);
+                    return turn.idle(unsafe { &*state }, input, native, life, None);
                 }
                 native
             }
-            Written::Fixed(mut native, body) => {
-                session::commit_fixed(
+            output::raw::Written::Fixed(body) => {
+                session::commit_bytes(
                     life,
                     &mut turn.writer.output.session,
                     exchange,
                     &mut turn.writer.capture,
-                    &body,
+                    Some(body.len()),
                 );
                 if advance(turn, input, life, exchange, consumed, source).is_continue() {
                     if Sink::write_slice(&mut native.get_mut().header(), body.as_slice()).is_err() {
-                        return turn.complete(input, write::raw::Output::stage(native, body), life);
+                        return turn.complete(input, write::raw::Turn::stage(native, body), life);
                     }
-                    return turn.idle(unsafe { &*state }, input, native, life);
+                    return turn.idle(unsafe { &*state }, input, native, life, None);
                 }
                 native
             }
-            Written::External(native) => {
+            output::raw::Written::External(()) => {
+                // SAFETY: the guard reply retained its body in this output.
+                let native = unsafe { write::raw::Staged::take_body(native) };
                 if let Some(record) = Capture::<Sync>::record(&mut turn.writer.capture) {
                     let fact = mem::take(record);
                     session::copied(life, exchange, fact);
-                    let (native, len, charge) = write::raw::Output::measure(native);
+                    let (native, len, charge) = write::raw::Staged::measure(native);
                     let linked = match fact {
                         Record::Linked => charge,
                         Record::Copied(_) | Record::None => Default::default(),
@@ -114,16 +134,16 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
                     if advance(turn, input, life, exchange, consumed, source).is_continue() {
                         return turn.complete(input, native, life);
                     }
-                    write::raw::Output::clear(native)
+                    write::raw::Staged::clear(native)
                 } else {
                     if advance(turn, input, life, exchange, consumed, source).is_continue() {
                         return turn.complete(input, native, life);
                     }
-                    write::raw::Output::clear(native)
+                    write::raw::Staged::clear(native)
                 }
             }
-            Written::Stream(_, (never, _)) => match never {},
-            Written::Rejected(native, error) => {
+            output::raw::Written::Stream((never, _)) => match never {},
+            output::raw::Written::Rejected(error) => {
                 exchange.retire(life, life::Outcome::Rejected);
                 life.diagnostic(&error);
                 turn.writer.output.reason = Some(error.body());
@@ -131,12 +151,13 @@ pub trait Seal<'input, 'cursor, 'fresh, const FRESH: bool> {
                 native
             }
         };
-        turn.writer.rewind(&mut native);
-        turn.idle(unsafe { &*state }, input, native, life)
+        turn.writer.rewind(native.get_mut());
+        turn.idle(unsafe { &*state }, input, native, life, None)
     }
 }
 
-impl<'input, 'cursor, 'fresh> Seal<'input, 'cursor, 'fresh, true>
+// SAFETY: the request owns the cursor and lends its bytes directly.
+unsafe impl<'input, 'cursor, 'fresh> Seal<'input, 'cursor, 'fresh>
     for line::Request<&'input mut Cursor<'cursor, 'fresh>>
 {
     type Wire = &'input mut Cursor<'cursor, 'fresh>;
@@ -157,34 +178,11 @@ impl<'input, 'cursor, 'fresh> Seal<'input, 'cursor, 'fresh, true>
     }
 }
 
-impl<'input, 'cursor, 'fresh, S> Seal<'input, 'cursor, 'fresh, false>
-    for (S, &'input mut Cursor<'cursor, 'fresh>)
-where
-    S: Borrow<line::Parts>,
-{
-    type Wire = Snapshot<BODY_CAPACITY>;
-    type Head = S;
-    type Source = S;
-    type Backing<'loan> = storage::Shared;
-
-    fn head(&self) -> &S {
-        &self.0
-    }
-
-    fn input(&self) -> View<'_> {
-        self.1.view()
-    }
-
-    fn into_parts(self) -> (&'input mut Cursor<'cursor, 'fresh>, S) {
-        (self.1, self.0)
-    }
-}
-
 fn advance<'d, ID: Identity, L: sequence::Mode<conn::Id<'d, ID>>, Source>(
     turn: &mut session::raw::Turn<
         '_,
         'd,
-        impl output::Activity,
+        impl Activity,
         L::Session,
         impl Engine<'d>,
         L::Response,
@@ -198,7 +196,6 @@ fn advance<'d, ID: Identity, L: sequence::Mode<conn::Id<'d, ID>>, Source>(
 ) -> ControlFlow<()> {
     exchange.retire(life, life::Outcome::Rejected);
     let result = input.advance(consumed);
-    turn.receive.ranges.clear();
     if let Err(error) = result {
         let failure = wire::Failure::Input(error);
         life.diagnostic(&failure);

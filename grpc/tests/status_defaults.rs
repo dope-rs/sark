@@ -1,8 +1,5 @@
 use common::headers::{self, Fields};
-use sark_grpc::{
-    details::{Binary, Diagnostic},
-    metadata::{Error, Metadata},
-};
+use sark_grpc::details::{Binary, Diagnostic};
 use sark_http::field::base64;
 pub mod common;
 
@@ -15,26 +12,6 @@ fn decodes_absent_message() {
     let status = Status::from_fields(&fields).expect("status without a message is valid");
     assert_eq!(status.code(), Code::Ok);
     assert_eq!(status.message(), None);
-
-    let mut metadata = Metadata::new();
-    std::assert_matches!(
-        metadata.push(b"grpc-status", b"0"),
-        Err(Error::ReservedName)
-    );
-}
-
-#[test]
-fn owns_wire_status() {
-    let fields = Fields(&headers::STATUS, []);
-    let status = Status::from_fields(&fields).expect("wire status fields are valid");
-
-    assert_eq!(status.code(), Code::InvalidArgument);
-    assert_eq!(status.message(), Some("terminal \u{2603}\n"));
-    assert_eq!(status.details(), Some(headers::DETAILS));
-    assert_eq!(
-        status.metadata().values(b"x-trace").next(),
-        Some(b"42".as_slice())
-    );
 }
 
 #[test]
@@ -63,9 +40,9 @@ fn keeps_malformed_escapes() {
 #[test]
 fn rejects_bad_details() {
     let fields = Fields::details(headers::BAD_BASE64_DETAILS);
-    let status = Status::from_fields(&fields)
-        .err()
-        .expect("bad status details");
+    let Err(status) = Status::from_fields(&fields) else {
+        panic!("bad status details");
+    };
 
     assert_eq!(status.code(), Code::Internal);
     assert!(matches!(
@@ -80,10 +57,10 @@ fn rejects_bad_details() {
 #[test]
 fn rejects_duplicate_status() {
     let fields = Fields(&headers::TRAILERS, [Entry::new(b"grpc-status", b"1")]);
-    let status = Status::from_fields(&fields)
-        .err()
-        .expect("duplicate status");
-    assert_eq!(status.code(), Code::InvalidArgument);
+    std::assert_matches!(
+        Status::from_fields(&fields),
+        Err(status) if status.code() == Code::InvalidArgument
+    );
 }
 
 #[test]
@@ -96,24 +73,20 @@ fn validates_status_domain() {
             let status = result.expect("represented status is valid");
             assert_eq!(status.code().into_u8(), value);
         } else {
-            let error = result.err().expect("unrepresented status");
-            assert_eq!(error.code(), Code::Internal);
+            std::assert_matches!(result, Err(error) if error.code() == Code::Internal);
         }
     }
 }
 
 #[test]
 fn requires_status_value() {
-    let error = Status::from_fields(&Fields(&[], []))
-        .err()
-        .expect("absent status");
-    assert_eq!(error.code(), Code::Internal);
+    std::assert_matches!(
+        Status::from_fields(&Fields(&[], [])),
+        Err(error) if error.code() == Code::Internal
+    );
 
     for (value, code) in headers::INVALID_STATUS_VALUES {
         let fields = Fields(&[], [Entry::new(b"grpc-status", value)]);
-        let error = Status::from_fields(&fields)
-            .err()
-            .expect("malformed status");
-        assert_eq!(error.code(), code);
+        std::assert_matches!(Status::from_fields(&fields), Err(error) if error.code() == code);
     }
 }

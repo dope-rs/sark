@@ -1,43 +1,45 @@
 //! Static application binding for HTTP server carriers.
 
-use std::{convert::Infallible, fmt::Debug, pin::Pin};
+use std::{fmt::Debug, pin::Pin};
 
 use crate::{
     conn::event,
-    frame::numbers,
     server::{
         Connection,
+        lane::Plan,
         runtime::input,
-        state::Projection,
-        task::{self, response::Deadline, timers},
+        task::{self, response::Deadline},
     },
     stream,
 };
 use dope::core::driver::{self, route::Identity, schedule::clock};
 use dope::manifold::app::receive;
-use dope::manifold::network::{
-    listener::{conn::Id, handler::failures},
-    wire::{self, failure, open, terminal},
-};
-use o3::{buffer::resident::bound, depot::capacity};
+use dope::manifold::network::{listener::conn::Id, wire};
+use o3::{buffer::resident::bound, depot::map};
 use sark_core::{
-    life::{self, exchange},
+    deadline::control,
+    life::{
+        self, exchange,
+        session::report::{Report, Scope},
+    },
     manifold::{schedule, server::drain},
 };
 use sark_http::field::metadata::section::rules;
 
 mod error;
+pub mod link;
 pub use error::Error;
 
 /// Header plan and resource layout known before a carrier is constructed.
 pub trait Spec<'d, ID: Identity + 'd>: Sized {
-    type Failure;
+    type Failure: Debug;
     type Fields: rules::Policy;
     type Evidence: event::Evidence;
     type Egress: bound::Bound + 'd;
     type State;
     type Work: Default;
     type Config;
+    type Due;
     const TIMING: bool;
     const FAULT: bool;
     const ARM_AFTER_FLUSH: bool = false;
@@ -55,32 +57,31 @@ pub trait Spec<'d, ID: Identity + 'd>: Sized {
         receive::Outcome::Continue
     }
 
-    fn expire<M, D>(
+    fn drive<'s, 'w, 'work, W, X>(
         self: Pin<&mut Self>,
         state: &mut Self::State,
-        native: &mut Connection<'d, Self::Fields, Self::Evidence>,
-        owner: Id<'d, ID>,
-        mode: &mut Projection<'_, 'd, M, D>,
-        egress: &mut schedule::Egress,
-    ) -> Deadline
-    where
-        M: life::Mode<Id<'d, ID>, stream::Key>,
-        D: timers::Policy<'d>;
-
-    fn drive<'s, 'w, 'work, W, M, P>(
-        self: Pin<&mut Self>,
-        state: &mut Self::State,
-        input: input::raw::Ingress<'_, 's, 'w, 'd, Self::Fields, Self::Evidence, W>,
+        input: input::raw::Ingress<'_, 's, 'w, 'd, Self::Fields, Self::Evidence, W, ID::Path>,
         workload: &mut Self::Work,
-        turn: task::raw::Turn<'_, 'work, 'd, Id<'d, ID>, M, P, Self::Config>,
+        turn: task::raw::Turn<'_, 'work, 'd, X, Self::Config>,
         driver: &mut driver::Local<'d>,
         egress: schedule::Egress,
     ) -> Result<drain::Progress, Error<Self::Failure>>
     where
         'd: 'w,
         W: wire::Spec + 'w,
-        M: life::Mode<Id<'d, ID>, stream::Key, Observer: timers::Transitions>,
-        P: Diagnostic<Self::Failure, Id<'d, ID>>;
+        X: Plan<'d, Conn = Id<'d, ID>, Fields = Self::Fields, Evidence = Self::Evidence>;
+
+    fn expire<M, S>(
+        self: Pin<&mut Self>,
+        state: &mut Self::State,
+        native: &mut Connection<'d, Self::Fields, Self::Evidence>,
+        owner: Id<'d, ID>,
+        mode: &mut control::Project<'_, 'd, M, S, stream::Key>,
+        egress: &mut schedule::Egress,
+    ) -> Deadline
+    where
+        M: life::Mode<Id<'d, ID>, stream::Key>,
+        S: control::State<'d, stream::Key, Due: Into<Self::Due>>;
 
     fn has_work(
         self: Pin<&Self>,
@@ -141,16 +142,16 @@ impl Layout {
 /// Exact carrier capacities available to one application connection.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Capacity {
-    streams: capacity::Count,
+    streams: map::Plan,
     data: u32,
 }
 
 impl Capacity {
-    pub const fn new(streams: capacity::Count, data: u32) -> Self {
+    pub const fn new(streams: map::Plan, data: u32) -> Self {
         Self { streams, data }
     }
 
-    pub const fn streams(self) -> capacity::Count {
+    pub const fn streams(self) -> map::Plan {
         self.streams
     }
 
@@ -159,85 +160,18 @@ impl Capacity {
     }
 }
 
-pub trait Response<O> {
-    type Target;
-
-    fn target(&mut self) -> Option<&mut Self::Target> {
-        None
-    }
-
-    fn response<E: Debug + ?Sized>(target: &mut Self::Target, owner: O, cause: &E);
-}
-
-pub trait Diagnostic<E, O>: Response<exchange::Id<O, stream::Key>> {
-    fn diagnostic(&mut self, _: O, cause: Error<E>) {
-        drop(cause);
-    }
-}
-
-pub(in crate::server) fn report<O, E: Debug + ?Sized, P: Response<O>>(
-    report: &mut P,
-    owner: O,
-    cause: &E,
-) {
-    if let Some(target) = report.target() {
-        P::response(target, owner, cause);
-    }
-}
-
-pub(in crate::server) fn respond<C: Copy, M, E: Debug, P>(
+pub(in crate::server) fn respond<C: Copy, M, P>(
     mode: &mut M,
     call: exchange::Id<C, stream::Key>,
-    cause: &E,
-    target: &mut P,
+    cause: &crate::conn::Error,
+    report: &mut P,
 ) where
     M: life::Mode<C, stream::Key>,
-    P: Response<exchange::Id<C, stream::Key>>,
+    P: Report<C, stream::Key, crate::conn::Error>,
 {
     if M::ENABLED {
         mode.diagnostic(cause);
     } else {
-        report(target, call, cause);
+        report.protocol(Scope::Exchange(call), cause);
     }
-}
-
-pub trait Fault<'d, W: wire::Spec, E, ID: Identity, B>:
-    Diagnostic<E, Id<'d, ID>> + Response<Id<'d, ID>>
-{
-    fn open<'w>(&mut self, cause: open::Error<'w, W>)
-    where
-        'd: 'w,
-    {
-        drop(cause);
-    }
-
-    fn wire<'w>(&mut self, _: Id<'d, ID>, cause: terminal::Error<'w, W>)
-    where
-        'd: 'w,
-    {
-        drop(cause);
-    }
-
-    fn construction(&mut self, cause: B) {
-        drop(cause);
-    }
-
-    fn failed(&mut self, _: Id<'d, ID>, cause: Error<E>) -> numbers::ErrorCode {
-        numbers::ErrorCode::from(&cause)
-    }
-}
-
-impl<O> Response<O> for failures::Close {
-    type Target = Infallible;
-
-    fn response<E: Debug + ?Sized>(target: &mut Infallible, _: O, _: &E) {
-        match *target {}
-    }
-}
-
-impl<E, O> Diagnostic<E, O> for failures::Close {}
-
-impl<'d, W, E, ID: Identity, B> Fault<'d, W, E, ID, B> for failures::Close where
-    W: wire::Spec<OpenFailure = failure::Never, TerminalFailure = failure::Never>
-{
 }

@@ -102,3 +102,37 @@ fn zero_update_clears() {
         Err(Error::Hpack(decode::Error::BadIndex))
     ));
 }
+
+#[test]
+fn keeps_oversize_literals() {
+    let wire = b"\x3f\x03\x82\x86\x84\x40\x01x\x03abc\x40\x03yyy\x01d";
+    for split in [10, 15, wire.len()] {
+        let mut conn = Session::<Plan>::try_connect().expect("connection");
+        let chain = if split == wire.len() {
+            Block::End
+        } else {
+            Block::More
+        };
+        Session::new(&mut conn)
+            .try_feed(Frame::new(1, &wire[..split]).try_headers(Boundary::End, chain))
+            .expect("HEADERS");
+        if split != wire.len() {
+            Session::new(&mut conn)
+                .try_feed(Frame::new(1, &wire[split..]).try_continue(Block::End))
+                .expect("CONTINUATION");
+        }
+        let Some(Event::Head { head, .. }) =
+            Session::new(&mut conn).try_event().expect("decode head")
+        else {
+            panic!("head");
+        };
+        let (fields, _, _) = head.into_parts();
+        assert!(
+            fields
+                .iter()
+                .filter(|field| matches!(field.name, b"x" | b"yyy"))
+                .map(|field| (field.name, field.value))
+                .eq([(b"x".as_slice(), b"abc".as_slice()), (b"yyy", b"d")])
+        );
+    }
+}

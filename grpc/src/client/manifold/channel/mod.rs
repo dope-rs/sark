@@ -4,26 +4,24 @@ use dope::manifold::client::app::Stop;
 use std::{cell, num::NonZero, ops::ControlFlow};
 
 use dope::core::client;
-use dope::core::driver;
+use dope::core::driver::{self, settings::Resource};
 use dope::core::driver::route::{Identity, KeyTag};
 use dope::core::driver::schedule::ready::wake;
 use dope::manifold::app::{creation, env};
 use dope::manifold::client::conn::engine;
-use dope::manifold::client::session::codec::staging;
 use dope::manifold::client::session::ingress;
 use dope::manifold::client::{port, side};
-use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::conn::pool::change;
 use dope::manifold::network::wire;
 use dope::manifold::service;
 use dope::manifold::service::{bindings::failures, discover, health, sync};
 use dope::net;
 use dope::runtime::random::HashState;
-use o3::{base::cell::region, depot::queue::resident::Fixed};
+use o3::{base::cell::region, buffer::resident, depot::{capacity::Count, queue::resident::Fixed}};
 use wake::{fanout, queue, table};
 
 use crate::client::manifold::{
-    Driver,
+    Driver, Setup,
     conn::State,
     ops::cancels::{self, sealed},
     settings,
@@ -36,6 +34,13 @@ pub use handle::Handle;
 pub use unary::Unary;
 
 type Addr<E> = <<E as env::Spec>::Transport as net::Transport>::Addr;
+type Grant<'d, ID> = (
+    &'d mut (
+        resident::Domain,
+        <Setup<ID> as Resource>::Domains,
+    ),
+    region::Seed<'d, <ID as Identity>::Path>,
+);
 type Machine<'life, 'd, ID, E, H> = engine::Machine<
     'life,
     'd,
@@ -200,7 +205,7 @@ impl<'d, ID: Identity> Shared<'d, ID> {
 }
 
 pub struct Port<'d, ID: Identity = KeyTag<0>> {
-    pub(in crate::client::manifold) ingress: ingress::Plan<ingress::Local>,
+    pub(in crate::client::manifold) retained: usize,
     pub(in crate::client::manifold) io: port::Port<'d, Output<'d>, ID>,
     pub(in crate::client::manifold) shared: Shared<'d, ID>,
 }
@@ -208,11 +213,12 @@ pub struct Port<'d, ID: Identity = KeyTag<0>> {
 impl<'d, ID: Identity + 'd> Port<'d, ID> {
     pub fn try_bind<'life, E, B, H>(
         &'life self,
-        plan: plan::Plan<ID, { u32::MAX as usize }, plan::Standard, plan::Local<staging::Direct>>,
+        plan: Setup<ID>,
         set: service::Snapshot<service::Endpoint<Addr<E>, Addr<E>>>,
         wire: B,
         failure: H,
         driver: &mut driver::Local<'d>,
+        (domains, seed): Grant<'d, ID>,
     ) -> Result<Machine<'life, 'd, ID, E, H>, creation::Error>
     where
         E: env::Spec,
@@ -221,10 +227,18 @@ impl<'d, ID: Identity + 'd> Port<'d, ID> {
         B: change::Prepare<'life, 'd, ID, E::Wire>,
         H: failures::Source<Driver<'life, 'd, ID>>,
     {
-        let target = Driver::new(self);
-        let ingress = self.ingress;
+        let (origin, leaf) = seed.split();
+        let budget = domains
+            .0
+            .try_budget(self.retained, origin)
+            .map_err(creation::Error::Resident)?;
+        let ingress = ingress::Plan::external(
+            ingress::Admit::new(budget),
+            Count::EMPTY,
+        );
+        let target = Driver::new(self, budget);
         let hash = HashState::new(driver, health::Domain::for_id(ID::ID.raw()));
-        plan.bind(wire, hash)
+        plan.bind(wire, hash, (), leaf, &mut domains.1)
             .prepare::<_, _, _, sync::Preserve, _, E, 16>(ingress, failure, target, set, driver)
     }
 }

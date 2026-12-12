@@ -4,20 +4,21 @@ use crate::{
     frame::numbers,
     server::{
         RequestHead, Selected,
-        task::{self, Connection, response, timers::Transitions, works::Router},
+        lane::Plan,
+        task::{self, Admitted, Connection, Value, response, works::Router},
     },
-    stream,
 };
 use dope::core::driver::{route::Identity, schedule::app::Permit};
 use dope::manifold::network::listener::conn::Id;
-use o3::{alloc, depot::capacity, mem::slot};
-use sark_core::{
-    body::{admit, credit, flow},
-    decode, life,
-    manifold::{self, schedule::ControlTurn, stream::Boundary, task::response::StreamSlot},
-    route,
+use o3::{
+    alloc,
+    depot::map::{self, keyed::exact::phase},
+    mem::slot,
 };
-use sark_http::field::metadata::section::rules;
+use sark_core::{
+    body::{admit, credit},
+    manifold::{self, schedule::ControlTurn, stream::Boundary, task::response::StreamSlot},
+};
 use std::{convert::Infallible, mem, ops::ControlFlow, ptr};
 
 /// # Safety
@@ -30,98 +31,44 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
     type Registry;
     type Index;
 
-    fn index(cap: capacity::Count) -> Result<Self::Index, alloc::Error>;
+    fn index(cap: map::Plan) -> Result<Self::Index, alloc::Error>;
 
-    fn data<O: credit::Origin, F, M, P, const DATA: usize>(
+    fn data<O: credit::Origin, X, const DATA: usize>(
         router: &mut Router<'_, Self, Self::Registry, Self::Index>,
-        input: SelectedInput<
-            '_,
-            '_,
-            '_,
-            '_,
-            '_,
-            '_,
-            'd,
-            Self::Incoming,
-            O,
-            F,
-            Self::Evidence,
-            Id<'d, ID>,
-            M,
-            P,
-            N,
-        >,
-        data: [event::raw::DataPayload<'d>; DATA],
+        input: SelectedInput<'_, '_, '_, '_, '_, '_, 'd, Self::Incoming, O, X, N>,
+        data: [event::DataPayload<'d>; DATA],
         boundary: Boundary,
     ) -> ControlTurn<crate::conn::DataBlock>
     where
-        F: rules::Policy,
-        M: life::Mode<Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: task::raw::Diagnostics<Id<'d, ID>, M, Self::Evidence, TASK>;
+        X: Plan<'d, Conn = Id<'d, ID>, Evidence = Self::Evidence>,
+        X::Report: task::raw::Diagnostics<Id<'d, ID>, X::Mode, Self::Evidence, TASK>;
 
     /// # Safety
     /// The selected row must be initialized in LANE with its original credit ledger.
-    unsafe fn select<O: credit::Origin, F, M, P, const LANE: usize>(
+    unsafe fn select<O: credit::Origin, X, const LANE: usize>(
         router: &mut Router<'_, Self, Self::Registry, Self::Index>,
-        input: SelectedInput<
-            '_,
-            '_,
-            '_,
-            '_,
-            '_,
-            '_,
-            'd,
-            Self::Incoming,
-            O,
-            F,
-            Self::Evidence,
-            Id<'d, ID>,
-            M,
-            P,
-            N,
-        >,
+        input: SelectedInput<'_, '_, '_, '_, '_, '_, 'd, Self::Incoming, O, X, N>,
     ) -> ControlTurn<crate::conn::DataBlock>
     where
-        F: rules::Policy,
-        M: life::Mode<Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: task::raw::Diagnostics<Id<'d, ID>, M, Self::Evidence, TASK>;
+        X: Plan<'d, Conn = Id<'d, ID>, Evidence = Self::Evidence>,
+        X::Report: task::raw::Diagnostics<Id<'d, ID>, X::Mode, Self::Evidence, TASK>;
 
     /// # Safety
     /// The row layouts and tags belong to this routed input and its credit account.
-    unsafe fn start<'turn, Tag: Copy, Prefix, Q, C, Route, S, F, M, P, A>(
-        opening: &mut super::Opening<
-            '_,
-            '_,
-            '_,
-            'd,
-            Self::Incoming,
-            F,
-            Self::Evidence,
-            Id<'d, ID>,
-            M,
-            P,
-            N,
-        >,
-        head: RequestHead<Q>,
+    /// A specified METHOD belongs to the same admitted stream.
+    unsafe fn start<'turn, Route, S, X, A, const METHOD: u8>(
+        opening: &mut super::Opening<'_, '_, '_, 'd, Self::Incoming, X, N>,
+        head: RequestHead<Route::Request>,
         start: admit::Start,
-        [open_tag, ready]: [Tag; 2],
+        tags: [<Self::Incoming as task::raw::Incoming<'d>>::Tag; 2],
         permit: Option<Permit<'turn, 'd>>,
         app: &S,
         storage: A,
     ) -> Result<ControlFlow<numbers::ErrorCode>, crate::conn::Error>
     where
-        Q: route::Schema<Body = C>,
-        C: flow::raw::Buffer<'d>,
-        Route: manifold::Route<S, Request = Q>,
-        for<'v> Route: manifold::Invoke<
-                'd,
-                S,
-                &'v mut <C as flow::raw::Codec<'d>>::Output<Infallible, Infallible>,
-                Infallible,
-            >,
-        F: rules::Policy,
-        M: life::Mode<Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: task::raw::Diagnostics<Id<'d, ID>, M, Self::Evidence, TASK>,
+        Route: for<'v> manifold::Invoke<'d, S, &'v mut Value<'d, Route, S>, Infallible>,
+        X: Plan<'d, Conn = Id<'d, ID>, Evidence = Self::Evidence>,
+        X::Report: task::raw::Diagnostics<Id<'d, ID>, X::Mode, Self::Evidence, TASK>,
         A: StreamSlot<Route::Stream<'d>>,
         A::Owner: response::raw::Stored<'d, Id<'d, ID>>,
     {
@@ -130,63 +77,52 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
         let book = &mut *opening.book;
         let carrier = &mut *opening.native;
         let turn = &mut *opening.turn;
-        book.body_credit.scope(|mut ledger| {
-            let selected = book.requests.try_vacant(key);
-            let row = match selected {
-                Ok(row) => row,
-                Err(error) => {
-                    drop(head);
-                    return if TASK {
-                        Err(Error::Incoming(error))
-                    } else {
-                        Ok(ControlFlow::Break(numbers::ErrorCode::EnhanceYourCalm))
-                    };
-                }
-            };
-            let control = unsafe {
-                buffered::<_, _, Prefix, Q, _, Route, _, _, _, _, _, _, _, _, N, TASK, false>(
-                    task::raw::Input {
-                        row,
-                        ledger: &mut ledger,
-                        native: carrier,
-                        turn,
-                    },
-                    head,
-                    start,
-                    [open_tag, ready],
-                    permit,
-                    app,
-                    storage,
-                )
-            };
-            book.requests.account(control);
-            Ok(ControlFlow::Continue(()))
-        })
+        let row = match book.requests.try_vacant(key) {
+            Ok(row) => row,
+            Err(error) => {
+                drop(head);
+                return if TASK {
+                    Err(Error::Incoming(error))
+                } else {
+                    Ok(ControlFlow::Break(numbers::ErrorCode::EnhanceYourCalm))
+                };
+            }
+        };
+        let control = book.body_credit.scope(|mut ledger| unsafe {
+            buffered::<_, Route, _, _, _, _, N, TASK, false, METHOD>(
+                task::raw::Input {
+                    row,
+                    ledger: &mut ledger,
+                    native: carrier,
+                    turn,
+                },
+                head,
+                start,
+                tags,
+                permit,
+                app,
+                storage,
+            )
+        });
+        book.requests.account(control);
+        Ok(ControlFlow::Continue(()))
     }
 
     /// # Safety
     /// The selected input owns the admitted response destination and typed request fields.
-    unsafe fn respond<Tag: Copy, Prefix, Q, C, Route, S, O, F, M, P, A>(
+    /// A specified METHOD belongs to the same admitted stream.
+    unsafe fn respond<Route, S, O, X, A, const METHOD: u8>(
         input: Selected<'_, '_, Self::Incoming, O, N>,
-        carrier: &mut Connection<'d, F, Self::Evidence>,
+        carrier: &mut Connection<'d, X::Fields, Self::Evidence>,
         app: &S,
         storage: A,
-        turn: &mut task::raw::Turn<'_, '_, 'd, Id<'d, ID>, M, P>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
     ) -> ControlTurn<crate::conn::DataBlock>
     where
-        Q: route::Schema<Body = C>,
-        C: flow::raw::Buffer<'d>,
         O: credit::Origin,
-        Route: manifold::Route<S, Request = Q>,
-        for<'v> Route: manifold::Invoke<
-                'd,
-                S,
-                &'v mut <C as flow::raw::Codec<'d>>::Output<Infallible, Infallible>,
-                Infallible,
-            >,
-        F: rules::Policy,
-        M: life::Mode<Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: task::raw::Diagnostics<Id<'d, ID>, M, Self::Evidence, TASK>,
+        Route: for<'v> manifold::Invoke<'d, S, &'v mut Value<'d, Route, S>, Infallible>,
+        X: Plan<'d, Conn = Id<'d, ID>, Evidence = Self::Evidence>,
+        X::Report: task::raw::Diagnostics<Id<'d, ID>, X::Mode, Self::Evidence, TASK>,
         A: StreamSlot<Route::Stream<'d>>,
         A::Owner: response::raw::Stored<'d, Id<'d, ID>>,
     {
@@ -196,29 +132,15 @@ pub unsafe trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool 
         if !carrier.protocol().is_idle() {
             return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
         }
-        let pointer = row.as_mut_ptr().cast::<decode::raw::Buffered<
-            Tag,
-            RequestHead<Q>,
-            flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered, C::Parts>,
-            Prefix,
-        >>();
-        let body = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::addr_of_mut!((*pointer.as_ptr()).body).cast::<mem::MaybeUninit<
-                    flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered, C::Parts>,
-                >>(),
-            )
-            .assume_init()
-        };
-        let head = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::addr_of_mut!((*pointer.as_ptr()).head)
-                    .cast::<mem::MaybeUninit<RequestHead<Q>>>(),
-            )
-            .assume_init()
-        };
+        let pointer = row
+            .as_mut_ptr()
+            .cast::<Admitted<'d, Self::Incoming, Route::Request>>();
+        let body =
+            unsafe { slot::raw::Adopt::occupied(ptr::addr_of_mut!((*pointer.as_ptr()).body)) };
+        let head =
+            unsafe { slot::raw::Adopt::occupied(ptr::addr_of_mut!((*pointer.as_ptr()).head)) };
         unsafe {
-            complete_buffered::<_, Q, _, Route, _, _, _, _, _, _, _, _, N, true, TASK>(
+            complete_buffered::<_, Route, _, _, _, N, phase::Occupied, TASK, METHOD>(
                 row, head, body, carrier, app, storage, turn,
             )
         }

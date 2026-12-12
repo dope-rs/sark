@@ -64,12 +64,12 @@ fn push_registers_stream() {
     }
     .expect("scenario must emit PushPromise");
     assert!((parent) == (id));
-    assert!((pushed) == (Id::new(2).expect("fixture domain")));
+    assert!((pushed) == (Id::FIRST_SERVER));
     assert!(
         (conn
             .state()
             .streams()
-            .get(Id::new(2).expect("fixture domain"))
+            .get(Id::FIRST_SERVER)
             .map(|(_, value)| value.state()))
             == (Some(stream::State::ReservedRemote))
     );
@@ -213,7 +213,7 @@ fn push_resumes_event() {
         stream_id,
         promised_stream_id,
         ..
-    }) if stream_id == Id::new(1).expect("fixture domain") && promised_stream_id == Id::new(2).expect("fixture domain"))
+    }) if stream_id == Id::FIRST_CLIENT && promised_stream_id == Id::FIRST_SERVER)
     );
 }
 
@@ -228,7 +228,7 @@ fn accepts_push_on_open() {
         (conn
             .state()
             .streams()
-            .get(Id::new(1).expect("fixture domain"))
+            .get(Id::FIRST_CLIENT)
             .map(|(_, value)| value.state()))
             == (Some(stream::State::Open))
     );
@@ -246,13 +246,13 @@ fn accepts_push_on_open() {
             stream_id,
             promised_stream_id,
             ..
-        }) if stream_id == Id::new(1).expect("fixture domain") && promised_stream_id == Id::new(2).expect("fixture domain"))
+        }) if stream_id == Id::FIRST_CLIENT && promised_stream_id == Id::FIRST_SERVER)
     );
     assert!(
         (conn
             .state()
             .streams()
-            .get(Id::new(2).expect("fixture domain"))
+            .get(Id::FIRST_SERVER)
             .map(|(_, value)| value.state()))
             == (Some(stream::State::ReservedRemote))
     );
@@ -282,22 +282,8 @@ fn rejects_content_push() {
         .assert_feed(Frame::new(1, &block[split..]).try_continue(frame::Block::End));
 
     assert!(conn.next_event().is_none());
-    assert!(
-        (Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol fixture"))
-            == (Some((
-                Id::new(2).expect("fixture domain"),
-                ErrorCode::ProtocolError
-            )))
-    );
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(2).expect("fixture domain"))
-            .is_some()
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_SERVER, ErrorCode::ProtocolError);
+    assert!(!conn.state().streams().get(Id::FIRST_SERVER).is_some());
 }
 
 #[test]
@@ -322,13 +308,13 @@ fn accepts_empty_head_push() {
         matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::PushPromise {
             promised_stream_id,
             ..
-        }) if promised_stream_id == Id::new(2).expect("fixture domain"))
+        }) if promised_stream_id == Id::FIRST_SERVER)
     );
     assert!(
         (conn
             .state()
             .streams()
-            .get(Id::new(2).expect("fixture domain"))
+            .get(Id::FIRST_SERVER)
             .map(|(_, value)| value.state()))
             == (Some(stream::State::ReservedRemote))
     );
@@ -344,14 +330,14 @@ fn accepts_empty_head_push() {
     assert!(matches!(
         Session::new(&mut conn).try_event().expect("decode input"),
         Some(Event::Head { stream_id, boundary: Boundary::End, .. })
-            if stream_id == Id::new(2).expect("fixture domain")
+            if stream_id == Id::FIRST_SERVER
     ));
 }
 
 #[test]
 fn post_goaway_refuses_push() {
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
-    let promised = Id::new(2).expect("fixture domain");
+    let promised = Id::FIRST_SERVER;
     for split in [0, block.len() / 2] {
         let mut conn = Session::<Response, Authority>::try_connect().expect("protocol fixture");
         Session::new(&mut conn)
@@ -375,12 +361,7 @@ fn post_goaway_refuses_push() {
         let _ = conn.ingress().ingest(&wire).expect("refused push");
         assert!(!conn.state().streams().get(promised).is_some());
         assert!(conn.next_event().is_none());
-        assert_eq!(
-            Wire::new(conn.protocol().output().0)
-                .try_reset()
-                .expect("protocol fixture"),
-            Some((promised, ErrorCode::RefusedStream))
-        );
+        Wire::new(conn.protocol().output().0).assert_reset(promised, ErrorCode::RefusedStream);
         conn.consume(usize::MAX);
 
         assert!(matches!(

@@ -3,45 +3,41 @@ pub mod common;
 use std::cell::Cell;
 
 use common::grpc::{
-    settings::{Diagnostic, Settings},
+    settings::{Diagnostic, Error, Settings},
     wire::Peer,
 };
 use dope_test::harness::server::Pair;
-use o3::alloc;
-use sark_core::manifold::stream::Boundary;
-use sark_grpc::server::{Bank, config::Limits};
-use sark_h2::{conn, frame::numbers::ErrorCode, hpack::encode::fields, server::app};
+use sark_core::{life::session::report::On, manifold::stream::Boundary};
+use sark_grpc::server::config::Limits;
+use sark_h2::{conn, frame::numbers::ErrorCode, hpack::encode::fields};
 
 #[test]
 fn reports_write_failure() {
     let pair = Pair::bind().expect("gRPC reporting pair");
     let settings = Settings::new(pair.addr(), Limits::default());
-    pair.run(
+    pair.check(
         move |context, listener| {
             let reports = Cell::new(0);
             let observed = Cell::new(None);
-            let report = Diagnostic {
+            let report = On(Diagnostic {
                 reports: &reports,
+                expected: |cause: &conn::Error| {
+                    matches!(
+                        cause,
+                        conn::Error::HeaderEncode(fields::Error::List {
+                            used: 0,
+                            name: 7,
+                            value: 3,
+                            limit: 1
+                        })
+                    )
+                },
                 observed: &observed,
-            };
-            let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
-            let retired = settings
-                .try_serve(&bank, context, listener, report)
-                .expect("server");
-            assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
+            });
+            settings.try_serve(context, listener, report)?;
             assert_eq!(reports.get(), 2);
-            assert!(matches!(
-                observed.take(),
-                Some(app::Error::Connection(conn::Error::HeaderEncode(
-                    fields::Error::List {
-                        used: 0,
-                        name: 7,
-                        value: 3,
-                        limit: 1
-                    }
-                )))
-            ));
-            Ok::<_, alloc::Error>(())
+            assert_eq!(observed.take(), Some(true));
+            Ok::<_, Error>(())
         },
         |address| {
             assert_eq!(
@@ -50,6 +46,7 @@ fn reports_write_failure() {
                 [ErrorCode::InternalError; 2]
             );
         },
+        |result| result.expect("gRPC server"),
     )
     .expect("gRPC reporting integration");
 }

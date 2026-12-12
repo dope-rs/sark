@@ -22,7 +22,6 @@ use sark_h2::frame::{Ack, payload::Payload};
 fn fragments_keep_owners() {
     let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native peer");
     let limits = Limits::default().try_calls(1).expect("one call");
-    let mut retired = clients::Shutdown(None);
     clients::Plan::new(listener.local_addr(), limits, 1).expect("plan")
         .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
             TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -58,12 +57,5 @@ fn fragments_keep_owners() {
                 drop(call);
                 drop(client.open_bidi(b"/proof/Reused", None, &metadata).await.expect("failed decode releases final owner"));
             })).expect("native segmented response");
-        }, &mut retired,
-            |native| native.expect("native gRPC runtime"),
-        ).expect("runtime");
-    assert!(
-        retired.0.is_none(),
-        "unexpected client retirement: {:?}",
-        retired.0
-    );
+        }).expect("runtime");
 }

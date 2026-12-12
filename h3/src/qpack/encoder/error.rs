@@ -3,7 +3,7 @@ use core::mem;
 use o3::{alloc, buffer::write::consume};
 use sark_http::{
     field::metadata::hpack::huffman::source,
-    payload::compress::dynamic::table::delta::{self, buffer},
+    payload::compress::dynamic::table::delta::buffer,
 };
 
 use crate::qpack::dynamics;
@@ -13,7 +13,6 @@ pub enum Error {
     Allocation(alloc::Error),
     Huffman(source::Overflow),
     Buffer(buffer::Error),
-    Delta(delta::Fault),
     Capacity {
         left: usize,
         right: usize,

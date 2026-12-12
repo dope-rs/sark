@@ -1,14 +1,20 @@
-//! Static deadline policies and connection-local timer state.
-use core::{convert::Infallible, mem};
+use core::convert::Infallible;
 use o3::buffer::storage::Shared;
 
 use crate::block::Plan;
 use dope::core::driver::schedule::clock;
 use o3::{
     buffer::resident,
-    depot::{capacity, heap},
+    depot::{
+        capacity,
+        heap::{self, keyed},
+    },
 };
-use sark_core::deadline::{self, config, timeline};
+use sark_core::deadline::{
+    self, config,
+    control::{self, Change, State},
+    timeline,
+};
 use sark_http::field::metadata::section::rules;
 
 use crate::{
@@ -19,30 +25,18 @@ use crate::{
     stream,
 };
 
-pub trait Transitions {
-    const ENABLED: bool;
+const _: () = assert!(core::mem::size_of::<Option<stream::Key>>() == core::mem::size_of::<u64>());
 
-    fn transition(&mut self, key: stream::Key, step: timeline::Transition);
-    fn cancel(&mut self, key: stream::Key);
-}
-
-/// Zero-state policy preserving the existing server path exactly.
-#[derive(Clone, Copy, Default)]
-pub struct Disabled;
-
-/// Static policy seam implemented by disabled and finite deadline modes.
-#[doc(hidden)]
 pub trait Policy<'d> {
-    const ENABLED: bool;
-    type State;
+    const ENABLED: bool = <Self::State as State<'d, stream::Key>>::ENABLED;
+    type State: State<'d, stream::Key, Due: Into<Due>>;
 
     fn state(&self, capacity: capacity::Count) -> Result<Self::State, heap::Error>;
 
     fn controller<'a>(&self, state: &'a mut Self::State) -> Option<&'a mut Controller<'d>>;
 }
 
-impl<'d> Policy<'d> for Disabled {
-    const ENABLED: bool = false;
+impl<'d> Policy<'d> for control::Disabled {
     type State = ();
 
     fn state(&self, _: capacity::Count) -> Result<Self::State, heap::Error> {
@@ -55,13 +49,11 @@ impl<'d> Policy<'d> for Disabled {
 }
 
 impl<'d> Policy<'d> for config::Config {
-    const ENABLED: bool = true;
     type State = Controller<'d>;
 
     fn state(&self, capacity: capacity::Count) -> Result<Self::State, heap::Error> {
         Ok(Controller {
-            config: *self,
-            book: deadline::Agenda::try_new(capacity)?,
+            inner: control::Policy::try_state(self, capacity)?,
             header: None,
         })
     }
@@ -71,9 +63,8 @@ impl<'d> Policy<'d> for config::Config {
     }
 }
 
-/// Exact action selected by one connection-local deadline turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Due {
+pub enum Due {
     Exchange {
         key: stream::Key,
         phase: deadline::Phase,
@@ -81,14 +72,11 @@ pub(crate) enum Due {
     Critical,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Change {
-    Unchanged,
-    Changed,
+impl From<Infallible> for Due {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
 }
-
-const _: () = assert!(mem::size_of::<Change>() == mem::size_of::<bool>());
 
 #[derive(Clone, Copy)]
 struct Header<'d> {
@@ -96,11 +84,8 @@ struct Header<'d> {
     at: clock::Deadline<'d>,
 }
 
-/// One-allocation deadline authority owned by an admitted H2 connection.
-#[doc(hidden)]
 pub struct Controller<'d> {
-    config: config::Config,
-    book: deadline::Agenda<stream::Key, clock::Deadline<'d>, Infallible>,
+    inner: control::Control<'d, stream::Key>,
     header: Option<Header<'d>>,
 }
 
@@ -109,72 +94,73 @@ impl<'d> Controller<'d> {
         &mut self,
         conn: &machine::Connection<'d, Plan, F, Shared<resident::State<'d>>, rules::RejectPush, E>,
         now: clock::Moment<'d>,
-    ) -> Result<Change, deadline::Error<stream::Key>>
+    ) -> Result<Change, keyed::Error<stream::Key>>
     where
         F: rules::Policy,
     {
-        let before = self.deadline();
         let observed = header::Header::read(conn);
-        if self
-            .header
-            .is_some_and(|header| Some(header.observed) == observed)
-        {
+        if self.header.map(|header| header.observed) == observed {
             return Ok(Change::Unchanged);
         }
+        let before = self.deadline();
         if let Some(previous) = self.header.take()
             && let Some(key) = previous.observed.exchange
             && !conn.state().streams().has_owner(key)
         {
-            deadline::Book::cancel(&mut self.book, key);
+            self.inner.cancel(key);
         }
         let Some(observed) = observed else {
-            return Ok(if before == self.deadline() {
-                Change::Unchanged
-            } else {
-                Change::Changed
-            });
+            return Ok(self.since(before));
         };
         let total_at = if let Some(key) = observed.exchange
             && observed.stage == Stage::Initial
         {
-            let at = self.config.deadline(deadline::Phase::Total, now);
+            let at = self.inner.window(deadline::Phase::Total, now);
             if let Some(at) = at {
-                deadline::Book::schedule(
-                    &mut self.book,
-                    key,
-                    deadline::Scheduled::expire(at, deadline::Phase::Total),
-                )?;
+                self.inner.set_total(key, at)?;
             }
             at
         } else {
             None
         };
-        let head_at = self.config.deadline(deadline::Phase::Head, now);
+        let head_at = self.inner.window(deadline::Phase::Head, now);
         if observed.stage == Stage::Other
             && head_at.is_some()
             && let Some(key) = observed.exchange
         {
-            deadline::Book::cancel_one(
-                &mut self.book,
-                key,
-                deadline::Action::Expire(deadline::Phase::BodyIdle),
-            );
+            self.inner.cancel_phase(key, deadline::Phase::BodyIdle);
         }
         self.header = head_at.or(total_at).map(|at| Header { observed, at });
-        Ok(if before == self.deadline() {
+        Ok(self.since(before))
+    }
+
+    fn since(&self, before: Option<clock::Deadline<'d>>) -> Change {
+        if before == self.deadline() {
             Change::Unchanged
         } else {
             Change::Changed
-        })
+        }
     }
 
-    pub(in crate::server) fn transition(
+    fn settle(&self, before: Option<Option<clock::Deadline<'d>>>, change: Change) -> Change {
+        match before {
+            Some(before) => self.since(before),
+            None => change,
+        }
+    }
+}
+
+impl<'d> State<'d, stream::Key> for Controller<'d> {
+    const ENABLED: bool = true;
+    type Due = Due;
+
+    fn transition(
         &mut self,
         key: stream::Key,
         change: timeline::Transition,
         now: clock::Moment<'d>,
-    ) -> Result<Change, deadline::Error<stream::Key>> {
-        let before = self.deadline();
+    ) -> Result<Change, keyed::Error<stream::Key>> {
+        let before = self.header.is_some().then(|| self.deadline());
         let change = if change == timeline::Transition::HeadAdmitted
             && self.header.is_some_and(|header| {
                 header.observed.exchange == Some(key) && header.observed.stage == Stage::Other
@@ -183,16 +169,43 @@ impl<'d> Controller<'d> {
         } else {
             change
         };
-        self.book.transition(key, &self.config, change, now)?;
-        Ok(if before == self.deadline() {
-            Change::Unchanged
-        } else {
-            Change::Changed
-        })
+        let change = self.inner.transition(key, change, now)?;
+        Ok(self.settle(before, change))
     }
 
-    pub fn deadline(&self) -> Option<clock::Deadline<'d>> {
-        let exchange = deadline::Book::peek(&self.book).map(|entry| entry.1.at);
+    fn config(&self) -> Option<&config::Config> {
+        self.inner.config()
+    }
+
+    fn is_fresh(&self, key: stream::Key) -> bool {
+        self.header
+            .is_none_or(|header| header.observed.exchange != Some(key))
+    }
+
+    fn admit(
+        &mut self,
+        key: stream::Key,
+        draft: control::Draft<'d>,
+    ) -> Result<Change, keyed::Error<stream::Key>> {
+        let before = self.header.is_some().then(|| self.deadline());
+        let change = self.inner.admit(key, draft)?;
+        Ok(self.settle(before, change))
+    }
+
+    fn set_total(
+        &mut self,
+        key: stream::Key,
+        at: clock::Deadline<'d>,
+    ) -> Result<(), keyed::Error<stream::Key>> {
+        self.inner.set_total(key, at)
+    }
+
+    fn cancel(&mut self, key: stream::Key) -> Change {
+        self.inner.cancel(key)
+    }
+
+    fn deadline(&self) -> Option<clock::Deadline<'d>> {
+        let exchange = self.inner.deadline();
         let header = self.header.map(|header| header.at);
         match (exchange, header) {
             (Some(left), Some(right)) => Some(left.min(right)),
@@ -201,51 +214,24 @@ impl<'d> Controller<'d> {
         }
     }
 
-    pub(crate) fn poll_due(&mut self, now: clock::Moment<'d>) -> deadline::Poll<Due> {
-        let exchange = deadline::Book::peek(&self.book);
+    fn poll_due(&mut self, now: clock::Moment<'d>) -> deadline::Poll<Due> {
         if let Some(header) = self.header
             && header.at <= now
-            && exchange.is_none_or(|entry| header.at < entry.1.at)
+            && self.inner.deadline().is_none_or(|at| header.at < at)
         {
             self.header = None;
             return deadline::Poll::Expired(Due::Critical);
         }
-        let expired = match deadline::Book::poll_due(&mut self.book, now.into()) {
-            deadline::Poll::Idle => return deadline::Poll::Idle,
-            deadline::Poll::Renewed => return deadline::Poll::Renewed,
-            deadline::Poll::Expired(expired) => expired,
-        };
-        deadline::Poll::Expired(match expired.scheduled.action {
-            deadline::Action::Expire(phase) => match self.header {
-                Some(header) if header.observed.exchange == Some(expired.key) => Due::Critical,
+        match self.inner.poll_due(now) {
+            deadline::Poll::Idle => deadline::Poll::Idle,
+            deadline::Poll::Renewed => deadline::Poll::Renewed,
+            deadline::Poll::Expired(due) => deadline::Poll::Expired(match self.header {
+                Some(header) if header.observed.exchange == Some(due.key) => Due::Critical,
                 Some(_) | None => Due::Exchange {
-                    key: expired.key,
-                    phase,
+                    key: due.key,
+                    phase: due.phase,
                 },
-            },
-            deadline::Action::Wake(never) => match never {},
-        })
-    }
-
-    pub(in crate::server) fn cancel(&mut self, key: stream::Key) -> Change {
-        if deadline::Book::cancel(&mut self.book, key).is_earliest() {
-            Change::Changed
-        } else {
-            Change::Unchanged
+            }),
         }
-    }
-}
-
-const _: () = assert!(mem::size_of::<Disabled>() == 0);
-
-impl Transitions for Infallible {
-    const ENABLED: bool = false;
-
-    fn transition(&mut self, _: stream::Key, _: timeline::Transition) {
-        match *self {}
-    }
-
-    fn cancel(&mut self, _: stream::Key) {
-        match *self {}
     }
 }

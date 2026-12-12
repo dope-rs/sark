@@ -4,7 +4,6 @@ use crate::block::{Initial, Response};
 use conn::{
     config, event, ingress,
     outputs::{self, transfer},
-    registry::record::Notice,
 };
 use o3::buffer::{resident, segments, storage};
 use sark_core::{
@@ -35,10 +34,27 @@ pub struct Connection<
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
+    P = resident::Any,
 > {
     pub(super) ingress: ingress::Ingress<'d, R, F, C, E>,
     pub(in crate::conn) protocol: Protocol<'d, R>,
-    pub(super) push: marker::PhantomData<fn() -> A>,
+    pub(super) push: marker::PhantomData<fn() -> (A, P)>,
+}
+
+impl<'d, R: Initial, F: rules::Policy, A: rules::Push, E: event::Evidence, P: resident::Payer>
+    Connection<'d, R, F, storage::Shared<resident::State<'d>>, A, E, P>
+{
+    pub fn bound(
+        mut self,
+        budget: resident::Budget<'d, P>,
+    ) -> Connection<'d, R, F, storage::Shared<resident::State<'d>>, A, E> {
+        self.ingress().bind(budget);
+        Connection {
+            ingress: self.ingress,
+            protocol: self.protocol,
+            push: marker::PhantomData,
+        }
+    }
 }
 
 pub struct Protocol<'d, R: Initial> {
@@ -54,7 +70,7 @@ const _: () = {
     );
 };
 
-impl<'d, R, F, C, A, E> Connection<'d, R, F, C, A, E>
+impl<'d, R, F, C, A, E, P> Connection<'d, R, F, C, A, E, P>
 where
     R: Initial,
     F: rules::Policy,
@@ -72,7 +88,7 @@ where
             .map_err(config::Error::Build)
     }
 
-    pub fn ingress(&mut self) -> decoder::raw::Ingress<'_, 'd, R, F, C, A, E> {
+    pub fn ingress(&mut self) -> decoder::raw::Ingress<'_, 'd, R, F, C, A, E, P> {
         decoder::raw::Ingress { conn: self }
     }
 
@@ -96,20 +112,20 @@ where
 
     pub fn consume(&mut self, bytes: usize) {
         self.protocol.egress.outbound.drain(bytes);
-        self.protocol.flush();
+        self.protocol.retry_resets();
     }
 
     pub fn take_write(
         &mut self,
         buffer: &mut [u8],
     ) -> Result<io::Output<segments::raw::Data<'d, (), Infallible>>, io::Error> {
-        self.protocol.flush();
+        self.protocol.retry_resets();
         let write = transfer::take_write(
             &mut self.protocol.egress.outbound,
             &mut self.protocol.state,
             buffer,
         )?;
-        self.protocol.flush();
+        self.protocol.retry_resets();
         Ok(write)
     }
 
@@ -127,7 +143,7 @@ where
         self.protocol.shutdown(error, ops::Shutdown::Immediate);
     }
 
-    pub fn next_event(&mut self) -> Option<ready::raw::Incoming<'_, 'd, R, F, C, A, E>> {
+    pub fn next_event(&mut self) -> Option<ready::raw::Incoming<'_, 'd, R, F, C, A, E, P>> {
         ready::raw::Incoming::new(self)
     }
 
@@ -140,42 +156,6 @@ where
     }
 }
 
-impl<'d, F: rules::Policy, E: event::Evidence>
-    Connection<
-        'd,
-        crate::block::Plan,
-        F,
-        storage::Shared<resident::State<'d>>,
-        rules::RejectPush,
-        E,
-    >
-{
-    pub(crate) fn cancel_input(
-        &mut self,
-        key: stream::Key,
-        error: numbers::ErrorCode,
-    ) -> Option<event::Retirement> {
-        if let Some(event) = self.ingress.event.occupied()
-            && matches!(
-                event.get(),
-                event::Event::Head { stream_id: id, .. }
-                    | event::Event::Trailers { stream_id: id, .. }
-                    | event::Event::Data { stream_id: id, .. }
-                    | event::Event::StreamReset { stream_id: id, .. }
-                    if *id == key
-            )
-        {
-            event.clear();
-        }
-        self.protocol
-            .state
-            .active_streams
-            .store
-            .release(key, Notice::Cancel);
-        self.egress().retire(key, error)
-    }
-}
-
 impl<'d, F, C> Connection<'d, Response, F, C>
 where
     F: rules::Policy,
@@ -183,18 +163,7 @@ where
 {
     pub fn cancel(&mut self, stream: stream::Key, reason: numbers::ErrorCode) {
         self.egress().cancel(stream, reason);
-        if let Some(pending) = self.ingress.event.occupied()
-            && matches!(
-                pending.get(),
-                event::Event::Head { stream_id, .. }
-                    | event::Event::Trailers { stream_id, .. }
-                    | event::Event::Data { stream_id, .. }
-                    | event::Event::StreamReset { stream_id, .. }
-                    if *stream_id == stream
-            )
-        {
-            pending.clear();
-        }
+        self.ingress().discard(stream);
     }
 }
 
@@ -207,12 +176,11 @@ impl<R: Initial> Protocol<'_, R> {
         self.egress.headers.is_idle()
     }
 
-    pub(in crate::conn) fn flush(&mut self) -> usize {
-        let pending = self.state.active_streams.reset_len();
-        if pending != 0 {
-            self.state.flush_resets(&mut self.egress.outbound);
-        }
-        pending
+    pub(in crate::conn) fn retry_resets(&mut self) {
+        self.egress
+            .outbound
+            .tail()
+            .retry(&mut self.state.active_streams);
     }
 
     fn shutdown(&mut self, error: numbers::ErrorCode, shutdown: ops::Shutdown) {

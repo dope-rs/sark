@@ -1,3 +1,4 @@
+use dope::core::{driver::schedule::app, executor::task::context::Continue};
 mod activity;
 pub mod raw;
 
@@ -7,7 +8,10 @@ use o3::buffer::{
     Residency, hold, resident,
     storage::{self, inline},
 };
-use sark_core::life::{self, audit::Snapshot, exchange, sequence};
+use sark_core::{
+    life::{self, audit::Snapshot, exchange, sequence},
+    manifold::task::Quota,
+};
 use sark_http::payload::response::dispatch::chunk::Chunk;
 
 const CRLF: [u8; 2] = *b"\r\n";
@@ -81,7 +85,38 @@ fn ready<C: Copy, L: sequence::Mode<C>, const FRESH: bool, const SLOTS: usize>(
 
 fn reset<A: Default, const Q: usize>(active: &mut A, quota: [&mut u32; Q]) {
     *active = A::default();
-    for credit in quota {
-        *credit += 1;
+    Quota::new(quota).refund();
+}
+
+pub enum Polling<'turn, 'd> {
+    Wait,
+    Ready,
+    Admitted(app::Lease<'turn, 'd>),
+}
+
+impl<'turn, 'd> Polling<'turn, 'd> {
+    pub(in crate::session) fn from_work(work: Option<app::Lease<'turn, 'd>>) -> Self {
+        work.map_or(Self::Ready, Self::Admitted)
+    }
+
+    pub(in crate::session) fn admit(
+        self,
+        work: app::Work<'turn, 'd>,
+    ) -> Option<Continue<'turn, 'd>> {
+        match self {
+            Self::Wait => None,
+            Self::Ready => Some(work.permit().map_or(Continue::Exhausted, Continue::Permit)),
+            Self::Admitted(lease) => Some(Continue::Permit(lease.commit())),
+        }
+    }
+
+    pub(in crate::session) fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Wait)
+    }
+}
+
+impl From<bool> for Polling<'_, '_> {
+    fn from(polling: bool) -> Self {
+        if polling { Self::Ready } else { Self::Wait }
     }
 }

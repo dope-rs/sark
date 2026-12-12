@@ -1,25 +1,19 @@
 use crate::{
     conn::event,
     frame::numbers,
-    server::{
-        Connection, ParsedHead, RequestHead, Selected, app,
-        task::{self, timers::Transitions},
-    },
+    server::{Connection, ParsedHead, RequestHead, Selected, lane::Plan, task},
     stream,
 };
-use o3::{
-    depot::{array::Index, queue::indexed::lanes::entry},
-    mem::slot,
-};
+use o3::{depot::{map::keyed::exact::phase, queue::indexed::lanes::entry}, mem::slot};
 use sark_core::{
     body::{admit, credit, flow},
-    deadline::timeline::Transition,
-    life::{self, exchange},
-    manifold::task::response::State,
+    deadline::{control::Transitions, timeline::Transition},
+    life::{self, Mode as _, exchange},
+    manifold::{schedule::WorkClass, task::response::State},
     request,
     route::{self, guard},
 };
-use sark_http::{field::metadata::section::rules, method::Method};
+use sark_http::method::Method;
 use std::{convert::Infallible, mem, ops::ControlFlow, ptr};
 
 pub trait Guarded: Sized {
@@ -32,30 +26,14 @@ pub trait Guarded: Sized {
 
     /// # Safety
     /// The selected row holds this body and the declared guarded and projected head layouts.
-    unsafe fn guard_open<
-        'd,
-        'row,
-        'value,
-        I,
-        Q,
-        G,
-        S,
-        Tag: Copy,
-        Prefix,
-        O,
-        F,
-        E,
-        Owner: Copy,
-        M,
-        P,
-    >(
+    unsafe fn guard_open<'d, 'row, 'value, I, Q, G, S, O, X>(
         selected: Selected<'row, 'value, I, O, 9>,
         method: &Method,
-        next: Tag,
+        next: I::Tag,
         app: &S,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        carrier: &mut Connection<'d, F, E>,
-        turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
+        carrier: &mut Connection<'d, X::Fields, X::Evidence>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
     ) -> ControlFlow<numbers::ErrorCode>
     where
         I: task::raw::Incoming<'d>,
@@ -63,54 +41,50 @@ pub trait Guarded: Sized {
         Q::Head: request::Read<Q>,
         G: guard::Guard<S>,
         O: credit::Origin,
-        F: rules::Policy,
-        E: event::Evidence,
-        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-        P: task::raw::Diagnostics<Owner, M, E, true>,
+        X: Plan<'d>,
+        X::Report: task::raw::Diagnostics<X::Conn, X::Mode, X::Evidence, true>,
     {
         use crate::server::task::input::guard::raw::{check, project_request};
         let selected = match unsafe {
-            check::<I, Q, Self, Prefix, Tag, G, S, O, F, E, Owner, M, P, false>(
+            check::<I, Q, Self, G, S, O, X, false>(
                 selected, method, app, ledger, carrier, turn,
             )
         } {
             Ok(selected) => selected,
             Err(control) => return control,
         };
-        let selected = unsafe { project_request::<I, Q, Self, Prefix, Tag, O, 9>(selected, next) };
+        let selected = unsafe { project_request::<I, Q, Self, O>(selected, next) };
         selected.into_uninit();
         ControlFlow::Continue(())
     }
 
     /// # Safety
     /// The selected row holds this body and the declared guarded and projected head layouts.
-    unsafe fn check_duplex<'d, 'row, 'value, I, Q, G, S, Tag: Copy, O, F, Owner: Copy, M, P>(
+    unsafe fn check_duplex<'d, 'row, 'value, I, Q, G, S, O, X>(
         input: Selected<'row, 'value, I, O, 9>,
         method: &Method,
         app: &S,
-        next: Tag,
+        next: I::Tag,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        carrier: &mut Connection<'d, F>,
-        turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
+        carrier: &mut Connection<'d, X::Fields>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
     ) -> ControlFlow<numbers::ErrorCode>
     where
-        I: task::raw::Incoming<'d, HeadTag = Tag, BodyTag = Tag, BodyState = State>,
+        I: task::raw::Incoming<'d, BodyState = State>,
         Q: route::Schema,
         Q::Head: request::Read<Q>,
         G: guard::Guard<S>,
         O: credit::Origin,
-        F: rules::Policy,
-        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-        P: app::Response<exchange::Id<Owner, stream::Key>>,
+        X: Plan<'d, Evidence = event::Retirement>,
     {
         use crate::server::{response::opening::raw::Duplex, task::input::guard::raw::check};
         type Next<'d, Tag, Q, B> = Duplex<'d, Tag, RequestHead<Q>, B>;
         const {
-            assert!(size_of::<I>() >= size_of::<Next<'d, Tag, Q, Self>>());
-            assert!(align_of::<I>() >= align_of::<Next<'d, Tag, Q, Self>>());
+            assert!(size_of::<I>() >= size_of::<Next<'d, I::Tag, Q, Self>>());
+            assert!(align_of::<I>() >= align_of::<Next<'d, I::Tag, Q, Self>>());
         }
         let input = match unsafe {
-            check::<I, Q, Self, (), Tag, G, S, O, F, event::Retirement, Owner, M, P, true>(
+            check::<I, Q, Self, G, S, O, X, true>(
                 input, method, app, ledger, carrier, turn,
             )
         } {
@@ -120,10 +94,10 @@ pub trait Guarded: Sized {
         let mut root = mem::ManuallyDrop::new(input.into_uninit());
         let metadata = root
             .as_mut_ptr()
-            .cast::<entry::raw::Slot<'row, stream::Key, I, 9, true>>();
+            .cast::<entry::raw::Slot<'row, stream::Key, I, 9, phase::Occupied>>();
         let mut row = unsafe { metadata.as_ptr().read() };
-        let target = row.as_mut_ptr().cast::<Next<'d, Tag, Q, Self>>();
-        let previous = target.cast::<Duplex<'d, Tag, ParsedHead<Q>, Self>>();
+        let target = row.as_mut_ptr().cast::<Next<'d, I::Tag, Q, Self>>();
+        let previous = target.cast::<Duplex<'d, I::Tag, ParsedHead<Q>, Self>>();
         let head = unsafe { ptr::addr_of!((*previous.as_ptr()).head).read() };
         let head = <Q::Head as request::Read<Q>>::project(head);
         let nonempty =
@@ -140,11 +114,8 @@ pub trait Guarded: Sized {
         }
         let call = exchange::Id::new(turn.owner, row.key());
         row.move_to_back(
-            if carrier.protocol().queued() >= turn.limits.max_outbound_bytes {
-                Index::at::<4>()
-            } else {
-                Index::at::<0>()
-            },
+            WorkClass::Control
+                .egress_lane(carrier.protocol().queued() >= turn.limits.max_outbound_bytes),
         );
         if let Some(observer) = turn.mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::ResponseReady);
@@ -165,7 +136,7 @@ impl Guarded for () {
     }
 }
 
-impl Guarded for event::raw::Buf<'_> {
+impl Guarded for event::Buf<'_> {
     fn release<O: credit::Origin, C: Copy, M: life::Mode<C, stream::Key>>(
         input: credit::raw::Loan<slot::Occupied<'_, Self>, O>,
         _: &mut credit::raw::Ledger<'_, O>,

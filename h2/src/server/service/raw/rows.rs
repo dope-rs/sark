@@ -3,24 +3,32 @@ use crate::{
     conn::{self, event},
     frame::numbers,
     server::{
+        lane::Plan,
         response,
         service::{self, BytesBody, Fields, Product, Ready, Request, Route},
-        task::{self, timers, works::Router},
+        task::{self, works::Router},
     },
-    stream,
 };
 use dope::core::driver::route::Identity;
 use dope::manifold::network::listener::conn::Id;
-use o3::{alloc, buffer::resident::bound, depot::capacity};
+use o3::{
+    alloc,
+    buffer::resident::bound,
+    depot::map::{self, keyed::exact::phase},
+};
 use sark_core::{
     body::{self, credit},
     life,
-    manifold::{self, schedule, stream::Boundary},
+    manifold::{
+        self,
+        schedule::{self, LANES},
+        stream::Boundary,
+    },
 };
-use sark_http::{field::metadata::section::rules, payload::response::dispatch};
+use sark_http::payload::response::dispatch;
 use std::{convert::Infallible, mem::ManuallyDrop, ops::ControlFlow};
 
-unsafe impl<'d, ID, H, B> task::raw::Select<'d, ID, 7, false> for Route<H, B>
+unsafe impl<'d, ID, H, B> task::raw::Select<'d, ID, LANES, false> for Route<H, B>
 where
     ID: Identity + 'd,
     H: manifold::Route<H, Request = Request, Kind = dispatch::Sync, Stream<'d> = dispatch::Never>,
@@ -32,36 +40,19 @@ where
     type Registry = ();
     type Index = ();
 
-    fn index(_: capacity::Count) -> Result<Self::Index, alloc::Error> {
+    fn index(_: map::Plan) -> Result<Self::Index, alloc::Error> {
         Ok(())
     }
 
-    fn data<O: credit::Origin, F, M, P, const DATA: usize>(
+    fn data<O: credit::Origin, X, const DATA: usize>(
         _: &mut Router<'_, Self, (), ()>,
-        current: SelectedInput<
-            '_,
-            '_,
-            '_,
-            '_,
-            '_,
-            '_,
-            'd,
-            Self::Incoming,
-            O,
-            F,
-            Self::Evidence,
-            Id<'d, ID>,
-            M,
-            P,
-            7,
-        >,
-        data: [event::raw::DataPayload<'d>; DATA],
+        current: SelectedInput<'_, '_, '_, '_, '_, '_, 'd, Self::Incoming, O, X, LANES>,
+        data: [event::DataPayload<'d>; DATA],
         boundary: Boundary,
     ) -> schedule::ControlTurn<conn::DataBlock>
     where
-        F: rules::Policy,
-        M: life::Mode<Id<'d, ID>, stream::Key, Observer: timers::Transitions>,
-        P: task::raw::Diagnostics<Id<'d, ID>, M, Self::Evidence, false>,
+        X: Plan<'d, Conn = Id<'d, ID>, Evidence = Self::Evidence>,
+        X::Report: task::raw::Diagnostics<Id<'d, ID>, X::Mode, Self::Evidence, false>,
     {
         const {
             assert!(DATA <= 1);
@@ -78,15 +69,10 @@ where
             service::raw::Phase::Open => unsafe {
                 <Self::Incoming as task::raw::Incoming<'d>>::receive::<
                     _,
-                    _,
-                    _,
-                    Id<'d, ID>,
-                    _,
+                    X,
                     body::Segmented,
                     Fields,
-                    service::raw::Phase,
-                    (),
-                    7,
+                    LANES,
                     false,
                     DATA,
                     true,
@@ -116,7 +102,7 @@ where
                 }
             }
             service::raw::Phase::Status | service::raw::Phase::Head | service::raw::Phase::Body => {
-                <Self::Incoming as task::raw::Incoming<'d>>::output::<_, _, _, 7, DATA, false>(
+                <Self::Incoming as task::raw::Incoming<'d>>::output::<_, _, _, LANES, DATA, false>(
                     input, data, boundary, turn.owner, turn.mode,
                 );
             }
@@ -124,30 +110,13 @@ where
         schedule::ControlTurn::idle()
     }
 
-    unsafe fn select<O: credit::Origin, F, M, P, const LANE: usize>(
+    unsafe fn select<O: credit::Origin, X, const LANE: usize>(
         router: &mut Router<'_, Self, (), ()>,
-        current: SelectedInput<
-            '_,
-            '_,
-            '_,
-            '_,
-            '_,
-            '_,
-            'd,
-            Self::Incoming,
-            O,
-            F,
-            Self::Evidence,
-            Id<'d, ID>,
-            M,
-            P,
-            7,
-        >,
+        current: SelectedInput<'_, '_, '_, '_, '_, '_, 'd, Self::Incoming, O, X, LANES>,
     ) -> schedule::ControlTurn<conn::DataBlock>
     where
-        F: rules::Policy,
-        M: life::Mode<Id<'d, ID>, stream::Key, Observer: timers::Transitions>,
-        P: task::raw::Diagnostics<Id<'d, ID>, M, Self::Evidence, false>,
+        X: Plan<'d, Conn = Id<'d, ID>, Evidence = Self::Evidence>,
+        X::Report: task::raw::Diagnostics<Id<'d, ID>, X::Mode, Self::Evidence, false>,
     {
         use crate::server::task::response::raw::Output;
         let task::raw::Input {
@@ -159,18 +128,13 @@ where
         let pointer = unsafe { (*input.as_mut_ptr().as_ptr()).as_mut_ptr() };
         match unsafe { pointer.cast::<service::raw::Phase>().as_ptr().read() } {
             service::raw::Phase::Ready => unsafe {
-                <Self as task::raw::Select<'d, ID, 7, false>>::respond::<
-                    service::raw::Phase,
-                    (),
-                    Request,
-                    body::Segmented,
+                <Self as task::raw::Select<'d, ID, LANES, false>>::respond::<
                     H,
                     H,
                     _,
-                    _,
-                    _,
-                    _,
+                    X,
                     (),
+                    { u8::MAX },
                 >(
                     input,
                     conn,
@@ -201,10 +165,16 @@ where
                         _,
                         _,
                         _,
-                        7,
+                        LANES,
                         false,
                     >(
-                        row, code, conn.egress(), turn.owner, turn.mode, turn.report
+                        row,
+                        code,
+                        (turn.clock, turn.now.into()),
+                        conn.egress(),
+                        turn.owner,
+                        turn.mode,
+                        turn.report,
                     )
                 }
             }
@@ -212,7 +182,7 @@ where
                 let mut metadata = ManuallyDrop::new(input.into_uninit());
                 let row = unsafe { metadata.as_mut_ptr().as_mut().assume_init_read() };
                 unsafe {
-                    Output::<service::raw::Incoming<'d>, 7, true, true, true>::selected(row)
+                    Output::<service::raw::Incoming<'d>, LANES, phase::Occupied, true, true>::selected(row)
                         .write::<Self::Evidence, _, _, _, _, false>(
                         conn.egress(),
                         turn.owner,
@@ -226,7 +196,7 @@ where
                 let mut metadata = ManuallyDrop::new(input.into_uninit());
                 let row = unsafe { metadata.as_mut_ptr().as_mut().assume_init_read() };
                 unsafe {
-                    Output::<service::raw::Incoming<'d>, 7, true, false, true>::selected(row)
+                    Output::<service::raw::Incoming<'d>, LANES, phase::Occupied, false, true>::selected(row)
                         .write::<Self::Evidence, _, _, _, _, false>(
                         conn.egress(),
                         turn.owner,

@@ -132,10 +132,6 @@ impl<'a> Seal<'a> {
         outcome
     }
 
-    pub(super) const fn has_flag(&self, flag: Flag) -> bool {
-        self.flags & flag as u16 != 0
-    }
-
     pub(super) fn fault(&mut self, fault: Fault) {
         if self.fault == Fault::None {
             self.fault = fault;
@@ -152,11 +148,6 @@ impl<'a> Seal<'a> {
 
     pub(super) const fn kind(&self) -> block::Kind {
         self.kind
-    }
-
-    pub(super) fn set_timeout(&mut self, timeout: timeout::Value) {
-        self.header.value = timeout.value;
-        self.header.unit = timeout.unit;
     }
 
     pub(super) fn is_non_ok(&self) -> bool {
@@ -202,7 +193,9 @@ impl Seal<'_> {
             if self.observe(Flag::Timeout) == Observation::Duplicate {
                 return Err(timeout::Error::Duplicate);
             }
-            self.set_timeout(timeout::Value::parse(value)?);
+            let timeout = timeout::Value::parse(value)?;
+            self.header.value = timeout.value;
+            self.header.unit = timeout.unit;
             return Ok(Field::Copy);
         }
         let field = self.classify::<C>(name, block::Name::from_span(name).head());
@@ -390,7 +383,7 @@ impl Seal<'_> {
             }
         };
         for &(flag, fault) in required {
-            if !self.has_flag(flag) {
+            if self.flags & flag as u16 == 0 {
                 self.fault(fault);
             }
         }

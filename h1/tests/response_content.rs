@@ -1,34 +1,18 @@
 pub mod common;
 
-use common::fields::HEADERS;
-use sark_h1::wire::{
-    output::{Error, Headers},
-    response::Context,
-};
-use sark_http::{
-    h1::head::line::Version,
-    payload::response::{Method, status::Code},
-};
+use common::fields;
+use sark_h1::wire::output::{Error, Headers};
+use sark_http::payload::response::{Method, dispatch::route::Mounted, status::Code};
 
 #[test]
 fn phase_error() {
-    for (method, status, expected) in [
-        (
-            Method::Other,
-            Code::EARLY_HINTS,
-            Error::Informational(Code::EARLY_HINTS),
-        ),
-        (Method::Connect, Code::OK, Error::Tunnel(Code::OK)),
-        (
-            Method::Connect,
-            Code::NO_CONTENT,
-            Error::Tunnel(Code::NO_CONTENT),
-        ),
-    ] {
-        let headers = Headers {
-            response: Context::new(method, Version::Eleven),
-            ..HEADERS
-        };
-        assert!(matches!(headers.content(status), Err(actual) if actual == expected));
+    assert_eq!(
+        fields::HEADERS.content(Code::EARLY_HINTS),
+        Err(Error::Informational(Code::EARLY_HINTS))
+    );
+    let headers =
+        Headers::<Mounted<(), { Method::Connect as u8 }>>::new(fields::DATE, fields::RESPONSE);
+    for status in [Code::OK, Code::NO_CONTENT] {
+        assert_eq!(headers.content(status), Err(Error::Tunnel(status)));
     }
 }

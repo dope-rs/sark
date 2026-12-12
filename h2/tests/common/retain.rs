@@ -1,12 +1,21 @@
 use o3::buffer::{hold, pool::Pool, storage::Shared};
-use sark_core::life::{self, audit};
+use sark_core::{
+    life::{self, audit},
+    manifold::stream::Boundary,
+};
 use sark_h2::{
-    conn::{self, config, machine::Connection},
+    conn::{
+        self, config,
+        event::{self, Event},
+        machine::Connection,
+    },
     stream::{Id, Key},
 };
 use sark_http::field::metadata::block::Plan;
 use sark_http::owner;
-use std::{fmt, ops::ControlFlow};
+use std::{fmt, ops::ControlFlow, ptr};
+
+use crate::common::protocol::Session;
 
 #[derive(Debug)]
 pub enum Error {
@@ -49,12 +58,13 @@ impl Frames for Id {
     }
 }
 
-pub trait Ingress {
+pub trait Ingress<'d> {
     fn try_owned(&mut self, bytes: &[u8]) -> Result<(), conn::Error>;
     fn try_chunks(&mut self, frame: &[u8; 14]) -> Result<(), conn::Error>;
+    fn try_data(&mut self) -> Result<Option<event::DataPayload<'d>>, conn::Error>;
 }
 
-impl Ingress for Connection<'_, Plan> {
+impl<'d> Ingress<'d> for Connection<'d, Plan> {
     fn try_owned(&mut self, bytes: &[u8]) -> Result<(), conn::Error> {
         let _ = self.ingress().ingest(Shared::try_copy(bytes)?)?;
         Ok(())
@@ -65,6 +75,25 @@ impl Ingress for Connection<'_, Plan> {
             self.try_owned(chunk)?;
         }
         Ok(())
+    }
+
+    fn try_data(&mut self) -> Result<Option<event::DataPayload<'d>>, conn::Error> {
+        while let Some(mut event) = Session::new(&mut *self).try_next()? {
+            if let Event::Data {
+                stream_id: id,
+                data,
+                boundary,
+            } = unsafe { event.get_mut() }
+            {
+                let key = matches!(boundary, Boundary::End).then_some(*id);
+                // SAFETY: move the DATA owner once and finish its event before borrowing the connection again.
+                let data = unsafe { ptr::read(data) };
+                unsafe { event.finish::<false>(key) };
+                return Ok(Some(data));
+            }
+            event.discard();
+        }
+        Ok(None)
     }
 }
 

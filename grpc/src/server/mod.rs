@@ -14,7 +14,13 @@ mod sealed;
 pub(in crate::server) use sealed::Lease;
 pub use sealed::bank::Bank;
 
-type Marked = set::State<config::Call, usize, 3>;
+const SEMANTIC: usize = 0;
+const OUTPUT: usize = 1;
+const BLOCKED: usize = 2;
+const SETS: usize = 3;
+
+type Marked = set::State<config::Call, usize, SETS>;
+type Ready<'a> = set::Entry<&'a Marked, config::Call, usize, SETS>;
 
 type Connection<'d, E, S = ()> =
     machine::Connection<'d, Plan, FieldPlan<S>, Shared<resident::State<'d>>, RejectPush, E>;

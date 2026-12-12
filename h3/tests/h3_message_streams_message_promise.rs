@@ -1,5 +1,5 @@
 use sark_h3::{conn::io::Send, frame::ErrorCode};
-use sark_http::field::metadata::block;
+use sark_http::field::metadata::{block, section::rules};
 use sark_http::literal;
 
 use crate::common::{
@@ -38,16 +38,52 @@ use sark_h3::{
 
 const CANCEL_PUSH_17: [u8; 3] = [0x03, 1, 17];
 
+fn assert_cancelled(
+    mut conn: Connection<'_, rules::RetainRaw, impl rules::Push, block::Response>,
+    block: &[u8],
+) {
+    let control = Id::new(2).expect("control stream id");
+    conn.control().open(control).expect("open control stream");
+    {
+        let setup = conn
+            .events()
+            .poll_write()
+            .expect("poll prefix")
+            .expect("control prefix");
+        assert_eq!(setup.stream_id(), control);
+    }
+
+    Send::new(&mut conn).max_push(17).expect("push grant");
+    let _ = conn.events().poll_write().expect("grant write");
+    let promise = VarInt::from_u8(17)
+        .try_promise(block)
+        .expect("push fixture");
+    Receive::new(&mut conn)
+        .append(Id::ZERO, promise, Boundary::More)
+        .expect("unauthorized promise must be consumed");
+    assert!(
+        next_event(&mut conn)
+            .expect("poll cancelled promise")
+            .is_none()
+    );
+
+    let write = conn
+        .events()
+        .poll_write()
+        .expect("poll cancellation")
+        .expect("cancel push");
+    assert_eq!(write.stream_id(), control);
+    assert!(
+        matches!(&write.content, Content::Wire { prefix, payload: None } if **prefix == CANCEL_PUSH_17)
+    );
+}
+
 #[test]
 fn promise_requires_request() {
-    let promise = VarInt::new(17)
-        .expect("push id")
+    let promise = VarInt::from_u8(17)
         .try_promise(&Authority.try_block().expect("message fixture"))
         .expect("push fixture");
-    let invalid = VarInt::new(9)
-        .expect("push id")
-        .try_stream(&promise)
-        .expect("push wire");
+    let invalid = VarInt::from_u8(9).try_stream(&promise).expect("push wire");
     let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
         .expect("client push authority configuration must be valid");
     conn.allow_push(Role::Client, 17).expect("push grant");
@@ -55,7 +91,7 @@ fn promise_requires_request() {
         .headers(Id::ZERO, Authority, Boundary::End)
         .expect("originating request");
     Receive::new(&mut conn)
-        .append(Id::new(0).expect("stream id"), promise, Boundary::More)
+        .append(Id::ZERO, promise, Boundary::More)
         .expect("request-stream push promise must be valid");
     assert!(
         matches!(next_event(&mut conn).expect("push promise must poll"), Some(Event::PushPromise {
@@ -74,8 +110,7 @@ fn promise_requires_request() {
     Receive::new(&mut conn)
         .append(
             Id::ZERO,
-            VarInt::new(9)
-                .expect("push id")
+            VarInt::from_u8(9)
                 .try_promise(&Authority.try_block().expect("message fixture"))
                 .expect("push fixture"),
             Boundary::More,
@@ -104,8 +139,7 @@ fn final_promise_owns_fin() {
         .try_frame(TYPE_HEADERS)
         .expect("message fixture");
     wire.extend(
-        VarInt::new(17)
-            .expect("push id")
+        VarInt::from_u8(17)
             .try_promise(&Authority.try_block().expect("message fixture"))
             .expect("push fixture"),
     );
@@ -117,7 +151,7 @@ fn final_promise_owns_fin() {
         .expect("originating request");
 
     Receive::new(&mut conn)
-        .append(Id::new(0).expect("stream id"), wire, Boundary::End)
+        .append(Id::ZERO, wire, Boundary::End)
         .expect("final push promise request stream must be valid");
 
     assert!(
@@ -197,48 +231,9 @@ fn reset_keeps_promise() {
 
 #[test]
 fn missing_policy_cancels() {
-    let mut conn = Connection::<_, _, block::Response>::new()
+    let conn = Connection::<_, _, block::Response>::new()
         .expect("default H3 client configuration must be valid");
-    conn.control()
-        .open(Id::new(2).expect("stream id"))
-        .expect("client control stream id must be valid");
-    {
-        let setup = conn
-            .events()
-            .poll_write()
-            .expect("control stream prefix must poll")
-            .expect("control stream prefix must be queued");
-        assert!(setup.stream_id() == Id::new(2).expect("stream id"));
-    }
-
-    Send::new(&mut conn).max_push(17).expect("push grant");
-    let _ = conn.events().poll_write().expect("grant write");
-    Receive::new(&mut conn)
-        .append(
-            Id::new(0).expect("stream id"),
-            VarInt::new(17)
-                .expect("push id")
-                .try_promise(&Authority.try_block().expect("message fixture"))
-                .expect("push fixture"),
-            Boundary::More,
-        )
-        .expect("well-formed unauthorized promise must be consumed");
-
-    assert!(
-        next_event(&mut conn)
-            .expect("cancelled promise must poll")
-            .is_none()
-    );
-    let write = conn
-        .events()
-        .poll_write()
-        .expect("cancel-push write must poll")
-        .expect("cancel-push write must be queued");
-    assert!(write.stream_id() == Id::new(2).expect("stream id"));
-    assert!(
-        matches!(&write.content, Content::Wire { prefix, payload: None }
-        if **prefix == CANCEL_PUSH_17)
-    );
+    assert_cancelled(conn, &Authority.try_block().expect("message fixture"));
 }
 
 #[test]
@@ -252,48 +247,9 @@ fn invalid_origin_cancels() {
         if let Some(host) = host {
             fields.push(entry(b":authority", host).expect("field fixture"));
         }
-        let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
+        let conn = Connection::<_, _, block::Response>::with_push::<Authority>()
             .expect("client push authority configuration must be valid");
-        conn.control()
-            .open(Id::new(2).expect("stream id"))
-            .expect("client control stream id must be valid");
-        {
-            let setup = conn
-                .events()
-                .poll_write()
-                .expect("control stream prefix must poll")
-                .expect("control stream prefix must be queued");
-            assert!(setup.stream_id() == Id::new(2).expect("stream id"));
-        }
-
-        Send::new(&mut conn).max_push(17).expect("push grant");
-        let _ = conn.events().poll_write().expect("grant write");
-        Receive::new(&mut conn)
-            .append(
-                Id::new(0).expect("stream id"),
-                VarInt::new(17)
-                    .expect("push id")
-                    .try_promise(&fields.try_block().expect("message fixture"))
-                    .expect("push fixture"),
-                Boundary::More,
-            )
-            .expect("well-formed foreign promise must be consumed");
-
-        assert!(
-            next_event(&mut conn)
-                .expect("cancelled promise must poll")
-                .is_none()
-        );
-        let write = conn
-            .events()
-            .poll_write()
-            .expect("cancel-push write must poll")
-            .expect("cancel-push write must be queued");
-        assert!(write.stream_id() == Id::new(2).expect("stream id"));
-        assert!(
-            matches!(&write.content, Content::Wire { prefix, payload: None }
-            if **prefix == CANCEL_PUSH_17)
-        );
+        assert_cancelled(conn, &fields.try_block().expect("message fixture"));
     }
 }
 
@@ -314,44 +270,9 @@ fn unsafe_promise_cancels() {
             literal!(entry(b"content-length", b"1")),
         ],
     ] {
-        let promise = VarInt::new(17)
-            .expect("push id")
-            .try_promise(&fields.try_block().expect("message fixture"))
-            .expect("push fixture");
-        let mut conn = Connection::<_, _, block::Response>::with_push::<Authority>()
-            .expect("default H3 client configuration must be valid");
-        conn.control()
-            .open(Id::new(2).expect("stream id"))
-            .expect("client control stream id must be valid");
-        {
-            let setup = conn
-                .events()
-                .poll_write()
-                .expect("control stream prefix must poll")
-                .expect("control stream prefix must be queued");
-            assert!(setup.stream_id() == Id::new(2).expect("stream id"));
-        }
-
-        Send::new(&mut conn).max_push(17).expect("push grant");
-        let _ = conn.events().poll_write().expect("grant write");
-        Receive::new(&mut conn)
-            .append(Id::new(0).expect("stream id"), promise, Boundary::More)
-            .expect("well-formed unsafe promise must be consumed");
-        assert!(
-            next_event(&mut conn)
-                .expect("cancelled promise must poll")
-                .is_none()
-        );
-        let write = conn
-            .events()
-            .poll_write()
-            .expect("cancel-push write must poll")
-            .expect("cancel-push write must be queued");
-        assert!(write.stream_id() == Id::new(2).expect("stream id"));
-        assert!(
-            matches!(&write.content, Content::Wire { prefix, payload: None }
-            if **prefix == CANCEL_PUSH_17)
-        );
+        let conn = Connection::<_, _, block::Response>::with_push::<Authority>()
+            .expect("client push authority configuration must be valid");
+        assert_cancelled(conn, &fields.try_block().expect("message fixture"));
     }
 }
 
@@ -406,10 +327,7 @@ fn cancellation_ids() {
     Receive::new(&mut conn)
         .append(
             Id::new(3).expect("stream id"),
-            VarInt::new(17)
-                .expect("push id")
-                .try_control()
-                .expect("push fixture"),
+            VarInt::from_u8(17).try_control().expect("push fixture"),
             Boundary::More,
         )
         .expect("client control stream frames must parse through settings");
@@ -429,10 +347,7 @@ fn cancellation_ids() {
     Receive::new(&mut conn)
         .append(
             Id::new(2).expect("stream id"),
-            VarInt::new(17)
-                .expect("push id")
-                .try_cancel()
-                .expect("push fixture"),
+            VarInt::from_u8(17).try_cancel().expect("push fixture"),
             Boundary::More,
         )
         .expect("server cancel-push control stream must be valid");

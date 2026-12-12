@@ -1,4 +1,4 @@
-use std::num::NonZero;
+use std::{mem::MaybeUninit, num::NonZero};
 
 use crate::block::Initial;
 use o3::{
@@ -7,6 +7,7 @@ use o3::{
         hold, pool, resident,
         segments::{self, queue},
         storage,
+        write::consume::Consume as _,
     },
     mem,
 };
@@ -56,7 +57,7 @@ pub(crate) enum Frame<'a, C: session::Storage> {
 pub(crate) struct Data<'a, 'd, P: Policy, C: session::Storage, E: event::Evidence, K: Initial> {
     pub(crate) frame: Frame<'a, C>,
     pub(crate) event: mem::raw::Vacant<'a, event::Event<'d, K, P, E>>,
-    pub(crate) payload: event::raw::DataPayload<'d>,
+    pub(crate) payload: event::DataPayload<'d>,
 }
 
 pub(crate) struct FrameInput<
@@ -65,7 +66,7 @@ pub(crate) struct FrameInput<
 > {
     pub(crate) bytes: queue::Fifo<C>,
     pub(in crate::conn) retention: hold::Retention<C>,
-    payloads: event::raw::Payloads<'d>,
+    payloads: event::Payloads<'d>,
     preface: ingress::PrefacePhase,
 }
 
@@ -119,11 +120,7 @@ impl<C: session::Storage> Frame<'_, C> {
 pub(crate) trait Source<'d, C: session::Storage> {
     fn copy<const N: usize>(&self, start: usize, target: &mut [u8; N]) -> Result<(), conn::Error>;
 
-    fn retain_data(
-        &self,
-        start: usize,
-        len: usize,
-    ) -> Result<event::raw::DataPayload<'d>, conn::Error>;
+    fn retain_data(&self, start: usize, len: usize) -> Result<event::DataPayload<'d>, conn::Error>;
 
     fn prepare(&mut self, total: usize) -> Result<Frame<'_, C>, conn::Error>;
 
@@ -173,22 +170,25 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
     pub(in crate::conn) fn root(
         &self,
     ) -> &segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
-        self.payloads.segments.get()
+        &self.payloads.segments
     }
 
-    pub(in crate::conn) fn copy_frame<const N: usize>(
-        &self,
+    pub(in crate::conn) fn fixed<'a, const N: usize>(
+        &'a self,
         header: layout::Header,
-        target: &mut [u8; N],
-    ) -> Result<(), conn::Error> {
-        if header.length.into_usize() != N {
-            return Err(conn::Error::ParseError(numbers::ParseError::FrameSize {
-                kind: header.kind,
-                actual: header.length.into_usize(),
-                expected: N,
-            }));
+        scratch: &'a mut MaybeUninit<[u8; N]>,
+    ) -> Result<&'a [u8; N], conn::Error> {
+        let length = header.length.into_usize();
+        if length != N {
+            return Err(conn::Error::ParseError(header.kind.size_error::<N>(length)));
         }
-        self.copy(frame::HEADER_LEN, target)
+        let payload = queue::Array::try_new(&self.bytes.cursor(), frame::HEADER_LEN)
+            .map_err(conn::Error::Input)?;
+        Ok(payload.read(scratch))
+    }
+
+    pub(in crate::conn) fn consume(&mut self, total: usize) -> Result<(), conn::Error> {
+        self.bytes.try_consume(total).map_err(conn::Error::Consume)
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -203,7 +203,7 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Frame
         Ok(Self {
             bytes: queue::Fifo::try_with(capacity)?,
             retention: hold::Retention::default(),
-            payloads: event::raw::Payloads::try_new(plan)?,
+            payloads: event::Payloads::try_new(plan)?,
             preface,
         })
     }
@@ -346,7 +346,7 @@ impl<'d> FrameInput<'d, storage::Shared<resident::State<'d>>> {
     pub(crate) fn borrowed<'a, R: hold::raw::Retain<'d>>(
         &'a self,
         source: &'a R,
-        budget: &'a resident::Budget<'d>,
+        budget: &'a resident::Budget<'d, R::Payer>,
         offset: usize,
         consumed: &'a mut usize,
     ) -> Result<payloads::Borrowed<'a, 'd, R>, conn::Error> {
@@ -379,11 +379,7 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Sourc
         Ok(())
     }
 
-    fn retain_data(
-        &self,
-        start: usize,
-        len: usize,
-    ) -> Result<event::raw::DataPayload<'d>, conn::Error> {
+    fn retain_data(&self, start: usize, len: usize) -> Result<event::DataPayload<'d>, conn::Error> {
         let have = self.bytes.len();
         let end = start.checked_add(len).ok_or(conn::Error::InputRange {
             offset: start,
@@ -409,46 +405,12 @@ impl<'d, C: session::Storage + Into<storage::Shared<resident::State<'d>>>> Sourc
 }
 
 /// A header scan bound to the same queue for ranges, reads, and progress.
-pub(crate) struct Scan<'a, C> {
-    cursor: queue::Cursor<'a, C>,
-}
-
-impl<'a, C: session::Storage> Scan<'a, C> {
-    pub(crate) fn new(source: &'a queue::Fifo<C>) -> Self {
-        Self {
-            cursor: source.cursor(),
-        }
-    }
-
-    pub(crate) fn read(
-        &mut self,
-        offset: usize,
-        max: numbers::Limit,
-    ) -> Result<Option<(layout::Header, usize)>, conn::Error> {
-        let source = match queue::Array::try_new(&self.cursor, offset) {
-            Ok(source) => source,
-            Err(bounds)
-                if bounds.offset >= bounds.floor
-                    && bounds.offset <= usize::MAX - frame::HEADER_LEN
-                    && (bounds.offset > bounds.ceiling
-                        || bounds.amount > bounds.ceiling - bounds.offset) =>
-            {
-                return Ok(None);
-            }
-            Err(bounds) => return Err(conn::Error::Input(bounds)),
-        };
-        let header = layout::Header::assemble(source)
-            .map_err(|error| conn::Error::Continuation(conn::Continuation::Type(error.actual)))?;
-        let total = frame_len(header.kind as u8, header.length, max)?;
-        let end = offset.checked_add(total).ok_or(conn::Error::InputRange {
-            offset,
-            need: total,
-            have: self.cursor.len(),
-        })?;
-        match self.cursor.seek(end) {
-            Ok(()) => Ok(Some((header, end))),
-            Err(bounds) if bounds.offset > bounds.ceiling => Ok(None),
-            Err(bounds) => Err(conn::Error::Input(bounds)),
-        }
-    }
+pub(in crate::conn) fn continuation(
+    wire: &[u8; frame::HEADER_LEN],
+    max: numbers::Limit,
+) -> Result<(layout::Header, usize), conn::Error> {
+    let header = layout::Header::read(wire)
+        .map_err(|error| conn::Error::Continuation(conn::Continuation::Type(error.actual)))?;
+    let total = frame_len(header.kind as u8, header.length, max)?;
+    Ok((header, total))
 }

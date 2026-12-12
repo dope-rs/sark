@@ -21,7 +21,7 @@ pub(in crate::app::serve::handle::task) fn build(
     parser: &head::Head,
     h2_queue: &flat::Flat,
 ) -> syn::Result<(TokenStream, TokenStream)> {
-    let Some(h2) = paths.h2() else {
+    let Some((h2, calls)) = &context.h2 else {
         return Ok(Default::default());
     };
     let names = &context.plan.spec.state_generics;
@@ -35,7 +35,7 @@ pub(in crate::app::serve::handle::task) fn build(
     let env = names.lifetime("env");
     let brand = names.lifetime("brand");
     let full = &context.exec.fiber;
-    let [id, wire, mode, report, fields] = names.idents(["__ID", "__W", "__M", "__P", "__F"]);
+    let [id, wire, mode, lane] = names.idents(["__ID", "__W", "__M", "__X"]);
     let turn = names.lifetime("__turn");
     let [native, driver, requests, registry, index] = names.idents([
         "__native",
@@ -44,25 +44,10 @@ pub(in crate::app::serve::handle::task) fn build(
         "__registry",
         "__index",
     ]);
-    let mutable = context.exec.queued().next().is_some().then(|| quote!(mut));
-    let (task_b, prod_b) = context.exec.task_bounds(
-        paths,
-        context.plan.spec,
-        &quote!(::core::convert::Infallible),
-        &quote!(::core::convert::Infallible),
-    );
-    let invoke_b = context.plan.spec.invocations(
-        paths,
-        context
-            .plan
-            .spec
-            .route_specs
-            .iter()
-            .filter(|entry| !entry.mode.is_upgrade()),
-        &quote!(::core::convert::Infallible),
-        &quote!(::core::convert::Infallible),
-        false,
-    );
+    let active = shape.core.queued;
+    let mutable = active.then(|| quote!(mut));
+    let routes = &calls.routes;
+    let makers = &calls.makers;
     let graph = if context
         .plan
         .entries
@@ -88,13 +73,13 @@ pub(in crate::app::serve::handle::task) fn build(
     let (life_op, rows) = h2::task(paths, context, parser, h2, &input, &h2_queue.ty, &ctor);
     drop(input);
     let request = quote!(#core_id #call_a);
-    let queue_t = if context.exec.queued().next().is_some() {
+    let queue_t = if active {
         h2_queue.ty.clone()
     } else {
         quote!(::core::convert::Infallible)
     };
-    let actual_b = quote!(#bounds #task_b #prod_b #invoke_b);
-    let selected = if context.exec.queued().next().is_some() {
+    let actual_b = quote!(#bounds #routes #makers);
+    let selected = if active {
         let contract = quote!(#h2::server::task::raw::Queued<'d, #id, #request>);
         let methods = emit(paths, context, h2_queue, &incoming, &contract);
         quote! {
@@ -110,16 +95,15 @@ pub(in crate::app::serve::handle::task) fn build(
     let [call, observe] = names.idents(["__call", "__observe"]);
     let this = names.ident("this");
     let f_tasks = local("tasks");
-    let active = context.exec.queued().next().is_some();
     let carrier = names.ident("__connection");
     let [capacity, stream, owner, cause] =
         names.idents(["__capacity", "__stream", "__owner", "__cause"]);
     let removed = names.lifetime("__removed");
     let (idx_type, reg_type, new_idx, count, take, close) = if active {
         (
-            quote!(#core::o3::depot::map::direct::Table<#h2::stream::Key, #full<#brand, 'd, #id>>),
+            quote!(#core::o3::depot::map::keyed::exact::Table<#h2::stream::Key, #full<#brand, 'd, #id>>),
             quote!(#h2::server::task::registry::Table),
-            quote!(#core::o3::depot::map::direct::Table::try_new(#capacity)),
+            quote!(#core::o3::depot::map::keyed::exact::Table::try_new(#capacity)),
             quote!(#index.len()),
             quote!(#registry.take_stream(#index, #stream)),
             quote!(#registry.close(self.as_mut(), #index, #requests, #owner, #observe);),
@@ -275,15 +259,11 @@ pub(in crate::app::serve::handle::task) fn build(
                 #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
                 #h2::stream::Key,
             > { #cancel }
-            fn drive_tasks<#turn, #mode, #report, #fields>(
+            fn drive_tasks<#turn, #lane>(
                 self: ::core::pin::Pin<&mut Self>,
-                #native: &mut #h2::server::task::raw::Turn<
-                    '_, #turn, 'd,
-                    #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
-                    #mode, #report,
-                >,
+                #native: &mut #h2::server::task::raw::Turn<'_, #turn, 'd, #lane>,
                 #carrier: &mut #h2::conn::machine::Connection<
-                    'd, #http::field::metadata::block::Plan, #fields,
+                    'd, #http::field::metadata::block::Plan, #lane::Fields,
                     #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
                 >,
                 #requests: &mut #h2::server::task::raw::Requests<Self::Incoming, 9>,
@@ -292,12 +272,10 @@ pub(in crate::app::serve::handle::task) fn build(
                 #driver: &mut #fiber::dope::core::driver::Local<'d>,
             ) -> (#core::manifold::server::drain::Progress, bool)
             where
-                #mode: #core::life::Mode<#fiber::dope::manifold::network::listener::conn::Id<'d, #id>, #h2::stream::Key, Observer: #h2::server::task::timers::Transitions>,
-                #report: #h2::server::app::Response<#core::life::exchange::Id<
-                    #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
-                    #h2::stream::Key,
-                >>,
-                #fields: #http::field::metadata::section::rules::Policy,
+                #lane: #h2::server::lane::Plan<
+                    'd,
+                    Conn = #fiber::dope::manifold::network::listener::conn::Id<'d, #id>,
+                >,
             { #drive }
             #life_op
         }
@@ -310,7 +288,7 @@ pub(in crate::app::serve::handle::task) fn build(
             type Registry = #reg_type;
 
             fn index(
-                #capacity: #core::o3::depot::capacity::Count,
+                #capacity: #core::o3::depot::map::Plan,
             ) -> ::core::result::Result<Self::Index, #core::o3::alloc::Error> {
                 #new_idx
             }

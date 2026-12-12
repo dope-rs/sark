@@ -83,20 +83,26 @@ impl Decode {
         let prefix = spec.state_generics.ident("__SARK_PREFIX");
         let head_ty = &head.names.prepared_ident;
         let plan = &head.names.head_plan;
-        let cause = &head.names.cause;
         let scope = spec.scope(entries.iter().map(|item| item.entry));
         let params = scope.declaration();
         let args = scope.application();
         let ctx_b = spec.scope_bounds(paths, &scope, entries.iter().map(|item| item.entry));
-        let env = symbols.lifetime("env");
         let head_out = quote!(#head_ty #args);
-        let state_ty = spec.state.ty();
-        let vis = &spec.vis;
+        let vis = spec.vis.item([head_ty]);
         let mut variants = TokenStream::new();
-        for item in entries {
+        let mut cases = TokenStream::new();
+        let mut errors = Vec::new();
+        let mut types = Vec::new();
+        for (index, item) in entries.iter().enumerate() {
             let entry = item.entry;
-            let schema = entry.schema(paths, state_ty, &env);
+            let schema = &item.schema;
             let variant = &item.prepared;
+            if entry.request.any() {
+                let param = symbols.ident(&format!("__Cause{index}"));
+                cases.extend(quote!(#variant(#param),));
+                errors.push(quote!(<#schema as #ns_http::request::Fields>::Error));
+                types.push(param);
+            }
             let project = quote! {
                 <<#schema as #ns_core::route::Schema>::Head
                     as #ns_core::request::Projection<#schema>>::Data<
@@ -120,7 +126,20 @@ impl Decode {
             variants.extend(quote!(#variant(#parsed, #length),));
         }
         let plan_def = &head.plan;
-        let causes = &head.causes;
+        let (cause, causes) = if cases.is_empty() {
+            (quote!(::core::convert::Infallible), TokenStream::new())
+        } else {
+            let id = &head.names.cause;
+            let vis = spec.vis.item([id]);
+            (
+                quote!(#id<#(#errors),*>),
+                quote! {
+                    #[doc(hidden)]
+                    #[derive(::core::fmt::Debug)]
+                    #vis enum #id<#(#types),*> { #cases }
+                },
+            )
+        };
         let defs = quote! {
             #plan_def
             #causes

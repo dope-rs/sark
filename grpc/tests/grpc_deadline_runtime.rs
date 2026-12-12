@@ -11,15 +11,13 @@ use common::{
         wire::{Peer, deadline::Response},
     },
 };
-use dope::manifold::network::listener::handler::failures;
 use dope_test::harness::server::Pair;
-use o3::alloc;
 use prost::Message as _;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code,
     message::Compression,
-    server::{Bank, config::Limits},
+    server::config::Limits,
 };
 use sark_h2::{conn::config, frame::numbers::ErrorCode};
 
@@ -31,15 +29,8 @@ fn expiry() {
             pair.addr(),
             Limits::default().try_calls(1).expect("one call"),
         );
-        pair.run(
-            move |context, listener| {
-                let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
-                let retired = settings
-                    .try_serve(&bank, context, listener, failures::Close)
-                    .expect("server resources");
-                assert!(retired.is_empty(), "deadline cleanup: {retired:?}");
-                Ok::<_, alloc::Error>(())
-            },
+        pair.check(
+            move |context, listener| settings.try_serve(context, listener, ()),
             move |address| {
                 let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
                 if partial {
@@ -107,6 +98,7 @@ fn expiry() {
                     3
                 );
             },
+            |result| result.expect("gRPC server"),
         )
         .expect("deadline lifecycle");
     }

@@ -5,16 +5,13 @@ use o3::{
     buffer::{pool, storage, write::consume},
     depot::{
         arena::slab::{self, key},
-        heap,
+        heap::{self, keyed},
         queue::pool::Missing,
     },
     mem::Rejected,
 };
 use prost::encoding::{self, DecodeContext, int32};
-use sark_core::{
-    deadline,
-    manifold::{client::event, schedule},
-};
+use sark_core::manifold::{client::event, schedule};
 use sark_h2::{conn, stream};
 use sark_http::{
     field::{
@@ -82,7 +79,7 @@ pub enum Diagnostic<'a> {
     Timeout(&'a timeout::Error),
     Clock(&'a clock::Range),
     DeadlineBook(&'a heap::Error),
-    Deadline(&'a deadline::Error<stream::Key>),
+    Deadline(&'a keyed::Error<stream::Key>),
     Reset(&'a event::Reset),
     TextInput {
         actual: usize,

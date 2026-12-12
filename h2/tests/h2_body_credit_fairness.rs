@@ -1,5 +1,6 @@
 pub mod common;
 
+use dope_test::harness::Executor;
 use o3::buffer::resident::bound;
 
 use std::{cell::Cell, convert::Infallible, net::TcpStream, ops::ControlFlow, time::Duration};
@@ -8,11 +9,11 @@ use common::session::Connect;
 use dope::core::driver::route::{FrameworkTag, Tag, kind};
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::executor::{Build as _, session::OBSERVE};
+use dope::core::executor::{session::OBSERVE};
 use dope::core::topology::lending;
 use dope::manifold;
 use dope::manifold::{
-    network::{listener, listener::handler::failures::Close, wire},
+    network::{listener, wire},
     timing::Throughput,
 };
 use dope::runtime::random::HashState;
@@ -73,32 +74,29 @@ fn yields_and_retains_owner() {
                 .and_then(|needs| needs.apply_to(settings::Config::for_profile::<Throughput>()))
                 .expect("H2 server resources");
             let mut reports = Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-            context.run(
-                layout,
-                (),
-                (),
+            let native = Executor(context, layout).try_run(
                 &mut reports,
-                |(), _, session| {
+                |session, domains, seed| {
                     let (install, protocol) = plan.into_install(wire::Identity);
                     let app = App::try_sync(
                         service::Route::<_, bound::Unbounded>::new(handler),
                         protocol,
-                        Close,
+                        (),
                     )
                     .map_err(manifold::BuildError::Factory)
                     .map_err(lending::Error::Build)?;
                     let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                     let prepared = install
-                        .prepare(hash, session.driver())
+                        .prepare(hash, session.driver(), seed.split().1.split().1.rank::<0>())
                         .map_err(manifold::BuildError::Create)
                         .map_err(lending::Error::Build)?;
                     let watch = listener::Watch::new();
                     let result = {
                         let native = prepared
-                            .build(app, &watch, session.driver())
+                            .build(app, &watch, session.driver(), domains)
                             .map_err(manifold::BuildError::Create)
                             .map_err(lending::Error::Build)?;
-                        OBSERVE.run(session, native, |app| {
+                        OBSERVE.run(session, native, (), |app| {
                             app.run(Duration::from_secs(3)).inspect(|_| {
                                 let at = trace.seen.get().expect("probe dispatched");
                                 assert!(at < BURST,
@@ -109,15 +107,15 @@ fn yields_and_retains_owner() {
                     };
                     watch.finish(result).map_err(lending::Error::Run)
                 },
-                |native| match native.expect("H2 native retirement") {
-                    Ok((result, shutdown)) => {
-                        assert!(shutdown.is_none(), "{shutdown:?}");
-                        result.as_ref().expect("H2 execution");
-                    }
-                    Err(lending::Error::Build(cause)) => panic!("H2 construction: {cause:?}"),
-                    Err(lending::Error::Run(cause)) => panic!("H2 session: {:?}", cause.cause()),
-                },
             );
+            match native.expect("H2 native retirement") {
+                Ok((result, shutdown)) => {
+                    assert!(shutdown.is_none(), "{shutdown:?}");
+                    result.as_ref().expect("H2 execution");
+                }
+                Err(lending::Error::Build(cause)) => panic!("H2 construction: {cause:?}"),
+                Err(lending::Error::Run(cause)) => panic!("H2 session: {:?}", cause.cause()),
+            }
             let (mut socket, mut peer, id) = probe.take().expect("probe queued");
             assert_eq!(
                 peer.try_read(&mut socket, id).expect("H2 response body"),

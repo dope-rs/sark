@@ -1,12 +1,14 @@
-use crate::block::Initial;
-use o3::buffer::{resident, segments::queue, storage, write::consume::Consume as _};
+use std::mem::MaybeUninit;
+
+use o3::buffer::{self, resident, segments::queue, storage};
 use sark_core::life::session;
 use sark_http::field::metadata::section::rules;
 
 use crate::{
     Endpoint,
+    block::Initial,
     conn::{self, ingress::headers, ingress::input, machine::ops::state, outputs},
-    frame::{self, layout, numbers},
+    frame::{self, controls::Settings, layout, numbers, numbers::SettingId},
     stream,
 };
 
@@ -31,67 +33,79 @@ where
     let append = egress.outbound.try_append([&ack])?;
     let mut next = state.peer;
     let mut minimum: Option<u32> = None;
-    let before = state.peer.initial_window_size as i64;
-    let mut adjust = false;
-    let mut cursor = input.bytes.cursor();
-    let read = |cursor: &mut queue::Cursor<'_, C>, offset| -> Result<_, conn::Error> {
-        let mut chunk = [0; 6];
-        let start = frame::HEADER_LEN + offset;
-        cursor.seek(start).map_err(conn::Error::Input)?;
-        queue::Array::try_new(cursor, start)
-            .map_err(conn::Error::Input)?
-            .copy(&mut chunk);
-        let id_raw = u16::from_be_bytes([chunk[0], chunk[1]]);
-        let value = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
-        Ok((numbers::SettingId::from_u16(id_raw), value))
+    let total = frame::HEADER_LEN + header.length.into_usize();
+    let mut first = None;
+    let mut middle = None;
+    let cursor = |offset| {
+        buffer::raw::Chunks::cursor(&input.bytes, offset).ok_or_else(|| {
+            conn::Error::Input(queue::Bounds {
+                offset,
+                amount: 0,
+                floor: 0,
+                ceiling: input.bytes.len(),
+            })
+        })
     };
-    let mut offset = 0;
-    while offset < header.length.into_usize() {
-        let (id, value) = read(&mut cursor, offset)?;
-        if let Some(id) = id {
-            match crate::Endpoint::of::<R>() {
-                Endpoint::Client if id == numbers::SettingId::EnablePush && value != 0 => {
-                    return Err(conn::Error::Setting { id, value });
+    let read = |fields: &mut queue::Iter<'_, C>| {
+        fields
+            .try_read(&mut MaybeUninit::uninit())
+            .map(Settings::parameter)
+            .map_err(conn::Error::Input)
+    };
+    let mut end = frame::HEADER_LEN;
+    let mut fields = cursor(end)?;
+    while end < total {
+        end += 6;
+        let (Some(id), value) = read(&mut fields)? else {
+            continue;
+        };
+        match id {
+            SettingId::EnablePush if Endpoint::of::<R>() == Endpoint::Client && value != 0 => {
+                return Err(conn::Error::Setting { id, value });
+            }
+            SettingId::InitialWindowSize if value == next.initial_window_size => continue,
+            SettingId::InitialWindowSize => {
+                if first.is_none() {
+                    first = Some(value);
+                } else {
+                    let offset = end - 6;
+                    middle.get_or_insert(offset..offset).end = offset;
                 }
-                Endpoint::Client | Endpoint::Server => {}
             }
-            if id == numbers::SettingId::InitialWindowSize && value != next.initial_window_size {
-                adjust = true;
-            }
-            next.apply(id, value)?;
-            if id == numbers::SettingId::HeaderTableSize {
+            SettingId::HeaderTableSize => {
                 minimum = Some(minimum.map_or(value, |minimum| minimum.min(value)));
             }
+            _ => {}
         }
-        offset += 6;
+        next.apply(id, value)?;
     }
-    if adjust && state.active_streams.store.active_len() != 0 {
-        let mut previous = before;
-        cursor = input.bytes.cursor();
-        offset = 0;
-        while offset < header.length.into_usize() {
-            let (id, value) = read(&mut cursor, offset)?;
-            if id == Some(numbers::SettingId::InitialWindowSize) {
-                let value = i64::from(value);
-                let delta = value - previous;
-                if delta != 0 {
-                    state
-                        .active_streams
-                        .adjust_send(delta as i32)
-                        .map_err(conn::Error::Adjust)?;
+    if let Some(mut previous) = first
+        && state.active_streams.store.active_len() != 0
+    {
+        let mut adjust = |from: u32, to: u32| {
+            state
+                .active_streams
+                .adjust_send(to as i32 - from as i32)
+                .map_err(conn::Error::Adjust)
+        };
+        adjust(state.peer.initial_window_size, previous)?;
+        if let Some(mut middle) = middle {
+            fields = cursor(middle.start)?;
+            while middle.start < middle.end {
+                middle.start += 6;
+                if let (Some(SettingId::InitialWindowSize), value) = read(&mut fields)?
+                    && value != previous
+                {
+                    adjust(previous, value)?;
+                    previous = value;
                 }
-                previous = value;
             }
-            offset += 6;
+            adjust(previous, next.initial_window_size)?;
         }
     }
     state.peer = next;
     idle.apply(minimum, next.header_table_size);
-    let total = frame::HEADER_LEN + header.length.into_usize();
-    input
-        .bytes
-        .try_consume(total)
-        .map_err(conn::Error::Consume)?;
+    input.consume(total)?;
     append.commit();
     Ok(())
 }

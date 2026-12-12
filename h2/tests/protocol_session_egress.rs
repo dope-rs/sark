@@ -7,23 +7,29 @@ use common::{
     },
 };
 use sark_h2::conn::event::Event;
-use sark_http::field::metadata::block::{Plan, Response};
-use sark_http::literal;
+use sark_http::{
+    field::{
+        self,
+        metadata::block::{Plan, Response},
+    },
+    literal,
+    payload::response::status::Code,
+};
 
 use crate::common::headers::{self, entry};
 
 pub mod common;
 
 use o3::buffer::storage;
-use std::ops::ControlFlow;
+use std::{marker::PhantomData, ops::ControlFlow};
 
 use sark_core::manifold::{client::io, stream::Boundary};
 use sark_h2::{
-    conn::{Error, machine::streams::Writer},
+    conn::{Error, config::Config, machine::streams::Writer},
     frame,
     frame::{
         layout::Header,
-        numbers::{ErrorCode, Type},
+        numbers::{ErrorCode, Limit, Type},
     },
     stream,
     stream::Id,
@@ -37,12 +43,7 @@ fn reset_removes_stream() {
     Session::new(&mut conn)
         .assert_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End));
     Session::new(&mut conn).assert_event();
-    assert!(
-        conn.state()
-            .streams()
-            .get(Id::new(1).expect("fixture domain"))
-            .is_some()
-    );
+    assert!(conn.state().streams().get(Id::FIRST_CLIENT).is_some());
 
     Session::new(&mut conn).assert_feed(Control::new(1).try_reset(ErrorCode::Cancel));
     let ev = Session::new(&mut conn)
@@ -58,15 +59,9 @@ fn reset_removes_stream() {
         _ => None,
     }
     .expect("scenario must emit StreamReset");
-    assert!((id) == (Id::new(1).expect("fixture domain")));
+    assert!((id) == (Id::FIRST_CLIENT));
     assert!((error) == (ErrorCode::Cancel));
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(1).expect("fixture domain"))
-            .is_some()
-    );
+    assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
 }
 
 #[test]
@@ -77,16 +72,16 @@ fn first_local_stream() {
         .egress()
         .request(headers::GET, Boundary::End)
         .expect("protocol scenario precondition");
-    assert!((id) == (Id::new(1).expect("fixture domain")));
+    assert!((id) == (Id::FIRST_CLIENT));
     let out = conn.protocol().output().0;
     let h = Header::parse(out).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
-    assert!((h.stream_id) == (Id::new(1).expect("fixture domain")));
+    assert!((h.stream_id) == (Id::FIRST_CLIENT));
     assert!(
         (conn
             .state()
             .streams()
-            .get(Id::new(1).expect("fixture domain"))
+            .get(Id::FIRST_CLIENT)
             .map(|(_, value)| value.state()))
             == (Some(stream::State::HalfClosedLocal))
     );
@@ -104,7 +99,7 @@ fn next_local_stream() {
         .egress()
         .request([literal!(entry(b":method", b"GET"))], Boundary::End)
         .expect("protocol scenario precondition");
-    assert!((id1) == (Id::new(1).expect("fixture domain")));
+    assert!((id1) == (Id::FIRST_CLIENT));
     assert!((id2) == (Id::new(3).expect("fixture domain")));
 }
 
@@ -120,22 +115,68 @@ fn response_emits_headers() {
 
     conn.egress()
         .respond(
-            Id::new(1).expect("fixture domain"),
-            [literal!(entry(b":status", b"200"))],
+            Id::FIRST_CLIENT,
+            field::Response::new(Code::OK, PhantomData::<headers::Text>),
             Boundary::End,
         )
         .expect("protocol scenario precondition");
     let out = conn.protocol().output().0;
     let h = Header::parse(out).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
-    assert!((h.stream_id) == (Id::new(1).expect("fixture domain")));
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(1).expect("fixture domain"))
-            .is_some()
+    assert!((h.stream_id) == (Id::FIRST_CLIENT));
+    let expected = Fields::new(&[
+        literal!(entry(b":status", b"200")).as_record(),
+        headers::TEXT.as_record(),
+    ])
+    .try_encode()
+    .expect("dynamic encoding of the same fields");
+    assert_eq!(&out[frame::HEADER_LEN..], expected);
+    assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
+}
+
+#[test]
+fn splits_declared_huffman() {
+    let limit = Limit::DEFAULT.into_usize();
+    let mut config = Config::default();
+    config.hpack_encoder.header_list = limit * 2;
+    let mut conn = Session::try_get(config).expect("protocol fixture");
+    const PADDING: &[u8] = &[0xff; Limit::DEFAULT.into_usize() - 8];
+    let padding = field::Entry::new(
+        literal!(field::Lower::try_header(b"cache-control")),
+        literal!(field::Value::try_bytes(PADDING)),
     );
+    conn.egress()
+        .respond(
+            Id::FIRST_CLIENT,
+            field::Response::new(Code::OK, ([padding], PhantomData::<headers::Text>)),
+            Boundary::End,
+        )
+        .expect("encode the split header");
+
+    let expected = Fields::new(&[
+        literal!(entry(b":status", b"200")).as_record(),
+        padding.as_record(),
+        headers::TEXT.as_record(),
+    ])
+    .try_encode()
+    .expect("encode the same HPACK fields");
+    let io::Output::Split {
+        prefix_len: 0,
+        body,
+    } = conn.take_write(&mut []).expect("publish the split header")
+    else {
+        panic!("retained HPACK block");
+    };
+    let (first, next) = body
+        .contiguous()
+        .expect("retained HPACK span")
+        .split_at(frame::HEADER_LEN + limit);
+    assert!(matches!(
+        Header::parse(next),
+        Ok(header) if header.kind == Type::Continuation
+    ));
+    assert_eq!(&first[frame::HEADER_LEN..], &expected[..limit]);
+    assert_eq!(&next[frame::HEADER_LEN..], &expected[limit..]);
 }
 
 #[test]
@@ -156,7 +197,7 @@ fn trailers_emit_final() {
     };
     conn.egress()
         .respond(
-            Id::new(1).expect("fixture domain"),
+            Id::FIRST_CLIENT,
             [literal!(entry(b":status", b"200"))],
             Boundary::More,
         )
@@ -189,22 +230,13 @@ fn trailers_emit_final() {
     }
 
     conn.egress()
-        .trail(
-            Id::new(1).expect("fixture domain"),
-            [literal!(entry(b"grpc-status", b"0"))],
-        )
+        .trail(Id::FIRST_CLIENT, [literal!(entry(b"grpc-status", b"0"))])
         .expect("protocol scenario precondition");
 
     let h = Header::parse(conn.protocol().output().0).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::Headers));
-    assert!((h.stream_id) == (Id::new(1).expect("fixture domain")));
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(1).expect("fixture domain"))
-            .is_some()
-    );
+    assert!((h.stream_id) == (Id::FIRST_CLIENT));
+    assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
 }
 
 #[test]
@@ -296,7 +328,7 @@ fn rejects_bad_response() {
     Session::new(&mut conn).assert_event();
     conn.egress()
         .respond(
-            Id::new(1).expect("fixture domain"),
+            Id::FIRST_CLIENT,
             [literal!(entry(b":status", b"200"))],
             Boundary::End,
         )
@@ -305,11 +337,11 @@ fn rejects_bad_response() {
 
     assert!(
         conn.egress().respond(
-            Id::new(1).expect("fixture domain"),
+            Id::FIRST_CLIENT,
             [literal!(entry(b":status", b"204"))],
             Boundary::More,
         ) == Err(Error::Transition(
-            Id::new(1).expect("fixture domain"),
+            Id::FIRST_CLIENT,
             stream::Error::StreamClosed {
                 state: stream::State::HalfClosedLocal,
                 event: stream::Event::Headers {
@@ -324,7 +356,7 @@ fn rejects_bad_response() {
         (conn
             .state()
             .streams()
-            .get(Id::new(1).expect("fixture domain"))
+            .get(Id::FIRST_CLIENT)
             .map(|(_, value)| value.state()))
             == (Some(stream::State::HalfClosedLocal))
     );

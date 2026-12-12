@@ -1,4 +1,5 @@
 use crate::block::Initial;
+use dope::manifold::network::{conn::egress::exec, listener::conn::{Bundle, Ctx}};
 use core::convert::Infallible;
 use dynamic::{hash, mode, plan};
 use o3::{
@@ -7,7 +8,7 @@ use o3::{
 };
 use sark_http::{payload::compress::dynamic, preface::CLIENT};
 
-use crate::conn::{self, build};
+use crate::conn::{self, build, event, machine::ops::state::Flow};
 
 pub mod headers;
 pub(crate) mod limits;
@@ -15,13 +16,15 @@ pub(crate) mod modes;
 pub(crate) mod payloads;
 pub(in crate::conn) mod raw;
 pub mod transfer;
-pub(in crate::conn) mod wire;
+pub(crate) mod wire;
 use crate::{
     Endpoint, flow,
     frame::{controls, layout, numbers, payload},
     stream,
 };
 
+type Writer<'a, 'w, 'd, ID, W, B, K, G> =
+    Ctx<'a, 'w, 'd, Bundle<'d, ID, W, B, K, exec::Guaranteed<G>>>;
 type Payload<'d> = segments::raw::Data<'d, (), Infallible>;
 
 pub enum Full {
@@ -50,15 +53,23 @@ const _: () = {
     assert!(core::mem::align_of::<Barrier>() == core::mem::align_of::<bool>());
 };
 
-pub(in crate::conn) trait Reset {
-    fn write(&mut self, stream: stream::Key, error: numbers::ErrorCode) -> Result<(), Full>;
-
-    fn set_barrier(&mut self, barrier: Barrier);
-}
-
 pub(crate) struct Egress<'d> {
     pub(crate) outbound: Outbound<'d>,
     pub(crate) headers: headers::Encoder,
+}
+
+impl Egress<'_> {
+    pub(in crate::conn) fn retire<E: event::Evidence>(
+        &mut self,
+        id: stream::Id,
+        flow: &mut Flow,
+        output: &mut Option<E::Retired>,
+    ) {
+        if matches!(self.headers.pending(), Some(key) if key.id() == id) {
+            self.headers.abandon();
+        }
+        self.outbound.payloads.retire::<E>(id, flow, output);
+    }
 }
 
 pub(crate) struct Outbound<'d> {
@@ -135,6 +146,14 @@ impl Outbound<'_> {
         self.bytes.len() + self.payloads.bytes()
     }
 
+    pub(in crate::conn) fn tail(&mut self) -> transfer::Tail<'_> {
+        transfer::Tail {
+            bytes: &mut self.bytes,
+            retained: &self.payloads.bytes,
+            barrier: &mut self.terminal_barrier,
+        }
+    }
+
     pub(in crate::conn) fn front_prefix(&self) -> usize {
         match self.payloads.front_prefix(self.head) {
             Some(prefix) => prefix,
@@ -192,17 +211,8 @@ impl Outbound<'_> {
         if matches!(self.terminal_barrier, Barrier::Blocked) {
             return Err(Full::Barrier);
         }
-        self.append(slices, self.limit()).map_err(Full::Append)
-    }
-
-    fn append<'a, 'source, const N: usize>(
-        &'a mut self,
-        slices: [&'source [u8]; N],
-        limit: usize,
-    ) -> Result<reserve::Append<'a, 'source, { limits::Capacity::TERMINAL_SLACK }, N>, consume::Error>
-    {
-        consume::Error::check(self.payloads.bytes(), limit)?;
-        reserve::Append::try_new(&mut self.bytes, slices, limit - self.payloads.bytes())
+        let limit = self.limit();
+        append(&mut self.bytes, self.payloads.bytes(), slices, limit).map_err(Full::Append)
     }
 
     pub(in crate::conn) fn limit(&self) -> usize {
@@ -292,30 +302,25 @@ impl Outbound<'_> {
         id: stream::Id,
         error: numbers::ErrorCode,
     ) -> Result<(), conn::Error> {
-        let wire = controls::RstStream::new(id, error)
-            .ok_or(conn::Error::ParseError(numbers::ParseError::Stream {
+        let reset = controls::RstStream::new(id, error).ok_or(conn::Error::ParseError(
+            numbers::ParseError::Stream {
                 kind: numbers::Type::RstStream,
                 actual: id,
-            }))?
-            .wire_bytes();
-        self.append([&wire], self.bytes.capacity())
-            .map_err(conn::Error::OutputAppend)?
-            .commit();
-        self.check()?;
-        Ok(())
+            },
+        ))?;
+        self.tail()
+            .write(reset)
+            .map_err(conn::Error::OutputAppend)?;
+        self.check().map_err(conn::Error::from)
     }
 }
 
-impl Reset for Outbound<'_> {
-    fn write(&mut self, stream: stream::Key, error: numbers::ErrorCode) -> Result<(), Full> {
-        let wire = controls::RstStream::from_stream(stream.id, error).wire_bytes();
-        self.append([&wire], self.bytes.capacity())
-            .map_err(Full::Append)?
-            .commit();
-        Ok(())
-    }
-
-    fn set_barrier(&mut self, barrier: Barrier) {
-        self.terminal_barrier = barrier;
-    }
+fn append<'a, 'source, const N: usize>(
+    bytes: &'a mut reserve::raw::Ring<{ limits::Capacity::TERMINAL_SLACK }>,
+    retained: usize,
+    slices: [&'source [u8]; N],
+    limit: usize,
+) -> Result<reserve::Append<'a, 'source, { limits::Capacity::TERMINAL_SLACK }, N>, consume::Error> {
+    consume::Error::check(retained, limit)?;
+    reserve::Append::try_new(bytes, slices, limit - retained)
 }

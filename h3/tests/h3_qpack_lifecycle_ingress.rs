@@ -125,7 +125,7 @@ fn reset_unblocks_next() {
     .expect("fixed H3 QPACK scenario must succeed");
     Receive::new(&mut receiver)
         .append(
-            Id::new(0).expect("stream id"),
+            Id::ZERO,
             blocked
                 .into_wire()
                 .try_frame(TYPE_HEADERS)
@@ -138,8 +138,7 @@ fn reset_unblocks_next() {
             .expect("fixed H3 QPACK scenario must succeed")
             .is_none()
     );
-    let result =
-        Receive::new(&mut receiver).reset(Id::new(0).expect("stream id"), None, Code::from_u16(42));
+    let result = Receive::new(&mut receiver).reset(Id::ZERO, None, Code::from_u16(42));
     assert!(
         result.is_ok(),
         "reset must cancel the blocked field section"
@@ -391,7 +390,7 @@ fn credit_waits_for_unblock() {
     .expect("fixed H3 QPACK scenario must succeed");
     assert!(matches!(
         Receive::new(&mut receiver).hold(
-            Id::new(0).expect("stream id"),
+            Id::ZERO,
             storage::Shared::<resident::State<'_>>::from(owner),
             Boundary::More,
         ),
@@ -423,7 +422,7 @@ fn credit_waits_for_unblock() {
             .events()
             .poll_credit()
             .expect("fixed H3 QPACK scenario must succeed")
-            == Some((Id::new(0).expect("stream id"), wire_len, Resume::Ready))
+            == Some((Id::ZERO, wire_len, Resume::Ready))
     );
     assert!(
         receiver
@@ -436,6 +435,6 @@ fn credit_waits_for_unblock() {
         matches!(next_event(&mut receiver).expect("fixed H3 QPACK scenario must succeed"), Some(Event::Headers {
             message,
             ..
-        }) if message.stream_id() == Id::new(0).expect("stream id").into() && message.boundary() == Boundary::More)
+        }) if message.stream_id() == Id::ZERO.into() && message.boundary() == Boundary::More)
     );
 }

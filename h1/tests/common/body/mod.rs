@@ -29,7 +29,7 @@ impl Body {
         wire.extend_from_slice(&[b'a'; ingress::PAGE_BYTES]);
         wire.extend_from_slice(b"\r\n0\r\n\r\n");
         // SAFETY: storage and ranges belong to this request until the completed pages are returned.
-        let parsed = unsafe {
+        let (parsed, mut pages) = unsafe {
             self.decoder.decode::<C>(
                 View::Borrowed(&wire),
                 0,
@@ -39,8 +39,6 @@ impl Body {
                 &mut self.ranges,
             )
         }?;
-        // SAFETY: a successful decode initialized the original slot.
-        let mut pages = unsafe { slot::raw::Vacant::new(storage).assume_init() };
         if !matches!(parsed, Some((used, wire::raw::Flow::Streamed)) if used == wire.len()) {
             return Err(Decode::Framing.into());
         }

@@ -30,7 +30,7 @@ pub(in crate::app::serve) struct CoreArgs {
     inputs: proc_macro2::TokenStream,
     id: syn::Ident,
     wire: syn::Ident,
-    queued: bool,
+    pub(in crate::app::serve) queued: bool,
     pub(in crate::app::serve) tasks: proc_macro2::TokenStream,
 }
 
@@ -122,7 +122,7 @@ impl Shape {
         let decls = &spec.state_generics.parameters;
         let values = spec.state_generics.arguments();
         let clauses = &spec.state_generics.predicates;
-        let routes = &spec.route_bounds;
+        let routes = &context.plan.schema.routes;
         let core = &context.core_ident;
         let slabs = &context.exec.slab_bounds;
         let (futures, makers) = context.exec.producers();
@@ -158,7 +158,7 @@ impl Shape {
             &g_queued,
         );
         Self {
-            base_bounds: quote!(#( #clauses, )* #( #routes )* #( #slabs )*),
+            base_bounds: quote!(#( #clauses, )* #routes #( #slabs )*),
             generic_def: quote!(<#stored #g_mode, #g_stamp, #tasks>),
             core_generic_def: quote!(<#core_p #storage #tasks>),
             protocol_generic_def: quote!(<#params #g_target: Copy + 'd, #queued #tasks>),

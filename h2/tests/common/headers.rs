@@ -1,4 +1,4 @@
-use std::{cell::Cell, slice};
+use std::{cell::Cell, num::NonZero};
 
 use o3::{
     alloc,
@@ -12,7 +12,7 @@ use sark_h2::{
         payload::{Continuation, PushPromise},
     },
     hpack::{
-        capacity,
+        capacity::Error,
         encode::{self, Encoder},
     },
     stream::Id,
@@ -21,18 +21,37 @@ use sark_http::{
     field::{self, storage::Lower},
     field::{
         base64,
-        metadata::{map::record::Entry, section::rules::Push},
+        metadata::{hpack::huffman::source, map::record::Entry, section::rules::Push},
     },
     literal,
-    payload::response::headers::Application,
+    payload::response::headers::{Application, Fields, Group, Line},
 };
 
-use crate::common::hpack;
+use crate::common::{
+    capacity::{self, Fragments},
+    hpack,
+};
 
 pub(crate) const TEXT: field::Entry<'static, Application> = field::Entry::new(
     literal!(Lower::try_header(b"content-type")),
     literal!(field::Value::try_bytes(b"text/plain; charset=utf-8")),
 );
+
+pub struct Text;
+
+impl Fields for Text {
+    const FIELDS: Group<'static> = literal!(Group::try_new(
+        &[TEXT],
+        b"content-type: text/plain; charset=utf-8\r\n"
+    ));
+    const HUFFMAN: &'static [source::Shorter<'static>] = {
+        const VALUE: &[u8] = TEXT.value().get();
+        const CODED: source::Literal<'_, { source::Source::new(VALUE).shorter_len() }> =
+            literal!(source::Literal::try_new(VALUE));
+        &[CODED.shorter()]
+    };
+    type Lines = Line<Self, 0>;
+}
 
 pub(crate) const GET: [field::Entry<'static>; 4] = [
     literal!(entry(hpack::GET[0].name, hpack::GET[0].value)),
@@ -167,28 +186,9 @@ impl Frames {
         ])
         .try_with(&mut encoder)
         .map_err(Build::Table)?;
-        let id = self.id;
-        let mut frames = Vec::new();
-        let mut first = Vec::new();
-        Headers::new(id, Boundary::End, Block::More, None, &block[..1])
-            .map_err(|_| Build::Headers { id, bytes: 1 })?
-            .encode(&mut first)
-            .map_err(Build::Encode)?;
-        frames.push(first);
-        for (index, byte) in block[1..].iter().enumerate() {
-            let mut frame = Vec::new();
-            let chain = if index + 2 == block.len() {
-                Block::End
-            } else {
-                Block::More
-            };
-            Continuation::new(id, chain, slice::from_ref(byte))
-                .ok_or(Build::Continuation { id, bytes: 1 })?
-                .encode(&mut frame)
-                .map_err(Build::Encode)?;
-            frames.push(frame);
-        }
-        Ok(frames)
+        Fragments::new(self.id, Boundary::End, &block)
+            .try_split(NonZero::<usize>::MIN)
+            .map_err(Build::Fragments)
     }
 
     pub fn try_owners(self) -> Result<Vec<Shared>, Build> {
@@ -229,8 +229,9 @@ impl Frames {
 
 #[derive(Debug)]
 pub enum Build {
-    Encoder(capacity::Error),
+    Encoder(Error),
     Table(encode::Error),
+    Fragments(capacity::Build),
     Encode(alloc::Error),
     Owner(storage::AllocError),
     Id(u32),

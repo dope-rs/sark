@@ -2,11 +2,11 @@ pub mod common;
 
 use common::fields::{self, ENTRIES};
 use o3::buffer::write;
-use sark_h1::route;
 use sark_h1::wire::{
     output::{self, Headers},
-    response::Writer,
+    response::{Writer, framing::Length},
 };
+use sark_http::payload::response::dispatch::route;
 use sark_http::{
     field::{self, storage::Lower},
     literal,
@@ -16,19 +16,21 @@ use sark_http::{
     },
 };
 
-const HEADERS: Headers<'static> = Headers {
-    policy: route::Policy {
-        mode: route::Mode::RequiredGzip,
-        ..fields::HEADERS.policy
-    },
-    ..fields::HEADERS
-};
+struct Required;
+
+impl route::PolicyOf for Required {
+    type Stamp = <() as route::PolicyOf>::Stamp;
+    const POLICY: route::Policy = route::Policy::new(route::Mode::RequiredGzip);
+}
+
+const HEADERS: Headers<'static, Required> = Headers::new(fields::DATE, fields::RESPONSE);
 
 #[test]
 fn fixed_scalar_capacity() {
     let source = &[b'x'; 512];
     let mut codec = Gzip::try_new().expect("gzip fixture");
     let zipped = codec.try_encode(source).expect("compressed fixture");
+    let length = Length::new(zipped.len() as u64);
     let fields = [
         ENTRIES[0],
         ENTRIES[1],
@@ -40,7 +42,7 @@ fn fixed_scalar_capacity() {
     let mut complete = [0xa5; 256];
     let mut out = write::raw::Slice::new(&mut complete);
     HEADERS
-        .head::<Code, _, ()>(
+        .head::<_, ()>(
             &mut Writer::exact(out.reborrow()),
             Code::OK,
             &fields,
@@ -52,39 +54,24 @@ fn fixed_scalar_capacity() {
     for capacity in 0..=head_len {
         let mut expected = [0xa5; 256];
         let mut out = write::raw::Slice::new(&mut expected[..capacity]);
-        let wanted = match HEADERS.head::<Code, _, ()>(
-            &mut Writer::exact(out.reborrow()),
-            Code::OK,
-            &ENTRIES,
-            source.len(),
-        ) {
-            Err(error) => Err(output::Error::Wire(error)),
-            Ok(_) => {
-                let mut out = write::raw::Slice::new(&mut expected[..capacity]);
-                HEADERS
-                    .head::<Code, _, ()>(
-                        &mut Writer::exact(out.reborrow()),
-                        Code::OK,
-                        &fields,
-                        zipped.len(),
-                    )
-                    .map(|()| out.len())
-                    .map_err(output::Error::Wire)
-            }
-        };
+        let wanted = HEADERS
+            .head::<_, ()>(
+                &mut Writer::exact(out.reborrow()),
+                Code::OK,
+                &fields,
+                zipped.len(),
+            )
+            .map(|()| out.len())
+            .map_err(output::Error::Wire);
 
         let mut actual = [0xa5; 256];
         let mut out = write::raw::Slice::new(&mut actual[..capacity]);
         let mut writer = Writer::exact(out.reborrow());
-        let got = match HEADERS.fields::<Code>(&mut writer, Code::OK, &ENTRIES) {
-            Err(error) => Err(output::Error::Wire(error)),
-            Ok(_) => match HEADERS.stage(&mut writer, source.len()) {
-                Err(error) => Err(error),
-                Ok(_) => HEADERS
-                    .compressed(&mut writer, zipped.len())
-                    .map(|()| writer.written()),
-            },
-        };
+        let got = HEADERS
+            .fields::<usize, _>(&mut writer, Code::OK, &ENTRIES)
+            .map_err(output::Error::Wire)
+            .and_then(|_| HEADERS.compressed(&mut writer, &length))
+            .map(|()| writer.written());
         assert_eq!(got, wanted, "capacity {capacity}");
         assert_eq!(actual, expected, "capacity {capacity}");
     }

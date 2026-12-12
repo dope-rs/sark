@@ -1,43 +1,50 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
-use crate::{runtime::paths::Paths, types::Generics};
+use crate::runtime::paths::Paths;
 
 pub(super) fn emit_scan(
     literals: &[(Vec<u8>, usize)],
     fallback: Option<usize>,
     paths: &Paths,
-    generics: &Generics,
-) -> TokenStream {
-    let names = generics.idents(["__route_tail", "__tail", "__prefix"]);
-    let [tail, ..] = &names;
-    let miss = match fallback {
-        Some(next) => {
-            let http = &paths.http;
-            let found = generics.ident("__route_match");
-            quote! {
-                #tail = match #http::field::scan::Match::find2(b'/', b'?', #tail) {
-                    ::core::option::Option::Some(#found) => #found.tail(),
-                    ::core::option::Option::None => &[],
-                };
-                ::core::option::Option::Some(#next)
-            }
+    names: &[syn::Ident; 3],
+    only: &syn::Ident,
+) -> Option<TokenStream> {
+    let [tail, suffix, _] = names;
+    let miss = fallback.map(|next| {
+        let http = &paths.http;
+        quote! {
+            let #suffix = if #only {
+                #http::field::scan::Match::find(b'/', #tail)
+            } else {
+                #http::field::scan::Match::find2(b'/', b'?', #tail)
+            };
+            #tail = match #suffix {
+                ::core::option::Option::Some(#suffix) => #suffix.tail(),
+                ::core::option::Option::None => &[],
+            };
+            ::core::option::Option::Some(#next)
         }
-        None => quote!(::core::option::Option::None),
-    };
+    });
     if literals.is_empty() {
         return miss;
     }
-    let tree = branches(literals, 0, &names);
-    quote! {
+    let miss = miss.unwrap_or_else(|| quote!(::core::option::Option::None));
+    let tree = branches(literals, 0, names, only);
+    Some(quote! {
         '__sark_literal: {
             #tree
             #miss
         }
-    }
+    })
 }
 
-fn branches(literals: &[(Vec<u8>, usize)], depth: usize, names: &[syn::Ident; 3]) -> TokenStream {
+fn branches(
+    literals: &[(Vec<u8>, usize)],
+    depth: usize,
+    names: &[syn::Ident; 3],
+    only: &syn::Ident,
+) -> TokenStream {
     let Some(((first, next), rest)) = literals.split_first() else {
         return TokenStream::new();
     };
@@ -51,7 +58,8 @@ fn branches(literals: &[(Vec<u8>, usize)], depth: usize, names: &[syn::Ident; 3]
     let [tail, suffix, prefix] = names;
     let (terminal, children) = if first.len() == end {
         let terminal = quote! {
-            ::core::option::Option::None | ::core::option::Option::Some((b'/' | b'?', _)) =>
+            (::core::option::Option::None | ::core::option::Option::Some((b'/', _)), _) |
+            (::core::option::Option::Some((b'?', _)), false) =>
                 break '__sark_literal ::core::option::Option::Some(#next),
         };
         (terminal, rest)
@@ -63,16 +71,16 @@ fn branches(literals: &[(Vec<u8>, usize)], depth: usize, names: &[syn::Ident; 3]
         .filter_map(|group| {
             let (literal, _) = group.first()?;
             let byte = literal[end];
-            let child = branches(group, end + 1, names);
+            let child = branches(group, end + 1, names, only);
             Some(quote! {
-                ::core::option::Option::Some((&#byte, #suffix)) => {
+                (::core::option::Option::Some((&#byte, #suffix)), _) => {
                     #tail = #suffix;
                     #child
                 }
             })
         });
     let branch = quote! {
-        match #tail.split_first() {
+        match (#tail.split_first(), #only) {
             #terminal
             #( #edges, )*
             _ => {}

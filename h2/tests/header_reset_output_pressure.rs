@@ -4,15 +4,63 @@ use std::{num::NonZero, ops::ControlFlow};
 
 use common::{
     capacity::{Fragments, RESPONSE_OK, RETAINED_BODY, Upload},
+    headers,
     hpack::{Fields, GET},
-    protocol::Session,
+    protocol::{Session, session::Wire},
 };
 use o3::buffer::storage::Shared;
-use sark_core::manifold::stream::Boundary;
+use sark_core::manifold::{client::io, stream::Boundary};
 use sark_h2::{
-    conn::{config::Config, event::Event, machine::streams::Writer},
+    conn::{
+        config::Config,
+        event::Event,
+        machine::{Connection, streams::Writer},
+    },
     frame::numbers::ErrorCode,
 };
+use sark_http::field::metadata::block::Response;
+
+#[test]
+fn drains_pending_resets() {
+    let mut client = Connection::<Response>::with_config(Config {
+        outbound_capacity: 85,
+        ..Config::default()
+    })
+    .expect("client");
+    client.consume(usize::MAX);
+    let keys = [(); 3].map(|()| {
+        let key = client
+            .egress()
+            .request_key(headers::GET, Boundary::End)
+            .expect("stream");
+        client.consume(usize::MAX);
+        key
+    });
+    for n in 0..5 {
+        client.ping([n; 8]).expect("fill output");
+    }
+    let (a, b) = client.protocol().output();
+    let pings = [a, b].concat();
+    for key in keys {
+        client
+            .egress()
+            .try_cancel(key, ErrorCode::Cancel)
+            .expect("cancel");
+    }
+    let mut bytes = [0; 124];
+    for (start, end, left) in [(0, 12, 86), (12, 13, 98), (13, 111, 13), (111, 124, 0)] {
+        let output = client.take_write(&mut bytes[start..end]).expect("drain");
+        assert!(matches!(output, io::Output::Buffered(n) if n == end - start));
+        let (a, b) = client.protocol().output();
+        assert_eq!(a.len() + b.len(), left);
+    }
+    assert_eq!(bytes[..85], pings);
+    let (frames, tail) = bytes[85..].as_chunks::<13>();
+    assert_eq!((frames.len(), tail.len()), (keys.len(), 0));
+    for (frame, key) in frames.iter().zip([keys[0], keys[2], keys[1]]) {
+        Wire::new(frame).assert_reset(key.id(), ErrorCode::Cancel);
+    }
+}
 
 #[test]
 fn retires_before_pressure() {

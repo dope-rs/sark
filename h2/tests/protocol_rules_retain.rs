@@ -157,8 +157,9 @@ fn survives_direct_splits() {
     let block = Fields::new(&[
         Entry::new(b":method", b"GET"),
         Entry::new(b":scheme", b"https"),
-        Entry::new(b":authority", b"example.test"),
+        Entry::new(b":authority", b"[2001:db8::1]:00443"),
         Entry::new(b":path", b"/fragmented/direct/value"),
+        Entry::new(b"host", b"[2001:0DB8:0:0:0:0:0:1]"),
         Entry::new(b"x-name", b"stable-fragment-owner"),
     ])
     .try_never()
@@ -177,14 +178,10 @@ fn survives_direct_splits() {
             .expect("partial HEADERS frame fits ingress");
         assert!(conn.next_event().is_none(), "split {split}");
         let mut tail = Vec::new();
-        Continuation::new(
-            Id::new(1).expect("fixture domain"),
-            frame::Block::End,
-            &block[split..],
-        )
-        .expect("remaining HPACK bytes form a valid CONTINUATION")
-        .encode(&mut tail)
-        .expect("frame allocation");
+        Continuation::new(Id::FIRST_CLIENT, frame::Block::End, &block[split..])
+            .expect("remaining HPACK bytes form a valid CONTINUATION")
+            .encode(&mut tail)
+            .expect("frame allocation");
         let _ = conn
             .ingress()
             .ingest(&tail)
@@ -245,14 +242,10 @@ fn survives_indexed_splits() {
             .expect("partial indexed HEADERS frame fits ingress");
         assert!(conn.next_event().is_none(), "split {split}");
         let mut tail = Vec::new();
-        Continuation::new(
-            Id::new(1).expect("fixture domain"),
-            frame::Block::End,
-            &block[split..],
-        )
-        .expect("remaining indexed bytes form a valid CONTINUATION")
-        .encode(&mut tail)
-        .expect("frame allocation");
+        Continuation::new(Id::FIRST_CLIENT, frame::Block::End, &block[split..])
+            .expect("remaining indexed bytes form a valid CONTINUATION")
+            .encode(&mut tail)
+            .expect("frame allocation");
         let _ = conn
             .ingress()
             .ingest(&tail)
@@ -368,15 +361,7 @@ fn validates_push_method() {
         .expect("invalid-method PUSH_PROMISE fits ingress");
 
     assert!(conn.next_event().is_none());
-    assert!(
-        (Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol wire fixture"))
-            == (Some((
-                Id::new(2).expect("fixture domain"),
-                ErrorCode::ProtocolError
-            )))
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_SERVER, ErrorCode::ProtocolError);
 }
 
 #[test]
@@ -406,20 +391,6 @@ fn validates_push_authority() {
         .expect("foreign-authority PUSH_PROMISE fits ingress");
 
     assert!(conn.next_event().is_none());
-    assert!(
-        (Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol wire fixture"))
-            == (Some((
-                Id::new(2).expect("fixture domain"),
-                ErrorCode::ProtocolError
-            )))
-    );
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(2).expect("fixture domain"))
-            .is_some()
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_SERVER, ErrorCode::ProtocolError);
+    assert!(!conn.state().streams().get(Id::FIRST_SERVER).is_some());
 }

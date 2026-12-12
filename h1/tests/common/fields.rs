@@ -1,29 +1,16 @@
 use std::cell::Cell;
 
-use sark_h1::{
-    route,
-    wire::{output::Headers, response::Context},
-};
+use sark_h1::wire::{output::Headers, response::Context};
 use sark_http::{
     field::{self, storage::Lower},
-    h1::head::{
-        line::Version,
-        response::{Date, Server},
-    },
+    h1::head::line::Version,
     literal,
-    payload::response::{
-        Method,
-        headers::{self, Application},
-    },
+    payload::response::headers::{self, Application},
 };
 
 pub const DATE: &[u8; 29] = b"Mon, 01 Jan 2026 00:00:00 GMT";
-pub const RESPONSE: Context = Context::new(Method::Other, Version::Eleven);
-pub const HEADERS: Headers<'static> = Headers {
-    policy: route::Policy::new(route::Mode::Plain, Date::Include, Server::Include),
-    value: Some(DATE),
-    response: RESPONSE,
-};
+pub const RESPONSE: Context = Context::new(Version::Eleven);
+pub const HEADERS: Headers<'static, ()> = Headers::new(DATE, RESPONSE);
 pub const ENCODED_BODY: [u8; 256] = [b'x'; 256];
 
 pub const ENTRIES: [field::Entry<'static, Application>; 2] = [
@@ -37,19 +24,14 @@ pub const ENTRIES: [field::Entry<'static, Application>; 2] = [
     ),
 ];
 
-pub const GROUP: headers::Group<'static> = literal!(headers::Group::try_new(
-    &ENTRIES,
-    b"x-first: one\r\nx-second:  two\r\n",
-));
-
 pub const IDENTITY: field::Entry<'static, Application> = field::Entry::new(
     literal!(Lower::try_header(b"content-encoding")),
     literal!(field::Value::try_bytes(b"identity")),
 );
 
 pub const GROUP_ENCODING: headers::Group<'static> = literal!(headers::Group::try_new(
-    &[IDENTITY],
-    b"content-encoding: identity\r\n",
+    &[IDENTITY; 2],
+    b"content-encoding: identity\r\ncontent-encoding: identity\r\n",
 ));
 
 pub struct Counted<'a> {

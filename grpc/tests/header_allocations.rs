@@ -1,4 +1,4 @@
-use common::headers::Capture;
+use common::headers::{self, Capture};
 use std::hint;
 
 use dope_test::alloc::Tracker;
@@ -31,7 +31,7 @@ fn request_reuse_is_zero() {
         .expect("first request admission");
     conn.consume(usize::MAX);
 
-    let (allocs, bytes) = Tracker::during(|| {
+    Tracker::no_alloc(|| {
         conn.egress()
             .request(
                 request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata)
@@ -40,32 +40,34 @@ fn request_reuse_is_zero() {
             )
             .expect("reused request admission");
     });
-    assert_eq!((allocs, bytes), (0, 0));
 }
 
 #[test]
 fn decode_packs_once() {
     let metadata = Metadata::new();
     let fields = Capture::try_collect(
-        request::Fields::new(b"/svc/Method", Some(b"localhost"), &metadata)
-            .expect("valid request fields"),
+        request::Fields::new(b"/service/method", Some(b"localhost"), &metadata)
+            .expect("valid request fields")
+            .with_scheme(request::Scheme::Https),
     )
     .expect("emitted fields");
     let (head, (allocs, _)) = Tracker::usage(|| request::Head::from_fields(&fields));
     let head = head.expect("decoded request");
     assert_eq!(allocs, 1);
-    assert_eq!(head.path(), b"/svc/Method");
+    assert_eq!(head.path(), b"/service/method");
     assert_eq!(head.authority(), Some(b"localhost".as_slice()));
 
-    let fields = vec![
-        Owned::try_new(b"grpc-status", b"3").expect("status field"),
-        Owned::try_new(b"grpc-message", b"bad%20%E2%98%83%0A").expect("message field"),
-    ];
+    let mut fields = Vec::with_capacity(headers::STATUS.len());
+    for field in headers::STATUS {
+        fields.push(Owned::try_from(field).expect("status field"));
+    }
     let (status, (allocs, _)) = Tracker::usage(|| Status::from_fields(&fields));
     let status = status.expect("valid status fields decode");
     assert_eq!(allocs, 1);
-    assert!((status.code()) == (Code::InvalidArgument));
-    assert_eq!(status.message(), Some("bad \u{2603}\n"));
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.message(), Some("terminal \u{2603}\n"));
+    assert_eq!(status.details(), Some(headers::DETAILS));
+    assert_eq!(status.metadata().values(b"x-trace").next(), Some(b"42".as_slice()));
     let ((first, second), (allocs, bytes)) = Tracker::usage(|| {
         (
             hint::black_box(status.message()).map(str::as_ptr),

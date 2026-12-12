@@ -25,7 +25,7 @@ pub(crate) struct Cursor<'a, I: Chunks<'a>> {
 }
 
 impl<'a, I: Chunks<'a>> Cursor<'a, I> {
-    fn new(chunks: I, left: usize) -> Self {
+    pub(crate) fn new(chunks: I, left: usize) -> Self {
         Self {
             chunks,
             current: &[],
@@ -82,7 +82,7 @@ impl<'a, I: Chunks<'a>> Cursor<'a, I> {
         Err(Error::Underflow { actual, required })
     }
 
-    fn advance(&mut self, mut amount: usize) -> usize {
+    pub(crate) fn advance(&mut self, mut amount: usize) -> usize {
         let total = amount;
         if amount > self.remaining {
             return 0;

@@ -18,7 +18,10 @@ use common::{
 };
 use dope_quic::{
     errors::Code,
-    wire::{stream::Id, varint::VarInt},
+    wire::{
+        stream::Id,
+        varint::{self, VarInt},
+    },
 };
 use o3::buffer::{resident, storage};
 use sark_core::manifold::stream::Boundary;
@@ -252,7 +255,7 @@ fn unknown_releases_chunks() {
             .expect("initial frame");
         assert!(next_event(&mut conn).expect("initial event").is_some());
         let header = VarInt::from_u8(0x21)
-            .try_prefix(VarInt::new(1024).expect("unknown length"))
+            .try_prefix(VarInt::from_u16(1024))
             .expect("unknown header");
         Receive::new(&mut conn)
             .append(id, header, Boundary::More)
@@ -297,8 +300,27 @@ fn unknown_releases_chunks() {
 }
 
 #[test]
+fn fin_keeps_length_error() {
+    let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
+    Receive::new(&mut conn)
+        .append(Id::ZERO, &[0x40, 1, 0x80], Boundary::More)
+        .expect("partial frame length");
+    assert_eq!(
+        Receive::new(&mut conn).append(Id::ZERO, &[0], Boundary::End),
+        Err(Error::Incomplete {
+            stream_id: 0,
+            buffered: 4,
+            cause: frame::ParseError::VarInt(varint::Error::Underflow {
+                actual: 2,
+                required: 4
+            }),
+        })
+    );
+}
+
+#[test]
 fn fin_rejects_remainder() {
-    for kind in [TYPE_DATA, VarInt::from_u8(0x21)] {
+    for kind in [TYPE_DATA, frame::TYPE_HEADERS, VarInt::from_u8(0x21)] {
         for tail in [false, true] {
             let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
             Receive::new(&mut conn)
@@ -310,6 +332,11 @@ fn fin_rejects_remainder() {
                 .expect("headers");
             let _ = next_event(&mut conn).expect("headers");
             let header = kind.try_prefix(VarInt::from_u8(10)).expect("header");
+            let buffered = if kind == frame::TYPE_HEADERS {
+                header.len()
+            } else {
+                0
+            };
             Receive::new(&mut conn)
                 .append(Id::ZERO, header, Boundary::More)
                 .expect("admitted header");
@@ -318,7 +345,7 @@ fn fin_rejects_remainder() {
                 Receive::new(&mut conn).append(Id::ZERO, bytes, Boundary::End),
                 Err(Error::Incomplete {
                     stream_id: 0,
-                    buffered: bytes.len(),
+                    buffered: buffered + bytes.len(),
                     cause: frame::ParseError::NeedMore
                 })
             );

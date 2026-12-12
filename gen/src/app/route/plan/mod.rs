@@ -5,6 +5,7 @@ use crate::runtime::paths::Paths;
 mod machine;
 mod mount;
 mod radix;
+mod tree;
 
 use crate::app::{
     files,
@@ -167,33 +168,16 @@ impl Plan {
         quote::quote!((#(#fields,)*))
     }
 
-    pub(in crate::app) fn check_schema(
+    pub(in crate::app) fn param_names(
         &self,
-        paths: &Paths,
-        spec: &spec::Spec,
-    ) -> proc_macro2::TokenStream {
-        use quote::quote;
-        let ns_core = &paths.core;
-        let state = spec.state.ty();
-        let env = spec.state_generics.lifetime("env");
-        let checks = self.routes.iter().map(|route| {
-            let entry = &spec.route_specs[route.ordinal];
-            let schema = entry.schema(paths, state, &env);
+    ) -> impl Iterator<Item = (usize, impl Iterator<Item = syn::LitByteStr> + '_)> {
+        self.routes.iter().map(|route| {
             let names = route
                 .params
                 .iter()
                 .map(|param| syn::LitByteStr::new(&param.name, route.path.span()));
-            quote! {
-                const {
-                    ::core::assert!(#ns_core::route::raw::PathCapture::is_schema(
-                        &[ #( #names, )* ],
-                        <<#schema as #ns_core::route::Schema>::RawParams
-                            as #ns_core::route::RawParams>::PATH_NAMES,
-                    ), "path schema");
-                };
-            }
-        });
-        quote!( #( #checks )* )
+            (route.ordinal, names)
+        })
     }
 
     /// Emits the allocation-free matcher for the validated route language.
@@ -201,18 +185,32 @@ impl Plan {
         &self,
         paths: &Paths,
         generics: &crate::types::Generics,
+        [v_method, v_target, v_proto, only, line]: &[syn::Ident; 5],
         choice: &syn::Ident,
         variants: &[&syn::Ident],
     ) -> proc_macro2::TokenStream {
         use quote::quote;
         let ns_core = &paths.core;
-        let [v_method, v_target] = generics.idents(["__method", "__target"]);
-        let [v_proto] = generics.idents(["__route_protocol"]);
-        let [v_caps, v_pend] = generics.idents(["__route_captures", "__path_end"]);
-        let [v_start] = generics.idents(["__segment_start"]);
-        let [v_nstate, v_rtail] = generics.idents(["__next_state", "__route_tail"]);
-        let [v_rstate, v_tail] = generics.idents(["__route_state", "__tail"]);
-        let [v_byte] = generics.idents(["__byte"]);
+        let [
+            v_caps,
+            v_pend,
+            v_start,
+            v_nstate,
+            v_rstate,
+            v_byte,
+            scan @ ..,
+        ] = generics.idents([
+            "__route_captures",
+            "__path_end",
+            "__segment_start",
+            "__next_state",
+            "__route_state",
+            "__byte",
+            "__route_tail",
+            "__tail",
+            "__prefix",
+        ]);
+        let [v_rtail, v_tail, _] = &scan;
         let matched = |index: usize, captures| {
             Self::matched(
                 choice,
@@ -223,18 +221,16 @@ impl Plan {
         };
 
         let machine = &self.machine;
-        let depths = self
+        let mut slots = collections::BTreeMap::new();
+        for depth in self
             .routes
             .iter()
             .filter(|route| !matches!(route.target, Target::Mount(_)))
             .flat_map(|route| route.params.iter().map(|param| param.depth))
-            .collect::<collections::BTreeSet<_>>();
-        let slots = depths
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(slot, depth)| (depth, slot))
-            .collect::<collections::BTreeMap<_, _>>();
+        {
+            let slot = slots.len();
+            slots.entry(depth).or_insert(slot);
+        }
         let count = slots.len();
         let init = if slots.is_empty() {
             proc_macro2::TokenStream::new()
@@ -256,7 +252,7 @@ impl Plan {
             let methods = machine.asterisk.iter().map(|(method, routes)| {
                 let method = method.key_token(paths);
                 let bodies = routes.iter().map(|&index| {
-                    let protocol = self.guard(index, &v_proto);
+                    let protocol = self.guard(index, v_proto);
                     let body = matched(index, quote!(()));
                     quote! {
                         if #protocol {
@@ -277,56 +273,69 @@ impl Plan {
                 }
             }
         });
-        let steps = machine.states.iter().enumerate().map(|(id, state)| {
-            let scan = radix::emit_scan(&state.literals, state.fallback, paths, generics);
-            let capture = if state.fallback.is_some() {
+        let steps = machine.states.iter().enumerate().filter_map(|(id, state)| {
+            let scan = radix::emit_scan(&state.literals, state.fallback, paths, &scan, only)?;
+            let step = if state.fallback.is_some() {
                 let slot = slots[&state.depth];
                 quote! {
+                    let #v_start = #v_target.len() - #v_rtail.len();
+                    let #v_nstate = { #scan };
                     #v_caps[#slot].write(unsafe {
                         #ns_core::route::raw::PathCapture::new(
                             #v_start,
                             #v_target.len() - #v_rtail.len(),
                         )
                     });
-                }
-            } else {
-                proc_macro2::TokenStream::new()
-            };
-            quote! {
-                #id => {
-                    let #v_nstate = { #scan };
-                    #capture
                     #v_nstate
                 }
-            }
+            } else {
+                scan
+            };
+            Some(quote!(#id => { #step }))
         });
-        let accepts = machine
-            .states
-            .iter()
-            .enumerate()
-            .filter_map(|(id, state)| {
-                if state.accept.is_empty() {
-                    return None;
-                }
-                let bodies = state.accept.iter().map(|&index| {
-                    let protocol = self.guard(index, &v_proto);
-                    let captures = self.captures(index, &slots, &v_caps);
-                    let body = matched(index, captures);
-                    quote! {
-                        if #protocol {
-                            #body
-                        }
+        let accepts = machine.states.iter().enumerate().filter_map(|(id, state)| {
+            if state.accept.is_empty() {
+                return None;
+            }
+            let bodies = state.accept.iter().map(|&index| {
+                let protocol = self.guard(index, v_proto);
+                let captures = self.captures(index, &slots, &v_caps);
+                let body = matched(index, captures);
+                quote! {
+                    if #protocol {
+                        #body
                     }
-                });
-                Some(quote!(#id => { #( #bodies )* }))
-            })
-            .collect::<Vec<_>>();
+                }
+            });
+            Some(quote!(#id => { #( #bodies )* }))
+        });
 
-        let mounts = mount::emit(self, paths, generics, choice, variants);
+        let mounts = mount::emit(
+            self,
+            paths,
+            [&v_rstate, v_rtail, v_target, &v_pend, v_proto, only],
+            choice,
+            variants,
+        );
+        let [v_path, v_rest] = generics.idents(["__exact_path", "__exact_rest"]);
+        let exact = tree::emit(
+            self,
+            paths,
+            [v_method, v_target, only, line, &v_pend, &v_path, &v_rest],
+            |index| {
+                let protocol = self.guard(index, v_proto);
+                let body = matched(index, quote!(()));
+                quote!(if #protocol { #body })
+            },
+        );
         let paths = if machine.states.is_empty() {
             proc_macro2::TokenStream::new()
         } else {
             quote! {
+                #exact
+                if #line {
+                    break '__sark_route_match;
+                }
                 let ::core::option::Option::Some((&b'/', mut #v_rtail)) =
                     #v_target.split_first()
                 else {
@@ -344,10 +353,9 @@ impl Plan {
                 '__sark_exact: {
                 if ::core::matches!(
                     #v_rtail.first(),
-                    ::core::option::Option::Some(#v_byte) if *#v_byte != b'?'
+                    ::core::option::Option::Some(#v_byte) if #only || *#v_byte != b'?'
                 ) {
                     loop {
-                        let #v_start = #v_target.len() - #v_rtail.len();
                         let #v_nstate = match #v_rstate {
                             #( #steps, )*
                             _ => ::core::option::Option::None,

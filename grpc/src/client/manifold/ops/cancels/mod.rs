@@ -71,10 +71,7 @@ impl<'d, ID: Identity> Queue<'d, ID> {
         offset: usize,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
-            entries: Box::try_init(
-                claims.checked_add(calls).ok_or(alloc::Error::Overflow)?,
-                Entry::new,
-            )?,
+            entries: Box::try_blank(claims.checked_add(calls).ok_or(alloc::Error::Overflow)?)?,
             offset,
             claims,
             ends: ends::Cell::empty(),
@@ -93,14 +90,12 @@ struct Entry<'d, ID: Identity> {
     next: Cell<Option<NonNull<Self>>>,
 }
 
-impl<ID: Identity> Entry<'_, ID> {
-    fn new() -> Self {
-        Self {
-            owner: Cell::new(MaybeUninit::uninit()),
-            stream: UnsafeCell::new(mem::raw::Storage::new(())),
-            next: Cell::new(None),
-        }
-    }
+impl<ID: Identity> alloc::Blank for Entry<'_, ID> {
+    const BLANK: Self = Self {
+        owner: Cell::new(MaybeUninit::uninit()),
+        stream: UnsafeCell::new(mem::raw::Storage::new(())),
+        next: Cell::new(None),
+    };
 }
 
 const _: () =

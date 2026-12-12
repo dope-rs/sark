@@ -14,6 +14,18 @@ impl<A> Error<A> {
     }
 }
 
+impl<A: fmt::Debug> Error<A> {
+    pub fn report<C, R>(&self, report: &mut R, scope: Scope<C, stream::Key>)
+    where
+        R: Report<C, stream::Key, crate::conn::Error>,
+    {
+        match self {
+            Self::Connection(error) => report.protocol(scope, error),
+            Self::Application(error) => report.external(scope, error),
+        }
+    }
+}
+
 impl<A> From<crate::conn::Error> for Error<A> {
     fn from(error: crate::conn::Error) -> Self {
         Self::Connection(error)
@@ -28,4 +40,8 @@ impl<A> From<&Error<A>> for numbers::ErrorCode {
         }
     }
 }
-use crate::frame::numbers;
+use std::fmt;
+
+use sark_core::life::session::report::{Report, Scope};
+
+use crate::{frame::numbers, stream};

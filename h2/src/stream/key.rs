@@ -1,13 +1,18 @@
 use core::num::NonZero;
 use o3::{
     base::num::bounded,
-    depot::{self, index::Stored, queue::links},
+    depot::{
+        self,
+        index::Stored,
+        map::keyed::exact::{self, Index as _},
+        queue::links,
+    },
 };
 use sark_core::manifold;
 
 use crate::{
     conn::registry,
-    stream::{Id, Nonzero},
+    stream::{Id, Nonzero, sealed},
 };
 
 /// ABA-safe active stream identity in one machine word.
@@ -27,7 +32,7 @@ impl Key {
 
     #[doc(hidden)]
     pub fn identity(self) -> u64 {
-        manifold::raw::Key::identity(self).get()
+        self.word().get()
     }
 }
 
@@ -65,7 +70,7 @@ unsafe impl depot::raw::Key for Key {
     }
 
     fn into_raw(self) -> u64 {
-        manifold::raw::Key::identity(self).get()
+        self.word().get()
     }
 
     fn from_raw(stored: Stored<Self>) -> Self {
@@ -77,13 +82,26 @@ unsafe impl depot::raw::Key for Key {
     }
 }
 
-// SAFETY: The high word is nonzero and the low word is exactly the physical slot.
-unsafe impl manifold::raw::Key for Key {
-    fn identity(self) -> NonZero<u64> {
+impl exact::Index for Key {
+    fn index(self) -> usize {
+        self.slot.into_usize()
+    }
+
+    fn word(self) -> NonZero<u64> {
         const WORD: NonZero<u64> = NonZero::<u64>::MIN.saturating_add(u32::MAX as u64);
         NonZero::<u64>::from(self.id.0).saturating_mul(WORD) | u64::from(self.slot.get())
     }
+
+    fn key(word: exact::Stored<Self>) -> Self {
+        let (id, slot) = sealed::parts(word);
+        Self {
+            id: Nonzero(id),
+            slot,
+        }
+    }
 }
+
+impl manifold::raw::Key for Key {}
 
 const _: () = assert!(core::mem::size_of::<Key>() == core::mem::size_of::<u64>());
 const _: () = assert!(core::mem::size_of::<Option<Key>>() == core::mem::size_of::<u64>());

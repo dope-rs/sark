@@ -1,29 +1,43 @@
 use crate::{
-    Cursor, pump,
-    server::deadline::{Body, Head, Progress},
-    switch::{self, Engine as _},
-    wire::{self, head::Connection},
+    Cursor, Egress, pump,
+    server::deadline::{self, Body, Head, Progress},
+    switch,
+    wire::{Failure::Pump, head::Connection, recv::BODY_CAPACITY},
 };
-use core::{mem::MaybeUninit, ops::ControlFlow, pin::Pin};
+use core::{
+    mem::{self, MaybeUninit},
+    ops::ControlFlow,
+    pin::Pin,
+};
 use dope::{
-    core::driver::{self, route::Identity},
+    core::{
+        driver::{self, route::Identity, schedule::app},
+        io::transfer,
+    },
     manifold::network::{
-        conn::egress::{self, Pending, exec, reserve},
+        conn::{
+            Stated,
+            egress::{self, exec, reserve},
+        },
         listener::conn::{
-            Ctx, Failure, Id,
+            Bundle, Ctx, Failure, Id, Spec,
             write::{self, HEADER_CAPACITY, error},
         },
-        wire::{Spec, receive::discard},
+        wire::{self, receive::discard},
     },
 };
 use o3::mem::slot::Occupied;
-use sark_core::{life::sequence, manifold::Content};
-use sark_http::field::date;
+use sark_core::{
+    duplex::{self, machine},
+    life::sequence,
+    manifold::Content,
+};
+use sark_http::{field::date, h1::head, payload::fixed};
 
 mod check;
 mod conn;
-pub use conn::Conn;
 mod dispatch;
+pub use conn::Conn;
 pub mod output;
 pub mod raw;
 mod request;
@@ -32,49 +46,37 @@ mod writer;
 
 pub use check::Check;
 pub use dispatch::Dispatch;
+use output::Polling;
 pub use request::Request;
-use request::{extend, fragment};
 pub use writer::Writer;
-use writer::{MINIMUM, commit_fixed, commit_inline, copied, publish, reject, retire};
+use writer::{MINIMUM, commit_bytes, copied, publish, recorded_bytes, reject, retire};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Flow {
+pub enum Flow<'turn, 'd> {
     Continue,
-    Admitted,
+    Admitted(Option<app::Lease<'turn, 'd>>),
     Closed,
 }
 
-type Completion = Result<Result<Flow, egress::Failure>, pump::Reject>;
+type Completion<'turn, 'd> = Result<Result<Flow<'turn, 'd>, egress::Failure>, pump::Reject>;
 
-type Slot<
-    'out,
-    'a,
-    'w,
+type Slot<'out, 'turn, 'a, 'w, 'd, ID, W, B, K, M, N> =
+    Occupied<'out, Egress<'turn, 'a, 'w, 'd, ID, W, B, K, M, N>>;
+
+type Bound<'d, X> = <<X as Spec<'d>>::Mode as exec::Mode>::Bound;
+type BodySlot<'out, 'turn, 'a, 'w, 'd, X, const MEASURED: bool = false> =
+    Occupied<'out, write::raw::Staged<'turn, 'a, 'w, 'd, X, Bound<'d, X>, MEASURED>>;
+
+type Lane<'d, D, ID, W, L> = Bundle<
     'd,
     ID,
     W,
-    B,
-    K,
-    M,
-    const OWNED: bool = false,
-    const MEASURED: bool = false,
-> = Occupied<
-    'out,
-    write::raw::Output<
-        'a,
-        'w,
-        'd,
-        ID,
-        W,
-        B,
-        K,
-        M,
-        reserve::Capacity<HEADER_CAPACITY>,
-        <M as exec::Mode>::Bound,
-        OWNED,
-        MEASURED,
-    >,
+    Content<'d, <D as Dispatch<'d, ID, W, L>>::Frame>,
+    <L as sequence::Mode<Id<'d, ID>>>::TransportTag,
+    <D as Dispatch<'d, ID, W, L>>::Mode,
+    <D as Dispatch<'d, ID, W, L>>::Connection,
 >;
+
+type Context<'a, 'w, 'd, D, ID, W, L> = Ctx<'a, 'w, 'd, Lane<'d, D, ID, W, L>>;
 
 type Turn<'turn, 'd, D, ID, W, L> = raw::Turn<
     'turn,
@@ -89,22 +91,44 @@ type Turn<'turn, 'd, D, ID, W, L> = raw::Turn<
 type Scope<'s, 'turn, 'd, D, ID, W, L> =
     raw::RequestScope<'s, <D as Dispatch<'d, ID, W, L>>::Request, Turn<'turn, 'd, D, ID, W, L>, L>;
 
-type Native<'out, 'a, 'w, 'd, D, ID, W, L> = Slot<
-    'out,
+type Output<'turn, 'a, 'w, 'd, D, ID, W, L> = write::raw::Turn<
+    'turn,
     'a,
     'w,
     'd,
-    ID,
-    W,
-    Content<'d, <D as Dispatch<'d, ID, W, L>>::Frame>,
-    <L as sequence::Mode<Id<'d, ID>>>::TransportTag,
-    <D as Dispatch<'d, ID, W, L>>::Mode,
+    Lane<'d, D, ID, W, L>,
+    Bound<'d, Lane<'d, D, ID, W, L>>,
+    true,
 >;
 
-type Step<N> = ControlFlow<Completion, N>;
+type Native<'out, 'turn, 'a, 'w, 'd, D, ID, W, L> =
+    Occupied<'out, Output<'turn, 'a, 'w, 'd, D, ID, W, L>>;
 
-type Drive<'a, 'ctx, 'w, 'd, ID, W, B, K, M, L> =
-    output::raw::Turn<'a, 'd, L, Ctx<'ctx, 'w, 'd, ID, W, Content<'d, B>, K, M>>;
+#[repr(transparent)]
+pub struct Admitted<N, const ROOM: usize = { writer::MINIMUM }>(pub(crate) N);
+
+impl<N> Admitted<N, 0> {
+    pub const fn new(output: N) -> Self {
+        Self(output)
+    }
+}
+
+impl<N, const ROOM: usize> Admitted<N, ROOM> {
+    pub fn into_inner(self) -> N {
+        self.0
+    }
+}
+
+type Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L> =
+    output::raw::Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>;
+
+type Step<'step, 'turn, 'd> =
+    ControlFlow<output::raw::Done<'step, 'turn, 'd>, output::raw::Proof<'step, true>>;
+
+type Drive<'a, 'ctx, 'w, 'd, D, ID, W, L> =
+    output::raw::Turn<'a, 'd, L, Context<'ctx, 'w, 'd, D, ID, W, L>>;
+
+const LINE_REREAD: usize = 8192;
 
 pub struct Worker<'a, D, L> {
     pub app: Pin<&'a mut D>,
@@ -112,211 +136,301 @@ pub struct Worker<'a, D, L> {
     pub clock: &'a date::Clock,
 }
 
+enum Run {
+    Continue,
+    Polled,
+    Closed,
+}
+
+enum Resume<'d> {
+    Idle,
+    Input,
+    Reason(fixed::Body<'d>),
+}
+
+enum Sent<'d> {
+    Poll,
+    Resume(Resume<'d>),
+}
+
+pub struct AfterSend<'d> {
+    mode: switch::Mode,
+    sent: Sent<'d>,
+}
+
 impl<D, L> Worker<'_, D, L> {
-    fn run<'w, 'd: 'w, ID, W>(
+    pub fn sent<'w, 'd: 'w, ID, W, Duplex>(
+        &mut self,
+        session: &mut Conn<'d, D::Request, D::Activity, L::Session, D::Switch>,
+        mut ctx: Context<'_, 'w, 'd, D, ID, W, L>,
+        driver: &mut driver::Local<'d>,
+        selected: AfterSend<'d>,
+    ) where
+        ID: Identity,
+        W: wire::Spec + 'd,
+        L: deadline::Mode<'d, ID, TransportTag: 'd>,
+        D: Dispatch<'d, ID, W, L, Switch: switch::Engine<'d, Live = machine::Machine<'d, Duplex>>>,
+        Duplex: duplex::Session<'d>,
+        for<'mode> reserve::Capacity<HEADER_CAPACITY>:
+            TryFrom<&'mode <D::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
+    {
+        use switch::Engine as _;
+        if D::Switch::SCRATCH != 0 && !matches!(selected.mode, switch::Mode::Http) {
+            let wake = ctx.control().wake_target();
+            ctx = match ctx.try_drain() {
+                Ok(mut drained) => {
+                    if matches!(session.drained(&mut drained), machine::Progress::Turn) {
+                        wake.wake();
+                    }
+                    return;
+                }
+                Err(ctx) => ctx,
+            };
+        }
+        let id = ctx.id();
+        let now = self.life.begin(driver.driver_ref().clock().now());
+        let progress =
+            self.send::<false, _, _>(session, id, &mut ctx, driver, selected.mode, selected.sent);
+        if let Err(cause) = self
+            .life
+            .finish(id, now, progress.head, progress.body)
+            .try_apply(&mut ctx, now)
+        {
+            ctx.reject(Failure::Deadline(cause));
+        }
+    }
+
+    fn run<'turn, 'w, 'd: 'w, ID, W>(
         &mut self,
         session: &mut Conn<'d, D::Request, D::Activity, L::Session, D::Switch>,
         id: Id<'d, ID>,
-        ctx: &mut Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        ctx: &mut Context<'turn, 'w, 'd, D, ID, W, L>,
         mut fresh: &[u8],
         driver: &mut driver::Local<'d>,
         tail: &mut pump::Tail<<D::Switch as switch::Engine<'d>>::Staged>,
-    ) -> (Flow, Progress)
+    ) -> (Run, Progress)
     where
         ID: Identity,
-        W: Spec + 'd,
+        W: wire::Spec + 'd,
         L: sequence::Mode<Id<'d, ID>, TransportTag: 'd>,
         D: Dispatch<'d, ID, W, L>,
         for<'mode> reserve::Capacity<HEADER_CAPACITY>:
             TryFrom<&'mode <D::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
     {
-        let app = &mut self.app;
-        let life = &mut *self.life;
-        let clock = self.clock;
-        *tail = pump::Tail::Empty;
-        'ready: {
-            let error = 'buffer: {
-                let op = match session.transitions.mode() {
-                    switch::Mode::Switching(kind) => pump::Operation::Switch(kind),
-                    switch::Mode::Raw(kind) => break 'buffer pump::Reject::Raw(kind),
-                    switch::Mode::Http if output::Activity::is_active(&session.response.active) => {
-                        pump::Operation::Task
-                    }
-                    switch::Mode::Http => {
+        let (flow, progress) = 'run: {
+            let app = &mut self.app;
+            let life = &mut *self.life;
+            let clock = self.clock;
+            let origin = fresh.len();
+            let prefix = mem::take(&mut session.prefix);
+            if !prefix.as_ref().is_empty()
+                && let Err(error) = pump::Operation::Prepare.write(&mut session.recv, prefix.as_ref())
+            {
+                life.diagnostic(&Pump(error));
+                ctx.close_after(Stated::Capacity);
+                break 'run (Flow::Closed, Progress::default());
+            }
+            'ready: {
+                let error = 'buffer: {
+                    if !output::Activity::is_active(&session.response.active) {
                         if session.response.connection == Connection::Close
                             || session.response.reason.is_some()
                         {
                             session.receive.discard -= fresh.len().min(session.receive.discard);
-                            return (Flow::Continue, Progress::default());
+                            break 'run (Flow::Continue, Progress::default());
                         }
                         if session.receive.discard != 0 {
                             let take = fresh.len().min(session.receive.discard);
-                            let (_, rest) = fresh.split_at(take);
-                            if let Err(error) =
-                                pump::Operation::Append.write(&mut session.recv, rest)
-                            {
-                                break 'buffer error;
-                            }
-                            session.receive.discard -= take;
-                            if rest.is_empty() {
+                            fresh = &fresh[take..];
+                            if fresh.is_empty() {
+                                session.receive.discard -= take;
                                 let head = if session.receive.discard == 0 {
                                     Head::Ready
                                 } else {
                                     Head::Unchanged
                                 };
-                                return (Flow::Continue, Progress::new(head, Body::None));
+                                break 'run (Flow::Continue, Progress::new(head, Body::None));
                             }
-                            fresh = &[];
+                            if !session.recv.is_empty() || fresh.len() > BODY_CAPACITY {
+                                if let Err(error) =
+                                    pump::Operation::Append.write(&mut session.recv, fresh)
+                                {
+                                    break 'buffer error;
+                                }
+                                fresh = &[];
+                            }
+                            session.receive.discard = 0;
+                        }
+                        if session.receive.partial {
+                            let kept = session.recv.as_ref();
+                            let total = kept.len().saturating_add(fresh.len());
+                            let lined = kept.last() != Some(&b'\r')
+                                && (kept.len() > LINE_REREAD || kept.contains(&b'\n'));
+                            if lined && total <= head::MAX_BYTES && !fresh.contains(&b'\n') {
+                                if let Err(error) =
+                                    pump::Operation::Append.write(&mut session.recv, fresh)
+                                {
+                                    break 'buffer error;
+                                }
+                                break 'run (
+                                    Flow::Continue,
+                                    Progress::new(Head::Pending, Body::None),
+                                );
+                            }
+                            session.receive.partial = false;
                         }
                         break 'ready;
                     }
+                    match pump::Operation::Task.write(&mut session.recv, fresh) {
+                        Ok(()) => break 'run (Flow::Continue, Progress::default()),
+                        Err(error) => error,
+                    }
                 };
-                match op.write(&mut session.recv, fresh) {
-                    Ok(()) => return (Flow::Continue, Progress::default()),
-                    Err(error) => error,
-                }
-            };
-            life.diagnostic(&wire::Failure::Pump(error));
-            ctx.close_after();
-            return (Flow::Closed, Progress::default());
-        }
-        let cause = 'admit: {
-            let mut backing = MaybeUninit::uninit();
-            let mut native = match write::raw::Output::try_new(ctx, driver, &mut backing) {
-                Ok(native) => native,
-                Err(cause) => break 'admit cause,
-            };
-            let mut input = if session.recv.is_empty() {
-                Cursor::Borrowed((&mut session.recv, fresh))
-            } else {
-                if let Err(error) = pump::Operation::Prepare.write(&mut session.recv, fresh) {
-                    drop(native);
-                    ctx.close_after();
-                    life.diagnostic(&wire::Failure::Pump(error));
-                    return (Flow::Closed, Progress::default());
-                }
-                Cursor::Buffered(&mut session.recv)
-            };
-            let mut turn = raw::Turn {
-                clock,
-                id,
-                receive: &mut session.receive,
-                writer: Writer {
-                    capture: L::Response::default(),
-                    connection: session.response.connection,
-                    output: &mut session.response,
-                    checkpoint: 0,
-                    remaining: 32,
-                },
-                transitions: &mut session.transitions,
-                tail,
-                origin: fresh.len(),
-                progress: Progress::default(),
-            };
-            let result = 'dispatch: {
-                while turn.writer.remaining != 0 {
-                    let written = native.written();
-                    if written.get() > (HEADER_CAPACITY - MINIMUM) as u32
-                        || matches!(turn.writer.connection, Connection::Close)
-                        || (input.as_ref().is_empty() && !session.state.has_work())
-                    {
-                        break;
-                    }
-                    turn.writer.remaining -= 1;
-                    turn.progress.head = Head::Ready;
-                    turn.writer.checkpoint = written.into_usize();
-                    match app.as_mut().dispatch(
-                        &mut input,
-                        &mut session.state,
-                        &mut turn,
-                        life,
-                        native,
-                    ) {
-                        ControlFlow::Continue(next) => native = next,
-                        ControlFlow::Break(result) => break 'dispatch result,
-                    }
-                }
-                turn.idle(&session.state, &mut input, native, life)
-            };
-            let raw::Turn {
-                receive,
-                writer: Writer {
-                    capture: _capture, ..
-                },
-                tail,
-                mut progress,
-                ..
-            } = turn;
-            if receive.discard != 0 || session.state.has_input() {
-                progress.head = Head::Body;
+                life.diagnostic(&Pump(error));
+                ctx.close_after(Stated::Capacity);
+                break 'run (Flow::Closed, Progress::default());
             }
-            let flow = match result {
-                Ok(Ok(Flow::Closed)) => return (Flow::Closed, Progress::default()),
-                Ok(Ok(flow)) => flow,
-                Ok(Err(cause)) => {
-                    ctx.reject(Failure::Write(cause));
+            let cause = 'admit: {
+                let mut backing = MaybeUninit::uninit();
+                let native = match write::raw::Turn::try_admit::<true>(ctx, driver, &mut backing) {
+                    Ok(native) => native,
+                    Err(cause) => break 'admit cause,
+                };
+                if fresh.is_empty() && session.recv.is_empty() && !session.state.has_work() {
+                    drop(write::raw::Turn::finish(native, write::End::Open));
                     *tail = pump::Tail::Empty;
-                    return (Flow::Closed, Progress::default());
-                }
-                Err(error) => {
-                    ctx.close_after();
-                    life.diagnostic(&wire::Failure::Pump(error));
-                    return (Flow::Closed, Progress::default());
-                }
-            };
-            if let Some(prefix) = discard::Prefix::try_new(receive.discard)
-                && matches!(ctx.try_discard(prefix), discard::Start::Started)
-            {
-                receive.discard = 0;
-            }
-            return (flow, progress);
-        };
-        match cause {
-            error::Admission::Deferred(_) => {
-                let body = session.state.has_input();
-                let progress = match (fresh.is_empty(), body) {
-                    (false, true) => Progress::new(Head::Body, Body::Progress),
-                    (false, false) => Progress::new(Head::Pending, Body::None),
-                    (true, false) if !session.recv.is_empty() => {
-                        Progress::new(Head::Pending, Body::None)
+                    session.response.connection = Connection::KeepAlive;
+                    let mut progress = Progress::default();
+                    if session.state.has_input() {
+                        progress.head = Head::Body;
                     }
-                    (true, _) => Progress::default(),
+                    break 'run (Flow::Continue, progress);
+                }
+                let mut input = if session.recv.is_empty() {
+                    Cursor::Borrowed((&mut session.recv, fresh))
+                } else {
+                    if let Err(error) = pump::Operation::Prepare.write(&mut session.recv, fresh) {
+                        drop(native);
+                        ctx.close_after(Stated::Capacity);
+                        life.diagnostic(&Pump(error));
+                        break 'run (Flow::Closed, Progress::default());
+                    }
+                    Cursor::Buffered(&mut session.recv)
                 };
-                match pump::Operation::Append.write(&mut session.recv, fresh) {
-                    Ok(()) => (Flow::Continue, progress),
+                let mut turn = raw::Turn {
+                    clock,
+                    id,
+                    receive: &mut session.receive,
+                    writer: Writer {
+                        capture: L::Response::default(),
+                        connection: Connection::KeepAlive,
+                        output: &mut session.response,
+                        checkpoint: 0,
+                        remaining: 32,
+                    },
+                    transitions: &mut session.transitions,
+                    tail,
+                    origin,
+                    progress: Progress::default(),
+                };
+                let result = dispatch::run(
+                    app.as_mut(),
+                    &mut input,
+                    &mut session.state,
+                    &mut turn,
+                    life,
+                    native,
+                );
+                let raw::Turn {
+                    receive,
+                    writer:
+                        Writer {
+                            capture: _capture, ..
+                        },
+                    tail,
+                    mut progress,
+                    ..
+                } = turn;
+                if receive.discard != 0 || session.state.has_input() {
+                    progress.head = Head::Body;
+                }
+                let flow = match result {
+                    Ok(Ok(Flow::Closed)) => break 'run (Flow::Closed, Progress::default()),
+                    Ok(Ok(flow)) => flow,
+                    Ok(Err(cause)) => {
+                        ctx.reject(Failure::Write(cause));
+                        *tail = pump::Tail::Empty;
+                        break 'run (Flow::Closed, Progress::default());
+                    }
                     Err(error) => {
-                        life.diagnostic(&wire::Failure::Pump(error));
-                        ctx.close_after();
-                        (Flow::Closed, Progress::new(progress.head, Body::None))
+                        ctx.close_after(Stated::Capacity);
+                        life.diagnostic(&Pump(error));
+                        break 'run (Flow::Closed, Progress::default());
+                    }
+                };
+                if let Some(prefix) = transfer::NonZero::try_new(receive.discard)
+                    && matches!(ctx.try_discard(prefix), discard::Start::Started)
+                {
+                    receive.discard = 0;
+                }
+                break 'run (flow, progress);
+            };
+            match cause {
+                error::Admission::Deferred(_) => {
+                    let body = session.state.has_input();
+                    let progress = match (fresh.is_empty(), body) {
+                        (false, true) => Progress::new(Head::Body, Body::Progress),
+                        (false, false) => Progress::new(Head::Pending, Body::None),
+                        (true, false) if !session.recv.is_empty() => {
+                            Progress::new(Head::Pending, Body::None)
+                        }
+                        (true, _) => Progress::default(),
+                    };
+                    match pump::Operation::Append.write(&mut session.recv, fresh) {
+                        Ok(()) => (Flow::Continue, progress),
+                        Err(error) => {
+                            life.diagnostic(&Pump(error));
+                            ctx.close_after(Stated::Capacity);
+                            (Flow::Closed, Progress::new(progress.head, Body::None))
+                        }
                     }
                 }
+                error::Admission::Closed => (Flow::Closed, Progress::default()),
+                error::Admission::Rejected(cause) => {
+                    ctx.reject(Failure::Write(egress::Failure::Capacity(cause)));
+                    (Flow::Closed, Progress::default())
+                }
             }
-            error::Admission::Closed => (Flow::Closed, Progress::default()),
-            error::Admission::Rejected(cause) => {
-                ctx.reject(Failure::Write(egress::Failure::Capacity(cause)));
-                (Flow::Closed, Progress::default())
+        };
+        let result = match flow {
+            Flow::Admitted(work) => {
+                let _ = self.poll::<true, _, _>(
+                    &mut session.response,
+                    ctx,
+                    driver,
+                    Polling::from_work(work),
+                );
+                Run::Polled
             }
-        }
+            Flow::Continue => Run::Continue,
+            Flow::Closed => Run::Closed,
+        };
+        (result, progress)
     }
 
-    fn poll<'w, 'd: 'w, const ACTIVATE: bool, ID, W>(
+    fn poll<'turn, 'w, 'd: 'w, const ACTIVATE: bool, ID, W>(
         &mut self,
         response: &mut output::raw::Response<'d, D::Activity, L::Session>,
-        ctx: &mut Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        ctx: &mut Context<'turn, 'w, 'd, D, ID, W, L>,
         driver: &mut driver::Local<'d>,
-        polling: bool,
+        polling: Polling<'turn, 'd>,
     ) -> ControlFlow<()>
     where
         ID: Identity,
-        W: Spec + 'd,
+        W: wire::Spec + 'd,
         L: sequence::Mode<Id<'d, ID>, TransportTag: 'd>,
         D: Dispatch<'d, ID, W, L>,
     {
-        if !output::Activity::is_active(&response.active)
-            || (ACTIVATE && !polling && ctx.pending() == Pending::Present)
-        {
-            return ControlFlow::Continue(());
-        }
         self.app.as_mut().poll::<ACTIVATE>(
             response,
             &mut output::raw::Turn {
@@ -324,48 +438,53 @@ impl<D, L> Worker<'_, D, L> {
                 clock: self.clock,
                 ctx,
                 driver,
-                polling,
             },
+            polling,
         )
     }
 
-    fn send<'w, 'd: 'w, ID, W>(
+    fn send<'w, 'd: 'w, const POLL: bool, ID, W>(
         &mut self,
         session: &mut Conn<'d, D::Request, D::Activity, L::Session, D::Switch>,
         id: Id<'d, ID>,
-        ctx: &mut Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        ctx: &mut Context<'_, 'w, 'd, D, ID, W, L>,
         driver: &mut driver::Local<'d>,
-        polling: bool,
+        mode: switch::Mode,
+        sent: Sent<'d>,
     ) -> Progress
     where
         ID: Identity,
-        W: Spec + 'd,
+        W: wire::Spec + 'd,
         L: sequence::Mode<Id<'d, ID>, TransportTag: 'd>,
         D: Dispatch<'d, ID, W, L>,
         for<'mode> reserve::Capacity<HEADER_CAPACITY>:
             TryFrom<&'mode <D::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
     {
-        if self
-            .poll::<false, _, _>(&mut session.response, ctx, driver, polling)
-            .is_break()
-        {
-            return Progress::default();
-        }
-        if matches!(session.transitions.mode(), switch::Mode::Switching(_))
-            || session.response.send(ctx, driver).is_break()
-            || !session.can_resume()
-            || session.response.connection != Connection::KeepAlive
-        {
-            return Progress::default();
+        let resume = match sent {
+            Sent::Resume(resume) => resume,
+            Sent::Poll => {
+                if self
+                    .poll::<false, _, _>(&mut session.response, ctx, driver, POLL.into())
+                    .is_break()
+                {
+                    return Progress::default();
+                }
+                session.next_send(mode)
+            }
+        };
+        match resume {
+            Resume::Idle => return Progress::default(),
+            Resume::Reason(reason) => {
+                session.response.send_reason(reason, ctx, driver);
+                return Progress::default();
+            }
+            Resume::Input => {}
         }
         let mut tail = pump::Tail::Empty;
-        let (flow, progress) = self.run(session, id, ctx, &[], driver, &mut tail);
-        let polling = match flow {
-            Flow::Continue => polling,
-            Flow::Admitted => true,
-            Flow::Closed => return progress,
-        };
-        let _ = self.poll::<true, _, _>(&mut session.response, ctx, driver, polling);
+        let (result, progress) = self.run(session, id, ctx, &[], driver, &mut tail);
+        if matches!(result, Run::Continue) {
+            let _ = self.poll::<true, _, _>(&mut session.response, ctx, driver, POLL.into());
+        }
         progress
     }
 }

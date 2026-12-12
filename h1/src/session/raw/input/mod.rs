@@ -4,7 +4,6 @@ use crate::{
 };
 use core::{
     mem::{align_of, size_of},
-    ops::ControlFlow,
     ptr,
     task::Poll,
 };
@@ -12,10 +11,7 @@ use dope::{
     core::driver::route::Identity,
     manifold::network::{listener::conn, wire::Spec},
 };
-use o3::{
-    buffer::{hold, resident, segments, storage},
-    mem::slot,
-};
+use o3::{buffer::hold, mem::slot};
 use sark_core::{
     body::{self, admit, credit, flow},
     decode,
@@ -232,13 +228,13 @@ impl<'d, Tag: Copy, H, C: flow::raw::Codec<'d>, B: admit::Extent, Frame, ID: Ide
 {
     /// # Safety
     /// The request root holds this input and `next_tag` identifies it after its build step.
-    pub unsafe fn work<'out, 'a, 'w, D, W, L>(
+    pub unsafe fn work<'turn, 'step, 'a, 'w, D, W, L>(
         input: &mut crate::Cursor<'_, '_>,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         empty: Tag,
         next_tag: Tag,
-        native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
-    ) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
+        native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+    ) -> session::Step<'step, 'turn, 'd>
     where
         'd: 'a + 'w,
         W: Spec + 'd,
@@ -273,7 +269,7 @@ impl<'d, Tag: Copy, H, C: flow::raw::Codec<'d>, B: admit::Extent, Frame, ID: Ide
                     Ok(Poll::Ready(()))
                 }
                 Poll::Ready(Err(error)) => {
-                    let reason = wire::Failure::Route(C::reject(&error)).body();
+                    let reason = wire::Failure::Route(flow::raw::Failure::reject(&error)).body();
                     *tag = empty;
                     let loan = unsafe { ledger.bind_mut(&mut *body).into_slot() };
                     let reason = unsafe { abandon_task(fields, loan, &mut ledger, event, reason) };
@@ -281,7 +277,6 @@ impl<'d, Tag: Copy, H, C: flow::raw::Codec<'d>, B: admit::Extent, Frame, ID: Ide
                     unsafe {
                         ptr::drop_in_place(ingress);
                     }
-                    turn.receive.ranges.clear();
                     Err(reason)
                 }
             }
@@ -289,12 +284,12 @@ impl<'d, Tag: Copy, H, C: flow::raw::Codec<'d>, B: admit::Extent, Frame, ID: Ide
 
         match outcome {
             Ok(Poll::Ready(())) if !input.as_ref().is_empty() => {
-                return ControlFlow::Continue(native);
+                return native.again();
             }
             Err(reason) => turn.writer.output.reason = Some(reason),
             _ => {}
         }
-        ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life))
+        native.idle(turn, unsafe { &*state }, input, life, None)
     }
 }
 
@@ -331,7 +326,6 @@ pub(super) unsafe fn buffer_task<
     'ranges,
     'pages,
     'd,
-    const FRESH: bool,
     Tag: Copy,
     Root,
     R,
@@ -349,7 +343,7 @@ pub(super) unsafe fn buffer_task<
 ) -> Result<Poll<R::Ready>, Rejection<'d>>
 where
     R: route::Own<'d>,
-    O: session::raw::ReadHead<'input, 'cursor, 'fresh, FRESH, R, R::Head, Line>,
+    O: session::raw::ReadHead<'input, 'cursor, 'fresh, R, R::Head, Line>,
     R::Head: wire::raw::Storage<R, Line>,
 {
     let (consumed, received) = complete;
@@ -359,67 +353,52 @@ where
     let len = track.len();
     if matches!(
         received,
-        Payload::Empty | Payload::Inline(_) | Payload::Chunked(_) | Payload::Discarded(_)
+        Payload::Empty | Payload::Inline(..) | Payload::Chunked(_) | Payload::Discarded(_)
     ) && (len == 0 || track.retention() == admit::Retention::Discarded)
         && let Some(ready) = R::empty_task()
     {
         unsafe {
             head.origin
-                .borrowed(head_len, head.layout, head.params, head.fields)
+                .borrowed(head_len, head.layout, head.params, head.fields.raw)
         }?;
         return Ok(Poll::Ready(ready));
     }
     let (head, body) = 'buffer: {
         let (head, source) = match (received, track.retention()) {
-            (Payload::Inline(_), admit::Retention::Retained) => {
-                if FRESH {
-                    let (owner, body) = <R::Head as wire::raw::Storage<R, Line>>::retain_pair(
-                        input,
-                        head_len.get() as usize,
-                        consumed,
-                    )?;
-                    let head = unsafe {
-                        <R::Head as wire::raw::Storage<R, Line>>::owned(
-                            owner,
-                            head.layout,
-                            head.params,
-                            head.fields,
-                        )
-                    }?;
-                    (head, body)
-                } else {
-                    let hold = input.try_prefix(consumed).map_err(wire::Failure::Input)?;
-                    let head = unsafe { head.retained::<FRESH, R, Line>() }?;
-                    (
-                        head,
-                        segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
-                            hold,
-                        )),
+            (Payload::Inline(..), admit::Retention::Retained) => {
+                let (owner, body) = <R::Head as wire::raw::Storage<R, Line>>::retain_pair(
+                    input,
+                    head_len.get() as usize,
+                    consumed,
+                )?;
+                let head = unsafe {
+                    <R::Head as wire::raw::Storage<R, Line>>::owned(
+                        owner,
+                        head.layout,
+                        head.params,
+                        head.fields.raw,
                     )
-                }
+                }?;
+                (head, body)
             }
             (Payload::Chunked(chunks), admit::Retention::Retained) => {
                 let hold = input.try_prefix(consumed).map_err(wire::Failure::Input)?;
                 let ranges =
                     unsafe { hold::raw::Set::from_parts(&hold, chunks.into_ranges(), len) };
                 let source = ranges.try_retain().map_err(wire::Failure::View)?;
-                let head = if FRESH {
-                    let owner = <R::Head as wire::raw::Storage<R, Line>>::shared(&hold, head_len)?;
-                    unsafe {
-                        <R::Head as wire::raw::Storage<R, Line>>::owned(
-                            owner,
-                            head.layout,
-                            head.params,
-                            head.fields,
-                        )
-                    }
-                } else {
-                    unsafe { head.retained::<FRESH, R, Line>() }
+                let owner = <R::Head as wire::raw::Storage<R, Line>>::shared(&hold, head_len)?;
+                let head = unsafe {
+                    <R::Head as wire::raw::Storage<R, Line>>::owned(
+                        owner,
+                        head.layout,
+                        head.params,
+                        head.fields.raw,
+                    )
                 }?;
                 (head, source)
             }
-            (Payload::Streamed(pages), _) => {
-                let head = unsafe { head.retained::<FRESH, R, Line>() }?;
+            (Payload::Streamed(pages, _), _) => {
+                let head = unsafe { head.retained::<R, Line>() }?;
                 let body = match unsafe {
                     flow::raw::Ingress::<'d, session::raw::BodyBuffer<'d, R::Codec>>::into_body(
                         pages, track, scan,
@@ -438,10 +417,10 @@ where
                 break 'buffer (head, body);
             }
             (
-                Payload::Empty | Payload::Inline(_) | Payload::Chunked(_) | Payload::Discarded(_),
+                Payload::Empty | Payload::Inline(..) | Payload::Chunked(_) | Payload::Discarded(_),
                 _,
             ) => {
-                let head = unsafe { head.retained::<FRESH, R, Line>() }?;
+                let head = unsafe { head.retained::<R, Line>() }?;
                 (head, None)
             }
         };
@@ -463,10 +442,10 @@ where
         assert!(align_of::<Root>() >= align_of::<session::raw::TaskBuffered<'d, Tag, R, K>>());
     }
     let selected = state.cast::<session::raw::TaskBuffered<'d, Tag, R, K>>();
-    let output: slot::raw::Vacant<
+    let output: slot::Vacant<
         '_,
         session::raw::TaskRequest<'d, R, session::raw::Parts<'d, R::Codec>>,
-    > = unsafe { slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request).cast()) };
+    > = unsafe { slot::raw::Adopt::vacant(ptr::addr_of_mut!((*selected).request)) };
     let request = decode::raw::Buffered::try_buffered(output, fields, message.id, body, ())
         .map_err(|error| Rejection::Close(wire::Failure::Route(error).body()))?;
     request.into_uninit();

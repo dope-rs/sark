@@ -8,10 +8,7 @@ use dope_quic::{
 };
 use o3::{
     buffer::segments,
-    depot::arena::{
-        hash::{errors, runtime},
-        slab::key,
-    },
+    depot::{arena::slab::key, heap::keyed},
 };
 use sark_core::{
     body::{self, credit},
@@ -24,6 +21,12 @@ pub(in crate::manifold) mod exchange;
 
 #[derive(Debug)]
 pub enum Tag {}
+
+impl From<keyed::Error<key::Handle<Tag>>> for ErrorCode {
+    fn from(_: keyed::Error<key::Handle<Tag>>) -> Self {
+        Self::Internal
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::manifold) struct Identity {
@@ -46,19 +49,21 @@ impl Identity {
     pub(in crate::manifold) const fn local(self) -> resident::Local {
         self.local
     }
+
+    pub(in crate::manifold) fn entry(self) -> Option<key::Handle<Tag>> {
+        let raw = self.local.key().raw().checked_add(u64::from(u32::MAX))?;
+        key::Parts::from_raw(raw).map(key::Handle::from_parts)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Id {
     identity: Identity,
-    entry: key::Handle<runtime::Domain<Tag>>,
+    entry: key::Handle<Tag>,
 }
 
 impl Id {
-    pub(in crate::manifold) const fn from_entry(
-        id: Identity,
-        entry: key::Handle<runtime::Domain<Tag>>,
-    ) -> Self {
+    pub(in crate::manifold) const fn from_entry(id: Identity, entry: key::Handle<Tag>) -> Self {
         Self {
             identity: id,
             entry,
@@ -82,11 +87,7 @@ impl Id {
         Target::resident(local.id(), local.key())
     }
 
-    pub(in crate::manifold) const fn slot(self) -> u32 {
-        self.entry.index()
-    }
-
-    pub(in crate::manifold) const fn entry(self) -> key::Handle<runtime::Domain<Tag>> {
+    pub(in crate::manifold) const fn entry(self) -> key::Handle<Tag> {
         self.entry
     }
 }
@@ -95,8 +96,7 @@ const _: () = {
     assert!(mem::size_of::<Identity>() == mem::size_of::<resident::Local>());
     assert!(
         mem::size_of::<Id>()
-            == mem::size_of::<resident::Local>()
-                + mem::size_of::<key::Handle<runtime::Domain<Tag>>>()
+            == mem::size_of::<resident::Local>() + mem::size_of::<key::Handle<Tag>>()
     );
 };
 
@@ -104,7 +104,7 @@ const _: () = {
 /// Phase-only rejection sites map every observed phase to the same internal failure.
 #[derive(Debug)]
 pub(in crate::manifold) enum Error {
-    Lookup(errors::Lookup<Tag>),
+    Lookup,
     Identity,
     Body(body::Error),
     Segments(segments::Error),
@@ -130,11 +130,7 @@ impl Error {
                 | segments::Error::Resident(_)
                 | segments::Error::Boundary(_),
             )
-            | Self::Lookup(
-                errors::Lookup::Index { .. }
-                | errors::Lookup::Vacant { .. }
-                | errors::Lookup::Generation { .. },
-            )
+            | Self::Lookup
             | Self::Identity
             | Self::Dispatch => ErrorCode::Internal,
         }

@@ -3,41 +3,43 @@ use crate::{
     conn::{event, machine::streams},
     frame::numbers::{self, ErrorCode},
     server::{
-        RequestHead, Selected,
-        app::Response,
-        payload, response,
-        task::{Connection, identify, timers::Transitions},
+        RequestHead, Selected, lane, payload, response,
+        task::{Buffered, Connection, identify},
     },
     stream,
 };
-use o3::{depot::array::Index, mem::slot};
+use o3::mem::slot;
 use sark_core::{
     body::{self, admit, credit, flow},
-    deadline::timeline::Transition,
-    decode,
-    life::{self, exchange},
-    manifold::{schedule::ControlTurn, stream::Boundary, task::response::State},
+    deadline::{control::Transitions, timeline::Transition},
+    life::{self, Mode as _, exchange},
+    manifold::{
+        schedule::{ControlTurn, WorkClass},
+        stream::Boundary,
+        task::response::State,
+    },
     request,
     route::{self, guard},
 };
 use sark_http::{field::metadata::section::rules, method::Method};
 use std::{
     convert::Infallible,
-    mem::{self, offset_of},
+    mem::offset_of,
     ops::ControlFlow,
     ptr::{self, NonNull},
 };
 
 /// # Safety
-/// HEAD, BODY and STATUS must select the corresponding layouts of this row.
+/// Tag is the row discriminator and BufferedPrefix is its buffered request prefix.
+/// HEAD, BODY and STATUS must select their corresponding output layouts.
 pub unsafe trait Incoming<'d>: Sized {
-    type HeadTag: Copy;
-    type BodyTag: Copy;
+    type Tag: Copy;
+    type BufferedPrefix;
     type BodyState;
     fn state(value: &Self::BodyState) -> State;
-    const HEAD: Self::HeadTag;
-    const STATUS: Self::HeadTag;
-    const BODY: Self::BodyTag;
+    const HEAD: Self::Tag;
+    const STATUS: Self::Tag;
+    const BODY: Self::Tag;
 
     fn reset<C: Copy, F, E, O, M, const LOCAL: bool, const CLOSED: bool>(
         input: credit::raw::Loan<slot::Occupied<'_, Self>, O>,
@@ -86,41 +88,34 @@ pub unsafe trait Incoming<'d>: Sized {
     /// # Safety
     /// The selected row holds both Buffered layouts, tags, and the original credit loan.
     unsafe fn receive<
-        F,
-        E,
         O,
-        Owner: Copy,
-        M,
+        X,
         C,
         H,
-        Tag: Copy,
-        Prefix,
         const N: usize,
         const TASK: bool,
         const DATA: usize,
         const ADMIT: bool,
     >(
-        carrier: &mut Connection<'d, F, E>,
+        carrier: &mut Connection<'d, X::Fields, X::Evidence>,
         mut selected: Selected<'_, '_, Self, O, N>,
-        done_tag: Tag,
-        data: [event::raw::DataPayload<'d>; DATA],
+        done_tag: Self::Tag,
+        data: [event::DataPayload<'d>; DATA],
         boundary: Boundary,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        turn: &mut super::Turn<'_, '_, 'd, Owner, M, impl Sized>,
+        turn: &mut super::Turn<'_, '_, 'd, X>,
     ) where
-        F: rules::Policy,
-        E: event::Evidence,
         O: credit::Origin,
         C: flow::raw::Buffer<'d>,
-        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
+        X: lane::Plan<'d>,
     {
         use crate::server::task::input::reject::raw::close;
         const {
             assert!(DATA <= 1);
             assert!(
                 !ADMIT
-                    || offset_of!(decode::raw::Buffered<Tag,H,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered>,Prefix>,body)
-                        == offset_of!(decode::raw::Buffered<Tag,H,flow::raw::Receiver<'d,C,Infallible,Infallible,admit::Buffered,C::Parts>,Prefix>,body)
+                    || offset_of!(Buffered<'d, Self, H, C, admit::Buffered>, body)
+                        == offset_of!(Buffered<'d, Self, H, C, admit::Buffered, C::Parts>, body)
             );
         }
         let owner = turn.owner;
@@ -131,18 +126,8 @@ pub unsafe trait Incoming<'d>: Sized {
         let mut root = unsafe { selected.project(pointer.cast::<Self>()) }.into_uninit();
         let mut metadata = unsafe { original.as_ptr().read() };
         let storage = root.as_mut_ptr();
-        let selected = storage.cast::<decode::raw::Buffered<
-            Tag,
-            H,
-            flow::raw::Receiver<'d, C, Infallible, Infallible>,
-            Prefix,
-        >>();
-        let finished = storage.cast::<decode::raw::Buffered<
-            Tag,
-            H,
-            flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered>,
-            Prefix,
-        >>();
+        let selected = storage.cast::<Buffered<'d, Self, H, C>>();
+        let finished = storage.cast::<Buffered<'d, Self, H, C, admit::Buffered>>();
         let dest = unsafe { ptr::addr_of_mut!((*finished.as_ptr()).body) };
         let key = metadata.key();
         let call = exchange::Id::new(owner, key);
@@ -178,7 +163,7 @@ pub unsafe trait Incoming<'d>: Sized {
                         drop(permit);
                         drop(evidence);
                         if TASK {
-                            M::diagnostic(mode, &error);
+                            mode.diagnostic(&error);
                         }
                         break 'receive (receiver, payload::Error::Body(error).code());
                     }
@@ -186,16 +171,13 @@ pub unsafe trait Incoming<'d>: Sized {
                         drop(evidence);
                         let code;
                         if TASK {
-                            M::diagnostic(mode, rejected.error());
-                            code = ErrorCode::from(<C as flow::raw::Buffer<'d>>::reject_join(
-                                rejected.error(),
-                            ));
+                            mode.diagnostic(rejected.error());
+                            code = ErrorCode::from(flow::raw::Failure::reject(rejected.error()));
                             drop(rejected);
                             drop(permit);
                         } else {
                             let (source, error) = rejected.into_parts();
-                            code =
-                                ErrorCode::from(<C as flow::raw::Buffer<'d>>::reject_join(&error));
+                            code = ErrorCode::from(flow::raw::Failure::reject(&error));
                             drop(source);
                             drop(permit);
                             drop(error);
@@ -210,14 +192,7 @@ pub unsafe trait Incoming<'d>: Sized {
                 return;
             }
             receiver.into_uninit();
-            let body = match unsafe {
-                decode::raw::Buffered::<
-                    Tag,
-                    H,
-                    flow::raw::Receiver<'d, C, Infallible, Infallible>,
-                    Prefix,
-                >::buffer(&mut root)
-            } {
+            let body = match unsafe { Buffered::<'d, Self, H, C>::buffer(&mut root) } {
                 Ok(()) => unsafe {
                     root.reborrow()
                         .project(NonNull::new_unchecked(dest))
@@ -233,7 +208,7 @@ pub unsafe trait Incoming<'d>: Sized {
                     };
                     drop(evidence);
                     if TASK {
-                        M::diagnostic(mode, &error);
+                        mode.diagnostic(&error);
                     }
                     break 'receive (receiver, payload::Error::Body(error).code());
                 }
@@ -253,11 +228,8 @@ pub unsafe trait Incoming<'d>: Sized {
             }
             if ADMIT || !TASK {
                 metadata.move_to_back(
-                    if carrier.protocol().queued() >= limits.max_outbound_bytes {
-                        Index::<N>::at::<4>()
-                    } else {
-                        Index::<N>::at::<0>()
-                    },
+                    WorkClass::Control
+                        .egress_lane(carrier.protocol().queued() >= limits.max_outbound_bytes),
                 );
             }
             if ADMIT && let Some(observer) = mode.observer() {
@@ -266,19 +238,10 @@ pub unsafe trait Incoming<'d>: Sized {
             return;
         };
         metadata.into_uninit();
-        let prefix = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::addr_of_mut!((*selected.as_ptr()).prefix)
-                    .cast::<mem::MaybeUninit<Prefix>>(),
-            )
-            .assume_init()
-        };
-        let head = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::addr_of_mut!((*selected.as_ptr()).head).cast::<mem::MaybeUninit<H>>(),
-            )
-            .assume_init()
-        };
+        let prefix =
+            unsafe { slot::raw::Adopt::occupied(ptr::addr_of_mut!((*selected.as_ptr()).prefix)) };
+        let head =
+            unsafe { slot::raw::Adopt::occupied(ptr::addr_of_mut!((*selected.as_ptr()).head)) };
         drop(prefix);
         drop(head);
         let release = receiver.release();
@@ -307,7 +270,7 @@ pub unsafe trait Incoming<'d>: Sized {
         const DATA: usize,
     >(
         input: Selected<'_, '_, Self, O, N>,
-        data: [event::raw::DataPayload<'d>; DATA],
+        data: [event::DataPayload<'d>; DATA],
         boundary: Boundary,
         ledger: &mut credit::raw::Ledger<'_, O>,
         carrier: &mut Connection<'d, F, E>,
@@ -317,7 +280,7 @@ pub unsafe trait Incoming<'d>: Sized {
         O: credit::Origin,
         F: rules::Policy,
         E: event::Evidence,
-        M: life::Mode<C, stream::Key, Observer: Transitions>,
+        M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
     {
         use crate::server::task::input::reject::raw::close;
         let key = input.key();
@@ -338,13 +301,13 @@ pub unsafe trait Incoming<'d>: Sized {
 
     fn output<O, C: Copy, M, const N: usize, const DATA: usize, const OBSERVE: bool>(
         input: Selected<'_, '_, Self, O, N>,
-        data: [event::raw::DataPayload<'d>; DATA],
+        data: [event::DataPayload<'d>; DATA],
         boundary: Boundary,
         owner: C,
         mode: &mut M,
     ) where
         O: credit::Origin,
-        M: life::Mode<C, stream::Key, Observer: Transitions>,
+        M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
     {
         const {
             assert!(DATA <= 1);
@@ -361,44 +324,35 @@ pub unsafe trait Incoming<'d>: Sized {
 
     /// # Safety
     /// The row owns the guarded Buffered product and its original credit loan.
-    unsafe fn guard_end<'row, 'value, Q, C, G, S, Tag: Copy, O, F, Owner: Copy, M, P>(
+    unsafe fn guard_end<'row, 'value, Q, G, S, O, X>(
         selected: Selected<'row, 'value, Self, O, 9>,
         method: &Method,
-        ready: Tag,
+        ready: Self::Tag,
         app: &S,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        carrier: &mut Connection<'d, F>,
-        turn: &mut super::Turn<'_, '_, 'd, Owner, M, P>,
+        carrier: &mut Connection<'d, X::Fields>,
+        turn: &mut super::Turn<'_, '_, 'd, X>,
     ) -> (
         ControlFlow<numbers::ErrorCode>,
         ControlTurn<crate::conn::DataBlock>,
     )
     where
-        Q: route::Schema<Body = C>,
+        Q: route::Schema,
         Q::Head: request::Read<Q>,
-        C: flow::raw::Buffer<'d>,
         G: guard::Guard<S>,
         O: credit::Origin,
-        F: rules::Policy,
-        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<Owner, stream::Key>>,
+        X: lane::Plan<'d, Evidence = event::Retirement>,
     {
         use crate::server::task::input::guard::raw::{check, project_request};
         let selected = match unsafe {
             check::<
                 Self,
                 Q,
-                flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered>,
-                mem::MaybeUninit<response::Head<'d>>,
-                Tag,
+                flow::raw::Receiver<'d, Q::Body, Infallible, Infallible, admit::Buffered>,
                 G,
                 S,
                 O,
-                F,
-                event::Retirement,
-                Owner,
-                M,
-                P,
+                X,
                 false,
             >(selected, method, app, ledger, carrier, turn)
         } {
@@ -409,19 +363,17 @@ pub unsafe trait Incoming<'d>: Sized {
             project_request::<
                 Self,
                 Q,
-                flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered>,
-                mem::MaybeUninit<response::Head<'d>>,
-                Tag,
+                flow::raw::Receiver<'d, Q::Body, Infallible, Infallible, admit::Buffered>,
                 O,
-                9,
             >(selected, ready)
         };
         let metadata = selected.as_mut_ptr();
-        let pointer = unsafe { (*metadata.as_ptr()).as_mut_ptr() }.cast::<decode::raw::Buffered<
-            Tag,
+        let pointer = unsafe { (*metadata.as_ptr()).as_mut_ptr() }.cast::<Buffered<
+            'd,
+            Self,
             RequestHead<Q>,
-            flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered>,
-            mem::MaybeUninit<response::Head<'d>>,
+            Q::Body,
+            admit::Buffered,
         >>();
         let body = unsafe {
             selected.project(NonNull::new_unchecked(ptr::addr_of_mut!(
@@ -435,11 +387,8 @@ pub unsafe trait Incoming<'d>: Sized {
         drop(evidence);
         body.into_uninit();
         row.move_to_back(
-            if carrier.protocol().queued() >= turn.limits.max_outbound_bytes {
-                Index::at::<4>()
-            } else {
-                Index::at::<0>()
-            },
+            WorkClass::Control
+                .egress_lane(carrier.protocol().queued() >= turn.limits.max_outbound_bytes),
         );
         if let Some(observer) = turn.mode.observer() {
             Transitions::transition(observer, call.stream(), Transition::ResponseReady);

@@ -3,7 +3,7 @@ use dope::core::driver::{
     route::{Identity, KeyTag},
 };
 use dope::manifold::app::creation;
-use dope::manifold::network::listener::handler::{self, failures};
+use dope::manifold::network::listener::handler;
 use dope::manifold::network::{
     conn::{egress::exec, pool::change},
     listener,
@@ -11,6 +11,7 @@ use dope::manifold::network::{
 };
 use dope::net::link::egress::data;
 use dope::runtime::random::HashState;
+use o3::base::cell::region;
 use sark_core::life::{mode, session};
 use std::mem;
 
@@ -25,7 +26,7 @@ type Preparation<'w, 'd, ID, W, B, E, K, X, M, P> = Result<
 >;
 
 #[must_use]
-pub struct Tasks<C, M = mode::Disabled, P = failures::Close> {
+pub struct Tasks<C, M = mode::Disabled, P = ()> {
     plan: C,
     task_cap: usize,
     mode: M,
@@ -37,8 +38,8 @@ impl<ID: Identity> Tasks<Plan<ID>> {
         Self {
             plan,
             task_cap,
-            mode: mode::Disabled,
-            fault: failures::Close,
+            mode: mode::Disabled(()),
+            fault: (),
         }
     }
 }
@@ -73,11 +74,28 @@ impl<ID: Identity, M, P> Tasks<Plan<ID>, M, P> {
         self
     }
 
+    pub fn into_install<'w, W: Spec, B>(
+        self,
+        wire: B,
+    ) -> (Tasks<server::Plan, M, P>, super::Install<'w, ID, W, B>) {
+        let (install, plan) = self.plan.into_install(wire);
+        (
+            Tasks {
+                plan,
+                task_cap: self.task_cap,
+                mode: self.mode,
+                fault: self.fault,
+            },
+            install,
+        )
+    }
+
     pub fn prepare_in<'w, 'd: 'w, W, B, E, K: Copy + 'd, X: exec::Mode>(
         self,
         wire: B,
         hash: HashState<'d>,
         driver: &mut driver::Local<'d>,
+        seed: region::Seed<'d, ID::Path>,
     ) -> Preparation<'w, 'd, ID, W, B, E, K, X, M, P>
     where
         ID: 'd,
@@ -85,17 +103,8 @@ impl<ID: Identity, M, P> Tasks<Plan<ID>, M, P> {
         B: change::Prepare<'w, 'd, ID, W>,
         E: data::raw::Payload<'d> + 'd,
     {
-        let (install, plan) = self.plan.into_install(wire);
-        let listener = install.prepare(hash, driver)?;
-        Ok((
-            Tasks {
-                plan,
-                task_cap: self.task_cap,
-                mode: self.mode,
-                fault: self.fault,
-            },
-            listener,
-        ))
+        let (tasks, install) = self.into_install(wire);
+        Ok((tasks, install.prepare(hash, driver, seed)?))
     }
 }
 

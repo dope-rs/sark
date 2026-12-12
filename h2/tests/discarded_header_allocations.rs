@@ -71,12 +71,8 @@ fn refusal_avoids_scratch() {
                     });
                     result.expect("discard oversized indexed literal");
                     assert_eq!(count, 0);
-                    assert_eq!(
-                        Wire::new(server.protocol().output().0)
-                            .try_reset()
-                            .expect("reset"),
-                        Some((Id::FIRST_CLIENT, ErrorCode::RefusedStream)),
-                    );
+                    Wire::new(server.protocol().output().0)
+                        .assert_reset(Id::FIRST_CLIENT, ErrorCode::RefusedStream);
                 }
             }
         }

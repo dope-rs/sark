@@ -12,7 +12,7 @@ use crate::{
 
 pub(in crate::conn) struct Section<'q, 'd> {
     pub(super) target: stream::Target,
-    pub(super) content: output::Content<'d>,
+    pub(in crate::conn::io) content: output::Content<'d>,
     pub(in crate::conn::io) qpack: encoder::Commit<'q>,
 }
 

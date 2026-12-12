@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use crate::block::Initial;
 use core::{
     convert::Infallible,
@@ -5,11 +7,14 @@ use core::{
     ops::ControlFlow,
     ptr::{self, NonNull},
 };
-use o3::buffer::{
-    self, Residency, bytes,
-    hold::Charge,
-    resident, segments,
-    storage::{self, Shared},
+use o3::{
+    buffer::{
+        self, Residency, bytes,
+        hold::Charge,
+        resident, segments,
+        storage::{self, Shared},
+    },
+    mem::slot,
 };
 use sark_core::{
     life::{self, owners},
@@ -19,10 +24,10 @@ use sark_http::owner::{self, cause, evidence};
 
 use crate::{
     conn::{
-        self,
+        self, config,
         machine::streams,
         outputs::{self, modes, payloads},
-        registry::{self, record},
+        registry::record,
     },
     flow,
     frame::{layout, numbers},
@@ -31,6 +36,33 @@ use crate::{
 };
 
 type Body<'d> = segments::raw::Data<'d, (), Infallible>;
+
+pub(in crate::conn::machine::streams) fn record<'a, R: Initial, const PREPARED: bool>(
+    writer: &'a super::Writer<'_, '_, R, PREPARED>,
+) -> &'a record::Active {
+    // SAFETY: the exclusive protocol loan keeps this admitted heap slot active.
+    unsafe { writer.record.as_ref() }
+}
+
+pub(in crate::conn::machine::streams) fn parts<'a, 'd, R: Initial, const PREPARED: bool>(
+    writer: &'a mut super::Writer<'_, 'd, R, PREPARED>,
+) -> (
+    &'a mut outputs::Egress<'d>,
+    &'a mut flow::Window,
+    &'a config::Settings,
+    &'a mut record::Active,
+) {
+    let state = &mut writer.conn.state;
+    // SAFETY: the admitted heap row is disjoint from these protocol fields.
+    // Retirement consumes the writer before the slab can reuse its slot.
+    let record = unsafe { writer.record.as_mut() };
+    (
+        &mut writer.conn.egress,
+        &mut state.flow.send_window,
+        &state.peer,
+        record,
+    )
+}
 
 pub(in crate::conn::machine::streams) struct Target<'a, 'd> {
     pub(in crate::conn::machine::streams) key: stream::Key,
@@ -45,33 +77,25 @@ where
     R: Initial,
 {
     fn from(writer: &'a mut super::Writer<'_, 'd, R>) -> Self {
-        let conn = &mut *writer.conn;
-        let streams = &mut conn.state.active_streams;
-        // SAFETY: the writer admitted this active key and exclusively holds the connection.
-        let row = unsafe {
-            registry::raw::Transition::selected(
-                &mut streams.store,
-                &mut streams.send_wakes,
-                writer.key,
-            )
-        };
+        let key = writer.key;
+        let (egress, window, peer, record) = parts(writer);
         Self {
-            key: writer.key,
-            record: row.into_active(),
-            window: &mut conn.state.flow.send_window,
-            frame: conn.state.peer.max_frame_size,
-            output: &mut conn.egress.outbound,
+            key,
+            record,
+            window,
+            frame: peer.max_frame_size,
+            output: &mut egress.outbound,
         }
     }
 }
 
 impl Target<'_, '_> {
-    pub(super) fn publish(
+    pub(super) fn publish<const TRACK: bool>(
         self,
         source: layout::Parts<'_>,
         boundary: Boundary,
         max: streams::Limit,
-    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
+    ) -> Result<conn::Sent, conn::Error> {
         let len = source.first.len() + source.second.len();
         let Self {
             key,
@@ -92,16 +116,16 @@ impl Target<'_, '_> {
             max.0,
         );
         let debit = match debit {
-            ControlFlow::Break(block) => return Ok(ControlFlow::Break(block)),
+            ControlFlow::Break(block) => return Ok(block.into()),
             ControlFlow::Continue(debit) => debit,
         };
-        let written = debit.length().into_usize();
+        let sent = debit.sent(if TRACK { len } else { 0 });
         let boundary = debit.boundary(len, boundary);
         let next = next(key, record.state, boundary)?;
         // SAFETY: the debit covers these disjoint source slices and the output room.
         unsafe { buffered(output, boundary, debit, source) };
         record.state = next;
-        Ok(ControlFlow::Continue(written))
+        Ok(sent)
     }
 }
 
@@ -110,7 +134,7 @@ pub(super) fn pending<'d, const STAGED: bool, K: Copy, M, R>(
     pending: &mut response::raw::Pending<'d>,
     boundary: Boundary,
     owner: &mut owners::Sink<'_, K, M>,
-) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error>
+) -> Result<conn::Sent, conn::Error>
 where
     M: life::Mode<K, stream::Key>,
     R: Initial,
@@ -120,8 +144,8 @@ where
     let parent = ptr::from_mut(pending);
     // SAFETY: both the field selection and its eventual parent update derive from this loan.
     match unsafe { &mut *parent } {
-        Pending::Empty => Ok(ControlFlow::Continue(0)),
-        Pending::Retained(data) => unsafe {
+        Pending::Empty => Ok(conn::Sent::default()),
+        Pending::Retained(data) | Pending::Last(data) => unsafe {
             send::<STAGED, false, _, _>(
                 writer.into(),
                 NonNull::from(data),
@@ -133,9 +157,13 @@ where
         Pending::Inline(body) => {
             let key = writer.key;
             let bytes = layout::Parts::new(body.as_slice(), &[]);
-            let outcome =
-                Target::from(&mut *writer).publish(bytes, boundary, streams::Limit::QUANTUM)?;
-            if let ControlFlow::Continue(written) = outcome {
+            let outcome = Target::from(&mut *writer).publish::<true>(
+                bytes,
+                boundary,
+                streams::Limit::QUANTUM,
+            )?;
+            let written = outcome.bytes;
+            if written != 0 {
                 body.advance(written);
                 if M::ENABLED {
                     owner.apply(owner::Effect::new(
@@ -234,23 +262,17 @@ pub(super) fn prefixed(
     let used = written - head;
     let resident = Charge::from_owner(used, body.resident()).resident_bytes;
     let mark = output.head.after(output.bytes.len());
-    let mut slot = output.payloads.reserve_data(key, resident)?;
+    let slot = output.payloads.reserve_data(key, resident)?;
     let header = debit.header(boundary);
     let inline = bytes::Prefix::new(&prefix[..head]);
-    match body.try_prefix(used).map_err(conn::Error::Retain)? {
-        Some(body) => {
-            let body_len = body.len();
-            let run = storage::NonEmpty::<Shared<resident::State<'_>>>::from(body);
-            slot.body().write(Body::from(run));
-            let credit = debit.reserve();
-            record.state = next;
-            unsafe { slot.publish_data(mark, header, inline, credit, [(body_len, resident)]) };
-        }
-        None => {
-            let credit = debit.reserve();
-            record.state = next;
-            unsafe { slot.publish_data(mark, header, inline, credit, []) };
-        }
+    let body = body.try_prefix(used).map_err(conn::Error::Retain)?;
+    let credit = debit.reserve();
+    record.state = next;
+    if let Some(body) = body {
+        let run = storage::NonEmpty::<Shared<resident::State<'_>>>::from(body);
+        slot.data(mark, header, inline, resident, Body::from(run), credit);
+    } else {
+        slot.prefix(mark, header, inline, credit);
     }
     Ok(ControlFlow::Continue(written))
 }
@@ -269,7 +291,7 @@ pub(in crate::conn::machine::streams) unsafe fn send<
     parent: *mut u8,
     boundary: Boundary,
     owner: &mut owners::Sink<'_, K, M>,
-) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
+) -> Result<conn::Sent, conn::Error> {
     let source = Source { data, parent };
     if M::ENABLED {
         write::<STAGED, OPTIONAL, 1, _, _>(target, source, boundary, owner)
@@ -290,17 +312,15 @@ fn write<
     mut source: Source<'d, OPTIONAL>,
     boundary: Boundary,
     owner: &mut owners::Sink<'_, K, M>,
-) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
+) -> Result<conn::Sent, conn::Error> {
     const {
         assert!(N <= 1);
     }
-    let (whole, copied, len) = {
-        let data = source.get();
-        let whole = data.len();
-        let copied = STAGED && whole.get() <= payloads::Ledger::MAX_MATERIALIZED_TAIL;
-        let len = if copied { data.front().len() } else { whole };
-        (whole, copied, len)
-    };
+    let data = source.get();
+    let whole = data.len();
+    let first = (STAGED && whole.get() <= payloads::Ledger::MAX_MATERIALIZED_TAIL)
+        .then(|| data.front());
+    let len = first.as_ref().map_or(whole, |first| first.len());
     let Target {
         key,
         record,
@@ -308,7 +328,7 @@ fn write<
         frame,
         output,
     } = target;
-    let room = if copied {
+    let room = if first.is_some() {
         output.data_room::<modes::Buffered>()
     } else {
         output.data_room::<modes::Retained>()
@@ -319,47 +339,42 @@ fn write<
     })
     .debit(key, frame, len, room, streams::Limit::QUANTUM.0)
     {
-        ControlFlow::Break(block) => return Ok(ControlFlow::Break(block)),
+        ControlFlow::Break(block) => return Ok(block.into()),
         ControlFlow::Continue(debit) => debit,
     };
     let amount = debit.length().get();
-    let written = amount.get();
+    let sent = debit.sent(whole.get());
     let boundary = debit.boundary(whole.get(), boundary);
     let state = &mut record.state;
     let next = next(key, *state, boundary)?;
 
-    if copied {
-        let released;
-        if amount == whole {
-            {
-                let data = source.get();
-                released = if N == 1 {
-                    [data.charge(); N]
-                } else {
-                    [Charge::default(); N]
-                };
-                let first = data.front();
-                let parts = layout::Parts::new(first.as_ref(), &[]);
-                unsafe { buffered(output, boundary, debit, parts) };
-            }
-            *state = next;
+    if let Some(first) = first {
+        let parts = layout::Parts::new(first.as_ref(), &[]);
+        // SAFETY: the debit used the room of this output and the length of this first span.
+        unsafe { buffered(output, boundary, debit, parts) };
+        *state = next;
+
+        let released = if amount == whole {
+            let released = if N == 1 {
+                [*data.write_charge(&mut MaybeUninit::uninit()); N]
+            } else {
+                [Charge::default(); N]
+            };
             // SAFETY: this parent selected the live field. Its bytes were
             // committed; no field loan is used after this destruction.
             unsafe {
                 source.data.as_ptr().drop_in_place();
                 source.empty();
             }
+            released
         } else {
             // SAFETY: the same live source supplied whole and its first span.
-            // The debit bounds amount by that span, and written < whole.
+            // The debit bounds amount by that span, and amount < whole.
             let source = unsafe { source.data.as_mut().cut::<N>(amount) };
-            released = source.released();
-            let first = source.as_ref().front();
-            let parts = layout::Parts::new(first.as_ref(), &[]);
-            unsafe { buffered(output, boundary, debit, parts) };
-            *state = next;
+            let released = source.released();
             source.discard();
-        }
+            released
+        };
         for released in released {
             owner.apply(owner::Effect::new(
                 key,
@@ -369,61 +384,54 @@ fn write<
             owner.copied(
                 key,
                 evidence::Copy {
-                    read: written,
-                    written,
+                    read: sent.bytes,
+                    written: sent.bytes,
                     cause: evidence::Cause::Framed,
                 },
             );
         }
-        return Ok(ControlFlow::Continue(written));
+        return Ok(sent);
     }
 
-    let mut slot;
-    let resident;
-    let acquired;
     let mark = output.head.after(output.bytes.len());
-    if amount == whole {
+    let (acquired, resident, slot, body) = if amount == whole {
         let data = source.get();
-        (acquired, resident) = if N == 1 && !STAGED {
-            let charge = data.charge();
+        let (acquired, resident) = if N == 1 && !STAGED {
+            let charge = *data.write_charge(&mut MaybeUninit::uninit());
             ([charge; N], charge.resident_bytes)
         } else {
             ([Charge::default(); N], data.resident())
         };
-        slot = output.payloads.reserve_data(key, resident)?;
-        // SAFETY: all fallible admissions have succeeded. Move this exact
-        // live field to its final vacancy, then publish the parent's absence.
-        unsafe {
-            slot.body().write(source.data.as_ptr().read());
-            source.empty();
-        }
+        let slot = output.payloads.reserve_data(key, resident)?;
+        let body = unsafe { source.data.as_ptr().read() };
+        unsafe { source.empty() };
+        (acquired, resident, slot, body)
     } else {
-        // SAFETY: the original debit proves 0 < written < whole; data stayed
-        // exclusively borrowed and unchanged through both admissions.
-        let source = unsafe { source.data.as_mut().cut::<N>(amount) };
-        resident = source.resident();
-        slot = output.payloads.reserve_data(key, resident)?;
-        acquired = if STAGED {
-            source.split()
+        let part = unsafe { source.data.as_mut().cut::<N>(amount) };
+        let resident = part.resident();
+        let slot = output.payloads.reserve_data(key, resident)?;
+        let acquired = if STAGED {
+            part.split()
         } else {
-            source.charges()
+            part.charges()
         };
-        source.write(slot.body()).map_err(conn::Error::Segments)?;
-    }
-    let header = debit.header(boundary);
-    let credit = debit.reserve();
-    *state = next;
-    // SAFETY: either branch initialized the final body after exact admission.
-    // The same output account and source-derived totals remain borrowed.
-    unsafe {
-        slot.publish_data(
-            mark,
-            header,
-            bytes::Prefix::new(&[]),
-            credit,
-            [(amount, resident)],
-        )
+        let mut place = MaybeUninit::uninit();
+        let body = part
+            .write(slot::Vacant::new(&mut place))
+            .map_err(conn::Error::Segments)?
+            .into_inner();
+        (acquired, resident, slot, body)
     };
+    let header = debit.header(boundary);
+    slot.data(
+        mark,
+        header,
+        bytes::Prefix::new(&[]),
+        resident,
+        body,
+        debit.reserve(),
+    );
+    *state = next;
     for acquired in acquired {
         let cause = if STAGED {
             cause::Acquire::Split
@@ -436,7 +444,7 @@ fn write<
             owner::Change::StagingAcquired(cause),
         ));
     }
-    Ok(ControlFlow::Continue(written))
+    Ok(sent)
 }
 
 /// # Safety

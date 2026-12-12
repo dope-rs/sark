@@ -36,7 +36,9 @@ use sark_h2::{
     server::{Config, ConfigError, runtime, service, service::Request},
     stream::Id,
 };
+use sark_http::field::date::Omit;
 use sark_http::field::metadata::block;
+use sark_http::payload::response::dispatch::route::{Policy, PolicyOf};
 use sark_http::{
     field::{
         self,
@@ -340,6 +342,11 @@ impl Echo {
         )
         .map_err(ReadError::Run)?
     }
+}
+
+impl PolicyOf for Echo {
+    type Stamp = Omit;
+    const POLICY: Policy = Policy::PLAIN;
 }
 
 impl Route<Self> for Echo {

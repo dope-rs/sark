@@ -2,10 +2,13 @@ mod execute;
 
 use crate::{
     server::deadline,
-    session::{self, Native, Turn},
-    wire::{self, body::Complete},
+    session::{self, Ready, Turn},
+    wire::{
+        self,
+        body::{Complete, Limit},
+    },
 };
-use core::{borrow::Borrow, ops::ControlFlow, pin::Pin, ptr};
+use core::{borrow::Borrow, pin::Pin, ptr};
 use dope::{
     core::driver::route::Identity,
     manifold::network::{listener::conn, wire::Spec},
@@ -20,10 +23,8 @@ use sark_core::{
     life::sequence,
     route::{self, guard},
 };
-use sark_http::{
-    h1::{chunk, head},
-    request,
-};
+use sark_http::h1::head;
+use sark_http::payload::response::dispatch::route::PolicyOf;
 
 type Buffered<'slot, 'd, Tag, R, ID, B, Parser> =
     slot::Occupied<'slot, super::BufferedInput<'d, Tag, R, conn::Id<'d, ID>, B, Parser>>;
@@ -37,7 +38,6 @@ where
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
 {
     type Route;
-    type Wire;
     type Tag: Copy;
     type Schema: route::Schema;
     type Line;
@@ -46,57 +46,41 @@ where
     type State;
     type Guard: guard::Guard<Self::State>;
     type Method: Copy;
-    type Date<'stamp>;
+    type Output: PolicyOf;
     type Input<S: buffer::raw::Source>;
-    const WANT_DATE: bool;
     const EMPTY_TAG: Self::Tag;
     const FIXED_TAG: Self::Tag;
     const CHUNKED_TAG: Self::Tag;
-    const LIMIT: &'static chunk::Limit;
+    const LIMIT: Limit;
 
-    fn input_route<T>(fixed: T, chunked: T) -> session::raw::InputRoute<'env, Self::Tag, T> {
-        session::raw::InputRoute {
-            limits: Self::LIMIT,
-            empty: Self::EMPTY_TAG,
-            fixed: (Self::FIXED_TAG, fixed),
-            chunked: (Self::CHUNKED_TAG, chunked),
-        }
-    }
-
-    fn wire(input: *const [u8]) -> Self::Wire;
-    fn date<'stamp>(stamp: Option<&'stamp [u8; 29]>) -> Self::Date<'stamp>;
 
     /// # Safety
     /// State is this selected route's original allocation and owns its live fields.
+    /// The scan belongs to `origin`. A fresh head still occupies its admitted prefix.
     unsafe fn finish_head<
+        'turn,
         'input,
         'cursor: 'input,
         'fresh: 'input,
-        'out,
+        'step,
         'a,
         'w,
-        const FRESH: bool,
         O,
     >(
         self: Pin<&mut Self>,
         origin: O,
-        scanned: super::Scanned<
-            <Self::Schema as request::Fields>::RawHeaders,
-            <Self::Schema as route::Schema>::RawParams,
-            Self::Admission,
-        >,
+        scanned: super::Scanned<Self::Schema, Self::Admission>,
         state: *mut Self::Request,
         turn: &mut Turn<'_, 'd, Self, ID, W, L>,
         life: &mut L,
-        native: Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> session::Step<Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
+        native: Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>,
+    ) -> session::Step<'step, 'turn, 'd>
     where
         'd: 'a + 'w,
         O: session::raw::ReadHead<
                 'input,
                 'cursor,
                 'fresh,
-                FRESH,
                 Self::Schema,
                 Self::Storage,
                 Self::Line,
@@ -106,10 +90,13 @@ where
 
     /// # Safety
     /// The selected slot owns this route's complete head and parser layouts until dispatch ends.
+    /// Progress was produced by this parser over the unchanged visible bytes of `input`.
     unsafe fn respond<
-        'out,
+        'turn,
+        'step,
         'a,
         'w,
+        'q,
         const POLLED: bool,
         const Q: usize,
         const FAMILY: usize,
@@ -125,9 +112,9 @@ where
         progress: Result<Option<Complete>, E>,
         input: &mut crate::Cursor<'_, '_>,
         scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
-        inputs: super::Resources<'env, '_, Self::State, (), Zip, P, Q>,
-        mut native: Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> session::Step<Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
+        inputs: super::Resources<'env, 'q, Self::State, Zip, P, Q>,
+        native: Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>,
+    ) -> session::Step<'step, 'turn, 'd>
     where
         L: deadline::Mode<'d, ID, TransportTag: 'd>,
         B: admit::Extent,
@@ -137,8 +124,9 @@ where
         R: route::Schema,
         session::raw::HeadData<R, storage::Shared>:
             session::raw::Origin<R, Self::Storage, storage::Shared>,
-        P: session::raw::Reserve<'d, Q>,
-        <R::Body as flow::raw::Codec<'d>>::Output<(), ()>: Execute<'env, 'd, POLLED, false, Q, FAMILY, CONNECT, OP, ID, W, L, Self, Zip, P::Permit>,
+        P: session::raw::Reserve<'d, 'q, Q>,
+        <R::Body as flow::raw::Codec<'d>>::Output<(), ()>:
+            Execute<'env, 'd, POLLED, FAMILY, CONNECT, OP, ID, W, L, Self, Zip, P::Permit>,
     {
         use sark_core::body::flow::raw::Codec;
 
@@ -158,45 +146,26 @@ where
                 Self::EMPTY_TAG,
             )
         }) else {
-            return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
+            return native.idle(turn, unsafe { &*state }, input, life, None);
         };
         let response = unsafe { (*storage.get_mut().as_mut_ptr()).response };
-        let stamp = if Self::WANT_DATE {
-            Some(turn.clock.load())
-        } else {
-            None
-        };
-        let date = stamp.as_ref().map(|stamp| stamp.as_bytes());
         let selected = storage.get_mut().as_mut_ptr();
         let Some(body) = (unsafe {
-            session::raw::complete_parts::<
-                Self::Tag,
-                B,
-                Parser,
-                R,
-                ID,
-                W,
-                Self::Frame,
-                Self::Mode,
-                L,
-                _,
-            >(
+            session::raw::complete_parts::<_, B, Parser, R, _, _>(
                 storage,
                 complete.body_len,
                 life,
                 exchange,
                 Self::EMPTY_TAG,
-                &mut turn.writer,
-                &mut native,
+                &mut turn.writer.output.reason,
             )
         }) else {
-            return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
+            turn.writer.capture = Default::default();
+            return native.idle(turn, unsafe { &*state }, input, life, None);
         };
-        let head: slot::Occupied<'_, session::raw::HeadData<R, storage::Shared>> = unsafe {
-            slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request.head).cast())
-                .assume_init()
-        };
-        let target = match inputs.stream.reserve(&inputs.quota) {
+        let head: slot::Occupied<'_, session::raw::HeadData<R, storage::Shared>> =
+            unsafe { slot::raw::Adopt::occupied(ptr::addr_of_mut!((*selected).request.head)) };
+        let target = match inputs.stream.reserve(inputs.quota) {
             Ok(permit) => permit,
             Err(reason) => {
                 drop(body);
@@ -207,8 +176,8 @@ where
                     reason.into(),
                     &mut turn.writer.output.reason,
                 );
-                turn.writer.rewind(&mut native);
-                return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
+                turn.writer.capture = Default::default();
+                return native.idle(turn, unsafe { &*state }, input, life, None);
             }
         };
         let value = match flow::raw::Receiver::complete(body) {
@@ -222,9 +191,9 @@ where
                     &error,
                     &mut turn.writer.output.reason,
                 );
-                turn.writer.rewind(&mut native);
+                turn.writer.capture = Default::default();
                 drop(target);
-                return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
+                return native.idle(turn, unsafe { &*state }, input, life, None);
             }
         };
         unsafe {
@@ -234,7 +203,6 @@ where
                 value,
                 super::Consumption {
                     input,
-                    wire: Self::wire(&[]),
                     consumed: complete.consumed,
                     discard: 0,
                 },
@@ -246,10 +214,9 @@ where
                 },
                 super::Resources {
                     app: inputs.app,
-                    date: Self::date(date),
                     gzip: inputs.gzip,
                     stream: target,
-                    quota: inputs.quota,
+                    quota: [],
                 },
             )
         }

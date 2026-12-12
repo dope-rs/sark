@@ -41,6 +41,7 @@ pub(super) enum ValueKind {
     U64,
     Bool,
     Encoding,
+    Query,
 }
 
 #[repr(transparent)]

@@ -1,5 +1,5 @@
 use proc_macro2::{Ident, TokenStream};
-use quote::quote;
+use quote::{ToTokens, quote};
 
 use crate::{
     app::{
@@ -29,6 +29,37 @@ fn quotas(count: usize, app: &Ident) -> TokenStream {
     }
 }
 
+fn streams(
+    h2: &Path,
+    [router, this, storage]: [&Ident; 3],
+    turn: impl ToTokens,
+    key: impl ToTokens,
+    case: &Ident,
+    quota: &TokenStream,
+    app: Option<&Ident>,
+) -> TokenStream {
+    let tasks = local("tasks");
+    let (mutable, state, borrow) = match app {
+        Some(app) => {
+            let state = local("state");
+            (
+                Some(quote!(mut)),
+                Some(quote!(let #app = *#this.#state;)),
+                Some(quote!(.as_mut())),
+            )
+        }
+        None => (None, None, None),
+    };
+    quote! {
+        let #mutable #this = #router.core.as_mut().project();
+        #state
+        let #storage = #h2::server::task::raw::Streams {
+            scope: #this.#tasks #borrow.reborrow(), table: #router.registry, index: #router.index, quota: #quota,
+            connection: #turn.owner, key: #key, parent: #turn.wake.into(), tag: #case::Value,
+        };
+    }
+}
+
 fn task(
     paths: &Paths,
     context: &handle::Context<'_, '_, '_>,
@@ -42,18 +73,10 @@ fn task(
     let core = &paths.core;
     let http = &paths.http;
     let fiber = &paths.fiber;
-    let [
-        identity,
-        origin,
-        fields,
-        mode_t,
-        report_t,
-        count,
-        lane,
-        prefix,
-    ] = names.idents([
-        "__ID", "__Origin", "__Fields", "__Mode", "__Report", "__DATA", "__LANE", "__PREFIX",
+    let [identity, origin, fields, bundle, count, lane, prefix] = names.idents([
+        "__ID", "__Origin", "__Fields", "__X", "__DATA", "__LANE", "__PREFIX",
     ]);
+    let owner = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>);
     let [input, ledger, conn, data, boundary] = names.idents([
         "__input",
         "__ledger",
@@ -95,49 +118,45 @@ fn task(
         };
         let body = parser.parse(paths, context.plan.spec, &context.plan.entries, !prefixed, Some((&leaves, &reject)));
         quote! {
-        fn #name<#mode_t,#report_t,#param>(
+        fn #name<#bundle,#param>(
             #router:&mut #h2::server::task::works::Router<'_,Self,Self::Registry,Self::Index>,
             #head:#http::field::metadata::section::state::decode::Head<#policy>,
-            #opening:&mut #h2::server::task::raw::Opening<'_, '_, '_, 'd, Self::Incoming, #policy, #h2::conn::event::Retirement, #fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #mode_t,#report_t>,
+            #opening:&mut #h2::server::task::raw::Opening<'_, '_, '_, 'd, Self::Incoming, #bundle>,
             #permit:#fiber::dope::core::driver::schedule::app::Permit<'_, 'd>,
         )->Result<::core::ops::ControlFlow<#h2::frame::numbers::ErrorCode>,#h2::conn::Error>
         where
-            #mode_t: #core::life::Mode<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #h2::stream::Key, Observer: #h2::server::task::timers::Transitions>,
-            #report_t:#h2::server::app::Response<#core::life::exchange::Id<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,#h2::stream::Key>>,
+            #bundle: #h2::server::lane::Plan<'d, Conn = #owner, Fields = #policy, Evidence = #h2::conn::event::Retirement>,
         { #body }
         }
     });
-    let slot = quote!(#core::o3::depot::queue::indexed::lanes::entry::raw::Slot<'_, #h2::stream::Key, Self::Incoming, 9, true>);
+    let slot = quote!(#core::o3::depot::queue::indexed::lanes::entry::raw::Slot<'_, #h2::stream::Key, Self::Incoming, 9, #core::o3::depot::map::keyed::exact::phase::Occupied>);
     let row =
         quote!(#core::body::credit::raw::Loan<#core::o3::mem::slot::Occupied<'_, #slot>, #origin>);
-    let cur_type = quote!(#h2::server::task::raw::Input<'_, '_, '_, '_, 'd, #row, #origin, #fields, Self::Evidence, #fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #mode_t, #report_t>);
+    let cur_type =
+        quote!(#h2::server::task::raw::Input<'_, '_, '_, '_, 'd, #row, #origin, #bundle>);
     (
         quote!(#(#starts)*),
         quote! {
-            fn data<#origin:#core::body::credit::Origin,#fields,#mode_t,#report_t,const #count:usize>(
+            fn data<#origin:#core::body::credit::Origin,#bundle,const #count:usize>(
                 #router:&mut #h2::server::task::works::Router<'_,Self,Self::Registry,Self::Index>,
                 mut #current:#cur_type,
-                #data:[#h2::conn::event::raw::DataPayload<'d>;#count],
+                #data:[#h2::conn::event::DataPayload<'d>;#count],
                 #boundary:#core::manifold::stream::Boundary,
             )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
             where
-                #fields:#http::field::metadata::section::rules::Policy,
-                #mode_t: #core::life::Mode<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #h2::stream::Key, Observer: #h2::server::task::timers::Transitions>,
-                #report_t:#h2::server::app::Response<#core::life::exchange::Id<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,#h2::stream::Key>>,
+                #bundle: #h2::server::lane::Plan<'d, Conn = #owner, Evidence = Self::Evidence>,
             { #data_b }
 
-            unsafe fn select<#origin:#core::body::credit::Origin,#fields,#mode_t,#report_t,const #lane:usize>(
+            unsafe fn select<#origin:#core::body::credit::Origin,#bundle,const #lane:usize>(
                 #router:&mut #h2::server::task::works::Router<'_,Self,Self::Registry,Self::Index>,
                 mut #current:#cur_type,
             )->#core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
             where
-                #fields:#http::field::metadata::section::rules::Policy,
-                #mode_t: #core::life::Mode<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>, #h2::stream::Key, Observer: #h2::server::task::timers::Transitions>,
-                #report_t:#h2::server::app::Response<#core::life::exchange::Id<#fiber::dope::manifold::network::listener::conn::Id<'d,#identity>,#h2::stream::Key>>,
+                #bundle: #h2::server::lane::Plan<'d, Conn = #owner, Evidence = Self::Evidence>,
             {
-                if #lane==8 { #guard_b } else {
+                if #lane==#h2::server::task::works::ADMISSION_LANE { #guard_b } else {
                     let #h2::server::task::raw::Input { row: mut #input, ledger: #ledger, native: #conn, turn: #turn } = #current;
-                    if #lane==7 { #build_b } else { #output_b }
+                    if #lane==#h2::server::task::works::BUILD_LANE { #build_b } else { #output_b }
                 }
             }
         },
@@ -192,7 +211,7 @@ pub(super) fn application(
                 quote! {
                     __G: #grpc::server::call::raw::Application<'d>,
                     for<'__value> &'__value <__G::Producer as ::core::iter::Iterator>::Item:
-                        #core::o3::buffer::raw::Initializer,
+                        #grpc::encode::raw::Payload,
                 },
                 quote!(#spec::layout(&self.#f_stamp.1, &())),
                 quote!(#spec::state(&self.#f_stamp.1, capacity, &()).map_err(#h2::server::task::Build::Service)?),
@@ -249,9 +268,33 @@ pub(super) fn application(
                 );
                 type Work = __Core::Work;
                 type Config = #h2::server::Config;
+                type Due = #h2::server::task::timers::Due;
                 type Build = #h2::server::task::Build<#build>;
                 const TIMING: bool = #mixed;
                 const FAULT: bool = #mixed;
+
+                fn expire<__Mode, __Timers>(
+                    self: ::core::pin::Pin<&mut Self>, state: &mut Self::State,
+                    native: &mut #h2::conn::machine::Connection<
+                        'd, #http::field::metadata::block::Plan, Self::Fields,
+                        #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
+                    >,
+                    owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
+                    mode: &mut #core::deadline::control::Project<'_, 'd, __Mode, __Timers, #h2::stream::Key>,
+                    egress: &mut #core::manifold::schedule::Egress,
+                ) -> #h2::server::task::response::Deadline
+                where
+                    __Mode: #core::life::Mode<
+                        #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #h2::stream::Key,
+                    >,
+                    __Timers: #core::deadline::control::State<
+                        'd, #h2::stream::Key, Due: ::core::convert::Into<#h2::server::task::timers::Due>,
+                    >,
+                {
+                    #release
+                    let this = self.project();
+                    state.0.expire(this.#f_core, &mut this.#f_stamp.0, owner, &mut state.1, native, mode)
+                }
 
                 fn layout(&self, _: &Self::Config) -> #h2::server::app::Layout { #layout }
 
@@ -285,49 +328,25 @@ pub(super) fn application(
                     #fiber::dope::manifold::app::receive::Outcome::Continue
                 }
 
-                fn expire<__Mode, __Timers>(
-                    self: ::core::pin::Pin<&mut Self>, state: &mut Self::State,
-                    native: &mut #h2::conn::machine::Connection<
-                        'd, #http::field::metadata::block::Plan, Self::Fields,
-                        #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
-                    >,
-                    owner: #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
-                    mode: &mut #h2::server::state::Projection<'_, 'd, __Mode, __Timers>,
-                    egress: &mut #core::manifold::schedule::Egress,
-                ) -> #h2::server::task::response::Deadline
-                where
-                    __Mode: #core::life::Mode<
-                        #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>, #h2::stream::Key,
-                    >,
-                    __Timers: #h2::server::task::timers::Policy<'d>,
-                {
-                    #release
-                    let this = self.project();
-                    state.0.expire(this.#f_core, &mut this.#f_stamp.0, owner, &mut state.1, native, mode)
-                }
-
-                fn drive<'__s, '__w, '__work, __Wire, __Mode, __Report>(
+                fn drive<'__s, '__w, '__work, __Wire, __X>(
                     self: ::core::pin::Pin<&mut Self>, state: &mut Self::State,
                     input: #h2::server::runtime::input::raw::Ingress<
-                        '_, '__s, '__w, 'd, Self::Fields, Self::Evidence, __Wire,
+                        '_, '__s, '__w, 'd, Self::Fields, Self::Evidence, __Wire, __ID::Path,
                     >,
                     execution: &mut Self::Work,
-                    mut turn: #h2::server::task::raw::Turn<
-                        '_, '__work, 'd, #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
-                        __Mode, __Report, Self::Config,
-                    >,
+                    mut turn: #h2::server::task::raw::Turn<'_, '__work, 'd, __X, Self::Config>,
                     driver: &mut #fiber::dope::core::driver::Local<'d>,
                     egress: #core::manifold::schedule::Egress,
                 ) -> Result<#core::manifold::server::drain::Progress, #h2::server::app::Error<Self::Failure>>
                 where
                     'd: '__w,
                     __Wire: #fiber::dope::manifold::network::wire::Spec + '__w,
-                    __Mode: #core::life::Mode<
-                        #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
-                        #h2::stream::Key, Observer: #h2::server::task::timers::Transitions,
+                    __X: #h2::server::lane::Plan<
+                        'd,
+                        Conn = #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>,
+                        Fields = Self::Fields,
+                        Evidence = Self::Evidence,
                     >,
-                    __Report: #h2::server::app::Diagnostic<Self::Failure,
-                        #fiber::dope::manifold::network::listener::conn::Id<'d, __ID>>,
                 {
                     let this = self.project();
                     let (registry, _) = this.#f_stamp;

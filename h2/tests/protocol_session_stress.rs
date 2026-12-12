@@ -157,12 +157,7 @@ fn late_reset_frames() {
         .try_feed(Frame::new(1, b"x").try_padded(Boundary::More, 7))
         .expect("closed DATA keeps connection flow control");
     assert_eq!(conn.state().flow().recv_window().value(), window - 9);
-    assert_eq!(
-        Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("reset frame"),
-        Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed))
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_CLIENT, ErrorCode::StreamClosed);
     conn.consume(usize::MAX);
 
     Session::new(&mut conn)
@@ -174,12 +169,7 @@ fn late_reset_frames() {
         .try_feed(Frame::new(1, &INDEXED_AUTHORITY[2..]).try_continue(frame::Block::End))
         .expect("closed CONTINUATION updates HPACK table");
     assert!(conn.next_event().is_none());
-    assert_eq!(
-        Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("reset frame"),
-        Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed))
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_CLIENT, ErrorCode::StreamClosed);
 
     let mut block = Fields::new(&GET[..3])
         .try_encode()
@@ -207,7 +197,7 @@ fn rejects_declared_size() {
             length: Length::new(16_777_000).expect("fixture domain"),
             kind: Type::Data,
             flags: Flags(0),
-            stream_id: Id::new(1).expect("fixture domain"),
+            stream_id: Id::FIRST_CLIENT,
         }
         .wire_bytes(),
     );
@@ -247,7 +237,7 @@ fn rejects_empty_followup() {
     assert!(matches!(
         conn.ingress()
             .ingest(&Frame::new(1, &[]).try_continue(frame::Block::More).expect("protocol fixture")),
-        Err(Error::Continuation(Continuation::Empty(id))) if id == Id::new(1).expect("fixture domain")
+        Err(Error::Continuation(Continuation::Empty(id))) if id == Id::FIRST_CLIENT
     ));
 }
 
@@ -266,8 +256,11 @@ fn caps_continuations() {
             .ingest(&frame)
             .expect("continuation within limit");
     }
+    let end = Frame::new(1, &[])
+        .try_continue(frame::Block::End)
+        .expect("empty final continuation");
     assert!(matches!(
-        conn.ingress().ingest(&frame),
+        conn.ingress().ingest(&end),
         Err(error @ Error::Continuation(Continuation::Limit {
             actual: 65,
             limit: 64,

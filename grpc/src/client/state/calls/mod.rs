@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 
 use o3::{
     buffer::storage,
-    depot::{self, arena::linked::fifo, queue::indexed::lanes::entry},
+    depot::{self, arena::linked::fifo, map::keyed::exact::phase, queue::indexed::lanes::entry},
 };
 use sark_core::manifold::{
     schedule::{self, LANES},
@@ -65,7 +65,7 @@ pub(in crate::client) struct Response<'d> {
 }
 
 pub(in crate::client) fn cancel<'d>(
-    entry: entry::raw::Slot<'_, stream::Key, Record<'d>, LANES, true>,
+    entry: entry::raw::Slot<'_, stream::Key, Record<'d>, LANES, phase::Occupied>,
     requests: &depot::raw::Arena<Pending>,
     conn: &mut Connection<'d>,
 ) -> Option<Response<'d>> {
@@ -76,12 +76,12 @@ pub(in crate::client) fn cancel<'d>(
 }
 
 pub(in crate::client) fn finish<'d>(
-    mut entry: entry::raw::Slot<'_, stream::Key, Record<'d>, LANES, true>,
+    mut entry: entry::raw::Slot<'_, stream::Key, Record<'d>, LANES, phase::Occupied>,
 ) -> Option<Response<'d>> {
     let record = entry.get_mut();
     let reply = record.response.take()?;
     if matches!(record.boundary, Boundary::End) && record.requests.is_empty() {
-        entry.unlink::<true>();
+        entry.retire();
     }
     Some(reply)
 }
@@ -157,7 +157,7 @@ impl<'d> Store<'d> {
                     if record.response.is_none() && matches!(record.boundary, Boundary::End) {
                         current.discard();
                     } else {
-                        current.into_inner().unlink::<false>();
+                        current.into_inner().idle();
                     }
                     report.completed += 1;
                 }
@@ -180,7 +180,7 @@ impl<'d> Store<'d> {
                             crate::Status::from(terminal)
                         }
                         Err(error) => {
-                            current.into_inner().unlink::<false>();
+                            current.into_inner().idle();
                             crate::Status::settle(terminal, error)
                         }
                     };
@@ -335,7 +335,7 @@ impl Pending {
         let mut writer = streams::Writer::new(conn.egress(), key)?;
         let sent = writer.send_parts(&[], &[], Boundary::End, streams::Limit::QUANTUM)?;
         if matches!(sent, ControlFlow::Continue(_)) {
-            writer.finish()?;
+            writer.finish();
         }
         Ok(sent)
     }

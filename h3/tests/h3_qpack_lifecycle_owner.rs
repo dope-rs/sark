@@ -138,17 +138,17 @@ fn saturation_resumes_owner() {
     link.finished.insert(0);
 
     Pump::new(&mut link, &mut receiver)
-        .event(Id::new(0).expect("stream id"))
+        .event(Id::ZERO)
         .expect("fixed H3 transport scenario must succeed");
     assert_eq!(link.accepted, [(0, wire_len)]);
     assert!(link.rejected.is_empty());
     assert!(
         matches!(next_event(&mut receiver).expect("fixed H3 transport scenario must succeed"), Some(Event::Headers { message, .. })
-            if message.stream_id() == Id::new(0).expect("stream id").into() && message.boundary() == Boundary::More)
+            if message.stream_id() == Id::ZERO.into() && message.boundary() == Boundary::More)
     );
     assert!(
         matches!(next_event(&mut receiver).expect("fixed H3 transport scenario must succeed"), Some(Event::Data { message, data })
-            if message.stream_id() == Id::new(0).expect("stream id").into()
+            if message.stream_id() == Id::ZERO.into()
                 && matches!(message.boundary(), Boundary::End)
                 && data.iter().flat_map(IntoIterator::into_iter).flatten().copied().eq(b"retained-body".iter().copied()))
     );
@@ -187,7 +187,7 @@ fn token_survives_ingress() {
     link.finished.insert(0);
 
     Pump::new(&mut link, &mut receiver)
-        .token(Id::new(0).expect("stream id"), token.raw())
+        .token(Id::ZERO, token.raw())
         .expect("fixed H3 transport scenario must succeed");
     assert_eq!(link.accepted, [(0, wire_len)]);
     assert!(
@@ -213,7 +213,7 @@ fn error_keeps_handoff() {
     link.try_push(0, wire).expect("retained input");
 
     assert!(
-        Pump::new(&mut link, &mut receiver).event(Id::new(0).expect("stream id"))
+        Pump::new(&mut link, &mut receiver).event(Id::ZERO)
             == Err(Error::FrameUnexpected(Violation::Receive(Frame {
                 stream_id: 0,
                 kind: TYPE_DATA.get(),
@@ -293,7 +293,7 @@ fn pump_commits_credit() {
     link.finished.insert(0);
     link.finished.insert(4);
     Pump::new(&mut link, &mut receiver)
-        .event(Id::new(0).expect("stream id"))
+        .event(Id::ZERO)
         .expect("fixed H3 transport scenario must succeed");
     Pump::new(&mut link, &mut receiver)
         .event(Id::new(4).expect("stream id"))
@@ -305,7 +305,7 @@ fn pump_commits_credit() {
             .is_none()
     );
     Pump::new(&mut link, &mut receiver)
-        .event(Id::new(0).expect("stream id"))
+        .event(Id::ZERO)
         .expect("fixed H3 transport scenario must succeed");
     assert_eq!(link.incoming.get(&0).map(VecDeque::len), Some(1));
 
@@ -321,7 +321,7 @@ fn pump_commits_credit() {
         matches!(next_event(&mut receiver).expect("fixed H3 transport scenario must succeed"), Some(Event::Headers {
             message,
             ..
-        }) if message.stream_id() == Id::new(0).expect("stream id").into() && message.boundary() == Boundary::More)
+        }) if message.stream_id() == Id::ZERO.into() && message.boundary() == Boundary::More)
     );
     assert!(
         matches!(next_event(&mut receiver).expect("fixed H3 transport scenario must succeed"), Some(Event::Headers {

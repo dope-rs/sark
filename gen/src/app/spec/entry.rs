@@ -6,7 +6,7 @@ use crate::{
         spec::{Spec, StateScope},
     },
     handler::configs::{self, Attrs},
-    runtime::{H1, paths::Paths},
+    runtime::paths::Paths,
     types,
 };
 use std::iter;
@@ -61,7 +61,7 @@ pub(in crate::app) struct Inline {
 }
 
 impl Inline {
-    pub(in crate::app) fn definition(&self, paths: &Paths, h1: H1<'_>) -> proc_macro2::TokenStream {
+    pub(in crate::app) fn definition(&self, paths: &Paths) -> proc_macro2::TokenStream {
         use quote::quote;
         let core = &paths.core;
         let http = &paths.http;
@@ -76,7 +76,6 @@ impl Inline {
             None,
             false,
             &self.attrs,
-            h1,
         );
         quote! {
             struct #marker<#bound>(::core::marker::PhantomData<#bound>);
@@ -165,90 +164,75 @@ impl Entry {
             }
         }
     }
-}
 
-pub(super) fn build_route_bound(
-    paths: &Paths,
-    generics: &types::Generics,
-    entry: &Entry,
-    state_ty: &syn::Type,
-    captures: proc_macro2::TokenStream,
-) -> proc_macro2::TokenStream {
-    use quote::quote;
-    let [env, stream] = generics.lives(["env", "stream"]);
-    let core = &paths.core;
-    let http = &paths.http;
-    let h1 = &paths.h1;
-    let route = &entry.route;
-    let head = build_head_bound(paths, generics, entry, state_ty, captures);
-    let invoke = if entry.mode.is_upgrade() {
-        quote!(#route: #h1::sark_ws::server::Upgrade<#env, #state_ty>,)
-    } else if entry.inline.is_some() {
-        proc_macro2::TokenStream::new()
-    } else {
-        match &entry.mode {
-            Mode::Sync => quote! {
-                for<#stream> #route: #core::manifold::Route<
-                    #state_ty,
-                    Kind = #http::payload::response::dispatch::Sync,
-                    Stream<#stream> = #http::payload::response::dispatch::Never,
-                >,
-            },
-            Mode::Fiber { .. } | Mode::Stream { .. } => task_bound(paths, entry, state_ty),
-            Mode::Duplex { .. } => quote! {
-                #route: #core::duplex::Route<#env, #state_ty>,
-                <#route as #core::duplex::Route<#env, #state_ty>>::Session:
-                    #core::duplex::Session<'d>,
-            },
-        }
-    };
-    quote! {
-        #invoke
-        #head
-    }
-}
-
-pub(super) fn build_head_bound(
-    paths: &Paths,
-    generics: &types::Generics,
-    entry: &Entry,
-    state_ty: &syn::Type,
-    captures: proc_macro2::TokenStream,
-) -> proc_macro2::TokenStream {
-    use quote::quote;
-    let core = &paths.core;
-    let http = &paths.http;
-    let guards = &entry.guards;
-    let schema = entry.schema(paths, state_ty, &generics.lifetime("env"));
-    let request = (!entry.request.any()).then(|| {
-        quote! {
-            #schema: #http::request::Fields<Error = ::core::convert::Infallible>,
-        }
-    });
-    let path = if entry.request.path {
-        quote! {
-            <#schema as #core::route::Schema>::RawParams: #core::route::Params<Captures = #captures>,
-        }
-    } else {
-        quote! { #schema: #core::route::Schema<RawParams = ()>, }
-    };
-    let header = (!entry.request.header).then(|| {
-        quote! {
-            #schema: #http::request::Fields<Header = #http::request::Discard>,
-        }
-    });
-    let query = (!entry.request.query).then(|| {
-        quote! {
-            #schema: #core::route::Schema<Query = #core::route::field::query::Discard>,
-        }
-    });
-    quote! {
-        <#schema as #core::route::Schema>::Head: #core::request::Read<#schema>,
-        #request
-        #path
-        #header
-        #query
-        #( #guards: #core::route::guard::Guard<#state_ty>, )*
+    pub(in crate::app) fn bounds(
+        &self,
+        paths: &Paths,
+        spec: &Spec,
+        [env, stream]: [&syn::Lifetime; 2],
+        schema: &proc_macro2::TokenStream,
+        index: usize,
+    ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+        use quote::quote;
+        let state_ty = spec.state.ty();
+        let core = &paths.core;
+        let http = &paths.http;
+        let h1 = &paths.h1;
+        let route = &self.route;
+        let invoke = if self.mode.is_upgrade() {
+            quote!(#route: #h1::sark_ws::server::Upgrade<#env, #state_ty>,)
+        } else if self.inline.is_some() {
+            proc_macro2::TokenStream::new()
+        } else {
+            match &self.mode {
+                Mode::Sync => quote! {
+                    for<#stream> #route: #core::manifold::Route<
+                        #state_ty,
+                        Kind = #http::payload::response::dispatch::Sync,
+                        Stream<#stream> = #http::payload::response::dispatch::Never,
+                    >,
+                },
+                Mode::Fiber { .. } | Mode::Stream { .. } => task_bound(paths, self, state_ty),
+                Mode::Duplex { .. } => quote! {
+                    #route: #core::duplex::Route<#env, #state_ty>,
+                    <#route as #core::duplex::Route<#env, #state_ty>>::Session:
+                        #core::duplex::Session<'d>,
+                },
+            }
+        };
+        let guards = &self.guards;
+        let request = (!self.request.any()).then(|| {
+            quote! {
+                #schema: #http::request::Fields<Error = ::core::convert::Infallible>,
+            }
+        });
+        let path = if self.request.path {
+            let captures = spec.route_plan.capture_type(paths, index);
+            quote! {
+                <#schema as #core::route::Schema>::RawParams: #core::route::Params<Captures = #captures>,
+            }
+        } else {
+            quote! { #schema: #core::route::Schema<RawParams = ()>, }
+        };
+        let header = (!self.request.header).then(|| {
+            quote! {
+                #schema: #http::request::Fields<Header = #http::request::Discard>,
+            }
+        });
+        let query = (!self.request.query).then(|| {
+            quote! {
+                #schema: #core::route::Schema<Query = #core::route::field::query::Discard>,
+            }
+        });
+        let head = quote! {
+            <#schema as #core::route::Schema>::Head: #core::request::Read<#schema>,
+            #request
+            #path
+            #header
+            #query
+            #( #guards: #core::route::guard::Guard<#state_ty>, )*
+        };
+        (invoke, head)
     }
 }
 
@@ -262,16 +246,21 @@ fn task_bound(paths: &Paths, entry: &Entry, state: &syn::Type) -> proc_macro2::T
         entry.mode,
         Mode::Stream { .. } | Mode::Fiber { stream: true, .. }
     ) {
+        let stream = (entry.method != route::Method::Head).then(|| {
+            quote::quote! {
+                <#route as #core::manifold::Route<#state>>::Stream<'d>:
+                    #fiber::dope::core::executor::task::Stream<
+                        'd,
+                        Item: ::core::convert::TryInto<
+                            #dispatch::chunk::Chunk<'d>,
+                            Error: ::core::fmt::Debug,
+                        >,
+                    >,
+            }
+        });
         quote::quote! {
             #route: #core::manifold::Route<#state>,
-            <#route as #core::manifold::Route<#state>>::Stream<'d>:
-                #fiber::dope::core::executor::task::Stream<
-                    'd,
-                    Item: ::core::convert::TryInto<
-                        #dispatch::chunk::Chunk<'d>,
-                        Error: ::core::fmt::Debug,
-                    >,
-                >,
+            #stream
         }
     } else {
         quote::quote! {

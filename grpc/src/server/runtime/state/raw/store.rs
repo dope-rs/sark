@@ -1,282 +1,492 @@
 use crate::{
-    Code, Retained, metadata,
-    protocol::request,
+    Code, encode,
+    protocol::response,
     server::{
-        Connection, Marked, call,
-        config::{Call, Limits},
+        BLOCKED, Connection, Lease, Marked, OUTPUT, Ready, SEMANTIC, call,
+        config::Limits,
         input,
         output::Phase,
-        runtime::state,
+        runtime::state::{self, lanes},
     },
 };
 use dope::core::driver::schedule::clock;
 use o3::{
     base::cell::region,
-    buffer,
-    depot::{
-        self,
-        index::{self, set},
-        queue::links,
-    },
+    buffer::segments,
+    depot::{capacity::Count, index::set},
     mem::slot,
 };
 use sark_core::{
     deadline::Book as _,
+    life::{
+        exchange, mode, owners,
+        session::report::{Report, Scope},
+    },
     manifold::{schedule, server::drain, stream::Boundary},
 };
 use sark_h2::{
-    conn::{self, event},
+    conn::{self, event, machine::streams::Writer},
     frame::numbers::ErrorCode,
+    server::app,
     stream::Key,
 };
 use sark_http::field::metadata::section::rules::RawSelection;
 use std::{
-    mem::MaybeUninit,
     ops::ControlFlow,
     ptr::{self, NonNull},
 };
 
-type Row<'a, 'd, R, P, T> =
-    schedule::Occupied<'a, Key, call::raw::State<'d, R, P, Code, T>, conn::DataBlock>;
-type Ready<'a> = set::Entry<&'a Marked, Call, usize, 3>;
+type Row<'d, G> = call::raw::State<
+    'd,
+    G,
+    <G as call::raw::Application<'d>>::Producer,
+    Code,
+    <G as call::raw::Application<'d>>::Trailers,
+>;
 
-pub(in crate::server) struct Store<'d, R, P: Iterator, T = ()> {
-    pub(in crate::server) rows:
-        schedule::Runtime<Key, call::raw::State<'d, R, P, Code, T>, conn::DataBlock>,
-    pub(in crate::server) io: state::raw::Io<'d>,
+pub(in crate::server) struct Store<'bank, 'd, G: call::raw::Application<'d>> {
+    pub(super) rows: schedule::Runtime<Key, Row<'d, G>, conn::DataBlock>,
+    pub(super) io: state::raw::Io<'d>,
+    pub(super) readyset: &'bank Marked,
+    pub(super) limits: &'bank Limits,
 }
 
-impl<'d, Route, P: Iterator, T> Store<'d, Route, P, T>
-where
-    for<'value> &'value P::Item: buffer::raw::Initializer,
-    T: Default + From<metadata::Decoded>,
-{
-    pub(in crate::server) fn deadline(&self) -> Option<clock::Deadline<'d>> {
+impl<'bank, 'd, G: call::raw::Application<'d>> Store<'bank, 'd, G> {
+    pub(super) fn try_new(
+        lease: &Lease<'bank, G>,
+        capacity: app::Capacity,
+    ) -> Result<Self, state::Error> {
+        let (readyset, limits) = lease.parts();
+        let plan = capacity.streams();
+        let calls = plan.capacity();
+        let input = limits.input();
+        Ok(Self {
+            rows: schedule::Runtime::try_bounded(plan, calls).map_err(state::Error::Storage)?,
+            io: state::raw::Io {
+                input: input::Store::try_new(calls, Count::new(capacity.data()), input.count())
+                    .map_err(state::Error::Storage)?,
+                segments: segments::raw::Inbox::try_new(segments::Plan {
+                    segments: input.segments(),
+                    chains: input.segments() / 2,
+                })
+                .map_err(state::Error::Storage)?,
+                output_messages: 0,
+                output_bytes: 0,
+                work: lanes::Schedule::default(),
+                egress_released: false,
+                capacity: calls,
+                call_deadlines: None,
+            },
+            readyset,
+            limits,
+        })
+    }
+
+    pub(super) fn deadline(&self) -> Option<clock::Deadline<'d>> {
         Some(self.io.call_deadlines.as_ref()?.peek()?.1.at)
     }
 
-    pub(in crate::server) fn has_work(&self, readyset: &Marked, now: clock::Moment<'d>) -> bool {
+    pub(super) fn has_work(&self, now: clock::Moment<'d>) -> bool {
         matches!(self.deadline(), Some(at) if at <= now)
-            || !readyset.get::<1>().is_empty()
-            || self.io.work.blocked(readyset).is_some()
+            || !self.readyset.get::<OUTPUT>().is_empty()
+            || self.io.work.blocked(self.readyset).is_some()
             || self.rows.has_runnable()
     }
 
-    pub(in crate::server) fn is_quiescent(&self, readyset: &Marked) -> bool {
+    pub(super) fn is_quiescent(&self) -> bool {
         self.rows.is_empty()
             && self.io.input.is_empty()
             && self.io.output_messages == 0
             && self.io.output_bytes == 0
-            && readyset.get::<0>().is_empty()
-            && readyset.get::<1>().is_empty()
-            && readyset.get::<2>().is_empty()
+            && self.readyset.get::<SEMANTIC>().is_empty()
+            && self.readyset.get::<OUTPUT>().is_empty()
+            && self.readyset.get::<BLOCKED>().is_empty()
             && self.deadline().is_none()
     }
 
-    unsafe fn ready(readyset: &Marked, key: Key) -> Ready<'_> {
-        unsafe {
-            depot::raw::Project::project(
-                readyset,
-                index::Ordinal::new(links::Index::from(key).get()),
-            )
-        }
+    pub(super) fn call(&mut self, key: Key) -> Option<state::raw::Row<'_, 'd, G>> {
+        let row = self.rows.entry(key)?;
+        Some(state::raw::Row {
+            ready: state::raw::Row::<G>::ready(self.readyset, key),
+            io: &mut self.io,
+            row,
+            limits: self.limits,
+        })
     }
 
-    fn clear<E: event::Evidence>(
-        io: &mut state::raw::Io<'d>,
-        entry: &mut Row<'_, 'd, Route, P, T>,
-        ready: Ready<'_>,
-        native: &mut Connection<'d, E, impl RawSelection>,
-    ) {
-        let key = entry.key();
-        io.cancel(key);
-        if native.egress().discard(key).is_continue() {
-            entry.wake_egress();
-        }
-        let mut released = false;
-        unsafe { io.clear_row(ready.index().raw(), entry.get_mut(), &mut released) };
-        if released {
-            io.work.released(io.capacity.get());
-        }
-        ready.clear(set::Id::at::<0>());
-        ready.clear(set::Id::at::<1>());
-        ready.clear(set::Id::at::<2>());
-    }
-
-    pub(super) fn fail<E: event::Evidence>(
-        io: &mut state::raw::Io<'d>,
-        mut entry: Row<'_, 'd, Route, P, T>,
-        ready: Ready<'_>,
-        native: &mut Connection<'d, E, impl RawSelection>,
-        code: Code,
-    ) {
-        Self::clear(io, &mut entry, ready, native);
-        let phase = match entry.get_mut() {
-            call::raw::State::Input { .. } => Phase::Head,
-            call::raw::State::Unary { phase, .. } | call::raw::State::Stream { phase, .. } => {
-                match *phase {
-                    Phase::Head => Phase::Head,
-                    Phase::Body => Phase::Body,
-                    Phase::Partial(()) => {
-                        let key = entry.key();
-                        entry.discard();
-                        native.egress().cancel(key, ErrorCode::InternalError);
-                        return;
-                    }
-                }
-            }
-            call::raw::State::Status { phase, .. } => *phase,
-        };
-        let row = NonNull::from(entry.get_mut());
-        unsafe {
-            ptr::drop_in_place(row.as_ptr());
-            call::raw::State::write_status(row, code, phase);
-        }
-        entry.activate(schedule::Activation::control(None));
-    }
-
-    /// # Safety
-    /// Supply the original occupied row, IO, bitmap and native connection.
-    pub(in crate::server) unsafe fn discard<E: event::Evidence>(
-        io: &mut state::raw::Io<'d>,
-        mut entry: Row<'_, 'd, Route, P, T>,
-        readyset: &Marked,
-        native: &mut Connection<'d, E, impl RawSelection>,
-    ) {
-        let ready = unsafe { Self::ready(readyset, entry.key()) };
-        Self::clear(io, &mut entry, ready, native);
-        entry.discard();
-    }
-
-    /// # Safety
-    /// Supply the selected DATA row and the bitmap, IO and limits of its connection.
-    pub(in crate::server) unsafe fn data<E: event::Evidence>(
-        io: &mut state::raw::Io<'d>,
-        mut entry: Row<'_, 'd, Route, P, T>,
-        readyset: &Marked,
-        native: &mut Connection<'d, E, impl RawSelection>,
-        limits: &Limits,
-        data: event::raw::DataPayload<'d>,
-        boundary: Boundary,
-    ) {
-        let ready = unsafe { Self::ready(readyset, entry.key()) };
-        if let call::raw::State::Input { input, .. } = entry.get_mut() {
-            let limits = limits.input();
-            match unsafe {
-                io.stage(
-                    ready.index().raw(),
-                    input,
-                    data,
-                    boundary,
-                    limits.stream_wire(),
-                    limits.wire(),
-                )
-            } {
-                Ok(true) => ready.set(set::Id::at::<0>()),
-                Ok(false) => {}
-                Err(code) => Self::fail(io, entry, ready, native, code),
-            }
-        } else {
-            drop(data);
-        }
-    }
-
-    /// # Safety
-    /// The row, bitmap, IO and carrier belong to this trailer's connection.
-    pub(in crate::server) unsafe fn trailers<E: event::Evidence>(
-        io: &mut state::raw::Io<'d>,
-        mut entry: Row<'_, 'd, Route, P, T>,
-        readyset: &Marked,
-        native: &mut Connection<'d, E, impl RawSelection>,
-        raw: Retained,
-        boundary: Boundary,
-    ) {
-        let ready = unsafe { Self::ready(readyset, entry.key()) };
-        match request::Head::trailers(raw) {
-            Err(error) => Self::fail(io, entry, ready, native, error.code()),
-            Ok(trailers) => {
-                if let call::raw::State::Input { input, .. } = entry.get_mut()
-                    && matches!(boundary, Boundary::End)
-                {
-                    input.trailers = T::from(trailers);
-                    input.boundary = Boundary::End;
-                    ready.set(set::Id::at::<0>());
-                }
-            }
-        }
-    }
-
-    /// # Safety
-    /// The connection and bitmap are this store's original owners.
-    pub(in crate::server) unsafe fn expire<E: event::Evidence>(
+    pub(super) fn close<E: event::Evidence>(
         &mut self,
-        readyset: &Marked,
+        native: &mut Connection<'d, E, impl RawSelection>,
+    ) {
+        for index in 0..self.rows.capacity() {
+            let Some(mut entry) = self.rows.entry_at_mut(index) else {
+                continue;
+            };
+            let key = entry.key();
+            let _ = native.egress().discard(key);
+            let ready = state::raw::Row::<G>::ready(self.readyset, key);
+            state::raw::Row::<G>::clear_row(&mut self.io, &ready, entry.get_mut(), &mut false);
+            entry.discard();
+        }
+        self.io.call_deadlines = None;
+        self.io.egress_released = false;
+        if !self.is_quiescent() {
+            native.goaway(ErrorCode::InternalError);
+        }
+    }
+
+    pub(super) fn expire<E: event::Evidence>(
+        &mut self,
         native: &mut Connection<'d, E, impl RawSelection>,
         now: clock::Moment<'d>,
         events: &mut drain::Events<'_, 'd>,
     ) -> ControlFlow<()> {
-        while let Some(book) = &mut self.io.call_deadlines {
-            if !matches!(book.peek(), Some((_, item)) if item.at <= now) {
-                break;
-            }
+        let now = now.into();
+        while let Some(due) = self
+            .io
+            .call_deadlines
+            .as_mut()
+            .and_then(|book| book.due(now))
+        {
             let Some(_permit) = events.permit() else {
                 return ControlFlow::Break(());
             };
-            let Some(item) = book.pop_due(now.into()) else {
-                native.goaway(ErrorCode::InternalError);
-                continue;
-            };
-            if let Some(entry) = self.rows.entry(item.key) {
-                let ready = unsafe { Self::ready(readyset, entry.key()) };
-                Self::fail(&mut self.io, entry, ready, native, Code::DeadlineExceeded);
+            let key = due.remove().key;
+            if let Some(call) = self.call(key) {
+                call.fail::<true, _>(native, Code::DeadlineExceeded);
             }
         }
         ControlFlow::Continue(())
     }
 
-    /// # Safety
-    /// Use this store's original bitmap, limits and event budget.
-    pub(in crate::server) unsafe fn semantic<E>(
+    pub(super) fn semantic<E: event::Evidence>(
         &mut self,
-        readyset: &Marked,
         native: &mut Connection<'d, E, impl RawSelection>,
-        limits: &Limits,
         events: &mut drain::Events<'_, 'd>,
-    ) -> ControlFlow<()>
-    where
-        E: event::Evidence,
-        Route: call::raw::Application<'d, Producer = P, Trailers = T>,
-    {
+    ) -> ControlFlow<()> {
         let Some(_permit) = events.permit() else {
             return ControlFlow::Break(());
         };
-        let Some(selected) = set::Entry::take_front(readyset, set::Id::at::<0>()) else {
+        let Some(selected) = set::Entry::take_front(self.readyset, set::Id::at::<SEMANTIC>())
+        else {
             native.goaway(ErrorCode::InternalError);
             return ControlFlow::Break(());
         };
         let ready = selected.into_entry();
-        let index = ready.index().raw();
-        let Some(mut entry) = self.rows.entry_at_mut(index) else {
+        let Some(row) = self.rows.entry_at_mut(ready.index().raw()) else {
             native.goaway(ErrorCode::InternalError);
             return ControlFlow::Break(());
         };
-        let input = unsafe { entry.get_mut().input() };
-        match unsafe { self.io.step(index, input, limits.input().messages()) } {
+        let mut call = state::raw::Row {
+            io: &mut self.io,
+            row,
+            ready,
+            limits: self.limits,
+        };
+        match call.step() {
             Ok(input::Turn::Idle) => {}
-            Ok(input::Turn::Pending) => ready.set(set::Id::at::<0>()),
+            Ok(input::Turn::Pending) => call.ready.set(set::Id::at::<SEMANTIC>()),
             Ok(input::Turn::Complete) => {
                 region::Token::scope(|token| {
-                    let call = token.bind(slot::raw::Vacant::new(unsafe {
-                        &mut *ptr::from_mut(entry.get_mut()).cast::<MaybeUninit<_>>()
-                    }));
-                    let ready = token.bind(ready);
-                    let io = token.bind(&mut self.io);
-                    unsafe { Route::respond_call(call::raw::Reply(call), ready, io, limits) };
+                    let slot = token.bind(unsafe {
+                        slot::raw::Adopt::vacant(ptr::from_mut(call.row.get_mut()))
+                    });
+                    let ready = token.bind(call.ready);
+                    let io = token.bind(&mut *call.io);
+                    unsafe { G::respond_call(call::raw::Reply(slot), ready, io, call.limits) };
                 });
-                entry.activate(schedule::Activation::control(None));
+                call.row.activate(schedule::Activation::control(None));
             }
-            Err(code) => Self::fail(&mut self.io, entry, ready, native, code),
+            Err(code) => call.fail::<false, _>(native, code),
         }
         ControlFlow::Continue(())
+    }
+
+    /// # Safety
+    /// Use this store's original bitmap, selected retry row, limits and event budget.
+    pub(super) unsafe fn produce<E: event::Evidence>(
+        &mut self,
+        native: &mut Connection<'d, E, impl RawSelection>,
+        events: &mut drain::Events<'_, 'd>,
+        retry: Option<Ready<'bank>>,
+    ) -> ControlFlow<()>
+    where
+        for<'value> &'value <G::Producer as Iterator>::Item: encode::raw::Payload,
+    {
+        let Some(_permit) = events.permit() else {
+            return ControlFlow::Break(());
+        };
+        let Some(ready) = self.io.work.output(self.readyset, retry) else {
+            native.goaway(ErrorCode::InternalError);
+            return ControlFlow::Break(());
+        };
+        let Some(mut entry) = self.rows.entry_at_mut(ready.index().raw()) else {
+            native.goaway(ErrorCode::InternalError);
+            return ControlFlow::Break(());
+        };
+        let io = &mut self.io;
+        let limits = self.limits;
+        let call::raw::Stream {
+            producer,
+            item,
+            pending,
+            phase,
+            ..
+        } = unsafe { entry.get_mut().producer() };
+        let phase = *phase;
+        let code = 'terminal: {
+            let encoded = 'encode: {
+                let message = match &mut *item {
+                    Some(message) => {
+                        break 'encode unsafe {
+                            io.encode::<true, true, _>(pending, &*message, limits)
+                        };
+                    }
+                    slot @ None => {
+                        match io.can_pull(limits) {
+                            Ok(true) => {}
+                            Ok(false) => break 'encode Ok(false),
+                            Err(code) => break 'terminal code,
+                        }
+                        match producer.next() {
+                            Some(message) => slot.insert(message),
+                            None => break 'terminal Code::Ok,
+                        }
+                    }
+                };
+                unsafe { io.encode::<true, false, _>(pending, &*message, limits) }
+            };
+            match encoded {
+                Ok(true) => {
+                    *item = None;
+                    ready.clear(set::Id::at::<OUTPUT>());
+                    ready.clear(set::Id::at::<BLOCKED>());
+                    if phase != Phase::Head {
+                        entry.activate(schedule::Activation::data(None));
+                    }
+                }
+                Ok(false) => {
+                    ready.clear(set::Id::at::<OUTPUT>());
+                    ready.set(set::Id::at::<BLOCKED>());
+                }
+                Err(code) => break 'terminal code,
+            }
+            return ControlFlow::Continue(());
+        };
+        *entry.get_mut() = call::raw::State::Status { code, phase };
+        ready.clear(set::Id::at::<OUTPUT>());
+        ready.clear(set::Id::at::<BLOCKED>());
+        entry.activate(schedule::Activation::control(None));
+        ControlFlow::Continue(())
+    }
+
+    pub(super) fn egress<E: event::Evidence, O: Copy, D: Report<O, Key, conn::Error>>(
+        &mut self,
+        native: &mut Connection<'d, E, impl RawSelection>,
+        owner: O,
+        report: &mut D,
+        released: bool,
+    ) {
+        if released {
+            self.rows.wake_egress();
+        }
+        let Self {
+            rows, io, readyset, ..
+        } = self;
+        let mut prepared = false;
+        let mut released = false;
+        let (rows, _) = {
+            let mut round = rows.round::<false>();
+            'round: while let Some((mut entry, advance)) = round.next_entry() {
+                let class = advance.class();
+                let key = entry.key();
+                let call = exchange::Id::new(owner, key);
+                let ready = state::raw::Row::<G>::ready(readyset, key);
+                'terminal: {
+                    let (mut writer, error) = 'write: {
+                        match class {
+                            schedule::WorkClass::Control => {
+                                let output = unsafe { entry.get_mut().output() };
+                                let trailer = match &*output {
+                                    call::raw::State::Status {
+                                        code,
+                                        phase: Phase::Body,
+                                    } => Some(*code),
+                                    _ => None,
+                                };
+                                let send = match trailer {
+                                    Some(code) => Writer::headers(
+                                        native.egress(),
+                                        key,
+                                        code,
+                                        Boundary::End,
+                                        &mut prepared,
+                                    ),
+                                    None => Writer::headers(
+                                        native.egress(),
+                                        key,
+                                        response::Initial(()),
+                                        Boundary::More,
+                                        &mut prepared,
+                                    ),
+                                };
+                                let (writer, result) = match send {
+                                    Ok(admitted) => admitted,
+                                    Err(conn::Error::HeaderBusy) => {
+                                        advance.blocked(entry, conn::DataBlock::Egress, class);
+                                        continue 'round;
+                                    }
+                                    Err(error) => {
+                                        state::raw::Row::<G>::clear_row(
+                                            io,
+                                            &ready,
+                                            entry.get_mut(),
+                                            &mut released,
+                                        );
+                                        native.egress().cancel(key, ErrorCode::InternalError);
+                                        report.protocol(Scope::Exchange(call), &error);
+                                        break 'terminal;
+                                    }
+                                };
+                                match result {
+                                    Ok(ControlFlow::Break(block)) => {
+                                        advance.blocked(entry, block, class);
+                                        continue 'round;
+                                    }
+                                    Err(error) => break 'write (writer, error),
+                                    Ok(ControlFlow::Continue(())) => {}
+                                }
+                                if trailer.is_some() {
+                                    writer.finish();
+                                    break 'terminal;
+                                }
+                                match output {
+                                    call::raw::State::Unary { phase, .. } => {
+                                        *phase = Phase::Body;
+                                        advance.progress(entry, schedule::WorkClass::Data, class);
+                                    }
+                                    call::raw::State::Stream { phase, pending, .. } => {
+                                        *phase = Phase::Body;
+                                        if pending.is_empty() {
+                                            advance.idle(entry, class);
+                                        } else {
+                                            advance.progress(
+                                                entry,
+                                                schedule::WorkClass::Data,
+                                                class,
+                                            );
+                                        }
+                                    }
+                                    call::raw::State::Status { phase, .. } => {
+                                        *phase = Phase::Body;
+                                        advance.progress(
+                                            entry,
+                                            schedule::WorkClass::Control,
+                                            class,
+                                        );
+                                    }
+                                    call::raw::State::Input { route, .. } => match *route {},
+                                }
+                                continue 'round;
+                            }
+                            schedule::WorkClass::Data => {
+                                let mut writer = match Writer::new(native.egress(), key) {
+                                    Ok(writer) => writer,
+                                    Err(error) => {
+                                        state::raw::Row::<G>::clear_row(
+                                            io,
+                                            &ready,
+                                            entry.get_mut(),
+                                            &mut released,
+                                        );
+                                        native.egress().cancel(key, ErrorCode::InternalError);
+                                        report.protocol(Scope::Exchange(call), &error);
+                                        break 'terminal;
+                                    }
+                                };
+                                let (pending, phase) = match unsafe { entry.get_mut().data() } {
+                                    call::raw::State::Unary { pending, phase }
+                                    | call::raw::State::Stream { pending, phase, .. } => {
+                                        (pending, phase)
+                                    }
+                                    call::raw::State::Input { route, .. } => match *route {},
+                                    call::raw::State::Status { code, .. } => match *code {},
+                                };
+                                let mut mode = mode::Disabled(());
+                                let mut sink = owners::Sink::new(&mut mode, ());
+                                let sent = match writer.send_pending::<false, _, _>(
+                                    pending,
+                                    Boundary::More,
+                                    &mut sink,
+                                ) {
+                                    Ok(sent) => sent,
+                                    Err(error) => break 'write (writer, error),
+                                };
+                                let complete = pending.is_empty();
+                                if sent.bytes != 0 || complete {
+                                    io.written(sent.bytes, complete, &mut released);
+                                    *phase = if complete {
+                                        Phase::Body
+                                    } else {
+                                        Phase::Partial(())
+                                    };
+                                }
+                                if let Some(block) = sent.blocked {
+                                    advance.blocked(entry, block, class);
+                                    continue 'round;
+                                }
+                                if !complete {
+                                    advance.progress(entry, schedule::WorkClass::Data, class);
+                                    continue 'round;
+                                }
+                                match unsafe { entry.get_mut().data() } {
+                                    call::raw::State::Unary { .. } => {
+                                        let row = NonNull::from(entry.get_mut());
+                                        unsafe {
+                                            call::raw::State::write_status(
+                                                row,
+                                                Code::Ok,
+                                                Phase::Body,
+                                            )
+                                        };
+                                        advance.progress(
+                                            entry,
+                                            schedule::WorkClass::Control,
+                                            class,
+                                        );
+                                    }
+                                    call::raw::State::Stream { .. } => {
+                                        ready.clear(set::Id::at::<BLOCKED>());
+                                        ready.set(set::Id::at::<OUTPUT>());
+                                        advance.idle(entry, class);
+                                    }
+                                    call::raw::State::Input { route, .. } => match *route {},
+                                    call::raw::State::Status { code, .. } => match *code {},
+                                }
+                                continue 'round;
+                            }
+                        }
+                    };
+                    if writer.clear().is_continue() {
+                        prepared = true;
+                    }
+                    state::raw::Row::<G>::clear_row(io, &ready, entry.get_mut(), &mut released);
+                    let _ = writer.reset::<event::Ignore>(ErrorCode::InternalError);
+                    report.protocol(Scope::Exchange(call), &error);
+                }
+                io.cancel(key);
+                ready.clear(set::Id::at::<SEMANTIC>());
+                ready.clear(set::Id::at::<OUTPUT>());
+                ready.clear(set::Id::at::<BLOCKED>());
+                advance.complete(entry, class);
+            }
+            round.finish()
+        };
+        if prepared {
+            rows.wake_egress();
+        }
+        if released {
+            io.work.released(rows.capacity());
+        }
     }
 }

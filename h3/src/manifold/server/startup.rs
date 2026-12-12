@@ -1,21 +1,26 @@
 //! Validated H3 startup plans and their exact failures.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, num::NonZero};
 
 use dope::core::driver::settings::{self, claim, errors};
+use dope::core::io::datagram;
+use dope::manifold::timing::{Balanced, Policy};
 use dope_quic::{
     conn::life::options,
+    proto::{cid, param},
     runtime::{
         endpoint::{self, config, server},
+        mux::{app, builder, manage},
         receive, routing,
     },
     rustls::ServerConfig,
+    wire::varint::Width,
 };
-use o3::depot::{arena::hash, capacity};
+use o3::depot::{capacity, map};
 use sark_core::body::credit;
 
 use crate::{
-    conn::options::plan,
+    conn::{io::Control, options::plan},
     manifold::server::{Config, ConfigError},
 };
 
@@ -31,9 +36,18 @@ pub enum PrepareError {
     Endpoint(endpoint::PlanError),
 }
 
+#[derive(Debug)]
+pub enum TransportError {
+    Window { frame: usize, bytes: usize },
+    Parameters(param::Error),
+    Options(options::Invalid),
+    Rotation(cid::Error),
+}
+
 pub struct Setup {
     pub(in crate::manifold::server) protocol: plan::Config,
-    pub(in crate::manifold::server) requests: hash::Plan,
+    pub(in crate::manifold::server) requests: capacity::Count,
+    pub(in crate::manifold::server) rows: map::Plan,
     pub(in crate::manifold::server) chunks: capacity::Count,
     pub(in crate::manifold::server) request: credit::Limits,
     pub(in crate::manifold::server) connection: credit::Limits,
@@ -42,13 +56,15 @@ pub struct Setup {
 impl Setup {
     pub fn try_new(config: Config) -> Result<Self, ConfigError> {
         let protocol = plan::Config::new(config.protocol).map_err(ConfigError::Protocol)?;
-        let requests =
-            hash::Plan::try_from(protocol.stream_plan()).map_err(ConfigError::Requests)?;
+        let requests = protocol.stream_plan().capacity();
         let chunks = capacity::Count::try_from(config.max_connection_body_chunks)
             .map_err(ConfigError::Chunks)?;
+        let rows = map::Plan::new(requests.get().saturating_add(<Control<'_, '_>>::STREAMS))
+            .map_err(ConfigError::Rows)?;
         Ok(Self {
             protocol,
             requests,
+            rows,
             chunks,
             request: credit::Limits::new(config.max_request_body_bytes, config.max_body_chunks),
             connection: credit::Limits::new(
@@ -56,6 +72,53 @@ impl Setup {
                 config.max_connection_body_chunks,
             ),
         })
+    }
+
+    /// Sizes native QUIC for this HTTP/3 server and its authenticated connections.
+    pub fn transport(
+        &self,
+        capacity: NonZero<usize>,
+        security: options::Security,
+    ) -> Result<(options::Options, config::Config), TransportError> {
+        let streams = self.protocol.stream_plan().capacity().get();
+        let uni = (streams / 2).max(3);
+        let requests = streams.saturating_sub(uni).max(1);
+        let (bytes, frame) = self.protocol.windows();
+        let Some(wire) = frame
+            .checked_add(2 * Width::Eight as usize)
+            .filter(|wire| *wire <= bytes)
+        else {
+            return Err(TransportError::Window { frame, bytes });
+        };
+        let mut config = options::Config::default();
+        let idle = Balanced::IDLE_WINDOW.get();
+        config.path.params = param::Set::builder()
+            .idle_ms(idle.as_millis() as u64)
+            .initial_data(bytes as u64)
+            .local_bidi(0)
+            .remote_bidi(wire as u64)
+            .stream_uni(wire.max(1024).min(bytes) as u64)
+            .bidi_count(requests as u64)
+            .uni_count(uni as u64)
+            .try_build()
+            .map_err(TransportError::Parameters)?;
+        config.streams.local_bidi = 0;
+        config.streams.local_uni = <Control<'_, '_>>::STREAMS;
+        config.security = security;
+        let options = options::Options::try_from(config).map_err(TransportError::Options)?;
+        let output = builder::Plan::standard();
+        let receive = <Balanced as settings::Profile>::RECEIVE;
+        let endpoint = config::Config {
+            max_conns: capacity.get(),
+            outgoing_capacity: output.outgoing(),
+            outgoing_bytes_capacity: output.bytes(),
+            packet_buffer_slots: receive.buffers().into_nonzero().get().into(),
+            packet_buffer_bytes: receive.buffer_len().into_nonzero().get(),
+            cid_rotation: cid::Rotation::try_periodic(idle * 2, app::BATCH_QUANTUM)
+                .map_err(TransportError::Rotation)?,
+            opening_lifetime: Some(Balanced::IDLE_WINDOW),
+        };
+        Ok((options, endpoint))
     }
 }
 
@@ -86,6 +149,19 @@ impl<const ID: u8> Plan<'_, ID> {
 }
 
 impl<'g, const ID: u8, R: receive::Policy, Q: routing::LocalRoute> Plan<'g, ID, R, Q> {
+    /// Uses native datagram segmentation when the platform supports it.
+    pub fn native(
+        endpoint: server::Plan<'g, ID, R, Q>,
+        config: Setup,
+    ) -> Result<Self, manage::GsoError> {
+        let endpoint = if datagram::GSO_LIMITS.is_some() {
+            endpoint.enable_gso()?
+        } else {
+            endpoint
+        };
+        Ok(Self { endpoint, config })
+    }
+
     /// Adds validated H3 limits to an existing QUIC plan without rebuilding its authority.
     pub fn try_from(
         endpoint: server::Plan<'g, ID, R, Q>,
@@ -109,6 +185,8 @@ impl<'g, const ID: u8, R: receive::Policy, Q: routing::LocalRoute> AsRef<server:
 impl<const ID: u8, R: receive::Policy, Q: routing::LocalRoute> settings::Resource
     for Plan<'_, ID, R, Q>
 {
+    type Domains = <endpoint::Plan<ID, R> as settings::Resource>::Domains;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         settings::Resource::include_in(self.endpoint.as_ref(), needs)
     }

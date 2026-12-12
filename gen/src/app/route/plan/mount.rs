@@ -9,7 +9,6 @@ use crate::{
         plan::{Param, Plan, Target},
     },
     runtime::paths::Paths,
-    types::Generics,
 };
 
 pub(super) fn parse(path: &syn::LitStr, rest: &str) -> syn::Result<(Target, Vec<Param>)> {
@@ -33,34 +32,26 @@ pub(super) fn parse(path: &syn::LitStr, rest: &str) -> syn::Result<(Target, Vec<
 pub(super) fn emit(
     plan: &Plan,
     paths: &Paths,
-    names: &Generics,
+    [state, tail, target, end, proto, only]: [&syn::Ident; 6],
     choice: &syn::Ident,
     variants: &[&syn::Ident],
 ) -> TokenStream {
+    if plan.mounts.is_empty() {
+        return TokenStream::new();
+    }
     let mut states = BTreeMap::<_, Vec<_>>::new();
     for (id, state) in plan.machine.states.iter().enumerate() {
         if state.mounts[0].is_some() {
             states.entry(state.mounts).or_default().push(id);
         }
     }
-    if states.is_empty() {
-        return TokenStream::new();
-    }
     let core = &paths.core;
     let http = &paths.http;
-    let only = names.ident("__SARK_PATH_ONLY");
-    let [state, tail, target, end, proto] = names.idents([
-        "__route_state",
-        "__route_tail",
-        "__target",
-        "__path_end",
-        "__route_protocol",
-    ]);
     let arms = states.into_iter().map(|(mounts, ids)| {
         let choices = mounts.into_iter().flatten().map(|index| {
             let start = plan.route(index).path.value().trim_end_matches('/').len() + 1;
             let capture = quote!((unsafe { #core::route::raw::PathCapture::new(#start, #end) },));
-            let result = Plan::matched(choice, variants[plan.route(index).ordinal], &end, capture);
+            let result = Plan::matched(choice, variants[plan.route(index).ordinal], end, capture);
             quote!(if #start < #end { #result })
         });
         quote! {

@@ -1,16 +1,10 @@
 use std::ops::ControlFlow;
 
-use conn::{scope, stream::resident::Bound};
+use conn::{scope, stream::resident::Release};
 use dope::core::driver::schedule::clock;
-use dope_quic::{
-    conn,
-    conn::id,
-    errors,
-    stream::{self, release},
-    wire::stream::Id,
-};
+use dope_quic::{conn, errors, stream};
 use sark_core::{
-    deadline::timeline,
+    deadline::{control, timeline},
     life::{self, exchange},
 };
 use sark_http::field::metadata::{block, section::rules};
@@ -21,18 +15,14 @@ use crate::{
     manifold::{
         owners::Projection,
         requests,
-        server::{
-            self,
-            deadline::{self, State},
-            failure,
-            task::ingress::head,
-        },
+        server::{lane::Plan, session::Timers, task::ingress::head},
     },
 };
+use o3::depot::arena::slab::key;
 
 pub(in crate::manifold) fn removed<'d, P, E, const ID: u8, R>(
     h3: &mut manifold::Session<'d, P, block::Plan>,
-    deadline: &mut E,
+    deadline: &mut Timers<E>,
     now: clock::Moment<'d>,
     quic: &mut scope::Access<'_, 'd, ID, R>,
     id: requests::Id,
@@ -40,21 +30,22 @@ pub(in crate::manifold) fn removed<'d, P, E, const ID: u8, R>(
 ) -> Result<(), frame::ErrorCode>
 where
     P: rules::Policy,
-    E: State<'d>,
+    E: control::State<'d, key::Handle<requests::Tag>>,
     R: stream::Recv,
 {
     retained(deadline, id, now)?;
     slot(h3, quic, id, discard)
 }
 
-pub(in crate::manifold) fn retained<'d, E: State<'d>>(
-    deadline: &mut E,
+pub(in crate::manifold) fn retained<'d, E: control::State<'d, key::Handle<requests::Tag>>>(
+    deadline: &mut Timers<E>,
     id: requests::Id,
     now: clock::Moment<'d>,
 ) -> Result<(), frame::ErrorCode> {
     deadline
-        .transition(id, timeline::Transition::Retired, now)
-        .map_err(deadline::Error::code)
+        .stage(id.entry(), timeline::Transition::Retired, now)
+        .map_err(frame::ErrorCode::from)?;
+    Ok(())
 }
 
 pub(super) fn slot<'d, P: rules::Policy, const ID: u8, R>(
@@ -82,29 +73,23 @@ where
                 .map_err(|error| manifold::Error::from(error).code())?;
         }
     }
-    let rejected = schedule::Status::new(h3.h3()).is_rejected(id.stream_id());
-    let bound = Bound::try_new(quic, resident, id.slot())
-        .map_err(|error| manifold::Error::from(error).code())?;
-    if rejected {
-        bound.unbind();
-    } else {
-        bound.retire();
+    if schedule::Status::new(h3.h3()).is_rejected(id.stream_id()) {
+        return Ok(());
     }
-    Ok(())
+    match resident.try_release(quic) {
+        Ok(Release::Unbound | Release::Bound(_)) => Ok(()),
+        Ok(Release::Vacant) => Err(frame::ErrorCode::Internal),
+        Err(stale) => Err(manifold::Error::from(stale).code()),
+    }
 }
 
-pub(in crate::manifold) fn duplex<'d, A, E, const ID: u8, O, R>(
-    native: &mut head::Head<'_, '_, 'd, A, O, E, R, ID>,
+pub(in crate::manifold) fn duplex<'d, X: Plan<'d, ID>, const ID: u8>(
+    native: &mut head::Head<'_, '_, 'd, X, ID>,
     id: requests::Id,
     result: Result<(), frame::ErrorCode>,
 ) -> ControlFlow<()>
 where
-    A: server::raw::Application<'d, ID>,
-    E: State<'d>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: release::Mode,
-    R: stream::Retain<'d>,
+    X::Recv: stream::Retain<'d>,
 {
     let h3 = &mut *native.h3;
     let quic = &mut *native.conn;

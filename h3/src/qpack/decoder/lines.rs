@@ -70,12 +70,6 @@ impl<'a> Access<'a> for Dynamic<'a> {
     }
 }
 
-pub(super) struct Lines<I, O> {
-    pub(super) input: I,
-    pub(super) base: u64,
-    pub(super) output: O,
-}
-
 pub(super) struct Fields<'work, 'output, P: rules::Policy, A, C: block::Initial> {
     pub(super) output: &'work mut fields::FieldOutput<'output, P, C>,
     pub(super) scratch: &'work mut fields::Scratch,
@@ -109,85 +103,61 @@ impl<P: rules::Policy, A: rules::Push, C: block::Initial> Sink for Fields<'_, '_
     }
 }
 
-impl Sink for &mut fields::RawOutput<'_> {
-    fn indexed(&mut self, name: block::Named<'_>, value: block::Valued<'_>) -> Result<(), Error> {
-        self.push_proven(name.span(), value.span())
-    }
-
-    fn literal<S: crate::Source + ?Sized>(
-        &mut self,
-        name: fields::Name<'_, S>,
-        value: Literal<'_, S>,
-        indexing: Indexing,
-    ) -> Result<(), Error> {
-        let name = match name {
-            fields::Name::Known(name) => Literal::raw_span(name.span()),
-            fields::Name::Literal(name) => name,
-        };
-        self.push(name, value, indexing)
-    }
-}
-
-impl<I, O: Sink> Lines<I, O> {
-    pub(super) fn decode<'source, 'table, D: Access<'table>>(self, access: D) -> Result<(), Error>
-    where
-        I: inputs::Input<'source>,
-    {
-        let Self {
-            mut input,
-            base,
-            mut output,
-        } = self;
-        while input.remaining() != 0 {
-            let len = input.remaining();
-            let first = input.peek().ok_or(Error::Incomplete { available: len })?;
-            if first & 0x80 != 0 {
-                let index = input.prefixed::<6>()?.get();
-                if first & 0x40 != 0 {
-                    let entry = statics::STATIC.resolve(index)?;
-                    output.indexed(entry.name(), entry.valued())?;
-                } else {
-                    let field = access.pre(base, first, index)?;
-                    output.indexed(field.name(), field.valued())?;
-                }
-                continue;
-            }
-            if first & 0xc0 == 0x40 {
-                let index = input.prefixed::<4>()?.get();
-                let value = input.literal::<7>()?;
-                let name = if first & 0x10 != 0 {
-                    let entry = statics::STATIC.resolve(index)?;
-                    entry.name()
-                } else {
-                    let field = access.pre(base, first, index)?;
-                    field.name()
-                };
-                output.literal(fields::Name::Known(name), value, indexing(first, 0x20))?;
-                continue;
-            }
-            if first & 0xf0 == 0x10 {
-                let index = input.prefixed::<4>()?.get();
-                let field = access.post(base, first, index)?;
+pub(super) fn decode<'source, 'table>(
+    mut input: impl inputs::Input<'source>,
+    base: u64,
+    mut output: impl Sink,
+    access: impl Access<'table>,
+) -> Result<(), Error> {
+    while input.remaining() != 0 {
+        let len = input.remaining();
+        let first = input.peek().ok_or(Error::Incomplete { available: len })?;
+        if first & 0x80 != 0 {
+            let index = input.prefixed::<6>()?.get();
+            if first & 0x40 != 0 {
+                let entry = statics::STATIC.resolve(index)?;
+                output.indexed(entry.name(), entry.valued())?;
+            } else {
+                let field = access.pre(base, first, index)?;
                 output.indexed(field.name(), field.valued())?;
-                continue;
             }
-            if first & 0xf0 == 0x00 {
-                let index = input.prefixed::<3>()?.get();
-                let value = input.literal::<7>()?;
-                let field = access.post(base, first, index)?;
-                output.literal(
-                    fields::Name::Known(field.name()),
-                    value,
-                    indexing(first, 0x08),
-                )?;
-                continue;
-            }
-            let name = input.literal::<3>()?;
-            let value = input.literal::<7>()?;
-            output.literal(fields::Name::Literal(name), value, indexing(first, 0x10))?;
+            continue;
         }
-        Ok(())
+        if first & 0xc0 == 0x40 {
+            let index = input.prefixed::<4>()?.get();
+            let value = input.literal::<7>()?;
+            let name = if first & 0x10 != 0 {
+                let entry = statics::STATIC.resolve(index)?;
+                entry.name()
+            } else {
+                let field = access.pre(base, first, index)?;
+                field.name()
+            };
+            output.literal(fields::Name::Known(name), value, indexing(first, 0x20))?;
+            continue;
+        }
+        if first & 0xf0 == 0x10 {
+            let index = input.prefixed::<4>()?.get();
+            let field = access.post(base, first, index)?;
+            output.indexed(field.name(), field.valued())?;
+            continue;
+        }
+        if first & 0xf0 == 0x00 {
+            let index = input.prefixed::<3>()?.get();
+            let value = input.literal::<7>()?;
+            let field = access.post(base, first, index)?;
+            output.literal(
+                fields::Name::Known(field.name()),
+                value,
+                indexing(first, 0x08),
+            )?;
+            continue;
+        }
+        let name = input.literal::<3>()?;
+        let value = input.literal::<7>()?;
+        output.literal(fields::Name::Literal(name), value, indexing(first, 0x10))?;
     }
+    Ok(())
 }
 
 const _: () = {

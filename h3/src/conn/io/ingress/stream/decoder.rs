@@ -13,7 +13,7 @@ use crate::{
     },
     qpack::{
         self,
-        decoder::{fields::FieldOutput, inputs},
+        decoder::{Error, fields::FieldOutput, inputs},
         identity::Identity,
     },
     sources::Form,
@@ -28,7 +28,7 @@ pub(super) fn section<P, A, H, C, S>(
     parts: &mut Parts<'_, '_, P, A, H>,
     stream: Id,
     source: &S,
-    required: &mut Option<qpack::Reference>,
+    prefix: &mut Option<inputs::Prefix>,
     kind: block::Kind,
     identity: Option<&mut Identity>,
 ) -> Result<ControlFlow<Wait, Final<P, C>>, conn::Error>
@@ -40,12 +40,12 @@ where
     S: crate::Source + ?Sized,
 {
     match source.form() {
-        Form::Contiguous(input) => decode(parts, stream, input, required, kind, identity),
+        Form::Contiguous(input) => decode(parts, stream, input, prefix, kind, identity),
         Form::Segmented => decode(
             parts,
             stream,
             inputs::Segmented::new(source),
-            required,
+            prefix,
             kind,
             identity,
         ),
@@ -56,7 +56,7 @@ fn decode<'source, P, A, H, C, I>(
     parts: &mut Parts<'_, '_, P, A, H>,
     stream: Id,
     input: I,
-    required: &mut Option<qpack::Reference>,
+    prefix: &mut Option<inputs::Prefix>,
     kind: block::Kind,
     identity: Option<&mut Identity>,
 ) -> Result<ControlFlow<Wait, Final<P, C>>, conn::Error>
@@ -67,14 +67,9 @@ where
     C: block::Initial,
     I: inputs::Input<'source>,
 {
-    let plan = match parts
-        .qpack
-        .qpack_decoder
-        .prepare(input, required)
-        .map_err(conn::Error::Qpack)?
-    {
-        inputs::Prepared::Ready(plan) => plan,
-        inputs::Prepared::Blocked(required) => {
+    let plan = match parts.qpack.qpack_decoder.prepare(input, prefix) {
+        Ok(plan) => plan,
+        Err(Error::Blocked { required }) => {
             parts
                 .qpack
                 .blocked
@@ -82,6 +77,7 @@ where
                 .map_err(conn::Error::Qpack)?;
             return Ok(ControlFlow::Break(Wait::Qpack));
         }
+        Err(cause) => return Err(conn::Error::Qpack(cause)),
     };
     let feedback = match plan.requirement() {
         qpack::Requirement::Static => None,

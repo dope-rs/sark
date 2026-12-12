@@ -208,7 +208,7 @@ impl Session<'_, '_, Response> {
 pub mod preface;
 
 impl<'d> Session<'_, 'd, Plan, RejectPush, RetainRaw, Shared<resident::State<'d>>> {
-    pub fn try_request(budget: resident::Budget<'d>) -> Result<OpenStream<'d>, ReplyError> {
+    pub fn try_request(budget: resident::Budget<'d, ()>) -> Result<OpenStream<'d>, ReplyError> {
         Self::try_fields(
             budget,
             [
@@ -222,7 +222,7 @@ impl<'d> Session<'_, 'd, Plan, RejectPush, RetainRaw, Shared<resident::State<'d>
     }
 
     pub fn try_fields(
-        budget: resident::Budget<'d>,
+        budget: resident::Budget<'d, ()>,
         fields: impl field::Source,
         boundary: Boundary,
     ) -> Result<OpenStream<'d>, ReplyError> {
@@ -235,15 +235,11 @@ impl<'d> Session<'_, 'd, Plan, RejectPush, RetainRaw, Shared<resident::State<'d>
     }
 
     pub fn try_input<'wire>(
-        budget: resident::Budget<'d>,
+        budget: resident::Budget<'d, ()>,
         input: impl IntoIterator<Item = &'wire [u8]>,
     ) -> Result<OpenStream<'d>, ReplyError> {
         let plan = Validated::new(Config::default()).map_err(ReplyError::Config)?;
-        let mut server = plan.open().map_err(ReplyError::Build)?;
-        server
-            .ingress()
-            .try_bind(budget)
-            .map_err(ReplyError::Protocol)?;
+        let mut server = plan.open().map_err(ReplyError::Build)?.bound(budget);
         for bytes in input {
             let _ = server
                 .ingress()

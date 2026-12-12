@@ -191,41 +191,18 @@ impl<'d, ID: Identity> Domain<'d, ID> {
     pub(super) fn observe(&mut self, event: life::Event<conn::Id<'d, ID>, u64>) {
         match event {
             life::Event::SessionOpened(conn) => self.bind(conn),
-            life::Event::ExchangeOpened(exchange) => {
-                self.stamped(exchange, timeline::Transition::Open);
-            }
-            life::Event::HeadAdmitted(exchange) => {
-                self.stamped(exchange, timeline::Transition::HeadAdmitted);
-            }
-            life::Event::InputFinished(exchange) => {
-                self.stamped(exchange, timeline::Transition::InputFinished);
-            }
+            life::Event::SessionClosed(conn) => self.close(conn),
             life::Event::TaskAdmitted(exchange) => {
                 self.stamped(exchange, timeline::Transition::HandlerStarted);
             }
             life::Event::TaskPollReady(exchange) => {
                 self.stamped(exchange, timeline::Transition::ResponseReady);
             }
-            life::Event::ResponseCommitted { exchange, .. } => {
-                self.stamped(exchange, timeline::Transition::ResponseCommitted);
+            event => {
+                if let Some((exchange, step)) = timeline::Transition::of(event) {
+                    self.stamped(exchange, step);
+                }
             }
-            life::Event::ExchangeRetired(exchange) => {
-                self.stamped(exchange, timeline::Transition::Retired);
-            }
-            life::Event::SessionClosed(conn) => self.close(conn),
-            life::Event::SessionEstablished(_)
-            | life::Event::PreAdmissionReserved { .. }
-            | life::Event::PreAdmissionReleased { .. }
-            | life::Event::RequestOwnerAcquired { .. }
-            | life::Event::RequestOwnerScopeClosed(_)
-            | life::Event::BuildReady(_)
-            | life::Event::TaskPollPending(_)
-            | life::Event::TaskCancelled(_)
-            | life::Event::ResponseBodyCopied { .. }
-            | life::Event::ResponseOwnership(_)
-            | life::Event::Terminal { .. }
-            | life::Event::ExchangeDeadlineExpired { .. }
-            | life::Event::SessionClosing(_) => {}
         }
     }
 
@@ -283,9 +260,8 @@ impl<'d, ID: Identity> Domain<'d, ID> {
             bound.activity = Activity::Awaiting(conn);
             bound.transition(config, timeline::Transition::AwaitingHead, now);
         }
-        if matches!(body, deadline::Body::Progress) && !matches!(bound.activity, Activity::Idle(_))
-        {
-            bound.transition(config, timeline::Transition::BodyProgress, now);
+        if matches!(body, deadline::Body::Progress) {
+            bound.timeline.progress(config, now);
         }
         Self::root(bound, Scan::Dirty)
     }

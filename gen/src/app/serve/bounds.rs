@@ -1,0 +1,153 @@
+use proc_macro2::TokenStream;
+use quote::quote;
+
+use crate::{
+    app::{
+        serve::{Mode, ProtocolPlan, RouteSpec},
+        spec::Spec,
+    },
+    runtime::paths::Paths,
+};
+
+pub(super) enum Http {
+    One,
+    Two,
+    Three,
+}
+
+pub(super) struct Bounds {
+    pub(super) routes: TokenStream,
+    pub(super) makers: TokenStream,
+}
+
+impl Http {
+    pub(super) fn bounds(self, paths: &Paths, plan: &ProtocolPlan<'_>) -> Bounds {
+        let core = &paths.core;
+        let http = &paths.http;
+        let fiber = &paths.fiber;
+        let state = plan.spec.state.ty();
+        let [env, value, frame, window] = plan.spec.state_generics.lives([
+            "env",
+            "__input_value",
+            "__input_frame",
+            "__input_ranges",
+        ]);
+        let unit = quote!(());
+        let never = quote!(::core::convert::Infallible);
+        let (input, ranges) = match self {
+            Self::One => (&unit, &unit),
+            Self::Two => (&never, &never),
+            Self::Three => (&unit, &never),
+        };
+        let fresh = matches!(self, Self::One);
+        let mut routes = TokenStream::new();
+        let mut makers = TokenStream::new();
+        for item in &plan.entries {
+            let request = &item.schema;
+            let route = &item.entry.route;
+            if let Mode::Fiber { fiber: task, .. } = &item.mode {
+                let future = &task.future;
+                let maker = &task.maker;
+                let owned = quote!(#core::route::Own<'d, #input, #ranges>);
+                let output = if let Some(inline) = &item.entry.inline {
+                    let output = &inline.output;
+                    let bound = &inline.bound;
+                    makers.extend(quote! {
+                        #request: #owned,
+                        #output: #http::payload::response::dispatch::Emit<'d, 'd, #route, #ranges,
+                            Kind = #http::payload::response::dispatch::Sync,
+                            Stream = #http::payload::response::dispatch::Never, Bound = #bound>,
+                    });
+                    quote!(#output)
+                } else {
+                    let actual =
+                        quote!(#fiber::manifold::runtime::TaskRoute<'d, #state, #input, #ranges>);
+                    routes.extend(quote!(#route: #actual,));
+                    quote!(<#route as #actual>::Output)
+                };
+                makers.extend(quote! {
+                    #future: #fiber::dope::core::executor::task::Fiber<'d, Output = #output>,
+                    #maker: ::core::marker::Copy + #env + ::core::ops::FnOnce((
+                        <#request as #owned>::Ready, &#env #state,
+                        #fiber::dope::core::driver::schedule::clock::timer::Timer<'d>,
+                    )) -> #future,
+                });
+                continue;
+            }
+            let upgrade = item.entry.mode.is_upgrade();
+            if upgrade && !fresh {
+                continue;
+            }
+            let duplex = matches!(item.mode, Mode::Duplex { .. });
+            let buffer = quote!(<<#request as #core::route::Schema>::Body as #core::body::flow::raw::Buffer<'d>>);
+            let mut require = |lives: TokenStream, storage: TokenStream| {
+                let argument = quote!(&#value mut #buffer::#storage);
+                routes.extend(
+                    quote!(for<#lives> #request: #core::route::Project<'d, #argument, #ranges>,),
+                );
+                if !duplex {
+                    routes.extend(quote!(for<#lives> #route: #core::manifold::Invoke<'d, #state, #argument, #ranges>,));
+                }
+            };
+            if !duplex || (fresh && !upgrade) {
+                require(quote!(#value), quote!(Output<#input, #ranges>));
+            }
+            if fresh || duplex {
+                require(quote!(#value, #frame), quote!(Ready<#frame>));
+            }
+            if fresh && !upgrade {
+                require(
+                    quote!(#value, #frame, #window),
+                    quote!(Ranged<#frame, #window, u32>),
+                );
+            }
+        }
+        Bounds { routes, makers }
+    }
+}
+
+pub(super) struct Schema {
+    pub(super) routes: TokenStream,
+    pub(super) requests: TokenStream,
+    pub(super) heads: TokenStream,
+    pub(super) checks: TokenStream,
+}
+
+impl Schema {
+    pub(super) fn new<M>(paths: &Paths, spec: &Spec, entries: &[RouteSpec<'_, M>]) -> Self {
+        let core = &paths.core;
+        let [env, stream] = spec.state_generics.lives(["env", "stream"]);
+        let mut routes = TokenStream::new();
+        let mut heads = TokenStream::new();
+        for (index, item) in entries.iter().enumerate() {
+            let (invoke, head) =
+                item.entry
+                    .bounds(paths, spec, [&env, &stream], &item.schema, index);
+            routes.extend(invoke);
+            routes.extend(head.clone());
+            heads.extend(head);
+        }
+        let checks = spec
+            .route_plan
+            .param_names()
+            .map(|(index, names)| {
+                let request = &entries[index].schema;
+                quote! {
+                    const {
+                        ::core::assert!(#core::route::raw::PathCapture::is_schema(
+                            &[ #( #names, )* ],
+                            <<#request as #core::route::Schema>::RawParams
+                                as #core::route::RawParams>::PATH_NAMES,
+                        ), "path schema");
+                    };
+                }
+            })
+            .collect();
+        Self {
+            routes,
+            requests: spec.requests(paths, spec.route_specs.iter()),
+            heads,
+            checks,
+        }
+    }
+}

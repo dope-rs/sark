@@ -42,7 +42,7 @@ fn priority_roundtrip() {
         Id::new(9).expect("fixture domain"),
         layout::Priority {
             sharing: Sharing::Shared,
-            dependency: Id::new(2).expect("fixture domain"),
+            dependency: Id::FIRST_SERVER,
             weight: 15,
         },
     );
@@ -114,7 +114,7 @@ fn ping_roundtrip() {
 
 #[test]
 fn goaway_empty() {
-    let result = GoAway::new(Id::new(0).expect("fixture domain"), ErrorCode::NoError, &[]);
+    let result = GoAway::new(Id::CONNECTION, ErrorCode::NoError, &[]);
     let f = result.expect("valid frame fixture must parse");
     assert_roundtrip(Payload::GoAway(f));
 }
@@ -142,7 +142,7 @@ fn window_roundtrip() {
 #[test]
 fn window_conn() {
     let f = WindowUpdate {
-        stream_id: Id::new(0).expect("fixture domain"),
+        stream_id: Id::CONNECTION,
         increment: Increment::new(1).expect("fixture domain"),
     };
     assert_roundtrip(Payload::WindowUpdate(f));

@@ -81,6 +81,35 @@ impl Header {
         })
     }
 
+    pub(crate) fn boundary(&self) -> Boundary {
+        if self.flags.contains(numbers::Flags::END_STREAM) {
+            Boundary::End
+        } else {
+            Boundary::More
+        }
+    }
+
+    pub(crate) fn plain_block<'a>(
+        wire: &[u8; HEADER_LEN],
+        bytes: &'a [u8],
+        max: numbers::Limit,
+    ) -> Option<(Self, &'a [u8], &'a [u8])> {
+        use numbers::Flags;
+
+        if wire[3] != numbers::Type::Headers as u8
+            || wire[4] & (Flags::END_HEADERS | Flags::PADDED | Flags::PRIORITY)
+                != Flags::END_HEADERS
+        {
+            return None;
+        }
+        let header = Self::read(wire).ok()?;
+        if header.length.into_u32() > max.into_u32() {
+            return None;
+        }
+        let (payload, tail) = bytes.split_at_checked(header.length.into_usize())?;
+        Some((header, payload, tail))
+    }
+
     pub(crate) fn check_conn(&self) -> Result<(), numbers::ParseError> {
         if self.stream_id.is_zero() {
             Ok(())
@@ -207,12 +236,7 @@ impl<'a> Data<'a> {
     pub fn parse(header: Header, payload: &'a [u8]) -> Result<Self, numbers::ParseError> {
         let id = header.try_stream()?;
         let body = header.flags.strip(payload)?;
-        let boundary = if header.flags.contains(numbers::Flags::END_STREAM) {
-            Boundary::End
-        } else {
-            Boundary::More
-        };
-        Self::from(id, boundary, body).ok_or(numbers::ParseError::FrameLimit {
+        Self::from(id, header.boundary(), body).ok_or(numbers::ParseError::FrameLimit {
             kind: numbers::Type::Data,
             actual: body.len(),
             limit: numbers::Length::MAX as usize,
@@ -322,13 +346,8 @@ impl<'a> Headers<'a> {
         } else {
             (None, unpadded)
         };
-        let boundary = if header.flags.contains(numbers::Flags::END_STREAM) {
-            Boundary::End
-        } else {
-            Boundary::More
-        };
         let chain = frame::Block::from_flags(header.flags);
-        Self::from(id, boundary, chain, priority, rest)
+        Self::from(id, header.boundary(), chain, priority, rest)
     }
 
     pub fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {

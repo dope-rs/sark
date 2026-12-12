@@ -3,24 +3,25 @@ use crate::{
     conn::{DataBlock, event},
     frame::numbers,
     server::{
+        lane::Plan,
         response,
-        state::Projection,
         task::{
             self, Connection, identify,
-            timers::{self, Due, Transitions},
-            works::Router,
+            timers::Due,
+            works::{BUILD_LANE, Router},
         },
     },
     stream,
 };
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
-use o3::{
-    alloc,
-    depot::{array::Index, capacity},
-};
+use o3::depot::array::Index;
+use o3::{alloc, depot::map};
 use sark_core::{
     body::credit,
-    deadline,
+    deadline::{
+        self,
+        control::{self, Transitions},
+    },
     life::{self, Mode, Observer, audit, exchange},
     manifold::{
         schedule::{Runtime, Wake},
@@ -45,9 +46,9 @@ impl<I, const N: usize> Requests<I, N> {
         }
     }
 
-    pub fn try_new(capacity: capacity::Count) -> Result<Self, alloc::Error> {
+    pub fn try_new(plan: map::Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
-            requests: Runtime::try_bounded(capacity, capacity)?,
+            requests: Runtime::try_bounded(plan, plan.capacity())?,
             body_credit: credit::raw::Account::new(),
         })
     }
@@ -147,7 +148,7 @@ impl<I> Requests<I, 9> {
                     self.requests.len(),
                     held.bytes(),
                     held.chunks().into_raw() as usize,
-                    usize::from(!self.requests.is_vacant(Index::<9>::at::<7>())),
+                    usize::from(!self.requests.is_vacant(Index::at::<BUILD_LANE>())),
                 )
                 .owner_bytes(usize::from(!req_ok))
                 .owners(usize::from(!req_ok))
@@ -159,27 +160,26 @@ impl<I> Requests<I, 9> {
         Observer::observe(observer, life::Event::SessionClosed(owner));
     }
 
-    pub fn reject_head<'d, ID, R, F, M>(
+    pub fn reject_head<'d, ID, R, X>(
         &mut self,
         router: &mut Router<'_, R, R::Registry, R::Index>,
-        conn: &mut Connection<'d, F, event::Retirement>,
+        conn: &mut Connection<'d, X::Fields>,
         key: stream::Key,
         boundary: Boundary,
         code: Code,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, impl Sized>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
     ) where
         ID: Identity + 'd,
         I: task::raw::Incoming<'d>,
         R: task::raw::Worker<'d, ID, Incoming = I>,
-        F: rules::Policy,
-        M: Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+        X: Plan<'d, Conn = conn::Id<'d, ID>>,
     {
         if matches!(boundary, Boundary::End) {
             turn.mode
                 .observe(life::Event::InputFinished(identify(turn.owner, key)));
         }
         if let Err(code) = unsafe {
-            response::raw::Status::<I::HeadTag>::queue::<_, conn::Id<'d, ID>, _, 9, true>(
+            response::raw::Status::<I::Tag>::queue::<_, conn::Id<'d, ID>, _, 9, true>(
                 &mut self.requests,
                 conn.egress(),
                 key,
@@ -192,21 +192,21 @@ impl<I> Requests<I, 9> {
         }
     }
 
-    pub fn expire<'d, ID, R, M, D, F>(
+    pub fn expire<'d, ID, R, M, S, F>(
         &mut self,
         router: Pin<&mut R>,
         tasks: &mut R::Registry,
         conn: conn::Id<'d, ID>,
         index: &mut R::Index,
         carrier: &mut Connection<'d, F>,
-        mode: &mut Projection<'_, 'd, M, D>,
+        mode: &mut control::Project<'_, 'd, M, S, stream::Key>,
     ) -> Deadline
     where
         ID: Identity + 'd,
         I: task::raw::Incoming<'d>,
         R: task::raw::Worker<'d, ID, Incoming = I>,
         M: Mode<conn::Id<'d, ID>, stream::Key>,
-        D: timers::Policy<'d>,
+        S: control::State<'d, stream::Key, Due: Into<Due>>,
         F: rules::Policy,
     {
         let due = match mode.poll_due() {
@@ -214,7 +214,7 @@ impl<I> Requests<I, 9> {
             deadline::Poll::Renewed => return Deadline::Wake,
             deadline::Poll::Expired(due) => due,
         };
-        match due {
+        match due.into() {
             Due::Exchange { key, phase } => {
                 let xchg = identify(conn, key);
                 let mut expiry = None;
@@ -246,7 +246,7 @@ impl<I> Requests<I, 9> {
                             if let Some(observer) = mode.observer() {
                                 Transitions::cancel(observer, key);
                             }
-                            carrier.cancel_input(key, numbers::ErrorCode::Cancel)
+                            carrier.ingress().cancel(key, numbers::ErrorCode::Cancel)
                         };
                         if let Some(write) = done {
                             write.release(mode, conn, cause::Staging::Reset);
@@ -262,16 +262,14 @@ impl<I> Requests<I, 9> {
         }
     }
 
-    pub(in crate::server) fn retire<'d, C: Copy, F, M>(
+    pub(in crate::server) fn retire<'d, X: Plan<'d>>(
         &mut self,
-        native: &mut Connection<'d, F>,
+        native: &mut Connection<'d, X::Fields>,
         key: stream::Key,
-        turn: &mut task::raw::Turn<'_, '_, 'd, C, M, impl Sized>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
         code: numbers::ErrorCode,
     ) where
         I: task::raw::Incoming<'d>,
-        F: rules::Policy,
-        M: Mode<C, stream::Key>,
     {
         match self.requests.entry(key) {
             Some(entry) => unsafe {
@@ -295,19 +293,18 @@ impl<I> Requests<I, 9> {
         }
     }
 
-    pub fn rejected<'d, ID, R, F, M>(
+    pub fn rejected<'d, ID, R, X>(
         &mut self,
-        native: &mut Connection<'d, F>,
+        native: &mut Connection<'d, X::Fields>,
         router: &mut Router<'_, R, R::Registry, R::Index>,
         key: stream::Key,
         code: numbers::ErrorCode,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, impl Sized>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
     ) where
         ID: Identity + 'd,
         I: task::raw::Incoming<'d>,
         R: task::raw::Worker<'d, ID, Incoming = I>,
-        F: rules::Policy,
-        M: Mode<conn::Id<'d, ID>, stream::Key>,
+        X: Plan<'d, Conn = conn::Id<'d, ID>>,
     {
         self.retire(native, key, turn, code);
         R::reject(router, identify(turn.owner, key), turn.mode);

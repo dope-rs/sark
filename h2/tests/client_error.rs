@@ -65,19 +65,14 @@ fn resets_bad_length() {
         if expected == BODY.len() as u64 {
             assert!(
                 matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Data { boundary: Boundary::End, ref data, .. }
-                   ) if data.contiguous() == Some(BODY))
+                   ) if data.chunks().flatten().eq(BODY))
             );
         } else {
             assert!(
                 matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::StreamReset { stream_id: stream, error, .. }
                ) if stream == key && error == ErrorCode::ProtocolError)
             );
-            assert_eq!(
-                Wire::new(conn.protocol().output().0)
-                    .try_reset()
-                    .expect("reset frame"),
-                Some((id, ErrorCode::ProtocolError))
-            );
+            Wire::new(conn.protocol().output().0).assert_reset(id, ErrorCode::ProtocolError);
         }
         assert!(conn.next_event().is_none());
     }

@@ -26,9 +26,7 @@ fn admits_plain_headers() {
 #[test]
 fn rejects_request() {
     let fields = Fields(&headers::REQUEST, [Entry::new(b"grpc-encoding", b"gzip")]);
-    let status = request::Head::from_fields(&fields)
-        .err()
-        .expect("unsupported request encoding");
+    let status = request::Head::from_fields(&fields).err().expect("unsupported request encoding");
     assert_eq!(status.code(), Code::Unimplemented);
     assert!(matches!(
         Diagnostic::from(&status),
@@ -45,9 +43,7 @@ fn rejects_duplicate() {
             Entry::new(b"grpc-encoding", b"identity"),
         ],
     );
-    let status = request::Head::from_fields(&fields)
-        .err()
-        .expect("one message encoding");
+    let status = request::Head::from_fields(&fields).err().expect("one message encoding");
     assert!(matches!(
         Diagnostic::from(&status),
         Diagnostic::SectionStored(Fault::Duplicate)
@@ -57,9 +53,7 @@ fn rejects_duplicate() {
 #[test]
 fn rejects_response() {
     let fields = Fields(&headers::RESPONSE, [Entry::new(b"grpc-encoding", b"gzip")]);
-    let error = response::Head::from_fields(&fields)
-        .err()
-        .expect("unsupported response encoding");
+    let error = response::Head::from_fields(&fields).err().expect("unsupported response encoding");
     assert_eq!(error.code(), Code::Internal);
     assert!(matches!(
         Diagnostic::from(&error),

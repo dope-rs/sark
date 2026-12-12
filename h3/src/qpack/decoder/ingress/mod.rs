@@ -2,8 +2,8 @@ use core::num::NonZero;
 use std::ops::ControlFlow;
 
 use sark_http::{
-    field::metadata::{hpack::huffman::decoder, integer, strings},
-    payload::compress::dynamic::{insert, insert::stages},
+    field::metadata::{block, hpack::huffman::decoder, integer, strings},
+    payload::compress::dynamic::insert::{self, stages, write},
 };
 
 use crate::qpack::{self, decoder::state, dynamics, statics, stream};
@@ -13,7 +13,7 @@ pub mod error;
 
 use action::{Action, Location, Ready, Value};
 use error::{Error, Overflow};
-use stages::{Borrowed, View, Write};
+use stages::{Borrowed, View};
 
 type Phase = stages::Owner<Ready, strings::Cursor, Value>;
 type Loan<'a, S> = stages::Loan<'a, S, Ready, strings::Cursor, Value>;
@@ -120,7 +120,7 @@ impl State {
     fn feed(
         string: &mut strings::Cursor,
         input: &[u8],
-        writer: insert::Writer<'_>,
+        writer: insert::Writer<'_, impl write::Phase>,
         error: Error,
     ) -> Result<strings::Progress, Error> {
         match string.feed_into(input, writer) {
@@ -132,14 +132,14 @@ impl State {
         }
     }
 
-    fn finish_name(table: Loan<'_, stages::Name>, string: strings::Cursor) -> Result<(), Error> {
+    fn finish_name(table: Loan<'_, block::Scan>, string: strings::Cursor) -> Result<(), Error> {
         string
             .finish()
             .map_err(|decoder::Error| Error::NameEncoding)?;
         table.finish(Value::Header).map_err(Error::TableInsert)
     }
 
-    fn finish_value(table: Loan<'_, stages::Value>, string: strings::Cursor) -> Result<(), Error> {
+    fn finish_value(table: Loan<'_, block::Value>, string: strings::Cursor) -> Result<(), Error> {
         string
             .finish()
             .map_err(|decoder::Error| Error::ValueEncoding)?;

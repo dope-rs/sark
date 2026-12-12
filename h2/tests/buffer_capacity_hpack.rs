@@ -154,7 +154,7 @@ fn prepared_header_owner() {
             &mut false,
         )
         .expect("first stream");
-        writer.finish().expect("finish the admitted stream");
+        writer.finish();
         assert!(matches!(result, Ok(ControlFlow::Break(DataBlock::Egress))));
         assert!(matches!(
             Writer::headers(
@@ -171,7 +171,7 @@ fn prepared_header_owner() {
         ));
         let mut writer = Writer::new(server.egress(), next).expect("second stream");
         let _ = writer.clear();
-        writer.finish().expect("finish the admitted stream");
+        writer.finish();
         for _ in 0..2 {
             assert!(matches!(
                 server.egress().try_commit(key),
@@ -196,7 +196,7 @@ fn prepared_header_owner() {
         } else if discard {
             let mut writer = Writer::new(server.egress(), key).expect("first stream");
             let _ = writer.clear();
-            writer.finish().expect("finish the admitted stream");
+            writer.finish();
         }
         server.consume(usize::MAX);
         let expected = if discard {
@@ -212,7 +212,7 @@ fn prepared_header_owner() {
                 &mut false,
             )
             .expect("second stream");
-            writer.finish().expect("finish the admitted stream");
+            writer.finish();
             assert!(matches!(result, Ok(ControlFlow::Continue(()))));
             other
         } else {
@@ -293,7 +293,7 @@ fn section_hint() {
             Writer::headers(server.egress(), key, fields, Boundary::End, &mut false)
                 .expect("admitted stream");
         assert!(matches!(result, Ok(ControlFlow::Continue(()))));
-        writer.finish().expect("finish stream");
+        writer.finish();
         let mut buf = [0; 512];
         let wire = server.take_write(&mut buf).expect("published response");
         let bytes = match &wire {
@@ -364,7 +364,7 @@ fn oversize_keeps_encoder() {
             &mut false,
         )
         .expect("request stream");
-        writer.finish().expect("finish the admitted stream");
+        writer.finish();
         let Err(error) = result else {
             panic!("an oversized block cannot become temporary pressure")
         };
@@ -381,7 +381,7 @@ fn oversize_keeps_encoder() {
         let (writer, result) =
             Writer::headers(server.egress(), key, headers, Boundary::End, &mut false)
                 .expect("request stream");
-        writer.finish().expect("finish the admitted stream");
+        writer.finish();
         assert!(matches!(result, Ok(ControlFlow::Continue(()))));
         let (first, second) = server.protocol().output();
         for wire in [first, second] {
@@ -540,12 +540,7 @@ fn refusal_advances_hpack() {
         .ingress()
         .ingest(&input)
         .expect("decode and refuse the excess stream");
-    assert_eq!(
-        Wire::new(server.protocol().output().0)
-            .try_reset()
-            .expect("reset"),
-        Some((id, ErrorCode::RefusedStream))
-    );
+    Wire::new(server.protocol().output().0).assert_reset(id, ErrorCode::RefusedStream);
     assert_eq!(
         capacity::Wire::new(server.protocol().output().0)
             .try_count(Type::RstStream)
@@ -562,12 +557,7 @@ fn refusal_advances_hpack() {
         .try_feed(Frame::new(id.into_u32(), b"in flight").try_data(Boundary::More))
         .expect("discard late refused DATA");
     assert!(server.next_event().is_none());
-    assert_eq!(
-        Wire::new(server.protocol().output().0)
-            .try_reset()
-            .expect("reset"),
-        Some((id, ErrorCode::StreamClosed))
-    );
+    Wire::new(server.protocol().output().0).assert_reset(id, ErrorCode::StreamClosed);
     server.consume(usize::MAX);
 
     server

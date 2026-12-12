@@ -4,32 +4,32 @@ use crate::{
     conn::{event, machine},
     frame::numbers,
     server::{
-        RequestHead, app, payload,
+        RequestHead, lane, payload,
         response::{self, Head},
-        task::{self, timers::Transitions},
+        task,
     },
     stream,
 };
 use o3::{
     buffer::{resident, storage::Shared},
-    depot::{array::Index, queue::indexed::lanes::entry},
+    depot::{array::Index, map::keyed::exact::phase, queue::indexed::lanes::entry},
 };
 use sark_core::{
+    deadline::control::Transitions,
     body::flow,
-    deadline::timeline::Transition,
     duplex::{self, input, input::Buf},
-    life::{self, exchange},
+    life::{self, exchange, session::report::Report},
     manifold::{schedule::ControlTurn, stream::Boundary},
     request, route,
 };
 use sark_http::{
     field::{
-        self,
+        self, date,
         metadata::section::{rules, storage},
     },
     payload::response::status::Code,
 };
-use std::{convert::Infallible, mem::MaybeUninit, ptr};
+use std::{convert::Infallible, mem::MaybeUninit, ptr, time::Instant};
 
 #[repr(C)]
 pub struct Duplex<'d, Tag, H, B> {
@@ -40,18 +40,18 @@ pub struct Duplex<'d, Tag, H, B> {
     pub body: B,
 }
 
-impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
+impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::Buf<'d>> {
     pub unsafe fn receive<'row, I, C: Copy, F, M, const DATA: usize, const FINISHED: bool>(
-        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, phase::Occupied>,
         done_tag: Tag,
-        data: [event::raw::DataPayload<'d>; DATA],
+        data: [event::DataPayload<'d>; DATA],
         boundary: Boundary,
         carrier: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
         owner: C,
         mode: &mut M,
     ) where
         F: rules::Policy,
-        M: life::Mode<C, stream::Key, Observer: Transitions>,
+        M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
     {
         const {
             assert!(DATA <= 1);
@@ -59,12 +59,7 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
         let key = row.key();
         let call = exchange::Id::new(owner, key);
         if DATA != 0 {
-            if let Some(observer) = mode.observer() {
-                Transitions::transition(observer, call.stream(), Transition::BodyProgress);
-            }
-            if matches!(boundary, Boundary::End) {
-                mode.observe(life::Event::InputFinished(call));
-            }
+            task::raw::progress(call, boundary, mode);
         }
         let result = 'applied: {
             if FINISHED {
@@ -80,7 +75,7 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
             let product = unsafe {
                 &mut *row
                     .as_mut_ptr()
-                    .cast::<Duplex<'d, Tag, H, event::raw::Buf<'d>>>()
+                    .cast::<Duplex<'d, Tag, H, event::Buf<'d>>>()
                     .as_ptr()
             };
             for data in data {
@@ -107,18 +102,19 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
     /// # Safety
     /// This selected pre-admission Duplex owns head/Buf and the complete Status destination.
     pub unsafe fn reject<'row, I, F, C: Copy, M, P>(
-        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, phase::Occupied>,
         status: Code,
+        clock: (&date::Sampled, Instant),
         carrier: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
         owner: C,
         mode: &mut M,
         report: &mut P,
     ) -> ControlTurn<crate::conn::DataBlock>
     where
-        I: task::raw::Incoming<'d, HeadTag = Tag>,
+        I: task::raw::Incoming<'d, Tag = Tag>,
         F: rules::Policy,
-        M: life::Mode<C, stream::Key, Observer: Transitions>,
-        P: app::Response<exchange::Id<C, stream::Key>>,
+        M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
+        P: Report<C, stream::Key, crate::conn::Error>,
     {
         const {
             assert!(size_of::<I>() >= size_of::<response::raw::Status<Tag>>());
@@ -129,7 +125,7 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
         }
         let product = row
             .as_mut_ptr()
-            .cast::<Duplex<'d, Tag, H, event::raw::Buf<'d>>>();
+            .cast::<Duplex<'d, Tag, H, event::Buf<'d>>>();
         let pointer = product.cast::<response::raw::Status<Tag>>();
         unsafe {
             product.as_ptr().drop_in_place();
@@ -140,6 +136,7 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
             response::raw::Status::<Tag>::respond::<I, Retirement, _, _, _, 9, true>(
                 row,
                 status,
+                clock,
                 carrier.egress(),
                 owner,
                 mode,
@@ -149,7 +146,7 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
     }
 
     pub(in crate::server) unsafe fn initialize<I>(
-        mut row: entry::raw::Slot<'_, stream::Key, I, 9, false>,
+        mut row: entry::raw::Slot<'_, stream::Key, I, 9, phase::Vacant>,
         head: H,
         length: Option<usize>,
         boundary: Boundary,
@@ -165,7 +162,7 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
             ptr::addr_of_mut!((*pointer).head).write(head);
             ptr::addr_of_mut!((*pointer).nonempty_content_length)
                 .write(matches!(length, Some(1..)));
-            ptr::addr_of_mut!((*pointer).body).write(event::raw::Buf::new());
+            ptr::addr_of_mut!((*pointer).body).write(event::Buf::new());
             ptr::addr_of_mut!((*pointer).tag).write(match boundary {
                 Boundary::More => open,
                 Boundary::End => finished,
@@ -185,22 +182,19 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
         Q,
         Route,
         S,
-        F,
-        Owner: Copy,
-        M,
-        P,
+        X,
         const FAMILY: usize,
         const FINISHED: bool,
     >(
-        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, phase::Occupied>,
         head_tag: Tag,
         duo_tag: Tag,
         app: &'env S,
-        carrier: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
-        turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
+        carrier: &mut machine::Connection<'d, Plan, X::Fields, Shared<resident::State<'d>>>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
     ) -> ControlTurn<crate::conn::DataBlock>
     where
-        I: task::raw::Incoming<'d, HeadTag = Tag>,
+        I: task::raw::Incoming<'d, Tag = Tag>,
         'd: 'env,
         D: duplex::Session<'d>,
         Q: route::Schema,
@@ -214,13 +208,11 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
         Route: duplex::Route<'env, S, Request = Q>,
         Route::Session: duplex::Session<'d>,
         Constructor: duplex::Construct<Route::Session, FAMILY, Output = D>,
-        F: rules::Policy,
-        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-        P: app::Response<exchange::Id<Owner, stream::Key>>,
+        X: lane::Plan<'d>,
     {
         use crate::server::{response::active::raw::DuplexState, task::input::reject::raw::close};
         use sark_core::{duplex, request::Projection, route::Project};
-        type Destination<'d, T, D> = DuplexState<T, input::State<'d, D, event::raw::Buf<'d>>>;
+        type Destination<'d, T, D> = DuplexState<T, input::State<'d, D, event::Buf<'d>>>;
         const {
             assert!(size_of::<I>() >= size_of::<Destination<'d, Tag, D>>());
             assert!(align_of::<I>() >= align_of::<Destination<'d, Tag, D>>());
@@ -231,9 +223,10 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
         let pointer = row.as_mut_ptr().cast::<Self>();
         if unsafe { (*pointer.as_ptr()).nonempty_content_length } {
             return unsafe {
-                Duplex::<'d, Tag, RequestHead<Q>, event::raw::Buf<'d>>::reject::<I, _, _, _, _>(
+                Duplex::<'d, Tag, RequestHead<Q>, event::Buf<'d>>::reject::<I, _, _, _, _>(
                     row,
                     Code::BAD_REQUEST,
+                    (turn.clock, turn.now.into()),
                     carrier,
                     owner,
                     mode,
@@ -272,8 +265,14 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
             Ok(session) => session,
             Err(status) => {
                 return unsafe {
-                    Duplex::<'d, Tag, RequestHead<Q>, event::raw::Buf<'d>>::reject::<I, _, _, _, _>(
-                        row, status, carrier, owner, mode, report,
+                    Duplex::<'d, Tag, RequestHead<Q>, event::Buf<'d>>::reject::<I, _, _, _, _>(
+                        row,
+                        status,
+                        (turn.clock, turn.now.into()),
+                        carrier,
+                        owner,
+                        mode,
+                        report,
                     )
                 };
             }
@@ -309,7 +308,7 @@ impl<'d, Tag: Copy, H> Duplex<'d, Tag, H, event::raw::Buf<'d>> {
         }
         unsafe {
             streams::raw::hold(carrier.egress(), key);
-            DuplexState::<Tag, input::State<'d, D, event::raw::Buf<'d>>>::head::<I, _, _, _, _>(
+            DuplexState::<Tag, input::State<'d, D, event::Buf<'d>>>::head::<I, _, _, _, _>(
                 row, duo_tag, carrier, owner, mode, report,
             )
         }

@@ -9,7 +9,7 @@ use crate::{
     Source,
     conn::{
         self, event,
-        io::{self, ingress::wait},
+        io::{ingress::wait, sealed},
     },
     frame,
 };
@@ -53,7 +53,7 @@ impl<'d> Segment<'d> for Shared<resident::State<'d>> {
 }
 
 pub(in crate::conn) struct Recv<'d> {
-    pub(in crate::conn) buf: io::raw::Buf<'d>,
+    pub(in crate::conn) buf: sealed::Buf<'d>,
     pub(in crate::conn) decoder: frame::Decoder,
     pub(in crate::conn) token: event::Token,
     pub(in crate::conn) boundary: Boundary,
@@ -63,7 +63,7 @@ pub(in crate::conn) struct Recv<'d> {
 }
 
 const _: () = assert!(
-    size_of::<Recv<'static>>() == size_of::<io::raw::Buf<'static>>() + 5 * size_of::<usize>()
+    size_of::<Recv<'static>>() == size_of::<sealed::Buf<'static>>() + 6 * size_of::<usize>()
 );
 
 impl<'d> Recv<'d> {
@@ -72,7 +72,7 @@ impl<'d> Recv<'d> {
         token: event::Token,
     ) -> Result<Self, conn::Error> {
         Ok(Self {
-            buf: io::raw::Buf::try_new(pool)?,
+            buf: sealed::Buf::try_new(pool)?,
             decoder: frame::Decoder::default(),
             token,
             boundary: Boundary::More,
@@ -110,29 +110,35 @@ impl<'d> Recv<'d> {
     }
 
     pub(in crate::conn) fn decode_frame(
+        &mut self,
+        total: usize,
+        limit: usize,
+    ) -> Result<frame::Read<'_, segments::raw::Cursor<'_, 'd, Infallible>>, frame::ParseError> {
+        self.decoder.decode(
+            &self.buf,
+            total,
+            limit,
+            matches!(self.boundary, Boundary::End),
+        )
+    }
+
+    pub(in crate::conn) fn frame_error(
         &self,
         stream: Id,
-        limit: usize,
-    ) -> Result<Option<frame::Read<'_, segments::raw::Cursor<'_, 'd, Infallible>>>, conn::Error>
-    {
-        let cause = match self.decoder.decode(&self.buf, limit) {
-            Ok(frame) if !frame.next.is_pending() || matches!(self.boundary, Boundary::More) => {
-                return Ok(Some(frame));
-            }
-            Ok(_) => frame::ParseError::NeedMore,
-            Err(
-                cause @ (frame::ParseError::NeedMore
-                | frame::ParseError::VarInt(varint::Error::Underflow { .. })),
-            ) => cause,
-            Err(error) => return Err(conn::Error::Parse(error)),
-        };
-        match self.boundary {
-            Boundary::End => Err(conn::Error::Incomplete {
-                stream_id: stream.get(),
-                buffered: self.buf.len(),
-                cause,
-            }),
-            Boundary::More => Ok(None),
+        total: usize,
+        cause: frame::ParseError,
+    ) -> Result<(), conn::Error> {
+        match cause {
+            frame::ParseError::NeedMore
+            | frame::ParseError::VarInt(varint::Error::Underflow { .. }) => match self.boundary {
+                Boundary::End => Err(conn::Error::Incomplete {
+                    stream_id: stream.get(),
+                    buffered: total,
+                    cause,
+                }),
+                Boundary::More => Ok(()),
+            },
+            _ => Err(conn::Error::Parse(cause)),
         }
     }
 

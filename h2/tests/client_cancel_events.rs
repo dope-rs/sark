@@ -37,12 +37,7 @@ fn preserves_reset_reasons() {
         let id = Session::new(&mut conn).try_open().expect("next request");
         let (key, _) = conn.state().streams().get(id).expect("next stream");
         conn.egress().try_cancel(key, error).expect("local reset");
-        assert_eq!(
-            Wire::new(conn.protocol().output().0)
-                .try_reset()
-                .expect("reset frame"),
-            Some((id, error))
-        );
+        Wire::new(conn.protocol().output().0).assert_reset(id, error);
     }
 }
 

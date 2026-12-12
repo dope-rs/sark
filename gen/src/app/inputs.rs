@@ -411,10 +411,12 @@ fn finish_options(input: parse::ParseStream<'_>, is_async: bool) -> syn::Result<
 
 pub(crate) struct Serving {
     pub(super) plan: syn::Expr,
-    pub(super) context: syn::Expr,
     pub(super) provider: syn::Expr,
     pub(super) config: syn::Expr,
-    pub(super) report: syn::Expr,
+    pub(super) clock: syn::Expr,
+    pub(super) core: syn::Expr,
+    pub(super) client: syn::Expr,
+    pub(super) listener: syn::Expr,
     pub(super) entries: Vec<Entry>,
 }
 
@@ -435,10 +437,12 @@ impl parse::Parse for Serving {
             Ok(value)
         }
         let plan = field(input, "plan")?;
-        let context = field(input, "context")?;
         let provider = field(input, "provider")?;
         let config = field(input, "config")?;
-        let report = field(input, "report")?;
+        let clock = field(input, "clock")?;
+        let core = field(input, "core")?;
+        let client = field(input, "client")?;
+        let listener = field(input, "listener")?;
         let routes: syn::Ident = input.parse()?;
         if routes != "routes" {
             return Err(syn::Error::new(routes.span(), "expected routes"));
@@ -452,10 +456,12 @@ impl parse::Parse for Serving {
         }
         Ok(Self {
             plan,
-            context,
             provider,
             config,
-            report,
+            clock,
+            core,
+            client,
+            listener,
             entries,
         })
     }

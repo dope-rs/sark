@@ -46,7 +46,10 @@ fn fragmented_decode() {
             &mut block,
         )
         .expect("fixed fragmented request must encode");
-    let wire = (&block).try_frame(TYPE_HEADERS).expect("message fixture");
+    let mut wire = vec![0x40, 0x01];
+    let length = u16::try_from(block.len()).expect("short header block");
+    wire.extend_from_slice(&(0x4000 | length).to_be_bytes());
+    wire.extend(block);
     let mut conn = Connection::<_, _, block::Plan>::new()
         .expect("default H3 server configuration must be valid");
     for (index, byte) in wire.iter().enumerate() {
@@ -56,11 +59,7 @@ fn fragmented_decode() {
             Boundary::More
         };
         Receive::new(&mut conn)
-            .append(
-                Id::new(0).expect("stream id"),
-                slice::from_ref(byte),
-                boundary,
-            )
+            .append(Id::ZERO, slice::from_ref(byte), boundary)
             .expect("each fragment must extend the valid request frame");
     }
 
@@ -95,7 +94,7 @@ fn streams_share_states() {
     let mut conn = Connection::<_, _, block::Plan>::new()
         .expect("default H3 server configuration must be valid");
     Receive::new(&mut conn)
-        .append(Id::new(0).expect("stream id"), wire, Boundary::End)
+        .append(Id::ZERO, wire, Boundary::End)
         .expect("fixed request stream must be valid");
     assert!(matches!(next_event(&mut conn)
             .expect("request headers must poll"), Some(Event::Headers {
@@ -145,8 +144,7 @@ fn streams_share_states() {
     Receive::new(&mut conn)
         .append(
             Id::ZERO,
-            VarInt::new(9)
-                .expect("push id")
+            VarInt::from_u8(9)
                 .try_promise(&Authority.try_block().expect("promised GET"))
                 .expect("push promise"),
             Boundary::More,
@@ -159,10 +157,7 @@ fn streams_share_states() {
     Receive::new(&mut conn)
         .append(
             Id::new(3).expect("stream id"),
-            VarInt::new(9)
-                .expect("push id")
-                .try_stream(&wire)
-                .expect("push wire"),
+            VarInt::from_u8(9).try_stream(&wire).expect("push wire"),
             Boundary::End,
         )
         .expect("fixed push stream must be valid");

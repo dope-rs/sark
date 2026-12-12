@@ -73,10 +73,17 @@ impl Product {
 }
 
 impl Stage {
-    pub(in crate::app::serve::handle) fn h1(
-        mode: &serve::Mode<'_>,
+    pub(in crate::app::serve::handle) fn is_h1_done(self) -> bool {
+        matches!(
+            self,
+            Self::Receiving(Phase::Finished) | Self::BufferedFinish
+        )
+    }
+
+    pub(in crate::app::serve::handle) fn h1<'a>(
+        mode: &'a serve::Mode<'_>,
         empty: bool,
-    ) -> impl Iterator<Item = (syn::Ident, Stage, bool)> + Clone {
+    ) -> impl Iterator<Item = (&'a str, Stage, bool)> {
         const WAITS: [(&str, Phase, bool); 5] = [
             ("InputFixed", Phase::Open, true),
             ("InputChunked", Phase::Open, false),
@@ -105,15 +112,9 @@ impl Stage {
                 } else {
                     Stage::Buffered(phase)
                 };
-                (format_ident!("{name}"), stage, fixed)
+                (name, stage, fixed)
             })
-            .chain(recv.then(|| {
-                (
-                    format_ident!("FinishBuffered"),
-                    Stage::BufferedFinish,
-                    false,
-                )
-            }))
+            .chain(recv.then_some(("FinishBuffered", Stage::BufferedFinish, false)))
     }
 
     pub(super) fn name<M>(self, item: &serve::RouteSpec<'_, M>) -> syn::Ident {
@@ -136,12 +137,10 @@ impl Stage {
     ) -> Product {
         let core = &paths.core;
         let http = &paths.http;
+        let schema = &item.schema;
         let inline = quote!(());
         let ranges = quote!(::core::convert::Infallible);
         let raw = Body::raw(spec);
-        let schema =
-            item.entry
-                .schema(paths, spec.state.ty(), &spec.state_generics.lifetime("env"));
         let recv = matches!(self, Self::Receiving(_));
         let head = if recv {
             quote!(<#schema as #core::route::Own<'d, #inline, #ranges>>::Fields)
@@ -150,7 +149,7 @@ impl Stage {
                 as #core::request::Projection<#schema>>::Data<
                     #http::field::metadata::section::storage::Bytes>)
         };
-        let codec = codec(paths, &schema, &inline, &ranges, item.kind, false);
+        let codec = codec(paths, schema, &inline, &ranges, item.kind, false);
         let buffer = if recv {
             quote!(<#codec as #core::body::flow::raw::Codec<'d>>::Buffer)
         } else {
@@ -203,7 +202,7 @@ impl Stage {
         let identity = names.ident("__ID");
         let buffered = self == Self::BufferedFinish;
         let discard = !buffered && matches!(task, Some(inputs::Body::Discarded));
-        let finished = buffered || matches!(self, Self::Receiving(Phase::Finished));
+        let finished = self.is_h1_done();
         let (fields, codec, id, account) = if task.is_some() {
             let (codec, account) = if discard {
                 (quote!(()), quote!(()))
@@ -381,7 +380,6 @@ fn define_h3<M>(
     let clause = (!bounds.is_empty()).then(|| quote!(where #bounds));
     let raw = Body::raw(spec);
     let ident = Body::name(spec);
-    let vis = &spec.vis;
     let mut variants = Vec::new();
     let mut tags = Vec::new();
     let mut proofs = Vec::new();
@@ -438,6 +436,7 @@ fn define_h3<M>(
         quote!(pub(super) const #name: Tag = #value;)
     });
     let ty = quote!(#ident<#actual>);
+    let vis = spec.vis.item([&ident]);
     (
         quote! {
             #[repr(#repr)]

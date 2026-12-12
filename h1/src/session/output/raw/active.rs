@@ -7,6 +7,7 @@ use core::{
     ptr::{self, NonNull},
     task::Poll,
 };
+use dope::manifold::network::conn::setup::Native;
 use dope::net::link::egress::data;
 use dope::{
     core::{
@@ -14,7 +15,10 @@ use dope::{
         executor::task::{Stream, context, storage::fixed::Id},
     },
     manifold::network::{
-        conn::egress::{self, Failure, exec},
+        conn::{
+            Stated,
+            egress::{self, Failure, exec},
+        },
         listener::conn::{self, write::body},
         wire::Spec,
     },
@@ -31,9 +35,16 @@ use sark_core::{
 use sark_http::payload::response::dispatch::{self, chunk::Chunk};
 
 use crate::{
-    session::{Drive, output},
+    session::output,
     wire::{head::Connection, output::Error},
 };
+
+type Turn<'a, 'ctx, 'w, 'd, ID, W, Tag, M, L, N> = super::Turn<
+    'a,
+    'd,
+    L,
+    conn::Ctx<'ctx, 'w, 'd, conn::Bundle<'d, ID, W, Content<'d, output::Frame<'d>>, Tag, M, N>>,
+>;
 
 #[repr(C)]
 struct Pending<I, P> {
@@ -121,7 +132,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
         &mut self,
         frames: [Content<'d, output::Frame<'d>>; N],
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
+        turn: &mut Turn<'_, '_, 'w, 'd, ID, W, Tag, M, L, impl Native<'d>>,
     ) -> Poll<ControlFlow<()>>
     where
         'd: 'w,
@@ -136,10 +147,10 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
         }
         let pending = unsafe { self.active.pending() };
         let tag = 'rejected: {
-            let slot = slot::raw::Vacant::new(&mut pending.value);
+            let slot = slot::Vacant::new(&mut pending.value);
             let (value, charge) = match frames.into_iter().next() {
                 Some(frame) => {
-                    let charge = data::raw::Payload::charge(&frame);
+                    let (_, charge) = data::raw::Payload::measure::<false>(&frame);
                     let tag = turn.life.tag(exchange, charge);
                     turn.life.stage(&mut self.session, exchange, charge);
                     match egress::NonEmpty::<_, B>::try_bound(frame) {
@@ -148,7 +159,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
                             let (frame, cause) = error.into_parts();
                             turn.ctx.reject(conn::Failure::Write(cause));
                             self.connection = Connection::Close;
-                            turn.ctx.close_after();
+                            turn.ctx.close_after(Stated::Egress);
                             drop(frame);
                             break 'rejected tag;
                         }
@@ -156,8 +167,8 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
                 }
                 None => {
                     pending.tag = 1;
-                    let value = unsafe { slot.assume_init() };
-                    let charge = data::raw::Payload::charge(value.0.as_inner());
+                    let value = unsafe { slot::raw::Init::assume_init(slot) };
+                    let (_, charge) = data::raw::Payload::measure::<false>(value.0.as_inner());
                     (value, charge)
                 }
             };
@@ -184,7 +195,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
                     .reject(conn::Failure::Write(Failure::Reserve(cause))),
             }
             self.connection = Connection::Close;
-            turn.ctx.close_after();
+            turn.ctx.close_after(Stated::Egress);
             let tag = value.1;
             drop(value);
             tag
@@ -212,7 +223,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
         quota: [&mut u32; Q],
         left: u64,
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
+        turn: &mut Turn<'_, '_, 'w, 'd, ID, W, Tag, M, L, impl Native<'d>>,
     ) -> ControlFlow<()>
     where
         'd: 'w,
@@ -232,7 +243,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
                     offered: 0,
                 });
                 self.connection = Connection::Close;
-                turn.ctx.close_after();
+                turn.ctx.close_after(Stated::Application);
                 ControlFlow::Break(())
             }
         } else {
@@ -260,7 +271,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
             ControlFlow::Break(()) => life::Outcome::Rejected,
             ControlFlow::Continue(()) => {
                 if matches!(self.connection, Connection::Close) {
-                    turn.ctx.close_after();
+                    turn.ctx.close_after(Stated::Handler);
                 }
                 life::Outcome::Completed
             }
@@ -294,7 +305,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
         target: (NonNull<Flat>, End),
         quota: [&mut u32; Q],
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
+        turn: &mut Turn<'_, '_, 'w, 'd, ID, W, Tag, M, L, impl Native<'d>>,
     ) -> ControlFlow<()>
     where
         'd: 'w,
@@ -408,7 +419,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
             }
         }
         self.connection = Connection::Close;
-        turn.ctx.close_after();
+        turn.ctx.close_after(Stated::Application);
         unsafe { self.active.retire(member, quota) };
         output::ready::<_, _, FRESH, 0>(turn.life, exchange);
         exchange.retire(turn.life, life::Outcome::Rejected);
@@ -422,7 +433,7 @@ impl<'d, Key, B: Bound, Tag: Copy, Session>
         member: slab::raw::Anchored<'_, Flat, Domain>,
         quota: [&mut u32; Q],
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, output::Frame<'d>, Tag, M, L>,
+        turn: &mut Turn<'_, '_, 'w, 'd, ID, W, Tag, M, L, impl Native<'d>>,
     ) -> ControlFlow<()>
     where
         'd: 'w,
@@ -456,7 +467,8 @@ impl<'d, Key, B: Bound, Tag: Copy>
         if matches!(self, Self::Pending { .. }) {
             let pending = unsafe { self.pending() };
             pending.tag = 1;
-            let value = unsafe { slot::raw::Vacant::new(&mut pending.value).assume_init() };
+            let value =
+                unsafe { slot::raw::Init::assume_init(slot::Vacant::new(&mut pending.value)) };
             let tag = value.1;
             drop(value);
             if let Some((owner, charge)) = life.transport(id, tag) {

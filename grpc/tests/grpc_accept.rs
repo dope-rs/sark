@@ -10,9 +10,7 @@ use common::{
         wire::Peer,
     },
 };
-use dope::manifold::network::listener::handler::failures;
 use dope_test::harness::server::Pair;
-use o3::alloc;
 use prost::Message as _;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
@@ -21,8 +19,8 @@ use sark_grpc::{
     server::{
         Bank,
         config::{
-            Input, Limits, Output,
-            error::{Error, Field, Operation},
+            Limits, Output,
+            error::{Error, Field},
         },
         runtime::state,
     },
@@ -40,13 +38,6 @@ fn invalid_limits() {
         Error::ZeroCapacity(Field::Calls)
     );
 
-    let input = Input::default();
-    let result = Input::try_new(input.messages(), 0, input.stream_bytes(), input.bytes());
-    std::assert_matches!(
-        result.err().expect("zero segment capacity"),
-        Error::ZeroCapacity(Field::InputSegments)
-    );
-
     let result = Output::try_new(Output::default().messages(), message::HEADER_LEN - 1);
     std::assert_matches!(
         result.err().expect("output cannot fit a message header"),
@@ -61,23 +52,6 @@ fn invalid_limits() {
     std::assert_matches!(
         result.err().expect("zero output message capacity"),
         Error::ZeroCapacity(Field::OutputMessages)
-    );
-
-    let input = Input::default();
-    let result = Input::try_new(
-        input.messages(),
-        input.segments(),
-        usize::MAX,
-        input.bytes(),
-    );
-    std::assert_matches!(
-        result.err().expect("stream wire capacity overflow"),
-        Error::Overflow {
-            field: Field::StreamWireBytes,
-            operation: Operation::Add,
-            left: usize::MAX,
-            ..
-        }
     );
 
     if let Some(bytes) = (u32::MAX as usize).checked_add(1) {
@@ -97,7 +71,7 @@ fn invalid_limits() {
 fn lease_extent() -> Result<(), state::Error> {
     use common::grpc::session::App;
     use dope::core::driver::route::KeyTag;
-    use o3::depot::capacity::Count;
+    use o3::depot::map::Plan;
     use sark_h2::server::app;
     use state::Error;
     use std::num::NonZeroU32;
@@ -105,11 +79,11 @@ fn lease_extent() -> Result<(), state::Error> {
     let limits = Limits::default().try_calls(1).expect("one stream");
     let bank = &Bank::<App>::try_new(NonZeroU32::MIN, limits).map_err(Error::Storage)?;
     let state = <&Bank<App> as app::Spec<'_, KeyTag<0>>>::state;
-    let one = app::Capacity::new(Count::new(1), 0);
-    let two = app::Capacity::new(Count::new(2), 0);
+    let one = app::Capacity::new(Plan::fixed::<1>(), 0);
+    let two = app::Capacity::new(Plan::fixed::<2>(), 0);
     std::assert_matches!(
         state(&bank, two, &()).err(),
-        Some(Error::Extent { requested, capacity: 1 }) if requested == two.streams()
+        Some(Error::Extent { requested, capacity: 1 }) if requested == two.streams().capacity()
     );
     {
         let _lease = state(&bank, one, &())?;
@@ -129,13 +103,8 @@ fn accept_capacity() {
         pair.addr(),
         Limits::default().try_calls(1).expect("one call"),
     );
-    pair.run(
-        move |context, listener| {
-            let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
-            let retired = settings.try_serve(&bank, context, listener, failures::Close).expect("server runtime");
-            assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
-            Ok::<_, alloc::Error>(())
-        },
+    pair.check(
+        move |context, listener| settings.try_serve(context, listener, ()),
         |address| {
             let mut peer = Peer::try_config(address, Config::default()).expect("native peer");
             let path = b"/benchmark.BenchmarkService/GetSum";
@@ -201,5 +170,6 @@ fn accept_capacity() {
             assert_eq!(messages.len(), 1);
             assert_eq!(SumReply::decode(messages[0].as_slice()).expect("typed response").result, 3);
         },
+        |result| result.expect("gRPC server"),
     ).expect("native admission capacity");
 }

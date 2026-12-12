@@ -2,6 +2,7 @@ use dope_quic::wire::stream::{Id, Kind};
 use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
+    Source,
     conn::{
         self, event,
         io::ingress::{Parts, receive::Recv},
@@ -24,20 +25,21 @@ pub(super) fn ingest<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
     recv: &mut Recv<'d>,
     released: &mut usize,
 ) -> Result<(), conn::Error> {
-    if recv.buf.is_empty() && !recv.decoder.is_pending() {
+    if recv.buf.is_empty() && !recv.decoder.is_fragment() {
         return Ok(());
     }
     let vacancy = match parts.ingress.events.vacant() {
         Some(slot) if !recv.has_credit() || !parts.ingress.receive_credits.is_full() => slot,
         _ => return parts.park(id, recv),
     };
-    let Some(frame::Read {
+    let total = recv.buf.len();
+    let frame::Read {
         frame,
         consumed,
-        next,
-    }) = recv.decode_frame(id, parts.settings.max_frame_size)?
-    else {
-        return Ok(());
+        fragment,
+    } = match recv.decode_frame(total, parts.settings.max_frame_size) {
+        Ok(frame) => frame,
+        Err(cause) => return recv.frame_error(id, total, cause),
     };
     if parts.settings.peer_settings.is_none() && !matches!(&frame, frame::Decoded::Settings(_)) {
         return Err(conn::Error::MissingSettings(observed::<H>(
@@ -104,7 +106,7 @@ pub(super) fn ingest<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
         }
     }
     recv.consume(consumed, released, &mut parts.ingress.budget)?;
-    recv.decoder = next;
+    recv.decoder = frame::Decoder::consumed(fragment);
     if !recv.buf.is_empty() {
         parts.park(id, recv)?;
     }

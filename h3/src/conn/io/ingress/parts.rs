@@ -64,9 +64,10 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Parts<'a, 'd, 
 
     pub(super) fn cancel_push(&mut self, push_id: varint::VarInt) -> Result<(), conn::Error> {
         let target = self.session.control.ok_or(conn::Error::ControlMissing)?;
-        let wire = frame::Control::cancel_push(push_id);
-        let prefix = frame::Prefix::try_encode(&wire, wire.encoded_len())?;
-        self.queues.enqueue(target, prefix)
+        let prefix = frame::Control::CancelPush.pack(push_id);
+        self.queues
+            .enqueue::<true>(target, prefix)
+            .map_err(Into::into)
     }
 
     pub(super) fn release(

@@ -179,10 +179,7 @@ fn push_history_capacity() {
     ));
     let result = Receive::new(&mut conn).append(
         Id::new(7).expect("second push stream"),
-        VarInt::new(1)
-            .expect("push id")
-            .try_stream(&[])
-            .expect("push prefix"),
+        VarInt::from_u8(1).try_stream(&[]).expect("push prefix"),
         Boundary::More,
     );
     let error = Error::Push(push::Error::Capacity {

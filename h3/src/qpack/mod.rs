@@ -4,7 +4,6 @@ use decoder::state;
 use o3::{
     alloc,
     buffer::{pool, write::Sink},
-    depot::map,
 };
 use sark_http::{field::metadata::integer, payload::compress::dynamic::plan};
 
@@ -115,21 +114,6 @@ pub enum Create {
 pub enum Storage {
     Table(alloc::Error),
     Pool(alloc::Exhausted),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct StreamHash;
-
-impl<T> map::Hasher<T> for StreamHash
-where
-    T: Copy + Into<u64>,
-{
-    fn hash(&self, value: &T) -> u64 {
-        let mut value = (*value).into();
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    }
 }
 
 const _: () = {

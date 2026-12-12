@@ -1,13 +1,10 @@
-use crate::session;
+use crate::{server::deadline, session};
 use core::pin::Pin;
 use dope::{
     core::driver::route::Identity,
     manifold::network::{listener::conn, wire::Spec},
 };
-use sark_core::{
-    life::{self, sequence},
-    route,
-};
+use sark_core::{life, route};
 use sark_http::request;
 
 pub(super) fn install<'env, 'd, const OP: usize, const ADVANCE: bool, D, ID, W, L>(
@@ -18,10 +15,11 @@ pub(super) fn install<'env, 'd, const OP: usize, const ADVANCE: bool, D, ID, W, 
     message: session::raw::Message<conn::Id<'d, ID>, request::Id<'d>>,
     consumed: usize,
     request: <D::Schema as route::Own<'d>>::Ready,
-) where
+) -> Option<session::raw::Started>
+where
     ID: Identity,
     W: Spec + 'd,
-    L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
+    L: deadline::Mode<'d, ID, TransportTag: 'd>,
     D: super::Task<'env, 'd, ID, W, L, OP>,
     D::Schema: route::Own<'d>,
 {
@@ -34,15 +32,15 @@ pub(super) fn install<'env, 'd, const OP: usize, const ADVANCE: bool, D, ID, W, 
         message.exchange.retire(life, life::Outcome::Rejected);
         turn.writer.capture = Default::default();
         turn.writer.output.reason = Some(reason);
-        return;
+        return None;
     }
     life.observe(life::Event::TaskAdmitted(message.exchange));
     if ADVANCE {
         input.consume_max(consumed);
-        turn.receive.ranges.clear();
     }
     turn.writer.connection = turn.writer.connection.join(message.response.connection());
     turn.writer.capture = Default::default();
+    L::QUIET.then_some(session::raw::Started(()))
 }
 
 /// # Safety

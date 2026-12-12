@@ -13,7 +13,7 @@ use sark_h2::{conn, frame::numbers::ErrorCode, stream};
 
 use crate::client::{
     Connection, Requests,
-    io::{Failure, Flush},
+    manifold::Error,
     receive::assemble::{Assembler, End, sealed::ingest},
     state::{calls, plan, ticket::Ticket},
 };
@@ -30,6 +30,13 @@ pub enum Create {
     Output(alloc::Exhausted),
 }
 
+pub(in crate::client) enum Flush {
+    Written,
+    Exhausted,
+    Saturated,
+    Empty,
+}
+
 pub(in crate::client) struct State<'d> {
     pub(in crate::client) scheme: Scheme,
     pub(in crate::client) connection: Connection<'d>,
@@ -44,24 +51,24 @@ impl<'d> State<'d> {
         prefix: pool::Cursor,
         requests: &mut Requests<'_, '_, 'd, ID>,
         waiters: &table::Table<'d>,
-    ) -> Result<Flush, Failure> {
+    ) -> Result<Flush, Error> {
         let before = self.connection.protocol().queued();
         {
             let prepared = match Prepared::try_new(self.connection.egress(), prefix) {
                 Ok(prepared) => prepared,
                 Err(Reject::Empty(_)) => return Ok(Flush::Empty),
                 Err(Reject::Failed { cause, prefix: _ }) => {
-                    return Err(Failure::Prepare(cause));
+                    return Err(Error::Prepare(cause));
                 }
             };
-            match prepared.try_submit(requests).map_err(Failure::Payload)? {
+            match prepared.try_submit(requests).map_err(Error::Payload)? {
                 Ok(()) => {}
                 Err(request::Refusal::Exhausted) => return Ok(Flush::Exhausted),
                 Err(request::Refusal::Saturated) => return Ok(Flush::Saturated),
-                Err(request::Refusal::Rejected(cause)) => return Err(Failure::Reserve(cause)),
+                Err(request::Refusal::Rejected(cause)) => return Err(Error::Reserve(cause)),
             }
         }
-        self.drive(input, before, waiters).map_err(Failure::Drive)?;
+        self.drive(input, before, waiters)?;
         Ok(Flush::Written)
     }
 
@@ -74,7 +81,7 @@ impl<'d> State<'d> {
             scheme: plan.scheme,
             connection: conn,
             calls: calls::Store {
-                records: schedule::Runtime::try_bounded(limits.call_count(), limits.call_count())
+                records: schedule::Runtime::try_bounded(plan.calls, plan.calls.capacity())
                     .map_err(Create::CallDomain)?,
                 requests: depot::raw::Arena::try_new(limits.output().owner_count().get())
                     .map_err(Create::CallRequests)?,

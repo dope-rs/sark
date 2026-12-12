@@ -1,5 +1,9 @@
 //! Fiber-free HTTP/1 framing, batching, and transport-independent decisions.
 
+use dope::manifold::network::{
+    conn::egress::exec,
+    listener::conn::{self, write},
+};
 use o3::buffer::bytes::window::Snapshot;
 use std::{convert::Infallible, mem, num::NonZero, ops};
 
@@ -12,13 +16,15 @@ use storage::range;
 use wire::{InputError, recv::BODY_CAPACITY};
 
 pub mod pump;
-pub mod route;
 pub mod server;
 pub mod session;
 pub mod switch;
 pub mod wire;
 
 pub use sark_ws;
+
+type Egress<'turn, 'a, 'w, 'd, ID, W, B, K, M, N, G = <M as exec::Mode>::Bound> =
+    write::raw::Turn<'turn, 'a, 'w, 'd, conn::Bundle<'d, ID, W, B, K, M, N>, G, true>;
 
 type Counted<S, K> = (S, <S as dispatch::Extent<K>>::Count);
 
@@ -38,6 +44,13 @@ pub enum View<'a> {
 pub enum Cursor<'a, 'input> {
     Borrowed((&'a mut Snapshot<BODY_CAPACITY>, &'input [u8])),
     Buffered(&'a mut Snapshot<BODY_CAPACITY>),
+}
+
+fn advance(source: &mut impl Consume, used: usize) -> Result<(), InputError> {
+    source.try_consume(used).map_err(|error| {
+        let (required, len) = error.into_parts();
+        InputError::Range(range::Error::new(0..required.get(), len))
+    })
 }
 
 impl<'a> View<'a> {
@@ -60,20 +73,15 @@ impl<'a> View<'a> {
     }
 
     pub fn advance(&mut self, used: usize) -> Result<(), InputError> {
-        let len = self.as_slice().len();
-        *self = self
-            .try_get(used..len)
-            .map_err(|_range| InputError::Range(range::Error::new(0..used, len)))?;
-        Ok(())
+        match self {
+            Self::Borrowed(bytes) => advance(bytes, used),
+            Self::Buffered(view) => advance(view, used),
+        }
     }
 
     pub fn consume_max(&mut self, max: usize) -> usize {
         match self {
-            Self::Borrowed(bytes) => {
-                let used = bytes.len().min(max);
-                *bytes = bytes.split_at(used).1;
-                used
-            }
+            Self::Borrowed(bytes) => bytes.consume_max(max),
             Self::Buffered(view) => Consume::consume_max(view, max),
         }
     }
@@ -101,29 +109,15 @@ impl Cursor<'_, '_> {
     }
 
     pub fn advance(&mut self, used: usize) -> Result<(), InputError> {
-        let len = self.as_ref().len();
         match self {
-            Self::Borrowed((_, bytes)) => {
-                *bytes = bytes
-                    .get(used..len)
-                    .ok_or_else(|| InputError::Range(range::Error::new(0..used, len)))?;
-            }
-            Self::Buffered(source) => {
-                source
-                    .try_consume(used)
-                    .map_err(|_range| InputError::Range(range::Error::new(0..used, len)))?;
-            }
+            Self::Borrowed((_, bytes)) => advance(bytes, used),
+            Self::Buffered(source) => advance(*source, used),
         }
-        Ok(())
     }
 
     pub fn consume_max(&mut self, max: usize) -> usize {
         match self {
-            Self::Borrowed((_, bytes)) => {
-                let used = bytes.len().min(max);
-                *bytes = bytes.split_at(used).1;
-                used
-            }
+            Self::Borrowed((_, bytes)) => bytes.consume_max(max),
             Self::Buffered(source) => source.consume_max(max),
         }
     }

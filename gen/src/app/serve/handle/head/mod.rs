@@ -5,14 +5,13 @@ use crate::{
 
 mod names;
 pub(super) mod plan;
-mod target;
+pub(in crate::app::serve::handle) mod target;
 
 pub(super) use names::Names;
 
 pub(super) struct Head {
     pub(super) names: Names,
     pub(super) plan: proc_macro2::TokenStream,
-    pub(super) causes: proc_macro2::TokenStream,
     method: proc_macro2::TokenStream,
 }
 
@@ -76,8 +75,7 @@ impl Head {
         let prepared = &self.names.prepared_ident;
         let choice = &self.names.head_route_ident;
         let policy = &self.names.head_plan;
-        let cause = quote::format_ident!("{}HeadCause", spec.name);
-        let env = symbols.lifetime("env");
+        let cause = &self.names.cause;
         let fail = |missing: bool| {
             if native.is_some() {
                 let status = if missing {
@@ -155,7 +153,7 @@ impl Head {
             }
         });
         let arms = entries.iter().enumerate().map(|(index, item)| {
-            let request = item.entry.schema(paths, spec.state.ty(), &env);
+            let request = &item.schema;
             let variant = &item.prepared;
             let fault = quote!(#core::decode::FieldError);
             let schema_e = if item.entry.request.any() {
@@ -346,7 +344,7 @@ impl Head {
                     ::core::option::Option::Some(#method) => #method,
                     ::core::option::Option::None => { #missing }
                 };
-                if let ::core::option::Option::Some(matched) = <#policy>::select::<false>(#method, #route_t, #protocol) {
+                if let ::core::option::Option::Some(matched) = <#policy>::select::<false, false>(#method, #route_t, #protocol) {
                     match matched { #(#arms,)* }
                 }
                 #missing
@@ -382,4 +380,17 @@ impl Head {
         };
         quote!(#split #body)
     }
+}
+
+pub(in crate::app::serve::handle) fn policy_ty<M>(
+    spec: &spec::Spec,
+    entries: &[serve::RouteSpec<'_, M>],
+) -> proc_macro2::TokenStream {
+    use quote::{format_ident, quote};
+    let policy = format_ident!("{}Policy", spec.name);
+    if entries.is_empty() {
+        return quote!(#policy);
+    }
+    let requests = entries.iter().map(|item| &item.schema);
+    quote!(#policy<#( #requests, )*>)
 }

@@ -39,7 +39,6 @@ fn graceful() {
                 .expect("one completion"),
             )
             .expect("input");
-        let mut retired = clients::Shutdown(None);
         clients::Plan::new(listener.local_addr(), limits, 3).expect("plan")
             .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
                 TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -81,13 +80,6 @@ fn graceful() {
                         assert_eq!(status.code(), Code::Unavailable);
                     }
                 })).expect("native GOAWAY completion");
-            }, &mut retired,
-                |native| native.expect("native gRPC runtime"),
-            ).expect("runtime");
-        assert!(
-            retired.0.is_none(),
-            "unexpected client retirement: {:?}",
-            retired.0
-        );
+            }).expect("runtime");
     }
 }

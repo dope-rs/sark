@@ -1,54 +1,64 @@
 use crate::{
-    conn::io::replies::Pending,
+    conn::{Refusal, io::replies::Pending},
     frame::ErrorCode,
     manifold::{
         self,
         encoder::pending::Initial,
         owners::Projection,
-        requests::{self, Tag},
+        requests,
         server::{
-            self, deadline, failure,
+            self, failure,
+            lane::Plan,
             session::{self, retire},
             task::ingress::{self, head},
         },
     },
 };
 use dope::core::executor::task::storage::fixed::schedule;
-use dope_quic::{
-    conn::id,
-    stream::{Recv, Retain, release},
-    wire::stream,
-};
-use o3::{
-    depot::{
-        self,
-        arena::hash::{self, runtime::entry::Live},
-        queue::links,
-    },
-    mem::slot,
-};
+use dope_quic::stream::release;
+use o3::{depot::arena::slab::key, mem::slot};
 use sark_core::{
     deadline::timeline::Transition,
-    life::{self, Outcome, exchange},
+    life::{self, Mode as _, Outcome, exchange},
     manifold::task::{
         self,
         response::{self, State::Complete},
     },
 };
 use sark_http::payload::response::status::Code;
-use std::{ops::ControlFlow, ptr};
+use std::{
+    ops::{ControlFlow, Deref, DerefMut},
+    ptr,
+};
 
 mod book;
 mod entry;
 pub(in crate::manifold) use book::Book;
-use book::Queue;
 pub(super) use book::{Payload, Reserved, Slot};
 pub(in crate::manifold) use entry::Entry;
 
 pub struct Occupied<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> {
-    pub(in crate::manifold) entry: Live<'a, Slot<'d, A, M, ID>, Tag>,
-    pub(super) ready: &'a mut links::raw::Chain,
-    pub(super) blocked: &'a mut links::raw::Chain,
+    row: book::Row<'a, 'd, A, M, ID>,
+    pub(in crate::manifold) key: key::Handle<requests::Tag>,
+    pub(in crate::manifold) slot: *mut Slot<'d, A, M, ID>,
+}
+
+impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Deref
+    for Occupied<'_, 'd, A, M, ID>
+{
+    type Target = Slot<'d, A, M, ID>;
+
+    fn deref(&self) -> &Self::Target {
+        unsafe { &*self.slot }
+    }
+}
+
+impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> DerefMut
+    for Occupied<'_, 'd, A, M, ID>
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        unsafe { &mut *self.slot }
+    }
 }
 
 impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
@@ -56,54 +66,28 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
 {
     pub(in crate::manifold) fn id(&self) -> requests::Id {
         use requests::Id;
-        Id::from_entry(self.entry.get().identity, self.entry.key())
+        Id::from_entry(self.identity, self.key)
     }
 
     pub(super) fn idle(&mut self) {
-        let slot = self.entry.as_ptr();
-        let current = unsafe { ptr::addr_of!((*slot).queue).read() };
-        let Some(source) = current.chain(self.ready, self.blocked) else {
-            return;
-        };
-        let index = self.entry.slot_index();
-        unsafe { depot::raw::Hooks::chain_unlink(&*self, source, index) }.idle();
-        unsafe { ptr::addr_of_mut!((*slot).queue).write(Queue::Idle) };
+        self.row.idle();
     }
 
     pub(super) fn queue<const WAIT: bool, const ROTATE: bool>(&mut self) {
-        let next = if WAIT { Queue::Blocked } else { Queue::Ready };
-        let index = self.entry.slot_index();
-        let target = if WAIT { &*self.blocked } else { &*self.ready };
-        let current = self.entry.get().queue;
-        if current == next {
-            if ROTATE {
-                unsafe { target.rotate(&*self, index, &self.entry.get().ready, false) };
-            }
-            return;
-        }
-        if let Some(source) = current.chain(self.ready, self.blocked) {
-            let detached = unsafe { depot::raw::Hooks::chain_unlink(&*self, source, index) };
-            unsafe { depot::raw::Hooks::push(&*self, detached, target) };
-        } else {
-            unsafe { depot::raw::Hooks::chain_push(&*self, target, index) };
-        }
-        self.entry.get_mut().queue = next;
+        self.row.queue::<WAIT, ROTATE>();
     }
 
-    pub(super) fn wake_if_idle(mut self) {
-        if self.entry.get().queue == Queue::Idle {
-            self.queue::<false, false>();
-        }
+    pub(super) fn wake_if_idle(self) {
+        self.row.wake_if_idle();
     }
 
-    pub(super) fn remove(mut self) {
-        self.idle();
-        self.entry.discard();
+    pub(in crate::manifold) fn remove<const QUEUED: bool>(self) {
+        self.row.retire();
     }
 
     pub(super) fn stop(mut self) {
-        if self.entry.get().finished {
-            self.remove();
+        if self.finished {
+            self.remove::<true>();
         } else {
             self.idle();
         }
@@ -111,24 +95,21 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
 
     pub fn reserve(&mut self) {
         self.idle();
-        self.entry.get_mut().entry = Entry::Reserved;
+        self.entry = Entry::Reserved;
     }
 
     /// # Safety
     /// The entry owns vacant payload storage. A resident response already occupies its payload.
-    pub(super) unsafe fn send_reply<'pending, const RESIDENT: bool, L, E, B>(
+    pub(super) unsafe fn send_reply<'pending, const RESIDENT: bool, X>(
         mut self,
         tag: *mut u8,
         id: requests::Id,
         owner: slot::Occupied<'pending, Pending<'d, Initial<M>>>,
         closing: bool,
-        native: &mut head::Head<'_, '_, 'd, A, L, E, B, ID>,
+        native: &mut head::Head<'_, '_, 'd, X, ID>,
     ) -> ControlFlow<()>
     where
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        E: deadline::State<'d>,
-        B: Recv,
+        X: Plan<'d, ID, App = A, Retention = M>,
     {
         let outcome = match native.send(owner, id) {
             Ok(ControlFlow::Break(owner)) => {
@@ -153,20 +134,17 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
     /// # Safety
     /// The root owns the pending payload storage and entry owns the initialized body.
     /// A resident response already occupies the root payload.
-    pub(super) unsafe fn stream<'plane, const RESIDENT: bool, T, S, L, D, B, const N: usize>(
+    pub(super) unsafe fn stream<'plane, const RESIDENT: bool, T, S, X, const N: usize>(
         mut self,
         slot: *mut Slot<'d, A, M, ID>,
         id: requests::Id,
         owner: slot::Occupied<'_, Pending<'d, Initial<M>>>,
         stored: server::raw::Installed<'plane, '_, 'd, A::Task, A::Queued, T, ID, N>,
-        native: &mut head::Head<'_, '_, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, '_, 'd, X, ID>,
     ) -> ControlFlow<()>
     where
         T: schedule::raw::Variant<A::Queued, Value = task::Body<T, S>>,
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
+        X: Plan<'d, ID, App = A, Retention = M>,
     {
         let root = unsafe { ptr::addr_of_mut!((*slot).entry) };
         let (task, mut entry, quota) = stored;
@@ -201,84 +179,74 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
 
     /// # Safety
     /// The tag identifies this request's entry and is covered by the same payload loan as send_reply.
-    pub(super) unsafe fn publish<const RESIDENT: bool, L, D, B>(
+    pub(super) unsafe fn publish<const RESIDENT: bool, X>(
         self,
         tag: *mut u8,
         id: requests::Id,
         reply: slot::Occupied<'_, Pending<'d, Initial<M>>>,
         closing: bool,
-        native: &mut head::Head<'_, '_, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, '_, 'd, X, ID>,
     ) -> ControlFlow<()>
     where
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
+        X: Plan<'d, ID, App = A, Retention = M>,
     {
         let cancel = ingress::cancelled(native, id);
         if !matches!(cancel, Ok(false)) {
-            Pending::discard(reply, native.h3.h3_mut().reply(), id.target());
+            if RESIDENT {
+                drop(reply);
+            } else {
+                Pending::discard(reply, native.h3.h3_mut().reply(), (id.target(), None));
+            }
             return self.finish(native, id, closing, Ok(Outcome::Cancelled), cancel.err());
         }
-        unsafe { self.send_reply::<RESIDENT, _, _, _>(tag, id, reply, closing, native) }
+        unsafe { self.send_reply::<RESIDENT, X>(tag, id, reply, closing, native) }
     }
 
-    pub fn status<'scope, L, D, B>(
-        self,
-        code: Code,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
-    ) where
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
+    pub fn status<'scope, X>(self, code: Code, native: &mut head::Head<'_, 'scope, 'd, X, ID>)
+    where
+        X: Plan<'d, ID, App = A, Retention = M>,
     {
         let id = self.id();
         let mut selected = self;
-        selected.entry.get_mut().entry = Entry::Responding(code);
+        selected.entry = Entry::Responding(code);
         selected.queue::<false, false>();
-        if let Err(error) = native
+        if native
             .deadline
-            .transition(id, Transition::ResponseReady, native.now)
+            .stage(id.entry(), Transition::ResponseReady, native.now)
+            .is_err()
         {
-            native.close(error.code());
+            native.close(ErrorCode::Internal);
         }
     }
 
-    pub fn guarded<'scope, L, D, B>(
+    pub fn guarded<'scope, X>(
         mut self,
         reply: slot::Occupied<'_, Pending<'d, Initial<M>>>,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
     ) where
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
+        X: Plan<'d, ID, App = A, Retention = M>,
     {
         let id = self.id();
-        if let Err(error) = native
+        if native
             .deadline
-            .transition(id, Transition::ResponseReady, native.now)
+            .stage(id.entry(), Transition::ResponseReady, native.now)
+            .is_err()
         {
-            let code = error.code();
-            native.h3.h3_mut().reply().discard(id.target());
-            drop(reply);
+            let code = ErrorCode::Internal;
+            Pending::discard(reply, native.h3.h3_mut().reply(), (id.target(), None));
             self.reserve();
             return native.close(code);
         }
-        let tag = ptr::from_mut(&mut self.entry.get_mut().entry).cast();
-        let _ = unsafe { self.publish::<false, _, _, _>(tag, id, reply, true, native) };
+        let tag = ptr::from_mut(&mut self.entry).cast();
+        let _ = unsafe { self.publish::<false, X>(tag, id, reply, true, native) };
     }
 
-    pub fn reject_input<'scope, L, D, B>(
+    pub fn reject_input<'scope, X>(
         mut self,
         code: ErrorCode,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
     ) where
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
+        X: Plan<'d, ID, App = A, Retention = M>,
     {
         let id = self.id();
         let Some(resident) = native.reject_input(id, code) else {
@@ -287,24 +255,21 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
         let proof = native
             .life
             .body(exchange::Id::new(native.handle, id.stream_id()));
-        self.entry.get_mut().entry = Entry::Stopped;
-        self.remove();
+        self.entry = Entry::Stopped;
+        self.remove::<true>();
         drop(proof);
         native.rejected(id, resident, code);
     }
 
-    pub fn reject<'scope, L, D, B>(
+    pub fn reject<'scope, X>(
         self,
         error: task::Error<A::Admission>,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
     ) where
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
+        X: Plan<'d, ID, App = A, Retention = M>,
     {
         let id = self.id();
-        let retained = !self.entry.get().finished;
+        let retained = !self.finished;
         self.stop();
         use crate::manifold::owners::Projection;
         use sark_core::route::Reject;
@@ -318,72 +283,62 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
         native.retired(id, retained);
     }
 
-    pub(super) fn end_body<'scope, L, D, B>(
+    pub(super) fn end_body<const RETRY: bool, X>(
         mut self,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
-        result: Result<(), ErrorCode>,
+        id: requests::Id,
+        send: bool,
+        native: &mut head::Head<'_, '_, 'd, X, ID>,
     ) -> ControlFlow<()>
     where
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Retain<'d>,
+        X: Plan<'d, ID, App = A, Retention = M>,
     {
-        use life::exchange::Id;
-        use sark_core::life::owners::Projection;
-        use sark_http::owner::{Change, Effect, cause::Acquire};
-        let id = self.id();
-        let place = ptr::from_mut(&mut self.entry.get_mut().entry);
-        let task = match unsafe { &mut *place } {
-            Entry::Streaming(task) => unsafe { ptr::from_mut(task).read() },
+        let place = ptr::from_mut(&mut self.entry);
+        match unsafe { &mut *place } {
+            Entry::Streaming(task) if !RETRY => drop(unsafe { server::raw::withdraw(place, task) }),
+            Entry::Finishing if RETRY => {}
             _ => return ControlFlow::Break(()),
-        };
-        unsafe { server::raw::stop(place) };
-        drop(task);
-        let cancel = ingress::cancelled(native, id);
-        if !matches!(cancel, Ok(false)) {
-            return self.finish(native, id, false, Ok(Outcome::Cancelled), cancel.err());
         }
-        let outcome = match result {
-            Err(code) => Err(code),
-            Ok(()) => match native.h3.h3_mut().reply().finish(id.target()) {
-                Ok(charge) => {
-                    Projection::new(native.life).apply(Effect::new(
-                        Id::new(native.handle, id.stream_id()),
-                        charge,
-                        Change::StagingAcquired(Acquire::StreamChunk),
-                    ));
-                    Ok(Outcome::Completed)
-                }
-                Err(error) if native.h3.h3().queues.is_pressure(&error) => {
-                    unsafe { place.write(Entry::Finishing) };
-                    self.queue::<true, false>();
-                    return native.flow();
-                }
-                Err(error) => Err(failure::response(native.life, native.handle, id, error)),
-            },
+        let (outcome, cancel) = match ingress::cancelled(native, id) {
+            Ok(false) if send => {
+                let outcome = match native.h3.h3_mut().reply().finish(id.target()) {
+                    Ok(()) => Ok(Outcome::Completed),
+                    Err(Refusal::Pressure(_)) => {
+                        if !RETRY {
+                            unsafe { place.write(Entry::Finishing) };
+                        }
+                        self.queue::<true, false>();
+                        return native.flow();
+                    }
+                    Err(Refusal::Fatal(error)) => {
+                        Err(failure::response(native.life, native.handle, id, &error))
+                    }
+                };
+                (outcome, None)
+            }
+            Ok(false) => (Err(ErrorCode::Internal), None),
+            cancel => (Ok(Outcome::Cancelled), cancel.err()),
         };
-        self.finish(native, id, false, outcome, None)
+        if RETRY {
+            unsafe { server::raw::stop(place) };
+        }
+        self.finish(native, id, false, outcome, cancel)
     }
 
-    pub(in crate::manifold) fn finish<'scope, L, D, B>(
+    pub(in crate::manifold) fn finish<'scope, X>(
         mut self,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
         id: requests::Id,
         closing: bool,
         outcome: Result<Outcome, ErrorCode>,
         cancel: Option<ErrorCode>,
     ) -> ControlFlow<()>
     where
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
+        X: Plan<'d, ID, App = A, Retention = M>,
     {
         use life::exchange::Id;
-        let finished = self.entry.get().finished;
+        let finished = self.finished;
         let removed = if closing || finished {
-            self.remove();
+            self.remove::<true>();
             Some(finished)
         } else {
             self.idle();
@@ -426,15 +381,5 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
             return ControlFlow::Break(());
         }
         native.flow()
-    }
-}
-
-unsafe impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
-    depot::raw::Hooks for Occupied<'_, 'd, A, M, ID>
-{
-    unsafe fn hook_raw(&self, index: links::Index) -> &links::Hook {
-        // SAFETY: this intrusive link belongs to a live row in the same request table.
-        let slot = unsafe { hash::raw::Core::project(&self.entry, index) };
-        unsafe { &*ptr::addr_of!((*slot).ready) }
     }
 }

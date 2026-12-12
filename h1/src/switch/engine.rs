@@ -36,10 +36,6 @@ pub trait Engine<'d> {
             Err(switch::Mode::Switching(_)) => true,
         }
     }
-
-    fn is_http(&self) -> bool {
-        matches!(self.mode(), switch::Mode::Http)
-    }
 }
 
 impl<'d> Engine<'d> for switch::Disabled {

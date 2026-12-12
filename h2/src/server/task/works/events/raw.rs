@@ -2,12 +2,10 @@ use crate::block::Plan;
 use crate::{
     conn::{self, event, machine::ready},
     server::{
-        app::Response,
-        response,
+        lane, response,
         task::{
             self,
-            timers::Transitions,
-            works::{self, events::Stream},
+            works::{self, BUILD_LANE, events::Stream},
         },
     },
     stream::Key,
@@ -16,12 +14,11 @@ use dope::{
     core::driver::{route::Identity, schedule::app::Permit},
     manifold::network::listener::conn::Id,
 };
-use o3::{
-    buffer::{resident, storage::Shared},
-    depot::array::Index,
-};
+use o3::buffer::{resident, storage::Shared};
+use o3::depot::array::Index;
 use sark_core::{
-    life::{self, exchange},
+    deadline::control::Transitions,
+    life::{self, Mode as _, exchange},
     manifold::{schedule::Occupied, server::drain::Events, stream::Boundary},
 };
 use sark_http::{
@@ -34,15 +31,15 @@ use std::{
     ptr::{self, NonNull},
 };
 
-pub trait Routes<'d, ID, R, M, P>: Sized
+pub trait Routes<'d, ID, R, X>: Sized
 where
     ID: Identity + 'd,
     R: task::raw::Worker<'d, ID>,
+    X: lane::Plan<'d, Conn = Id<'d, ID>, Evidence = event::Retirement>,
 {
-    type Fields: rules::Policy;
     type Error: From<conn::Error>;
     type Open: Default;
-    type Stream<'a>: Stream<'d, Self::Fields>
+    type Stream<'a>: Stream<'d, X::Fields>
     where
         Self: 'a;
 
@@ -50,19 +47,8 @@ where
 
     fn head(
         self,
-        head: Head<Self::Fields>,
-        opening: &mut task::raw::Opening<
-            '_,
-            '_,
-            '_,
-            'd,
-            R::Incoming,
-            Self::Fields,
-            event::Retirement,
-            Id<'d, ID>,
-            M,
-            P,
-        >,
+        head: Head<X::Fields>,
+        opening: &mut task::raw::Opening<'_, '_, '_, 'd, R::Incoming, X>,
         permit: Permit<'_, 'd>,
         router: &mut works::Router<'_, R, R::Registry, R::Index>,
     ) -> Result<Self::Open, Self::Error>;
@@ -75,7 +61,7 @@ where
             '_,
             'd,
             Plan,
-            Self::Fields,
+            X::Fields,
             Shared<resident::State<'d>>,
             rules::RejectPush,
             event::Retirement,
@@ -83,12 +69,8 @@ where
         events: &mut Events<'_, 'd>,
         book: &mut task::raw::Requests<R::Incoming, 9>,
         router: &mut works::Router<'_, R, R::Registry, R::Index>,
-        turn: &mut task::raw::Turn<'_, '_, 'd, Id<'d, ID>, M, P>,
-    ) -> Result<ControlFlow<(), Self::Open>, Self::Error>
-    where
-        M: life::Mode<Id<'d, ID>, Key, Observer: Transitions>,
-        P: Response<exchange::Id<Id<'d, ID>, Key>>,
-    {
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
+    ) -> Result<ControlFlow<(), Self::Open>, Self::Error> {
         // SAFETY: for each variant, take each owned field once and end its loan before native reentry.
         match unsafe { ready.get_mut() } {
             event::Event::Data {
@@ -103,7 +85,7 @@ where
                         let row = book.requests.entry(key).map(Occupied::into_inner);
                         if row
                             .as_ref()
-                            .is_some_and(|row| row.lane() == Some(Index::<9>::at::<7>()))
+                            .is_some_and(|row| row.lane() == Some(Index::at::<BUILD_LANE>()))
                         {
                             return Ok(ControlFlow::Break(()));
                         }
@@ -119,7 +101,7 @@ where
                 match route {
                     ControlFlow::Break(row) => row.data(native, data, boundary),
                     ControlFlow::Continue(Some(row)) => {
-                        let control = works::raw::dispatch::<_, _, _, _, 9, 0, true, 1, 1>(
+                        let control = works::raw::dispatch::<_, _, _, 9, 0, true, 1, 1>(
                             router,
                             row,
                             &mut book.body_credit,
@@ -171,7 +153,7 @@ where
                             .observe(life::Event::InputFinished(exchange::Id::new(
                                 turn.owner, key,
                             )));
-                        let control = works::raw::dispatch::<_, _, _, _, 9, 0, true, 0, 1>(
+                        let control = works::raw::dispatch::<_, _, _, 9, 0, true, 0, 1>(
                             router,
                             row.into_inner(),
                             &mut book.body_credit,
@@ -190,7 +172,7 @@ where
                 retired,
                 validation: check,
             } => {
-                if M::ENABLED
+                if X::Mode::ENABLED
                     && let Some(cause) = check
                 {
                     turn.mode.diagnostic(cause);
@@ -256,14 +238,12 @@ where
     }
 }
 
-impl<'d, ID, R, M, P> Routes<'d, ID, R, M, P> for ()
+impl<'d, ID, R, X> Routes<'d, ID, R, X> for ()
 where
     ID: Identity + 'd,
     R: task::raw::Worker<'d, ID>,
-    M: life::Mode<Id<'d, ID>, Key, Observer: Transitions>,
-    P: Response<exchange::Id<Id<'d, ID>, Key>>,
+    X: lane::Plan<'d, Conn = Id<'d, ID>, Fields = R::Plan, Evidence = event::Retirement>,
 {
-    type Fields = R::Plan;
     type Error = conn::Error;
     type Open = ();
     type Stream<'a> = Infallible;
@@ -274,18 +254,7 @@ where
     fn head(
         self,
         head: Head<R::Plan>,
-        opening: &mut task::raw::Opening<
-            '_,
-            '_,
-            '_,
-            'd,
-            R::Incoming,
-            R::Plan,
-            event::Retirement,
-            Id<'d, ID>,
-            M,
-            P,
-        >,
+        opening: &mut task::raw::Opening<'_, '_, '_, 'd, R::Incoming, X>,
         permit: Permit<'_, 'd>,
         router: &mut works::Router<'_, R, R::Registry, R::Index>,
     ) -> Result<(), conn::Error> {

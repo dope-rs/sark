@@ -72,7 +72,7 @@ fn push_zero_promised() {
         PushPromise::parse(h, &[0, 0, 0, 0])
             == Err(ParseError::Promise {
                 stream: h.stream_id,
-                promised: Id::new(0).expect("fixture domain"),
+                promised: Id::CONNECTION,
             })
     );
 }

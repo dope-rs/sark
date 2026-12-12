@@ -1,5 +1,5 @@
 use crate::wire::{self, body::Payload, parsing::Rejection, response::Context};
-use core::{borrow::Borrow, convert::Infallible, fmt::Debug, num::NonZero, pin::Pin};
+use core::{borrow::Borrow, convert::Infallible, num::NonZero, pin::Pin};
 use dope::core::executor::task::storage::{
     Scope,
     fixed::{Slab, direct},
@@ -12,18 +12,18 @@ use o3::{
 use sark_core::{
     body::{admit, credit, flow},
     decode,
-    life::{self, exchange, sequence},
+    life::exchange,
+    manifold::task::{Available, Quota},
     request::{Projection, Values, Wire, frame::proof},
     route::{self, field::query},
 };
 use sark_http::{
     h1::{
-        chunk,
         codec::canned,
-        field, framing,
-        head::{line, request::Fields},
+        field,
+        head::{Admission, Error, line, request::Admitted},
     },
-    payload::fixed,
+    payload::{fixed, response::Method},
     request,
 };
 
@@ -31,32 +31,30 @@ mod input;
 mod receive;
 pub use input::Input;
 use input::{abandon_task, buffer_task};
-mod value;
 pub use receive::Receive;
-use receive::{Decode, append, complete_parts, discard, poll_buffered, resume};
-pub use value::Value;
+use receive::{append, complete_parts, discard, poll_buffered, resume};
 
 // SAFETY: shared access cannot advance either cursor. The borrowed slice and
 // exclusive Snapshot keep their exact visible bytes until the loan is consumed.
 unsafe impl buffer::raw::Source for &mut crate::Cursor<'_, '_> {}
 
-pub trait Reserve<'d, const Q: usize> {
+pub trait Reserve<'d, 'q, const Q: usize> {
     type Permit;
     type Error: Into<Rejection<'d>>;
 
-    fn reserve(self, quota: &[&mut u32; Q]) -> Result<Self::Permit, Self::Error>;
+    fn reserve(self, quota: [&'q mut u32; Q]) -> Result<Self::Permit, Self::Error>;
 }
 
-impl<'d> Reserve<'d, 0> for () {
+impl<'d, 'q> Reserve<'d, 'q, 0> for () {
     type Permit = ();
     type Error = Infallible;
 
-    fn reserve(self, _: &[&mut u32; 0]) -> Result<(), Self::Error> {
+    fn reserve(self, _: [&'q mut u32; 0]) -> Result<(), Self::Error> {
         Ok(())
     }
 }
 
-impl<'pool, 'brand, 'd, const Q: usize, const N: usize, Flat, Domain, Case> Reserve<'d, Q>
+impl<'pool, 'brand, 'd, 'q, const Q: usize, const N: usize, Flat, Domain, Case> Reserve<'d, 'q, Q>
     for (
         &'pool mut Scope<'brand, Pin<&mut Slab<'d, Flat, N, Domain, slab::Heap>>>,
         Case,
@@ -65,20 +63,14 @@ impl<'pool, 'brand, 'd, const Q: usize, const N: usize, Flat, Domain, Case> Rese
     type Permit = (
         direct::raw::Admit<'pool, 'brand, 'd, Flat, Domain, slab::Heap>,
         Case,
+        Available<'q, Q>,
     );
     type Error = fixed::Body<'d>;
 
-    fn reserve(self, quota: &[&mut u32; Q]) -> Result<Self::Permit, Self::Error> {
-        const {
-            assert!(Q <= 1);
-        }
-        for credit in quota {
-            if **credit == 0 {
-                return Err(canned::SERVICE_UNAVAILABLE);
-            }
-        }
+    fn reserve(self, quota: [&'q mut u32; Q]) -> Result<Self::Permit, Self::Error> {
+        let quota = Quota::available(quota).ok_or(canned::SERVICE_UNAVAILABLE)?;
         let admitted = self.0.admit().ok_or(canned::SERVICE_UNAVAILABLE)?;
-        Ok((admitted, self.1))
+        Ok((admitted, self.1, quota))
     }
 }
 
@@ -212,41 +204,14 @@ pub unsafe trait Buffering<'d, Q: route::Schema>: Sized {
 mod turn;
 pub use turn::Turn;
 mod task;
+pub(in crate::session) struct Started(());
 pub use task::Task;
-
-fn admit_head<'d, const EMPTY: bool, Q: route::Schema, S: buffer::raw::Source>(
-    framing: framing::RequestBody,
-    maximum: usize,
-    fields: &mut Q::RawHeaders,
-    head: &impl Borrow<QueryInput<Q, S>>,
-    proof: &mut impl credit::Evidence,
-) -> Result<framing::RequestBody<admit::Bound<NonZero<usize>>>, Rejection<'d>> {
-    use framing::RequestBody;
-
-    let body = match framing {
-        RequestBody::Fixed(declared) => {
-            let bound = admit::Bound::try_fixed(declared, maximum)
-                .map_err(|_bound| wire::Failure::PayloadTooLarge)?;
-            if EMPTY {
-                return Err(wire::Failure::BadRequest.into());
-            }
-            RequestBody::Fixed(bound)
-        }
-        RequestBody::Chunked if EMPTY => return Err(wire::Failure::BadRequest.into()),
-        RequestBody::Chunked => RequestBody::Chunked,
-        RequestBody::Empty => RequestBody::Empty,
-    };
-    credit::Mutation::Head.record(proof);
-    <Q::Query as query::Fields<Q>>::parse_input::<S>(fields, head.borrow())
-        .map_err(|_query| Rejection::Close(canned::BAD_REQUEST))?;
-    Ok(body)
-}
 
 mod seal;
 pub use seal::Seal;
 
-pub trait ReadHead<'input, 'cursor, 'fresh, const FRESH: bool, Q, H, Line>:
-    Seal<'input, 'cursor, 'fresh, FRESH> + Sized
+pub trait ReadHead<'input, 'cursor, 'fresh, Q, H, Line>:
+    Seal<'input, 'cursor, 'fresh> + Sized
 where
     Q: route::Schema,
     H: Projection<Q>,
@@ -347,33 +312,96 @@ use head::Execute;
 pub use head::Head;
 mod parsed;
 pub use parsed::Parsed;
+use parsed::reject_decode;
 
-fn reject_decode<const HEAD: bool, const POLLED: bool, C: Copy, L: sequence::Mode<C>>(
-    life: &mut L,
-    exchange: exchange::Id<C, u64>,
-    backing: impl Sized,
-    error: &impl Debug,
-    reason: &mut Option<fixed::Body<'_>>,
-) {
-    if POLLED {
-        drop(backing);
-    }
-    if HEAD {
-        life.reject(exchange);
-    } else {
-        exchange.retire(life, life::Outcome::Rejected);
-    }
-    life.diagnostic(error);
-    *reason = Some(wire::Failure::Route(route::Reject::Unavailable).body());
-}
-
-pub struct Scanned<H, P, A> {
+pub struct Scanned<Q: route::Schema, A> {
     pub end: field::End,
-    pub fields: H,
-    pub params: P,
+    pub fields: Query<Q::RawHeaders>,
+    pub params: Q::RawParams,
     pub permit: A,
-    pub canonical: Fields,
+    pub head: Admitted,
 }
+
+impl<Q: route::Schema, A: Admission> Scanned<Q, A> {
+    pub fn scan<const NEGOTIATE: bool>(
+        request: &line::Request<&mut crate::Cursor<'_, '_>>,
+        params: Q::RawParams,
+        mut fields: Query<Q::RawHeaders>,
+        method: Method,
+    ) -> Result<Option<Self>, Error<Q::Error, A::Error>> {
+        let mut permit = A::default();
+        let scanned = field::Cursor::request::<Q, A, NEGOTIATE>(
+            &request.request(),
+            128,
+            method,
+            &mut fields.raw,
+            &mut permit,
+        )?;
+        Ok(scanned.map(|(end, head)| Self {
+            end,
+            fields,
+            params,
+            permit,
+            head,
+        }))
+    }
+}
+
+pub struct Query<H> {
+    pub(crate) raw: H,
+    parsed: Option<bool>,
+}
+
+impl<H: Default> Default for Query<H> {
+    fn default() -> Self {
+        Self {
+            raw: H::default(),
+            parsed: None,
+        }
+    }
+}
+
+impl<H: Default> Query<H> {
+    pub fn ready(fields: Option<H>) -> Self {
+        match fields {
+            Some(raw) => Self {
+                raw,
+                parsed: Some(true),
+            },
+            None => Self {
+                raw: H::default(),
+                parsed: Some(false),
+            },
+        }
+    }
+
+    fn admit<'d, R: route::Schema<RawHeaders = H>, S: buffer::raw::Source>(
+        &mut self,
+        input: &QueryInput<R, S>,
+    ) -> Result<(), fixed::Body<'d>> {
+        match self.parsed {
+            Some(true) => Ok(()),
+            Some(false) => Err(canned::BAD_REQUEST),
+            None => <R::Query as query::Fields<R>>::parse_input::<S>(&mut self.raw, input)
+                .map_err(|_cause| canned::BAD_REQUEST),
+        }
+    }
+
+    fn admit_line<'d, R: route::Schema<RawHeaders = H>, S: buffer::raw::Source>(
+        &mut self,
+        input: &line::Request<S>,
+    ) -> Result<(), fixed::Body<'d>> {
+        match self.parsed {
+            Some(true) => Ok(()),
+            Some(false) => Err(canned::BAD_REQUEST),
+            None => <R::Query as query::Fields<R>>::parse_line(&mut self.raw, input)
+                .map_err(|_cause| canned::BAD_REQUEST),
+        }
+    }
+}
+
+mod eager;
+pub use eager::Eager;
 
 pub struct RequestScope<'a, R, T, L> {
     pub(super) state: *mut R,
@@ -387,17 +415,15 @@ impl<'a, R, T, L> RequestScope<'a, R, T, L> {
     }
 }
 
-pub struct Resources<'env, 'quota, S, D, G, P, const Q: usize> {
+pub struct Resources<'env, 'quota, S, G, P, const Q: usize> {
     pub app: &'env S,
-    pub date: D,
     pub gzip: G,
     pub stream: P,
     pub quota: [&'quota mut u32; Q],
 }
 
-pub struct Consumption<'cursor, 'fresh, W> {
+pub struct Consumption<'cursor, 'fresh> {
     pub(super) input: *mut crate::Cursor<'cursor, 'fresh>,
-    pub(super) wire: W,
     pub(super) consumed: usize,
     pub(super) discard: usize,
 }
@@ -407,13 +433,6 @@ pub struct Message<K, I> {
     pub response: Context,
     pub exchange: exchange::Id<K, u64>,
     pub id: I,
-}
-
-pub struct InputRoute<'limit, T, W> {
-    limits: &'limit chunk::Limit,
-    empty: T,
-    fixed: (T, W),
-    chunked: (T, W),
 }
 
 pub struct Partial<'slot, 'd, C: flow::raw::Codec<'d>, B: admit::Extent, Frame, T, W> {
@@ -433,7 +452,7 @@ pub unsafe trait Install<'d, Flat> {
 
     fn defer<'slot>(
         self,
-        place: slot::raw::Vacant<'slot, Flat>,
+        place: slot::Vacant<'slot, Flat>,
         reply: slot::Occupied<'_, Self::Reply>,
         id: request::Id<'d>,
         response: Context,

@@ -7,6 +7,7 @@ use common::{
         conn::{Control, Controls},
     },
 };
+use sark_core::manifold::schedule::Wake;
 use sark_h2::{
     conn::{Error, config::Config},
     flow,
@@ -27,6 +28,7 @@ fn rejects_window_overflow() {
         .expect("one extra byte of stream credit");
     let wire = Controls::new(Ack::Required)
         .try_settings(&[
+            (SettingId::InitialWindowSize as u16, initial - 1),
             (SettingId::InitialWindowSize as u16, i32::MAX as u32),
             (SettingId::InitialWindowSize as u16, initial),
         ])
@@ -38,9 +40,9 @@ fn rejects_window_overflow() {
     assert_eq!(
         error,
         Error::Adjust(flow::Adjust {
-            value: initial as i32 + 1,
-            committed: initial as i32 + 1,
-            delta: i32::MAX - initial as i32,
+            value: initial as i32,
+            committed: initial as i32,
+            delta: i32::MAX - (initial as i32 - 1),
         })
     );
     assert_eq!(error.code(), ErrorCode::FlowControl);
@@ -55,13 +57,6 @@ fn validates_before_adjust() {
         .try_connect()
         .expect("open request stream");
     let initial = server.state().peer().initial_window_size;
-    let before = server
-        .state()
-        .streams()
-        .get(stream)
-        .map(|(_, value)| value.send_window())
-        .expect("stream window")
-        .value();
     let wire = Controls::new(Ack::Required)
         .try_settings(&[
             (SettingId::InitialWindowSize as u16, 1),
@@ -84,8 +79,23 @@ fn validates_before_adjust() {
             .map(|(_, value)| value.send_window())
             .expect("stream window")
             .value(),
-        before
+        initial as i32
     );
     assert_eq!(server.state().peer().initial_window_size, initial);
     assert!(server.protocol().queued() == 0);
+}
+
+#[test]
+fn wakes_after_reopen() {
+    let (_, mut server, stream) = Upload::new(Config::default())
+        .try_connect()
+        .expect("open request stream");
+    let initial = server.state().peer().initial_window_size;
+    let window = SettingId::InitialWindowSize as u16;
+    Session::new(&mut server).assert_feed(Controls::new(Ack::Required).try_settings(&[
+        (window, 0),
+        (window, 0),
+        (window, initial),
+    ]));
+    assert!(matches!(server.poll_wake(), Some(Wake::Stream(key)) if key.id() == stream));
 }

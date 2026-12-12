@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{pin::Pin, ptr};
+use std::{ptr};
 
 use common::{
     capacity::POST,
@@ -31,10 +31,9 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn scoped_retains_payload() {
     for (len, controls) in [(8, false), (12, false), (8192, false), (8, true)] {
         let mut domain = resident::Domain::new();
-        region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+        region::Seed::scope(&mut domain, |seed, domain| {
             let budget = domain
-                .get_mut()
-                .try_budget(if controls { 25 } else { len }, token.proof())
+                .try_budget(if controls { 25 } else { len }, seed)
                 .expect("final payload and control prefix budget");
             let mut client = Connection::<Response>::try_new().expect("client");
             let stream = client
@@ -50,8 +49,7 @@ fn scoped_retains_payload() {
                 Plan,
                 rules::RetainRaw,
                 storage::Shared<resident::State<'_>>,
-            > = plan.open().expect("server");
-            server.ingress().try_bind(budget).expect("bind DATA budget");
+            > = plan.open().expect("server").bound(budget);
             let _ = server
                 .ingress()
                 .ingest(storage::Shared::<resident::State<'_>>::from(
@@ -79,9 +77,10 @@ fn scoped_retains_payload() {
             }
             let pool = Pool::try_new(1, 16_384).expect("receive owner");
             let owner = pool
-                .try_copy(&wire)
+                .try_copy_mut(&wire)
                 .expect("wire fits owner")
                 .expect("receive owner is vacant")
+                .freeze()
                 .into_shared();
             let pointer = owner
                 .as_ref()
@@ -107,7 +106,7 @@ fn scoped_retains_payload() {
                         unsafe {
                             server
                                 .ingress()
-                                .borrow_scope(&input, &budget, &mut consumed)
+                                .borrow_scope(&input, &budget.any(), &mut consumed)
                         }
                         .expect("retain the final DATA range within budget")
                         .is_ready()
@@ -149,9 +148,9 @@ fn scoped_retains_payload() {
             } else {
                 assert_eq!(allocs, usize::from(!shared));
             }
-            assert_eq!(data.contiguous(), Some(payload));
+            assert!(data.chunks().flatten().eq(payload));
             assert_eq!(
-                data.contiguous().expect("contiguous DATA").as_ptr() == pointer,
+                data.chunks().next().expect("contiguous DATA").as_ptr() == pointer,
                 shared
             );
             assert_eq!(budget.resident(), if shared { 0 } else { len });

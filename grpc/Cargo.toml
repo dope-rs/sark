@@ -22,3 +22,6 @@ pin-project.workspace = true
 dope-fiber.workspace = true
 dope-test.workspace = true
 prost = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

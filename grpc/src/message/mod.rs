@@ -6,7 +6,9 @@ use std::{
 use o3::buffer::{segments, storage::inline};
 use prost::bytes::Buf;
 
-pub(crate) mod raw;
+mod sealed;
+
+pub(crate) use sealed::complete::Complete;
 
 pub const HEADER_LEN: usize = 5;
 
@@ -22,7 +24,7 @@ const _: () = assert!(size_of::<Compression>() == size_of::<bool>());
 const _: () = assert!(align_of::<Compression>() == align_of::<bool>());
 
 pub struct Frame<'d> {
-    bytes: segments::raw::Retained<'d>,
+    bytes: segments::raw::Retained<'d, true>,
 }
 
 impl PartialEq for Frame<'_> {
@@ -62,8 +64,16 @@ impl Error {
 }
 
 impl<'d> Frame<'d> {
+    pub fn decode<M: prost::Message + Default>(self) -> Result<M, crate::Code> {
+        M::decode(self.cursor()).map_err(|_error| crate::Code::Internal)
+    }
+
     pub fn cursor(&self) -> Cursor<'_, 'd> {
-        Cursor(self.bytes.chunks())
+        Cursor(self.chunks())
+    }
+
+    pub(crate) fn chunks(&self) -> segments::raw::Cursor<'_, 'd, Infallible> {
+        self.bytes.chunks()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -178,7 +188,7 @@ impl Header {
 
 struct Body<'d> {
     header: Header,
-    bytes: segments::raw::Retained<'d>,
+    bytes: segments::raw::Retained<'d, true>,
 }
 
 enum State<'d> {

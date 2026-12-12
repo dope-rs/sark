@@ -1,50 +1,55 @@
-use crate::server::config::Call;
+use crate::server::{BLOCKED, Marked, OUTPUT, Ready, SEMANTIC};
 use o3::depot::index::{self, set};
 
 #[repr(u8)]
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(in crate::server) enum Kind {
+#[derive(Clone, Copy, Default)]
+pub(in crate::server) enum Kind<T = ()> {
     Protocol,
     #[default]
     Semantic,
-    Output,
+    Output(T),
 }
 
 impl Kind {
-    pub(in crate::server) const fn next(self) -> Self {
+    const fn next(self) -> Self {
         match self {
             Self::Protocol => Self::Semantic,
-            Self::Semantic => Self::Output,
-            Self::Output => Self::Protocol,
+            Self::Semantic => Self::Output(()),
+            Self::Output(()) => Self::Protocol,
         }
     }
 }
 
 #[derive(Default)]
 pub(in crate::server) struct Schedule {
-    pub(in crate::server) waiting: usize,
-    pub(in crate::server) retries: usize,
+    waiting: usize,
+    retries: usize,
     retry_next: bool,
-    pub(in crate::server) plane: Kind,
+    plane: Kind,
 }
 
 impl Schedule {
-    pub(in crate::server) fn next(
+    pub(in crate::server) fn next<'a>(
         &mut self,
-        readyset: &set::State<Call, usize, 3>,
+        readyset: &'a Marked,
         protocol: bool,
-    ) -> Option<Kind> {
+    ) -> Option<Kind<Option<Ready<'a>>>> {
         let mut plane = self.plane;
         for _ in 0..3 {
             let next = plane.next();
             let ready = match plane {
-                Kind::Protocol => protocol,
-                Kind::Semantic => !readyset.get::<0>().is_empty(),
-                Kind::Output => !readyset.get::<1>().is_empty() || self.blocked(readyset).is_some(),
+                Kind::Protocol => protocol.then_some(Kind::Protocol),
+                Kind::Semantic => {
+                    (!readyset.get::<SEMANTIC>().is_empty()).then_some(Kind::Semantic)
+                }
+                Kind::Output(()) if !readyset.get::<OUTPUT>().is_empty() => {
+                    Some(Kind::Output(None))
+                }
+                Kind::Output(()) => self.blocked(readyset).map(|row| Kind::Output(Some(row))),
             };
-            if ready {
+            if let Some(ready) = ready {
                 self.plane = next;
-                return Some(plane);
+                return Some(ready);
             }
             plane = next;
         }
@@ -56,11 +61,8 @@ impl Schedule {
         self.retry_next = true;
     }
 
-    pub(in crate::server) fn blocked<'a>(
-        &self,
-        readyset: &'a set::State<Call, usize, 3>,
-    ) -> Option<set::Entry<&'a set::State<Call, usize, 3>, Call, usize, 3>> {
-        let plane = readyset.get::<2>();
+    pub(in crate::server) fn blocked<'a>(&self, readyset: &'a Marked) -> Option<Ready<'a>> {
+        let plane = readyset.get::<BLOCKED>();
         if self.retries == 0 || plane.is_empty() {
             return None;
         }
@@ -81,34 +83,33 @@ impl Schedule {
 
     pub(in crate::server) fn output<'a>(
         &mut self,
-        readyset: &'a set::State<Call, usize, 3>,
-    ) -> Option<set::Entry<&'a set::State<Call, usize, 3>, Call, usize, 3>> {
-        let blocked = self.blocked(readyset);
-        let ready = if self.retry_next && blocked.is_some() {
-            None
-        } else {
-            set::Entry::take_front(readyset, set::Id::at::<1>())
-        };
-        match ready {
-            Some(entry) => {
-                self.retry_next = true;
-                Some(entry.into_entry())
+        readyset: &'a Marked,
+        retry: Option<Ready<'a>>,
+    ) -> Option<Ready<'a>> {
+        let entry = match retry {
+            Some(entry) => entry,
+            None if self.retry_next
+                && let Some(entry) = self.blocked(readyset) =>
+            {
+                entry
             }
             None => {
-                let entry = blocked?;
-                self.retry_next = false;
-                let index = entry.index().raw();
-                let rows = if index >= self.waiting {
-                    index - self.waiting + 1
-                } else {
-                    readyset.capacity() - self.waiting + index + 1
-                };
-                self.retries -= rows;
-                entry.clear(set::Id::at::<2>());
-                let next = index + 1;
-                self.waiting = if next == readyset.capacity() { 0 } else { next };
-                Some(entry)
+                let ready = set::Entry::take_front(readyset, set::Id::at::<OUTPUT>())?;
+                self.retry_next = true;
+                return Some(ready.into_entry());
             }
-        }
+        };
+        self.retry_next = false;
+        let index = entry.index().raw();
+        let rows = if index >= self.waiting {
+            index - self.waiting + 1
+        } else {
+            readyset.capacity() - self.waiting + index + 1
+        };
+        self.retries -= rows;
+        entry.clear(set::Id::at::<BLOCKED>());
+        let next = index + 1;
+        self.waiting = if next == readyset.capacity() { 0 } else { next };
+        Some(entry)
     }
 }

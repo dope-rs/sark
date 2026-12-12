@@ -1,4 +1,6 @@
-use core::{mem, ops::ControlFlow};
+use core::mem;
+
+use crate::InlineData;
 
 use dope::core::Errno;
 use o3::{alloc, depot::capacity};
@@ -21,8 +23,6 @@ pub mod registry;
 pub use error::Error;
 use outputs::payloads;
 
-type InlineData = Option<ControlFlow<DataBlock, crate::flow::Inline>>;
-
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub enum Build {
     Entropy(Errno),
@@ -35,7 +35,6 @@ pub enum Build {
 #[derive(PartialEq, Eq, Debug)]
 pub enum Admission {
     Duplicate(Id),
-    IdentityExhausted(Id),
     Full {
         stream: Id,
         used: capacity::Count,
@@ -83,6 +82,10 @@ pub enum Protocol {
     },
     Push(Push),
     Association(Association),
+    GoAway {
+        last: Id,
+        actual: Id,
+    },
 }
 
 /// Exact reason an inbound PUSH_PROMISE is forbidden.
@@ -108,6 +111,21 @@ pub enum DataBlock {
     ConnectionFlow,
     StreamFlow,
     Egress,
+}
+
+#[derive(Default)]
+pub struct Sent {
+    pub bytes: usize,
+    pub blocked: Option<DataBlock>,
+}
+
+impl From<DataBlock> for Sent {
+    fn from(block: DataBlock) -> Self {
+        Self {
+            bytes: 0,
+            blocked: Some(block),
+        }
+    }
 }
 
 impl From<outputs::Full> for DataBlock {

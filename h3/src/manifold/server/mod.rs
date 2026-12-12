@@ -4,14 +4,14 @@ use std::mem;
 
 use dope::core::driver::schedule::ready::task::owner;
 use dope_quic::{conn::id, wire::stream::Id};
-use o3::depot::{capacity, map};
+use o3::depot::capacity;
 use sark_core::body;
 
 use crate::{conn::options, manifold::requests};
 
-pub mod deadline;
 pub mod failure;
 mod handler;
+pub mod lane;
 pub mod raw;
 pub mod rotation;
 mod session;
@@ -52,8 +52,8 @@ impl Default for Config {
 #[derive(Clone, Debug)]
 pub enum ConfigError {
     Protocol(options::Error),
-    Requests(map::Capacity),
     Chunks(capacity::Error),
+    Rows(capacity::Error),
 }
 
 /// Exact connection/stream capability retained by one multiplexed H3 task.

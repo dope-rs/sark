@@ -1,5 +1,5 @@
 use sark_http::{
-    field::metadata::{integer, strings},
+    field::metadata::{block, integer, strings},
     payload::compress::dynamic::insert::stages,
 };
 
@@ -38,7 +38,7 @@ pub(super) enum Action<'a> {
         encoding: strings::Encoding,
     },
     LiteralValue {
-        table: Loan<'a, stages::Value>,
+        table: Loan<'a, block::Value>,
         encoding: strings::Encoding,
     },
 }

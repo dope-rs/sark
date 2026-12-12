@@ -1,22 +1,21 @@
 use crate::{
-    Code, message,
+    Code, encode, message,
     protocol::request,
     server::{
+        OUTPUT, SETS,
         config::{self, Limits},
         input::Input,
         output::Phase,
         runtime::state,
     },
 };
-use o3::{base::cell::region, mem::slot};
-use o3::{
-    buffer,
-    depot::{
-        self,
-        index::set,
-        queue::{indexed::lanes::entry, pool},
-    },
+use o3::depot::{
+    self,
+    index::set,
+    map::keyed::exact::phase,
+    queue::{indexed::lanes::entry, pool},
 };
+use o3::{base::cell::region, mem::slot};
 use sark_core::manifold::{
     schedule::{self, LANES},
     stream::Boundary,
@@ -32,17 +31,30 @@ type Row<'d, R> =
     State<'d, R, <R as Application<'d>>::Producer, Code, <R as Application<'d>>::Trailers>;
 #[repr(transparent)]
 pub struct Reply<'id, 'a, 'd, A: Application<'d>>(
-    pub(in crate::server) region::Value<region::Identity<'id>, slot::raw::Vacant<'a, Row<'d, A>>>,
+    pub(in crate::server) region::Value<region::Identity<'id>, slot::Vacant<'a, Row<'d, A>>>,
 );
 type Ready<'id, 'a> = region::Value<
     region::Identity<'id>,
-    set::Entry<&'a set::State<config::Call, usize, 3>, config::Call, usize, 3>,
+    set::Entry<&'a set::State<config::Call, usize, SETS>, config::Call, usize, SETS>,
 >;
 type Io<'id, 'a, 'd> = region::Value<region::Identity<'id>, &'a mut state::raw::Io<'d>>;
 type Frame<'frame, 'call, 'd, T> = (
     pool::Front<'frame, message::Frame<'d>, ()>,
     slot::Occupied<'call, Input<'d, T>>,
 );
+
+fn single<'a, 'd, T>(
+    mut frames: pool::raw::Lane<'a, message::Frame<'d>>,
+    retained: T,
+) -> Result<(pool::Front<'a, message::Frame<'d>, ()>, T), Code> {
+    if frames.count().get() != 1 {
+        drop(retained);
+        frames.clear();
+        return Err(Code::InvalidArgument);
+    }
+    // SAFETY: this exclusive lane retains its one initialized head.
+    Ok(unsafe { depot::raw::Project::<(), pool::Head>::project((frames, retained), ()) })
+}
 
 /// # Safety
 /// Consume each completed call and leave its original slot initialized.
@@ -61,6 +73,49 @@ pub unsafe trait Application<'d>: Sized {
         io: Io<'id, '_, 'd>,
         limits: &Limits,
     );
+}
+
+// SAFETY: business code runs while Input is still initialized. Its result alone
+// determines the next state of the same row, before the old route is dropped.
+unsafe impl<'d, S: super::Service> Application<'d> for S {
+    type Producer = encode::Protobuf<S::Stream>;
+    type Trailers = ();
+
+    fn route(head: request::Head) -> Result<Self, Code> {
+        S::route(head)
+    }
+
+    unsafe fn respond_call<'id>(
+        mut call: Reply<'id, '_, 'd, Self>,
+        mut ready: Ready<'id, '_>,
+        mut io: Io<'id, '_, 'd>,
+        limits: &Limits,
+    ) {
+        let index = ready.get_mut().index().raw();
+        let store = &mut io.get_mut().input;
+        let frames = unsafe { depot::raw::Project::project(&mut store.messages, index) };
+        let row = unsafe { call.request() };
+        let outcome = single(frames, ())
+            .and_then(|(front, ())| unsafe { row.route.assume_init_ref() }.respond(front.pop()));
+        let route = unsafe { row.route.assume_init_read() };
+        let input = unsafe { slot::raw::Init::assume_init(slot::Vacant::new(&mut row.input)) };
+        store.used -= input.charge;
+        drop(input);
+        let result = match outcome {
+            Ok(super::Response::Unary(value)) => unsafe {
+                call.unary(&mut io, &encode::Protobuf(value), limits)
+            },
+            Ok(super::Response::Stream(producer)) => {
+                unsafe { call.stream(encode::Protobuf(producer), ready) };
+                Ok(())
+            }
+            Err(code) => Err(code),
+        };
+        if let Err(code) = result {
+            unsafe { call.status(code) };
+        }
+        drop(route);
+    }
 }
 
 #[repr(u8)]
@@ -117,7 +172,7 @@ struct Status {
 
 impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
     pub(in crate::server) fn begin(
-        mut vacant: entry::raw::Slot<'_, Key, Self, LANES, false>,
+        mut vacant: entry::raw::Slot<'_, Key, Self, LANES, phase::Vacant>,
         route: R,
         limit: usize,
         boundary: Boundary,
@@ -142,7 +197,7 @@ impl<'d, R, P: Iterator, T> State<'d, R, P, Code, T> {
     }
 
     pub(in crate::server) fn reject(
-        mut vacant: entry::raw::Slot<'_, Key, Self, LANES, false>,
+        mut vacant: entry::raw::Slot<'_, Key, Self, LANES, phase::Vacant>,
         code: Code,
     ) {
         // SAFETY: this vacancy owns the unpublished payload. write_status initializes it in place.
@@ -229,18 +284,13 @@ impl<'id, 'd, R: Application<'d>> Reply<'id, '_, 'd, R> {
         io: &'frame mut Io<'id, '_, 'd>,
     ) -> Result<Frame<'frame, 'call, 'd, R::Trailers>, Code> {
         // SAFETY: the completed semantic turn retained this exact Input and its empty DATA lane.
-        let input = unsafe { slot::raw::Vacant::new(&mut self.request().input).assume_init() };
+        let input =
+            unsafe { slot::raw::Init::assume_init(slot::Vacant::new(&mut self.request().input)) };
         let io = io.get_mut();
         io.input.used -= input.charge;
         let index = ready.get_mut().index().raw();
-        let mut frames = unsafe { depot::raw::Project::project(&mut io.input.messages, index) };
-        if frames.count().get() != 1 {
-            drop(input);
-            frames.clear();
-            return Err(Code::InvalidArgument);
-        }
-        // SAFETY: the selected exclusive lane has exactly one initialized head.
-        Ok(unsafe { depot::raw::Project::<(), pool::Head>::project((frames, input), ()) })
+        let frames = unsafe { depot::raw::Project::project(&mut io.input.messages, index) };
+        single(frames, input)
     }
 
     /// # Safety
@@ -277,7 +327,7 @@ impl<'id, 'd, R: Application<'d>> Reply<'id, '_, 'd, R> {
     /// # Safety
     /// Input was consumed from this original slot and IO. Failed encoding leaves
     /// Empty Pending, so the same slot can receive Status without another destructor.
-    pub unsafe fn unary<I: buffer::raw::Initializer>(
+    pub unsafe fn unary<I: encode::raw::Payload>(
         &mut self,
         io: &mut Io<'id, '_, 'd>,
         value: I,
@@ -308,7 +358,7 @@ impl<'id, 'd, R: Application<'d>> Reply<'id, '_, 'd, R> {
             ptr::addr_of_mut!((*at).phase).write(Phase::Head);
             ptr::addr_of_mut!((*at).tag).write(2);
         }
-        ready.into_inner().set(set::Id::at::<1>());
+        ready.into_inner().set(set::Id::at::<OUTPUT>());
     }
 
     /// # Safety

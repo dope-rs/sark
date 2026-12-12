@@ -4,9 +4,7 @@ use std::{mem, num::NonZero, time};
 use dope::core::driver::settings::errors;
 use dope::core::driver::{route, storage};
 use dope::manifold::client::port;
-use dope::manifold::client::session::codec::staging;
-use dope::manifold::client::session::ingress;
-use dope::manifold::network::client::topology::plan::{Local, Plan, Spec, Standard};
+use dope::manifold::network::client::topology::plan::{Plan, Spec};
 use dope::manifold::network::conn::egress::metadata::arena;
 use dope::manifold::service::health;
 use dope::net::link::egress;
@@ -15,7 +13,7 @@ use hold::limits;
 use o3::{
     alloc,
     buffer::{hold, pool},
-    depot::{capacity, queue::resident},
+    depot::{capacity, map, queue::resident},
 };
 use port::error;
 use sark_h2::conn::config::Validated;
@@ -24,13 +22,12 @@ use sark_http::field::metadata::block::Response;
 use crate::{
     client::{
         config,
-        manifold::{channel, conn},
+        manifold::{Setup, channel, conn},
         state::plan,
     },
     protocol::request::Scheme,
 };
 
-const MAX_CONNECTIONS: usize = u32::MAX as usize;
 const DEFAULT_WRITE_CHUNK: usize = 16 * 1024;
 const DEFAULT_EGRESS_ENTRIES: u32 = 1024;
 
@@ -38,6 +35,7 @@ const DEFAULT_EGRESS_ENTRIES: u32 = 1024;
 pub enum Error {
     InboundResidentCapacity(limits::Error),
     WaiterCapacity { capacity: usize },
+    CallDomain(capacity::Error),
     EgressResidentOverflow { request: usize, prefixes: usize },
     EgressResidentWidth { resident: usize },
     Staging(error::Plan),
@@ -86,7 +84,12 @@ impl<ID: route::Identity> Settings<ID> {
         limits: config::Limits,
         waiters: usize,
     ) -> Result<Self, Error> {
-        let protocol = plan::Plan::new(limits, carrier);
+        let protocol = plan::Plan {
+            scheme: Scheme::Http,
+            limits,
+            calls: map::Plan::new(limits.calls()).map_err(Error::CallDomain)?,
+            carrier,
+        };
         let policy = sark_h2::INGRESS_RETENTION;
         let inbound = policy
             .try_limit(limits.input_max())
@@ -99,8 +102,8 @@ impl<ID: route::Identity> Settings<ID> {
             );
         }
         let prefixes =
-            pool::Layout::constant::<{ DEFAULT_EGRESS_ENTRIES as usize }, DEFAULT_WRITE_CHUNK>();
-        let request = limits.request_max();
+            pool::Fixed::<{ DEFAULT_EGRESS_ENTRIES as usize }, DEFAULT_WRITE_CHUNK>::LAYOUT;
+        let request = limits.layout().bytes();
         let bytes = prefixes.bytes();
         let resident = request
             .checked_add(bytes)
@@ -126,11 +129,7 @@ impl<ID: route::Identity> Settings<ID> {
         })
     }
 
-    pub fn try_plan(
-        &self,
-        base: time::Duration,
-        max: time::Duration,
-    ) -> Result<Plan<ID, MAX_CONNECTIONS, Standard, Local<staging::Direct>>, Error> {
+    pub fn try_plan(&self, base: time::Duration, max: time::Duration) -> Result<Setup<ID>, Error> {
         Ok(Plan::new(
             1,
             Spec::new(base, max)
@@ -171,10 +170,7 @@ impl<ID: route::Identity> storage::Create for Settings<ID> {
             .map_err(Error::InboundResidentCapacity)?;
         let state = conn::State::new(self.protocol, self.prefixes)?;
         Ok(channel::Port {
-            ingress: ingress::Plan::local(
-                ingress::Bytes::from_limit(retained),
-                capacity::Count::EMPTY,
-            ),
+            retained: retained.bytes(),
             io: port::Port::try_new(backing, builder.region())?,
             shared: channel::Shared::try_new(
                 self.waiters,

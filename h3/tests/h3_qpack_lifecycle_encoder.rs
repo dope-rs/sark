@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use sark_http::field::metadata::block;
+use sark_http::field::{Lower, metadata::block};
 
 use sark_h3::conn::Error;
 use sark_http::literal;
@@ -198,7 +198,7 @@ fn cancels_after_fin() {
         .expect("cancellation after request FIN");
     assert!(matches!(
         next_event(&mut conn).expect("typed cancellation"),
-        Some(Event::QpackCancelled { stream_id }) if stream_id == Id::ZERO
+        Some(Event::QpackCancelled { cancel }) if cancel.stream() == Id::ZERO
     ));
 }
 
@@ -393,10 +393,19 @@ fn dynamic_name_wire() {
     let mut encoder = Encoder::try_dynamic(64, 2, 1).expect("QPACK encoder");
     let seed = literal!(entry(b"x", b"a"));
     let field = literal!(entry(b"x", b"b"));
-    let post = encoder.encode_for(0, [seed, field]).expect("staged name");
-    let pre = encoder.encode_for(0, [field]).expect("committed name");
-    assert_eq!(post.lines(), b"\x21x\x01a\x00\x01b");
-    assert_eq!(pre.lines(), b"\x40\x01b");
+    let output = qpack::Generated(
+        literal!(Lower::try_bytes(b"x")),
+        field.value(),
+        field.indexing(),
+    );
+    let post = encoder
+        .encode_for(0, ([seed, field], &output))
+        .expect("staged name");
+    let pre = encoder
+        .encode_for(0, ([field], output))
+        .expect("committed name");
+    assert_eq!(post.lines(), b"\x21x\x01a\x00\x01b\x00\x01b");
+    assert_eq!(pre.lines(), b"\x40\x01b\x40\x01b");
 }
 
 #[test]
@@ -409,18 +418,18 @@ fn selected_ref_eviction() {
         assert!(!encoder.try_field(stream, a).expect("speculative insertion"));
     }
     assert!(!encoder.take_wire().is_empty());
+    let received = Instruction::InsertCountIncrement {
+        increment: NonZero::<u64>::MIN,
+    };
+    encoder.try_feedback(received).expect("first insertion");
+    let older = encoder.encode_for(4, [a]).expect("received older match");
+    assert_eq!(older.lines(), &[0x81]);
     encoder
-        .try_feedback(Instruction::InsertCountIncrement {
-            increment: NonZero::new(2).expect("insert count"),
-        })
-        .expect("received duplicate entries");
-    assert_eq!(
-        encoder
-            .encode_for(8, [a])
-            .expect("newest received reference")
-            .lines(),
-        &[0x80]
-    );
+        .try_feedback(Instruction::SectionAcknowledgment { stream_id: 4 })
+        .expect("release older match");
+    encoder.try_feedback(received).expect("second insertion");
+    let newest = encoder.encode_for(8, [a]).expect("newest received match");
+    assert_eq!(newest.lines(), &[0x80]);
     encoder
         .encode_for(12, [b])
         .expect("unreferenced older duplicate can be evicted");

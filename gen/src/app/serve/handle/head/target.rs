@@ -6,7 +6,7 @@ use crate::{
     runtime::paths::Paths,
 };
 
-pub(super) fn is_scalar(entry: &spec::Entry) -> bool {
+pub(in crate::app::serve::handle) fn is_scalar(entry: &spec::Entry) -> bool {
     entry.guards.is_empty()
         && !entry.request.header
         && !entry.request.path
@@ -17,18 +17,12 @@ pub(super) fn plan<M>(
     paths: &Paths,
     entries: &[serve::RouteSpec<'_, M>],
     params: &[syn::Ident],
-    choice: &syn::Ident,
-    path: &syn::Ident,
+    (choice, args): (&syn::Ident, &Option<TokenStream>),
+    (path, decls): (&syn::Ident, &Option<TokenStream>),
 ) -> (TokenStream, TokenStream, TokenStream) {
     let core = &paths.core;
     let http = &paths.http;
     let modes = quote!(#http::field::metadata::section::rules::Retention);
-    let decls = (!params.is_empty()).then(|| {
-        quote!(<#(
-        #params: #core::route::Schema<Head: #core::request::Read<#params>>,
-    )*>)
-    });
-    let args = (!params.is_empty()).then(|| quote!(<#(#params,)*>));
     let span = quote!(::core::option::Option<::core::ops::Range<::core::primitive::usize>>);
     let variants = entries.iter().zip(params).map(|(item, param)| {
         let name = &item.prepared;
@@ -44,7 +38,10 @@ pub(super) fn plan<M>(
         quote!(#name(#input),)
     });
     let ty = quote! {
-        enum #path #decls { Waiting(#span), Missing, #(#variants)* }
+        enum #path #decls {
+            Waiting(::core::option::Option<(::core::ops::Range<::core::primitive::usize>, ::core::primitive::usize)>),
+            Missing, #(#variants)*
+        }
     };
     let bind = entries.iter().zip(params).map(|(item, param)| {
         let name = &item.prepared;
@@ -53,17 +50,18 @@ pub(super) fn plan<M>(
             let head = quote!(<<#param as #core::route::Schema>::Head as #core::request::raw::Compressed<#param>>);
             quote! {
                 if <#param as #core::route::Schema>::SCALAR_QUERY
-                    && let ::core::option::Option::Some(target) = _target
-                    && (START_CHECKED || #http::request::Target::check_start(target.range().start).is_ok())
-                    && let ::core::option::Option::Some(input) = #head::query::<#query>(target, path_end)
+                    && (_target.is_some() || _query.is_some())
+                    && (START_CHECKED || _target.as_ref().is_some_and(|range| #http::request::Target::check_start(range.start).is_ok()))
                 {
-                    self.selected.target = #path::#name(::core::ops::ControlFlow::Break(input));
-                    return #modes::Discard;
+                    if let ::core::option::Option::Some(input) = #head::query::<#query, WIRE, P>(_query) {
+                        self.selected.target = #path::#name(::core::ops::ControlFlow::Break(input));
+                        return #modes::Discard;
+                    }
                 }
-                let input = ::core::ops::ControlFlow::Continue((path_end, captures, _target.map(|t| t.range())));
+                let input = ::core::ops::ControlFlow::Continue((path_end, captures, _target));
             }
         } else {
-            quote!(let input = (path_end, captures, _target.map(|t| t.range()));)
+            quote!(let input = (path_end, captures, _target);)
         };
         quote! {
             #choice::#name { path_end, captures } => {
@@ -74,25 +72,39 @@ pub(super) fn plan<M>(
         }
     });
     let select = quote! {
-        fn choose<const START_CHECKED: ::core::primitive::bool>(
+        fn choose<
+            const START_CHECKED: ::core::primitive::bool,
+            const WIRE: ::core::primitive::bool,
+            P: #http::request::query::Syntax,
+        >(
             &mut self, route: #choice #args,
-            _target: ::core::option::Option<&#http::request::query::Entries<'_, true>>,
+            _target: #span,
+            _query: ::core::option::Option<&mut #http::request::query::Entries<'_, WIRE, P>>,
         ) -> #modes {
             match route { #(#bind)* }
         }
     };
     let method = quote! {
         fn path(
-            &mut self, target: &#http::request::query::Entries<'_, true>, end: ::core::primitive::usize,
+            &mut self,
+            path: ::core::option::Option<&[::core::primitive::u8]>,
+            range: ::core::ops::Range<::core::primitive::usize>,
+            end: ::core::primitive::usize,
+            query: ::core::option::Option<&mut #http::request::query::Entries<'_, false, #http::request::query::Uri<false>>>,
         ) -> #modes {
-            let ::core::option::Option::Some(method) = self.method else { return #modes::Retain; };
-            if method == #http::method::Known::Connect { return #modes::Retain; }
-            let ::core::option::Option::Some(path) = target.as_bytes().get(..end) else { return #modes::Retain; };
-            let ::core::option::Option::Some(route) = Self::select::<true>(method, path, ::core::option::Option::None) else {
+            let (::core::option::Option::Some(method), ::core::option::Option::Some(path)) = (self.method, path) else {
+                self.selected.target = #path::Waiting(::core::option::Option::Some((range, end)));
+                return #modes::Retain;
+            };
+            if method == #http::method::Known::Connect {
+                self.selected.target = #path::Waiting(::core::option::Option::Some((range, end)));
+                return #modes::Retain;
+            }
+            let ::core::option::Option::Some(route) = Self::select::<true, false>(method, path, ::core::option::Option::None) else {
                 self.selected.target = #path::Missing;
                 return #modes::Discard;
             };
-            self.choose::<true>(route, ::core::option::Option::Some(target))
+            self.choose::<true, false, _>(route, ::core::option::Option::Some(range), query)
         }
     };
     (ty, select, method)

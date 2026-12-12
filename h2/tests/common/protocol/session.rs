@@ -149,6 +149,11 @@ impl<'a> Wire<'a> {
         }
         Ok(None)
     }
+    #[track_caller]
+    pub fn assert_reset(self, id: Id, error: ErrorCode) {
+        assert_eq!(self.try_reset(), Ok(Some((id, error))));
+    }
+
     pub fn try_window(self) -> Result<Option<u32>, ParseError> {
         let mut out = self.bytes;
         while !out.is_empty() {

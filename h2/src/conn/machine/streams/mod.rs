@@ -4,11 +4,30 @@ use sark_http::field;
 use std::num::NonZero;
 
 mod egress;
+
+use crate::{
+    InlineData,
+    conn::{Error, outputs::Full},
+};
+use core::ops::ControlFlow;
+
+type Published = Result<ControlFlow<Full, InlineData>, Error>;
+type Publication<W> = (W, Published);
 pub mod raw;
 mod writer;
 
 pub use egress::Egress;
 pub use writer::Writer;
+
+pub(crate) fn admit<'a, 'd, R: Initial, const READY: bool>(
+    output: Egress<'a, 'd, R>,
+    key: stream::Key,
+) -> Result<Writer<'a, 'd, R>, conn::Error> {
+    if !READY && !output.conn.egress.headers.is_idle() {
+        return Err(conn::Error::HeaderBusy);
+    }
+    Writer::new(output, key)
+}
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]

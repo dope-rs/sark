@@ -17,8 +17,10 @@ pub mod common;
 use std::num::NonZero;
 
 use dope_quic::wire::stream::Id;
+use o3::buffer::hold::evidence::On;
 use o3::buffer::write::Sink as _;
 use o3::depot::{capacity, queue::group};
+use o3::mem::slot;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::{
     conn::{
@@ -31,6 +33,7 @@ use sark_h3::{
     },
     frame::{Header, STREAM_TYPE_QPACK_ENCODER, TYPE_HEADERS},
 };
+use std::mem::MaybeUninit;
 
 const NEXT_STREAM: Id = Id::new(4).expect("stream id");
 
@@ -117,6 +120,7 @@ fn dynamic_batch_decodes() {
     let mut sender = Setup::try_dynamic(3, usize::MAX).expect("dynamic QPACK sender");
     let body = b"owner".to_vec();
     let pointer = body.as_ptr();
+    let mut draft = MaybeUninit::uninit();
     let prepared = sender
         .reply()
         .prepare(
@@ -125,13 +129,15 @@ fn dynamic_batch_decodes() {
                 literal!(entry(b":status", b"200")),
                 literal!(entry(b"x-dynamic", b"committed-owned-prefix")),
             ],
+            slot::Vacant::new(&mut draft),
         )
+        .map(slot::Occupied::into_inner)
         .expect("fixed atomic QPACK scenario must succeed");
     let body = replies::Data::try_new(Buffer::Owned(body))
         .map_err(|(error, _)| error)
         .expect("fixture body fits one DATA frame");
-    let charge = prepared
-        .commit(Some(body), Boundary::End)
+    let [charge] = prepared
+        .commit::<On>(Some(body), Boundary::End)
         .expect("dynamic batch must commit");
     assert_eq!(charge, sender.retained(Id::ZERO).expect("response owners"));
 

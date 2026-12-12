@@ -1,7 +1,7 @@
 use crate::common::capacity::POST;
 pub mod common;
 
-use std::{num::NonZero, pin::Pin};
+use std::{num::NonZero};
 
 use common::{
     capacity, hpack,
@@ -57,6 +57,9 @@ fn initial_encoder_clamp() {
             .ingress()
             .ingest(server.protocol().output().0)
             .expect("server settings");
+        Session::new(&mut client)
+            .try_drain()
+            .expect("drain server settings");
         server.consume(usize::MAX);
         let _ = server
             .ingress()
@@ -96,7 +99,7 @@ fn initial_until_ack() {
         .try_server(&mut server)
         .expect("preface");
     let mut encoder = Encoder::try_new(4096).expect("encoder");
-    let first = capacity::Fields::new(Id::new(1).expect("id"), &hpack::DYNAMIC_REFERENCES)
+    let first = capacity::Fields::new(Id::FIRST_CLIENT, &hpack::DYNAMIC_REFERENCES)
         .try_encode(&mut encoder)
         .expect("headers");
     let _ = server
@@ -136,11 +139,8 @@ fn initial_until_ack() {
 #[test]
 fn ack_requires_update() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let budget = domain
-            .get_mut()
-            .try_budget(4096, token.proof())
-            .expect("receive budget");
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain.try_budget(4096, seed).expect("receive budget");
         let plan = Validated::new(Config {
             local_settings: Settings {
                 header_table_size: 64,
@@ -150,8 +150,7 @@ fn ack_requires_update() {
         })
         .expect("server config");
         let mut server: Connection<Plan, rules::RetainRaw, storage::Shared<resident::State<'_>>> =
-            plan.open().expect("server");
-        server.ingress().try_bind(budget).expect("bind receive");
+            plan.open().expect("server").bound(budget);
         Session::new(&mut server).try_prime().expect("preface");
         let ack = Controls::new(Ack::Complete).try_settings(&[]).expect("ack");
         let owner = storage::Shared::try_copy(&ack).expect("ACK owner");
@@ -159,7 +158,7 @@ fn ack_requires_update() {
         let _ = unsafe {
             server
                 .ingress()
-                .borrow_scope(&owner, &budget, &mut consumed)
+                .borrow_scope(&owner, &budget.any(), &mut consumed)
         }
         .expect("acknowledgement");
         assert_eq!(consumed, ack.len());
@@ -168,7 +167,7 @@ fn ack_requires_update() {
             Some(Event::SettingsAck)
         ));
         let mut encoder = Encoder::try_new(4096).expect("encoder");
-        let headers = capacity::Fields::new(Id::new(1).expect("id"), &hpack::GET)
+        let headers = capacity::Fields::new(Id::FIRST_CLIENT, &hpack::GET)
             .try_encode(&mut encoder)
             .expect("headers");
         assert!(matches!(

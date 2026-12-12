@@ -12,9 +12,9 @@ use sark_http::field::metadata::map::record::Entry;
 #[test]
 fn rejects_conflicting_code() {
     for (wire, expected) in [(headers::CONFLICT, 7), (headers::DEFAULT_CODE, 0)] {
-        let error = Status::from_fields(&Fields::details(wire))
-            .err()
-            .expect("conflicting protobuf code");
+        let Err(error) = Status::from_fields(&Fields::details(wire)) else {
+            panic!("conflicting protobuf code");
+        };
         assert!(
             matches!(Diagnostic::from(&error), Diagnostic::RichStatus(RichStatus::Code { status: Code::InvalidArgument, details }) if *details == expected)
         );
@@ -23,9 +23,9 @@ fn rejects_conflicting_code() {
 
 #[test]
 fn rejects_details_on_ok() {
-    let error = Status::from_fields(&Fields::details(headers::OK_DETAILS))
-        .err()
-        .expect("details on OK");
+    let Err(error) = Status::from_fields(&Fields::details(headers::OK_DETAILS)) else {
+        panic!("details on OK");
+    };
     assert!(matches!(
         Diagnostic::from(&error),
         Diagnostic::RichStatus(RichStatus::Ok)
@@ -34,9 +34,9 @@ fn rejects_details_on_ok() {
 
 #[test]
 fn retains_decode_error() {
-    let error = Status::from_fields(&Fields::details(headers::MALFORMED_DETAILS))
-        .err()
-        .expect("incomplete protobuf field");
+    let Err(error) = Status::from_fields(&Fields::details(headers::MALFORMED_DETAILS)) else {
+        panic!("incomplete protobuf field");
+    };
     assert!(matches!(
         Diagnostic::from(&error),
         Diagnostic::RichStatus(RichStatus::Decode(_))
@@ -46,12 +46,12 @@ fn retains_decode_error() {
 #[test]
 fn retains_binary_error() {
     for value in headers::BAD_BINARY {
-        let error = Status::from_fields(&Fields(
+        let Err(error) = Status::from_fields(&Fields(
             &headers::TRAILERS,
             [Entry::new(b"trace-bin", value)],
-        ))
-        .err()
-        .expect("invalid base64");
+        )) else {
+            panic!("invalid base64");
+        };
         assert!(matches!(
             Diagnostic::from(&error),
             Diagnostic::Binary {

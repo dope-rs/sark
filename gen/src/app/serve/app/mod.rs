@@ -78,9 +78,10 @@ pub(super) fn build<'source, 'spec>(
     let spec = source.spec;
     let infer = spec.is_inferred();
     let v_makers = symbols.ident("__makers");
-    let schema = spec.route_plan.check_schema(paths, spec);
-    let vis = &spec.vis;
+    let schema = &source.schema.checks;
+    let vis = spec.vis.member();
     let api = &spec.name;
+    let api_vis = spec.vis.item([api]);
     let name = &context.name;
     let core_id = &context.core_ident;
     let state_ty = spec.state.ty();
@@ -89,12 +90,15 @@ pub(super) fn build<'source, 'spec>(
     let lives = &ctor.lifetimes;
     let decls = &ctor.parameters;
     let clauses = &ctor.predicates;
-    let routes = &spec.route_bounds;
+    let routes = &source.schema.routes;
     let tasks = exec.tasks();
     let fibers = exec.fibers().len();
-    let queued_b = exec.queued().next().is_some();
+    let queued_b = surface.map_or_else(
+        || exec.queued().next().is_some(),
+        |plan| plan.has_tasks(exec),
+    );
     let h1 = surface.is_some();
-    let active = surface.map_or(!tasks.is_empty(), handle::H1Plan::has_tasks);
+    let active = if h1 { queued_b } else { !tasks.is_empty() };
     let (_, makers) = exec.producers();
     let store_b = spec.requests(paths, tasks.iter().map(|task| task.route.entry));
     let make = |inline: &TokenStream, ranges: &TokenStream| {
@@ -302,15 +306,15 @@ pub(super) fn build<'source, 'spec>(
             #vis struct #name #impls(
                 ::core::marker::PhantomData<fn() -> (#driver_r #(&#lives (),)* #(*const #types,)*)>
             );
-            #vis type #api #public = #name<#driver_p #(#lives,)* #args #state>;
+            #api_vis type #api #public = #name<#driver_p #(#lives,)* #args #state>;
         }
     } else {
-        quote!(#vis struct #api;)
+        quote!(#api_vis struct #api;)
     };
     let (h2, h3) = if infer {
         (None, None)
     } else {
-        (paths.h2(), paths.h3())
+        (context.h2.as_ref(), context.h3.as_ref())
     };
     let prepare =
         |id: &TokenStream, wire: &TokenStream, target: &TokenStream, inline: &TokenStream| {
@@ -326,7 +330,7 @@ pub(super) fn build<'source, 'spec>(
                 }
             }
         };
-    let h2_ctors = h2.map(|h2| {
+    let h2_ctors = h2.map(|(h2, calls)| {
         let id = quote!(#g_id);
         let target = quote!(#h2::server::Target<'d, #g_id>);
         let binds = bind(
@@ -343,30 +347,22 @@ pub(super) fn build<'source, 'spec>(
         );
         h2::constructors(
             context,
-            h2,
+            (h2, &calls.routes),
             &method_d,
             &brand,
-            &schema,
+            schema,
             (binds, &ids_prep),
             core,
         )
     });
-    let h3_ctor = h3.map(|h3| {
+    let h3_ctor = h3.map(|(h3, calls)| {
+        let calls = &calls.routes;
         let h3_id = symbols.ident("__H3_ID");
         let id = quote!(#ns_fiber::dope::core::driver::route::KeyTag<#h3_id>);
         let target = quote!(#h3::manifold::server::Handle<'d, #h3_id>);
         let unit = quote!(());
-        let never = quote!(::core::convert::Infallible);
         let core = prepare(&id, &quote!(#ns_fiber::dope::manifold::network::wire::Identity), &target, &unit);
         let bind = bind(&h3flat.inferred, &id, &target, None);
-        let (task_b, _) = exec.task_bounds(paths, spec, &unit, &never);
-        let invoke_b = spec.invocations(
-            paths,
-            spec.route_specs.iter().filter(|entry| !entry.mode.is_upgrade()),
-            &unit,
-            &never,
-            false,
-        );
         quote! {
             #[inline(always)]
             #vis fn try_h3<
@@ -385,14 +381,14 @@ pub(super) fn build<'source, 'spec>(
             >
             where
                 'd: #l_env, #( #lives: #l_env, )*
-                #( #clauses, )* #( #routes )* #task_b #invoke_b
+                #( #clauses, )* #routes #calls
             {
                 #schema
                 #bind
                 #ids_prep
                 ::core::result::Result::Ok(#name {
                     #f_core: #core,
-                    #f_life: #ns_core::life::mode::Disabled,
+                    #f_life: #ns_core::life::mode::Disabled(()),
                     #f_stamp: (),
                 })
             }

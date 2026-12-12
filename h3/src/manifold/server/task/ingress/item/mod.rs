@@ -4,22 +4,18 @@ use std::{ops::ControlFlow, pin};
 
 use conn::{
     scope,
-    stream::resident::{Bind, Handle},
+    stream::resident::{Attach, Handle},
 };
 use dope::core::driver::schedule::{clock, ready};
-use dope_quic::{
-    conn,
-    conn::id,
-    errors::Code,
-    stream::{self, release},
-    wire::stream::Id,
-};
+use dope_quic::{conn, errors::Code, stream};
 use requests::Identity;
 use requests::exchange::Stop;
 use sark_core::{
+    deadline::control,
     life::{
-        self,
+        Mode as _,
         Outcome::{Cancelled, Rejected},
+        session::report::{Report, Scope},
     },
     manifold::stream::Boundary,
 };
@@ -33,9 +29,8 @@ use crate::{
         owners::Projection,
         requests,
         server::{
-            self,
-            deadline::State,
-            failure,
+            self, failure,
+            lane::Plan,
             rotation::{self, Expired, Failure},
             session,
             task::ingress::head::Head,
@@ -43,38 +38,31 @@ use crate::{
     },
 };
 
-pub(in crate::manifold::server) struct Item<'a, 'scope, 'd, R, O, L, E, B, const ID: u8>
+pub(in crate::manifold::server) struct Item<'a, 'scope, 'd, X, L, const ID: u8>
 where
-    R: server::raw::Application<'d, ID>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>,
-    O::Retention: release::Mode,
+    X: Plan<'d, ID>,
     L: rotation::Policy<'d>,
-    B: stream::Recv,
 {
-    state: &'a mut server::Session<'d, R, ID, L, E, O::Retention>,
-    app: pin::Pin<&'a mut R>,
-    life: &'a mut O,
-    conn: &'a mut scope::Access<'scope, 'd, ID, B>,
-    handle: id::Handle<id::Driver<'d>, ID>,
+    state: &'a mut server::Session<'d, X::App, ID, L, X::Timers, X::Retention>,
+    app: pin::Pin<&'a mut X::App>,
+    life: &'a mut X::Mode,
+    conn: &'a mut scope::Access<'scope, 'd, ID, X::Recv>,
+    handle: X::Conn,
     now: clock::Moment<'d>,
 }
 
-impl<'a, 'scope, 'd, R, O, L, E, B, const ID: u8> Item<'a, 'scope, 'd, R, O, L, E, B, ID>
+impl<'a, 'scope, 'd, X, L, const ID: u8> Item<'a, 'scope, 'd, X, L, ID>
 where
-    R: server::raw::Application<'d, ID>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: release::Mode,
+    X: Plan<'d, ID>,
+    X::Recv: stream::Retain<'d>,
     L: rotation::Policy<'d>,
-    E: State<'d>,
-    B: stream::Recv,
 {
     pub(in crate::manifold::server) const fn new(
-        state: &'a mut server::Session<'d, R, ID, L, E, O::Retention>,
-        app: pin::Pin<&'a mut R>,
-        life: &'a mut O,
-        conn: &'a mut scope::Access<'scope, 'd, ID, B>,
-        handle: id::Handle<id::Driver<'d>, ID>,
+        state: &'a mut server::Session<'d, X::App, ID, L, X::Timers, X::Retention>,
+        app: pin::Pin<&'a mut X::App>,
+        life: &'a mut X::Mode,
+        conn: &'a mut scope::Access<'scope, 'd, ID, X::Recv>,
+        handle: X::Conn,
         now: clock::Moment<'d>,
     ) -> Self {
         Self {
@@ -87,12 +75,7 @@ where
         }
     }
 
-    pub(in crate::manifold::server::task) fn step(
-        &mut self,
-        received: Option<&(Handle<'scope>, u32)>,
-    ) where
-        B: stream::Retain<'d>,
-    {
+    pub(in crate::manifold::server::task) fn step(&mut self, received: Option<&Handle<'scope>>) {
         if self.conn.view().output().lifecycle.state.is_closing() {
             return;
         }
@@ -107,11 +90,10 @@ where
         &mut self,
         resident: Handle<'scope>,
         owner: Option<Identity>,
-        slot: Option<u32>,
         error: event::Rejection,
     ) {
-        let Some(id) = self.resolve(owner, slot, Boundary::More) else {
-            failure::unbound(self.life, self.conn, owner, slot);
+        let Some(id) = self.resolve(owner, Boundary::More) else {
+            failure::unbound(self.life, self.conn, owner);
             return;
         };
         let stream = id.stream_id();
@@ -141,9 +123,10 @@ where
             id,
             self.app.as_mut(),
             Rejected,
-            &mut Head {
+            &mut Head::<X, ID> {
                 h3: &mut self.state.h3,
                 deadline: &mut self.state.deadline,
+                clock: &self.state.clock,
                 life: self.life,
                 conn: self.conn,
                 handle: self.handle,
@@ -153,32 +136,20 @@ where
     }
 
     fn failed(&mut self, error: manifold::Error) {
-        use crate::manifold::server::failure::Event;
-
-        self.life.failure(Event::Connection {
-            conn: self.handle,
-            error: &error,
-        });
+        self.life.external(Scope::Connection(self.handle), &error);
         manifold::close_connection_scoped(self.conn, error.code());
-    }
-
-    fn fault(&mut self, error: manifold::Error, boundary: Boundary) {
-        match boundary {
-            Boundary::More => self.failed(error),
-            Boundary::End => manifold::close_connection_scoped(self.conn, error.code()),
-        }
     }
 
     fn terminal(
         &mut self,
         handle: Handle<'scope>,
         owner: Option<Identity>,
-        slot: Option<u32>,
         boundary: Boundary,
     ) -> ControlFlow<()> {
-        if (owner.is_none() || (slot.is_none() && boundary == Boundary::End))
-            && (boundary == Boundary::End
-                || !Status::new(self.state.h3.h3()).contains(handle.local()))
+        if owner.is_none_or(|owner| {
+            boundary == Boundary::End && !self.state.requests.entries.contains(owner)
+        }) && (boundary == Boundary::End
+            || !Status::new(self.state.h3.h3()).contains(handle.local()))
         {
             if let Err(fault) = handle.try_release(self.conn) {
                 let error: manifold::Error = fault.into();
@@ -189,11 +160,18 @@ where
         ControlFlow::Continue(())
     }
 
-    fn stopped(&mut self, handle: Handle<'scope>, owner: Option<Identity>, slot: Option<u32>)
-    where
-        B: stream::Retain<'d>,
-    {
+    fn stopped(
+        &mut self,
+        handle: Handle<'scope>,
+        owner: Option<Identity>,
+        boundary: Boundary,
+        cancel: Option<event::Cancellation>,
+    ) {
         use sark_core::life::exchange::Id;
+
+        if self.terminal(handle, owner, boundary).is_break() {
+            return;
+        }
 
         let stream = handle.id();
         if Status::new(self.state.h3.h3()).is_rejected(stream) {
@@ -203,7 +181,7 @@ where
             server::raw::stop_stream::<_, ID, true>(self.conn, handle, stream);
             return;
         };
-        let id = match self.resolve(Some(owner), slot, Boundary::More) {
+        let id = match self.resolve(Some(owner), Boundary::More) {
             Some(id) => id,
             None => {
                 let eof = match self.conn.registry().try_recv_eof(handle) {
@@ -225,22 +203,20 @@ where
                     }
                     return;
                 }
-                let id = match self
-                    .state
-                    .requests
-                    .entries
-                    .insert(owner, server::raw::Entry::Stopped)
-                {
+                let id = match self.state.requests.entries.stopped(owner) {
                     Ok(id) => id,
                     Err(error) => {
                         self.state
-                            .reject_new(self.life, self.conn, self.handle, handle, error);
+                            .reject_fresh(self.life, self.conn, self.handle, handle, error);
                         return;
                     }
                 };
-                match handle.try_bind(self.conn, id.slot()) {
-                    Ok(Bind::Added | Bind::Present) => id,
+                match handle.try_attach(self.conn) {
+                    Ok(Attach::Added | Attach::Present) => id,
                     Err(error) => {
+                        if let Ok(fresh) = self.state.requests.entries.entry(id) {
+                            fresh.remove::<false>();
+                        }
                         let error: manifold::Error = error.into();
                         manifold::close_connection_scoped(self.conn, error.code());
                         return;
@@ -255,7 +231,7 @@ where
             self.app.as_mut(),
             self.life,
             self.conn,
-            handle,
+            (handle, cancel),
             span,
         ) {
             Ok(stop) => stop,
@@ -288,26 +264,19 @@ where
         }
     }
 
-    fn resolve(
-        &mut self,
-        owner: Option<Identity>,
-        slot: Option<u32>,
-        boundary: Boundary,
-    ) -> Option<requests::Id> {
+    fn resolve(&mut self, owner: Option<Identity>, boundary: Boundary) -> Option<requests::Id> {
         self.state
             .requests
             .entries
-            .resolve(owner, slot, boundary == Boundary::End)
+            .resolve(owner, boundary == Boundary::End)
             .map(|entry| entry.id())
     }
 
     pub(in crate::manifold::server) fn drive(&mut self, lifetime: &L, parent: ready::Target<'d>)
     where
-        B: stream::Retain<'d>,
+        X::Timers: control::State<'d, X::Key, Due: Into<control::Due<X::Key>>>,
     {
         use crate::manifold::server::rotation::State;
-
-        use crate::manifold::server::failure::Event;
 
         let state = &mut *self.state;
         let life = &mut *self.life;
@@ -328,10 +297,7 @@ where
                 return;
             }
             Err(error) => {
-                life.failure(Event::Connection {
-                    conn: handle,
-                    error: &error,
-                });
+                life.external(Scope::Connection(handle), &error);
                 let code = match error {
                     Failure::Deadline { .. } => ErrorCode::Internal,
                     Failure::GoAway(error) => error.code::<false>(),
@@ -348,7 +314,7 @@ where
                 return;
             }
         }
-        if Status::new(state.h3.h3()).has_cancel(None) {
+        if Status::new(state.h3.h3()).has_cancel() {
             self.step(None);
             return;
         }
@@ -363,7 +329,7 @@ where
             }
             None => {}
         }
-        let input = match server::raw::Entry::drive(
+        let input = match server::raw::Entry::drive::<X, L, ID>(
             state,
             router.as_mut(),
             life,

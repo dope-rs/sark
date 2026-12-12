@@ -6,7 +6,6 @@ use dope_quic::wire::varint;
 use o3::{
     alloc,
     buffer::{
-        hold,
         storage::inline,
         write::{self, Reserved, Sink},
     },
@@ -23,14 +22,12 @@ mod control;
 mod data;
 mod decode;
 mod settings;
-mod stream;
 mod wire;
 
 pub(crate) use control::Control;
 pub(crate) use data::Data;
 pub(crate) use decode::{Decoder, Read};
 pub use settings::Settings;
-pub(crate) use stream::Stream;
 pub(crate) use wire::Wire;
 #[derive(PartialEq, Eq)]
 pub enum Prefix {
@@ -87,13 +84,6 @@ impl Prefix {
             .map_err(conn::Error::prefix_len)?
             .commit();
         Ok(Self::Owned(bytes))
-    }
-
-    pub(crate) fn retention(&self) -> hold::Charge {
-        match self {
-            Self::Inline(_) => hold::Charge::default(),
-            Self::Owned(bytes) => hold::Charge::from_owner(bytes.len(), bytes.capacity()),
-        }
     }
 }
 
@@ -254,7 +244,10 @@ impl Header {
 
 pub(crate) enum Decoded<'a, I: sources::Chunks<'a>> {
     Data(ops::Range<usize>),
-    Headers(sources::Span<'a, I>),
+    Headers {
+        block: sources::Span<'a, I>,
+        head: u8,
+    },
     CancelPush {
         push_id: varint::VarInt,
     },
@@ -262,6 +255,7 @@ pub(crate) enum Decoded<'a, I: sources::Chunks<'a>> {
     PushPromise {
         push_id: varint::VarInt,
         block: sources::Span<'a, I>,
+        head: u8,
     },
     GoAway {
         id: varint::VarInt,
@@ -278,7 +272,7 @@ impl<'a, I: sources::Chunks<'a>> Decoded<'a, I> {
     pub(crate) const fn kind(&self) -> u64 {
         match self {
             Self::Data(_) => TYPE_DATA.get(),
-            Self::Headers(_) => TYPE_HEADERS.get(),
+            Self::Headers { .. } => TYPE_HEADERS.get(),
             Self::CancelPush { .. } => TYPE_CANCEL_PUSH.get(),
             Self::Settings(_) => TYPE_SETTINGS.get(),
             Self::PushPromise { .. } => TYPE_PUSH_PROMISE.get(),

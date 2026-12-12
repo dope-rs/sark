@@ -1,7 +1,6 @@
 use o3::buffer::write;
 use sark_http::field::metadata::{
     block,
-    block::buffer,
     hpack::huffman::{decoder, source},
     integer,
     map::record,
@@ -11,6 +10,40 @@ use sark_http::field::metadata::{
 use crate::{Source as _, qpack::decoder::Error, sources};
 
 mod sink;
+
+trait Output: write::Sink {
+    fn reject(self, error: Self::Error) -> Error;
+}
+
+impl Output for write::Staged<'_, usize> {
+    fn reject(self, error: Self::Error) -> Error {
+        Error::LiteralCapacity {
+            written: self.len(),
+            additional: error.into_parts().0.get(),
+            maximum: self.capacity(),
+        }
+    }
+}
+
+impl<W: write::Sink> Output for sink::Limited<'_, W>
+where
+    Error: From<W::Error>,
+{
+    fn reject(self, error: Self::Error) -> Error {
+        match error {
+            sink::Error::Limit {
+                written,
+                additional: added,
+                maximum,
+            } => Error::LiteralCapacity {
+                written,
+                additional: added,
+                maximum,
+            },
+            sink::Error::Output(cause) => cause.into(),
+        }
+    }
+}
 
 enum LiteralBytes<'a, S: sources::Source + ?Sized + 'a> {
     Borrowed(&'a [u8]),
@@ -158,47 +191,38 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
         W: write::Sink,
         Error: From<W::Error>,
     {
-        let mut string = strings::Cursor::new(self.encoded_len(), self.encoding);
-        let mut limited = sink::Limited::new(out, max_len);
-        let mut feed = |bytes: &[u8]| match string.feed_into(bytes, &mut limited) {
-            Ok((progress, _)) => {
+        let (_, len) = self.decode(self.encoded_len(), sink::Limited::new(out, max_len))?;
+        Ok(max_len - len)
+    }
+
+    fn decode<W: Output>(&self, encoded: usize, out: W) -> Result<(W, usize), Error> {
+        let mut string = strings::Cursor::new(encoded, self.encoding);
+        let mut feed = |out: W, bytes: &[u8]| match string.feed_into(bytes, out) {
+            Ok((progress, out)) => {
                 if progress.consumed() != bytes.len() {
                     return Err(Error::LiteralDecodeInput {
                         expected: bytes.len(),
                         actual: progress.consumed(),
                     });
                 }
-                Ok(())
+                Ok(out)
             }
             Err(failure) => match failure.cause {
                 decoder::DecodeError::InvalidEncoding(_) => Err(Error::LiteralEncoding),
-                decoder::DecodeError::Sink(sink::Error::Limit {
-                    written,
-                    additional: extra,
-                    maximum,
-                }) => Err(Error::LiteralCapacity {
-                    written,
-                    additional: extra,
-                    maximum,
-                }),
-                decoder::DecodeError::Sink(sink::Error::Output(error)) => Err(error.into()),
+                decoder::DecodeError::Sink(error) => Err(failure.sink.reject(error)),
             },
         };
-        match &self.bytes {
-            LiteralBytes::Borrowed(bytes) => feed(bytes)?,
+        let out = match &self.bytes {
+            LiteralBytes::Borrowed(bytes) => feed(out, bytes)?,
             LiteralBytes::Split(bytes) => {
                 let (first, second) = bytes.parts();
-                feed(first)?;
-                feed(second)?;
+                let out = feed(out, first)?;
+                feed(out, second)?
             }
-            LiteralBytes::Cursor(span) => {
-                for chunk in span.chunks() {
-                    feed(chunk)?;
-                }
-            }
-        }
+            LiteralBytes::Cursor(span) => span.chunks().try_fold(out, feed)?,
+        };
         match string.finish() {
-            Ok(len) => Ok(max_len - len),
+            Ok(len) => Ok((out, len)),
             Err(decoder::Error) => Err(Error::LiteralEncoding),
         }
     }
@@ -233,21 +257,27 @@ impl<'a, S: sources::Source + ?Sized + 'a> Literal<'a, S> {
         Ok(Some((bytes, left)))
     }
 
-    pub(super) fn retained<'scratch, R: buffer::Scanner, F>(
+    pub(super) fn retained<'scratch, F>(
         &self,
-        scratch: &'scratch mut buffer::Buffer<R>,
+        scratch: &'scratch mut Vec<u8>,
         max_len: usize,
     ) -> Result<(F, usize), Error>
     where
         'a: 'scratch,
-        F: From<record::Span<'scratch>> + From<&'scratch buffer::Buffer<R>>,
+        F: From<record::Span<'scratch>>,
     {
         if let Some((bytes, left)) = self.borrow(max_len)? {
             return Ok((F::from(bytes), left));
         }
+        let encoded = self.encoded_len();
+        let bound = match self.encoding {
+            strings::Encoding::Plain => encoded,
+            strings::Encoding::Huffman => encoded.saturating_mul(2),
+        };
         scratch.clear();
-        let left = self.write_to(&mut scratch.writer(None), max_len)?;
-        Ok((F::from(&*scratch), left))
+        let out = write::Staged::try_reserve(scratch, bound.min(max_len))?;
+        let (out, len) = self.decode(encoded, out)?;
+        Ok((F::from(record::Span::from_slice(out.commit())), max_len - len))
     }
 
     pub(super) fn validate(&self, max_len: usize) -> Result<(usize, block::Validation), Error> {

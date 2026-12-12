@@ -1,18 +1,20 @@
 use crate::{
-    conn::io,
+    conn::{Refusal, io::sealed},
     frame::ErrorCode,
     manifold::{
         self,
         requests::Error,
-        server::{self, deadline, failure, session::retire, task::ingress::head},
+        server::{self, lane::Plan, session::retire, task::ingress::head},
     },
 };
-use dope_quic::{
-    conn::id,
-    stream::{Recv, Retain, release},
-    wire::stream,
+use dope_quic::stream::Retain;
+use o3::{
+    buffer::{
+        hold::evidence::{Off, On},
+        segments, write,
+    },
+    mem::slot,
 };
-use o3::buffer::{segments, write};
 use sark_core::{
     body::{credit, flow},
     duplex::{
@@ -20,13 +22,16 @@ use sark_core::{
         input::{self, Feed, Work},
         machine::{self, After, End, Transaction, Violation},
     },
-    life::{self, Event},
+    life::{
+        self, Event, Mode as _,
+        session::report::{Report, Scope},
+    },
     manifold::stream::Boundary,
     request,
     route::{Project, Schema},
 };
 use sark_http::{
-    field::metadata::section::storage::Bytes,
+    field::{self, metadata::section::storage::Bytes},
     owner::{Change, Effect, cause::Acquire},
     payload::response::status::Code,
 };
@@ -40,20 +45,20 @@ enum Response {
 }
 
 pub struct Duplex<'d, D: Session<'d>> {
-    pub(in crate::manifold) input: input::State<'d, D, io::raw::Buf<'d, true>>,
+    pub(in crate::manifold) input: input::State<'d, D, sealed::Buf<'d, true>>,
     response: Response,
 }
 
 const _: () = {
     assert!(
-        mem::size_of::<input::State<'static, duplex::Never, io::raw::Buf<'static, true>>>()
-            <= mem::size_of::<io::raw::Buf<'static, true>>()
+        mem::size_of::<input::State<'static, duplex::Never, sealed::Buf<'static, true>>>()
+            <= mem::size_of::<sealed::Buf<'static, true>>()
                 + mem::size_of::<machine::Machine<'static, duplex::Never>>()
                 + 16
     );
 };
 
-impl<'d, X: Session<'d>> Duplex<'d, X> {
+impl<'d, D: Session<'d>> Duplex<'d, D> {
     pub fn open<
         'a,
         'scope,
@@ -61,21 +66,17 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
         R,
         S,
         Q,
-        L,
-        D,
-        B,
+        X: Plan<'d, ID>,
         const FAMILY: usize,
-        A,
-        M: release::Mode,
         O: credit::Origin,
         const ID: u8,
     >(
-        entry: server::raw::Input<'a, 'd, A, M, O, ID, true>,
+        entry: server::raw::Input<'a, 'd, X, O, ID, true>,
         head: <Q::Head as request::Projection<Q>>::Data<Bytes>,
         length: Option<usize>,
         boundary: Boundary,
         app: &'env S,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
         buffers: &server::raw::Buffers<'d>,
     ) where
         'd: 'env,
@@ -88,11 +89,8 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                 Infallible,
             >,
         Q::Body: flow::raw::Buffer<'d>,
-        A: server::raw::Application<'d, ID, Duplex = X> + Construct<R::Session, FAMILY, Output = X>,
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
+        X::App: server::raw::Application<'d, ID, Duplex = D>
+            + Construct<R::Session, FAMILY, Output = D>,
     {
         use crate::manifold::server::raw::Entry;
         use segments::Error::Retain;
@@ -127,8 +125,8 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
         drop(head);
         match session {
             Ok(session) => {
-                let session = <A as Construct<R::Session, FAMILY>>::construct(session);
-                let buffer = match buffers.segments.get().try_hold() {
+                let session = <X::App as Construct<R::Session, FAMILY>>::construct(session);
+                let buffer = match sealed::Buf::duplex(&buffers.segments) {
                     Ok(buffer) => buffer,
                     Err(error) => {
                         drop(session);
@@ -140,14 +138,13 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                 };
                 let mut state = {
                     use input::State;
-                    // SAFETY: Book owns a separate header from the connection parser supplying DATA.
-                    State::open(session, unsafe { io::raw::Buf::duplex(buffer) })
+                    State::open(session, buffer)
                 };
                 let finished = match boundary {
                     Boundary::More => Ok(()),
                     Boundary::End => state.finish(),
                 };
-                selected.entry.get_mut().entry = Entry::Duplex(Self {
+                selected.entry = Entry::Duplex(Self {
                     input: state,
                     response: Response::Pending,
                 });
@@ -165,18 +162,14 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
         }
     }
 
-    pub(super) unsafe fn step<'scope, A, O, E, B, const ID: u8>(
-        mut live: server::raw::Occupied<'_, 'd, A, O::Retention, ID>,
+    pub(super) unsafe fn step<'scope, X: Plan<'d, ID>, const ID: u8>(
+        mut live: server::raw::Occupied<'_, 'd, X::App, X::Retention, ID>,
         duplex: *mut Self,
-        native: &mut head::Head<'_, 'scope, 'd, A, O, E, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
     ) -> ControlFlow<()>
     where
-        A: server::raw::Application<'d, ID, Duplex = X>,
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        O::Retention: release::Mode,
-        E: deadline::State<'d>,
-        B: Retain<'d>,
+        X::App: server::raw::Application<'d, ID, Duplex = D>,
+        X::Recv: Retain<'d>,
     {
         use crate::conn::io::Resume;
         use crate::manifold::server::raw::Entry;
@@ -189,36 +182,44 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
         let flow = Id::new(native.handle, stream);
         let state = unsafe { &mut *duplex };
         if matches!(state.response, Response::Pending) {
-            let commit = match native.h3.h3_mut().reply().prepare(target, {
-                use sark_http::field;
-                field::Response::new(Code::OK, ())
-            }) {
-                Ok(head) => head.commit(None, Boundary::More),
-                Err(error) => Err(error),
+            let mut output = mem::MaybeUninit::uninit();
+            let commit = match native
+                .h3
+                .h3_mut()
+                .reply()
+                .prepare(
+                    target,
+                    field::Response::new(Code::OK, ()),
+                    slot::Vacant::new(&mut output),
+                )
+                .map(slot::Occupied::into_inner)
+            {
+                Ok(head) if X::Mode::RESPONSE_CHARGE => {
+                    head.commit::<On>(None, Boundary::More).map(|[charge]| {
+                        state.response = Response::Sent;
+                        native.life.observe(Event::ResponseCommitted {
+                            exchange: flow,
+                            body_bytes: 0,
+                            charge,
+                            linked: Default::default(),
+                        });
+                    })
+                }
+                Ok(head) => head
+                    .commit::<Off>(None, Boundary::More)
+                    .map(|[]| state.response = Response::Sent),
+                Err(error) => Err(Refusal::Fatal(error)),
             };
             match commit {
-                Ok(charge) => {
-                    state.response = Response::Sent;
-                    native.life.observe(Event::ResponseCommitted {
-                        exchange: flow,
-                        body_bytes: 0,
-                        charge,
-                        linked: Default::default(),
-                    });
-                }
-                Err(error) if native.h3.h3().queues.is_pressure(&error) => {
+                Ok(()) => {}
+                Err(Refusal::Pressure(_)) => {
                     live.queue::<true, false>();
                     return ControlFlow::Continue(());
                 }
-                Err(error) => {
-                    live.entry.get_mut().entry = Entry::Stopped;
-                    live.remove();
-                    use failure::Event;
-                    native.life.failure(Event::Response {
-                        conn: native.handle,
-                        stream,
-                        error: &error,
-                    });
+                Err(Refusal::Fatal(error)) => {
+                    live.entry = Entry::Stopped;
+                    live.remove::<true>();
+                    native.life.protocol(Scope::Exchange(flow), &error);
                     let code = error.code::<false>();
                     return retire::duplex(native, id, Err(code));
                 }
@@ -232,64 +233,35 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
             Ok(None) => Transaction::Idle,
             Err(error) => Transaction::Violation(error),
             Ok(Some(mut emission)) => {
-                let end = emission.end();
-                if emission.output().is_none() {
-                    match end {
-                        End::Open => Transaction::Committed {
-                            receipt: (),
-                            after: emission.commit(),
-                        },
-                        End::FinishOutput | End::FinishSession => {
-                            match native.h3.h3_mut().reply().finish(target) {
-                                Ok(charge) => {
-                                    Projection::new(native.life).apply(Effect::new(
-                                        flow,
-                                        charge,
-                                        Change::StagingAcquired(Acquire::StreamChunk),
-                                    ));
-                                    Transaction::Committed {
-                                        receipt: (),
-                                        after: emission.commit(),
-                                    }
-                                }
-                                Err(error) if native.h3.h3().queues.is_pressure(&error) => {
-                                    emission.pending(())
-                                }
-                                Err(error) => Transaction::Rejected(emission.reject(error)),
-                            }
-                        }
-                    }
-                } else {
-                    let boundary = match end {
-                        End::Open => Boundary::More,
-                        End::FinishOutput | End::FinishSession => Boundary::End,
-                    };
-                    let write =
-                        native
-                            .h3
-                            .h3_mut()
-                            .reply()
-                            .send(target, emission.output(), boundary);
-                    match write {
-                        Ok(charge) => {
+                let boundary = match emission.end() {
+                    End::Open => Boundary::More,
+                    End::FinishOutput | End::FinishSession => Boundary::End,
+                };
+                let reply = native.h3.h3_mut().reply();
+                let output = emission.output();
+                let write = if output.is_some() {
+                    reply
+                        .send(target, output, boundary)
+                        .map(|charge| {
                             Projection::new(native.life).apply(Effect::new(
                                 flow,
                                 charge,
                                 Change::StagingAcquired(Acquire::StreamChunk),
                             ));
-                            Transaction::Committed {
-                                receipt: (),
-                                after: emission.commit(),
-                            }
-                        }
-                        Err((error, _)) => {
-                            if native.h3.h3().queues.is_pressure(&error) {
-                                emission.pending(())
-                            } else {
-                                Transaction::Rejected(emission.reject(error))
-                            }
-                        }
-                    }
+                        })
+                        .map_err(|failure| failure.0)
+                } else if boundary == Boundary::End {
+                    reply.finish(target)
+                } else {
+                    Ok(())
+                };
+                match write {
+                    Ok(()) => Transaction::Committed {
+                        receipt: (),
+                        after: emission.commit(),
+                    },
+                    Err(Refusal::Pressure(_)) => emission.pending(()),
+                    Err(Refusal::Fatal(error)) => Transaction::Rejected(emission.reject(error)),
                 }
             }
         };
@@ -331,20 +303,15 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                 ControlFlow::Continue(())
             }
             Transaction::Rejected(error) => {
-                live.entry.get_mut().entry = Entry::Stopped;
-                live.remove();
-                use failure::Event;
-                native.life.failure(Event::Response {
-                    conn: native.handle,
-                    stream,
-                    error: &error,
-                });
+                live.entry = Entry::Stopped;
+                live.remove::<true>();
+                native.life.protocol(Scope::Exchange(flow), &error);
                 let code = error.code::<false>();
                 retire::duplex(native, id, Err(code))
             }
             Transaction::Violation(error) => {
-                live.entry.get_mut().entry = Entry::Stopped;
-                live.remove();
+                live.entry = Entry::Stopped;
+                live.remove::<true>();
                 let code = match error {
                     Violation::OutputAfterFinish | Violation::PrefixPending => ErrorCode::Internal,
                 };
@@ -354,8 +321,8 @@ impl<'d, X: Session<'d>> Duplex<'d, X> {
                 after: After::Finished,
                 ..
             } => {
-                live.entry.get_mut().entry = Entry::Stopped;
-                live.remove();
+                live.entry = Entry::Stopped;
+                live.remove::<true>();
                 retire::duplex(native, id, Ok(()))
             }
             Transaction::Committed {

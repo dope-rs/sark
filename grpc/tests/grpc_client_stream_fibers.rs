@@ -8,9 +8,8 @@ use common::{
         settings::Settings,
     },
 };
-use dope::manifold::network::listener::handler::failures;
 use dope_test::{fibers, harness::server::Pair};
-use o3::{alloc, base::Either};
+use o3::base::Either;
 use prost::bytes::Buf as _;
 use sark_grpc::{
     Code, Reason,
@@ -18,24 +17,18 @@ use sark_grpc::{
     details::Diagnostic,
     encode::{Bytes, Prost},
     metadata::Metadata,
-    server::{Bank, config::Limits},
+    server::config::Limits,
 };
 
 #[test]
 fn admission_and_retirement() {
     let pair = Pair::bind().expect("gRPC server");
     let server = Settings::new(pair.addr(), Limits::default());
-    pair.run(
-        move |context, listener| {
-            let bank = Bank::try_new(server.connections.count(), server.limits)?;
-            let retired = server.try_serve(&bank, context, listener, failures::Close).expect("gRPC server runtime");
-            assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
-            Ok::<_, alloc::Error>(())
-        },
+    pair.check(
+        move |context, listener| server.try_serve(context, listener, ()),
         |address| {
             let limits = config::Limits::default()
                 .try_calls(1).expect("one call");
-            let mut retired = clients::Shutdown(None);
             clients::Plan::new(address, limits, 1).expect("gRPC client plan")
                 .enter(|app, client| {
                     fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -77,12 +70,10 @@ fn admission_and_retirement() {
                         }
                         assert_eq!(results, [5, 6]);
                     })).expect("native typed roundtrip");
-                }, &mut retired,
-                    |native| native.expect("native gRPC runtime"),
-                )
+                })
                 .expect("gRPC client runtime");
-            assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
         },
+        |result| result.expect("gRPC server"),
     ).expect("manifold roundtrip");
 }
 
@@ -91,20 +82,14 @@ fn tiny_input_progress() {
     for (capacity, bytes) in [(0, 0), (1, 2), (2, 2)] {
         let pair = Pair::bind().expect("gRPC server");
         let server = Settings::new(pair.addr(), Limits::default());
-        pair.run(
-            move |context, listener| {
-                let bank = Bank::try_new(server.connections.count(), server.limits)?;
-                let retired = server.try_serve(&bank, context, listener, failures::Close).expect("gRPC server runtime");
-                assert!(retired.is_empty(), "unexpected server retirement: {retired:?}");
-                Ok::<_, alloc::Error>(())
-            },
+        pair.check(
+            move |context, listener| server.try_serve(context, listener, ()),
             |address| {
                 use sark_grpc::client::config::{Input, Limits};
                 let defaults = Input::default();
                 let input = Input::try_new(1, 8, 1, defaults.segments(), capacity).expect("bounded input");
                 let limits = Limits::default().try_calls(1).expect("one call")
                     .try_input(input).expect("input").try_bytes(bytes).expect("message");
-                let mut retired = clients::Shutdown(None);
                 clients::Plan::new(address, limits, 1).expect("client plan")
                     .enter(|app, client| {
                         fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -136,11 +121,9 @@ fn tiny_input_progress() {
                                 .await.expect("payload release preserves control progress");
                             assert_eq!(response.result, 0);
                         })).expect("tiny input roundtrip");
-                    }, &mut retired,
-                        |native| native.expect("native gRPC runtime"),
-                    ).expect("client runtime");
-                assert!(retired.0.is_none(), "unexpected client retirement: {:?}", retired.0);
+                    }).expect("client runtime");
             },
+            |result| result.expect("gRPC server"),
         ).expect("tiny input native connection");
     }
 }
@@ -174,7 +157,6 @@ fn rejected_calls_reset() {
                 .try_calls(1)
                 .expect("one gRPC call")
         };
-        let mut retired = clients::Shutdown(None);
         clients::Plan::new(listener.local_addr(), limits, 2).expect("two H2 slots")
             .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
                 fibers::TEST.try_run(app, client.wait_active())
@@ -239,15 +221,8 @@ fn rejected_calls_reset() {
                 assert_eq!(reset.0.into_u32(), if unary { 1 } else { 3 });
                 assert_eq!(reset.1, if unary { ErrorCode::Cancel } else { ErrorCode::RefusedStream });
                 drop(retained);
-            }, &mut retired,
-                |native| native.expect("native gRPC runtime"),
-            )
+            })
             .expect("gRPC client runtime");
-        assert!(
-            retired.0.is_none(),
-            "unexpected client retirement: {:?}",
-            retired.0
-        );
     }
 }
 
@@ -283,7 +258,6 @@ fn sender_cancel_progress() {
             Output::try_new(1).expect("one output owner"),
         )
         .expect("distinct call slots");
-        let mut retired = clients::Shutdown(None);
         clients::Plan::with_waiters(listener.local_addr(), limits, limits.calls(), 2)
             .expect("two sender registrations")
             .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
@@ -327,8 +301,7 @@ fn sender_cancel_progress() {
                                 assert!(results.next().expect("first sender").is_none());
                                 let mut response = results.next().expect("second sender").expect("surviving notification")
                                     .expect("second stream admitted after waiter cancellation");
-                                let error = response.recv(Bytes).await.err()
-                                    .expect("peer canceled the admitted stream");
+                                let error = response.recv(Bytes).await.err().expect("peer canceled the admitted stream");
                                 assert!(matches!(error, Error::Protocol(status) if status.code() == Code::Cancelled));
                             } else {
                                 let mut first = client.open_request(b"/proof/First", None, &metadata)
@@ -373,15 +346,8 @@ fn sender_cancel_progress() {
                     });
                 let result: Result<Either<(), ()>, _> = fibers::TEST.try_run(app, Race::new(calls, release));
                 assert!(matches!(result.expect("canceled notification must wake the surviving sender"), Either::Left(())));
-            }, &mut retired,
-                |native| native.expect("native gRPC runtime"),
-            )
+            })
             .expect("gRPC client runtime");
-        assert!(
-            retired.0.is_none(),
-            "unexpected client retirement: {:?}",
-            retired.0
-        );
     }
 }
 
@@ -402,7 +368,6 @@ fn cancel_before_refill() {
         .expect("two-byte messages")
         .try_input(Input::try_new(3, 8, 2, 16, 2).expect("two retained response bytes"))
         .expect("bounded input");
-    let mut retired = clients::Shutdown(None);
     clients::Plan::new(listener.local_addr(), limits, 4).expect("client plan")
         .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
             fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -454,15 +419,8 @@ fn cancel_before_refill() {
                 let end = sibling.recv(Bytes).await.expect("independent trailers");
                 assert!(matches!(&*end, Decoded::Trailers { status } if status.code() == Code::Ok));
             })).expect("cancellation batch completes");
-        }, &mut retired,
-            |native| native.expect("native gRPC runtime"),
-        )
+        })
         .expect("gRPC client runtime");
-    assert!(
-        retired.0.is_none(),
-        "unexpected client retirement: {:?}",
-        retired.0
-    );
 }
 
 #[test]
@@ -480,7 +438,6 @@ fn native_send_backpressure() {
     let retry = plan::Spec::new(Duration::from_millis(200), Duration::from_secs(1)).expect("retry");
     let limit = Config::shared(Credit::new(Entries::new(1), Resident::new(u32::MAX)));
     channel.setup = plan::Plan::new(1, retry.with_egress(limit)).expect("one native entry");
-    let mut retired = clients::Shutdown(None);
     channel.enter_peer(listener, |cause| cause.eliminate(), |app, client, peer| {
         fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
             client.wait_active().await.expect("active connection");
@@ -507,8 +464,7 @@ fn native_send_backpressure() {
                 .into_payload().expect("successful response");
             assert_eq!(response.cursor().chunk(), b"ok");
         })).expect("backpressured connection");
-    }, &mut retired, |native| native.expect("native runtime")).expect("client runtime");
-    assert!(retired.0.is_none());
+    }).expect("client runtime");
 }
 
 #[test]
@@ -529,7 +485,6 @@ fn split_cancel_reuse() {
             Output::try_new(1).expect("one request owner"),
         )
         .expect("bounded client");
-        let mut retired = clients::Shutdown(None);
         clients::Plan::new(listener.local_addr(), limits, 2).expect("client plan")
             .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
                 fibers::TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -587,14 +542,7 @@ fn split_cancel_reuse() {
                     }
                     drop(retained);
                 })).expect("both split drop orders preserve the reused call");
-            }, &mut retired,
-                |native| native.expect("native gRPC runtime"),
-            )
+            })
             .expect("gRPC client runtime");
-        assert!(
-            retired.0.is_none(),
-            "unexpected client retirement: {:?}",
-            retired.0
-        );
     }
 }

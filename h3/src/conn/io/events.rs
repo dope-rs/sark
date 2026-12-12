@@ -46,6 +46,21 @@ where
         }
     }
 
+    pub(crate) fn claim_cancel(self, stream: Id) -> Option<event::Cancellation> {
+        let ingress = &mut self.conn.ingress;
+        if ingress.cancellations == 0 {
+            return None;
+        }
+        (&mut ingress.events)
+            .into_iter()
+            .find_map(|event| match event {
+                event::Event::QpackCancelled { cancel } if cancel.stream() == stream => {
+                    Some(cancel.claim())
+                }
+                _ => None,
+            })
+    }
+
     fn pop(self) -> Result<Option<event::Event<'d, event::Token, P, H>>, conn::Error> {
         let conn = self.conn;
         let Some(front) = conn.ingress.events.front_entry() else {
@@ -69,11 +84,7 @@ where
 
     pub fn poll_write(self) -> Result<Option<output::Write<'d>>, conn::Error> {
         let conn = self.conn;
-        if let Err(error) = conn.publish()
-            && !conn.queues.is_pressure(&error)
-        {
-            return Err(error);
-        }
+        conn.publish()?;
         if let Some(target) = conn.session.qpack_decoder
             && !conn.qpack.feedback.is_empty()
         {
@@ -83,7 +94,8 @@ where
                 output::WriteCharge::new(bytes.len(), 0),
             );
             conn.qpack.feedback.clear();
-            let write = output::Write::single(target, Prefix::Inline(bytes), Boundary::More);
+            let write =
+                output::Write::single(target.identity(), Prefix::Inline(bytes), Boundary::More);
             Self::new(conn).resume()?;
             return Ok(Some(write));
         }

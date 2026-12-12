@@ -9,12 +9,11 @@ use o3::{
         storage::{self, provided::account},
         write::consume,
     },
-    depot::{arena::slab::lookup, queue::group},
+    depot::{heap::keyed, queue::group},
     mem::rc,
 };
 use sark_core::{
     body::credit,
-    deadline,
     manifold::{
         client::{event, io},
         schedule,
@@ -54,7 +53,7 @@ pub enum Error {
     Informational(Code),
     Build(storage::BuildError<consume::Error>),
     Size(exact::Overflow),
-    Deadline(deadline::Error<stream::Key>),
+    Deadline(keyed::Error<stream::Key>),
     CriticalDeadline,
     BadPreface {
         offset: usize,
@@ -75,14 +74,6 @@ pub enum Error {
     Transition(stream::Id, stream::Error),
     Increase(flow::Increase),
     Adjust(flow::Adjust),
-    WakeSlot {
-        key: stream::Key,
-        cause: lookup::Error,
-    },
-    WakeIdentity {
-        expected: stream::Key,
-        actual: stream::Key,
-    },
     Receive(flow::Receive),
     GoAwayReceived(numbers::ErrorCode),
     StreamIdExhausted,
@@ -180,7 +171,6 @@ impl Class {
 
     const fn account(error: &account::Cause) -> Self {
         match error {
-            account::Cause::Foreign => Self::Protocol(numbers::ErrorCode::InternalError),
             account::Cause::Exhausted { .. } | account::Cause::Budget(_) => Self::Capacity,
             account::Cause::Retain(_) => Self::Unavailable(numbers::ErrorCode::InternalError),
         }
@@ -313,7 +303,6 @@ impl Error {
             | Self::HeaderWire(_)
             | Self::RapidReset { .. }
             | Self::InputFull(_)
-            | Self::Admission(conn::Admission::IdentityExhausted(_))
             | Self::Continuation(conn::Continuation::Limit { .. }) => Class::Capacity,
             Self::Increase(_)
             | Self::Adjust(_)
@@ -369,8 +358,6 @@ impl Error {
             | Self::CriticalDeadline
             | Self::Build(storage::BuildError::Length(_))
             | Self::HeaderState(_)
-            | Self::WakeSlot { .. }
-            | Self::WakeIdentity { .. }
             | Self::DataRange { .. }
             | Self::Input(_)
             | Self::InputRange { .. }

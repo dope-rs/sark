@@ -68,7 +68,7 @@ pub(crate) fn build<C: block::Initial, S: metadata::Metadata + ?Sized>(
                 &mut scratch,
                 rule,
                 name,
-                value.span(),
+                value,
                 field.indexing,
             )?;
         }

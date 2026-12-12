@@ -4,8 +4,6 @@ use sark_h2::conn::event::Event;
 
 pub mod common;
 
-use std::pin::Pin;
-
 use dope_test::alloc::Tracker;
 use o3::{base::cell::region, buffer::resident};
 use sark_core::manifold::stream::Boundary;
@@ -87,17 +85,16 @@ fn fragment_has_no_alloc() {
 #[test]
 fn atomic_has_no_alloc() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    region::Seed::scope(&mut domain, |seed, domain| {
         let budget = domain
-            .get_mut()
-            .try_budget(Config::default().inbound_capacity, token.proof())
+            .try_budget(Config::default().inbound_capacity, seed)
             .expect("ingress capacity");
         let mut conn: Connection<Plan, rules::Discard, Shared<resident::State<'_>>> =
             Validated::new(Config::default())
                 .expect("default H2 configuration")
                 .open()
-                .expect("shared server allocation");
-        conn.ingress().try_bind(budget).expect("ingress budget");
+                .expect("shared server allocation")
+                .bound(budget);
         Session::new(&mut conn)
             .try_prime()
             .expect("client preface and settings");

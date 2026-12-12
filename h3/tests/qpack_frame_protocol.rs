@@ -9,7 +9,7 @@ use crate::common::{
     field::entry,
     message::promise::Authority,
     qpack,
-    qpack::{NeverValue, Wire as _},
+    qpack::{Generated, Wire as _},
 };
 pub mod common;
 
@@ -32,7 +32,7 @@ use sark_h3::{
     },
 };
 use sark_http::field::{
-    Indexing, Lower, Value,
+    Entry, Indexing, Lower, Value,
     metadata::{block::Connect, section::rules, strings::Encoding},
 };
 
@@ -42,9 +42,10 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn generated_failure() {
     let value = vec![b'v'; 8192];
-    let source = NeverValue(
+    let source = Generated(
         literal!(Lower::try_bytes(b"x-generated")),
         Value::new(value.as_slice()).expect("valid value"),
+        Indexing::Never,
     );
     let mut encoder = Encoder::new();
     let mut output = b"prefix".to_vec();
@@ -64,6 +65,19 @@ fn generated_failure() {
             .with_index(Indexing::Never)
             .as_record()])
     );
+}
+
+#[test]
+fn split_static_group() {
+    let name = literal!(Lower::try_bytes(b"access-control-allow-headers"));
+    let value = literal!(Value::try_bytes(b"*"));
+    let mut encoder = Encoder::new();
+    let field = Generated(name, value, Indexing::Allowed);
+    let named = encoder.encode_for(0, field).expect("generated field");
+    assert_eq!(named.lines(), [0x5f, 18, 1, b'*']);
+    let field = Entry::new(name, value);
+    let exact = encoder.encode_for(4, [field]).expect("indexed field");
+    assert_eq!(exact.lines(), [0xff, 12]);
 }
 
 #[test]
@@ -223,9 +237,10 @@ fn never_index_forward() {
         .expect("forward never-index field");
     assert_eq!(section.lines()[0] & 0x30, 0x30);
     assert!(encoder.take_wire().is_empty());
-    let source = NeverValue(
+    let source = Generated(
         literal!(Lower::try_bytes(b"x")),
         literal!(Value::try_bytes(b"z")),
+        Indexing::Never,
     );
     let section = encoder
         .encode_for(8, source)

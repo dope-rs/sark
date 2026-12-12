@@ -1,5 +1,5 @@
 use dope::core::Errno;
-use o3::{alloc, buffer::pool, depot::map::compact};
+use o3::{alloc, buffer::pool};
 use sark_http::payload::compress::dynamic::plan;
 
 use crate::{
@@ -48,7 +48,6 @@ pub enum Error {
         capacity: usize,
         width: usize,
     },
-    SectionIndex(compact::Error),
     SectionLength {
         len: usize,
     },
@@ -100,7 +99,6 @@ impl From<ledger::Error> for Error {
                 capacity,
                 width,
             },
-            ledger::Error::Index(error) => Self::SectionIndex(error),
             ledger::Error::Length { len } => Self::SectionLength { len },
             ledger::Error::Overflow(error) => Self::SectionOverflow(error),
         }

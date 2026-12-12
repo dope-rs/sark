@@ -25,7 +25,6 @@ fn consumed_payload_blocks() {
         .expect("two calls")
         .try_input(Input::try_new(2, 2, 2, 1, 1024).expect("one retained node"))
         .expect("input");
-    let mut retired = clients::Shutdown(None);
     clients::Plan::new(listener.local_addr(), limits, 2).expect("plan")
         .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
             TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -55,12 +54,5 @@ fn consumed_payload_blocks() {
                 let response = finish.as_mut().await.expect("released node wakes pending finish");
                 assert!(response.matches(b"second"));
             })).expect("native retained response");
-        }, &mut retired,
-            |native| native.expect("native gRPC runtime"),
-        ).expect("runtime");
-    assert!(
-        retired.0.is_none(),
-        "unexpected client retirement: {:?}",
-        retired.0
-    );
+        }).expect("runtime");
 }

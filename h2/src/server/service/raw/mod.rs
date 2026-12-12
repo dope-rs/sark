@@ -8,11 +8,11 @@ use crate::{
     },
     stream,
 };
-use o3::{depot::queue::indexed::lanes::entry, mem::slot};
+use o3::{depot::{map::keyed::exact::phase, queue::indexed::lanes::entry}, mem::slot};
 use sark_core::{
     body::{self, credit},
     life::{self, exchange, mode},
-    manifold::task::response::State,
+    manifold::{schedule::LANES, task::response::State},
 };
 use sark_http::field::metadata::section::rules;
 use std::{
@@ -65,8 +65,8 @@ impl Drop for Incoming<'_> {
 }
 
 unsafe impl<'d> task::raw::Incoming<'d> for Incoming<'d> {
-    type HeadTag = Phase;
-    type BodyTag = Phase;
+    type Tag = Phase;
+    type BufferedPrefix = ();
     type BodyState = ();
     const HEAD: Phase = Phase::Head;
     const STATUS: Phase = Phase::Status;
@@ -152,7 +152,7 @@ unsafe impl<'d> task::raw::Incoming<'d> for Incoming<'d> {
 }
 
 pub(super) unsafe fn close<'d, F: rules::Policy, E: event::Evidence>(
-    selected: entry::raw::Slot<'_, stream::Key, Incoming<'d>, 7, true>,
+    selected: entry::raw::Slot<'_, stream::Key, Incoming<'d>, LANES, phase::Occupied>,
     account: &mut credit::raw::Account,
     conn: &mut Connection<'d, F, E>,
     pending: Option<numbers::ErrorCode>,
@@ -172,7 +172,7 @@ pub(super) unsafe fn close<'d, F: rules::Policy, E: event::Evidence>(
             conn,
             (),
             key,
-            &mut mode::Disabled,
+            &mut mode::Disabled(()),
             numbers::ErrorCode::NoError,
         )
     });

@@ -4,12 +4,12 @@ use client::receive;
 use dope::core::driver::schedule::clock;
 use o3::{
     buffer::{pool, storage, write::consume},
-    depot::{heap, queue::pool::Missing},
+    depot::{
+        heap::{self, keyed},
+        queue::pool::Missing,
+    },
 };
-use sark_core::{
-    deadline,
-    manifold::{client::event, schedule, stream::Section},
-};
+use sark_core::manifold::{client::event, schedule, stream::Section};
 use sark_h2::{conn, stream};
 use sark_http::{
     field::{
@@ -317,8 +317,8 @@ impl From<heap::Error> for Status {
     }
 }
 
-impl From<deadline::Error<stream::Key>> for Status {
-    fn from(error: deadline::Error<stream::Key>) -> Self {
+impl From<keyed::Error<stream::Key>> for Status {
+    fn from(error: keyed::Error<stream::Key>) -> Self {
         Self {
             repr: Repr::Deadline(error),
         }

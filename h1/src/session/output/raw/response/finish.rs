@@ -1,4 +1,5 @@
 use core::mem::take;
+use dope::manifold::network::conn::setup::Native;
 use dope::{
     core::driver::route::Identity,
     manifold::network::{
@@ -17,17 +18,19 @@ use sark_core::life::{
     response::{Capture, Record},
     sequence,
 };
+use sark_core::manifold::Content;
 use sark_http::payload::response::dispatch;
 
 use crate::{
-    session::{self, output},
-    wire::{self, head::Connection, output::Written},
+    session::{self, Slot, output::ready},
+    wire::{self, head::Connection, output},
 };
 
 /// # Safety
 /// Non-Stream results leave each member uninitialized. Stream has installed its
-/// actual Body variant, and N is one in that case.
+/// actual Body variant, and N is one in that case. Any retained body belongs to native.
 pub(super) unsafe fn complete<
+    'turn,
     'out,
     'a,
     'w,
@@ -46,13 +49,25 @@ pub(super) unsafe fn complete<
     const N: usize,
     const Q: usize,
 >(
-    result: Written<'out, 'a, 'w, 'd, ID, W, B, L::TransportTag, M, (Key, Member)>,
+    mut native: Slot<
+        'out,
+        'turn,
+        'a,
+        'w,
+        'd,
+        ID,
+        W,
+        Content<'d, B>,
+        L::TransportTag,
+        M,
+        impl Native<'d>,
+    >,
+    result: output::raw::Written<'d, (Key, Member)>,
     response: &mut super::Response<'d, Activity, L::Session>,
     life: &mut L,
     exchange: exchange::Id<conn::Id<'d, ID>, u64>,
     capture: &mut L::Response,
-    mark: usize,
-    release: ([slab::raw::Anchored<'_, Flat, Domain>; N], [&mut u32; Q]),
+    (members, quota): ([slab::raw::Anchored<'_, Flat, Domain>; N], [&mut u32; Q]),
 ) -> Result<(), Failure>
 where
     ID: Identity,
@@ -62,74 +77,72 @@ where
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
     Activity: Default,
 {
+    use crate::session::output::raw::release;
+
     let super::Response {
         active,
         session,
         connection: connect,
         ..
     } = response;
-    let (members, quota) = release;
     let native = 'external: {
         let (native, fixed) = match result {
-            Written::Inline(native) => (native, None),
-            Written::Fixed(mut native, body) => {
+            output::raw::Written::Inline => (native, None),
+            output::raw::Written::Fixed(body) => {
                 if native
                     .get_mut()
                     .header()
                     .write_slice(body.as_slice())
                     .is_err()
                 {
-                    break 'external write::raw::Output::stage(native, body);
+                    break 'external write::raw::Turn::stage(native, body);
                 }
                 (native, Some(body.len()))
             }
-            Written::External(native) => break 'external native,
-            Written::Stream(native, (_, slot)) => {
+            output::raw::Written::External(()) => {
+                // SAFETY: this result retained its body in the original output.
+                break 'external unsafe { write::raw::Staged::take_body(native) };
+            }
+            output::raw::Written::Stream((_, slot)) => {
                 drop(slot);
-                write::raw::Output::finish_wake(native, (*connect).into());
-                output::ready::<_, _, FRESH, 1>(life, exchange);
+                write::raw::Turn::finish_wake(native, (*connect).into());
+                ready::<_, _, FRESH, 1>(life, exchange);
                 let empty = hold::Charge::default();
                 life.commit(session, exchange, 0, empty);
                 life.accept(session, exchange, empty);
                 return Ok(());
             }
-            Written::Rejected(mut native, error) => {
-                native.get_mut().truncate(mark);
+            output::raw::Written::Rejected(error) => {
                 if !matches!(error, wire::Failure::Route(_)) {
                     life.diagnostic(&error);
                 }
                 *connect = Connection::Close;
                 let body = error.body();
                 unsafe {
-                    output::raw::release(members, active, quota);
+                    release(members, active, quota);
                 }
                 if body.is_empty() {
-                    write::raw::Output::finish(native, (*connect).into());
+                    write::raw::Turn::discard(native, (*connect).into());
                 } else {
-                    let native = write::raw::Output::stage(native, body);
-                    write::raw::Output::try_publish(
+                    native.get_mut().truncate(0);
+                    let native = write::raw::Turn::stage(native, body);
+                    write::raw::Staged::try_publish(
                         native,
                         L::TransportTag::default(),
                         (*connect).into(),
                     )?;
                 }
-                output::ready::<_, _, FRESH, 0>(life, exchange);
+                ready::<_, _, FRESH, 0>(life, exchange);
                 exchange.retire(life, life::Outcome::Rejected);
                 return Ok(());
             }
         };
-        let written = match Capture::<dispatch::Sync>::record(capture) {
-            Some(record) => {
-                let copied = session::copied(life, exchange, take(record));
-                Some(fixed.unwrap_or(copied))
-            }
-            None => None,
-        };
+        let written = session::recorded_bytes(life, exchange, capture, fixed);
         unsafe {
-            output::raw::release(members, active, quota);
+            release(members, active, quota);
         }
-        write::raw::Output::finish(native, (*connect).into());
-        output::ready::<_, _, FRESH, 0>(life, exchange);
+        drop(write::raw::Turn::finish(native, (*connect).into()));
+        ready::<_, _, FRESH, 0>(life, exchange);
         if let Some(len) = written {
             let empty = hold::Charge::default();
             life.commit_link(session, exchange, len, empty, empty);
@@ -142,15 +155,15 @@ where
         None => {
             let tag = L::TransportTag::default();
             unsafe {
-                output::raw::release(members, active, quota);
+                release(members, active, quota);
             }
-            write::raw::Output::try_publish(native, tag, (*connect).into())?;
-            output::ready::<_, _, FRESH, 0>(life, exchange);
+            write::raw::Staged::try_publish(native, tag, (*connect).into())?;
+            ready::<_, _, FRESH, 0>(life, exchange);
         }
         Some(record) => {
             let fact = take(record);
             session::copied(life, exchange, fact);
-            let (native, len, charge) = write::raw::Output::measure(native);
+            let (native, len, charge) = write::raw::Staged::measure(native);
             let linked = match fact {
                 Record::Linked => charge,
                 Record::Copied(_) | Record::None => hold::Charge::default(),
@@ -161,10 +174,10 @@ where
                 L::TransportTag::default()
             };
             unsafe {
-                output::raw::release(members, active, quota);
+                release(members, active, quota);
             }
-            write::raw::Output::try_publish(native, tag, (*connect).into())?;
-            output::ready::<_, _, FRESH, 0>(life, exchange);
+            write::raw::Staged::try_publish(native, tag, (*connect).into())?;
+            ready::<_, _, FRESH, 0>(life, exchange);
             life.commit_link(session, exchange, len, charge, linked);
             life.accept(session, exchange, charge);
         }

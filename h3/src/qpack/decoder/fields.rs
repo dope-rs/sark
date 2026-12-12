@@ -4,10 +4,7 @@ use o3::buffer::{pool, write};
 use sark_http::field::{
     Indexing,
     metadata::{
-        block,
-        block::buffer,
-        lower,
-        map::record,
+        block, lower,
         packed::Decoded,
         section::{
             rules,
@@ -18,7 +15,7 @@ use sark_http::field::{
 };
 
 use crate::qpack::{
-    self, Literal,
+    Literal,
     decoder::{Error, ingress, inputs, lines},
     identity::Identity,
 };
@@ -42,13 +39,19 @@ impl<'a> RawOutput<'a> {
             remaining: left,
         }
     }
+}
 
-    pub(super) fn push<S: crate::Source + ?Sized>(
+impl lines::Sink for RawOutput<'_> {
+    fn literal<S: crate::Source + ?Sized>(
         &mut self,
-        name: Literal<'_, S>,
+        name: Name<'_, S>,
         value: Literal<'_, S>,
         indexing: Indexing,
     ) -> Result<(), Error> {
+        let name = match name {
+            Name::Known(name) => Literal::raw_span(name.span()),
+            Name::Literal(name) => name,
+        };
         let budget = subtract(self.remaining, 32)?;
         let mut field = self.fields.try_field()?;
         let limit = name.write_to(&mut field, budget)?;
@@ -56,11 +59,9 @@ impl<'a> RawOutput<'a> {
         Ok(field.finish(budget - limit, indexing)?)
     }
 
-    pub(super) fn push_proven(
-        &mut self,
-        name: record::Span<'_>,
-        value: record::Span<'_>,
-    ) -> Result<(), Error> {
+    fn indexed(&mut self, name: block::Named<'_>, value: block::Valued<'_>) -> Result<(), Error> {
+        let name = name.span();
+        let value = value.span();
         let limit = subtract(subtract(self.remaining, 32)?, name.len())?;
         self.remaining = subtract(limit, value.len())?;
         let mut field = self.fields.try_field()?;
@@ -115,22 +116,12 @@ impl<'a, P: rules::Policy, C: block::Initial> FieldOutput<'a, P, C> {
         scratch: &mut Scratch,
         encoder: &ingress::State,
     ) -> Result<(), Error> {
-        let (input, required, base) = plan.into_parts();
-        let lines = lines::Lines {
-            input,
-            base,
-            output: lines::Fields::<P, A, C> {
-                output: self,
-                scratch,
-                push: PhantomData,
-            },
+        let output = lines::Fields::<P, A, C> {
+            output: self,
+            scratch,
+            push: PhantomData,
         };
-        match required {
-            qpack::Requirement::Static => lines.decode(lines::Static),
-            qpack::Requirement::Dynamic(required) => {
-                lines.decode(lines::Dynamic::new(&encoder.table(), required))
-            }
-        }
+        plan.decode(encoder, output)
     }
 
     pub(crate) fn finish(self) -> Result<decode::Final<P, C>, Error> {
@@ -161,7 +152,7 @@ impl<'a, P: rules::Policy, C: block::Initial> FieldOutput<'a, P, C> {
                 self.scratch,
                 rule,
                 name.span(),
-                value.span(),
+                value,
                 Indexing::Allowed,
             )
             .map_err(Into::<lower::Error>::into)?;
@@ -203,7 +194,7 @@ impl<'a, P: rules::Policy, C: block::Initial> FieldOutput<'a, P, C> {
                         self.scratch,
                         rule,
                         name.span(),
-                        value.span(),
+                        value,
                         indexing,
                     )
                     .map_err(Into::<lower::Error>::into)?;
@@ -217,14 +208,11 @@ impl<'a, P: rules::Policy, C: block::Initial> FieldOutput<'a, P, C> {
 
 #[derive(Default)]
 pub(crate) struct Scratch {
-    name: buffer::Buffer<block::Scan>,
-    value: buffer::Buffer<block::Value>,
+    name: Vec<u8>,
+    value: Vec<u8>,
 }
 
 const _: () = {
     assert!(core::mem::size_of::<RawOutput<'static>>() == 2 * core::mem::size_of::<usize>());
-    assert!(
-        size_of::<Scratch>()
-            == size_of::<buffer::Buffer<block::Scan>>() + size_of::<buffer::Buffer<block::Value>>()
-    );
+    assert!(size_of::<Scratch>() == 2 * size_of::<Vec<u8>>());
 };

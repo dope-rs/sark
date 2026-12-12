@@ -21,15 +21,18 @@ use sark_http::{
 
 use crate::{
     conn::{
-        self,
+        self, Refusal,
+        event::Cancellation,
         io::{
             Prepared,
             prepared::Section,
-            write::{self, Entry, budget, plan::Plan},
+            write::{self, Entry, Fin, plan::Plan},
         },
         output,
     },
-    frame, stream,
+    frame,
+    qpack::ledger,
+    stream,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +40,28 @@ pub enum Error {
     Empty,
     Length(varint::Overflow),
     Output(output::Overflow),
+}
+
+pub(crate) trait Frame<'d>: Sized {
+    fn admit(self) -> Result<(output::WriteCharge, impl Into<output::Content<'d>>), (Error, Self)>;
+}
+
+impl<'d> Frame<'d> for Buffer<'d> {
+    fn admit(self) -> Result<(output::WriteCharge, impl Into<output::Content<'d>>), (Error, Self)> {
+        Data::try_new(self).map(|body| (body.plan.charge(), body))
+    }
+}
+
+impl<'d> Frame<'d> for &inline::Bytes {
+    fn admit(self) -> Result<(output::WriteCharge, impl Into<output::Content<'d>>), (Error, Self)> {
+        Ok((output::WriteCharge::new(self.len(), 0), self))
+    }
+}
+
+impl<'d> From<Data<'d>> for output::Content<'d> {
+    fn from(body: Data<'d>) -> Self {
+        body.plan.into_content()
+    }
 }
 
 /// A nonempty DATA frame with validated wire and retention charges.
@@ -64,10 +89,6 @@ impl<'d> Data<'d> {
         };
         Ok(Self { plan })
     }
-
-    pub(super) fn entry(self, boundary: Boundary) -> Entry<'d> {
-        Entry::planned(budget::WriteClass::Regular, self.plan, boundary)
-    }
 }
 
 /// Ordinary response owners whose initial QPACK references remain unpublished.
@@ -75,15 +96,24 @@ pub struct Pending<'d, I> {
     pub(super) initial: I,
     pub(super) fields: Entry<'d>,
     pub(super) trailing: Option<Entry<'d>>,
+    pub(super) charge: output::WriteCharge,
+    pub(super) section: Option<ledger::Deferred>,
 }
 
 impl<'d, I> Pending<'d, I> {
     pub(crate) fn discard<P: rules::Policy, A: rules::Push, H: block::Initial>(
         owner: slot::Occupied<'_, Self>,
         reply: Reply<'_, 'd, P, A, H>,
-        target: stream::Target,
+        target: (stream::Target, Option<Cancellation>),
     ) {
-        reply.discard(target);
+        let (target, cancel) = target;
+        if cancel.is_none() && owner.section.is_some() {
+            reply
+                .conn
+                .qpack
+                .qpack_encoder
+                .cancel(target.stream_id().get());
+        }
         drop(owner);
     }
 }
@@ -117,21 +147,8 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Reply<'a, 'd, 
         Self { conn }
     }
 
-    pub(crate) fn discard(self, target: stream::Target) {
-        self.conn
-            .qpack
-            .qpack_encoder
-            .cancel(target.stream_id().get());
-    }
-
-    pub fn finish(self, target: impl Into<stream::Target>) -> Result<hold::Charge, conn::Error> {
-        let conn = self.conn;
-        let target = target.into();
-        let prefix = frame::Prefix::Inline(inline::Bytes::new());
-        let retained = prefix.retention();
-        let entry = Entry::single(budget::WriteClass::Regular, prefix, Boundary::End);
-        conn.queues.enqueue(target, entry)?;
-        Ok(retained)
+    pub fn finish(self, target: impl Into<stream::Target>) -> Result<(), Refusal> {
+        self.conn.queues.enqueue::<false>(target.into(), Fin)
     }
 
     /// Admits one data chunk, returning the same owners when refused. The payload
@@ -142,8 +159,9 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Reply<'a, 'd, 
         target: impl Into<stream::Target>,
         data: T,
         boundary: Boundary,
-    ) -> Result<hold::Charge, (conn::Error, T)> {
-        match self.send_with::<evidence::On, _>(target.into(), (try_data(data)?, boundary)) {
+    ) -> Result<hold::Charge, (Refusal, T)> {
+        let plan = try_data(data).map_err(|(error, data)| (Refusal::Fatal(error), data))?;
+        match self.send_with::<evidence::On, _>(target.into(), (plan, boundary)) {
             Ok([charge]) => Ok(charge),
             Err((error, (plan, _))) => Err((error, plan.into_payload())),
         }
@@ -153,31 +171,29 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Reply<'a, 'd, 
         self,
         target: stream::Target,
         input: T,
-    ) -> Result<M::Projection, (conn::Error, T)> {
+    ) -> Result<M::Projection, (Refusal, T)> {
         let conn = self.conn;
-        let ([(_, input)], error) = match conn.queues.try_write::<M, _, 1>([(target, input)]) {
-            Ok(retained) => return Ok(retained),
-            Err(rejected) => rejected.into_parts(),
-        };
-        let error = if conn.queues.is_pressure(&error) {
-            conn.queues
-                .write_budget
-                .check(input.charge(), input.class())
-                .err()
-                .unwrap_or(error)
-        } else {
-            error
-        };
-        Err((error, input))
+        let charge = input.charge();
+        conn.queues
+            .try_write::<M, _, 1, false>(
+                [(target, input)],
+                Ok(charge),
+                output::WriteCharge::default(),
+            )
+            .map_err(|rejected| {
+                let ([(_, input)], error) = rejected.into_parts();
+                (error, input)
+            })
     }
 }
 
 impl<'a, 'd, P: rules::Policy, A: rules::Push> Reply<'a, 'd, P, A, block::Plan> {
-    pub fn prepare<S: field::Source>(
+    pub fn prepare<'out, S: field::Source>(
         self,
         target: impl Into<stream::Target>,
         fields: S,
-    ) -> Result<Prepared<'a, 'd>, conn::Error> {
+        output: slot::Vacant<'out, Prepared<'a, 'd>>,
+    ) -> Result<slot::Occupied<'out, Prepared<'a, 'd>>, conn::Error> {
         let conn = self.conn;
         let target = target.into();
         let capacity = capacity::Count::new((conn.qpack.qpack_encoder.maximum() / 32) as u32);
@@ -189,13 +205,13 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push> Reply<'a, 'd, P, A, block::Plan> 
             conn.settings.peer_settings.as_ref(),
             fields,
         )?;
-        Ok(Prepared::new(
+        Ok(output.insert(Prepared::new(
             fields,
             &mut conn.queues,
             conn.session.qpack_encoder,
             &mut conn.qpack.pending_encoder,
             capacity,
-        ))
+        )))
     }
 }
 

@@ -25,7 +25,7 @@ impl<'a, W> Limited<'a, W> {
     }
 }
 
-impl<W: write::Sink> write::Sink for &mut Limited<'_, W> {
+impl<W: write::Sink> write::Sink for Limited<'_, W> {
     type Error = Error<W::Error>;
 
     fn write_byte(&mut self, byte: u8) -> Result<(), Self::Error> {

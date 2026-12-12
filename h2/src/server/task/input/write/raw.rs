@@ -1,15 +1,16 @@
-use crate::block::Plan;
+use crate::{InlineData, block::Plan};
 use crate::{
-    conn::{DataBlock, event, machine::streams},
+    conn::{Sent, event, machine::streams, outputs::Full},
     server::{
         app::respond,
         response::Count,
-        task::{self, identify, response, timers::Transitions},
+        task::{self, identify, response},
     },
     stream,
 };
-use o3::buffer::hold;
+use o3::{buffer::hold, depot::queue::indexed::lanes::entry};
 use sark_core::{
+    deadline::control::Transitions,
     life::{self, owners},
     manifold::{
         schedule::{ControlTurn, DataTurn, WorkClass},
@@ -29,14 +30,14 @@ pub(in crate::server) unsafe fn head<
     P,
     T,
     const N: usize,
-    const LIVE: bool,
+    Stage: entry::raw::Phase,
     const TAGGED: bool,
     const TASK: bool,
     const COMMIT: bool,
 >(
-    mut output: response::raw::Output<'row, 'd, I, N, LIVE, true, TAGGED>,
+    mut output: response::raw::Output<'row, 'd, I, N, Stage,true, TAGGED>,
     mut writer: streams::Writer<'_, 'd, Plan>,
-    progress: Result<ControlFlow<crate::conn::DataBlock>, crate::conn::Error>,
+    progress: Result<ControlFlow<Full, InlineData>, crate::conn::Error>,
     owner: C,
     end: ControlFlow<life::Outcome, T>,
     mode: &mut M,
@@ -45,14 +46,14 @@ pub(in crate::server) unsafe fn head<
 where
     I: task::raw::Incoming<'d>,
     E: event::Evidence,
-    M: life::Mode<C, stream::Key, Observer: Transitions>,
+    M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
     P: task::raw::Diagnostics<C, M, E, TASK>,
     T: response::raw::End<'d, C>,
 {
     let call = identify(owner, output.key());
-    match progress {
+    let staged = match progress {
         Ok(ControlFlow::Break(block)) => {
-            return ControlTurn::blocked(block).apply(output.retain());
+            return ControlTurn::blocked(block.into()).apply(output.retain());
         }
         Err(error) => {
             drop(output);
@@ -71,41 +72,30 @@ where
             drop(error);
             return ControlTurn::idle();
         }
-        Ok(ControlFlow::Continue(())) => {}
-    }
-    if !output.head().pending.is_empty() {
+        Ok(ControlFlow::Continue(staged)) => staged,
+    };
+    if staged.is_some() || !output.head().pending.is_empty() {
         if TASK {
             output.head().observe(mode, call);
         }
         return unsafe {
-            send::<_, E, _, _, _, _, N, LIVE, false, TASK>(
+            send::<_, E, _, _, _, _, N, Stage,false, TASK>(
                 output.into_body(),
                 writer,
                 owner,
                 end,
                 mode,
                 report,
-                None,
+                staged,
             )
         };
     }
     match end {
         ControlFlow::Break(outcome) => {
             let settled = matches!(output.head().count, Count::Settled);
-            let finished = writer.finish();
+            writer.finish();
             if TASK {
                 output.head().observe(mode, call);
-            }
-            if let Err(error) = finished {
-                drop(output);
-                let error = report.failure(mode, call, error);
-                if TASK {
-                    call.retire(mode, life::Outcome::Rejected);
-                }
-                drop(error);
-                return ControlTurn::idle();
-            }
-            if TASK {
                 call.retire(mode, outcome);
             }
             drop(output);
@@ -119,7 +109,7 @@ where
             if TASK {
                 output.head().observe(mode, call);
             }
-            match unsafe { task.resume(call.stream()) } {
+            match unsafe { task.advance(call.stream(), Boundary::More) } {
                 Ok(()) => {
                     drop(output);
                     ControlTurn::idle()
@@ -146,17 +136,17 @@ pub(in crate::server) unsafe fn send<
     P,
     T,
     const N: usize,
-    const LIVE: bool,
+    Stage: entry::raw::Phase,
     const TAGGED: bool,
     const TASK: bool,
 >(
-    mut output: response::raw::Output<'row, 'd, I, N, LIVE, false, TAGGED>,
+    mut output: response::raw::Output<'row, 'd, I, N, Stage,false, TAGGED>,
     mut writer: streams::Writer<'_, 'd, Plan>,
     owner: C,
     end: ControlFlow<life::Outcome, T>,
     mode: &mut M,
     report: &mut P,
-    staged: Option<ControlFlow<DataBlock, crate::flow::Inline>>,
+    staged: InlineData,
 ) -> ControlTurn<crate::conn::DataBlock>
 where
     I: task::raw::Incoming<'d>,
@@ -168,18 +158,24 @@ where
     let call = identify(owner, output.key());
     let boundary = match &end {
         ControlFlow::Break(_) => Boundary::End,
+        ControlFlow::Continue(_)
+            if matches!(
+                output.pending(),
+                crate::server::response::raw::Pending::Last(_)
+            ) =>
+        {
+            Boundary::End
+        }
         ControlFlow::Continue(_) => Boundary::More,
     };
     let result = match staged {
-        Some(grant) => Ok(grant.map_continue(|credit| {
-            let boundary = if output.pending().is_empty() {
-                boundary
-            } else {
-                Boundary::More
-            };
+        Some(ControlFlow::Break(block)) => Ok(Sent::from(block)),
+        Some(ControlFlow::Continue(credit)) => {
+            let more = !output.pending().is_empty();
+            let boundary = if more { Boundary::More } else { boundary };
             // SAFETY: the same exclusive writer and HEADERS journal issued this DATA grant.
-            unsafe { streams::raw::staged(&mut writer, credit, boundary) }
-        })),
+            Ok(unsafe { streams::raw::staged(&mut writer, credit, boundary, more) })
+        }
         None => writer.send_pending::<TASK, _, _>(
             output.pending(),
             boundary,
@@ -187,48 +183,37 @@ where
         ),
     };
     match result {
-        Ok(ControlFlow::Break(block)) => {
-            ControlTurn::from_step(DataTurn::Blocked(block), WorkClass::Data).apply(output.retain())
+        Ok(sent) if !output.pending().is_empty() => {
+            let step = sent
+                .blocked
+                .map_or(DataTurn::Progress(WorkClass::Data), DataTurn::Blocked);
+            ControlTurn::from_step(step, WorkClass::Data).apply(output.retain())
         }
-        Ok(ControlFlow::Continue(_)) if !output.pending().is_empty() => {
-            ControlTurn::from_step(DataTurn::Progress(WorkClass::Data), WorkClass::Data)
-                .apply(output.retain())
-        }
-        Ok(ControlFlow::Continue(_)) => match end {
-            ControlFlow::Break(outcome) => {
-                let finished = writer.finish();
-                drop(output);
-                match finished {
-                    Ok(()) => {
-                        if TASK {
-                            call.retire(mode, outcome);
-                        }
-                        ControlTurn::from_step(DataTurn::Complete, WorkClass::Data)
+        Ok(_) => {
+            let outcome = match end {
+                ControlFlow::Break(outcome) => outcome,
+                ControlFlow::Continue(task) => {
+                    if let Err((task, code)) = unsafe { task.advance(call.stream(), boundary) } {
+                        drop(output);
+                        unsafe { task.cancel(call, mode) };
+                        report.retired(mode, owner, writer.reset::<E>(code));
+                        call.retire(mode, life::Outcome::Rejected);
+                        return ControlTurn::from_step(DataTurn::Idle, WorkClass::Data);
                     }
-                    Err(error) => {
-                        let error = report.failure(mode, call, error);
-                        if TASK {
-                            call.retire(mode, life::Outcome::Rejected);
-                        }
-                        drop(error);
-                        ControlTurn::from_step(DataTurn::Idle, WorkClass::Data)
+                    if boundary == Boundary::More {
+                        drop(output);
+                        return ControlTurn::from_step(DataTurn::Idle, WorkClass::Data);
                     }
+                    life::Outcome::Completed
                 }
+            };
+            writer.finish();
+            drop(output);
+            if TASK {
+                call.retire(mode, outcome);
             }
-            ControlFlow::Continue(task) => match unsafe { task.resume(call.stream()) } {
-                Ok(()) => {
-                    drop(output);
-                    ControlTurn::from_step(DataTurn::Idle, WorkClass::Data)
-                }
-                Err((task, code)) => {
-                    drop(output);
-                    unsafe { task.cancel(call, mode) };
-                    report.retired(mode, owner, writer.reset::<E>(code));
-                    call.retire(mode, life::Outcome::Rejected);
-                    ControlTurn::from_step(DataTurn::Idle, WorkClass::Data)
-                }
-            },
-        },
+            ControlTurn::from_step(DataTurn::Complete, WorkClass::Data)
+        }
         Err(error) => {
             let code = error.code();
             if TASK {
@@ -272,12 +257,11 @@ pub(in crate::server) unsafe fn commit<
     P,
     A,
     const N: usize,
-    const LIVE: bool,
+    Stage: entry::raw::Phase,
     const TAGGED: bool,
     const TASK: bool,
-    const FRESH: bool,
 >(
-    mut output: response::raw::Output<'row, 'd, I, N, LIVE, true, TAGGED>,
+    output: response::raw::Output<'row, 'd, I, N, Stage,true, TAGGED>,
     prepared: streams::Writer<'carrier, 'd, Plan, true>,
     stored: A,
     owner: C,
@@ -288,7 +272,7 @@ pub(in crate::server) unsafe fn commit<
 where
     I: task::raw::Incoming<'d>,
     E: event::Evidence,
-    M: life::Mode<C, stream::Key, Observer: Transitions>,
+    M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
     P: task::raw::Diagnostics<C, M, E, TASK>,
     A: response::raw::Stored<'d, C>,
 {
@@ -309,31 +293,9 @@ where
             return ControlTurn::idle();
         }
     };
-    let (writer, progress) = if FRESH && !M::ENABLED {
-        streams::raw::publish::<true, _>(prepared)
-    } else {
-        streams::raw::publish::<false, _>(prepared)
-    };
-    if let Ok(ControlFlow::Continue(Some(length))) = progress {
-        if TASK {
-            output.head().observe(mode, call);
-        }
-        // SAFETY: the same exclusive writer just published the corresponding tail header.
-        return unsafe {
-            send::<_, E, _, _, _, _, N, LIVE, false, TASK>(
-                output.into_body(),
-                writer,
-                owner,
-                end,
-                mode,
-                report,
-                Some(length),
-            )
-        };
-    }
-    let progress = progress.map(|step| step.map_continue(|_body| ()).map_break(DataBlock::from));
+    let (writer, progress) = prepared.commit();
     unsafe {
-        head::<_, E, _, _, _, _, N, LIVE, TAGGED, TASK, true>(
+        head::<_, E, _, _, _, _, N, Stage,TAGGED, TASK, true>(
             output, writer, progress, owner, end, mode, report,
         )
     }

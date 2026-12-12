@@ -6,10 +6,7 @@ use o3::{
 use sark_core::manifold::stream::Boundary;
 
 use crate::{
-    conn::{
-        io::write::{self, budget},
-        output,
-    },
+    conn::{io::write, output},
     frame::Prefix,
     stream,
 };
@@ -26,7 +23,7 @@ impl<'d, T: output::Payload<'d>> Plan<T> {
         payload: T,
         charge: output::WriteCharge,
     ) -> Result<Self, mem::Rejected<T, output::Overflow>> {
-        let prefix = output::WriteCharge::new(1 + usize::from(length.encoded_len()), 0);
+        let prefix = output::WriteCharge::new(output::data_head(length), 0);
         let charge = match prefix.try_add(charge) {
             Ok(charge) => charge,
             Err(error) => return Err(mem::Rejected::new(payload, error)),
@@ -38,7 +35,7 @@ impl<'d, T: output::Payload<'d>> Plan<T> {
         })
     }
 
-    pub(super) fn into_content(self) -> output::Content<'d> {
+    pub(in crate::conn::io) fn into_content(self) -> output::Content<'d> {
         let payload = self.payload.into_payload();
         if let Some(Buffer::Inline(body)) = &payload {
             const { assert!(inline::CAPACITY < 64) }
@@ -68,29 +65,25 @@ impl<T> Plan<T> {
 }
 
 impl<'d, T: output::Payload<'d>> write::Stage<'d> for (Plan<T>, Boundary) {
-    fn class(&self) -> budget::WriteClass {
-        budget::WriteClass::Regular
-    }
+    const REJECT_OVERSIZED: bool = true;
 
     fn charge(&self) -> output::WriteCharge {
         self.0.charge()
     }
 
-    fn into_write(self, target: stream::Target) -> output::Write<'d> {
+    fn into_write(self, target: stream::Identity) -> output::Write<'d> {
         output::Write::new(target, self.0.into_content(), self.1)
     }
 }
 
 impl<'d, T: output::Payload<'d>> write::Stage<'d> for (slot::Occupied<'_, Plan<T>>, Boundary) {
-    fn class(&self) -> budget::WriteClass {
-        budget::WriteClass::Regular
-    }
+    const REJECT_OVERSIZED: bool = true;
 
     fn charge(&self) -> output::WriteCharge {
         self.0.charge()
     }
 
-    fn into_write(self, target: stream::Target) -> output::Write<'d> {
+    fn into_write(self, target: stream::Identity) -> output::Write<'d> {
         (self.0.into_inner(), self.1).into_write(target)
     }
 }

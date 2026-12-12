@@ -120,12 +120,7 @@ impl<'a> Feedback<'a> {
 
     pub(in crate::conn) fn try_prepend(self, prefix: u8) -> Result<(), conn::Error> {
         let limit = Self::limit(self.wire, self.budget, 0);
-        let feedback = self.wire.try_prefix(prefix, limit)?;
-        Prepared {
-            feedback,
-            budget: self.budget,
-        }
-        .commit();
+        self.budget.record(self.wire.try_prefix(prefix, limit)?);
         Ok(())
     }
 }

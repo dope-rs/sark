@@ -47,7 +47,7 @@ fn keeps_payload_prefix() {
 #[test]
 fn reserves_data_once() {
     let mut conn = Connection::<_, _, block::Plan>::new().expect("connection");
-    let stream = Id::new(0).expect("stream");
+    let stream = Id::ZERO;
     let payload = [0xa5; 128];
     let error = Tracker::fail_after(0, || {
         Send::new(&mut conn).data(stream, &payload, Boundary::End)

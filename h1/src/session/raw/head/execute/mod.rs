@@ -1,20 +1,16 @@
-mod declared;
 mod response;
 
 use crate::{
-    route::PolicyOf,
     server::deadline,
-    session::{self, output, upgrade},
+    session::{self, output::Activity, upgrade},
     switch,
     wire::{
         self,
-        head::Connection,
-        output::{Encoder, Headers, Mode, Written, copied},
+        output::{self, Encoder, Headers, copied, select_gzip},
     },
 };
 use core::{
     borrow::{Borrow, BorrowMut},
-    ops::ControlFlow,
     ptr,
 };
 use dope::{
@@ -31,7 +27,9 @@ use sark_core::{
     manifold::{self, Invoke, task::response::StreamSlot},
     route::{self, Project},
 };
+use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
+    field::date::Value as _,
     owner::evidence::Cause,
     payload::{compress, response::dispatch},
     request,
@@ -41,8 +39,6 @@ pub trait Execute<
     'env,
     'd,
     const POLLED: bool,
-    const REPEAT: bool,
-    const QUOTA: usize,
     const FAMILY: usize,
     const CONNECT: bool,
     const OP: usize,
@@ -62,7 +58,8 @@ pub trait Execute<
     /// Inactive parents; source is ReadHead-issued or disjoint stored head; input/Turn are issuing owners.
     /// Borrow disjoint output fields until value/source consumption ends, then whole owners.
     unsafe fn execute<
-        'out,
+        'turn,
+        'step,
         'a,
         'w,
         const HEAD: bool,
@@ -71,14 +68,14 @@ pub trait Execute<
         Source,
         Value: BorrowMut<Self>,
     >(
-        native: super::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+        native: super::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
         source: slot::Occupied<'_, Source>,
         value: Value,
-        advance: session::raw::Consumption<'_, '_, D::Wire>,
+        advance: session::raw::Consumption<'_, '_>,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         message: session::raw::Message<conn::Id<'d, ID>, ()>,
-        inputs: session::raw::Resources<'env, '_, D::State, D::Date<'_>, Zip, A, QUOTA>,
-    ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
+        inputs: session::raw::Resources<'env, '_, D::State, Zip, A, 0>,
+    ) -> session::Step<'step, 'turn, 'd>
     where
         O: request::Source,
         Source: session::raw::Origin<D::Schema, D::Storage, O>;
@@ -89,8 +86,6 @@ impl<
     'd,
     'zip,
     const POLLED: bool,
-    const REPEAT: bool,
-    const Q: usize,
     const OP: usize,
     D,
     ID,
@@ -101,23 +96,14 @@ impl<
     A,
     Key,
     Member,
-> Execute<'env, 'd, POLLED, REPEAT, Q, 0, false, OP, ID, W, L, D, &'zip mut Zip, A> for V
+> Execute<'env, 'd, POLLED, 0, false, OP, ID, W, L, D, &'zip mut Zip, A> for V
 where
     ID: Identity,
     W: Spec + 'd,
     L: deadline::Mode<'d, ID, TransportTag: 'd>,
-    D: for<'stamp> super::Head<
-            'env,
-            'd,
-            ID,
-            W,
-            L,
-            OP,
-            Wire = *const [u8],
-            Date<'stamp> = Option<&'stamp [u8; 29]>,
-        >,
-    D::Activity: output::Activity<Key>,
-    D::Route: manifold::Route<D::State, Request = D::Schema> + PolicyOf,
+    D: super::Head<'env, 'd, ID, W, L, OP>,
+    D::Activity: Activity<Key>,
+    D::Route: manifold::Route<D::State, Request = D::Schema>,
     D::Schema: route::Schema<Head = D::Storage>,
     Zip: compress::Compression,
     A: StreamSlot<
@@ -131,7 +117,8 @@ where
     for<'value> D::Route: Invoke<'d, D::State, &'value mut V>,
 {
     unsafe fn execute<
-        'out,
+        'turn,
+        'step,
         'a,
         'w,
         const HEAD: bool,
@@ -140,18 +127,19 @@ where
         Source,
         Value: BorrowMut<V>,
     >(
-        mut native: super::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+        native: super::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
         source: slot::Occupied<'_, Source>,
         mut value: Value,
-        mut advance: session::raw::Consumption<'_, '_, D::Wire>,
+        advance: session::raw::Consumption<'_, '_>,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         message: session::raw::Message<conn::Id<'d, ID>, ()>,
-        inputs: session::raw::Resources<'env, '_, D::State, D::Date<'_>, &'zip mut Zip, A, Q>,
-    ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
+        inputs: session::raw::Resources<'env, '_, D::State, &'zip mut Zip, A, 0>,
+    ) -> session::Step<'step, 'turn, 'd>
     where
         O: request::Source,
         Source: session::raw::Origin<D::Schema, D::Storage, O>,
     {
+        let mut native = native;
         let cursor = advance.input;
         let turn_ptr = scope.turn;
         let life = &mut *scope.life;
@@ -159,130 +147,88 @@ where
         let response = message.response;
         let session::raw::Resources {
             app,
-            date,
             gzip,
             stream: target,
-            quota,
+            quota: [],
         } = inputs;
-        let (turn, input);
-        let mut native = 'failed: {
-            let kept;
-            let native = 'inline: {
-                // SAFETY: the issuing Turn has disjoint writer and remaining fields.
-                let writer = unsafe { &mut *ptr::addr_of_mut!((*turn_ptr).writer) };
-                let head = Borrow::<session::raw::HeadData<D::Schema, O>>::borrow(&*source);
-                let body = BorrowMut::<V>::borrow_mut(&mut value);
-                let outcome = 'reply: {
-                    let request =
-                        match <D::Schema as Project<'d, &mut V>>::try_view::<O>(head, body) {
-                            Ok(request) => request,
-                            Err(error) => {
-                                drop(target);
-                                let cause = <D::Schema as Project<'d, &mut V>>::reject(error);
-                                break 'reply Written::Rejected(
-                                    native,
-                                    wire::Failure::Route(cause),
-                                );
-                            }
-                        };
-                    let mut reply =
-                        <D::Route as Invoke<'d, D::State, &mut V>>::invoke::<O>(request, app);
-                    let policy = <D::Route as PolicyOf>::POLICY;
-                    let coding = response.coding();
-                    let headers = Headers {
-                        value: date,
-                        policy,
-                        response,
-                    };
-                    let mode = Mode::select::<POLLED>(policy.mode, coding, gzip);
-                    'borrowed: {
-                        if !POLLED && coding.allows_plain() && matches!(mode, Mode::Plain) {
-                            if let Some(head) = <<D::Route as Invoke<'d, D::State, &mut V>>::Response<
+        let kept;
+        let native = 'inline: {
+            // SAFETY: the issuing Turn has disjoint writer and remaining fields.
+            let writer = unsafe { &mut *ptr::addr_of_mut!((*turn_ptr).writer) };
+            let head = Borrow::<session::raw::HeadData<D::Schema, O>>::borrow(&*source);
+            let body = BorrowMut::<V>::borrow_mut(&mut value);
+            let outcome = 'reply: {
+                let request = match <D::Schema as Project<'d, &mut V>>::try_view::<O>(head, body) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        drop(target);
+                        let cause = <D::Schema as Project<'d, &mut V>>::reject(error);
+                        break 'reply output::raw::Written::Rejected(wire::Failure::Route(cause));
+                    }
+                };
+                let reply = <D::Route as Invoke<'d, D::State, &mut V>>::invoke::<O>(request, app);
+                // SAFETY: the clock is disjoint from the writer and its output.
+                let stamp = <D::Output as PolicyOf>::Stamp::load(unsafe { (*turn_ptr).clock });
+                let date = stamp.value();
+                let coding = response.coding();
+                let gzip = select_gzip::<D::Output, POLLED, _>(coding, gzip);
+                'borrowed: {
+                    if !POLLED
+                            && coding.allows_plain()
+                            && gzip.is_none()
+                            && let Some(head) = <<D::Route as Invoke<'d, D::State, &mut V>>::Response<
                                 '_,
                             > as dispatch::Emit<'_, 'd, D::Route>>::DECLARED
-                                && let Some(len) =
-                                    declared::write(head, headers, native.get_mut().header())
+                        {
+                            let header = native.get_mut().header();
+                            if let Some(len) =
+                                response.declared::<D::Output, _>(head, date, header)
                             {
                                 copied::<false>(&mut writer.capture, len, len, Cause::Inline);
                                 drop(reply);
                                 drop(target);
-                                if FRESH
-                                    && REPEAT
-                                    && <D::Route as manifold::Route<D::State>>::DECLARATION
-                                        .is_some()
-                                    && <L as deadline::Mode<'d, ID>>::REPEAT.is_some()
-                                    && matches!(response.connection(), Connection::KeepAlive)
-                                {
-                                    // SAFETY: the input prefix and first response have both been admitted.
-                                    unsafe {
-                                        declared::repeat(
-                                            native.get_mut().header(),
-                                            writer.checkpoint,
-                                            &*advance.wire,
-                                            &mut advance.consumed,
-                                            &mut (*turn_ptr).writer.remaining,
-                                        )
-                                    };
-                                }
                                 break 'borrowed;
                             }
-                            reply = match dispatch::Emit::<'_, 'd, D::Route>::into_exact(reply) {
-                                Ok(reply) => {
-                                    let result = headers.exact(
-                                        native.get_mut().header(),
-                                        reply,
-                                        &mut writer.capture,
-                                    );
-                                    let outcome = match result {
-                                        Ok(None) => {
-                                            drop(target);
-                                            break 'borrowed;
-                                        }
-                                        Ok(Some(body)) => Written::External(
-                                            write::raw::Output::stage(native, body),
-                                        ),
-                                        Err(error) => Written::Rejected(native, error.into()),
-                                    };
-                                    drop(target);
-                                    break 'reply outcome;
-                                }
-                                Err(reply) => reply,
-                            };
                         }
-                        break 'reply dispatch::Emit::<'_, 'd, D::Route>::consume(
-                            reply,
-                            Encoder::<_, _, _, _, POLLED> {
-                                native,
-                                date: headers,
-                                mode,
-                                id: None,
-                                capture: &mut writer.capture,
-                                stream: target,
-                            },
-                        );
-                    }
-                    drop(value);
-                    kept =
-                        <Source as session::raw::Origin<D::Schema, D::Storage, O>>::release(source);
-                    break 'inline native;
-                };
-                if !HEAD
-                    && !POLLED
-                    && let Written::Rejected(_, cause) = &outcome
-                {
-                    exchange.retire(life, life::Outcome::Rejected);
-                    life.diagnostic(cause);
-                    writer.output.reason = Some(cause.body());
+                    break 'reply dispatch::Emit::<'_, 'd, D::Route>::consume(
+                        reply,
+                        Encoder::<_, _, _, _, _, POLLED> {
+                            native: session::Admitted::<_, { session::MINIMUM }>(native.get_mut()),
+                            date: Headers::<D::Output>::new(date, response),
+                            gzip,
+                            id: None,
+                            capture: &mut writer.capture,
+                            stream: target,
+                        },
+                    );
                 }
                 drop(value);
                 kept = <Source as session::raw::Origin<D::Schema, D::Storage, O>>::release(source);
-                // SAFETY: consumption ended the reply's input and writer borrows.
-                (turn, input) = unsafe { (&mut *turn_ptr, &mut *cursor) };
-                match outcome {
-                    Written::Inline(native) if !POLLED => break 'inline native,
-                    Written::Inline(native) => {
-                        drop(kept);
-                        if response::poll::<HEAD, false, _, _, _, _, _>(
+                break 'inline native;
+            };
+            if !HEAD
+                && !POLLED
+                && let output::raw::Written::Rejected(cause) = &outcome
+            {
+                exchange.retire(life, life::Outcome::Rejected);
+                life.diagnostic(cause);
+                writer.output.reason = Some(cause.body());
+            }
+            drop(value);
+            kept = <Source as session::raw::Origin<D::Schema, D::Storage, O>>::release(source);
+            if !POLLED && matches!(&outcome, output::raw::Written::Inline) {
+                drop(outcome);
+                break 'inline native;
+            }
+            // SAFETY: any staged body belongs to this output.
+            let outcome = unsafe { outcome.retain() };
+            match outcome {
+                output::raw::Written::Inline => {
+                    drop(kept);
+                    // SAFETY: the completed reply no longer borrows the writer or input.
+                    let (turn, input) = unsafe { (&mut *turn_ptr, &mut *cursor) };
+                    unsafe {
+                        response::poll::<HEAD, false, _, _, _, _, _>(
                             turn,
                             life,
                             exchange,
@@ -290,80 +236,78 @@ where
                             advance.consumed,
                             response.connection(),
                         )
-                        .is_break()
-                        {
-                            break 'failed native;
-                        }
-                        turn.writer.capture = Default::default();
-                        return ControlFlow::Continue(native);
-                    }
-                    Written::Fixed(native, body) => {
-                        return unsafe {
-                            response::immediate::<HEAD, 1, ID, W, L, D, _>(
-                                native,
-                                [body],
-                                kept,
-                                scope,
-                                message,
-                                advance,
-                            )
-                        };
-                    }
-                    Written::External(native) => {
-                        return ControlFlow::Break(unsafe {
-                            response::external::<HEAD, ID, W, L, D, _>(
-                                native, kept, scope, message, advance,
-                            )
-                        });
-                    }
-                    Written::Stream(native, (key, member)) => {
-                        for credit in quota {
-                            *credit -= 1;
-                        }
-                        output::Activity::park(&mut turn.writer.output.active, key);
-                        drop(kept);
-                        return ControlFlow::Break(unsafe {
-                            response::stream::<HEAD, ID, W, L, D, _>(
-                                native, member, scope, message, advance,
-                            )
-                        });
-                    }
-                    Written::Rejected(native, cause) => {
-                        response::reject::<HEAD, POLLED, _, _>(
-                            life,
-                            exchange,
-                            &mut turn.writer.output.reason,
-                            cause,
-                            kept,
-                        );
-                        break 'failed native;
-                    }
+                    };
+                    turn.writer.capture = Default::default();
+                    return native.again();
                 }
-            };
-            return unsafe {
-                response::immediate::<HEAD, 0, ID, W, L, D, _>(
-                    native,
-                    [],
-                    kept,
-                    scope,
-                    message,
-                    advance,
-                )
-            };
+                output::raw::Written::Fixed(body) => {
+                    return unsafe {
+                        response::immediate::<HEAD, 1, ID, W, L, D, _>(
+                            native,
+                            [body],
+                            kept,
+                            scope,
+                            message,
+                            advance,
+                        )
+                    };
+                }
+                output::raw::Written::External(()) => {
+                    let (native, done) = native.take();
+                    return done.finish(unsafe {
+                        // SAFETY: the lease was disarmed for this output's own staged body.
+                        let native = write::raw::Staged::take_body(native);
+                        response::external::<HEAD, ID, W, L, D, _>(
+                            native, kept, scope, message, advance,
+                        )
+                    });
+                }
+                output::raw::Written::Stream((key, member)) => {
+                    Activity::park(&mut writer.output.active, key);
+                    drop(kept);
+                    let (native, done) = native.take();
+                    return done.finish(unsafe {
+                        response::stream::<HEAD, ID, W, L, D, _>(
+                            native, member, scope, message, advance,
+                        )
+                    });
+                }
+                output::raw::Written::Rejected(cause) => {
+                    response::reject::<HEAD, POLLED, _, _>(
+                        life,
+                        exchange,
+                        &mut writer.output.reason,
+                        cause,
+                        kept,
+                    );
+                    // SAFETY: the rejected reply has released the writer and input loans.
+                    let (turn, input) = unsafe { (&mut *turn_ptr, &mut *cursor) };
+                    turn.writer.rewind(native.get_mut());
+                    return native.idle(turn, unsafe { &*scope.state }, input, life, None);
+                }
+            }
         };
-        turn.writer.rewind(&mut native);
-        ControlFlow::Break(turn.idle(unsafe { &*scope.state }, input, native, life))
+        unsafe {
+            response::immediate::<HEAD, 0, ID, W, L, D, _>(
+                native,
+                [],
+                kept,
+                scope,
+                message,
+                advance,
+            )
+        }
     }
 }
 
 impl<'env, 'd, const FAMILY: usize, const OP: usize, D, ID, W, L, V>
-    Execute<'env, 'd, true, false, 0, FAMILY, true, OP, ID, W, L, D, (), ()> for V
+    Execute<'env, 'd, true, FAMILY, true, OP, ID, W, L, D, (), ()> for V
 where
     'd: 'env,
     ID: Identity,
     W: Spec + 'd,
     L: deadline::Mode<'d, ID, TransportTag: 'd>,
-    D: for<'stamp> super::Head<'env, 'd, ID, W, L, OP, Wire = (), Date<'stamp> = ()>
+    D: super::Head<'env, 'd, ID, W, L, OP>
         + duplex::Construct<<D::Route as duplex::Route<'env, D::State>>::Session, FAMILY>,
     D::Route: duplex::Route<'env, D::State, Request = D::Schema>,
     <D::Route as duplex::Route<'env, D::State>>::Session: duplex::Session<'d>,
@@ -383,7 +327,8 @@ where
         >,
 {
     unsafe fn execute<
-        'out,
+        'turn,
+        'step,
         'a,
         'w,
         const HEAD: bool,
@@ -392,14 +337,14 @@ where
         Source,
         Value: BorrowMut<V>,
     >(
-        native: super::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
+        native: super::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
         source: slot::Occupied<'_, Source>,
         mut value: Value,
-        advance: session::raw::Consumption<'_, '_, D::Wire>,
+        advance: session::raw::Consumption<'_, '_>,
         scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
         message: session::raw::Message<conn::Id<'d, ID>, ()>,
-        inputs: session::raw::Resources<'env, '_, D::State, D::Date<'_>, (), (), 0>,
-    ) -> ControlFlow<session::Completion, super::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
+        inputs: session::raw::Resources<'env, '_, D::State, (), (), 0>,
+    ) -> session::Step<'step, 'turn, 'd>
     where
         O: request::Source,
         Source: session::raw::Origin<D::Schema, D::Storage, O>,

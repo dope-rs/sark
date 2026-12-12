@@ -1,13 +1,13 @@
 use delta::buffer::{self, Storage};
 use dope::core::driver::Seed;
 use dynamic::{hash, mode, plan, table};
-use o3::buffer::write;
+use o3::buffer::write::{self, consume};
 use sark_http::{
     self,
     field::{
         self, Origin,
         metadata::{
-            block::Connect,
+            block::{Connect, table::Group},
             hpack::statics,
             integer,
             map::record::{Entry, Match},
@@ -17,10 +17,27 @@ use sark_http::{
 };
 use table::delta;
 
-use crate::hpack::{
-    capacity,
-    encode::{Create, Error, Mode, fields},
+use crate::{
+    conn::outputs::wire::Wire,
+    hpack::{
+        capacity,
+        encode::{Create, Error, Mode, fields},
+    },
 };
+
+#[sark_gen::field_index(group)]
+const GROUPS: [Group<'static, 1>; 52] = statics::GROUPS;
+
+fn field<F: Origin, const EXACT: bool>(name: &[u8], value: &[u8]) -> Option<Match<usize, usize>> {
+    if let Some(found) = const { statics::TABLE.declared::<F>() } {
+        return found;
+    }
+    let group = group(name)?;
+    Some(Match {
+        name: group.first(),
+        exact: if EXACT { group.exact(value) } else { None },
+    })
+}
 
 pub struct Encoder {
     dyn_table: table::Table<mode::Direct>,
@@ -101,8 +118,7 @@ impl Encoder {
         let mode = self.mode;
         let mut out = write::Append::new(out);
         let prefix = self.prefix(&mut out);
-        let mut draft =
-            delta::Draft::new(delta::Borrow::new(&mut self.dyn_table, &mut self.buffer));
+        let mut draft = delta::Draft::new(&mut self.dyn_table, &mut self.buffer);
         let result = match prefix {
             Err(cause) => {
                 drop(headers);
@@ -110,7 +126,15 @@ impl Encoder {
             }
             Ok(()) => 'fields: {
                 for header in headers {
-                    if let Err(cause) = Self::encode_field(&mut draft, header, &mut out, mode) {
+                    if let Err(cause) = Self::encode_field(&mut draft, header, &mut out, mode)
+                        .and_then(|literal| {
+                            if literal {
+                                mode.write(header.value, &mut out).map_err(Error::Write)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    {
                         break 'fields Err(cause);
                     }
                 }
@@ -141,39 +165,35 @@ impl Encoder {
         Ok(())
     }
 
+    pub(crate) fn journal(&mut self) -> (&mut table::Table<mode::Direct>, &mut Storage) {
+        (&mut self.dyn_table, &mut self.buffer)
+    }
+
     pub(crate) fn finish_block(&mut self) {
         self.pending_minimum = None;
     }
 
-    pub(crate) fn prepare<S, W>(
+    pub(crate) fn prepare<S: field::Source>(
         &mut self,
         source: S,
-        out: &mut W,
+        out: &mut Wire<'_>,
         limit: usize,
         connect: Connect,
         method: Option<&mut response::Method>,
-    ) -> Result<(), fields::Error<W::Error>>
-    where
-        S: field::Source,
-        W: write::Sink,
-    {
+    ) -> Result<(), fields::Error<consume::Error>> {
         let prefix = self.prefix(out).map_err(fields::Error::Write);
-        let mode = self.mode;
-        let draft = delta::Draft::new(delta::Borrow::new(&mut self.dyn_table, &mut self.buffer));
-        let mut sink = fields::Sink::new(draft, mode, out, limit, connect, method);
-        let result = match prefix {
-            Ok(()) => source.emit(&mut sink),
-            Err(error) => Err(error),
-        };
-        match result {
-            Ok(_) => {
-                sink.finish();
-                Ok(())
-            }
-            Err(cause) => {
-                sink.finish();
-                Err(cause)
-            }
+        let draft = delta::Draft::new(&mut self.dyn_table, &mut self.buffer);
+        if let Err(error) = prefix {
+            draft.finish();
+            return Err(error);
+        }
+        if let Some(section) = const { S::EXACT_SECTION }
+            && section.size() <= limit
+        {
+            fields::Sink::new(draft, out, (), connect, method).emit(source)
+        } else {
+            let budget = fields::List::new(limit);
+            fields::Sink::new(draft, out, budget, connect, method).emit(source)
         }
     }
 
@@ -181,33 +201,33 @@ impl Encoder {
         self.buffer.clear();
     }
 
-    pub(in crate::hpack::encode) fn encode_field<W, T: delta::raw::Source, F: Origin>(
-        draft: &mut delta::Draft<T>,
+    pub(in crate::hpack::encode) fn encode_field<W, F: Origin>(
+        draft: &mut delta::Draft<'_>,
         source: F,
         out: &mut W,
         mode: Mode,
-    ) -> Result<(), Error<W::Error>>
+    ) -> Result<bool, Error<W::Error>>
     where
         W: write::Sink,
     {
         let header = source.record();
         if header.indexing == field::Indexing::Never {
-            Self::encode_name::<_, _, F>(draft, header.name, header.indexing, out, mode)
+            Self::encode_name::<_, F>(draft, header.name, header.indexing, out, mode)
                 .map_err(Error::Write)?;
-            return mode.write(header.value, out).map_err(Error::Write);
+            return Ok(true);
         }
-        let fixed = statics::TABLE.lookup::<F>(header.name, header.value);
+        let fixed = field::<F, true>(header.name, header.value);
         let exact = match fixed.as_ref().and_then(|found| found.exact) {
-            None if F::FIELD.is_some() && draft.is_newest(header) => Some(statics::FIRST_DYNAMIC),
+            None if F::FIELD.is_some() && draft.is_newest(source) => Some(statics::FIRST_DYNAMIC),
             exact => exact,
         };
         if let Some(index) = exact {
             integer::PrefixedInt::<7>::new(index as u64)
                 .try_encode(0x80, out)
                 .map_err(Error::Write)?;
-            return Ok(());
+            return Ok(false);
         }
-        let mut query = (draft.max_size() != 0).then(|| draft.query(header));
+        let query = (draft.max_size() != 0).then(|| draft.query(header));
         let dynamic = match query.as_ref() {
             Some(query) if fixed.is_some() => Match {
                 exact: query.exact_index(),
@@ -221,17 +241,20 @@ impl Encoder {
             integer::PrefixedInt::<7>::new(absolute as u64)
                 .try_encode(0x80, out)
                 .map_err(Error::Write)?;
-            return Ok(());
+            return Ok(false);
         }
+        let named = fixed.is_none();
         let name_id = match fixed {
             Some(found) => Some(found.name),
             None => dynamic.name.map(|index| statics::FIRST_DYNAMIC + index),
         };
-        let indexed = match query.as_mut().map(|query| query.try_insert()) {
-            Some(Ok(())) => true,
-            Some(Err(delta::Failure::Fault(cause))) => return Err(Error::Dynamic(cause)),
-            None | Some(Err(_)) => false,
-        };
+        let indexed = query.is_some_and(|mut query| {
+            if named {
+                query.try_insert::<true>().is_ok()
+            } else {
+                query.try_insert::<false>().is_ok()
+            }
+        });
         match name_id {
             Some(index) => {
                 if indexed {
@@ -250,11 +273,11 @@ impl Encoder {
                 mode.write(header.name, out).map_err(Error::Write)?;
             }
         }
-        mode.write(header.value, out).map_err(Error::Write)
+        Ok(true)
     }
 
-    pub(in crate::hpack::encode) fn encode_name<W, T: delta::raw::Source, F: Origin>(
-        draft: &delta::Draft<T>,
+    pub(in crate::hpack::encode) fn encode_name<W, F: Origin>(
+        draft: &delta::Draft<'_>,
         name: &[u8],
         indexing: field::Indexing,
         out: &mut W,
@@ -263,7 +286,7 @@ impl Encoder {
     where
         W: write::Sink,
     {
-        let name_id = match statics::TABLE.lookup::<F>(name, &[]) {
+        let name_id = match field::<F, false>(name, &[]) {
             Some(found) => Some(found.name),
             None if draft.max_size() == 0 => None,
             None => draft
@@ -286,14 +309,4 @@ impl Encoder {
 
 fn try_buffer(limit: usize) -> Result<Storage, buffer::Error> {
     Storage::try_new(limit, limit / dynamic::ENTRY_OVERHEAD)
-}
-
-unsafe impl delta::raw::Source for Encoder {
-    fn parts(&self) -> (&table::Table<mode::Direct>, &Storage) {
-        (&self.dyn_table, &self.buffer)
-    }
-
-    fn parts_mut(&mut self) -> (&mut table::Table<mode::Direct>, &mut Storage) {
-        (&mut self.dyn_table, &mut self.buffer)
-    }
 }

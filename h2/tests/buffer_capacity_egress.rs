@@ -1,5 +1,5 @@
 use sark_h2::conn::outputs::transfer::Prepared;
-use std::ops::ControlFlow;
+use std::{marker::PhantomData, ops::ControlFlow};
 
 use o3::buffer::{pool, segments};
 use sark_h2::{
@@ -7,8 +7,14 @@ use sark_h2::{
     frame::numbers::ErrorCode,
     stream::State,
 };
-use sark_http::field::metadata::block::{Plan, Response};
-use sark_http::literal;
+use sark_http::{
+    field::{
+        self,
+        metadata::block::{Plan, Response},
+    },
+    literal,
+    payload::response::status::Code,
+};
 
 use crate::common::headers::{self, entry};
 
@@ -297,16 +303,13 @@ fn peer_limit_is_atomic() {
     assert!(matches!(
         server.egress().respond(
             id,
-            [
-                literal!(entry(b":status", b"200")),
-                literal!(entry(b"x", b"v"))
-            ],
+            field::Response::new(Code::OK, PhantomData::<headers::Text>),
             Boundary::End,
         ),
         Err(Error::HeaderEncode(fields::Error::List {
             used: 42,
-            name: 1,
-            value: 1,
+            name: 12,
+            value: 25,
             limit: 48,
         }))
     ));
@@ -375,7 +378,7 @@ fn local_limit_is_atomic() {
         &mut false,
     )
     .expect("response stream");
-    writer.finish().expect("finish the admitted stream");
+    writer.finish();
     assert!(matches!(
         result,
         Err(Error::HeaderEncode(fields::Error::List {
@@ -404,6 +407,6 @@ fn local_limit_is_atomic() {
         &mut false,
     )
     .expect("response stream");
-    writer.finish().expect("finish the admitted stream");
+    writer.finish();
     assert!(matches!(result, Ok(ControlFlow::Continue(()))));
 }

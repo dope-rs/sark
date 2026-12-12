@@ -44,8 +44,10 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         B: stream::Retain<'d>,
     {
         let event = event.bind(self.session, quic)?;
-        event.drive(self.session, quic, &mut mode::Disabled, ())?;
-        self.session.egress().settle_scope(quic)?;
+        let owner = event.owner;
+        event.drive(self.session, quic, &mut mode::Disabled(()), ())?;
+        let mut net = super::Transport::new(quic, &mut self.session.receive_credits, owner, None);
+        let _ = net.pump::<true, _, _, _, _>(&mut self.session.h3, &mut mode::Disabled(()), ())?;
         Ok(())
     }
 
@@ -77,13 +79,13 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         };
         let mut handle = None;
         let event = match event {
-            event::Event::QpackCancelled { stream_id: id } => {
-                let Some(bound) = self.cancel(quic, id, &mut mode::Disabled, ())? else {
+            event::Event::QpackCancelled { cancel } => {
+                let Some(bound) = self.cancel(quic, cancel, &mut mode::Disabled(()), ())? else {
                     return Ok(io::Step::More);
                 };
                 handle = Some(bound);
                 event::Event::Stopped {
-                    stream_id: id,
+                    stream_id: cancel.stream(),
                     error_code: Code::from_u16(ErrorCode::RequestCancelled.wire_code()),
                     origin: event::Origin::Transport,
                 }
@@ -208,7 +210,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
                 quic.sender().try_reset(
                     handle,
                     code,
-                    &mut owners::Projection::new(&mut mode::Disabled, ()),
+                    &mut owners::Projection::new(&mut mode::Disabled(()), ()),
                 )?;
             }
             if !Status::new(&self.session.h3).is_rejected(*id) {
@@ -279,7 +281,7 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
     pub(in crate::manifold) fn cancel<'scope, const ID: u8, B, C: Copy, O, const TRACKED: usize>(
         &mut self,
         quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
-        id: Id,
+        cancel: event::Cancellation,
         life: &mut O,
         handle: C,
     ) -> Result<Option<resident::Handle<'scope>>, manifold::Error>
@@ -288,7 +290,14 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Ingress<'session, 'd, P,
         O: life::Mode<C, Id>,
         O::Retention: release::Mode,
     {
-        if id.kind() != Kind::ClientBidi || !H::REQUEST && quic.registry().handle(id).is_none() {
+        let id = cancel.stream();
+        if id.kind() != Kind::ClientBidi {
+            return Ok(None);
+        }
+        if cancel.is_settled() {
+            return Ok(quic.registry().handle(id));
+        }
+        if !H::REQUEST && quic.registry().handle(id).is_none() {
             return Ok(None);
         }
         let send = quic.registry().resolve_send(id)?;

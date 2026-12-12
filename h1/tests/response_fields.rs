@@ -2,8 +2,9 @@ pub mod common;
 
 use std::cell::Cell;
 
-use common::fields::{
-    Counted, ENCODED_BODY, ENTRIES, GENERATED_IDENTITY, GROUP, GROUP_ENCODING, HEADERS, IDENTITY,
+use common::{
+    GROUP,
+    fields::{Counted, ENCODED_BODY, ENTRIES, GENERATED_IDENTITY, GROUP_ENCODING, HEADERS, IDENTITY},
 };
 use o3::buffer::write::{self, Sink as _};
 use sark_h1::wire::response::{
@@ -22,7 +23,7 @@ fn head_emits_once() {
     let mut bytes = [0; 512];
     let mut out = write::raw::Slice::new(&mut bytes);
     HEADERS
-        .head::<Code, _, ()>(&mut Writer::exact(out.reborrow()), Code::OK, &fields, 4)
+        .head::<_, ()>(&mut Writer::exact(out.reborrow()), Code::OK, &fields, 4)
         .expect("response head");
     assert_eq!(count.get(), 1);
     assert!(
@@ -38,7 +39,7 @@ fn grouped_capacity() {
     let mut out = write::raw::Slice::new(&mut expected);
     let fields = ENTRIES.iter();
     HEADERS
-        .head::<Code, _, ()>(&mut Writer::exact(out.reborrow()), Code::OK, &fields, 4)
+        .head::<_, ()>(&mut Writer::exact(out.reborrow()), Code::OK, &fields, 4)
         .expect("complete scalar head");
     let length = out.len();
     let copied = fields.copied();
@@ -49,9 +50,9 @@ fn grouped_capacity() {
         let mut left = write::raw::Slice::new(&mut scalar[..capacity]);
         let mut right = write::raw::Slice::new(&mut grouped[..capacity]);
         let first =
-            HEADERS.head::<Code, _, ()>(&mut Writer::exact(left.reborrow()), Code::OK, &copied, 4);
+            HEADERS.head::<_, ()>(&mut Writer::exact(left.reborrow()), Code::OK, &copied, 4);
         let second =
-            HEADERS.head::<Code, _, ()>(&mut Writer::exact(right.reborrow()), Code::OK, &GROUP, 4);
+            HEADERS.head::<_, ()>(&mut Writer::exact(right.reborrow()), Code::OK, &GROUP, 4);
         assert_eq!(second, first, "capacity {capacity}");
         assert_eq!(second.is_ok(), capacity == length);
         assert_eq!(grouped, scalar, "capacity {capacity}");
@@ -65,7 +66,7 @@ fn length_prefix() {
         let mut out = write::raw::Slice::new(&mut bytes[..1 + room]);
         out.write_slice(b"x").expect("existing prefix");
         assert_eq!(
-            Length(123).write(&mut Writer::exact(out.reborrow())),
+            Length::new(123).write(&mut Writer::exact(out.reborrow())),
             Err(Error::WriteCapacity {
                 required,
                 actual: room
@@ -78,23 +79,23 @@ fn length_prefix() {
 
 #[test]
 fn encoding() {
-    recognize([IDENTITY]);
-    recognize(GROUP_ENCODING);
-    recognize(GENERATED_IDENTITY);
+    recognize([IDENTITY], 1);
+    recognize(GROUP_ENCODING, 2);
+    recognize(GENERATED_IDENTITY, 1);
 }
 
-fn recognize(fields: impl field::Source<headers::Application>) {
+fn recognize(fields: impl field::Source<headers::Application>, count: usize) {
     let mut bytes = [0; 512];
     let mut out = write::raw::Slice::new(&mut bytes);
     let encoded = HEADERS
-        .head::<Code, _, bool>(
+        .head::<_, usize>(
             &mut Writer::exact(out.reborrow()),
             Code::OK,
             &fields,
             ENCODED_BODY.len(),
         )
         .expect("encoded head");
-    assert!(encoded);
+    assert_eq!(encoded, count);
     assert!(
         out.into_mut()
             .windows(b"content-encoding: identity\r\n".len())

@@ -20,7 +20,7 @@ pub(crate) const fn kind(section: Section) -> block::Kind {
 pub(in crate::conn) fn continuation(
     header: layout::Header,
     stream: stream::Nonzero,
-) -> Result<frame::Block, conn::Continuation> {
+) -> Result<Option<frame::Block>, conn::Continuation> {
     use numbers::Type;
 
     let id = stream.get();
@@ -36,8 +36,9 @@ pub(in crate::conn) fn continuation(
     }
     let len = header.length.into_usize();
     let chain = frame::Block::from_flags(header.flags);
-    if len == 0 && matches!(chain, frame::Block::More) {
-        return Err(conn::Continuation::Empty(header.stream_id));
+    match (len, chain) {
+        (0, frame::Block::More) => Err(conn::Continuation::Empty(header.stream_id)),
+        (0, frame::Block::End) => Ok(None),
+        (_, chain) => Ok(Some(chain)),
     }
-    Ok(chain)
 }

@@ -61,9 +61,7 @@ fn prepared_owner_rollback() {
     let retained = client.protocol().queued();
     let cursors = pool::Pool::try_new(1, 1).expect("one short prefix slot");
     let prefix = cursors.cursor().expect("the prefix is available");
-    let rejected = Prepared::try_new(client.egress(), prefix)
-        .err()
-        .expect("one byte cannot hold a DATA header");
+    let rejected = Prepared::try_new(client.egress(), prefix).err().expect("one byte cannot hold a DATA header");
     assert!(matches!(
         rejected,
         Reject::Failed {

@@ -236,7 +236,9 @@ pub(super) struct BufferPlans {
 }
 
 impl<R: block::Initial> Validated<R> {
-    pub fn open<'d, F, C, A, E>(self) -> Result<machine::Connection<'d, R, F, C, A, E>, conn::Build>
+    pub fn open<'d, F, C, A, E, P>(
+        self,
+    ) -> Result<machine::Connection<'d, R, F, C, A, E, P>, conn::Build>
     where
         F: rules::Policy,
         C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
@@ -247,10 +249,10 @@ impl<R: block::Initial> Validated<R> {
         self.open_seeded(hash::Seed::new(&seed))
     }
 
-    pub fn open_seeded<'d, F, C, A, E>(
+    pub fn open_seeded<'d, F, C, A, E, P>(
         self,
         seed: hash::Seed,
-    ) -> Result<machine::Connection<'d, R, F, C, A, E>, conn::Build>
+    ) -> Result<machine::Connection<'d, R, F, C, A, E, P>, conn::Build>
     where
         F: rules::Policy,
         C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
@@ -260,11 +262,11 @@ impl<R: block::Initial> Validated<R> {
         self.build(seed, ingress::PrefacePhase::for_role::<R>())
     }
 
-    pub(crate) fn build<'d, F, C, A, E>(
+    pub(crate) fn build<'d, F, C, A, E, P>(
         &self,
         seed: hash::Seed,
         preface: ingress::PrefacePhase,
-    ) -> Result<machine::Connection<'d, R, F, C, A, E>, conn::Build>
+    ) -> Result<machine::Connection<'d, R, F, C, A, E, P>, conn::Build>
     where
         F: rules::Policy,
         C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
@@ -412,8 +414,8 @@ impl<R: block::Initial> Validated<R> {
 
     /// Maximum concurrent streams provisioned in the machine tables.
     #[doc(hidden)]
-    pub const fn stream_count(&self) -> Count {
-        self.streams.capacity()
+    pub const fn stream_count(&self) -> map::Plan {
+        self.streams
     }
 
     /// Exact heap footprint reserved for the HPACK tables.

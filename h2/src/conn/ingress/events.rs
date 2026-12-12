@@ -26,7 +26,7 @@ impl<'a, 'd, P: Policy, E: event::Evidence, R: Initial> Reset<'a, 'd, P, E, R> {
         error: numbers::ErrorCode,
         retired: Option<E::Retired>,
     ) {
-        self.vacant.insert(event::Event::StreamReset {
+        let _ = self.vacant.insert(event::Event::StreamReset {
             stream_id: stream,
             error,
             retired,

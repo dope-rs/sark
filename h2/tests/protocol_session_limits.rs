@@ -53,19 +53,14 @@ fn reuses_resource_capacity() {
     conn.consume(usize::MAX);
     Session::new(&mut conn)
         .assert_feed(Frame::new(3, &block).try_headers(Boundary::End, frame::Block::End));
-    assert!(
-        (Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol fixture"))
-            == (Some((
-                Id::new(3).expect("fixture domain"),
-                ErrorCode::RefusedStream
-            )))
+    Wire::new(conn.protocol().output().0).assert_reset(
+        Id::new(3).expect("fixture domain"),
+        ErrorCode::RefusedStream,
     );
 
     conn.egress()
         .respond(
-            Id::new(1).expect("fixture domain"),
+            Id::FIRST_CLIENT,
             [literal!(entry(b":status", b"200"))],
             Boundary::End,
         )
@@ -105,7 +100,7 @@ fn reuses_peer_limit() {
             .egress()
             .request(request, Boundary::End)
             .expect("protocol scenario precondition"))
-            == (Id::new(1).expect("fixture domain"))
+            == (Id::FIRST_CLIENT)
     );
     assert!(matches!(
         conn.egress().request(request, Boundary::End),
@@ -152,15 +147,7 @@ fn zero_limit_keeps_slots() {
         .try_headers(Boundary::End, frame::Block::End),
     );
     assert_eq!(conn.state().streams().active_len(), 0);
-    assert!(
-        (Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol fixture"))
-            == (Some((
-                Id::new(1).expect("fixture domain"),
-                ErrorCode::RefusedStream
-            )))
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_CLIENT, ErrorCode::RefusedStream);
 }
 
 #[test]
@@ -250,19 +237,13 @@ fn reset_emits_and_evicts() {
     let key = conn
         .state()
         .streams()
-        .get(Id::new(1).expect("fixture domain"))
+        .get(Id::FIRST_CLIENT)
         .map(|(key, _)| key)
         .expect("active fixture stream");
     conn.egress()
         .try_cancel(key, ErrorCode::Cancel)
         .expect("active stream cancellation");
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(1).expect("fixture domain"))
-            .is_some()
-    );
+    assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
     let out = conn.protocol().output().0;
     let h = Header::parse(out).expect("protocol scenario precondition");
     assert!((h.kind) == (frame::numbers::Type::RstStream));
@@ -280,6 +261,6 @@ fn rejects_peer_parity() {
             actual,
             last,
             endpoint: Endpoint::Server,
-        })) if actual == Id::new(2).expect("fixture domain") && last == stream::Id::CONNECTION
+        })) if actual == Id::FIRST_SERVER && last == stream::Id::CONNECTION
     ));
 }

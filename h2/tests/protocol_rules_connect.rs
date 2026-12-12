@@ -119,10 +119,7 @@ fn connect_requires_opt_in() {
                 .egress()
                 .request(standard, Boundary::More)
                 .expect("ordinary CONNECT remains valid after rejected extended CONNECT");
-            assert_eq!(
-                id,
-                sark_h2::stream::Id::new(1).expect("first client stream")
-            );
+            assert_eq!(id, sark_h2::stream::Id::FIRST_CLIENT);
         }
     }
 }

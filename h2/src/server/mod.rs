@@ -4,7 +4,7 @@ use dope::core::driver::settings;
 use dope::manifold::app::receive::limits::Budget;
 use o3::{
     buffer::{resident, storage::Shared},
-    depot::queue::indexed::lanes::entry,
+    depot::{map::keyed::exact::phase, queue::indexed::lanes::entry},
     mem::slot,
 };
 use sark_core::{
@@ -25,20 +25,20 @@ use crate::{
 };
 
 pub mod app;
+pub mod lane;
 pub mod payload;
 #[doc(hidden)]
 pub mod response;
 #[doc(hidden)]
 pub mod runtime;
 pub mod service;
-pub mod state;
 mod target;
 pub mod task;
 
 type Connection<'d, F, E = event::Retirement> =
     machine::Connection<'d, block::Plan, F, Shared<resident::State<'d>>, RejectPush, E>;
 type Selected<'row, 'value, I, O, const N: usize> =
-    credit::raw::Loan<slot::Occupied<'value, entry::raw::Slot<'row, stream::Key, I, N, true>>, O>;
+    credit::raw::Loan<slot::Occupied<'value, entry::raw::Slot<'row, stream::Key, I, N, phase::Occupied>>, O>;
 
 type SelectedInput<
     'a,
@@ -50,26 +50,9 @@ type SelectedInput<
     'd,
     I,
     O,
-    F,
-    E,
-    Owner,
-    M,
-    P,
+    X,
     const N: usize,
-> = task::raw::Input<
-    'a,
-    'account,
-    'meta,
-    'work,
-    'd,
-    Selected<'row, 'value, I, O, N>,
-    O,
-    F,
-    E,
-    Owner,
-    M,
-    P,
->;
+> = task::raw::Input<'a, 'account, 'meta, 'work, 'd, Selected<'row, 'value, I, O, N>, O, X>;
 
 type RequestHead<Q> = <<Q as route::Schema>::Head as request::Projection<Q>>::Data<storage::Bytes>;
 type ParsedHead<Q> =

@@ -1,14 +1,12 @@
 use proc_macro2::TokenStream;
 use quote::quote;
+use std::mem;
 
 use crate::{
-    app::{
-        route::Method,
-        serve::{
-            Fiber, Mode, Task,
-            flat::{self, Flat},
-            handle::{Context, H1Plan},
-        },
+    app::serve::{
+        Fiber, Mode, Task,
+        flat::{self, Flat},
+        handle::{Context, H1Plan},
     },
     macros::tokens::local,
     runtime::paths::Paths,
@@ -36,45 +34,31 @@ pub(super) fn pending_type(
     ))
 }
 
-fn response_arm(
+fn response_arms(
     context: &Context<'_, '_, '_>,
     task: Task<'_, '_>,
     source: &Fiber<'_>,
-    stored: bool,
-) -> TokenStream {
+    case: &syn::Ident,
+    quota: &TokenStream,
+    active: bool,
+) -> [TokenStream; 2] {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
     let identity = names.ident("__ID");
     let wire = names.ident("__W");
     let mode = names.ident("__M");
-    let phase = flat::name(spec, false);
-    let project = quote::format_ident!("{}Projection", phase);
-    let variant = task.phase(if stored { "Head" } else { "Future" });
     let future = &source.future;
     let route = task.route();
-    let [
-        member,
-        parent,
-        child,
-        id,
-        response,
-        output,
-        quotas,
-        exchange,
-        turn,
-    ] = names.idents([
-        "member", "parent", "child", "id", "response", "output", "quotas", "exchange", "turn",
+    let method = task.route.entry.method.response(context.paths);
+    let [member, parent, child, id, response, output, exchange, turn] = names.idents([
+        "member", "parent", "child", "id", "response", "output", "exchange", "turn",
     ]);
     let activate = names.ident("__ACTIVATE_ONLY");
-    let (_, quota) = flat::quota(task.quota(), quote!(#quotas));
-    let fresh = !stored;
-    let streams = task.is_stream();
-    let case = flat::case(&phase, &task.phase("Task"));
-    let stream = if streams && task.route.entry.method != Method::Head {
-        quote!((#case,))
-    } else {
-        quote!(())
-    };
+    let polling = names.ident("polling");
+    let streams = source.stream;
+    let stream = if active { quote!((#case,)) } else { quote!(()) };
+    [false, true].map(|stored| {
+        let fresh = !stored;
     let (field, pointer) = if stored {
         (
             quote!(completed),
@@ -87,60 +71,48 @@ fn response_arm(
         )
     };
     quote! {
-        #project::#variant { #field: #child, id: #id, response: #response } => {
+        { #field: #child, id: #id, response: #response } => {
             let #child = #pointer;
             let #id = ::core::ptr::from_ref(&*#id);
             let #response = ::core::ptr::from_ref(&*#response);
             unsafe {
                 #output.complete::<
-                    #activate, #fresh, #streams, _, #identity, #wire, #mode, Self,
+                    #activate, #fresh, #streams, { #method as u8 }, _, #identity, #wire, #mode, Self,
                     #future, _, #route, _, _, _, _>(
-                    #member, (#child, #id, #response), (#parent, #case, #stream),
-                    #quota, #exchange, #turn,
+                    #member, (#child, #id, #response), (#parent, #case, #stream, #quota),
+                    #exchange, #turn, #polling,
                 )
             }
         }
     }
+    })
 }
 
 fn stream_arm(
     paths: &Paths,
     context: &Context<'_, '_, '_>,
     task: Task<'_, '_>,
-    ended: bool,
+    end_case: &syn::Ident,
+    quota: &TokenStream,
+    fresh: bool,
 ) -> TokenStream {
     let spec = context.plan.spec;
     let names = &spec.state_generics;
-    let phase = flat::name(spec, false);
-    let project = quote::format_ident!("{}Projection", phase);
-    let end = flat::end(task);
-    let end_case = flat::case(&phase, &end);
-    let variant = if ended { end } else { task.phase("Body") };
-    let [member, parent, child, output, quotas, exchange, turn] = names.idents([
-        "member", "parent", "child", "output", "quotas", "exchange", "turn",
-    ]);
+    let [member, parent, child, output, exchange, turn] =
+        names.idents(["member", "parent", "child", "output", "exchange", "turn"]);
     let activate = names.ident("__ACTIVATE_ONLY");
-    let (_, quota) = flat::quota(task.quota(), quote!(#quotas));
-    if ended {
-        return quote! {
-            #project::#variant {} => unsafe {
-                #output.poll_end::<#activate, _, _, _, _, _, _, _>(
-                    #member, #quota, #exchange, #turn,
-                )
-            },
-        };
-    }
+    let polling = names.ident("polling");
     let route = task.route();
     let state = spec.state.ty();
     let core = &paths.core;
     let stream = quote!(<#route as #core::manifold::Route<#state>>::Stream<'d>);
     let kind = quote!(<#route as #core::manifold::Route<#state>>::Kind);
-    let fresh = !task.is_stream();
     let counter = names.ident("counter");
     quote! {
-        #project::#variant { stream: #child, counter: #counter } => {
+        { stream: #child, counter: #counter } => {
             let #child = ::core::ptr::NonNull::from(unsafe { #child.get_unchecked_mut() });
             let #counter = ::core::ptr::NonNull::from(#counter);
+            ::core::mem::drop(#polling);
             unsafe {
                 #output.poll_stream::<#activate, #fresh, _, #stream, #kind, _, _, _, _, _, _, _>(
                     #member, (#child, #counter), (#parent, #end_case), #quota, #exchange, #turn,
@@ -150,87 +122,78 @@ fn stream_arm(
     }
 }
 
-pub(super) fn poll_selected(
+fn selected(
     paths: &Paths,
     context: &Context<'_, '_, '_>,
-    plan: &H1Plan<'_, '_>,
     flat: &Flat,
-) -> TokenStream {
-    if !plan.has_tasks() {
-        return TokenStream::new();
-    }
+) -> (TokenStream, TokenStream) {
     let names = &context.plan.spec.state_generics;
-    let [member, parent] = names.idents(["member", "parent"]);
-    let mut arms = Vec::new();
-    let mut ends = Vec::new();
-    for task in context.exec.tasks().iter().copied() {
+    let h1 = &paths.h1;
+    let phase = flat::name(context.plan.spec, false);
+    let project = quote::format_ident!("{}Projection", phase);
+    let [active, member, parent, life, exchange, quotas, output, turn] = names.idents([
+        "active",
+        "member",
+        "parent",
+        "lifecycle",
+        "exchange",
+        "quotas",
+        "output",
+        "turn",
+    ]);
+    let activate = names.ident("__ACTIVATE_ONLY");
+    let mut poll = TokenStream::new();
+    let mut cancel = TokenStream::new();
+    let mut ends = [false; 2];
+    for &task in context.exec.tasks() {
+        let limit = task.quota();
+        let (_, quota) = flat::quota(limit, quote!(#quotas));
+        let stream = task.route.is_streaming();
+        let mut arm = |variant: &syn::Ident, staged: bool, body: TokenStream| {
+            poll.extend(quote!(#project::#variant));
+            poll.extend(body);
+            cancel.extend(quote! {
+                #phase::#variant { .. } => <Self::Activity as #h1::session::output::Activity>::cancel::<#staged, _, _, _, _>(
+                    #active, #member, #quota, #life, #exchange,
+                ),
+            });
+        };
         if let Mode::Fiber { fiber, .. } = &task.route.mode {
-            arms.push(response_arm(context, task, fiber, false));
-            arms.push(response_arm(context, task, fiber, true));
+            let case = flat::case(&phase, &task.phase("Task"));
+            let [future, head] = response_arms(context, task, fiber, &case, &quota, stream);
+            arm(&task.phase("Future"), false, future);
+            arm(&task.phase("Head"), true, head);
         }
-        if task.route.entry.method != Method::Head
-            && (task.is_stream() || matches!(task.route.mode, Mode::Stream { .. }))
-        {
-            arms.push(stream_arm(paths, context, task, false));
+        if stream {
+            let staged = task.is_stream();
             let end = flat::end(task);
-            if !ends.contains(&end) {
-                arms.push(stream_arm(paths, context, task, true));
-                ends.push(end);
+            let case = flat::case(&phase, &end);
+            arm(
+                &task.phase("Body"),
+                staged,
+                stream_arm(paths, context, task, &case, &quota, !staged),
+            );
+            if limit.is_some() || !mem::replace(&mut ends[usize::from(staged)], true) {
+                arm(
+                    &end,
+                    true,
+                    quote! { {} => unsafe {
+                        #output.poll_end::<#activate, _, _, _, _, _, _, _>(#member, #quota, #exchange, #turn)
+                    }, },
+                );
             }
         }
     }
     let layout = &flat.ty;
-    quote! {
+    let selected = quote! {
         let #parent: ::core::ptr::NonNull<#layout> = ::core::ptr::NonNull::from(unsafe {
             #member.value().get_unchecked_mut()
         });
         match unsafe {
             ::core::pin::Pin::new_unchecked(&mut *#parent.as_ptr())
-        }.project() { #(#arms)* }
-    }
-}
-
-pub(super) fn cancel_selected(
-    paths: &Paths,
-    context: &Context<'_, '_, '_>,
-    plan: &H1Plan<'_, '_>,
-) -> TokenStream {
-    if !plan.has_tasks() {
-        return TokenStream::new();
-    }
-    let names = &context.plan.spec.state_generics;
-    let h1 = &paths.h1;
-    let phase = flat::name(context.plan.spec, false);
-    let [active, member, life, exchange, quotas] =
-        names.idents(["active", "member", "lifecycle", "exchange", "quotas"]);
-    let mut arms = Vec::new();
-    let mut ends = Vec::new();
-    for task in context.exec.tasks().iter().copied() {
-        let (_, quota) = flat::quota(task.quota(), quote!(#quotas));
-        let mut phases = Vec::new();
-        if matches!(task.route.mode, Mode::Fiber { .. }) {
-            phases.push((task.phase("Future"), false));
-            phases.push((task.phase("Head"), true));
-        }
-        if task.route.entry.method != Method::Head
-            && (task.is_stream() || matches!(task.route.mode, Mode::Stream { .. }))
-        {
-            phases.push((task.phase("Body"), task.is_stream()));
-            let end = flat::end(task);
-            if !ends.contains(&end) {
-                phases.push((end.clone(), true));
-                ends.push(end);
-            }
-        }
-        for (variant, staged) in phases {
-            arms.push(quote! {
-                #phase::#variant { .. } => <Self::Activity as #h1::session::output::Activity>::cancel::<#staged, _, _, _, _>(
-                    #active, #member, #quota, #life, #exchange,
-                ),
-            });
-        }
-    }
-    quote!(match #member.get() { #(#arms)* })
+        }.project() { #poll }
+    };
+    (selected, quote!(match #member.get() { #cancel }))
 }
 
 pub(super) fn methods(
@@ -239,6 +202,7 @@ pub(super) fn methods(
     plan: &H1Plan<'_, '_>,
     flat: &Flat,
     native: &TokenStream,
+    work: &syn::Lifetime,
 ) -> TokenStream {
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
@@ -249,6 +213,7 @@ pub(super) fn methods(
     let wire = names.ident("__W");
     let mode = names.ident("__M");
     let activate = names.ident("__ACTIVATE_ONLY");
+    let polling = names.ident("polling");
     let [
         this,
         output,
@@ -273,7 +238,7 @@ pub(super) fn methods(
         "id",
     ]);
     let [f_tasks, f_quotas] = ["tasks", "quotas"].map(local);
-    let enabled = plan.has_tasks();
+    let enabled = plan.has_tasks(context.exec);
     let count = context.plan.quotas.len();
     let credits = if count == 0 {
         quote!(())
@@ -297,10 +262,10 @@ pub(super) fn methods(
             #output.poll::<
                 #activate, { ::core::primitive::u32::MAX as ::core::primitive::usize },
                 #identity, #wire, #mode, Self,
-            >(&mut #tasks, #quota, #turn)
+            >(&mut #tasks, #quota, #turn, #polling)
         }
     } else {
-        quote!(::core::ops::ControlFlow::Continue(()))
+        quote!({ ::core::mem::drop(#polling); ::core::ops::ControlFlow::Continue(()) })
     };
     let close = if enabled {
         quote! {
@@ -314,15 +279,11 @@ pub(super) fn methods(
     } else {
         TokenStream::new()
     };
-    let selected = if enabled {
-        poll_selected(paths, context, plan, flat)
+    let (selected, canceled) = if enabled {
+        selected(paths, context, flat)
     } else {
-        quote!(match *#member.get() {})
-    };
-    let canceled = if enabled {
-        cancel_selected(paths, context, plan)
-    } else {
-        quote!(match *#member.get() {})
+        let empty = quote!(match *#member.get() {});
+        (quote!({ ::core::mem::drop(#polling); #empty }), empty)
     };
     let id = quote!(#fiber::dope::manifold::network::listener::conn::Id<'d, #identity>);
     let ex_id = quote!(#core::life::exchange::Id<#id, u64>);
@@ -334,9 +295,9 @@ pub(super) fn methods(
         type Task = #slot;
         type Quotas = #credits;
 
-        fn poll<const #activate: bool>(
+        fn poll<#work, const #activate: bool>(
             self: ::core::pin::Pin<&mut Self>,
-            #output: &mut #response, #turn: &mut #turn_ty,
+            #output: &mut #response, #turn: &mut #turn_ty, #polling: #h1::session::output::Polling<#work, 'd>,
         ) -> ::core::ops::ControlFlow<()> { #poll }
 
         fn cancel(
@@ -344,10 +305,11 @@ pub(super) fn methods(
             #output: &mut #response, #life: &mut #mode, #id_value: #id,
         ) { #close }
 
-        fn poll_slot<const #activate: bool>(
+        fn poll_slot<#work, const #activate: bool>(
             mut #member: #http::o3::depot::arena::slab::raw::Anchored<'_, Self::Task, #identity>,
             #output: &mut #response,
-            #quotas: &mut Self::Quotas, #turn: &mut #turn_ty, #exchange: #ex_id,
+            #quotas: &mut Self::Quotas, #turn: &mut #turn_ty,
+            #polling: #h1::session::output::Polling<#work, 'd>, #exchange: #ex_id,
         ) -> ::core::ops::ControlFlow<()> { #selected }
 
         fn cancel_slot(

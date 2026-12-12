@@ -3,7 +3,8 @@ use crate::{
     manifold::{
         requests,
         server::{
-            self, deadline, failure,
+            self,
+            lane::Plan,
             task::ingress::head::{self, InputWork},
         },
     },
@@ -15,11 +16,7 @@ use dope::core::{
         schedule::{self, queue},
     },
 };
-use dope_quic::{
-    conn::id,
-    stream::{Recv, Retain, release},
-    wire::stream,
-};
+use dope_quic::stream::Retain;
 use o3::{
     base::num::Epoch,
     depot::arena::slab::external,
@@ -29,7 +26,7 @@ use sark_core::{
     body::{admit, credit, flow},
     deadline::timeline::Transition,
     decode,
-    life::{self, Event, exchange},
+    life::{self, Event, Mode as _, exchange},
     manifold::{Invoke, Route, stream::Boundary, task},
     route::{Own, Schema},
 };
@@ -42,17 +39,10 @@ use std::{
     task::Poll,
 };
 
-pub struct Receiver<
-    'a,
-    'd,
-    A: server::raw::Application<'d, ID>,
-    M: release::Mode,
-    O: credit::Origin,
-    const ID: u8,
-> {
-    pub(in crate::manifold::server::raw) root: server::raw::Input<'a, 'd, A, M, O, ID>,
+pub struct Receiver<'a, 'd, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> {
+    pub(in crate::manifold::server::raw) root: server::raw::Input<'a, 'd, X, O, ID>,
     pub(in crate::manifold::server::raw) body:
-        credit::raw::Loan<slot::Occupied<'a, A::Incoming>, O>,
+        credit::raw::Loan<slot::Occupied<'a, super::Incoming<'d, X, ID>>, O>,
 }
 
 type Input<'d, T, H, C, P> =
@@ -66,34 +56,27 @@ type Finished<'d, T, R> = Input<
     admit::Finished,
 >;
 
-impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::Origin, const ID: u8>
-    Receiver<'a, 'd, A, M, O, ID>
-{
+impl<'a, 'd, X: Plan<'d, ID>, O: credit::Origin, const ID: u8> Receiver<'a, 'd, X, O, ID> {
     pub fn into_parts(
         self,
-    ) -> super::BodyParts<'a, 'd, A, M, O, ID, slot::Occupied<'a, A::Incoming>> {
+    ) -> super::BodyParts<'a, 'd, X, O, ID, slot::Occupied<'a, super::Incoming<'d, X, ID>>> {
         (self.root, self.body)
     }
 
-    pub fn as_mut_ptr(&mut self) -> NonNull<A::Incoming> {
+    pub fn as_mut_ptr(&mut self) -> NonNull<super::Incoming<'d, X, ID>> {
         self.body.as_mut_ptr()
     }
 
     /// # Safety
     /// The selected fields and tags belong to this exact generated task receiver.
-    pub unsafe fn push_task<'scope, C: flow::raw::Codec<'d> + 'a, T: Copy, H, L, D, B>(
+    pub unsafe fn push_task<'scope, C: flow::raw::Codec<'d> + 'a, T: Copy, H>(
         self,
         tag: T,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
         super::Data { source, boundary }: super::Data<'d>,
         buffers: &server::raw::Buffers<'d>,
-    ) where
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
-    {
+    ) {
         use flow::PushError;
         let bytes = source.as_ref().map_or(0, |data| data.len().get());
         let (bound, mut input) = self.into_parts();
@@ -103,7 +86,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             let mut event = native
                 .life
                 .body(exchange::Id::new(native.handle, id.stream_id()));
-            let root = native.h3.h3.ingress.segments.get();
+            let root = &*native.h3.h3.ingress.segments;
             unsafe {
                 flow::raw::Receiver::join(
                     &mut decode::raw::Buffered::body(input.reborrow().project(pointer)),
@@ -150,7 +133,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                 bound.push_error(input, ledger, native, error, code);
             }
             Err(PushError::Codec(error)) => {
-                let code = ErrorCode::from(C::reject_join(error.error()));
+                let code = ErrorCode::from(flow::raw::Failure::reject(error.error()));
                 bound.push_error(input, ledger, native, error, code);
             }
         }
@@ -158,12 +141,13 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
 
     /// # Safety
     /// Body and tag select this route's complete admitted buffered product.
-    pub unsafe fn push_buffer<'scope, const STREAM: bool, R, S, Q, T: Copy, L, D, B>(
+    /// METHOD describes the admitted request's response semantics.
+    pub unsafe fn push_buffer<'scope, const STREAM: bool, R, S, Q, T: Copy, const METHOD: u8>(
         self,
         ready: T,
         app: &S,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
         server::raw::Data { source, boundary }: server::raw::Data<'d>,
         buffers: &server::raw::Buffers<'d>,
     ) where
@@ -176,10 +160,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             >,
         Q: Schema,
         Q::Body: flow::raw::Buffer<'d>,
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Retain<'d>,
+        X::Recv: Retain<'d>,
     {
         use flow::PushError;
         let bytes = source.as_ref().map_or(0, |data| data.len().get());
@@ -191,7 +172,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             .cast::<super::Buffered<'d, T, Q, admit::Open>>();
         let result = {
             let mut event = native.life.body(Id::new(native.handle, id.stream_id()));
-            let root = native.h3.h3.ingress.segments.get();
+            let root = &*native.h3.h3.ingress.segments;
             unsafe {
                 flow::raw::Receiver::join(
                     &mut decode::raw::Buffered::body(input.reborrow().project(product)),
@@ -211,9 +192,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                 return bound.push_error(input, ledger, native, error, code);
             }
             Err(PushError::Codec(error)) => {
-                let code = ErrorCode::from(<Q::Body as flow::raw::Buffer<'d>>::reject_join(
-                    error.error(),
-                ));
+                let code = ErrorCode::from(flow::raw::Failure::reject(error.error()));
                 return bound.push_error(input, ledger, native, error, code);
             }
         }
@@ -234,25 +213,19 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             return;
         }
         unsafe {
-            bound.finish_body::<STREAM, R, S, Q, T, L, D, B>(input, ready, app, ledger, native);
+            bound.finish_body::<STREAM, R, S, Q, T, METHOD>(input, ready, app, ledger, native);
         }
     }
 
     /// # Safety
     /// Body points to the selected open field inside this initialized incoming owner.
-    pub unsafe fn poll_open<'scope, C: flow::raw::Codec<'d>, L, D, B>(
+    pub unsafe fn poll_open<'scope, C: flow::raw::Codec<'d>>(
         self,
         body: NonNull<flow::raw::Receiver<'d, C, (), Infallible>>,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
         budget: NonZero<usize>,
-    ) -> ControlFlow<(), Option<requests::Id>>
-    where
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
-    {
+    ) -> ControlFlow<(), Option<requests::Id>> {
         let (bound, mut input) = self.into_parts();
         let progress = {
             let mut evidence = native.evidence(bound.id());
@@ -271,7 +244,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                 ControlFlow::Continue(bound.wait::<true>(input, InputWork::NeedInput))
             }
             Poll::Ready(Err(error)) => {
-                let code = ErrorCode::from(C::reject(&error));
+                let code = ErrorCode::from(flow::raw::Failure::reject(&error));
                 bound.step_error(input, ledger, native, error, code);
                 ControlFlow::Break(())
             }
@@ -280,26 +253,11 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
 
     /// # Safety
     /// The body and fields select this root's initialized task variant.
-    pub unsafe fn poll_task<
-        'scope,
-        'brand,
-        'env,
-        R,
-        T: Copy,
-        S,
-        F,
-        V,
-        Case,
-        K,
-        L,
-        D,
-        B,
-        const N: usize,
-    >(
+    pub unsafe fn poll_task<'scope, 'brand, 'env, R, T: Copy, S, F, V, Case, K, const N: usize>(
         self,
         product: NonNull<Finished<'d, T, R>>,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
         budget: NonZero<usize>,
         tasks: super::Tasks<'_, 'brand, 'd, F, Case, ID, N>,
         handler: task::Handler<'_, 'env, 'd, K, S>,
@@ -309,16 +267,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
         R: Own<'d, (), Infallible>,
         Case: Copy + schedule::raw::Variant<F, Value = schedule::raw::Future<Case, V, Id<'d>>>,
         K: Copy + FnOnce((R::Ready, &'env S, Timer<'d>)) -> V,
-        A: server::raw::Application<
+        X::App: server::raw::Application<
                 'd,
                 ID,
                 Task = fixed::Id<'brand, 'd, KeyTag<ID>, external::Key<Epoch>>,
                 Admission = queue::Error<server::Handle<'d, ID>>,
             >,
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
     {
         use crate::manifold::server::raw::Entry;
         use server::Handle;
@@ -338,7 +292,7 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             }
             Poll::Ready(Err(error)) => {
                 drop(evidence);
-                let code = ErrorCode::from(<R::Codec as flow::raw::Codec<'d>>::reject(&error));
+                let code = ErrorCode::from(flow::raw::Failure::reject(&error));
                 bound.step_error(input, ledger, native, error, code);
                 return ControlFlow::Break(());
             }
@@ -362,15 +316,15 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                 parent,
                 tag,
             } = tasks;
-            let permit = match super::Tasks::<_, Case, ID, N>::admit(scope, &quota, parent, target)
-            {
-                Ok(permit) => permit,
-                Err(error) => {
-                    drop(request);
-                    bound.vacant(vacant).reject(Admission(error), native);
-                    return ControlFlow::Break(());
-                }
-            };
+            let (permit, quota) =
+                match super::Tasks::<_, Case, ID, N>::admit(scope, quota, parent, target) {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        drop(request);
+                        bound.vacant(vacant).reject(Admission(error), native);
+                        return ControlFlow::Break(());
+                    }
+                };
             let (token, queued) = permit.start(
                 tag,
                 *handler.make,
@@ -379,13 +333,11 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
                 target,
             );
             Return::return_item(queued, ());
-            for rest in quota {
-                *rest -= 1;
-            }
+            quota.charge();
             token
         };
         let mut selected = bound.vacant(vacant);
-        selected.entry.get_mut().entry = Entry::Active(token);
+        selected.entry = Entry::Active(token);
         selected.idle();
         {
             use sark_core::life::exchange::Id;
@@ -393,12 +345,12 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, O: credit::O
             native
                 .life
                 .observe(Event::TaskAdmitted(Id::new(native.handle, id.stream_id())));
-            if let Err(error) =
-                native
-                    .deadline
-                    .transition(id, Transition::HandlerStarted, native.now)
+            if native
+                .deadline
+                .stage(id.entry(), Transition::HandlerStarted, native.now)
+                .is_err()
             {
-                native.close(error.code());
+                native.close(ErrorCode::Internal);
             }
         }
         ControlFlow::Break(())

@@ -160,15 +160,14 @@ where
         start: usize,
         consumed: usize,
     ) -> Result<(storage::Shared, Option<segments::raw::Data<'d>>), Failure> {
-        let hold = input.try_prefix(consumed).map_err(Failure::Input)?;
-        let (head, tail) = buffer::raw::Segment::try_split(hold, start)
-            .map_err(|rejected| Failure::Bind(request::BindError::Retain(rejected.0)))?;
-        let body = match tail {
-            Some(tail) => {
-                segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(tail))
-            }
-            None => None,
-        };
+        let mut head = input.try_prefix(consumed).map_err(Failure::Input)?;
+        let tail = buffer::raw::Segment::try_split(&mut head, start)
+            .map_err(|error| Failure::Bind(request::BindError::Retain(error)))?;
+        let body = tail.map(|tail| {
+            segments::raw::Data::from(storage::NonEmpty::<
+                storage::Shared<resident::State<'_>>,
+            >::from(tail))
+        });
         Ok((head, body))
     }
 

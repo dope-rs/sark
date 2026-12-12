@@ -23,7 +23,7 @@ use sark_h2::{
     frame::{
         Ack,
         layout::Header,
-        numbers::{Flags, SettingId},
+        numbers::{Flags, ParseError, SettingId},
     },
 };
 use sark_http::field::metadata::block::{Plan, Response};
@@ -69,82 +69,49 @@ fn emits_settings_ack() {
 }
 
 #[test]
-fn rejects_small_frame_size() {
-    let mut conn = Preface::try_start().expect("server preface");
-
-    let peer = Controls::new(Ack::Required)
-        .try_settings(&[(SettingId::MaxFrameSize as u16, 15_000)])
-        .expect("protocol fixture");
-    assert!(matches!(
-        conn.ingress().ingest(&peer),
-        Err(Error::Setting {
-            id: SettingId::MaxFrameSize,
-            value: 15_000,
-        })
-    ));
-}
-
-#[test]
-fn rejects_bad_push() {
-    let mut conn = Preface::try_start().expect("server preface");
-
-    let peer = Controls::new(Ack::Required)
-        .try_settings(&[(SettingId::EnablePush as u16, 2)])
-        .expect("protocol fixture");
-    assert!(matches!(
-        conn.ingress().ingest(&peer),
-        Err(Error::Setting {
-            id: SettingId::EnablePush,
-            value: 2,
-        })
-    ));
+fn rejects_initial_values() {
+    for (id, value) in [
+        (SettingId::MaxFrameSize, 15_000),
+        (SettingId::EnablePush, 2),
+    ] {
+        let mut conn = Preface::try_start().expect("server preface");
+        let peer = Controls::new(Ack::Required)
+            .try_settings(&[(id as u16, value)])
+            .expect("protocol fixture");
+        assert!(matches!(
+            conn.ingress().ingest(&peer),
+            Err(Error::Setting { id: actual, value: rejected }) if actual == id && rejected == value
+        ));
+    }
 }
 
 #[test]
 fn rejects_settings_size() {
-    let mut conn = Preface::try_start().expect("server preface");
-
-    let payload = vec![0u8; 7];
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(
-        &Header {
-            length: Length::new(payload.len() as u32).expect("fixture domain"),
+    for (ack, flags, length) in [(Ack::Required, 0, 7), (Ack::Complete, Flags::ACK, 6)] {
+        let mut conn = match ack {
+            Ack::Required => Preface::try_start().expect("server preface"),
+            Ack::Complete => {
+                let mut conn = Connection::<Plan>::try_new().expect("server fixture");
+                Preface::new(INITIAL_SETTINGS)
+                    .try_server(&mut conn)
+                    .expect("connection preface");
+                conn
+            }
+        };
+        let header = Header {
+            length: Length::from_usize(length).expect("fixture domain"),
             kind: Type::Settings,
-            flags: Flags(0),
-            stream_id: Id::new(0).expect("fixture domain"),
-        }
-        .wire_bytes(),
-    );
-    bytes.extend_from_slice(&payload);
-    assert!(matches!(
-        conn.ingress().ingest(&bytes),
-        Err(Error::ParseError(_))
-    ));
-}
-
-#[test]
-fn rejects_ack_payload() {
-    let mut conn = Connection::<Plan>::try_new().expect("server fixture");
-    Preface::new(INITIAL_SETTINGS)
-        .try_server(&mut conn)
-        .expect("connection preface");
-
-    let payload = vec![0u8; 6];
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(
-        &Header {
-            length: Length::new(payload.len() as u32).expect("fixture domain"),
-            kind: Type::Settings,
-            flags: Flags(Flags::ACK),
-            stream_id: Id::new(0).expect("fixture domain"),
-        }
-        .wire_bytes(),
-    );
-    bytes.extend_from_slice(&payload);
-    assert!(matches!(
-        conn.ingress().ingest(&bytes),
-        Err(Error::ParseError(_))
-    ));
+            flags: Flags(flags),
+            stream_id: Id::CONNECTION,
+        };
+        let mut bytes = [0; frame::HEADER_LEN + 7];
+        bytes[..frame::HEADER_LEN].copy_from_slice(&header.wire_bytes());
+        assert!(matches!(
+            conn.ingress().ingest(&bytes[..frame::HEADER_LEN + length]),
+            Err(Error::ParseError(ParseError::SettingsSize { actual, ack: rejected }))
+                if actual == length && rejected == ack
+        ));
+    }
 }
 
 #[test]
@@ -178,10 +145,10 @@ fn default_hpack_foot() {
         .expect("default H2 configuration must be valid");
     let foot = valid.hpack_foot();
     assert_eq!(foot.arena_bytes(), 12_192);
-    assert_eq!(foot.index_bytes(), 1_088);
+    assert_eq!(foot.index_bytes(), 4_096);
     assert_eq!(foot.ledger_bytes(), 4_096);
-    assert_eq!(foot.tail_bytes(), 17_376);
-    assert_eq!(foot.resident(), 17_544);
+    assert_eq!(foot.tail_bytes(), 20_384);
+    assert_eq!(foot.resident(), 20_528);
     assert_eq!(foot.allocations(), 2);
 }
 

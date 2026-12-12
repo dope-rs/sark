@@ -4,7 +4,10 @@ use crate::block;
 use o3::buffer::{bytes::window::reserve, storage::inline};
 use sark_http::preface::CLIENT;
 
-use crate::{Endpoint, conn::config, flow, frame};
+use crate::{
+    Endpoint, conn::config, flow,
+    frame::{self, numbers::Limit},
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Capacity {
@@ -33,7 +36,6 @@ impl Capacity {
     pub(crate) const TERMINAL_SLACK: usize = frame::HEADER_LEN + 8;
     const STORAGE_SLACK: usize = Self::RESET_SLACK + Self::TERMINAL_SLACK;
     pub(crate) const BLOCK_SLACK: usize = 12;
-    const MIN_FRAME: usize = 16_384;
 
     pub(crate) fn new(logical: usize) -> Result<Self, config::Error> {
         let Some(logical) = num::NonZero::<usize>::new(logical) else {
@@ -65,7 +67,7 @@ impl Capacity {
         let wire = list
             .checked_add(Self::BLOCK_SLACK)
             .ok_or(config::Error::HpackBlockOverflow { list })?;
-        let frames = wire.max(1).div_ceil(Self::MIN_FRAME);
+        let frames = wire.max(1).div_ceil(Limit::DEFAULT.into_usize());
         let Some(capacity) = frames
             .checked_mul(frame::HEADER_LEN)
             .and_then(|heads| wire.checked_add(heads))
@@ -77,7 +79,7 @@ impl Capacity {
     }
 
     pub(crate) const fn slots(self, wire: Wire) -> usize {
-        self.logical() / wire.owner() + 1
+        self.logical() / wire.bytes().div_ceil(2) + 1
     }
 }
 
@@ -90,10 +92,6 @@ impl Block {
 impl Wire {
     pub(crate) const fn bytes(self) -> usize {
         self.0.get()
-    }
-
-    const fn owner(self) -> usize {
-        self.bytes() / 2 + self.bytes() % 2
     }
 }
 

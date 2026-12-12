@@ -23,31 +23,37 @@ use dope::{
 use o3::{
     base::num::Epoch,
     depot::{
-        self, arena::slab::external, index::Initialized, map::direct, queue::indexed::lanes::entry,
+        self,
+        arena::slab::external,
+        index::Initialized,
+        map::keyed::exact::{self, phase},
+        queue::indexed::lanes::entry,
     },
 };
 use sark_core::{
-    deadline::timeline::Transition,
-    life::{self, exchange},
+    deadline::{control::Transitions, timeline::Transition},
+    life::{self, Mode as _},
     manifold::{
         schedule::{ControlTurn, DataTurn, WorkClass},
         server::drain::Progress,
         task::{Fixed, Quota, Storage},
     },
 };
-use sark_http::{field::metadata::section::rules, payload::response::dispatch, request::Id};
+use sark_http::{
+    payload::response::dispatch::{self, route::PolicyOf},
+    request::Id,
+};
 
 use crate::{
     conn::DataBlock,
     frame::numbers,
     server::{
         Target,
-        app::Response,
+        lane::Plan,
         task::{
             self, identify,
             input::reject,
             registry, response,
-            timers::Transitions,
             works::{self, queued_flow},
         },
     },
@@ -59,23 +65,21 @@ use crate::{
 pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
     Storage<'d> + task::raw::BodyResume<'d, ID>
 {
-    fn poll<'plane, 'call, 'turn, M, P, F>(
+    fn poll<'plane, 'call, 'turn, X>(
         item: schedule::raw::Item<'plane, 'turn, 'd, Self, Target<'d, ID>>,
         driver: &'call mut Local<'d>,
         quotas: &mut Self::Quotas,
-        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
+        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, X, R::Task>,
     ) -> (Flow, ControlTurn<DataBlock>)
     where
         'd: 'call,
         'turn: 'call,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy;
+        X: Plan<'d, Conn = conn::Id<'d, ID>>;
 
     /// # Safety
     /// Entry and row name the same published Head. The exclusive native
     /// connection retains its idle-header admission through consumption.
-    unsafe fn consume_head<'slot, 'reg, 'row, M, P, F>(
+    unsafe fn consume_head<'slot, 'reg, 'row, X>(
         entry: schedule::raw::Record<
             'slot,
             'd,
@@ -84,26 +88,22 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
             schedule::raw::Attached<'slot, 'd, Target<'d, ID>>,
         >,
         binding: registry::Entry<'reg, R::Task>,
-        row: entry::raw::Slot<'row, stream::Key, R::Incoming, 9, true>,
+        row: entry::raw::Slot<'row, stream::Key, R::Incoming, 9, phase::Occupied>,
         quotas: &mut Self::Quotas,
-        carrier: &mut task::Connection<'d, F>,
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
+        carrier: &mut task::Connection<'d, X::Fields>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
     ) -> ControlTurn<DataBlock>
     where
         'd: 'row,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy;
+        X: Plan<'d, Conn = conn::Id<'d, ID>>;
 
-    fn poll_head<'plane, 'call, 'turn, M, P, F>(
-        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
+    fn poll_head<'plane, 'call, 'turn, X>(
+        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, X, R::Task>,
         item: schedule::raw::Item<'plane, 'turn, 'd, Self, Target<'d, ID>>,
         driver: &'call mut Local<'d>,
     ) -> (Flow, ControlTurn<DataBlock>)
     where
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy,
+        X: Plan<'d, Conn = conn::Id<'d, ID>>,
         'd: 'call,
         'turn: 'call,
     {
@@ -119,21 +119,20 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
 
     /// # Safety
     /// The selected case owns this future and its fixed tag identifies its output in the request row.
-    unsafe fn poll_fixed<'plane, 'call, 'turn, M, P, F, Route, V, Case, Tag: Copy, const N: usize>(
-        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
+    unsafe fn poll_fixed<'plane, 'call, 'turn, X, Route, V, Case, Tag: Copy, const N: usize>(
+        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, X, R::Task>,
         item: schedule::raw::Item<'plane, 'turn, 'd, Self, Target<'d, ID>, Target<'d, ID>, Case>,
         driver: &'call mut Local<'d>,
         quota: [&mut u32; N],
         fixed: Tag,
     ) -> (Flow, ControlTurn<DataBlock>)
     where
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy,
+        X: Plan<'d, Conn = conn::Id<'d, ID>>,
         'd: 'call,
         'turn: 'call,
         Case: Copy + schedule::raw::Variant<Self, Value = schedule::raw::Future<Case, V, Id<'d>>>,
         V: Fiber<'d>,
+        Route: PolicyOf,
         V::Output: dispatch::Emit<'d, 'd, Route, Infallible, Stream = dispatch::Never>,
     {
         const {
@@ -188,10 +187,9 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
                 Transitions::transition(observer, call.stream(), Transition::ResponseReady);
             }
             let control = unsafe {
-                response::raw::Output::<'_, 'd, R::Incoming, 9, false, true, false>::complete::<
+                response::raw::Output::<'_, 'd, R::Incoming, 9, phase::Vacant, true, false>::complete::<
                     ID,
-                    M,
-                    P,
+                    X,
                     Route,
                     V::Output,
                 >(vacant, request, output, carrier.egress(), turn)
@@ -218,17 +216,15 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
         (queued_flow(queue, turn.owner, false), control)
     }
 
-    fn drive<'brand, M, P, F>(
-        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, ID, F, M, P, R::Task>,
+    fn drive<'brand, X>(
+        batch: &mut super::Batch<'_, '_, '_, 'd, R::Incoming, X, R::Task>,
         mut tasks: Pin<&mut Scope<'brand, super::Pool<'d, Self, ID>>>,
         quotas: &mut Self::Quotas,
         driver: &mut Local<'d>,
     ) -> (Progress, bool)
     where
         R: task::raw::Worker<'d, ID, Task = fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy,
+        X: Plan<'d, Conn = conn::Id<'d, ID>>,
     {
         use result::Selection;
 
@@ -261,19 +257,17 @@ pub unsafe trait Queued<'d, ID: Identity + 'd, R: task::raw::Worker<'d, ID>>:
 
     /// # Safety
     /// The header row and task binding must belong to this scope and original quota.
-    unsafe fn write<'brand, 'row, M, P, F>(
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-        row: entry::raw::Slot<'row, stream::Key, R::Incoming, 9, true>,
-        carrier: &mut task::Connection<'d, F>,
+    unsafe fn write<'brand, 'row, X>(
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
+        row: entry::raw::Slot<'row, stream::Key, R::Incoming, 9, phase::Occupied>,
+        carrier: &mut task::Connection<'d, X::Fields>,
         tasks: &mut registry::Table,
-        index: &mut direct::Table<stream::Key, fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
+        index: &mut exact::Table<stream::Key, fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
         mut scope: Pin<&mut Scope<'brand, super::Pool<'d, Self, ID>>>,
         quotas: &mut Self::Quotas,
     ) -> ControlTurn<DataBlock>
     where
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy,
+        X: Plan<'d, Conn = conn::Id<'d, ID>>,
         R: task::raw::Worker<'d, ID, Task = fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
         'd: 'row,
     {

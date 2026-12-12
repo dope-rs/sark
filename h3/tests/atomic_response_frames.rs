@@ -16,22 +16,31 @@ use crate::common::{atomic::Setup, field::entry};
 pub mod common;
 
 use dope_quic::wire::varint::VarInt;
+use o3::buffer::hold::evidence::On;
+use o3::mem::slot;
 use sark_core::manifold::stream::Boundary;
 use sark_h3::frame::{TYPE_DATA, TYPE_HEADERS};
+use std::mem::MaybeUninit;
 
 #[test]
 fn empty_finishes_headers() {
-    let stream = Id::new(0).expect("stream id");
+    let stream = Id::ZERO;
     let mut conn = Setup::new(2, usize::MAX, usize::MAX)
         .try_build()
         .expect("egress configuration");
+    let mut draft = MaybeUninit::uninit();
     let prepared = conn
         .reply()
-        .prepare(stream, [literal!(entry(b":status", b"204"))])
+        .prepare(
+            stream,
+            [literal!(entry(b":status", b"204"))],
+            slot::Vacant::new(&mut draft),
+        )
+        .map(slot::Occupied::into_inner)
         .expect("empty fixture response head must encode");
 
-    let charge = prepared
-        .commit(None, Boundary::End)
+    let [charge] = prepared
+        .commit::<On>(None, Boundary::End)
         .expect("empty response must commit in one write slot");
     assert!(charge.is_empty());
     assert!(conn.retained(stream).expect("retained charge") == charge);
@@ -49,16 +58,22 @@ fn keeps_body_owner() {
         .expect("egress configuration");
     let body = b"owner-preserved".to_vec();
     let pointer = body.as_ptr();
+    let mut draft = MaybeUninit::uninit();
     let prepared = conn
         .reply()
-        .prepare(target, [literal!(entry(b":status", b"200"))])
+        .prepare(
+            target,
+            [literal!(entry(b":status", b"200"))],
+            slot::Vacant::new(&mut draft),
+        )
+        .map(slot::Occupied::into_inner)
         .expect("fixture response head must encode");
 
     let done = replies::Data::try_new(Buffer::Owned(body)).map(|body| (prepared, body));
     assert!(done.is_ok(), "fixture body fits one DATA frame");
     if let Ok((prepared, body)) = done {
-        let charge = prepared
-            .commit(Some(body), Boundary::End)
+        let [charge] = prepared
+            .commit::<On>(Some(body), Boundary::End)
             .expect("prepared response commits");
         assert_eq!(charge.logical_bytes, b"owner-preserved".len());
         assert_eq!(charge.resident_bytes, conn.resident_len());

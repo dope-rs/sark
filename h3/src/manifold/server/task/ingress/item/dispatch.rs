@@ -1,9 +1,12 @@
 use dope_quic::{
-    conn::{id, stream::resident::Handle},
-    stream::{self, release},
+    conn::stream::resident::Handle,
+    stream,
     wire::stream::{Direction, Id},
 };
-use sark_core::{life, manifold::stream::Boundary};
+use sark_core::{
+    life,
+    manifold::{stream::Boundary, task::app::Spec},
+};
 use sark_http::field::metadata::block;
 
 use crate::{
@@ -18,28 +21,24 @@ use crate::{
         flow::Ingress,
         requests::Identity,
         server::{
-            self,
-            deadline::State,
-            failure, rotation,
+            self, failure,
+            lane::Plan,
+            rotation,
             task::ingress::{head::Head, item::Item},
         },
     },
 };
 
-pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
-    item: &mut Item<'_, 'scope, 'd, R, O, L, E, B, ID>,
-    event: Event<'d, event::Token, R::Plan, block::Plan>,
-    received: Option<&(Handle<'scope>, u32)>,
+pub(super) fn run<'scope, 'd, X, L, const ID: u8>(
+    item: &mut Item<'_, 'scope, 'd, X, L, ID>,
+    event: Event<'d, event::Token, <X::App as Spec<'d>>::Plan, block::Plan>,
+    received: Option<&Handle<'scope>>,
 ) where
-    R: server::raw::Application<'d, ID>,
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    O::Retention: release::Mode,
+    X: Plan<'d, ID>,
     L: rotation::Policy<'d>,
-    E: State<'d>,
-    B: stream::Retain<'d>,
+    X::Recv: stream::Retain<'d>,
 {
-    let (resident, boundary, attached) = 'resident: {
+    let (resident, boundary) = 'resident: {
         let (token, boundary) = match &event {
             Event::Headers { message, .. }
             | Event::Trailers { message, .. }
@@ -86,14 +85,14 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
                 }
                 return;
             }
-            Event::QpackCancelled { stream_id: id } => {
+            Event::QpackCancelled { cancel } => {
                 match item
                     .state
                     .h3
                     .ingress()
-                    .cancel(item.conn, *id, item.life, item.handle)
+                    .cancel(item.conn, *cancel, item.life, item.handle)
                 {
-                    Ok(Some(resident)) => break 'resident (resident, Boundary::More, None),
+                    Ok(Some(resident)) => break 'resident (resident, Boundary::More),
                     Ok(None) => return,
                     Err(error) => {
                         item.failed(error);
@@ -107,13 +106,13 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
             }
             Event::Settings(_) | Event::GoAway { .. } => return,
         };
-        if let Some((handle, slot)) = received
+        if let Some(handle) = received
             && handle.local().key().raw().get() == token.raw()
         {
-            break 'resident (*handle, boundary, Some(slot));
+            break 'resident (*handle, boundary);
         }
-        match Ingress::<R::Plan, block::Plan>::identity(item.conn, token) {
-            Ok(handle) => (handle, boundary, None),
+        match Ingress::<<X::App as Spec<'d>>::Plan, block::Plan>::identity(item.conn, token) {
+            Ok(handle) => (handle, boundary),
             Err(error) => {
                 drop(event);
                 item.failed(error);
@@ -131,21 +130,11 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
         item.failed(error);
         return;
     }
-    let slot = match attached {
-        Some(slot) => Some(*slot),
-        None => match resident.try_slot(item.conn) {
-            Ok(slot) => slot,
-            Err(error) => {
-                drop(event);
-                item.fault(error.into(), boundary);
-                return;
-            }
-        },
-    };
     let owner = Identity::new(resident.local());
-    let mut native = Head {
+    let mut native = Head::<X, ID> {
         h3: &mut item.state.h3,
         deadline: &mut item.state.deadline,
+        clock: &item.state.clock,
         life: item.life,
         conn: item.conn,
         handle: item.handle,
@@ -154,7 +143,7 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
     match event {
         Event::Headers { head, .. } => {
             item.state.requests.begin(
-                (owner, slot),
+                owner,
                 boundary,
                 head,
                 item.app.as_ref().get_ref(),
@@ -167,12 +156,11 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
                 server::raw::finish_input(
                     &mut item.state.requests,
                     owner,
-                    slot,
                     item.app.as_ref().get_ref(),
                     &mut native,
                 );
-            } else if item.resolve(owner, slot, boundary).is_none() {
-                failure::unbound(item.life, item.conn, owner, slot);
+            } else if item.resolve(owner, boundary).is_none() {
+                failure::unbound(item.life, item.conn, owner);
             }
             drop(head);
         }
@@ -181,7 +169,6 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
             server::raw::push_input(
                 &mut item.state.requests,
                 owner,
-                slot,
                 item.app.as_ref().get_ref(),
                 data,
                 boundary,
@@ -189,17 +176,17 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
             );
         }
         Event::Finished { .. } => {
-            if item.terminal(resident, owner, slot, boundary).is_break() {
+            if item.terminal(resident, owner, boundary).is_break() {
                 return;
             }
             server::raw::finish_input(
                 &mut item.state.requests,
                 owner,
-                slot,
                 item.app.as_ref().get_ref(),
-                &mut Head {
+                &mut Head::<X, ID> {
                     h3: &mut item.state.h3,
                     deadline: &mut item.state.deadline,
+                    clock: &item.state.clock,
                     life: item.life,
                     conn: item.conn,
                     handle: item.handle,
@@ -208,17 +195,18 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
             );
         }
         Event::Reset { .. } => {
-            if item.terminal(resident, owner, slot, boundary).is_break() {
+            if item.terminal(resident, owner, boundary).is_break() {
                 return;
             }
-            if let Some(id) = item.resolve(owner, slot, Boundary::End) {
+            if let Some(id) = item.resolve(owner, Boundary::End) {
                 item.state.requests.retire(
                     id,
                     item.app.as_mut(),
                     life::Outcome::Cancelled,
-                    &mut Head {
+                    &mut Head::<X, ID> {
                         h3: &mut item.state.h3,
                         deadline: &mut item.state.deadline,
+                        clock: &item.state.clock,
                         life: item.life,
                         conn: item.conn,
                         handle: item.handle,
@@ -227,12 +215,9 @@ pub(super) fn run<'scope, 'd, R, O, L, E, B, const ID: u8>(
                 );
             }
         }
-        Event::Rejected { error, .. } => item.rejected(resident, owner, slot, error),
-        Event::Stopped { .. } | Event::QpackCancelled { .. } => {
-            if item.terminal(resident, owner, slot, boundary).is_continue() {
-                item.stopped(resident, owner, slot);
-            }
-        }
+        Event::Rejected { error, .. } => item.rejected(resident, owner, error),
+        Event::Stopped { .. } => item.stopped(resident, owner, boundary, None),
+        Event::QpackCancelled { cancel } => item.stopped(resident, owner, boundary, Some(cancel)),
         _ => {
             drop(event);
             manifold::close_connection_scoped(item.conn, ErrorCode::FrameUnexpected);

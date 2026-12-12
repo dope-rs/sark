@@ -1,8 +1,9 @@
+use crate::server::deadline;
 use crate::{
     session::{self},
     wire::{self, body::Complete},
 };
-use core::{mem::MaybeUninit, ops::ControlFlow, pin::Pin, ptr};
+use core::{pin::Pin, ptr};
 use dope::{
     core::driver::route::Identity,
     manifold::network::{listener::conn, wire::Spec},
@@ -37,7 +38,7 @@ pub(super) unsafe fn cancel<'d, R, Tag, B, Frame, ID, L>(
     let event = life.body(exchange);
     *tag = empty;
     let owner: slot::Occupied<'_, flow::raw::Receiver<'d, (), (), (), admit::Open, (), B>> =
-        unsafe { slot::raw::Vacant::new(&mut *ptr::from_mut(body).cast()).assume_init() };
+        unsafe { slot::raw::Adopt::occupied(ptr::from_mut(body).cast()) };
     drop(owner);
     unsafe {
         ptr::drop_in_place(fields);
@@ -50,19 +51,33 @@ pub(super) unsafe fn cancel<'d, R, Tag, B, Frame, ID, L>(
     }
 }
 
-pub(super) unsafe fn finish<'env, 'd, 'out, 'a, 'w, const OP: usize, D, ID, W, L, B, Frame>(
+pub(super) unsafe fn finish<
+    'turn,
+    'env,
+    'd,
+    'step,
+    'a,
+    'w,
+    const OP: usize,
+    D,
+    ID,
+    W,
+    L,
+    B,
+    Frame,
+>(
     app: Pin<&mut D>,
     scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
     input: &mut crate::Cursor<'_, '_>,
     exchange: exchange::Id<conn::Id<'d, ID>, u64>,
     complete: Complete,
-    native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
-) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
+    native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+) -> session::Step<'step, 'turn, 'd>
 where
     ID: Identity,
     W: Spec + 'd,
     B: admit::Extent,
-    L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
+    L: deadline::Mode<'d, ID, TransportTag: 'd>,
     D: super::Task<'env, 'd, ID, W, L, OP>,
     D::Schema: route::Own<'d, Codec = ()>,
 {
@@ -105,13 +120,10 @@ where
     let owner: slot::Occupied<'_, flow::raw::Receiver<'d, (), (), (), admit::Finished>> = match unsafe {
         flow::raw::Receiver::close_exact(pointer, complete.body_len)
     } {
-        Ok(()) => unsafe {
-            slot::raw::Vacant::new(&mut *target.cast::<MaybeUninit<_>>()).assume_init()
-        },
+        Ok(()) => unsafe { slot::raw::Adopt::occupied(target.cast()) },
         Err(error) => {
-            let owner: slot::Occupied<'_, flow::raw::Receiver<'d, (), (), (), admit::Open, (), B>> = unsafe {
-                slot::raw::Vacant::new(&mut *pointer.cast::<MaybeUninit<_>>()).assume_init()
-            };
+            let owner: slot::Occupied<'_, flow::raw::Receiver<'d, (), (), (), admit::Open, (), B>> =
+                unsafe { slot::raw::Adopt::occupied(pointer.cast()) };
             let reason = wire::Failure::task_body(error);
             drop(owner);
             unsafe {
@@ -121,7 +133,7 @@ where
             exchange.retire(life, life::Outcome::Rejected);
             turn.writer.capture = Default::default();
             turn.writer.output.reason = Some(reason);
-            return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
+            return native.idle(turn, unsafe { &*state }, input, life, None);
         }
     };
     let fields = unsafe { ptr::read(fields) };
@@ -134,7 +146,7 @@ where
         id,
         response,
     };
-    super::install::<OP, true, D, ID, W, L>(
+    let started = super::install::<OP, true, D, ID, W, L>(
         app,
         turn,
         life,
@@ -143,5 +155,5 @@ where
         complete.consumed,
         request,
     );
-    ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life))
+    native.idle(turn, unsafe { &*state }, input, life, started)
 }

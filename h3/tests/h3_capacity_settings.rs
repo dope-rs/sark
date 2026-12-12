@@ -86,7 +86,7 @@ fn reports_qpack_footprint() {
     let layout = plan::Config::new(Default::default())
         .expect("default H3 options")
         .footprint();
-    assert_eq!(layout.resident(), 8_392);
+    assert_eq!(layout.resident(), 11_376);
     assert_eq!(layout.allocations(), 2);
 }
 
@@ -100,7 +100,8 @@ fn zst_authority_layout() {
 
 #[test]
 fn peer_field_accounting() {
-    use common::{conn::build::Settings as _, field::entry, qpack::NeverValue};
+    use common::{conn::build::Settings as _, qpack::Generated};
+    use core::marker::PhantomData;
     use dope_quic::wire::{stream::Id, varint::VarInt};
     use sark_core::manifold::stream::Boundary;
     use sark_h3::{
@@ -111,8 +112,9 @@ fn peer_field_accounting() {
         frame::Settings,
         qpack::encoder,
     };
-    use sark_http::field::{Lower, Value, metadata::block::Connect};
+    use sark_http::field::{Indexing, Lower, Value, metadata::block::Connect};
     use sark_http::literal;
+    use sark_http::{field::Response, payload::response::status::Code};
 
     for limit in [41, 42] {
         for implicit in [false, true] {
@@ -133,16 +135,17 @@ fn peer_field_accounting() {
             let result = if implicit {
                 Send::new(&mut conn).headers(
                     Id::ZERO,
-                    NeverValue(
+                    Generated(
                         literal!(Lower::try_bytes(b"x")),
                         literal!(Value::try_bytes(b"123456789")),
+                        Indexing::Never,
                     ),
                     Boundary::More,
                 )
             } else {
                 Send::new(&mut conn).headers(
                     Id::ZERO,
-                    [literal!(entry(b":status", b"200"))],
+                    Response::new(Code::OK, PhantomData::<()>),
                     Boundary::More,
                 )
             };
@@ -188,7 +191,7 @@ fn reject_keeps_push_table() {
 
     let mut conn = Connection::<_, _, block::Plan>::new().expect("server");
     let peer = Settings::new(
-        VarInt::new(256).expect("table capacity"),
+        VarInt::from_u16(256),
         Some(VarInt::from_u8(248)),
         VarInt::from_u8(1),
         Connect::Disabled,

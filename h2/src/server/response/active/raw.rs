@@ -3,19 +3,19 @@ use crate::{
     conn::{event, machine, machine::streams},
     frame::numbers,
     server::{
-        app, payload, response,
-        task::{input::reject, timers::Transitions},
+        payload, response,
+        task::{self, input::reject},
     },
     stream,
 };
 use o3::{
     buffer::{hold, resident, storage::Shared, write},
-    depot::{array::Index, queue::indexed::lanes::entry},
+    depot::{map::keyed::exact::phase, queue::indexed::lanes::entry},
 };
 use sark_core::{
-    deadline::timeline::Transition,
+    deadline::control::Transitions,
     duplex::{self, input, machine::FinishError},
-    life::{self, exchange, owners},
+    life::{self, exchange, owners, session::report::Report},
     manifold::{
         schedule::{ControlTurn, DataTurn, WorkClass},
         stream::Boundary,
@@ -31,13 +31,13 @@ pub struct DuplexState<Tag, I> {
 }
 
 impl<'d, Tag: Copy, D: duplex::Session<'d>>
-    DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>
+    DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>
 {
     /// # Safety
     /// This is the selected live Duplex output and its original held stream.
     pub unsafe fn receive<'row, I, C: Copy, F, M, const DATA: usize, const HEAD: bool>(
-        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
-        data: [event::raw::DataPayload<'d>; DATA],
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, phase::Occupied>,
+        data: [event::DataPayload<'d>; DATA],
         boundary: Boundary,
         carrier: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
         owner: C,
@@ -45,7 +45,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
     ) where
         D: duplex::Session<'d>,
         F: rules::Policy,
-        M: life::Mode<C, stream::Key, Observer: Transitions>,
+        M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
     {
         use duplex::input::PushError;
         const {
@@ -54,18 +54,13 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
         let key = row.key();
         let call = exchange::Id::new(owner, key);
         if DATA != 0 {
-            if let Some(observer) = mode.observer() {
-                Transitions::transition(observer, call.stream(), Transition::BodyProgress);
-            }
-            if matches!(boundary, Boundary::End) {
-                mode.observe(life::Event::InputFinished(call));
-            }
+            task::raw::progress(call, boundary, mode);
         }
         let applied = 'applied: {
             let duplex = &mut unsafe {
                 &mut *row
                     .as_mut_ptr()
-                    .cast::<DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>>()
+                    .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>()
                     .as_ptr()
             }
             .input;
@@ -95,7 +90,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
         match applied {
             Ok(()) => {
                 if !HEAD {
-                    let lane = Index::<9>::at::<1>();
+                    let lane = WorkClass::Data.ready_lane();
                     if row.lane() != Some(lane) {
                         row.move_to_back(lane);
                     }
@@ -116,7 +111,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
                 unsafe {
                     vacant
                         .as_mut_ptr()
-                        .cast::<DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>>()
+                        .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>()
                         .as_ptr()
                         .drop_in_place();
                     streams::raw::unhold(carrier.egress(), key);
@@ -129,7 +124,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
     /// # Safety
     /// This exact selected Duplex owns the connection's established duplex hold.
     pub unsafe fn send<'row, I, F, Owner: Copy, M, P>(
-        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, phase::Occupied>,
         carrier: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
         owner: Owner,
         mode: &mut M,
@@ -138,8 +133,8 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
     where
         D: duplex::Session<'d>,
         F: rules::Policy,
-        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-        P: app::Response<exchange::Id<Owner, stream::Key>>,
+        M: life::Mode<Owner, stream::Key, Observer: Transitions<stream::Key>>,
+        P: Report<Owner, stream::Key, crate::conn::Error>,
     {
         use sark_core::{
             duplex::{
@@ -151,7 +146,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
         let key = row.key();
         let pointer = row
             .as_mut_ptr()
-            .cast::<DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>>();
+            .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>();
         let step = {
             let duplex = unsafe { &mut (*pointer.as_ptr()).input };
             let mut bytes = [];
@@ -184,19 +179,14 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
                                 )
                             };
                             match result {
-                                Ok(ControlFlow::Break(block)) => {
-                                    emission.pending(ControlFlow::Break(block))
-                                }
-                                Ok(ControlFlow::Continue(_)) => {
-                                    if emission.output().is_none() {
-                                        machine::Transaction::Committed {
-                                            receipt: ControlFlow::Continue(()),
-                                            after: emission.commit(),
-                                        }
-                                    } else {
-                                        emission.pending(ControlFlow::Continue(()))
-                                    }
-                                }
+                                Ok(sent) if emission.output().is_some() => emission.pending(
+                                    sent.blocked
+                                        .map_or(ControlFlow::Continue(()), ControlFlow::Break),
+                                ),
+                                Ok(_) => machine::Transaction::Committed {
+                                    receipt: ControlFlow::Continue(()),
+                                    after: emission.commit(),
+                                },
                                 Err(error) => {
                                     let code =
                                         response::raw::reported(owner, key, error, mode, report);
@@ -312,7 +302,7 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
     /// # Safety
     /// The selected DuplexHead owns the still-live hold and pending HPACK transaction.
     pub unsafe fn head<'row, I, F, Owner: Copy, M, P>(
-        mut row: entry::raw::Slot<'row, stream::Key, I, 9, true>,
+        mut row: entry::raw::Slot<'row, stream::Key, I, 9, phase::Occupied>,
         duo_tag: Tag,
         carrier: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
         owner: Owner,
@@ -322,20 +312,20 @@ impl<'d, Tag: Copy, D: duplex::Session<'d>>
     where
         D: duplex::Session<'d>,
         F: rules::Policy,
-        M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-        P: app::Response<exchange::Id<Owner, stream::Key>>,
+        M: life::Mode<Owner, stream::Key, Observer: Transitions<stream::Key>>,
+        P: Report<Owner, stream::Key, crate::conn::Error>,
     {
         let key = row.key();
         let pointer = row
             .as_mut_ptr()
-            .cast::<DuplexState<Tag, input::State<'d, D, event::raw::Buf<'d>>>>();
+            .cast::<DuplexState<Tag, input::State<'d, D, event::Buf<'d>>>>();
         let call = exchange::Id::new(owner, key);
         match carrier.egress().try_commit(key) {
             Ok(ControlFlow::Break(_)) => {
                 ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row)
             }
             Ok(ControlFlow::Continue(())) => {
-                if M::ENABLED || <M::Observer as Transitions>::ENABLED {
+                if M::ENABLED || <M::Observer as Transitions<stream::Key>>::ENABLED {
                     mode.observe(life::Event::ResponseCommitted {
                         exchange: call,
                         body_bytes: 0,
@@ -368,8 +358,8 @@ const fn finish(error: FinishError) -> numbers::ErrorCode {
 
 const _: () = {
     assert!(
-        size_of::<input::State<'static, duplex::Never, event::raw::Buf<'static>>>()
-            <= size_of::<event::raw::Buf<'static>>()
+        size_of::<input::State<'static, duplex::Never, event::Buf<'static>>>()
+            <= size_of::<event::Buf<'static>>()
                 + size_of::<duplex::machine::Machine<'static, duplex::Never>>()
                 + 8
     );

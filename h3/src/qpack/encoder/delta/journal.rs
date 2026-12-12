@@ -9,7 +9,7 @@ pub(crate) struct Journal<'a> {
     count: &'a mut u64,
     next: u64,
     wire_len: usize,
-    inner: delta::Commit<delta::Borrow<'a>>,
+    inner: delta::raw::Commit<'a>,
 }
 
 impl<'a> Journal<'a> {
@@ -17,7 +17,7 @@ impl<'a> Journal<'a> {
         count: &'a mut u64,
         next: u64,
         wire_len: usize,
-        inner: delta::Commit<delta::Borrow<'a>>,
+        inner: delta::raw::Commit<'a>,
     ) -> Self {
         Self {
             count,

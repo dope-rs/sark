@@ -1,25 +1,25 @@
 use crate::{
     block::Plan,
-    conn::{event, machine::streams},
+    conn::machine::streams,
     frame::numbers,
     server::{
-        payload,
+        lane, payload,
         response::{self, encode, guard},
-        task::{self, Connection, identify, timers::Transitions},
+        task::{self, Connection, identify},
     },
     stream,
 };
-use o3::{
-    depot::{array::Index, queue::indexed::lanes::entry},
-    mem::slot,
-};
+use o3::{depot::queue::indexed::lanes::entry, mem::slot};
 use sark_core::{
     body::{self, credit},
-    deadline::timeline::Transition,
-    life::{self, exchange},
-    manifold::{schedule::Insert, task::response::State},
+    deadline::{control::Transitions, timeline::Transition},
+    life::{self, Mode as _, exchange},
+    manifold::{
+        schedule::{Insert, Wait, WorkClass},
+        task::response::State,
+    },
 };
-use sark_http::{field::metadata::section::rules, owner::cause, payload::response::dispatch};
+use sark_http::{owner::cause, payload::response::dispatch};
 use std::{convert::Infallible, ops::ControlFlow, ptr};
 
 /// # Safety
@@ -35,36 +35,30 @@ pub(in crate::server) unsafe fn denied<
     B,
     R,
     O,
-    F,
-    E,
-    Owner: Copy,
-    M,
-    P,
-    const LIVE: bool,
+    X,
+    Stage: entry::raw::Phase,
 >(
-    mut row: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
+    mut row: entry::raw::Slot<'row, stream::Key, I, 9, Stage>,
     head: ptr::NonNull<H>,
     body: credit::raw::Loan<slot::Occupied<'value, B>, O>,
     reply: R,
     ledger: &mut credit::raw::Ledger<'_, O>,
-    carrier: &mut Connection<'d, F, E>,
-    turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
+    carrier: &mut Connection<'d, X::Fields, X::Evidence>,
+    turn: &mut task::raw::Turn<'_, '_, 'd, X>,
 ) -> ControlFlow<numbers::ErrorCode>
 where
     I: task::raw::Incoming<'d>,
     B: guard::raw::Guarded,
     R: dispatch::Emit<'reply, 'd, (), Infallible, Kind = dispatch::Sync, Stream = dispatch::Never>,
     O: credit::Origin,
-    F: rules::Policy,
-    E: event::Evidence,
-    M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-    P: task::raw::Diagnostics<Owner, M, E, true>,
+    X: lane::Plan<'d>,
+    X::Report: task::raw::Diagnostics<X::Conn, X::Mode, X::Evidence, true>,
 {
-    use crate::server::task::response::raw::Output;
+    use crate::server::task::{raw::Diagnostics, response::raw::Output};
     use dispatch::Emit;
     const {
-        assert!(size_of::<I>() >= size_of::<response::raw::HeadLayout<'d, I::HeadTag>>());
-        assert!(align_of::<I>() >= align_of::<response::raw::HeadLayout<'d, I::HeadTag>>());
+        assert!(size_of::<I>() >= size_of::<response::raw::HeadLayout<'d, I::Tag>>());
+        assert!(align_of::<I>() >= align_of::<response::raw::HeadLayout<'d, I::Tag>>());
     }
     let owner = turn.owner;
     let mode = &mut *turn.mode;
@@ -73,19 +67,21 @@ where
     let call = identify(owner, key);
     let produced = row
         .as_mut_ptr()
-        .cast::<response::raw::HeadLayout<'d, I::HeadTag>>();
-    let dest = unsafe { ptr::addr_of_mut!((*produced.as_ptr()).head).cast() };
+        .cast::<response::raw::HeadLayout<'d, I::Tag>>();
+    let dest = unsafe { ptr::addr_of_mut!((*produced.as_ptr()).head) };
     let mut output = response::Head::new(
-        unsafe { slot::raw::Vacant::new(&mut *dest) },
+        unsafe { slot::raw::Adopt::vacant(dest) },
         State::Complete(life::Outcome::Rejected),
         response::Count::Settled,
     );
     let encoder = unsafe {
-        encode::raw::Encoder::<_, M, (), Owner, true>::new(
+        encode::raw::Encoder::<_, X::Mode, (), X::Conn, (), true>::new(
             (carrier.egress(), key),
             output.get_mut(),
             None,
             (),
+            turn.clock,
+            turn.now.into(),
         )
     };
     let done = <R as Emit<'reply, 'd, (), Infallible>>::consume(reply, encoder);
@@ -127,23 +123,18 @@ where
         match progress {
             ControlFlow::Break(_) => {
                 let mut row = output.retain();
-                row.move_to_back(Index::at::<4>());
+                row.move_to_back(WorkClass::Control.blocked_lane(Some(Wait::Egress)));
             }
-            ControlFlow::Continue(()) => {
+            ControlFlow::Continue(_) => {
                 output.head().observe(mode, call);
                 if output.head().pending.is_empty() {
-                    let finished = writer.finish();
+                    writer.finish();
                     drop(output);
-                    if let Err(error) = finished {
-                        let code = error.code();
-                        drop(report.failure(mode, call, error));
-                        return ControlFlow::Break(code);
-                    }
                     call.retire(mode, life::Outcome::Rejected);
                 } else {
                     let body = output.into_body();
                     let mut row = body.retain();
-                    row.move_to_back(Index::at::<1>());
+                    row.move_to_back(WorkClass::Data.ready_lane());
                 }
             }
         }

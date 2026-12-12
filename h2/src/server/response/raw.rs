@@ -9,7 +9,6 @@ use crate::{
             self,
             input::{reject, write},
             response,
-            timers::Transitions,
         },
     },
     stream,
@@ -19,21 +18,21 @@ use o3::{
         hold, resident, segments,
         storage::{NonEmpty, Shared},
     },
-    depot::{array::Index, queue::indexed::lanes::entry},
+    depot::{map::keyed::exact::phase, queue::indexed::lanes::entry},
     mem::slot,
 };
 use sark_core::{
     body::credit,
-    deadline::timeline::Transition,
-    life::{self, exchange, owners},
+    deadline::{control::Transitions, timeline::Transition},
+    life::{self, exchange, owners, session::report::Report},
     manifold::{
-        schedule::{ControlTurn, Records},
+        schedule::{ControlTurn, Records, WorkClass},
         stream::Boundary,
         task::response::State,
     },
 };
 use sark_http::{
-    field::{self, metadata::section::rules},
+    field::{self, date, metadata::section::rules},
     owner::{self, cause},
     payload::response::{dispatch::chunk, status::Code},
 };
@@ -42,6 +41,7 @@ use std::{
     mem::{self, MaybeUninit},
     ptr::{self, NonNull},
     slice,
+    time::Instant,
 };
 
 #[doc(hidden)]
@@ -50,6 +50,7 @@ pub enum Pending<'d> {
     Empty = 0,
     Inline(Inline) = INLINE_TAG,
     Retained(segments::raw::Data<'d, (), Infallible>) = 2,
+    Last(segments::raw::Data<'d, (), Infallible>) = 3,
 }
 
 impl<'d> Pending<'d> {
@@ -63,7 +64,7 @@ impl<'d> Pending<'d> {
 
     pub fn len(&self) -> usize {
         match self {
-            Self::Retained(body) => body.len().get(),
+            Self::Retained(body) | Self::Last(body) => body.len().get(),
             Self::Inline(body) => body.len(),
             Self::Empty => 0,
         }
@@ -72,7 +73,9 @@ impl<'d> Pending<'d> {
     #[doc(hidden)]
     pub fn retention(&self) -> hold::Charge {
         match self {
-            Self::Retained(body) => body.charge(),
+            Self::Retained(body) | Self::Last(body) => {
+                *body.write_charge(&mut MaybeUninit::uninit())
+            }
             Self::Inline(body) => hold::Charge::from_commit(body.len(), 0, 0),
             Self::Empty => hold::Charge::default(),
         }
@@ -212,13 +215,19 @@ impl<'d, T: Copy> BodyLayout<'d, T> {
         target: NonNull<I>,
         tag: T,
         source: chunk::Chunk<'d>,
+        last: bool,
     ) -> hold::Charge
     where
         M: life::Mode<K, stream::Key>,
     {
         let body = target.cast::<Self>().as_ptr();
+        let data = segments::raw::Data::from(source.into_owner());
         unsafe {
-            ptr::addr_of_mut!((*body).pending).write(Pending::single(source.into_owner()));
+            ptr::addr_of_mut!((*body).pending).write(if last {
+                Pending::Last(data)
+            } else {
+                Pending::Retained(data)
+            });
             ptr::addr_of_mut!((*body).state).write(State::Streaming);
             ptr::addr_of_mut!((*body).tag).write(tag);
         }
@@ -238,13 +247,13 @@ pub struct Status<Tag> {
 
 impl<Tag: Copy> Status<Tag> {
     pub(in crate::server) unsafe fn install<'d, I, C: Copy, M, const N: usize, const TASK: bool>(
-        mut root: entry::raw::Slot<'_, stream::Key, I, N, false>,
+        mut root: entry::raw::Slot<'_, stream::Key, I, N, phase::Vacant>,
         code: Code,
         blocked: bool,
         mode: &mut M,
     ) where
-        I: task::raw::Incoming<'d, HeadTag = Tag>,
-        M: life::Mode<C, stream::Key, Observer: Transitions>,
+        I: task::raw::Incoming<'d, Tag = Tag>,
+        M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
     {
         const {
             assert!(mem::size_of::<I>() >= mem::size_of::<Self>());
@@ -261,11 +270,7 @@ impl<Tag: Copy> Status<Tag> {
             pointer.cast::<Tag>().as_ptr().write(I::STATUS);
         }
         let mut entry = unsafe { root.assume_init() };
-        entry.move_to_back(if blocked {
-            Index::<N>::at::<4>()
-        } else {
-            Index::<N>::at::<0>()
-        });
+        entry.move_to_back(WorkClass::Control.egress_lane(blocked));
         if TASK && let Some(observer) = mode.observer() {
             Transitions::transition(observer, key, Transition::ResponseReady);
         }
@@ -280,8 +285,8 @@ impl<Tag: Copy> Status<Tag> {
         mode: &mut M,
     ) -> Result<(), numbers::ErrorCode>
     where
-        I: task::raw::Incoming<'d, HeadTag = Tag>,
-        M: life::Mode<C, stream::Key, Observer: Transitions>,
+        I: task::raw::Incoming<'d, Tag = Tag>,
+        M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
     {
         let (root, ()) = requests
             .try_vacant(key, ())
@@ -300,8 +305,9 @@ impl<Tag: Copy> Status<Tag> {
     /// # Safety
     /// This exact selected row contains only the Copy Status product.
     pub unsafe fn respond<'row, 'd, I, E, C: Copy, M, P, const N: usize, const TASK: bool>(
-        row: entry::raw::Slot<'row, stream::Key, I, N, true>,
+        row: entry::raw::Slot<'row, stream::Key, I, N, phase::Occupied>,
         code: Code,
+        clock: (&date::Sampled, Instant),
         mut carrier: streams::Egress<'_, 'd, Plan>,
         owner: C,
         mode: &mut M,
@@ -310,7 +316,7 @@ impl<Tag: Copy> Status<Tag> {
     where
         I: task::raw::Incoming<'d>,
         E: event::Evidence,
-        M: life::Mode<C, stream::Key, Observer: Transitions>,
+        M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
         P: task::raw::Diagnostics<C, M, E, TASK>,
     {
         if !carrier.protocol().is_idle() {
@@ -329,26 +335,29 @@ impl<Tag: Copy> Status<Tag> {
                 return ControlTurn::idle();
             }
         };
-        let prepared =
-            match writer.prepare::<true, _>(field::Response::new(code, ()), Boundary::End) {
-                Ok(prepared) => prepared,
-                Err((_, error)) if error.is_pressure() => {
-                    return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
+        let fields = date::Dated::new(
+            field::Response::new(code, ()),
+            <date::Stamp as date::Value>::at(clock.0, clock.1),
+        );
+        let prepared = match writer.prepare::<true, _>(fields, Boundary::End) {
+            Ok(prepared) => prepared,
+            Err((_, error)) if error.is_pressure() => {
+                return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
+            }
+            Err((writer, error)) => {
+                row.into_uninit();
+                let code = error.code();
+                let error = report.failure(mode, call, error);
+                report.retired(mode, owner, writer.reset::<E>(code));
+                if TASK {
+                    call.retire(mode, life::Outcome::Rejected);
                 }
-                Err((writer, error)) => {
-                    row.into_uninit();
-                    let code = error.code();
-                    let error = report.failure(mode, call, error);
-                    report.retired(mode, owner, writer.reset::<E>(code));
-                    if TASK {
-                        call.retire(mode, life::Outcome::Rejected);
-                    }
-                    drop(error);
-                    return ControlTurn::idle();
-                }
-            };
+                drop(error);
+                return ControlTurn::idle();
+            }
+        };
         unsafe {
-            write::raw::commit::<_, E, _, _, _, _, N, true, false, TASK, false>(
+            write::raw::commit::<_, E, _, _, _, _, N, phase::Occupied, false, TASK>(
                 response::raw::Output::empty(row, life::Outcome::Rejected),
                 prepared,
                 None,
@@ -364,7 +373,7 @@ impl<Tag: Copy> Status<Tag> {
 pub(in crate::server) fn reported<
     C: Copy,
     M: life::Mode<C, stream::Key>,
-    P: app::Response<exchange::Id<C, stream::Key>>,
+    P: Report<C, stream::Key, crate::conn::Error>,
 >(
     owner: C,
     key: stream::Key,
@@ -406,7 +415,7 @@ pub(in crate::server) unsafe fn entry<
     const LOCAL: bool,
     const CLOSED: bool,
 >(
-    entry: entry::raw::Slot<'_, stream::Key, I, N, true>,
+    entry: entry::raw::Slot<'_, stream::Key, I, N, phase::Occupied>,
     credit: &mut credit::raw::Account,
     conn: &mut machine::Connection<'d, Plan, F, Shared<resident::State<'d>>>,
     owner: C,

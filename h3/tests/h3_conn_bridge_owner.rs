@@ -329,9 +329,10 @@ fn failed_flush_keeps_owner() {
     let id = Id::new(3).expect("remote unidirectional stream");
     let pool = Pool::try_new(1, 3).expect("payload pool");
     let payload = pool
-        .try_copy(&[1, 2, 3])
+        .try_copy_mut(&[1, 2, 3])
         .expect("payload fits")
-        .expect("payload slot");
+        .expect("payload slot")
+        .freeze();
     h3.send()
         .shared(id, payload.into_shared(), Boundary::End)
         .expect("staged body");

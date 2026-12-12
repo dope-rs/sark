@@ -52,13 +52,12 @@ fn rejects_complete() {
         let mut lease = pool.acquire().expect("receive owner");
         lease.try_append(&wire).expect("receive bytes").commit();
         let retained = lease.freeze().into_shared();
-        let (_, alloc) = Tracker::usage(|| {
+        Tracker::no_alloc(|| {
             let _ = conn
                 .ingress()
                 .ingest(retained)
                 .expect("decode-only trailer rejection");
         });
-        assert_eq!(alloc, (0, 0));
         assert!(pool.acquire().is_some(), "invalid trailer owner returned");
         assert!(
             matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::StreamReset {

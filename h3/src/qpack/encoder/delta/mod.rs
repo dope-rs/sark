@@ -15,12 +15,12 @@ use crate::qpack::{self, dynamics, encoder, ledger};
 
 pub(crate) struct Delta<'a> {
     base: u64,
-    next: u64,
+    pub(super) next: u64,
     count: &'a mut u64,
     count_range: u64,
     floor: u64,
     wire_len: usize,
-    inner: delta::Draft<delta::Borrow<'a>>,
+    inner: delta::Draft<'a>,
 }
 
 impl<'a> Delta<'a> {
@@ -45,7 +45,7 @@ impl<'a> Delta<'a> {
             count_range: (maximum / 32) * 2,
             floor,
             wire_len: 0,
-            inner: delta::Draft::new(delta::Borrow::new(entries, buffer)),
+            inner: delta::Draft::new(entries, buffer),
         })
     }
 
@@ -68,11 +68,18 @@ impl<'a> Delta<'a> {
         name: &[u8],
         permit: &mut ledger::Admission<'_>,
     ) -> Option<qpack::Reference> {
+        let mut search = permit.search(self.next)?;
         let needle = self.inner.needle(name);
-        match permit.select(self.next, self.inner.staged(needle)) {
-            Some(index) => Some(index),
-            None => permit.select(self.base, self.inner.base(needle)),
+        if search.allows_after(self.base)
+            && let Ok(first) = usize::try_from(search.first(self.next))
+            && let Some(relative) = self.inner.staged(needle, first)
+            && let Some(index) = search.publish(self.next, relative as u64)
+        {
+            return Some(index);
         }
+        let first = usize::try_from(search.first(self.base)).ok()?;
+        let relative = self.inner.base(needle, first)?;
+        search.publish(self.base, relative as u64)
     }
 
     pub(super) fn protect(&mut self, index: qpack::Reference) {

@@ -180,7 +180,6 @@ impl Failure {
             ingress::Error::Storage(_)
             | ingress::Error::Assembly(_)
             | ingress::Error::Metadata(_)
-            | ingress::Error::Retain(_)
             | ingress::Error::Reserve(_) => canned::SERVICE_UNAVAILABLE,
         }
     }

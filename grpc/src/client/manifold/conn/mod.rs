@@ -11,9 +11,10 @@ use dope::manifold::client::{close, conn};
 use o3::buffer::{pool, resident};
 
 use crate::client::{
-    config, io,
+    config,
     manifold::{channel::Port, error, settings},
     receive::assemble::{Assembler, End, sealed::ingest},
+    session::Flush,
     state::plan,
 };
 
@@ -57,8 +58,10 @@ impl<'d, ID: Identity> State<'d, ID> {
         lifetime: conn::Lifetime<'d, ID>,
         ready: ready::Target<'d>,
         seed: &Seed,
+        budget: resident::Budget<'d, ID::Path>,
     ) -> Result<(), close::Reason> {
-        self.phase.connect(lifetime, ready, self.protocol, seed)
+        self.phase
+            .connect(lifetime, ready, self.protocol, seed, budget)
     }
 
     pub(in crate::client::manifold) fn drain(
@@ -78,13 +81,13 @@ impl<'d, ID: Identity> State<'d, ID> {
                 .session
                 .flush(&mut self.input, prefix, requests, waiters)
             {
-                Ok(io::Flush::Written) => {}
-                Ok(io::Flush::Exhausted) => {
+                Ok(Flush::Written) => {}
+                Ok(Flush::Exhausted) => {
                     active.ready.wake();
                     return;
                 }
-                Ok(io::Flush::Saturated) => return,
-                Ok(io::Flush::Empty) => break None,
+                Ok(Flush::Saturated) => return,
+                Ok(Flush::Empty) => break None,
                 Err(failure) => break Some(failure),
             }
         };
@@ -98,28 +101,13 @@ impl<'d, ID: Identity> State<'d, ID> {
             }
             return;
         };
-        match failure {
-            io::Failure::Prepare(failure) => {
-                self.fail(conn, error::Error::Prepare(failure));
-                requests.close(close::Directive::cut_retry(close::Reason::Capacity(
-                    close::Capacity::Transport,
-                )));
-            }
-            io::Failure::Payload(failure) => {
-                self.fail(conn, error::Error::Payload(failure));
-                requests.close(close::Directive::cut_retry(close::Reason::Capacity(
-                    close::Capacity::Transport,
-                )));
-            }
-            io::Failure::Reserve(cause) => {
-                self.fail(conn, error::Error::Reserve(cause));
-                requests.close(close::Directive::cut_retry(close::Reason::Egress(cause)));
-            }
-            io::Failure::Drive(cause) => {
-                self.fail(conn, error::Error::Protocol(cause));
-                requests.close(close::Directive::cut_retry(close::Reason::Protocol));
-            }
-        }
+        let reason = match &failure {
+            error::Error::Reserve(cause) => close::Reason::Egress(*cause),
+            error::Error::Protocol(_) => close::Reason::Protocol,
+            _ => close::Reason::Capacity(close::Capacity::Transport),
+        };
+        self.fail(conn, failure);
+        requests.close(close::Directive::cut_retry(reason));
     }
 }
 

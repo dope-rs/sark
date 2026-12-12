@@ -1,9 +1,13 @@
-use dope::manifold::network::wire::Identity;
+use dope::manifold::network::listener::conn::Id;
+use dope::manifold::network::wire::{Identity, open, terminal};
 use o3::alloc;
 use o3::buffer::segments;
+use sark_core::life::session::report::{Event, Sink};
 use sark_core::manifold::{Invoke, Route};
 use sark_core::route::Schema;
 use sark_http::field;
+use sark_http::field::date::Omit;
+use sark_http::payload::response::dispatch::route::{Policy, PolicyOf};
 use sark_http::{payload::response::dispatch, request::Source};
 use std::convert::Infallible;
 use std::fmt;
@@ -30,7 +34,7 @@ use dope::{
 use o3::buffer::resident::bound;
 use sark_h2::server::{
     self,
-    app::{self, Fault},
+    app::link,
     runtime::{self, Plan},
     service::Request,
 };
@@ -88,6 +92,11 @@ impl Lexical<'_> {
     }
 }
 
+impl PolicyOf for Lexical<'_> {
+    type Stamp = Omit;
+    const POLICY: Policy = Policy::PLAIN;
+}
+
 impl Route<Self> for Lexical<'_> {
     type Request = Request;
     type Kind = dispatch::Sync;
@@ -129,18 +138,30 @@ impl<'d, 'value>
 
 pub struct Construction<'a>(pub &'a Cell<Option<runtime::Build<alloc::Error>>>);
 
-impl<O> app::Response<O> for Construction<'_> {
-    type Target = Infallible;
-
-    fn response<E: fmt::Debug + ?Sized>(target: &mut Infallible, _: O, _: &E) {
-        match *target {}
+impl<C, S, P> Sink<C, S, P> for Construction<'_> {
+    fn report<A: fmt::Debug + ?Sized>(&mut self, event: Event<'_, C, S, P, A>) {
+        assert!(
+            matches!(event, Event::Closed(..)),
+            "unexpected failure report"
+        );
     }
 }
-impl<E, O> app::Diagnostic<E, O> for Construction<'_> {}
 
-impl<'d> Fault<'d, Identity, Infallible, KeyTag<0>, runtime::Build<alloc::Error>>
-    for Construction<'_>
-{
+impl<'d> link::Wire<'d, Identity, KeyTag<0>, runtime::Build<alloc::Error>> for Construction<'_> {
+    fn open<'w>(&mut self, cause: open::Error<'w, Identity>)
+    where
+        'd: 'w,
+    {
+        match *cause.cause() {}
+    }
+
+    fn wire<'w>(&mut self, _: Id<'d, KeyTag<0>>, cause: terminal::Error<'w, Identity>)
+    where
+        'd: 'w,
+    {
+        match *cause.causes().0 {}
+    }
+
     fn construction(&mut self, cause: runtime::Build<alloc::Error>) {
         self.0.set(Some(cause));
     }

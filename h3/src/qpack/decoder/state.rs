@@ -26,7 +26,7 @@ pub(crate) struct State {
 
 pub(crate) struct Candidate<'a> {
     owner: &'a mut State,
-    next: State,
+    push: Push,
 }
 
 struct Push {
@@ -87,23 +87,21 @@ impl State {
         }
     }
 
-    fn stage(&mut self) -> Candidate<'_> {
-        let next = Self {
-            bytes: self.bytes,
-            tail_start: self.tail_start,
-            tail_increment: self.tail_increment,
-        };
-        Candidate { owner: self, next }
-    }
-
     pub(crate) fn try_prepare(
         &mut self,
         inst: stream::Instruction,
         limit: usize,
     ) -> Result<Candidate<'_>, Error> {
-        let mut staged = self.stage();
-        staged.next.try_push(inst, limit)?;
-        Ok(staged)
+        let push = Push::try_new(self, inst)?;
+        let len = push.instruction.encoded_len();
+        if !push.fits(limit, len) {
+            return Err(Error::Capacity(stream::Capacity {
+                len: push.start,
+                additional: len as u8,
+                limit: limit.min(CAPACITY) as u8,
+            }));
+        }
+        Ok(Candidate { owner: self, push })
     }
 
     pub(crate) fn can_prepare(&self, inst: stream::Instruction, limit: usize) -> bool {
@@ -113,52 +111,7 @@ impl State {
         push.fits(limit, push.instruction.encoded_len())
     }
 
-    pub(crate) fn try_prefix(&mut self, prefix: u8, limit: usize) -> Result<Candidate<'_>, Error> {
-        let mut staged = self.stage();
-        staged.next.try_prepend(prefix, limit)?;
-        Ok(staged)
-    }
-
-    pub(crate) fn try_push(
-        &mut self,
-        inst: stream::Instruction,
-        limit: usize,
-    ) -> Result<(), Error> {
-        let push = Push::try_new(self, inst)?;
-        let encoded: inline::Bytes<MAX_INSTRUCTION> = match push.instruction {
-            stream::Instruction::SectionAcknowledgment { stream_id: id } => {
-                integer::PrefixedInt::<7>::new(id).pack(0x80)
-            }
-            stream::Instruction::StreamCancellation { stream_id: id } => {
-                integer::PrefixedInt::<6>::new(id).pack(0x40)
-            }
-            stream::Instruction::InsertCountIncrement { increment: amount } => {
-                integer::PrefixedInt::<6>::new(amount.get()).pack(0)
-            }
-        };
-        if self
-            .bytes
-            .try_replace(usize::from(push.start), limit, [encoded.as_ref()])
-            .is_err()
-        {
-            return Err(Error::Capacity(stream::Capacity {
-                len: push.start,
-                additional: encoded.len() as u8,
-                limit: limit.min(CAPACITY) as u8,
-            }));
-        }
-        let (tail, amount) = match push.instruction {
-            stream::Instruction::InsertCountIncrement { increment: amount } => {
-                (push.start, amount.get())
-            }
-            _ => (Self::NO_TAIL, 0),
-        };
-        self.tail_start = tail;
-        self.tail_increment = amount;
-        Ok(())
-    }
-
-    fn try_prepend(&mut self, prefix: u8, limit: usize) -> Result<(), Error> {
+    pub(crate) fn try_prefix(&mut self, prefix: u8, limit: usize) -> Result<qpack::Growth, Error> {
         let mut bytes = inline::Bytes::new();
         if bytes
             .try_replace(0, limit, [&[prefix], self.bytes.as_ref()])
@@ -177,7 +130,7 @@ impl State {
         };
         self.bytes = bytes;
         self.tail_start = tail;
-        Ok(())
+        Ok(qpack::Growth::new(1))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -186,6 +139,10 @@ impl State {
 
     pub(crate) fn len(&self) -> usize {
         self.bytes.len()
+    }
+
+    pub(crate) const fn inline(&self) -> &inline::Bytes<CAPACITY> {
+        &self.bytes
     }
 
     pub(crate) const fn bytes(&self) -> inline::Bytes<CAPACITY> {
@@ -201,9 +158,35 @@ impl State {
 
 impl Candidate<'_> {
     pub(crate) fn commit(self) -> qpack::Growth {
-        let growth = self.next.len() - self.owner.len();
-        *self.owner = self.next;
-        qpack::Growth::new(growth)
+        let Self { owner, push } = self;
+        let (encoded, tail, amount): (inline::Bytes<MAX_INSTRUCTION>, _, _) = match push.instruction
+        {
+            stream::Instruction::SectionAcknowledgment { stream_id: id } => (
+                integer::PrefixedInt::<7>::new(id).pack(0x80),
+                State::NO_TAIL,
+                0,
+            ),
+            stream::Instruction::StreamCancellation { stream_id: id } => (
+                integer::PrefixedInt::<6>::new(id).pack(0x40),
+                State::NO_TAIL,
+                0,
+            ),
+            stream::Instruction::InsertCountIncrement { increment: amount } => (
+                integer::PrefixedInt::<6>::new(amount.get()).pack(0),
+                push.start,
+                amount.get(),
+            ),
+        };
+        let before = owner.bytes.len();
+        owner.bytes.truncate(usize::from(push.start));
+        let mut append = owner.bytes.fit(encoded.len());
+        for (slot, byte) in append.as_mut().iter_mut().zip(encoded.as_ref()) {
+            *slot = *byte;
+        }
+        append.commit();
+        owner.tail_start = tail;
+        owner.tail_increment = amount;
+        qpack::Growth::new(owner.bytes.len() - before)
     }
 }
 

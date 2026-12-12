@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 
 use dope::{
     core::driver::{self, route::Identity},
-    manifold::network::{conn::egress::exec, listener::conn, wire},
+    manifold::network::{conn::Stated, wire},
     net::link::egress::data,
 };
 use o3::{buffer::resident::bound::Bound, mem};
@@ -18,7 +18,7 @@ use crate::{
 
 pub(crate) fn finish<'d, ID: Identity, W, B, G, M>(
     carrier: Egress<'_, 'd, Plan>,
-    conn: &mut conn::Ctx<'_, '_, 'd, ID, W, B, M::Tag, exec::Guaranteed<G>>,
+    conn: &mut outputs::Writer<'_, '_, 'd, ID, W, B, M::Tag, G>,
     driver: &mut driver::Local<'d>,
     end: End,
     mode: &mut M,
@@ -31,9 +31,17 @@ where
     M: Transport<'d, ID>,
 {
     let owner = conn.id();
-    let close = matches!(end, End::Close);
+    let close = match end {
+        End::Close(cause) => {
+            conn.close_after(cause);
+            true
+        }
+        End::Closing => true,
+        End::Keep => false,
+    };
     let mut progress = Progress::Blocked;
-    while carrier.conn.flush() != 0 || carrier.conn.egress.outbound.len() != 0 {
+    carrier.conn.retry_resets();
+    while carrier.conn.egress.outbound.len() != 0 {
         match outputs::raw::send(
             carrier.conn,
             conn,
@@ -46,13 +54,10 @@ where
             Ok(ControlFlow::Continue(())) => {}
             Ok(ControlFlow::Break(())) => return Ok(progress),
             Err(cause) => {
-                conn.close_after();
+                conn.close_after(Stated::Egress);
                 return Err((cause, progress));
             }
         }
-    }
-    if close {
-        conn.close_after();
     }
     Ok(progress)
 }
