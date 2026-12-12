@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use dope_quic::{
     stream::{release, send::Buffer},
     wire::stream,
@@ -92,7 +94,7 @@ where
         body: segments::raw::Data<'d, (), Infallible>,
     ) -> Self::Stored {
         if INPUT && M::ENABLED {
-            output.linked = body.charge().into();
+            output.linked = (*body.write_charge(&mut MaybeUninit::uninit())).into();
         }
         Some(Buffer::from(body))
     }

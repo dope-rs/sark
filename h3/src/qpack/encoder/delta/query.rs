@@ -7,7 +7,7 @@ pub(in crate::qpack::encoder) struct Query<'a, 'table, 'field> {
     next: &'a mut u64,
     floor: &'a mut u64,
     wire_len: &'a mut usize,
-    inner: delta::Query<'a, 'field, delta::Borrow<'table>>,
+    inner: delta::Query<'a, 'field, 'table>,
 }
 
 impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
@@ -16,7 +16,7 @@ impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
         next: &'a mut u64,
         floor: &'a mut u64,
         wire_len: &'a mut usize,
-        inner: delta::Query<'a, 'field, delta::Borrow<'table>>,
+        inner: delta::Query<'a, 'field, 'table>,
     ) -> Self {
         Self {
             base,
@@ -29,22 +29,34 @@ impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
 
     pub(in crate::qpack::encoder) fn exact(
         &self,
-        permit: &mut ledger::Admission<'_>,
+        search: &mut ledger::Search<'_>,
     ) -> Option<qpack::Reference> {
-        match permit.select(*self.next, self.inner.staged_exact()) {
-            Some(index) => Some(index),
-            None => permit.select(self.base, self.inner.base_exact()),
+        if search.allows_after(self.base)
+            && let Ok(first) = usize::try_from(search.first(*self.next))
+            && let Some(relative) = self.inner.staged_exact(first)
+            && let Some(index) = search.publish(*self.next, relative as u64)
+        {
+            return Some(index);
         }
+        let first = usize::try_from(search.first(self.base)).ok()?;
+        let relative = self.inner.base_exact(first)?;
+        search.publish(self.base, relative as u64)
     }
 
     pub(in crate::qpack::encoder) fn name(
         &self,
-        permit: &mut ledger::Admission<'_>,
+        search: &mut ledger::Search<'_>,
     ) -> Option<qpack::Reference> {
-        match permit.select(*self.next, self.inner.staged_name()) {
-            Some(index) => Some(index),
-            None => permit.select(self.base, self.inner.base_name()),
+        if search.allows_after(self.base)
+            && let Ok(first) = usize::try_from(search.first(*self.next))
+            && let Some(relative) = self.inner.staged_name(first)
+            && let Some(index) = search.publish(*self.next, relative as u64)
+        {
+            return Some(index);
         }
+        let first = usize::try_from(search.first(self.base)).ok()?;
+        let relative = self.inner.base_name(first)?;
+        search.publish(self.base, relative as u64)
     }
 
     pub(in crate::qpack::encoder) fn protect(&mut self, index: qpack::Reference) {
@@ -83,15 +95,9 @@ impl<'a, 'table, 'field> Query<'a, 'table, 'field> {
                 Err(_) => usize::MAX,
             })
         };
-        match self.inner.try_admit(position) {
-            Ok(_) => {
-                *self.next = index.required().get();
-                *self.wire_len = wire;
-            }
-            Err(delta::Error::Insert(delta::Failure::Fault(error))) => {
-                return Err(encoder::Error::Delta(error));
-            }
-            Err(delta::Error::Insert(_) | delta::Error::Eviction(_)) => {}
+        if self.inner.try_admit(position).is_ok() {
+            *self.next = index.required().get();
+            *self.wire_len = wire;
         }
         Ok(())
     }

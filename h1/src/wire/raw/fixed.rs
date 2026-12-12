@@ -6,6 +6,17 @@ use sark_core::body::{
     ingress::{self, Ranges, Shape},
 };
 
+type Started<'pages, 'd, C> = Result<
+    (
+        Fixed,
+        slot::Occupied<
+            'pages,
+            <<C as flow::raw::Codec<'d>>::Buffer as flow::raw::Buffer<'d>>::Ingress,
+        >,
+    ),
+    ingress::Error,
+>;
+
 pub struct Fixed {
     left: NonZero<usize>,
 }
@@ -13,24 +24,22 @@ pub struct Fixed {
 impl Fixed {
     /// # Safety
     /// Pages is vacant in the issuing request root; ranges is its unchanged companion.
-    /// Ok leaves pages initialized; Err leaves it vacant.
-    pub unsafe fn begin<'d, C: flow::raw::Codec<'d>>(
+    pub unsafe fn begin<'pages, 'd, C: flow::raw::Codec<'d>>(
         bytes: &[u8],
         declared: NonZero<usize>,
         left: NonZero<usize>,
         scan: &mut <C::Buffer as flow::raw::Buffer<'d>>::Scan,
-        pages: &mut mem::MaybeUninit<<C::Buffer as flow::raw::Buffer<'d>>::Ingress>,
+        pages: &'pages mut mem::MaybeUninit<<C::Buffer as flow::raw::Buffer<'d>>::Ingress>,
         ranges: &mut Ranges,
-    ) -> Result<Self, ingress::Error> {
+    ) -> Started<'pages, 'd, C> {
         let mut pages = flow::raw::Ingress::<'d, C::Buffer>::start(
-            slot::raw::Vacant::new(pages),
+            slot::Vacant::new(pages),
             ranges,
             Shape::Flat,
         );
         // SAFETY: start initialized this request's paired ingress and ranges.
         unsafe { Self::feed::<C::Buffer>(pages.get_mut(), ranges, scan, bytes, declared)? };
-        pages.into_uninit();
-        Ok(Self { left })
+        Ok((Self { left }, pages))
     }
 
     /// # Safety

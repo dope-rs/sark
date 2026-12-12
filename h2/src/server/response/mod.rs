@@ -1,11 +1,12 @@
 use o3::{buffer::hold, mem::slot};
 use sark_core::{
+    deadline::control::Transitions,
     life::{self, exchange, response::Sink},
     manifold::task::response::State,
 };
 use sark_http::owner::{evidence, evidence::Sink as _};
 
-use crate::{server::task::timers::Transitions, stream};
+use crate::stream;
 
 pub mod active;
 pub mod encode;
@@ -29,7 +30,7 @@ pub struct Head<'d> {
 
 impl Head<'_> {
     pub(in crate::server) fn new<'a>(
-        target: slot::raw::Vacant<'a, Self>,
+        target: slot::Vacant<'a, Self>,
         state: State,
         count: Count,
     ) -> slot::Occupied<'a, Self> {
@@ -47,12 +48,12 @@ impl Head<'_> {
         mode: &mut M,
         exchange: exchange::Id<C, stream::Key>,
     ) where
-        M: life::Mode<C, stream::Key, Observer: Transitions>,
+        M: life::Mode<C, stream::Key, Observer: Transitions<stream::Key>>,
     {
         if self.copied {
             Sink::new(mode, exchange).copied(evidence::Copy::borrowed(self.pending.len()));
         }
-        if M::ENABLED || <M::Observer as Transitions>::ENABLED {
+        if M::ENABLED || <M::Observer as Transitions<stream::Key>>::ENABLED {
             let charge = if M::ENABLED {
                 self.pending.retention()
             } else {

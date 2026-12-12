@@ -17,18 +17,12 @@ use std::pin;
 pub mod ingress;
 pub(super) mod receive;
 
+type Place<'a, 'd, const ID: u8> = owned::Dequeued<'a, 'd, server::Handle<'d, ID>>;
+type Record<'a, 'd, Q, P, const ID: u8> =
+    schedule::raw::Record<'a, 'd, Q, server::Handle<'d, ID>, Place<'a, 'd, ID>, P>;
+
 pub(super) fn pending<'plane, 'd, const POLLED: bool, Q, P, O, const ID: u8>(
-    selected: Lease<
-        schedule::raw::Record<
-            'plane,
-            'd,
-            Q,
-            server::Handle<'d, ID>,
-            owned::Dequeued<'plane, 'd, server::Handle<'d, ID>>,
-            P,
-        >,
-        lease::Open,
-    >,
+    selected: Lease<Record<'plane, 'd, Q, P, ID>, lease::Open>,
     requeue: context::Requeue,
     life: &mut O,
     parent: Option<ready::Target<'d>>,
@@ -51,10 +45,9 @@ where
     }
     if let Some(parent) = parent {
         parent.wake();
+        return Flow::Batch;
     }
-    let active =
-        requeue == context::Requeue::Requested || !matches!(entry.try_wake(Any), Wake::Idle,);
-    if parent.is_some() || active {
+    if requeue == context::Requeue::Requested || !matches!(entry.try_wake(Any), Wake::Idle) {
         Flow::Batch
     } else {
         Flow::Yield
@@ -65,8 +58,7 @@ pub(super) fn flow<'d, const ID: u8>(
     queue: pin::Pin<&owned::Queue<'d, server::Handle<'d, ID>>>,
     build: bool,
 ) -> Flow {
-    let active = !matches!(queue.readiness(Any), Wake::Idle,);
-    if build || active {
+    if build || !matches!(queue.readiness(Any), Wake::Idle) {
         Flow::Batch
     } else {
         Flow::Yield

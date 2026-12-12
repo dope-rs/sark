@@ -47,26 +47,19 @@ impl<P: rules::Policy, H: block::Initial> Session<'_, P, H> {
 }
 
 impl<'d, P: rules::Policy, H: block::Initial> Session<'d, P, H> {
-    pub(in crate::manifold) fn validate<const ID: u8, B, const TRACKED: usize>(
+    pub(in crate::manifold) fn validate<'scope, const ID: u8, B, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
-    ) -> Result<(), Error>
+        quic: &mut scope::Access<'scope, 'd, ID, B, TRACKED>,
+    ) -> Result<Owner<'scope>, Error>
     where
         B: Recv,
     {
-        let current = quic.registry().origin();
-        match self.h3.origin() {
-            Some(found) => {
-                if found == current {
-                    Ok(())
-                } else {
-                    Err(Error::Origin {
-                        expected: current,
-                        found,
-                    })
-                }
-            }
-            None => self.h3.bind(current).map_err(Error::from),
+        match self.bind_scope(quic) {
+            Err(Error::Foreign(error)) => Err(Error::Origin {
+                expected: error.expected(),
+                found: error.found(),
+            }),
+            result => result.map(Binding::owner),
         }
     }
 

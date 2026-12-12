@@ -314,14 +314,14 @@ fn transfer_coding() {
             assert_eq!(!canon.message.has_other(), allowed);
             if !allowed && split == wire.len() {
                 let routed = canon
-                    .try_admit(&line, Method::from_bytes(line.method()))
+                    .try_admit::<Infallible, Infallible>(&line, Method::from_bytes(line.method()))
                     .map_err(Rejection::from);
-                let cold = Cold::try_new(&line).map(|mut head| head.rejection::<true>(&wire));
+                let cold = Cold::rejection(&line);
                 assert!(
                     matches!(routed, Err(Rejection::Close(body)) if body == canned::NOT_IMPLEMENTED)
                 );
                 assert!(
-                    matches!(cold, Ok(Some(Rejection::Close(body))) if body == canned::BAD_REQUEST)
+                    matches!(cold, Some(Rejection::Close(body)) if body == canned::BAD_REQUEST)
                 );
             }
         }

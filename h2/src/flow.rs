@@ -3,7 +3,7 @@ use std::{num::NonZero, ops::ControlFlow};
 use sark_core::manifold::stream::Boundary;
 
 use crate::{
-    conn::DataBlock,
+    conn::{DataBlock, Sent},
     frame::{self, layout, numbers},
     stream,
 };
@@ -145,15 +145,18 @@ pub struct Pair<'a> {
     pub stream: &'a mut Window,
 }
 
-pub(crate) struct Inline(NonZero<u8>);
+pub(crate) struct Inline(NonZero<u16>);
 
 impl Inline {
-    pub(crate) const fn amount(&self) -> NonZero<u8> {
+    pub(crate) const fn amount(&self) -> NonZero<u16> {
         self.0
     }
 
-    pub(crate) fn commit(self, pair: Pair<'_>) {
-        pair.charge(i32::from(self.0.get()));
+    pub(crate) fn commit(self, pair: Pair<'_>, more: bool) -> Sent {
+        let amount = u32::from(self.0.get());
+        let sent = pair.sent(amount, more);
+        pair.charge(amount as i32);
+        sent
     }
 }
 
@@ -239,9 +242,25 @@ impl Pair<'_> {
         ControlFlow::Continue(conn.min(stream))
     }
 
-    pub(crate) fn inline(&self, length: NonZero<u8>) -> ControlFlow<DataBlock, Inline> {
-        let credit = NonZero::<u8>::try_from(self.open()?).unwrap_or(NonZero::<u8>::MAX);
-        ControlFlow::Continue(Inline(length.min(credit)))
+    pub(crate) fn inline(&self, length: NonZero<u16>) -> ControlFlow<DataBlock, Inline> {
+        let credit = self.open()?.min(length.into());
+        ControlFlow::Continue(Inline(NonZero::new(credit.get() as u16).unwrap_or(length)))
+    }
+
+    fn sent(&self, amount: u32, more: bool) -> Sent {
+        let blocked = if !more {
+            None
+        } else if self.conn.value <= amount as i32 {
+            Some(DataBlock::ConnectionFlow)
+        } else if self.stream.value <= amount as i32 {
+            Some(DataBlock::StreamFlow)
+        } else {
+            None
+        };
+        Sent {
+            bytes: amount as usize,
+            blocked,
+        }
     }
 
     fn charge(self, amount: i32) {
@@ -272,6 +291,11 @@ where
         layout::Data::wire_header(self.stream.id(), boundary, self.length.into())
     }
 
+    pub(crate) fn sent(&self, whole: usize) -> Sent {
+        let amount = Into::<numbers::Length>::into(self.length).into_u32();
+        self.pair.sent(amount, (amount as usize) < whole)
+    }
+
     pub(crate) fn commit(self) {
         let amount = Into::<numbers::Length>::into(self.length).into_u32() as i32;
         self.pair.charge(amount);
@@ -289,6 +313,10 @@ where
 }
 
 impl Reserved {
+    pub(crate) const fn amount(&self) -> usize {
+        self.amount as usize
+    }
+
     pub(crate) const fn stream(&self) -> stream::Key {
         self.stream
     }

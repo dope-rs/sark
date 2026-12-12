@@ -9,7 +9,7 @@ pub trait Stream<'d, F: rules::Policy>: Sized {
     fn data(
         self,
         conn: &mut Connection<'d, F>,
-        data: event::raw::DataPayload<'d>,
+        data: event::DataPayload<'d>,
         boundary: Boundary,
     );
     fn trailers(self, conn: &mut Connection<'d, F>, head: Head<F, ()>, boundary: Boundary);
@@ -17,7 +17,7 @@ pub trait Stream<'d, F: rules::Policy>: Sized {
 }
 
 impl<'d, F: rules::Policy> Stream<'d, F> for Infallible {
-    fn data(self, _: &mut Connection<'d, F>, _: event::raw::DataPayload<'d>, _: Boundary) {
+    fn data(self, _: &mut Connection<'d, F>, _: event::DataPayload<'d>, _: Boundary) {
         match self {}
     }
     fn trailers(self, _: &mut Connection<'d, F>, _: Head<F, ()>, _: Boundary) {

@@ -1,5 +1,5 @@
 use dynamic::table::delta;
-use o3::buffer::write::{self, consume};
+use o3::buffer::write::consume;
 use sark_http::{
     self, field,
     field::{
@@ -10,12 +10,11 @@ use sark_http::{
 };
 use std::marker::PhantomData;
 
-use crate::hpack::encode;
+use crate::{conn::outputs::wire::Wire, hpack::encode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error<E = consume::Error> {
     Write(E),
-    Dynamic(delta::Fault),
     ConnectDisabled,
     List {
         used: usize,
@@ -31,37 +30,37 @@ pub enum Error<E = consume::Error> {
 }
 
 /// Bounded transaction over an encoder and its reusable output block.
-pub(super) struct Sink<'a, W: write::Sink> {
-    draft: delta::Draft<delta::Borrow<'a>>,
-    out: &'a mut W,
-    used: usize,
-    limit: usize,
-    mode: encode::Mode,
+pub(super) struct Sink<'a, 'wire, B> {
+    draft: delta::Draft<'a>,
+    out: &'a mut Wire<'wire>,
+    budget: B,
     connect: Connect,
     method: Option<&'a mut response::Method>,
 }
 
-impl<W: write::Sink> Sink<'_, W> {
-    pub(crate) fn new<'a>(
-        draft: delta::Draft<delta::Borrow<'a>>,
-        mode: encode::Mode,
-        out: &'a mut W,
-        limit: usize,
-        connect: Connect,
-        method: Option<&'a mut response::Method>,
-    ) -> Sink<'a, W> {
-        Sink {
-            draft,
-            out,
-            used: 0,
-            limit,
-            mode,
-            connect,
-            method,
-        }
-    }
+pub(super) trait Budget {
+    fn admit(&mut self, name: usize, value: usize) -> Result<(), Error>;
+}
 
-    fn admit(&mut self, name: usize, value: usize) -> Result<(), Error<W::Error>> {
+impl Budget for () {
+    fn admit(&mut self, _: usize, _: usize) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+pub(super) struct List {
+    used: usize,
+    limit: usize,
+}
+
+impl List {
+    pub(super) fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+}
+
+impl Budget for List {
+    fn admit(&mut self, name: usize, value: usize) -> Result<(), Error> {
         let Some(next) = self
             .used
             .checked_add(name)
@@ -85,21 +84,64 @@ impl<W: write::Sink> Sink<'_, W> {
         self.used = next;
         Ok(())
     }
+}
 
-    pub(super) fn finish(self) {
-        self.draft.finish();
+impl<'wire, B: Budget> Sink<'_, 'wire, B> {
+    pub(crate) fn new<'a>(
+        draft: delta::Draft<'a>,
+        out: &'a mut Wire<'wire>,
+        budget: B,
+        connect: Connect,
+        method: Option<&'a mut response::Method>,
+    ) -> Sink<'a, 'wire, B> {
+        Sink {
+            draft,
+            out,
+            budget,
+            connect,
+            method,
+        }
     }
 
-    fn field<F: Origin>(&mut self, source: F) -> Result<(), Error<W::Error>> {
+    pub(super) fn emit(mut self, source: impl field::Source) -> Result<(), Error> {
+        let result = source.emit(&mut self).map(drop);
+        self.draft.finish();
+        result
+    }
+
+    fn field<F: Origin>(&mut self, source: F) -> Result<(), Error> {
         let header = source.record();
-        self.admit(header.name.len(), header.value.len())?;
+        self.budget.admit(header.name.len(), header.value.len())?;
         if header.name == b":protocol" && self.connect == Connect::Disabled {
             return Err(Error::ConnectDisabled);
         }
-        match encode::Encoder::encode_field(&mut self.draft, source, self.out, self.mode) {
-            Ok(()) => {}
-            Err(encode::Error::Dynamic(cause)) => return Err(Error::Dynamic(cause)),
+        let literal = match encode::Encoder::encode_field(
+            &mut self.draft,
+            source,
+            self.out,
+            encode::Mode::Shortest,
+        ) {
+            Ok(literal) => literal,
             Err(encode::Error::Write(cause)) => return Err(Error::Write(cause)),
+        };
+        if literal {
+            let coded = const {
+                match (F::FIELD, F::HUFFMAN) {
+                    (Some(field), Some(value)) => value.for_bytes(field.value().get()),
+                    _ => None,
+                }
+            };
+            match coded {
+                None => encode::Mode::Shortest.write(header.value, self.out),
+                Some([]) => encode::Mode::Plain.write(header.value, self.out),
+                Some(coded) if coded.len() < 127 => {
+                    self.out.write_octets(&[0x80 | coded.len() as u8], coded)
+                }
+                Some(coded) => integer::PrefixedInt::<7>::new(coded.len() as u64)
+                    .try_encode(0x80, self.out)
+                    .and_then(|()| self.out.write_octets(&[], coded)),
+            }
+            .map_err(Error::Write)?;
         }
         if let Some(method) = self.method.as_deref_mut()
             && header.name == b":method"
@@ -110,8 +152,8 @@ impl<W: write::Sink> Sink<'_, W> {
     }
 }
 
-impl<'field, W: write::Sink> field::Sink<'field> for &mut Sink<'_, W> {
-    type Error = Error<W::Error>;
+impl<'field, B: Budget> field::Sink<'field> for &mut Sink<'_, '_, B> {
+    type Error = Error;
 
     fn entry(self, header: Entry<'field>) -> Result<Self, Self::Error> {
         self.field(header.as_record())?;
@@ -131,13 +173,13 @@ impl<'field, W: write::Sink> field::Sink<'field> for &mut Sink<'_, W> {
     ) -> Result<Self, Self::Error> {
         let name = name.as_ref();
         let vlen = encoded.encoded_len();
-        self.admit(name.len(), vlen)?;
-        encode::Encoder::encode_name::<_, _, record::Entry<'_>>(
+        self.budget.admit(name.len(), vlen)?;
+        encode::Encoder::encode_name::<_, record::Entry<'_>>(
             &self.draft,
             name,
             indexing,
             self.out,
-            self.mode,
+            encode::Mode::Shortest,
         )
         .map_err(Error::Write)?;
         integer::PrefixedInt::<7>::new(vlen as u64)

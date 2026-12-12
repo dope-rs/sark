@@ -39,9 +39,9 @@ impl App {
         paths: &Paths,
         h1: crate::runtime::H1<'_>,
     ) -> syn::Result<proc_macro2::TokenStream> {
-        let scope = scope::Scope::new(paths, &mut self.spec);
-        let files = files::definitions(paths, &self.spec, h1)?;
-        let tokens = serve::build(paths, &self.spec, h1, None)?;
+        let scope = scope::Scope::new(&mut self.spec);
+        let files = files::definitions(paths, scope.spec)?;
+        let tokens = serve::build(paths, scope.spec, h1, None)?;
         Ok(scope.finish(tokens, files))
     }
 
@@ -59,7 +59,6 @@ impl App {
         };
         let mut spec = spec::Spec::new(paths, decl, spec::StateScope::Value)?;
         spec.name = spec.state_generics.ident("__SarkValue");
-        spec.bounds(paths);
         serve::build(
             paths,
             &spec,
@@ -71,8 +70,8 @@ impl App {
     pub(super) fn router(mut self, paths: &Paths) -> syn::Result<proc_macro2::TokenStream> {
         use self::serve::handle::router;
 
-        let scope = scope::Scope::new(paths, &mut self.spec);
-        let handle = router::build(paths, &self.spec)?;
+        let scope = scope::Scope::new(&mut self.spec);
+        let handle = router::build(paths, scope.spec)?;
         Ok(scope.finish(handle, proc_macro2::TokenStream::new()))
     }
 }

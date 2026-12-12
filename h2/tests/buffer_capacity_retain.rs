@@ -1,6 +1,6 @@
-use std::{num::NonZero, ops::ControlFlow, pin::Pin, ptr};
+use std::{num::NonZero, ops::ControlFlow, ptr};
 
-use sark_h2::conn::{config::capacity, event::Event};
+use sark_h2::conn::{config::capacity, event::{Event, Retirement}};
 
 pub mod common;
 
@@ -33,24 +33,26 @@ use crate::common::{
 #[test]
 fn resident_append() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    region::Seed::scope(&mut domain, |seed, domain| {
         let budget = domain
-            .get_mut()
-            .try_budget(CLIENT.len(), token.proof())
+            .try_budget(CLIENT.len(), seed)
             .expect("preface budget");
         let plan = Validated::new(Config::default()).expect("server config");
-        let mut server: Connection<Plan, rules::RetainRaw, storage::Shared<resident::State<'_>>> =
-            plan.open().expect("server");
+        let mut server: Connection<
+            Plan,
+            rules::RetainRaw,
+            storage::Shared<resident::State<'_>>,
+            rules::RejectPush,
+            Retirement,
+            (),
+        > = plan.open().expect("server");
         let _ = server.ingress().ingest(&[]).expect("empty unbound resume");
         let Err(error) = server.ingress().ingest(&CLIENT[..4]) else {
             panic!("unbound copy")
         };
         assert_eq!(error, Error::Authority(resident::BindError::Unbound));
         assert!(!error.is_pressure());
-        server
-            .ingress()
-            .try_bind(budget)
-            .expect("bind copy authority");
+        server.ingress().bind(budget);
         let _ = server
             .ingress()
             .ingest(&CLIENT[..4])
@@ -79,10 +81,9 @@ fn resident_append() {
 #[test]
 fn projection_retries() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    region::Seed::scope(&mut domain, |seed, domain| {
         let budget = domain
-            .get_mut()
-            .try_budget(16_384 + 512, token.proof())
+            .try_budget(16_384 + 512, seed)
             .expect("copy headroom");
         let mut client = Connection::<Response>::try_new().expect("client");
         let stream = client
@@ -91,15 +92,14 @@ fn projection_retries() {
             .expect("request");
         let plan = Validated::new(Config::default()).expect("server config");
         let mut server: Connection<Plan, rules::RetainRaw, storage::Shared<resident::State<'_>>> =
-            plan.open().expect("server");
-        server.ingress().try_bind(budget).expect("bind authority");
+            plan.open().expect("server").bound(budget);
         let _ = server
             .ingress()
             .ingest(client.protocol().output().0)
             .expect("request head");
         Session::new(&mut server).try_drain().expect("drain input");
-        let blocker = resident::Exact::try_copy(&budget, &[0; 512]).expect("transient owner");
-        let input = resident::Exact::try_copy(&budget, &stream.record(None))
+        let blocker = resident::Exact::try_copy(budget.any(), &[0; 512]).expect("transient owner");
+        let input = resident::Exact::try_copy(budget.any(), &stream.record(None))
             .expect("input owner")
             .into_shared();
         let Err(error) = server.ingress().ingest(input) else {
@@ -140,7 +140,7 @@ fn projection_retries() {
         Session::new(&mut server)
             .try_drain()
             .expect("discard record extension");
-        assert_eq!(data.contiguous(), Some([b'x'; 512].as_slice()));
+        assert!(data.chunks().flatten().eq([b'x'; 512].as_slice()));
         assert!(server.next_event().is_none());
         assert_eq!(budget.resident(), 512);
         drop(data);
@@ -151,11 +151,8 @@ fn projection_retries() {
 #[test]
 fn scoped_copy_retries() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let budget = domain
-            .get_mut()
-            .try_budget(8, token.proof())
-            .expect("final DATA budget");
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain.try_budget(8, seed).expect("final DATA budget");
         let mut client = Connection::<Response>::try_new().expect("client");
         let stream = client
             .egress()
@@ -167,8 +164,7 @@ fn scoped_copy_retries() {
         })
         .expect("server config");
         let mut server: Connection<Plan, rules::RetainRaw, storage::Shared<resident::State<'_>>> =
-            plan.open().expect("server");
-        server.ingress().try_bind(budget).expect("bind DATA budget");
+            plan.open().expect("server").bound(budget);
         let _ = server
             .ingress()
             .ingest(storage::Shared::<resident::State<'_>>::from(
@@ -185,11 +181,12 @@ fn scoped_copy_retries() {
             .expect("final DATA");
         let pool = Pool::try_new(1, 16_384).expect("receive owner");
         let owner = pool
-            .try_copy(&wire)
+            .try_copy_mut(&wire)
             .expect("DATA fits owner")
             .expect("receive owner is vacant")
+            .freeze()
             .into_shared();
-        let blocker = resident::Exact::try_copy(&budget, payload).expect("occupied budget");
+        let blocker = resident::Exact::try_copy(budget.any(), payload).expect("occupied budget");
         let active = server.state().streams().get(stream);
         let before = (
             server.state().flow().recv_window().value(),
@@ -204,7 +201,7 @@ fn scoped_copy_retries() {
         let Err(error) = (unsafe {
             server
                 .ingress()
-                .borrow_scope(&owner, &budget, &mut consumed)
+                .borrow_scope(&owner, &budget.any(), &mut consumed)
         }) else {
             panic!("final copy exceeds occupied budget")
         };
@@ -237,7 +234,7 @@ fn scoped_copy_retries() {
         let _ = unsafe {
             server
                 .ingress()
-                .borrow_scope(&owner, &budget, &mut consumed)
+                .borrow_scope(&owner, &budget.any(), &mut consumed)
         }
         .expect("retry with the same source and restored reservations");
         assert_eq!(consumed, wire.len());
@@ -259,7 +256,7 @@ fn scoped_copy_retries() {
         unsafe {
             event.finish::<false>(Some(key));
         }
-        assert_eq!(data.contiguous(), Some(payload));
+        assert!(data.chunks().flatten().eq(payload));
         assert!(server.next_event().is_none());
         assert_eq!(server.state().flow().recv_window().value(), before.0 - 8);
         assert_eq!(

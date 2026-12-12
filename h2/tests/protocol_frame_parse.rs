@@ -111,7 +111,7 @@ fn parse_two() {
     .expect("frame allocation");
     let first = out.len();
     Payload::WindowUpdate(WindowUpdate {
-        stream_id: Id::new(0).expect("fixture domain"),
+        stream_id: Id::CONNECTION,
         increment: Increment::new(1024).expect("fixture domain"),
     })
     .encode(&mut out)

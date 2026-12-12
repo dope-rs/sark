@@ -10,14 +10,15 @@ use dope_quic::{
 };
 use driver::schedule::{app, ready};
 use mux::{app::Driver, router::Set};
-use o3::mem::quota;
+use o3::{depot::arena::slab::key, mem::quota};
 use ready::task::owner;
 use task::ingress::item::Item;
 
 use crate::manifold::{
-    server,
-    server::{Session, deadline, rotation, task},
+    requests, server,
+    server::{Session, rotation, task},
 };
+use sark_core::deadline::control;
 
 #[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
 #[repr(u8)]
@@ -50,7 +51,7 @@ where
     R: server::raw::Application<'d, ID>,
     O: server::Mode<'d, ID>,
     L: rotation::Policy<'d>,
-    E: deadline::Policy<'d>,
+    E: control::Policy<'d, key::Handle<requests::Tag>>,
     B: stream::Retain<'d>,
 {
     fn has_work(&self, task: pin::Pin<&server::Handler<'d, R, O, L, E>>) -> bool {
@@ -69,10 +70,9 @@ where
         A: auth::Mode<'d, ID, Identity = id::Driver<'d>>,
     {
         let build = conns.has_ready();
-        let tasks = R::has_work(task.as_ref().project_ref().router, owner::Scope::Any);
         let source = match self.work.find(|source| match source {
             Work::Build => build,
-            Work::Task => tasks,
+            Work::Task => R::has_work(task.as_ref().project_ref().router, owner::Scope::Any),
         }) {
             Some(source) => source,
             None => return quota::Admission::Empty,
@@ -85,7 +85,7 @@ where
                 };
                 let Some(local) = conns.next(|handle, state, mut conn| {
                     let this = task.as_mut().project();
-                    Item::new(
+                    Item::<super::Lane<'d, R, O, E, B, ID>, L, ID>::new(
                         state,
                         this.router,
                         this.observer,
@@ -101,15 +101,15 @@ where
                 }) else {
                     return quota::Admission::Empty;
                 };
-                let tasks = R::has_work(task.as_ref().project_ref().router, owner::Scope::Any);
-                match local || tasks {
-                    true => step::Flow::Batch,
-                    false => step::Flow::Yield,
+                if local || R::has_work(task.as_ref().project_ref().router, owner::Scope::Any) {
+                    step::Flow::Batch
+                } else {
+                    step::Flow::Yield
                 }
             }
             Work::Task => {
                 let this = task.as_mut().project();
-                match R::drive_tasks(
+                match R::drive_tasks::<super::Lane<'d, R, O, E, B, ID>, L, A>(
                     this.router,
                     conns,
                     this.observer,

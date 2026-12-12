@@ -1,15 +1,15 @@
 use crate::{
     Endpoint, conn,
     conn::{
-        outputs,
+        outputs::{self, transfer},
         registry::{
-            Counts, Lookup, Send, Store,
+            self, Lookup, Send, Store,
             history::{History, Past},
-            record::{Active, Release, ResetState, Row, State},
+            record::{Active, Release, ResetState, State},
         },
     },
     flow,
-    frame::numbers,
+    frame::{controls, numbers},
     stream,
 };
 use core::{mem, num::NonZero, ptr};
@@ -18,7 +18,6 @@ use o3::{
     base::num::bounded,
     depot,
     depot::{
-        arena::slab,
         index::{Initialized, Stored},
         map,
         queue::{indexed::keyed, links},
@@ -46,7 +45,7 @@ pub(crate) enum Update {
 
 /// Zero-storage proof that PUSH_PROMISE has a valid associated request.
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) struct Association;
+pub(crate) struct Association(());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Begin {
@@ -56,7 +55,6 @@ pub(crate) enum Begin {
 
 pub(crate) struct Streams<R: Initial> {
     pub(crate) store: Store<R>,
-    pub(in crate::conn) send_wakes: keyed::Fifo<stream::Key, Send>,
     pub(in crate::conn) pending_reset: Option<stream::Key>,
     pub(in crate::conn) reset_count: usize,
 }
@@ -65,7 +63,6 @@ impl<R: Initial> Streams<R> {
     pub(crate) fn try_new(plan: map::Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
             store: Store::try_new(plan)?,
-            send_wakes: keyed::Fifo::new(),
             pending_reset: None,
             reset_count: 0,
         })
@@ -77,19 +74,10 @@ impl<R: Initial> Streams<R> {
         proof: stream::Nonzero,
         delta: numbers::Increment,
     ) -> Result<Update, conn::Error> {
-        let Some(key) = self.store.key(proof) else {
+        let Some(mut held) = self.store.table.occupied(proof) else {
             return Ok(Update::Past(history.classify(proof)));
         };
-        let mut entry = slab::raw::Occupied::try_at(&mut self.store.streams, key.slot.get())
-            .map_err(|cause| conn::Error::WakeSlot { key, cause })?;
-        let actual = entry.get().key;
-        if actual != key {
-            return Err(conn::Error::WakeIdentity {
-                expected: key,
-                actual,
-            });
-        }
-        let Some(active) = entry.get_mut().state.active_mut() else {
+        let Some(active) = held.get_mut().state.active_mut() else {
             return Ok(Update::Past(Past::Closed));
         };
         let blocked = active.send_window.is_stalled();
@@ -104,32 +92,23 @@ impl<R: Initial> Streams<R> {
             .increase(delta)
             .map_err(conn::Error::Increase)?;
         if blocked && !active.send_window.is_stalled() {
-            Wake {
-                entry,
-                fifo: &mut self.send_wakes,
-            }
-            .open();
+            Wake { held }.open();
         }
         Ok(Update::Applied)
     }
 
     pub(crate) fn adjust_send(&mut self, delta: i32) -> Result<(), flow::Adjust> {
-        for index in 0..self.store.capacity() {
-            let Some(mut entry) = slab::raw::Occupied::at(&mut self.store.streams, index as u32)
-            else {
+        for index in links::Index::positions(0..self.store.capacity() as u32) {
+            let Some(mut held) = self.store.table.held(index.position()) else {
                 continue;
             };
-            let Some(active) = entry.get_mut().state.active_mut() else {
+            let Some(active) = held.get_mut().state.active_mut() else {
                 continue;
             };
             let blocked = active.send_window.is_stalled();
             active.send_window.adjust(delta)?;
             if blocked && !active.send_window.is_stalled() {
-                Wake {
-                    entry,
-                    fifo: &mut self.send_wakes,
-                }
-                .open();
+                Wake { held }.open();
             }
         }
         Ok(())
@@ -143,57 +122,40 @@ impl<R: Initial> Streams<R> {
     }
 
     pub(crate) fn remove_key(&mut self, key: stream::Key, reset: bool) {
-        let Some(entry) = Transition::checked(&mut self.store, &mut self.send_wakes, key) else {
-            return;
-        };
-        if let Some(index) = entry
-            .index
-            .occupied(u64::from(key.id().into_u32()), |item| *item == key)
-        {
-            Transition {
-                index,
-                wake: entry.wake,
-                count: entry.count,
-            }
-            .remove(reset);
+        if let Some(row) = Transition::checked(&mut self.store, key) {
+            row.remove(reset);
         }
     }
 
     pub(crate) fn begin_reset(&mut self, key: stream::Key, error: numbers::ErrorCode) -> Begin {
-        let Some(entry) = Transition::checked(&mut self.store, &mut self.send_wakes, key) else {
+        let Some(entry) = Transition::checked(&mut self.store, key) else {
             return Begin::Inactive;
         };
         entry.reset(error, &mut self.pending_reset, &mut self.reset_count, false);
         Begin::Started
     }
 
-    pub(in crate::conn) fn drain<T: outputs::Reset + ?Sized>(
-        &mut self,
-        output: &mut T,
-    ) -> outputs::Barrier {
+    pub(in crate::conn) fn drain(&mut self, output: &mut transfer::Tail<'_>) -> outputs::Barrier {
         while let Some(key) = self.pending_reset {
-            let Some(index) = self
-                .store
-                .by_id
-                .occupied(u64::from(key.id().into_u32()), |item| *item == key)
-            else {
+            let Some(row) = self.store.table.occupied(key.id) else {
                 break;
             };
-            let Some(slot) = slab::raw::Occupied::at(&mut self.store.streams, key.slot.get())
-            else {
+            let State::Reset(reset, owner) = &row.get().state else {
                 break;
             };
-            let State::Reset(reset, owner) = &slot.get().state else {
-                break;
-            };
-            if output.write(slot.get().key, reset.error).is_err() {
+            let (reset, owner) = (*reset, *owner);
+            let wire = controls::RstStream::from_stream(key.id, reset.error);
+            if output.write(wire).is_err() {
                 return outputs::Barrier::Blocked;
             }
             self.pending_reset = reset.next;
             self.reset_count -= 1;
-            let owner = *owner;
-            index.remove();
-            owner.finish(slot);
+            match owner {
+                None => row.discard(),
+                Some(mark) => {
+                    row.unlink(mark);
+                }
+            }
         }
         outputs::Barrier::Open
     }
@@ -201,17 +163,17 @@ impl<R: Initial> Streams<R> {
     /// # Safety
     /// This key has its first prepared duplex response and no intervening registry transition.
     pub(crate) unsafe fn hold(&mut self, key: stream::Key) {
-        if let Some(mut slot) = Row::occupied(&mut self.store.streams, key) {
-            unsafe { ActiveState::write(&mut slot.get_mut().state) }.hold();
+        if let Some(mut held) = self.store.table.held(links::Index::from(key).position())
+            && held.get().key == key
+        {
+            unsafe { ActiveState::write(&mut held.get_mut().state) }.hold();
         }
     }
 
     /// # Safety
     /// The same key's unique DuplexHead/Duplex input has just been consumed.
     pub(crate) unsafe fn unhold(&mut self, key: stream::Key) {
-        if let Some(slot) = Row::occupied(&mut self.store.streams, key) {
-            Release::Duplex.apply(slot);
-        }
+        Release::Duplex.apply(&mut self.store.table, key);
     }
 
     pub(crate) fn reset_len(&self) -> usize {
@@ -241,10 +203,13 @@ impl<R: Initial> Streams<R> {
                 Err(conn::Association::Tunnel(id))
             }
             Lookup::Active(_, record) => match record.state {
-                stream::State::Open | stream::State::HalfClosedLocal => Ok(Association),
+                stream::State::Open | stream::State::HalfClosedLocal => Ok(Association(())),
                 state => Err(conn::Association::State { stream: id, state }),
             },
-            Lookup::Class(Past::Closed) => Ok(Association),
+            Lookup::Class(Past::Closed) => Err(conn::Association::State {
+                stream: id,
+                state: stream::State::Closed,
+            }),
             Lookup::Class(Past::Idle) => Err(conn::Association::Idle(id)),
         }
     }
@@ -255,8 +220,7 @@ const _: () = assert!(core::mem::size_of::<Association>() == 0);
 struct Plane<'a, R: Initial>(&'a mut Streams<R>);
 
 struct Wake<'a> {
-    entry: slab::raw::Occupied<'a, Row>,
-    fifo: &'a mut keyed::Fifo<stream::Key, Send>,
+    held: registry::Held<'a>,
 }
 
 impl<'a> Wake<'a> {
@@ -266,7 +230,7 @@ impl<'a> Wake<'a> {
         }
     }
 
-    fn detach(self) -> slab::raw::Occupied<'a, Row> {
+    fn detach(self) -> registry::Held<'a> {
         let vacant = match keyed::Slot::try_new(self) {
             Ok(member) => member.remove(),
             Err(vacant) => vacant,
@@ -277,10 +241,10 @@ impl<'a> Wake<'a> {
 
 // SAFETY: the detached capability retains this exact initialized slab slot.
 unsafe impl<'a> depot::raw::KeyFinish<false, Send> for Wake<'a> {
-    type Output = slab::raw::Occupied<'a, Row>;
+    type Output = registry::Held<'a>;
 
     unsafe fn finish(self) -> Self::Output {
-        self.entry
+        self.held
     }
 }
 
@@ -289,7 +253,7 @@ unsafe impl<R: Initial> depot::raw::KeySource<Send> for Plane<'_, R> {
     type Key = stream::Key;
 
     fn fifo(&self) -> &keyed::Fifo<stream::Key, Send> {
-        &self.0.send_wakes
+        &self.0.store.table.pool().side.wakes
     }
 }
 
@@ -299,12 +263,13 @@ unsafe impl<'a, R: Initial> depot::raw::KeyPlane<Send> for Plane<'a, R> {
     fn select(live: depot::raw::Proof<(Self, links::Index), Initialized<Send>>) -> Self::Slot {
         let (Plane(root), index) = live.into_inner();
         let live = unsafe {
-            depot::raw::Proof::<_, Initialized<Send>>::new((&mut root.store.streams, index))
+            depot::raw::Proof::<_, Initialized<Send>>::new((
+                &mut root.store.table,
+                index.position(),
+            ))
         };
-        let entry = slab::raw::Occupied::from_live(live);
         Wake {
-            entry,
-            fifo: &mut root.send_wakes,
+            held: registry::Held::from_live(live),
         }
     }
 }
@@ -315,100 +280,57 @@ unsafe impl depot::raw::KeyOwner<Send> for Wake<'_> {
     type Fifo = keyed::Fifo<stream::Key, Send>;
 
     fn parts(&self) -> (stream::Key, &keyed::Link<stream::Key, Send>) {
-        let record = self.entry.get();
+        let record = self.held.get();
         (record.key, &record.send)
     }
 
     fn fifo(&self) -> &keyed::Fifo<stream::Key, Send> {
-        self.fifo
+        &self.held.pool().side.wakes
     }
 
     fn link(
         live: depot::raw::Proof<(&Self, links::Index), Initialized<Send>>,
     ) -> &keyed::Link<stream::Key, Send> {
         let (owner, index) = live.into_inner();
-        let live = unsafe { depot::raw::Proof::<_, Initialized<Send>>::new((&owner.entry, index)) };
-        &slab::raw::Occupied::project(live).send
+        let live = unsafe {
+            depot::raw::Proof::<_, Initialized<Send>>::new((&owner.held, index.position()))
+        };
+        &registry::Held::project(live).send
     }
 }
 
-pub(in crate::conn) struct Transition<'a, I = map::Found<&'a mut map::raw::Flat<stream::Key>>> {
-    index: I,
+pub(in crate::conn) struct Transition<'a> {
     wake: Wake<'a>,
-    count: &'a mut usize,
-}
-
-pub(in crate::conn) trait Remove {
-    type Output;
-    fn remove(self, key: stream::Key) -> Self::Output;
-}
-
-impl Remove for map::Found<&mut map::raw::Flat<stream::Key>> {
-    type Output = ();
-    fn remove(self, _: stream::Key) {
-        self.remove();
-    }
-}
-
-impl Remove for &mut map::raw::Flat<stream::Key> {
-    type Output = Result<(), conn::Error>;
-    fn remove(self, key: stream::Key) -> Self::Output {
-        self.occupied(u64::from(key.id().into_u32()), |entry| *entry == key)
-            .ok_or(conn::Error::InactiveStream(key))?
-            .remove();
-        Ok(())
-    }
 }
 
 impl<'a> Transition<'a> {
     pub(crate) fn find<R: Initial>(
         store: &'a mut Store<R>,
-        wakes: &'a mut keyed::Fifo<stream::Key, Send>,
         history: &History<R>,
         proof: stream::Nonzero,
     ) -> Result<Self, Past> {
-        let id = proof.get();
-        let Some(index) = store
-            .by_id
-            .occupied(u64::from(id.into_u32()), |key| key.id() == id)
-        else {
+        let Some(held) = store.table.occupied(proof) else {
             return Err(history.classify(proof));
         };
-        Self::found(index, &mut store.streams, &mut store.counts, wakes, history)
+        Self::found(held)
     }
 
-    pub(super) fn found<R: Initial>(
-        index: map::Found<&'a mut map::raw::Flat<stream::Key>>,
-        streams: &'a mut slab::Store<Row>,
-        counts: &'a mut Counts<R>,
-        fifo: &'a mut keyed::Fifo<stream::Key, Send>,
-        history: &History<R>,
-    ) -> Result<Self, Past> {
-        let key = *index.get();
-        let Some(entry) = slab::raw::Occupied::at(streams, key.slot.get()) else {
-            return Err(history.classify(key.id));
-        };
-        entry.get().state.active().ok_or(Past::Closed)?;
+    pub(super) fn found(held: registry::Held<'a>) -> Result<Self, Past> {
+        held.get().state.active().ok_or(Past::Closed)?;
         Ok(Self {
-            index,
-            wake: Wake { entry, fifo },
-            count: counts.for_id(key.id()),
+            wake: Wake { held },
         })
     }
-}
 
-impl<'a> Transition<'a, &'a mut map::raw::Flat<stream::Key>> {
-    fn checked<R: Initial>(
-        store: &'a mut Store<R>,
-        fifo: &'a mut keyed::Fifo<stream::Key, Send>,
-        key: stream::Key,
-    ) -> Option<Self> {
-        let entry = Row::occupied(&mut store.streams, key)?;
-        entry.get().state.active()?;
+    fn checked<R: Initial>(store: &'a mut Store<R>, key: stream::Key) -> Option<Self> {
+        let held = store.table.held(links::Index::from(key).position())?;
+        let record = held.get();
+        if record.key != key {
+            return None;
+        }
+        record.state.active()?;
         Some(Self {
-            index: &mut store.by_id,
-            wake: Wake { entry, fifo },
-            count: store.counts.for_id(key.id()),
+            wake: Wake { held },
         })
     }
 
@@ -416,50 +338,44 @@ impl<'a> Transition<'a, &'a mut map::raw::Flat<stream::Key>> {
     /// This key remains active under the same exclusive connection loan.
     pub(in crate::conn) unsafe fn selected<R: Initial>(
         store: &'a mut Store<R>,
-        fifo: &'a mut keyed::Fifo<stream::Key, Send>,
         key: stream::Key,
     ) -> Self {
-        let entry = slab::raw::Occupied::from_live(unsafe {
+        let held = registry::Held::from_live(unsafe {
             depot::raw::Proof::<_, Initialized<()>>::new((
-                &mut store.streams,
-                links::Index::from(key),
+                &mut store.table,
+                links::Index::from(key).position(),
             ))
         });
         Self {
-            index: &mut store.by_id,
-            wake: Wake { entry, fifo },
-            count: store.counts.for_id(key.id()),
+            wake: Wake { held },
         }
     }
-}
 
-impl<'a, I: Remove> Transition<'a, I> {
     pub(crate) fn key(&self) -> stream::Key {
-        self.wake.entry.get().key
+        self.wake.held.get().key
     }
 
     pub(in crate::conn) fn get(&self) -> &Active {
         // SAFETY: selection retained the original active row exclusively.
-        unsafe { &(*ptr::from_ref(&self.wake.entry.get().state).cast::<ActiveState>()).value }
+        unsafe { &(*ptr::from_ref(&self.wake.held.get().state).cast::<ActiveState>()).value }
     }
 
     pub(in crate::conn) fn active(&mut self) -> &mut Active {
         // SAFETY: selection retained the original active row exclusively.
-        unsafe { ActiveState::write(&mut self.wake.entry.get_mut().state) }
+        unsafe { ActiveState::write(&mut self.wake.held.get_mut().state) }
     }
 
-    pub(in crate::conn) fn into_active(self) -> &'a mut Active {
-        // SAFETY: consuming the occupied slot keeps its original exclusive active-row loan.
-        unsafe { ActiveState::write(&mut self.wake.entry.into_mut().state) }
-    }
-
-    pub(in crate::conn) fn remove(self, reset: bool) -> I::Output {
+    pub(in crate::conn) fn remove(self, reset: bool) {
         let owner = self.get().retire(reset);
-        let slot = self.wake.detach();
-        let result = self.index.remove(slot.get().key);
-        owner.finish(slot);
-        *self.count -= 1;
-        result
+        let mut held = self.wake.detach();
+        let (row, side) = held.split();
+        *side.counts.for_id(row.key.id()) -= 1;
+        match owner {
+            None => held.discard(),
+            Some(mark) => {
+                held.unlink(mark);
+            }
+        }
     }
 
     pub(in crate::conn) fn reset(
@@ -470,11 +386,12 @@ impl<'a, I: Remove> Transition<'a, I> {
         notify: bool,
     ) {
         let owner = self.get().retire(notify);
-        let mut slot = self.wake.detach();
-        let key = slot.get().key;
-        slot.get_mut().state = State::Reset(ResetState { error, next: *head }, owner);
-        *self.count -= 1;
-        *head = Some(key);
+        let mut held = self.wake.detach();
+        let (row, side) = held.split();
+        *side.counts.for_id(row.key.id()) -= 1;
+        let record = held.detach();
+        record.state = State::Reset(ResetState { error, next: *head }, owner);
+        *head = Some(record.key);
         *resets += 1;
     }
 }

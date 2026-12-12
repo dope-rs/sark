@@ -8,7 +8,6 @@ use o3::{
         storage::inline,
         write::{self, Reserved, Sink, Staged},
     },
-    depot::map::compact,
 };
 use sark_http::{
     self, field,
@@ -110,10 +109,17 @@ impl Encoder {
     /// Applies decoder feedback. Cancellation releases current references;
     /// the caller owns application stream closure.
     pub fn ingest(&mut self, buf: &[u8]) -> Result<usize, stream::Error> {
-        let limit = self.state.insert_count();
         let mut tail = buf;
         while let Some(step) = stream::Instruction::take(&mut tail)? {
-            self.state.apply(step, limit)?;
+            match step {
+                stream::Instruction::SectionAcknowledgment { stream_id: id } => {
+                    self.state.acknowledge(id)?;
+                }
+                stream::Instruction::StreamCancellation { stream_id: id } => self.state.cancel(id),
+                stream::Instruction::InsertCountIncrement { increment: delta } => {
+                    self.state.increment(delta)?.commit(None)?;
+                }
+            }
         }
         Ok(buf.len() - tail.len())
     }
@@ -167,7 +173,6 @@ pub enum BuildError {
         capacity: usize,
         width: usize,
     },
-    SectionIndex(compact::Error),
     SectionLength {
         len: usize,
     },
@@ -190,7 +195,6 @@ impl From<ledger::Error> for BuildError {
                 capacity,
                 width,
             },
-            ledger::Error::Index(error) => Self::SectionIndex(error),
             ledger::Error::Length { len } => Self::SectionLength { len },
             ledger::Error::Overflow(error) => Self::SectionOverflow(error),
         }
@@ -207,9 +211,9 @@ impl<'a, C> Prepared<'a, C> {
     where
         C: section::Capture,
     {
-        let mut section = Section::new(encoder, stream, identity)?;
-        match source.emit(&mut section) {
-            Ok(_) => Ok(section.finish()),
+        let mut section = Section::new(encoder, stream, identity);
+        match section.emit(source) {
+            Ok(()) => Ok(section.finish()),
             Err(error) => {
                 section.discard();
                 Err(error)
@@ -229,7 +233,7 @@ impl<'a> Prepared<'a> {
         } = self;
         match commit.try_keep(pending) {
             Ok(()) => {
-                let cache = commit.apply(true);
+                let (cache, _) = commit.apply::<true>();
                 Ok(Encoding { section, cache })
             }
             Err(error) => {
@@ -299,16 +303,6 @@ impl<'a> Commit<'a> {
         recycle(self.section, lines);
     }
 
-    pub(crate) fn clear(self) {
-        self.apply(true);
-    }
-
-    /// The native caller owns the encoded instructions while initial section
-    /// references await publication.
-    pub(crate) fn defer(self) {
-        self.apply(false);
-    }
-
     fn try_keep(&self, pending: &mut frame::Prefix) -> Result<(), Error> {
         let Some(delta) = &self.delta else {
             return Ok(());
@@ -345,14 +339,13 @@ impl<'a> Commit<'a> {
         Ok(())
     }
 
-    fn apply(self, publish: bool) -> &'a mut Vec<u8> {
-        if let Some(tracking) = self.tracking {
-            tracking.apply(publish);
-        }
+    /// A deferred native section remains unpublished until its output is admitted.
+    pub(crate) fn apply<const VISIBLE: bool>(self) -> (&'a mut Vec<u8>, Option<ledger::Deferred>) {
+        let deferred = self.tracking.map(ledger::Tracked::apply::<VISIBLE>);
         if let Some(delta) = self.delta {
             delta.apply();
         }
-        self.section
+        (self.section, if VISIBLE { None } else { deferred })
     }
 
     pub(crate) fn discard(self) {

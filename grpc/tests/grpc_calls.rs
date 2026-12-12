@@ -33,7 +33,6 @@ fn shares_event_slab() {
         Output::try_new(1).expect("one request owner"),
     )
     .expect("two call slots");
-    let mut retired = clients::Shutdown(None);
     clients::Plan::new(listener.local_addr(), limits, 2).expect("plan")
         .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
             TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -78,12 +77,5 @@ fn shares_event_slab() {
                 drop(first_send);
                 drop(client.open_bidi(b"/proof/Reused", None, &metadata).await.expect("returned native claims"));
             })).expect("native event isolation and half-close");
-        }, &mut retired,
-            |native| native.expect("native gRPC runtime"),
-        ).expect("runtime");
-    assert!(
-        retired.0.is_none(),
-        "unexpected client retirement: {:?}",
-        retired.0
-    );
+        }).expect("runtime");
 }

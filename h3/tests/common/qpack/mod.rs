@@ -42,11 +42,15 @@ use sark_http::field;
 mod wire;
 pub use wire::Wire;
 
-pub struct NeverValue<'a>(pub field::Lower<&'a [u8]>, pub field::Value<&'a [u8]>);
+pub struct Generated<'a>(
+    pub field::Lower<&'a [u8]>,
+    pub field::Value<&'a [u8]>,
+    pub field::Indexing,
+);
 
-impl field::Source for NeverValue<'_> {
+impl field::Source for Generated<'_> {
     fn emit<'field, Out: field::Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
-        sink.encoded_with(self.0, self.1, field::Indexing::Never)
+        sink.encoded_with(self.0, self.1, self.2)
     }
 }
 

@@ -1,5 +1,5 @@
 use dope_quic::{
-    conn::scope,
+    conn::{scope, stream::resident::Owner},
     stream,
     wire::stream::{Direction, Id},
 };
@@ -30,45 +30,32 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Egress<'session, 'd, P, 
     where
         B: stream::Retain<'d>,
     {
-        Ok(self.start_as(quic, &mut mode::Disabled, ())?.0)
+        let owner = self.session.validate(quic)?;
+        Ok(self.start_with(quic, owner, &mut mode::Disabled(()), ())?.0)
     }
 
-    pub(in crate::manifold) fn start_with<const ID: u8, B, C: Copy, O: life::Mode<C, Id>>(
+    pub(in crate::manifold) fn start_with<'scope, const ID: u8, C: Copy, const TRACKED: usize>(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B>,
-        life: &mut O,
+        quic: &mut scope::Access<'scope, 'd, ID, impl stream::Retain<'d>, TRACKED>,
+        owner: Owner<'scope>,
+        life: &mut impl life::Mode<C, Id>,
         handle: C,
-    ) -> Result<report::Report, manifold::Error>
-    where
-        B: stream::Retain<'d>,
-    {
-        self.start_as(quic, life, handle).map(|started| started.1)
-    }
-
-    fn start_as<const ID: u8, B, C: Copy, O: life::Mode<C, Id>, const TRACKED: usize>(
-        &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
-        life: &mut O,
-        handle: C,
-    ) -> Result<(Id, report::Report), manifold::Error>
-    where
-        B: stream::Retain<'d>,
-    {
-        self.session.validate(quic)?;
+    ) -> Result<(Id, report::Report), manifold::Error> {
         let ctrl = quic.sender().open_handle(Direction::Uni)?;
         let id = ctrl.id();
         self.session
             .h3
             .control()
             .open(manifold::resident_target(ctrl))?;
-        let mut out = self.settle_as(quic, life, handle)?;
+        let mut net = flow::Transport::new(quic, &mut self.session.receive_credits, owner, None);
+        let mut out = net.pump::<true, _, _, _, _>(&mut self.session.h3, life, handle)?;
         if self.session.h3.settings().local().table().get() > 0 {
-            let dec = quic.sender().open_handle(Direction::Uni)?;
+            let dec = net.scope.sender().open_handle(Direction::Uni)?;
             self.session
                 .h3
                 .control()
                 .open_decoder(manifold::resident_target(dec))?;
-            let next = self.settle_as(quic, life, handle)?;
+            let next = net.pump::<true, _, _, _, _>(&mut self.session.h3, life, handle)?;
             out = out.merged(next);
         }
         Ok((id, out))
@@ -94,7 +81,8 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Egress<'session, 'd, P, 
     where
         B: stream::Retain<'d>,
     {
-        Ok(self.flush_with(quic, &mut mode::Disabled, ())?.flush())
+        self.flush_with::<false, _, _, _>(quic, &mut mode::Disabled(()), ())
+            .map(report::Report::flush)
     }
 
     /// Settles all scheduled writes, reporting only the flush state.
@@ -106,51 +94,23 @@ impl<'session, 'd, P: rules::Policy, H: block::Initial> Egress<'session, 'd, P, 
     where
         B: stream::Retain<'d>,
     {
-        let report = self.settle_as(quic, &mut mode::Disabled, ())?;
-        Ok(report.flush())
+        self.flush_with::<true, _, _, _>(quic, &mut mode::Disabled(()), ())
+            .map(report::Report::flush)
     }
 
     pub(in crate::manifold) fn flush_with<
+        const SETTLE: bool,
         const ID: u8,
-        B,
         C: Copy,
-        O: life::Mode<C, Id>,
         const TRACKED: usize,
     >(
         &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
-        life: &mut O,
+        quic: &mut scope::Access<'_, 'd, ID, impl stream::Retain<'d>, TRACKED>,
+        life: &mut impl life::Mode<C, Id>,
         handle: C,
-    ) -> Result<report::Report, manifold::Error>
-    where
-        B: stream::Retain<'d>,
-    {
+    ) -> Result<report::Report, manifold::Error> {
         let owner = self.session.bind_scope(quic)?.owner();
         let mut net = flow::Transport::new(quic, &mut self.session.receive_credits, owner, None);
-        net.pump::<P, H, C, O>(&mut self.session.h3, life, handle)
-    }
-
-    pub(in crate::manifold) fn settle_as<
-        const ID: u8,
-        B,
-        C: Copy,
-        O: life::Mode<C, Id>,
-        const TRACKED: usize,
-    >(
-        &mut self,
-        quic: &mut scope::Access<'_, 'd, ID, B, TRACKED>,
-        life: &mut O,
-        handle: C,
-    ) -> Result<report::Report, manifold::Error>
-    where
-        B: stream::Retain<'d>,
-    {
-        let owner = self.session.bind_scope(quic)?.owner();
-        let mut net = flow::Transport::new(quic, &mut self.session.receive_credits, owner, None);
-        let mut report = net.pump::<P, H, C, O>(&mut self.session.h3, life, handle)?;
-        while report.flush() == Flush::Pending {
-            report = report.merged(net.pump::<P, H, C, O>(&mut self.session.h3, life, handle)?);
-        }
-        Ok(report)
+        net.pump::<SETTLE, _, _, _, _>(&mut self.session.h3, life, handle)
     }
 }

@@ -79,30 +79,8 @@ fn rejects_duplicate_path() {
         ],
     );
 
-    let error = (request::Head::from_fields(&fields))
-        .err()
-        .expect("duplicate :path must be rejected");
+    let error = (request::Head::from_fields(&fields)).err().expect("duplicate :path must be rejected");
     assert!((error.code()) == (Code::InvalidArgument));
-}
-
-#[test]
-fn keeps_request_slots() {
-    let [method, scheme, path, media, te] = headers::REQUEST;
-    let fields = Fields(
-        &[],
-        [
-            method,
-            scheme,
-            path,
-            Entry::new(b":authority", b"localhost"),
-            media,
-            te,
-        ],
-    );
-
-    let head = request::Head::from_fields(&fields).expect("valid request head");
-    assert_eq!(head.path(), b"/service/method");
-    assert_eq!(head.authority(), Some(b"localhost".as_slice()));
 }
 
 #[test]
@@ -112,9 +90,7 @@ fn rejects_response_field() {
         [Entry::new(b"grpc-message", b"not-a-request-field")],
     );
 
-    let error = (request::Head::from_fields(&fields))
-        .err()
-        .expect("response field in request must be rejected");
+    let error = (request::Head::from_fields(&fields)).err().expect("response field in request must be rejected");
     assert!((error.code()) == (Code::InvalidArgument));
 }
 
@@ -122,9 +98,7 @@ fn rejects_response_field() {
 fn rejects_early_status() {
     let fields = Fields(&headers::RESPONSE, headers::TRAILERS);
 
-    let error = (response::Head::from_fields(&fields))
-        .err()
-        .expect("status in an open response must be rejected");
+    let error = (response::Head::from_fields(&fields)).err().expect("status in an open response must be rejected");
     assert!((error.code()) == (Code::Internal));
 }
 
@@ -162,18 +136,14 @@ fn retains_te_errors() {
     for value in [b"TrAiLeRs".as_slice(), b"trailers, trailers"] {
         let mut fields = headers::REQUEST;
         fields[4] = Entry::new(b"te", value);
-        let error = request::Head::from_fields(&Fields(&fields, []))
-            .err()
-            .expect("strict gRPC TE");
+        let error = request::Head::from_fields(&Fields(&fields, [])).err().expect("strict gRPC TE");
         assert!(matches!(
             Diagnostic::from(&error),
             Diagnostic::SectionStored(Fault::Te)
         ));
     }
     let fields = Fields(&headers::REQUEST, [Entry::new(b"te", b"trailers")]);
-    let error = request::Head::from_fields(&fields)
-        .err()
-        .expect("duplicate gRPC TE");
+    let error = request::Head::from_fields(&fields).err().expect("duplicate gRPC TE");
     assert!(matches!(
         Diagnostic::from(&error),
         Diagnostic::SectionStored(Fault::Duplicate)

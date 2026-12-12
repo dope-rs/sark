@@ -1,16 +1,21 @@
 use core::convert::Infallible;
-use std::net::IpAddr;
+use dope::manifold::network::listener::native;
+use o3::buffer::resident;
 use std::{fmt, marker, pin};
 
 use crate::block::Plan;
 use crate::{
-    conn::{config, ingress::PrefacePhase, machine::ops},
+    conn::{Error, config, ingress::PrefacePhase, machine::ops},
     server::{
         self,
-        app::{self, Fault},
+        app::{
+            self,
+            link::{self, Wire as _},
+        },
         runtime::{self, input},
         task::{Transport, timers},
     },
+    stream::Key,
 };
 use dope::core::{
     driver,
@@ -23,7 +28,7 @@ use dope::manifold::network::{
         slot::types::CloseGate,
     },
     listener::{
-        conn::{self, Ctx, Id, Ref},
+        conn::{Bundle, Ctx, Id, Ref},
         handler,
     },
     wire::{self, receive::scoped, terminal},
@@ -34,10 +39,11 @@ use o3::{
     mem::slot,
 };
 use sark_core::{
-    life::{exchange, mode, owners},
+    deadline::control,
+    life::{exchange, mode, owners, session::report::Report},
     manifold::schedule,
 };
-use sark_http::{owner::Effect, payload::compress::dynamic::hash, preface::Prefix};
+use sark_http::{field::date, owner::Effect, payload::compress::dynamic::hash, preface::Prefix};
 
 mod flow;
 pub mod modes;
@@ -50,19 +56,13 @@ type Wire<'d, W, ID> = marker::PhantomData<fn() -> (W, ID, &'d ())>;
 type Carrier<'d, ID, A> =
     server::Connection<'d, <A as app::Spec<'d, ID>>::Fields, <A as app::Spec<'d, ID>>::Evidence>;
 
-type Context<'a, 'w, 'd, ID, A, W, B, M> = Ctx<
-    'a,
-    'w,
-    'd,
-    ID,
-    W,
-    B,
-    <M as Transport<'d, ID>>::Tag,
-    exec::Guaranteed<<A as app::Spec<'d, ID>>::Egress>,
->;
-
 #[pin_project::pin_project]
-pub struct App<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M, D: timers::Policy<'d>> {
+pub struct App<'d, ID, A, W, P, M, D>
+where
+    ID: Identity + 'd,
+    A: app::Spec<'d, ID>,
+    D: timers::Policy<'d>,
+{
     #[pin]
     pub(in crate::server) app: A,
     pub(in crate::server) plan: server::Plan<Budget, A::Config, config::Validated<Plan>>,
@@ -70,6 +70,7 @@ pub struct App<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M, D: timers::
     pub(in crate::server) mode: M,
     pub(in crate::server) deadlines: D,
     pub(in crate::server) fault: P,
+    pub(in crate::server) clock: date::Sampled,
     wire: Wire<'d, W, ID>,
 }
 
@@ -90,13 +91,14 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M, D: timers::Policy<'d>
             mode,
             deadlines: timer,
             fault,
+            clock: date::Sampled::default(),
             wire: marker::PhantomData,
         }
     }
 }
 
 impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M>
-    App<'d, ID, A, W, P, M, timers::Disabled>
+    App<'d, ID, A, W, P, M, control::Disabled>
 {
     pub fn with_timer<D: timers::Policy<'d>>(self, timer: D) -> App<'d, ID, A, W, P, M, D> {
         App {
@@ -106,12 +108,13 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M>
             mode: self.mode,
             deadlines: timer,
             fault: self.fault,
+            clock: self.clock,
             wire: self.wire,
         }
     }
 }
 
-impl<'d, ID, A, W, P> App<'d, ID, A, W, P, mode::Disabled, timers::Disabled>
+impl<'d, ID, A, W, P> App<'d, ID, A, W, P, mode::Disabled, control::Disabled>
 where
     ID: Identity + 'd,
     A: app::Spec<'d, ID, Config = ()>,
@@ -131,14 +134,14 @@ where
                 receive: Budget::new(per, minimum),
                 protocol,
             },
-            mode::Disabled,
-            timers::Disabled,
+            mode::Disabled(()),
+            control::Disabled,
             fault,
         ))
     }
 }
 
-impl<'d, ID, A, W, P> App<'d, ID, A, W, P, mode::Disabled, timers::Disabled>
+impl<'d, ID, A, W, P> App<'d, ID, A, W, P, mode::Disabled, control::Disabled>
 where
     ID: Identity + 'd,
     A: app::Spec<'d, ID, Config = server::Config>,
@@ -158,22 +161,26 @@ where
                 receive: Budget::new(per, minimum),
                 protocol,
             },
-            mode::Disabled,
-            timers::Disabled,
+            mode::Disabled(()),
+            control::Disabled,
             fault,
         ))
     }
 }
 
-type Link<'a, 'w, 'd, ID, A> = conn::Ctx<
+type Link<'a, 'w, 'd, ID, A> = Ctx<
     'a,
     'w,
     'd,
-    ID,
-    <A as Application<'w, 'd, ID>>::Wire,
-    <A as Application<'w, 'd, ID>>::Egress,
-    <A as Application<'w, 'd, ID>>::EgressTag,
-    <A as Application<'w, 'd, ID>>::EgressMode,
+    Bundle<
+        'd,
+        ID,
+        <A as Application<'w, 'd, ID>>::Wire,
+        <A as Application<'w, 'd, ID>>::Egress,
+        <A as Application<'w, 'd, ID>>::EgressTag,
+        <A as Application<'w, 'd, ID>>::EgressMode,
+        <<A as Application<'w, 'd, ID>>::Native as native::Policy>::Connection<'d>,
+    >,
 >;
 
 pub trait Http1<'w, 'd: 'w, ID: Identity>: Application<'w, 'd, ID> {
@@ -183,13 +190,13 @@ pub trait Http1<'w, 'd: 'w, ID: Identity>: Application<'w, 'd, ID> {
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
         conn: Link<'_, 'w, 'd, ID, Self>,
-        head: scoped::Head<'s, 'w, 'd, Self::Wire>,
+        head: scoped::Head<'s, 'w, 'd, Self::Wire, ID::Path>,
         driver: &mut driver::Local<'d>,
     ) -> Result<receive::Outcome, scoped::Pending<'s>>;
 }
 
 impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, P>
-    App<'d, ID, A, wire::Identity, P, mode::Disabled, timers::Disabled>
+    App<'d, ID, A, wire::Identity, P, mode::Disabled, control::Disabled>
 {
     pub fn cleartext<'w, H>(mut self, http: H, budget: Budget) -> modes::Cleartext<H, Self>
     where
@@ -207,14 +214,16 @@ where
     A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     W: wire::Spec + 'd,
-    P: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
+    P: Report<Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
     D: timers::Policy<'d>,
 {
     fn rejected(self, app: pin::Pin<&mut App<'d, ID, A, W, P, M, D>>) {
         let this = app.project();
         if A::FAULT {
-            this.fault.construction(self);
+            if let Some(sink) = this.fault.sink() {
+                sink.construction(self);
+            }
         } else {
             match self {
                 runtime::Build::App(cause) => this.mode.diagnostic(&cause),
@@ -237,20 +246,22 @@ where
     A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     W: wire::Spec + 'd,
-    P: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
+    P: Report<Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
-    D: timers::Policy<'d>,
+    D: timers::Policy<'d, State: control::State<'d, Key, Due: Into<A::Due>>>,
 {
     type Conn = State<'d, ID, A, D>;
     type Build = runtime::Build<A::Build>;
     type Wire = W;
+    type Native = native::Fixed;
     type WireFailure = Self;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
     type Egress = segments::raw::Data<'d, (), Infallible>;
     type EgressTag = M::Tag;
     type EgressMode = exec::Guaranteed<A::Egress>;
-    type Input = receive::Scoped<true>;
+    type Input = receive::Delivery<receive::Scoped, true, true>;
+    type Peer = ();
     const NOTIFY: bool = true;
     const TIMING: handler::Timing = if D::ENABLED || A::TIMING {
         handler::Timing::Managed
@@ -261,7 +272,8 @@ where
     fn connection(
         self: pin::Pin<&Self>,
         seed: &Seed,
-        _: Option<&IpAddr>,
+        (): (),
+        budget: &resident::Budget<'d, ID::Path>,
     ) -> Result<Self::Conn, Self::Build> {
         let this = self.get_ref();
         State::try_new(
@@ -270,6 +282,7 @@ where
             &this.deadlines,
             hash::Seed::new(seed),
             PrefacePhase::Magic,
+            *budget,
         )
     }
 
@@ -358,7 +371,7 @@ where
         self: pin::Pin<&mut Self>,
         state: &mut Self::Conn,
         mut conn: Link<'e, 'w, 'd, ID, Self>,
-        chunk: scoped::Input<'s, 'w, 'd, W>,
+        chunk: Option<scoped::Head<'s, 'w, 'd, W, ID::Path>>,
         driver: &mut driver::Local<'d>,
     ) -> Result<receive::Outcome, scoped::Pending<'s>>
     where
@@ -404,9 +417,9 @@ where
     A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     W: wire::Spec + 'd,
-    P: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
+    P: Report<Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
-    D: timers::Policy<'d>,
+    D: timers::Policy<'d, State: control::State<'d, Key, Due: Into<A::Due>>>,
 {
     fn wake(
         self: pin::Pin<&mut Self>,
@@ -430,9 +443,9 @@ where
     A: app::Spec<'d, ID>,
     A::Build: fmt::Debug,
     W: wire::Spec + 'd,
-    P: Fault<'d, W, A::Failure, ID, runtime::Build<A::Build>>,
+    P: Report<Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
-    D: timers::Policy<'d>,
+    D: timers::Policy<'d, State: control::State<'d, Key, Due: Into<A::Due>>>,
 {
     fn closing(
         self: pin::Pin<&mut Self>,
@@ -440,7 +453,7 @@ where
         end: events::End<'_, 'd, ID>,
     ) {
         match end {
-            events::End::Closing(id) => {
+            events::End::Closing { id, .. } => {
                 let this = self.project();
                 this.app
                     .closing(&mut state.app, &mut state.carrier, id, this.mode);
@@ -463,11 +476,11 @@ where
     W: wire::Spec + 'd,
     D: timers::Policy<'d>,
     Self: handler::Application<'w, 'd, ID, Wire = W>,
-    P: Fault<'d, W, A::Failure, ID, <Self as handler::Application<'w, 'd, ID>>::Build>,
+    P: Report<Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
 {
     fn open_failed(app: pin::Pin<&mut Self>, cause: failures::Open<'w, W>) {
-        if let failures::Open::Wire(cause) = cause {
-            app.project().fault.open(cause);
+        if let (failures::Open::Wire(cause), Some(sink)) = (cause, app.project().fault.sink()) {
+            sink.open(cause);
         }
     }
 
@@ -477,6 +490,8 @@ where
         conn: Link<'e, 'w, 'd, ID, Self>,
         cause: terminal::Error<'w, W>,
     ) {
-        app.project().fault.wire(conn.id(), cause);
+        if let Some(sink) = app.project().fault.sink() {
+            sink.wire(conn.id(), cause);
+        }
     }
 }

@@ -8,7 +8,11 @@ use crate::{
         task::timers,
     },
 };
-use dope::{core::driver::route::Identity, manifold::app::receive::limits::Budget};
+use dope::{
+    core::driver::route::Identity,
+    manifold::{app::receive::limits::Budget, network::conn::Stated},
+};
+use o3::buffer::resident;
 use sark_core::manifold::schedule;
 use sark_http::payload::compress::dynamic::hash;
 
@@ -25,11 +29,15 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> State<'
         timers: &D,
         seed: hash::Seed,
         preface: PrefacePhase,
+        budget: resident::Budget<'d, ID::Path>,
     ) -> Result<Self, Build<A::Build>> {
         let protocol = &plan.protocol;
         let domain = protocol.stream_count();
-        let timer = timers.state(domain).map_err(Build::Deadlines)?;
-        let carrier = protocol.build(seed, preface).map_err(Build::Connection)?;
+        let timer = timers.state(domain.capacity()).map_err(Build::Deadlines)?;
+        let carrier = protocol
+            .build(seed, preface)
+            .map_err(Build::Connection)?
+            .bound(budget);
         let capacity = Capacity::new(domain, protocol.data_events().raw());
         let app = app.state(capacity, &plan.config).map_err(Build::App)?;
         Ok(Self {
@@ -52,14 +60,14 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, D: timers::Policy<'d>> State<'
     pub(super) fn settle(app: &A::State, carrier: &mut Carrier<'d, ID, A>) -> End {
         let phase = carrier.state().lifecycle();
         if phase.is_closing() {
-            return End::Close;
+            return End::Closing;
         }
         if !phase.is_draining() {
             return End::Keep;
         }
         let activity = Self::activity(app, carrier);
         match Drain::finish(carrier.egress(), activity) {
-            Drain::Complete => End::Close,
+            Drain::Complete => End::Close(Stated::Drain),
             Drain::Pending => End::Keep,
         }
     }

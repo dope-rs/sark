@@ -10,12 +10,12 @@ pub(in crate::json) struct Names {
     pub(super) size: syn::Ident,
     item: syn::Ident,
     len: syn::Ident,
-    first: syn::Ident,
+    iter: syn::Ident,
     value: syn::Ident,
 }
 
 pub(in crate::json) const FRAMED: [&str; 9] = [
-    "__W", "__w", "__size", "__e", "__n", "__first", "value", "__OBJECT", "__FIRST",
+    "__W", "__w", "__size", "__e", "__n", "__iter", "value", "__OBJECT", "__FIRST",
 ];
 pub(in crate::json) const LOCALS: [&str; 7] = {
     let [locals @ .., _, _] = FRAMED;
@@ -23,14 +23,14 @@ pub(in crate::json) const LOCALS: [&str; 7] = {
 };
 
 impl From<[syn::Ident; 7]> for Names {
-    fn from([sink, writer, size, item, len, first, value]: [syn::Ident; 7]) -> Self {
+    fn from([sink, writer, size, item, len, iter, value]: [syn::Ident; 7]) -> Self {
         Self {
             sink,
             writer,
             size,
             item,
             len,
-            first,
+            iter,
             value,
         }
     }
@@ -57,7 +57,7 @@ pub(super) fn object(
         }
 
         impl #imp #ns_json::writing::TryEncode for #target #bounds {
-            fn try_write<#sink: #ns_json::o3::buffer::write::Sink>(
+            fn try_write<#sink: #ns_json::o3::buffer::write::Init>(
                 &self,
                 #writer: &mut #sink,
             ) -> ::core::result::Result<(), <#sink as #ns_json::o3::buffer::write::Sink>::Error> {
@@ -88,6 +88,7 @@ impl Encoding {
         ty: &syn::Type,
         mode: field::FieldMode,
         access: proc_macro2::TokenStream,
+        head: &proc_macro2::TokenStream,
         names: &Names,
     ) -> syn::Result<Self> {
         use scalar::{Classified, Scalar};
@@ -123,7 +124,6 @@ impl Encoding {
             (Some(class.scalar), class.optional)
         };
         let ns_json = &paths.json;
-        let ns_http = &paths.http;
         let item = &names.item;
         let binding = &names.value;
         let writer = &names.writer;
@@ -152,12 +152,7 @@ impl Encoding {
                 len,
                 quote::quote!(#ns_json::writing::TryEncode::try_write(#input, #writer)?;),
             ),
-            Some(Scalar::U64) => Self::slice(
-                len,
-                quote::quote!(#ns_http::h1::codec::numbers::Wire::decimal(
-                    #value, &mut ::std::fmt::NumBuffer::new()
-                )),
-            ),
+            Some(Scalar::U64) => Self::new(len, call(names, quote::quote!(put_u64), value)),
             Some(Scalar::I64) => Self::new(len, call(names, quote::quote!(put_i64), value)),
             Some(Scalar::F64) => Self::new(len, call(names, quote::quote!(put_f64), value)),
             Some(Scalar::Bool) => Self::slice(
@@ -184,7 +179,7 @@ impl Encoding {
                     let #item = #item.into_ref();
                 }
             });
-            emission.sequence(paths, &access, project, names)
+            emission.sequence(paths, &access, head, project, names)
         } else if optional {
             emission.optional(&access, names)
         } else {
@@ -248,6 +243,7 @@ impl Encoding {
         self,
         paths: &Paths,
         access: &proc_macro2::TokenStream,
+        head: &proc_macro2::TokenStream,
         project: Option<proc_macro2::TokenStream>,
         names: &Names,
     ) -> Self {
@@ -256,37 +252,44 @@ impl Encoding {
         let write = self.finish(names, None);
         let len = self.len;
         let size = &names.len;
-        let first = &names.first;
+        let iter = &names.iter;
         let item = &names.item;
-        let open = call(names, quote::quote!(write_slice), quote::quote!(b"["));
+        let open = call(names, quote::quote!(write_pair), quote::quote!(#head, b"["));
         let comma = call(names, quote::quote!(write_slice), quote::quote!(b","));
+        let sequence = |sep, element| {
+            quote::quote! {
+                use ::core::iter::{IntoIterator as _, Iterator as _};
+                let mut #iter = #ns_json::writing::Item(&#access).into_iter();
+                if let ::core::option::Option::Some(mut #item) = #iter.next() {
+                    loop {
+                        {
+                            let #item = #item;
+                            #project
+                            #element
+                        }
+                        #item = match #iter.next() {
+                            ::core::option::Option::Some(next) => next,
+                            ::core::option::Option::None => break,
+                        };
+                        #sep
+                    }
+                }
+            }
+        };
+        let measure = sequence(
+            quote::quote!(#size = #ns_http::payload::response::exact::Overflow::try_add(#size, 1)?;),
+            quote::quote!(#size = #ns_http::payload::response::exact::Overflow::try_add(#size, #len)?;),
+        );
+        let emit = sequence(comma, write);
         Self {
             len: quote::quote! {{
-                use ::core::iter::IntoIterator as _;
                 let mut #size = 2usize;
-                let mut #first = true;
-                for #item in #ns_json::writing::Item(&#access).into_iter() {
-                    #project
-                    if !#first {
-                        #size = #ns_http::payload::response::exact::Overflow::try_add(#size, 1)?;
-                    }
-                    #first = false;
-                    #size = #ns_http::payload::response::exact::Overflow::try_add(#size, #len)?;
-                }
+                #measure
                 #size
             }},
             write: quote::quote! {{
-                use ::core::iter::IntoIterator as _;
                 #open
-                let mut #first = true;
-                for #item in #ns_json::writing::Item(&#access).into_iter() {
-                    #project
-                    if !#first {
-                        #comma
-                    }
-                    #first = false;
-                    #write
-                }
+                #emit
             }},
             last: Some(quote::quote!(b"]")),
         }

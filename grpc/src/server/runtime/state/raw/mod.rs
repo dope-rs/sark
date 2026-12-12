@@ -1,11 +1,11 @@
 use crate::{
-    FieldPlan,
+    FieldPlan, encode,
     protocol::section::Destination,
     server::{
-        Connection, Lease, call, output,
+        BLOCKED, Bank, Connection, Lease, OUTPUT, SEMANTIC, call,
         runtime::{
             run::Failure,
-            state::{lanes::Kind, storage},
+            state::{self, lanes::Kind},
         },
     },
 };
@@ -17,40 +17,47 @@ use dope::{
     },
     manifold::network::{listener::conn::Id, wire},
 };
-use o3::buffer;
-use sark_core::{
-    life,
-    manifold::{schedule, server::drain},
-};
+use sark_core::manifold::{schedule, server::drain};
 use sark_h2::{
     conn::event,
-    frame::numbers::ErrorCode,
     server::{
-        app,
+        app, lane,
         runtime::input,
-        task::{self, timers, works},
+        task::{self, works},
     },
-    stream::Key,
 };
 use sark_http::field::metadata::section::rules::RawSelection;
-use std::{mem::take, ops::ControlFlow, ptr::NonNull, task::Poll};
+use std::{marker::PhantomData, mem::take, ops::ControlFlow, task::Poll};
 
 mod events;
 mod io;
+mod row;
 mod store;
 
-pub(in crate::server) use events::{Cold, Service};
 pub use io::Io;
+pub(in crate::server) use row::Row;
 pub(in crate::server) use store::Store;
 
 pub struct Active<'bank, 'd, G: call::raw::Application<'d>> {
-    pub(in crate::server) storage: storage::raw::Lazy<Store<'d, G, G::Producer, G::Trailers>>,
-    pub(in crate::server) active: Lease<'bank, G>,
+    store: Option<Store<'bank, 'd, G>>,
+    capacity: app::Capacity,
+    lease: Lease<'bank, G>,
 }
 
-impl<'d, G: call::raw::Application<'d>> Active<'_, 'd, G> {
+impl<'bank, 'd, G: call::raw::Application<'d>> Active<'bank, 'd, G> {
+    pub(in crate::server) fn try_new(
+        bank: &'bank Bank<G>,
+        capacity: app::Capacity,
+    ) -> Result<Self, state::Error> {
+        Ok(Self {
+            store: None,
+            capacity,
+            lease: Lease::take(bank, capacity)?,
+        })
+    }
+
     pub fn released(&mut self) {
-        if let storage::raw::Lazy::Ready(store) = &mut self.storage {
+        if let Some(store) = &mut self.store {
             store.io.egress_released = true;
         }
     }
@@ -61,78 +68,69 @@ impl<'d, G: call::raw::Application<'d>> Active<'_, 'd, G> {
         native: &mut Connection<'d, event::Retirement, Destination>,
         parent: ready::Target<'d>,
     ) {
+        match &mut self.store {
+            None => Self::wake_rows([], book, native, parent),
+            Some(store) => Self::wake_rows([store], book, native, parent),
+        }
+    }
+
+    fn wake_rows<I, const N: usize>(
+        mut stores: [&mut Store<'bank, 'd, G>; N],
+        book: &mut task::raw::Requests<I, 9>,
+        native: &mut Connection<'d, event::Retirement, Destination>,
+        parent: ready::Target<'d>,
+    ) {
         while let Some(wake) = native.poll_wake() {
             let http = book.wake(wake);
-            let count = match &mut self.storage {
-                storage::raw::Lazy::Cold(_) => 0,
-                storage::raw::Lazy::Ready(store) => store.rows.wake(wake),
-            };
+            let count = stores.first_mut().map_or(0, |store| store.rows.wake(wake));
             if count != 0 || http != 0 {
                 parent.wake();
             }
         }
     }
-}
 
-impl<'d, G: call::raw::Application<'d>> Active<'_, 'd, G>
-where
-    for<'value> &'value <G::Producer as Iterator>::Item: buffer::raw::Initializer,
-{
     pub fn activity(&self) -> schedule::Quiescence {
-        match &self.storage {
-            storage::raw::Lazy::Cold(_) => schedule::Quiescence::Quiet,
-            storage::raw::Lazy::Ready(store) if store.is_quiescent(self.active.parts().0) => {
-                schedule::Quiescence::Quiet
-            }
-            storage::raw::Lazy::Ready(_) => schedule::Quiescence::Busy,
+        match &self.store {
+            Some(store) if !store.is_quiescent() => schedule::Quiescence::Busy,
+            _ => schedule::Quiescence::Quiet,
         }
     }
 
     pub fn deadline(&self) -> Option<clock::Deadline<'d>> {
-        match &self.storage {
-            storage::raw::Lazy::Cold(_) => None,
-            storage::raw::Lazy::Ready(store) => store.deadline(),
-        }
+        self.store.as_ref()?.deadline()
     }
 
     pub fn close<E: event::Evidence>(&mut self, native: &mut Connection<'d, E, impl RawSelection>) {
-        let readyset = self.active.parts().0;
-        if !readyset.get::<0>().is_empty()
-            || !readyset.get::<1>().is_empty()
-            || !readyset.get::<2>().is_empty()
+        let readyset = self.lease.parts().0;
+        if !readyset.get::<SEMANTIC>().is_empty()
+            || !readyset.get::<OUTPUT>().is_empty()
+            || !readyset.get::<BLOCKED>().is_empty()
         {
             readyset.clear();
         }
-        if let storage::raw::Lazy::Ready(store) = &mut self.storage {
-            for index in 0..store.rows.capacity() {
-                let Some(mut entry) = store.rows.entry_at_mut(index) else {
-                    continue;
-                };
-                let _ = native.egress().discard(entry.key());
-                let mut released = false;
-                unsafe { store.io.clear_row(index, entry.get_mut(), &mut released) };
-                entry.discard();
-            }
-            store.io.call_deadlines = None;
-            store.io.egress_released = false;
-            if !store.is_quiescent(readyset) {
-                native.goaway(ErrorCode::InternalError);
-            }
+        if let Some(store) = &mut self.store {
+            store.close(native);
         }
     }
 
     /// # Safety
     /// The HTTP book, RPC state, route storage and turn belong to the admitted connection.
-    pub unsafe fn drive<'s, 'w, ID, C, W, M, D>(
+    pub unsafe fn drive<'s, 'w, ID, C, W, X>(
         &mut self,
         router: &mut works::Router<'_, C, C::Registry, C::Index>,
         book: &mut task::raw::Requests<C::Incoming, 9>,
-        input: input::raw::Ingress<'_, 's, 'w, 'd, FieldPlan<Destination>, event::Retirement, W>,
+        input: input::raw::Ingress<
+            '_,
+            's,
+            'w,
+            'd,
+            FieldPlan<Destination>,
+            event::Retirement,
+            W,
+            ID::Path,
+        >,
         graph: &mut C::Work,
-        (turn, driver): (
-            &mut task::raw::Turn<'_, '_, 'd, Id<'d, ID>, M, D>,
-            &mut Local<'d>,
-        ),
+        (turn, driver): (&mut task::raw::Turn<'_, '_, 'd, X>, &mut Local<'d>),
         egress: schedule::Egress,
     ) -> Result<drain::Progress, app::Error<Failure>>
     where
@@ -140,8 +138,13 @@ where
         W: wire::Spec + 'w,
         ID: Identity + 'd,
         C: task::raw::Worker<'d, ID>,
-        M: life::Mode<Id<'d, ID>, Key, Observer: timers::Transitions>,
-        D: app::Diagnostic<Failure, Id<'d, ID>>,
+        X: lane::Plan<
+                'd,
+                Conn = Id<'d, ID>,
+                Fields = FieldPlan<Destination>,
+                Evidence = event::Retirement,
+            >,
+        for<'value> &'value <G::Producer as Iterator>::Item: encode::raw::Payload,
     {
         use sark_h2::server::task::works::{events::raw::Routes as _, raw::Schedule as _};
 
@@ -151,54 +154,47 @@ where
             self.released();
         }
         self.wake(book, native, turn.wake);
+        let now = turn.now;
         let mut progress = drain::Progress::default();
-        let (mut selected, ran) =
-            graph.admit::<_, _, _, true>(router, book, native, turn, driver, true);
+        let (mut selected, ran) = graph.admit::<_, true>(router, book, native, turn, driver, true);
         progress.merge(ran);
         loop {
             if matches!(selected, task::raw::Outcome::Idle) {
                 return Ok(progress);
             }
             let mut parsed = Ok(Poll::Ready(()));
-            let now = driver.driver_ref().clock().now();
             let mut events = drain::Events::new(turn.work);
             'service: {
-                let (readyset, limits) = self.active.parts();
-                let store = match &mut self.storage {
-                    storage::raw::Lazy::Ready(store) => store,
-                    slot @ &mut storage::raw::Lazy::Cold(capacity) => {
-                        let mut slot = NonNull::from(slot);
-                        loop {
-                            let Some(ready) = (unsafe {
-                                input::raw::Source::next(source.as_deref_mut(), native, &mut parsed)
-                            }) else {
-                                match parsed {
-                                    Err(cause) if !cause.is_pressure() => return Err(cause.into()),
-                                    Err(_) => {
-                                        progress.merge(events.finish());
-                                        events = drain::Events::new(turn.work);
-                                    }
-                                    Ok(_) => {}
+                let store = match &mut self.store {
+                    Some(store) => store,
+                    None => loop {
+                        let Some(ready) = (unsafe {
+                            input::raw::Source::next(source.as_deref_mut(), native, &mut parsed)
+                        }) else {
+                            match parsed {
+                                Err(cause) if !cause.is_pressure() => return Err(cause.into()),
+                                Err(_) => {
+                                    progress.merge(events.finish());
+                                    events = drain::Events::new(turn.work);
                                 }
-                                break 'service;
-                            };
-                            // SAFETY: only the first RPC head installs the store and retains this loan.
-                            let storage = unsafe { events::Cold::new(slot.as_mut(), capacity) };
-                            let route = events::Service {
-                                lease: &self.active,
-                                now,
-                                storage,
-                            };
-                            match unsafe { route.receive(ready, &mut events, book, router, turn) }?
-                            {
-                                ControlFlow::Continue(Some(store)) => break store,
-                                ControlFlow::Continue(None) => {}
-                                ControlFlow::Break(()) => break 'service,
+                                Ok(_) => {}
                             }
+                            break 'service;
+                        };
+                        let route = events::Service {
+                            now,
+                            storage: events::Cold(&mut *self),
+                            store: PhantomData,
+                        };
+                        match unsafe { route.receive(ready, &mut events, book, router, turn) }? {
+                            ControlFlow::Continue(Some(store)) => break store,
+                            ControlFlow::Continue(None) => {}
+                            ControlFlow::Break(()) => break 'service,
                         }
-                    }
+                    },
                 };
-                if unsafe { store.expire(readyset, native, now, &mut events) }.is_break() {
+                let readyset = store.readyset;
+                if store.expire(native, now, &mut events).is_break() {
                     break 'service;
                 }
                 let mut released = take(&mut store.io.egress_released);
@@ -231,9 +227,9 @@ where
                                     break 'protocol;
                                 };
                                 let route = events::Service {
-                                    lease: &self.active,
                                     now,
                                     storage: &mut *store,
+                                    store: PhantomData,
                                 };
                                 if unsafe { route.receive(ready, &mut events, book, router, turn) }?
                                     .is_break()
@@ -242,52 +238,26 @@ where
                                 }
                             }
                             Kind::Semantic => {
-                                if unsafe { store.semantic(readyset, native, limits, &mut events) }
-                                    .is_break()
-                                {
+                                if store.semantic(native, &mut events).is_break() {
                                     break;
                                 }
                             }
-                            Kind::Output => {
-                                if unsafe {
-                                    output::raw::produce(
-                                        store,
-                                        readyset,
-                                        native,
-                                        limits,
-                                        &mut events,
-                                    )
-                                }
-                                .is_break()
-                                {
+                            Kind::Output(row) => {
+                                if unsafe { store.produce(native, &mut events, row) }.is_break() {
                                     break;
                                 }
                             }
                         }
                         continue;
                     }
-                    while let Some(wake) = native.poll_wake() {
-                        let http = book.wake(wake);
-                        if store.rows.wake(wake) != 0 || http != 0 {
-                            turn.wake.wake();
-                        }
-                    }
-                    unsafe {
-                        output::raw::egress(
-                            store,
-                            readyset,
-                            native,
-                            turn.owner,
-                            turn.report,
-                            released,
-                        )
-                    };
+                    Self::wake_rows([store], book, native, turn.wake);
+                    store.egress(native, turn.owner, turn.report, released);
                     if !released && store.io.work.blocked(readyset).is_none() {
                         break;
                     }
                     released = false;
                 }
-                if native.has_event() || store.has_work(readyset, now) {
+                if native.has_event() || store.has_work(now) {
                     turn.wake.wake();
                 }
             }
@@ -295,7 +265,7 @@ where
             progress.merge(ran);
             self.wake(book, native, turn.wake);
             let advance;
-            (selected, advance) = graph.admit::<_, _, _, true>(
+            (selected, advance) = graph.admit::<_, true>(
                 router,
                 book,
                 native,
@@ -319,6 +289,140 @@ where
                     return Ok(progress);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    pub(in crate::server) fn serve<'s, 'w, ID, W, X>(
+        &mut self,
+        input: input::raw::Ingress<'_, 's, 'w, 'd, FieldPlan, event::Ignore, W, ID::Path>,
+        turn: task::raw::Turn<'_, '_, 'd, X, ()>,
+        egress: schedule::Egress,
+    ) -> Result<drain::Progress, app::Error<Failure>>
+    where
+        'd: 'w,
+        W: wire::Spec + 'w,
+        ID: Identity + 'd,
+        X: lane::Plan<'d, Conn = Id<'d, ID>>,
+        for<'value> &'value <G::Producer as Iterator>::Item: encode::raw::Payload,
+    {
+        let (native, mut source) = input.into_parts();
+        let task::raw::Turn {
+            work,
+            now,
+            owner,
+            wake,
+            report,
+            ..
+        } = turn;
+
+        if matches!(egress, schedule::Egress::Released) {
+            self.released();
+        }
+        let mut total = drain::Progress::default();
+        loop {
+            let mut parsed = Ok(Poll::Ready(()));
+            let mut events = drain::Events::new(work);
+            let store = match &mut self.store {
+                Some(store) => store,
+                None => loop {
+                    let Some(ready) = (unsafe {
+                        input::raw::Source::next(source.as_deref_mut(), native, &mut parsed)
+                    }) else {
+                        if let Err(cause) = parsed {
+                            return Err(cause.into());
+                        }
+                        total.merge(events.finish());
+                        while native.poll_wake().is_some() {}
+                        return Ok(total);
+                    };
+                    if events.permit().is_none() {
+                        total.merge(events.finish());
+                        return Ok(total);
+                    }
+                    let route = events::Service {
+                        now,
+                        storage: events::Cold(&mut *self),
+                        store: PhantomData,
+                    };
+                    if let Some(store) = route
+                        .dispatch(ready, owner, report)
+                        .map_err(app::Error::Application)?
+                    {
+                        break store;
+                    }
+                },
+            };
+            let readyset = store.readyset;
+            if store.expire(native, now, &mut events).is_continue() {
+                let mut released = take(&mut store.io.egress_released);
+                'service: loop {
+                    if !released
+                        && let Some(plane) = store.io.work.next(
+                            readyset,
+                            matches!(parsed, Ok(Poll::Ready(()))) || native.has_event(),
+                        )
+                    {
+                        match plane {
+                            Kind::Protocol => 'protocol: {
+                                let Some(ready) = (unsafe {
+                                    input::raw::Source::next(
+                                        source.as_deref_mut(),
+                                        native,
+                                        &mut parsed,
+                                    )
+                                }) else {
+                                    match parsed {
+                                        Err(cause) if !cause.is_pressure() => {
+                                            return Err(cause.into());
+                                        }
+                                        _ => break 'protocol,
+                                    }
+                                };
+                                if events.permit().is_none() {
+                                    break 'service;
+                                }
+                                let route = events::Service {
+                                    now,
+                                    storage: &mut *store,
+                                    store: PhantomData,
+                                };
+                                route
+                                    .dispatch(ready, owner, report)
+                                    .map_err(app::Error::Application)?;
+                            }
+                            Kind::Semantic => {
+                                if store.semantic(native, &mut events).is_break() {
+                                    break;
+                                }
+                            }
+                            Kind::Output(row) => {
+                                if unsafe { store.produce(native, &mut events, row) }.is_break() {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    while let Some(wake) = native.poll_wake() {
+                        store.rows.wake(wake);
+                    }
+                    store.egress(native, owner, report, released);
+                    if !released && store.io.work.blocked(readyset).is_none() {
+                        break;
+                    }
+                    released = false;
+                }
+            }
+            let progress = events.finish();
+            if !progress.is_exhausted() && (native.has_event() || store.has_work(now)) {
+                wake.wake();
+            }
+            total.merge(progress);
+            match parsed {
+                Err(_) if progress.has_drained() && !progress.is_exhausted() => {}
+                Err(cause) => return Err(cause.into()),
+                Ok(_) => return Ok(total),
             }
         }
     }

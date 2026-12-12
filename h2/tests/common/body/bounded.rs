@@ -1,7 +1,9 @@
 use o3::buffer::segments;
 use sark_core::manifold::{Invoke, Route};
 use sark_core::route::Schema;
+use sark_http::field::date::Omit;
 use sark_http::payload::response::dispatch;
+use sark_http::payload::response::dispatch::route::{Policy, PolicyOf};
 use std::convert::Infallible;
 
 use std::cell::Cell;
@@ -14,6 +16,11 @@ use sark_http::request::Source;
 pub const LENGTH: usize = 64 << 10;
 
 pub struct Oversized<'a>(pub &'a Cell<usize>);
+
+impl PolicyOf for Oversized<'_> {
+    type Stamp = Omit;
+    const POLICY: Policy = Policy::PLAIN;
+}
 
 impl Route<Self> for Oversized<'_> {
     type Request = Request;

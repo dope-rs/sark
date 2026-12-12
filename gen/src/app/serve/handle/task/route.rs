@@ -58,11 +58,10 @@ pub(super) fn h3_push(
             spec::Kind::Sync | spec::Kind::Stream | spec::Kind::Fiber
         )
     }) {
-        let schema = item
-            .entry
-            .schema(paths, spec.state.ty(), &names.lifetime("env"));
+        let schema = &item.schema;
         let task = item.kind == spec::Kind::Fiber;
         let route = &item.entry.route;
+        let method = item.entry.method.response(paths);
         let stage = if task {
             Stage::Receiving(Phase::Open)
         } else {
@@ -83,7 +82,7 @@ pub(super) fn h3_push(
             quote! {
                 const { <Self::Incoming>::__LAYOUT };
                 unsafe {
-                    #root.push_task::<#own::Codec, _, #own::Fields, _, _, _>(
+                    #root.push_task::<#own::Codec, _, #own::Fields>(
                         #raw::#end_tag,
                         #ledger, #native, #source, #buffers,
                     )
@@ -97,7 +96,7 @@ pub(super) fn h3_push(
                 const { <Self::Incoming>::__LAYOUT };
                 let #this = self.#f_core.#f_state;
                 unsafe {
-                    #root.push_buffer::<#stream, #route, #state, #schema, _, _, _, _>(
+                    #root.push_buffer::<#stream, #route, #state, #schema, _, { #method as ::core::primitive::u8 }>(
                         #raw::#tag, #this, #ledger, #native,
                         #source, #buffers,
                     )
@@ -161,9 +160,7 @@ pub(super) fn h3_poll(
     let mut arms = TokenStream::new();
     for item in &context.plan.entries {
         if let serve::Mode::Fiber { task, fiber: kind } = &item.mode {
-            let schema =
-                item.entry
-                    .schema(paths, context.plan.spec.state.ty(), &names.lifetime("env"));
+            let schema = &item.schema;
             let codec = quote!(<#schema as #core::route::Own<'d, #inline, ::core::convert::Infallible>>::Codec);
             let finished = Stage::Receiving(Phase::Finished).name(item);
             let layout = Stage::Receiving(Phase::Finished)
@@ -178,7 +175,7 @@ pub(super) fn h3_poll(
                 #incoming::#open { body: #body, .. } => {
                     let #body = ::core::ptr::NonNull::from(#body);
                     unsafe {
-                        #root.poll_open::<#codec, _, _, _>(
+                        #root.poll_open::<#codec>(
                             #body, #ledger, #native, #budget,
                         )
                     }
@@ -187,7 +184,7 @@ pub(super) fn h3_poll(
                     const { <Self::Incoming>::__LAYOUT };
                     let #this = self.as_mut().project().#f_core.project();
                     unsafe {
-                        #root.poll_task::<#schema, _, _, _, _, _, _, _, _, _, #count>(
+                        #root.poll_task::<#schema, _, _, _, _, _, _, #count>(
                             #pointer.cast::<#layout>(), #ledger, #native, #budget,
                             #h3::manifold::server::raw::Tasks { scope: #this.#f_tasks.reborrow(), quota: #quota, parent: #parent.into(), tag: #case::Value },
                             #handler,
@@ -209,17 +206,18 @@ pub(super) fn h3_poll(
                 let spec = context.plan.spec;
                 let state = spec.state.ty();
                 let route = &item.entry.route;
-                let schema = item.entry.schema(paths, state, &names.lifetime("env"));
+                let schema = &item.schema;
                 let ready = Stage::Ready.name(item);
                 let layout = Stage::Ready.product(paths, spec, item).layout;
                 let task = serve::Task::new(item, task);
+                let method = item.entry.method.response(paths);
                 let head = names.ident("__head");
                 let app = names.ident("__app");
                 let invoke = if item.entry.method == route::Method::Head {
                     quote! {
                         let #app = self.as_ref().get_ref().#f_core.#f_state;
                         let (#head, #body) = #core::decode::raw::Buffered::take(#input);
-                        unsafe { #root.respond::<false, #route, #state, #schema, _, _, _>(
+                        unsafe { #root.respond::<false, #route, #state, #schema, { #method as ::core::primitive::u8 }>(
                             #body, #head, #app, #ledger, #native,
                         ); }
                         ::core::ops::ControlFlow::Break(())
@@ -234,7 +232,7 @@ pub(super) fn h3_poll(
                         let #storage = #h3::manifold::server::raw::Tasks::<_, _, _, #count> {
                             scope: #this.#f_tasks.reborrow(), quota: #quota, parent: #parent.into(), tag: #case::Value,
                         };
-                        unsafe { #storage.open::<#route, #state, #schema, _, _, _, _, Self, _, _>(
+                        unsafe { #storage.open::<#route, #state, #schema, _, _, _>(
                             #root, #input, #app, #ledger, #native,
                         ) }
                     }
@@ -281,8 +279,9 @@ pub(super) fn h3_finish(
         let spec = context.plan.spec;
         let state = spec.state.ty();
         let route = &item.entry.route;
-        let schema = item.entry.schema(paths, state, &names.lifetime("env"));
+        let schema = &item.schema;
         let task = item.kind == spec::Kind::Fiber;
+        let method = item.entry.method.response(paths);
         let stage = if task {
             Stage::Receiving(Phase::Open)
         } else {
@@ -327,7 +326,7 @@ pub(super) fn h3_finish(
                 let #this = self.#f_core.#f_state;
                 unsafe {
                     let (#root, #input) = #root.into_parts();
-                    #root.finish_body::<#stream, #route, #state, #schema, _, _, _, _>(
+                    #root.finish_body::<#stream, #route, #state, #schema, _, { #method as ::core::primitive::u8 }>(
                         #input, #raw::#tag, #this, #ledger, #native,
                     );
                 }

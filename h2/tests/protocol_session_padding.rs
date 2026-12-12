@@ -45,7 +45,7 @@ fn padding_debits_wire() {
     assert_eq!(
         conn.state()
             .streams()
-            .get(Id::new(1).expect("fixture domain"))
+            .get(Id::FIRST_CLIENT)
             .map(|(_, value)| value.recv_window())
             .map(|flow| flow.value()),
         Some(0)
@@ -68,12 +68,7 @@ fn padding_resets_stream() {
     let conn_old = conn.state().flow().recv_window().value();
     Session::new(&mut conn).assert_feed(Frame::new(1, b"x").try_padded(Boundary::More, 2));
 
-    assert!(
-        (Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol fixture"))
-            == (Some((Id::new(1).expect("fixture domain"), ErrorCode::FlowControl)))
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_CLIENT, ErrorCode::FlowControl);
     assert_eq!(conn.state().flow().recv_window().value(), conn_old - 4);
     assert!(
         matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::StreamReset {
@@ -83,13 +78,7 @@ fn padding_resets_stream() {
         validation: None,
     }) if stream_id.id() == Id::FIRST_CLIENT)
     );
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(1).expect("fixture domain"))
-            .is_some()
-    );
+    assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
     assert!(conn.next_event().is_none());
 }
 

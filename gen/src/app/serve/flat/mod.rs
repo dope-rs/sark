@@ -43,14 +43,13 @@ impl Flat {
         quote! {
             let mut app = self.project();
             let mut pool = app.#tasks.as_mut().reborrow();
-            let quota = #quota;
-            let (admitted, ()) = #h1::session::raw::Reserve::reserve((&mut pool, ()), &quota)?;
+            let (admitted, (), quota) = #h1::session::raw::Reserve::reserve((&mut pool, ()), #quota)?;
             let (key, _) = admitted.insert(#flat::#future {
                 future: (app.#makers.#maker)((request, *app.#state, *app.#timer)),
                 id,
                 response,
             });
-            for credit in quota { *credit -= 1; }
+            quota.charge();
             #h1::session::output::Activity::park(active, key);
             Ok(())
         }
@@ -254,7 +253,7 @@ pub(super) fn direct(paths: &Paths, spec: &Spec, exec: &serve::Execution<'_, '_>
 
                 fn defer<'slot>(
                     self,
-                    place: #core::o3::mem::slot::raw::Vacant<'slot, #flat<#lifetime #(#params),*>>,
+                    place: #core::o3::mem::slot::Vacant<'slot, #flat<#lifetime #(#params),*>>,
                     reply: #core::o3::mem::slot::Occupied<'_, Self::Reply>,
                     id: #http::request::Id<'d>,
                     response: #h1::wire::response::Context,

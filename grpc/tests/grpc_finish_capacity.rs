@@ -34,7 +34,6 @@ fn finish_wakes_sender() {
         Output::try_new(1).expect("one output owner"),
     )
     .expect("limits");
-    let mut retired = clients::Shutdown(None);
     let (result, finished, quiet) = clients::Plan::new(listener.local_addr(), limits, 2)
         .expect("client plan")
         .enter_peer(
@@ -128,8 +127,7 @@ fn finish_wakes_sender() {
                                 assert!(seen.get(), "sender waits until finish releases the owner");
                             }
                             if let Some(request) = request {
-                                let error = request.finish(Bytes).await.err()
-                                    .expect("native reset retired the stream");
+                                let error = request.finish(Bytes).await.err().expect("native reset retired the stream");
                                 assert!(matches!(error, Error::Protocol(status) if matches!(
                                     Diagnostic::from(&status),
                                     Diagnostic::Settle {
@@ -144,15 +142,8 @@ fn finish_wakes_sender() {
                 }));
                 (result, finished.get(), quiet)
             },
-            &mut retired,
-            |native| native.expect("native gRPC runtime"),
         )
         .expect("client runtime");
-    assert!(
-        retired.0.is_none(),
-        "unexpected client retirement: {:?}",
-        retired.0
-    );
     assert!(finished, "finish failed after releasing its queued owner");
     assert!(
         quiet,

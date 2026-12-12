@@ -235,42 +235,21 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, buf: &[u8]) -> Result<packed::Decoded, Error> {
-        let prepared = self.prepare(buf, &mut None)?;
-        match prepared {
-            inputs::Prepared::Ready(plan) => self.build_raw(plan),
-            inputs::Prepared::Blocked(required) => Err(Error::Blocked { required }),
-        }
+        let plan = self.prepare(buf, &mut None)?;
+        let fields = self.field_pool.try_acquire()?.ok_or(Error::PoolEmpty)?;
+        let mut fields = storage::Writer::try_new(fields)?;
+        let output = fields::RawOutput::new(&mut fields, self.max_field_section_size);
+        plan.decode(&self.encoder_stream, output)?;
+        Ok(<packed::Decoded as storage::Block>::from(fields.finish()))
     }
 
     pub(crate) fn prepare<'a, I: inputs::Input<'a>>(
         &self,
         input: I,
-        retained: &mut Option<qpack::Reference>,
-    ) -> Result<inputs::Prepared<I>, Error> {
+        retained: &mut Option<inputs::Prefix>,
+    ) -> Result<inputs::DecodePlan<I>, Error> {
         let table = self.encoder_stream.table();
-        inputs::Prepared::parse(input, table.insert_count(), table.max_entries(), retained)
-    }
-
-    fn build_raw<'a, I>(&mut self, plan: inputs::DecodePlan<I>) -> Result<packed::Decoded, Error>
-    where
-        I: inputs::Input<'a>,
-    {
-        let (input, required, base) = plan.into_parts();
-        let fields = self.field_pool.try_acquire()?.ok_or(Error::PoolEmpty)?;
-        let mut fields = storage::Writer::try_new(fields)?;
-        let mut output = fields::RawOutput::new(&mut fields, self.max_field_section_size);
-        let lines = lines::Lines {
-            input,
-            base,
-            output: &mut output,
-        };
-        match required {
-            qpack::Requirement::Static => lines.decode(lines::Static)?,
-            qpack::Requirement::Dynamic(required) => {
-                lines.decode(lines::Dynamic::new(&self.encoder_stream.table(), required))?
-            }
-        }
-        Ok(<packed::Decoded as storage::Block>::from(fields.finish()))
+        inputs::Prefix::prepare(input, table.insert_count(), table.max_entries(), retained)
     }
 }
 

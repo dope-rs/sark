@@ -70,10 +70,10 @@ fn retains_chunk_owner() {
     let ((body, end), allocs) = Tracker::count(|| (Frame::chunk(chunk), Frame::terminator()));
     assert_eq!(allocs, 0);
     assert_eq!(
-        body.charge(),
+        body.measure::<false>().1,
         hold::Charge::from_commit(source.len() + 6, resident + size_of::<usize>() * 2 + 4, 3),
     );
-    assert_eq!(end.charge(), hold::Charge::from_commit(5, 5, 1));
+    assert_eq!(end.measure::<false>().1, hold::Charge::from_commit(5, 5, 1));
     // SAFETY: the closed Frame constructor retains this nonempty chunk.
     let mut cursor = unsafe { body.resume(&mut (), Offset::ZERO) };
     let bytes = cursor.take_bytes(usize::MAX).nth(1).expect("chunk payload");

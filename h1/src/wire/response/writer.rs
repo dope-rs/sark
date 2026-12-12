@@ -1,25 +1,35 @@
 use std::ops::ControlFlow;
 
-use o3::buffer::write::{self, Sink as _, consume};
+use o3::buffer::{
+    self,
+    write::{self, Init as _, Sink as _, consume},
+};
+use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
-    field::{self, storage::Lower},
-    h1::head::{line::Version, response::Server},
-    payload::response::{
-        headers,
-        status::{self, Code},
-    },
+    field::{self, date::Value, storage::Lower},
+    h1::head::line::Version,
+    payload::response::{headers, status::Code},
 };
 
 use crate::wire::response::{Context, Count, Error, consts, count_field};
 
 impl Writer<'_> {
-    pub(in crate::wire) fn fields<C: Count>(
+    pub(in crate::wire) fn fields<C: Count, H: field::Source<headers::Application>>(
         &mut self,
-        source: &impl field::Source<headers::Application>,
+        source: &H,
         count: C,
     ) -> Result<C, Error> {
         let mut fields = Fields { out: self, count };
-        source.emit(&mut fields)?;
+        if let Some(group) = const { H::GROUP } {
+            if fields
+                .try_wire(group.wire(), group.encodings())
+                .is_continue()
+            {
+                field::Source::emit(group.entries(), &mut fields)?;
+            }
+        } else {
+            source.emit(&mut fields)?;
+        }
         Ok(fields.count)
     }
 }
@@ -29,21 +39,22 @@ struct Fields<'a, 'out, C> {
     count: C,
 }
 
-impl<'field, C: Count> field::Sink<'field, headers::Application> for &mut Fields<'_, '_, C> {
-    type Error = Error;
-
-    fn try_group(&mut self, group: &headers::Group<'field>) -> ControlFlow<()> {
+impl<C: Count> Fields<'_, '_, C> {
+    fn try_wire(&mut self, wire: &[u8], added: usize) -> ControlFlow<()> {
         let mut count = self.count;
-        for entry in group.entries() {
-            if count_field(&mut count, entry.name()).is_err() {
-                return ControlFlow::Continue(());
-            }
-        }
-        if self.out.put(group.wire()).is_err() {
+        if count.add(added).is_err() || self.out.put(wire).is_err() {
             return ControlFlow::Continue(());
         }
         self.count = count;
         ControlFlow::Break(())
+    }
+}
+
+impl<'field, C: Count> field::Sink<'field, headers::Application> for &mut Fields<'_, '_, C> {
+    type Error = Error;
+
+    fn try_group(&mut self, group: &headers::Group<'field>) -> ControlFlow<()> {
+        self.try_wire(group.wire(), group.encodings())
     }
 
     fn entry(self, entry: field::Entry<'field, headers::Application>) -> Result<Self, Self::Error> {
@@ -68,13 +79,13 @@ impl<'field, C: Count> field::Sink<'field, headers::Application> for &mut Fields
         let mut split = self
             .out
             .out
-            .try_split(0, len)
+            .try_stage(len)
             .map_err(|error| Writer::failure(current - start, error))?;
         let mut value = split.body();
         encoded
             .try_write(&mut value)
             .map_err(Error::ValueCapacity)?;
-        split.try_commit().map_err(Error::ValueCapacity)?;
+        split.commit();
         self.out.put(consts::CRLF)?;
         count_field(&mut self.count, name)?;
         Ok(self)
@@ -82,6 +93,59 @@ impl<'field, C: Count> field::Sink<'field, headers::Application> for &mut Fields
 }
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\n";
+
+pub(in crate::wire) struct StatusLine<'a> {
+    pub(in crate::wire) prefix: &'a [u8],
+    pub(in crate::wire) reason: Option<(&'a [u8; 3], &'a [u8])>,
+}
+
+impl<'a> StatusLine<'a> {
+    pub(in crate::wire) const MAX_LEN: usize = {
+        let mut actual = 100;
+        let mut suffix = 0;
+        while actual <= 599 {
+            if let Ok(code) = Code::from_u16(actual)
+                && let Some(reason) = code.reason()
+            {
+                let len = Self::suffix_len(reason.len());
+                if len > suffix {
+                    suffix = len;
+                }
+            }
+            actual += 1;
+        }
+        Version::Eleven.as_bytes().len() + suffix
+    };
+
+    pub(in crate::wire) fn new(version: &'a Version, code: &'a Code, digits: &'a [u8; 3]) -> Self {
+        if *code == Code::OK {
+            Self {
+                prefix: ok_line(*version),
+                reason: None,
+            }
+        } else {
+            Self {
+                prefix: version.as_bytes(),
+                reason: Some((digits, code.reason().unwrap_or_default().as_bytes())),
+            }
+        }
+    }
+
+    pub(in crate::wire) fn len(&self) -> usize {
+        self.prefix.len()
+            + self
+                .reason
+                .map_or(0, |parts| Self::suffix_len(parts.1.len()))
+    }
+
+    const fn suffix_len(reason: usize) -> usize {
+        1 + 3 + 1 + reason + consts::CRLF.len()
+    }
+
+    pub(in crate::wire) fn parts(&self, digits: &'a [u8; 3], reason: &'a [u8]) -> [&'a [u8]; 6] {
+        [self.prefix, b" ", digits, b" ", reason, consts::CRLF]
+    }
+}
 
 pub struct Writer<'a> {
     out: write::raw::Slice<'a, &'a mut usize>,
@@ -102,20 +166,12 @@ impl<'a> Writer<'a> {
         self.out.stage()
     }
 
-    pub(in crate::wire) fn try_split(
-        &mut self,
-        head: usize,
-        body: usize,
-    ) -> Result<write::raw::Split<'_, 'a, &'a mut usize>, consume::Error> {
-        self.out.try_split(head, body)
-    }
-
-    pub(in crate::wire) fn status_len<Status: status::Source>(status: Status::Value) -> usize {
-        let status = Status::code(status);
+    pub(in crate::wire) fn status_len(status: Code) -> usize {
         if status == Code::OK {
             OK.len()
         } else {
-            consts::STATUS.len() + 3 + 1 + status.reason().map_or(0, str::len) + consts::CRLF.len()
+            Version::Eleven.as_bytes().len()
+                + StatusLine::suffix_len(status.reason().map_or(0, str::len))
         }
     }
 
@@ -126,6 +182,12 @@ impl<'a> Writer<'a> {
     pub(in crate::wire) fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.out
             .write_slice(bytes)
+            .map_err(|error| Self::failure(self.written(), error))
+    }
+
+    pub(super) fn init(&mut self, source: impl buffer::raw::Initializer) -> Result<(), Error> {
+        self.out
+            .try_init(source)
             .map_err(|error| Self::failure(self.written(), error))
     }
 
@@ -159,47 +221,40 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub(in crate::wire) fn put_status<Status: status::Source>(
+    pub(in crate::wire) fn put_status(
         &mut self,
         version: Version,
-        status: Status::Value,
+        code: Code,
     ) -> Result<(), Error> {
-        let status = Status::code(status);
-        if status == Code::OK {
-            return self.put(match version {
-                Version::Ten => b"HTTP/1.0 200 OK\r\n",
-                Version::Eleven => OK,
-            });
+        let digits = code.as_bytes();
+        let line = StatusLine::new(&version, &code, &digits);
+        match line.reason {
+            Some((digits, reason)) => self.put_parts(line.parts(digits, reason)),
+            None => self.put(line.prefix),
         }
-        self.put_parts([
-            version.as_bytes(),
-            b" ",
-            &status.as_bytes(),
-            b" ",
-            status.reason().unwrap_or_default().as_bytes(),
-            consts::CRLF,
-        ])
     }
 
-    pub(in crate::wire) fn end_head(
+    pub(in crate::wire) fn end_head<P: PolicyOf>(
         &mut self,
         response: Context,
-        date: Option<&[u8; 29]>,
-        policy: crate::route::Policy,
+        date: <P::Stamp as Value>::Bytes<'_>,
     ) -> Result<(), Error> {
         let field = response.persistence();
         if !field.is_empty() {
             self.put(field)?;
         }
-        self.put(policy.vary())?;
-        match policy.server {
-            Server::Omit => {}
-            Server::Include => self.put(consts::SERVER)?,
-        }
-        match date {
+        self.put(const { consts::vary(&P::POLICY) })?;
+        match P::Stamp::bytes(date) {
             Some(date) => self.put_parts([consts::DATE, date, consts::CRLF, consts::CRLF]),
             None => self.put(consts::CRLF),
         }
+    }
+}
+
+fn ok_line<'a>(version: Version) -> &'a [u8] {
+    match version {
+        Version::Ten => b"HTTP/1.0 200 OK\r\n",
+        Version::Eleven => OK,
     }
 }
 
@@ -226,6 +281,14 @@ impl Measure {
 
 impl<'field> field::Sink<'field, headers::Application> for &mut Measure {
     type Error = Error;
+
+    fn try_group(&mut self, group: &headers::Group<'field>) -> ControlFlow<()> {
+        if self.add(group.wire().len()).is_err() {
+            return ControlFlow::Continue(());
+        }
+        self.encodings += group.encodings();
+        ControlFlow::Break(())
+    }
 
     fn entry(self, entry: field::Entry<'field, headers::Application>) -> Result<Self, Self::Error> {
         let entry = entry.as_record();

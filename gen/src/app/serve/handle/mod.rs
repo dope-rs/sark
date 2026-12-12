@@ -1,9 +1,12 @@
 use crate::{
     app::{
         inputs::Serving,
-        serve::{self, app},
+        serve::{
+            self, app,
+            bounds::{Bounds, Http},
+        },
     },
-    runtime::paths::Paths,
+    runtime::paths::{Path, Paths},
 };
 
 pub(in crate::app::serve) mod decode;
@@ -20,6 +23,8 @@ use task::body;
 
 pub(super) struct Context<'view, 'source, 'spec> {
     pub(super) paths: &'view Paths,
+    pub(super) h2: Option<(&'view Path, Bounds)>,
+    pub(super) h3: Option<(&'view Path, Bounds)>,
     pub(super) plan: &'source serve::ProtocolPlan<'spec>,
     pub(super) name: syn::Ident,
     pub(super) core_ident: syn::Ident,
@@ -48,6 +53,10 @@ impl<'view, 'source, 'spec> Context<'view, 'source, 'spec> {
             plan,
             name,
             core_ident: core,
+            h2: paths.h2().map(|path| (path, Http::Two.bounds(paths, plan))),
+            h3: paths
+                .h3()
+                .map(|path| (path, Http::Three.bounds(paths, plan))),
             exec,
         }
     }
@@ -71,10 +80,7 @@ pub(super) fn build<'source, 'spec>(
     );
     let body = body::build(paths, &context);
     let (app, direct, h2_queue, h3_queue, entry) = app::build(&context, h1, &dispatch.shape, entry);
-    let tasks = tasks::Tasks::build(paths, &context, &h3_queue);
-    let neutral = task::build(
-        &context, &dispatch, &head, &tasks, &body, &h2_queue, &h3_queue,
-    )?;
+    let neutral = task::build(&context, &dispatch, &head, &body, &h2_queue, &h3_queue)?;
     let duplex = plan.duplex.definitions(paths, h1.is_some());
     let h1 = h1.map(|plan| h1::build(paths, &context, plan, &dispatch, &head.names, &direct));
     Ok((

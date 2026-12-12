@@ -2,7 +2,7 @@ use core::{iter, ops::ControlFlow, task::Poll};
 
 use crate::block::{Initial, Response};
 use o3::buffer::{hold, resident, segments, storage};
-use sark_core::{life::session, manifold::stream::Boundary};
+use sark_core::life::session;
 use sark_http::field::metadata::section::rules;
 
 use crate::{
@@ -11,9 +11,11 @@ use crate::{
         event, ingress,
         ingress::{header, input},
         machine,
+        registry::record::Notice,
         machine::decoder::{Complete, admit, chain, control, finish, frames, prepare, scope},
     },
     frame::{self, layout, numbers},
+    stream,
 };
 
 #[repr(transparent)]
@@ -25,8 +27,9 @@ pub struct Ingress<
     C: session::Storage + Into<storage::Shared<resident::State<'d>>> = storage::Shared,
     A: rules::Push = rules::RejectPush,
     E: event::Evidence = event::Retirement,
+    P = resident::Any,
 > {
-    pub(in crate::conn::machine) conn: &'a mut machine::Connection<'d, R, F, C, A, E>,
+    pub(in crate::conn::machine) conn: &'a mut machine::Connection<'d, R, F, C, A, E, P>,
 }
 
 const _: () = {
@@ -36,7 +39,7 @@ const _: () = {
     assert!(align_of::<Ingress<'static, 'static, Response>>() == align_of::<usize>());
 };
 
-impl<'d, R, F, A, E> Ingress<'_, 'd, R, F, storage::Shared<resident::State<'d>>, A, E>
+impl<'d, R, F, A, E, P> Ingress<'_, 'd, R, F, storage::Shared<resident::State<'d>>, A, E, P>
 where
     R: Initial,
     F: rules::Policy,
@@ -49,13 +52,11 @@ where
         self.conn.ingress.input.root()
     }
 
-    pub fn try_bind(&mut self, budget: resident::Budget<'d>) -> Result<(), conn::Error> {
-        self.conn
-            .ingress
-            .input
-            .retention
-            .try_bind(budget)
-            .map_err(conn::Error::Authority)
+    pub fn bind(&mut self, budget: resident::Budget<'d, P>)
+    where
+        P: resident::Payer,
+    {
+        self.conn.ingress.input.retention = hold::Retention::bound(budget.any());
     }
 
     /// # Safety
@@ -64,7 +65,7 @@ where
     pub unsafe fn borrow_scope<S: hold::raw::Retain<'d>>(
         &mut self,
         source: &S,
-        budget: &resident::Budget<'d>,
+        budget: &resident::Budget<'d, S::Payer>,
         consumed: &mut usize,
     ) -> Result<Poll<()>, conn::Error> {
         *consumed = 0;
@@ -96,7 +97,33 @@ where
     }
 }
 
-impl<'d, R, F, C, A, E> Ingress<'_, 'd, R, F, C, A, E>
+impl<'d, F: rules::Policy, E: event::Evidence>
+    Ingress<
+        '_,
+        'd,
+        crate::block::Plan,
+        F,
+        storage::Shared<resident::State<'d>>,
+        rules::RejectPush,
+        E,
+    >
+{
+    pub(crate) fn cancel(
+        &mut self,
+        key: stream::Key,
+        error: numbers::ErrorCode,
+    ) -> Option<event::Retirement> {
+        self.discard(key);
+        self.conn.protocol
+            .state
+            .active_streams
+            .store
+            .release(key, Notice::Cancel);
+        self.conn.egress().retire(key, error)
+    }
+}
+
+impl<'d, R, F, C, A, E, P> Ingress<'_, 'd, R, F, C, A, E, P>
 where
     R: Initial,
     F: rules::Policy,
@@ -104,6 +131,21 @@ where
     A: rules::Push,
     E: event::Evidence,
 {
+    pub(in crate::conn::machine) fn discard(&mut self, key: stream::Key) {
+        if let Some(event) = self.conn.ingress.event.occupied()
+            && matches!(
+                event.get(),
+                event::Event::Head { stream_id: id, .. }
+                    | event::Event::Trailers { stream_id: id, .. }
+                    | event::Event::Data { stream_id: id, .. }
+                    | event::Event::StreamReset { stream_id: id, .. }
+                    if *id == key
+            )
+        {
+            event.clear();
+        }
+    }
+
     pub fn borrow(&mut self, bytes: &mut &[u8]) -> Result<Poll<()>, conn::Error> {
         let machine::Connection {
             ingress,
@@ -120,49 +162,32 @@ where
             return Ok(Poll::Ready(()));
         };
         prepare(state, egress, blocked)?;
-        {
-            if !input.is_ready() || !input.bytes.is_empty() || headers.pending().is_some() {
-                return Ok(Poll::Pending);
-            }
-            let Some((wire, payload)) = bytes.split_first_chunk::<{ frame::HEADER_LEN }>() else {
-                return Ok(Poll::Pending);
-            };
-            if wire[3] != numbers::Type::Headers as u8
-                || wire[4] & (numbers::Flags::PADDED | numbers::Flags::PRIORITY) != 0
-                || wire[4] & numbers::Flags::END_HEADERS == 0
-            {
-                return Ok(Poll::Pending);
-            }
-            let header = layout::Header::read(wire).map_err(|error| {
-                conn::Error::ParseError(numbers::ParseError::BadType(error.actual))
-            })?;
-            if header.length.into_u32() > state.local.max_frame_size.into_u32() {
-                return Ok(Poll::Pending);
-            }
-            let Some((payload, tail)) = payload.split_at_checked(header.length.into_usize()) else {
-                return Ok(Poll::Pending);
-            };
-            let stream = header.try_stream().map_err(conn::Error::ParseError)?;
-            let boundary = if header.flags.contains(numbers::Flags::END_STREAM) {
-                Boundary::End
-            } else {
-                Boundary::More
-            };
-            let mut consumed = 0;
-            let result = admit::handle::<R, F, C, A, E>(
-                header::Input::Borrowed(payload, &mut consumed),
-                headers,
-                state,
-                egress,
-                event,
-                stream,
-                (boundary, Complete),
-            );
-            if consumed != 0 {
-                *bytes = tail;
-            }
-            finish(egress, blocked, result.and(Ok(Poll::Ready(()))))
+        if !input.is_ready() || !input.bytes.is_empty() || headers.pending().is_some() {
+            return Ok(Poll::Pending);
         }
+        let Some((wire, payload)) = bytes.split_first_chunk::<{ frame::HEADER_LEN }>() else {
+            return Ok(Poll::Pending);
+        };
+        let Some((header, payload, tail)) =
+            layout::Header::plain_block(wire, payload, state.local.max_frame_size)
+        else {
+            return Ok(Poll::Pending);
+        };
+        let stream = header.try_stream().map_err(conn::Error::ParseError)?;
+        let mut consumed = 0;
+        let result = admit::handle::<R, F, C, A, E>(
+            header::Input::Borrowed(payload, &mut consumed),
+            headers,
+            state,
+            egress,
+            event,
+            stream,
+            (header.boundary(), Complete),
+        );
+        if consumed != 0 {
+            *bytes = tail;
+        }
+        finish(egress, blocked, result.and(Ok(Poll::Ready(()))))
     }
 
     pub fn ingest<const OWNED: bool, T: admit::Source<C, OWNED>>(
@@ -192,7 +217,7 @@ where
                 ingress
                     .headers
                     .feed_direct::<A>(head, state.local.max_frame_size, bytes.as_ref());
-            if matches!(fed, Ok(false)) {
+            if matches!(fed, Ok(None)) {
                 break 'direct;
             }
             drop(bytes);
@@ -292,18 +317,17 @@ where
             decoder_blocked: blocked,
         } = ingress;
         prepare(state, egress, blocked)?;
-        if headers.pending().is_none() {
+        let Some(head) = headers.pending() else {
             return Err(error);
-        }
+        };
         if let Some(event) = event.vacant() {
-            let max = state.local.max_frame_size;
             let _ = chain::run::<R, F, C, A, E>(
                 input,
                 headers,
                 state,
                 egress,
                 event,
-                max,
+                head,
                 &mut iter::empty(),
             )?;
         }

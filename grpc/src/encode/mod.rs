@@ -4,7 +4,18 @@ use o3::buffer::{pool, storage, write::consume};
 
 use crate::{Codec, Reason, Status, message::Frame};
 
-pub(crate) mod raw;
+pub mod raw;
+
+#[repr(transparent)]
+pub struct Protobuf<T>(pub(crate) T);
+
+impl<P: Iterator> Iterator for Protobuf<P> {
+    type Item = Protobuf<P::Item>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Protobuf)
+    }
+}
 
 pub struct Bytes;
 

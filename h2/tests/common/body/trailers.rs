@@ -1,5 +1,7 @@
 use o3::buffer::segments;
+use sark_http::field::date::Omit;
 use sark_http::payload::response::dispatch;
+use sark_http::payload::response::dispatch::route::{Policy, PolicyOf};
 use std::convert::Infallible;
 
 use std::{
@@ -38,6 +40,11 @@ use crate::common::{
 };
 
 pub struct Echo<'a>(pub &'a Cell<usize>);
+
+impl PolicyOf for Echo<'_> {
+    type Stamp = Omit;
+    const POLICY: Policy = Policy::PLAIN;
+}
 
 impl Route<Self> for Echo<'_> {
     type Request = Request;

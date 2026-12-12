@@ -1,16 +1,14 @@
 use crate::block::Plan;
 use crate::{
-    conn::{DataBlock, event, machine::streams},
+    conn::{event, machine::streams},
     frame::numbers::{self, ErrorCode},
     server::{
-        self, RequestHead,
-        app::Response,
+        self, RequestHead, lane,
         response::encode,
         task::{
-            self, Connection, identify,
+            self, Connection, Ready, Value, identify,
             input::{reject, write},
             registry, response,
-            timers::Transitions,
         },
     },
     stream,
@@ -21,8 +19,8 @@ use dope::{
 };
 use o3::{depot::queue::indexed::lanes::entry, mem::slot};
 use sark_core::{
-    body::{admit, flow},
-    life::{self, exchange},
+    body::flow,
+    life,
     manifold::{
         self,
         schedule::ControlTurn,
@@ -31,7 +29,7 @@ use sark_core::{
     route,
 };
 use sark_http::{
-    field::metadata::section::{rules, storage},
+    field::metadata::section::storage,
     owner::cause,
     payload::response::dispatch,
 };
@@ -51,56 +49,39 @@ pub(in crate::server::task) unsafe fn complete_buffered<
     'value,
     'd,
     I,
-    Q,
-    C,
     Route,
     S,
-    H,
-    F,
-    E,
-    Owner: Copy,
-    M,
-    P,
+    X,
     A,
     const N: usize,
-    const LIVE: bool,
+    Stage: entry::raw::Phase,
     const TASK: bool,
+    const METHOD: u8,
 >(
-    mut row: entry::raw::Slot<'row, stream::Key, I, N, LIVE>,
-    head: H,
-    body: slot::Occupied<
-        'value,
-        flow::raw::Receiver<'d, C, Infallible, Infallible, admit::Buffered, C::Parts>,
-    >,
-    carrier: &mut Connection<'d, F, E>,
+    mut row: entry::raw::Slot<'row, stream::Key, I, N, Stage>,
+    head: impl Borrow<RequestHead<Route::Request>>,
+    body: slot::Occupied<'value, Ready<'d, Route::Request>>,
+    carrier: &mut Connection<'d, X::Fields, X::Evidence>,
     app: &S,
     storage: A,
-    turn: &mut task::raw::Turn<'_, '_, 'd, Owner, M, P>,
+    turn: &mut task::raw::Turn<'_, '_, 'd, X>,
 ) -> ControlTurn<crate::conn::DataBlock>
 where
     I: task::raw::Incoming<'d>,
-    Q: route::Schema<Body = C>,
-    C: flow::raw::Buffer<'d>,
-    H: Borrow<RequestHead<Q>>,
-    Route: manifold::Route<S, Request = Q>,
-    for<'v> Route: manifold::Invoke<
-            'd,
-            S,
-            &'v mut <C as flow::raw::Codec<'d>>::Output<Infallible, Infallible>,
-            Infallible,
-        >,
-    F: rules::Policy,
-    E: event::Evidence,
-    M: life::Mode<Owner, stream::Key, Observer: Transitions>,
-    P: task::raw::Diagnostics<Owner, M, E, TASK>,
+    Route: for<'v> manifold::Invoke<'d, S, &'v mut Value<'d, Route, S>, Infallible>,
+    X: lane::Plan<'d>,
+    X::Report: task::raw::Diagnostics<X::Conn, X::Mode, X::Evidence, TASK>,
     A: StreamSlot<Route::Stream<'d>>,
-    A::Owner: response::raw::Stored<'d, Owner>,
+    A::Owner: response::raw::Stored<'d, X::Conn>,
 {
-    use crate::server::{response, task::response::raw::Output};
+    use crate::server::{
+        response,
+        task::{raw::Diagnostics, response::raw::Output},
+    };
     use sark_core::{manifold::Invoke, request::Projection, route::Project};
     const {
-        assert!(size_of::<I>() >= size_of::<response::raw::HeadLayout<'d, I::HeadTag>>());
-        assert!(align_of::<I>() >= align_of::<response::raw::HeadLayout<'d, I::HeadTag>>());
+        assert!(size_of::<I>() >= size_of::<response::raw::HeadLayout<'d, I::Tag>>());
+        assert!(align_of::<I>() >= align_of::<response::raw::HeadLayout<'d, I::Tag>>());
     }
     let owner = turn.owner;
     let mode = &mut *turn.mode;
@@ -128,44 +109,44 @@ where
     };
     let mut local = mem::MaybeUninit::<response::Head<'d>>::uninit();
     let dest = if TASK {
-        unsafe { response::raw::HeadLayout::<I::HeadTag>::head::<I>(row.as_mut_ptr()) }
+        unsafe { response::raw::HeadLayout::<I::Tag>::head::<I>(row.as_mut_ptr()) }
     } else {
         NonNull::from(&mut local).cast()
     };
     let mut target = response::Head::new(
-        unsafe { slot::raw::Vacant::new(&mut *dest.as_ptr().cast::<mem::MaybeUninit<_>>()) },
+        unsafe { slot::raw::Adopt::vacant(dest.as_ptr()) },
         State::Complete(life::Outcome::Completed),
         response::Count::Pending,
     );
     let encoder = unsafe {
-        encode::raw::Encoder::<_, M, _, Owner, true, true>::new(
+        encode::raw::Encoder::<_, X::Mode, _, X::Conn, Route, true, true, METHOD>::new(
             (carrier.egress(), key),
             target.get_mut(),
             None,
             storage,
+            turn.clock,
+            turn.now.into(),
         )
     };
     let done = 'project: {
-        let view = <Q::Head as Projection<Q>>::borrow::<storage::Bytes>(Borrow::borrow(&head));
-        let error = match <Q as Project<
-            'd,
-            &mut <C as flow::raw::Codec<'d>>::Output<Infallible, Infallible>,
-            Infallible,
-        >>::try_view(&view, BorrowMut::borrow_mut(&mut value))
-        {
-            Ok(request) => {
-                break 'project <_ as dispatch::Emit<'_, 'd, Route, Infallible>>::consume(
-                    <Route as Invoke<
-                        'd,
-                        S,
-                        &mut <C as flow::raw::Codec<'d>>::Output<Infallible, Infallible>,
-                        Infallible,
-                    >>::invoke(request, app),
-                    encoder,
-                );
-            }
-            Err(error) => error,
-        };
+        let view = <<Route::Request as route::Schema>::Head as Projection<Route::Request>>::borrow::<
+            storage::Bytes,
+        >(Borrow::borrow(&head));
+        let error =
+            match <Route::Request as Project<'d, &mut Value<'d, Route, S>, Infallible>>::try_view(
+                &view,
+                BorrowMut::borrow_mut(&mut value),
+            ) {
+                Ok(request) => {
+                    break 'project <_ as dispatch::Emit<'_, 'd, Route, Infallible>>::consume(
+                        <Route as Invoke<'d, S, &mut Value<'d, Route, S>, Infallible>>::invoke(
+                            request, app,
+                        ),
+                        encoder,
+                    );
+                }
+                Err(error) => error,
+            };
         drop(encoder);
         drop(view);
         if TASK {
@@ -194,7 +175,7 @@ where
     if TASK {
         target.into_uninit();
     } else {
-        let dest = unsafe { response::raw::HeadLayout::<I::HeadTag>::head::<I>(row.as_mut_ptr()) };
+        let dest = unsafe { response::raw::HeadLayout::<I::Tag>::head::<I>(row.as_mut_ptr()) };
         unsafe { dest.as_ptr().write(target.into_inner()) };
     }
     let output = unsafe { Output::initialized(row) };
@@ -202,7 +183,7 @@ where
         Ok(Ok(parts)) => parts,
         Ok(Err((writer, error))) => {
             return unsafe {
-                write::raw::head::<_, E, _, _, _, Infallible, N, LIVE, false, TASK, false>(
+                write::raw::head::<_, X::Evidence, _, _, _, Infallible, N, Stage, false, TASK, false>(
                     output,
                     writer,
                     Err(error),
@@ -223,7 +204,7 @@ where
         }
     };
     unsafe {
-        write::raw::commit::<_, E, _, _, _, _, N, LIVE, false, TASK, true>(
+        write::raw::commit::<_, X::Evidence, _, _, _, _, N, Stage, false, TASK>(
             output,
             prepared,
             stored,
@@ -243,31 +224,29 @@ pub(in crate::server::task) unsafe fn complete<
     ID,
     I,
     T,
-    M,
-    P,
+    X,
     Flat,
     Queue,
     const N: usize,
-    const LIVE: bool,
+    Stage: entry::raw::Phase,
 >(
-    output: response::raw::Output<'row, 'd, I, 9, LIVE, true, false>,
+    output: response::raw::Output<'row, 'd, I, 9, Stage, true, false>,
     ready: streams::Writer<'_, 'd, Plan, true>,
     vacant: schedule::raw::Vacant<'slot, 'd, Flat, server::Target<'d, ID>, Queue>,
     binding: registry::Entry<'reg, T>,
     quota: [&mut u32; N],
-    turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
+    turn: &mut task::raw::Turn<'_, '_, 'd, X>,
 ) -> ControlTurn<crate::conn::DataBlock>
 where
     ID: Identity + 'd,
-    M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-    P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
+    X: lane::Plan<'d, Conn = conn::Id<'d, ID>>,
     I: task::raw::Incoming<'d>,
     Queue: schedule::raw::Placement<'slot, 'd, Source = server::Target<'d, ID>>,
 {
     let key = output.key();
     let (mut writer, progress) = ready.commit();
     let progress = match progress {
-        Ok(progress) => progress.map_break(DataBlock::from),
+        Ok(progress) => progress,
         Err(ref error) => {
             drop(output);
             let _ = writer.clear();
@@ -283,7 +262,7 @@ where
     };
     task::raw::release::<ID, T, _, _, N>(vacant, binding, quota);
     unsafe {
-        write::raw::head::<_, event::Retirement, _, _, _, Infallible, 9, LIVE, false, true, false>(
+        write::raw::head::<_, event::Retirement, _, _, _, Infallible, 9, Stage, false, true, false>(
             output,
             writer,
             Ok(progress),

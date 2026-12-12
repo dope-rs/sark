@@ -25,7 +25,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn stop_allocates_nothing() {
-    let target = Id::new(0).expect("stream id");
+    let target = Id::ZERO;
     let mut conn = Setup::new(64, usize::MAX, usize::MAX)
         .try_build()
         .expect("egress configuration");
@@ -108,7 +108,7 @@ fn small_writes_are_inline() {
             .goaway(4)
             .expect("fixture GOAWAY id must be valid");
         Send::new(&mut server)
-            .data(Id::new(0).expect("stream id"), b"small", Boundary::More)
+            .data(Id::ZERO, b"small", Boundary::More)
             .expect("small fixture DATA must fit inline storage");
 
         client
@@ -149,7 +149,7 @@ fn large_allocates_once() {
         + BODY.len();
     let (_, alloc) = Tracker::usage(|| {
         Send::new(&mut conn)
-            .data(Id::new(0).expect("stream id"), &BODY, Boundary::More)
+            .data(Id::ZERO, &BODY, Boundary::More)
             .expect("large fixture DATA must fit the configured queue");
     });
 

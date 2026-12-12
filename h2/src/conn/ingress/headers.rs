@@ -1,8 +1,8 @@
-use std::{iter, mem::MaybeUninit, ops};
+use std::{iter, mem::MaybeUninit};
 
 use o3::{
     base::Either,
-    buffer::{pool, resident, storage::Shared, write::consume::Consume as _},
+    buffer::pool,
     mem::{self, slot},
 };
 use sark_core::{
@@ -30,7 +30,7 @@ use crate::{
         ingress::{header, input},
         registry,
     },
-    frame::{self, layout, numbers},
+    frame::{self, numbers},
     stream,
 };
 
@@ -158,22 +158,6 @@ impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
         }
     }
 
-    pub(crate) fn try_pending(&self) -> Result<Pending, conn::Error> {
-        match self.decoder.get() {
-            Some(Either::Right(active)) => Ok(active.pending),
-            Some(Either::Left(_)) => Err(fault(HeaderPhase::Active, HeaderPhase::Idle)),
-            None => Err(fault(HeaderPhase::Active, HeaderPhase::Failed)),
-        }
-    }
-
-    pub(crate) fn try_head_mut(&mut self) -> Result<&mut Pending, conn::Error> {
-        match self.decoder.get_mut() {
-            Some(Either::Right(active)) => Ok(&mut active.pending),
-            Some(Either::Left(_)) => Err(fault(HeaderPhase::Active, HeaderPhase::Idle)),
-            None => Err(fault(HeaderPhase::Active, HeaderPhase::Failed)),
-        }
-    }
-
     pub(crate) fn try_new(
         plan: pool::Layout,
         table: plan::Plan<mode::Staged>,
@@ -216,7 +200,10 @@ impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
     ) -> Result<(), conn::Error> {
         self.start_mode(kind, head)?;
         let bytes = input.get()?;
-        self.feed_parts::<A, _>(bytes.len(), bytes.fragments(), None, ())?;
+        let len = bytes.len();
+        if len != 0 {
+            self.feed_parts::<A>(len, bytes.fragments(), None)?;
+        }
         input.consume()
     }
 
@@ -305,7 +292,7 @@ impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
         Ok(match rest {
             None => {
                 let mut place = MaybeUninit::uninit();
-                let header = slot::raw::Vacant::new(&mut place).insert(header);
+                let header = slot::Vacant::new(&mut place).insert(header);
                 decode::Header::decode::<A>(header, decoder, first, slot)?
             }
             Some(rest) => header
@@ -315,36 +302,12 @@ impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
         })
     }
 
-    pub(crate) fn feed_range<
-        'd,
-        C: session::Storage + Into<Shared<resident::State<'d>>>,
-        A: rules::Push,
-    >(
-        &mut self,
-        input: &input::FrameInput<'d, C>,
-        range: ops::Range<usize>,
-    ) -> Result<(), conn::Error> {
-        let len = range.len();
-        let offset = range.start;
-        let bytes = input
-            .bytes
-            .prefix(usize::MAX)
-            .get(range)
-            .ok_or(conn::Error::InputRange {
-                offset,
-                need: len,
-                have: input.bytes.len(),
-            })?;
-        self.feed_parts::<A, _>(len, bytes.fragments(), None, ())
-    }
-
-    fn feed_parts<'a, A: rules::Push, Done>(
+    pub(in crate::conn) fn feed_parts<'a, A: rules::Push>(
         &mut self,
         len: usize,
         parts: impl IntoIterator<Item = &'a [u8]>,
         count: Option<Continuation>,
-        done: Done,
-    ) -> Result<Done, conn::Error> {
+    ) -> Result<(), conn::Error> {
         let (mut active, slot) = take_active(&mut self.decoder)?;
         if let Some(count) = count {
             active.pending.continuations = count;
@@ -363,7 +326,7 @@ impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
             }
         };
         slot.insert(Either::Right(active));
-        Ok(done)
+        Ok(())
     }
 
     /// Feeds one complete non-final CONTINUATION payload directly from its
@@ -374,35 +337,27 @@ impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
         pending: Pending,
         max: numbers::Limit,
         bytes: &[u8],
-    ) -> Result<bool, conn::Error> {
+    ) -> Result<Option<Continuation>, conn::Error> {
         let Some((wire, part)) = bytes.split_first_chunk::<{ frame::HEADER_LEN }>() else {
-            return Ok(false);
+            return Ok(None);
         };
-        let header = layout::Header::read(wire)
-            .map_err(|error| conn::Error::Continuation(conn::Continuation::Type(error.actual)))?;
-        let total = input::frame_len(header.kind as u8, header.length, max)?;
+        let (header, total) = input::continuation(wire, max)?;
         if total != bytes.len() {
-            return Ok(false);
+            return Ok(None);
         }
         let chain =
             header::continuation(header, pending.stream_id).map_err(conn::Error::Continuation)?;
-        if matches!(chain, frame::Block::End) {
-            return Ok(false);
+        if !matches!(chain, Some(frame::Block::More)) {
+            return Ok(None);
         }
         let count = pending.continuations.next()?;
-        self.feed_parts::<A, _>(part.len(), [part], Some(count), true)
+        self.feed_parts::<A>(part.len(), [part], Some(count))?;
+        Ok(Some(count))
     }
 
-    pub(in crate::conn) fn resume<
-        'd,
-        C: session::Storage + Into<Shared<resident::State<'d>>>,
-        A: rules::Push,
-    >(
+    pub(in crate::conn) fn finish(
         &mut self,
-        input: &input::FrameInput<'d, C>,
-        range: ops::Range<usize>,
     ) -> Result<(Final<P, K>, decode::Admission), conn::Error> {
-        self.feed_range::<C, A>(input, range)?;
         let (active, slot) = take_active(&mut self.decoder)?;
         match active.source {
             Source::Store(block) => block.finish(slot).map_err(conn::Error::from),
@@ -417,17 +372,7 @@ impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
         }
     }
 
-    pub(crate) fn finish_drop<
-        'd,
-        C: session::Storage + Into<Shared<resident::State<'d>>>,
-        A: rules::Push,
-    >(
-        &mut self,
-        input: &mut input::FrameInput<'d, C>,
-        range: ops::Range<usize>,
-        total: usize,
-    ) -> Result<(), conn::Error> {
-        self.feed_range::<C, A>(input, range)?;
+    pub(in crate::conn) fn finish_drop(&mut self) -> Result<(), conn::Error> {
         let (active, slot) = take_active(&mut self.decoder)?;
         match active.source {
             Source::Discard(block, scratch) => {
@@ -443,10 +388,6 @@ impl<P: rules::Policy, K: block::Initial> Blocks<P, K> {
                 }));
             }
         }
-        input
-            .bytes
-            .try_consume(total)
-            .map_err(conn::Error::Consume)?;
         Ok(())
     }
 }

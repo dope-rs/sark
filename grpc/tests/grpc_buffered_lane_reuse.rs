@@ -11,18 +11,13 @@ use common::{
 };
 use std::ops::ControlFlow;
 
-use dope::manifold::network::listener::handler::failures;
 use dope_test::harness::server::Pair;
-use o3::alloc;
 use prost::Message as _;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code,
     message::Compression,
-    server::{
-        Bank,
-        config::{Input, Limits},
-    },
+    server::config::{Input, Limits},
 };
 use sark_h2::{
     conn::{config, event::Event},
@@ -37,15 +32,8 @@ fn cancel_and_reuse() {
         .expect("two call lanes")
         .with_input(Input::try_new(2, 16, 1024, 2048).expect("two buffered messages"));
     let settings = Settings::new(pair.addr(), limits);
-    pair.run(
-        move |context, listener| {
-            let bank = Bank::try_new(settings.connections.count(), settings.limits)?;
-            let retired = settings
-                .try_serve(&bank, context, listener, failures::Close)
-                .expect("server");
-            assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
-            Ok::<_, alloc::Error>(())
-        },
+    pair.check(
+        move |context, listener| settings.try_serve(context, listener, ()),
         |address| {
             let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
             let pending = peer
@@ -148,6 +136,7 @@ fn cancel_and_reuse() {
             assert_eq!(reply.status().expect("status").code(), Code::Ok);
             assert_eq!(reply.messages, [SumReply { result: 3 }.encode_to_vec()]);
         },
+        |result| result.expect("gRPC server"),
     )
     .expect("buffered lane lifecycle");
 }

@@ -88,19 +88,17 @@ pub struct Ping {
 
 impl Ping {
     pub fn parse(header: layout::Header, payload: &[u8]) -> Result<Self, numbers::ParseError> {
-        if payload.len() != 8 {
-            return Err(numbers::ParseError::FrameSize {
-                kind: numbers::Type::Ping,
-                actual: payload.len(),
-                expected: 8,
-            });
-        }
+        Self::read(header, numbers::Type::Ping.fixed(payload)?)
+    }
+
+    pub(crate) fn read(
+        header: layout::Header,
+        payload: &[u8; 8],
+    ) -> Result<Self, numbers::ParseError> {
         header.check_conn()?;
-        let mut opaque = [0u8; 8];
-        opaque.copy_from_slice(payload);
         Ok(Self {
             ack: frame::Ack::from(header.flags),
-            opaque,
+            opaque: *payload,
         })
     }
 
@@ -223,17 +221,15 @@ pub struct WindowUpdate {
 
 impl WindowUpdate {
     pub fn parse(header: layout::Header, payload: &[u8]) -> Result<Self, numbers::ParseError> {
-        if payload.len() != 4 {
-            return Err(numbers::ParseError::FrameSize {
-                kind: numbers::Type::WindowUpdate,
-                actual: payload.len(),
-                expected: 4,
-            });
-        }
-        let amount = numbers::Increment::from_wire(u32::from_be_bytes([
-            payload[0], payload[1], payload[2], payload[3],
-        ]))
-        .ok_or(numbers::ParseError::ZeroIncrement)?;
+        Self::read(header, numbers::Type::WindowUpdate.fixed(payload)?)
+    }
+
+    pub(crate) fn read(
+        header: layout::Header,
+        payload: &[u8; 4],
+    ) -> Result<Self, numbers::ParseError> {
+        let amount = numbers::Increment::from_wire(u32::from_be_bytes(*payload))
+            .ok_or(numbers::ParseError::ZeroIncrement)?;
         Ok(Self {
             stream_id: header.stream_id,
             increment: amount,

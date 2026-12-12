@@ -37,7 +37,7 @@ use sark_h3::{
         output::Content,
     },
     frame::{Settings, TYPE_HEADERS},
-    qpack::{decoder, dynamics, encoder},
+    qpack::{DeltaSign, decoder, dynamics, encoder},
 };
 use sark_http::field::metadata::{block::Connect, integer, section::rules::RetainRaw};
 
@@ -97,7 +97,10 @@ fn keeps_required_count() {
                 .expect("first insertion");
         }
         Receive::new(&mut conn)
-            .append(Id::ZERO, &[1, 3, 2, 0, 0x80], Boundary::More)
+            .append(Id::ZERO, &[1, 5, 2, 0x7f], Boundary::More)
+            .expect("partial delta");
+        Receive::new(&mut conn)
+            .append(Id::ZERO, &[0, 0xbf, 64], Boundary::More)
             .expect("waiting field section");
         assert!(Receive::new(&mut conn).is_blocked(Id::ZERO));
         Receive::new(&mut conn)
@@ -117,6 +120,36 @@ fn keeps_required_count() {
 }
 
 #[test]
+fn prefix_error_order() {
+    let mut conn = Connection::<_, _, block::Plan>::try_qpack().expect("connection");
+    assert!(matches!(
+        Receive::new(&mut conn).append(Id::ZERO, &[1, 2, 2, 0x7f], Boundary::More),
+        Err(Error::Qpack(decoder::Error::Incomplete { available: 1 }))
+    ));
+
+    let mut conn = Connection::<_, _, block::Plan>::try_qpack().expect("connection");
+    Receive::new(&mut conn)
+        .append(Id::ZERO, &[1, 2, 2, 0x81], Boundary::More)
+        .expect("negative delta waits for insert");
+    let (_, code) = Kind::Request.try_blocked(Id::ZERO).expect("dynamic entry");
+    Receive::new(&mut conn)
+        .append(
+            Id::new(2).expect("encoder stream"),
+            code.try_wire().expect("insert instruction"),
+            Boundary::More,
+        )
+        .expect("encoder input");
+    assert!(matches!(
+        next_event(&mut conn),
+        Err(Error::Qpack(decoder::Error::Base {
+            required: 1,
+            delta: 1,
+            sign: DeltaSign::Negative,
+        }))
+    ));
+}
+
+#[test]
 fn blocked_streams_resume() {
     let (block, code) = Kind::Request
         .try_blocked(Id::ZERO)
@@ -124,7 +157,7 @@ fn blocked_streams_resume() {
     let mut conn = Connection::<_, _, block::Plan>::try_qpack().expect("message fixture");
     Receive::new(&mut conn)
         .append(
-            Id::new(0).expect("stream id"),
+            Id::ZERO,
             (&block).try_frame(TYPE_HEADERS).expect("message fixture"),
             Boundary::End,
         )
@@ -173,8 +206,7 @@ fn blocked_streams_resume() {
     Receive::new(&mut conn)
         .append(
             Id::ZERO,
-            VarInt::new(11)
-                .expect("push id")
+            VarInt::from_u8(11)
                 .try_promise(&Authority.try_block().expect("promised GET"))
                 .expect("push promise"),
             Boundary::More,
@@ -187,8 +219,7 @@ fn blocked_streams_resume() {
     Receive::new(&mut conn)
         .append(
             Id::new(3).expect("stream id"),
-            VarInt::new(11)
-                .expect("push id")
+            VarInt::from_u8(11)
                 .try_stream(&(&block).try_frame(TYPE_HEADERS).expect("message fixture"))
                 .expect("push wire"),
             Boundary::End,
@@ -244,7 +275,7 @@ fn fragments_release() {
     })
     .expect("fragmented QPACK receiver configuration must be valid");
     Receive::new(&mut conn)
-        .append(Id::new(0).expect("stream id"), wire, Boundary::More)
+        .append(Id::ZERO, wire, Boundary::More)
         .expect("blocked request frame must be valid");
     assert!(
         next_event(&mut conn)
@@ -383,7 +414,7 @@ fn capacity_change_atomic() {
     }
     Send::new(&mut conn)
         .headers(
-            Id::new(0).expect("stream id"),
+            Id::ZERO,
             [literal!(entry(b"x-capacity", b"not-yet-dynamic"))],
             Boundary::More,
         )
@@ -393,7 +424,7 @@ fn capacity_change_atomic() {
         .poll_write()
         .expect("static fallback must poll")
         .expect("static fallback write must be queued");
-    assert!(headers.stream_id() == Id::new(0).expect("stream id"));
+    assert!(headers.stream_id() == Id::ZERO);
     let prefix = match &headers.content {
         Content::Wire { prefix, .. } => Some(&**prefix),
         Content::Data { .. } => None,

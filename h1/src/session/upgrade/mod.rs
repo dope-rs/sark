@@ -3,11 +3,14 @@ use crate::{
     wire,
 };
 use dope::{
-    core::driver::{self, route::Identity},
+    core::driver,
     manifold::{
         app::receive::{Failure, Outcome},
         network::{
-            conn::egress::{self, Pending, exec, reserve},
+            conn::{
+                Stated,
+                egress::{self, Pending, exec, reserve},
+            },
             listener::{
                 conn::{
                     self,
@@ -20,7 +23,7 @@ use dope::{
     },
     net::link::egress::data,
 };
-use o3::buffer::{View, hold};
+use o3::buffer::{View, hold, resident};
 use sark_core::{
     duplex::{self, machine},
     manifold::Content,
@@ -57,12 +60,13 @@ where
     Ok(R::open::<O, &'value mut V, ()>(input, app))
 }
 
-pub(super) fn handoff<'w, 'd: 'w, D, W, T>(
+pub(super) fn handoff<'w, 'd: 'w, D, W, T, P>(
     engine: &mut T,
-    head: &scoped::Head<'_, 'w, 'd, W>,
+    head: &scoped::Head<'_, 'w, 'd, W, P>,
     range: Range<usize>,
 ) -> Outcome
 where
+    P: resident::Payer,
     W: Spec + 'w,
     D: duplex::Session<'d>,
     T: Engine<'d, Live = machine::Machine<'d, D>>,
@@ -85,21 +89,19 @@ where
     }
 }
 
-pub(super) fn flush<'w, 'd, ID, W, B, K, M, D>(
+pub(super) fn flush<'w, 'd, B, X, D>(
     raw: &mut machine::Machine<'d, D>,
-    ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, B>, K, M>,
+    ctx: &mut conn::Ctx<'_, 'w, 'd, X>,
     driver: &mut driver::Local<'d>,
     scratch: &mut Vec<u8>,
 ) -> Outcome
 where
     'd: 'w,
     D: duplex::Session<'d>,
-    ID: Identity,
-    W: Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
-    K: Copy + Default + 'd,
-    M: exec::Mode,
-    for<'mode> reserve::Capacity<HEADER_CAPACITY>: TryFrom<&'mode M::Reserve<HEADER_CAPACITY>>,
+    X: conn::Spec<'d, Body = Content<'d, B>, Tag: Default + 'd>,
+    for<'mode> reserve::Capacity<HEADER_CAPACITY>:
+        TryFrom<&'mode <X::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
 {
     let raw = match raw.egress(scratch) {
         ControlFlow::Continue(raw) => raw,
@@ -112,7 +114,7 @@ where
                 }
                 Ok(machine::After::Finished)
                 | Err(machine::Violation::OutputAfterFinish | machine::Violation::PrefixPending) => {
-                    ctx.close_after();
+                    ctx.close_after(Stated::Handler);
                     Outcome::CloseAfter
                 }
             };
@@ -120,7 +122,7 @@ where
     };
     let cause = 'admit: {
         let mut backing = MaybeUninit::uninit();
-        let mut native = match write::raw::Output::try_new(ctx, driver, &mut backing) {
+        let mut native = match write::raw::Turn::try_admit::<true>(ctx, driver, &mut backing) {
             Ok(native) => native,
             Err(error::Admission::Deferred(_)) => return Outcome::Continue,
             Err(error::Admission::Closed) => return Outcome::CloseAfter,
@@ -144,10 +146,10 @@ where
                         };
                         if let Some(source) = emission.output().take() {
                             let output: Content<'d, B> = Content::Retained(source.into());
-                            let tag = K::default();
+                            let tag = Default::default();
                             let after = emission.commit();
-                            let native = write::raw::Output::stage(native, output);
-                            if let Err(cause) = write::raw::Output::try_publish(native, tag, end) {
+                            let native = write::raw::Turn::stage(native, output);
+                            if let Err(cause) = write::raw::Staged::try_publish(native, tag, end) {
                                 break 'admit cause;
                             }
                             break 'written after;
@@ -156,7 +158,7 @@ where
                     }
                 }
             };
-            write::raw::Output::finish(native, end);
+            drop(write::raw::Turn::finish(native, end));
             after
         };
         return match after {
@@ -171,21 +173,19 @@ where
     Outcome::CloseAfter
 }
 
-pub(super) fn finish<'w, 'd, ID, W, B, K, M, D>(
+pub(super) fn finish<'w, 'd, B, X, D>(
     raw: &mut machine::Machine<'d, D>,
-    ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, B>, K, M>,
+    ctx: &mut conn::Ctx<'_, 'w, 'd, X>,
     driver: &mut driver::Local<'d>,
     scratch: &mut Vec<u8>,
 ) -> Drain
 where
     'd: 'w,
     D: duplex::Session<'d>,
-    ID: Identity,
-    W: Spec + 'w + 'd,
     B: data::raw::Payload<'d>,
-    K: Copy + Default + 'd,
-    M: exec::Mode,
-    for<'mode> reserve::Capacity<HEADER_CAPACITY>: TryFrom<&'mode M::Reserve<HEADER_CAPACITY>>,
+    X: conn::Spec<'d, Body = Content<'d, B>, Tag: Default + 'd>,
+    for<'mode> reserve::Capacity<HEADER_CAPACITY>:
+        TryFrom<&'mode <X::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
 {
     match raw.finish() {
         Ok(()) | Err(machine::FinishError::Finished) => {}

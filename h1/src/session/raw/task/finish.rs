@@ -42,10 +42,7 @@ where
             }
             Poll::Ready(Ok(part)) => part,
             Poll::Ready(Err(error)) => {
-                let reason = wire::Failure::Route(
-                    <<R as route::Own<'d>>::Codec as flow::raw::Codec<'d>>::reject(&error),
-                )
-                .body();
+                let reason = wire::Failure::Route(flow::raw::Failure::reject(&error)).body();
                 *tag = empty;
                 let pointer = loan.as_mut_ptr().as_ptr();
                 let fields = unsafe { ptr::addr_of_mut!((*pointer).head) };

@@ -29,7 +29,7 @@ fn fixed(
         #project::#variant { .. } => {
             let #selected = unsafe { #selected.project::<#case>() };
             unsafe {
-                <Self as #contract>::poll_fixed::<_, _, _, #route, _, #case, _, #count>(
+                <Self as #contract>::poll_fixed::<_, #route, _, #case, _, #count>(
                     #batch, #selected, #driver, #quota, #phase::#done,
                 )
             }
@@ -57,6 +57,7 @@ fn stream(
     let phase = quote::format_ident!("{}H2IncomingPhase", context.plan.spec.name);
     let route = task.route();
     let state = context.plan.spec.state.ty();
+    let method = task.route.entry.method.response(paths);
     let end = if task.route.entry.method == route::Method::Head {
         quote!(())
     } else {
@@ -72,8 +73,10 @@ fn stream(
         #project::#future_v { .. } => {
             let #selected = unsafe { #selected.project::<#future_c>() };
             unsafe {
-                <#end as #h2::server::task::response::raw::Terminal<'d, #route, _, Self>>::poll_stream::<
-                    _, #request, _, _, _, _, #future_c, #head_c, _, #count,
+                <#end as #h2::server::task::response::raw::Terminal<
+                    'd, #route, _, Self, { #method as ::core::primitive::u8 },
+                >>::poll_stream::<
+                    _, #request, _, _, #future_c, #head_c, _, #count,
                 >(
                     #batch, #selected, #driver, #head_c::Value, #phase::Task, #quota,
                 )
@@ -110,7 +113,7 @@ fn body(
         #project::#variant { .. } => {
             let #selected = unsafe { #selected.project::<#case>() };
             unsafe {
-                <Self as #h2::server::task::raw::BodyResume<'d, #id>>::poll_body::<#request, _, _, _, #actual, #case, _, #count>(
+                <Self as #h2::server::task::raw::BodyResume<'d, #id>>::poll_body::<#request, _, #actual, #case, _, #count>(
                     #batch, #selected, #driver, #quota, #phase::Body, #phase::End,
                 )
             }
@@ -138,7 +141,7 @@ pub(in crate::app::serve::handle) fn emit(
     let flat = &queued.ty;
     let count = context.plan.quotas.len();
     let carrier = names.ident("__connection");
-    let [mode, report, fields] = names.idents(["__M", "__P", "__F"]);
+    let lane = names.ident("__X");
     let [plane, call, turn, row, slot, reg] =
         names.lives(["__plane", "__call", "__turn", "__row", "__slot", "__reg"]);
     let [selected, driver, batch, quotas, native, value, entry] = names.idents([
@@ -187,6 +190,7 @@ pub(in crate::app::serve::handle) fn emit(
             let head_c = flat::case(&queued.name, &head_v);
             let route = task.route();
             let state = context.plan.spec.state.ty();
+            let method = task.route.entry.method.response(paths);
             let end = if task.route.entry.method == route::Method::Head {
                 quote!(())
             } else {
@@ -202,7 +206,7 @@ pub(in crate::app::serve::handle) fn emit(
                 #done_t::#head_v => unsafe {
                     let (#done, #vacant) = #entry.project::<#head_c>().take();
                     <#end as #h2::server::task::response::raw::Terminal<
-                        'd, #route, _, #flat,
+                        'd, #route, _, #flat, { #method as ::core::primitive::u8 },
                     >>::complete(
                         #native, #carrier, #vacant, #done,
                         #reg_task, #incoming, #quota,
@@ -212,43 +216,40 @@ pub(in crate::app::serve::handle) fn emit(
         }
     }
     quote! {
-        fn poll<#plane, #call, #turn, #mode, #report, #fields>(
+        fn poll<#plane, #call, #turn, #lane>(
             mut #selected: #schedule::raw::Item<#plane, #turn, 'd, #flat, #target>,
             #driver: &#call mut #fiber::dope::core::driver::Local<'d>,
             #quotas: &mut [u32; #count],
-            #batch: &mut #h2::server::task::raw::Batch<'_, '_, '_, 'd, #request, #id, #fields, #mode, #report, #task_id>,
+            #batch: &mut #h2::server::task::raw::Batch<'_, '_, '_, 'd, #request, #lane, #task_id>,
         ) -> (#fiber::dope::core::driver::schedule::app::step::Flow,
             #core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>)
         where
             'd: #call,
             #turn: #call,
-            #mode: #core::life::Mode<#conn, #h2::stream::Key, Observer: #h2::server::task::timers::Transitions>,
-            #report: #h2::server::app::Response<#core::life::exchange::Id<#conn, #h2::stream::Key>>,
-            #fields: #http::field::metadata::section::rules::Policy,
+            #lane: #h2::server::lane::Plan<'d, Conn = #conn>,
         {
             let #value = #selected.value();
             match #value.project() { #arms }
         }
 
-        unsafe fn consume_head<#slot, #reg, #row, #mode, #report, #fields>(
+        unsafe fn consume_head<#slot, #reg, #row, #lane>(
             mut #entry: #schedule::raw::Record<#slot, 'd, #flat, #target, #schedule::raw::Attached<#slot, 'd, #target>>,
             #reg_task: #h2::server::task::registry::Entry<#reg, #task_id>,
             #incoming: #core::o3::depot::queue::indexed::lanes::entry::raw::Slot<
                 #row, #h2::stream::Key,
-                #request, 9, true,
+                #request, 9,
+                #core::o3::depot::map::keyed::exact::phase::Occupied,
             >,
             #quotas: &mut [u32; #count],
             #carrier: &mut #h2::conn::machine::Connection<
-                'd, #http::field::metadata::block::Plan, #fields,
+                'd, #http::field::metadata::block::Plan, #lane::Fields,
                 #core::o3::buffer::storage::Shared<#core::o3::buffer::resident::State<'d>>,
             >,
-            #native: &mut #h2::server::task::raw::Turn<'_, '_, 'd, #conn, #mode, #report>,
+            #native: &mut #h2::server::task::raw::Turn<'_, '_, 'd, #lane>,
         ) -> #core::manifold::schedule::ControlTurn<#h2::conn::DataBlock>
         where
             'd: #row,
-            #mode: #core::life::Mode<#conn, #h2::stream::Key, Observer: #h2::server::task::timers::Transitions>,
-            #report: #h2::server::app::Response<#core::life::exchange::Id<#conn, #h2::stream::Key>>,
-            #fields: #http::field::metadata::section::rules::Policy,
+            #lane: #h2::server::lane::Plan<'d, Conn = #conn>,
         {
             let #done_p = {
                 let #value = #entry.value();

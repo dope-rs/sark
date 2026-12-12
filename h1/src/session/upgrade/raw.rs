@@ -15,19 +15,27 @@ use dope::{
         },
     },
 };
-use o3::buffer::{self, View, hold, resident, segments, storage, write::Sink};
+use o3::{
+    buffer::{
+        self, View, hold, resident, segments,
+        storage::{self, provided},
+        write::Sink,
+    },
+    mem::slot,
+};
 use sark_core::{
     duplex::{self, machine},
     life::{self, sequence},
 };
 use sark_http::{h1::switch::Kind, payload::fixed};
-use std::{mem::MaybeUninit, ops::ControlFlow};
+use std::mem::MaybeUninit;
 
 /// # Safety
 /// All selected request-field loans have ended before state is observed.
 pub(in crate::session) unsafe fn connect<
+    'turn,
     'env,
-    'out,
+    'step,
     'a,
     'w,
     'd,
@@ -43,10 +51,10 @@ pub(in crate::session) unsafe fn connect<
     outcome: Result<<D::Route as duplex::Route<'env, D::State>>::Session, crate::wire::Failure>,
     scope: session::Scope<'_, '_, 'd, D, ID, W, L>,
     message: session::raw::Message<conn::Id<'d, ID>, ()>,
-    position: session::raw::Consumption<'_, '_, impl Sized>,
+    position: session::raw::Consumption<'_, '_>,
     source: Source,
-    mut native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
-) -> session::Step<session::Native<'out, 'a, 'w, 'd, D, ID, W, L>>
+    native: session::Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+) -> session::Step<'step, 'turn, 'd>
 where
     'd: 'a + 'w,
     ID: Identity,
@@ -78,9 +86,9 @@ where
         Err(error) => {
             drop(source);
             if HEAD {
-                return ControlFlow::Break(unsafe {
+                return unsafe {
                     scope.reject(input, exchange, (), Rejection::Failed(error), native)
-                });
+                };
             }
             session::reject::<_, _, false>(
                 life,
@@ -88,11 +96,12 @@ where
                 Rejection::Failed(error),
                 &mut turn.writer.output.reason,
             );
-            turn.writer.rewind(&mut native);
-            return ControlFlow::Break(turn.idle(unsafe { &*state }, input, native, life));
+            turn.writer.capture = Default::default();
+            return native.idle(turn, unsafe { &*state }, input, life, None);
         }
     };
-    ControlFlow::Break(unsafe {
+    let (native, done) = native.take();
+    done.finish(unsafe {
         stage::<HEAD, false, D, ID, W, L, _>(
             scope,
             message,
@@ -106,6 +115,7 @@ where
 }
 
 pub(in crate::session) unsafe fn stage<
+    'turn,
     'out,
     'a,
     'w,
@@ -124,8 +134,8 @@ pub(in crate::session) unsafe fn stage<
     consumed: usize,
     source: S,
     raw: <D::Switch as switch::Engine<'d>>::Raw,
-    mut native: session::Native<'out, 'a, 'w, 'd, D, ID, W, L>,
-) -> session::Completion
+    mut native: session::Native<'out, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+) -> session::Completion<'turn, 'd>
 where
     ID: Identity,
     W: wire::Spec + 'w + 'd,
@@ -150,14 +160,13 @@ where
     );
     exchange.retire(life, life::Outcome::Completed);
     let advanced = input.advance(consumed);
-    turn.receive.ranges.clear();
     if let Err(error) = advanced {
         let error = crate::wire::Failure::Input(error);
         life.diagnostic(&error);
         turn.writer.output.reason = Some(error.body());
         drop(raw);
-        turn.writer.rewind(&mut native);
-        return turn.idle(unsafe { &*state }, input, native, life);
+        turn.writer.rewind(native.get_mut());
+        return turn.idle(unsafe { &*state }, input, native, life, None);
     }
     let kind = if UPGRADE {
         Kind::Upgrade
@@ -175,15 +184,17 @@ where
                 attempted: error.attempted(),
             };
             drop(error);
-            turn.writer.rewind(&mut native);
-            return turn.switched(input, native, Err(reason));
+            turn.writer.rewind(native.get_mut());
+            input.clear();
+            turn.writer.output.connection = turn.writer.connection;
+            return Err(reason);
         }
     };
     turn.writer.capture = Default::default();
     if !UPGRADE {
         let body = fixed::Body::new(response.version().connect());
         if Sink::write_slice(&mut native.get_mut().header(), body.as_slice()).is_err() {
-            let native = write::raw::Output::stage(native, body);
+            let native = write::raw::Turn::stage(native, body);
             turn.settle(input, Some(staged))?;
             return Ok(session::publish(
                 native,
@@ -195,32 +206,31 @@ where
             .map(|()| session::Flow::Continue));
         }
     }
-    turn.switched(input, native, Ok(staged))
+    turn.finish(input, native, Some(staged))
 }
 
-pub(in crate::session) fn retain<'w, 'd: 'w, D, W>(
+pub(in crate::session) fn retain<'w, 'd: 'w, D, W, P>(
     slot: machine::Input<'_, 'd, D>,
-    head: &scoped::Head<'_, 'w, 'd, W>,
-    suffix: Option<View<'_, receive::Chunk<'w, 'd, W, mode::Disabled>>>,
+    head: &scoped::Head<'_, 'w, 'd, W, P>,
+    suffix: Option<View<'_, receive::Chunk<'w, 'd, W, provided::raw::Paid<P>, mode::Disabled>>>,
 ) -> Result<(), hold::Error>
 where
+    P: resident::Payer,
     W: wire::Spec + 'w,
     D: duplex::Session<'d>,
 {
     let mut place = MaybeUninit::<storage::Shared<resident::State<'d>>>::uninit();
+    let out = slot::Vacant::new(&mut place);
     let input = match suffix {
         None => View::new(head.input()),
         Some(view) if view.is_empty() => {
-            hold::raw::Retain::try_copy(view, head.budget(), &mut place)?;
-            // SAFETY: try_copy initialized the empty owner; the machine keeps its vacant slot.
-            unsafe { place.assume_init_drop() };
+            hold::raw::Retain::try_copy(view, *head.budget(), out)?;
             return Ok(());
         }
         Some(view) => view,
     };
-    hold::raw::Retain::try_retain(input, head.budget(), &mut place)?;
-    // SAFETY: Head admits nonempty input; the suffix arm excludes empty views. Retain preserves that exact extent.
-    let shared = unsafe { buffer::raw::Source::nonempty(place.assume_init()) };
+    let owner = hold::raw::Retain::try_retain(input, *head.budget(), out)?;
+    let shared = unsafe { buffer::raw::Source::nonempty(owner.into_inner()) };
     slot.commit(segments::raw::Data::from(shared));
     Ok(())
 }

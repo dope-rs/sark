@@ -3,8 +3,7 @@ use crate::{
     conn::{
         self, event, machine,
         machine::streams::{Limit, Writer},
-        outputs::{self, headers},
-        registry,
+        outputs, registry,
     },
     frame::numbers,
     stream,
@@ -109,12 +108,7 @@ impl<'d, R: Initial> Egress<'_, 'd, R> {
         &mut self,
         key: stream::Key,
     ) -> Result<ControlFlow<outputs::Full>, conn::Error> {
-        let (writer, result) = Writer::waiting(self.conn, key)?.commit();
-        let flow = result?;
-        if flow.is_continue() {
-            writer.finish()?;
-        }
-        Ok(flow)
+        Writer::waiting(self.borrow(), key)?.complete::<false>()
     }
 }
 
@@ -132,9 +126,7 @@ impl Egress<'_, '_, Response> {
         source: S,
         boundary: Boundary,
     ) -> Result<stream::Key, conn::Error> {
-        if self.conn.state.lifecycle.goaway_received.is_some()
-            || self.conn.state.lifecycle.is_goaway()
-        {
+        if self.conn.state.lifecycle.goaway().is_some() || self.conn.state.lifecycle.is_goaway() {
             return Err(conn::Error::StreamGoneAway);
         }
         let limit = match self.conn.state.peer.max_concurrent_streams {
@@ -147,42 +139,18 @@ impl Egress<'_, '_, Response> {
             .stream_history
             .next_local()
             .ok_or(conn::Error::StreamIdExhausted)?;
-        let proof = next.id();
-        let send = self.conn.state.peer.initial_window_size;
-        let recv = self.conn.state.local.initial_window_size;
         let active = self.conn.state.active_streams.store.local_len();
         if active >= limit {
             return Err(conn::Error::StreamLimit { active, limit });
         }
-        let vacant = self
-            .conn
-            .state
-            .active_streams
-            .store
-            .vacant(proof)
-            .map_err(conn::Error::Admission)?;
-        let key = vacant.key();
-        let outputs::Egress {
-            outbound,
-            headers: encoder,
-        } = &mut self.conn.egress;
-        let method = headers::raw::encode(
-            encoder,
-            outbound,
-            key,
+        self.conn.state.active_streams.store.open_local(
+            next,
+            &mut self.conn.egress,
+            &self.conn.state.peer,
+            self.conn.state.local.initial_window_size,
             source,
             boundary,
-            &self.conn.state.peer,
-        )?;
-        vacant.insert(
-            stream::Lifecycle::open_local(boundary, method),
-            send,
-            recv,
-            0,
-            false,
-        );
-        next.commit();
-        Ok(key)
+        )
     }
 }
 impl Egress<'_, '_, Plan> {
@@ -223,7 +191,11 @@ fn reset<V: event::Evidence, R: Initial>(
 ) -> Result<Option<V::Retired>, stream::Key> {
     match out.conn.state.active_streams.begin_reset(key, error) {
         registry::raw::Begin::Started => {
-            Ok(out.conn.state.retire_reset::<V>(&mut out.conn.egress, key))
+            let mut retired = None;
+            out.conn
+                .state
+                .retire_reset::<V>(&mut out.conn.egress, key, &mut retired);
+            Ok(retired)
         }
         registry::raw::Begin::Inactive => Err(key),
     }
@@ -231,7 +203,7 @@ fn reset<V: event::Evidence, R: Initial>(
 
 fn by_id<'a, 'd, R: Initial>(out: Egress<'a, 'd, R>, id: stream::Id) -> Option<Writer<'a, 'd, R>> {
     let key = out.conn.state.active_streams.store.key(id.nonzero()?)?;
-    Writer::checked(out.conn, key)
+    Writer::new(out, key).ok()
 }
 
 fn by_header<'a, 'd, R: Initial>(
@@ -254,25 +226,18 @@ fn write<'d, R: Initial>(
 ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
     let sent = writer.send_parts(first, second, boundary, max)?;
     if sent.is_continue() {
-        writer.finish()?;
+        writer.finish();
     }
     Ok(sent)
 }
 
-fn send_headers<'d, R: Initial, S: field::Source>(
-    writer: Writer<'_, 'd, R>,
+fn send_headers<R: Initial, S: field::Source>(
+    writer: Writer<'_, '_, R>,
     source: S,
     boundary: Boundary,
 ) -> Result<(), conn::Error> {
     let prepared = writer
         .prepare::<false, _>(source, boundary)
         .map_err(|failure| failure.1)?;
-    let (writer, result) = prepared.commit();
-    match result? {
-        ControlFlow::Continue(()) => writer.finish(),
-        ControlFlow::Break(full) => {
-            writer.conn.egress.headers.abandon();
-            Err(full.into())
-        }
-    }
+    prepared.complete::<true>().map(drop)
 }

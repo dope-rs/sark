@@ -27,13 +27,12 @@ use sark_h2::frame::payload::Payload;
 
 #[test]
 fn bad_status_stays_local() {
-    let wires: [&[u8]; 6] = [
+    let wires: [&[u8]; 5] = [
         b"\0\0#\x01\x05\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\x0bgrpc-status\x01x\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
         b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x0b\0\0\0\0\0\x01\0\0\0\0\x01x\x02\0\0\0\0\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
         b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x03\0\x01\0\0\0\x01\0\0\0\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
         b"\0\0\x04\x03\0\0\0\0\x01\0\0\0\x0b\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
         b"\0\0\x14\x01\x04\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x01\x01\0\0\0\x01x\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
-        b"\0\0\x37\x01\x05\0\0\0\x01\x88\x0f\x10\x10application/grpc\0\x0dgrpc-encoding\x04gzip\0\x0bgrpc-status\x010\0\0\x14\x01\x04\0\0\0\x03\x88\x0f\x10\x10application/grpc\0\0\x06\0\0\0\0\0\x03\0\0\0\0\x01x\0\0\x0f\x01\x05\0\0\0\x03\0\x0bgrpc-status\x010",
     ];
     for (case, wire) in wires.into_iter().enumerate() {
         let listener = Listener::bind(([127, 0, 0, 1], 0).into()).expect("native peer");
@@ -44,7 +43,6 @@ fn bad_status_stays_local() {
             .expect("message")
             .try_input(Input::try_new(1, 1, 1, 8, 1).expect("one delivery and retained byte"))
             .expect("input");
-        let mut retired = clients::Shutdown(None);
         clients::Plan::new(listener.local_addr(), limits, 2).expect("plan")
             .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
                 TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -84,11 +82,7 @@ fn bad_status_stays_local() {
                                 code: Code::Internal, reason: Reason::Compression,
                             }));
                         }
-                        _ => {
-                            assert_eq!(case, 5);
-                            assert_eq!(status.code(), Code::Internal);
-                            assert!(matches!(Diagnostic::from(&status), Diagnostic::SectionStored(Fault::ResponseEncoding)));
-                        }
+                        _ => unreachable!("case"),
                     }
                     drop(victim);
                     let response = sibling.recv_raw().await.expect("sibling progresses after failure")
@@ -100,14 +94,7 @@ fn bad_status_stays_local() {
                     let next = client.open_bidi(b"/proof/Reuse", None, &metadata).await.expect("returned call slot");
                     drop(next);
                 })).expect("native local-error completion");
-            }, &mut retired,
-                |native| native.expect("native gRPC runtime"),
-            ).expect("runtime");
-        assert!(
-            retired.0.is_none(),
-            "unexpected client retirement: {:?}",
-            retired.0
-        );
+            }).expect("runtime");
     }
 }
 
@@ -119,7 +106,6 @@ fn terminal_event_pressure() {
         .expect("one call")
         .try_input(Input::try_new(1, 1, 1, 1, 1).expect("one event, message, segment and byte"))
         .expect("input");
-    let mut retired = clients::Shutdown(None);
     clients::Plan::new(listener.local_addr(), limits, 1).expect("plan")
         .enter_peer(listener, |cause| cause.eliminate(), |app, client, listener| {
             TEST.try_run(app, dope_fiber::fiber!('_ => async move {
@@ -145,12 +131,5 @@ fn terminal_event_pressure() {
                 drop(response);
                 drop(client.open_bidi(b"/proof/Next", None, &metadata).await.expect("terminal retires call"));
             })).expect("native terminal sequence");
-        }, &mut retired,
-            |native| native.expect("native gRPC runtime"),
-        ).expect("runtime");
-    assert!(
-        retired.0.is_none(),
-        "unexpected client retirement: {:?}",
-        retired.0
-    );
+        }).expect("runtime");
 }

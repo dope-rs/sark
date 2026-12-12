@@ -1,7 +1,7 @@
-use core::{ops, ops::ControlFlow};
+use core::{mem::MaybeUninit, ops::ControlFlow};
 
 use crate::block::Initial;
-use o3::buffer::{resident, storage, write::consume::Consume as _};
+use o3::buffer::{self, resident, storage, write::consume::Consume as _};
 use sark_core::life::session;
 use sark_http::field::metadata::section::rules;
 
@@ -14,7 +14,7 @@ use crate::{
         outputs, registry,
         registry::history,
     },
-    frame::{self, numbers},
+    frame,
 };
 
 use crate::conn::machine::decoder::{
@@ -22,22 +22,13 @@ use crate::conn::machine::decoder::{
     fresh,
 };
 
-enum Read {
-    Refill(usize),
-    Complete {
-        range: ops::Range<usize>,
-        total: usize,
-        count: headers::Continuation,
-    },
-}
-
 pub(super) fn run<'a, 'd, R, F, C, A, E>(
     input: &mut input::FrameInput<'d, C>,
     headers: &mut headers::Blocks<F, R>,
     state: &mut state::State<R>,
     egress: &mut outputs::Egress<'d>,
     event: super::Slot<'a, 'd, R, F, E>,
-    max: numbers::Limit,
+    mut head: headers::Pending,
     source: &mut impl Iterator<Item = C>,
 ) -> super::Progress<'a, 'd, R, F, E>
 where
@@ -47,170 +38,151 @@ where
     A: rules::Push,
     E: event::Evidence,
 {
-    let head = headers.try_pending()?;
+    let max = state.local.max_frame_size;
     let stream = head.stream_id;
     let id = stream.get();
     let kind = head.kind;
-    'input: loop {
+    let total = 'input: loop {
         if input.bytes.is_empty() {
             let owner = match source.next() {
                 Some(owner) => owner,
                 None => return Ok(ControlFlow::Break(event)),
             };
-            if headers.feed_direct::<A>(headers.try_pending()?, max, owner.as_ref())? {
+            if let Some(count) = headers.feed_direct::<A>(head, max, owner.as_ref())? {
+                head.continuations = count;
                 continue 'input;
             }
             input.push(owner).map_err(input::Full::reject)?;
         }
-        let read = {
-            let mut offset = 0usize;
-            let blocks = &mut *headers;
-            let mut scan = input::Scan::new(&input.bytes);
-            loop {
-                let (header, total) = match scan.read(offset, max)? {
-                    Some(header) => header,
-                    None => break Read::Refill(offset),
-                };
-                let chain =
-                    header::continuation(header, stream).map_err(conn::Error::Continuation)?;
-                let count = blocks.try_pending()?.continuations.next()?;
-                let start = offset + frame::HEADER_LEN;
-                let range = start..total;
-                if matches!(chain, frame::Block::End) {
-                    break Read::Complete {
-                        range,
-                        total,
-                        count,
-                    };
-                }
-                blocks.try_head_mut()?.continuations = count;
-                blocks.feed_range::<C, A>(input, range)?;
-                offset = total;
+        let mut offset = 0usize;
+        let mut bytes = buffer::raw::Chunks::chunks(&input.bytes);
+        loop {
+            let mut scratch = MaybeUninit::uninit();
+            let wire = match bytes.try_read(&mut scratch) {
+                Ok(wire) => wire,
+                Err(bounds) if bounds.offset <= usize::MAX - frame::HEADER_LEN => break,
+                Err(bounds) => return Err(conn::Error::Input(bounds)),
+            };
+            let (header, size) = input::continuation(wire, max)?;
+            let end = offset.checked_add(size).ok_or(conn::Error::InputRange {
+                offset,
+                need: size,
+                have: input.bytes.len(),
+            })?;
+            let len = header.length.into_usize();
+            let parts = buffer::raw::Scatter::take_bytes(&mut bytes, len);
+            if parts.len() != len {
+                break;
+            }
+            let chain = header::continuation(header, stream).map_err(conn::Error::Continuation)?;
+            let count = head.continuations.next()?;
+            let Some(chain) = chain else {
+                break 'input end;
+            };
+            headers.feed_parts::<A>(len, parts.map(|part| part.bytes()), Some(count))?;
+            head.continuations = count;
+            if matches!(chain, frame::Block::End) {
+                break 'input end;
+            }
+            offset = end;
+        }
+        input
+            .bytes
+            .try_consume(offset)
+            .map_err(conn::Error::Consume)?;
+        if matches!(input.refill(source)?, Refill::Exhausted) {
+            return Ok(ControlFlow::Break(event));
+        }
+    };
+
+    let state::State {
+        active_streams: active,
+        stream_history: past,
+        ..
+    } = &mut *state;
+    if let headers::Kind::Headers {
+        action: headers::Action::Reset(error),
+        ..
+    } = kind
+    {
+        headers.finish_drop()?;
+        input
+            .bytes
+            .try_consume(total)
+            .map_err(conn::Error::Consume)?;
+        let entry = match registry::raw::Transition::find(
+            &mut active.store,
+            past,
+            stream,
+        ) {
+            Ok(entry) => entry,
+            Err(_) => {
+                return egress
+                    .outbound
+                    .reset(id, error)
+                    .map(|()| ControlFlow::Continue(()));
             }
         };
-        let (range, total, count) = match read {
-            Read::Complete {
-                range,
-                total,
-                count,
-            } => (range, total, count),
-            Read::Refill(offset) => {
-                input
-                    .bytes
-                    .try_consume(offset)
-                    .map_err(conn::Error::Consume)?;
-                match input.refill(source)? {
-                    Refill::Added => continue 'input,
-                    Refill::Exhausted => return Ok(ControlFlow::Break(event)),
-                }
-            }
-        };
-
-        headers.try_head_mut()?.continuations = count;
-
-        let state::State {
-            active_streams: active,
-            stream_history: past,
-            ..
-        } = &mut *state;
-        let blocks = &mut *headers;
-        return match kind {
-            headers::Kind::Headers {
-                action: headers::Action::Reset(error),
-                ..
-            } => {
-                let (key, notify) = {
-                    let entry = match registry::raw::Transition::find(
-                        &mut active.store,
-                        &mut active.send_wakes,
-                        past,
-                        stream,
-                    ) {
-                        Ok(entry) => entry,
-                        Err(_) => {
-                            blocks.finish_drop::<C, A>(input, range, total)?;
-                            return egress
-                                .outbound
-                                .reset(id, error)
-                                .map(|()| ControlFlow::Continue(()));
-                        }
-                    };
-                    let slot = event;
-                    blocks.finish_drop::<C, A>(input, range.clone(), total)?;
-                    let key = entry.key();
-                    let notify = events::Reset::new(slot, None);
-                    entry.reset(
-                        error,
-                        &mut active.pending_reset,
-                        &mut active.reset_count,
-                        matches!(Endpoint::of::<R>(), Endpoint::Server),
-                    );
-                    (key, notify)
-                };
-                state.finish_reset(egress, key, error, Some(notify))
-            }
-            headers::Kind::Headers {
-                boundary,
-                action: headers::Action::Deliver,
-                ..
-            } => {
-                let ready = blocks.resume::<C, A>(input, range)?;
-                input
-                    .bytes
-                    .try_consume(total)
-                    .map_err(conn::Error::Consume)?;
-                let done = match registry::raw::Transition::find(
-                    &mut active.store,
-                    &mut active.send_wakes,
-                    past,
-                    stream,
-                ) {
-                    Ok(entry) => complete::complete::<R, F, E>(
-                        entry,
-                        ready,
-                        event,
-                        boundary,
-                        matches!(Endpoint::of::<R>(), Endpoint::Server),
-                        &mut active.pending_reset,
-                        &mut active.reset_count,
-                    )?,
-                    Err(past) => {
-                        drop(ready);
-                        return match past {
-                            history::Past::Closed => Ok(ControlFlow::Continue(())),
-                            history::Past::Idle => {
-                                Err(conn::Error::Protocol(conn::Protocol::Idle(id)))
-                            }
-                        };
-                    }
-                };
-                match done {
-                    Outcome::Done => Ok(()),
-                    Outcome::Reset(key, error, notify) => {
-                        state.finish_reset(egress, key, error, notify)
-                    }
-                }
-            }
-            headers::Kind::PushPromise {
-                promised: push,
-                associated: assoc,
-            } => {
-                let ready = blocks.resume::<C, A>(input, range)?;
-                input
-                    .bytes
-                    .try_consume(total)
-                    .map_err(conn::Error::Consume)?;
-                fresh::commit_push::<R, F, E>(
-                    stream,
-                    push,
-                    assoc,
-                    &mut egress.outbound,
-                    state,
+        let key = entry.key();
+        let notify = events::Reset::new(event, None);
+        entry.reset(
+            error,
+            &mut active.pending_reset,
+            &mut active.reset_count,
+            matches!(Endpoint::of::<R>(), Endpoint::Server),
+        );
+        return state
+            .finish_reset(egress, key, error, Some(notify))
+            .map(|()| ControlFlow::Continue(()));
+    }
+    let ready = headers.finish()?;
+    input
+        .bytes
+        .try_consume(total)
+        .map_err(conn::Error::Consume)?;
+    match kind {
+        headers::Kind::Headers { boundary, .. } => {
+            let done = match registry::raw::Transition::find(
+                &mut active.store,
+                past,
+                stream,
+            ) {
+                Ok(entry) => complete::complete::<R, F, E>(
+                    entry,
                     ready,
                     event,
-                )
+                    boundary,
+                    matches!(Endpoint::of::<R>(), Endpoint::Server),
+                    &mut active.pending_reset,
+                    &mut active.reset_count,
+                )?,
+                Err(past) => {
+                    drop(ready);
+                    return match past {
+                        history::Past::Closed => Ok(ControlFlow::Continue(())),
+                        history::Past::Idle => Err(conn::Error::Protocol(conn::Protocol::Idle(id))),
+                    };
+                }
+            };
+            match done {
+                Outcome::Done => Ok(()),
+                Outcome::Reset(key, error, notify) => {
+                    state.finish_reset(egress, key, error, notify)
+                }
             }
         }
-        .map(|()| ControlFlow::Continue(()));
+        headers::Kind::PushPromise {
+            promised: push,
+            associated: assoc,
+        } => fresh::commit_push::<R, F, E>(
+            stream,
+            push,
+            assoc,
+            &mut egress.outbound,
+            state,
+            ready,
+            event,
+        ),
     }
+    .map(|()| ControlFlow::Continue(()))
 }

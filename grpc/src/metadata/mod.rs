@@ -87,7 +87,7 @@ impl Metadata {
     }
 
     pub fn push_entry(&mut self, field: Entry<'_>) -> Result<(), Error> {
-        match Self::check_name(field.name)? {
+        match Self::check_span(Span::from_slice(field.name))? {
             Encoding::Ascii => Self::check_ascii(field.value)?,
             Encoding::Binary => {}
         }
@@ -108,10 +108,6 @@ impl Metadata {
 
     pub fn is_empty(&self) -> bool {
         self.fields.as_bytes().is_empty()
-    }
-
-    pub(crate) fn check_name(name: &[u8]) -> Result<Encoding, Error> {
-        Self::check_span(Span::from_slice(name))
     }
 
     pub(crate) fn check_span(name: Span<'_>) -> Result<Encoding, Error> {
@@ -140,10 +136,6 @@ impl Metadata {
         } else {
             Ok(Encoding::Ascii)
         }
-    }
-
-    pub(crate) fn is_visible(name: &[u8]) -> bool {
-        !name.starts_with(b":") && !Self::is_reserved(Span::from_slice(name))
     }
 
     pub(crate) fn is_reserved(name: Span<'_>) -> bool {
@@ -224,7 +216,9 @@ impl<'a> View<'a> {
     }
 
     pub fn entries(self) -> impl Iterator<Item = Entry<'a>> + 'a {
-        Valid::entries(self.fields).filter(|field| Metadata::is_visible(field.name))
+        Valid::entries(self.fields).filter(|field| {
+            !field.name.starts_with(b":") && !Metadata::is_reserved(Span::from_slice(field.name))
+        })
     }
 
     pub fn values(self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {

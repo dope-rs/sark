@@ -61,7 +61,7 @@ fn data_emits_updates() {
         _ => panic!("expected DATA"),
     };
     unsafe { ready.finish::<false>(matches!(end, Boundary::End).then_some(id)) };
-    assert!((id) == (Id::new(1).expect("fixture domain")));
+    assert!((id) == (Id::FIRST_CLIENT));
     assert!(data.chunks().flatten().eq(payload.iter()));
     assert!(matches!(end, Boundary::More));
 
@@ -241,7 +241,7 @@ fn backpressure_keeps_flow() {
     let flow_old = (conn
         .state()
         .streams()
-        .get(Id::new(1).expect("fixture domain"))
+        .get(Id::FIRST_CLIENT)
         .map(|(_, value)| value.recv_window()))
     .expect("the open stream has receive credit");
     let frame = Frame::new(1, &[])
@@ -257,10 +257,7 @@ fn backpressure_keeps_flow() {
         "the stream reset needs thirteen free output bytes"
     );
     assert!((conn.state().flow().recv_window()) == (conn_old));
-    let entry = conn
-        .state()
-        .streams()
-        .get(Id::new(1).expect("fixture domain"));
+    let entry = conn.state().streams().get(Id::FIRST_CLIENT);
     assert!((entry.map(|(_, value)| value.recv_window())) == (Some(flow_old)));
     assert!(entry.is_some());
     conn.consume(usize::MAX);
@@ -276,19 +273,8 @@ fn backpressure_keeps_flow() {
     stream_id: stream, error: ErrorCode::FlowControl, ..
     }) if stream.id() == Id::FIRST_CLIENT)
     );
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(1).expect("fixture domain"))
-            .is_some()
-    );
-    assert!(
-        (Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol fixture"))
-            == (Some((Id::new(1).expect("fixture domain"), ErrorCode::FlowControl)))
-    );
+    assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_CLIENT, ErrorCode::FlowControl);
     assert!(conn.next_event().is_none());
 }
 

@@ -128,46 +128,6 @@ fn feed_releases_owners() {
 }
 
 #[test]
-fn run_releases_before_pull() {
-    let config = (Validated::new(Config::default())).expect("default H2 configuration");
-    let mut conn: Connection<Plan, rules::Discard> = (config.open()).expect("server allocation");
-    Session::new(&mut conn)
-        .try_prime()
-        .expect("client preface and settings");
-
-    let frames = Frames::try_new(1)
-        .expect("fixture stream")
-        .try_wire()
-        .expect("header fixture construction");
-    assert!(frames.len() > 16 && frames.len() <= 65);
-    let capacity = (frames.iter().map(Vec::len).max()).expect("owner frames");
-    let pool = (Pool::try_new(1, capacity)).expect("receive pool allocation");
-    {
-        let mut frames = frames.into_iter();
-        let mut source = iter::from_fn(|| {
-            let frame = frames.next()?;
-            let mut lease =
-                (pool.acquire()).expect("ReceiveRun pulled before releasing the preceding owner");
-            lease
-                .try_append(&frame)
-                .expect("frame fits receive lease")
-                .commit();
-            Some(lease.freeze().into_shared())
-        });
-        let _ = (conn.ingress().ingest_from(&mut source))
-            .as_ref()
-            .expect("owner run");
-    }
-    assert!(
-        pool.acquire().is_some(),
-        "ReceiveRun retained no transport owner after header commit",
-    );
-    Session::new(&mut conn)
-        .try_finish()
-        .expect("request must accept a terminal response");
-}
-
-#[test]
 fn run_stops_when_blocked() {
     let config = (Validated::new(Config::default())).expect("single-event server config");
     let mut conn: Connection<Plan, rules::Discard> = (config.open()).expect("server allocation");
@@ -217,9 +177,10 @@ fn run_stops_when_blocked() {
         let frame = frames.next()?;
         pulls.set(pulls.get() + 1);
         let frozen = pool
-            .try_copy(&frame)
+            .try_copy_mut(&frame)
             .expect("frame fits receive lease")
-            .expect("ReceiveRun pulled across a blocked event boundary");
+            .expect("the preceding owner was released before the next pull")
+            .freeze();
         Some(frozen.into_shared())
     });
 
@@ -243,6 +204,10 @@ fn run_stops_when_blocked() {
         .as_ref()
         .expect("request source resumes");
     assert_eq!(pulls.get(), owners);
+    assert!(
+        pool.acquire().is_some(),
+        "header commit released the last owner"
+    );
     Session::new(&mut conn)
         .try_finish()
         .expect("request must accept a terminal response");
@@ -298,9 +263,10 @@ fn blocked_keeps_owner() {
     let wire = frames.into_iter().flatten().collect::<Vec<_>>();
     let pool = Pool::try_new(1, wire.len()).expect("receive pool allocation");
     let last = pool
-        .try_copy(&wire)
+        .try_copy_mut(&wire)
         .expect("request fits receive lease")
-        .expect("receive lease");
+        .expect("receive lease")
+        .freeze();
     assert!(
         conn.ingress()
             .ingest(last.into_shared())

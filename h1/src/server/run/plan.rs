@@ -5,11 +5,12 @@ use dope::core::driver::route::Identity;
 use dope::core::driver::settings;
 use dope::core::driver::settings::{claim, errors};
 use dope::core::io::socket::Listener;
+use dope::manifold::app::env::quota;
 use dope::manifold::app::{creation, env, receive};
 use dope::manifold::network::conn::egress::exec;
 use dope::manifold::network::conn::pool::change;
 use dope::manifold::network::conn::pool::recv::input;
-use dope::manifold::network::listener::{Domain, Install, handler};
+use dope::manifold::network::listener::{Domain, Install, handler, native};
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::domain;
 use dope::manifold::timing;
@@ -18,6 +19,7 @@ use dope::net::link::egress::data;
 use dope::net::tcp::Tcp;
 use dope::runtime::random::HashState;
 use dope::{core, net};
+use o3::base::cell::region;
 use sark_core::life::session;
 
 use crate::server::{
@@ -27,11 +29,12 @@ use crate::server::{
 };
 use sark_http::field::date;
 
-type Installation<'w, ID, W, P, R, D> = (Install<'w, ID, env::Bundle<Tcp, W, P>, R>, D);
+type Environment<W, P, N> = env::Bundle<Tcp, W, P, P, quota::Standard, N>;
+type Installation<'w, ID, W, P, R, D, N> = (Install<'w, ID, Environment<W, P, N>, R>, D);
 
-type Preparation<'w, 'd, ID, Date, W, P, R, B, K, M, I, D> = Result<
+type Preparation<'w, 'd, ID, Date, W, P, R, B, K, M, I, D, N> = Result<
     (
-        Prepared<'w, 'd, ID, Date, env::Bundle<Tcp, W, P>, R, B, K, M, I>,
+        Prepared<'w, 'd, ID, Date, Environment<W, P, N>, R, B, K, M, I>,
         D,
     ),
     creation::Error,
@@ -42,24 +45,26 @@ pub struct Plan<
     ListenerId: Identity,
     DateId: Identity,
     P,
-    I = receive::Coupled,
+    I = receive::Delivery<receive::Borrowed, false, true>,
     D = policies::Input,
+    N: native::Policy = native::Fixed,
 > where
     P: settings::Profile + timing::Policy,
     I: receive::Resources,
 {
-    listener: Config<ListenerId, P>,
+    listener: Config<ListenerId, P, N>,
     bound: Option<Listener>,
     input: marker::PhantomData<fn() -> (I, DateId)>,
     deadline: D,
 }
 
-impl<ListenerId: Identity, DateId: Identity, P, I, D> Plan<ListenerId, DateId, P, I, D>
+impl<ListenerId: Identity, DateId: Identity, P, I, D, N: native::Policy>
+    Plan<ListenerId, DateId, P, I, D, N>
 where
     P: settings::Profile + timing::Policy,
     I: receive::Resources,
 {
-    pub(crate) fn new(listener: Config<ListenerId, P>, deadline: D) -> Self {
+    pub(crate) fn new(listener: Config<ListenerId, P, N>, deadline: D) -> Self {
         Self {
             listener,
             bound: None,
@@ -81,7 +86,7 @@ where
     }
 
     /// Replaces the static exchange-deadline policy without changing resources.
-    pub fn policy<N>(self, deadline: N) -> Plan<ListenerId, DateId, P, I, N> {
+    pub fn policy<T>(self, deadline: T) -> Plan<ListenerId, DateId, P, I, T, N> {
         Plan {
             listener: self.listener,
             bound: self.bound,
@@ -119,7 +124,7 @@ where
         claim::Needs::from_tree(tree)?.resolve::<P>()
     }
 
-    pub fn into_install<'w, 'd, W, R>(self, wire: R) -> Installation<'w, ListenerId, W, P, R, D>
+    pub fn into_install<'w, 'd, W, R>(self, wire: R) -> Installation<'w, ListenerId, W, P, R, D, N>
     where
         W: wire::Spec,
         D: policies::Policy<'d, ListenerId>,
@@ -143,7 +148,8 @@ where
         wire: R,
         clock: &'w date::Clock,
         driver: &mut driver::Local<'d>,
-    ) -> Preparation<'w, 'd, ListenerId, DateId, W, P, R, B, K, M, I, D>
+        seed: region::Seed<'d, ListenerId::Path>,
+    ) -> Preparation<'w, 'd, ListenerId, DateId, W, P, R, B, K, M, I, D, N>
     where
         ListenerId: 'd,
         W: wire::Spec + 'd,
@@ -154,7 +160,7 @@ where
     {
         let hash = HashState::new(driver, Domain::for_listener(ListenerId::ID.raw()));
         let (install, deadline) = self.into_install(wire);
-        let listener = install.prepare(hash, driver)?;
+        let listener = install.prepare(hash, driver, seed)?;
         let date = interval::Interval::<DateId>::every_second(driver)?;
         Ok((
             Prepared {
@@ -168,11 +174,14 @@ where
     }
 }
 
-impl<ListenerId: Identity, DateId: Identity, P, D> Plan<ListenerId, DateId, P, receive::Coupled, D>
+impl<ListenerId: Identity, DateId: Identity, P, D, N: native::Policy>
+    Plan<ListenerId, DateId, P, receive::Delivery<receive::Borrowed, false, true>, D, N>
 where
     P: settings::Profile + timing::Policy,
 {
-    pub fn gated_scoped(self) -> Plan<ListenerId, DateId, P, receive::Scoped<true>, D> {
+    pub fn gated_scoped(
+        self,
+    ) -> Plan<ListenerId, DateId, P, receive::Delivery<receive::Scoped, true, true>, D, N> {
         Plan {
             listener: self.listener,
             bound: self.bound,
@@ -182,17 +191,19 @@ where
     }
 }
 
-impl<ListenerId: Identity, DateId: Identity, P, I, D> settings::Resource
-    for Plan<ListenerId, DateId, P, I, D>
+impl<ListenerId: Identity, DateId: Identity, P, I, D, N: native::Policy> settings::Resource
+    for Plan<ListenerId, DateId, P, I, D, N>
 where
     P: settings::Profile + timing::Policy,
     I: receive::Resources,
 {
+    type Domains = I::Domains;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         use dope::manifold::network::listener::topology::Layout;
 
-        let needs =
-            Layout::<ListenerId, I>::new(self.listener.listener.connections()).include_in(needs)?;
-        interval::Component::<DateId>::every_second().include_in(needs)
+        let needs = Layout::<ListenerId, I, N>::new(self.listener.listener.connections())
+            .include_in(needs)?;
+        timing::TimerLayout::<DateId>::NEW.include_in(needs)
     }
 }

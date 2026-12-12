@@ -13,7 +13,7 @@ use crate::{
 };
 use o3::{
     alloc,
-    buffer::{Residency, hold},
+    buffer::hold,
     depot::{
         array::Index,
         queue::{
@@ -26,6 +26,8 @@ use o3::{
 /// gRPC's fixed message prefix is the only copied prefix on the retained DATA
 /// path. Keeping this exact avoids inflating every staged record.
 pub(crate) const INLINE_PREFIX: usize = 5;
+
+const LANE: Index<1> = Index::at::<0>();
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -45,21 +47,6 @@ pub(in crate::conn) enum Shared<'d> {
     } = 2,
 }
 
-#[repr(C)]
-pub(super) struct DataSlot<'d> {
-    pub(super) tag: u8,
-    pub(super) data: Data,
-    pub(super) body: Payload<'d>,
-}
-
-#[repr(C)]
-pub(super) struct WireSlot<'d> {
-    pub(super) tag: u8,
-    pub(super) stream: stream::Key,
-    pub(super) mark: Mark,
-    pub(super) body: Payload<'d>,
-}
-
 pub(super) enum Kind {
     Data(Data),
     Wire { stream: stream::Key, mark: Mark },
@@ -69,11 +56,12 @@ pub(in crate::conn) struct Data {
     pub(in crate::conn) credit: flow::Reserved,
     pub(super) mark: Mark,
     pub(super) header: outputs::raw::Frame,
+    pub(super) resident: usize,
 }
 
 pub(crate) struct Ledger<'d> {
     records: group::Ledger<Shared<'d>, 1>,
-    bytes: usize,
+    pub(super) bytes: usize,
     resident: usize,
 }
 
@@ -114,10 +102,9 @@ impl Shared<'_> {
 
     fn charges(&self) -> (usize, usize) {
         match self {
-            Self::Prefix(data) => (data.header.as_ref().len(), 0),
-            Self::Data { data, body } => (
-                data.header.as_ref().len() + body.len().get(),
-                body.resident(),
+            Self::Prefix(data) | Self::Data { data, .. } => (
+                frame::HEADER_LEN + data.credit.amount(),
+                data.resident,
             ),
             Self::Wire { body, .. } => (body.len().get(), 0),
         }
@@ -132,7 +119,8 @@ impl Shared<'_> {
 }
 
 impl<'d> Ledger<'d> {
-    pub(crate) const MAX_MATERIALIZED_TAIL: usize = group::Ledger::<Shared<'d>, 1>::record_bytes();
+    pub(crate) const MAX_MATERIALIZED_TAIL: usize =
+        group::Ledger::<Shared<'d>, 1>::record_bytes() - size_of::<usize>();
 
     pub(super) fn try_new(capacity: capacity::Count<1>) -> Result<Self, alloc::Error> {
         Ok(Self {
@@ -165,7 +153,7 @@ impl<'d> Ledger<'d> {
         &mut self,
         owner: u64,
     ) -> Result<outputs::raw::Entry<'_, 'd>, group::Error<1>> {
-        let slot = group::Batch::new(&mut self.records)?.bind([(Index::at::<0>(), owner)])?;
+        let slot = group::Batch::new(&mut self.records)?.bind([(LANE, owner)])?;
         Ok(outputs::raw::Entry {
             slot,
             bytes: &mut self.bytes,
@@ -183,34 +171,44 @@ impl<'d> Ledger<'d> {
         I: Copy,
         M: life::Mode<I, stream::Key>,
     {
-        self.records.clear(|payload| {
+        let mut records = drain::Clear::new(&mut self.records);
+        while let Some(payload) = records.next_entry() {
             let mut retired = None;
-            outputs::raw::release::<false, _>(payload, state, M::ENABLED.then_some(&mut retired));
+            if let Some(credit) = outputs::raw::release(payload, M::ENABLED.then_some(&mut retired))
+            {
+                state.cancel_flow(credit);
+            }
             if let Some(retired) = retired {
                 retired.release(mode, conn, cause::Staging::Closed);
             }
-        });
+        }
         self.bytes = 0;
         self.resident = 0;
     }
 
-    pub(in crate::conn) fn retire<R: Initial, E: event::Evidence>(
+    pub(super) fn retire<E: event::Evidence>(
         &mut self,
         id: stream::Id,
-        state: &mut state::State<R>,
-    ) -> Option<E::Retired> {
-        let mut drain = drain::Drain::new(
-            &mut self.records,
-            u64::from(id.into_u32()),
-            Index::at::<0>(),
-        )?;
+        flow: &mut state::Flow,
+        output: &mut Option<E::Retired>,
+    ) {
+        let Some(mut drain) = drain::Drain::new(&mut self.records, u64::from(id.into_u32()), LANE)
+        else {
+            return;
+        };
         let mut retired = None;
         while let Some(item) = drain.next_entry() {
             let payload = item.remove();
             Taken::new(&mut self.bytes, &mut self.resident, payload.charges()).commit();
-            outputs::raw::release::<true, _>(payload, state, E::OBSERVED.then_some(&mut retired));
+            if let Some(credit) =
+                outputs::raw::release(payload, E::OBSERVED.then_some(&mut retired))
+            {
+                flow.cancel(credit, None);
+            }
         }
-        retired.and_then(E::project)
+        if let Some(write) = retired {
+            *output = E::project(write);
+        }
     }
 
     pub(super) fn is_full(&self) -> bool {
@@ -219,17 +217,17 @@ impl<'d> Ledger<'d> {
 
     pub(super) fn bounds(&self) -> (usize, usize) {
         let view = &self.records;
-        let used = view.lane_len(Index::at::<0>());
+        let used = view.lane_len(LANE);
         (used, used + view.available())
     }
 
     pub(super) fn front(&self) -> Option<&Shared<'d>> {
-        self.records.front(Index::at::<0>())
+        self.records.front(LANE)
     }
 
     pub(super) fn bind_front(&mut self) -> Front<'_, 'd> {
         Front {
-            slot: self.records.bind_front(Index::at::<0>()),
+            slot: self.records.bind_front(LANE),
             bytes: &mut self.bytes,
             resident: &mut self.resident,
         }
@@ -249,12 +247,6 @@ impl<'a, 'd> Front<'a, 'd> {
         self.slot = None;
     }
 
-    pub(super) fn remove(self) -> Option<Shared<'d>> {
-        let payload = self.slot?.remove();
-        Taken::new(self.bytes, self.resident, payload.charges()).commit();
-        Some(payload)
-    }
-
     pub(super) fn take(
         self,
     ) -> (
@@ -271,7 +263,7 @@ impl<'a, 'd> Front<'a, 'd> {
 }
 
 impl<'a> Taken<'a> {
-    fn new(
+    pub(super) fn new(
         bytes: &'a mut usize,
         resident: &'a mut usize,
         (charge, retained): (usize, usize),
@@ -295,14 +287,11 @@ impl<'a> Taken<'a> {
 }
 
 const _: () = {
+    assert!(frame::HEADER_LEN + INLINE_PREFIX <= u8::MAX as usize);
     assert!(size_of::<outputs::raw::Frame>() == frame::HEADER_LEN + INLINE_PREFIX + 1);
     assert!(align_of::<outputs::raw::Frame>() == 1);
 };
 const _: () = {
-    assert!(size_of::<Shared<'_>>() >= size_of::<DataSlot<'_>>());
-    assert!(size_of::<Shared<'_>>() >= size_of::<WireSlot<'_>>());
-    assert!(align_of::<Shared<'_>>() >= align_of::<DataSlot<'_>>());
-    assert!(align_of::<Shared<'_>>() >= align_of::<WireSlot<'_>>());
     assert!(size_of::<Ledger<'_>>() == size_of::<(group::Ledger<Shared<'_>, 1>, usize, usize)>());
     assert!(
         size_of::<Front<'_, '_>>()

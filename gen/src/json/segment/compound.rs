@@ -8,6 +8,7 @@ use crate::{
 
 pub(super) struct Child {
     pub ty: TokenStream,
+    pub setup: TokenStream,
     pub step: TokenStream,
     pub release: TokenStream,
 }
@@ -20,14 +21,12 @@ pub(super) struct Compound<'a> {
 }
 
 impl Compound<'_> {
-    fn step(&self, value: TokenStream, ty: &TokenStream) -> TokenStream {
+    fn step(&self, value: TokenStream) -> TokenStream {
         let http = &self.paths.http;
         let json = &self.paths.json;
         quote::quote! {
             #json::segment::raw::Materialize::step(unsafe {
-                #http::o3::mem::slot::raw::Vacant::new(
-                    &mut *::core::ptr::from_mut(#value).cast::<::core::mem::MaybeUninit<#ty>>()
-                ).assume_init()
+                #http::o3::mem::slot::raw::Adopt::occupied(::core::ptr::from_mut(#value))
             }, remaining)
         }
     }
@@ -36,7 +35,7 @@ impl Compound<'_> {
         &self,
         field: &plan::JsonField,
         stored: &syn::Type,
-        index: usize,
+        selected: &TokenStream,
         stage: &TokenStream,
         next: &TokenStream,
     ) -> syn::Result<Child> {
@@ -49,18 +48,14 @@ impl Compound<'_> {
         let ns_json = &paths.json;
         let name = &field.name;
         let slot = &field.bind;
-        let stopped = if admitted {
-            quote::quote!(#input::Released | #input::Admitted(..))
-        } else {
-            quote::quote!(#input::Released)
-        };
+        let stopped = admitted.then(|| {
+            quote::quote! {
+                #input::Admitted(_) => return #ns_json::segment::Outcome::Pending(owner),
+            }
+        });
         let rejected = admitted.then(|| {
             quote::quote! {
-                #input::Admitted(document, input) => {
-                    if input.release(budget).is_pending() || document.retire(budget).is_pending() {
-                        return ::core::task::Poll::Pending;
-                    }
-                }
+                #input::Admitted(input) => input.release(budget),
             }
         });
         let (job_ty, job_new) = if field.mode.nested && !field.mode.seq {
@@ -95,22 +90,21 @@ impl Compound<'_> {
         } else {
             quote::quote!(worker.release(budget))
         };
-        let complete = quote::quote! {
-            let document = unsafe { ::core::ptr::read(document) };
-            materializer.#slot.write(#slot);
-            unsafe { ::core::ptr::write(phase_ptr, #next); }
-        };
         let poll = if field.mode.seq {
-            let step = self.step(quote::quote!(worker), &job_ty);
+            let step = self.step(quote::quote!(worker));
             quote::quote! {
                 match #step {
-                    #ns_json::segment::Outcome::Ready(#slot) => { #complete }
+                    #ns_json::segment::Outcome::Ready(value) => {
+                        materializer.#slot.write(value);
+                        // SAFETY: the terminal worker consumed its payload.
+                        unsafe { ::core::ptr::write(phase_ptr, #next); }
+                    }
                     #ns_json::segment::Outcome::Pending(child) => {
                         child.into_uninit();
                     }
                     #ns_json::segment::Outcome::Failed(error) => {
-                        let document = unsafe { ::core::ptr::read(document) };
-                        unsafe { ::core::ptr::write(input_ptr, #input::Document(document)); }
+                        // SAFETY: the failed worker has consumed its payload.
+                        unsafe { ::core::ptr::write(input_ptr, #input::Select); }
                         materializer.__error = ::core::option::Option::Some(::core::result::Result::Err(error));
                     }
                 }
@@ -119,11 +113,10 @@ impl Compound<'_> {
             quote::quote! {
                 match worker.poll(remaining, ::core::ops::ControlFlow::Break(())) {
                     ::core::task::Poll::Ready(::core::result::Result::Ok(
-                        ::core::ops::ControlFlow::Break(((), #slot)),
+                        ::core::ops::ControlFlow::Break(((), value)),
                     )) => {
-                        let worker = unsafe { ::core::ptr::read(worker) };
-                        #complete
-                        ::core::mem::drop(worker);
+                        materializer.#slot.write(value);
+                        *phase = #next;
                     }
                     ::core::task::Poll::Pending => {}
                     ::core::task::Poll::Ready(::core::result::Result::Ok(
@@ -142,89 +135,58 @@ impl Compound<'_> {
                 match #job_new {
                     ::core::result::Result::Ok(worker) => worker,
                     ::core::result::Result::Err(error) => {
-                        unsafe { ::core::ptr::write(input_ptr, #input::Admitted(document, input)); }
+                        phase.put(#stage(#input::Admitted(input)));
                         materializer.__error = ::core::option::Option::Some(::core::result::Result::Err(error.into()));
                         return #ns_json::segment::Outcome::Pending(owner);
                     }
                 }
             }
         };
-        let project = self.step(
-            quote::quote!(project),
-            &quote::quote!(#ns_json::segment::Project<'d>),
-        );
+        let address = field.mode.seq.then(|| {
+            quote::quote! {
+                let input_ptr = ::core::ptr::from_mut(&mut *state);
+            }
+        });
+        let setup = quote::quote! {
+            #selected => {
+                let #mutable input = input;
+                let worker = #job_new;
+                phase.put(#stage(#input::Worker(worker)));
+            }
+        };
         let step = quote::quote! {
             #stage(state) => {
-                let input_ptr = ::core::ptr::from_mut(&mut *state);
-                loop {
-                    match state {
-                        #input::Worker(document, worker) => {
-                            #poll
-                            return #ns_json::segment::Outcome::Pending(owner);
+                #address
+                match state {
+                    #input::Select => match materializer.__document.select(#selected) {
+                        ::core::result::Result::Ok(true) => continue,
+                        rejected => {
+                            let error = match rejected {
+                                ::core::result::Result::Err(error) => error.into(),
+                                _ => #ns_json::parsing::Error::Missing(#name),
+                            };
+                            materializer.__error = ::core::option::Option::Some(::core::result::Result::Err(error));
                         }
-                        #input::Document(document) => {
-                            match document.project_at(#index) {
-                                ::core::result::Result::Ok(::core::option::Option::Some(project)) => {
-                                    *state = #input::Project(project);
-                                }
-                                ::core::result::Result::Ok(::core::option::Option::None) => {
-                                    materializer.__error = ::core::option::Option::Some(::core::result::Result::Err(
-                                        #ns_json::parsing::Error::Missing(#name),
-                                    ));
-                                    return #ns_json::segment::Outcome::Pending(owner);
-                                }
-                                ::core::result::Result::Err(error) => {
-                                    materializer.__error = ::core::option::Option::Some(::core::result::Result::Err(error.into()));
-                                    return #ns_json::segment::Outcome::Pending(owner);
-                                }
-                            }
-                        }
-                        #input::Project(project) => {
-                            match #project {
-                                #ns_json::segment::Outcome::Ready((document, #mutable input)) => {
-                                    let worker = #job_new;
-                                    unsafe { ::core::ptr::write(input_ptr, #input::Worker(document, worker)); }
-                                }
-                                #ns_json::segment::Outcome::Pending(child) => {
-                                    child.into_uninit();
-                                }
-                                #ns_json::segment::Outcome::Failed(error) => {
-                                    unsafe { ::core::ptr::write(input_ptr, #input::Released); }
-                                    materializer.__error = ::core::option::Option::Some(::core::result::Result::Err(error));
-                                }
-                            }
-                            return #ns_json::segment::Outcome::Pending(owner);
-                        }
-                        #stopped => return #ns_json::segment::Outcome::Pending(owner),
-                    }
+                    },
+                    #input::Worker(worker) => { #poll }
+                    #stopped
                 }
+                return #ns_json::segment::Outcome::Pending(owner);
             }
         };
         let release = quote::quote! {
             #stage(state) => {
-                match state {
-                    #input::Document(document) => {
-                        if document.retire(budget).is_pending() {
-                            return ::core::task::Poll::Pending;
-                        }
-                    }
-                    #input::Project(project) => {
-                        if #ns_json::segment::raw::Materialize::release(project, budget).is_pending() {
-                            return ::core::task::Poll::Pending;
-                        }
-                    }
-                    #input::Worker(document, worker) => {
-                        if #retire.is_pending() || document.retire(budget).is_pending() {
-                            return ::core::task::Poll::Pending;
-                        }
-                    }
+                let progress = match state {
+                    #input::Worker(worker) => #retire,
                     #rejected
-                    #input::Released => {}
-                }
+                    #input::Select => ::core::task::Poll::Ready(()),
+                };
+                if progress.is_pending() { return ::core::task::Poll::Pending; }
             }
         };
         Ok(Child {
             ty: job_ty,
+            setup,
             step,
             release,
         })

@@ -1,4 +1,5 @@
 use dope_quic::wire::stream::Direction;
+use o3::buffer::storage::inline;
 use sark_http::field::metadata::{block, section::rules};
 
 use crate::{conn, conn::io::write::feedback::Feedback, frame, stream};
@@ -16,6 +17,8 @@ pub struct Control<
 }
 
 impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Control<'a, 'd, P, A, H> {
+    pub(crate) const STREAMS: usize = 3;
+
     pub(in crate::conn) const fn new(conn: &'a mut conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
@@ -35,12 +38,8 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Control<'a, 'd
                 attempted: id.get(),
             });
         }
-        let prefix = {
-            let stream = frame::Stream::control(&conn.settings.local_settings)
-                .map_err(conn::Error::Parse)?;
-            crate::frame::Prefix::try_encode(&stream, stream.encoded_len())?
-        };
-        conn.queues.enqueue(target, prefix)?;
+        let prefix = conn.settings.local_settings.try_prefix()?;
+        conn.queues.enqueue::<true>(target, prefix)?;
         conn.session.control = Some(target);
         Ok(())
     }
@@ -54,7 +53,18 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Control<'a, 'd
                 attempted: target.stream_id().get(),
             });
         }
-        conn::start_uni_stream(conn, target, frame::Stream::QpackEncoder)?;
+        let id = target.stream_id();
+        if matches!(id.direction(), Direction::Bidi) {
+            return Err(conn::Error::StreamKind {
+                stream_id: id.get(),
+            });
+        }
+        const TYPE: u8 = {
+            assert!(frame::STREAM_TYPE_QPACK_ENCODER.encoded_len() == 1);
+            frame::STREAM_TYPE_QPACK_ENCODER.get() as u8
+        };
+        let prefix = frame::Prefix::Inline(inline::Bytes::from([TYPE]));
+        conn.queues.enqueue::<true>(target, prefix)?;
         conn.session.qpack_encoder = Some(target);
         Ok(())
     }
@@ -97,7 +107,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial> Control<'a, 'd
             .plan_limit(capacity)
             .map_err(conn::Error::Encode)?;
         let prefix = crate::frame::Prefix::from(&limit);
-        conn.queues.enqueue(target, prefix)?;
+        conn.queues.enqueue::<true>(target, prefix)?;
         limit.commit();
         Ok(())
     }

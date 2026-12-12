@@ -18,18 +18,25 @@ use dope::{
 };
 use o3::{
     base::num::Epoch,
-    depot::{self, arena::slab::external, index::Initialized, map::direct},
+    depot::{self, arena::slab::external, index::Initialized, map::keyed::exact},
 };
 use sark_core::{
     life::{self, exchange},
-    manifold::task::{Body, Quota, Storage},
+    manifold::{
+        stream::Boundary,
+        task::{Body, Quota, Storage},
+    },
 };
 use std::{convert::Infallible, pin::Pin};
 
 pub trait End<'d, C: Copy>: Sized {
     /// # Safety
     /// key names this same registered, initialized, held Body.
-    unsafe fn resume(self, key: stream::Key) -> Result<(), (Self, numbers::ErrorCode)>;
+    unsafe fn advance(
+        self,
+        key: stream::Key,
+        boundary: Boundary,
+    ) -> Result<(), (Self, numbers::ErrorCode)>;
     /// # Safety
     /// call names the initialized task in this same Scope and registry.
     unsafe fn cancel<M: life::Mode<C, stream::Key>>(
@@ -40,7 +47,7 @@ pub trait End<'d, C: Copy>: Sized {
 }
 
 impl<'d, C: Copy> End<'d, C> for Infallible {
-    unsafe fn resume(self, _: stream::Key) -> Result<(), (Self, numbers::ErrorCode)> {
+    unsafe fn advance(self, _: stream::Key, _: Boundary) -> Result<(), (Self, numbers::ErrorCode)> {
         match self {}
     }
     unsafe fn cancel<M: life::Mode<C, stream::Key>>(
@@ -62,13 +69,17 @@ impl<'brand, 'd, ID, Flat> End<'d, conn::Id<'d, ID>>
         >,
         &mut Flat::Quotas,
         &mut registry::Table,
-        &mut direct::Table<stream::Key, fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
+        &mut exact::Table<stream::Key, fixed::Id<'brand, 'd, ID, external::Key<Epoch>>>,
     )
 where
     ID: Identity + 'd,
     Flat: Storage<'d> + task::raw::BodyResume<'d, ID>,
 {
-    unsafe fn resume(mut self, key: stream::Key) -> Result<(), (Self, numbers::ErrorCode)> {
+    unsafe fn advance(
+        mut self,
+        key: stream::Key,
+        boundary: Boundary,
+    ) -> Result<(), (Self, numbers::ErrorCode)> {
         let Some(task) = self.2.entry(self.3, key) else {
             return Err((self, numbers::ErrorCode::InternalError));
         };
@@ -83,7 +94,13 @@ where
             depot::raw::Proof::<_, Initialized<()>>::new((entries.as_mut(), task.task()))
         }
         .into();
-        unsafe { Flat::resume(entry) };
+        match boundary {
+            Boundary::More => unsafe { Flat::resume(entry) },
+            Boundary::End => {
+                Flat::cancel(entry, self.1);
+                task.discard();
+            }
+        }
         Ok(())
     }
 
@@ -109,15 +126,27 @@ impl<'slot, 'd, ID, F, Case, S, Task, const N: usize> End<'d, conn::Id<'d, ID>>
             Case,
         >,
         registry::Entry<'_, Task>,
-        [&mut u32; N],
+        Quota<'_, N>,
     )
 where
     ID: Identity + 'd,
     Case: schedule::raw::Variant<F, Value = Body<Case, S>>,
 {
-    unsafe fn resume(mut self, _: stream::Key) -> Result<(), (Self, numbers::ErrorCode)> {
-        self.0.value().clear_held();
-        self.0.wake();
+    unsafe fn advance(
+        mut self,
+        _: stream::Key,
+        boundary: Boundary,
+    ) -> Result<(), (Self, numbers::ErrorCode)> {
+        match boundary {
+            Boundary::More => {
+                self.0.value().clear_held();
+                self.0.wake();
+            }
+            Boundary::End => {
+                self.2.discard(self.0);
+                self.1.discard();
+            }
+        }
         Ok(())
     }
 
@@ -127,7 +156,7 @@ where
         mode: &mut M,
     ) {
         self.1.discard();
-        let target = Quota::new(self.2).discard(self.0);
+        let target = self.2.discard(self.0);
         if target.report.is_pending() {
             mode.observe(life::Event::TaskCancelled(call));
         }

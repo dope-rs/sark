@@ -1,5 +1,5 @@
+use dope::manifold::network::listener::native;
 use o3::buffer::bytes::window::Snapshot;
-use std::net::IpAddr;
 use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, pin::Pin, ptr};
 
 use dope::{
@@ -11,6 +11,7 @@ use dope::{
         app::receive,
         network::{
             conn::{
+                Stated,
                 egress::{self, NonEmpty, exec},
                 slot::types::CloseGate,
             },
@@ -41,27 +42,31 @@ use sark_h1::{
 };
 use sark_http::payload::{
     fixed,
-    response::{Encode, bounded, dispatch, status::Code},
+    response::{Encode, bounded, dispatch, encoded, status::Code},
 };
 
-use crate::common::fields;
+use crate::common::{GROUP, fields};
 
 pub const PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA";
+pub const PADDED: &[u8] = b"HTTP/1.1 200 OK\r\n\
+x-first: one\r\nx-second:  two\r\n\
+Content-Length: 00000000000000000001\r\n\
+Date: Mon, 01 Jan 2026 00:00:00 GMT\r\n\r\nB";
 
-struct Overflow;
+struct Bounded<const LIMIT: usize>;
 
-impl bounded::Body for Overflow {
-    fn max_len(&self) -> usize {
-        usize::MAX
+impl<const LIMIT: usize> bounded::Body for Bounded<LIMIT> {
+    fn prepare(self) -> impl encoded::raw::Prepared {
+        (LIMIT, self)
     }
 }
 
-impl Encode for Overflow {
-    fn encode<W>(self, _: &mut W) -> Result<(), consume::Error>
+impl<const LIMIT: usize> Encode for Bounded<LIMIT> {
+    fn encode<W>(self, out: &mut W) -> Result<(), consume::Error>
     where
         W: Sink<Error = consume::Error>,
     {
-        Ok(())
+        out.write_slice(b"B")
     }
 }
 
@@ -108,8 +113,12 @@ pub struct Connection<'d> {
     pending: Option<NonEmpty<Content<'d>, bound::AtMost<0>>>,
 }
 
-type Native<'a, 'w, 'd, ID> =
-    conn::Ctx<'a, 'w, 'd, ID, Identity, Content<'d>, (), exec::Guaranteed<bound::AtMost<0>>>;
+type Native<'a, 'w, 'd, ID> = conn::Ctx<
+    'a,
+    'w,
+    'd,
+    conn::Bundle<'d, ID, Identity, Content<'d>, (), exec::Guaranteed<bound::AtMost<0>>>,
+>;
 
 pub struct App<'a> {
     pub reason: &'a [u8],
@@ -130,10 +139,10 @@ impl<'a> App<'a> {
             return;
         };
         let mut storage = MaybeUninit::uninit();
-        let reason = slot::raw::Vacant::new(&mut storage).insert((reason, ()));
+        let reason = slot::Vacant::new(&mut storage).insert((reason, ()));
         match native.try_send(reason, driver) {
             Ok(()) => {
-                native.close_after();
+                native.close_after(Stated::Handler);
                 if !native.control().is_closing() {
                     self.facts.record(Error::Closing);
                 }
@@ -144,7 +153,7 @@ impl<'a> App<'a> {
                 if !matches!(cause, body::Error::Deferred(_)) {
                     drop(reason);
                     self.facts.record(Error::Admit(cause));
-                    native.close_after();
+                    native.close_after(Stated::Handler);
                     return;
                 }
                 let (reason, ()) = reason.into_inner();
@@ -188,11 +197,11 @@ impl<'a> App<'a> {
             state.input.as_ref()
         };
         let suffix = input == b"D";
-        if !(suffix || input == b"AB" || input == b"C" || input == b"O") {
+        if !(suffix || input == b"AB" || input == b"C" || input == b"O" || input == b"P") {
             return Err(Error::Content);
         }
         let mut storage = MaybeUninit::uninit();
-        let mut output = write::raw::Output::try_new(&mut native, driver, &mut storage)
+        let mut output = write::raw::Turn::try_admit::<true>(&mut native, driver, &mut storage)
             .map_err(Error::Output)?;
         self.facts.routed.set(self.facts.routed.get() + 1);
         if input == b"C" {
@@ -201,13 +210,13 @@ impl<'a> App<'a> {
             )
             .map_err(Rejected::discard)
             .map_err(Error::Empty)?;
-            let output = write::raw::Output::stage(output, body);
-            let (output, _, charge) = write::raw::Output::measure(output);
+            let output = write::raw::Turn::stage(output, body);
+            let (output, _, charge) = write::raw::Staged::measure(output);
             if self.facts.failure.replace(Some(charge)).is_some() {
                 return Err(Error::Charge);
             }
             self.facts.checks[4].set(self.facts.checks[4].get() + 1);
-            let cause = match write::raw::Output::try_publish(output, (), End::Open) {
+            let cause = match write::raw::Staged::try_publish(output, (), End::Open) {
                 Ok(()) => return Err(Error::Bound(None)),
                 Err(cause) => cause,
             };
@@ -233,39 +242,55 @@ impl<'a> App<'a> {
                 return Err(Error::Bytes);
             }
         }
-        if input == b"O" {
-            use sark_h1::wire::{
-                output::{self, Encoder, Mode, Written},
-                response,
-            };
-            let result = dispatch::Transaction::<dispatch::Never>::encoded::<false, Code>(
-                Encoder::<_, _, _, _, false> {
-                    native: output,
-                    date: fields::HEADERS,
-                    mode: Mode::<()>::Plain,
-                    id: None,
-                    capture: &mut (),
-                    stream: (),
+        if input == b"O" || input == b"P" {
+            use sark_h1::{
+                session::Admitted,
+                wire::{
+                    output::{self, Encoder, Headers},
+                    response,
                 },
-                Code::OK,
-                (),
-                Overflow,
-            );
-            let Written::Rejected(next, cause) = result else {
-                return Err(Error::Overflow(None));
             };
-            output = next;
-            if !matches!(
-                cause,
-                wire::Failure::Output(output::Error::Wire(response::Error::PlanOverflow {
-                    current: 108,
-                    added: usize::MAX,
-                }))
-            ) {
-                return Err(Error::Overflow(Some(cause)));
-            }
-            if output.get_mut().header().into_mut() != PREFIX {
-                return Err(Error::Bytes);
+            let encoder = Encoder::<_, _, _, _, _, false> {
+                native: Admitted::new(output.get_mut()),
+                date: Headers::<()>::new(fields::DATE, fields::RESPONSE),
+                gzip: None::<&mut ()>,
+                id: None,
+                capture: &mut (),
+                stream: (),
+            };
+            if input == b"P" {
+                let output::raw::Written::Inline =
+                    dispatch::Transaction::<dispatch::Never>::encoded::<false, Code>(
+                        encoder,
+                        Code::OK,
+                        GROUP,
+                        Bounded::<1>,
+                    )
+                else {
+                    return Err(Error::Bytes);
+                };
+            } else {
+                let cause = match dispatch::Transaction::<dispatch::Never>::encoded::<false, Code>(
+                    encoder,
+                    Code::OK,
+                    (),
+                    Bounded::<{ usize::MAX }>,
+                ) {
+                    output::raw::Written::Rejected(cause) => cause,
+                    _ => return Err(Error::Overflow(None)),
+                };
+                if !matches!(
+                    cause,
+                    wire::Failure::Output(output::Error::Wire(response::Error::PlanOverflow {
+                        current: 94,
+                        added: usize::MAX,
+                    }))
+                ) {
+                    return Err(Error::Overflow(Some(cause)));
+                }
+                if output.get_mut().header().into_mut() != PREFIX {
+                    return Err(Error::Bytes);
+                }
             }
         }
         if suffix {
@@ -284,7 +309,7 @@ impl<'a> App<'a> {
             drop(output);
             return Ok(receive::Outcome::CloseAfter);
         }
-        write::raw::Output::finish(output, End::Open);
+        drop(write::raw::Turn::finish(output, End::Open));
         state.input.clear();
         self.facts.rejected.set(self.facts.rejected.get() + 1);
         state.pending = Some(
@@ -298,7 +323,7 @@ impl<'a> App<'a> {
             self.facts.permits.set(self.facts.permits.get() + 1);
         }
         if self.close_early {
-            native.close_after();
+            native.close_after(Stated::Handler);
         }
         self.finish(state, &mut native, driver);
         Ok(receive::Outcome::Continue)
@@ -309,20 +334,18 @@ impl<'w, 'a: 'd, 'd: 'w, ID: route::Identity> handler::Application<'w, 'd, ID> f
     type Conn = Connection<'d>;
     type Build = Infallible;
     type Wire = Identity;
+    type Native = native::Fixed;
     type WireFailure = failures::Close;
     type Activity = events::Enabled;
     type Closing = events::Enabled;
     type Egress = Content<'d>;
     type EgressTag = ();
     type EgressMode = exec::Guaranteed<bound::AtMost<0>>;
-    type Input = receive::Coupled;
+    type Input = receive::Delivery<receive::Borrowed, false, true>;
+    type Peer = ();
     const NOTIFY: bool = true;
 
-    fn connection(
-        self: Pin<&Self>,
-        _: &Seed,
-        _: Option<&IpAddr>,
-    ) -> Result<Self::Conn, Self::Build> {
+    fn connection(self: Pin<&Self>, _: &Seed, (): (), _: &()) -> Result<Self::Conn, Self::Build> {
         Ok(Connection::default())
     }
 
@@ -363,16 +386,7 @@ impl<'w, 'a: 'd, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self>
     fn wake(
         self: Pin<&mut Self>,
         state: &mut Connection<'d>,
-        mut native: conn::Ctx<
-            '_,
-            'w,
-            'd,
-            ID,
-            Identity,
-            Content<'d>,
-            (),
-            exec::Guaranteed<bound::AtMost<0>>,
-        >,
+        mut native: Native<'_, 'w, 'd, ID>,
         driver: &mut driver::Local<'d>,
         reason: events::Wake,
     ) {
@@ -385,7 +399,7 @@ impl<'w, 'a: 'd, 'd: 'w, ID: route::Identity> events::Activity<'w, 'd, ID, Self>
 impl<'w, 'a: 'd, 'd: 'w, ID: route::Identity> events::Closing<'w, 'd, ID, Self> for App<'a> {
     fn closing(self: Pin<&mut Self>, state: &mut Connection<'d>, end: events::End<'_, 'd, ID>) {
         match end {
-            events::End::Closing(_) => {
+            events::End::Closing { .. } => {
                 if state.pending.is_some() {
                     self.facts.record(Error::Pending);
                 }

@@ -1,3 +1,4 @@
+use o3::buffer::resident;
 use std::mem;
 
 use dope::core::driver::Seed;
@@ -63,12 +64,13 @@ impl<'d, ID: Identity> Phase<'d, ID> {
         ready: ready::Target<'d>,
         protocol: plan::Plan,
         seed: &Seed,
+        budget: resident::Budget<'d, ID::Path>,
     ) -> Result<(), close::Reason> {
         if matches!(self.resident, Some((_, Some(_)))) {
             return Err(close::Reason::Local(close::LocalOrigin::Superseded));
         }
         let (_, live) = self.resident.insert((lifetime.connection(), None));
-        match Active::new(ready, protocol, seed) {
+        match Active::new(ready, protocol, seed, budget) {
             Ok(active) => {
                 *live = Some(active);
                 self.terminal = None;

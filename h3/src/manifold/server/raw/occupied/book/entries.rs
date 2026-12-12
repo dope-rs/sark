@@ -1,33 +1,47 @@
 use crate::{
     conn::io::{replies::Pending, write::plan::Plan},
+    frame::ErrorCode,
     manifold::{
         Phase,
         encoder::pending::Initial,
         requests::{self, Error, Tag},
-        server,
+        server::{self, lane},
     },
 };
 use dope_quic::{stream::release, wire::stream};
 use o3::{
     alloc,
     depot::{
-        arena::{
-            hash::{
-                self, errors,
-                runtime::{self, Map},
-            },
-            slab::key,
-        },
-        queue::links::{self, Hook},
+        arena::slab::key,
+        array::Index,
+        capacity,
+        map::{self, keyed::exact::phase},
+        queue::indexed::lanes::entry,
     },
 };
 use sark_core::{
     body::credit::{self, Discard},
     duplex,
-    life::{self, Event, Outcome},
+    life::{self, Outcome},
+    manifold::schedule::{Block, Insert, LANES, Runtime, Wait, WorkClass},
 };
 use sark_http::payload::response::{Method, dispatch::chunk::Chunk, status::Code};
-use std::{marker::PhantomData, mem::size_of, pin::Pin, ptr};
+use std::{marker::PhantomData, pin::Pin, ptr};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::manifold) enum Pressure {}
+
+impl Block for Pressure {
+    fn wait(self) -> Wait {
+        match self {}
+    }
+}
+
+impl Pressure {
+    pub(in crate::manifold::server::raw) const fn lane<const WAIT: bool>() -> Index<LANES> {
+        WorkClass::Control.blocked_lane(if WAIT { Some(Wait::Egress) } else { None })
+    }
+}
 
 pub(in crate::manifold) struct Entries<
     'd,
@@ -35,149 +49,184 @@ pub(in crate::manifold) struct Entries<
     M: release::Mode,
     const ID: u8,
 > {
-    slots: runtime::Map<Slot<'d, A, M, ID>, Tag>,
-    ready: links::raw::Chain,
-    blocked: links::raw::Chain,
+    pub(in crate::manifold::server::raw::occupied) rows:
+        Runtime<key::Handle<Tag>, Slot<'d, A, M, ID>, Pressure>,
+}
+
+pub(in crate::manifold::server::raw) struct Row<
+    'a,
+    'd,
+    A: server::raw::Application<'d, ID>,
+    M: release::Mode,
+    const ID: u8,
+>(entry::raw::Slot<'a, key::Handle<Tag>, Slot<'d, A, M, ID>, LANES, phase::Occupied>);
+
+impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
+    Row<'_, 'd, A, M, ID>
+{
+    pub(in crate::manifold::server::raw) fn idle(&mut self) {
+        self.0.idle();
+    }
+
+    pub(in crate::manifold::server::raw) fn queue<const WAIT: bool, const ROTATE: bool>(&mut self) {
+        let lane = Pressure::lane::<WAIT>();
+        if ROTATE || self.0.lane() != Some(lane) {
+            self.0.move_to_back(lane);
+        }
+    }
+
+    pub(in crate::manifold::server::raw) fn wake_if_idle(mut self) {
+        if self.0.lane().is_none() {
+            self.0.move_to_back(Pressure::lane::<false>());
+        }
+    }
+
+    pub(in crate::manifold::server::raw) fn retire(self) {
+        self.0.retire();
+    }
 }
 
 impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
     Entries<'d, A, M, ID>
 {
-    pub(super) fn try_new(plan: hash::Plan) -> Result<Self, alloc::Error> {
+    pub(super) fn try_new(rows: map::Plan, limit: capacity::Count) -> Result<Self, alloc::Error> {
         Ok(Self {
-            slots: Map::try_new(plan)?,
-            ready: links::raw::Chain::new(),
-            blocked: links::raw::Chain::new(),
+            rows: Runtime::try_bounded(rows, limit)?,
         })
     }
 
-    pub(in crate::manifold) fn insert(
+    pub(in crate::manifold) fn stopped(
         &mut self,
         owner: requests::Identity,
-        entry: RequestEntry<'d, A, M, ID>,
-    ) -> Result<requests::Id, errors::Create<Tag>> {
-        use requests::Id;
-        let stream = owner.stream_id();
-        let vacant = self
-            .slots
-            .try_vacant(stream.number(), |slot| slot.identity.stream_id() == stream)?;
-        let value = Slot::new(owner, vacant.index(), entry);
-        let key = vacant.insert(value).key();
-        Ok(Id::from_entry(owner, key))
+    ) -> Result<requests::Id, ErrorCode> {
+        Ok(self.insert::<true>(owner)?.id())
+    }
+
+    fn insert<const STOPPED: bool>(
+        &mut self,
+        identity: requests::Identity,
+    ) -> Result<server::raw::Occupied<'_, 'd, A, M, ID>, ErrorCode> {
+        let key = identity.entry().ok_or(ErrorCode::Internal)?;
+        let vacant = self.rows.try_vacant(key).map_err(|refusal| match refusal {
+            Insert::Full { .. } => ErrorCode::ExcessiveLoad,
+            Insert::Occupied { .. } | Insert::Excluded { .. } => ErrorCode::Internal,
+        })?;
+        let mut row = vacant.insert(Slot {
+            identity,
+            finished: false,
+            method: Method::Other,
+            entry: if STOPPED {
+                server::raw::Entry::Stopped
+            } else {
+                server::raw::Entry::Reserved
+            },
+        });
+        let slot = row.as_mut_ptr().as_ptr();
+        Ok(server::raw::Occupied {
+            row: Row(row),
+            key,
+            slot,
+        })
+    }
+
+    fn at(&mut self, index: usize) -> Option<server::raw::Occupied<'_, 'd, A, M, ID>> {
+        let mut row = self.rows.entry_at_mut(index)?.into_inner();
+        let (key, slot) = (row.key(), row.as_mut_ptr().as_ptr());
+        Some(server::raw::Occupied {
+            row: Row(row),
+            key,
+            slot,
+        })
     }
 
     pub(in crate::manifold) fn reserve(
         &mut self,
         owner: requests::Identity,
-    ) -> Result<Reserved<'_, 'd, A, M, ID>, errors::Create<Tag>> {
-        use crate::manifold::server::raw::Entry;
-        let stream = owner.stream_id();
-        let vacant = self
-            .slots
-            .try_vacant(stream.number(), |slot| slot.identity.stream_id() == stream)?;
-        let value = Slot::new(owner, vacant.index(), Entry::Reserved);
-        let entry = vacant.insert(value);
+    ) -> Result<Reserved<'_, 'd, A, M, ID>, ErrorCode> {
         Ok(Reserved {
-            entry: server::raw::Occupied {
-                entry,
-                ready: &mut self.ready,
-                blocked: &mut self.blocked,
-            },
+            entry: self.insert::<false>(owner)?,
         })
     }
 
     pub(in crate::manifold) fn resolve(
         &mut self,
         owner: Option<requests::Identity>,
-        index: Option<u32>,
         finished: bool,
     ) -> Option<server::raw::Occupied<'_, 'd, A, M, ID>> {
-        let (owner, index) = (owner?, index?);
-        let mut entry = self.slots.entry_at(index as usize)?;
-        if entry.get().identity != owner {
-            return None;
-        }
+        let key = owner?.entry()?;
+        let mut row = self.rows.entry(key)?.into_inner();
+        let slot = row.as_mut_ptr().as_ptr();
+        let mut entry = server::raw::Occupied {
+            row: Row(row),
+            key,
+            slot,
+        };
         if finished {
-            entry.get_mut().finished = true;
+            entry.finished = true;
         }
-        Some(server::raw::Occupied {
-            entry,
-            ready: &mut self.ready,
-            blocked: &mut self.blocked,
-        })
+        Some(entry)
     }
 
-    pub(in crate::manifold) fn contains(&self, id: requests::Id) -> bool {
-        matches!(self.slots.get(id.entry()), Some(slot) if slot.identity == id.identity())
+    pub(in crate::manifold) fn contains(&self, owner: requests::Identity) -> bool {
+        owner.entry().is_some_and(|key| self.rows.contains(key))
     }
 
-    pub(in crate::manifold) fn phase(&self, owner: requests::Identity, index: u32) -> Phase {
-        match self.slots.key_value_at(index as usize) {
-            Some((_, slot)) if slot.identity == owner => slot.entry.phase(),
+    pub(in crate::manifold) fn phase(&self, owner: requests::Identity) -> Phase {
+        match owner.entry().and_then(|key| self.rows.get(key)) {
+            Some(slot) if slot.identity == owner => slot.entry.phase(),
             _ => Phase::Missing,
         }
     }
 
     pub(in crate::manifold) fn reserved(&self) -> impl Iterator<Item = requests::Identity> + '_ {
-        use crate::manifold::server::raw::Entry;
-        self.slots
+        use server::raw::Entry;
+        self.rows
             .values()
             .filter_map(|slot| matches!(&slot.entry, Entry::Reserved).then_some(slot.identity))
     }
 
-    pub(in crate::manifold) fn try_id(
-        &self,
-        key: key::Handle<runtime::Domain<Tag>>,
-    ) -> Option<requests::Id> {
+    pub(in crate::manifold) fn try_id(&self, key: key::Handle<Tag>) -> Option<requests::Id> {
         use requests::Id;
-        let slot = self.slots.get(key)?;
-        Some(Id::from_entry(slot.identity, key))
+        Some(Id::from_entry(self.rows.get(key)?.identity, key))
     }
 
     pub(in crate::manifold) fn entry(
         &mut self,
         id: requests::Id,
     ) -> Result<server::raw::Occupied<'_, 'd, A, M, ID>, Error> {
-        let entry = self.slots.entry(id.entry()).map_err(Error::Lookup)?;
-        if entry.get().identity != id.identity() {
+        let key = id.entry();
+        let mut row = self.rows.entry(key).ok_or(Error::Lookup)?.into_inner();
+        let slot = row.as_mut_ptr().as_ptr();
+        if unsafe { ptr::addr_of!((*slot).identity).read() } != id.identity() {
             return Err(Error::Identity);
         }
         Ok(server::raw::Occupied {
-            entry,
-            ready: &mut self.ready,
-            blocked: &mut self.blocked,
+            row: Row(row),
+            key,
+            slot,
         })
     }
 
     pub(in crate::manifold::server::raw) fn front<const WAIT: bool>(
         &mut self,
     ) -> Option<server::raw::Occupied<'_, 'd, A, M, ID>> {
-        let index = if WAIT {
-            self.blocked.first()
-        } else {
-            self.ready.first()
-        }?;
-        // SAFETY: this lane retains its live indexed front in the same request table.
-        let entry = unsafe { hash::raw::Core::bind(&mut self.slots, index) };
+        let mut row = self.rows.front(Pressure::lane::<WAIT>())?;
+        let (key, slot) = (row.key(), row.as_mut_ptr().as_ptr());
         Some(server::raw::Occupied {
-            entry,
-            ready: &mut self.ready,
-            blocked: &mut self.blocked,
+            row: Row(row),
+            key,
+            slot,
         })
     }
 
     pub(in crate::manifold) fn resume(&mut self) {
-        if let Some(mut entry) = self.front::<true>() {
-            entry.queue::<false, false>();
+        if let Some(mut row) = self.rows.front(Pressure::lane::<true>()) {
+            row.move_to_back(Pressure::lane::<false>());
         }
     }
 
     pub(in crate::manifold) fn is_empty<const WAIT: bool>(&self) -> bool {
-        if WAIT {
-            self.blocked.is_empty()
-        } else {
-            self.ready.is_empty()
-        }
+        self.rows.is_vacant(Pressure::lane::<WAIT>())
     }
 
     /// Removes every resident entry through its canonical queue membership,
@@ -192,29 +241,21 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
     where
         O: life::Mode<C, stream::Id, Retention = M>,
     {
-        use crate::manifold::server::raw::Entry;
-        use requests::Id;
-        for index in 0..self.slots.capacity() {
-            let Some(slot) = self.slots.entry_at(index) else {
+        use server::raw::Entry;
+        for index in 0..self.rows.capacity() {
+            let Some(mut slot) = self.at(index) else {
                 continue;
             };
-            let key = slot.key();
-            let mut occupied = server::raw::Occupied {
-                entry: slot,
-                ready: &mut self.ready,
-                blocked: &mut self.blocked,
-            };
-            occupied.idle();
-            let mut slot = occupied.entry;
-            let id = Id::from_entry(slot.get().identity, key);
+            slot.idle();
+            let id = slot.id();
             let flow = {
                 use life::exchange::Id;
                 Id::new(handle, id.stream_id())
             };
-            let place = ptr::from_mut(&mut slot.get_mut().entry);
+            let place = ptr::from_mut(&mut slot.entry);
             match unsafe { &mut *place } {
                 Entry::Stopped => {
-                    slot.discard();
+                    slot.remove::<false>();
                     continue;
                 }
                 Entry::Reserved | Entry::Responding(_) | Entry::Finishing => {}
@@ -232,39 +273,14 @@ impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8>
                 Entry::Duplex(state) => {
                     drop(unsafe { server::raw::take_slot(place, state) });
                 }
-                Entry::Active(task) => {
-                    let task = unsafe { ptr::from_mut(task).read() };
-                    unsafe { server::raw::stop(place) };
-                    let _ = A::discard_task(app.as_mut(), task);
-                    life.observe(Event::TaskCancelled(flow));
-                }
-                Entry::Streaming(task) => {
-                    let task = unsafe { ptr::from_mut(task).read() };
-                    unsafe { server::raw::stop(place) };
-                    let _ = A::discard_task(app.as_mut(), task);
-                }
-                Entry::Initial(response, task) => {
-                    let task = unsafe { ptr::from_mut(task).read() };
-                    let response = unsafe { server::raw::take_slot(place, response) };
-                    let _ = A::discard_task(app.as_mut(), task);
-                    drop(response);
-                }
-                Entry::Chunk(chunk, task) | Entry::FinalChunk(chunk, task) => {
-                    let task = unsafe { ptr::from_mut(task).read() };
-                    let chunk = unsafe { server::raw::take_slot(place, chunk) };
-                    let _ = A::discard_task(app.as_mut(), task);
-                    drop(chunk);
-                }
-                Entry::Response(response) | Entry::Closing(response) => {
-                    drop(unsafe { server::raw::take_slot(place, response) });
-                }
+                _ => drop(unsafe { Entry::release(place, app.as_mut(), life, flow) }),
             }
-            slot.discard();
+            slot.remove::<false>();
             flow.retire(life, Outcome::Cancelled);
         }
         Residual {
-            entries: self.slots.len(),
-            ready: usize::from(!self.ready.is_empty() || !self.blocked.is_empty()),
+            entries: self.rows.len(),
+            ready: usize::from(self.rows.has_work()),
         }
     }
 }
@@ -284,59 +300,12 @@ type RequestEntry<'d, A, M, const ID: u8> = server::raw::Entry<
     Plan<Chunk<'d>>,
 >;
 
-pub(in crate::manifold) struct Slot<
-    'd,
-    A: server::raw::Application<'d, ID>,
-    M: release::Mode,
-    const ID: u8,
-> {
+pub struct Slot<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> {
     pub(in crate::manifold::server::raw) identity: requests::Identity,
     pub(in crate::manifold::server::raw) finished: bool,
     pub(in crate::manifold::server::raw) method: Method,
-    pub(in crate::manifold::server::raw) queue: Queue,
     pub(in crate::manifold) entry: RequestEntry<'d, A, M, ID>,
-    pub(in crate::manifold::server::raw) ready: links::Hook,
 }
-
-impl<'d, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8> Slot<'d, A, M, ID> {
-    fn new(
-        identity: requests::Identity,
-        index: links::Index,
-        entry: RequestEntry<'d, A, M, ID>,
-    ) -> Self {
-        Self {
-            identity,
-            finished: false,
-            method: Method::Other,
-            queue: Queue::Idle,
-            entry,
-            ready: Hook::new(index),
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::manifold) enum Queue {
-    Idle,
-    Ready,
-    Blocked,
-}
-
-impl Queue {
-    pub(in crate::manifold::server::raw::occupied) fn chain<'a>(
-        self,
-        ready: &'a links::raw::Chain,
-        blocked: &'a links::raw::Chain,
-    ) -> Option<&'a links::raw::Chain> {
-        match self {
-            Self::Ready => Some(ready),
-            Self::Blocked => Some(blocked),
-            Self::Idle => None,
-        }
-    }
-}
-
-const _: () = assert!(size_of::<Queue>() == 1);
 
 #[repr(C)]
 pub(in crate::manifold::server::raw) struct Payload<T, U = ()> {
@@ -360,21 +329,18 @@ impl<'a, 'd, A: server::raw::Application<'d, ID>, M: release::Mode, const ID: u8
     Reserved<'a, 'd, A, M, ID>
 {
     pub(in crate::manifold) fn id(&self) -> requests::Id {
-        use requests::Id;
-        let entry = &self.entry.entry;
-        Id::from_entry(entry.get().identity, entry.key())
+        self.entry.id()
     }
 
-    pub(in crate::manifold) fn discard(self) {
-        self.entry.entry.discard();
-    }
-
-    pub(in crate::manifold) fn input<O: credit::Origin>(
+    pub(in crate::manifold) fn input<X, O: credit::Origin>(
         self,
         _: &credit::raw::Ledger<'_, O>,
-    ) -> server::raw::Input<'a, 'd, A, M, O, ID, true> {
+    ) -> server::raw::Input<'a, 'd, X, O, ID, true>
+    where
+        X: lane::Plan<'d, ID, App = A, Retention = M>,
+    {
         server::raw::Input {
-            slot: self.entry.entry.as_ptr(),
+            slot: self.entry.slot,
             live: self.entry,
             origin: PhantomData,
         }

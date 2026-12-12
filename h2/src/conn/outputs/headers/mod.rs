@@ -1,4 +1,4 @@
-use core::{mem::MaybeUninit, ops::ControlFlow};
+use core::ops::ControlFlow;
 use dynamic::{hash, mode, plan};
 use o3::buffer::pool;
 use sark_http::{
@@ -9,9 +9,8 @@ use sark_http::{
 use crate::{
     conn::{
         self, build, config,
-        outputs::{self, limits, modes, wire},
+        outputs::{limits, wire},
     },
-    frame,
     hpack::encode::{self, fields},
     stream,
 };
@@ -114,30 +113,6 @@ impl Encoder {
         ControlFlow::Continue(())
     }
 
-    pub(in crate::conn) fn tail<'a, S: field::Source>(
-        &self,
-        outbound: Option<&'a mut outputs::Outbound<'_>>,
-        peer: &config::Settings,
-    ) -> Option<&'a mut [MaybeUninit<u8>]> {
-        let out = outbound?;
-        let upper = S::SECTION_SIZE?.checked_add(limits::Capacity::BLOCK_SLACK)?;
-        let capacity = self.blocks.capacity().get() as usize;
-        let cutoff = capacity.div_ceil(2);
-        if upper > peer.max_frame_size.into_usize() || upper + frame::HEADER_LEN >= cutoff {
-            return None;
-        }
-        let room = out.room::<modes::Buffered>()?;
-        if room < capacity {
-            return None;
-        }
-        let bytes = out.bytes.tail(capacity);
-        if bytes.len() == capacity {
-            Some(bytes)
-        } else {
-            None
-        }
-    }
-
     pub(in crate::conn) fn can_encode(&self) -> bool {
         self.blocks.available() != 0
     }
@@ -155,7 +130,7 @@ impl Encoder {
         peer: &config::Settings,
         mut wire: wire::Wire<'_>,
         method: Option<&mut response::Method>,
-    ) -> Result<usize, conn::Error> {
+    ) -> Result<u32, conn::Error> {
         let capacity = self.capacity.list();
         let limit = peer
             .max_header_list_size

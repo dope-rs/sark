@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use dope_quic::stream::send::Buffer;
 use dope_quic::wire::varint::VarInt;
 use o3::{
@@ -93,7 +95,7 @@ impl Write for output::Write<'_> {
             } => return None,
             Content::Data { payload, .. } => {
                 return Some(match payload {
-                    Some(payload) => hold::Charge::from(payload),
+                    Some(payload) => *payload.write_charge(&mut MaybeUninit::uninit()),
                     None => hold::Charge::default(),
                 });
             }

@@ -1,9 +1,8 @@
 use crate::{
     Cursor, View, session,
-    wire::{self, InputError, recv::BODY_CAPACITY},
+    wire::{self, InputError},
 };
 use core::num::NonZero;
-use o3::buffer::bytes::window::Snapshot;
 use o3::{
     buffer::{
         Residency as _,
@@ -19,7 +18,7 @@ use sark_core::{
 use sark_http::{h1::head::line, request::Layout};
 
 impl<'input, 'cursor, 'fresh, Q, Line>
-    session::raw::ReadHead<'input, 'cursor, 'fresh, true, Q, Wire, Line>
+    session::raw::ReadHead<'input, 'cursor, 'fresh, Q, Wire, Line>
     for line::Request<&'input mut Cursor<'cursor, 'fresh>>
 where
     Q: route::Schema,
@@ -60,69 +59,12 @@ where
     }
 }
 
-impl<'input, 'cursor, 'fresh, Q, Line>
-    session::raw::ReadHead<'input, 'cursor, 'fresh, false, Q, Wire, Line>
-    for (
-        line::Request<Snapshot<BODY_CAPACITY>>,
-        &'input mut Cursor<'cursor, 'fresh>,
-    )
-where
-    Q: route::Schema,
-{
-    type Complete<'loan> = <Wire as Projection<Q>>::Data<storage::Shared>;
-    type Rejected = storage::Shared;
-
-    unsafe fn borrowed(
-        &self,
-        end: NonZero<u32>,
-        layout: Layout,
-        params: Q::RawParams,
-        fields: Q::RawHeaders,
-    ) -> Result<<Wire as Projection<Q>>::Data<&[u8]>, wire::Failure> {
-        unsafe { borrowed_head::<Q>(self.0.as_ref(), end, layout, params, fields) }
-    }
-
-    unsafe fn retained(
-        &self,
-        end: NonZero<u32>,
-        layout: Layout,
-        params: Q::RawParams,
-        fields: Q::RawHeaders,
-    ) -> Result<<Wire as Projection<Q>>::Data<storage::Shared>, wire::Failure> {
-        unsafe { retained_head::<Q>(View::Buffered(self.0.view()), end, layout, params, fields) }
-    }
-
-    unsafe fn complete<'loan>(
-        source: line::Request<Snapshot<BODY_CAPACITY>>,
-        _: View<'loan>,
-        end: NonZero<u32>,
-        layout: Layout,
-        params: Q::RawParams,
-        fields: Q::RawHeaders,
-    ) -> Result<Self::Complete<'loan>, Rejected<storage::Shared, wire::Failure>> {
-        let owner = source
-            .into_source()
-            .freeze()
-            .project(0..end.get() as usize)
-            .map_err(|rejected| {
-                let (owner, error) = rejected.into_parts();
-                Rejected::new(owner, wire::Failure::Input(InputError::Range(error)))
-            })?;
-        unsafe { request::raw::Parsed::try_bind(owner, layout, params, fields) }.map_err(
-            |rejected| {
-                let (owner, error) = rejected.into_parts();
-                Rejected::new(owner, wire::Failure::Bind(error))
-            },
-        )
-    }
-}
-
-impl<'input, 'cursor, 'fresh, const FRESH: bool, Q, T, Line, O>
-    session::raw::ReadHead<'input, 'cursor, 'fresh, FRESH, Q, Values<T>, Line> for O
+impl<'input, 'cursor, 'fresh, Q, T, Line, O>
+    session::raw::ReadHead<'input, 'cursor, 'fresh, Q, Values<T>, Line> for O
 where
     Q: route::Schema<Frame = proof::Maybe, RawParams = ()>,
     T: From<Q::RawHeaders> + Copy,
-    O: session::raw::Seal<'input, 'cursor, 'fresh, FRESH>,
+    O: session::raw::Seal<'input, 'cursor, 'fresh>,
 {
     type Complete<'loan> = Values<T, Self::Source>;
     type Rejected = ();

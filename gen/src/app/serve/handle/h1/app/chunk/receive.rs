@@ -8,11 +8,10 @@ use crate::{
                 Context,
                 h1::{
                     app::chunk::headers::{head_entries, response_storage},
-                    plan::{self, H1Plan},
-                    route,
+                    plan::H1Plan,
                 },
-                head,
-                task::body::{Phase, Stage},
+                head::target,
+                task::body::Stage,
             },
             task::Task,
         },
@@ -56,9 +55,7 @@ fn resume_selection(
         ))
     };
     quote! {
-        let mut #selected = #http::o3::mem::slot::raw::Vacant::new(
-            &mut *#root.cast::<::core::mem::MaybeUninit<#layout>>(),
-        ).assume_init();
+        let mut #selected = #http::o3::mem::slot::raw::Adopt::occupied(#root.cast::<#layout>());
         let #progress = {
             let #h1::session::raw::Input {
                 request: #core::decode::raw::Buffered { body: #body, .. },
@@ -75,7 +72,6 @@ fn buffered_inputs(
     direct: &Flat,
     index: usize,
     item: &RouteSpec<'_, Mode<'_>>,
-    request: &TokenStream,
     task: Option<Task<'_, '_>>,
 ) -> TokenStream {
     let paths = context.paths;
@@ -83,8 +79,6 @@ fn buffered_inputs(
     let names = &context.plan.spec.state_generics;
     let root = names.ident("__request_state");
     let state = &plan.state.name;
-    let tag = &plan.state.tag;
-    let limits = route::chunk_limit(paths, item);
     let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
     let env = names.lifetime("env");
     let head = quote!(<Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>);
@@ -104,14 +98,14 @@ fn buffered_inputs(
         (
             quote!(true, 0, #family, true),
             TokenStream::new(),
-            quote!(#h1::session::raw::Resources { app: *#this.#f_state, date: (), gzip: (), stream: (), quota: [] }),
+            quote!(#h1::session::raw::Resources { app: *#this.#f_state, gzip: (), stream: (), quota: [] }),
         )
     } else {
         let (polled, reserve, quota, storage, gzip) = response_storage(context, direct, item, task);
         (
             quote!(#polled, _, 0, false),
             storage,
-            quote!(#h1::session::raw::Resources { app: *#this.#f_state, date: (), gzip: #gzip, stream: #reserve, quota: #quota }),
+            quote!(#h1::session::raw::Resources { app: *#this.#f_state, gzip: #gzip, stream: #reserve, quota: #quota }),
         )
     };
     let mutable = (!storage.is_empty()).then(|| quote!(mut));
@@ -121,19 +115,24 @@ fn buffered_inputs(
         .into_iter()
         .filter(|fixed| !fixed || !item.is_bodyless())
         .map(|fixed| {
-            let product =
-                Stage::Buffered(Phase::Open).h1_product(paths, names, tag, request, None, fixed);
-            let codec = product.codec;
-            let layout = product.layout;
-            let select = resume_selection(paths, names, &layout, &codec, fixed, limits.clone());
+            let row = &plan.state.inputs[index];
+            let layout = &row.open[usize::from(fixed)];
+            let select = resume_selection(
+                paths,
+                names,
+                layout,
+                &row.codec,
+                fixed,
+                quote!(#head::LIMIT.chunked()),
+            );
             let phase = if fixed { "Fixed" } else { "Chunked" };
             let variant = format_ident!("Input{phase}{index:04}");
             quote! {
                 #state::#variant { .. } => {
                     #proof
-                    let #mutable #this = self.project();
+                    let #mutable #this = self.as_mut().project();
                     #storage
-                    return unsafe { #select #call };
+                    unsafe { #select #call }
                 },
             }
         });
@@ -145,21 +144,16 @@ fn task_work(
     plan: &H1Plan<'_, '_>,
     variant: &syn::Ident,
     next_tag: &syn::Ident,
-    schema: &TokenStream,
-    fiber: &Fiber<'_>,
-    fixed: bool,
+    layout: &TokenStream,
 ) -> TokenStream {
     let names = &plan.source.spec.state_generics;
     let state = &plan.state.name;
     let tag = &plan.state.tag;
     let root = names.ident("__request_state");
     let h1 = &paths.h1;
-    let layout = Stage::Receiving(Phase::Open)
-        .h1_product(paths, names, tag, schema, Some(fiber.body), fixed)
-        .layout;
     let [input, turn, life, native] = names.idents(["input", "turn", "lifecycle", "native"]);
     quote! {
-        #state::#variant { .. } => return unsafe {
+        #state::#variant { .. } => unsafe {
             <#layout>::work::<Self, _, _>(#input, #h1::session::raw::RequestScope::new(#root, #turn, #life), 0 as #tag, #next_tag, #native)
         },
     }
@@ -169,8 +163,6 @@ fn task_finish(
     context: &Context<'_, '_, '_>,
     plan: &H1Plan<'_, '_>,
     index: usize,
-    task: Task<'_, '_>,
-    fiber: &Fiber<'_>,
     buffered: bool,
 ) -> TokenStream {
     let paths = context.paths;
@@ -179,36 +171,20 @@ fn task_finish(
     let [identity, wire, mode] = names.idents(["__ID", "__W", "__M"]);
     let root = names.ident("__request_state");
     let h1 = &paths.h1;
-    let route = task.route();
-    let app = context.plan.spec.state.ty();
-    let core = &paths.core;
-    let schema = quote!(<#route as #core::manifold::Route<#app>>::Request);
     let state = &plan.state.name;
-    let tag = &plan.state.tag;
     let variant = if buffered {
         format_ident!("FinishBuffered{index:04}")
     } else {
         format_ident!("Finish{index:04}")
     };
-    let stage = if buffered {
-        Stage::BufferedFinish
-    } else {
-        Stage::Receiving(Phase::Finished)
-    };
-    let layout = stage
-        .h1_product(paths, names, tag, &schema, Some(fiber.body), false)
-        .layout;
     let [input, turn, life, native] = names.idents(["input", "turn", "lifecycle", "native"]);
     let state_ty = &plan.state.ty;
     quote! {
         #state::#variant { .. } => {
             unsafe {
-                const {
-                    assert!(::core::mem::size_of::<#state_ty>() >= ::core::mem::size_of::<#layout>());
-                    assert!(::core::mem::align_of::<#state_ty>() >= ::core::mem::align_of::<#layout>());
-                }
+                const { <#state_ty>::__INPUT_LAYOUT };
                 <Self as #h1::session::raw::Task<#env, 'd, #identity, #wire, #mode, #index>>::finish::<#buffered>(
-                    self, #input, #h1::session::raw::RequestScope::new(#root, #turn, #life), #native,
+                    self.as_mut(), #input, #h1::session::raw::RequestScope::new(#root, #turn, #life), #native,
                 )
             }
         }
@@ -219,7 +195,6 @@ fn task_input(
     context: &Context<'_, '_, '_>,
     plan: &H1Plan<'_, '_>,
     index: usize,
-    task: Task<'_, '_>,
     fiber: &Fiber<'_>,
     fixed: bool,
 ) -> TokenStream {
@@ -229,8 +204,6 @@ fn task_input(
     let [identity, wire, mode] = names.idents(["__ID", "__W", "__M"]);
     let root = names.ident("__request_state");
     let h1 = &paths.h1;
-    let app = context.plan.spec.state.ty();
-    let request = task.route.entry.schema(paths, app, &env);
     let state = &plan.state.name;
     let tag = &plan.state.tag;
     let state_ty = &plan.state.ty;
@@ -239,32 +212,22 @@ fn task_input(
     let discard = matches!(fiber.body, inputs::Body::Discarded);
     let build = matches!(fiber.body, inputs::Body::Json);
     let finished = matches!(fiber.body, inputs::Body::Json | inputs::Body::Contiguous);
-    let product = Stage::Receiving(Phase::Open).h1_product(
-        paths,
-        names,
-        tag,
-        &request,
-        Some(fiber.body),
-        fixed,
-    );
-    let layout = product.layout;
-    let terminal = Stage::Receiving(Phase::Finished)
-        .h1_product(paths, names, tag, &request, Some(fiber.body), false)
-        .layout;
+    let row = &plan.state.inputs[index];
+    let layout = &row.open[usize::from(fixed)];
+    let terminal = &row.finish;
     let [input, turn, life, native] = names.idents(["input", "turn", "lifecycle", "native"]);
     let method = if discard {
         format_ident!("discard")
     } else {
         format_ident!("resume")
     };
-    let codec = product.codec;
     let select = resume_selection(
         paths,
         names,
-        &layout,
-        &codec,
+        layout,
+        &row.codec,
         fixed,
-        route::chunk_limit(paths, task.route),
+        quote!(<Self as #h1::session::raw::Head<#env, 'd, #identity, #wire, #mode, #index>>::LIMIT.chunked()),
     );
     let [selected, progress] = names.idents(["__selected_input", "__progress"]);
     let extent = if fixed {
@@ -308,7 +271,7 @@ fn task_input(
                 <Self as #h1::session::raw::Task<#env, 'd, #identity, #wire, #mode, #index>>::#method::<
                     #build_a #extent, #frame, _,
                 >(
-                    self, #progress, #input, #h1::session::raw::RequestScope::new(#root, #turn, #life),
+                    self.as_mut(), #progress, #input, #h1::session::raw::RequestScope::new(#root, #turn, #life),
                     #work #finished #native,
                 )
             }
@@ -320,46 +283,104 @@ pub(super) fn arms(
     paths: &Paths,
     context: &Context<'_, '_, '_>,
     plan: &H1Plan<'_, '_>,
-    select: &head::Names,
     direct: &Flat,
-) -> [TokenStream; 4] {
+) -> [TokenStream; 3] {
     let names = &context.plan.spec.state_generics;
     let core = &paths.core;
-    let state = &plan.state.name;
     let tag = &plan.state.tag;
-    let choice = &select.head_route_ident;
-    let app = context.plan.spec.state.ty();
-    let env = names.lifetime("env");
+    let path = format_ident!("{}HeadPath", context.plan.spec.name);
+    let h1 = &paths.h1;
     let [params, captures] = names.idents(["params", "captures"]);
+    let [stage, fields] = names.idents(["__head_stage", "__query_fields"]);
+    let choice = format_ident!("{}HeadRoute", context.plan.spec.name);
+    let http = &paths.http;
+    let [input, line, key, target, end] = names.idents([
+        "input",
+        "line",
+        "__line_method",
+        "__line_target",
+        "__line_end",
+    ]);
     let mut fresh = TokenStream::new();
-    let mut retained = TokenStream::new();
-    let mut stored = TokenStream::new();
+    let mut exact = TokenStream::new();
     let mut receive = TokenStream::new();
     for (index, item) in plan.heads() {
         let variant = &item.prepared;
-        let pattern = quote!(#choice::#variant { captures: #captures, .. });
-        let request = item.entry.schema(paths, app, &env);
-        let line_ty = route::line_type(paths, &request, item.entry);
+        let request = &item.schema;
+        let take = if target::is_scalar(item.entry) {
+            quote! {
+                let (#captures, #fields) = match #stage {
+                    ::core::ops::ControlFlow::Continue((_, #captures, _)) =>
+                        (*#captures, #h1::session::raw::Query::default()),
+                    ::core::ops::ControlFlow::Break(query) =>
+                        ((), #h1::session::raw::Query::ready(
+                            <<#request as #core::route::Schema>::Head as #core::request::raw::Compressed<#request>>::query_fields(query),
+                        )),
+                };
+            }
+        } else {
+            quote! {
+                let (_, #captures, _) = #stage;
+                let #captures = *#captures;
+                let #fields = #h1::session::raw::Query::default();
+            }
+        };
+        let pattern = quote!(#path::#variant(#stage));
         let params_v = if context.plan.spec.route_plan.has_params(index) {
             quote!(<<#request as #core::route::Schema>::RawParams
                 as #core::route::Params>::from_match(#captures))
         } else {
             quote!(())
         };
-        let [fresh_e, retain_e, stored_e] =
-            head_entries(paths, context, plan, index, item, &request, &line_ty);
-        fresh.extend(quote!(#pattern => { let #params = #params_v; #fresh_e },));
-        retained.extend(quote!(#pattern => { let #params = #params_v; #retain_e },));
-        let head = plan::State::head(index);
-        stored.extend(quote!(#state::#head { .. } => { #stored_e },));
+        let fresh_e = head_entries(paths, context, index, item, request);
+        if !context.plan.spec.route_plan.has_params(index) {
+            let (open, reader, close) = if target::is_scalar(item.entry) {
+                let query = item.entry.request.query;
+                (
+                    quote!(let mut #fields = #h1::session::raw::Eager::<#request, #query>(
+                        #h1::session::raw::Query::default(),
+                    );),
+                    quote!(::core::option::Option::Some(&mut #fields)),
+                    quote!(let #fields = #fields.0;),
+                )
+            } else {
+                (
+                    TokenStream::new(),
+                    quote!(::core::option::Option::<&mut ::core::convert::Infallible>::None),
+                    quote!(let #fields = #h1::session::raw::Query::default();),
+                )
+            };
+            exact.extend(quote! {
+                #choice::#variant { path_end, .. } => {
+                    let #end = *path_end;
+                    if #target.get(#end) == ::core::option::Option::Some(&b' ') {
+                        if let ::core::option::Option::Some(#line) =
+                            #http::h1::head::line::Request::matched(&mut *#input, #key, #end)
+                        {
+                            let #params = ();
+                            let #fields = #h1::session::raw::Query::default();
+                            #fresh_e
+                        }
+                    } else {
+                        #open
+                        if let ::core::option::Option::Some(#line) =
+                            #http::h1::head::line::Request::queried(&mut *#input, #key, #end, #reader)
+                        {
+                            #close
+                            let #params = ();
+                            #fresh_e
+                        }
+                    }
+                }
+            });
+        }
+        fresh.extend(quote!(#pattern => { #take let #params = #params_v; #fresh_e },));
         if item.entry.mode.is_upgrade() {
             continue;
         }
         match &item.mode {
             Mode::Sync | Mode::Duplex { .. } => {
-                receive.extend(buffered_inputs(
-                    context, plan, direct, index, item, &request, None,
-                ));
+                receive.extend(buffered_inputs(context, plan, direct, index, item, None));
             }
             Mode::Stream { task } => {
                 receive.extend(buffered_inputs(
@@ -368,23 +389,16 @@ pub(super) fn arms(
                     direct,
                     index,
                     item,
-                    &request,
                     Some(Task::new(item, task)),
                 ));
             }
-            Mode::Fiber { task, fiber } => {
-                let task = Task::new(item, task);
+            Mode::Fiber { fiber, .. } => {
                 for (phase, stage, fixed) in Stage::h1(&item.mode, item.is_bodyless()) {
-                    if matches!(
-                        stage,
-                        Stage::Receiving(Phase::Finished) | Stage::BufferedFinish
-                    ) {
+                    if stage.is_h1_done() {
                         receive.extend(task_finish(
                             context,
                             plan,
                             index,
-                            task,
-                            fiber,
                             stage == Stage::BufferedFinish,
                         ));
                     } else if phase == "WorkFixed" || phase == "WorkChunked" {
@@ -392,14 +406,18 @@ pub(super) fn arms(
                         let phase_in = if fixed { "InputFixed" } else { "InputChunked" };
                         let next_tag = format_ident!("{tag}{phase_in}{index:04}");
                         receive.extend(task_work(
-                            paths, plan, &variant, &next_tag, &request, fiber, fixed,
+                            paths,
+                            plan,
+                            &variant,
+                            &next_tag,
+                            &plan.state.inputs[index].open[usize::from(fixed)],
                         ));
                     } else {
-                        receive.extend(task_input(context, plan, index, task, fiber, fixed));
+                        receive.extend(task_input(context, plan, index, fiber, fixed));
                     }
                 }
             }
         }
     }
-    [fresh, retained, stored, receive]
+    [fresh, exact, receive]
 }

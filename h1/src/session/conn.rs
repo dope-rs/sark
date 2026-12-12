@@ -1,16 +1,19 @@
+use crate::session::output::Polling;
 use crate::{
     pump,
     server::deadline,
-    session::{self, Dispatch, Flow, Request, output, upgrade},
+    session::{self, AfterSend, Dispatch, Request, Run, output, upgrade},
     switch::{self, Engine},
     wire::{head::Connection, recv::BODY_CAPACITY},
 };
+use dope::manifold::network::conn::setup::Native;
 use dope::{
     core::driver::{self, route::Identity},
     manifold::{
         app::receive::Outcome,
         network::{
             conn::{
+                Stated,
                 egress::{Pending, exec, reserve},
                 slot::types::CloseGate,
             },
@@ -30,17 +33,19 @@ use sark_core::{
     life::{self, audit::Snapshot, sequence},
     manifold::Content,
 };
+use sark_http::preface::Prefix;
 use std::{mem, pin::Pin};
 
 pub struct Conn<'d, R, A, S, T> {
     pub recv: window::Snapshot<BODY_CAPACITY>,
+    pub prefix: Prefix,
     pub receive: session::raw::Receive,
     pub state: R,
     pub response: output::raw::Response<'d, A, S>,
     pub transitions: T,
 }
 
-impl<R: Request, A: output::Activity, S, T> Conn<'_, R, A, S, T> {
+impl<'d, R: Request, A: output::Activity, S, T> Conn<'d, R, A, S, T> {
     pub fn can_resume(&self) -> bool {
         self.state.has_work()
             || (self.response.connection == Connection::KeepAlive && !self.recv.is_empty())
@@ -48,6 +53,38 @@ impl<R: Request, A: output::Activity, S, T> Conn<'_, R, A, S, T> {
 
     pub fn has_work(&self) -> bool {
         self.can_resume() || self.response.reason.is_some() || self.response.active.is_active()
+    }
+
+    pub(super) fn next_send(&self, mode: switch::Mode) -> session::Resume<'d> {
+        if !matches!(mode, switch::Mode::Http) {
+            session::Resume::Idle
+        } else if let Some(reason) = self.response.reason {
+            session::Resume::Reason(reason)
+        } else if self.response.connection == Connection::KeepAlive && self.can_resume() {
+            session::Resume::Input
+        } else {
+            session::Resume::Idle
+        }
+    }
+
+    fn sent(&self, mode: switch::Mode) -> session::Sent<'d> {
+        if !matches!(mode, switch::Mode::Raw(_)) && self.response.active.is_active() {
+            session::Sent::Poll
+        } else {
+            session::Sent::Resume(self.next_send(mode))
+        }
+    }
+
+    pub fn after_send<ID: Identity, L: deadline::Mode<'d, ID>>(&self) -> Option<AfterSend<'d>>
+    where
+        T: Engine<'d>,
+    {
+        let mode = self.transitions.mode();
+        let sent = self.sent(mode);
+        (!L::IDLE_SEND
+            || !matches!(mode, switch::Mode::Http)
+            || !matches!(sent, session::Sent::Resume(session::Resume::Idle)))
+        .then_some(AfterSend { mode, sent })
     }
 }
 
@@ -72,7 +109,7 @@ where
 
     pub fn drained<'w, ID, W>(
         &mut self,
-        ctx: &mut conn::Drained<'_, 'w, 'd, ID, W>,
+        ctx: &mut conn::Drained<'_, 'w, 'd, ID, W, impl Native<'d>>,
     ) -> machine::Progress
     where
         'd: 'w,
@@ -106,10 +143,10 @@ impl<'d, R: Request, A: output::Activity, S, T, Duplex: duplex::Session<'d>> Con
 where
     T: Engine<'d, Live = machine::Machine<'d, Duplex>>,
 {
-    pub fn notify<'w, const ACTIVATE: bool, const N: usize, ID, W, L, D>(
+    pub fn activate<'w, const N: usize, ID, W, L, D>(
         &mut self,
         worker: &mut session::Worker<'_, D, L>,
-        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        ctx: &mut session::Context<'_, 'w, 'd, D, ID, W, L>,
         driver: &mut driver::Local<'d>,
         scratch: [&mut Vec<u8>; N],
     ) where
@@ -126,33 +163,29 @@ where
         }
         let id = ctx.id();
         let now = worker.life.begin(driver.driver_ref().clock().now());
-        let progress = if ACTIVATE {
-            match self.transitions.raw_mut() {
-                Ok(raw) => {
-                    let mut empty = Vec::new();
-                    let buffer = scratch.into_iter().next().unwrap_or(&mut empty);
-                    if ctx.control().is_closing() {
-                        upgrade::finish(raw, ctx, driver, buffer);
-                    } else if !matches!(upgrade::flush(raw, ctx, driver, buffer), Outcome::Continue)
-                    {
-                        ctx.close_after();
-                    }
+        let progress = match self.transitions.raw_mut() {
+            Ok(raw) => {
+                let mut empty = Vec::new();
+                let buffer = scratch.into_iter().next().unwrap_or(&mut empty);
+                if ctx.control().is_closing() {
+                    upgrade::finish(raw, ctx, driver, buffer);
+                } else if !matches!(upgrade::flush(raw, ctx, driver, buffer), Outcome::Continue) {
+                    ctx.close_after(Stated::Handler);
+                }
+                Default::default()
+            }
+            Err(switch::Mode::Switching(_)) => Default::default(),
+            Err(switch::Mode::Http) => {
+                if self.response.reason.is_some() || self.can_resume() {
+                    let mode = switch::Mode::Http;
+                    let sent = self.sent(mode);
+                    worker.send::<true, _, _>(self, id, ctx, driver, mode, sent)
+                } else {
+                    let _ =
+                        worker.poll::<true, _, _>(&mut self.response, ctx, driver, Polling::Ready);
                     Default::default()
                 }
-                Err(switch::Mode::Switching(_)) => Default::default(),
-                Err(switch::Mode::Http) => {
-                    if self.response.reason.is_some() || self.can_resume() {
-                        worker.send(self, id, ctx, driver, true)
-                    } else {
-                        let _ = worker.poll::<true, _, _>(&mut self.response, ctx, driver, true);
-                        Default::default()
-                    }
-                }
             }
-        } else if matches!(self.transitions.mode(), switch::Mode::Raw(_)) {
-            Default::default()
-        } else {
-            worker.send(self, id, ctx, driver, false)
         };
         let deadline = worker.life.finish(id, now, progress.head, progress.body);
         if let Err(cause) = deadline.try_apply(ctx, now) {
@@ -163,8 +196,8 @@ where
     pub fn receive_head<'scope, 'w, const N: usize, ID, W, L, D>(
         &mut self,
         worker: &mut session::Worker<'_, D, L>,
-        mut ctx: conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
-        mut head: scoped::Head<'scope, 'w, 'd, W>,
+        mut ctx: session::Context<'_, 'w, 'd, D, ID, W, L>,
+        mut head: scoped::Head<'scope, 'w, 'd, W, ID::Path>,
         driver: &mut driver::Local<'d>,
         mut scratch: [&mut Vec<u8>; N],
     ) -> Result<Outcome, scoped::Pending<'scope>>
@@ -184,7 +217,7 @@ where
         }
         loop {
             let outcome = 'receive: {
-                for buffer in &mut scratch {
+                let mode = if let Some(buffer) = scratch.first_mut() {
                     match self.transitions.raw_mut() {
                         Ok(raw) => {
                             if raw.hold() == machine::Hold::Held {
@@ -202,14 +235,16 @@ where
                             break 'receive upgrade::flush(raw, &mut ctx, driver, buffer);
                         }
                         Err(switch::Mode::Switching(_)) => return Err(head.defer()),
-                        Err(switch::Mode::Http) => {}
+                        Err(switch::Mode::Http) => switch::Mode::Http,
                     }
-                }
+                } else {
+                    self.transitions.mode()
+                };
                 let bytes = head.input().as_ref();
                 let mut tail = pump::Tail::Empty;
-                let flow = self.receive(worker, &mut ctx, bytes, driver, &mut tail);
+                let flow = self.read(worker, &mut ctx, bytes, driver, &mut tail, mode);
                 match (flow, tail) {
-                    (Flow::Closed, _) => Outcome::CloseAfter,
+                    (Outcome::CloseAfter, _) => Outcome::CloseAfter,
                     (_, pump::Tail::Empty) => Outcome::Continue,
                     (_, pump::Tail::Handoff { range, .. }) => {
                         upgrade::handoff(&mut self.transitions, &head, range)
@@ -220,8 +255,9 @@ where
                 Outcome::Continue => {}
                 outcome @ (Outcome::CloseAfter | Outcome::Failed(_)) => return Ok(outcome),
             }
-            let rest = match head.finish() {
-                Ok(rest) => rest,
+            let next = match head.finish() {
+                Ok(Some(next)) => next,
+                Ok(None) => return Ok(Outcome::Continue),
                 Err(error) => return Ok(Outcome::Failed(Failure::Input(error))),
             };
             if ctx.pending() == Pending::Present
@@ -231,34 +267,32 @@ where
                     Err(switch::Mode::Http) => false,
                 }
             {
-                rest.settle()?;
-                return Ok(Outcome::Continue);
+                return Err(next.defer());
             }
-            let Some(next) = rest.head() else {
-                return Ok(Outcome::Continue);
-            };
             head = next;
         }
     }
 
-    pub fn eof<'w, const N: usize, ID, W, B, K, M>(
+    pub fn eof<'w, const N: usize, B, X>(
         &mut self,
-        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, B>, K, M>,
+        ctx: &mut conn::Ctx<'_, 'w, 'd, X>,
         driver: &mut driver::Local<'d>,
         scratch: [&mut Vec<u8>; N],
     ) where
         'd: 'w,
-        ID: Identity,
-        W: wire::Spec + 'w + 'd,
         B: data::raw::Payload<'d>,
-        K: Copy + Default + 'd,
-        M: exec::Mode,
-        for<'mode> reserve::Capacity<HEADER_CAPACITY>: TryFrom<&'mode M::Reserve<HEADER_CAPACITY>>,
+        X: conn::Spec<'d, Body = Content<'d, B>, Tag: Default + 'd>,
+        for<'mode> reserve::Capacity<HEADER_CAPACITY>:
+            TryFrom<&'mode <X::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
     {
         const {
             assert!(N <= 1 && N <= T::SCRATCH);
         }
         self.receive.discard = 0;
+        if self.receive.partial && !self.state.has_work() && !self.response.active.is_active() {
+            self.receive.partial = false;
+            self.recv.clear();
+        }
         if T::SCRATCH != 0
             && !self.has_work()
             && let Ok(raw) = self.transitions.raw_mut()
@@ -272,20 +306,18 @@ where
         }
     }
 
-    pub fn drain<'w, const N: usize, ID, W, B, K, M>(
+    pub fn drain<'w, const N: usize, B, X>(
         &mut self,
-        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, B>, K, M>,
+        ctx: &mut conn::Ctx<'_, 'w, 'd, X>,
         driver: &mut driver::Local<'d>,
         scratch: [&mut Vec<u8>; N],
     ) -> Drain
     where
         'd: 'w,
-        ID: Identity,
-        W: wire::Spec + 'w + 'd,
         B: data::raw::Payload<'d>,
-        K: Copy + Default + 'd,
-        M: exec::Mode,
-        for<'mode> reserve::Capacity<HEADER_CAPACITY>: TryFrom<&'mode M::Reserve<HEADER_CAPACITY>>,
+        X: conn::Spec<'d, Body = Content<'d, B>, Tag: Default + 'd>,
+        for<'mode> reserve::Capacity<HEADER_CAPACITY>:
+            TryFrom<&'mode <X::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
     {
         const {
             assert!(N <= 1 && N <= T::SCRATCH);
@@ -296,10 +328,10 @@ where
             } else {
                 Drain::Complete
             };
-            ctx.close_after();
+            ctx.close_after(Stated::Drain);
             return next;
         }
-        ctx.close_after();
+        ctx.close_after(Stated::Drain);
         if let Ok(raw) = self.transitions.raw_mut() {
             return upgrade::finish(
                 raw,
@@ -344,7 +376,8 @@ where
                 .task(owners, owners, 0)
                 .owners(owners)
                 .stage_bytes(staged)
-                .conn_ready(0);
+                .conn_ready(0)
+                .wire_bytes(ctx.response_len());
             if owners == 0 {
                 snapshot = snapshot.owner_bytes(0);
             }
@@ -368,7 +401,6 @@ where
         D::cancel_input(&mut self.state, life);
         app.cancel(&mut self.response, life, id);
         self.state.clear();
-        self.receive.ranges.clear();
         self.recv = Default::default();
         self.receive.discard = 0;
         self.response.reason = None;
@@ -384,14 +416,15 @@ impl<'d, R: Request, A: output::Activity, S, T: Engine<'d>> Conn<'d, R, A, S, T>
             && self.response.reason.is_none()
     }
 
-    pub fn receive<'w, ID, W, L, D>(
+    fn read<'w, ID, W, L, D>(
         &mut self,
         worker: &mut session::Worker<'_, D, L>,
-        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, D::Frame>, L::TransportTag, D::Mode>,
+        ctx: &mut session::Context<'_, 'w, 'd, D, ID, W, L>,
         fresh: &[u8],
         driver: &mut driver::Local<'d>,
         tail: &mut pump::Tail<T::Staged>,
-    ) -> Flow
+        mode: switch::Mode,
+    ) -> Outcome
     where
         'd: 'w,
         ID: Identity,
@@ -403,18 +436,58 @@ impl<'d, R: Request, A: output::Activity, S, T: Engine<'d>> Conn<'d, R, A, S, T>
     {
         let id = ctx.id();
         let now = worker.life.begin(driver.driver_ref().clock().now());
-        let (flow, progress) = worker.run(self, id, ctx, fresh, driver, tail);
-        if matches!(flow, Flow::Admitted) {
-            let _ = worker.poll::<true, _, _>(&mut self.response, ctx, driver, true);
-        }
+        let (result, progress) = 'read: {
+            let (error, cause) = match mode {
+                switch::Mode::Http => break 'read worker.run(self, id, ctx, fresh, driver, tail),
+                switch::Mode::Switching(kind) => {
+                    match pump::Operation::Switch(kind).write(&mut self.recv, fresh) {
+                        Ok(()) => break 'read (Run::Continue, Default::default()),
+                        Err(error) => (error, Stated::Capacity),
+                    }
+                }
+                switch::Mode::Raw(kind) => (pump::Reject::Raw(kind), Stated::Handler),
+            };
+            worker.life.diagnostic(&crate::wire::Failure::Pump(error));
+            ctx.close_after(cause);
+            (Run::Closed, Default::default())
+        };
+        let closed = matches!(result, Run::Closed);
         let root = worker.life.finish(id, now, progress.head, progress.body);
-        match (flow, root.try_apply(ctx, now)) {
-            (Flow::Closed, _) => Flow::Closed,
-            (flow, Ok(())) => flow,
-            (_, Err(error)) => {
+        match (closed, root.try_apply(ctx, now)) {
+            (true, _) => Outcome::CloseAfter,
+            (false, Ok(())) => Outcome::Continue,
+            (false, Err(error)) => {
                 ctx.reject(conn::Failure::Deadline(error));
-                Flow::Closed
+                Outcome::CloseAfter
             }
         }
+    }
+}
+
+impl<'d, R: Request, A: output::Activity, S> Conn<'d, R, A, S, switch::Disabled> {
+    pub fn receive<'w, ID, W, L, D>(
+        &mut self,
+        worker: &mut session::Worker<'_, D, L>,
+        ctx: &mut session::Context<'_, 'w, 'd, D, ID, W, L>,
+        bytes: &[u8],
+        driver: &mut driver::Local<'d>,
+    ) -> Outcome
+    where
+        'd: 'w,
+        ID: Identity,
+        W: wire::Spec + 'w + 'd,
+        L: deadline::Mode<'d, ID, Session = S, TransportTag: 'd>,
+        D: Dispatch<'d, ID, W, L, Request = R, Activity = A, Switch = switch::Disabled>,
+        for<'mode> reserve::Capacity<HEADER_CAPACITY>:
+            TryFrom<&'mode <D::Mode as exec::Mode>::Reserve<HEADER_CAPACITY>>,
+    {
+        self.read(
+            worker,
+            ctx,
+            bytes,
+            driver,
+            &mut pump::Tail::Empty,
+            switch::Mode::Http,
+        )
     }
 }

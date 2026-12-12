@@ -126,14 +126,14 @@ fn headers_open_stream() {
         _ => None,
     }
     .expect("scenario must emit Headers");
-    assert!((id) == (Id::new(1).expect("fixture domain")));
+    assert!((id) == (Id::FIRST_CLIENT));
     assert!(matches!(end, Boundary::More));
     assert!(headers.iter().any(|h| h.name == b":method"));
     assert!(
         (conn
             .state()
             .streams()
-            .get(Id::new(1).expect("fixture domain"))
+            .get(Id::FIRST_CLIENT)
             .map(|(_, value)| value.state()))
             == (Some(stream::State::Open))
     );
@@ -151,7 +151,7 @@ fn headers_close_remote() {
         (conn
             .state()
             .streams()
-            .get(Id::new(1).expect("fixture domain"))
+            .get(Id::FIRST_CLIENT)
             .map(|(_, value)| value.state()))
             == (Some(stream::State::HalfClosedRemote))
     );
@@ -248,24 +248,14 @@ fn fused_owners_match() {
         );
     }
 
-    let decode = |fused: bool| {
+    let wire = frames.concat();
+    let decode = |width| {
         let mut conn = Session::<Plan>::try_connect().expect("protocol fixture");
-        if fused {
-            let mut wire = Vec::new();
-            for frame in &frames {
-                wire.extend_from_slice(frame);
-            }
+        for owner in wire.chunks(width) {
             let _ = conn
                 .ingress()
-                .ingest(&wire)
+                .ingest(owner)
                 .expect("protocol scenario precondition");
-        } else {
-            for frame in &frames {
-                let _ = conn
-                    .ingress()
-                    .ingest(frame)
-                    .expect("protocol scenario precondition");
-            }
         }
         let headers = match Session::new(&mut conn)
             .try_event()
@@ -282,9 +272,9 @@ fn fused_owners_match() {
             .collect::<Vec<_>>()
     };
 
-    let split = decode(false);
-    let fused = decode(true);
-    assert_eq!(fused, split);
+    let fused = decode(wire.len());
+    assert_eq!(fused, decode(frames[0].len()));
+    assert_eq!(fused, decode(frames[0].len() + 1));
     assert!(fused.iter().any(|(name, value)| {
         name == b"x-segmented"
             && value == b"a-value-crossing-many-continuation-and-owner-boundaries"
@@ -396,12 +386,19 @@ fn rejects_wrong_stream() {
     let block = Fields::new(&GET).try_encode().expect("protocol fixture");
     Session::new(&mut conn)
         .assert_feed(Frame::new(1, &block[..1]).try_headers(Boundary::More, frame::Block::More));
+    let wire = Frame::new(3, &block[1..])
+        .try_continue(frame::Block::End)
+        .expect("protocol fixture");
+    let (partial, last) = wire.split_at(wire.len() - 1);
+    let _ = conn
+        .ingress()
+        .ingest(partial)
+        .expect("incomplete continuation");
     assert!(matches!(
-        conn.ingress()
-            .ingest(&Frame::new(3, &block[1..]).try_continue(frame::Block::End).expect("protocol fixture")),
+        conn.ingress().ingest(last),
         Err(Error::Continuation(Continuation::Stream {
             expected,
             actual,
-        })) if expected == Id::new(1).expect("fixture domain") && actual == Id::new(3).expect("fixture domain")
+        })) if expected == Id::FIRST_CLIENT && actual == Id::new(3).expect("fixture domain")
     ));
 }

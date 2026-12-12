@@ -3,7 +3,7 @@ use crate::{
     manifold::{
         self, Phase,
         requests::{self, Error},
-        server::{self, deadline, failure, rotation, session::retire, task::ingress::head},
+        server::{self, failure, lane::Plan, rotation, session::retire, task::ingress::head},
     },
 };
 use dope::core::driver::{
@@ -17,20 +17,21 @@ use dope::core::executor::task::storage::fixed::schedule;
 use dope_quic::{
     conn::{id, scope, stream::resident::Handle},
     runtime::mux::{auth, router},
-    stream::{Recv, Retain, release},
+    stream::{Recv, Retain},
     wire::stream::Id,
 };
 use o3::{
-    buffer::{resident, segments, storage},
-    mem::{self, quota, slot},
+    buffer::segments,
+    mem::{quota, slot},
 };
 use sark_core::{
     body::{credit, flow},
     deadline::timeline::Transition,
     decode,
     duplex::input::PushError,
-    life::{self, Event, Outcome},
+    life::{self, Event, Mode as _, Outcome},
     manifold::{
+        lane,
         stream::Boundary,
         task::{self, app::Spec},
     },
@@ -64,8 +65,9 @@ pub use tasks::Tasks;
 
 type Inbound<'d, Q, P> = flow::raw::Receiver<'d, <Q as route::Schema>::Body, (), Infallible, P>;
 
-type BodyParts<'a, 'd, A, M, O, const ID: u8, T> =
-    (Input<'a, 'd, A, M, O, ID>, credit::raw::Loan<T, O>);
+type Incoming<'d, X, const ID: u8> = <<X as Plan<'d, ID>>::App as Application<'d, ID>>::Incoming;
+
+type BodyParts<'a, 'd, X, O, const ID: u8, T> = (Input<'a, 'd, X, O, ID>, credit::raw::Loan<T, O>);
 
 type Buffered<'d, T, Q, P> = decode::raw::Buffered<
     T,
@@ -75,8 +77,21 @@ type Buffered<'d, T, Q, P> = decode::raw::Buffered<
 
 type Selected<'plane, 'turn, 'd, Q, Case, const ID: u8> =
     schedule::raw::Item<'plane, 'turn, 'd, Q, server::Handle<'d, ID>, server::Handle<'d, ID>, Case>;
-type Connections<'scope, 'd, Auth, A, const ID: u8, L, E, M, B> =
-    router::Set<'scope, 'd, Auth, server::Session<'d, A, ID, L, E, M>, ID, B>;
+type Connections<'scope, 'd, Auth, X, const ID: u8, L> = router::Set<
+    'scope,
+    'd,
+    Auth,
+    server::Session<
+        'd,
+        <X as Plan<'d, ID>>::App,
+        ID,
+        L,
+        <X as lane::Spec<'d>>::Timers,
+        <X as Plan<'d, ID>>::Retention,
+    >,
+    ID,
+    <X as Plan<'d, ID>>::Recv,
+>;
 
 type Installed<'slot, 'quota, 'd, Task, Flat, Case, const ID: u8, const N: usize> = (
     Task,
@@ -94,9 +109,7 @@ type Installed<'slot, 'quota, 'd, Task, Flat, Case, const ID: u8, const N: usize
 pub struct Buffers<'d> {
     pub(super) request: credit::Limits,
     connection: credit::Limits,
-    segments: mem::raw::Owner<
-        segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
-    >,
+    segments: segments::raw::Inbox<'d>,
 }
 
 pub struct Data<'d> {
@@ -130,85 +143,67 @@ pub trait Application<'d, const ID: u8>: Spec<'d, Target = server::Handle<'d, ID
 
     fn resume(self: Pin<&mut Self>, task: &Self::Task) -> ControlFlow<()>;
 
-    fn h3_begin<'a, 'scope, G, O, D, B>(
+    fn h3_begin<'a, 'scope, G, X>(
         &self,
         head: Head<Self::Plan>,
-        root: Input<'a, 'd, Self, O::Retention, G, ID, true>,
+        root: Input<'a, 'd, X, G, ID, true>,
         ledger: &mut credit::raw::Ledger<'_, G>,
         buffers: &Buffers<'d>,
-        native: &mut head::Head<'_, 'scope, 'd, Self, O, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
         boundary: Boundary,
     ) where
         Self: 'a,
         G: credit::Origin,
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        O::Retention: release::Mode,
-        D: deadline::State<'d>,
-        B: Recv;
+        X: Plan<'d, ID, App = Self>;
 
-    fn push_input<'a, 'scope, G, O, D, B>(
+    fn push_input<'a, 'scope, G, X>(
         &self,
-        input: Receiver<'a, 'd, Self, O::Retention, G, ID>,
+        input: Receiver<'a, 'd, X, G, ID>,
         ledger: &mut credit::raw::Ledger<'_, G>,
-        native: &mut head::Head<'_, 'scope, 'd, Self, O, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
         data: Data<'d>,
         buffers: &Buffers<'d>,
     ) where
         Self: 'a,
         G: credit::Origin,
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        O::Retention: release::Mode,
-        D: deadline::State<'d>,
-        B: Retain<'d>;
+        X: Plan<'d, ID, App = Self>,
+        X::Recv: Retain<'d>;
 
-    fn finish_input<'a, 'scope, G, O, D, B>(
+    fn finish_input<'a, 'scope, G, X>(
         &self,
-        input: Receiver<'a, 'd, Self, O::Retention, G, ID>,
+        input: Receiver<'a, 'd, X, G, ID>,
         ledger: &mut credit::raw::Ledger<'_, G>,
-        native: &mut head::Head<'_, 'scope, 'd, Self, O, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
     ) where
         Self: 'a,
         G: credit::Origin,
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        O::Retention: release::Mode,
-        D: deadline::State<'d>,
-        B: Recv;
+        X: Plan<'d, ID, App = Self>;
 
-    fn poll_input<'a, 'scope, G, O, D, B>(
+    fn poll_input<'a, 'scope, G, X>(
         self: Pin<&mut Self>,
-        input: Receiver<'a, 'd, Self, O::Retention, G, ID>,
+        input: Receiver<'a, 'd, X, G, ID>,
         ledger: &mut credit::raw::Ledger<'_, G>,
-        native: &mut head::Head<'_, 'scope, 'd, Self, O, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
         budget: NonZero<usize>,
         parent: ready::Target<'d>,
     ) -> ControlFlow<(), Option<requests::Id>>
     where
         Self: 'a,
         G: credit::Origin,
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        O::Retention: release::Mode,
-        D: deadline::State<'d>,
-        B: Recv;
+        X: Plan<'d, ID, App = Self>;
 
-    fn drive_tasks<'scope, 'turn, O, L, E, B, A>(
+    fn drive_tasks<'scope, 'turn, X, L, A>(
         self: Pin<&mut Self>,
-        conns: Connections<'scope, 'd, A, Self, ID, L, E, O::Retention, B>,
-        life: &mut O,
+        conns: Connections<'scope, 'd, A, X, ID, L>,
+        life: &mut X::Mode,
         parent: Option<ready::Target<'d>>,
         work: app::Work<'turn, 'd>,
         driver: &mut driver::Local<'d>,
     ) -> quota::Admission<step::Flow>
     where
-        O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        O::Retention: release::Mode,
+        X: Plan<'d, ID, App = Self>,
+        X::Recv: Retain<'d>,
         L: rotation::Policy<'d>,
-        E: deadline::State<'d>,
-        B: Retain<'d>,
         A: auth::Mode<'d, ID, Identity = id::Driver<'d>>;
 }
 
@@ -223,7 +218,7 @@ pub(in crate::manifold) unsafe fn take_slot<'a, I, C, D, T, R, B, V>(
     let value = ptr::from_mut(value).cast::<MaybeUninit<V>>();
     unsafe {
         stop(entry);
-        slot::raw::Vacant::new(&mut *value).assume_init()
+        slot::raw::Adopt::occupied(value.cast())
     }
 }
 
@@ -251,45 +246,40 @@ pub(in crate::manifold) fn stop_stream<'scope, 'd, B: Recv, const ID: u8, const 
     }
 }
 
-pub(in crate::manifold) unsafe fn vacant<'a, T>(tag: *mut u8) -> slot::raw::Vacant<'a, T> {
+pub(in crate::manifold) unsafe fn vacant<'a, T>(tag: *mut u8) -> slot::Vacant<'a, T> {
     let value = unsafe { ptr::addr_of_mut!((*tag.cast::<Payload<MaybeUninit<T>>>()).value) };
-    unsafe { slot::raw::Vacant::new(&mut *value) }
+    unsafe { slot::raw::Adopt::vacant(value.cast::<T>()) }
 }
 
-pub(in crate::manifold) fn finish_input<'d, 'scope, O, D, B, A: Application<'d, ID>, const ID: u8>(
-    book: &mut Book<'d, A, O::Retention, ID>,
+pub(in crate::manifold) fn finish_input<'d, 'scope, X: Plan<'d, ID>, const ID: u8>(
+    book: &mut Book<'d, X::App, X::Retention, ID>,
     owner: Option<requests::Identity>,
-    index: Option<u32>,
-    app: &A,
-    native: &mut head::Head<'_, 'scope, 'd, A, O, D, B, ID>,
-) where
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: release::Mode>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    D: deadline::State<'d>,
-    B: Recv,
-{
-    let Some(mut live) = book.entries.resolve(owner, index, true) else {
-        return failure::unbound(native.life, native.conn, owner, index);
+    app: &X::App,
+    native: &mut head::Head<'_, 'scope, 'd, X, ID>,
+) {
+    let Some(live) = book.entries.resolve(owner, true) else {
+        return failure::unbound(native.life, native.conn, owner);
     };
     let id = live.id();
-    if let Err(error) = native
+    if native
         .deadline
-        .transition(id, Transition::InputFinished, native.now)
+        .stage(id.entry(), Transition::InputFinished, native.now)
+        .is_err()
     {
-        return native.close(error.code());
+        return native.close(ErrorCode::Internal);
     }
     book.body_credit.scope(|mut ledger| {
         use life::exchange::Id;
         let flow = Id::new(native.handle, id.stream_id());
-        let phase = live.entry.get().entry.phase();
+        let phase = live.entry.phase();
         if phase != Phase::Stopped {
             native.life.observe(Event::InputFinished(flow));
         }
-        let slot = ptr::from_mut(live.entry.get_mut());
+        let slot = live.slot;
         let place = unsafe { ptr::addr_of_mut!((*slot).entry) };
         match unsafe { &mut *place } {
             Entry::Reserved | Entry::Stopped => {
-                live.remove();
+                live.remove::<true>();
                 let retired = retire::removed(
                     native.h3,
                     native.deadline,
@@ -323,7 +313,7 @@ pub(in crate::manifold) fn finish_input<'d, 'scope, O, D, B, A: Application<'d, 
                     slot,
                     origin: PhantomData,
                 };
-                A::finish_input(app, Receiver { root, body: input }, &mut ledger, native);
+                X::App::finish_input(app, Receiver { root, body: input }, &mut ledger, native);
             }
             Entry::Duplex(state) => match state.input.finish() {
                 Ok(()) => live.wake_if_idle(),
@@ -333,31 +323,24 @@ pub(in crate::manifold) fn finish_input<'d, 'scope, O, D, B, A: Application<'d, 
     });
 }
 
-pub(in crate::manifold) fn push_input<'d, 'scope, O, D, B, A: Application<'d, ID>, const ID: u8>(
-    book: &mut Book<'d, A, O::Retention, ID>,
+pub(in crate::manifold) fn push_input<'d, 'scope, X: Plan<'d, ID>, const ID: u8>(
+    book: &mut Book<'d, X::App, X::Retention, ID>,
     owner: Option<requests::Identity>,
-    index: Option<u32>,
-    app: &A,
+    app: &X::App,
     data: Option<segments::raw::Data<'d, (), Infallible>>,
     boundary: Boundary,
-    native: &mut head::Head<'_, 'scope, 'd, A, O, D, B, ID>,
+    native: &mut head::Head<'_, 'scope, 'd, X, ID>,
 ) where
-    O: life::Mode<id::Handle<id::Driver<'d>, ID>, Id, Retention: release::Mode>
-        + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-    D: deadline::State<'d>,
-    B: Retain<'d>,
+    X::Recv: Retain<'d>,
 {
-    let Some(mut live) = book
-        .entries
-        .resolve(owner, index, boundary == Boundary::End)
-    else {
+    let Some(live) = book.entries.resolve(owner, boundary == Boundary::End) else {
         drop(data);
-        return failure::unbound(native.life, native.conn, owner, index);
+        return failure::unbound(native.life, native.conn, owner);
     };
     let id = live.id();
     book.body_credit.scope(|mut ledger| {
         use sark_core::body::Error::InputFinished;
-        let slot = ptr::from_mut(live.entry.get_mut());
+        let slot = live.slot;
         let place = unsafe { ptr::addr_of_mut!((*slot).entry) };
         match unsafe { &mut *place } {
             Entry::Incoming(receiver) => {
@@ -369,7 +352,7 @@ pub(in crate::manifold) fn push_input<'d, 'scope, O, D, B, A: Application<'d, ID
                     slot,
                     origin: PhantomData,
                 };
-                A::push_input(
+                X::App::push_input(
                     app,
                     Receiver {
                         root,
@@ -427,7 +410,7 @@ pub(in crate::manifold) fn push_input<'d, 'scope, O, D, B, A: Application<'d, ID
                     return native.close(error.code());
                 }
                 if boundary == Boundary::End {
-                    live.remove();
+                    live.remove::<true>();
                     if let Err(code) = retire::removed(
                         native.h3,
                         native.deadline,

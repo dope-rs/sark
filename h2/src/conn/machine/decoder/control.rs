@@ -1,6 +1,6 @@
-use core::task::Poll;
+use core::{mem::MaybeUninit, task::Poll};
 
-use o3::buffer::{resident, storage, write::consume::Consume as _};
+use o3::buffer::{resident, storage};
 use sark_core::life::session;
 use sark_http::field::metadata::section::rules;
 
@@ -64,10 +64,7 @@ where
     match ack {
         frame::Ack::Complete => {
             settings::acknowledge(headers, state, header)?;
-            input
-                .bytes
-                .try_consume(frame::HEADER_LEN)
-                .map_err(conn::Error::Consume)?;
+            input.consume(frame::HEADER_LEN)?;
         }
         frame::Ack::Required => {
             header.check_conn().map_err(conn::Error::ParseError)?;
@@ -91,9 +88,8 @@ pub(super) fn ping<'d, C>(
 where
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
 {
-    let mut bytes = [0; 8];
-    input.copy_frame(header, &mut bytes)?;
-    let ping = payload::Ping::parse(header, &bytes).map_err(conn::Error::ParseError)?;
+    let ping = payload::Ping::read(header, input.fixed(header, &mut MaybeUninit::uninit())?)
+        .map_err(conn::Error::ParseError)?;
     let wire;
     let reply = match ping.ack {
         frame::Ack::Required => {
@@ -106,10 +102,7 @@ where
         }
         frame::Ack::Complete => None,
     };
-    input
-        .bytes
-        .try_consume(frame::HEADER_LEN + bytes.len())
-        .map_err(conn::Error::Consume)?;
+    input.consume(frame::HEADER_LEN + ping.opaque.len())?;
     if let Some(reply) = reply {
         reply.commit();
     }
@@ -124,13 +117,10 @@ pub(super) fn window<'d, R: Initial, C>(
 where
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
 {
-    let mut bytes = [0; 4];
-    input.copy_frame(header, &mut bytes)?;
-    let update = payload::WindowUpdate::parse(header, &bytes).map_err(conn::Error::ParseError)?;
-    input
-        .bytes
-        .try_consume(frame::HEADER_LEN + bytes.len())
-        .map_err(conn::Error::Consume)?;
+    let update =
+        payload::WindowUpdate::read(header, input.fixed(header, &mut MaybeUninit::uninit())?)
+            .map_err(conn::Error::ParseError)?;
+    input.consume(frame::HEADER_LEN + header.length.into_usize())?;
     let Some(stream) = update.stream_id.nonzero() else {
         let blocked = state.flow.send_window.available() == 0;
         state
@@ -163,11 +153,7 @@ pub(super) fn priority<'d, C>(
 where
     C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
 {
-    let mut bytes = [0; 5];
-    input.copy_frame(header, &mut bytes)?;
-    Priority::read(header, &bytes).map_err(conn::Error::ParseError)?;
-    input
-        .bytes
-        .try_consume(frame::HEADER_LEN + bytes.len())
-        .map_err(conn::Error::Consume)
+    Priority::read(header, input.fixed(header, &mut MaybeUninit::uninit())?)
+        .map_err(conn::Error::ParseError)?;
+    input.consume(frame::HEADER_LEN + header.length.into_usize())
 }

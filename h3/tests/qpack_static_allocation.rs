@@ -7,8 +7,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn skips_static_journal() {
-    let (encoder, allocs) = Tracker::usage(Encoder::new);
-    assert_eq!(allocs, (0, 0));
+    let encoder = Tracker::no_alloc(Encoder::new);
     for mut encoder in [
         encoder,
         Encoder::try_bounded(0, 1).expect("bounded encoder"),

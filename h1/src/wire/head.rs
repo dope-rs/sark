@@ -50,7 +50,7 @@ const _: () = assert!(size_of::<Connection>() == size_of::<bool>());
 pub struct Header<R: route::Schema, S: wire::raw::Storage<R, L>, L, A> {
     pub source: S::Source,
     pub token: S::Token,
-    pub raw: R::RawHeaders,
+    pub raw: crate::session::raw::Query<R::RawHeaders>,
     pub admission: A,
     pub canonical: Fields,
     pub flags: Flags,
@@ -65,9 +65,10 @@ where
     A: head::Admission,
 {
     pub fn try_start<'slot>(
-        place: slot::raw::Vacant<'slot, Self>,
+        place: slot::Vacant<'slot, Self>,
         request: line::Request<Snapshot<BODY_CAPACITY>>,
         params: R::RawParams,
+        raw: crate::session::raw::Query<R::RawHeaders>,
     ) -> Result<slot::Occupied<'slot, Self>, head::Error<Infallible, Infallible>> {
         let len = request.as_ref().len();
         if len > A::MAX_BYTES.min(head::MAX_BYTES) {
@@ -77,7 +78,7 @@ where
         Ok(place.insert(Self {
             source: request.into(),
             token: S::Token::default(),
-            raw: R::RawHeaders::default(),
+            raw,
             admission: A::default(),
             canonical: Fields::default(),
             flags: Flags::default(),
@@ -105,7 +106,7 @@ where
                         S::field::<A::Error>(&self.source, &mut self.token, prefix, base, &line)?;
                     let entry = line.bind(wire).map_err(head::Error::Syntax)?;
                     entry.apply::<R, A, NEGOTIATE>(
-                        &mut self.raw,
+                        &mut self.raw.raw,
                         &mut self.admission,
                         &mut self.canonical,
                         &mut self.flags,
@@ -208,9 +209,17 @@ impl Cold {
         })
     }
 
-    pub fn rejection<'d, const FRESH: bool>(&mut self, input: &[u8]) -> Option<Rejection<'d>> {
-        let base = if FRESH { 0 } else { self.cursor.next() };
-        let result = match self.read(input, base) {
+    pub fn rejection<'d, P: Borrow<line::Parts>>(
+        request: &line::Request<&[u8], P>,
+    ) -> Option<Rejection<'d>> {
+        match Self::try_new(request) {
+            Ok(mut header) => header.reject(request.as_ref()),
+            Err(error) => Some(Rejection::cold(error)),
+        }
+    }
+
+    fn reject<'d>(&mut self, input: &[u8]) -> Option<Rejection<'d>> {
+        let result = match self.read(input, 0) {
             Ok(None) => return None,
             Ok(Some(_)) => self.canonical.try_admit(&self.source, self.method),
             Err(error) => Err(error),
@@ -233,9 +242,7 @@ impl Cold {
         fields
             .transition(method, source.version())
             .map_err(head::Error::Method)?;
-        fields
-            .admit_parts(source.plan(), source.target_span(), source.version())
-            .map_err(head::Error::Target)?;
+        fields.admit_parts(&source).map_err(head::Error::Target)?;
         Ok(())
     }
 }

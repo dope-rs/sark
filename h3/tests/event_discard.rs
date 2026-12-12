@@ -6,7 +6,7 @@ use dope_quic::{errors::Code, wire::stream::Id};
 use o3::buffer::storage::Shared;
 use o3::depot::{capacity, queue::ring};
 use sark_core::manifold::stream::Boundary;
-use sark_h3::conn::{Connection, event, io::Receive};
+use sark_h3::conn::{Connection, Error, event, io::Receive};
 
 #[test]
 fn discards_wrapped_events() {
@@ -17,7 +17,10 @@ fn discards_wrapped_events() {
     let target = Token::new(0).expect("bounded stream");
     let other = Token::new(4).expect("bounded stream");
     for _ in 0..6 {
-        assert!(events.push_back(Event::GoAway { id: 0 }).is_ok());
+        events
+            .vacant()
+            .expect("event capacity")
+            .push_back(Event::GoAway { id: 0 });
         events.pop_front().expect("queued event");
     }
     let mut conn = Connection::<_, _, block::Plan>::new().expect("request server");
@@ -65,7 +68,7 @@ fn discards_wrapped_events() {
         },
         Event::Finished { stream_id: target },
     ] {
-        assert!(events.push_back(event).is_ok());
+        events.vacant().expect("event capacity").push_back(event);
     }
     assert!(matches!(
         Event::try_discard(&mut events, target),
@@ -82,5 +85,45 @@ fn discards_wrapped_events() {
     assert!(
         matches!(events.pop_front(), Some(Event::Reset { stream_id, error_code, released: 11, .. }) if stream_id == other && error_code == Code::from_u16(23))
     );
+    assert!(events.is_empty());
+}
+
+#[test]
+fn drains_after_overflow() {
+    use event::{Event, Token};
+
+    let mut events = ring::Fifo::<Event<'_>>::try_new(capacity::Count::new(6)).expect("capacity");
+    let target = Token::new(0).expect("target stream");
+    let other = Token::new(4).expect("other stream");
+    for (id, released) in [
+        (other, 9),
+        (target, usize::MAX),
+        (other, 8),
+        (target, 1),
+        (target, 3),
+        (other, 7),
+    ] {
+        events
+            .vacant()
+            .expect("event capacity")
+            .push_back(Event::Reset {
+                stream_id: id,
+                released,
+                error_code: Code::from_u16(1),
+                origin: event::Origin::Transport,
+            });
+    }
+    assert!(matches!(
+        Event::try_discard(&mut events, target),
+        Err(Error::CreditOverflow {
+            accumulated: usize::MAX,
+            additional: 1
+        })
+    ));
+    for expected in [9, 8, 7] {
+        assert!(
+            matches!(events.pop_front(), Some(Event::Reset { stream_id, released, .. }) if stream_id == other && released == expected)
+        );
+    }
     assert!(events.is_empty());
 }

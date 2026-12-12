@@ -2,13 +2,12 @@ use crate::{
     conn::{DataBlock, event},
     server::{
         Target,
-        app::Response,
+        lane::Plan,
         response::encode,
         task::{
             self, Connection, identify,
             input::{finish, reject, start, write},
             registry, response,
-            timers::Transitions,
             works::{self, queued_flow},
         },
     },
@@ -28,31 +27,33 @@ use o3::{
     mem::slot,
 };
 use sark_core::{
-    deadline::timeline::Transition,
-    life::{self, exchange},
+    deadline::{control::Transitions, timeline::Transition},
+    life::{self, Mode as _},
     manifold::{
         schedule::ControlTurn,
         task::{Body, Head, Quota, response::StreamSlot},
     },
 };
 use sark_http::{
-    field::metadata::section::rules, owner::cause, payload::response::dispatch, request::Id,
+    owner::cause,
+    payload::response::dispatch::{self, route::PolicyOf},
+    request::Id,
 };
 use std::{convert::Infallible, ops::ControlFlow, task::Poll};
 
-pub trait Terminal<'d, Route, Reply, Flat>
+pub trait Terminal<'d, Route, Reply, Flat, const METHOD: u8>
 where
     Reply: dispatch::Emit<'d, 'd, Route, Infallible>,
 {
     type Case: schedule::raw::Variant<Flat>;
     type Receipt;
     fn place(
-        vacant: slot::raw::Vacant<'_, <Self::Case as schedule::raw::Variant<Flat>>::Value>,
+        vacant: slot::Vacant<'_, <Self::Case as schedule::raw::Variant<Flat>>::Value>,
     ) -> impl StreamSlot<Reply::Stream, Owner = Option<impl Into<Self::Receipt>>>;
 
     /// # Safety
     /// The receipt comes from placing the reply in this vacancy of the selected task.
-    unsafe fn held<'slot, ID, Task, Q, const N: usize, const LIVE: bool>(
+    unsafe fn held<'slot, ID, Task, Q, const N: usize, Stage: entry::raw::Phase>(
         receipt: Self::Receipt,
         vacant: schedule::raw::Vacant<'slot, 'd, Flat, Target<'d, ID>, Q>,
         binding: registry::Entry<'_, Task>,
@@ -63,6 +64,7 @@ where
         Q: schedule::raw::Placement<'slot, 'd, Source = Target<'d, ID>>;
     /// # Safety
     /// All three entries name the same selected task and request; headers are idle.
+    /// A specified METHOD belongs to the admitted request for this stream.
     unsafe fn complete<
         'slot,
         'reg,
@@ -71,18 +73,16 @@ where
         I,
         Task,
         Queue,
-        M,
-        P,
-        F,
+        X,
         const N: usize,
-        const LIVE: bool,
+        Stage: entry::raw::Phase,
     >(
-        turn: &mut task::raw::Turn<'_, '_, 'd, conn::Id<'d, ID>, M, P>,
-        carrier: &mut Connection<'d, F>,
+        turn: &mut task::raw::Turn<'_, '_, 'd, X>,
+        carrier: &mut Connection<'d, X::Fields>,
         mut vacant: schedule::raw::Vacant<'slot, 'd, Flat, Target<'d, ID>, Queue>,
         head: Head<impl Copy, Reply, Id<'d>>,
         binding: registry::Entry<'reg, Task>,
-        incoming: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
+        incoming: entry::raw::Slot<'row, stream::Key, I, 9, Stage>,
         quota: [&mut u32; N],
     ) -> ControlTurn<DataBlock>
     where
@@ -90,9 +90,8 @@ where
         ID: Identity + 'd,
         I: task::raw::Incoming<'d>,
         Queue: schedule::raw::Placement<'slot, 'd, Source = Target<'d, ID>>,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy,
+        X: Plan<'d, Conn = conn::Id<'d, ID>>,
+        Route: PolicyOf,
     {
         const { assert!(N <= 1) };
         let owner = turn.owner;
@@ -103,11 +102,13 @@ where
         let code = 'unwritten: {
             let (writer, code) = 'unprepared: {
                 let encoder = unsafe {
-                    encode::raw::Encoder::<_, M, _, conn::Id<'d, ID>, true>::new(
+                    encode::raw::Encoder::<_, X::Mode, _, X::Conn, Route, true, false, METHOD>::new(
                         (carrier.egress(), key),
                         output.head(),
                         Some(head.id),
                         Self::place(vacant.borrow::<Self::Case>()),
+                        turn.clock,
+                        turn.now.into(),
                     )
                 };
                 let (ready, receipt) = match Reply::consume(head.completed, encoder) {
@@ -127,11 +128,10 @@ where
                     };
                 };
                 let source =
-                    unsafe { Self::held::<_, _, _, N, LIVE>(receipt, vacant, binding, quota) };
+                    unsafe { Self::held::<_, _, _, N, Stage>(receipt, vacant, binding, quota) };
                 let (writer, progress) = ready.commit();
-                let progress = progress.map(|step| step.map_break(DataBlock::from));
                 return unsafe {
-                    write::raw::head::<_, event::Retirement, _, _, _, _, 9, LIVE, false, true, true>(
+                    write::raw::head::<_, event::Retirement, _, _, _, _, 9, Stage, false, true, true>(
                         output,
                         writer,
                         progress,
@@ -155,35 +155,22 @@ where
     }
 
     /// # Safety
-    /// The selected future, registry, quota and request store belong to the same worker and stream.
-    /// The two tags identify its parked head and corresponding request row.
+    /// The future, registry, quota and request store belong to the same worker and stream.
+    /// The tags identify its head and request row. A specified METHOD matches the request.
     unsafe fn poll_stream<
         'plane,
         'call,
         'turn,
         ID,
         I,
-        M,
-        P,
-        F,
+        X,
         V,
         Case,
         HeadCase,
         NativeTag: Copy,
         const N: usize,
     >(
-        batch: &mut task::raw::Batch<
-            '_,
-            '_,
-            '_,
-            'd,
-            I,
-            ID,
-            F,
-            M,
-            P,
-            fixed::Id<'_, 'd, ID, external::Key<Epoch>>,
-        >,
+        batch: &mut task::raw::Batch<'_, '_, '_, 'd, I, X, fixed::Id<'_, 'd, ID, external::Key<Epoch>>>,
         item: schedule::raw::Item<'plane, 'turn, 'd, Flat, Target<'d, ID>, Target<'d, ID>, Case>,
         driver: &'call mut Local<'d>,
         head_tag: HeadCase,
@@ -193,14 +180,13 @@ where
     where
         ID: Identity + 'd,
         I: task::raw::Incoming<'d>,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy,
+        X: Plan<'d, Conn = conn::Id<'d, ID>>,
         'd: 'call,
         'turn: 'call,
         Case: Copy + schedule::raw::Variant<Flat, Value = schedule::raw::Future<Case, V, Id<'d>>>,
         V: Fiber<'d, Output = Reply>,
         HeadCase: Copy + schedule::raw::Variant<Flat, Value = Head<HeadCase, Reply, Id<'d>>>,
+        Route: PolicyOf,
     {
         const {
             assert!(N <= 1);
@@ -291,7 +277,8 @@ where
     }
 }
 
-impl<'d, Route, Reply, Flat, Case, S> Terminal<'d, Route, Reply, Flat> for Body<Case, S>
+impl<'d, Route, Reply, Flat, Case, S, const METHOD: u8> Terminal<'d, Route, Reply, Flat, METHOD>
+    for Body<Case, S>
 where
     Reply: dispatch::Emit<'d, 'd, Route, Infallible, Stream = S>,
     Case: Copy + Default + schedule::raw::Variant<Flat, Value = Self>,
@@ -300,12 +287,12 @@ where
     type Receipt = super::Installed;
 
     fn place(
-        vacant: slot::raw::Vacant<'_, Self>,
+        vacant: slot::Vacant<'_, Self>,
     ) -> impl StreamSlot<S, Owner = Option<impl Into<Self::Receipt>>> {
         (vacant, Case::default(), true)
     }
 
-    unsafe fn held<'slot, ID, Task, Q, const N: usize, const LIVE: bool>(
+    unsafe fn held<'slot, ID, Task, Q, const N: usize, Stage: entry::raw::Phase>(
         _: Self::Receipt,
         vacant: schedule::raw::Vacant<'slot, 'd, Flat, Target<'d, ID>, Q>,
         binding: registry::Entry<'_, Task>,
@@ -316,14 +303,14 @@ where
         Q: schedule::raw::Placement<'slot, 'd, Source = Target<'d, ID>>,
     {
         let mut source = unsafe { vacant.assume_init::<Case>() };
-        if !LIVE {
+        if !Stage::LIVE {
             source.target().report.finish();
         }
-        (source.idle(), binding, quota)
+        (source.idle(), binding, Quota::new(quota))
     }
 }
 
-impl<'d, Route, Reply, Flat> Terminal<'d, Route, Reply, Flat> for ()
+impl<'d, Route, Reply, Flat, const METHOD: u8> Terminal<'d, Route, Reply, Flat, METHOD> for ()
 where
     Reply: dispatch::Emit<'d, 'd, Route, Infallible>,
 {
@@ -331,12 +318,12 @@ where
     type Receipt = (Infallible, Infallible);
 
     fn place(
-        vacant: slot::raw::Vacant<'_, Flat>,
+        vacant: slot::Vacant<'_, Flat>,
     ) -> impl StreamSlot<Reply::Stream, Owner = Option<impl Into<Self::Receipt>>> {
         (vacant, ())
     }
 
-    unsafe fn held<'slot, ID, Task, Q, const N: usize, const LIVE: bool>(
+    unsafe fn held<'slot, ID, Task, Q, const N: usize, Stage: entry::raw::Phase>(
         receipt: Self::Receipt,
         _: schedule::raw::Vacant<'slot, 'd, Flat, Target<'d, ID>, Q>,
         _: registry::Entry<'_, Task>,

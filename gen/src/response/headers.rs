@@ -132,6 +132,8 @@ pub(super) fn declaration(
 ) -> proc_macro2::TokenStream {
     let ns_http = &paths.http;
     let mut fields = Vec::with_capacity(fixed.len());
+    let mut huffman = Vec::with_capacity(fixed.len());
+    let codec = quote::quote!(#ns_http::field::metadata::hpack::huffman::source);
     let mut wire = Vec::new();
     for (name, value) in fixed {
         let key = super::name(paths, name);
@@ -147,6 +149,12 @@ pub(super) fn declaration(
         fields.push(quote::quote! {
             #ns_http::field::Entry::new(#key, #content)
         });
+        huffman.push(quote::quote! {
+            (&const { #ns_http::literal!(
+                #codec::Literal::<{ #codec::Source::new(#value).shorter_len() }>
+                    ::try_new(#value)
+            ) }).shorter()
+        });
     }
     let wire = syn::LitByteStr::new(&wire, name.span());
     let entries = names.ident("__SARK_FIELDS");
@@ -157,6 +165,7 @@ pub(super) fn declaration(
                 const #entries: &[#ns_http::field::Entry<'static, #ns_http::payload::response::headers::Application>] = &[#(#fields),*];
                 #ns_http::literal!(#ns_http::payload::response::headers::Group::try_new(#entries, #wire))
             };
+            const HUFFMAN: &'static [#codec::Shorter<'static>] = &[#(#huffman),*];
             type Lines = #lines;
         }
     }

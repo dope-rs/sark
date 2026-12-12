@@ -1,4 +1,4 @@
-use o3::alloc;
+use o3::{alloc, buffer::write::Sink};
 use sark_http::field::metadata::map::record;
 
 /// Ordered decompressed field names and values, independent of QPACK encoding.
@@ -15,17 +15,16 @@ impl Identity {
         name: record::Span<'_>,
         value: record::Span<'_>,
     ) -> Result<(), alloc::Error> {
-        let extra = 16usize
-            .checked_add(name.len())
-            .and_then(|size| size.checked_add(value.len()))
-            .ok_or(alloc::Error::Overflow)?;
-        alloc::VecExt::try_reserve(&mut self.0, extra)?;
-        self.0.extend_from_slice(&(name.len() as u64).to_le_bytes());
-        name.extend(&mut self.0);
-        self.0
-            .extend_from_slice(&(value.len() as u64).to_le_bytes());
-        value.extend(&mut self.0);
-        Ok(())
+        let (name_a, name_b) = name.parts();
+        let (value_a, value_b) = value.parts();
+        self.0.write_slices([
+            &(name.len() as u64).to_le_bytes(),
+            name_a,
+            name_b,
+            &(value.len() as u64).to_le_bytes(),
+            value_a,
+            value_b,
+        ])
     }
 
     pub(crate) fn len(&self) -> usize {

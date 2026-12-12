@@ -311,7 +311,7 @@ fn deframe<'d, const N: usize>(
     calls: &mut calls::Store<'d>,
     waiters: &table::Table<'d>,
     (stream, boundary): (stream::Key, Boundary),
-    mut data: [&mut event::raw::DataPayload<'d>; N],
+    mut data: [&mut event::DataPayload<'d>; N],
 ) -> Result<Poll<()>, Failure> {
     let mut entry = calls
         .records
@@ -332,14 +332,11 @@ fn deframe<'d, const N: usize>(
         if discard {
             break;
         }
-        // SAFETY: the assembler and the native H2 connection own distinct pools.
-        let next = unsafe {
-            message::raw::next(
-                &mut response.deframer,
-                data.each_mut().map(|data| &mut **data),
-                input.segments.get(),
-            )
-        };
+        let next = message::Complete::try_next(
+            &mut response.deframer,
+            data.each_mut().map(|data| &mut **data),
+            &input.segments,
+        );
         let Some(next) = next.transpose() else { break };
         if !input.claims.try_ready(response.target.mode())? {
             return Ok(Poll::Pending);
@@ -443,7 +440,7 @@ fn storage(
             }
         }
     }
-    let cap = input.segments.get().capacity();
+    let cap = input.segments.capacity();
     let (room, error) = match resource {
         Resource::Segments => (
             cap.segments - used.segments,

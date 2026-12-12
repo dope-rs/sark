@@ -1,5 +1,5 @@
 use crate::block::Initial;
-use core::ops::ControlFlow;
+use core::{ops::ControlFlow, ptr::NonNull};
 use o3::buffer::{self, storage::Shared};
 use sark_core::{
     life::{self, owners},
@@ -11,7 +11,8 @@ use crate::{
     conn::{
         self, event, machine,
         machine::streams,
-        outputs::{self, headers},
+        outputs::{Full, headers},
+        registry::record::Active,
     },
     frame::{layout, numbers},
     server::response,
@@ -21,7 +22,6 @@ use crate::{
 pub(crate) mod raw;
 
 type Admission<W, H> = Result<H, (W, conn::Error)>;
-type Publication<W> = (W, Result<ControlFlow<outputs::Full>, conn::Error>);
 
 pub struct Writer<'a, 'd, R, const PREPARED: bool = false>
 where
@@ -29,6 +29,31 @@ where
 {
     pub(super) conn: &'a mut machine::Protocol<'d, R>,
     pub(super) key: stream::Key,
+    record: NonNull<Active>,
+}
+
+impl<'a, 'd, R: Initial, const PREPARED: bool> Writer<'a, 'd, R, PREPARED> {
+    pub(super) fn phase<const NEXT: bool>(self) -> Writer<'a, 'd, R, NEXT> {
+        Writer {
+            conn: self.conn,
+            key: self.key,
+            record: self.record,
+        }
+    }
+}
+
+fn select<'a, 'd, R: Initial, const PREPARED: bool>(
+    conn: &'a mut machine::Protocol<'d, R>,
+    key: stream::Key,
+) -> Result<Writer<'a, 'd, R, PREPARED>, conn::Error> {
+    let Some(record) = conn.state.active_streams.store.active_mut(key) else {
+        if PREPARED {
+            conn.egress.headers.abandon();
+        }
+        return Err(conn::Error::InactiveStream(key));
+    };
+    let record = NonNull::from(record);
+    Ok(Writer { conn, key, record })
 }
 
 impl<'a, 'd, R> Writer<'a, 'd, R>
@@ -36,33 +61,19 @@ where
     R: Initial,
 {
     pub fn new(output: streams::Egress<'a, 'd, R>, key: stream::Key) -> Result<Self, conn::Error> {
-        Self::checked(output.conn, key).ok_or(conn::Error::InactiveStream(key))
+        select(output.conn, key)
     }
 
-    pub(super) fn checked(
-        conn: &'a mut machine::Protocol<'d, R>,
-        key: stream::Key,
-    ) -> Option<Self> {
-        conn.state.active_streams.store.record_at(key)?;
-        Some(Self { conn, key })
-    }
-
-    pub(crate) fn request(&mut self) -> Result<(Method, stream::State), conn::Error> {
-        let target = raw::Target::from(self);
-        let method = target
-            .record
-            .method
-            .ok_or(conn::Error::InactiveStream(target.key))?;
-        Ok((method, target.record.state))
+    pub(crate) fn method(&self) -> Option<Method> {
+        raw::record(self).method
     }
 
     pub(crate) fn prepare<const TAIL: bool, S: field::Source>(
-        mut self,
+        self,
         source: S,
         boundary: Boundary,
     ) -> Admission<Self, Writer<'a, 'd, R, true>> {
-        let state = raw::Target::from(&mut self).record.state;
-        let send = match stream::Sending::new(state, boundary) {
+        let send = match stream::Sending::new(raw::record(&self).state, boundary) {
             Ok(send) => send,
             Err(error) => {
                 let error = conn::Error::Transition(self.key.id(), error);
@@ -78,10 +89,7 @@ where
             self.key,
             send,
         ) {
-            Ok(()) => Ok(Writer {
-                conn: self.conn,
-                key: self.key,
-            }),
+            Ok(()) => Ok(self.phase()),
             Err(error) => Err((self, error)),
         }
     }
@@ -93,7 +101,14 @@ where
         boundary: Boundary,
         max: streams::Limit,
     ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
-        raw::Target::from(self).publish(layout::Parts::new(first, second), boundary, max)
+        let sent = raw::Target::from(self).publish::<false>(
+            layout::Parts::new(first, second),
+            boundary,
+            max,
+        )?;
+        Ok(sent
+            .blocked
+            .map_or(ControlFlow::Continue(sent.bytes), ControlFlow::Break))
     }
 
     pub fn try_parts(
@@ -117,7 +132,7 @@ where
         let mut writer = Self::new(output, key)?;
         let result = raw::prefixed((&mut writer).into(), prefix, body, boundary)?;
         if result.is_continue() {
-            writer.finish()?;
+            writer.finish();
         }
         Ok(result)
     }
@@ -127,7 +142,7 @@ where
         pending: &mut response::raw::Pending<'d>,
         boundary: Boundary,
         owner: &mut owners::Sink<'_, K, M>,
-    ) -> Result<ControlFlow<conn::DataBlock, usize>, conn::Error> {
+    ) -> Result<conn::Sent, conn::Error> {
         raw::pending::<STAGED, _, _, _>(self, pending, boundary, owner)
     }
 
@@ -135,8 +150,8 @@ where
         self.conn.egress.headers.discard(self.key)
     }
 
-    pub fn finish(self) -> Result<(), conn::Error> {
-        streams::raw::finish(self)
+    pub fn finish(self) {
+        streams::raw::finish(self);
     }
 
     pub fn reset<V: event::Evidence>(self, error: numbers::ErrorCode) -> Option<V::Retired> {
@@ -162,7 +177,7 @@ where
             let (writer, result) = result?;
             return Ok((
                 writer,
-                result.map(|flow| flow.map_break(conn::DataBlock::from)),
+                result.map(|flow| flow.map_break(conn::DataBlock::from).map_continue(drop)),
             ));
         }
         let writer = Self::new(streams::Egress { conn }, key)?;
@@ -172,20 +187,9 @@ where
         };
         let result = match result {
             Err(error) if error.is_pressure() => Ok(ControlFlow::Break(conn::DataBlock::Egress)),
-            result => result.map(|flow| flow.map_break(conn::DataBlock::from)),
+            result => result.map(|flow| flow.map_break(conn::DataBlock::from).map_continue(drop)),
         };
         Ok((writer, result))
-    }
-
-    pub(crate) fn resume(
-        streams::Egress { conn }: streams::Egress<'a, 'd, R>,
-        key: stream::Key,
-    ) -> Result<(Self, Result<ControlFlow<conn::DataBlock>, conn::Error>), conn::Error> {
-        let (writer, result) = Writer::waiting(conn, key)?.commit();
-        Ok((
-            writer,
-            result.map(|flow| flow.map_break(conn::DataBlock::from)),
-        ))
     }
 }
 
@@ -194,15 +198,11 @@ where
     R: Initial,
 {
     fn held(conn: &'a mut machine::Protocol<'d, R>, key: stream::Key) -> Result<Self, conn::Error> {
-        if conn.state.active_streams.store.record_at(key).is_none() {
-            conn.egress.headers.abandon();
-            return Err(conn::Error::InactiveStream(key));
-        }
-        Ok(Self { conn, key })
+        select(conn, key)
     }
 
-    pub(super) fn waiting(
-        conn: &'a mut machine::Protocol<'d, R>,
+    pub(crate) fn waiting(
+        streams::Egress { conn }: streams::Egress<'a, 'd, R>,
         key: stream::Key,
     ) -> Result<Self, conn::Error> {
         if conn.egress.headers.pending() == Some(key) {
@@ -216,17 +216,36 @@ where
         Err(conn::Error::HeaderBusy)
     }
 
-    pub(crate) fn commit(self) -> Publication<Writer<'a, 'd, R>> {
-        let (writer, step) = streams::raw::publish::<false, _>(self);
-        (writer, step.map(|flow| flow.map_continue(|_data| ())))
+    pub(crate) fn commit(mut self) -> streams::Publication<Writer<'a, 'd, R>> {
+        let step = streams::raw::publish::<false, _>(&mut self).map(|step| {
+            step.map_continue(|(send, body)| {
+                let state = &mut raw::parts(&mut self).3.state;
+                *state = send.apply(*state);
+                body
+            })
+        });
+        (self.phase(), step)
+    }
+
+    pub(super) fn complete<const ABANDON: bool>(
+        mut self,
+    ) -> Result<ControlFlow<Full>, conn::Error> {
+        let send = match streams::raw::publish::<ABANDON, _>(&mut self)? {
+            ControlFlow::Continue((send, _)) => send,
+            ControlFlow::Break(full) => return Ok(ControlFlow::Break(full)),
+        };
+        let next = send.apply(raw::record(&self).state);
+        if next == stream::State::Closed {
+            streams::raw::retire(self.phase());
+        } else {
+            raw::parts(&mut self).3.state = next;
+        }
+        Ok(ControlFlow::Continue(()))
     }
 
     pub(crate) fn discard(self) -> Writer<'a, 'd, R> {
         self.conn.egress.headers.abandon();
-        Writer {
-            conn: self.conn,
-            key: self.key,
-        }
+        self.phase()
     }
 }
 
@@ -239,9 +258,6 @@ where
     fn try_from(
         (output, key): (streams::Egress<'a, 'd, R>, stream::Key),
     ) -> Result<Self, Self::Error> {
-        if !output.conn.egress.headers.is_idle() {
-            return Err(conn::Error::HeaderBusy);
-        }
-        Self::new(output, key)
+        streams::admit::<R, false>(output, key)
     }
 }

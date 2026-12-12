@@ -3,12 +3,21 @@ pub mod pending;
 use pending::Initial;
 
 use crate::{
-    conn::{self, io::replies::Pending},
+    conn::{
+        self,
+        io::{
+            sealed,
+            replies::{self, Frame, Pending},
+        },
+    },
     frame::ErrorCode,
     manifold::{Dispatched, Staged},
     stream::Target,
 };
-use dope_quic::stream::{release, send::Buffer};
+use dope_quic::stream::{
+    release,
+    send::{Buffer, Limit},
+};
 use o3::{
     buffer::{
         storage::{self, inline},
@@ -27,7 +36,8 @@ use sark_core::{
 };
 use sark_http::{
     field::{
-        self, Response,
+        self, Response, date,
+        head::Length,
         metadata::{
             block::Plan,
             section::{rules, storage::Bytes},
@@ -37,57 +47,68 @@ use sark_http::{
     payload::{
         fixed,
         response::{
-            Body, Content, Encoded, Method, dispatch, encoded, headers,
+            Body, Content, Encode, Encoded, Method,
+            dispatch::{self, chunk::Chunk, route::PolicyOf},
+            encoded, headers,
             status::{self, Code},
         },
     },
     request::Id,
 };
-use std::{convert::Infallible, fmt::NumBuffer, ops::ControlFlow};
+use std::{
+    convert::Infallible, fmt::NumBuffer, marker::PhantomData, mem::MaybeUninit, ops::ControlFlow,
+    time::Instant,
+};
 
 type Output<'s, 'd, M, S> = Result<(Staged<'s, 'd, M>, S), conn::Error>;
 type Parsed<Q> = <request::Wire as request::Projection<Q>>::Data<Bytes>;
+type Clock<'a, R> = (&'a date::Sampled, Instant, PhantomData<fn() -> R>);
 
-pub struct Encoder<'a, 'out, 'd, P: rules::Policy, M: release::Mode, A = ()> {
+pub struct Encoder<
+    'a,
+    'out,
+    'd,
+    P: rules::Policy,
+    M: release::Mode,
+    A = (),
+    R = (),
+    const METHOD: u8 = { u8::MAX },
+> {
     conn: &'a mut conn::Connection<'d, P, rules::RejectPush, Plan>,
-    target: Target,
-    method: Method,
-    output: slot::raw::Vacant<'out, Pending<'d, Initial<M>>>,
+    limit: &'a Limit,
+    stream: (Target, Method),
+    output: slot::Vacant<'out, Pending<'d, Initial<M>>>,
     state: response::State,
     id: Option<Id<'d>>,
     storage: A,
+    clock: Clock<'a, R>,
 }
 
-impl<'out, 'd, P: rules::Policy, M: release::Mode, A> Encoder<'_, 'out, 'd, P, M, A> {
+impl<'out, 'd, P: rules::Policy, M: release::Mode, A, R: PolicyOf, const METHOD: u8>
+    Encoder<'_, 'out, 'd, P, M, A, R, METHOD>
+{
+    fn stamp(&self) -> Option<R::Stamp> {
+        <R::Stamp as date::Value>::at(self.clock.0, self.clock.1)
+    }
+
     fn content(&self, status: Code) -> Result<Content, conn::Error> {
         if status.is_info() {
             return Err(conn::Error::Informational(status));
         }
-        Ok(Content::new(self.method, status.as_u16()))
-    }
-
-    fn omit(&self, status: Code) -> Result<bool, conn::Error> {
-        Ok(matches!(
-            self.content(status)?,
-            Content::Forbidden | Content::Suppressed | Content::Empty
-        ))
+        let method = match METHOD {
+            code if code == Method::Other as u8 => Method::Other,
+            code if code == Method::Head as u8 => Method::Head,
+            code if code == Method::Connect as u8 => Method::Connect,
+            _ => self.stream.1,
+        };
+        Ok(Content::new(method, status.as_u16()))
     }
 
     fn empty<S>(self, fields: impl field::Source) -> Output<'out, 'd, M, A::Owner>
     where
         A: StreamSlot<S>,
     {
-        let Self {
-            conn,
-            target,
-            output,
-            state,
-            storage,
-            ..
-        } = self;
-        let prepared = conn.reply().prepare(target, fields)?;
-        let reply = prepared.defer(output, Initial::new(0, state), None, Boundary::End)?;
-        Ok((reply, storage.insert(None)))
+        self.prepare(fields, fixed::Body::new(&[]), Boundary::End, None::<S>)
     }
 
     fn prepare<S, V: Body<'d, Infallible>>(
@@ -104,14 +125,17 @@ impl<'out, 'd, P: rules::Policy, M: release::Mode, A> Encoder<'_, 'out, 'd, P, M
         let body = body.try_prepare().map_err(conn::Error::Response)?;
         let Self {
             conn,
-            target,
+            stream: (target, _),
             output,
             state,
             id,
             storage,
             ..
         } = self;
-        let prepared = conn.reply().prepare(target, fields)?;
+        let mut prepared = MaybeUninit::uninit();
+        let prepared = conn
+            .reply()
+            .prepare(target, fields, slot::Vacant::new(&mut prepared))?;
         let state = if source.is_some() {
             response::State::Streaming
         } else {
@@ -119,27 +143,79 @@ impl<'out, 'd, P: rules::Policy, M: release::Mode, A> Encoder<'_, 'out, 'd, P, M
         };
         let mut initial = Initial::new(bytes, state);
         let body = V::store::<false, (), Initial<M>>(body, &mut initial, id);
-        let output = prepared.defer(output, initial, body, boundary)?;
+        let output = sealed::defer(prepared, output, initial, body, boundary)?;
         Ok((output, storage.insert(source)))
+    }
+
+    fn encode_body<const EXACT: bool, S, V: encoded::raw::Prepared>(
+        self,
+        fields: impl field::Source,
+        body: V,
+    ) -> Output<'out, 'd, M, A::Owner>
+    where
+        A: StreamSlot<S>,
+    {
+
+        let mut frame = inline::Bytes::new();
+        let body = match sealed::data::<EXACT, _>(body, &mut frame).map_err(conn::Error::Build)? {
+            ControlFlow::Break(bytes) => {
+                return self.stage_body::<S>(fields, bytes, Some(&frame));
+            }
+            ControlFlow::Continue(body) => body,
+        };
+        let (limit, body) = body.into_parts();
+        let payload = encode::<EXACT, _>(body, limit).map_err(conn::Error::Build)?;
+        let bytes = payload.len();
+        self.stage_body::<S>(fields, bytes, (bytes != 0).then_some(payload))
+    }
+
+    fn stage_body<S>(
+        self,
+        fields: impl field::Source,
+        bytes: usize,
+        payload: Option<impl Frame<'d>>,
+    ) -> Output<'out, 'd, M, A::Owner>
+    where
+        A: StreamSlot<S>,
+    {
+
+        let mut prepared = MaybeUninit::uninit();
+        let prepared =
+            self.conn
+                .reply()
+                .prepare(self.stream.0, fields, slot::Vacant::new(&mut prepared))?;
+        let output = sealed::defer(
+            prepared,
+            self.output,
+            Initial::new(bytes, self.state),
+            payload,
+            Boundary::End,
+        )?;
+        Ok((output, self.storage.insert(None)))
     }
 }
 
-impl<'a, 'out, 'd, P: rules::Policy, M: release::Mode> Encoder<'a, 'out, 'd, P, M> {
+impl<'a, 'out, 'd, P: rules::Policy, M: release::Mode, const METHOD: u8>
+    Encoder<'a, 'out, 'd, P, M, (), (), METHOD>
+{
     pub(in crate::manifold) fn new(
         conn: &'a mut conn::Connection<'d, P, rules::RejectPush, Plan>,
+        limit: &'a Limit,
         target: Target,
         method: Method,
-        output: slot::raw::Vacant<'out, Pending<'d, Initial<M>>>,
+        output: slot::Vacant<'out, Pending<'d, Initial<M>>>,
         state: response::State,
+        (clock, now): (&'a date::Sampled, Instant),
     ) -> Self {
         Self {
             conn,
-            target,
-            method,
+            limit,
+            stream: (target, method),
             output,
             state,
             id: None,
             storage: (),
+            clock: (clock, now, PhantomData),
         }
     }
 
@@ -148,19 +224,21 @@ impl<'a, 'out, 'd, P: rules::Policy, M: release::Mode> Encoder<'a, 'out, 'd, P, 
         status: Code,
     ) -> Result<Staged<'out, 'd, M>, conn::Error> {
         self.content(status)?;
-        let (reply, _) = self.empty::<dispatch::Never>(Response::new(status, ()))?;
+        let fields = date::Dated::new(Response::new(status, ()), self.stamp());
+        let (reply, _) = self.empty::<dispatch::Never>(fields)?;
         Ok(reply)
     }
 
-    fn bind<A>(self, storage: A) -> Encoder<'a, 'out, 'd, P, M, A> {
+    fn bind<R, A>(self, storage: A) -> Encoder<'a, 'out, 'd, P, M, A, R, METHOD> {
         Encoder {
             conn: self.conn,
-            target: self.target,
-            method: self.method,
+            limit: self.limit,
+            stream: self.stream,
             output: self.output,
             state: self.state,
             id: self.id,
             storage,
+            clock: (self.clock.0, self.clock.1, PhantomData),
         }
     }
 
@@ -171,11 +249,12 @@ impl<'a, 'out, 'd, P: rules::Policy, M: release::Mode> Encoder<'a, 'out, 'd, P, 
         source: A,
     ) -> Output<'out, 'd, M, A::Owner>
     where
+        D: PolicyOf,
         V: dispatch::Emit<'d, 'd, D, Infallible>,
         A: StreamSlot<V::Stream>,
     {
         self.id = Some(id);
-        value.consume(self.bind(source))
+        value.consume(self.bind::<D, _>(source))
     }
 
     pub fn dispatch<R, A, B, Storage>(
@@ -189,7 +268,7 @@ impl<'a, 'out, 'd, P: rules::Policy, M: release::Mode> Encoder<'a, 'out, 'd, P, 
         R: manifold::Route<A> + Invoke<'d, A, B, Infallible>,
         Storage: StreamSlot<R::Stream<'d>>,
     {
-        let writer = self.bind(storage);
+        let writer = self.bind::<R, _>(storage);
         let result = {
             let view = <<R::Request as Schema>::Head as request::Projection<R::Request>>::borrow::<
                 Bytes,
@@ -247,7 +326,7 @@ impl<'a, 'out, 'd, P: rules::Policy, M: release::Mode> Encoder<'a, 'out, 'd, P, 
     }
 }
 
-fn encode<'d, const EXACT: bool, B: encoded::Source<EXACT>>(
+fn encode<'d, const EXACT: bool, B: Encode>(
     body: B,
     limit: usize,
 ) -> Result<Buffer<'d>, storage::BuildError<consume::Error>> {
@@ -267,14 +346,17 @@ fn encode<'d, const EXACT: bool, B: encoded::Source<EXACT>>(
     }
 }
 
-impl<'out, 'd, P, M, A, S, Kind> dispatch::Transaction<'_, 'd, S, Infallible, Kind>
-    for Encoder<'_, 'out, 'd, P, M, A>
+impl<'out, 'd, P, M, A, R, S, Kind, const METHOD: u8>
+    dispatch::Transaction<'_, 'd, S, Infallible, Kind> for Encoder<'_, 'out, 'd, P, M, A, R, METHOD>
 where
+    R: PolicyOf,
     P: rules::Policy,
     M: release::Mode,
     A: StreamSlot<S>,
 {
     type Done = Output<'out, 'd, M, A::Owner>;
+
+    const RESIDENT: bool = true;
 
     fn fixed<
         Status: status::Source,
@@ -286,8 +368,8 @@ where
         fields: H,
         body: V,
     ) -> Self::Done {
-        let (status, fields) = Status::fields(status, fields);
-        if self.omit(status)? {
+        let (status, fields) = Status::fields(status, fields, self.stamp());
+        if !self.content(status)?.allows_data() {
             return self.empty::<S>(fields);
         }
         self.prepare(fields, body, Boundary::End, None::<S>)
@@ -304,20 +386,9 @@ where
         fields: H,
         body: &'body [u8; N],
     ) -> Self::Done {
-        let (status, fields) = Status::fields(status, fields);
-        let length = field::Entry::fixed_len::<N>();
-        let (length, bytes): (_, &[u8]) = match self.content(status)? {
-            Content::Allowed => (Some(length), body),
-            Content::Suppressed => ((status != Code::RESET_CONTENT).then_some(length), &[]),
-            Content::Forbidden | Content::Empty => (None, &[]),
-            Content::Tunnel => (None, body),
-        };
-        self.prepare(
-            (fields, length),
-            fixed::Body::new(bytes),
-            Boundary::End,
-            None::<S>,
-        )
+        let (status, fields) = Status::fields(status, fields, self.stamp());
+        let (length, body) = self.content(status)?.sized_static(status, body);
+        self.prepare((fields, length), body, Boundary::End, None::<S>)
     }
 
     fn encoded<const EXACT: bool, Status: status::Source>(
@@ -326,36 +397,14 @@ where
         fields: impl field::Source<headers::Application>,
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done {
-        let (status, fields) = Status::fields(status, fields);
-        if self.omit(status)? {
+        let (status, fields) = Status::fields(status, fields, self.stamp());
+        if !self.content(status)?.allows_data() {
             return self.empty::<S>(fields);
         }
-        let limit = match body.try_limit() {
-            Ok(limit) => limit,
-            Err(error) => {
-                drop(body);
-                return Err(conn::Error::Size(error.into()));
-            }
-        };
-        let payload = encode::<EXACT, _>(body, limit).map_err(conn::Error::Build)?;
-        let bytes = payload.len();
-        let payload = if bytes == 0 {
-            drop(payload);
-            None
-        } else {
-            Some(payload)
-        };
-        let Self {
-            conn,
-            target,
-            output,
-            state,
-            storage,
-            ..
-        } = self;
-        let prepared = conn.reply().prepare(target, fields)?;
-        let output = prepared.defer(output, Initial::new(bytes, state), payload, Boundary::End)?;
-        Ok((output, storage.insert(None)))
+        let body = body
+            .try_prepare()
+            .map_err(|error| conn::Error::Size(error.discard().into()))?;
+        self.encode_body::<EXACT, S, _>(fields, body)
     }
 
     fn stream<Status: status::Source>(
@@ -367,17 +416,56 @@ where
     where
         S: dispatch::Source<Kind>,
     {
-        let (status, fields) = Status::fields(status, fields);
+        let (status, fields) = Status::fields(status, fields, self.stamp());
         let content = self.content(status)?;
         let mut digits = NumBuffer::new();
-        let length = content
-            .length::<S, Kind>(status, source.as_ref())
-            .map(|length| field::Entry::length(length, &mut digits));
+        let length = Length::new(
+            content.length::<S, Kind>(status, source.as_ref()),
+            &mut digits,
+        );
         let fields = (fields, length);
-        if matches!(content, Content::Allowed | Content::Tunnel) && source.is_some() {
+        if content.allows_data() && source.is_some() {
             self.prepare(fields, fixed::Body::new(&[]), Boundary::More, source)
         } else {
             self.empty::<S>(fields)
         }
+    }
+
+    fn resident<Status: status::Source>(
+        self,
+        status: Status::Value,
+        fields: impl field::Source<headers::Application>,
+        body: Chunk<'d>,
+    ) -> Self::Done
+    where
+        S: From<Chunk<'d>> + dispatch::Source<Kind>,
+    {
+        let (status, fields) = Status::fields(status, fields, self.stamp());
+        let content = self.content(status)?;
+        let bytes = body.owner().len();
+        let mut digits = NumBuffer::new();
+        let known = S::remaining(&mut S::Count::default()).is_some();
+        let length = Length::new(
+            (known && content.has_length(status)).then_some(bytes as u64),
+            &mut digits,
+        );
+        let fields = (fields, length);
+        if !content.allows_data() {
+            return self.empty::<S>(fields);
+        }
+        let body = replies::try_data(body).map_err(|failed| failed.0)?;
+        let mut prepared = MaybeUninit::uninit();
+        let prepared =
+            self.conn
+                .reply()
+                .prepare(self.stream.0, fields, slot::Vacant::new(&mut prepared))?;
+        let (staged, source) = sealed::resident(prepared, body, self.limit)?;
+        let initial = if source.is_some() {
+            Initial::new(0, response::State::Streaming)
+        } else {
+            Initial::new(bytes, self.state)
+        };
+        let reply = staged.defer(self.output, initial)?;
+        Ok((reply, self.storage.insert(source.map(S::from))))
     }
 }

@@ -51,10 +51,10 @@ pub(super) fn incoming_definition(
     prods: Products,
 ) -> TokenStream {
     let Products { name, scope, defs } = prods;
-    let visible = &context.plan.spec.vis;
     let h2 = &paths.h2;
     let core = &paths.core;
     let phase = &input.phase;
+    let visible = context.plan.spec.vis.item([phase, &name]);
     let decl = scope.declaration();
     let call_a = scope.application();
     let preds = &scope.predicates;
@@ -92,8 +92,8 @@ pub(super) fn incoming_definition(
         unsafe impl #decl #h2::server::task::raw::Incoming<'d> for #ty
         where #(#preds,)* {
             #reset
-            type HeadTag = #phase;
-            type BodyTag = #phase;
+            type Tag = #phase;
+            type BufferedPrefix = ::core::mem::MaybeUninit<#h2::server::response::Head<'d>>;
             type BodyState = #core::manifold::task::response::State;
             fn state(value: &Self::BodyState) -> #core::manifold::task::response::State {
                 match value {
@@ -103,9 +103,9 @@ pub(super) fn incoming_definition(
                         #core::manifold::task::response::State::Streaming,
                 }
             }
-            const HEAD: Self::HeadTag = #phase::Head;
-            const STATUS: Self::HeadTag = #phase::Status;
-            const BODY: Self::BodyTag = #phase::Body;
+            const HEAD: Self::Tag = #phase::Head;
+            const STATUS: Self::Tag = #phase::Status;
+            const BODY: Self::Tag = #phase::Body;
         }
         #views
     }

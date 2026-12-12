@@ -1,6 +1,10 @@
 use o3::depot::array::Index;
 
-use crate::{conn, conn::output, qpack};
+use crate::{
+    conn,
+    conn::{Refusal, output},
+    qpack,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteClass {
@@ -16,43 +20,22 @@ impl WriteClass {
         }
     }
 
-    pub(in crate::conn) fn try_add(
-        self,
-        left: output::WriteCharge,
-        right: output::WriteCharge,
-    ) -> Result<output::WriteCharge, conn::Error> {
-        left.try_add(right).map_err(|error| match (self, error) {
-            (Self::Regular, output::Overflow::Wire { left, right }) => {
-                conn::Error::BatchRegularWire { left, right }
-            }
-            (Self::Regular, output::Overflow::Resident { left, right }) => {
-                conn::Error::BatchRegularResident { left, right }
-            }
-            (Self::Critical, output::Overflow::Wire { left, right }) => {
-                conn::Error::BatchCriticalWire { left, right }
-            }
-            (Self::Critical, output::Overflow::Resident { left, right }) => {
-                conn::Error::BatchCriticalResident { left, right }
-            }
-        })
-    }
-
-    fn admit(
+    pub(in crate::conn::io) fn admit(
         self,
         retained: output::WriteCharge,
         regular: output::WriteCharge,
         critical: output::WriteCharge,
         limit: output::WriteCharge,
-    ) -> Result<output::WriteCharge, conn::Error> {
+    ) -> Result<output::WriteCharge, Refusal> {
         let wire = Self::total(
             retained.wire_bytes,
             regular.wire_bytes,
             critical.wire_bytes,
             limit.wire_bytes,
         )
-        .map_err(|(retained, added)| {
+        .map_err(|(retained, added, wait)| {
             let limit = limit.wire_bytes;
-            match self {
+            let error = match self {
                 Self::Regular => conn::Error::BudgetRegularWire {
                     retained,
                     additional: added,
@@ -63,7 +46,8 @@ impl WriteClass {
                     additional: added,
                     limit,
                 },
-            }
+            };
+            Refusal::capacity(error, wait)
         })?;
         let resident = Self::total(
             retained.resident_bytes,
@@ -71,9 +55,9 @@ impl WriteClass {
             critical.resident_bytes,
             limit.resident_bytes,
         )
-        .map_err(|(retained, added)| {
+        .map_err(|(retained, added, wait)| {
             let limit = limit.resident_bytes;
-            match self {
+            let error = match self {
                 Self::Regular => conn::Error::BudgetRegularResident {
                     retained,
                     additional: added,
@@ -84,7 +68,8 @@ impl WriteClass {
                     additional: added,
                     limit,
                 },
-            }
+            };
+            Refusal::capacity(error, wait)
         })?;
         Ok(output::WriteCharge::new(wire, resident))
     }
@@ -94,34 +79,26 @@ impl WriteClass {
         regular: usize,
         critical: usize,
         limit: usize,
-    ) -> Result<usize, (usize, usize)> {
-        let subtotal = retained.checked_add(regular).ok_or((retained, regular))?;
-        let total = subtotal.checked_add(critical).ok_or((subtotal, critical))?;
+    ) -> Result<usize, (usize, usize, bool)> {
+        let subtotal = retained
+            .checked_add(regular)
+            .ok_or((retained, regular, false))?;
+        let total = subtotal
+            .checked_add(critical)
+            .ok_or((subtotal, critical, false))?;
         if total > limit {
-            return Err((retained, total - retained));
+            let added = total - retained;
+            return Err((retained, added, added <= limit));
         }
         Ok(total)
     }
 }
 
-pub(super) struct Change<'a> {
-    budget: &'a mut WriteBudget,
-    retained: output::WriteCharge,
-    regular: output::WriteCharge,
-}
-
-impl Change<'_> {
-    pub(super) fn commit(self) {
-        self.budget.retained = self.retained;
-        self.budget.regular = self.regular;
-    }
-}
-
 pub(crate) struct WriteBudget {
-    retained: output::WriteCharge,
-    regular: output::WriteCharge,
-    limit: output::WriteCharge,
-    regular_limit: output::WriteCharge,
+    pub(in crate::conn::io) retained: output::WriteCharge,
+    pub(in crate::conn::io) regular: output::WriteCharge,
+    pub(in crate::conn::io) limit: output::WriteCharge,
+    pub(in crate::conn::io) regular_limit: output::WriteCharge,
 }
 
 impl WriteBudget {
@@ -153,25 +130,6 @@ impl WriteBudget {
         let zero = output::WriteCharge::default();
         class.admit(zero, charge, zero, limit)?;
         Ok(())
-    }
-
-    pub(super) fn try_reserve(
-        &mut self,
-        regular: output::WriteCharge,
-        critical: output::WriteCharge,
-    ) -> Result<Change<'_>, conn::Error> {
-        let retained = WriteClass::Critical.admit(self.retained, regular, critical, self.limit)?;
-        let next = WriteClass::Regular.admit(
-            self.regular,
-            regular,
-            output::WriteCharge::default(),
-            self.regular_limit,
-        )?;
-        Ok(Change {
-            budget: self,
-            retained,
-            regular: next,
-        })
     }
 
     pub(super) fn record(&mut self, growth: qpack::Growth) {

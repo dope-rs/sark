@@ -34,12 +34,7 @@ fn post_goaway_refuses_head() {
 
         assert!(!conn.state().streams().get(id).is_some());
         assert!(conn.next_event().is_none());
-        assert_eq!(
-            Wire::new(conn.protocol().output().0)
-                .try_reset()
-                .expect("protocol fixture"),
-            Some((id, ErrorCode::RefusedStream))
-        );
+        Wire::new(conn.protocol().output().0).assert_reset(id, ErrorCode::RefusedStream);
         conn.consume(usize::MAX);
 
         let window = conn.state().flow().recv_window().value();
@@ -52,24 +47,15 @@ fn post_goaway_refuses_head() {
         Session::new(&mut conn)
             .try_feed(Frame::new(3, &block).try_headers(Boundary::More, frame::Block::End))
             .expect("repeated HEADERS remain closed");
-        assert_eq!(
-            Wire::new(conn.protocol().output().0)
-                .try_reset()
-                .expect("protocol fixture"),
-            Some((id, ErrorCode::StreamClosed))
-        );
+        Wire::new(conn.protocol().output().0).assert_reset(id, ErrorCode::StreamClosed);
         assert!(conn.next_event().is_none());
 
         conn.consume(usize::MAX);
         Session::new(&mut conn)
             .try_feed(Frame::new(1, &block).try_headers(Boundary::More, frame::Block::End))
             .expect("implicitly closed stream keeps HPACK state");
-        assert_eq!(
-            Wire::new(conn.protocol().output().0)
-                .try_reset()
-                .expect("protocol fixture"),
-            Some((Id::FIRST_CLIENT, ErrorCode::StreamClosed))
-        );
+        Wire::new(conn.protocol().output().0)
+            .assert_reset(Id::FIRST_CLIENT, ErrorCode::StreamClosed);
         assert!(conn.next_event().is_none());
     }
 }

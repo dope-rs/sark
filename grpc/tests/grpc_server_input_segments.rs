@@ -15,9 +15,7 @@ fn segment_capacity() {
         return;
     };
     std::assert_matches!(
-        Input::try_new(1, demand, 0, 0)
-            .err()
-            .expect("segment count exceeds its index range"),
+        Input::try_new(1, demand, 0, 0).err().expect("segment count exceeds its index range"),
         Error::MaximumCapacity {
             field: Field::InputSegments,
             maximum: actual,
@@ -29,33 +27,28 @@ fn segment_capacity() {
 #[test]
 fn error_precedence() {
     std::assert_matches!(
-        Input::try_new(usize::MAX, 0, usize::MAX, usize::MAX)
-            .err()
-            .expect("zero segments precede other invalid fields"),
+        Input::try_new(usize::MAX, 0, usize::MAX, usize::MAX).err().expect("zero segments precede other invalid fields"),
         Error::ZeroCapacity(Field::InputSegments)
     );
     let maximum = u32::MAX as usize;
-    let Some(demand) = maximum.checked_add(1) else {
-        return;
-    };
-    std::assert_matches!(
-        Input::try_new(demand, demand, usize::MAX, usize::MAX)
-            .err()
-            .expect("message count precedes segment narrowing"),
-        Error::MaximumCapacity {
-            field: Field::InputMessages,
-            maximum: actual,
-            error,
-        } if actual == maximum && error.requested() == demand
-    );
+    let demand = maximum.checked_add(1);
+    if let Some(demand) = demand {
+        std::assert_matches!(
+            Input::try_new(demand, demand, usize::MAX, usize::MAX).err().expect("message count precedes segment narrowing"),
+            Error::MaximumCapacity {
+                field: Field::InputMessages,
+                maximum: actual,
+                error,
+            } if actual == maximum && error.requested() == demand
+        );
+    }
+    let segments = demand.unwrap_or(maximum);
     for (stream, field) in [
         (usize::MAX, Field::StreamWireBytes),
         (0, Field::ConnectionWireBytes),
     ] {
         std::assert_matches!(
-            Input::try_new(1, demand, stream, usize::MAX)
-                .err()
-                .expect("wire overflow precedes segment narrowing"),
+            Input::try_new(1, segments, stream, usize::MAX).err().expect("wire overflow precedes segment narrowing"),
             Error::Overflow {
                 field: actual,
                 operation: Operation::Add,

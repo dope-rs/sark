@@ -1,4 +1,4 @@
-use std::{num::NonZero, ops::ControlFlow, pin::Pin, ptr};
+use std::{num::NonZero, ops::ControlFlow, ptr};
 
 use o3::{
     base::cell::region,
@@ -56,21 +56,18 @@ fn slices_owner() {
         }
     };
     assert_eq!(
-        data.contiguous().expect("contiguous payload").as_ptr() as usize,
+        data.chunks().next().expect("contiguous payload").as_ptr() as usize,
         expected
     );
-    assert_eq!(data.contiguous(), Some(b"retained-payload".as_slice()));
+    assert!(data.chunks().flatten().eq(b"retained-payload".as_slice()));
 }
 
 /// Owner reuse under retained HTTP/2 DATA; TLS staging has its own contract tests.
 #[test]
 fn reuses_retained_owners() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let budget = domain
-            .get_mut()
-            .try_budget(65 * 512, token.proof())
-            .expect("body budget");
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain.try_budget(65 * 512, seed).expect("body budget");
         let mut client = Connection::<Response>::try_new().expect("client");
         let stream = client
             .egress()
@@ -82,8 +79,7 @@ fn reuses_retained_owners() {
         })
         .expect("server config");
         let mut server: Connection<Plan, rules::RetainRaw, Shared<resident::State<'_>>> =
-            plan.open().expect("server");
-        server.ingress().try_bind(budget).expect("bind authority");
+            plan.open().expect("server").bound(budget);
         let _ = server
             .ingress()
             .ingest(client.protocol().output().0)
@@ -122,7 +118,7 @@ fn reuses_retained_owners() {
                     unsafe {
                         event.finish::<false>(None);
                     }
-                    assert_eq!(data.contiguous(), Some([b'x'; 512].as_slice()));
+                    assert!(data.chunks().flatten().eq([b'x'; 512].as_slice()));
                     bodies.push(data);
                 } else {
                     event.discard();
@@ -190,7 +186,7 @@ fn compacts_goaway_owner() {
     Session::new(&mut server)
         .try_drain()
         .expect("discard record extension");
-    let bytes = debug.contiguous().expect("contiguous debug");
+    let bytes = debug.chunks().next().expect("contiguous debug");
     assert_eq!(bytes, b"bye!");
     assert_ne!(bytes.as_ptr() as usize, original);
     assert_eq!(pool.available(), 1);
@@ -222,7 +218,6 @@ fn preserves_owners() {
             break data;
         }
     };
-    assert_eq!(data.contiguous(), None);
     assert!((data.count()) == (segments::Count::TWO));
     let mut joined = Vec::new();
     for segment in data.chunks() {
@@ -248,26 +243,10 @@ fn retains_live_events() {
         } else {
             server.try_owned(frame).expect("retained input");
         }
-        let data = loop {
-            let mut event = Session::new(&mut server)
-                .try_next()
-                .expect("decode retained input")
-                .expect("retained DATA");
-            if let Event::Data {
-                stream_id: sid,
-                data,
-                boundary,
-            } = unsafe { event.get_mut() }
-            {
-                let key = matches!(boundary, Boundary::End).then_some(*sid);
-                let data = unsafe { ptr::read(data) };
-                unsafe {
-                    event.finish::<false>(key);
-                }
-                break data;
-            }
-            event.discard();
-        };
+        let data = server
+            .try_data()
+            .expect("decode retained input")
+            .expect("retained DATA");
         held.push(data);
     }
     assert_eq!(held.len(), 3);
@@ -294,26 +273,10 @@ fn resumes_frame() {
     server
         .try_chunks(frames.next().expect("first frame"))
         .expect("fragmented input");
-    let data = loop {
-        let mut event = Session::new(&mut server)
-            .try_next()
-            .expect("decode retained input")
-            .expect("first DATA");
-        if let Event::Data {
-            stream_id: sid,
-            data,
-            boundary,
-        } = unsafe { event.get_mut() }
-        {
-            let key = matches!(boundary, Boundary::End).then_some(*sid);
-            let data = unsafe { ptr::read(data) };
-            unsafe {
-                event.finish::<false>(key);
-            }
-            break data;
-        }
-        event.discard();
-    };
+    let data = server
+        .try_data()
+        .expect("decode retained input")
+        .expect("first DATA");
     let first = data;
     let second = fragments(frames.next().expect("second frame"));
     for chunk in &second[..4] {
@@ -336,26 +299,10 @@ fn resumes_frame() {
     drop(first);
 
     let _ = server.ingress().resume().expect("resume ingress");
-    let data = loop {
-        let mut event = Session::new(&mut server)
-            .try_next()
-            .expect("decode retained input")
-            .expect("resumed DATA");
-        if let Event::Data {
-            stream_id: sid,
-            data,
-            boundary,
-        } = unsafe { event.get_mut() }
-        {
-            let key = matches!(boundary, Boundary::End).then_some(*sid);
-            let data = unsafe { ptr::read(data) };
-            unsafe {
-                event.finish::<false>(key);
-            }
-            break data;
-        }
-        event.discard();
-    };
+    let data = server
+        .try_data()
+        .expect("decode retained input")
+        .expect("resumed DATA");
     assert!((data.count()) == (segments::Count::new(5)));
     assert!(data.chunks().flatten().eq(b"abcde".iter()));
 }
@@ -374,26 +321,10 @@ fn retains_fragments() {
     let mut held = Vec::new();
     for frame in wire.as_chunks::<14>().0 {
         server.try_chunks(frame).expect("fragmented input");
-        let data = loop {
-            let mut event = Session::new(&mut server)
-                .try_next()
-                .expect("decode retained input")
-                .expect("retained fragment DATA");
-            if let Event::Data {
-                stream_id: sid,
-                data,
-                boundary,
-            } = unsafe { event.get_mut() }
-            {
-                let key = matches!(boundary, Boundary::End).then_some(*sid);
-                let data = unsafe { ptr::read(data) };
-                unsafe {
-                    event.finish::<false>(key);
-                }
-                break data;
-            }
-            event.discard();
-        };
+        let data = server
+            .try_data()
+            .expect("decode retained input")
+            .expect("retained fragment DATA");
         held.push(data);
     }
     assert_eq!(held.len(), 3);

@@ -69,7 +69,6 @@ pub(crate) fn build(
         Some(&output),
         false,
         &attrs,
-        h1,
     );
     Ok(quote::quote! {
         #st

@@ -70,8 +70,8 @@ pub(super) fn extras<'source, 'spec>(
         "tasks",
     ]);
     let [l_wire, l_env, g_brand, g_clock] = symbols.lives(["__w", "env", "brand", "clock"]);
-    let [g_d, g_mode, g_id, g_store, g_wire] =
-        symbols.idents(["__D", "__MODE", "__ID", "__P", "__W"]);
+    let [g_d, g_mode, g_id, g_store, g_wire, policy] =
+        symbols.idents(["__D", "__MODE", "__ID", "__P", "__W", "__Native"]);
     let ns_core = &paths.core;
     let ns_http = &paths.http;
     let ns_fiber = &paths.fiber;
@@ -79,8 +79,8 @@ pub(super) fn extras<'source, 'spec>(
     let spec = source.spec;
     let infer = spec.is_inferred();
     let v_makers = symbols.ident("__makers");
-    let vis = &spec.vis;
-    let schema = spec.route_plan.check_schema(paths, spec);
+    let vis = spec.vis.member();
+    let schema = &source.schema.checks;
     let state_ty = spec.state.ty();
     let ctor = spec.constructors();
     let lives = &ctor.lifetimes;
@@ -90,8 +90,7 @@ pub(super) fn extras<'source, 'spec>(
     let fn_lives = (!declared).then(|| quote!(#(#lives,)*));
     let fn_types = (!declared).then(|| quote!(#(#decls,)*));
     let fn_drv = (!(declared && matches!(spec.driver, Driver::Present))).then(|| quote!('d,));
-    let routes = &spec.route_bounds;
-    let item_b = exec.stream_reqs(paths, spec);
+    let routes = &source.schema.routes;
     let (futures, makers) = exec.producers();
     let makers = makers.collect::<Vec<_>>();
     let (out_ty, bound_ty): (Vec<_>, Vec<_>) = exec
@@ -104,7 +103,7 @@ pub(super) fn extras<'source, 'spec>(
         )
     });
     let prod_arg = (infer && !makers.is_empty()).then(|| quote!(#v_makers: (#(#makers,)*),));
-    let branded = plan.has_tasks();
+    let branded = plan.has_tasks(exec);
     let brand = branded.then(|| {
         quote!(
             #v_brand: #ns_fiber::o3::base::cell::region::Token<#ns_fiber::o3::base::cell::region::Identity<#g_brand>>,
@@ -161,7 +160,7 @@ pub(super) fn extras<'source, 'spec>(
     let arg_mode = (!infer).then(|| quote!(#v_mode:#g_mode,));
     let (mode_ty, mode) = if infer {
         let disabled = quote!(#ns_core::life::mode::Disabled);
-        (disabled.clone(), disabled)
+        (disabled.clone(), quote!(#disabled(())))
     } else {
         (quote!(#g_mode), quote!(#v_mode))
     };
@@ -183,9 +182,10 @@ pub(super) fn extras<'source, 'spec>(
     let ctor_out = quote! {
         ::core::result::Result<
             impl #ns_fiber::dope::manifold::network::listener::handler::Application<
-                #l_wire, 'd, #g_id, Wire = #g_wire, Input = #input,
+                #l_wire, 'd, #g_id, Wire = #g_wire, Native = #policy, Input = #input,
                 Egress = #output,
                 EgressTag = #tag,
+                Peer = (),
                 #out_mode
             >
             + #ns_core::duplex::Application<'d>
@@ -194,15 +194,9 @@ pub(super) fn extras<'source, 'spec>(
         >
     };
     let store_b = &plan.state.bounds;
-    let (task_b, prod_b) = exec.task_bounds(paths, spec, &quote!(()), &quote!(()));
-    let invoke_b = spec.invocations(
-        paths,
-        spec.route_specs.iter(),
-        &quote!(()),
-        &quote!(()),
-        true,
-    );
+    let calls = &plan.calls.routes;
     let prod_b = infer.then(|| {
+        let prod_b = &plan.calls.makers;
         let slab_b = &exec.slab_bounds;
         quote!(#prod_b #(#slab_b)*)
     });
@@ -216,13 +210,11 @@ pub(super) fn extras<'source, 'spec>(
     });
     let bounds = quote! {
         'd: #l_wire + #l_env + #g_clock, #(#lives: #l_env,)*
-        #invoke_b
+        #calls
         #store_b
-        #task_b
         #prod_b
         #(#clauses,)*
-        #(#routes)*
-        #(#item_b)*
+        #routes
         #state_ty: #ns_h1::server::listener::failure::Policy<#g_wire>,
         #g_d: #ns_h1::server::deadline::policies::Policy<'d,#g_id>,
         #mode_b
@@ -250,7 +242,7 @@ pub(super) fn extras<'source, 'spec>(
                 #time_i
                 #f_state: #v_state,
                 #f_mark: ::core::marker::PhantomData::<(
-                    #g_id, #g_wire, #ns_fiber::manifold::runtime::Direct,
+                    #g_id, #g_wire, #ns_fiber::manifold::runtime::Direct<#policy>,
                     fn(&#g_brand ()) -> &#g_brand (),
                     #out_mark
                 )>,
@@ -264,7 +256,8 @@ pub(super) fn extras<'source, 'spec>(
             #l_wire,#g_brand:#l_env,#l_env,#g_clock,#fn_lives
             #fn_drv #fn_types
             #g_wire:#ns_fiber::dope::manifold::network::wire::Spec+'d,
-            #g_id:#ns_fiber::Identity+#l_env,#g_d,#ty_param #prod_p
+            #g_id:#ns_fiber::Identity+#l_env,
+            #policy:#ns_fiber::dope::manifold::network::listener::native::Policy,#g_d,#ty_param #prod_p
         >(
             #brand
             #v_state:&#l_env #state_ty,#v_config:#config,#arg_mode

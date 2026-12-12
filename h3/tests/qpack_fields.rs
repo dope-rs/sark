@@ -41,12 +41,11 @@ fn cold_delta_allocates() {
     assert_eq!(alloc, (2, resident + 13));
     assert!(!encoder.take_wire().is_empty());
     wire.clear();
-    let (_, alloc) = Tracker::usage(|| {
+    Tracker::no_alloc(|| {
         encoder
             .encode(0, [literal!(entry(b"x-cold", b"value"))], &mut wire)
             .expect("fixed QPACK test contract must hold")
     });
-    assert_eq!(alloc, (0, 0));
 }
 
 #[test]

@@ -143,7 +143,7 @@ impl Output {
         }
     }
 
-    fn writer(&mut self, len: usize) -> Result<Staged<&mut Vec<u8>, usize>, encoder::Error> {
+    fn writer(&mut self, len: usize) -> Result<Staged<'_, usize>, encoder::Error> {
         Staged::try_grow(&mut self.lines, len).map_err(Into::into)
     }
 

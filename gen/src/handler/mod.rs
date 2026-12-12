@@ -244,7 +244,6 @@ impl Handler {
                 matches!(mode, Mode::Native).then_some(&output),
                 retained.is_some(),
                 &attrs,
-                h1,
             )
         });
         let callable = fun.sig.ident.clone();

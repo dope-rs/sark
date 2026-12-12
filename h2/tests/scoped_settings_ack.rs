@@ -1,8 +1,6 @@
 use sark_core::manifold::stream::Boundary;
 pub mod common;
 
-use std::pin::Pin;
-
 use common::{
     capacity::POST,
     protocol::{Session, conn::Controls},
@@ -26,15 +24,11 @@ use sark_http::field::metadata::section::rules;
 #[test]
 fn scoped_ack_pressure() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let budget = domain
-            .get_mut()
-            .try_budget(4096, token.proof())
-            .expect("receive budget");
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain.try_budget(4096, seed).expect("receive budget");
         let plan = Validated::new(Config::default()).expect("server config");
         let mut server: Connection<Plan, rules::RetainRaw, storage::Shared<resident::State<'_>>> =
-            plan.open().expect("server");
-        server.ingress().try_bind(budget).expect("bind receive");
+            plan.open().expect("server").bound(budget);
         Session::new(&mut server).try_prime().expect("preface");
         let ping = Controls::new(Ack::Complete)
             .try_ping(Default::default())
@@ -58,9 +52,10 @@ fn scoped_ack_pressure() {
         wire.extend_from_slice(client.protocol().output().0);
         let pool = Pool::try_new(1, 16_384).expect("receive pool");
         let mut owner = pool
-            .try_copy(&wire)
+            .try_copy_mut(&wire)
             .expect("wire fits receive")
             .expect("receive vacant")
+            .freeze()
             .into_shared();
         let mut consumed = 0;
         assert!(
@@ -68,7 +63,7 @@ fn scoped_ack_pressure() {
             unsafe {
                 server
                     .ingress()
-                    .borrow_scope(&owner, &budget, &mut consumed)
+                    .borrow_scope(&owner, &budget.any(), &mut consumed)
             }
             .expect("pending ping leaves scoped input")
             .is_ready()
@@ -82,7 +77,7 @@ fn scoped_ack_pressure() {
             unsafe {
                 server
                     .ingress()
-                    .borrow_scope(&owner, &budget, &mut consumed)
+                    .borrow_scope(&owner, &budget.any(), &mut consumed)
             }
             .expect("scoped settings ack")
             .is_ready()
@@ -96,7 +91,7 @@ fn scoped_ack_pressure() {
         let _ = unsafe {
             server
                 .ingress()
-                .borrow_scope(&owner, &budget, &mut consumed)
+                .borrow_scope(&owner, &budget.any(), &mut consumed)
         }
         .expect("retry HEADERS");
         assert_eq!(consumed, wire.len() - 9);
@@ -116,7 +111,7 @@ fn scoped_ack_pressure() {
             let _ = unsafe {
                 server
                     .ingress()
-                    .borrow_scope(&owner, &budget, &mut consumed)
+                    .borrow_scope(&owner, &budget.any(), &mut consumed)
             }
             .expect("retained ACK fragments");
             assert_eq!(consumed, part.len());
@@ -137,7 +132,7 @@ fn scoped_ack_pressure() {
             unsafe {
                 server
                     .ingress()
-                    .borrow_scope(&owner, &budget, &mut consumed)
+                    .borrow_scope(&owner, &budget.any(), &mut consumed)
             },
             Err(Error::ParseError(ParseError::SettingsSize {
                 actual: 6,

@@ -3,25 +3,26 @@ use std::{marker, net::SocketAddr, time};
 use dope::core::driver::route::Identity;
 use dope::core::driver::route::table::conn;
 use dope::core::driver::settings;
-use dope::core::io::socket;
-use dope::core::io::socket::option::Switch;
-use dope::manifold::network::listener::{config, handler};
+use dope::manifold::app::receive;
+use dope::manifold::network::listener::{config, handler, native};
 use dope::manifold::timing;
 use dope::net::tcp;
 use sark_core::life::session;
 
 use crate::server::{deadline::policies, run::Plan};
 
+type Profile<P, ID, N> = marker::PhantomData<(P, ID, fn() -> N)>;
+
 /// HTTP/1 listener settings independent of the selected wire.
 #[must_use]
-pub struct Config<ListenerId: Identity, P> {
+pub struct Config<ListenerId: Identity, P, N = native::Fixed> {
     pub(in crate::server) listener: config::Prepared<tcp::Tcp>,
     pub(in crate::server) head_timeout: time::Duration,
     pub(in crate::server) lifetime: handler::Lifetime,
-    profile: marker::PhantomData<(P, ListenerId)>,
+    profile: Profile<P, ListenerId, N>,
 }
 
-impl<ListenerId: Identity, P> Config<ListenerId, P>
+impl<ListenerId: Identity, P, N: native::Policy> Config<ListenerId, P, N>
 where
     P: timing::Policy + settings::Profile,
 {
@@ -38,22 +39,7 @@ where
     /// Uses TCP_NODELAY, SO_REUSEPORT, backlog 1024, and the environment's per-IP default.
     /// Other socket and egress settings use defaults; use [`Self::new`] to customize.
     pub fn tcp(bind: SocketAddr, capacity: conn::Capacity, head: time::Duration) -> Self {
-        Self::new(
-            config::Prepared {
-                bind,
-                connections: capacity,
-                per_ip: None,
-                direct_flights: config::Flights::Exact(capacity.nonzero().get()),
-                backlog: socket::Backlog::fixed::<1024>(),
-                stream: tcp::StreamConfig {
-                    no_delay: Some(Switch::On),
-                    ..Default::default()
-                },
-                transport: socket::Config::for_tcp(Some(socket::Reuse::Port), None),
-                egress: Default::default(),
-            },
-            head,
-        )
+        Self::new(config::Prepared::tcp(bind, capacity), head)
     }
 
     /// Overrides the profile's connection age with a validated maximum age and drain window.
@@ -63,12 +49,21 @@ where
     }
 
     /// Uses the configured window for the complete request input, without renewal on progress.
-    pub fn plan<DateId: Identity>(self) -> Plan<ListenerId, DateId, P> {
+    pub fn plan<DateId: Identity>(
+        self,
+    ) -> Plan<
+        ListenerId,
+        DateId,
+        P,
+        receive::Delivery<receive::Borrowed, false, true>,
+        policies::Input,
+        N,
+    > {
         Plan::new(self, policies::Input)
     }
 }
 
-impl<ListenerId: Identity, P> Clone for Config<ListenerId, P> {
+impl<ListenerId: Identity, P, N> Clone for Config<ListenerId, P, N> {
     fn clone(&self) -> Self {
         Self {
             listener: self.listener,

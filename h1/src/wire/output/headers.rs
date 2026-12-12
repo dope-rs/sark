@@ -1,65 +1,53 @@
-use crate::wire::response::{
-    self, Context, Writer, consts,
-    framing::{self, Framing as _},
-};
-use o3::buffer::{
-    storage,
-    write::{self, Sink as _, consume},
-};
-use sark_core::life::response::Capture;
+use crate::wire::output::Error;
+use crate::wire::response::{self, Context, Writer, framing};
+use core::marker::PhantomData;
+use o3::buffer::{storage, write};
+use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
-    field::{self, storage::Lower},
-    h1::head::{line::Version, response::Server},
+    field::{self, date::Value, storage::Lower},
+    h1::head::{line::Version, request::Coding},
     literal,
-    owner::evidence,
     payload::{
-        compress::{self, Compression},
+        compress,
         response::{
-            Content, Encode, Encoded, dispatch, encoded, exact,
+            Content, Encode, Encoded,
             headers::{self, Application},
-            status::{self, Source as _},
+            status::Code,
         },
     },
 };
 
-use crate::wire::output::{Error, Mode};
+struct GzipHeader;
 
-const ENTRIES: [field::Entry<'_, Application>; 1] = [field::Entry::new(
-    literal!(Lower::try_header(b"content-encoding")),
-    literal!(field::Value::try_bytes(b"gzip")),
-)];
-const FIELDS: headers::Group<'_> = literal!(headers::Group::try_new(
-    &ENTRIES,
-    b"content-encoding: gzip\r\n",
-));
+pub(super) const GZIP: &[u8] = <GzipHeader as headers::Fields>::FIELDS.wire();
 
-#[derive(Clone, Copy)]
-pub struct Headers<'a> {
-    pub value: Option<&'a [u8; 29]>,
-    pub policy: crate::route::Policy,
-    pub response: Context,
+impl headers::Fields for GzipHeader {
+    const FIELDS: headers::Group<'static> = {
+        const ENTRIES: [field::Entry<'_, Application>; 1] = [field::Entry::new(
+            literal!(Lower::try_header(b"content-encoding")),
+            literal!(field::Value::try_bytes(b"gzip")),
+        )];
+        literal!(headers::Group::try_new(
+            &ENTRIES,
+            b"content-encoding: gzip\r\n"
+        ))
+    };
+
+    type Lines = headers::Line<Self, 0>;
 }
 
-impl Headers<'_> {
-    pub(crate) fn exact<R: exact::Reply>(
-        self,
-        bytes: write::raw::Slice<'_, &mut usize>,
-        reply: R,
-        capture: &mut impl Capture<dispatch::Sync>,
-    ) -> Result<Option<storage::Exact>, Error> {
-        let (status, fields, body) = reply.into_parts();
-        let mut out = Writer::exact(bytes);
-        if let Some(frame) = framing::Empty::omission(self.content(R::Status::code(status))?) {
-            self.framed::<R::Status, _, _, ()>(&mut out, status, &fields, frame)?;
-            return Ok(None);
-        }
-        let len = encoded::Source::<true>::try_limit(&body).map_err(|e| Error::Size(e.into()))?;
-        self.head::<R::Status, _, ()>(&mut out, status, &fields, len)?;
-        let stored = Self::body(&mut out, body, len)?;
-        if stored.is_none() {
-            super::copied::<false>(capture, len, len, evidence::Cause::Inline);
-        }
-        Ok(stored)
+pub struct Headers<'a, P: PolicyOf> {
+    pub(super) value: <P::Stamp as Value>::Bytes<'a>,
+    pub(super) response: Context,
+}
+
+impl<'a, P: PolicyOf> Headers<'a, P> {
+    pub const fn new(value: <P::Stamp as Value>::Bytes<'a>, response: Context) -> Self {
+        Self { value, response }
+    }
+
+    pub(super) fn is_required(&self) -> bool {
+        (const { P::POLICY.is_required() }) || self.response.coding() == Coding::GzipOnly
     }
 
     pub(super) fn body(
@@ -76,58 +64,61 @@ impl Headers<'_> {
         super::external(out.written(), len, body).map(Some)
     }
 
-    pub fn fields<Status: status::Source>(
-        self,
+    pub fn fields<C, H>(
+        &self,
         out: &mut Writer<'_>,
-        status: Status::Value,
-        fields: &impl field::Source<Application>,
-    ) -> Result<usize, response::Error> {
-        out.put_status::<Status>(self.response.version(), status)?;
-        out.fields(fields, 0)
+        status: Code,
+        fields: &H,
+    ) -> Result<C, response::Error>
+    where
+        C: response::Count,
+        H: field::Source<Application>,
+    {
+        out.put_status(self.response.version(), status)?;
+        out.fields(fields, C::default())
     }
 
-    fn tail(self, out: &mut Writer<'_>, len: usize) -> Result<(), response::Error> {
-        framing::Length(len as u64).write(out)?;
-        out.end_head(self.response, self.value, self.policy)
+    fn tail(
+        &self,
+        out: &mut Writer<'_>,
+        length: &impl framing::Framing,
+    ) -> Result<(), response::Error> {
+        length.write(out)?;
+        out.end_head::<P>(self.response, self.value)
     }
 
-    pub fn head<Status: status::Source, H: field::Source<Application>, C: response::Count>(
-        self,
+    pub fn head<H: field::Source<Application>, C: response::Count>(
+        &self,
         out: &mut Writer<'_>,
-        status: Status::Value,
+        status: Code,
         fields: &H,
         len: usize,
     ) -> Result<C, response::Error> {
-        self.framed::<Status, _, _, _>(out, status, fields, framing::Length(len as u64))
+        self.framed(out, status, fields, framing::Length::new(len as u64))
     }
 
-    pub(super) fn framed<
-        Status: status::Source,
-        H: field::Source<Application>,
-        F: framing::Framing,
-        C: response::Count,
-    >(
-        self,
+    pub(super) fn framed<H: field::Source<Application>, F: framing::Framing, C: response::Count>(
+        &self,
         out: &mut Writer<'_>,
-        status: Status::Value,
+        status: Code,
         fields: &H,
         frame: F,
     ) -> Result<C, response::Error> {
-        out.put_status::<Status>(self.response.version(), status)?;
-        let count = out.fields(fields, C::default())?;
+        let count = self.fields(out, status, fields)?;
         frame.write(out)?;
-        out.end_head(self.response, self.value, self.policy)?;
+        out.end_head::<P>(self.response, self.value)?;
         Ok(count)
     }
 
-    pub fn stage<'writer, 'out>(
-        self,
+    pub(super) fn negotiated<'writer, 'out>(
+        &self,
         out: &'writer mut Writer<'out>,
-        len: usize,
+        length: &impl framing::Framing,
+        count: usize,
     ) -> Result<write::raw::Stage<'writer, 'out, &'out mut usize>, Error> {
         let base = out.written();
         let mut tail = out.stage();
-        if let Err(error) = self.tail(&mut Writer::exact(tail.body()), len) {
+        if let Err(error) = self.tail(&mut Writer::exact(tail.body()), length) {
             return Err(match error {
                 response::Error::WriteCapacity { required, actual } => {
                     response::Error::WriteCapacity {
@@ -145,130 +136,67 @@ impl Headers<'_> {
             }
             .into());
         }
-        Ok(tail)
-    }
-
-    pub(super) fn negotiated<'writer, 'out>(
-        self,
-        out: &'writer mut Writer<'out>,
-        len: usize,
-        count: usize,
-    ) -> Result<write::raw::Stage<'writer, 'out, &'out mut usize>, Error> {
-        let tail = self.stage(out, len)?;
-        if self.policy.is_required() && count != 0 {
+        if const { P::POLICY.is_required() } && count != 0 {
             return Err(Error::Encoding { actual: count });
         }
         Ok(tail)
     }
 
-    pub(super) fn fixed<Status: status::Source>(
-        self,
+    pub(super) fn fixed(
+        &self,
         out: &mut Writer<'_>,
-        status: Status::Value,
+        status: Code,
         fields: &impl field::Source<Application>,
         len: usize,
     ) -> Result<(), Error> {
-        let encoded = self.head::<Status, _, bool>(out, status, fields, len)?;
+        let encoded = self.head::<_, bool>(out, status, fields, len)?;
         self.identity(encoded)
     }
 
-    pub(super) fn padded<Status: status::Source>(
-        self,
-        mut split: write::raw::Split<'_, '_, &mut usize>,
-        status: Status::Value,
-        fields: &impl field::Source<Application>,
-        len: usize,
-    ) -> Result<(), Error> {
-        let encoded = self.framed::<Status, _, _, bool>(
-            &mut Writer::exact(split.head()),
-            status,
-            fields,
-            framing::Padded(len),
-        )?;
-        if let Err(error) = split.try_commit() {
-            let (expected, actual) = error.into_parts();
-            return Err(response::Error::HeadLength {
-                expected: expected.get(),
-                actual,
-            }
-            .into());
-        }
-        self.identity(encoded)
-    }
-
-    pub(super) fn stream<Status: status::Source>(
-        self,
+    pub(super) fn stream(
+        &self,
         out: &mut Writer<'_>,
-        status: Status::Value,
+        status: Code,
         fields: &impl field::Source<Application>,
         length: Option<u64>,
-        mode: &Mode<impl Compression>,
+        gzip: bool,
     ) -> Result<(), Error> {
         let encoded = match length {
             Some(len) => {
-                self.framed::<Status, _, _, bool>(out, status, fields, framing::Length(len))?
+                self.framed::<_, _, bool>(out, status, fields, framing::Length::new(len))?
             }
             None if self.response.version() == Version::Ten => {
                 return Err(Error::StreamingVersion(Version::Ten));
             }
-            None => self.framed::<Status, _, _, bool>(out, status, fields, framing::Chunked)?,
+            None => self.framed::<_, _, bool>(out, status, fields, framing::Chunked)?,
         };
-        if mode.is_required() {
+        if gzip && self.is_required() {
             return Err(Error::Compression(compress::Error::Unavailable));
         }
         self.identity(encoded)
     }
 
-    pub fn compressed(self, out: &mut Writer<'_>, len: usize) -> Result<(), Error> {
-        out.fields(&FIELDS, ())?;
-        self.tail(out, len)?;
-        Ok(())
+    pub fn compressed(&self, out: &mut Writer<'_>, length: &framing::Length) -> Result<(), Error> {
+        out.fields(&PhantomData::<GzipHeader>, ())?;
+        self.tail(out, length).map_err(Error::Wire)
     }
 
-    pub(super) fn gzip<Status: status::Source, H: field::Source<Application>>(
-        self,
+    pub(super) fn gzip<H: field::Source<Application>>(
+        &self,
         out: &mut Writer<'_>,
-        status: Status::Value,
+        status: Code,
         fields: &H,
-        len: usize,
+        length: &framing::Length,
     ) -> Result<(), Error> {
-        let count = self.fields::<Status>(out, status, fields)?;
-        let count = out.fields(&FIELDS, count)?;
-        self.tail(out, len)?;
-        if count != 1 {
-            return Err(Error::Encoding { actual: count });
+        let count = self.fields::<usize, _>(out, status, fields)?;
+        self.compressed(out, length)?;
+        if count != 0 {
+            return Err(Error::Encoding { actual: count + 1 });
         }
         Ok(())
     }
 
-    pub fn write(
-        self,
-        prefix: &[u8],
-        body: &[u8],
-        mut out: write::raw::Slice<'_, &mut usize>,
-    ) -> Result<(), consume::Error> {
-        let server = match self.policy.server {
-            Server::Include => consts::SERVER,
-            Server::Omit => &[],
-        };
-        let (name, value, end): (&[u8], &[u8], &[u8]) = match self.value {
-            Some(date) => (consts::DATE, date, b"\r\n\r\n"),
-            None => (&[], &[], consts::CRLF),
-        };
-        out.write_slices([
-            self.response.version().as_bytes(),
-            prefix,
-            self.response.persistence(),
-            self.policy.vary(),
-            server,
-            name,
-            value,
-            end,
-            body,
-        ])
-    }
-
-    pub fn identity(self, encoded: bool) -> Result<(), Error> {
+    pub fn identity(&self, encoded: bool) -> Result<(), Error> {
         if encoded || self.response.coding().allows_plain() {
             Ok(())
         } else {
@@ -276,11 +204,11 @@ impl Headers<'_> {
         }
     }
 
-    pub fn content(self, status: status::Code) -> Result<Content, Error> {
+    pub fn content(&self, status: Code) -> Result<Content, Error> {
         if status.is_info() {
             return Err(Error::Informational(status));
         }
-        match Content::new(self.response.method(), status.as_u16()) {
+        match Content::new(const { P::METHOD }, status.as_u16()) {
             Content::Tunnel => Err(Error::Tunnel(status)),
             content => Ok(content),
         }

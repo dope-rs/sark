@@ -1,12 +1,8 @@
 use dope::core::driver::schedule::ready::wake::table;
 use o3::{
     alloc,
-    buffer::{
-        resident, segments,
-        storage::{NonEmpty, Shared},
-    },
-    depot::{self, queue::indexed::lanes::entry},
-    mem,
+    buffer::segments,
+    depot::{self, map::keyed::exact::phase, queue::indexed::lanes::entry},
 };
 use sark_core::manifold::{client::event::Shutdown, schedule::LANES, stream::Boundary};
 use sark_h2::{conn::event, stream};
@@ -23,8 +19,7 @@ mod head;
 pub(in crate::client) mod sealed;
 
 pub(in crate::client) struct Assembler<'d> {
-    pub(in crate::client) segments:
-        mem::raw::Owner<segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>>,
+    pub(in crate::client) segments: segments::raw::Inbox<'d>,
     pub(in crate::client) claims: Claims<'d>,
     pub(in crate::client) pending: Option<Pending<'d>>,
     pub(in crate::client) fault: Fault,
@@ -61,7 +56,7 @@ pub(in crate::client) enum Pending<'d> {
     },
     Data {
         stream: stream::Key,
-        data: event::raw::DataPayload<'d>,
+        data: event::DataPayload<'d>,
         boundary: Boundary,
     },
     Reset {
@@ -116,7 +111,7 @@ impl Failure {
 }
 
 struct Admission<'a, 'd> {
-    entry: entry::raw::Slot<'a, stream::Key, calls::Record<'d>, LANES, true>,
+    entry: entry::raw::Slot<'a, stream::Key, calls::Record<'d>, LANES, phase::Occupied>,
     requests: &'a depot::raw::Arena<calls::Pending>,
     ready: bool,
 }
@@ -125,7 +120,7 @@ impl<'d> Assembler<'d> {
     pub(in crate::client) fn try_new(limits: config::Limits) -> Result<Self, alloc::Error> {
         let input = limits.input();
         Ok(Self {
-            segments: segments::raw::Header::try_new(segments::Plan {
+            segments: segments::raw::Inbox::try_new(segments::Plan {
                 segments: input.segments(),
                 chains: input.segments() / 2,
             })?,
@@ -259,7 +254,7 @@ impl<'d> Assembler<'d> {
 
     fn complete(
         &mut self,
-        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, true>,
+        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, phase::Occupied>,
         waiters: &table::Table<'d>,
         status: crate::Status,
     ) -> Result<(), crate::Status> {
@@ -291,7 +286,7 @@ impl<'d> Assembler<'d> {
 
     fn reject(
         &mut self,
-        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, true>,
+        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, phase::Occupied>,
         requests: &depot::raw::Arena<calls::Pending>,
         conn: &mut Connection<'d>,
         waiters: &table::Table<'d>,
@@ -305,7 +300,7 @@ impl<'d> Assembler<'d> {
 
     pub(in crate::client) fn cancel(
         &mut self,
-        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, true>,
+        entry: entry::raw::Slot<'_, stream::Key, calls::Record<'d>, LANES, phase::Occupied>,
         requests: &depot::raw::Arena<calls::Pending>,
         conn: &mut Connection<'d>,
         waiters: &table::Table<'d>,

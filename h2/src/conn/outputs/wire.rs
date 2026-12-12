@@ -1,4 +1,4 @@
-use core::num::NonZero;
+use core::{num::NonZero, slice};
 use o3::buffer::{
     pool, storage,
     write::{self, Sink as _, consume},
@@ -12,11 +12,11 @@ use crate::{
 };
 
 pub(in crate::conn) struct Frames {
-    pub(super) max: numbers::Limit,
+    max: numbers::Limit,
     pub(super) first: [u8; frame::HEADER_LEN],
 }
 
-pub(super) struct Wire<'a> {
+pub(crate) struct Wire<'a> {
     bytes: write::raw::Spare<'a>,
     max: usize,
     next: [u8; frame::HEADER_LEN],
@@ -31,7 +31,7 @@ pub(in crate::conn) enum Block {
 impl Frames {
     pub(in crate::conn) fn new(max: numbers::Limit, id: stream::Id, boundary: Boundary) -> Self {
         let first = layout::Header {
-            length: max.take(max.into_usize()),
+            length: max.length(),
             kind: numbers::Type::Headers,
             flags: numbers::Flags(u8::from(boundary == Boundary::End) * numbers::Flags::END_STREAM),
             stream_id: id,
@@ -54,9 +54,30 @@ impl Frames {
 }
 
 impl Wire<'_> {
-    pub(super) fn finish(self) -> usize {
+    /// Commits the block and returns the admitted final frame length.
+    pub(super) fn finish(self) -> u32 {
         write::Commit::commit(self.bytes);
-        self.used
+        self.used as u32
+    }
+
+    pub(crate) fn write_octets(
+        &mut self,
+        prefix: &[u8],
+        value: &[u8],
+    ) -> Result<(), consume::Error> {
+        if self
+            .bytes
+            .try_write([prefix, value], self.max - self.used)
+            .is_ok()
+        {
+            self.used += prefix.len() + value.len();
+            return Ok(());
+        }
+
+        prefix
+            .iter()
+            .chain(value)
+            .try_for_each(|&byte| self.write_byte(byte))
     }
 
     fn append(
@@ -82,6 +103,15 @@ impl Wire<'_> {
 
 impl write::Sink for Wire<'_> {
     type Error = consume::Error;
+
+    fn write_byte(&mut self, byte: u8) -> Result<(), Self::Error> {
+        if self.used == self.max {
+            return self.write_slice(slice::from_ref(&byte));
+        }
+        self.bytes.write_byte(byte)?;
+        self.used += 1;
+        Ok(())
+    }
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
         let mut used = self.used;

@@ -61,7 +61,7 @@ fn counts_unpadded_data() {
             ));
             assert!(
                 matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Data { ref data, boundary: Boundary::More, .. }
-                   ) if data.contiguous() == Some(&BODY[..2]))
+                   ) if data.chunks().flatten().eq(&BODY[..2]))
             );
             let boundary = if trailers {
                 Boundary::More
@@ -74,7 +74,7 @@ fn counts_unpadded_data() {
             if trailers && expected >= BODY.len() as u64 {
                 assert!(
                     matches!(Session::new(&mut conn).try_event().expect("decode input"), Some(Event::Data { ref data, boundary: Boundary::More, .. }
-                       ) if data.contiguous() == Some(&BODY[2..]))
+                       ) if data.chunks().flatten().eq(&BODY[2..]))
                 );
                 Session::new(&mut conn)
                     .try_feed(Frame::new(1, &[]).try_headers(Boundary::End, Block::End))
@@ -110,7 +110,7 @@ fn counts_unpadded_data() {
                 assert!(matches!(
                     event,
                     Event::Data { ref data, boundary: Boundary::End, .. }
-                        if data.contiguous() == Some(&BODY[2..])
+                        if data.chunks().flatten().eq(&BODY[2..])
                 ));
             }
             assert!(conn.next_event().is_none());
@@ -302,7 +302,7 @@ fn connect_retains_tunnel() {
             assert!(matches!(
                 Session::new(&mut conn).try_event().expect("decode input"),
                 Some(Event::Data { data, boundary: actual, .. })
-                    if actual == boundary && data.contiguous() == Some(BODY)
+                    if actual == boundary && data.chunks().flatten().eq(BODY)
             ));
             if trailers {
                 Session::new(&mut conn)
@@ -361,7 +361,7 @@ fn connect_before_response() {
     assert!(matches!(
         Session::new(&mut server).try_event().expect("decode input"),
         Some(Event::Data { data, boundary: Boundary::End, .. })
-            if data.contiguous() == Some(BODY)
+            if data.chunks().flatten().eq(BODY)
     ));
     assert!(server.next_event().is_none());
 }
@@ -396,7 +396,7 @@ fn failed_connect_length() {
             .expect("response body disposition");
         if length == b"4" {
             assert!(
-                matches!(event, Event::Data { data, boundary: Boundary::End, .. } if data.contiguous() == Some(BODY))
+                matches!(event, Event::Data { data, boundary: Boundary::End, .. } if data.chunks().flatten().eq(BODY))
             );
         } else {
             assert!(matches!(

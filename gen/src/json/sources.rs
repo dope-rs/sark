@@ -82,7 +82,7 @@ pub(super) fn expr(
             {
                 loop {
                     #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
-                    #ns_json::o3::alloc::VecExt::try_vacant(&mut #v_vec)
+                    #ns_json::o3::alloc::VecExt::try_vacant::<true>(&mut #v_vec)
                         .map_err(#ns_json::Error::Allocation)?.insert(#value);
                     #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
                     if #ns_json::input::Input::take_byte(#v_raw, &mut #v_idx, b',')

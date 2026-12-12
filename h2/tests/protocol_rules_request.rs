@@ -38,12 +38,7 @@ fn rejects_invalid_name() {
         .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
         .expect("request ingress");
     assert!(conn.next_event().is_none());
-    assert_eq!(
-        Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol wire fixture"),
-        Some((Id::new(1).expect("stream"), ErrorCode::ProtocolError)),
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_CLIENT, ErrorCode::ProtocolError);
 }
 
 #[test]
@@ -56,15 +51,10 @@ fn rejects_missing_path() {
     Session::new(&mut conn)
         .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
         .expect("missing-path HEADERS frame fits ingress");
-    let stream = Id::new(1).expect("fixture domain");
+    let stream = Id::FIRST_CLIENT;
     assert!(!conn.state().streams().get(stream).is_some());
     assert!(conn.next_event().is_none());
-    assert_eq!(
-        Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol wire fixture"),
-        Some((stream, ErrorCode::ProtocolError)),
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(stream, ErrorCode::ProtocolError);
 }
 
 #[test]
@@ -162,12 +152,7 @@ fn rejects_tagged_value() {
         .try_feed(Frame::new(1, &block).try_headers(Boundary::End, Block::End))
         .expect("malformed request rejected");
     assert!(conn.next_event().is_none());
-    assert_eq!(
-        Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("wire"),
-        Some((Id::new(1).expect("stream"), ErrorCode::ProtocolError)),
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_CLIENT, ErrorCode::ProtocolError);
     drop(conn);
 
     let mut conn: Connection<Plan, Declared> = Validated::new(Config {
@@ -257,20 +242,8 @@ fn rejects_header_limit() {
         .try_reset()
         .expect("protocol wire fixture")
         .expect("RST_STREAM emitted");
-    assert!(
-        (rst)
-            == (
-                Id::new(1).expect("fixture domain"),
-                ErrorCode::ProtocolError
-            )
-    );
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(1).expect("fixture domain"))
-            .is_some()
-    );
+    assert!((rst) == (Id::FIRST_CLIENT, ErrorCode::ProtocolError));
+    assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
     conn.consume(usize::MAX);
     let frame = Frame::new(3, &[0x82, 0x86, 0x84, 0xbe])
         .try_headers(Boundary::End, Block::End)

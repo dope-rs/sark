@@ -7,7 +7,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_h2::conn::event;
 
 pub(in crate::server) struct Store<'d> {
-    pub(in crate::server) data: pool::Lanes<event::raw::DataPayload<'d>>,
+    pub(in crate::server) data: pool::Lanes<event::DataPayload<'d>>,
     pub(in crate::server) messages: pool::Lanes<message::Frame<'d>>,
     pub(in crate::server) used: usize,
 }

@@ -82,7 +82,7 @@ where
         let entry = if parts.qpack.blocked.contains(id) {
             Ok(None)
         } else {
-            streams.receive(parts.ingress.segments.get(), id, token)
+            streams.receive(&parts.ingress.segments, id, token)
         };
         let input = match entry {
             Ok(Some(input)) => input,

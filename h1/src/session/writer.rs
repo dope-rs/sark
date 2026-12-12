@@ -1,7 +1,10 @@
 use crate::{
-    session::{Completion, Flow, Slot, output},
+    Egress,
+    session::{BodySlot, Completion, Flow, Slot, output},
     wire::{head::Connection, parsing},
 };
+use core::ops::ControlFlow;
+use dope::manifold::network::conn::setup::Native;
 use dope::{
     core::driver::route::Identity,
     manifold::network::{
@@ -61,47 +64,40 @@ pub(super) fn copied<C: Copy, L: sequence::Mode<C>>(
     }
 }
 
-pub(super) fn commit_inline<C: Copy, L: sequence::Mode<C>>(
+pub(super) fn recorded_bytes<C: Copy, L: sequence::Mode<C>>(
+    life: &mut L,
+    exchange: exchange::Id<C, u64>,
+    capture: &mut L::Response,
+    fixed: Option<usize>,
+) -> Option<usize> {
+    let record = <L::Response as Capture<Sync>>::record(capture)?;
+    let bytes = copied(life, exchange, take(record));
+    Some(fixed.unwrap_or(bytes))
+}
+
+pub(super) fn commit_bytes<C: Copy, L: sequence::Mode<C>>(
     life: &mut L,
     session: &mut L::Session,
     exchange: exchange::Id<C, u64>,
     capture: &mut L::Response,
+    fixed: Option<usize>,
 ) {
-    let Some(record) = <L::Response as Capture<Sync>>::record(capture) else {
-        return;
-    };
-    let written = copied(life, exchange, take(record));
-    life.commit_link(
-        session,
-        exchange,
-        written,
-        hold::Charge::default(),
-        hold::Charge::default(),
-    );
+    if let Some(bytes) = recorded_bytes(life, exchange, capture, fixed) {
+        let empty = hold::Charge::default();
+        life.commit_link(session, exchange, bytes, empty, empty);
+    }
 }
 
-pub(super) fn commit_fixed<C: Copy, L: sequence::Mode<C>>(
-    life: &mut L,
-    session: &mut L::Session,
-    exchange: exchange::Id<C, u64>,
-    capture: &mut L::Response,
-    body: &fixed::Body<'_>,
-) {
-    let Some(record) = <L::Response as Capture<Sync>>::record(capture) else {
-        return;
-    };
-    copied(life, exchange, take(record));
-    life.commit_link(
-        session,
-        exchange,
-        body.len(),
-        hold::Charge::default(),
-        hold::Charge::default(),
-    );
-}
-
-pub(super) fn publish<'d, ID, W, B, M, const MEASURED: bool, L>(
-    native: Slot<'_, '_, '_, 'd, ID, W, B, L::TransportTag, M, true, MEASURED>,
+pub(super) fn publish<'turn, 'd, ID, W, B, M, const MEASURED: bool, L>(
+    native: BodySlot<
+        '_,
+        'turn,
+        '_,
+        '_,
+        'd,
+        conn::Bundle<'d, ID, W, B, L::TransportTag, M, impl Native<'d>>,
+        MEASURED,
+    >,
     life: &mut L,
     session: &mut L::Session,
     id: conn::Id<'d, ID>,
@@ -115,7 +111,7 @@ where
     L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
 {
     let sent = life.staged_tag(session, id);
-    let result = write::raw::Output::try_publish(native, sent.unwrap_or_default(), connect.into());
+    let result = write::raw::Staged::try_publish(native, sent.unwrap_or_default(), connect.into());
     if let Some(tag) = sent
         && let Some((exchange, charge)) = life.transport(id, tag)
     {
@@ -143,13 +139,35 @@ pub struct Writer<'a, 'd, A, S, C> {
     pub capture: C,
     pub connection: Connection,
     pub checkpoint: usize,
-    pub(in crate::session) remaining: u32,
+    pub remaining: u32,
 }
 
 impl<'d, A, S, C> Writer<'_, 'd, A, S, C> {
-    pub(super) fn rewind<ID, W, B, K, M>(
+    pub fn batch_step<'turn, 'a, 'w, ID, W, B, K, M>(
         &mut self,
-        native: &mut Slot<'_, '_, '_, 'd, ID, W, B, K, M>,
+        output: &Egress<'turn, 'a, 'w, 'd, ID, W, B, K, M, impl Native<'d>>,
+    ) -> ControlFlow<()>
+    where
+        ID: Identity,
+        W: wire::Spec + 'd,
+        B: data::raw::Payload<'d>,
+        K: Copy,
+        M: exec::Mode,
+    {
+        let written = output.written().into_usize();
+        if self.remaining == 0
+            || self.connection == Connection::Close
+            || written > write::HEADER_CAPACITY - MINIMUM
+        {
+            return ControlFlow::Break(());
+        }
+        self.checkpoint = written;
+        ControlFlow::Continue(())
+    }
+
+    pub(super) fn rewind<'turn, ID, W, B, K, M>(
+        &mut self,
+        native: &mut Egress<'turn, '_, '_, 'd, ID, W, B, K, M, impl Native<'d>>,
     ) where
         ID: Identity,
         W: wire::Spec + 'd,
@@ -158,17 +176,17 @@ impl<'d, A, S, C> Writer<'_, 'd, A, S, C> {
         M: exec::Mode,
         C: Default,
     {
-        native.get_mut().truncate(self.checkpoint);
+        native.truncate(self.checkpoint);
         self.capture = C::default();
     }
 
-    pub(super) fn finish_fixed<ID, W, B, M, L>(
+    pub(super) fn finish_fixed<'turn, ID, W, B, M, L>(
         &mut self,
-        native: Slot<'_, '_, '_, 'd, ID, W, B, L::TransportTag, M>,
-        fallback: fixed::Body<'d>,
+        native: Slot<'_, 'turn, '_, '_, 'd, ID, W, B, L::TransportTag, M, impl Native<'d>>,
+        body: fixed::Body<'d>,
         life: &mut L,
         id: conn::Id<'d, ID>,
-    ) -> Completion
+    ) -> Completion<'turn, 'd>
     where
         ID: Identity,
         W: wire::Spec + 'd,
@@ -177,21 +195,11 @@ impl<'d, A, S, C> Writer<'_, 'd, A, S, C> {
         M: exec::Mode,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S, Response = C, TransportTag: 'd>,
     {
-        let reason = if let Some(reason) = self.output.reason
-            && native.written().get() == 0
-        {
-            self.output.reason = None;
-            self.output.connection = Connection::Close;
-            self.connection = Connection::Close;
-            reason
-        } else {
-            fallback
-        };
-        if reason.is_empty() {
-            write::raw::Output::finish(native, self.connection.into());
+        if body.is_empty() {
+            drop(write::raw::Turn::finish(native, self.connection.into()));
             Ok(Ok(Flow::Continue))
         } else {
-            let native = write::raw::Output::stage(native, reason);
+            let native = write::raw::Turn::stage(native, body);
             Ok(
                 publish(native, life, &mut self.output.session, id, self.connection)
                     .map(|()| Flow::Continue),

@@ -124,19 +124,13 @@ fn rejects_pseudo_trailer() {
             Session::new(&mut conn).try_event().expect("decode input"),
             Some(Event::StreamReset {
                 stream_id, error: ErrorCode::ProtocolError, ..
-            }) if stream_id == Id::new(1).expect("fixture domain")
+            }) if stream_id == Id::FIRST_CLIENT
         ));
         let rst = Wire::new(conn.protocol().output().0)
             .try_reset()
             .expect("protocol wire fixture")
             .expect("RST_STREAM emitted");
-        assert!(
-            (rst)
-                == (
-                    Id::new(1).expect("fixture domain"),
-                    ErrorCode::ProtocolError
-                )
-        );
+        assert!((rst) == (Id::FIRST_CLIENT, ErrorCode::ProtocolError));
     }
 }
 
@@ -159,14 +153,10 @@ fn validates_continuation() {
         .ingress()
         .ingest(&{
             let mut out = Vec::new();
-            Continuation::new(
-                Id::new(1).expect("fixture domain"),
-                frame::Block::End,
-                &block[split..],
-            )
-            .expect("remaining request bytes form a valid CONTINUATION")
-            .encode(&mut out)
-            .expect("frame allocation");
+            Continuation::new(Id::FIRST_CLIENT, frame::Block::End, &block[split..])
+                .expect("remaining request bytes form a valid CONTINUATION")
+                .encode(&mut out)
+                .expect("frame allocation");
             out
         })
         .expect("request CONTINUATION frame fits ingress");
@@ -175,13 +165,7 @@ fn validates_continuation() {
         .try_reset()
         .expect("protocol wire fixture")
         .expect("RST_STREAM emitted");
-    assert!(
-        (rst)
-            == (
-                Id::new(1).expect("fixture domain"),
-                ErrorCode::ProtocolError
-            )
-    );
+    assert!((rst) == (Id::FIRST_CLIENT, ErrorCode::ProtocolError));
 }
 
 #[test]
@@ -200,14 +184,10 @@ fn rejects_split_limit() {
         .ingress()
         .ingest(&{
             let mut out = Vec::new();
-            Continuation::new(
-                Id::new(1).expect("fixture domain"),
-                frame::Block::End,
-                &block[split..],
-            )
-            .expect("remaining oversized bytes form a valid CONTINUATION")
-            .encode(&mut out)
-            .expect("frame allocation");
+            Continuation::new(Id::FIRST_CLIENT, frame::Block::End, &block[split..])
+                .expect("remaining oversized bytes form a valid CONTINUATION")
+                .encode(&mut out)
+                .expect("frame allocation");
             out
         })
         .expect("oversized CONTINUATION frame fits ingress");
@@ -216,18 +196,6 @@ fn rejects_split_limit() {
         .try_reset()
         .expect("protocol wire fixture")
         .expect("RST_STREAM emitted");
-    assert!(
-        (rst)
-            == (
-                Id::new(1).expect("fixture domain"),
-                ErrorCode::ProtocolError
-            )
-    );
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(1).expect("fixture domain"))
-            .is_some()
-    );
+    assert!((rst) == (Id::FIRST_CLIENT, ErrorCode::ProtocolError));
+    assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
 }

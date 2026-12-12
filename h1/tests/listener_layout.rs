@@ -7,7 +7,7 @@ use dope::{
     },
     manifold::timing::{Throughput, interval},
 };
-use sark_h1::server::{date, listener};
+use sark_h1::server::{date, listener, run};
 
 #[test]
 fn date_keeps_two_owners() {
@@ -34,7 +34,8 @@ fn plan_resolves_domain() {
     let (_, _, layout) = server.prepare().expect("H1 receive plan");
 
     assert!(layout.receive() == baseline.receive());
-    assert!((layout.domains()) == (settings::Domain::ZERO));
+    type Plan = run::Plan<KeyTag<0>, KeyTag<1>, Throughput>;
+    assert_eq!(size_of::<<Plan as settings::Resource>::Domains>(), 0);
     assert_eq!(layout.file_slots().accept().count().raw(), 1024);
     assert!(layout.file_slots().outbound() == baseline.file_slots().outbound());
     assert_eq!(layout.schedule().ready().count().raw(), 1025);

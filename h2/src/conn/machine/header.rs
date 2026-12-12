@@ -26,8 +26,8 @@ const _: () = assert!(core::mem::size_of::<Stage>() == core::mem::size_of::<bool
 const _: () = assert!(core::mem::align_of::<Stage>() == core::mem::align_of::<bool>());
 
 impl Header {
-    pub(crate) fn read<'d, R, F, C, A, E>(
-        conn: &machine::Connection<'d, R, F, C, A, E>,
+    pub(crate) fn read<'d, R, F, C, A, E, P>(
+        conn: &machine::Connection<'d, R, F, C, A, E, P>,
     ) -> Option<Self>
     where
         R: Initial,

@@ -199,7 +199,7 @@ fn settings_adjust_window() {
 
     let streams = conn.state().streams();
     let s1_old = streams
-        .get(Id::new(1).expect("fixture domain"))
+        .get(Id::FIRST_CLIENT)
         .map(|(_, value)| value.send_window())
         .expect("protocol scenario precondition")
         .value();
@@ -218,7 +218,7 @@ fn settings_adjust_window() {
     let streams = conn.state().streams();
     assert_eq!(
         streams
-            .get(Id::new(1).expect("fixture domain"))
+            .get(Id::FIRST_CLIENT)
             .map(|(_, value)| value.send_window())
             .expect("protocol scenario precondition")
             .value(),

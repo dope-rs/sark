@@ -70,7 +70,7 @@ pub(super) struct Egress {
 pub(super) struct Qpack {
     pub(super) encoder_sections: ledger::Plan,
     pub(super) tables: plan::Plans,
-    pub(super) blocked: blocked::Plan,
+    pub(super) blocked: map::Plan,
     pub(super) receive_credit_capacity: capacity::Count,
     pub(super) max_field_section_bytes: usize,
     pub(super) field_pool: pool::Layout,
@@ -164,10 +164,8 @@ impl Config {
         u32::try_from(segments)
             .map_err(|error| Resource::InboundSegment.capacity(segments, Bound::Integer(error)))?;
         let sections = ledger::Plan::new(qpack.encoder.section_capacity)?;
-        let blocked = blocked::Plan::new(qpack.decoder.blocked_streams).map_err(|error| {
-            Resource::BlockedStream.capacity(error.requested(), Bound::Map(error))
-        })?;
-        let credits = Resource::ReceiveCredit.count(blocked.capacity() + 1)?;
+        let blocked = Resource::BlockedStream.map(qpack.decoder.blocked_streams)?;
+        let credits = Resource::ReceiveCredit.count(blocked.capacity().get() + 1)?;
         Resource::ReceiveCredit.layout::<(Id, usize)>(credits.get())?;
         let encoder = plan::Plan::<mode::Direct>::new(encode)
             .map_err(|error| options::Error::table(Resource::QpackEncoderTable, encode, error))?;
@@ -224,6 +222,11 @@ impl Config {
     pub(crate) const fn stream_plan(&self) -> map::Plan {
         self.streams.table
     }
+
+    pub(crate) const fn windows(&self) -> (usize, usize) {
+        (self.ingress.retained_bytes, self.protocol.max_frame_bytes)
+    }
+
     pub(crate) const fn ready_plan(&self) -> map::Plan {
         self.streams.ready
     }

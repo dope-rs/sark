@@ -199,7 +199,7 @@ impl<'scope> BoundNote<'scope> {
                     && let Some(handle) = bound
                     && !Status::new(&session.h3).contains(handle.local())
                 {
-                    handle.try_release(quic)?;
+                    handle.try_release(net.scope)?;
                 }
                 if session.h3.control().has_encoder() {
                     return Ok(None);
@@ -208,10 +208,10 @@ impl<'scope> BoundNote<'scope> {
                 if cap == 0 {
                     return Ok(None);
                 }
-                let mut opened = session.egress().settle_as(quic, life, handle)?;
-                let bound = quic.sender().open_handle(Direction::Uni)?;
+                let mut opened = net.pump::<true, _, _, _, _>(&mut session.h3, life, handle)?;
+                let bound = net.scope.sender().open_handle(Direction::Uni)?;
                 session.h3.control().open_encoder(resident_target(bound))?;
-                let next = session.egress().settle_as(quic, life, handle)?;
+                let next = net.pump::<true, _, _, _, _>(&mut session.h3, life, handle)?;
                 opened = opened.merged(next);
                 session.h3.control().set_capacity(cap)?;
                 return Ok(Some(opened));
@@ -380,11 +380,6 @@ pub enum Diagnostic<'a> {
     Unbound {
         stream: u64,
         resident: num::NonZero<u64>,
-    },
-    Stale {
-        stream: u64,
-        resident: num::NonZero<u64>,
-        slot: u32,
     },
     ResetForeign(&'a Foreign),
     ResetStale(&'a Stale),

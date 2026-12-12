@@ -11,7 +11,7 @@ use dope::{
 };
 use dope_quic::{
     conn::{id, scope, stream::BoundEvent, wire::ingress::events},
-    errors::detail::Diagnostic,
+    errors::{self, detail::Diagnostic},
     runtime::{
         mux,
         mux::handler::{self, Observe, writable},
@@ -20,13 +20,14 @@ use dope_quic::{
     stream::{Retain, release, send::admit},
     wire::stream::Id,
 };
-use o3::buffer::hold::evidence;
+use o3::{buffer::hold::evidence, depot::arena::slab::key};
 use sark_core::{
+    deadline::control,
     duplex,
     life::{
         self,
         endpoint::{Event, Mode, Outcome, Snapshot},
-        session,
+        session::{self, report::Scope},
     },
     manifold::task::app::Spec,
 };
@@ -36,8 +37,8 @@ use schedule::ready::task::owner;
 use crate::{
     frame, manifold,
     manifold::{
-        owners,
-        server::{self, Session, deadline, failure, rotation, startup, task},
+        owners, requests,
+        server::{self, Session, failure, lane, rotation, startup, task},
     },
 };
 use task::receive;
@@ -45,8 +46,11 @@ use task::receive;
 pub(super) mod mode;
 pub(super) mod tasks;
 
+type Lane<'d, R, O, E, B, const ID: u8> =
+    lane::Bundle<'d, R, O, <E as control::Policy<'d, key::Handle<requests::Tag>>>::State, B, ID>;
+
 #[pin_project::pin_project(!Unpin)]
-pub struct Handler<'d, R: Spec<'d>, O, L = session::Disabled, E = deadline::Disabled> {
+pub struct Handler<'d, R: Spec<'d>, O, L = session::Disabled, E = control::Disabled> {
     #[pin]
     pub(super) router: R,
     observer: O,
@@ -98,7 +102,7 @@ where
             }
             send::Outcome::Submit(error) => {
                 if error.cause() == SubmitCause::IdentityExhausted {
-                    failure::Sink::failure(observer, failure::Event::Submit(*error));
+                    failure::Packet::endpoint(observer, failure::Endpoint::Submit(*error));
                 }
                 Outcome::Submit(*error)
             }
@@ -121,7 +125,7 @@ where
     R: server::raw::Application<'d, ID>,
     O: server::Mode<'d, ID>,
     L: rotation::Policy<'d>,
-    E: deadline::Policy<'d>,
+    E: control::Policy<'d, key::Handle<requests::Tag>>,
     B: Retain<'d>,
 {
     type Connection = Session<'d, R, ID, L, E::State, O::Retention>;
@@ -139,13 +143,9 @@ where
         let session = match Session::try_new(view.config, view.deadline, view.seed.clone()) {
             Ok(session) => session,
             Err(error) => {
-                failure::Sink::failure(
-                    self.project().observer,
-                    failure::Event::Create {
-                        conn: handle,
-                        error: &error,
-                    },
-                );
+                self.project()
+                    .observer
+                    .external(Scope::Connection(handle), &error);
                 manifold::close_connection_scoped(&mut conn, frame::ErrorCode::Internal);
                 return Err(handler::Rejected);
             }
@@ -189,15 +189,12 @@ where
                     state
                         .h3
                         .egress()
-                        .start_with(&mut conn, this.observer, handle)
+                        .start_with(&mut conn, owner, this.observer, handle)
                 };
-                let report = match started {
+                let (_, report) = match started {
                     Ok(report) => report,
                     Err(error) => {
-                        this.observer.failure(failure::Event::Connection {
-                            conn: handle,
-                            error: &error,
-                        });
+                        this.observer.external(Scope::Connection(handle), &error);
                         manifold::close_connection_scoped(&mut conn, error.code());
                         return Disposition::Accept;
                     }
@@ -206,10 +203,7 @@ where
                 if let Err(error) =
                     rotation::State::try_open(&mut state.rotation, this.lifetime, now)
                 {
-                    this.observer.failure(failure::Event::Connection {
-                        conn: handle,
-                        error: &error,
-                    });
+                    this.observer.external(Scope::Connection(handle), &error);
                     manifold::close_connection_scoped(&mut conn, frame::ErrorCode::Internal);
                     return Disposition::Accept;
                 }
@@ -234,7 +228,7 @@ where
         now: clock::Moment<'d>,
     ) -> mux::Disposition {
         let this = self.project();
-        receive::accept::<READY, R, O, L, E::State, ID, B>(
+        receive::accept::<READY, Lane<'d, R, O, E, B, ID>, L, ID>(
             state,
             this.router,
             this.observer,
@@ -264,12 +258,16 @@ where
         }
     }
 
+    fn packet_error(self: Pin<&mut Self>, from: SocketAddr, error: errors::Receive, len: usize) {
+        failure::Packet::receive(self.project().observer, from, len, error);
+    }
+
     fn observer(
         self: Pin<&mut Self>,
         interest: handler::Interest,
     ) -> Option<impl for<'event> Observe<handler::SocketEvent<'event, id::Driver<'d>, ID>>> {
         (match interest {
-            handler::Interest::Transport | handler::Interest::Socket => true,
+            handler::Interest::Transmit | handler::Interest::Socket => true,
             handler::Interest::Queued | handler::Interest::Flight | handler::Interest::Endpoint => <O as Mode<
                 id::Domain<id::Driver<'d>, ID>,
                 send::Owner<'d, route::KeyTag<ID>>,
@@ -285,32 +283,29 @@ where
     R: server::raw::Application<'d, ID>,
     O: server::Mode<'d, ID>,
     L: rotation::Policy<'d>,
-    E: deadline::Policy<'d>,
+    E: control::Policy<'d, key::Handle<requests::Tag>>,
 {
     fn observe(self, event: handler::SocketEvent<'event, id::Driver<'d>, ID>) {
         match event {
-            handler::SocketEvent::Packet(from, error, len) => {
-                failure::Packet::receive(self.project().observer, from, len, error);
-            }
             handler::SocketEvent::Transmit(error) => {
                 let (conn, error) = error.into_parts();
                 self.project()
                     .observer
-                    .failure(failure::Event::Transmit { conn, error });
+                    .external(Scope::Connection(conn), &error);
             }
             handler::SocketEvent::Receive(endpoint, error) => {
                 let observer = self.project().observer;
                 if matches!(error, ReceiveError::Submit(error)
             if error.cause() == SubmitCause::IdentityExhausted)
                 {
-                    failure::Sink::failure(observer, failure::Event::Receive(error));
+                    failure::Packet::endpoint(observer, failure::Endpoint::Receive(error));
                 }
                 Mode::observe(observer, Event::Receive { endpoint, error });
             }
             handler::SocketEvent::Rejected(_, error) => {
                 self.project()
                     .observer
-                    .failure(failure::Event::Rejected(error));
+                    .endpoint(failure::Endpoint::Rejected(error));
             }
             handler::SocketEvent::Accepted(endpoint, owner, _, bytes, shape) => {
                 let (count, split) = match shape {
@@ -401,7 +396,7 @@ where
         self.as_mut()
             .project()
             .observer
-            .failure(failure::Event::Certificate(error));
+            .endpoint(failure::Endpoint::Certificate(error));
     }
 
     fn packets(&mut self) -> Option<&mut (impl events::Packet<&'peer SocketAddr> + '_)> {

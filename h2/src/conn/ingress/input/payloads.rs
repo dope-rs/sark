@@ -7,11 +7,11 @@ use crate::conn::{
 
 pub(crate) struct Borrowed<'a, 'd, R: hold::raw::Retain<'d>> {
     pub(super) source: &'a R,
-    pub(super) budget: &'a resident::Budget<'d>,
+    pub(super) budget: &'a resident::Budget<'d, R::Payer>,
     pub(super) bytes: &'a [u8],
     pub(super) offset: usize,
     pub(super) consumed: &'a mut usize,
-    pub(super) payloads: &'a event::raw::Payloads<'d>,
+    pub(super) payloads: &'a event::Payloads<'d>,
 }
 
 impl<'d, R: hold::raw::Retain<'d>> Source<'d, storage::Shared<resident::State<'d>>>
@@ -31,11 +31,7 @@ impl<'d, R: hold::raw::Retain<'d>> Source<'d, storage::Shared<resident::State<'d
         Ok(())
     }
 
-    fn retain_data(
-        &self,
-        start: usize,
-        len: usize,
-    ) -> Result<event::raw::DataPayload<'d>, conn::Error> {
+    fn retain_data(&self, start: usize, len: usize) -> Result<event::DataPayload<'d>, conn::Error> {
         let end = start
             .checked_add(len)
             .filter(|end| *end <= self.bytes.len())

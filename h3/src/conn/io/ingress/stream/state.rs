@@ -25,7 +25,7 @@ use crate::{
         push,
     },
     frame,
-    qpack::{self, identity::Identity},
+    qpack::{decoder::inputs::Prefix, identity::Identity},
 };
 
 #[derive(Default)]
@@ -33,7 +33,7 @@ pub(in crate::conn) struct State {
     phase: event::Phase,
     content: block::Content,
     remaining: u64,
-    required: Option<qpack::Reference>,
+    prefix: Option<Prefix>,
     pub(super) method: Option<Method>,
     pub(super) data_barrier: Barrier,
 }
@@ -108,29 +108,30 @@ pub(in crate::conn::io::ingress) fn ingest<
     }
     let mut emitted = Boundary::More;
     let mut wake = None;
-    if !recv.buf.is_empty() || recv.decoder.is_pending() {
+    if !recv.buf.is_empty() || recv.decoder.is_fragment() {
         if parts.ingress.events.is_full()
             || recv.has_credit() && parts.ingress.receive_credits.is_full()
         {
             parts.park(stream, recv)?;
             return Ok(None);
         }
-        let Some(frame::Read {
+        let token = recv.token;
+        let total = crate::Source::len(&recv.buf);
+        let frame::Read {
             frame,
             consumed: n,
-            next,
-        }) = recv.decode_frame(stream, parts.settings.max_frame_size)?
-        else {
-            return Ok(None);
+            fragment,
+        } = match recv.decode_frame(total, parts.settings.max_frame_size) {
+            Ok(frame) => frame,
+            Err(cause) => {
+                recv.frame_error(stream, total, cause)?;
+                return Ok(None);
+            }
         };
-        let edge = if matches!(boundary, Boundary::End) && n == crate::Source::len(&recv.buf) {
-            Boundary::End
-        } else {
-            Boundary::More
-        };
-        let message = event::Message::new(recv.token, edge);
-        match frame {
-            frame::Decoded::Headers(block) => {
+        let edge = if n == total { boundary } else { Boundary::More };
+        let message = event::Message::new(token, edge);
+        let progress = match frame {
+            frame::Decoded::Headers { block, head } => {
                 let kind = match state.phase {
                     event::Phase::Idle => block::Kind::Initial,
                     event::Phase::Headers | event::Phase::Data => block::Kind::Trailers,
@@ -157,14 +158,9 @@ pub(in crate::conn::io::ingress) fn ingest<
                         parts, state, stream, &block, kind, message, edge,
                     )?
                 };
-                match progress {
-                    ControlFlow::Continue(()) => emitted = edge,
-                    ControlFlow::Break(decoder::Wait::Qpack) => return Ok(None),
-                    ControlFlow::Break(decoder::Wait::Feedback) => {
-                        parts.defer(stream, recv)?;
-                        return Ok(None);
-                    }
-                }
+                progress
+                    .map_continue(|()| (None, edge))
+                    .map_break(|wait| (wait, frame::TYPE_HEADERS, head))
             }
             frame::Decoded::Data(data) => {
                 if !matches!(state.phase, event::Phase::Headers | event::Phase::Data) {
@@ -175,9 +171,9 @@ pub(in crate::conn::io::ingress) fn ingest<
                     )));
                 }
                 let left = state.receive(stream, data.len(), edge)?;
-                if data.is_empty() && next.is_pending() {
+                if data.is_empty() && fragment.is_some() {
                     recv.consume(n, released, &mut parts.ingress.budget)?;
-                    recv.decoder = next;
+                    recv.decoder = frame::Decoder::consumed(fragment);
                     state.phase = event::Phase::Data;
                     return Ok(None);
                 }
@@ -185,7 +181,7 @@ pub(in crate::conn::io::ingress) fn ingest<
                 state.phase = event::Phase::Data;
                 let (data, ready) =
                     recv.take_payload(data, parts.ingress.data_credit, &mut parts.ingress.budget)?;
-                recv.decoder = next;
+                recv.decoder = frame::Decoder::consumed(fragment);
                 *released = conn::try_add_credit(*released, ready)?;
                 state.remaining = left;
                 let event = if PUSH {
@@ -209,8 +205,12 @@ pub(in crate::conn::io::ingress) fn ingest<
                 }
                 return Ok(None);
             }
-            frame::Decoded::Unknown { .. } => {}
-            frame::Decoded::PushPromise { push_id, block } => {
+            frame::Decoded::Unknown { .. } => ControlFlow::Continue((None, emitted)),
+            frame::Decoded::PushPromise {
+                push_id,
+                block,
+                head,
+            } => {
                 if PUSH || role != event::Role::Client || state.content == block::Content::Tunnel {
                     return Err(conn::Error::FrameUnexpected(state.violation::<PUSH>(
                         stream,
@@ -222,17 +222,8 @@ pub(in crate::conn::io::ingress) fn ingest<
                     state.receive(stream, 0, edge)?;
                 }
                 push::check(push_id.get(), parts.session.max_push_id).map_err(conn::Error::Push)?;
-                match promise::<P, A, H, _>(parts, state, stream, &block, push_id, message, edge)? {
-                    ControlFlow::Continue((ready, edge)) => {
-                        wake = ready;
-                        emitted = edge;
-                    }
-                    ControlFlow::Break(decoder::Wait::Qpack) => return Ok(None),
-                    ControlFlow::Break(decoder::Wait::Feedback) => {
-                        parts.defer(stream, recv)?;
-                        return Ok(None);
-                    }
-                }
+                promise::<P, A, H, _>(parts, state, stream, &block, push_id, message, edge)?
+                    .map_break(|wait| (wait, frame::TYPE_PUSH_PROMISE, head))
             }
             frame => {
                 return Err(conn::Error::FrameUnexpected(state.violation::<PUSH>(
@@ -241,10 +232,20 @@ pub(in crate::conn::io::ingress) fn ingest<
                     role,
                 )));
             }
+        };
+        match progress {
+            ControlFlow::Continue(ready) => (wake, emitted) = ready,
+            ControlFlow::Break((wait, kind, head)) => {
+                recv.decoder = frame::Decoder::payload(kind, head, n);
+                if matches!(wait, decoder::Wait::Feedback) {
+                    parts.defer(stream, recv)?;
+                }
+                return Ok(None);
+            }
         }
         recv.consume(n, released, &mut parts.ingress.budget)?;
-        state.required = None;
-        recv.decoder = next;
+        state.prefix = None;
+        recv.decoder = frame::Decoder::consumed(fragment);
     }
     if !recv.buf.is_empty() {
         parts.park(stream, recv)?;
@@ -291,7 +292,7 @@ where
         parts,
         stream,
         source,
-        &mut state.required,
+        &mut state.prefix,
         kind,
         None,
     )? {
@@ -396,7 +397,7 @@ where
         parts,
         stream,
         source,
-        &mut state.required,
+        &mut state.prefix,
         block::Kind::PushPromise,
         Some(&mut identity),
     )? {
@@ -448,7 +449,7 @@ where
         .pushes
         .prepare(push_id, identity, method)
         .map_err(conn::Error::Push)?
-        .commit();
+        .and_then(push::Prepared::commit);
     ingress::try_event(&mut parts.ingress.events)?.push_back(event::Event::PushPromise {
         message,
         push_id: push_id.get(),

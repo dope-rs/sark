@@ -60,34 +60,32 @@ impl Plan<'_> {
             .collect()
     }
 
-    pub(super) fn match_arms(&self, paths: &Paths) -> syn::Result<Vec<proc_macro2::TokenStream>> {
+    fn decoders<const ORDERED: bool>(&self, paths: &Paths) -> syn::Result<TokenStream> {
         let ns_json = &paths.json;
-        let [v_raw, v_idx, v_depth] = ["__raw", "__idx", "__depth"].map(tokens::local);
-        let [v_name, v_hand] = ["__name", "__handled"].map(tokens::local);
-        use crate::types::lengths::LengthArms;
-        let entries = self
-            .fields
+        let [v_raw, v_idx] = ["__raw", "__idx"].map(tokens::local);
+        self.fields
             .iter()
-            .map(|field| {
+            .enumerate()
+            .map(|(index, field)| {
                 let bind = &field.bind;
-                let lit = LitByteStr::new(field.name.as_bytes(), Span::call_site());
                 let decode = sources::expr(paths, &field.ty, field.mode)?;
-                Ok((
-                    field.name.len(),
-                    quote::quote! {
-                        if !#v_hand && #v_name.is_equal(#lit) {
-                            if #bind.is_none() {
-                                #bind = ::core::option::Option::Some(#decode);
-                            } else {
-                                #ns_json::input::Input::skip_depth(#v_raw, &mut #v_idx, #v_depth)?;
-                            }
-                            #v_hand = true;
-                        }
-                    },
-                ))
+                if ORDERED {
+                    let ty = field::proof_type(paths, &field.ty, field.mode)?;
+                    Ok(quote! {
+                        <Self as #ns_json::segment::Decode>::SCHEMA.expect_prop::<#index>(#v_raw, &mut #v_idx)?;
+                        let #bind: #ty = #decode;
+                    })
+                } else {
+                    let lit = LitByteStr::new(field.name.as_bytes(), Span::call_site());
+                    Ok(quote! {
+                        #ns_json::input::Name::Plain(#lit) |
+                        #ns_json::input::Name::Field(::core::option::Option::Some(#index)) if #bind.is_none() => {
+                            #bind = ::core::option::Option::Some(#decode);
+                        },
+                    })
+                }
             })
-            .collect::<syn::Result<Vec<_>>>()?;
-        Ok(LengthArms::collect(entries).emit())
+            .collect()
     }
 
     pub(super) fn finals(&self, paths: &Paths) -> Vec<proc_macro2::TokenStream> {
@@ -110,26 +108,6 @@ impl Plan<'_> {
                             })?
                     }
                 }
-            })
-            .collect()
-    }
-
-    pub(super) fn ordered(&self, paths: &Paths) -> syn::Result<Vec<proc_macro2::TokenStream>> {
-        let ns_json = &paths.json;
-        let [v_raw, v_idx] = ["__raw", "__idx"].map(tokens::local);
-        self.fields
-            .iter()
-            .enumerate()
-            .map(|(idx, field)| {
-                let bind = &field.bind;
-                let name = LitByteStr::new(field.name.as_bytes(), Span::call_site());
-                let first = idx == 0;
-                let ty = field::proof_type(paths, &field.ty, field.mode)?;
-                let decode = sources::expr(paths, &field.ty, field.mode)?;
-                Ok(quote::quote! {
-                    #ns_json::input::Input::expect_prop(#v_raw, &mut #v_idx, #first, #name)?;
-                    let #bind: #ty = #decode;
-                })
             })
             .collect()
     }
@@ -160,37 +138,26 @@ impl Plan<'_> {
     pub(super) fn decode_body(&self, paths: &Paths) -> syn::Result<proc_macro2::TokenStream> {
         let ns_json = &paths.json;
         let [v_raw, v_idx, v_depth] = ["__raw", "__idx", "__depth"].map(tokens::local);
-        let [v_name, v_hand] = ["__name", "__handled"].map(tokens::local);
         let body = match self.mode.kind {
             mode::JsonKind::Ordered => {
-                let steps = self.ordered(paths)?;
+                let steps = self.decoders::<true>(paths)?;
                 quote::quote! {
-                    #(
-                        #steps
-                    )*
+                    #steps
                     #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
                     #ns_json::input::Input::expect_byte(#v_raw, &mut #v_idx, b'}')?;
                 }
             }
             mode::JsonKind::Unordered => {
-                let arms = self.match_arms(paths)?;
+                let arms = self.decoders::<false>(paths)?;
                 quote::quote! {
                     #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
                     if #ns_json::input::Input::take_byte(#v_raw, &mut #v_idx, b'}')
                         == #ns_json::input::Taken::No
                     {
                         loop {
-                            let #v_name = #ns_json::input::Input::name(#v_raw, &mut #v_idx)?;
-                            #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
-                            #ns_json::input::Input::expect_byte(#v_raw, &mut #v_idx, b':')?;
-                            #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
-                            let mut #v_hand = false;
-                            match #v_name.len() {
-                                #( #arms )*
-                                _ => {}
-                            }
-                            if !#v_hand {
-                                #ns_json::input::Input::skip_depth(#v_raw, &mut #v_idx, #v_depth)?;
+                            match #ns_json::segment::Schema::name(<Self as #ns_json::segment::Decode>::SCHEMA, #v_raw, &mut #v_idx)? {
+                                #arms
+                                _ => #ns_json::input::Input::skip_depth(#v_raw, &mut #v_idx, #v_depth)?,
                             }
                             #ns_json::input::Input::ws(#v_raw, &mut #v_idx);
                             if #ns_json::input::Input::take_byte(#v_raw, &mut #v_idx, b',')
@@ -284,7 +251,7 @@ impl Plan<'_> {
                     #size
                 }
 
-                fn write_fields<#sink: #ns_json::o3::buffer::write::Sink, const #object: ::core::primitive::bool, const #first: ::core::primitive::bool>(
+                fn write_fields<#sink: #ns_json::o3::buffer::write::Init, const #object: ::core::primitive::bool, const #first: ::core::primitive::bool>(
                     &self,
                     #writer: &mut #sink,
                 ) -> ::core::result::Result<(), <#sink as #ns_json::o3::buffer::write::Sink>::Error> {
@@ -376,11 +343,17 @@ impl JsonField {
             (quote!(#head), quote!(#len))
         };
         let ident = &self.ident;
-        let mut value =
-            encoding::Encoding::try_value(paths, &self.ty, self.mode, quote!(self.#ident), names)?;
+        let mut value = encoding::Encoding::try_value(
+            paths,
+            &self.ty,
+            self.mode,
+            quote!(self.#ident),
+            &head,
+            names,
+        )?;
         let len = value.len;
         value.len = quote!(#ns_http::payload::response::exact::Overflow::try_add(#head_len, #len)?);
-        Ok((Some(head), value))
+        Ok(((!self.mode.seq).then_some(head), value))
     }
 
     fn members(

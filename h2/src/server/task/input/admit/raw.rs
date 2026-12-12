@@ -3,16 +3,15 @@ use crate::{
     frame::numbers::ErrorCode,
     server::{
         RequestHead,
-        task::{self, Connection, input::reject, timers::Transitions},
+        task::{self, Connection, input::reject, works::BUILD_LANE},
     },
     stream,
 };
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
-use o3::{
-    depot::{array::Index, queue::indexed::lanes::entry},
-    mem::slot,
-};
+use o3::depot::array::Index;
+use o3::{depot::queue::indexed::lanes::entry, mem::slot};
 use sark_core::{
+    deadline::control::Transitions,
     body::{self, admit, credit, flow},
     life::{self, exchange},
     manifold::{schedule::Insert, task::Storage},
@@ -36,9 +35,9 @@ pub(in crate::server) unsafe fn opened<
     O,
     F,
     M,
-    const LIVE: bool,
+    Stage: entry::raw::Phase,
 >(
-    row: entry::raw::Slot<'row, stream::Key, I, 9, LIVE>,
+    row: entry::raw::Slot<'row, stream::Key, I, 9, Stage>,
     value: credit::raw::Loan<slot::Occupied<'value, B>, O>,
     progress: Poll<Result<(), C::Error>>,
     ledger: &mut credit::raw::Ledger<'_, O>,
@@ -52,22 +51,22 @@ pub(in crate::server) unsafe fn opened<
     C: flow::raw::Codec<'d>,
     F: rules::Policy,
     Flat: Storage<'d>,
-    M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+    M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions<stream::Key>>,
 {
     match progress {
         Poll::Pending => {
             value.into_uninit();
             let mut row = unsafe { row.assume_init() };
-            row.move_to_back(Index::at::<7>());
+            row.move_to_back(Index::at::<BUILD_LANE>());
         }
         Poll::Ready(Ok(())) => {
             value.into_uninit();
-            unsafe { row.assume_init() }.unlink::<false>();
+            unsafe { row.assume_init() }.idle();
         }
         Poll::Ready(Err(error)) => {
             let key = row.key();
             M::diagnostic(mode, &error);
-            let code = ErrorCode::from(C::reject(&error));
+            let code = ErrorCode::from(flow::raw::Failure::reject(&error));
             let call = task::identify(storage.connection, key);
             let code = unsafe { task::raw::release_request(row, value, ledger, call, mode, code) };
             storage.reset(carrier, key, code, mode);
@@ -76,7 +75,7 @@ pub(in crate::server) unsafe fn opened<
     }
 }
 
-pub(in crate::server::task) fn rejected<'d, Q, C, O, ID, M>(
+pub(in crate::server::task) fn rejected<'d, Q, O, ID, M>(
     failure: Insert<stream::Key, ()>,
     head: RequestHead<Q>,
     id: Id<'d>,
@@ -86,27 +85,27 @@ pub(in crate::server::task) fn rejected<'d, Q, C, O, ID, M>(
     mode: &mut M,
 ) -> Result<ErrorCode, Error>
 where
-    Q: route::Own<'d, Infallible, Infallible, Codec = C>,
-    C: flow::raw::Codec<'d>,
+    Q: route::Own<'d, Infallible, Infallible>,
     O: credit::Origin,
     ID: Identity + 'd,
-    M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+    M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions<stream::Key>>,
 {
+    use sark_core::body::flow::raw::Codec;
     let fields = match super::fields::<Q>(head, id) {
         Ok(fields) => fields,
         Err(_) => return Ok(reject::raw::rejected(failure)),
     };
     let released = 'initialized: {
-        let error = match start {
+        let _error = match start {
             admit::Start::Open(track) => {
                 let mut memory = mem::MaybeUninit::uninit();
-                match C::start::<
+                match Q::Codec::start::<
                     Infallible,
                     Infallible,
-                    <C::Buffer as flow::raw::Buffer<'d>>::Credit,
+                    <task::Buffer<'d, Q> as flow::raw::Buffer<'d>>::Credit,
                     usize,
                 >(
-                    slot::raw::Vacant::new(&mut memory),
+                    slot::Vacant::new(&mut memory),
                     id,
                     Default::default(),
                     track,
@@ -122,8 +121,8 @@ where
             }
             admit::Start::Finished(track) => {
                 let mut memory = mem::MaybeUninit::uninit();
-                match flow::raw::Receiver::<'d, C, Infallible, Infallible, admit::Finished>::buffered(
-                    slot::raw::Vacant::new(&mut memory), id, track.into(),
+                match flow::raw::Receiver::<'d, Q::Codec, Infallible, Infallible, admit::Finished>::buffered(
+                    slot::Vacant::new(&mut memory), id, track.into(),
                 ) {
                     Ok(body) => {
                         let mut body = mem::ManuallyDrop::new(body);
@@ -135,7 +134,6 @@ where
                 }
             }
         };
-        let _ = C::reject_init(&error);
         drop(fields);
         return Ok(reject::raw::rejected(failure));
     };

@@ -33,6 +33,7 @@ fn defaults(
                 "a Qualities header cannot declare a default",
             ));
         }
+        types::ValueKind::Query => unreachable!("query"),
         types::ValueKind::Bool => {
             use syn::LitBool;
             let raw = default.value();
@@ -186,11 +187,20 @@ pub(super) fn build(
     let tys: Vec<&Type> = entries.clone().map(|field| &field.ty).collect();
     let modes: Vec<Type> = tys.iter().map(|ty| types::retained(ty, paths)).collect();
     let mut kinds = Vec::with_capacity(tys.len());
-    let raw_ty: Vec<Type> = tys
-        .iter()
-        .map(|ty| {
-            let view = types::View::new(ty);
-            let kind = view.kind()?;
+    let raw_ty: Vec<Type> = entries
+        .clone()
+        .enumerate()
+        .map(|(index, field)| {
+            let view = types::View::new(&field.ty);
+            let kind = match view.kind() {
+                Err(_) if index >= fields.headers.len()
+                    && view.is_optional()
+                    && field.default.is_none() =>
+                {
+                    types::ValueKind::Query
+                }
+                kind => kind?,
+            };
             kinds.push(kind);
             Ok(view.raw(paths, kind))
         })

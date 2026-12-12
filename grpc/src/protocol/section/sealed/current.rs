@@ -224,11 +224,13 @@ impl Current<'_, '_> {
     }
 
     fn compact(&mut self, extent: Extent) {
-        let end = match extent {
+        if self.fold.read == self.fold.written {
+            return;
+        }
+        let len = match extent {
             Extent::Header => self.value.start,
             Extent::Field => self.value.end,
-        };
-        let len = end - self.fold.read;
+        } - self.fold.read;
         let bytes = self.fold.bytes.as_mut_ptr();
         // SAFETY: field() admits read <= value.start <= value.end <= lease.len().
         // Each completed field preserves written <= next read: plain copies retain

@@ -173,57 +173,24 @@ pub(crate) fn build(
     };
     let dispatch = quote::quote!(#ns_http::payload::response::dispatch);
     let target = quote::quote!(#name #ty_args);
-    let split = quote::quote! {{
-        let #response = self;
-        (#status, #head, #init)
-    }};
-    let ns = quote::quote!(#ns_http::payload::response);
-    let (impl_def, project, emit) = match (mode, vars.is_empty()) {
-        (Mode::Json | Mode::Exact, true) => {
-            let encoded = match mode {
-                Mode::Json => quote::quote!(#ns_json::writing::Body<#body_ty>),
-                _ => quote::quote!(#body_ty),
-            };
-            let required: syn::WherePredicate =
-                syn::parse2(quote::quote!(#encoded: #ns::encoded::Source<true>))?;
-            let mut parts = st.generics.clone();
-            parts.make_where_clause().predicates.push(required.clone());
-            shape.make_where_clause().predicates.push(required);
-            let (params, _, clause) = parts.split_for_impl();
-            let reply = quote::quote!(#ns::exact::Reply);
-            (
-                quote::quote! {
-                    impl #params #reply for #target #clause {
-                        type Status = #code;
-                        type Body = #encoded;
-                        fn into_parts(self) -> (
-                            <Self::Status as #ns::status::Source>::Value,
-                            ::core::marker::PhantomData<impl #ns::headers::Fields>,
-                            Self::Body,
-                        ) { #split }
-                    }
-                },
-                quote::quote! {
-                    fn into_exact(self) -> ::core::result::Result<impl #reply, Self> {
-                        if <#encoded as #ns::Encode>::MAX_LEN == ::core::primitive::usize::MAX {
-                            Err(self)
-                        } else {
-                            Ok(self)
-                        }
-                    }
-                },
-                quote::quote!(#v_sink.exact(self)),
-            )
-        }
-        _ => (
-            quote::quote!(),
-            quote::quote!(),
-            quote::quote! {
-                let (#v_status, #v_fields, #v_body) = #split;
-                #v_sink.#method(#v_status, #v_fields, #v_body)
-            },
-        ),
-    };
+    let mut limit = proc_macro2::TokenStream::new();
+    if matches!(mode, Mode::Json | Mode::Exact) {
+        let encoded = if matches!(mode, Mode::Json) {
+            quote::quote!(#ns_json::writing::Body<#body_ty>)
+        } else {
+            quote::quote!(#body_ty)
+        };
+        shape
+            .make_where_clause()
+            .predicates
+            .push(syn::parse2(quote::quote!(
+                #encoded: #ns_http::payload::response::encoded::Source<true>
+            ))?);
+        limit = quote::quote! {
+            const MAX_LEN: ::core::primitive::usize =
+                <#encoded as #ns_http::payload::response::encoded::Source<true>>::MAX_LEN;
+        };
+    }
     let (sh_impl, _, sh_where) = shape.split_for_impl();
     let impls = quote::quote! {
         impl #sh_impl
@@ -234,13 +201,17 @@ pub(crate) fn build(
             type Stream = #dispatch::Never;
             type Bound = #bound;
             const BODY: #ns_http::payload::Kind = #ns_http::payload::Kind::#kind;
-            #project
+            #limit
 
             fn consume<#g_sink>(self, #v_sink: #g_sink) -> #g_sink::Done
             where
                 #g_sink: #dispatch::Transaction<'req, 'd, #dispatch::Never, #ranges>,
             {
-                #emit
+                let (#v_status, #v_fields, #v_body) = {
+                    let #response = self;
+                    (#status, #head, #init)
+                };
+                #v_sink.#method(#v_status, #v_fields, #v_body)
             }
         }
     };
@@ -249,7 +220,6 @@ pub(crate) fn build(
         #st
 
         #constant
-        #impl_def
         #impls
     })
 }

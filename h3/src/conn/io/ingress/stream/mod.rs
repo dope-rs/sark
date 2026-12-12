@@ -45,20 +45,39 @@ impl Barrier {
     }
 }
 
-pub(super) fn drive<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
+pub(super) fn drive<'d, const HELD: bool, P: rules::Policy, A: rules::Push, H: block::Initial>(
     conn: &mut conn::Connection<'d, P, A, H>,
     id: Id,
-    resume: Resume,
-) -> Result<Status, conn::Error> {
+) -> Result<(), conn::Error> {
     let (mut parts, streams) = Parts::split(conn);
-    if id.direction() == Direction::Uni {
-        return unidirectional(&mut parts, streams, id, resume);
+    if HELD || id.direction() == Direction::Bidi {
+        let entry = match streams.entry_mut(id) {
+            Some(entry) => entry,
+            None if HELD => return Ok(()),
+            None => {
+                return Err(conn::Error::StreamMissing {
+                    stream_id: id.get(),
+                });
+            }
+        };
+        if HELD {
+            entry.release_data()?;
+            if parts.ingress.receive_credits.is_full() {
+                if parts.qpack.blocked.contains(id) || entry.body.recv.wait.is_some() {
+                    return Err(conn::Error::DeferBlocked {
+                        stream_id: id.get(),
+                    });
+                }
+                return parts.park(id, &mut entry.body.recv);
+            }
+        }
+        let input = entry.input();
+        if let Some(state) = input.request {
+            let read = request(&mut parts, id, input.recv, state);
+            return complete(&mut parts, streams, id, Resume::Ready, read).map(drop);
+        }
     }
-    let (recv, state) = streams.request_mut(id).ok_or(conn::Error::StreamMissing {
-        stream_id: id.get(),
-    })?;
-    let read = request(&mut parts, id, recv, state);
-    complete(&mut parts, streams, id, resume, read)
+    unidirectional(&mut parts, streams, id, Resume::Ready).map(drop)
 }
 
 pub(super) fn unidirectional<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(

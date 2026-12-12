@@ -75,12 +75,7 @@ impl Task<'_> {
                 quote::quote!(#ns_json::segment::Decoder<'d,
                     <#ty as #ns_json::segment::IntoRequest>::Request<'d>,
                     #ns_http::request::Id<'d>>),
-                quote::quote!(<
-                    #ns_json::segment::Decoder<'req,
-                        <#ty as #ns_json::segment::IntoRequest>::Request<'req>,
-                        #ns_http::request::Id<'req>>
-                    as #ns_core::body::flow::raw::Codec<'req>
-                >::reject(&#error)),
+                quote::quote!(#ns_core::body::flow::raw::Failure::reject(&#error)),
             ),
             Source::AsciiU64(_) => return None,
         };

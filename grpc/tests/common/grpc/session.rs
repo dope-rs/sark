@@ -1,16 +1,8 @@
-use std::mem::MaybeUninit;
-
-use o3::{base::cell::region, buffer, depot::index::set};
-use prost::Message;
-
 use sark_grpc::{
     Code,
+    message::Frame,
     protocol::request,
-    server::{
-        call,
-        config::{Call, Limits},
-        runtime::state,
-    },
+    server::call::{Response, Service},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, prost::Message)]
@@ -40,17 +32,6 @@ pub struct SumReply {
     pub result: i32,
 }
 
-// SAFETY: this immutable derived int32 message writes exactly its encoded_len.
-unsafe impl buffer::raw::Initializer for &SumReply {
-    fn len(&self) -> usize {
-        Message::encoded_len(*self)
-    }
-
-    unsafe fn initialize(self, mut target: &mut [MaybeUninit<u8>]) {
-        self.encode_raw(&mut target);
-    }
-}
-
 pub struct Replies {
     result: i32,
     remaining: u32,
@@ -74,11 +55,9 @@ pub enum App {
     Stream,
 }
 
-// SAFETY: respond consumes this call's Input and installs its charged Unary, ready Stream,
-// or Status at Head without republishing semantic work.
-unsafe impl<'d> call::raw::Application<'d> for App {
-    type Producer = Replies;
-    type Trailers = ();
+impl Service for App {
+    type Message = SumReply;
+    type Stream = Replies;
 
     fn route(head: request::Head) -> Result<Self, Code> {
         match head.path() {
@@ -88,49 +67,21 @@ unsafe impl<'d> call::raw::Application<'d> for App {
         }
     }
 
-    unsafe fn respond_call<'id>(
-        mut call: call::raw::Reply<'id, '_, 'd, Self>,
-        mut ready: region::Value<
-            region::Identity<'id>,
-            set::Entry<&'_ set::State<Call, usize, 3>, Call, usize, 3>,
-        >,
-        mut io: region::Value<region::Identity<'id>, &'_ mut state::raw::Io<'d>>,
-        limits: &Limits,
-    ) {
-        let result = match unsafe { call.route() } {
-            Self::Unary => match unsafe { call.complete::<SumRequest>(&mut ready, &mut io) } {
-                Ok(message) => {
-                    let reply = SumReply {
-                        result: message.a.wrapping_add(message.b),
-                    };
-                    unsafe { call.unary(&mut io, &reply, limits) }
-                }
-                Err(code) => Err(code),
-            },
-            Self::Stream => {
-                let frame = unsafe { call.take(&mut ready, &mut io) };
-                match frame
-                    .and_then(|frame| StreamReq::decode(frame.cursor()).map_err(|_| Code::Internal))
-                {
-                    Ok(message) => {
-                        unsafe {
-                            call.stream(
-                                Replies {
-                                    result: message.a.wrapping_add(message.b),
-                                    remaining: message.count.max(0) as u32,
-                                },
-                                ready,
-                            )
-                        };
-                        Ok(())
-                    }
-                    Err(code) => Err(code),
-                }
+    fn respond(&self, request: Frame<'_>) -> Result<Response<SumReply, Replies>, Code> {
+        Ok(match self {
+            Self::Unary => {
+                let body: SumRequest = request.decode()?;
+                Response::Unary(SumReply {
+                    result: body.a.wrapping_add(body.b),
+                })
             }
-        };
-        if let Err(code) = result {
-            // SAFETY: Input was consumed; failed encoding has no owned Pending bytes.
-            unsafe { call.status(code) };
-        }
+            Self::Stream => {
+                let body: StreamReq = request.decode()?;
+                Response::Stream(Replies {
+                    result: body.a.wrapping_add(body.b),
+                    remaining: body.count.max(0) as u32,
+                })
+            }
+        })
     }
 }

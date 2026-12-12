@@ -10,23 +10,30 @@ pub(crate) fn emit_query(
     field: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let ns_core = &paths.core;
-    let [entry, span, cause] = ["entry", "span", "cause"].map(local);
+    let [input, span, cause] = ["field", "span", "cause"].map(local);
     match kind {
-        types::ValueKind::Bytes => quote::quote! {{
-            let #span = #entry.try_span()
-                .map_err(|#cause| #ns_core::route::Error::Query {
-                        field: #field,
-                        cause: #ns_core::request::field::Error::Span(#cause),
-                })?;
-            ::core::option::Option::Some(#span)
-        }},
-        _ => {
+        types::ValueKind::Bytes => {
+            let entry = local("entry");
             quote::quote! {{
-                ::core::option::Option::Some(#ns_core::request::field::Value::parse_query(&#entry)
+                let #entry = #input.read();
+                let #span = #entry.try_span()
                     .map_err(|#cause| #ns_core::route::Error::Query {
                         field: #field,
-                        cause: #cause,
-                    })?)
+                        cause: #ns_core::request::field::Error::Span(#cause),
+                    })?;
+                ::core::option::Option::Some(#span)
+            }}
+        }
+        _ => {
+            let check = matches!(kind, types::ValueKind::Query);
+            quote::quote! {{
+                ::core::option::Option::Some(
+                    #ns_core::request::field::Value::take_query::<#check, _, _, _>(#input)
+                        .map_err(|#cause| #ns_core::route::Error::Query {
+                            field: #field,
+                            cause: #cause,
+                        })?,
+                )
             }}
         }
     }
@@ -186,6 +193,7 @@ impl FieldPlan {
                                 })?
                         }
                     }
+                    types::ValueKind::Query => unreachable!("query"),
                 };
                 quote::quote! { #kind::#slot => {
                     if #v_heads.#ident.is_none() {

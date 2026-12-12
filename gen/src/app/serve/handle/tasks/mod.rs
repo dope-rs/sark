@@ -4,122 +4,84 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use crate::{
-    app::{
-        route,
-        serve::{self, flat, handle},
-    },
+    app::serve::{self, flat, handle},
     macros::tokens::local,
-    runtime::paths::Paths,
+    runtime::paths::Path,
 };
 
 pub(super) struct Tasks {
-    pub(super) h3_drive_body: TokenStream,
-    pub(super) resume_body: TokenStream,
-    pub(super) task_work_body: TokenStream,
-    pub(super) cancel_one_body: TokenStream,
+    pub(super) drive: TokenStream,
+    pub(super) resume: TokenStream,
+    pub(super) cancel: TokenStream,
 }
 
 impl Tasks {
     /// Builds task operations in the selected native protocol.
     pub(super) fn build(
-        paths: &Paths,
-        ctx: &handle::Context<'_, '_, '_>,
-        h3_tasks: &flat::Flat,
-    ) -> Self {
-        let [f_core, f_tasks] = ["core", "tasks"].map(local);
-        let symbols = &ctx.plan.spec.state_generics;
-        let n_scope = symbols.ident("__scope");
-        let n_task = symbols.ident("__task");
-        let v_never = symbols.ident("never");
-        let n_parent = symbols.ident("__parent");
-
-        let ns_fiber = &paths.fiber;
-        let core = &paths.core;
-
-        let ident = &ctx.exec.fiber;
-        if ctx.exec.queued().next().is_none() {
-            let absent = quote! {
-                match #n_task {
-                    #ident::__Never(#v_never, _) => match *#v_never {},
-                }
-            };
-            return Self {
-                h3_drive_body: match paths.h3() {
-                    Some(_) => quote! {
-                        if let ::core::option::Option::Some(#n_parent) = #n_parent { #n_parent.wake(); }
-                        #core::o3::mem::quota::Admission::Empty
-                    },
-                    None => TokenStream::new(),
-                },
-                resume_body: absent,
-                task_work_body: quote!(false),
-                cancel_one_body: quote! {
-                    match #n_task {
-                        #ident::__Never(#v_never, _) => match #v_never {},
-                    }
-                },
-            };
-        }
-        let drive = match paths.h3() {
-            Some(_) => Self::drive(paths, ctx, h3_tasks),
-            None => TokenStream::new(),
-        };
-        let work = quote!(match self
-            .project_ref()
-            .#f_core
-            .project_ref()
-            .#f_tasks
-            .as_pin_ref()
-            .owners()
-            .readiness(#n_scope)
-        {
-            #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Ready
-            | #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Pending => true,
-            #ns_fiber::dope::core::executor::task::storage::fixed::schedule::queue::Wake::Idle => false,
-        });
-        let one = Self::operation(paths, ctx, h3_tasks, true);
-        let resume = Self::operation(paths, ctx, h3_tasks, false);
-        Self {
-            h3_drive_body: drive,
-            resume_body: resume,
-            task_work_body: work,
-            cancel_one_body: one,
-        }
-    }
-
-    fn drive(
-        paths: &Paths,
         context: &handle::Context<'_, '_, '_>,
         queued: &flat::Flat,
-    ) -> TokenStream {
+        h3: &Path,
+        has_task: bool,
+    ) -> Self {
         let names = &context.plan.spec.state_generics;
-        let core = &paths.core;
-        let fiber = &paths.fiber;
-        let h3 = &paths.h3;
-        let id = names.ident("__H3_ID");
-        let [this, parent, work, driver, tasks, item, conns, life] = names.idents([
-            "this", "__parent", "__work", "__driver", "__tasks", "__item", "__conns", "__life",
+        let core = &context.paths.core;
+        let [parent, task] = names.idents(["__parent", "__task"]);
+        if !has_task {
+            let ident = &context.exec.fiber;
+            let never = names.ident("never");
+            return Self {
+                drive: quote! {
+                    if let ::core::option::Option::Some(#parent) = #parent { #parent.wake(); }
+                    #core::o3::mem::quota::Admission::Empty
+                },
+                resume: quote!(match #task { #ident::__Never(#never, _) => match *#never {} }),
+                cancel: quote!(match #task { #ident::__Never(#never, _) => match #never {} }),
+            };
+        }
+
+        let fiber = &context.paths.fiber;
+        let [
+            this,
+            work,
+            driver,
+            tasks,
+            item,
+            conns,
+            life,
+            entry,
+            held,
+            id,
+            lane,
+        ] = names.idents([
+            "this", "__work", "__driver", "__tasks", "__item", "__conns", "__life", "__entry",
+            "__held", "__H3_ID", "__X",
         ]);
         let [f_core, f_tasks, f_quotas] = ["core", "tasks", "quotas"].map(local);
         let phase = &queued.name;
         let view = format_ident!("{}Projection", phase);
+        let scope = quote! {
+            let #this = self.project().#f_core.project();
+            let mut #tasks = #this.#f_tasks.reborrow();
+        };
         let mut poll = TokenStream::new();
+        let mut bodies = TokenStream::new();
         for task in context.exec.queued() {
-            let route = task.route();
-            let streams = task.route.entry.method != route::Method::Head
-                && (task.is_stream() || matches!(task.route.mode, serve::Mode::Stream { .. }));
-            let body = task.phase("Body");
-            let body_key = flat::case(phase, &body);
+            let body = task.route.is_streaming().then(|| {
+                let body = task.phase("Body");
+                let key = flat::case(phase, &body);
+                (body, key)
+            });
             let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
             let quota = quote!(#core::manifold::task::Quota::new(#quota));
-            if let serve::Mode::Fiber { fiber, .. } = &task.route.mode {
+            if matches!(task.route.mode, serve::Mode::Fiber { .. }) {
+                let route = task.route();
                 let future = task.phase("Future");
                 let case = flat::case(phase, &future);
-                let (action, tag) = if streams {
-                    (quote!(Stream<'d, #route, #id>), quote!(#body_key::Value,))
-                } else {
-                    let stream = fiber.stream;
-                    (quote!(Reply<'d, #route, #stream, #id>), TokenStream::new())
+                let (action, tag) = match &body {
+                    Some((_, key)) => {
+                        (quote!(Stream<'d, #route, #lane, #id>), quote!(#key::Value,))
+                    }
+                    None => (quote!(Reply<'d, #route, #lane, #id>), TokenStream::new()),
                 };
                 poll.extend(quote! {
                     #view::#future { .. } => <Self as #h3::manifold::server::raw::#action>::poll(
@@ -128,10 +90,11 @@ impl Tasks {
                     ),
                 });
             }
-            if streams {
+            if let Some((body, key)) = body {
+                bodies.extend(quote!( | #view::#body { held: #held, .. }));
                 poll.extend(quote! {
-                    #view::#body { .. } => <Self as #h3::manifold::server::raw::Body<'d, #id>>::poll(
-                        unsafe { #item.project::<#body_key>() }, #driver, #quota,
+                    #view::#body { .. } => <Self as #h3::manifold::server::raw::Body<'d, #lane, #id>>::poll(
+                        unsafe { #item.project::<#key>() }, #driver, #quota,
                         #conns, #life, #parent,
                     ),
                 });
@@ -139,9 +102,8 @@ impl Tasks {
         }
         let schedule = quote!(#fiber::dope::core::executor::task::storage::fixed::schedule);
         let ready = quote!(#fiber::dope::core::driver::schedule::ready);
-        quote! {
-            let #this = self.project().#f_core.project();
-            let mut #tasks = #this.#f_tasks.reborrow();
+        let drive = quote! {
+            #scope
             let mut #item = match #tasks.as_mut().select(#ready::task::owner::Scope::Any, #work) {
                 #schedule::result::Selection::Idle => {
                     if let ::core::option::Option::Some(#parent) = #parent { #parent.wake(); }
@@ -154,68 +116,37 @@ impl Tasks {
                 #schedule::result::Selection::Ready(#item) => #item,
             };
             #core::o3::mem::quota::Admission::Item(match #item.value().project() { #poll })
-        }
-    }
-
-    fn operation(
-        paths: &Paths,
-        context: &handle::Context<'_, '_, '_>,
-        queued: &flat::Flat,
-        cancel: bool,
-    ) -> TokenStream {
-        let names = &context.plan.spec.state_generics;
-        let core = &paths.core;
-        let [this, task, scope, entry] = names.idents(["this", "__task", "__scope", "__entry"]);
-        let [f_core, f_tasks, f_quotas] = ["core", "tasks", "quotas"].map(local);
-        let quotas = if !context.plan.quotas.is_empty() {
-            quote!(#this.#f_quotas)
+        };
+        let stop = quote!(::core::ops::ControlFlow::Break(()));
+        let next = quote!(::core::ops::ControlFlow::Continue(()));
+        let resume = if bodies.is_empty() {
+            stop.clone()
         } else {
+            let fixed = (!context.exec.fibers().is_empty()).then(|| quote!(_ => #stop,));
+            quote! {
+                #scope
+                let Some(mut #entry) = #tasks.entry(#task) else { return #stop };
+                match #entry.value().project() {
+                    #bodies => { *#held = false; #entry.wake(); #next }
+                    #fixed
+                }
+            }
+        };
+        let quotas = if context.plan.quotas.is_empty() {
             quote!(&mut ())
-        };
-        let method = if cancel {
-            quote! {
-                if let Some(#entry) = #scope.entry(&#task) {
-                    <Self::Queued as #core::manifold::task::Storage<'d>>::cancel(#entry, #quotas);
-                    ::core::ops::ControlFlow::Continue(())
-                } else {
-                    ::core::ops::ControlFlow::Break(())
-                }
-            }
         } else {
-            let view = format_ident!("{}Projection", queued.name);
-            let held = names.ident("__held");
-            let mut arms = TokenStream::new();
-            for task in context.exec.queued() {
-                let future = task.phase("Future");
-                let body = task.phase("Body");
-                if matches!(task.route.mode, serve::Mode::Fiber { .. }) {
-                    arms.extend(quote! {
-                        #view::#future { .. } => ::core::ops::ControlFlow::Break(()),
-                    });
-                }
-                if task.route.entry.method != route::Method::Head
-                    && (task.is_stream() || matches!(task.route.mode, serve::Mode::Stream { .. }))
-                {
-                    arms.extend(quote! {
-                        #view::#body { held: #held, .. } => {
-                            *#held = false;
-                            #entry.wake();
-                            ::core::ops::ControlFlow::Continue(())
-                        },
-                    });
-                }
-            }
-            quote! {
-                match #scope.entry(#task) {
-                    Some(mut #entry) => match #entry.value().project() { #arms },
-                    None => ::core::ops::ControlFlow::Break(()),
-                }
-            }
+            quote!(#this.#f_quotas)
         };
-        quote! {
-            let #this = self.project().#f_core.project();
-            let mut #scope = #this.#f_tasks.reborrow();
-            #method
+        let cancel = quote! {
+            #scope
+            let Some(#entry) = #tasks.entry(&#task) else { return #stop };
+            <Self::Queued as #core::manifold::task::Storage<'d>>::cancel(#entry, #quotas);
+            #next
+        };
+        Self {
+            drive,
+            resume,
+            cancel,
         }
     }
 }

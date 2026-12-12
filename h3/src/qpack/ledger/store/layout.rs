@@ -1,6 +1,6 @@
-use o3::depot::{capacity, map::compact};
+use o3::depot::{capacity, map};
 
-use crate::qpack::ledger;
+use crate::qpack::ledger::{self, store::seat::Seat};
 
 #[derive(Clone, Copy)]
 pub(in crate::qpack::ledger) enum Node {
@@ -32,30 +32,36 @@ pub(super) struct Layout {
     counts: [capacity::Count; 2],
     pub(in crate::qpack::ledger::store) stream_id: capacity::Count,
     queues: [capacity::Count; 3],
-    index: compact::Layout,
+    seats: usize,
 }
 
 impl Layout {
-    pub(super) fn new(capacity: capacity::Count) -> Result<Self, ledger::Error> {
+    pub(super) fn new(capacity: capacity::Count) -> Result<(Self, usize), ledger::Error> {
         let count = capacity.get();
         let mut cursor = Cursor(0);
         let nodes = cursor.planes(count, size_of::<u32>())?;
         let counts = cursor.planes(count, size_of::<u64>())?;
         let ids = cursor.plane(count, size_of::<u64>())?;
         let queues = cursor.planes(count, size_of::<u32>())?;
-        let (index, end) =
-            compact::Layout::try_new(count, cursor.0).map_err(ledger::Error::Index)?;
-        capacity::Count::try_from(end).map_err(|error| ledger::Error::Length {
+        let seats = map::Plan::new(count)?.buckets().max(1);
+        let mut whole = Cursor(0);
+        whole.plane(seats, size_of::<Option<Seat>>())?;
+        whole.plane(cursor.0, size_of::<u8>())?;
+        let len = whole.0;
+        capacity::Count::try_from(len).map_err(|error| ledger::Error::Length {
             len: error.requested(),
         })?;
-        Ok(Self {
-            capacity,
-            nodes,
-            counts,
-            stream_id: ids,
-            queues,
-            index,
-        })
+        Ok((
+            Self {
+                capacity,
+                nodes,
+                counts,
+                stream_id: ids,
+                queues,
+                seats,
+            },
+            len,
+        ))
     }
 
     pub(super) const fn capacity(&self) -> usize {
@@ -78,8 +84,8 @@ impl Layout {
         self.queues[plane as usize]
     }
 
-    pub(super) const fn index(&self) -> compact::Layout {
-        self.index
+    pub(super) const fn seats(&self) -> usize {
+        self.seats
     }
 }
 

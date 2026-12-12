@@ -42,7 +42,7 @@ fn rejects_zero_window() {
             length: Length::new(4).expect("fixture domain"),
             kind: Type::WindowUpdate,
             flags: Flags(0),
-            stream_id: Id::new(0).expect("fixture domain"),
+            stream_id: Id::CONNECTION,
         }
         .wire_bytes(),
     );
@@ -67,7 +67,7 @@ fn rejects_bad_hpack() {
             length: Length::new(payload.len() as u32).expect("fixture domain"),
             kind: Type::Headers,
             flags: Flags(Flags::END_HEADERS | Flags::END_STREAM),
-            stream_id: Id::new(1).expect("fixture domain"),
+            stream_id: Id::FIRST_CLIENT,
         }
         .wire_bytes(),
     );

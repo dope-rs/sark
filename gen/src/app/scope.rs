@@ -1,18 +1,45 @@
-use std::mem;
+use std::cell::Cell;
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{visit::Visit, visit_mut::VisitMut};
+use syn::{token::Pub, visit::Visit, visit_mut::VisitMut};
 
-use crate::{app::spec, handler::names, runtime::paths::Paths, types};
+use crate::{app::spec, handler::names, types};
+
+pub(super) struct Exports {
+    outer: syn::Visibility,
+    inner: Option<syn::Visibility>,
+    names: Cell<Vec<syn::Ident>>,
+}
+
+impl Exports {
+    pub(super) fn new(outer: syn::Visibility, scope: spec::StateScope) -> Self {
+        let inner =
+            (!matches!(scope, spec::StateScope::Value)).then(|| types::nested_visibility(&outer));
+        Self {
+            outer,
+            inner,
+            names: Cell::default(),
+        }
+    }
+
+    pub(super) fn member(&self) -> Option<Pub> {
+        self.inner.is_some().then(Pub::default)
+    }
+
+    pub(super) fn item<const N: usize>(&self, items: [&syn::Ident; N]) -> Option<&syn::Visibility> {
+        let vis = self.inner.as_ref()?;
+        let mut names = self.names.take();
+        names.extend(items.into_iter().cloned());
+        self.names.set(names);
+        Some(vis)
+    }
+}
 
 /// Imports caller paths without abstracting their concrete types or bounds.
-pub(super) struct Scope {
-    module: syn::Ident,
-    visibility: syn::Visibility,
+pub(super) struct Scope<'a> {
+    pub(super) spec: &'a spec::Spec,
     imports: types::Imports,
-    inline: bool,
-    application: Option<syn::Ident>,
 }
 
 pub(in crate::app) fn module(name: &syn::Ident) -> syn::Ident {
@@ -24,10 +51,8 @@ pub(in crate::app) fn module(name: &syn::Ident) -> syn::Ident {
     format_ident!("__sark_head_{encoded}")
 }
 
-impl Scope {
-    pub(super) fn new(paths: &Paths, spec: &mut spec::Spec) -> Self {
-        let module = module(&spec.name);
-        let vis = mem::replace(&mut spec.vis, syn::parse_quote!(pub));
+impl<'a> Scope<'a> {
+    pub(super) fn new(spec: &'a mut spec::Spec) -> Self {
         spec.state_generics.reserve().visit_ident(&spec.name);
         let mut imports = types::Imports::new(
             spec.state_generics.clone(),
@@ -109,59 +134,19 @@ impl Scope {
                 spec::Mode::Sync | spec::Mode::Duplex { .. } => {}
             }
         }
-        spec.bounds(paths);
-        Self {
-            module,
-            visibility: vis,
-            imports,
-            inline: matches!(spec.state, spec::State::Setup { .. }),
-            application: match &spec.state {
-                spec::State::Declared {
-                    application: app, ..
-                } => Some(app.clone()),
-                _ => None,
-            },
-        }
+        Self { spec, imports }
     }
 
     pub(super) fn finish(self, tokens: TokenStream, files: TokenStream) -> TokenStream {
-        let Self {
-            module,
-            visibility: vis,
-            imports,
-            inline,
-            application: app,
-        } = self;
+        let Self { spec, imports } = self;
         let (outer, inner) = match imports.finish() {
             Ok(imports) => imports,
             Err(error) => return error.into_compile_error(),
         };
-        let mut items = match syn::parse2::<syn::File>(tokens) {
-            Ok(file) => file.items,
-            Err(error) => return error.into_compile_error(),
-        };
-        let nested = types::nested_visibility(&vis);
-        let exports = items
-            .iter_mut()
-            .filter_map(|item| {
-                let (vis, ident) = match item {
-                    syn::Item::Enum(item) => (&mut item.vis, &item.ident),
-                    syn::Item::Struct(item) => (&mut item.vis, &item.ident),
-                    syn::Item::Type(item) => (&mut item.vis, &item.ident),
-                    syn::Item::Union(item) => (&mut item.vis, &item.ident),
-                    _ => return None,
-                };
-                if app.as_ref() == Some(ident) {
-                    return None;
-                }
-                if !matches!(vis, syn::Visibility::Public(_)) {
-                    return None;
-                }
-                *vis = nested.clone();
-                Some(ident.clone())
-            })
-            .collect::<Vec<_>>();
-        let scope = inline.then(|| {
+        let module = module(&spec.name);
+        let vis = &spec.vis.outer;
+        let exports = spec.vis.names.take();
+        let scope = matches!(spec.state, spec::State::Setup { .. }).then(|| {
             quote!(
                 use super::*;
             )
@@ -173,7 +158,7 @@ impl Scope {
                 #scope
                 #inner
                 #files
-                #( #items )*
+                #tokens
             }
         }
     }

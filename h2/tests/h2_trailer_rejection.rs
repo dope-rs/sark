@@ -66,7 +66,7 @@ fn rejects_split_trailers() {
                     .expect("partial DATA"),
             );
             let (invalid, len) = encoder
-                .try_invalid(Id::new(1).expect("valid client stream"))
+                .try_invalid(Id::FIRST_CLIENT)
                 .expect("invalid trailer frames");
             assert!(len > 1, "both trailer fragments must be nonempty");
             first.extend_from_slice(&invalid);
@@ -76,9 +76,7 @@ fn rejects_split_trailers() {
             let mut reset = None;
             socket
                 .try_frames(&mut pending, |header, payload| {
-                    if header.kind == Type::RstStream
-                        && header.stream_id == Id::new(1).expect("valid client stream")
-                    {
+                    if header.kind == Type::RstStream && header.stream_id == Id::FIRST_CLIENT {
                         reset = Some(
                             RstStream::parse(header, payload)
                                 .expect("server RST_STREAM frame is well-formed")

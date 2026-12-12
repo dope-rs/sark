@@ -124,14 +124,6 @@ pub enum Error {
         left: usize,
         right: usize,
     },
-    BatchCriticalWire {
-        left: usize,
-        right: usize,
-    },
-    BatchCriticalResident {
-        left: usize,
-        right: usize,
-    },
     QueueRegular {
         queued: usize,
         additional: usize,
@@ -285,46 +277,6 @@ impl Error {
         }
     }
 
-    /// Returns whether releasing retained work can admit this bounded demand.
-    /// Overflow errors retain the failed operands and remain terminal.
-    pub(crate) const fn is_pressure(&self) -> bool {
-        match self {
-            Self::Qpack(error) => failure::is_pressure(error),
-            Self::EventCapacity { .. }
-            | Self::CreditCapacity { .. }
-            | Self::StreamCapacity { .. } => true,
-            Self::QueueRegular {
-                queued: retained,
-                additional: more,
-                limit,
-            }
-            | Self::BudgetWire {
-                retained,
-                additional: more,
-                limit,
-            }
-            | Self::BudgetResident {
-                retained,
-                additional: more,
-                limit,
-            }
-            | Self::BudgetRegularWire {
-                retained,
-                additional: more,
-                limit,
-            }
-            | Self::BudgetRegularResident {
-                retained,
-                additional: more,
-                limit,
-            } => {
-                *more <= *limit
-                    && matches!(retained.checked_add(*more), Some(total) if total > *limit)
-            }
-            _ => false,
-        }
-    }
-
     const fn input_code<const RESPONSE: bool>(code: ErrorCode) -> ErrorCode {
         if RESPONSE { ErrorCode::Internal } else { code }
     }
@@ -458,8 +410,6 @@ impl Error {
             | Self::Reply(replies::Error::Output(_))
             | Self::BatchRegularWire { .. }
             | Self::BatchRegularResident { .. }
-            | Self::BatchCriticalWire { .. }
-            | Self::BatchCriticalResident { .. }
             | Self::QueueRegular { .. }
             | Self::BudgetWire { .. }
             | Self::BudgetResident { .. }

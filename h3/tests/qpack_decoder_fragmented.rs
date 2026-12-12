@@ -31,7 +31,7 @@ fn fragmented_cancel() {
     for expected in [64, 0] {
         assert!(matches!(
             conn.events().poll_token().expect("cancellation survives pressure"),
-            Step::Item(Event::QpackCancelled { stream_id }) if stream_id.get() == expected
+            Step::Item(Event::QpackCancelled { cancel }) if cancel.stream().get() == expected
         ));
     }
     assert_eq!(

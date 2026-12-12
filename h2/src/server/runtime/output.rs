@@ -1,5 +1,4 @@
-use dope::manifold::network::conn::egress;
-use o3::buffer::write::consume;
+use dope::manifold::network::conn::{Stated, egress};
 use sark_core::manifold::client::io;
 
 #[derive(Clone, Copy)]
@@ -9,7 +8,8 @@ pub(crate) enum Progress {
 }
 
 pub(crate) enum End {
-    Close,
+    Close(Stated),
+    Closing,
     Keep,
 }
 
@@ -18,6 +18,5 @@ pub(crate) enum End {
 pub enum Failure {
     Capacity(egress::Reject),
     Input(io::Error),
-    Prefix(consume::Error),
     Mismatch(egress::Cause),
 }

@@ -1,6 +1,6 @@
 //! Static selection of an input lease or finite exchange deadlines.
 
-use std::{fmt, marker::PhantomData, time};
+use std::{fmt, time};
 
 use dope::{
     core::driver::{
@@ -103,10 +103,8 @@ impl<'d, ID: Identity, M, const BODY: bool> deadline::Mode<'d, ID> for Head<M, B
 where
     M: sequence::Mode<conn::Id<'d, ID>>,
 {
-    const REPEAT: Option<deadline::Repeat<Self>> = match M::UNOBSERVED {
-        Some(_) => Some(deadline::Repeat(PhantomData)),
-        None => None,
-    };
+    const QUIET: bool = M::UNOBSERVED.is_some();
+    const IDLE_SEND: bool = true;
 
     fn begin(&mut self, now: clock::Moment<'d>) -> clock::Moment<'d> {
         now

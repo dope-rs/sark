@@ -19,12 +19,15 @@ fn isolates_bad_requests() {
     let [method, scheme, host, path] = REQUEST;
     let bad_path = entry(b":path", INVALID_PATH).expect("field bytes");
     let regular = literal!(entry(b"x-regular", b"1"));
+    let ip = entry(b":authority", b"[2001:db8::1]").expect("IPv6 authority");
+    let other = entry(b"host", b"[2001:0DB8::2]").expect("unequal IPv6 host");
     let mut conn =
         Connection::<_, _, block::Plan>::try_validate(Connect::Disabled).expect("connection");
     for (stream, fields) in [
         (0, &[method, scheme, host, bad_path][..]),
         (4, &[method, path][..]),
         (8, &[method, scheme, path, regular, host][..]),
+        (12, &[method, scheme, ip, path, other][..]),
     ] {
         let id = Id::new(stream).expect("request stream");
         let wire = fields.try_headers().expect("request fields");
@@ -33,18 +36,19 @@ fn isolates_bad_requests() {
             .expect("request framing");
         assert!(conn.malformed(id).expect("poll request"));
     }
-    let upper = Id::new(12).expect("request stream");
+    let upper = Id::new(16).expect("request stream");
     Receive::new(&mut conn)
         .append(upper, UPPERCASE, Boundary::More)
         .expect("request framing");
     assert!(conn.malformed(upper).expect("poll request"));
 
-    let next = Id::new(16).expect("request stream");
+    let next = Id::new(20).expect("request stream");
     let valid = [
         method,
         scheme,
-        host,
+        entry(b":authority", b"[v1.a:B]:0443").expect("IPvFuture authority"),
         path,
+        entry(b"host", b"[V1.A:b]").expect("equivalent IPvFuture host"),
         literal!(entry(b"te", b"trailers")),
     ];
     Receive::new(&mut conn)

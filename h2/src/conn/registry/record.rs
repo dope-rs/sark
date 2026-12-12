@@ -1,13 +1,21 @@
 use core::ops::ControlFlow;
 
 use o3::depot::{
-    arena::slab,
+    map::{
+        self,
+        keyed::{pool, spool},
+    },
     queue::{indexed::keyed, links},
 };
 use sark_core::manifold::stream::Section;
 use sark_http::{field::metadata::block::Content, payload::response::Method};
 
-use crate::{conn::registry::Send, flow, frame::numbers, stream};
+use crate::{
+    conn::registry::{self, Send},
+    flow,
+    frame::numbers,
+    stream,
+};
 
 pub struct Active {
     pub(crate) state: stream::State,
@@ -59,14 +67,14 @@ impl Active {
         };
     }
 
-    pub(super) fn retire(&self, reset: bool) -> Closed {
+    pub(super) fn retire(&self, reset: bool) -> Option<Mark> {
         match (self.peer, reset) {
-            (Live::Initial | Live::Trailing, false) => Closed::None,
-            (Live::Duplex, false) => Closed::Duplex,
-            (Live::End, false) => Closed::End,
-            (Live::DuplexEnd, false) => Closed::DuplexEnd,
-            (Live::Initial | Live::Trailing | Live::End, true) => Closed::Reset,
-            (Live::Duplex | Live::DuplexEnd, true) => Closed::DuplexReset,
+            (Live::Initial | Live::Trailing, false) => None,
+            (Live::Duplex, false) => Some(Mark::Duplex),
+            (Live::End, false) => Some(Mark::End),
+            (Live::DuplexEnd, false) => Some(Mark::DuplexEnd),
+            (Live::Initial | Live::Trailing | Live::End, true) => Some(Mark::Reset),
+            (Live::Duplex | Live::DuplexEnd, true) => Some(Mark::DuplexReset),
         }
     }
 }
@@ -74,8 +82,7 @@ impl Active {
 #[repr(u8)]
 pub(super) enum State {
     Active(Active),
-    Reset(ResetState, Closed),
-    Closed(Closed),
+    Reset(ResetState, Option<Mark>),
 }
 
 #[repr(u8)]
@@ -89,9 +96,8 @@ enum Live {
 }
 
 #[repr(u8)]
-#[derive(Clone, Copy)]
-pub(super) enum Closed {
-    None,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
     Duplex,
     End,
     DuplexEnd,
@@ -118,34 +124,28 @@ pub(super) enum Release {
 }
 
 impl Release {
-    pub(super) fn apply(self, mut slot: slab::raw::Occupied<'_, Row>) {
-        match &mut slot.get_mut().state {
-            State::Active(active) => {
-                active.peer = match (active.peer, self) {
-                    (Live::End, Self::Event(Notice::End | Notice::Cancel)) => Live::Trailing,
-                    (Live::DuplexEnd, Self::Event(Notice::End | Notice::Cancel)) => Live::Duplex,
-                    (Live::Duplex, Self::Duplex) => Live::Trailing,
-                    (Live::DuplexEnd, Self::Duplex) => Live::End,
-                    (phase, _) => phase,
-                };
-            }
-            State::Reset(_, owner) => {
-                if owner.release(self).is_break() {
-                    *owner = Closed::None;
+    pub(super) fn apply(self, table: &mut registry::Table, key: stream::Key) {
+        match pool::Loose::lodged(table, links::Index::from(key).position()) {
+            Some(map::Entry::Occupied(held)) => {
+                let row = held.detach();
+                if row.key == key {
+                    row.state.release(self);
                 }
             }
-            State::Closed(owner) => {
-                if owner.release(self).is_break() {
-                    slot.discard();
+            Some(map::Entry::Vacant((mut loose, mark))) if loose.get().key == key => {
+                match mark.release(self) {
+                    ControlFlow::Break(()) => loose.discard(),
+                    ControlFlow::Continue(next) => loose.set(next),
                 }
             }
+            Some(map::Entry::Vacant(_)) | None => {}
         }
     }
 }
 
-impl Closed {
-    fn release(&mut self, release: Release) -> ControlFlow<()> {
-        *self = match (*self, release) {
+impl Mark {
+    fn release(self, release: Release) -> ControlFlow<(), Self> {
+        ControlFlow::Continue(match (self, release) {
             (Self::End, Release::Event(Notice::End | Notice::Cancel))
             | (Self::Reset, Release::Event(Notice::Reset | Notice::Cancel))
             | (Self::Duplex, Release::Duplex) => return ControlFlow::Break(()),
@@ -154,19 +154,28 @@ impl Closed {
             (Self::DuplexEnd, Release::Duplex) => Self::End,
             (Self::DuplexReset, Release::Duplex) => Self::Reset,
             (phase, _) => phase,
-        };
-        ControlFlow::Continue(())
-    }
-
-    pub(super) fn finish(self, mut slot: slab::raw::Occupied<'_, Row>) {
-        match self {
-            Self::None => slot.discard(),
-            owner => slot.get_mut().state = State::Closed(owner),
-        }
+        })
     }
 }
 
 impl State {
+    fn release(&mut self, release: Release) {
+        match self {
+            Self::Active(active) => {
+                active.peer = match (active.peer, release) {
+                    (Live::End, Release::Event(Notice::End | Notice::Cancel)) => Live::Trailing,
+                    (Live::DuplexEnd, Release::Event(Notice::End | Notice::Cancel)) => Live::Duplex,
+                    (Live::Duplex, Release::Duplex) => Live::Trailing,
+                    (Live::DuplexEnd, Release::Duplex) => Live::End,
+                    (phase, _) => phase,
+                };
+            }
+            Self::Reset(_, owner) => {
+                *owner = owner.and_then(|mark| mark.release(release).continue_value());
+            }
+        }
+    }
+
     pub(super) fn active(&self) -> Option<&Active> {
         match self {
             Self::Active(active) => Some(active),
@@ -188,24 +197,21 @@ pub(super) struct Row {
     pub(super) state: State,
 }
 
-impl Row {
-    pub(super) fn occupied(
-        slots: &mut slab::Store<Self>,
-        key: stream::Key,
-    ) -> Option<slab::raw::Occupied<'_, Self>> {
-        let slot = slab::raw::Occupied::at(slots, key.slot.get())?;
-        (slot.get().key == key).then_some(slot)
+impl spool::Tied<stream::Nonzero> for Row {
+    fn stamp(&self) -> stream::Nonzero {
+        self.key.id
     }
+}
 
-    pub(super) fn insert(
-        slot: slab::raw::Vacant<'_, Self>,
+impl Row {
+    pub(super) fn new(
         key: stream::Key,
         stream: stream::Lifecycle,
         send: u32,
         recv: u32,
         left: u64,
         end: bool,
-    ) {
+    ) -> Self {
         let active = Active {
             state: stream.state,
             method: stream.method,
@@ -222,10 +228,10 @@ impl Row {
             recv_window: recv,
             remaining: left,
         };
-        slot.insert(Self {
+        Self {
             key,
             send: keyed::Link::from(links::Index::from(key)),
             state: State::Active(active),
-        });
+        }
     }
 }

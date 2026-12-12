@@ -1,6 +1,6 @@
 use crate::{
     Code, encode, message,
-    server::{call, config::Limits, input, runtime::state::lanes},
+    server::{config::Limits, input, runtime::state::lanes},
 };
 use dope::core::driver::schedule::clock;
 use o3::{
@@ -9,20 +9,14 @@ use o3::{
         self, resident, segments,
         storage::{self, NonEmpty, Shared},
     },
-    depot::{self, capacity::Count},
-    mem,
+    depot::capacity::Count,
 };
-use sark_core::{
-    deadline::{self, Book as _},
-    manifold::stream::Boundary,
-};
-use sark_h2::{conn::event, server::response, stream::Key};
-use std::num::NonZero;
+use sark_core::deadline::{self, Book as _};
+use sark_h2::{server::response, stream::Key};
 
 pub struct Io<'d> {
     pub(in crate::server) input: input::Store<'d>,
-    pub(in crate::server) segments:
-        mem::raw::Owner<segments::raw::Header<NonEmpty<Shared<resident::State<'d>>>>>,
+    pub(in crate::server) segments: segments::raw::Inbox<'d>,
     pub(in crate::server) output_messages: usize,
     pub(in crate::server) output_bytes: usize,
     pub(in crate::server) work: lanes::Schedule,
@@ -32,13 +26,13 @@ pub struct Io<'d> {
 }
 
 impl<'d> Io<'d> {
-    pub fn cancel(&mut self, key: Key) {
+    pub(super) fn cancel(&mut self, key: Key) {
         if let Some(book) = &mut self.call_deadlines {
             book.cancel(key);
         }
     }
 
-    pub(in crate::server::runtime::state) fn try_deadline(
+    pub(super) fn try_deadline(
         &mut self,
         key: Key,
         now: clock::Moment<'d>,
@@ -64,126 +58,7 @@ impl<'d> Io<'d> {
         }
     }
 
-    /// # Safety
-    /// The row and index belong to this IO root, after any prepared header rollback.
-    pub(in crate::server) unsafe fn clear_row<R, P: Iterator, T>(
-        &mut self,
-        index: usize,
-        row: &mut call::raw::State<'d, R, P, Code, T>,
-        released: &mut bool,
-    ) {
-        match row {
-            call::raw::State::Input { input, .. } => unsafe {
-                depot::raw::Project::project(&mut self.input.data, index).clear();
-                self.input.used -= input.charge;
-                input.charge = 0;
-                depot::raw::Project::project(&mut self.input.messages, index).clear();
-            },
-            call::raw::State::Unary { pending, .. } | call::raw::State::Stream { pending, .. } => unsafe {
-                self.clear_output(pending, released);
-            },
-            call::raw::State::Status { .. } => {}
-        }
-    }
-
-    /// # Safety
-    /// Index and input belong to this original root's selected live row.
-    pub unsafe fn stage<T>(
-        &mut self,
-        index: usize,
-        input: &mut input::Input<'d, T>,
-        chunk: event::raw::DataPayload<'d>,
-        boundary: Boundary,
-        local: usize,
-        total: usize,
-    ) -> Result<bool, Code> {
-        if chunk.is_empty() {
-            drop(chunk);
-            if matches!(input.boundary, Boundary::End) {
-                return Err(Code::Internal);
-            }
-            input.boundary = boundary;
-            let pending = matches!(boundary, Boundary::End)
-                || !unsafe { depot::raw::Project::project(&self.input.data, index) }.is_empty();
-            return Ok(pending);
-        }
-        if matches!(input.boundary, Boundary::End) {
-            return Err(Code::Internal);
-        }
-        let added = chunk.len();
-        let charge = input.charge.checked_add(added).ok_or(Code::Internal)?;
-        let used = self.input.used.checked_add(added).ok_or(Code::Internal)?;
-        if charge > local || used > total {
-            return Err(Code::ResourceExhausted);
-        }
-        let mut lane = unsafe { depot::raw::Project::project(&mut self.input.data, index) };
-        let vacant = lane.vacant().ok_or(Code::ResourceExhausted)?;
-        vacant.append(chunk);
-        input.boundary = boundary;
-        input.charge = charge;
-        self.input.used = used;
-        Ok(true)
-    }
-
-    /// # Safety
-    /// Index and input belong to this original selected row.
-    pub unsafe fn step<T>(
-        &mut self,
-        index: usize,
-        input: &mut input::Input<'d, T>,
-        limit: usize,
-    ) -> Result<input::Turn, Code> {
-        let mut lane = unsafe { depot::raw::Project::project(&mut self.input.data, index) };
-        let next = match lane.front_mut() {
-            Some(mut front) => {
-                let chunk = front.get_mut();
-                // SAFETY: this RPC store allocated its frame pool separately from the native H2 input.
-                let next = unsafe {
-                    message::raw::next(&mut input.deframer, [&mut *chunk], self.segments.get())
-                };
-                if chunk.is_empty() {
-                    front.pop();
-                }
-                next
-            }
-            None => Ok(None),
-        };
-        let next = match next {
-            Ok(next) => next,
-            Err(error) => return Err(error.code()),
-        };
-        if let Some(frame) = next {
-            let frame = match frame {
-                Ok(frame) => frame.take(),
-                Err(_) => return Err(Code::Internal),
-            };
-            let mut messages =
-                unsafe { depot::raw::Project::project(&mut self.input.messages, index) };
-            let count = NonZero::<usize>::MIN.saturating_add(messages.count().get());
-            if count.get() > limit {
-                return Err(Code::ResourceExhausted);
-            }
-            let vacant = messages.vacant().ok_or(Code::ResourceExhausted)?;
-            vacant.append(frame);
-            return Ok(
-                if !lane.is_empty() || matches!(input.boundary, Boundary::End) {
-                    input::Turn::Pending
-                } else {
-                    input::Turn::Idle
-                },
-            );
-        }
-        if !lane.is_empty() {
-            return Ok(input::Turn::Pending);
-        }
-        match input.boundary {
-            Boundary::More => Ok(input::Turn::Idle),
-            Boundary::End if input.deframer.is_idle() => Ok(input::Turn::Complete),
-            Boundary::End => Err(Code::Internal),
-        }
-    }
-
-    pub fn can_pull(&self, limits: &Limits) -> Result<bool, Code> {
+    pub(super) fn can_pull(&self, limits: &Limits) -> Result<bool, Code> {
         let output = limits.output();
         if self.output_messages == output.messages() {
             return Ok(false);
@@ -198,17 +73,17 @@ impl<'d> Io<'d> {
     /// # Safety
     /// Pending is this root's original Empty field. Without CHECK_MESSAGES,
     /// this same exclusive owner just passed can_pull.
-    pub unsafe fn encode<
+    pub(in crate::server) unsafe fn encode<
         const RETRY: bool,
         const CHECK_MESSAGES: bool,
-        I: buffer::raw::Initializer,
+        I: encode::raw::Payload,
     >(
         &mut self,
         pending: &mut response::raw::Pending<'_>,
         value: I,
         limits: &Limits,
     ) -> Result<bool, Code> {
-        let Ok(len) = u32::try_from(value.len()) else {
+        let Ok(len) = u32::try_from(value.size()) else {
             return Err(Code::ResourceExhausted);
         };
         if len as usize > limits.bytes() {
@@ -241,7 +116,7 @@ impl<'d> Io<'d> {
         if wire <= inline.len() {
             // SAFETY: the header and exact body fit the slot; both are written before publication.
             unsafe {
-                encode::raw::frame(value, inline.as_mut_ptr(), len);
+                encode::raw::frame(value, inline.as_mut_ptr(), len)?;
                 pending.commit(wire);
             }
         } else {
@@ -251,7 +126,7 @@ impl<'d> Io<'d> {
             // SAFETY: this fresh allocation has exactly wire bytes. Its header makes the
             // initialized allocation nonempty even when the message body has zero bytes.
             let owned = unsafe {
-                encode::raw::frame(value, owner.as_mut_ptr().cast(), len);
+                encode::raw::frame(value, owner.as_mut_ptr().cast(), len)?;
                 buffer::raw::Target::set_len(&mut owner, wire);
                 buffer::raw::Source::nonempty(owner)
             };
@@ -264,10 +139,7 @@ impl<'d> Io<'d> {
         Ok(true)
     }
 
-    /// # Safety
-    /// Amount is this same final message's actual native publication; complete
-    /// is the Empty tag of its already-consumed original Pending.
-    pub unsafe fn written(&mut self, amount: usize, complete: bool, released: &mut bool) {
+    pub(super) fn written(&mut self, amount: usize, complete: bool, released: &mut bool) {
         self.output_bytes -= amount;
         if complete {
             self.output_messages -= 1;
@@ -275,10 +147,7 @@ impl<'d> Io<'d> {
         *released = true;
     }
 
-    /// # Safety
-    /// The original row's prepared header was discarded, and this Pending is
-    /// this root's sole still-charged message. No native-owned prefix remains here.
-    pub unsafe fn clear_output(
+    pub(super) fn clear_output(
         &mut self,
         pending: &mut response::raw::Pending<'_>,
         released: &mut bool,

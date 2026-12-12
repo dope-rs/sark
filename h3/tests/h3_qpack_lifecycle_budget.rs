@@ -161,7 +161,7 @@ fn blocked_limit_is_exact() {
     .expect("fixed H3 QPACK scenario must succeed");
     Receive::new(&mut receiver)
         .append(
-            Id::new(0).expect("stream id"),
+            Id::ZERO,
             first
                 .into_wire()
                 .try_frame(TYPE_HEADERS)
@@ -204,7 +204,7 @@ fn reset_reuses_budget() {
 
     let first = (partial()).expect("first partial header must retain its owner");
     assert!(matches!(
-        Receive::new(&mut receiver).hold(Id::new(0).expect("stream id"), first, Boundary::More),
+        Receive::new(&mut receiver).hold(Id::ZERO, first, Boundary::More),
         Handoff::Accepted(Ok(Status::Open))
     ));
     let second = (partial()).expect("second partial header must retain its owner");
@@ -217,11 +217,7 @@ fn reset_reuses_budget() {
         })
     ));
 
-    let result = Receive::new(&mut receiver).reset(
-        Id::new(0).expect("stream id"),
-        None,
-        Code::from_u16(0x51),
-    );
+    let result = Receive::new(&mut receiver).reset(Id::ZERO, None, Code::from_u16(0x51));
     assert!(
         result.is_ok(),
         "reset must release the retained header owner"

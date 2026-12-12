@@ -17,16 +17,20 @@ pub(in crate::server) struct Lease<'a, G> {
 }
 
 impl<'a, G> Lease<'a, G> {
-    fn take(bank: &'a Bank<G>, capacity: app::Capacity) -> Result<Self, state::Error> {
+    pub(in crate::server) fn take(
+        bank: &'a Bank<G>,
+        capacity: app::Capacity,
+    ) -> Result<Self, state::Error> {
         let first = bank.free.get().ok_or(state::Error::Connections {
             capacity: *bank.block.extent(),
         })?;
         // SAFETY: every free-list node lives in the bank's fixed block for this borrow.
         let node = unsafe { first.as_ref() };
         let extent = node.value.capacity();
-        if extent != capacity.streams().get() {
+        let asked = capacity.streams().capacity();
+        if extent != asked.get() {
             return Err(state::Error::Extent {
-                requested: capacity.streams(),
+                requested: asked,
                 capacity: extent,
             });
         }
@@ -34,7 +38,7 @@ impl<'a, G> Lease<'a, G> {
         Ok(Self { owner: bank, node })
     }
 
-    pub(in crate::server) fn parts(&self) -> (&Marked, &config::Limits) {
+    pub(in crate::server) fn parts(&self) -> (&'a Marked, &'a config::Limits) {
         (&self.node.value, &self.owner.limits)
     }
 }

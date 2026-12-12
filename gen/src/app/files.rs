@@ -5,7 +5,7 @@ use std::{iter, ops::Range};
 use crate::{
     app::{inputs, spec},
     handler::configs,
-    runtime::{H1, paths::Paths},
+    runtime::paths::Paths,
     types,
 };
 
@@ -80,7 +80,6 @@ pub(super) fn flatten(
 pub(super) fn definitions(
     paths: &Paths,
     spec: &spec::Spec,
-    h1: H1<'_>,
 ) -> syn::Result<TokenStream> {
     if spec.route_plan.mounts.is_empty() {
         return Ok(TokenStream::new());
@@ -121,9 +120,10 @@ pub(super) fn definitions(
     let http = &paths.http;
     let dispatch = quote!(#http::payload::response::dispatch);
     let request = quote!(#fiber::files::Request<'static>);
-    let output = quote!(#fiber::files::Response<#port, 'd>);
-    let emit = quote!(<#output as #dispatch::Emit<'d, 'd, Self>>);
     let [head, inline, ranges] = family.idents(["__FILES_HEAD", "__FilesInline", "__FilesRanges"]);
+    let output = quote!(#fiber::files::Response<#port, 'd, #head>);
+    let emit = quote!(<#output as #dispatch::Emit<'d, 'd, Self>>);
+    let mode = quote!(#fiber::files::body::Method<#head>: #fiber::files::body::Mode<#port, 'd>);
     let [req, out] = family.lives(["__files_req", "__files_out"]);
     let params = &family.parameters;
     let bounds = &family.predicates;
@@ -134,13 +134,12 @@ pub(super) fn definitions(
         let binder = quote!(<const #head: bool>);
         let policy = configs::build(
             paths, &target, &binder, None, false, &configs::Attrs::DEFAULT,
-            h1,
         );
         quote! {
             pub struct #marker #binder;
             #policy
             impl<'d, #(#lives,)* #(#params,)* const #head: bool>
-                #core::manifold::Route<#state> for #target where #(#bounds,)*
+                #core::manifold::Route<#state> for #target where #mode, #(#bounds,)*
             {
                 type Request = #request;
                 type Kind = #emit::Kind;
@@ -149,7 +148,7 @@ pub(super) fn definitions(
             }
             impl<'d, #(#lives,)* #(#params,)* const #head: bool, #inline: Copy + 'd, #ranges: Copy + 'd>
                 #fiber::manifold::runtime::TaskRoute<'d, #state, #inline, #ranges> for #target
-                where #(#bounds,)*
+                where #mode, #(#bounds,)*
             {
                 type Output = #output;
 

@@ -1,10 +1,12 @@
 use o3::{alloc, buffer::segments};
-use sark_core::life::exchange;
+use sark_core::life::session::report::{Cause, Event, Scope, Sink};
 use sark_core::manifold::{Invoke, Route};
 use sark_core::route::Schema;
 use sark_http::field;
+use sark_http::field::date::Omit;
 use sark_http::payload::response::Body as _;
 use sark_http::payload::response::dispatch;
+use sark_http::payload::response::dispatch::route::{Policy, PolicyOf};
 use std::{convert::Infallible, fmt};
 
 use std::{
@@ -28,12 +30,11 @@ use dope_tls::{
 };
 use o3::{base::marker::ThreadBound, buffer::resident::bound};
 use sark_h2::{
-    conn::Error::HeaderEncode,
-    frame::{self, numbers::ErrorCode},
+    conn::{self, Error::HeaderEncode},
+    frame,
     hpack::encode::fields::Error::List,
     server::{
-        app::Error::Connection,
-        app::{self, Fault},
+        app::link,
         runtime,
         service::Request,
     },
@@ -53,6 +54,11 @@ pub const PING: [u8; 8] = *b"retain65";
 pub const RESPONSE: &[u8] = b"retained";
 
 pub struct Retained<'a>(pub &'a Cell<usize>);
+
+impl PolicyOf for Retained<'_> {
+    type Stamp = Omit;
+    const POLICY: Policy = Policy::PLAIN;
+}
 
 impl Route<Self> for Retained<'_> {
     type Request = Request;
@@ -226,54 +232,41 @@ pub enum Unexpected {
 
 pub struct Diagnostic<'a>(pub &'a Cell<Result<usize, Unexpected>>);
 
-impl<'d> app::Response<exchange::Id<Id<'d, KeyTag<0>>, Key>> for Diagnostic<'_> {
-    type Target = Self;
-
-    fn target(&mut self) -> Option<&mut Self> {
-        Some(self)
-    }
-
-    fn response<E: fmt::Debug + ?Sized>(
-        target: &mut Self::Target,
-        _: exchange::Id<Id<'d, KeyTag<0>>, Key>,
-        _: &E,
+impl<'d> Sink<Id<'d, KeyTag<0>>, Key, conn::Error> for Diagnostic<'_> {
+    fn report<A: fmt::Debug + ?Sized>(
+        &mut self,
+        event: Event<'_, Id<'d, KeyTag<0>>, Key, conn::Error, A>,
     ) {
-        target.0.set(target.0.get().and(Err(Unexpected::Response)));
-    }
-}
-
-impl<'d> app::Diagnostic<Infallible, Id<'d, KeyTag<0>>> for Diagnostic<'_> {
-    fn diagnostic(&mut self, _: Id<'d, KeyTag<0>>, cause: app::Error<Infallible>) {
-        assert!(matches!(
-            cause,
-            Connection(HeaderEncode(List {
-                used: 0,
-                name: 7,
-                value: 3,
-                limit: 1,
-            }))
-        ));
-        self.0.set(match self.0.get() {
-            Ok(count) => Ok(count + 1),
-            error @ Err(_) => error,
+        let (scope, cause) = match event {
+            Event::Failure(scope, cause) => (scope, cause),
+            Event::Closed(_, close) => {
+                assert!(close.owners.is_empty(), "{close:?}");
+                return;
+            }
+        };
+        self.0.set(match (scope, cause) {
+            (Scope::Exchange(_), Cause::Protocol(error)) => {
+                assert!(matches!(
+                    error,
+                    HeaderEncode(List {
+                        used: 0,
+                        name: 7,
+                        value: 3,
+                        limit: 1,
+                    })
+                ));
+                self.0.get().map(|count| count + 1)
+            }
+            (Scope::Exchange(_), _) => self.0.get().and(Err(Unexpected::Response)),
+            (Scope::Connection(_), Cause::Protocol(_)) => self.0.get().and(Err(Unexpected::Input)),
+            (Scope::Connection(_), _) => self.0.get().and(Err(Unexpected::Output)),
+            (Scope::Construction, _) => self.0.get().and(Err(Unexpected::Construction)),
         });
     }
 }
 
-impl<'d> app::Response<Id<'d, KeyTag<0>>> for Diagnostic<'_> {
-    type Target = Self;
-
-    fn target(&mut self) -> Option<&mut Self> {
-        Some(self)
-    }
-
-    fn response<E: fmt::Debug + ?Sized>(target: &mut Self::Target, _: Id<'d, KeyTag<0>>, _: &E) {
-        target.0.set(target.0.get().and(Err(Unexpected::Output)));
-    }
-}
-
 impl<'d>
-    Fault<'d, Tls<rustls::ServerConnection>, Infallible, KeyTag<0>, runtime::Build<alloc::Error>>
+    link::Wire<'d, Tls<rustls::ServerConnection>, KeyTag<0>, runtime::Build<alloc::Error>>
     for Diagnostic<'_>
 {
     fn open<'w>(&mut self, _: open::Error<'w, Tls<rustls::ServerConnection>>)
@@ -295,11 +288,5 @@ impl<'d>
 
     fn construction(&mut self, _: runtime::Build<alloc::Error>) {
         self.0.set(self.0.get().and(Err(Unexpected::Construction)));
-    }
-
-    fn failed(&mut self, _: Id<'d, KeyTag<0>>, cause: app::Error<Infallible>) -> ErrorCode {
-        let code = ErrorCode::from(&cause);
-        self.0.set(self.0.get().and(Err(Unexpected::Input)));
-        code
     }
 }

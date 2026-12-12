@@ -3,7 +3,8 @@ use o3::buffer::{storage::inline, write};
 use sark_http::field::metadata::block;
 
 use crate::{
-    frame::{self, ParseError},
+    conn,
+    frame::{self, ParseError, Prefix, Wire},
     sources,
 };
 
@@ -51,6 +52,11 @@ impl Settings {
 
     pub(crate) fn enable(&mut self) {
         self.connect = block::Connect::Enabled;
+    }
+
+    pub(crate) fn try_prefix(&self) -> Result<Prefix, conn::Error> {
+        let len = self.encoded_len();
+        Prefix::try_encode(&(self, len as u8), 3 + len)
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -118,6 +124,21 @@ impl Settings {
             decoder.push(id, value)?;
         }
         Ok(decoder.settings)
+    }
+}
+
+impl Wire for (&Settings, u8) {
+    fn encode<W: write::Sink>(&self, out: &mut W) -> Result<(), W::Error> {
+        const {
+            assert!(frame::STREAM_TYPE_CONTROL.encoded_len() == 1);
+            assert!(frame::TYPE_SETTINGS.encoded_len() == 1);
+        }
+        out.write_slice(&[
+            frame::STREAM_TYPE_CONTROL.get() as u8,
+            frame::TYPE_SETTINGS.get() as u8,
+            self.1,
+        ])?;
+        self.0.encode(out)
     }
 }
 

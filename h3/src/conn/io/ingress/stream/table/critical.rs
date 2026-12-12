@@ -1,5 +1,5 @@
 use dope_quic::wire::stream::{Id, Kind};
-use o3::depot::map;
+use o3::depot::map::keyed::inline;
 
 use crate::{
     conn::{
@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub(in crate::conn::io::ingress::stream) struct Unclassified<'a, 'd> {
-    pub(super) entry: map::Found<&'a mut map::raw::Flat<Entry<'d>>>,
+    pub(super) entry: inline::Occupied<'a, Entry<'d>>,
     pub(super) critical: &'a mut CriticalSet<'d>,
     pub(super) active: usize,
     pub(super) limit: usize,
@@ -24,7 +24,7 @@ pub(in crate::conn::io::ingress::stream) struct Unclassified<'a, 'd> {
 
 impl<'d> Unclassified<'_, 'd> {
     pub(in crate::conn::io::ingress::stream) fn recv(&mut self) -> &mut Recv<'d> {
-        &mut self.entry.get_mut().recv
+        &mut self.entry.get_mut().body.recv
     }
 
     pub(in crate::conn::io::ingress::stream) fn classify(
@@ -54,11 +54,11 @@ impl<'d> Unclassified<'_, 'd> {
             stream::UniType::QpackEncoder => encoder,
             stream::UniType::QpackDecoder => decoder,
             stream::UniType::Push => {
-                self.entry.into_mut().state = State::Push(push::Push::default());
+                self.entry.detach().body.state = State::Push(push::Push::default());
                 return Ok(());
             }
             stream::UniType::Unknown(_) => {
-                self.entry.into_mut().state = State::Unknown;
+                self.entry.detach().body.state = State::Unknown;
                 return Ok(());
             }
         };
@@ -69,10 +69,10 @@ impl<'d> Unclassified<'_, 'd> {
                 attempted: id.get(),
             });
         }
-        let entry = self.entry.remove();
+        let entry = self.entry.into_inner();
         *slot = Some(Slot {
             id,
-            recv: entry.recv,
+            recv: entry.body.recv,
         });
         Ok(())
     }

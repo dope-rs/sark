@@ -183,13 +183,7 @@ fn closed_reset_is_ignored() {
     Session::new(&mut conn).assert_event();
     Session::new(&mut conn).assert_feed(Control::new(1).try_reset(ErrorCode::Cancel));
     Session::new(&mut conn).assert_event();
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(1).expect("fixture domain"))
-            .is_some()
-    );
+    assert!(!conn.state().streams().get(Id::FIRST_CLIENT).is_some());
     conn.consume(usize::MAX);
 
     Session::new(&mut conn).assert_feed(Control::new(1).try_reset(ErrorCode::Cancel));
@@ -267,7 +261,7 @@ fn rejects_bad_reset_size() {
             length: Length::new(3).expect("fixture domain"),
             kind: Type::RstStream,
             flags: Flags(0),
-            stream_id: Id::new(1).expect("fixture domain"),
+            stream_id: Id::FIRST_CLIENT,
         }
         .wire_bytes(),
     );

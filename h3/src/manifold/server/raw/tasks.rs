@@ -5,7 +5,8 @@ use crate::{
         owners::Projection,
         requests,
         server::{
-            self, deadline, failure,
+            self,
+            lane::Plan,
             task::ingress::{self, head},
         },
     },
@@ -29,16 +30,11 @@ use dope::core::{
         },
     },
 };
-use dope_quic::{
-    conn::id,
-    stream::{Recv, release},
-    wire::stream,
-};
 use o3::{base::num::Epoch, depot::arena::slab::external, mem::slot};
 use sark_core::{
     body::{admit, credit, flow},
     decode,
-    life::{self, Event, Outcome},
+    life::{self, Event, Mode as _, Outcome},
     manifold::{
         Invoke, Route,
         task::{self, Body, response::StreamSlot},
@@ -99,11 +95,12 @@ where
         };
         let Tasks {
             scope,
-            mut quota,
+            quota,
             parent,
             tag,
         } = self.tasks;
-        let admit = match Tasks::<_, Case, ID, N>::admit(scope, &quota, parent, self.target) {
+        let (admit, quota) = match Tasks::<_, Case, ID, N>::admit(scope, quota, parent, self.target)
+        {
             Ok(admit) => admit,
             Err(error) => {
                 drop(source);
@@ -118,10 +115,7 @@ where
             },
             self.target,
         );
-        for rest in quota.iter_mut() {
-            **rest -= 1;
-        }
-        Ok(Some((id, state.idle(), task::Quota::new(quota))))
+        Ok(Some((id, state.idle(), quota.charge())))
     }
 }
 
@@ -130,44 +124,36 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
 {
     pub(super) fn admit(
         scope: Scope<'brand, Pin<&'slot mut Pool<'d, Flat, ID>>>,
-        quota: &[&mut u32; N],
+        quota: [&'slot mut u32; N],
         parent: RootWaker<'d>,
         target: server::Handle<'d, ID>,
-    ) -> Result<Admission<'slot, 'brand, 'd, Flat, ID>, queue::Error<server::Handle<'d, ID>>> {
-        const {
-            assert!(N <= 1);
-        }
-        if quota.first().is_some_and(|left| **left == 0) {
+    ) -> Result<
+        (
+            Admission<'slot, 'brand, 'd, Flat, ID>,
+            task::Available<'slot, N>,
+        ),
+        queue::Error<server::Handle<'d, ID>>,
+    > {
+        let Some(quota) = task::Quota::available(quota) else {
             return Err(Task(Error::Capacity {
                 requested: NonZero::<usize>::MIN,
                 available: 0,
             }));
-        }
-        scope.into_admit(Owner::from(target.connection()), parent)
+        };
+        scope
+            .into_admit(Owner::from(target.connection()), parent)
+            .map(|admit| (admit, quota))
     }
 
     /// # Safety
     /// The product is this root's initialized Ready variant and uses the supplied task scope.
-    pub unsafe fn open<
-        'a,
-        'scope,
-        R,
-        S,
-        Q,
-        T: Copy,
-        L,
-        D,
-        B,
-        A,
-        M: release::Mode,
-        O: credit::Origin,
-    >(
+    pub unsafe fn open<'a, 'scope, R, S, Q, T: Copy, X: Plan<'d, ID>, O: credit::Origin>(
         self,
-        bound: server::raw::Input<'a, 'd, A, M, O, ID>,
+        bound: server::raw::Input<'a, 'd, X, O, ID>,
         input: credit::raw::Loan<slot::Occupied<'a, super::Buffered<'d, T, Q, admit::Buffered>>, O>,
         app: &S,
         ledger: &mut credit::raw::Ledger<'_, O>,
-        native: &mut head::Head<'_, 'scope, 'd, A, L, D, B, ID>,
+        native: &mut head::Head<'_, 'scope, 'd, X, ID>,
     ) -> ControlFlow<(), Option<requests::Id>>
     where
         R: Route<S, Request = Q>
@@ -177,7 +163,7 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
                 &'value mut <Q::Body as flow::raw::Codec<'d>>::Output<(), Infallible>,
                 Infallible,
             >,
-        A: server::raw::Application<
+        X::App: server::raw::Application<
                 'd,
                 ID,
                 Queued = Flat,
@@ -186,10 +172,6 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
         Case: schedule::raw::Variant<Flat, Value = task::Body<Case, R::Stream<'d>>>,
         Q: Schema,
         Q::Body: flow::raw::Buffer<'d>,
-        L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>
-            + failure::Sink<id::Handle<id::Driver<'d>, ID>>,
-        D: deadline::State<'d>,
-        B: Recv,
     {
         use life::exchange::Id;
         use server::Handle;
@@ -204,13 +186,13 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
             body.admit(ledger, &mut evidence)
         };
         let mut output = MaybeUninit::uninit();
-        let response = native.dispatch::<R, S, Q, _>(
+        let response = native.dispatch::<R, S, Q, _, { u8::MAX }>(
             id,
             bound.method(),
             (head, body),
             app,
             storage,
-            slot::raw::Vacant::new(&mut output),
+            slot::Vacant::new(&mut output),
         );
         let error = match response {
             Ok((reply, stored)) => match stored {
@@ -223,7 +205,7 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
                         let (task, entry, quota) = stored;
                         let _ = quota.discard(entry);
                         drop(task);
-                        Pending::discard(reply, native.h3.h3_mut().reply(), id.target());
+                        Pending::discard(reply, native.h3.h3_mut().reply(), (id.target(), None));
                         let _ = bound.live.finish(
                             native,
                             id,
@@ -234,15 +216,15 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
                         return ControlFlow::Break(());
                     }
                     unsafe {
-                        let _ = bound.live.stream::<false, _, _, _, _, _, N>(
-                            bound.slot, id, reply, stored, native,
-                        );
+                        let _ = bound
+                            .live
+                            .stream::<false, _, _, X, N>(bound.slot, id, reply, stored, native);
                     }
                     return ControlFlow::Break(());
                 }
                 Ok(None) => {
                     let _ = unsafe {
-                        bound.live.publish::<false, _, _, _>(
+                        bound.live.publish::<false, X>(
                             ptr::addr_of_mut!((*bound.slot).entry).cast(),
                             id,
                             reply,
@@ -254,14 +236,13 @@ impl<'slot, 'brand, 'd, Flat, Case, const ID: u8, const N: usize>
                 }
                 Err(error) => {
                     let code = ErrorCode::from(Reject::from(error));
-                    native.h3.h3_mut().reply().discard(id.target());
-                    drop(reply);
+                    Pending::discard(reply, native.h3.h3_mut().reply(), (id.target(), None));
                     Ok(code)
                 }
             },
             Err(error) => error,
         };
-        bound.live.remove();
+        bound.live.remove::<true>();
         let code = native.error(id, error);
         Projection::new(native.life, native.handle).reset(native.conn, id.target(), code);
         native.retired(id, false);

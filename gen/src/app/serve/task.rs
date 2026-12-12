@@ -22,11 +22,8 @@ impl<'a, 'spec> Task<'a, 'spec> {
         self.spec.quota
     }
 
-    pub(in crate::app::serve) fn quota_args(self) -> proc_macro2::TokenStream {
-        match self.quota() {
-            Some(index) => quote::quote!(#index, 1),
-            None => quote::quote!(0, 0),
-        }
+    pub(in crate::app::serve) fn quota_args(self) -> usize {
+        usize::from(self.quota().is_some())
     }
 
     pub(in crate::app::serve) fn phase(self, phase: &str) -> syn::Ident {

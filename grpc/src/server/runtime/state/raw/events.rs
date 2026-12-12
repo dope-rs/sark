@@ -1,13 +1,9 @@
 use crate::{
-    Code, FieldPlan, Retained, metadata,
+    Code, FieldPlan, Retained,
     protocol::{request, section::Destination},
     server::{
-        Connection, Lease, Marked, call,
-        config::Limits,
-        runtime::{
-            run::Failure,
-            state::{self, storage},
-        },
+        Connection, SEMANTIC, call,
+        runtime::{run::Failure, state},
     },
 };
 use dope::{
@@ -19,20 +15,23 @@ use dope::{
 };
 use o3::{
     base::time::Positive,
-    buffer::{self, resident, storage::Shared},
+    buffer::{resident, storage::Shared},
     depot::index::{self, set},
 };
 use sark_core::{
-    life::{self, exchange},
+    life::{
+        self, Mode as _, exchange,
+        session::report::{Report, Scope},
+    },
     manifold::{self, schedule, stream::Boundary},
 };
 use sark_h2::{
     conn::{self, event, machine::ready},
     frame::numbers::ErrorCode,
     server::{
-        app,
+        app, lane,
         task::{
-            self, timers,
+            self,
             works::{self, events},
         },
     },
@@ -43,68 +42,59 @@ use sark_http::field::metadata::section::{
     rules::{RawSelection, RejectPush},
     state::decode::Head,
 };
-use std::{ops::ControlFlow, ptr};
+use std::{marker::PhantomData, ops::ControlFlow, ptr};
 
-pub(in crate::server) trait Storage<'a, 'd, R, P: Iterator, T>: Sized {
+pub(super) trait Storage<'a, 'bank, 'd, G: call::raw::Application<'d>>: Sized {
     type Open: Default;
-    fn current(&mut self) -> Option<&mut state::raw::Store<'d, R, P, T>>;
-    fn open(self, limits: &Limits) -> Result<&'a mut state::raw::Store<'d, R, P, T>, state::Error>;
-    fn opened(_: &'a mut state::raw::Store<'d, R, P, T>) -> Self::Open {
+    fn current(&mut self) -> Option<&mut state::raw::Store<'bank, 'd, G>>;
+    fn open(self) -> Result<&'a mut state::raw::Store<'bank, 'd, G>, state::Error>;
+    fn opened(_: &'a mut state::raw::Store<'bank, 'd, G>) -> Self::Open {
         Self::Open::default()
     }
 }
 
-impl<'a, 'd, R: 'a, P: Iterator + 'a, T: 'a> Storage<'a, 'd, R, P, T>
-    for &'a mut state::raw::Store<'d, R, P, T>
+impl<'a, 'bank, 'd, G: call::raw::Application<'d>> Storage<'a, 'bank, 'd, G>
+    for &'a mut state::raw::Store<'bank, 'd, G>
 {
     type Open = ();
-    fn current(&mut self) -> Option<&mut state::raw::Store<'d, R, P, T>> {
+    fn current(&mut self) -> Option<&mut state::raw::Store<'bank, 'd, G>> {
         Some(self)
     }
-    fn open(self, _: &Limits) -> Result<&'a mut state::raw::Store<'d, R, P, T>, state::Error> {
+    fn open(self) -> Result<&'a mut state::raw::Store<'bank, 'd, G>, state::Error> {
         Ok(self)
     }
 }
 
-pub(in crate::server) struct Cold<'a, S>(&'a mut storage::raw::Lazy<S>, app::Capacity);
-impl<'a, S> Cold<'a, S> {
-    /// # Safety
-    /// The borrowed slot is Cold with exactly this capacity.
-    pub(in crate::server) unsafe fn new(
-        slot: &'a mut storage::raw::Lazy<S>,
-        capacity: app::Capacity,
-    ) -> Self {
-        Self(slot, capacity)
-    }
-}
+pub(super) struct Cold<'a, 'bank, 'd, G: call::raw::Application<'d>>(
+    pub(super) &'a mut state::raw::Active<'bank, 'd, G>,
+);
 
-impl<'a, 'd: 'a, R: 'a, P: Iterator + 'a, T: 'a> Storage<'a, 'd, R, P, T>
-    for Cold<'a, state::raw::Store<'d, R, P, T>>
+impl<'a, 'bank, 'd, G: call::raw::Application<'d>> Storage<'a, 'bank, 'd, G>
+    for Cold<'a, 'bank, 'd, G>
 {
-    type Open = Option<&'a mut state::raw::Store<'d, R, P, T>>;
-    fn current(&mut self) -> Option<&mut state::raw::Store<'d, R, P, T>> {
+    type Open = Option<&'a mut state::raw::Store<'bank, 'd, G>>;
+    fn current(&mut self) -> Option<&mut state::raw::Store<'bank, 'd, G>> {
         None
     }
-    fn open(self, limits: &Limits) -> Result<&'a mut state::raw::Store<'d, R, P, T>, state::Error> {
-        unsafe { self.0.insert(limits, self.1) }
+    fn open(self) -> Result<&'a mut state::raw::Store<'bank, 'd, G>, state::Error> {
+        let store = state::raw::Store::try_new(&self.0.lease, self.0.capacity)?;
+        Ok(self.0.store.insert(store))
     }
-    fn opened(store: &'a mut state::raw::Store<'d, R, P, T>) -> Self::Open {
+    fn opened(store: &'a mut state::raw::Store<'bank, 'd, G>) -> Self::Open {
         Some(store)
     }
 }
 
-pub(in crate::server) struct Service<'a, 'd, G, S> {
-    pub(in crate::server) lease: &'a Lease<'a, G>,
-    pub(in crate::server) now: clock::Moment<'d>,
-    pub(in crate::server) storage: S,
+pub(super) struct Service<'a, 'bank, 'd, G: call::raw::Application<'d>, S> {
+    pub(super) now: clock::Moment<'d>,
+    pub(super) storage: S,
+    pub(super) store: PhantomData<&'a mut state::raw::Store<'bank, 'd, G>>,
 }
 
-impl<'a, 'd: 'a, G: 'a, P: Iterator + 'a, T: 'a, S> Service<'a, 'd, G, S>
+impl<'a, 'bank, 'd, G, S> Service<'a, 'bank, 'd, G, S>
 where
-    for<'v> &'v P::Item: buffer::raw::Initializer,
-    T: Default + From<metadata::Decoded>,
-    G: call::raw::Application<'d, Producer = P, Trailers = T>,
-    S: Storage<'a, 'd, G, P, T>,
+    G: call::raw::Application<'d>,
+    S: Storage<'a, 'bank, 'd, G>,
 {
     fn begin<E: event::Evidence, O: Copy>(
         self,
@@ -113,28 +103,26 @@ where
         boundary: Boundary,
         head: Retained,
         owner: O,
-        report: &mut impl app::Diagnostic<Failure, O>,
+        report: &mut impl Report<O, Key, conn::Error>,
     ) -> Result<S::Open, Failure> {
-        let (marked, limits) = self.lease.parts();
-        let store = self.storage.open(limits).map_err(Failure::Build)?;
+        let store = self.storage.open().map_err(Failure::Build)?;
+        let (marked, limits) = (store.readyset, store.limits);
         'admit: {
             let ready = match marked.try_entry(index::Ordinal::new(manifold::raw::Key::slot(key))) {
                 Ok(ready) => ready,
                 Err(cause) => return Err(Failure::Readiness { key, cause }),
             };
-            let head = request::Head::from_owner(head);
-            let active = store.rows.len();
-            let limit = store.rows.capacity();
-            let full = active >= limit;
             let selected = match store.rows.select(key) {
                 Ok(selected) => selected,
-                Err(schedule::Insert::Occupied { .. }) => {
+                Err(error) => {
+                    drop(head);
                     native.egress().cancel(key, ErrorCode::InternalError);
-                    break 'admit;
-                }
-                Err(schedule::Insert::Excluded { .. } | schedule::Insert::Full { .. }) => {
-                    native.egress().cancel(key, ErrorCode::InternalError);
-                    let failure = if full {
+                    let (active, limit) = match error {
+                        schedule::Insert::Occupied { .. } => break 'admit,
+                        schedule::Insert::Excluded { capacity, .. } => (store.rows.len(), capacity),
+                        schedule::Insert::Full { used, limit, .. } => (used, limit),
+                    };
+                    let failure = if active >= limit {
                         Failure::Capacity {
                             stream: key,
                             active,
@@ -143,18 +131,26 @@ where
                     } else {
                         Failure::Occupied { stream: key }
                     };
-                    report.diagnostic(owner, app::Error::Application(failure));
+                    app::Error::Application(failure)
+                        .report(report, Scope::Exchange(exchange::Id::new(owner, key)));
                     break 'admit;
                 }
             };
+            let head = request::Head::from_owner(head);
             let vacant = match selected {
-                ControlFlow::Break(entry) => {
+                ControlFlow::Break((row, full)) => {
                     let code = match head {
                         Err(error) => error.code(),
                         Ok(_) if full => Code::ResourceExhausted,
                         Ok(_) => Code::Internal,
                     };
-                    state::raw::Store::fail(&mut store.io, entry, ready, native, code);
+                    let call = state::raw::Row {
+                        io: &mut store.io,
+                        row,
+                        ready,
+                        limits,
+                    };
+                    call.fail::<false, _>(native, code);
                     break 'admit;
                 }
                 ControlFlow::Continue(vacant) => vacant,
@@ -181,7 +177,7 @@ where
                 Ok(route) => {
                     call::raw::State::begin(vacant, route, limits.bytes(), boundary);
                     if matches!(boundary, Boundary::End) {
-                        ready.set(set::Id::at::<0>());
+                        ready.set(set::Id::at::<SEMANTIC>());
                     }
                 }
                 Err(code) => call::raw::State::reject(vacant, code),
@@ -190,9 +186,7 @@ where
         Ok(S::opened(store))
     }
 
-    /// # Safety
-    /// The admitted event, lease, storage and report owner belong to this connection.
-    pub(in crate::server) unsafe fn dispatch<O: Copy>(
+    pub(super) fn dispatch<O: Copy>(
         mut self,
         mut ready: ready::raw::Incoming<
             '_,
@@ -204,9 +198,8 @@ where
             event::Ignore,
         >,
         owner: O,
-        report: &mut impl app::Diagnostic<Failure, O>,
+        report: &mut impl Report<O, Key, conn::Error>,
     ) -> Result<S::Open, Failure> {
-        let (marked, limits) = self.lease.parts();
         match unsafe { ready.get_mut() } {
             event::Event::Head {
                 stream_id: key,
@@ -226,18 +219,9 @@ where
                 let (key, boundary, data) = (*key, *boundary, unsafe { ptr::read(data) });
                 let native =
                     unsafe { ready.finish::<false>((boundary == Boundary::End).then_some(key)) };
-                if let Some(row) = store.rows.entry(key) {
-                    unsafe {
-                        state::raw::Store::data(
-                            &mut store.io,
-                            row,
-                            marked,
-                            native,
-                            limits,
-                            data,
-                            boundary,
-                        )
-                    };
+                if let Some(mut call) = store.call(key) {
+                    let staged = call.stage(data, boundary);
+                    call.staged(native, staged);
                 }
             }
             event::Event::Trailers {
@@ -248,17 +232,8 @@ where
                 let (key, boundary, head) = (*key, *boundary, unsafe { ptr::read(head) });
                 let native =
                     unsafe { ready.finish::<false>((boundary == Boundary::End).then_some(key)) };
-                if let Some(row) = store.rows.entry(key) {
-                    unsafe {
-                        state::raw::Store::trailers(
-                            &mut store.io,
-                            row,
-                            marked,
-                            native,
-                            head.into_parts().0,
-                            boundary,
-                        )
-                    };
+                if let Some(call) = store.call(key) {
+                    call.trailers(native, head.into_parts().0, boundary);
                 }
             }
             event::Event::StreamReset { stream_id: key, .. }
@@ -266,8 +241,9 @@ where
             {
                 let key = *key;
                 let native = unsafe { ready.finish::<true>(Some(key)) };
-                if let Some(row) = store.rows.entry(key) {
-                    unsafe { state::raw::Store::discard(&mut store.io, row, marked, native) };
+                if let Some(mut call) = store.call(key) {
+                    call.clear::<false, _>(native);
+                    call.row.discard();
                 }
             }
             _ => {
@@ -278,103 +254,34 @@ where
     }
 }
 
-pub(in crate::server) struct Stream<'a, 'd, R, P: Iterator, T> {
-    io: &'a mut state::raw::Io<'d>,
-    row: schedule::Occupied<'a, Key, call::raw::State<'d, R, P, Code, T>, conn::DataBlock>,
-    ready: &'a Marked,
-    limits: &'a Limits,
-}
-
-impl<'d, R, P: Iterator, T> events::Stream<'d, FieldPlan<Destination>> for Stream<'_, 'd, R, P, T>
+impl<'a, 'bank, 'd, G, ID, C, X, S> events::raw::Routes<'d, ID, C, X>
+    for Service<'a, 'bank, 'd, G, S>
 where
-    for<'value> &'value P::Item: buffer::raw::Initializer,
-    T: Default + From<metadata::Decoded>,
-{
-    fn data(
-        self,
-        native: &mut Connection<'d, event::Retirement, Destination>,
-        data: event::raw::DataPayload<'d>,
-        boundary: Boundary,
-    ) {
-        unsafe {
-            state::raw::Store::data(
-                self.io,
-                self.row,
-                self.ready,
-                native,
-                self.limits,
-                data,
-                boundary,
-            )
-        };
-    }
-    fn trailers(
-        self,
-        native: &mut Connection<'d, event::Retirement, Destination>,
-        head: Head<FieldPlan<Destination>, ()>,
-        boundary: Boundary,
-    ) {
-        unsafe {
-            state::raw::Store::trailers(
-                self.io,
-                self.row,
-                self.ready,
-                native,
-                head.into_parts().0,
-                boundary,
-            )
-        };
-    }
-    fn reset(self, native: &mut Connection<'d, event::Retirement, Destination>) {
-        unsafe { state::raw::Store::discard(self.io, self.row, self.ready, native) };
-    }
-}
-
-impl<'a, 'd: 'a, G: 'a, P: Iterator + 'a, T: 'a, ID, C, M, D, S>
-    events::raw::Routes<'d, ID, C, M, D> for Service<'a, 'd, G, S>
-where
-    for<'v> &'v P::Item: buffer::raw::Initializer,
-    T: Default + From<metadata::Decoded>,
     ID: Identity + 'd,
-    G: call::raw::Application<'d, Producer = P, Trailers = T>,
+    G: call::raw::Application<'d>,
     C: task::raw::Worker<'d, ID>,
-    M: life::Mode<Id<'d, ID>, Key, Observer: timers::Transitions>,
-    D: app::Diagnostic<Failure, Id<'d, ID>>,
-    S: Storage<'a, 'd, G, P, T>,
+    X: lane::Plan<
+            'd,
+            Conn = Id<'d, ID>,
+            Fields = FieldPlan<Destination>,
+            Evidence = event::Retirement,
+        >,
+    S: Storage<'a, 'bank, 'd, G>,
 {
-    type Fields = FieldPlan<Destination>;
     type Error = app::Error<Failure>;
     type Open = S::Open;
     type Stream<'r>
-        = Stream<'r, 'd, G, P, T>
+        = state::raw::Row<'r, 'd, G>
     where
         Self: 'r;
 
     fn stream(&mut self, key: Key) -> Option<Self::Stream<'_>> {
-        let store = self.storage.current()?;
-        let (ready, limits) = self.lease.parts();
-        Some(Stream {
-            row: store.rows.entry(key)?,
-            io: &mut store.io,
-            ready,
-            limits,
-        })
+        self.storage.current()?.call(key)
     }
     fn head(
         self,
         head: Head<FieldPlan<Destination>>,
-        opening: &mut task::raw::Opening<
-            '_,
-            '_,
-            '_,
-            'd,
-            C::Incoming,
-            FieldPlan<Destination>,
-            event::Retirement,
-            Id<'d, ID>,
-            M,
-            D,
-        >,
+        opening: &mut task::raw::Opening<'_, '_, '_, 'd, C::Incoming, X>,
         permit: Permit<'_, 'd>,
         router: &mut works::Router<'_, C, C::Registry, C::Index>,
     ) -> Result<Self::Open, Self::Error> {

@@ -3,7 +3,7 @@ mod events;
 pub mod ingress;
 mod prepared;
 pub use prepared::Prepared;
-pub(crate) mod raw;
+pub(crate) mod sealed;
 pub mod replies;
 mod send;
 pub(crate) mod write;
@@ -39,6 +39,8 @@ use sark_http::{
 pub use send::Send;
 
 use crate::{conn, stream};
+
+type Batch<T, const N: usize> = [(stream::Target, T); N];
 
 /// One checked stream retained together with its exclusive connection loan.
 pub struct Stream<

@@ -10,6 +10,7 @@ readme.workspace = true
 license.workspace = true
 
 [dependencies]
+sark-gen.workspace = true
 sark-http.workspace = true
 sark-core.workspace = true
 dope.workspace = true
@@ -19,3 +20,6 @@ pin-project.workspace = true
 
 [dev-dependencies]
 dope-test.workspace = true
+
+[lints]
+workspace = true

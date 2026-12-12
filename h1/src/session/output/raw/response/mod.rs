@@ -1,5 +1,7 @@
 mod finish;
 
+use crate::session::output::Polling;
+
 use core::{
     mem::MaybeUninit,
     ops::ControlFlow,
@@ -19,7 +21,10 @@ use dope::{
         },
     },
     manifold::network::{
-        conn::egress::{self, Failure, exec, reserve},
+        conn::{
+            Stated,
+            egress::{self, Failure, exec, reserve},
+        },
         listener::conn::{
             self,
             write::{self, HEADER_CAPACITY, error},
@@ -33,14 +38,14 @@ use sark_core::{
     life::{self, exchange, sequence},
     manifold::{Content, task::response::StreamSlot},
 };
+use sark_http::payload::response::dispatch::route::{Mounted, PolicyOf};
 use sark_http::{
-    h1::head::response::Date,
+    field::date::Value as _,
     payload::{fixed, response::dispatch},
     request,
 };
 
 use crate::{
-    route::PolicyOf,
     session::{
         Drive,
         output::{Activity, Frame, ready},
@@ -60,30 +65,26 @@ pub struct Response<'d, A, S> {
 }
 
 impl<'d, A, S> Response<'d, A, S> {
-    pub(in crate::session) fn send<'w, ID, W, B, K, M>(
+    pub(in crate::session) fn send_reason<'w, B, X>(
         &mut self,
-        ctx: &mut conn::Ctx<'_, 'w, 'd, ID, W, Content<'d, B>, K, M>,
+        reason: fixed::Body<'d>,
+        ctx: &mut conn::Ctx<'_, 'w, 'd, X>,
         driver: &mut driver::Local<'d>,
-    ) -> ControlFlow<()>
-    where
+    ) where
         'd: 'w,
-        ID: Identity,
-        W: Spec + 'w + 'd,
         B: data::raw::Payload<'d> + 'd,
-        K: Copy + Default + 'd,
-        M: exec::Mode,
+        X: conn::Spec<'d, Body = Content<'d, B>, Tag: Default + 'd>,
     {
         use dope::manifold::network::listener::conn::write::body;
 
-        let Some(reason) = self.reason else {
-            return ControlFlow::Continue(());
-        };
         self.connection = Connection::Close;
         let failure = 'write: {
             if reason.is_empty() {
                 break 'write None;
             }
-            let value = match egress::NonEmpty::<_, M::Bound>::try_bound(reason.as_slice()) {
+            let value = match egress::NonEmpty::<_, <X::Mode as exec::Mode>::Bound>::try_bound(
+                reason.as_slice(),
+            ) {
                 Ok(value) => value,
                 Err(error) => {
                     let (_, cause) = error.into_parts();
@@ -91,14 +92,14 @@ impl<'d, A, S> Response<'d, A, S> {
                 }
             };
             let mut pending = MaybeUninit::uninit();
-            let value = slot::raw::Vacant::new(&mut pending).insert((value, K::default()));
+            let value = slot::Vacant::new(&mut pending).insert((value, Default::default()));
             match ctx.try_send(value, driver) {
                 Ok(()) => None,
                 Err(error) => {
                     let (value, cause) = error.into_parts();
                     drop(value);
                     match cause {
-                        body::Error::Deferred(_) => return ControlFlow::Break(()),
+                        body::Error::Deferred(_) => return,
                         body::Error::Closed => None,
                         body::Error::Rejected(cause) => Some(egress::Failure::Capacity(cause)),
                         body::Error::Unavailable(cause) => Some(egress::Failure::Reserve(cause)),
@@ -109,16 +110,16 @@ impl<'d, A, S> Response<'d, A, S> {
         self.reason = None;
         match failure {
             Some(cause) => ctx.reject(conn::Failure::Write(cause)),
-            None => ctx.close_after(),
+            None => ctx.close_after(Stated::Handler),
         }
-        ControlFlow::Break(())
     }
 
-    pub fn poll<'s, 'w, const ACTIVATE: bool, const N: usize, ID, W, L, D>(
+    pub fn poll<'s, 'turn, 'w, const ACTIVATE: bool, const N: usize, ID, W, L, D>(
         &mut self,
         pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
         quotas: &mut D::Quotas,
-        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, D::Frame, L::TransportTag, D::Mode, L>,
+        turn: &mut Drive<'_, 'turn, 'w, 'd, D, ID, W, L>,
+        polling: Polling<'turn, 'd>,
     ) -> ControlFlow<()>
     where
         'd: 'w,
@@ -128,19 +129,22 @@ impl<'d, A, S> Response<'d, A, S> {
         D: crate::session::Dispatch<'d, ID, W, L, Activity = A>,
         A: Activity<Key = Id<'s, 'd, ID>>,
     {
-        let Some(exchange) = turn.life.current(&self.session, turn.ctx.id()) else {
-            return ControlFlow::Break(());
-        };
         let Some(key) = <A as Activity>::key(&self.active) else {
             return ControlFlow::Continue(());
         };
+        if ACTIVATE && !polling.is_enabled() && turn.ctx.pending() == egress::Pending::Present {
+            return ControlFlow::Continue(());
+        }
+        let Some(exchange) = turn.life.current(&self.session, turn.ctx.id()) else {
+            return ControlFlow::Break(());
+        };
         let Some(member) = pool.entry(key) else {
-            turn.ctx.close_after();
+            turn.ctx.close_after(Stated::Handler);
             turn.life.observe(life::Event::TaskCancelled(exchange));
             exchange.retire(turn.life, life::Outcome::Cancelled);
             return ControlFlow::Break(());
         };
-        D::poll_slot::<ACTIVATE>(member, self, quotas, turn, exchange)
+        D::poll_slot::<ACTIVATE>(member, self, quotas, turn, polling, exchange)
     }
 
     fn discard<'s, const N: usize, ID, W, L, D>(
@@ -224,11 +228,13 @@ impl<'d, A, S> Response<'d, A, S> {
     /// Child is the selected Future or completed Reply, according to FRESH.
     /// Member exclusively owns that phase; id and response are its disjoint fields.
     pub unsafe fn complete<
+        'turn,
         'slot,
         'w,
         const ACTIVATE: bool,
         const FRESH: bool,
         const STREAM: bool,
+        const METHOD: u8,
         const Q: usize,
         ID,
         W,
@@ -245,10 +251,10 @@ impl<'d, A, S> Response<'d, A, S> {
         &mut self,
         member: slab::raw::Anchored<'slot, D::Task, ID>,
         fields: (NonNull<()>, *const request::Id<'d>, *const Context),
-        target: (NonNull<D::Task>, Case, Marker),
-        quota: [&mut u32; Q],
+        target: (NonNull<D::Task>, Case, Marker, [&mut u32; Q]),
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
-        turn: &mut Drive<'_, '_, 'w, 'd, ID, W, D::Frame, L::TransportTag, D::Mode, L>,
+        turn: &mut Drive<'_, 'turn, 'w, 'd, D, ID, W, L>,
+        polling: Polling<'turn, 'd>,
     ) -> ControlFlow<()>
     where
         'd: 'w,
@@ -263,14 +269,14 @@ impl<'d, A, S> Response<'d, A, S> {
         F: Fiber<'d, Output = Reply>,
         Reply: dispatch::Emit<'d, 'd, R>,
         Case: crate::session::raw::Install<'d, D::Task, Reply = Reply>,
-        (slot::raw::Vacant<'slot, D::Task>, Marker):
+        (slot::Vacant<'slot, D::Task>, Marker):
             StreamSlot<crate::Counted<Reply::Stream, Reply::Kind>, Owner = Option<(Key, Member)>>,
     {
         const {
             assert!(Q <= 1);
         }
         let (child, id, response) = fields;
-        let (parent, case, stream) = target;
+        let (parent, case, stream, quota) = target;
         let life = &mut *turn.life;
         let ctx = &mut *turn.ctx;
         if !ACTIVATE && self.reason.is_some() {
@@ -278,41 +284,42 @@ impl<'d, A, S> Response<'d, A, S> {
         }
         let mut storage = MaybeUninit::uninit();
         let reply = if FRESH {
-            if !turn.polling {
-                return ControlFlow::Break(());
-            }
-            if L::ENABLED && ctx.work().remaining() == 0 {
-                ctx.control().wake_target().wake();
-                return ControlFlow::Break(());
-            }
+            let permit = match polling.admit(ctx.work()) {
+                None => return ControlFlow::Break(()),
+                Some(context::Continue::Permit(permit)) => permit,
+                Some(context::Continue::Exhausted) => {
+                    ctx.control().wake_target().wake();
+                    if !L::ENABLED {
+                        life.observe(life::Event::TaskPollPending(exchange));
+                    }
+                    return ControlFlow::Break(());
+                }
+            };
             let selected = child.cast::<F>().as_ptr();
             let polled = {
                 let mut cx =
                     context::Context::new(ctx.control().wake_target(), ctx.work(), turn.driver);
                 let future = unsafe { Pin::new_unchecked(&mut *selected) };
-                unsafe { context::raw::Admission::budgeted(future, &mut cx) }
+                unsafe { cx.admitted(permit).invoke(future).0 }
             };
             let Poll::Ready(value) = polled else {
                 life.observe(life::Event::TaskPollPending(exchange));
                 return ControlFlow::Break(());
             };
-            let reply = slot::raw::Vacant::new(&mut storage).insert(value);
+            let reply = slot::Vacant::new(&mut storage).insert(value);
             unsafe {
                 ptr::drop_in_place(selected);
             }
             reply
         } else {
-            if !turn.polling && ctx.pending() == egress::Pending::Present {
+            if !polling.is_enabled() && ctx.pending() == egress::Pending::Present {
                 return ControlFlow::Break(());
             }
-            unsafe {
-                slot::raw::Vacant::new(&mut *child.cast::<MaybeUninit<Reply>>().as_ptr())
-                    .assume_init()
-            }
+            unsafe { slot::raw::Adopt::occupied(child.cast::<Reply>().as_ptr()) }
         };
         let mut out_slot = MaybeUninit::uninit();
-        let native = 'admitted: {
-            let cause = match write::raw::Output::try_new(ctx, turn.driver, &mut out_slot) {
+        let mut native = 'admitted: {
+            let cause = match write::raw::Turn::try_admit::<true>(ctx, turn.driver, &mut out_slot) {
                 Ok(native) => break 'admitted native,
                 Err(cause) => cause,
             };
@@ -320,7 +327,7 @@ impl<'d, A, S> Response<'d, A, S> {
                 error::Admission::Deferred(_) => {
                     if FRESH {
                         let (id, response) = unsafe { (*id, *response) };
-                        let place = unsafe { slot::raw::Vacant::new(&mut *parent.as_ptr().cast()) };
+                        let place = unsafe { slot::raw::Adopt::vacant(parent.as_ptr()) };
                         case.defer(place, reply, id, response).into_uninit();
                     } else {
                         reply.into_uninit();
@@ -338,50 +345,38 @@ impl<'d, A, S> Response<'d, A, S> {
             if let Some(cause) = cause {
                 ctx.reject(conn::Failure::Write(cause));
             } else if matches!(self.connection, Connection::Close) {
-                ctx.close_after();
+                ctx.close_after(Stated::Handler);
             }
             ready::<_, _, FRESH, 0>(life, exchange);
             exchange.retire(life, life::Outcome::Rejected);
             return ControlFlow::Break(());
         };
         let (id, response) = unsafe { (*id, *response) };
-        let mark = native.written().into_usize();
-        let date = match R::POLICY.date {
-            Date::Include => Some(turn.clock.load()),
-            Date::Omit => None,
-        };
+        let stamp = R::Stamp::load(turn.clock);
         let response = response.persist(self.connection);
         let mut capture = L::Response::default();
         let result = <Reply as dispatch::Emit<'d, 'd, R>>::consume(
             reply.into_inner(),
-            output::Encoder::<_, _, _, _, false> {
-                native,
-                date: Headers {
-                    value: match &date {
-                        Some(date) => Some(date.as_bytes()),
-                        None => None,
-                    },
-                    policy: R::POLICY,
-                    response,
-                },
-                mode: output::Mode::select::<true>(R::POLICY.mode, response.coding(), &mut ()),
+            output::Encoder::<_, _, _, _, _, false> {
+                native: crate::session::Admitted::new(native.get_mut()),
+                date: Headers::<Mounted<R, METHOD>>::new(stamp.value(), response),
+                gzip: output::select_gzip::<R, true, _>(response.coding(), &mut ()),
                 id: Some(id),
                 capture: &mut capture,
-                stream: (
-                    unsafe { slot::raw::Vacant::new(&mut *parent.as_ptr().cast()) },
-                    stream,
-                ),
+                stream: (unsafe { slot::raw::Adopt::vacant(parent.as_ptr()) }, stream),
             },
         );
+        // SAFETY: completion below consumes this same output with any retained body.
+        let result = unsafe { result.retain() };
         let result = if STREAM {
             unsafe {
                 finish::complete::<_, _, _, _, _, _, _, _, _, _, FRESH, 1, Q>(
+                    native,
                     result,
                     self,
                     life,
                     exchange,
                     &mut capture,
-                    mark,
                     ([member], quota),
                 )
             }
@@ -404,7 +399,7 @@ impl<'d, A, S> Response<'d, A, S> {
                     FRESH,
                     0,
                     0,
-                >(result, self, life, exchange, &mut capture, mark, ([], []))
+                >(native, result, self, life, exchange, &mut capture, ([], []))
             }
         };
         if let Err(cause) = result {

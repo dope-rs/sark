@@ -80,7 +80,7 @@ fn keeps_initial_phase() {
                 ref data,
                 boundary: Boundary::End,
                 ..
-            }) if data.contiguous() == Some(b"body".as_slice()))
+            }) if data.chunks().flatten().eq(b"body".as_slice()))
         );
         assert!(conn.next_event().is_none());
     }

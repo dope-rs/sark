@@ -1,52 +1,55 @@
 use std::mem;
 
-use o3::buffer::write::consume;
+use o3::buffer::write::{self, consume};
+use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
-    h1::head::{
-        line,
-        request::{Coding, Fields},
+    field::date::Value,
+    h1::{
+        field,
+        head::{line, request::Coding},
     },
-    payload::response::Method,
+    payload::response::{Content, declared::Head, headers},
 };
 
 use crate::wire::head::Connection;
 
 pub(in crate::wire) mod consts;
 pub mod framing;
+pub(in crate::wire) mod sealed;
 mod writer;
 
+pub(in crate::wire) use writer::StatusLine;
 pub use writer::Writer;
 
 pub trait Count: Copy + Default {
-    fn add(&mut self) -> Result<(), Error>;
+    fn add(&mut self, added: usize) -> Result<(), Error>;
 }
 
 impl Count for () {
-    fn add(&mut self) -> Result<(), Error> {
+    fn add(&mut self, _: usize) -> Result<(), Error> {
         Ok(())
     }
 }
 
 impl Count for bool {
-    fn add(&mut self) -> Result<(), Error> {
-        *self = true;
+    fn add(&mut self, added: usize) -> Result<(), Error> {
+        *self |= added != 0;
         Ok(())
     }
 }
 
 impl Count for usize {
-    fn add(&mut self) -> Result<(), Error> {
-        let current = *self;
-        *self = current
-            .checked_add(1)
-            .ok_or(Error::EncodingOverflow { current })?;
+    fn add(&mut self, added: usize) -> Result<(), Error> {
+        *self = self.checked_add(added).ok_or(Error::EncodingOverflow {
+            current: usize::MAX,
+        })?;
         Ok(())
     }
 }
 
 fn count_field<C: Count>(total: &mut C, name: &[u8]) -> Result<(), Error> {
-    if name == b"content-encoding" {
-        total.add()?;
+    if headers::Group::<headers::Application>::is_encoding(name) {
+        total.add(1)?;
     }
     Ok(())
 }
@@ -54,7 +57,6 @@ fn count_field<C: Count>(total: &mut C, name: &[u8]) -> Result<(), Error> {
 /// Request semantics and persistence retained until the corresponding response is emitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Context {
-    method: Method,
     version: Version,
     coding: Coding,
 }
@@ -80,9 +82,22 @@ impl Version {
 }
 
 impl Context {
-    pub const fn new(method: Method, version: line::Version) -> Self {
+    /// Appends a declared identity response when its content is allowed and the whole reply fits.
+    pub fn declared<P: PolicyOf, R>(
+        self,
+        head: Head<'_, R>,
+        date: <P::Stamp as Value>::Bytes<'_>,
+        out: write::raw::Slice<'_, &mut usize>,
+    ) -> Option<usize> {
+        let (status, prefix, body) = head.parts();
+        if Content::new(const { P::METHOD }, status.as_u16()) != Content::Allowed {
+            return None;
+        }
+        sealed::append::<P>(self, prefix, body, date, out)
+    }
+
+    pub const fn new(version: line::Version) -> Self {
         Self {
-            method,
             version: match version {
                 line::Version::Ten => Version::Ten,
                 line::Version::Eleven => Version::Eleven,
@@ -91,15 +106,10 @@ impl Context {
         }
     }
 
-    pub const fn method(self) -> Method {
-        self.method
-    }
-
-    pub const fn admitted(method: Method, version: line::Version, fields: &Fields) -> Self {
+    pub const fn admitted(version: line::Version, conn: field::Connection, coding: Coding) -> Self {
         Self {
-            method,
-            version: Version::new(version, fields.routing.connection().can_persist(version)),
-            coding: fields.message.coding(),
+            version: Version::new(version, conn.can_persist(version)),
+            coding,
         }
     }
 
@@ -108,10 +118,7 @@ impl Context {
     }
 
     pub const fn version(self) -> line::Version {
-        match self.version {
-            Version::Ten | Version::TenKeepAlive => line::Version::Ten,
-            Version::Eleven | Version::ElevenClose => line::Version::Eleven,
-        }
+        self.wire().0
     }
 
     pub const fn persist(mut self, conn: Connection) -> Self {
@@ -127,10 +134,15 @@ impl Context {
     }
 
     pub(in crate::wire) const fn persistence(&self) -> &[u8] {
+        self.wire().1
+    }
+
+    pub(in crate::wire) const fn wire(&self) -> (line::Version, &[u8]) {
         match self.version {
-            Version::TenKeepAlive => consts::KEEP_ALIVE,
-            Version::ElevenClose => consts::CLOSE,
-            Version::Ten | Version::Eleven => &[],
+            Version::Ten => (line::Version::Ten, &[]),
+            Version::TenKeepAlive => (line::Version::Ten, consts::KEEP_ALIVE),
+            Version::Eleven => (line::Version::Eleven, &[]),
+            Version::ElevenClose => (line::Version::Eleven, consts::CLOSE),
         }
     }
 }
@@ -146,6 +158,6 @@ pub enum Error {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Context>() == 3);
+    assert!(mem::size_of::<Context>() == 2);
     assert!(mem::size_of::<Error>() <= 3 * mem::size_of::<usize>());
 };

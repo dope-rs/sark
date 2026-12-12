@@ -3,7 +3,10 @@ use o3::buffer::storage::Shared;
 use o3::{
     alloc,
     buffer::{resident, segments, storage::NonEmpty},
-    depot::map,
+    depot::map::{
+        self,
+        keyed::{self, Cells, Fixed, inline, ring},
+    },
 };
 use sark_core::manifold::stream::Boundary;
 use sark_http::payload::response::Method;
@@ -17,7 +20,7 @@ use crate::{
             wait,
         },
     },
-    stream,
+    stream::{self, FRONT, Keyed},
 };
 
 mod critical;
@@ -43,12 +46,6 @@ pub(super) enum Uni<'a, 'd> {
     Unknown(&'a mut Recv<'d>),
 }
 
-pub(in crate::conn) enum Release {
-    Missing,
-    NotHeld,
-    Released,
-}
-
 enum State {
     Uni,
     Request(state::State),
@@ -56,11 +53,16 @@ enum State {
     Unknown,
 }
 
-pub(in crate::conn) struct Entry<'d> {
-    id: Id,
-    recv: Recv<'d>,
+type Entry<'d> = Keyed<Body<'d>>;
+
+pub(in crate::conn) struct Body<'d> {
+    pub(super) recv: Recv<'d>,
     state: State,
 }
+
+type Rows<'d> = Box<[Option<Entry<'d>>]>;
+type Seats<'d> = Fixed<Option<Entry<'d>>, FRONT>;
+type Ring<'d> = ring::Ring<Entry<'d>, Seats<'d>, Rows<'d>>;
 
 impl State {
     fn message(&self) -> Option<&state::State> {
@@ -80,10 +82,33 @@ impl State {
     }
 }
 
-impl Entry<'_> {
+impl<'d> Entry<'d> {
+    pub(super) fn input(&mut self) -> Input<'_, 'd> {
+        let request = match &mut self.body.state {
+            State::Request(state) => Some(state),
+            State::Uni | State::Unknown | State::Push(_) => None,
+        };
+        Input {
+            recv: &mut self.body.recv,
+            request,
+        }
+    }
+
+    pub(super) fn release_data(&mut self) -> Result<(), conn::Error> {
+        if let Some(state) = self.body.state.message_mut()
+            && state.data_barrier.is_held()
+        {
+            state.data_barrier = Barrier::Open;
+            return Ok(());
+        }
+        Err(conn::Error::CreditOpen {
+            stream_id: self.id.get(),
+        })
+    }
+
     fn is_blocked(&self) -> bool {
-        self.recv.wait.is_some()
-            || match &self.state {
+        self.body.recv.wait.is_some()
+            || match &self.body.state {
                 State::Request(state) => state.data_barrier.is_blocked(),
                 State::Push(state) => state.is_blocked(),
                 State::Uni | State::Unknown => false,
@@ -97,7 +122,7 @@ pub(in crate::conn::io::ingress) struct Input<'a, 'd> {
 }
 
 const _: () =
-    assert!(size_of::<Entry<'static>>() == size_of::<Recv<'static>>() + 5 * size_of::<usize>());
+    assert!(size_of::<Entry<'static>>() == size_of::<Recv<'static>>() + 7 * size_of::<usize>());
 
 /// A receive identity whose originating request becomes visible with its output.
 pub(in crate::conn) enum Outgoing<'a, 'd> {
@@ -106,8 +131,8 @@ pub(in crate::conn) enum Outgoing<'a, 'd> {
         method: Method,
     },
     New {
-        slot: map::Vacancy<&'a mut map::raw::Flat<Entry<'d>>, u64>,
-        entry: Entry<'d>,
+        slot: ring::Vacant<'a, Entry<'d>, Id>,
+        body: Body<'d>,
     },
 }
 
@@ -115,15 +140,15 @@ impl Outgoing<'_, '_> {
     pub(in crate::conn) fn commit(self) {
         match self {
             Self::Existing { state, method } => state.method = Some(method),
-            Self::New { slot, entry } => {
-                slot.insert(entry);
+            Self::New { slot, body } => {
+                slot.insert(body);
             }
         }
     }
 }
 
 pub(in crate::conn) struct Table<'d> {
-    entries: map::raw::Flat<Entry<'d>>,
+    entries: Ring<'d>,
     critical: CriticalSet<'d>,
     plan: map::Plan,
     limit: map::Plan,
@@ -135,7 +160,7 @@ impl<'d> Table<'d> {
         limit: map::Plan,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
-            entries: map::raw::Flat::try_new(plan)?,
+            entries: ring::Ring::new(Cells::try_fixed()?, inline::Table::try_new(plan)?),
             critical: CriticalSet::default(),
             plan,
             limit,
@@ -148,12 +173,28 @@ impl<'d> Table<'d> {
         id: Id,
         supplied: Option<event::Token>,
     ) -> Result<Option<Input<'_, 'd>>, conn::Error> {
-        let dir = direction(id)?;
         let active = self.entries.len();
-        let capacity = match dir {
-            Direction::Bidi => self.limit.capacity().get(),
+        let entry = match direction(id)? {
+            Direction::Bidi => {
+                let capacity = self.limit.capacity().get();
+                match self.entries.entry(id) {
+                    Ok(map::Entry::Occupied(slot)) => slot.detach(),
+                    Ok(map::Entry::Vacant(slot)) if active < capacity => {
+                        let recv = Recv::try_new(pool, supplied.unwrap_or_else(|| id.into()))?;
+                        let state = State::Request(state::State::default());
+                        return Ok(Some(slot.insert(Body { recv, state }).detach().input()));
+                    }
+                    Ok(map::Entry::Vacant(_)) | Err(keyed::Full) => {
+                        return Err(conn::Error::StreamCapacity {
+                            stream_id: id.get(),
+                            active,
+                            capacity,
+                        });
+                    }
+                }
+            }
             Direction::Uni => {
-                let maximum = self.plan.capacity().get() - self.critical.len();
+                let capacity = self.plan.capacity().get() - self.critical.len();
                 if let Some(recv) = self.critical.recv_mut(id) {
                     if recv.wait.is_some() {
                         return Ok(None);
@@ -164,53 +205,28 @@ impl<'d> Table<'d> {
                         request: None,
                     }));
                 }
-                maximum
-            }
-        };
-        let entry = match self.entries.try_entry(id.number(), |entry| entry.id == id) {
-            Some(map::Entry::Occupied(slot)) => {
-                let entry = slot.into_mut();
-                if entry.is_blocked() {
-                    return Ok(None);
+                match self.entries.rest_mut().entry(id) {
+                    Ok(map::Entry::Occupied(slot)) => slot.detach(),
+                    Ok(map::Entry::Vacant(slot)) if active < capacity => {
+                        let recv = Recv::try_new(pool, supplied.unwrap_or_else(|| id.into()))?;
+                        let state = State::Uni;
+                        return Ok(Some(slot.insert(Body { recv, state }).detach().input()));
+                    }
+                    Ok(map::Entry::Vacant(_)) | Err(keyed::Full) => {
+                        return Err(conn::Error::StreamAdmission {
+                            stream_id: id.get(),
+                            active,
+                            capacity,
+                        });
+                    }
                 }
-                entry.recv.verify(supplied)?;
-                entry
-            }
-            Some(map::Entry::Vacant(slot)) if active < capacity => {
-                let token = supplied.unwrap_or_else(|| id.into());
-                let state = match dir {
-                    Direction::Bidi => State::Request(state::State::default()),
-                    Direction::Uni => State::Uni,
-                };
-                slot.insert(Entry {
-                    id,
-                    recv: Recv::try_new(pool, token)?,
-                    state,
-                })
-            }
-            Some(map::Entry::Vacant(_)) | None => {
-                return Err(match dir {
-                    Direction::Bidi => conn::Error::StreamCapacity {
-                        stream_id: id.get(),
-                        active,
-                        capacity,
-                    },
-                    Direction::Uni => conn::Error::StreamAdmission {
-                        stream_id: id.get(),
-                        active,
-                        capacity,
-                    },
-                });
             }
         };
-        let request = match &mut entry.state {
-            State::Request(state) => Some(state),
-            State::Uni | State::Unknown | State::Push(_) => None,
-        };
-        Ok(Some(Input {
-            recv: &mut entry.recv,
-            request,
-        }))
+        if entry.is_blocked() {
+            return Ok(None);
+        }
+        entry.body.recv.verify(supplied)?;
+        Ok(Some(entry.input()))
     }
 
     pub(in crate::conn) fn outgoing(
@@ -236,11 +252,11 @@ impl<'d> Table<'d> {
         };
         let active = self.entries.len();
         let limit = self.limit.capacity().get();
-        match self.entries.try_entry(id.number(), |entry| entry.id == id) {
-            Some(map::Entry::Occupied(entry)) => {
-                let entry = entry.into_mut();
-                entry.recv.verify(Some(token))?;
-                let State::Request(state) = &mut entry.state else {
+        match self.entries.entry(id) {
+            Ok(map::Entry::Occupied(entry)) => {
+                let entry = entry.detach();
+                entry.body.recv.verify(Some(token))?;
+                let State::Request(state) = &mut entry.body.state else {
                     return Err(conn::Error::RequestStream {
                         stream_id: id.get(),
                     });
@@ -253,15 +269,14 @@ impl<'d> Table<'d> {
                 }
                 Ok(Some(Outgoing::Existing { state, method }))
             }
-            Some(map::Entry::Vacant(slot)) if active < limit => {
-                let entry = Entry {
-                    id,
+            Ok(map::Entry::Vacant(slot)) if active < limit => {
+                let body = Body {
                     recv: Recv::try_new(pool, token)?,
                     state: State::Request(state::State::request(method)),
                 };
-                Ok(Some(Outgoing::New { slot, entry }))
+                Ok(Some(Outgoing::New { slot, body }))
             }
-            Some(map::Entry::Vacant(_)) | None => Err(conn::Error::StreamCapacity {
+            Ok(map::Entry::Vacant(_)) | Err(keyed::Full) => Err(conn::Error::StreamCapacity {
                 stream_id: id.get(),
                 active,
                 capacity: limit,
@@ -269,12 +284,8 @@ impl<'d> Table<'d> {
         }
     }
 
-    pub(super) fn request_mut(&mut self, id: Id) -> Option<(&mut Recv<'d>, &mut state::State)> {
-        let entry = self.entries.get_mut(id.number(), |entry| entry.id == id)?;
-        match &mut entry.state {
-            State::Request(state) => Some((&mut entry.recv, state)),
-            State::Uni | State::Push(_) | State::Unknown => None,
-        }
+    pub(super) fn entry_mut(&mut self, id: Id) -> Option<&mut Entry<'d>> {
+        self.entries.get_mut(id)
     }
 
     pub(super) fn uni_mut(&mut self, id: Id) -> Option<Uni<'_, 'd>> {
@@ -282,11 +293,8 @@ impl<'d> Table<'d> {
             return self.critical.get_mut(id);
         }
         let active = self.entries.len();
-        let slot = match self.entries.try_entry(id.number(), |entry| entry.id == id) {
-            Some(map::Entry::Occupied(slot)) => slot,
-            Some(map::Entry::Vacant(_)) | None => return None,
-        };
-        if matches!(slot.get().state, State::Uni) {
+        let slot = self.entries.rest_mut().occupied(id)?;
+        if matches!(slot.get().body.state, State::Uni) {
             return Some(Uni::Unclassified(Unclassified {
                 entry: slot,
                 critical: &mut self.critical,
@@ -294,30 +302,30 @@ impl<'d> Table<'d> {
                 limit: self.limit.capacity().get(),
             }));
         }
-        let entry = slot.into_mut();
-        match &mut entry.state {
-            State::Push(state) => Some(Uni::Push(&mut entry.recv, state)),
-            State::Unknown => Some(Uni::Unknown(&mut entry.recv)),
+        let body = &mut slot.detach().body;
+        match &mut body.state {
+            State::Push(state) => Some(Uni::Push(&mut body.recv, state)),
+            State::Unknown => Some(Uni::Unknown(&mut body.recv)),
             State::Request(_) | State::Uni => None,
         }
     }
 
     pub(in crate::conn) fn recv_mut(&mut self, id: Id) -> Option<&mut Recv<'d>> {
-        if let Some(recv) = self.critical.recv_mut(id) {
+        if id.direction() == Direction::Uni
+            && let Some(recv) = self.critical.recv_mut(id)
+        {
             return Some(recv);
         }
-        self.entries
-            .get_mut(id.number(), |entry| entry.id == id)
-            .map(|entry| &mut entry.recv)
+        self.entries.get_mut(id).map(|entry| &mut entry.body.recv)
     }
 
     pub(in crate::conn) fn token(&self, id: Id) -> Option<event::Token> {
-        if let Some(recv) = self.critical.recv(id) {
+        if id.direction() == Direction::Uni
+            && let Some(recv) = self.critical.recv(id)
+        {
             return Some(recv.token);
         }
-        self.entries
-            .get(id.number(), |entry| entry.id == id)
-            .map(|entry| entry.recv.token)
+        self.entries.get(id).map(|entry| entry.body.recv.token)
     }
 
     pub(in crate::conn) fn is_blocked(&self, id: Id) -> bool {
@@ -326,14 +334,12 @@ impl<'d> Table<'d> {
         {
             return recv.wait.is_some();
         }
-        self.entries
-            .get(id.number(), |entry| entry.id == id)
-            .is_some_and(Entry::is_blocked)
+        self.entries.get(id).is_some_and(Entry::is_blocked)
     }
 
     pub(in crate::conn) fn deliver_data(&mut self, id: Id) {
-        if let Some(entry) = self.entries.get_mut(id.number(), |entry| entry.id == id)
-            && let Some(state) = entry.state.message_mut()
+        if let Some(entry) = self.entries.get_mut(id)
+            && let Some(state) = entry.body.state.message_mut()
             && state.data_barrier == Barrier::Queued
         {
             state.data_barrier = Barrier::Held;
@@ -343,39 +349,26 @@ impl<'d> Table<'d> {
     pub(super) fn reject(&mut self, id: Id) -> Result<event::Token, conn::Error> {
         let entry = self
             .entries
-            .get_mut(id.number(), |entry| entry.id == id)
+            .get_mut(id)
             .ok_or(conn::Error::StreamMissing {
                 stream_id: id.get(),
             })?;
         let state = entry
+            .body
             .state
             .message_mut()
             .ok_or(conn::Error::RequestStream {
                 stream_id: id.get(),
             })?;
         state.data_barrier = Barrier::Rejected;
-        Ok(entry.recv.token)
+        Ok(entry.body.recv.token)
     }
 
     pub(in crate::conn) fn barrier(&self, id: Id) -> Barrier {
         self.entries
-            .get(id.number(), |entry| entry.id == id)
-            .and_then(|entry| entry.state.message())
+            .get(id)
+            .and_then(|entry| entry.body.state.message())
             .map_or(Barrier::Open, |state| state.data_barrier)
-    }
-
-    pub(in crate::conn) fn release_data(&mut self, id: Id) -> Release {
-        let Some(entry) = self.entries.get_mut(id.number(), |entry| entry.id == id) else {
-            return Release::Missing;
-        };
-        if let Some(state) = entry.state.message_mut()
-            && state.data_barrier.is_held()
-        {
-            state.data_barrier = Barrier::Open;
-            Release::Released
-        } else {
-            Release::NotHeld
-        }
     }
 
     pub(in crate::conn) fn clear(
@@ -385,17 +378,15 @@ impl<'d> Table<'d> {
         waiters: &mut wait::Table,
         retain: bool,
     ) -> Result<Option<(event::Token, usize)>, conn::Error> {
-        let Some(map::Entry::Occupied(mut slot)) =
-            self.entries.try_entry(id.number(), |entry| entry.id == id)
-        else {
+        let Some(mut slot) = self.entries.occupied(id) else {
             return Ok(None);
         };
-        let entry = slot.get_mut();
-        let recv = &mut entry.recv;
+        let body = &mut slot.get_mut().body;
+        let recv = &mut body.recv;
         waiters.remove(&mut recv.wait).map_err(conn::Error::Wait)?;
         let result = (recv.token, recv.clear(budget)?);
         if retain && matches!(recv.boundary, Boundary::More) {
-            let state = entry
+            let state = body
                 .state
                 .message_mut()
                 .ok_or(conn::Error::RequestStream {
@@ -403,7 +394,7 @@ impl<'d> Table<'d> {
                 })?;
             state.data_barrier = Barrier::Discarding;
         } else {
-            slot.remove();
+            slot.into_inner();
         }
         Ok(Some(result))
     }
@@ -414,12 +405,12 @@ impl<'d> Table<'d> {
         }
         let entry = self
             .entries
-            .remove(id.number(), |entry| entry.id == id)
+            .remove(id)
             .ok_or(conn::Error::StreamMissing {
                 stream_id: id.get(),
             })?;
-        let buffered = crate::Source::len(&entry.recv.buf);
-        let credit = entry.recv.credit();
+        let buffered = crate::Source::len(&entry.body.recv.buf);
+        let credit = entry.body.recv.credit();
         if buffered != 0 || credit == conn::CreditMode::Held {
             return Err(conn::Error::StreamResidual {
                 stream_id: id.get(),

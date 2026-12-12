@@ -12,25 +12,16 @@ use conn::{
 use dope_quic::{conn, stream, wire::stream::Id};
 pub use egress::Egress;
 pub use ingress::Ingress;
-use resident::{Handle, Local, Owner};
-use sark_core::{
-    life::{self, mode},
-    manifold::stream::Boundary,
-};
-use send::admit;
-use stream::send;
+use resident::{Handle, Owner};
+use sark_core::{life, manifold::stream::Boundary};
 
 use crate::{
     conn::{
         Connection,
-        io::{
-            ingress::schedule,
-            write::{Gate, budget},
-        },
-        output::WriteCharge,
+        io::{ingress::schedule, sealed, write::Gate},
     },
     link::{self, Flush, Receive},
-    manifold::{self, credits, owners},
+    manifold::{self, credits},
 };
 
 pub struct Transport<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize> {
@@ -62,7 +53,7 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>
         }
     }
 
-    fn pump<P, H, C, O>(
+    pub(super) fn pump<const SETTLE: bool, P, H, C, O>(
         &mut self,
         h3: &mut Connection<'d, P, rules::RejectPush, H>,
         life: &mut O,
@@ -75,139 +66,59 @@ impl<'d, 'a, 'scope, const ID: u8, B: stream::Recv, const TRACKED: usize>
         O: life::Mode<C, Id>,
         B: stream::Retain<'d>,
     {
-        if O::ENABLED {
-            self.pump_as::<P, H, C, O>(h3, life, handle)
-        } else {
-            self.pump_as::<P, H, (), mode::Disabled>(h3, &mut mode::Disabled, ())
-        }
-    }
-
-    fn pump_as<P, H, C, O>(
-        &mut self,
-        h3: &mut Connection<'d, P, rules::RejectPush, H>,
-        life: &mut O,
-        handle: C,
-    ) -> Result<report::Report, manifold::Error>
-    where
-        P: rules::Policy,
-        H: block::Initial,
-        C: Copy,
-        O: life::Mode<C, Id>,
-        B: stream::Retain<'d>,
-    {
-        let mut done = false;
-        let flush = 'pump: {
-            if schedule::Status::new(h3).has_cancel(None) {
-                break 'pump Flush::Blocked;
-            }
-            for _ in 0..32 {
-                if let Err(error) = h3.publish()
-                    && !h3.queues.is_pressure(&error)
-                {
-                    return Err(error.into());
+        let mut report = report::Report::new(Flush::Drained, false);
+        loop {
+            let mut done = false;
+            let flush = 'pump: {
+                if schedule::Status::new(h3).has_cancel() {
+                    return Ok(report.merged(report::Report::new(Flush::Blocked, done)));
                 }
-                if let Some(target) = h3.session.qpack_decoder
-                    && !h3.qpack.feedback.is_empty()
-                {
-                    let bytes = h3.qpack.feedback.bytes();
-                    let charge = WriteCharge::new(bytes.len(), 0);
-                    match self.admit(target, bytes)? {
-                        admit::Outcome::Admitted(admitted) => {
-                            h3.queues
-                                .write_budget
-                                .release(budget::WriteClass::Critical, charge);
-                            h3.qpack.feedback.clear();
-                            admitted.commit();
+                for _ in 0..32 {
+                    h3.publish()?;
+                    if let Some(target) = h3.session.qpack_decoder
+                        && let Some(feedback) = sealed::Feedback::new(
+                            &mut h3.qpack.feedback,
+                            &mut h3.queues.write_budget,
+                        )
+                    {
+                        if !sealed::progressed(self.scope.sender().try_write_at(
+                            self.owner,
+                            target.stream_id(),
+                            target.key(),
+                            feedback,
+                        ))? {
+                            break 'pump Flush::Blocked;
                         }
-                        admit::Outcome::Discarded(gone) => {
-                            h3.queues
-                                .write_budget
-                                .release(budget::WriteClass::Critical, charge);
-                            h3.qpack.feedback.clear();
-                            gone.commit();
+                        h3.events().resume()?;
+                        if schedule::Status::new(h3).has_cancel() {
+                            return Ok(report.merged(report::Report::new(Flush::Blocked, done)));
                         }
-                        admit::Outcome::Blocked { .. } => break 'pump Flush::Blocked,
-                        admit::Outcome::Failed { error, .. } => return Err(error.into()),
+                        continue;
                     }
-                    h3.events().resume()?;
-                    if schedule::Status::new(h3).has_cancel(None) {
+                    let Some(write) = h3.queues.front() else {
+                        break 'pump Flush::Drained;
+                    };
+                    if !write.submit(self.scope.sender(), self.owner, life, handle)? {
                         break 'pump Flush::Blocked;
                     }
-                    continue;
+                    done = true;
                 }
-                let Some(write) = h3.queues.front() else {
-                    break 'pump Flush::Drained;
-                };
-                let target = write.target();
-                let id = target.stream_id();
-                match self.admit(target, write)? {
-                    admit::Outcome::Admitted(admitted) => {
-                        let charge = if O::ENABLED {
-                            admitted.get().retained()
-                        } else {
-                            Default::default()
-                        };
-                        owners::Projection::new(&mut *life, handle).admitted(charge, id);
-                        admitted.commit();
-                    }
-                    admit::Outcome::Discarded(gone) => {
-                        let charge = if O::ENABLED {
-                            gone.get().retained()
-                        } else {
-                            Default::default()
-                        };
-                        let cause = gone.cause();
-                        gone.commit();
-                        owners::Projection::new(&mut *life, handle).discarded(charge, id, cause);
-                    }
-                    admit::Outcome::Blocked { .. } => break 'pump Flush::Blocked,
-                    admit::Outcome::Failed { error, .. } => return Err(error.into()),
+                if h3.queues.has_write(&h3.qpack.feedback) || h3.qpack.is_pending() {
+                    Flush::Pending
+                } else {
+                    Flush::Drained
                 }
-                done = true;
-            }
-            if h3.queues.has_write(&h3.qpack.feedback) || h3.qpack.is_pending() {
-                Flush::Pending
-            } else {
-                Flush::Drained
-            }
-        };
-        if flush != Flush::Blocked || !schedule::Status::new(h3).has_cancel(None) {
+            };
             let gate = match flush {
                 Flush::Blocked => Gate::Held,
                 Flush::Drained | Flush::Pending => Gate::Open,
             };
             h3.session.set_gate(gate)?;
+            report = report.merged(report::Report::new(flush, done));
+            if !SETTLE || report.flush() != Flush::Pending {
+                return Ok(report);
+            }
         }
-        Ok(report::Report::new(flush, done))
-    }
-
-    fn admit<'loan, W: send::raw::Batch<'d>>(
-        &'loan mut self,
-        target: crate::stream::Target,
-        source: W,
-    ) -> Result<admit::Outcome<'loan, 'd, W, resident::Error, TRACKED>, manifold::Error> {
-        let id = target.stream_id();
-        if let Some(key) = target.key() {
-            let handle = self
-                .owner
-                .bind(self.scope, Local::new(id, key))
-                .map_err(resident::Error::Stale)?;
-            return Ok(self.scope.sender().try_write(handle, source));
-        }
-        let id = self
-            .scope
-            .registry()
-            .resolve_send(id)
-            .map_err(resident::Error::Stream)?;
-        Ok(match self.scope.sender().try_admit(id, source) {
-            admit::Outcome::Admitted(admitted) => admit::Outcome::Admitted(admitted),
-            admit::Outcome::Discarded(gone) => admit::Outcome::Discarded(gone),
-            admit::Outcome::Blocked { owner } => admit::Outcome::Blocked { owner },
-            admit::Outcome::Failed { owner, error } => admit::Outcome::Failed {
-                owner,
-                error: resident::Error::Stream(error),
-            },
-        })
     }
 }
 

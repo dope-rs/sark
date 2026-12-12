@@ -1,13 +1,13 @@
+use core::{marker, ptr};
+
 use layout::{Count, Layout, Node};
-use o3::{
-    alloc::tail,
-    depot::{capacity, map::compact},
-};
+use o3::{alloc::tail, depot::capacity};
 
 use crate::qpack::{self, ledger};
 
 pub(super) mod layout;
 pub(super) mod raw;
+pub(super) mod seat;
 
 pub(super) const NONE: u32 = u32::MAX;
 /// Both terminal links exceed every row of the bounded multi-plane allocation.
@@ -17,7 +17,6 @@ pub(super) const UNPUBLISHED: u32 = NONE - 1;
 pub(super) struct Section(pub(in crate::qpack::ledger::store) capacity::Count);
 
 pub(super) struct Free {
-    id: u64,
     section: Section,
     stream: Stream,
 }
@@ -26,7 +25,7 @@ pub(super) struct Allocated {
     section: Section,
 }
 
-pub(crate) struct Occupied<'a>(raw::Row<&'a mut Store>);
+pub(crate) struct Occupied<'a>(raw::Row<Rows<'a>>);
 
 impl Section {
     pub(super) const fn raw(self) -> u32 {
@@ -37,10 +36,6 @@ impl Section {
 impl Occupied<'_> {
     pub(super) fn required(&self) -> u64 {
         self.0.view().count(Count::Required)
-    }
-
-    pub(crate) fn is_ready(&self, visible: u64) -> bool {
-        self.required() <= visible
     }
 
     /// Consumes the native response's live unpublished head after queue admission.
@@ -96,47 +91,81 @@ pub(super) struct State {
 #[derive(Clone)]
 pub(crate) struct Plan {
     layout: Layout,
-    allocation: compact::raw::Plan<State>,
+    allocation: tail::Plan<State, u8>,
 }
 
 pub(super) struct Store {
     bytes: tail::raw::Block<State, u8>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Look<'a> {
+    head: &'a State,
+    bytes: ptr::NonNull<u8>,
+    loan: marker::PhantomData<&'a [u8]>,
+}
+
+pub(super) struct Rows<'a> {
+    head: &'a mut State,
+    bytes: ptr::NonNull<u8>,
+    loan: marker::PhantomData<&'a mut [u8]>,
+}
+
 impl Plan {
     pub(crate) fn new(capacity: usize) -> Result<Self, super::Error> {
         let capacity = capacity::Count::try_from(capacity)?;
-        let layout = Layout::new(capacity)?;
-        let memory = compact::raw::Plan::new(layout.index())?;
+        let (layout, len) = Layout::new(capacity)?;
         Ok(Self {
             layout,
-            allocation: memory,
+            allocation: tail::Plan::try_new(len)?,
         })
     }
 }
 
-impl Store {
+impl<'a> Look<'a> {
+    pub(super) fn header(&self) -> &'a State {
+        self.head
+    }
+    fn layout(&self) -> &'a Layout {
+        &self.head.layout
+    }
+}
+
+impl Rows<'_> {
     pub(super) fn header(&self) -> &State {
-        tail::raw::View::new(&self.bytes).header()
+        self.head
     }
     pub(super) fn header_mut(&mut self) -> &mut State {
-        self.bytes.header_mut()
+        self.head
+    }
+    pub(super) fn look(&self) -> Look<'_> {
+        Look {
+            head: self.head,
+            bytes: self.bytes,
+            loan: marker::PhantomData,
+        }
+    }
+    pub(super) fn lend(&mut self) -> Rows<'_> {
+        Rows {
+            head: self.head,
+            bytes: self.bytes,
+            loan: marker::PhantomData,
+        }
     }
     fn layout(&self) -> &Layout {
-        &self.header().layout
+        &self.head.layout
     }
     pub(super) fn capacity_raw(&self) -> u32 {
         self.layout().capacity_raw()
     }
     /// Admitted sections consume heap positions; initialization and retirement
     /// preserve the corresponding section and stream free lists.
-    fn vacant(&self, id: u64) -> Option<Free> {
+    fn vacant(&self) -> Option<Free> {
         let position = self.header().heap_len;
         if position >= self.capacity_raw() {
             return None;
         }
         Some(Free {
-            id,
             section: Section(capacity::Count::new(self.header().section_free)),
             stream: Stream::from_index(self.header().stream_free),
         })

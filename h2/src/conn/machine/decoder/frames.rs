@@ -1,7 +1,7 @@
-use core::ops::ControlFlow;
+use core::{mem::MaybeUninit, ops::ControlFlow};
 
-use o3::buffer::{resident, storage, write::consume::Consume as _};
-use sark_core::{life::session, manifold::stream::Boundary};
+use o3::buffer::{resident, storage};
+use sark_core::life::session;
 use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
@@ -9,12 +9,12 @@ use crate::{
     conn::{
         config, event,
         ingress::{
-            header, headers, input,
+            events, header, headers, input,
             input::{Refill, Source as _},
         },
         machine::ops::state,
-        outputs, registry,
-        registry::history,
+        outputs,
+        registry::history::Past,
     },
     frame::{self, controls, layout, numbers, payload},
     stream,
@@ -78,10 +78,10 @@ where
 
     loop {
         use numbers::{Flags, ParseError, Type};
-        let max = state.local.max_frame_size;
-        if headers.pending().is_some() {
-            return chain::run::<R, F, C, A, E>(input, headers, state, egress, event, max, source);
+        if let Some(head) = headers.pending() {
+            return chain::run::<R, F, C, A, E>(input, headers, state, egress, event, head, source);
         }
+        let max = state.local.max_frame_size;
         let header = match input.next_frame(max)? {
             Some(header) => header,
             None => match input.refill(source)? {
@@ -120,13 +120,12 @@ where
                 let parsed =
                     payload::GoAway::parse(header, &prefix).map_err(conn::Error::ParseError)?;
                 let len = header.length.into_usize() - prefix.len();
-                let debug = input.retain_data(frame::HEADER_LEN + prefix.len(), len)?;
-                state.lifecycle.goaway_received = Some(parsed.error());
-                event.insert(event::Event::GoAway {
-                    last_stream_id: parsed.last(),
-                    error: parsed.error(),
-                    debug,
-                });
+                event.insert(state.lifecycle.receive(
+                    parsed,
+                    input,
+                    frame::HEADER_LEN + prefix.len(),
+                    len,
+                )?);
             }
             Type::WindowUpdate => {
                 control::window(input, state, header)?;
@@ -152,11 +151,6 @@ where
                     start += bytes.len();
                     len -= bytes.len();
                 }
-                let boundary = if header.flags.contains(Flags::END_STREAM) {
-                    Boundary::End
-                } else {
-                    Boundary::More
-                };
                 let chain = frame::Block::from_flags(header.flags);
                 event = match admit::handle::<R, F, C, A, E>(
                     header::Input::Queued(&mut input.bytes, start..start + len, total),
@@ -165,7 +159,7 @@ where
                     egress,
                     event,
                     sid,
-                    (boundary, chain),
+                    (header.boundary(), chain),
                 )? {
                     ControlFlow::Continue(()) => return Ok(ControlFlow::Continue(())),
                     ControlFlow::Break(event) => event,
@@ -182,48 +176,40 @@ where
                 )));
             }
             Type::RstStream => {
-                let mut bytes = [0; 4];
-                input.copy_frame(header, &mut bytes)?;
-                let parsed =
-                    controls::RstStream::parse(header, &bytes).map_err(conn::Error::ParseError)?;
-                input
-                    .bytes
-                    .try_consume(total)
-                    .map_err(conn::Error::Consume)?;
+                use crate::conn::registry::raw::Transition;
+
+                let parsed = controls::RstStream::read(
+                    header,
+                    input.fixed(header, &mut MaybeUninit::uninit())?,
+                )
+                .map_err(conn::Error::ParseError)?;
+                input.consume(total)?;
                 let proof = parsed.stream();
                 let id = proof.get();
 
-                let (key, resets) = match state
-                    .active_streams
-                    .store
-                    .lookup(&state.stream_history, proof)
-                {
-                    registry::Lookup::Class(history::Past::Idle) => {
-                        return Err(conn::Error::Protocol(conn::Protocol::Idle(id)));
-                    }
-                    registry::Lookup::Class(history::Past::Closed) => {
-                        let retired = state.retire_write::<E>(egress, id);
+                let streams = &mut state.active_streams;
+                let active = match Transition::find(
+                    &mut streams.store,
+                    &state.stream_history,
+                    proof,
+                ) {
+                    Ok(active) => active,
+                    Err(Past::Idle) => return Err(conn::Error::Protocol(conn::Protocol::Idle(id))),
+                    Err(Past::Closed) => {
+                        let mut retired = None;
+                        egress.retire::<E>(id, &mut state.flow, &mut retired);
                         if let Some(write) = retired {
                             event.insert(event::Event::EgressRetired { write });
                             return Ok(ControlFlow::Continue(()));
                         }
                         continue;
                     }
-                    registry::Lookup::Active(key, _) => {
-                        let resets = state.lifecycle.peer_reset_count.next()?;
-                        (key, resets)
-                    }
                 };
-                let retired = state.retire_write::<E>(egress, key.id());
-                state
-                    .active_streams
-                    .remove_key(key, matches!(Endpoint::of::<R>(), Endpoint::Server));
-                event.insert(event::Event::StreamReset {
-                    stream_id: key,
-                    error: parsed.error(),
-                    retired,
-                    validation: None,
-                });
+                let resets = state.lifecycle.peer_reset_count.next()?;
+                let mut retired = None;
+                egress.retire::<E>(id, &mut state.flow, &mut retired);
+                events::Reset::new(event, None).commit(active.key(), parsed.error(), retired);
+                active.remove(matches!(Endpoint::of::<R>(), Endpoint::Server));
                 state.lifecycle.peer_reset_count = resets;
                 return Ok(ControlFlow::Continue(()));
             }
@@ -297,10 +283,7 @@ where
                 continue;
             }
         }
-        input
-            .bytes
-            .try_consume(total)
-            .map_err(conn::Error::Consume)?;
+        input.consume(total)?;
         return Ok(ControlFlow::Continue(()));
     }
 }

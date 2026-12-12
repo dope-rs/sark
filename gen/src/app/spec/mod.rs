@@ -3,14 +3,14 @@ use std::iter;
 use syn::{ext::IdentExt, visit::Visit};
 
 use crate::{
-    app::{files, inputs, route},
+    app::{files, inputs, route, scope::Exports},
     runtime::paths::Paths,
     types,
 };
 
 mod entry;
+use entry::build_route_entry;
 pub(in crate::app) use entry::{Entry, Inline, Kind, Mode};
-use entry::{build_head_bound, build_route_bound, build_route_entry};
 
 pub(super) enum State {
     Bound(syn::Type),
@@ -49,13 +49,12 @@ impl State {
 }
 
 pub(super) struct Spec {
-    pub(super) vis: syn::Visibility,
+    pub(super) vis: Exports,
     pub(super) name: proc_macro2::Ident,
     pub(super) state: State,
     pub(super) driver: Driver,
     pub(super) state_generics: types::Generics,
     pub(super) route_specs: Vec<Entry>,
-    pub(super) route_bounds: Vec<proc_macro2::TokenStream>,
     pub(super) route_plan: route::Plan,
 }
 
@@ -180,92 +179,6 @@ impl Spec {
             }
         });
         quote!(#( #clauses, )* #( #routes )*)
-    }
-
-    pub(in crate::app) fn invocations<'a>(
-        &self,
-        paths: &Paths,
-        entries: impl Iterator<Item = &'a Entry>,
-        inline: &proc_macro2::TokenStream,
-        ranges: &proc_macro2::TokenStream,
-        fresh: bool,
-    ) -> proc_macro2::TokenStream {
-        use quote::quote;
-        let core = &paths.core;
-        let state = self.state.ty();
-        let env = self.state_generics.lifetime("env");
-        let [value, frame, window] =
-            self.state_generics
-                .lives(["__input_value", "__input_frame", "__input_ranges"]);
-        let bounds = entries.filter(|entry| !matches!(entry.mode, Mode::Fiber { .. })).map(|entry| {
-            let route = &entry.route;
-            let duplex = matches!(entry.mode, Mode::Duplex { .. });
-            let request = entry.schema(paths, state, &env);
-            let codec = quote!(<#request as #core::route::Schema>::Body);
-            let bound = |lives: proc_macro2::TokenStream, input: proc_macro2::TokenStream| {
-                let project = quote!(
-                    for<#lives> #request: #core::route::Project<'d, #input, #ranges>,
-                );
-                if duplex {
-                    project
-                } else {
-                    quote!(#project for<#lives> #route: #core::manifold::Invoke<'d, #state, #input, #ranges>,)
-                }
-            };
-            let ready = if fresh || duplex {
-                bound(quote!(#value, #frame), quote!(
-                    &#value mut <#codec as #core::body::flow::raw::Buffer<'d>>::Ready<#frame>
-                ))
-            } else { proc_macro2::TokenStream::new() };
-            let output = (!(duplex && (!fresh || entry.mode.is_upgrade()))).then(|| bound(
-                quote!(#value), quote!(
-                    &#value mut <#codec as #core::body::flow::raw::Buffer<'d>>::Output<#inline, #ranges>
-                ),
-            ));
-            let ranged = (fresh && !entry.mode.is_upgrade()).then(|| bound(
-                quote!(#value, #frame, #window), quote!(
-                    &#value mut <#codec as #core::body::flow::raw::Buffer<'d>>::Ranged<#frame, #window, u32>
-                ),
-            ));
-            quote! {
-                #output
-                #ready
-                #ranged
-            }
-        });
-        quote!(#(#bounds)*)
-    }
-
-    pub(in crate::app) fn decode(&self, paths: &Paths) -> proc_macro2::TokenStream {
-        let requests = self.requests(paths, self.route_specs.iter());
-        let heads = self.route_specs.iter().enumerate().map(|(index, entry)| {
-            build_head_bound(
-                paths,
-                &self.state_generics,
-                entry,
-                self.state.ty(),
-                self.route_plan.capture_type(paths, index),
-            )
-        });
-        quote::quote!(#requests #( #heads )*)
-    }
-
-    pub(super) fn bounds(&mut self, paths: &Paths) {
-        self.route_bounds = self
-            .route_specs
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let captures = self.route_plan.capture_type(paths, index);
-                build_route_bound(
-                    paths,
-                    &self.state_generics,
-                    entry,
-                    self.state.ty(),
-                    captures,
-                )
-            })
-            .collect();
     }
 
     pub(super) fn new(paths: &Paths, input: inputs::Input, scope: StateScope) -> syn::Result<Self> {
@@ -443,13 +356,12 @@ impl Spec {
         let plan = route::Plan::new(&specs, mounts)?;
 
         Ok(Self {
-            vis,
+            vis: Exports::new(vis, scope),
             name,
             state,
             driver,
             state_generics: family,
             route_specs: specs,
-            route_bounds: Vec::new(),
             route_plan: plan,
         })
     }

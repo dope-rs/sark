@@ -24,7 +24,10 @@ fn replies_to_ping() {
         .expect("connection preface");
 
     let opaque = [1u8, 2, 3, 4, 5, 6, 7, 8];
-    Session::new(&mut conn).assert_feed(Controls::new(Ack::Required).try_ping(opaque));
+    let ping = Controls::new(Ack::Required).try_ping(opaque).expect("ping");
+    for part in ping.chunks(frame::HEADER_LEN + 3) {
+        let _ = conn.ingress().ingest(part).expect("ping fragment");
+    }
     let out = conn.protocol().output().0;
     let h = Header::parse(out).expect("valid protocol fixture must be accepted");
     assert!((h.kind) == (frame::numbers::Type::Ping));
@@ -69,6 +72,40 @@ fn emits_goaway() {
     assert!((h.kind) == (frame::numbers::Type::GoAway));
     assert!(conn.state().lifecycle().is_goaway());
     assert!(!conn.state().lifecycle().is_draining());
+}
+
+#[test]
+fn rising_last() {
+    use common::protocol::FeedError;
+    use sark_h2::conn::{Error, Protocol};
+
+    let mut conn = Session::<Response>::try_connect().expect("client connection");
+    Session::new(&mut conn).assert_feed(Control::new(1).try_goaway(ErrorCode::NoError, &[]));
+    let event = Session::new(&mut conn)
+        .try_event()
+        .expect("decode first GOAWAY")
+        .expect("GOAWAY event");
+    assert!(matches!(
+        event,
+        Event::GoAway {
+            last_stream_id: Id::FIRST_CLIENT,
+            ..
+        }
+    ));
+    let Err(FeedError::Ingress(cause)) =
+        Session::new(&mut conn).try_feed(Control::new(5).try_goaway(ErrorCode::NoError, &[]))
+    else {
+        panic!("increased GOAWAY")
+    };
+    assert_eq!(cause.code(), ErrorCode::ProtocolError);
+    assert_eq!(
+        cause,
+        Error::Protocol(Protocol::GoAway {
+            last: Id::FIRST_CLIENT,
+            actual: Id::new(5).expect("id"),
+        })
+    );
+    assert!(!conn.has_event());
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use o3::alloc;
 use sark_http::{
     field::metadata::strings,
@@ -76,9 +77,13 @@ impl State {
         }
     }
 
-    pub(crate) fn initial(&mut self, stream: u64) -> Option<ledger::Occupied<'_>> {
+    pub(crate) fn deferred(
+        &mut self,
+        proof: &ledger::Deferred,
+        stream: u64,
+    ) -> Option<ledger::Occupied<'_>> {
         match &mut self.outstanding {
-            Tracking::Active { ledger, .. } => ledger.initial(stream),
+            Tracking::Active { ledger, .. } => ledger.deferred(proof, stream),
             Tracking::Disabled => None,
         }
     }
@@ -111,50 +116,54 @@ impl State {
         self.max_blocked_streams = blocked;
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn acknowledge(&mut self, id: u64) -> Result<(), stream::Error> {
+        let received = &mut self.known_received_count;
+        let Tracking::Active { ledger, .. } = &mut self.outstanding else {
+            return Err(stream::Error::UnknownSection { stream_id: id });
+        };
+        *received = (*received).max(ledger.acknowledge(id, *received)?);
+        Ok(())
+    }
+
+    pub(crate) fn increment(
         &mut self,
-        input: stream::Instruction,
-        visible: u64,
-    ) -> Result<(), stream::Error> {
-        match input {
-            stream::Instruction::SectionAcknowledgment { stream_id: stream } => {
-                let received = self.known_received_count;
-                let ledger = match &mut self.outstanding {
-                    Tracking::Disabled => {
-                        return Err(stream::Error::UnknownSection { stream_id: stream });
-                    }
-                    Tracking::Active { ledger, .. } => ledger,
-                };
-                let required = ledger.acknowledge(stream, received)?;
-                if required > self.known_received_count {
-                    self.known_received_count = required;
-                }
-            }
-            stream::Instruction::StreamCancellation { stream_id: stream } => {
-                self.cancel(stream);
-            }
-            stream::Instruction::InsertCountIncrement { increment: delta } => {
-                let known = self.known_received_count;
-                let Some(advance) = ledger::Advance::from_step(known, delta.get()) else {
-                    return Err(stream::Error::IncrementOverflow {
-                        known,
-                        increment: delta.get(),
-                    });
-                };
-                let received = advance.received();
-                if received > visible {
-                    return Err(stream::Error::IncrementBeyondTable {
-                        known,
-                        increment: delta.get(),
-                        inserted: visible,
-                    });
-                }
-                if let Tracking::Active { ledger, .. } = &mut self.outstanding {
-                    ledger.advance(advance);
-                }
-                self.known_received_count = received;
-            }
+        delta: NonZero<u64>,
+    ) -> Result<Increment<'_>, stream::Error> {
+        let known = self.known_received_count;
+        let advance = ledger::Advance::from_step(known, delta.get()).ok_or(
+            stream::Error::IncrementOverflow {
+                known,
+                increment: delta.get(),
+            },
+        )?;
+        Ok(Increment {
+            state: self,
+            advance,
+        })
+    }
+}
+
+pub(crate) struct Increment<'a> {
+    state: &'a mut State,
+    advance: ledger::Advance,
+}
+
+impl Increment<'_> {
+    pub(crate) fn commit(self, pending: Option<u64>) -> Result<(), stream::Error> {
+        let visible = pending.unwrap_or_else(|| self.state.insert_count());
+        let received = self.advance.received();
+        if received > visible {
+            let known = self.state.known_received_count;
+            return Err(stream::Error::IncrementBeyondTable {
+                known,
+                increment: received - known,
+                inserted: visible,
+            });
         }
+        if let Tracking::Active { ledger, .. } = &mut self.state.outstanding {
+            ledger.advance(self.advance);
+        }
+        self.state.known_received_count = received;
         Ok(())
     }
 }

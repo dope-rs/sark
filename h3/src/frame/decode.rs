@@ -7,61 +7,124 @@ use crate::{
     sources,
 };
 
-struct Pending {
+pub(crate) struct Fragment {
     kind: varint::VarInt,
     remaining: NonZero<usize>,
 }
 
-/// The admitted remainder of one DATA or unknown frame on its receive stream.
 #[derive(Default)]
-pub(crate) struct Decoder {
-    pending: Option<Pending>,
+pub(crate) enum Decoder {
+    #[default]
+    Header,
+    Fragment(Fragment),
+    Prefix {
+        kind: varint::VarInt,
+        head: u8,
+        end: Option<NonZero<usize>>,
+    },
 }
 
-/// The next decoder state commits only after this source prefix is consumed.
 pub(crate) struct Read<'a, I: sources::Chunks<'a>> {
     pub(crate) frame: Decoded<'a, I>,
     pub(crate) consumed: usize,
-    pub(crate) next: Decoder,
+    pub(crate) fragment: Option<Fragment>,
 }
 
 impl Decoder {
-    pub(crate) fn is_pending(&self) -> bool {
-        self.pending.is_some()
+    pub(crate) fn is_fragment(&self) -> bool {
+        matches!(self, Self::Fragment(_))
+    }
+
+    pub(crate) fn consumed(fragment: Option<Fragment>) -> Self {
+        fragment.map_or(Self::Header, Self::Fragment)
+    }
+
+    pub(crate) fn payload(kind: varint::VarInt, head: u8, end: usize) -> Self {
+        Self::Prefix {
+            kind,
+            head,
+            end: NonZero::new(end),
+        }
     }
 
     pub(crate) fn decode<'a, S: crate::Source + ?Sized>(
-        &self,
+        &mut self,
         input: &'a S,
+        total: usize,
         limit: usize,
+        finished: bool,
     ) -> Result<Read<'a, S::Chunks<'a>>, ParseError> {
-        let mut cursor = crate::Source::cursor(input);
-        let total = cursor.remaining();
-        if let Some(pending) = &self.pending {
-            if total == 0 {
-                return Err(ParseError::NeedMore);
+        let mut cursor;
+        let (kind, head, end) = 'header: {
+            let kind = match *self {
+                Self::Header => {
+                    cursor = sources::Cursor::new(input.chunks(), total);
+                    let kind = cursor.varint()?;
+                    frame::check_kind(kind)?;
+                    kind
+                }
+                Self::Fragment(ref fragment) => {
+                    if total == 0 {
+                        return Err(ParseError::NeedMore);
+                    }
+                    return Self::fragment(
+                        fragment.kind,
+                        fragment.remaining.get(),
+                        0,
+                        total,
+                        finished,
+                    );
+                }
+                Self::Prefix { kind, head, end } => {
+                    let bound = end.map_or(total, NonZero::get);
+                    if total < bound {
+                        return Err(ParseError::NeedMore);
+                    }
+                    let head = usize::from(head);
+                    cursor = sources::Cursor::new(input.chunks(), bound);
+                    cursor.advance(head);
+                    if end.is_some() {
+                        break 'header (kind, head, bound);
+                    }
+                    kind
+                }
+            };
+            let length = match cursor.varint() {
+                Ok(value) => value,
+                Err(cause) => {
+                    if matches!(self, Self::Header) {
+                        *self = Self::Prefix {
+                            kind,
+                            head: (total - cursor.remaining()) as u8,
+                            end: None,
+                        };
+                    }
+                    return Err(cause.into());
+                }
+            };
+            let Ok(len) = usize::try_from(length.get()) else {
+                return Err(ParseError::FrameTooLarge);
+            };
+            if len > limit {
+                return Err(ParseError::FrameTooLarge);
             }
-            return Ok(Self::fragment(
-                pending.kind,
-                pending.remaining.get(),
-                0,
-                total,
-            ));
-        }
-        let kind = cursor.varint()?;
-        frame::check_kind(kind)?;
-        let length = cursor.varint()?;
-        let head = total - cursor.remaining();
-        let Ok(len) = usize::try_from(length.get()) else {
-            return Err(ParseError::FrameTooLarge);
+            let head = total - cursor.remaining();
+            let end = head.checked_add(len).ok_or(ParseError::FrameTooLarge)?;
+            (kind, head, end)
         };
-        if len > limit {
-            return Err(ParseError::FrameTooLarge);
-        }
-        let end = head.checked_add(len).ok_or(ParseError::FrameTooLarge)?;
-        let payload = || cursor.bounded(len).ok_or(ParseError::NeedMore);
+        let len = end - head;
+        let width = head as u8;
+        let payload = || {
+            cursor.bounded(len).ok_or_else(|| {
+                *self = Self::payload(kind, width, end);
+                ParseError::NeedMore
+            })
+        };
         let decoded = match kind {
-            frame::TYPE_HEADERS => Decoded::Headers(payload()?.span()),
+            frame::TYPE_HEADERS => Decoded::Headers {
+                block: payload()?.span(),
+                head: width,
+            },
             frame::TYPE_CANCEL_PUSH => Decoded::CancelPush {
                 push_id: exact(payload()?)?,
             },
@@ -72,6 +135,7 @@ impl Decoder {
                 Decoded::PushPromise {
                     push_id,
                     block: payload.span(),
+                    head: width,
                 }
             }
             frame::TYPE_GOAWAY => Decoded::GoAway {
@@ -80,12 +144,12 @@ impl Decoder {
             frame::TYPE_MAX_PUSH_ID => Decoded::MaxPushId {
                 push_id: exact(payload()?)?,
             },
-            _ => return Ok(Self::fragment(kind, len, head, total)),
+            _ => return Self::fragment(kind, len, head, total, finished),
         };
         Ok(Read {
             frame: decoded,
             consumed: end,
-            next: Self::default(),
+            fragment: None,
         })
     }
 
@@ -94,23 +158,26 @@ impl Decoder {
         len: usize,
         head: usize,
         total: usize,
-    ) -> Read<'a, I> {
+        finished: bool,
+    ) -> Result<Read<'a, I>, ParseError> {
         let take = len.min(total - head);
         let consumed = head + take;
-        Read {
+        let left = NonZero::new(len - take);
+        if finished && left.is_some() {
+            return Err(ParseError::NeedMore);
+        }
+        Ok(Read {
             frame: if kind == frame::TYPE_DATA {
                 Decoded::Data(head..consumed)
             } else {
                 Decoded::Unknown { kind: kind.get() }
             },
             consumed,
-            next: Self {
-                pending: NonZero::new(len - take).map(|left| Pending {
-                    kind,
-                    remaining: left,
-                }),
-            },
-        }
+            fragment: left.map(|left| Fragment {
+                kind,
+                remaining: left,
+            }),
+        })
     }
 }
 

@@ -2,6 +2,7 @@ use core::mem::size_of;
 use std::num::NonZero;
 
 use dope_quic::{conn::stream::resident::Local, wire::stream::Id};
+use o3::depot::queue::ring;
 use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
@@ -9,11 +10,7 @@ use crate::{
         self,
         event::{self, Event},
         io::{
-            Resume,
-            ingress::{
-                Receive,
-                stream::{drive, table},
-            },
+            ingress::{Receive, stream::drive},
             write::feedback::Feedback,
         },
     },
@@ -73,20 +70,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
 
     /// Resumes one DATA barrier and queues the established transport pull.
     pub(crate) fn resume(self, id: Id) -> Result<(), conn::Error> {
-        match self.conn.streams.release_data(id) {
-            table::Release::Released => {}
-            table::Release::Missing => return Ok(()),
-            table::Release::NotHeld => {
-                return Err(conn::Error::CreditOpen {
-                    stream_id: id.get(),
-                });
-            }
-        }
-        if self.conn.ingress.receive_credits.is_full() {
-            return Receive::new(self.conn).defer(id);
-        }
-        drive(self.conn, id, Resume::Ready)?;
-        Ok(())
+        drive::<true, _, _, _>(self.conn, id)
     }
 
     pub(crate) fn discard(self, id: Id) -> Result<Discard, conn::Error> {
@@ -100,7 +84,7 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
             let _ = self
                 .conn
                 .streams
-                .receive(self.conn.ingress.segments.get(), id, Some(token))?;
+                .receive(&self.conn.ingress.segments, id, Some(token))?;
         }
         let discard = Credit::new(self.conn).clear(id, true)?;
         if self.conn.streams.barrier(id).is_rejected() {
@@ -133,16 +117,16 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
             Some((token, bytes)) => (Some(token), bytes),
             None => (None, 0),
         };
-        for _ in 0..self.conn.ingress.receive_credits.len() {
-            let Some(front) = self.conn.ingress.receive_credits.front_entry() else {
-                break;
-            };
-            let (receipt, vacant) = front.take();
-            if receipt.0.id() != id {
-                vacant.push_back(receipt);
-                continue;
+        let mut scan = ring::raw::Scan::new(&mut self.conn.ingress.receive_credits);
+        while let Some(mut front) = scan.front() {
+            let (receipt, more) = front.get_mut();
+            if receipt.id() == id {
+                let released = *more;
+                front.discard();
+                bytes = conn::try_add_credit(bytes, released)?;
+            } else {
+                front.keep();
             }
-            bytes = conn::try_add_credit(bytes, receipt.1)?;
         }
         if let Some(feedback) = cancel {
             feedback.commit();
@@ -176,13 +160,8 @@ impl<'a, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
     pub(crate) const fn new(conn: &'a conn::Connection<'d, P, A, H>) -> Self {
         Self { conn }
     }
-    pub(crate) fn has_cancel(&self, id: Option<Id>) -> bool {
+    pub(crate) fn has_cancel(&self) -> bool {
         self.conn.ingress.cancellations != 0
-            && id.is_none_or(|id| {
-                (&self.conn.ingress.events).into_iter().any(|event| {
-                    matches!(event, event::Event::QpackCancelled { stream_id } if id == *stream_id)
-                })
-            })
     }
 
     /// Whether this stream still owns an outstanding DATA delivery.
@@ -311,7 +290,7 @@ impl<'connection, 'd, P: rules::Policy, A: rules::Push, H: block::Initial>
         else {
             return Ok(Progress::Idle);
         };
-        drive(self.conn, id, Resume::Ready)?;
+        drive::<false, _, _, _>(self.conn, id)?;
         Ok(Progress::Moved)
     }
 }

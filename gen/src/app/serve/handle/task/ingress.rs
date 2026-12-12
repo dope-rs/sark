@@ -92,7 +92,7 @@ fn h3_entry(
     let http = &paths.http;
     let state = spec.state.ty();
     let route = &item.entry.route;
-    let schema = item.entry.schema(paths, state, &names.lifetime("env"));
+    let schema = &item.schema;
     let method = item.entry.method.http_token(paths);
     let [
         root,
@@ -147,7 +147,7 @@ fn h3_entry(
             let #head = match #native.encoder(
                 #root.id(),
                 #root.method(),
-                #http::o3::mem::slot::raw::Vacant::new(&mut #initial),
+                #http::o3::mem::slot::Vacant::new(&mut #initial),
                 #core::manifold::task::response::State::Complete(#core::life::Outcome::Rejected),
             ).admit::<#schema, #guard, #state>(#head, &#method, #this)
             {
@@ -173,7 +173,7 @@ fn h3_entry(
         serve::Mode::Duplex { family } if !item.entry.mode.is_upgrade() => {
             let family = family.index();
             quote! {
-                #h3::manifold::server::raw::Duplex::open::<#route, #state, #schema, _, _, _, #family, Self, _, _, _>(
+                #h3::manifold::server::raw::Duplex::open::<#route, #state, #schema, _, #family, _, _>(
                     #root, #head, #length, #boundary, #this, #native, #buffers,
                 )
             }
@@ -252,6 +252,7 @@ fn h3_entry(
         }
         _ => {
             let raw = Body::raw(spec);
+            let method = item.entry.method.response(paths);
             let open = body::tag(&Stage::Buffered(Phase::Open).name(item));
             let stream = item.kind == spec::Kind::Stream;
             let ready = if item.kind == spec::Kind::Stream {
@@ -262,7 +263,7 @@ fn h3_entry(
             quote! {
                 const { <Self::Incoming>::__LAYOUT };
                 unsafe {
-                    #root.open_buffer::<#stream, #route, #state, #schema, _, _, _, _>(
+                    #root.open_buffer::<#stream, #route, #state, #schema, _, { #method as ::core::primitive::u8 }>(
                         #start, #head, [#raw::#open, #raw::#ready],
                         #this, #ledger, #native,
                     )

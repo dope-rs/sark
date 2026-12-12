@@ -26,15 +26,8 @@ pub(super) fn build(
         header::{prefixes, scan},
         values::FieldPlan,
     };
-    let [v_auth, v_rqst, v_heads, v_entry, v_id, v_err] = [
-        "__sark_authority",
-        "request",
-        "headers",
-        "entry",
-        "id",
-        "error",
-    ]
-    .map(local);
+    let [v_auth, v_rqst, v_heads, v_id, v_err] =
+        ["__sark_authority", "request", "headers", "id", "error"].map(local);
     let mode::Mode { ordered, full } = mode;
     let name = st.ident.clone();
     let vis = st.vis.clone();
@@ -241,12 +234,16 @@ pub(super) fn build(
         )
     } else {
         let qwire = symbols.ident("__WIRE");
+        let entries = local("entries");
+        let bytes = local("bytes");
+        let syntax = symbols.ident("__QuerySyntax");
+        let cursor = quote!(#ns_http::request::query);
         let qsource = symbols.ident("__Source");
         let parse = if ordered {
             use query::try_ordered;
-            try_ordered(paths, &qplan, &identity, &symbols)?
+            try_ordered(paths, &qplan, &identity, &symbols, &syntax)?
         } else {
-            query::unordered(paths, &qplan, &identity)
+            query::unordered(paths, &qplan, &identity, &syntax)
         };
         (
             quote!(#raw_head),
@@ -263,11 +260,13 @@ pub(super) fn build(
                             &input.request(),
                         )
                     }
-                    fn set<const #qwire: ::core::primitive::bool>(
+                    fn parse<const #qwire: ::core::primitive::bool, #syntax: #cursor::Syntax>(
                         #v_heads: &mut Self,
-                        #v_entry: #ns_http::request::query::Entry<'_, #qwire>,
+                        #entries: &mut #cursor::Entries<'_, #qwire, #syntax>,
                     ) -> ::core::result::Result<(), #error> {
-                        #parse
+                        while let ::core::option::Option::Some(#bytes) = #entries.remaining() {
+                            #parse
+                        }
                         ::core::result::Result::Ok(())
                     }
                 }

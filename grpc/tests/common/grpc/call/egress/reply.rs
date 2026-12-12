@@ -1,11 +1,11 @@
-use std::{net::SocketAddr, ops::ControlFlow, ptr};
+use std::{ops::ControlFlow, ptr};
 
 use o3::buffer::storage::inline;
 
 use sark_core::manifold::stream::{Boundary, Section};
 use sark_grpc::{message, message::Compression};
 use sark_h2::{
-    conn::{self, config, event},
+    conn::{self, event},
     frame::{Ack, numbers::ErrorCode},
     stream::Id,
 };
@@ -48,16 +48,6 @@ impl Reply {
     pub fn status(&self) -> Result<sark_grpc::Status, Error> {
         let (_, fields) = self.headers.last().ok_or(Error::MissingStatus)?;
         sark_grpc::Status::from_fields(fields).map_err(Error::Status)
-    }
-
-    pub fn try_exchange(
-        addr: SocketAddr,
-        path: &[u8],
-        messages: &[&[u8]],
-        end: bool,
-    ) -> Result<Self, Error> {
-        let mut peer = Peer::try_config(addr, config::Config::default()).map_err(Error::Peer)?;
-        Self::try_reuse(&mut peer, path, messages, end)
     }
 
     pub fn try_reuse(

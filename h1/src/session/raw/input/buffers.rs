@@ -38,9 +38,8 @@ unsafe impl<'d, Q: route::Schema, T, IKey> session::raw::Buffering<'d, Q>
             empty,
             phase: (next_tag, _),
         } = partial;
-        let output = unsafe {
-            slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request.body).cast())
-        };
+        let output =
+            unsafe { slot::raw::Adopt::vacant(ptr::addr_of_mut!((*selected).request.body)) };
         let receiver =
             flow::raw::Receiver::<'d, Self::Codec, (), (), admit::Open, Self::Parts, B>::start(
                 output, scan, track,
@@ -99,9 +98,8 @@ unsafe impl<'d, Q: route::Own<'d, Codec = ()>, T, IKey> session::raw::Buffering<
         } = partial;
         let fields = Q::fields(head, message.id)
             .map_err(|error| Rejection::Close(wire::Failure::Route(Q::reject(error)).body()))?;
-        let output = unsafe {
-            slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request.body).cast())
-        };
+        let output =
+            unsafe { slot::raw::Adopt::vacant(ptr::addr_of_mut!((*selected).request.body)) };
         let receiver =
             flow::raw::Receiver::<'d, Self::Codec, (), (), admit::Open, Self::Parts, B>::start(
                 output, scan, track,
@@ -146,17 +144,14 @@ unsafe impl<'d, Q: route::Own<'d>, T, IKey> session::raw::Buffering<'d, Q>
         } = partial;
         let fields = Q::fields(head, message.id)
             .map_err(|error| Rejection::Close(wire::Failure::Route(Q::reject(error)).body()))?;
-        let output = unsafe {
-            slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request.body).cast())
-        };
+        let output =
+            unsafe { slot::raw::Adopt::vacant(ptr::addr_of_mut!((*selected).request.body)) };
         let receiver = match <Q::Codec as flow::raw::Codec<'d>>::start::<(), (), Self::Parts, B>(
             output, message.id, scan, track,
         ) {
             Ok(receiver) => receiver,
             Err(error) => {
-                let reason =
-                    wire::Failure::Route(<Q::Codec as flow::raw::Codec<'d>>::reject_init(&error))
-                        .body();
+                let reason = wire::Failure::Route(flow::raw::Failure::reject(&error)).body();
                 drop(error);
                 drop(fields);
                 return Err(Rejection::Close(reason));
@@ -200,10 +195,7 @@ unsafe impl<'d, Q: route::Own<'d>, T, IKey> session::raw::Buffering<'d, Q>
                     Err(flow::PushError::Codec(rejected)) => {
                         let (owner, error) = rejected.into_parts();
                         drop(owner);
-                        wire::Failure::Route(<Q::Codec as flow::raw::Codec<'d>>::reject_push(
-                            &error,
-                        ))
-                        .body()
+                        wire::Failure::Route(flow::raw::Failure::reject(&error)).body()
                     }
                     Ok(()) => {
                         if BUILD {
@@ -220,7 +212,7 @@ unsafe impl<'d, Q: route::Own<'d>, T, IKey> session::raw::Buffering<'d, Q>
                                 }
                                 Poll::Ready(Ok(())) => return Ok(()),
                                 Poll::Ready(Err(error)) => wire::Failure::Route(
-                                    <Q::Codec as flow::raw::Codec<'d>>::reject(&error),
+                                    flow::raw::Failure::reject(&error),
                                 )
                                 .body(),
                             }

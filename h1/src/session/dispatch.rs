@@ -1,18 +1,58 @@
 use crate::{
-    session::{self, Drive, Native, Step, Turn, output},
+    server::deadline::Head,
+    session::{
+        self, Completion, Drive, Ready, Step, Turn,
+        output::{self, Polling},
+    },
     switch,
-    wire::recv::BODY_CAPACITY,
 };
-use core::{ops::ControlFlow, pin::Pin};
+use core::{mem::ManuallyDrop, ops::ControlFlow, pin::Pin};
+use dope::manifold::network::conn::setup::Native;
 use dope::{
     core::driver::route::Identity,
     manifold::network::{conn::egress::exec, listener::conn, wire::Spec},
     net::link::egress::data,
 };
-use o3::buffer::bytes::window::Snapshot;
 use o3::depot::arena::slab;
 use sark_core::life::{exchange, sequence};
-use sark_http::h1::head::line;
+use session::Request as _;
+
+pub(super) fn run<'turn, 'a, 'w, 'd: 'a + 'w, ID, W, L, D>(
+    mut app: Pin<&mut D>,
+    input: &mut crate::Cursor<'_, '_>,
+    state: &mut D::Request,
+    turn: &mut Turn<'_, 'd, D, ID, W, L>,
+    life: &mut L,
+    native: session::Native<'_, 'turn, 'a, 'w, 'd, D, ID, W, L>,
+) -> Completion<'turn, 'd>
+where
+    ID: Identity,
+    W: Spec + 'd,
+    L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
+    D: Dispatch<'d, ID, W, L>,
+{
+    use session::output::raw::Loan;
+
+    let mut native = ManuallyDrop::new(native);
+    let pending = loop {
+        turn.writer.remaining -= 1;
+        turn.progress.head = Head::Ready;
+        match app
+            .as_mut()
+            .step(input, state, turn, life, Loan::new(&mut native))
+        {
+            ControlFlow::Continue(_) => {}
+            ControlFlow::Break(done) => return done.into_inner(),
+        }
+        if input.as_ref().is_empty() && !state.has_work() {
+            break None;
+        }
+        if turn.writer.batch_step(&native).is_break() {
+            break Some(&*state);
+        }
+    };
+    turn.idle(pending, input, ManuallyDrop::into_inner(native), life, None)
+}
 
 pub trait Dispatch<'d, ID, W, L>
 where
@@ -25,50 +65,39 @@ where
     type Switch: switch::Engine<'d>;
     type Frame: data::raw::Payload<'d> + 'd;
     type Mode: exec::Mode;
-    const METHODS: u8;
+    type Connection: Native<'d>;
 
-    fn dispatch<'out, 'a, 'w>(
+    fn step<'step, 'turn, 'a, 'w>(
         self: Pin<&mut Self>,
         input: &mut crate::Cursor<'_, '_>,
         state: &mut Self::Request,
         turn: &mut Turn<'_, 'd, Self, ID, W, L>,
         life: &mut L,
-        native: Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> Step<Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
+        native: Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>,
+    ) -> Step<'step, 'turn, 'd>
     where
         'd: 'a + 'w;
 
-    fn route<'input, 'cursor, 'fresh, 'out, 'a, 'w>(
+    fn full<'step, 'turn, 'a, 'w>(
         self: Pin<&mut Self>,
-        request: line::Request<&'input mut crate::Cursor<'cursor, 'fresh>>,
-        state: &mut Self::Request,
-        turn: &mut Turn<'_, 'd, Self, ID, W, L>,
-        life: &mut L,
-        native: Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> Step<Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
-    where
-        'd: 'a + 'w;
-
-    fn route_stored<'out, 'a, 'w>(
-        self: Pin<&mut Self>,
-        request: line::Request<Snapshot<BODY_CAPACITY>>,
         input: &mut crate::Cursor<'_, '_>,
         state: &mut Self::Request,
         turn: &mut Turn<'_, 'd, Self, ID, W, L>,
         life: &mut L,
-        native: Native<'out, 'a, 'w, 'd, Self, ID, W, L>,
-    ) -> Step<Native<'out, 'a, 'w, 'd, Self, ID, W, L>>
+        native: Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>,
+    ) -> Step<'step, 'turn, 'd>
     where
         'd: 'a + 'w;
 
     type Task;
     type Quotas;
 
-    fn poll_slot<const ACTIVATE: bool>(
+    fn poll_slot<'turn, const ACTIVATE: bool>(
         member: slab::raw::Anchored<'_, Self::Task, ID>,
         output: &mut output::raw::Response<'d, Self::Activity, L::Session>,
         quotas: &mut Self::Quotas,
-        turn: &mut Drive<'_, '_, '_, 'd, ID, W, Self::Frame, L::TransportTag, Self::Mode, L>,
+        turn: &mut Drive<'_, 'turn, '_, 'd, Self, ID, W, L>,
+        polling: Polling<'turn, 'd>,
         exchange: exchange::Id<conn::Id<'d, ID>, u64>,
     ) -> ControlFlow<()>;
 
@@ -85,10 +114,11 @@ where
         exchange: Option<exchange::Id<conn::Id<'d, ID>, u64>>,
     );
 
-    fn poll<const ACTIVATE: bool>(
+    fn poll<'turn, const ACTIVATE: bool>(
         self: Pin<&mut Self>,
         output: &mut output::raw::Response<'d, Self::Activity, L::Session>,
-        turn: &mut Drive<'_, '_, '_, 'd, ID, W, Self::Frame, L::TransportTag, Self::Mode, L>,
+        turn: &mut Drive<'_, 'turn, '_, 'd, Self, ID, W, L>,
+        polling: Polling<'turn, 'd>,
     ) -> ControlFlow<()>;
 
     fn cancel(

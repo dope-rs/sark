@@ -5,7 +5,6 @@ use o3::{
     buffer::{self, hold, resident, storage},
     mem::{self, slot},
 };
-use sark_core::manifold::stream::Boundary;
 use sark_http::field::metadata::section::rules;
 
 use crate::{
@@ -45,7 +44,7 @@ pub(in crate::conn::machine) fn scope<'a, 'd, R, F, A, E, S>(
     state: &mut state::State<R>,
     egress: &mut outputs::Egress<'d>,
     mut event: Slot<'a, 'd, R, F, E>,
-    (source, budget): (&S, &resident::Budget<'d>),
+    (source, budget): (&S, &resident::Budget<'d, S::Payer>),
     consumed: &mut usize,
 ) -> Result<Poll<()>, conn::Error>
 where
@@ -63,39 +62,22 @@ where
             && headers.pending().is_none()
             && let Some((wire, payload)) = bytes.split_first_chunk::<{ frame::HEADER_LEN }>()
         {
-            let kind = wire[3];
-            let flags = wire[4];
-            if kind == numbers::Type::Headers as u8
-                && flags & (numbers::Flags::PADDED | numbers::Flags::PRIORITY) == 0
-                && flags & numbers::Flags::END_HEADERS != 0
-            {
-                let header = layout::Header::read(wire).map_err(|error| {
-                    conn::Error::ParseError(numbers::ParseError::BadType(error.actual))
-                })?;
-                if header.length.into_u32() <= max.into_u32()
-                    && let Some(payload) = payload.get(..header.length.into_usize())
-                {
-                    let stream = header.try_stream().map_err(conn::Error::ParseError)?;
-                    let boundary = if header.flags.contains(numbers::Flags::END_STREAM) {
-                        Boundary::End
-                    } else {
-                        Boundary::More
-                    };
-                    event = match admit::handle::<R, F, storage::Shared<resident::State<'d>>, A, E>(
-                        header::Input::Borrowed(payload, consumed),
-                        headers,
-                        state,
-                        egress,
-                        event,
-                        stream,
-                        (boundary, Complete),
-                    )? {
-                        ControlFlow::Continue(()) => return Ok(Poll::Ready(())),
-                        ControlFlow::Break(event) => event,
-                    };
-                    continue;
-                }
-            } else if kind == numbers::Type::Data as u8 {
+            if let Some((header, payload, _)) = layout::Header::plain_block(wire, payload, max) {
+                let stream = header.try_stream().map_err(conn::Error::ParseError)?;
+                event = match admit::handle::<R, F, storage::Shared<resident::State<'d>>, A, E>(
+                    header::Input::Borrowed(payload, consumed),
+                    headers,
+                    state,
+                    egress,
+                    event,
+                    stream,
+                    (header.boundary(), Complete),
+                )? {
+                    ControlFlow::Continue(()) => return Ok(Poll::Ready(())),
+                    ControlFlow::Break(event) => event,
+                };
+                continue;
+            } else if wire[3] == numbers::Type::Data as u8 {
                 let header = layout::Header::read(wire).map_err(|error| {
                     conn::Error::ParseError(numbers::ParseError::BadType(error.actual))
                 })?;
@@ -106,7 +88,8 @@ where
                         .receive(header, &mut source, event, egress)
                         .map(|()| Poll::Ready(()));
                 }
-            } else if kind == numbers::Type::Settings as u8 && flags & numbers::Flags::ACK != 0 {
+            } else if wire[3] == numbers::Type::Settings as u8 && wire[4] & numbers::Flags::ACK != 0
+            {
                 let header = layout::Header::read(wire).map_err(|error| {
                     conn::Error::ParseError(numbers::ParseError::BadType(error.actual))
                 })?;
@@ -138,8 +121,8 @@ where
             .try_get(*consumed..end)
             .map_err(hold::Error::from)?;
         let mut storage = MaybeUninit::uninit();
-        let place = slot::raw::Vacant::new(&mut storage);
-        let owner = S::try_hold(view, budget, crate::INGRESS_RETENTION, place)?;
+        let place = slot::Vacant::new(&mut storage);
+        let owner = view.try_hold(*budget, crate::INGRESS_RETENTION, place)?;
         input
             .push(owner.into_inner())
             .map_err(input::Full::reject)?;
@@ -152,9 +135,7 @@ pub(in crate::conn::machine) fn prepare<R: Initial>(
     egress: &mut outputs::Egress<'_>,
     blocked: &mut bool,
 ) -> Result<(), conn::Error> {
-    if state.active_streams.reset_len() != 0 {
-        state.flush_resets(&mut egress.outbound);
-    }
+    egress.outbound.tail().retry(&mut state.active_streams);
     egress.outbound.check().map_err(|cause| {
         *blocked = true;
         conn::Error::from(cause)
@@ -167,13 +148,16 @@ pub(in crate::conn::machine) fn finish<T>(
     blocked: &mut bool,
     result: Result<T, conn::Error>,
 ) -> Result<T, conn::Error> {
-    let result = result.and_then(|value| {
-        egress
-            .outbound
-            .check()
-            .map(|()| value)
-            .map_err(conn::Error::from)
-    });
-    *blocked = result.as_ref().is_err_and(|error| error.is_pressure());
-    result
+    let error = match result {
+        Ok(value) => match egress.outbound.check() {
+            Ok(()) => {
+                *blocked = false;
+                return Ok(value);
+            }
+            Err(cause) => conn::Error::from(cause),
+        },
+        Err(error) => error,
+    };
+    *blocked = error.is_pressure();
+    Err(error)
 }

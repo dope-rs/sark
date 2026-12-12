@@ -3,15 +3,12 @@ use crate::{
     conn::event,
     frame::numbers,
     server::{
-        self, ParsedHead,
-        app::Response,
-        response,
+        self, ParsedHead, lane, response,
         task::{
             self, Connection, Product, identify,
             input::{guard, seed},
             registry,
-            timers::Transitions,
-            works,
+            works::{self, BUILD_LANE},
         },
     },
     stream,
@@ -30,19 +27,21 @@ use dope::{
     },
     manifold::network::listener::conn,
 };
+use o3::depot::array::Index;
 use o3::{
     buffer::resident::bound,
-    depot::{array::Index, queue::indexed::lanes::entry},
+    depot::{map::keyed::exact::phase, queue::indexed::lanes::entry},
     mem::slot,
 };
 use sark_core::{
+    deadline::control::Transitions,
     body::{self, admit, credit, flow},
     decode,
     life::{self, exchange},
     manifold::{
         schedule::ControlTurn,
         server::drain::Progress,
-        task::{Handler, Storage, response::State},
+        task::{Charge, Handler, Storage, response::State},
     },
     request,
     route::{self, guard::Guard},
@@ -110,7 +109,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         mode: &mut M,
     ) where
         F: rules::Policy,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions<stream::Key>>,
     {
         response::raw::retire::<_, _, true, false>(
             conn.egress(),
@@ -133,91 +132,63 @@ pub trait Worker<'d, ID: Identity + 'd>:
         call.retire(mode, life::Outcome::Rejected);
     }
 
-    fn drive_tasks<'work, M, P, F>(
+    fn drive_tasks<'work, X>(
         self: Pin<&mut Self>,
-        turn: &mut task::raw::Turn<'_, 'work, 'd, conn::Id<'d, ID>, M, P>,
-        carrier: &mut Connection<'d, F>,
+        turn: &mut task::raw::Turn<'_, 'work, 'd, X>,
+        carrier: &mut Connection<'d, X::Fields>,
         requests: &mut task::raw::Requests<Self::Incoming, 9>,
         table: &mut Self::Registry,
         index: &mut Self::Index,
         driver: &mut Local<'d>,
     ) -> (Progress, bool)
     where
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
-        F: rules::Policy;
+        X: lane::Plan<'d, Conn = conn::Id<'d, ID>>;
 
-    fn begin<M, P>(
+    fn begin<X>(
         router: &mut works::Router<'_, Self, Self::Registry, Self::Index>,
         head: Head<Self::Plan>,
-        opening: &mut super::Opening<
-            '_,
-            '_,
-            '_,
-            'd,
-            Self::Incoming,
-            Self::Plan,
-            event::Retirement,
-            conn::Id<'d, ID>,
-            M,
-            P,
-        >,
+        opening: &mut super::Opening<'_, '_, '_, 'd, Self::Incoming, X>,
         permit: Permit<'_, 'd>,
     ) -> Result<ControlFlow<numbers::ErrorCode>, crate::conn::Error>
     where
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>;
+        X: lane::Plan<
+                'd,
+                Conn = conn::Id<'d, ID>,
+                Fields = Self::Plan,
+                Evidence = event::Retirement,
+            >;
 
-    fn begin_prefix<M, P, const PREFIX: usize, S: rules::RawSelection>(
+    fn begin_prefix<X, const PREFIX: usize, S: rules::RawSelection>(
         router: &mut works::Router<'_, Self, Self::Registry, Self::Index>,
         head: Head<rules::RetainRaw<PREFIX, S>>,
-        opening: &mut super::Opening<
-            '_,
-            '_,
-            '_,
-            'd,
-            Self::Incoming,
-            rules::RetainRaw<PREFIX, S>,
-            event::Retirement,
-            conn::Id<'d, ID>,
-            M,
-            P,
-        >,
+        opening: &mut super::Opening<'_, '_, '_, 'd, Self::Incoming, X>,
         permit: Permit<'_, 'd>,
     ) -> Result<ControlFlow<numbers::ErrorCode>, crate::conn::Error>
     where
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>;
+        X: lane::Plan<
+                'd,
+                Conn = conn::Id<'d, ID>,
+                Fields = rules::RetainRaw<PREFIX, S>,
+                Evidence = event::Retirement,
+            >;
     /// # Safety
     /// The selected row and product must share the original open input and credit account.
-    unsafe fn open<
-        'row,
-        'value,
-        'slot,
-        'brand,
-        Flat,
-        Q,
-        C,
-        Tag: Copy,
-        O,
-        F,
-        M,
-        Case: Copy,
-        const LIVE: bool,
-    >(
-        row: entry::raw::Slot<'row, stream::Key, Self::Incoming, 9, LIVE>,
-        mut value: credit::raw::Loan<slot::Occupied<'value, Product<'d, Tag, Q, admit::Open>>, O>,
+    unsafe fn open<'row, 'value, 'slot, 'brand, Flat, Q, O, F, M, Case: Copy, Stage: entry::raw::Phase>(
+        row: entry::raw::Slot<'row, stream::Key, Self::Incoming, 9, Stage>,
+        mut value: credit::raw::Loan<
+            slot::Occupied<'value, Product<'d, Self::Incoming, Q, admit::Open>>,
+            O,
+        >,
         ledger: &mut credit::raw::Ledger<'_, O>,
         carrier: &mut Connection<'d, F>,
         storage: task::raw::Streams<'slot, 'brand, 'd, Flat, ID, Case, &'slot mut Flat::Quotas>,
         mode: &mut M,
     ) where
         O: credit::Origin,
-        Q: route::Own<'d, Infallible, Infallible, Codec = C>,
-        C: flow::raw::Codec<'d>,
+        Q: route::Own<'d, Infallible, Infallible>,
         F: rules::Policy,
         Flat: Storage<'d>,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
+        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions<stream::Key>>,
     {
         let call = identify(storage.connection, row.key());
         let progress = {
@@ -231,7 +202,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
         };
         unsafe {
             use crate::server::task::input::admit::raw::opened;
-            opened::<ID, Self::Incoming, Flat, Case, C, _, _, _, _, LIVE>(
+            opened::<ID, Self::Incoming, Flat, Case, Q::Codec, _, _, _, _, Stage>(
                 row, value, progress, ledger, carrier, storage, mode,
             )
         };
@@ -239,39 +210,20 @@ pub trait Worker<'d, ID: Identity + 'd>:
 
     /// # Safety
     /// The selected open row must contain this generated guard, head and receiver layout.
-    unsafe fn guard_open<'row, 'value, Q, C, G, S, Tag: Copy, O, F, M, P>(
-        current: SelectedInput<
-            '_,
-            '_,
-            'row,
-            'value,
-            '_,
-            '_,
-            'd,
-            Self::Incoming,
-            O,
-            F,
-            event::Retirement,
-            conn::Id<'d, ID>,
-            M,
-            P,
-            9,
-        >,
+    unsafe fn guard_open<'row, 'value, Q, G, S, O, X>(
+        current: SelectedInput<'_, '_, 'row, 'value, '_, '_, 'd, Self::Incoming, O, X, 9>,
         method: &Method,
         app: &S,
         ids: &Seq<'d>,
-        recv: Tag,
+        recv: <Self::Incoming as super::Incoming<'d>>::Tag,
     ) -> ControlFlow<numbers::ErrorCode>
     where
-        Self::Incoming: task::raw::Incoming<'d, HeadTag = Tag, BodyTag = Tag, BodyState = State>,
-        Q: route::Own<'d, Infallible, Infallible, Codec = C>,
+        Self::Incoming: task::raw::Incoming<'d, BodyState = State>,
+        Q: route::Own<'d, Infallible, Infallible>,
         Q::Head: request::Read<Q>,
-        C: flow::raw::Codec<'d>,
         G: Guard<S>,
         O: credit::Origin,
-        F: rules::Policy,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
+        X: lane::Plan<'d, Conn = conn::Id<'d, ID>, Evidence = event::Retirement>,
     {
         let super::Input {
             row: mut input,
@@ -280,28 +232,22 @@ pub trait Worker<'d, ID: Identity + 'd>:
             turn,
         } = current;
         let metadata = input.as_mut_ptr();
-        let pointer = unsafe { (*metadata.as_ptr()).as_mut_ptr() }.cast::<decode::raw::Buffered<
-            Tag,
+        let pointer = unsafe { (*metadata.as_ptr()).as_mut_ptr() }.cast::<task::Buffered<
+            'd,
+            Self::Incoming,
             ParsedHead<Q>,
-            flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible>,
-            mem::MaybeUninit<response::Head<'d>>,
+            task::Buffer<'d, Q>,
         >>();
         let len = unsafe { &*ptr::addr_of!((*pointer.as_ptr()).body) }.len();
         let input = match unsafe {
             guard::raw::check::<
                 Self::Incoming,
                 Q,
-                flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible>,
-                mem::MaybeUninit<response::Head<'d>>,
-                Tag,
+                flow::raw::Receiver<'d, task::Buffer<'d, Q>, Infallible, Infallible>,
                 G,
                 S,
                 O,
-                F,
-                event::Retirement,
-                conn::Id<'d, ID>,
-                M,
-                P,
+                X,
                 false,
             >(input, method, app, ledger, carrier, turn)
         } {
@@ -309,7 +255,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
             Err(control) => return control,
         };
         match unsafe {
-            seed::raw::request::<Self::Incoming, Q, C, Tag, O, F, conn::Id<'d, ID>, M, P, false>(
+            seed::raw::request::<Self::Incoming, Q, O, X, false>(
                 input, ids, recv, ledger, carrier, turn,
             )
         } {
@@ -317,7 +263,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
                 let mut metadata = mem::ManuallyDrop::new(input.into_uninit());
                 let mut row = unsafe { metadata.as_mut_ptr().as_mut().assume_init_read() };
                 if len != 0 {
-                    row.move_to_back(Index::at::<7>());
+                    row.move_to_back(Index::at::<BUILD_LANE>());
                 }
                 ControlFlow::Continue(())
             }
@@ -335,42 +281,21 @@ pub trait Worker<'d, ID: Identity + 'd>:
         'brand,
         'env,
         Q,
-        C,
         G,
-        Tag: Copy,
         O,
         Flat,
         Case,
         Future,
         S,
         K,
-        F,
-        M,
-        P,
+        X,
         const TOTAL: usize,
-        const INDEX: usize,
         const QUOTA: usize,
     >(
-        current: SelectedInput<
-            '_,
-            '_,
-            'row,
-            'value,
-            '_,
-            '_,
-            'd,
-            Self::Incoming,
-            O,
-            F,
-            event::Retirement,
-            conn::Id<'d, ID>,
-            M,
-            P,
-            9,
-        >,
+        current: SelectedInput<'_, '_, 'row, 'value, '_, '_, 'd, Self::Incoming, O, X, 9>,
         method: &Method,
         ids: &Seq<'d>,
-        recv: Tag,
+        recv: <Self::Incoming as super::Incoming<'d>>::Tag,
         storage: task::raw::Streams<'task, 'brand, 'd, Flat, ID, Case, &'task mut [u32; TOTAL]>,
         handler: Handler<'_, 'env, 'd, K, S>,
     ) -> (
@@ -380,19 +305,17 @@ pub trait Worker<'d, ID: Identity + 'd>:
     where
         'd: 'env,
         O: credit::Origin,
-        Q: route::Own<'d, Infallible, Infallible, Codec = C>,
-        C: flow::raw::Codec<'d>,
+        Q: route::Own<'d, Infallible, Infallible>,
         Q::Head: request::Read<Q>,
         G: Guard<S>,
-        Self::Incoming: task::raw::Incoming<'d, HeadTag = Tag, BodyTag = Tag, BodyState = State>,
+        Self::Incoming: task::raw::Incoming<'d, BodyState = State>,
         Flat: Storage<'d, Quotas = [u32; TOTAL]>,
         Case: Copy
-            + schedule::raw::Variant<Flat, Value = schedule::raw::Future<Case, Future, Id<'d>>>,
+            + schedule::raw::Variant<Flat, Value = schedule::raw::Future<Case, Future, Id<'d>>>
+            + Charge<[u32; TOTAL], QUOTA>,
         Future: Fiber<'d>,
         K: Copy + FnOnce((Q::Ready, &'env S, Timer<'d>)) -> Future,
-        F: rules::Policy,
-        M: life::Mode<conn::Id<'d, ID>, stream::Key, Observer: Transitions>,
-        P: Response<exchange::Id<conn::Id<'d, ID>, stream::Key>>,
+        X: lane::Plan<'d, Conn = conn::Id<'d, ID>, Evidence = event::Retirement>,
     {
         let super::Input {
             row: input,
@@ -404,17 +327,17 @@ pub trait Worker<'d, ID: Identity + 'd>:
             guard::raw::check::<
                 Self::Incoming,
                 Q,
-                flow::raw::Receiver<'d, C::Buffer, Infallible, Infallible, admit::Buffered>,
-                mem::MaybeUninit<response::Head<'d>>,
-                Tag,
+                flow::raw::Receiver<
+                    'd,
+                    task::Buffer<'d, Q>,
+                    Infallible,
+                    Infallible,
+                    admit::Buffered,
+                >,
                 G,
                 S,
                 O,
-                F,
-                event::Retirement,
-                conn::Id<'d, ID>,
-                M,
-                P,
+                X,
                 false,
             >(input, method, *handler.state, ledger, carrier, turn)
         } {
@@ -422,7 +345,7 @@ pub trait Worker<'d, ID: Identity + 'd>:
             Err(control) => return (control, ControlTurn::idle()),
         };
         let mut input = match unsafe {
-            seed::raw::request::<Self::Incoming, Q, C, Tag, O, F, conn::Id<'d, ID>, M, P, true>(
+            seed::raw::request::<Self::Incoming, Q, O, X, true>(
                 input, ids, recv, ledger, carrier, turn,
             )
         } {
@@ -431,16 +354,18 @@ pub trait Worker<'d, ID: Identity + 'd>:
             Err(code) => return (ControlFlow::Break(code), ControlTurn::idle()),
         };
         let metadata = input.as_mut_ptr();
-        let pointer =
-            unsafe { (*metadata.as_ptr()).as_mut_ptr() }
-                .cast::<Product<'d, Tag, Q, admit::Finished>>();
+        let pointer = unsafe { (*metadata.as_ptr()).as_mut_ptr() }.cast::<Product<
+            'd,
+            Self::Incoming,
+            Q,
+            admit::Finished,
+        >>();
         let value = unsafe { input.project(pointer) };
         let row = unsafe { metadata.as_ptr().read() };
         let turn = unsafe {
-            storage
-                .finished::<Self::Incoming, Q, C, Tag, O, Future, S, K, F, M, INDEX, QUOTA, true>(
-                    row, value, ledger, carrier, handler, turn.mode,
-                )
+            storage.finished::<Self::Incoming, Q, O, Future, S, K, X::Fields, X::Mode, QUOTA, phase::Occupied>(
+                row, value, ledger, carrier, handler, turn.mode,
+            )
         };
         (ControlFlow::Continue(()), turn)
     }

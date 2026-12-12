@@ -186,7 +186,7 @@ fn priority_self_dependency() {
         Priority::parse(h, &[0, 0, 0, 1, 0])
             == Err(ParseError::Dependency {
                 stream: h.stream_id,
-                dependency: Id::new(1).expect("fixture domain"),
+                dependency: Id::FIRST_CLIENT,
             })
     );
 }

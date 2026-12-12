@@ -1,13 +1,10 @@
-use crate::{
-    runtime::{H1, paths::Paths},
-    types::Lifetimes,
-};
+use crate::{runtime::paths::Paths, types::Lifetimes};
 
 pub(crate) struct Attrs {
     pub(crate) required_gzip: bool,
     max_body: Option<syn::Expr>,
     date: bool,
-    server: bool,
+    gzip: bool,
 }
 
 impl Attrs {
@@ -15,7 +12,7 @@ impl Attrs {
         required_gzip: false,
         max_body: None,
         date: true,
-        server: true,
+        gzip: true,
     };
 
     pub(crate) fn take(source: &mut Vec<syn::Attribute>) -> syn::Result<Self> {
@@ -42,16 +39,22 @@ impl Attrs {
                 attr.parse_nested_meta(|meta| {
                     if meta.path.is_ident("date") {
                         attrs.date = false;
-                    } else if meta.path.is_ident("server") {
-                        attrs.server = false;
+                    } else if meta.path.is_ident("gzip") {
+                        attrs.gzip = false;
                     } else {
-                        return Err(
-                            meta.error("unknown #[skip(...)] target; expected `date` | `server`")
-                        );
+                        return Err(meta.error(
+                            "unknown #[skip(...)] target; expected `date` | `gzip`",
+                        ));
                     }
                     Ok(())
                 })?;
             }
+        }
+        if attrs.required_gzip && !attrs.gzip {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "#[gzip(required)] conflicts with #[skip(gzip)]",
+            ));
         }
         source.retain(|attr| {
             let name = attr.path();
@@ -68,7 +71,6 @@ pub(crate) fn build(
     output: Option<&syn::Type>,
     retained: bool,
     attrs: &Attrs,
-    h1: H1<'_>,
 ) -> proc_macro2::TokenStream {
     use quote::quote;
     let ns_http = &paths.http;
@@ -76,53 +78,43 @@ pub(crate) fn build(
         Some(value) => quote!(#value),
         None => quote!(1024 * 1024),
     };
-    let policy = match h1 {
-        H1::Available(_) => {
-            let ns_h1 = &paths.h1;
-            let mode = match output {
-                Some(_) if attrs.required_gzip => quote!(#ns_h1::route::Mode::RequiredGzip),
-                Some(_) if retained => quote!(#ns_h1::route::Mode::Gzip),
-                Some(output) => {
-                    let lifetime = syn::Lifetime::new("'static", proc_macro2::Span::call_site());
-                    let ty = Lifetimes::new(output).response(&lifetime, None, &[]);
-                    quote! {
-                        match <#ty as #ns_http::payload::response::dispatch::Emit<
-                            'static, 'static, #name,
-                        >>::BODY {
-                            #ns_http::payload::Kind::Inline => #ns_h1::route::Mode::Gzip,
-                            #ns_http::payload::Kind::Static | #ns_http::payload::Kind::Stream =>
-                                #ns_h1::route::Mode::Plain,
-                        }
-                    }
-                }
-                None => quote!(#ns_h1::route::Mode::Plain),
-            };
-            let date = if attrs.date {
-                quote!(Include)
-            } else {
-                quote!(Omit)
-            };
-            let server = if attrs.server {
-                quote!(Include)
-            } else {
-                quote!(Omit)
+    let route = quote!(#ns_http::payload::response::dispatch::route);
+    let mode = match output {
+        Some(_) if !attrs.gzip => quote!(#route::Mode::Plain),
+        Some(_) if attrs.required_gzip => quote!(#route::Mode::RequiredGzip),
+        Some(_) if retained => quote!(#route::Mode::Gzip),
+        Some(output) => {
+            let lifetime = syn::Lifetime::new("'static", proc_macro2::Span::call_site());
+            let ty = Lifetimes::new(output).response(&lifetime, None, &[]);
+            let emit = quote! {
+                <#ty as #ns_http::payload::response::dispatch::Emit<'static, 'static, #name>>
             };
             quote! {
-                impl #params #ns_h1::route::PolicyOf for #name {
-                    const POLICY: #ns_h1::route::Policy = #ns_h1::route::Policy::new(
-                        #mode,
-                        #ns_http::h1::head::response::Date::#date,
-                        #ns_http::h1::head::response::Server::#server,
-                    );
+                match #emit::BODY {
+                    #ns_http::payload::Kind::Inline
+                        if #emit::MAX_LEN < <#ns_http::payload::compress::Gzip
+                            as #ns_http::payload::compress::Compression>::OPTIONAL_MIN =>
+                        #route::Mode::Plain,
+                    #ns_http::payload::Kind::Inline => #route::Mode::Gzip,
+                    #ns_http::payload::Kind::Static | #ns_http::payload::Kind::Stream =>
+                        #route::Mode::Plain,
                 }
             }
         }
-        H1::Missing => quote!(),
+        None => quote!(#route::Mode::Plain),
+    };
+    let stamp = if attrs.date {
+        quote!(#ns_http::field::date::Stamp)
+    } else {
+        quote!(#ns_http::field::date::Omit)
     };
     quote! {
         impl #params #name {
             pub const MAX_BODY: usize = #max;
         }
-        #policy
+        impl #params #route::PolicyOf for #name {
+            type Stamp = #stamp;
+            const POLICY: #route::Policy = #route::Policy::new(#mode);
+        }
     }
 }

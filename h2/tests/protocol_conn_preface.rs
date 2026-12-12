@@ -114,7 +114,7 @@ fn server_blocks_early_ping() {
             kind: 6,
             ack: Ack::Required,
             stream,
-        }) if stream == Id::new(0).expect("fixture domain")
+        }) if stream == Id::CONNECTION
     ));
 }
 
@@ -133,7 +133,7 @@ fn client_blocks_early_ping() {
             kind: 6,
             ack: Ack::Required,
             stream,
-        }) if stream == Id::new(0).expect("fixture domain")
+        }) if stream == Id::CONNECTION
     ));
 }
 
@@ -175,7 +175,7 @@ fn rejects_initial_ack() {
             kind: 4,
             ack: Ack::Complete,
             stream,
-        }) if stream == Id::new(0).expect("fixture domain")
+        }) if stream == Id::CONNECTION
     ));
 }
 

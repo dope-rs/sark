@@ -61,12 +61,11 @@ fn cold_fragments_no_alloc() {
     .try_encode(&mut input)
     .expect("QPACK fixture");
 
-    let (_, counts) = Tracker::usage(|| {
+    Tracker::no_alloc(|| {
         for byte in &input {
             assert_eq!(decoder.ingest(slice::from_ref(byte)), Ok(1));
         }
     });
-    assert_eq!(counts, (0, 0));
     assert_eq!(decoder.insert_count(), 1);
 }
 
@@ -86,7 +85,7 @@ fn cold_streams_no_alloc() {
             .expect("stream type owner")
     });
 
-    let (_, counts) = Tracker::usage(|| {
+    Tracker::no_alloc(|| {
         Receive::new(&mut conn)
             .append(Id::new(2).expect("stream id"), control, Boundary::More)
             .expect("fixed QPACK test contract must hold");
@@ -97,5 +96,4 @@ fn cold_streams_no_alloc() {
             .append(Id::new(10).expect("stream id"), decoder, Boundary::More)
             .expect("fixed QPACK test contract must hold");
     });
-    assert_eq!(counts, (0, 0));
 }

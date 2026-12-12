@@ -5,7 +5,7 @@ use crate::{
             self, duplex,
             handle::{
                 dispatch,
-                head::{Head, Names, target},
+                head::{Head, Names, policy_ty, target},
             },
         },
         spec,
@@ -21,22 +21,49 @@ pub(in crate::app::serve::handle) fn build<M>(
     connect: duplex::Connect,
 ) -> Head {
     let symbols = &spec.state_generics;
-    let [n_name, n_slot] = symbols.idents(["__name", "__slot"]);
+    let [
+        n_name,
+        n_slot,
+        n_field,
+        n_input,
+        n_known,
+        n_mbytes,
+        n_mkey,
+        n_proto,
+        n_kept,
+        n_tag,
+        n_value,
+        v_this,
+        inputs @ ..,
+    ] = symbols.idents([
+        "__name",
+        "__slot",
+        "__field",
+        "__input",
+        "__known",
+        "__method_bytes",
+        "__method_key",
+        "__protocol",
+        "__retained",
+        "__tag",
+        "__value",
+        "this",
+        "__method",
+        "__target",
+        "__route_protocol",
+        "__SARK_PATH_ONLY",
+        "__SARK_LINE",
+    ]);
+    let [n_method, n_target, n_rproto, only, line] = &inputs;
     use quote::{format_ident, quote};
 
     let ns_core = &paths.core;
     let ns_http = &paths.http;
-    let vis = &spec.vis;
     let prepared = format_ident!("{}Head", spec.name);
     let policy = format_ident!("{}Policy", spec.name);
     let choice = format_ident!("{}HeadRoute", spec.name);
     let select = format_ident!("{}HeadSelection", spec.name);
     let cause_id = format_ident!("{}HeadCause", spec.name);
-    let env = symbols.lifetime("env");
-    let requests: Vec<_> = entries
-        .iter()
-        .map(|item| item.entry.schema(paths, spec.state.ty(), &env))
-        .collect();
     let params: Vec<_> = (0..entries.len())
         .map(|index| symbols.ident(&format!("__HeadRequest{index}")))
         .collect();
@@ -47,11 +74,9 @@ pub(in crate::app::serve::handle) fn build<M>(
     });
     let args = (!params.is_empty()).then(|| quote!(<#( #params, )*>));
     let path = format_ident!("{}HeadPath", spec.name);
-    let (path_ty, choose, project) = target::plan(paths, entries, &params, &choice, &path);
-    let policy_t = match requests.is_empty() {
-        true => quote!(#policy),
-        false => quote!(#policy<#( #requests, )*>),
-    };
+    let (path_ty, choose, project) =
+        target::plan(paths, entries, &params, (&choice, &args), (&path, &decls));
+    let policy_t = policy_ty(spec, entries);
     let mut bounds = proc_macro2::TokenStream::new();
     let defs: Vec<_> = entries
         .iter()
@@ -77,87 +102,44 @@ pub(in crate::app::serve::handle) fn build<M>(
             }
         })
         .collect();
-    let mut causes_t = Vec::new();
-    let mut causes_a = Vec::new();
-    let causes: Vec<_> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            let variant = &item.prepared;
-            let request = &requests[index];
-            item.entry.request.any().then(|| {
-                let param = symbols.ident(&format!("__Cause{index}"));
-                causes_a.push(quote!(<#request as #ns_http::request::Fields>::Error));
-                causes_t.push(param.clone());
-                quote!(#variant(#param),)
-            })
-        })
-        .collect();
-    let cause = if causes.is_empty() {
-        quote!(::core::convert::Infallible)
-    } else {
-        quote!(#cause_id<#( #causes_a, )*>)
-    };
-    let cause_ty = (!causes.is_empty()).then(|| {
+    let variants: Vec<_> = entries.iter().map(|item| &item.prepared).collect();
+    let matcher = spec
+        .route_plan
+        .compile(paths, symbols, &inputs, &choice, &variants);
+    let arms = entries.iter().zip(&params).map(|(item, request)| {
+        let variant = &item.prepared;
         quote! {
-            #[doc(hidden)]
-            #[derive(::core::fmt::Debug)]
-            #vis enum #cause_id<#( #causes_t, )*> {
-                #( #causes )*
+            #path::#variant(_) => {
+                let ::core::option::Option::Some(#n_slot) =
+                    <#request as #ns_http::request::Fields>::span(#n_name)
+                else {
+                    return #ns_http::field::metadata::section::rules::Disposition::Discard;
+                };
+                let #n_slot =
+                    <<#request as #ns_http::request::Fields>::Header
+                        as #ns_http::request::Slot>::into_tag(#n_slot);
+                #ns_http::field::metadata::section::rules::Disposition::Tagged(
+                    #ns_http::field::metadata::section::storage::Tag::user(#n_slot),
+                )
             }
         }
     });
-    let variants: Vec<_> = entries.iter().map(|item| &item.prepared).collect();
-    let heads = spec.route_plan.compile(paths, symbols, &choice, &variants);
-    let dispo: Vec<proc_macro2::TokenStream> = entries
-        .iter()
-        .zip(&params)
-        .map(|(item, request)| {
-            let variant = &item.prepared;
-            quote! {
-                #path::#variant(_) => {
-                    let ::core::option::Option::Some(#n_slot) =
-                        <#request as #ns_http::request::Fields>::span(#n_name)
-                    else {
-                        return #ns_http::field::metadata::section::rules::Disposition::Discard;
-                    };
-                    let #n_slot =
-                        <<#request as #ns_http::request::Fields>::Header
-                            as #ns_http::request::Slot>::into_tag(#n_slot);
-                    #ns_http::field::metadata::section::rules::Disposition::Tagged(
-                        #ns_http::field::metadata::section::storage::Tag::user(#n_slot),
-                    )
-                }
-            }
-        })
-        .collect();
     let names = Names {
         prepared_ident: prepared,
         head_plan_ident: policy,
         head_plan: policy_t,
         head_route_ident: choice,
         head_selection_ident: select,
-        cause,
+        cause: cause_id,
     };
     let built = {
-        let [n_field, n_input] = symbols.idents(["__field", "__input"]);
-        let [n_known, n_method] = symbols.idents(["__known", "__method"]);
-        let n_mbytes = symbols.ident("__method_bytes");
-        let n_mkey = symbols.ident("__method_key");
-        let [n_proto, n_kept] = symbols.idents(["__protocol", "__retained"]);
-        let n_rproto = symbols.ident("__route_protocol");
-        let [n_tag, n_target] = symbols.idents(["__tag", "__target"]);
-        let [n_value, v_this] = symbols.idents(["__value", "this"]);
-        use quote::quote;
-
         let requests = &params;
         let clause = (!bounds.is_empty()).then(|| quote!(where #bounds));
         let variants = &defs;
         let plan = &names.head_plan_ident;
-        let only = symbols.ident("__SARK_PATH_ONLY");
         let route = &names.head_route_ident;
         let select = &names.head_selection_ident;
-        let matcher = heads;
+        let vis = spec.vis.item([plan, select]);
         let retain = quote! {
             false #(
                 || <#requests as #ns_core::route::Schema>::AUTHORITY
@@ -185,16 +167,16 @@ pub(in crate::app::serve::handle) fn build<M>(
                     && ::core::matches!(self.selected.target, #path::Waiting(::core::option::Option::None))
                     && self.protocol.is_none()
                 {
-                    if let ::core::option::Option::Some(route) = Self::select::<true>(
+                    if let ::core::option::Option::Some(route) = Self::select::<true, false>(
                         #ns_http::method::Known::Connect, b"*", ::core::option::Option::None,
                     ) {
-                        self.choose::<true>(route, ::core::option::Option::None);
+                        self.choose::<true, false, ()>(route, ::core::option::Option::None, ::core::option::Option::None);
                     }
                 }
             }
         });
-        let arms = dispo;
         let method = &methods.head_method_key;
+        let mask = &methods.method_mask;
         let (key, proto) = match variants.is_empty() {
             true => (quote!(_), quote!(_)),
             false => (quote!(#n_method), quote!(#n_rproto)),
@@ -238,7 +220,7 @@ pub(in crate::app::serve::handle) fn build<M>(
 
             impl #decls #plan #args #clause {
                 #[inline(always)]
-                fn select<const #only: ::core::primitive::bool>(
+                fn select<const #only: ::core::primitive::bool, const #line: ::core::primitive::bool>(
                     #key: #ns_http::method::Known,
                     #n_target: &[::core::primitive::u8],
                     #proto: ::core::option::Option<&[::core::primitive::u8]>,
@@ -254,11 +236,11 @@ pub(in crate::app::serve::handle) fn build<M>(
                     &mut self,
                     #n_kept: &#ns_http::o3::buffer::pool::Span,
                 ) -> #ns_http::field::metadata::block::Validation {
-                    let (#n_method, #n_target) = match (self.method, &self.selected.target) {
+                    let (#n_method, #n_target, end) = match (self.method, &self.selected.target) {
                         (
                             ::core::option::Option::Some(#n_method),
-                            #path::Waiting(::core::option::Option::Some(#n_target)),
-                        ) => (#n_method, #n_target.clone()),
+                            #path::Waiting(::core::option::Option::Some((#n_target, end))),
+                        ) => (#n_method, #n_target.clone(), *end),
                         _ => return #ns_http::field::metadata::block::Validation::Valid,
                     };
                     let #n_rproto = match self.protocol.as_ref() {
@@ -272,11 +254,18 @@ pub(in crate::app::serve::handle) fn build<M>(
                         }
                         ::core::option::Option::None => ::core::option::Option::None,
                     };
-                    let ::core::option::Option::Some(target) = #ns_http::request::query::Entries::target(#n_kept, #n_target) else {
+                    let ::core::option::Option::Some(target) =
+                        #ns_http::request::query::Entries::target(#n_kept, #n_target.clone())
+                    else {
                         return #ns_http::field::metadata::block::Validation::Malformed;
                     };
-                    if let ::core::option::Option::Some(route) = Self::select::<false>(#n_method, target.as_bytes(), #n_rproto) {
-                        self.choose::<false>(route, ::core::option::Option::Some(&target));
+                    let ::core::option::Option::Some((path, mut query)) = target.split_at(end) else {
+                        return #ns_http::field::metadata::block::Validation::Malformed;
+                    };
+                    if let ::core::option::Option::Some(route) = Self::select::<true, false>(#n_method, path, #n_rproto) {
+                        self.choose::<false, true, _>(
+                            route, ::core::option::Option::Some(#n_target), query.as_mut(),
+                        );
                     }
                     #ns_http::field::metadata::block::Validation::Valid
                 }
@@ -291,6 +280,24 @@ pub(in crate::app::serve::handle) fn build<M>(
                 fn finish(#mutable self) -> Self::Selection {
                     #finish
                     self.selected
+                }
+            }
+
+            impl #decls #ns_http::h1::head::line::Capture for #plan #args
+                #clause
+            {
+
+                fn query<const LINE: ::core::primitive::bool>(
+                    &mut self,
+                    method: #ns_http::method::Known,
+                    path: &[::core::primitive::u8],
+                    query: &mut #ns_http::request::query::Entries<'_, false, #ns_http::request::query::Uri<LINE>>,
+                ) {
+                    if let ::core::option::Option::Some(route) = Self::select::<true, false>(method, path, ::core::option::Option::None) {
+                        self.choose::<true, false, _>(route, ::core::option::Option::None, ::core::option::Option::Some(query));
+                    } else {
+                        self.selected.target = #path::Missing;
+                    }
                 }
             }
 
@@ -359,14 +366,20 @@ pub(in crate::app::serve::handle) fn build<M>(
                         Self,
                     >,
                 ) -> #ns_http::field::metadata::block::Validation {
+                    let #n_known = #n_input.method();
                     let (
                         #v_this,
                         #n_field,
                         #n_kept,
                     ) = #n_input.into_parts();
-                    let #n_mbytes = #n_field.value;
-                    #method
-                    #v_this.method = #n_mkey;
+                    #v_this.method = match #n_known {
+                        ::core::option::Option::Some(#n_mkey) => ((#mask) & #n_mkey.bit() != 0).then_some(#n_mkey),
+                        ::core::option::Option::None => {
+                            let #n_mbytes = #n_field.value;
+                            #method
+                            #n_mkey
+                        }
+                    };
                     #v_this.resolve(#n_kept)
                 }
 
@@ -376,10 +389,7 @@ pub(in crate::app::serve::handle) fn build<M>(
                     let (#v_this, #n_tag, #n_value, #n_kept) = #n_input.into_parts();
                     match #n_tag {
                         #ns_http::field::metadata::section::storage::Tag::PATH => {
-                            if ::core::matches!(#v_this.selected.target, #path::Waiting(_)) {
-                                #v_this.selected.target = #path::Waiting(::core::option::Option::Some(#n_value));
-                                return #v_this.resolve(#n_kept);
-                            }
+                            return #v_this.resolve(#n_kept);
                         }
                         #ns_http::field::metadata::section::storage::Tag::AUTHORITY =>
                             #v_this.selected.authority = ::core::option::Option::Some(#n_value),
@@ -400,7 +410,6 @@ pub(in crate::app::serve::handle) fn build<M>(
     Head {
         names,
         plan: built,
-        causes: quote!(#cause_ty),
         method: methods.head_method_key.clone(),
     }
 }

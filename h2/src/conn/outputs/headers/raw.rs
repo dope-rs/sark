@@ -4,7 +4,6 @@ use core::{
     ops::ControlFlow,
     ptr,
 };
-use dynamic::table::delta;
 use o3::buffer::{
     pool, resident, segments, storage,
     write::{self, Sink as _, consume},
@@ -12,19 +11,48 @@ use o3::buffer::{
 use sark_core::manifold::stream::Boundary;
 use sark_http::{
     field,
-    payload::{compress::dynamic, response},
+    payload::{compress::dynamic::table::delta, response},
 };
 
 use crate::conn::outputs::headers::Encoder;
 use crate::{
     conn::{
         self, config,
-        outputs::{self, modes, wire},
+        outputs::{self, limits, modes, wire},
     },
-    frame::{self, numbers},
+    frame::{
+        self,
+        numbers::{self, Limit},
+    },
     hpack::encode,
     stream,
 };
+
+pub(in crate::conn) fn tail<'a, S: field::Source>(
+    headers: &Encoder,
+    outbound: Option<&'a mut outputs::Outbound<'_>>,
+    peer: &config::Settings,
+    body: usize,
+) -> Option<&'a mut [MaybeUninit<u8>]> {
+    let out = outbound?;
+    let upper = S::SECTION_SIZE?.checked_add(limits::Capacity::BLOCK_SLACK)?;
+    let capacity = headers.blocks.capacity().get() as usize;
+    if (upper > Limit::DEFAULT.into_usize() && upper > peer.max_frame_size.into_usize())
+        || capacity <= 2 * (upper + frame::HEADER_LEN)
+    {
+        return None;
+    }
+    let block = if body == 0 {
+        capacity
+    } else {
+        2 * (upper + frame::HEADER_LEN)
+    };
+    if out.room::<modes::Buffered>()? < block + body {
+        return None;
+    }
+    // SAFETY: room excludes both reservations, live ring bytes and retained payloads.
+    unsafe { out.bytes.tail(block + body) }
+}
 
 pub(in crate::conn) fn prepare<S: field::Source>(
     headers: &mut Encoder,
@@ -36,7 +64,7 @@ pub(in crate::conn) fn prepare<S: field::Source>(
 ) -> Result<(), conn::Error> {
     let frames = wire::Frames::new(peer.max_frame_size, target.id(), effect.boundary());
 
-    let bytes = headers.tail::<S>(outbound, peer);
+    let bytes = tail::<S>(headers, outbound, peer, 0);
     let block = block(headers, bytes, source, peer, &frames)?;
     headers.prepared(block, target, effect);
     Ok(())
@@ -53,15 +81,11 @@ pub(in crate::conn) fn inline<S: field::Source>(
     let (first, rest) = unsafe { bytes.split_at_mut_unchecked(frame::HEADER_LEN) };
     first.write_copy_of_slice(&frames.first);
     let mut count = frame::HEADER_LEN as u32;
-    let spare = unsafe { write::raw::Spare::from_parts(rest, &mut count) };
+    let spare = write::raw::Spare::from_parts(rest, &mut count);
     let last = headers.block(source, peer, frames.wire(spare), None)?;
     // SAFETY: the first header and the committed sink initialized the prefix.
     unsafe {
-        finish(
-            frames,
-            bytes.get_unchecked_mut(..count as usize).assume_init_mut(),
-            last,
-        );
+        finish(bytes.get_unchecked_mut(..count as usize).assume_init_mut(), last);
         Ok(NonZero::new_unchecked(count))
     }
 }
@@ -114,32 +138,33 @@ fn held<S: field::Source>(
         frames.wire(write::raw::Spare::from(&mut bytes)),
         method,
     )?;
-    unsafe { finish(frames, &mut bytes, last) };
+    unsafe { finish(&mut bytes, last) };
     Ok(wire::Block::Held(bytes))
 }
 
 /// # Safety
-/// The committed wire contains a frame header directly before its `used` trailing bytes.
-unsafe fn finish(frames: &wire::Frames, bytes: &mut [u8], used: usize) {
-    let end = bytes.len() - used;
+/// `used` is the final frame length returned by the same committed wire.
+unsafe fn finish(bytes: &mut [u8], used: u32) {
+    let end = bytes.len() - used as usize;
     // SAFETY: the caller committed the final frame on this same exclusive output.
     let last = unsafe { bytes.get_unchecked_mut(end - frame::HEADER_LEN..end) };
-    last[..3].copy_from_slice(&frames.max.take(used).wire_bytes());
+    // SAFETY: the wire bounded the final frame by its 24-bit limit.
+    let length = unsafe { numbers::Length::from_proven(used) };
+    last[..3].copy_from_slice(&length.wire_bytes());
     last[4] |= numbers::Flags::END_HEADERS;
 }
 
 fn apply(encoder: &mut encode::Encoder) {
-    use delta::raw::Source as _;
-
-    // SAFETY: the same finished journal remains exclusive until publication.
-    unsafe { encoder.finished() }.apply();
+    let (table, pending) = encoder.journal();
+    // SAFETY: publication retains the same unapplied journal and table.
+    unsafe { delta::raw::Commit::resume(table, pending) }.apply();
     encoder.finish_block();
 }
 
 /// # Safety
 /// block is initialized, exclusively held, and belongs to owner's finished
 /// journal. Continue and Err consume it; Break leaves it initialized.
-unsafe fn publish<const DATA: bool>(
+unsafe fn publish(
     encoder: &mut encode::Encoder,
     blocks: &pool::Pool,
     outbound: &mut outputs::Outbound<'_>,
@@ -152,7 +177,7 @@ unsafe fn publish<const DATA: bool>(
             // Preparation initialized this admitted suffix of the same unchanged ring.
             unsafe { outbound.bytes.publish([], len.get() as usize) };
             apply(encoder);
-            return Ok(ControlFlow::Continue(if DATA { body.take() } else { None }));
+            return Ok(ControlFlow::Continue(body.take()));
         }
         wire::Block::Held(held) => ptr::from_mut(held),
     };
@@ -166,7 +191,7 @@ unsafe fn publish<const DATA: bool>(
             outbound.full::<modes::Retained>(wire_len)
         } else {
             let mark = outbound.head.after(outbound.bytes.len());
-            let mut slot = match outbound.payloads.try_reserve(u64::MAX) {
+            let slot = match outbound.payloads.try_reserve(u64::MAX) {
                 Ok(slot) => slot,
                 Err(error) => {
                     encoder.discard();
@@ -174,15 +199,9 @@ unsafe fn publish<const DATA: bool>(
                     return Err(conn::Error::Egress(error));
                 }
             };
-            unsafe {
-                slot.wire_body()
-                    .write(segments::raw::Data::from(storage::NonEmpty::<
-                        storage::Shared<resident::State<'_>>,
-                    >::from(
-                        storage::NonEmpty::<storage::Shared>::from(held.read()),
-                    )));
-                slot.publish_wire(stream, mark, positive);
-            }
+            let held = storage::NonEmpty::<storage::Shared>::from(unsafe { held.read() });
+            let body = storage::NonEmpty::<storage::Shared<resident::State<'_>>>::from(held);
+            slot.wire(stream, mark, positive, segments::raw::Data::from(body));
             apply(encoder);
             return Ok(ControlFlow::Continue(None));
         }
@@ -208,7 +227,7 @@ unsafe fn publish<const DATA: bool>(
 /// # Safety
 /// This writer selected this initialized block under the same exclusive connection loan.
 /// An unpublished ring tail must remain intact until this call.
-pub(in crate::conn) unsafe fn commit<const DATA: bool>(
+pub(in crate::conn) unsafe fn commit(
     headers: &mut Encoder,
     outbound: &mut outputs::Outbound<'_>,
     key: stream::Key,
@@ -216,7 +235,7 @@ pub(in crate::conn) unsafe fn commit<const DATA: bool>(
     let slot = ptr::from_mut(&mut headers.prepared);
     let selected = unsafe { (&mut *slot).as_mut_slice().as_mut_ptr() };
     let block = unsafe { &raw mut (*selected).block };
-    match unsafe { publish::<DATA>(&mut headers.encoder, &headers.blocks, outbound, key, block) } {
+    match unsafe { publish(&mut headers.encoder, &headers.blocks, outbound, key, block) } {
         Ok(ControlFlow::Break(full)) => Ok(ControlFlow::Break(full)),
         Ok(ControlFlow::Continue(body)) => {
             let effect = unsafe { (&raw const (*selected).effect).read() };
@@ -252,7 +271,7 @@ pub(in crate::conn) fn encode<S: field::Source>(
     // SAFETY: this local block came from the same exclusive finished journal.
     // The leaf consumes it on Continue/Err and leaves it live only on Break.
     match unsafe {
-        publish::<false>(
+        publish(
             &mut headers.encoder,
             &headers.blocks,
             outbound,

@@ -2,11 +2,12 @@
 
 use core::num::NonZero;
 
-use o3::base::num::bounded;
+use o3::{base::num::bounded, depot::map::keyed::spool};
 use sark_core::manifold::stream::{Boundary, Section};
 use sark_http::{field::metadata::block::Content, payload::response::Method};
 
 mod key;
+mod sealed;
 
 pub use key::Key;
 
@@ -77,6 +78,22 @@ impl Nonzero {
 
     pub(crate) const fn get(self) -> Id {
         Id::encode(self.0.get())
+    }
+}
+
+pub(crate) const FRONT: usize = 1024;
+
+impl spool::Stamp for Nonzero {
+    fn ordinal(self) -> u64 {
+        u64::from(self.0.get() >> 1)
+    }
+
+    fn hash(self) -> u64 {
+        u64::from(
+            self.0
+                .get()
+                .wrapping_add(self.0.get() >> 1 >> FRONT.trailing_zeros()),
+        )
     }
 }
 

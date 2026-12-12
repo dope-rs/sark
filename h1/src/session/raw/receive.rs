@@ -1,148 +1,197 @@
 use crate::{
+    Cursor,
     server::deadline,
-    session::{self, Slot},
+    session,
     wire::{
-        self, InputError,
+        self,
         body::{Complete, Payload},
         head::Connection,
         parsing::Rejection,
     },
 };
-use core::{num::NonZero, ptr, task::Poll};
+use core::{
+    borrow::Borrow,
+    num::NonZero,
+    ops::RangeTo,
+    ptr::{self, NonNull},
+    task::Poll,
+};
 use dope::{
     core::driver::route::Identity,
-    manifold::network::{conn::egress::exec, listener::conn, wire::Spec},
-    net::link::egress::data,
+    manifold::network::{listener::conn, wire::Spec},
 };
-use o3::mem::slot;
+use o3::{buffer, buffer::bytes::window::Snapshot, mem::slot};
 use sark_core::{
     body::{self, admit, credit, flow, ingress},
     decode,
     life::{self, exchange, sequence},
-    manifold::Content,
     route,
 };
-use sark_http::h1::framing;
+use sark_http::{h1::framing::RequestBody, payload::fixed};
 
-pub(super) struct Decode<'s, S> {
-    pub(super) frame: framing::RequestBody<admit::Bound<NonZero<usize>>>,
-    pub(super) scan: &'s mut S,
-}
+type Buffered<'ranges, 'root, 'd, C> =
+    Result<Option<(super::Received<'ranges, 'root, 'd, C>, super::Scan<'d, C>)>, Rejection<'d>>;
 
 #[derive(Default)]
 pub struct Receive {
     pub chunked: wire::raw::Chunked,
     pub ranges: ingress::Ranges,
     pub(in crate::session) discard: usize,
+    pub(in crate::session) partial: bool,
 }
 
 impl Receive {
+    pub(super) fn advance(
+        &mut self,
+        prefix: buffer::raw::Input<&mut Cursor<'_, '_>, RangeTo<usize>>,
+        connect: &mut Connection,
+        discard: usize,
+        next: Connection,
+    ) {
+        let (rest, prefix) = prefix.into_parts();
+        match rest {
+            Cursor::Borrowed((_, bytes)) => {
+                // SAFETY: the admitted prefix belongs to these unchanged visible bytes.
+                *bytes = unsafe { bytes.get_unchecked(prefix.end..) };
+            }
+            Cursor::Buffered(source) => {
+                // SAFETY: the snapshot owns the exact visible bytes of this cursor.
+                Snapshot::consume(unsafe { buffer::raw::Input::from_parts(&mut **source, prefix) });
+            }
+        }
+        if discard != 0 {
+            self.discard = discard - rest.consume_max(discard);
+        }
+        *connect = connect.join(next);
+    }
+
     /// # Safety
     /// The empty route root has the supplied Fixed/Chunked layouts and tags.
-    /// Its ranges and state are the original disjoint fields; head facts retain their issuer.
+    /// Its ranges and state are disjoint. A fresh head ends in its unchanged origin.
     pub(super) unsafe fn buffered<
         'root,
         'ranges,
         'input,
         'cursor: 'input,
         'fresh: 'input,
+        'env,
         'd: 'root,
-        const FRESH: bool,
         const FULL: bool,
         const BUILD: bool,
-        Tag: Copy,
-        Root,
+        const OP: usize,
+        D,
         Q,
         P,
-        Line,
         O,
-        K: Copy,
+        ID,
+        W,
+        L,
         E,
     >(
         &'ranges mut self,
-        state: &'root mut Root,
-        head: &session::raw::Parsed<O, Q::RawHeaders, Q::RawParams>,
-        message: session::raw::Message<K, P::Id>,
-        decoder: Decode<'_, session::raw::Scan<'d, P::Codec>>,
-        route: session::raw::InputRoute<'_, Tag, P::Work<Tag>>,
-        proof: E,
-    ) -> Result<Option<super::Received<'ranges, 'root, 'd, P::Codec>>, Rejection<'d>>
+        state: &'root mut D::Request,
+        head: &mut super::Parsed<O, Q::RawHeaders, Q::RawParams>,
+        message: session::raw::Message<conn::Id<'d, ID>, P::Id>,
+        framing: RequestBody,
+        work: [P::Work<D::Tag>; 2],
+        mut proof: E,
+    ) -> Buffered<'ranges, 'root, 'd, P::Codec>
     where
+        ID: Identity,
+        W: Spec + 'd,
+        L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
+        D: super::Head<'env, 'd, ID, W, L, OP, Schema = Q>,
         Q: route::Schema,
         P: session::raw::Buffering<'d, Q>,
         E: credit::Evidence,
-        O: session::raw::ReadHead<'input, 'cursor, 'fresh, FRESH, Q, Q::Head, Line>,
+        O: session::raw::ReadHead<'input, 'cursor, 'fresh, Q, Q::Head, D::Line>,
+        O::Head: Borrow<super::QueryInput<Q, O::Wire>>,
     {
-        let head_len = head.end.wire_len();
-        let start = if FRESH { head_len.get() as usize } else { 0 };
-        let input = head.origin.input();
-        let Decode { frame, scan } = decoder;
+        let limit = &D::LIMIT;
+        let limits = limit.chunked();
+        let frame = match framing {
+            RequestBody::Fixed(declared) => {
+                let bound = admit::Bound::try_fixed(declared, limit.maximum())
+                    .map_err(|_bound| wire::Failure::PayloadTooLarge)?;
+                if limits.is_bodyless() {
+                    return Err(wire::Failure::BadRequest.into());
+                }
+                RequestBody::Fixed(bound)
+            }
+            RequestBody::Chunked => RequestBody::Chunked,
+            RequestBody::Empty => RequestBody::Empty,
+        };
+        credit::Mutation::Head.record(&mut proof);
+        head.fields
+            .admit::<Q, O::Wire>(head.origin.head().borrow())
+            .map_err(Rejection::Close)?;
+        let mut scan = Default::default();
+        let start = head.end.wire_len().get() as usize;
         let Self {
             chunked, ranges, ..
         } = self;
         let root = ptr::from_mut(state);
         let intake = <session::raw::BodyBuffer<'d, P::Codec> as flow::raw::Buffer<'d>>::INTAKE;
         let complete = match frame {
-            framing::RequestBody::Empty => (start, Payload::Empty),
-            framing::RequestBody::Fixed(bound) if !FULL && intake == body::Intake::Discard => {
-                (start, Payload::Inline(bound))
+            RequestBody::Empty => (start, Payload::Empty),
+            RequestBody::Fixed(bound) if !FULL && intake == body::Intake::Discard => {
+                (start, Payload::Inline(bound, NonNull::dangling()))
             }
-            framing::RequestBody::Fixed(bound) => {
+            RequestBody::Fixed(bound) => {
+                let input = head.origin.input();
                 let declared = bound.declared();
                 let bytes = input.as_slice();
-                let total = start
-                    .checked_add(declared.get())
-                    .ok_or(wire::Failure::PayloadTooLarge)?;
+                let total = if const { D::LIMIT.maximum() <= usize::MAX - u32::MAX as usize } {
+                    // SAFETY: start is a u32, and fixed admission bounded declared.
+                    unsafe { start.unchecked_add(declared.get()) }
+                } else {
+                    start
+                        .checked_add(declared.get())
+                        .ok_or(wire::Failure::PayloadTooLarge)?
+                };
                 match bytes.get(start..total) {
                     Some(bytes) => {
                         <session::raw::BodyBuffer<'d, P::Codec> as flow::raw::Buffer<'d>>::scan(
-                            scan, bytes,
+                            &mut scan, bytes,
                         );
-                        (total, Payload::Inline(bound))
+                        (total, Payload::Inline(bound, NonNull::from(bytes).cast()))
                     }
                     None => {
                         let selected = root.cast::<session::raw::BufferedSlot<
                             'd,
                             Q,
                             P,
-                            Tag,
-                            K,
+                            D::Tag,
+                            conn::Id<'d, ID>,
                             NonZero<usize>,
                             wire::raw::Fixed,
                         >>();
-                        let mut pages = unsafe {
-                            slot::raw::Vacant::new(
-                                &mut *ptr::addr_of_mut!((*selected).ingress).cast(),
-                            )
-                        };
                         let used = bytes.len();
                         let bytes = bytes.get(start..).ok_or(wire::Failure::BadRequest)?;
                         let left = NonZero::<usize>::MIN.saturating_add(total - used - 1);
-                        let frame = unsafe {
+                        let (frame, pages) = unsafe {
                             wire::raw::Fixed::begin::<P::Codec>(
                                 bytes,
                                 declared,
                                 left,
-                                scan,
-                                pages.get_mut(),
+                                &mut scan,
+                                &mut *ptr::addr_of_mut!((*selected).ingress).cast(),
                                 ranges,
                             )
                         }
                         .map_err(wire::Failure::Fixed)?;
-                        // SAFETY: begin initialized this same slot before returning Ok.
-                        let pages = unsafe { pages.assume_init() };
-                        let fields = unsafe { head.retained::<FRESH, Q, Line>() }?;
+                        let fields = unsafe { head.retained::<Q, D::Line>() }?;
                         let track = admit::Track::new(bound, intake.retention());
                         unsafe {
-                            P::initialize::<BUILD, Tag, _, _, _, _>(
+                            P::initialize::<BUILD, _, _, _, _, _>(
                                 selected,
                                 session::raw::Partial {
                                     pages,
-                                    scan: *scan,
+                                    scan,
                                     track,
                                     frame,
-                                    empty: route.empty,
-                                    phase: route.fixed,
+                                    empty: D::EMPTY_TAG,
+                                    phase: (D::FIXED_TAG, work[0]),
                                 },
                                 fields,
                                 message,
@@ -153,25 +202,27 @@ impl Receive {
                     }
                 }
             }
-            framing::RequestBody::Chunked => {
-                let selected =
-                    root.cast::<session::raw::BufferedSlot<'d, Q, P, Tag, K, usize, ()>>();
-                let mut pages = unsafe {
-                    slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).ingress).cast())
-                };
-                let parsed = unsafe {
+            RequestBody::Chunked => {
+                let selected = root.cast::<session::raw::BufferedSlot<
+                    'd,
+                    Q,
+                    P,
+                    D::Tag,
+                    conn::Id<'d, ID>,
+                    usize,
+                    (),
+                >>();
+                let (parsed, pages) = unsafe {
                     chunked.decode::<P::Codec>(
-                        input,
+                        head.origin.input(),
                         start,
-                        route.limits,
-                        scan,
-                        pages.get_mut(),
+                        limits,
+                        &mut scan,
+                        &mut *ptr::addr_of_mut!((*selected).ingress).cast(),
                         ranges,
                     )
                 }
                 .map_err(wire::Failure::Chunk)?;
-                // SAFETY: decode initialized this same slot before returning either successful outcome.
-                let pages = unsafe { pages.assume_init() };
                 match parsed {
                     Some((consumed, flow)) => {
                         let payload = unsafe { chunked.payload::<P::Codec>(flow, pages, ranges) }
@@ -179,22 +230,22 @@ impl Receive {
                         (consumed, payload)
                     }
                     None => {
-                        let fields = unsafe { head.retained::<FRESH, Q, Line>() }?;
-                        let maximum = route.limits.body_bytes();
+                        let fields = unsafe { head.retained::<Q, D::Line>() }?;
+                        let maximum = limits.body_bytes();
                         let track =
                             admit::Plan::new(intake.retention(), maximum, admit::Length::Unknown)
                                 .try_open(maximum)
                                 .map_err(wire::Failure::Admission)?;
                         unsafe {
-                            P::initialize::<BUILD, Tag, _, _, _, _>(
+                            P::initialize::<BUILD, _, _, _, _, _>(
                                 selected,
                                 session::raw::Partial {
                                     pages,
-                                    scan: *scan,
+                                    scan,
                                     track,
                                     frame: (),
-                                    empty: route.empty,
-                                    phase: route.chunked,
+                                    empty: D::EMPTY_TAG,
+                                    phase: (D::CHUNKED_TAG, work[1]),
                                 },
                                 fields,
                                 message,
@@ -207,7 +258,7 @@ impl Receive {
             }
         };
         drop(proof);
-        Ok(Some(complete))
+        Ok(Some((complete, scan)))
     }
 }
 
@@ -232,7 +283,7 @@ pub(super) unsafe fn resume<
         impl Sized,
         K,
     >,
-    storage: &mut slot::raw::Vacant<'_, session::raw::BufferedInput<'d, Tag, Q, K, B, Frame>>,
+    storage: &mut slot::Vacant<'_, session::raw::BufferedInput<'d, Tag, Q, K, B, Frame>>,
     progress: Result<Option<Complete>, E>,
     input: &mut crate::Cursor<'_, '_>,
     life: &mut L,
@@ -276,7 +327,6 @@ where
             unsafe {
                 ptr::drop_in_place(ingress);
             }
-            ranges.clear();
             life.diagnostic(&error);
             turn.writer.output.reason = Some(error.body());
             return None;
@@ -294,34 +344,11 @@ where
         life.diagnostic(&failure);
         life.reject(exchange);
         unsafe { ptr::drop_in_place(ingress) };
-        ranges.clear();
         turn.writer.output.reason = Some(failure.body());
         return None;
     }
     drop(event);
     complete
-}
-
-impl Receive {
-    pub(super) fn advance(
-        &mut self,
-        rest: &mut crate::Cursor<'_, '_>,
-        connect: &mut Connection,
-        consumed: usize,
-        discard: usize,
-        next: Connection,
-    ) -> Result<(), InputError> {
-        if let Err(error) = rest.advance(consumed) {
-            self.ranges.clear();
-            return Err(error);
-        }
-        if discard != 0 {
-            self.discard = discard - rest.consume_max(discard);
-        }
-        self.ranges.clear();
-        *connect = connect.join(next);
-        Ok(())
-    }
 }
 
 pub(super) fn append<'d, C: flow::raw::Buffer<'d>, B: admit::Extent, E: credit::Evidence>(
@@ -372,31 +399,16 @@ pub(super) unsafe fn complete_parts<
     B: admit::Extent,
     Frame,
     Q: route::Schema,
-    ID,
-    W,
-    F,
-    M,
-    L,
-    A,
+    K: Copy,
+    L: sequence::Mode<K>,
 >(
-    mut storage: slot::raw::Vacant<
-        'slot,
-        session::raw::BufferedInput<'d, Tag, Q, conn::Id<'d, ID>, B, Frame>,
-    >,
+    mut storage: slot::Vacant<'slot, session::raw::BufferedInput<'d, Tag, Q, K, B, Frame>>,
     body_len: usize,
     life: &mut L,
-    exchange: exchange::Id<conn::Id<'d, ID>, u64>,
+    exchange: exchange::Id<K, u64>,
     empty: Tag,
-    writer: &mut session::Writer<'_, 'd, A, L::Session, L::Response>,
-    native: &mut Slot<'_, '_, '_, 'd, ID, W, Content<'d, F>, L::TransportTag, M>,
-) -> Option<slot::Occupied<'slot, super::InputBody<'d, Q, admit::Buffered>>>
-where
-    ID: Identity,
-    W: Spec + 'd,
-    F: data::raw::Payload<'d>,
-    M: exec::Mode,
-    L: sequence::Mode<conn::Id<'d, ID>, TransportTag: 'd>,
-{
+    reason: &mut Option<fixed::Body<'d>>,
+) -> Option<slot::Occupied<'slot, super::InputBody<'d, Q, admit::Buffered>>> {
     let selected = storage.get_mut().as_mut_ptr();
 
     let session::raw::Input {
@@ -410,7 +422,7 @@ where
     life.observe(life::Event::InputFinished(exchange));
     *tag = empty;
     let owner: slot::Occupied<'_, super::InputBody<'d, Q, admit::Open, B>> =
-        unsafe { slot::raw::Vacant::new(&mut *ptr::from_mut(body).cast()).assume_init() };
+        unsafe { slot::raw::Adopt::occupied(ptr::from_mut(body).cast()) };
     let body = match flow::raw::Receiver::buffer(owner, body_len) {
         Ok(body) => body,
         Err(rejected) => {
@@ -424,7 +436,7 @@ where
                 life,
                 exchange,
                 Rejection::Failed(wire::Failure::Admission(error)),
-                &mut writer.output.reason,
+                reason,
             );
             unsafe {
                 ptr::drop_in_place(fields);
@@ -432,7 +444,6 @@ where
             unsafe {
                 ptr::drop_in_place(ingress);
             }
-            writer.rewind(native);
             return None;
         }
     };
@@ -457,7 +468,7 @@ pub(super) unsafe fn poll_buffered<'d, Tag: Copy, R: route::Own<'d>, K: Copy>(
         Poll::Pending => return Ok(Poll::Pending),
         Poll::Ready(Ok(part)) => part,
         Poll::Ready(Err(error)) => {
-            let error = <R::Codec as flow::raw::Codec<'d>>::reject(&error);
+            let error = flow::raw::Failure::reject(&error);
             unsafe {
                 ptr::addr_of_mut!((*selected).tag).write(empty);
                 ptr::drop_in_place(ptr::addr_of_mut!((*selected).request));
@@ -470,8 +481,7 @@ pub(super) unsafe fn poll_buffered<'d, Tag: Copy, R: route::Own<'d>, K: Copy>(
         let owner: slot::Occupied<
             '_,
             session::raw::TaskRequest<'d, R, session::raw::Parts<'d, R::Codec>>,
-        > = slot::raw::Vacant::new(&mut *ptr::addr_of_mut!((*selected).request).cast())
-            .assume_init();
+        > = slot::raw::Adopt::occupied(ptr::addr_of_mut!((*selected).request));
         Ok(Poll::Ready(decode::raw::Buffered::finish::<R>(owner, part)))
     }
 }

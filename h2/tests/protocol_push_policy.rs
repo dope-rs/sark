@@ -69,7 +69,7 @@ fn accepts_push_before_ack() {
         conn
             .state()
             .streams()
-            .get(Id::new(2).expect("fixture domain")),
+            .get(Id::FIRST_SERVER),
         Some((_, value)) if value.state() == stream::State::ReservedRemote
     ));
 }
@@ -116,12 +116,7 @@ fn rejects_push_after_ack() {
             sark_h2::conn::Push::Disabled
         )))
     ));
-    assert!(
-        conn.state()
-            .streams()
-            .get(Id::new(2).expect("fixture domain"))
-            .is_none()
-    );
+    assert!(conn.state().streams().get(Id::FIRST_SERVER).is_none());
     assert!(conn.next_event().is_none());
 }
 
@@ -150,20 +145,15 @@ fn push_respects_capacity() {
         conn
             .state()
             .streams()
-            .get(Id::new(2).expect("fixture domain")),
+            .get(Id::FIRST_SERVER),
         Some((_, value)) if value.state() == stream::State::ReservedRemote
     ));
 
     Session::new(&mut conn).try_drain().expect("drain input");
     Session::new(&mut conn).assert_feed(Frame::new(1, &block).try_push(4, frame::Block::End));
-    assert!(
-        (Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol fixture"))
-            == (Some((
-                Id::new(4).expect("fixture domain"),
-                ErrorCode::RefusedStream
-            )))
+    Wire::new(conn.protocol().output().0).assert_reset(
+        Id::new(4).expect("fixture domain"),
+        ErrorCode::RefusedStream,
     );
     assert!(
         !conn
@@ -210,7 +200,7 @@ fn all_push_hpack_splits() {
             _ => None,
         }
         .expect("each HPACK boundary must emit PushPromise");
-        assert!((pushed) == (Id::new(2).expect("fixture domain")));
+        assert!((pushed) == (Id::FIRST_SERVER));
         assert!(
             headers
                 .iter()

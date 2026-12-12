@@ -1,14 +1,16 @@
-use o3::{
-    alloc,
-    depot::{capacity, map, map::compact},
-};
+use o3::{alloc, depot::capacity};
 
 mod raw;
 mod store;
 
 use core::num::NonZero;
-use store::{Counts, Store};
+use store::{Counts, Section, Store, seat::Slot};
 pub(crate) use store::{Occupied, Plan};
+
+pub(crate) struct Deferred {
+    section: Section,
+    pub(crate) required: Option<NonZero<u64>>,
+}
 
 use crate::qpack::{self, stream};
 
@@ -55,7 +57,6 @@ pub(crate) enum Error {
         capacity: usize,
         width: usize,
     },
-    Index(compact::Error),
     Length {
         len: usize,
     },
@@ -77,14 +78,21 @@ impl From<alloc::Overflow> for Error {
 /// Move-only proof that one section and its stream queue can be committed to
 /// this ledger generation without another capacity check or index lookup.
 pub(super) struct Admission<'a> {
-    slot: compact::Entry<store::raw::Table<'a, store::Free>>,
+    table: store::raw::Table<'a, store::Free>,
+    slot: Slot<'a>,
     received: u64,
     mode: Mode,
     range: Option<Range>,
 }
 
+pub(super) struct Search<'a> {
+    limit: NonZero<u64>,
+    range: &'a mut Option<Range>,
+}
+
 pub(super) struct Tracked<'a> {
-    slot: compact::Entry<store::raw::Table<'a, store::Free>>,
+    table: store::raw::Table<'a, store::Free>,
+    slot: Slot<'a>,
     counts: Counts,
     mode: Mode,
     received: u64,
@@ -125,33 +133,35 @@ impl Range {
     }
 }
 
-impl<'a> Admission<'a> {
-    /// Publishes only the winner found while this admission stays unchanged.
-    pub(super) fn select(
-        &mut self,
-        end: u64,
-        entries: impl Iterator<Item = usize>,
-    ) -> Option<qpack::Reference> {
-        let mut best = None;
-        for relative in entries {
-            let Some(required) = end.checked_sub(relative as u64).and_then(NonZero::new) else {
-                continue;
-            };
-            let index = qpack::Reference::from_count(required);
-            if matches!(self.mode, Mode::Full) && !index.is_received(self.received) {
-                continue;
-            }
-            best = Some(match best {
-                Some(current) => index.max(current),
-                None => index,
-            });
-        }
-        let index = best?;
-        self.range = Some(match self.range {
+impl Search<'_> {
+    pub(super) fn allows_after(&self, base: u64) -> bool {
+        self.limit.get() > base
+    }
+
+    pub(super) fn first(&self, end: u64) -> u64 {
+        end.saturating_sub(self.limit.get())
+    }
+
+    pub(super) fn publish(&mut self, end: u64, relative: u64) -> Option<qpack::Reference> {
+        let index = qpack::Reference::from_count(NonZero::new(end - relative)?);
+        *self.range = Some(match *self.range {
             None => Range::new(index),
             Some(range) => Range::extend(range, index),
         });
         Some(index)
+    }
+}
+
+impl<'a> Admission<'a> {
+    pub(super) fn search(&mut self, next: u64) -> Option<Search<'_>> {
+        let limit = match self.mode {
+            Mode::Full => self.received,
+            Mode::Existing(_) | Mode::Available(_) => next,
+        };
+        Some(Search {
+            limit: NonZero::new(limit)?,
+            range: &mut self.range,
+        })
     }
 
     pub(super) fn required(&self) -> u64 {
@@ -164,6 +174,7 @@ impl<'a> Admission<'a> {
     pub(super) fn track(self) -> Option<Tracked<'a>> {
         let range = self.range?;
         Some(Tracked {
+            table: self.table,
             slot: self.slot,
             counts: Counts::new(range.required, range.minimum),
             mode: self.mode,
@@ -174,7 +185,7 @@ impl<'a> Admission<'a> {
 
 impl Tracked<'_> {
     /// `false` is reserved for the native response's sole initial section.
-    pub(super) fn apply(self, visible: bool) {
+    pub(super) fn apply<const VISIBLE: bool>(self) -> Deferred {
         let bucket = match self.mode {
             Mode::Full => None,
             _ => raw::Bucket::after(self.received, self.counts.required()),
@@ -185,7 +196,13 @@ impl Tracked<'_> {
             Mode::Available(total) if step != 0 => (1, Some(total + 1)),
             Mode::Available(_) | Mode::Full => (0, None),
         };
-        store::raw::Table::apply(self.slot, self.counts, blocking, bucket, active, visible);
+        let section = self
+            .table
+            .apply(self.slot, self.counts, blocking, bucket, active, VISIBLE);
+        Deferred {
+            section,
+            required: NonZero::new(self.counts.required()),
+        }
     }
 }
 
@@ -197,12 +214,10 @@ impl Ledger {
     }
 
     pub(super) fn admit(&mut self, id: u64, limit: u64, received: u64) -> Option<Admission<'_>> {
-        let ledger = self;
-        use compact::Access as _;
-
-        let slot = store::raw::Table::vacant(ledger, id)?
-            .entry(map::Hasher::hash(&qpack::StreamHash, &id), &id);
-        let (prior, blocked) = store::raw::Table::state(&slot);
+        let (rows, seats) = store::raw::split(&mut self.store);
+        let table = store::raw::Table::vacant(rows)?;
+        let slot = Slot::new(seats, id);
+        let (prior, blocked) = table.state(&slot);
         let mode = if let Some(count) = NonZero::new(prior) {
             Mode::Existing(count)
         } else if u64::from(blocked) < limit {
@@ -211,6 +226,7 @@ impl Ledger {
             Mode::Full
         };
         Some(Admission {
+            table,
             slot,
             received,
             mode,
@@ -221,35 +237,35 @@ impl Ledger {
     /// Unacknowledged insertions and outstanding references both protect this
     /// absolute index and every newer entry from eviction.
     pub(super) fn floor(&self, received: u64) -> u64 {
-        store::raw::minimum(&self.store).map_or(received, |floor| floor.min(received))
+        store::raw::minimum(store::raw::look(&self.store)).map_or(received, |floor| floor.min(received))
     }
 
-    pub(super) fn initial(&mut self, id: u64) -> Option<Occupied<'_>> {
-        store::raw::Table::lookup(self, id).map(store::raw::Table::initial)
+    pub(super) fn deferred(&mut self, proof: &Deferred, id: u64) -> Option<Occupied<'_>> {
+        store::raw::deferred(&mut self.store, proof.section, id)
     }
 
     pub(super) fn acknowledge(&mut self, id: u64, received: u64) -> Result<u64, stream::Error> {
-        let found = store::raw::Table::lookup(self, id)
-            .ok_or(stream::Error::UnknownSection { stream_id: id })?;
-        store::raw::Table::acknowledge(found, id, received)
+        store::raw::Table::lookup(&mut self.store, id)
+            .ok_or(stream::Error::UnknownSection { stream_id: id })?
+            .acknowledge(id, received)
     }
 
     pub(super) fn cancel(&mut self, id: u64) {
-        if let Some(found) = store::raw::Table::lookup(self, id) {
-            store::raw::Table::cancel(found);
+        if let Some(found) = store::raw::Table::lookup(&mut self.store, id) {
+            found.cancel();
         }
     }
 
     /// Advances the frontier by one step the decoder already proved monotone.
     pub(super) fn advance(&mut self, advance: Advance) {
-        raw::Frontier::advance(&mut self.store, advance);
+        raw::Frontier::advance(&mut store::raw::split(&mut self.store).0, advance);
     }
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Admission<'static>>() == 64);
-    assert!(core::mem::size_of::<Tracked<'static>>() == 64);
-    assert!(core::mem::size_of::<Option<Tracked<'static>>>() == 64);
+    assert!(core::mem::size_of::<Admission<'static>>() == 96);
+    assert!(core::mem::size_of::<Tracked<'static>>() == 96);
+    assert!(core::mem::size_of::<Option<Tracked<'static>>>() == 96);
     assert!(
         core::mem::size_of::<Option<Admission<'static>>>()
             == core::mem::size_of::<Admission<'static>>()

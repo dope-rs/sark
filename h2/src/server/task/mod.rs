@@ -1,6 +1,9 @@
 //! Generated-task HTTP/2 execution with pre-FIN request construction.
 
-use crate::{server::Connection, stream};
+use crate::{
+    server::{Connection, RequestHead},
+    stream,
+};
 use core::convert::Infallible;
 use dope::{
     core::{driver::route::Identity, executor::task::storage::fixed::schedule},
@@ -9,7 +12,10 @@ use dope::{
 };
 use o3::{alloc, buffer::segments, mem::slot};
 use sark_core::life::{self, exchange, mode};
-use sark_core::{body::flow, decode, route};
+use sark_core::{
+    body::{admit, flow},
+    decode, manifold, route,
+};
 use sark_http::owner::{self, cause};
 use sark_http::request::Id;
 
@@ -22,8 +28,8 @@ pub mod works;
 
 type Pool<'d, Flat, ID> = schedule::Pool<'d, Flat, ID, crate::server::Target<'d, ID>>;
 
-type Product<'d, Tag, Q, Phase> = decode::raw::Buffered<
-    Tag,
+type Product<'d, I, Q, Phase> = decode::raw::Buffered<
+    <I as raw::Incoming<'d>>::Tag,
     <Q as route::Own<'d, Infallible, Infallible>>::Fields,
     flow::raw::Receiver<
         'd,
@@ -34,6 +40,32 @@ type Product<'d, Tag, Q, Phase> = decode::raw::Buffered<
     >,
     Id<'d>,
 >;
+
+type Layout<'d, I, H, B> = decode::raw::Buffered<
+    <I as raw::Incoming<'d>>::Tag,
+    H,
+    B,
+    <I as raw::Incoming<'d>>::BufferedPrefix,
+>;
+type Buffered<'d, I, H, C, Phase = admit::Open, A = <C as flow::raw::Buffer<'d>>::Credit> =
+    Layout<'d, I, H, flow::raw::Receiver<'d, C, Infallible, Infallible, Phase, A>>;
+
+type Ready<'d, Q> = flow::raw::Receiver<
+    'd,
+    <Q as route::Schema>::Body,
+    Infallible,
+    Infallible,
+    admit::Buffered,
+    <<Q as route::Schema>::Body as flow::raw::Buffer<'d>>::Parts,
+>;
+type Admitted<'d, I, Q> = Layout<'d, I, RequestHead<Q>, Ready<'d, Q>>;
+type Buffer<'d, Q> =
+    <<Q as route::Own<'d, Infallible, Infallible>>::Codec as flow::raw::Codec<'d>>::Buffer;
+type Value<'d, R, S> =
+    <<<R as manifold::Route<S>>::Request as route::Schema>::Body as flow::raw::Buffer<'d>>::Output<
+        Infallible,
+        Infallible,
+    >;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Build<E = Infallible> {
@@ -79,7 +111,7 @@ where
         tag: stream::Key,
         cause: handler::Disposition,
     ) -> Option<owner::Effect<stream::Key>> {
-        let charge = data::raw::Payload::charge(&*egress);
+        let (_, charge) = data::raw::Payload::measure::<false>(&*egress);
         drop(egress);
         let cause = match cause {
             handler::Disposition::Sent => cause::Transport::Sent,

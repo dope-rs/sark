@@ -49,8 +49,7 @@ fn rejects_short_lease() {
     let acquired = pool.acquire();
     let lease = acquired.expect("fresh pool must own its lease");
     let (result, (count, _)) = Tracker::usage(|| Prost::<Packet>::new().encode(&packet, lease));
-    let status = result.err().expect("short lease must reject the message");
-    assert_eq!(status.code(), Code::ResourceExhausted);
+    std::assert_matches!(result, Err(status) if status.code() == Code::ResourceExhausted);
     assert_eq!(count, 0);
     assert_eq!(pool.available(), 1);
 }

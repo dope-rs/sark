@@ -28,7 +28,7 @@ mod source;
 pub(super) use source::Source;
 
 enum Opening<'s, 'h, R: block::Initial> {
-    Open(registry::Vacant<'s>, history::Peer<'h, R>),
+    Open(registry::Vacant<'s, R>, history::Peer<'h, R>),
     Refuse(history::Peer<'h, R>),
     Reset(numbers::ErrorCode),
 }
@@ -68,7 +68,6 @@ where
     'open: {
         let admitted = registry::Admission::new(
             &mut active.store,
-            &mut active.send_wakes,
             history,
             stream,
             limit,
@@ -127,11 +126,6 @@ where
                 };
                 outcome = done;
                 break 'open;
-            }
-            registry::Admission::Exhausted(id) => {
-                return Err(conn::Error::Admission(conn::Admission::IdentityExhausted(
-                    id,
-                )));
             }
             registry::Admission::Full(_) | registry::Admission::Open(_, _)
                 if matches!(Endpoint::of::<R>(), Endpoint::Client) =>

@@ -156,10 +156,12 @@ pub(in crate::app::serve) fn build(
     let mut tags = TokenStream::new();
     for (ordinal, (case, ty, variant, index)) in cases.into_iter().enumerate() {
         let ordinal = Literal::usize_unsuffixed(ordinal);
-        let (_, quota) = flat::quota(index, quote!(#quotas));
+        let (count, quota) = flat::quota(index, quote!(#quotas));
         cancel.extend(quote! {
             #project::#variant { .. } => unsafe {
-                #core::manifold::task::Quota::new(#quota).discard(#entry.project::<#case>())
+                #core::manifold::task::Quota::new(
+                    <#case as #core::manifold::task::Charge<#quota_t, #count>>::counters(#quotas),
+                ).discard(#entry.project::<#case>())
             },
         });
         tags.extend(quote! {
@@ -172,6 +174,11 @@ pub(in crate::app::serve) fn build(
                 > for #case
             {
                 type Value = #ty;
+            }
+            impl #core::manifold::task::Charge<#quota_t, #count> for #case {
+                fn counters(#quotas: &mut #quota_t) -> [&mut ::core::primitive::u32; #count] {
+                    #quota
+                }
             }
         });
     }

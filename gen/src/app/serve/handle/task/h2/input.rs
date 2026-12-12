@@ -42,7 +42,6 @@ pub(super) struct Route<'a> {
     pub(super) item: &'a serve::RouteSpec<'a, serve::Mode<'a>>,
     pub(super) codec: TokenStream,
     pub(super) buffer: TokenStream,
-    pub(super) schema: TokenStream,
     pub(super) head: TokenStream,
     pub(super) phases: [Case; 2],
     pub(super) guard: Option<Guard>,
@@ -117,13 +116,11 @@ fn request_cases<'a>(
     let h2 = &paths.h2;
     let name = &item.prepared;
     let state = spec.state.ty();
-    let schema = item
-        .entry
-        .schema(paths, state, &spec.state_generics.lifetime("env"));
+    let schema = &item.schema;
     let inline = quote!(::core::convert::Infallible);
     let fiber = item.kind == Kind::Fiber;
     let duplex = item.kind == Kind::Duplex;
-    let codec = body::codec(paths, &schema, &inline, &inline, item.kind, false);
+    let codec = body::codec(paths, schema, &inline, &inline, item.kind, false);
     let buffer = if fiber {
         quote!(<#codec as #core::body::flow::raw::Codec<'d>>::Buffer)
     } else {
@@ -137,7 +134,7 @@ fn request_cases<'a>(
         let mut case = |suffix: &str, done: bool| {
             let tag = format_ident!("{name}{suffix}");
             if duplex {
-                let body = quote!(#h2::conn::event::raw::Buf<'d>);
+                let body = quote!(#h2::conn::event::Buf<'d>);
                 return prods.case(
                     tag,
                     quote!(#prefix, #head, bool, #body),
@@ -225,7 +222,6 @@ fn request_cases<'a>(
         item,
         codec,
         buffer,
-        schema,
         head,
         phases,
         guard,
@@ -323,7 +319,7 @@ pub(super) fn task_input<'a>(
     }
     prods.scope.predicates = preds;
     let duplex = if let Some(session) = session {
-        let data = quote!(#core::duplex::input::State<'d,#session,#h2::conn::event::raw::Buf<'d>>);
+        let data = quote!(#core::duplex::input::State<'d,#session,#h2::conn::event::Buf<'d>>);
         let mut case = |tag: &str, head| {
             prods.case(
                 format_ident!("{tag}"),

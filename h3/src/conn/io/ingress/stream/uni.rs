@@ -3,6 +3,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_http::field::metadata::{block, section::rules};
 
 use crate::{
+    Source,
     conn::io::{
         Resume,
         ingress::{
@@ -18,6 +19,7 @@ use crate::{
         decoder::state::Status,
         stream::{Error, Instruction},
     },
+    sources::Cursor,
     stream,
 };
 
@@ -108,43 +110,73 @@ pub(super) fn resume<'d, P: rules::Policy, A: rules::Push, H: block::Initial>(
                 }
                 table::Uni::QpackDecoder(recv) => {
                     const MAX_INSTRUCTION: usize = 11;
-                    if !recv.buf.is_empty() {
-                        let len = crate::Source::len(&recv.buf).min(MAX_INSTRUCTION);
-                        let mut bytes = [0u8; MAX_INSTRUCTION];
-                        let target = bytes.split_at_mut(len).0;
-                        recv.buf.copy(target)?;
-                        let mut tail = &*target;
-                        while let Some((cmd, consumed)) =
-                            Instruction::decode(tail).map_err(conn::Error::QpackDecoderStream)?
-                        {
-                            let cancel = match cmd {
-                                Instruction::StreamCancellation { stream_id: raw } => {
-                                    let target = Id::try_from(raw)
-                                        .map_err(Error::StreamId)
-                                        .map_err(conn::Error::QpackDecoderStream)?;
-                                    let Some(vacancy) = parts.ingress.events.vacant() else {
-                                        parts.park(id, recv)?;
-                                        break;
-                                    };
-                                    Some((target, vacancy))
+                    let mut left = MAX_INSTRUCTION;
+                    let mut staged = None::<(usize, [u8; MAX_INSTRUCTION])>;
+                    while left != 0 {
+                        let chunks;
+                        let tail = match &mut staged {
+                            Some((end, bytes)) => &bytes[*end - left..*end],
+                            slot @ None => {
+                                chunks = recv.buf.chunks();
+                                let avail = chunks.remaining();
+                                if avail == 0 {
+                                    break;
                                 }
-                                _ => None,
-                            };
-                            let issued = parts.qpack.published();
-                            parts
-                                .qpack
-                                .qpack_encoder
-                                .apply(cmd, issued)
-                                .map_err(conn::Error::QpackDecoderStream)?;
-                            recv.consume(consumed, &mut released, &mut parts.ingress.budget)?;
-                            if let Some((target, vacancy)) = cancel {
-                                vacancy
-                                    .push_front(event::Event::QpackCancelled { stream_id: target });
-                                parts.ingress.cancellations += 1;
+                                left = left.min(avail);
+                                if let Some(prefix) = chunks.chunk().get(..left) {
+                                    prefix
+                                } else {
+                                    let (_, bytes) = slot.insert((left, [0; MAX_INSTRUCTION]));
+                                    let prefix = &mut bytes[..left];
+                                    let written = Cursor::new(chunks, avail).copy_into(prefix);
+                                    if written != left {
+                                        return Err(conn::Error::ReceiveCopy {
+                                            requested: left,
+                                            written,
+                                            available: avail,
+                                        });
+                                    }
+                                    prefix
+                                }
                             }
-                            tail = &tail[consumed..];
-                            requeue = true;
+                        };
+                        let Some((cmd, consumed)) =
+                            Instruction::decode(tail).map_err(conn::Error::QpackDecoderStream)?
+                        else {
+                            break;
+                        };
+                        let cancel = match cmd {
+                            Instruction::SectionAcknowledgment { stream_id: id } => {
+                                parts
+                                    .qpack
+                                    .qpack_encoder
+                                    .acknowledge(id)
+                                    .map_err(conn::Error::QpackDecoderStream)?;
+                                None
+                            }
+                            Instruction::InsertCountIncrement { increment: delta } => {
+                                parts.qpack.increment(delta)?;
+                                None
+                            }
+                            Instruction::StreamCancellation { stream_id: raw } => {
+                                let target = Id::try_from(raw)
+                                    .map_err(Error::StreamId)
+                                    .map_err(conn::Error::QpackDecoderStream)?;
+                                let Some(vacancy) = parts.ingress.events.vacant() else {
+                                    parts.park(id, recv)?;
+                                    break;
+                                };
+                                parts.qpack.qpack_encoder.cancel(raw);
+                                Some((event::Cancellation::retired(target), vacancy))
+                            }
+                        };
+                        recv.consume(consumed, &mut released, &mut parts.ingress.budget)?;
+                        if let Some((cancel, vacancy)) = cancel {
+                            vacancy.push_front(event::Event::QpackCancelled { cancel });
+                            parts.ingress.cancellations += 1;
                         }
+                        left -= consumed;
+                        requeue = true;
                     }
                     break (recv.boundary, stream::UniType::QpackDecoder);
                 }

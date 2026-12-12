@@ -57,23 +57,21 @@ impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
             let mut queues = session.h3.queues;
             for class in [budget::WriteClass::Critical, budget::WriteClass::Regular] {
                 while let Some(front) = queues.writes.bind_front(class.lane()) {
-                    let (id, charge) = {
-                        let write = front.unlink();
-                        (write.stream_id(), write.retained())
-                    };
-                    self.apply(
-                        id,
-                        charge,
-                        owner::Change::StagingReleased(cause::Staging::Closed),
-                    );
+                    let write = front.unlink();
+                    let id = write.stream_id();
+                    if id.kind() == Kind::ClientBidi {
+                        let charge = write.content.retained();
+                        drop(write);
+                        self.apply(
+                            id,
+                            charge,
+                            owner::Change::StagingReleased(cause::Staging::Closed),
+                        );
+                    }
                 }
             }
         }
         Closed(())
-    }
-
-    pub(in crate::manifold) fn admitted(mut self, charge: hold::Charge, id: Id) {
-        self.apply(id, charge, owner::Change::Handoff);
     }
 
     pub(in crate::manifold) fn retired(
@@ -85,23 +83,6 @@ impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
         if O::ENABLED && !charge.is_empty() {
             self.apply(id, charge, owner::Change::StagingReleased(cause));
         }
-    }
-
-    pub(in crate::manifold) fn discarded(
-        mut self,
-        charge: hold::Charge,
-        id: Id,
-        gone: admit::Cause,
-    ) {
-        if !O::ENABLED {
-            return;
-        }
-        let cause = match gone {
-            admit::Cause::PeerRetired => cause::Staging::PeerRetired,
-            admit::Cause::Reset => cause::Staging::Reset,
-            admit::Cause::Finished | admit::Cause::Retired => cause::Staging::Closed,
-        };
-        self.apply(id, charge, owner::Change::StagingReleased(cause));
     }
 
     fn apply(&mut self, id: Id, charge: hold::Charge, change: owner::Change) {

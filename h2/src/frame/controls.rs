@@ -38,14 +38,7 @@ impl Priority {
     }
 
     pub fn parse(header: layout::Header, payload: &[u8]) -> Result<Self, numbers::ParseError> {
-        let Ok(payload) = payload.try_into() else {
-            return Err(numbers::ParseError::FrameSize {
-                kind: numbers::Type::Priority,
-                actual: payload.len(),
-                expected: 5,
-            });
-        };
-        Self::read(header, payload)
+        Self::read(header, numbers::Type::Priority.fixed(payload)?)
     }
 
     pub(crate) fn read(
@@ -109,15 +102,15 @@ impl RstStream {
     }
 
     pub fn parse(header: layout::Header, payload: &[u8]) -> Result<Self, numbers::ParseError> {
-        if payload.len() != 4 {
-            return Err(numbers::ParseError::FrameSize {
-                kind: numbers::Type::RstStream,
-                actual: payload.len(),
-                expected: 4,
-            });
-        }
+        Self::read(header, numbers::Type::RstStream.fixed(payload)?)
+    }
+
+    pub(crate) fn read(
+        header: layout::Header,
+        payload: &[u8; 4],
+    ) -> Result<Self, numbers::ParseError> {
         let id = header.try_stream()?;
-        let raw = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        let raw = u32::from_be_bytes(*payload);
         Ok(Self {
             stream_id: id,
             error: numbers::ErrorCode::from_u32(raw),
@@ -191,6 +184,11 @@ impl<'a> Settings<'a> {
     pub fn iter(&self) -> SettingsIter<'a> {
         SettingsIter { rest: self.params }
     }
+
+    pub(crate) fn parameter(&[hi, lo, a, b, c, d]: &[u8; 6]) -> (Option<numbers::SettingId>, u32) {
+        let id = numbers::SettingId::from_u16(u16::from_be_bytes([hi, lo]));
+        (id, u32::from_be_bytes([a, b, c, d]))
+    }
 }
 
 pub struct SettingsIter<'a> {
@@ -201,12 +199,8 @@ impl Iterator for SettingsIter<'_> {
     type Item = (Option<numbers::SettingId>, u32);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.len() < 6 {
-            return None;
-        }
-        let id_raw = u16::from_be_bytes([self.rest[0], self.rest[1]]);
-        let val = u32::from_be_bytes([self.rest[2], self.rest[3], self.rest[4], self.rest[5]]);
-        self.rest = &self.rest[6..];
-        Some((numbers::SettingId::from_u16(id_raw), val))
+        let (field, rest) = self.rest.split_first_chunk()?;
+        self.rest = rest;
+        Some(Settings::parameter(field))
     }
 }

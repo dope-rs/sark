@@ -1,10 +1,59 @@
 use dope_quic::{
     conn::stream::resident,
     wire,
-    wire::{stream::Id, varint},
+    wire::{
+        stream::{Id, Kind},
+        varint,
+    },
 };
+use o3::depot::map::keyed::{self, ring};
 
 use crate::frame;
+
+pub(crate) const FRONT: usize = 1024;
+
+#[repr(C)]
+pub(crate) struct Keyed<B> {
+    pub(crate) body: B,
+    pub(crate) id: Id,
+}
+
+pub(crate) const fn home(id: u64) -> u64 {
+    id.wrapping_add((id >> Kind::BITS) >> FRONT.trailing_zeros())
+}
+
+impl<B> keyed::Probe<Keyed<B>> for Id {
+    fn hash(self) -> u64 {
+        home(self.get())
+    }
+
+    fn same(self, item: &Keyed<B>) -> Option<&Keyed<B>> {
+        (item.id == self).then_some(item)
+    }
+}
+
+impl<B> keyed::Key<Keyed<B>> for Id {
+    type Rest = B;
+
+    fn make(self, rest: B) -> Keyed<B> {
+        Keyed {
+            body: rest,
+            id: self,
+        }
+    }
+}
+
+impl<B> ring::Serial<Keyed<B>> for Id {
+    fn ordinal(self) -> u64 {
+        self.get() >> Kind::BITS
+    }
+}
+
+impl<B> keyed::Cell for Keyed<B> {
+    fn home(&self) -> u64 {
+        home(self.id.get())
+    }
+}
 
 /// H3 wire identity optionally fused with a transport-resident generation.
 /// The key is a routing capability; its transport owns the stream lifetime.
@@ -37,6 +86,19 @@ impl Target {
     pub const fn key(self) -> Option<resident::Key> {
         self.resident
     }
+
+    pub(crate) const fn identity(self) -> Identity {
+        Identity {
+            id: self.stream.id(),
+            key: self.resident,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Identity {
+    pub(crate) id: Id,
+    pub(crate) key: Option<resident::Key>,
 }
 
 impl From<Id> for Target {

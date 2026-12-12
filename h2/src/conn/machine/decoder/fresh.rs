@@ -18,7 +18,7 @@ use crate::{
 use crate::conn::machine::decoder::complete;
 
 pub(super) fn fresh<'d, R: block::Initial, F: rules::Policy, E: event::Evidence>(
-    vacant: registry::Vacant<'_>,
+    vacant: registry::Vacant<'_, R>,
     opening: history::Peer<'_, R>,
     decoded: (Final<F, R>, Admission),
     slot: super::Slot<'_, 'd, R, F, E>,
@@ -75,7 +75,7 @@ pub(super) fn fresh<'d, R: block::Initial, F: rules::Policy, E: event::Evidence>
 pub(super) fn commit_push<'d, R: block::Initial, F: rules::Policy, E: event::Evidence>(
     stream: stream::Nonzero,
     promised: stream::Nonzero,
-    assoc: registry::raw::Association,
+    _: registry::raw::Association,
     outbound: &mut outputs::Outbound<'d>,
     state: &mut state::State<R>,
     decoded: (Final<F, R>, Admission),
@@ -90,9 +90,6 @@ pub(super) fn commit_push<'d, R: block::Initial, F: rules::Policy, E: event::Evi
         ..
     } = state;
     let goaway = life.is_goaway();
-    match assoc {
-        registry::raw::Association => {}
-    }
     let id = stream.get();
     let target = promised.get();
     let limit = match local.max_concurrent_streams {
@@ -101,17 +98,10 @@ pub(super) fn commit_push<'d, R: block::Initial, F: rules::Policy, E: event::Evi
     };
     let (vacant, opening) = match registry::Admission::new(
         &mut streams.store,
-        &mut streams.send_wakes,
         seen,
         promised,
         limit,
     ) {
-        registry::Admission::Exhausted(id) => {
-            drop(decoded);
-            return Err(conn::Error::Admission(conn::Admission::IdentityExhausted(
-                id,
-            )));
-        }
         registry::Admission::Active(_) | registry::Admission::Past(_) => {
             drop(decoded);
             return Err(conn::Error::Protocol(conn::Protocol::Peer {

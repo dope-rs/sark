@@ -1,7 +1,5 @@
 pub mod common;
 
-use std::convert::Infallible;
-
 use common::{
     codec::Frames as _,
     grpc::{
@@ -11,17 +9,13 @@ use common::{
         wire::Peer,
     },
 };
-use dope::manifold::network::listener::handler::failures;
 use dope_test::harness::server::Pair;
 use prost::Message as _;
 use sark_core::manifold::stream::Boundary;
 use sark_grpc::{
     Code, Status,
     message::Compression,
-    server::{
-        Bank,
-        config::{Limits, Output},
-    },
+    server::config::{Limits, Output},
 };
 use sark_h2::{
     conn::{config, event::Event},
@@ -35,16 +29,8 @@ fn impossible_capacity() {
         pair.addr(),
         Limits::default().with_output(Output::try_new(1, 5).expect("empty message capacity")),
     );
-    pair.run(
-        move |context, listener| {
-            let bank =
-                Bank::try_new(settings.connections.count(), settings.limits).expect("server bank");
-            let retired = settings
-                .try_serve(&bank, context, listener, failures::Close)
-                .expect("server");
-            assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
-            Ok::<_, Infallible>(())
-        },
+    pair.check(
+        move |context, listener| settings.try_serve(context, listener, ()),
         |address| {
             let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
             let sum = SumRequest { a: 1, b: 1 }.encode_to_vec();
@@ -80,6 +66,7 @@ fn impossible_capacity() {
                 Code::ResourceExhausted
             );
         },
+        |result| result.expect("gRPC server"),
     )
     .expect("impossible capacity");
 }
@@ -92,14 +79,8 @@ fn released_waiters() {
             pair.addr(),
             Limits::default().with_output(Output::try_new(1, 7).expect("one response capacity")),
         );
-        pair.run(
-            move |context, listener| {
-                let bank = Bank::try_new(settings.connections.count(), settings.limits)
-                    .expect("server bank");
-                let retired = settings.try_serve(&bank, context, listener, failures::Close).expect("server");
-                assert!(retired.is_empty(), "unexpected retirement: {retired:?}");
-                Ok::<_, Infallible>(())
-            },
+        pair.check(
+            move |context, listener| settings.try_serve(context, listener, ()),
             move |address| {
                 let mut peer = Peer::try_config(address, config::Config::default()).expect("peer");
                 peer.try_flush().expect("client settings");
@@ -192,6 +173,7 @@ fn released_waiters() {
                 assert_eq!(reply.status().expect("status").code(), Code::Ok);
                 assert_eq!(reply.messages, [SumReply { result: 3 }.encode_to_vec()]);
             },
+            |result| result.expect("gRPC server"),
         ).expect("waiter retirement");
     }
 }

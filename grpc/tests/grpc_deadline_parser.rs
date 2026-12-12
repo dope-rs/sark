@@ -69,9 +69,7 @@ fn invalid() {
         (b"1s", Error::Unit { byte: b's' }),
     ] {
         let fields = Fields(&headers::REQUEST, [Entry::new(b"grpc-timeout", value)]);
-        let status = request::Head::from_fields(&fields)
-            .err()
-            .expect("invalid timeout");
+        let status = request::Head::from_fields(&fields).err().expect("invalid timeout");
         assert_eq!(status.code(), Code::InvalidArgument);
         assert!(
             match (Diagnostic::from(&status), expected) {
@@ -103,9 +101,7 @@ fn invalid() {
             Entry::new(b"grpc-timeout", b"2S"),
         ],
     );
-    let status = request::Head::from_fields(&fields)
-        .err()
-        .expect("duplicate timeout");
+    let status = request::Head::from_fields(&fields).err().expect("duplicate timeout");
     assert!(matches!(
         Diagnostic::from(&status),
         Diagnostic::Timeout(Error::Duplicate)

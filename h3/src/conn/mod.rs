@@ -1,18 +1,19 @@
 use std::{
     marker,
     mem::{align_of, size_of},
+    num::NonZero,
 };
 
 use dope_quic::{
     conn::stream::resident::Origin,
-    wire::stream::{Direction, Id},
+    wire::stream::Id,
 };
 use o3::{
     buffer::{
         hold, resident, segments,
         storage::{self, inline},
     },
-    depot::{array::Index, map, queue::ring},
+    depot::{map, queue::ring},
     mem,
 };
 use sark_http::field::metadata::{block, section::rules};
@@ -20,7 +21,8 @@ use sark_http::field::metadata::{block, section::rules};
 use self::{
     io::{
         ingress::{stream::table, wait},
-        replies, write,
+        replies,
+        write::{self, budget::WriteClass},
     },
     options::plan,
 };
@@ -38,6 +40,30 @@ pub mod options;
 pub mod output;
 pub mod push;
 pub use error::Error;
+
+#[derive(Debug)]
+pub enum Refusal {
+    Pressure(Error),
+    Fatal(Error),
+}
+
+impl Refusal {
+    fn capacity(error: Error, wait: bool) -> Self {
+        if wait {
+            Self::Pressure(error)
+        } else {
+            Self::Fatal(error)
+        }
+    }
+}
+
+impl From<Refusal> for Error {
+    fn from(value: Refusal) -> Self {
+        match value {
+            Refusal::Pressure(error) | Refusal::Fatal(error) => error,
+        }
+    }
+}
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,22 +105,32 @@ impl Settings {
     }
 }
 
+type EncoderQueue = ring::Fifo<(frame::Prefix, u64)>;
+
 pub(super) struct QpackState {
     pub(super) qpack_encoder: encoder::State,
-    pub(super) pending_encoder: Option<ring::Fifo<(frame::Prefix, u64)>>,
+    pub(super) pending_encoder: Option<EncoderQueue>,
     pub(super) qpack_decoder: decoder::Decoder,
     pub(super) feedback: State,
     blocked: blocked::Blocked,
 }
 
 impl QpackState {
+    fn pending_base(queue: &Option<EncoderQueue>) -> Option<u64> {
+        let (_, base) = queue.as_ref()?.front()?;
+        Some(*base)
+    }
+
     pub(crate) fn published(&self) -> u64 {
-        if let Some(queue) = &self.pending_encoder
-            && let Some((_, base)) = queue.front()
-        {
-            return *base;
-        }
-        self.qpack_encoder.insert_count()
+        Self::pending_base(&self.pending_encoder)
+            .unwrap_or_else(|| self.qpack_encoder.insert_count())
+    }
+
+    pub(crate) fn increment(&mut self, delta: NonZero<u64>) -> Result<(), Error> {
+        self.qpack_encoder
+            .increment(delta)
+            .and_then(|step| step.commit(Self::pending_base(&self.pending_encoder)))
+            .map_err(Error::QpackDecoderStream)
     }
 
     pub(crate) fn is_pending(&self) -> bool {
@@ -151,7 +187,7 @@ impl SessionState {
 }
 
 const _: () = {
-    assert!(size_of::<SessionState>() == 22 * size_of::<u64>());
+    assert!(size_of::<SessionState>() == 20 * size_of::<u64>());
     assert!(align_of::<SessionState>() == align_of::<u64>());
 };
 
@@ -314,7 +350,10 @@ impl<'d, P: rules::Policy, A: rules::Push, H: block::Initial> Connection<'d, P, 
             return Ok(());
         };
         let target = self.session.qpack_encoder.ok_or(Error::EncoderMissing)?;
-        self.queues.enqueue(target, front)
+        match self.queues.enqueue::<true>(target, front) {
+            Ok(()) | Err(Refusal::Pressure(_)) => Ok(()),
+            Err(Refusal::Fatal(error)) => Err(error),
+        }
     }
 
     pub fn control(&mut self) -> io::Control<'_, 'd, P, A, H> {
@@ -358,10 +397,10 @@ impl<'d, P: rules::Policy, A: rules::Push, H: block::Initial> Connection<'d, P, 
 
     pub fn retained(&self, id: Id) -> Result<hold::Charge, Error> {
         let mut retained = Ok(hold::Charge::default());
-        for lane in [Index::at::<0>(), Index::at::<1>()] {
+        for lane in [WriteClass::Regular.lane(), WriteClass::Critical.lane()] {
             for write in self.queues.writes.iter_owner(id.get(), lane) {
                 if let Ok(total) = retained {
-                    retained = total.try_add(write.retained());
+                    retained = total.try_add(write.content.retained());
                 }
             }
         }
@@ -375,18 +414,3 @@ impl<'d, P: rules::Policy, A: rules::Push, H: block::Initial> Connection<'d, P, 
 
 const _: () = assert!(size_of::<ByteBudget>() == 2 * size_of::<usize>());
 const _: () = assert!(size_of::<Option<Origin>>() == size_of::<u64>());
-
-fn start_uni_stream<P: rules::Policy, A: rules::Push, H: block::Initial>(
-    state: &mut Connection<'_, P, A, H>,
-    target: stream::Target,
-    stream: frame::Stream<'_>,
-) -> Result<(), Error> {
-    let id = target.stream_id();
-    if matches!(id.direction(), Direction::Bidi) {
-        return Err(Error::StreamKind {
-            stream_id: id.get(),
-        });
-    }
-    let prefix = frame::Prefix::try_encode(&stream, stream.encoded_len())?;
-    state.queues.enqueue(target, prefix)
-}

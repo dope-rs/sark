@@ -21,8 +21,12 @@ impl State {
     pub(in crate::app::serve) fn input_type(self, paths: &Paths) -> proc_macro2::TokenStream {
         let ns_fiber = &paths.fiber;
         match self {
-            Self::Enabled => quote::quote!(#ns_fiber::dope::manifold::app::receive::Scoped<true>),
-            Self::Disabled => quote::quote!(#ns_fiber::dope::manifold::app::receive::Coupled),
+            Self::Enabled => {
+                quote::quote!(#ns_fiber::dope::manifold::app::receive::Delivery<#ns_fiber::dope::manifold::app::receive::Scoped, true, true>)
+            }
+            Self::Disabled => {
+                quote::quote!(#ns_fiber::dope::manifold::app::receive::Delivery<#ns_fiber::dope::manifold::app::receive::Borrowed, false, true>)
+            }
         }
     }
 

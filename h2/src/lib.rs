@@ -1,6 +1,10 @@
 use o3::buffer::hold;
 use sark_http::field::metadata::block;
 
+use core::ops::ControlFlow;
+
+type InlineData = Option<ControlFlow<conn::DataBlock, flow::Inline>>;
+
 pub mod conn;
 pub mod flow;
 pub mod frame;

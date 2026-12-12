@@ -1,6 +1,6 @@
 use o3::{alloc, buffer::write::Sink};
 use sark_http::field::metadata::{hpack::huffman::source, integer};
-use sark_http::payload::compress::dynamic::table::delta::{self, buffer};
+use sark_http::payload::compress::dynamic::table::delta::buffer;
 
 mod encoder;
 pub mod fields;
@@ -9,7 +9,6 @@ pub use encoder::Encoder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error<E = alloc::Error> {
-    Dynamic(delta::Fault),
     Write(E),
 }
 

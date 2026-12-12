@@ -35,27 +35,13 @@ fn push_requires_policy() {
     );
 
     assert!(conn.next_event().is_none());
-    assert!(
-        (Wire::new(conn.protocol().output().0)
-            .try_reset()
-            .expect("protocol fixture"))
-            == (Some((
-                Id::new(2).expect("fixture domain"),
-                ErrorCode::ProtocolError
-            )))
-    );
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(2).expect("fixture domain"))
-            .is_some()
-    );
+    Wire::new(conn.protocol().output().0).assert_reset(Id::FIRST_SERVER, ErrorCode::ProtocolError);
+    assert!(!conn.state().streams().get(Id::FIRST_SERVER).is_some());
 }
 
 #[test]
 fn rejects_invalid_promises() {
-    let promised = Id::new(2).expect("fixture domain");
+    let promised = Id::FIRST_SERVER;
     for (case, fields) in [
         (
             "rejects_unsafe_push",
@@ -110,14 +96,8 @@ fn rejects_push_on_idle() {
     assert!(matches!(
         conn.ingress()
             .ingest(&Frame::new(1, &Fields::new(&GET).try_encode().expect("protocol fixture")).try_push(2, frame::Block::End).expect("protocol fixture")),
-        Err(Error::Protocol(Protocol::Association(Association::Idle(id)))) if id == Id::new(1).expect("fixture domain")
+        Err(Error::Protocol(Protocol::Association(Association::Idle(id)))) if id == Id::FIRST_CLIENT
     ));
-    assert!(
-        !conn
-            .state()
-            .streams()
-            .get(Id::new(2).expect("fixture domain"))
-            .is_some()
-    );
+    assert!(!conn.state().streams().get(Id::FIRST_SERVER).is_some());
     assert!(conn.next_event().is_none());
 }

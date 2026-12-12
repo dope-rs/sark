@@ -34,14 +34,13 @@ pub(super) fn build(
     let state_ty = spec.state.ty();
     let name = &context.name;
     let raw_name = &context.core_ident;
-    let [identity, mode, wire] = names.idents(["__ID", "__M", "__W"]);
+    let [identity, mode, wire, policy] = names.idents(["__ID", "__M", "__W", "__Native"]);
     let [env, brand, clock_lt, wire_lt] = names.lives(["env", "brand", "clock", "__wire"]);
     let lives = &names.lifetimes;
     let defs = &names.parameters;
     let tasks = &dispatch.shape.core.tasks;
     let base = &dispatch.shape.base_bounds;
     let storage = &plan.state.bounds;
-    let items = context.exec.stream_reqs(paths, spec);
     let params = |clock: bool| {
         let clock = clock.then_some(&clock_lt);
         let clock = clock.as_slice();
@@ -54,16 +53,17 @@ pub(super) fn build(
             #(#defs,)*
             #identity: #fiber::Identity,
             #wire: #fiber::dope::manifold::network::wire::Spec + 'd,
+            #policy: #listener::native::Policy,
             #mode,
             #tasks
         }
     };
     let app_defs = params(true);
     let raw_defs = params(false);
-    let raw_args = dispatch
-        .shape
-        .core
-        .with(quote!(#fiber::manifold::runtime::Direct), quote!(()));
+    let raw_args = dispatch.shape.core.with(
+        quote!(#fiber::manifold::runtime::Direct<#policy>),
+        quote!(()),
+    );
     let stamp = &plan.stamp;
     let app_ty = quote!(#name<#raw_name #raw_args, #mode, #stamp>);
     let raw_ty = quote!(#raw_name #raw_args);
@@ -84,7 +84,7 @@ pub(super) fn build(
     } else {
         quote!(#h1::switch::Disabled)
     };
-    let activity = if !plan.has_tasks() {
+    let activity = if !plan.has_tasks(context.exec) {
         quote!(())
     } else {
         let key =
@@ -101,30 +101,22 @@ pub(super) fn build(
     let conn = quote!(
         #h1::session::Conn<'d, #req_ty, #activity, #session, #switch>
     );
-    let native = quote!(
-        #fiber::dope::manifold::network::listener::conn::Ctx<
-            '_, '_, 'd, #identity, #wire, #output, #tag, #exec
-        >
+    let [work_lt] = names.lives(["__work"]);
+    let owner = quote!(<#policy as #listener::native::Policy>::Connection<'d>);
+    let lane = quote!(
+        #listener::conn::Bundle<'d, #identity, #wire, #output, #tag, #exec, #owner>
     );
+    let task_ctx = quote!(#listener::conn::Ctx<#work_lt, '_, 'd, #lane>);
+    let native = quote!(#listener::conn::Ctx<'_, #wire_lt, 'd, #lane>);
     let ctx_ref = quote!(
-        #fiber::dope::manifold::network::listener::conn::Ref<'_, #wire_lt, 'd, #identity, #wire>
+        #fiber::dope::manifold::network::listener::conn::Ref<'_, #wire_lt, 'd, #identity, #wire, #owner>
     );
-    let (task_req, prod_req) = context
-        .exec
-        .task_bounds(paths, spec, &quote!(()), &quote!(()));
-    let invoke = spec.invocations(
-        paths,
-        spec.route_specs.iter(),
-        &quote!(()),
-        &quote!(()),
-        true,
-    );
+    let calls = &plan.calls.routes;
+    let makers = &plan.calls.makers;
     let bounds = quote! {
-        #invoke
-        #task_req #prod_req
+        #calls #makers
         #base
         #storage
-        #(#items)*
         #mode: #core::life::sequence::Mode<#id_type, TransportTag: 'd>
             + #h1::server::deadline::Mode<'d, #identity>,
     };
@@ -155,7 +147,11 @@ pub(super) fn build(
     ]);
     let [f_core, f_stamp, f_life, f_state] = ["core", "stamp", "lifecycle", "state"].map(local);
     let request = &plan.state.name;
-    let initial = plan.connection(paths, quote!(#request::Empty));
+    let initial = plan.connection(
+        paths,
+        quote!(#request::Empty),
+        quote!(::core::default::Default::default()),
+    );
     let clockref = if enabled {
         quote!(&#date.0)
     } else {
@@ -167,40 +163,13 @@ pub(super) fn build(
         quote!([])
     };
     let slots = usize::from(plan.upgrade);
-    let notify = |activate: bool| {
-        quote! {
-            let #this = self.as_mut().project();
-            let #date = #this.#f_stamp;
-            #state.notify::<#activate, #slots, #identity, #wire, _, _>(
-                &mut #h1::session::Worker { app: #this.#f_core, life: #this.#f_life, clock: #clockref }, &mut #ctx, #driver, #scratch,
-            );
-        }
+    let bind = quote! {
+        let #this = #app.project();
+        let #date = #this.#f_stamp;
     };
-    let send = notify(false);
-    let send = if enabled {
-        let [drained, wake] = names.idents(["drained", "wake_target"]);
-        quote! {
-            if !<_ as #h1::switch::Engine<'d>>::is_http(&#state.transitions) {
-                let #wake = #ctx.control().wake_target();
-                #ctx = match #ctx.try_drain() {
-                    Ok(mut #drained) => {
-                        if matches!(
-                            #state.drained(&mut #drained),
-                            #core::duplex::machine::Progress::Turn
-                        ) {
-                            #wake.wake();
-                        }
-                        return;
-                    }
-                    Err(#ctx) => #ctx,
-                };
-            }
-            #send
-        }
-    } else {
-        send
+    let worker = quote! {
+        #h1::session::Worker { app: #this.#f_core, life: #this.#f_life, clock: #clockref }
     };
-    let activate = notify(true);
     let project = plan.upgrade.then(|| {
         quote! {
             let #this = self.as_mut().project();
@@ -211,29 +180,21 @@ pub(super) fn build(
     let blocked =
         enabled.then(|| quote!(<_ as #h1::switch::Engine<'d>>::is_blocked(&#state.transitions) ||));
     let methods = &dispatch.methods.method_mask;
-    let [req_body, routed, stored] = chunk::build(paths, context, plan, selected, direct);
-    let cancel = chunk::cancel(paths, context, plan);
+    let [exact, whole] = chunk::build(paths, context, plan, selected, direct, methods);
+    let cancel = &plan.state.cancel;
     let request = names.ident("request");
     let req = names.ident("__request_state");
-    let [input_lt, cur_lt, fresh_lt, out_lt, ctx_lt, ctx_wire] = names.lives([
-        "__input",
-        "__cursor",
-        "__fresh",
-        "__output",
-        "__native",
-        "__native_wire",
-    ]);
-    let [turn, life, native_v, input, line] =
-        names.idents(["turn", "lifecycle", "native", "input", "line"]);
-    let egress = quote!(#fiber::dope::manifold::network::conn::egress);
-    let write = quote!(#listener::conn::write);
+    let [out_lt, ctx_lt, ctx_wire] = names.lives(["__output", "__native", "__native_wire"]);
+    let [turn, life, native_v, input] = names.idents(["turn", "lifecycle", "native", "input"]);
     let turn_ty = quote!(#h1::session::raw::Turn<'_, 'd, #activity, #session, #switch,
         <#mode as #core::life::sequence::Mode<#id_type>>::Response, #id_type>);
-    let empty = quote!(#core::o3::mem::slot::Occupied<#out_lt, #write::raw::Output<
-        #ctx_lt, #ctx_wire, 'd, #identity, #wire, #output, #tag, #exec,
-        #egress::reserve::Capacity<{ #write::HEADER_CAPACITY }>, <#exec as #egress::exec::Mode>::Bound>>);
+    let out_raw = quote!(#h1::session::output::raw);
+    let loan = quote!(#out_raw::Loan<
+        #out_lt, #work_lt, #ctx_lt, #ctx_wire, 'd, Self, #identity, #wire, #mode,
+    >);
     let result = quote!(::core::ops::ControlFlow<
-        ::core::result::Result<::core::result::Result<#h1::session::Flow, #egress::Failure>, #h1::pump::Reject>, #empty>);
+        #out_raw::Done<#out_lt, #work_lt, 'd>, #out_raw::Proof<#out_lt, true>,
+    >);
     let bindings = chunk::bindings(
         context,
         plan,
@@ -241,54 +202,40 @@ pub(super) fn build(
         &raw_defs,
         &raw_ty,
         &bounds,
-        [&turn_ty, &empty, &result],
+        [&turn_ty, &loan, &result],
     );
     let args = quote! {
         #req: &mut #req_ty,
         #turn: &mut #turn_ty,
         #life: &mut #mode,
-        #native_v: #empty,
+        #native_v: #loan,
     };
     let routes = quote! {
-        fn dispatch<#out_lt, #ctx_lt, #ctx_wire>(
+        fn step<#out_lt, #work_lt, #ctx_lt, #ctx_wire>(
             self: ::core::pin::Pin<&mut Self>,
             #input: &mut #h1::Cursor<'_, '_>,
             #args
         ) -> #result
         where 'd: #ctx_lt + #ctx_wire
-        { let #req = ::core::ptr::from_mut(#req); #req_body }
-        fn route<#input_lt, #cur_lt, #fresh_lt, #out_lt, #ctx_lt, #ctx_wire>(
-            self: ::core::pin::Pin<&mut Self>,
-            #line: #http::h1::head::line::Request<
-                &#input_lt mut #h1::Cursor<#cur_lt, #fresh_lt>,
-            >,
-            #args
-        ) -> #result
-        where 'd: #ctx_lt + #ctx_wire
-        { let #req = ::core::ptr::from_mut(#req); #routed }
-        fn route_stored<#out_lt, #ctx_lt, #ctx_wire>(
-            self: ::core::pin::Pin<&mut Self>,
-            #line: #http::h1::head::line::Request<
-                #core::o3::buffer::bytes::window::Snapshot<{
-                    #h1::wire::recv::BODY_CAPACITY
-                }>,
-            >,
+        {
+            let #req = ::core::ptr::from_mut(#req);
+            #exact
+            self.full(#input, unsafe { &mut *#req }, #turn, #life, #native_v)
+        }
+
+        fn full<#out_lt, #work_lt, #ctx_lt, #ctx_wire>(
+            mut self: ::core::pin::Pin<&mut Self>,
             #input: &mut #h1::Cursor<'_, '_>,
             #args
         ) -> #result
         where 'd: #ctx_lt + #ctx_wire
-        { let #req = ::core::ptr::from_mut(#req); #stored }
+        { let #req = ::core::ptr::from_mut(#req); #whole }
     };
-    let task_api = task::methods(paths, context, plan, direct, &native);
-    let native = quote!(
-        #fiber::dope::manifold::network::listener::conn::Ctx<
-            '_, #wire_lt, 'd, #identity, #wire, #output, #tag, #exec
-        >
-    );
+    let task_api = task::methods(paths, context, plan, direct, &task_ctx, &work_lt);
     let (recv_api, recv_def) =
         input::receive(context, plan, &app_defs, &app_ty, &bounds, &native, &tag);
     let new_defs = &dispatch.shape.core_generic_def;
-    let new_req = spec.requests(paths, spec.route_specs.iter());
+    let new_req = &context.plan.schema.requests;
     let futures = &context.exec.slab_bounds;
     let store_ty = names.ident("__P");
     let queue_ty = names.ident("__Queued");
@@ -316,8 +263,8 @@ pub(super) fn build(
             type Activity = #activity;
             type Switch = #switch;
             type Frame = #frame;
+            type Connection = #owner;
             type Mode = #exec;
-            const METHODS: u8 = #methods;
             #routes
             #task_api
             fn cancel_input(#request: &mut Self::Request, #life: &mut #mode) {
@@ -330,19 +277,21 @@ pub(super) fn build(
             #impl_for
         {
             type Conn = #conn;
+            type Native = #policy;
             type Build = ::core::convert::Infallible;
             type Wire = #wire;
             type WireFailure = Self;
-            type Activity = #events::Enabled;
+            type Activity = #events::Enabled<Self>;
             type Closing = #events::Enabled;
             type Egress = #output;
             type EgressTag = #tag;
             type EgressMode = #exec;
             type Input = #source;
-            const NOTIFY: bool = true;
+            type Peer = ();
 
             fn connection(
-                self: ::core::pin::Pin<&Self>, _: &#fiber::dope::core::driver::Seed, _: Option<&::std::net::IpAddr>,
+                self: ::core::pin::Pin<&Self>, _: &#fiber::dope::core::driver::Seed, (): (),
+                _: &<Self::Input as #fiber::dope::manifold::app::receive::Resources>::Authority<'d, #identity::Path>,
             ) -> Result<Self::Conn, Self::Build> { Ok(#initial) }
 
             fn accept(
@@ -407,6 +356,23 @@ pub(super) fn build(
             #recv_api
         }
 
+        impl<#wire_lt, #app_defs> #events::Sent<#wire_lt, 'd, #identity, Self>
+            #impl_for
+        {
+            type Work = #h1::session::AfterSend<'d>;
+
+            fn select(#state: &#conn) -> Option<Self::Work> {
+                #state.after_send::<#identity, #mode>()
+            }
+
+            fn resume(#outcome: Self::Work, #app: ::core::pin::Pin<&mut Self>, #state: &mut #conn,
+                #ctx: #native, #driver: &mut #fiber::dope::core::driver::Local<'d>,
+            ) {
+                #bind
+                (#worker).sent(#state, #ctx, #driver, #outcome);
+            }
+        }
+
         impl<#wire_lt, #app_defs> #events::Activity<#wire_lt, 'd, #identity, Self>
             #impl_for
         {
@@ -415,8 +381,14 @@ pub(super) fn build(
                 #driver: &mut #fiber::dope::core::driver::Local<'d>, #cause: #events::Wake,
             ) {
                 match #cause {
-                    #events::Wake::Activate => { #activate }
-                    #events::Wake::Sent => { #send }
+                    #events::Wake::Activate => {
+                        let #app = self;
+                        #bind
+                        #state.activate::<#slots, #identity, #wire, _, _>(
+                            &mut #worker, &mut #ctx, #driver, #scratch,
+                        );
+                    }
+                    #events::Wake::Sent => {}
                     #events::Wake::Discarded => {
                         let #this = self.as_mut().project();
                         let #id = #ctx.id();
@@ -445,7 +417,7 @@ pub(super) fn build(
                 #cause: #events::End<'_, 'd, #identity>,
             ) {
                 match #cause {
-                    #events::End::Closing(#id) => {
+                    #events::End::Closing { id: #id, .. } => {
                         let #this = self.as_mut().project();
                         #state.close::<#identity, #wire, _, _>(#this.#f_core, #this.#f_life, #id);
                     }

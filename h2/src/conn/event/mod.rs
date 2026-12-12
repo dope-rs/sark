@@ -1,8 +1,19 @@
-use std::convert;
+use std::{convert, num::NonZero, ops::Deref};
 
-use o3::buffer::hold;
+use o3::{
+    alloc,
+    buffer::{
+        self, hold, pool,
+        pool::{owners, state},
+        resident,
+        segments::{self, queue},
+        storage,
+        storage::inline,
+    },
+    mem,
+};
 use sark_core::{
-    life::{self, exchange, owners::Projection},
+    life::{self, exchange, owners::Projection, session},
     manifold::stream::Boundary,
 };
 use sark_http::{
@@ -14,7 +25,16 @@ use sark_http::{
     owner::{self, cause},
 };
 
-use crate::{conn::outputs::payloads, frame, frame::numbers, stream};
+use crate::{
+    conn::{self, ingress::input, outputs::payloads},
+    frame,
+    frame::numbers,
+    stream,
+};
+
+mod sealed;
+
+pub use sealed::buf::Buf;
 
 /// Smallest contiguous prefix owner that can always join one retained DATA
 /// body without first consuming protocol state.
@@ -47,7 +67,7 @@ pub enum Event<
     GoAway {
         last_stream_id: stream::Id,
         error: numbers::ErrorCode,
-        debug: raw::DataPayload<'d>,
+        debug: DataPayload<'d>,
     },
     Head {
         stream_id: stream::Key,
@@ -61,7 +81,7 @@ pub enum Event<
     },
     Data {
         stream_id: stream::Key,
-        data: raw::DataPayload<'d>,
+        data: DataPayload<'d>,
         boundary: Boundary,
     },
     StreamReset {
@@ -148,4 +168,97 @@ const _: () = {
     assert!(size_of::<Option<convert::Infallible>>() == 0);
 };
 
-pub mod raw;
+type Data<'d> = segments::raw::Data<'d, convert::Infallible, convert::Infallible>;
+type Permit = pool::Span<owners::Plain<pool::Width<1>>, pool::Owned, pool::Frozen>;
+
+#[derive(Debug)]
+pub struct DataPayload<'d> {
+    bytes: segments::raw::Retained<'d>,
+    permit: Permit,
+}
+
+pub(in crate::conn) struct Payloads<'d> {
+    permits: pool::Pool<state::Uninit, owners::Plain<pool::Width<1>>>,
+    pub(in crate::conn) segments: mem::raw::Owner<
+        segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+    >,
+}
+
+impl<'d> Payloads<'d> {
+    pub(in crate::conn) fn try_new(plan: input::Plan) -> Result<Self, alloc::Error> {
+        Ok(Self {
+            permits: pool::Pool::try_from(plan.permits)?,
+            segments: segments::raw::Header::try_new(plan.segments)?,
+        })
+    }
+
+    pub(in crate::conn) fn try_retain<
+        C: session::Storage + Into<storage::Shared<resident::State<'d>>>,
+    >(
+        &self,
+        bytes: queue::Slice<'_, C>,
+        policy: &hold::Retention<C>,
+    ) -> Result<DataPayload<'d>, conn::Error> {
+        let permit = self.try_permit()?;
+        let bytes = self
+            .segments
+            .try_bound(&bytes, policy, crate::INGRESS_RETENTION)?;
+        Ok(DataPayload { bytes, permit })
+    }
+
+    pub(in crate::conn) fn try_scoped<S: hold::raw::Retain<'d> + ?Sized>(
+        &self,
+        view: buffer::View<'_, S>,
+        budget: &resident::Budget<'d, S::Payer>,
+    ) -> Result<DataPayload<'d>, conn::Error> {
+        let choice = NonZero::new(view.len())
+            .is_some_and(|logical| crate::INGRESS_RETENTION.can_share(logical, &view));
+        let permit = self.try_permit()?;
+        let bytes = self
+            .segments
+            .try_retain::<S, conn::Error>(view, *budget, choice)?;
+        Ok(DataPayload { bytes, permit })
+    }
+
+    fn try_permit(&self) -> Result<Permit, conn::Error> {
+        let Some(permit) = self.permits.acquire() else {
+            let limit = self.permits.slots();
+            return Err(conn::Error::PayloadFull { used: limit, limit });
+        };
+        Ok(permit.freeze())
+    }
+}
+
+impl<'d> DataPayload<'d> {
+    pub fn discard(self) {
+        drop(self);
+    }
+
+    pub(crate) fn into_parts(mut self) -> (Option<Data<'d>>, Permit) {
+        (self.bytes.take(), self.permit)
+    }
+
+    pub fn copy_prefix<const CAP: usize, L: buffer::raw::Length>(
+        &mut self,
+        bytes: &mut inline::Bytes<CAP, L>,
+    ) {
+        self.bytes.copy_prefix(bytes);
+    }
+
+    pub fn move_prefix(
+        &mut self,
+        target: &mut segments::raw::Retained<'d, true>,
+        first: &segments::raw::Inbox<'d>,
+        limit: usize,
+    ) -> Result<usize, segments::Error> {
+        self.bytes.try_move(target, first, limit)
+    }
+}
+
+impl<'d> Deref for DataPayload<'d> {
+    type Target = segments::raw::Retained<'d>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}

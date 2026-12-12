@@ -64,7 +64,7 @@ fn retention_follows_window() {
             )
             .expect("request target and route");
             Tracker::count(|| unsafe {
-                session::raw::ReadHead::<true, Request, Wire, line::Parts>::retained(
+                session::raw::ReadHead::<Request, Wire, line::Parts>::retained(
                     &origin,
                     NonZero::new(HEAD.len() as u32).expect("nonempty head"),
                     layout,
@@ -102,28 +102,32 @@ fn retains_fragmented_head() {
             .expect("head suffix");
     assert_eq!(appended, &HEAD[split..]);
     let pointer = source.as_ref().as_ptr();
-    let layout = Layout::try_new(
-        Form::Path,
-        source.target_span(),
-        None,
-        Some(source.plan().path_span()),
-    )
-    .expect("request target and route");
-    let mut input = Snapshot::<BODY_CAPACITY>::default();
-    let mut cursor = Cursor::Buffered(&mut input);
-    let origin = (source, &mut cursor);
-    let (retained, count) = Tracker::count(|| unsafe {
-        session::raw::ReadHead::<false, Request, Wire, line::Parts>::retained(
-            &origin,
-            NonZero::new(HEAD.len() as u32).expect("nonempty head"),
-            layout,
-            (),
-            (),
+    let mut input = source.into_source();
+    let retained = {
+        let mut cursor = Cursor::Buffered(&mut input);
+        let origin = line::Request::parse_with(&mut cursor, u8::MAX)
+            .expect("valid request line")
+            .expect("complete request line");
+        let layout = Layout::try_new(
+            Form::Path,
+            origin.target_span(),
+            None,
+            Some(origin.plan().path_span()),
         )
-        .expect("completed retained head")
-    });
-    assert_eq!(count, 0);
-    assert_eq!(retained.owner().as_ref().as_ptr(), pointer);
-    drop(origin);
+        .expect("request target and route");
+        let (retained, count) = Tracker::count(|| unsafe {
+            session::raw::ReadHead::<Request, Wire, line::Parts>::retained(
+                &origin,
+                NonZero::new(HEAD.len() as u32).expect("nonempty head"),
+                layout,
+                (),
+                (),
+            )
+            .expect("completed retained head")
+        });
+        assert_eq!(count, 0);
+        assert_eq!(retained.owner().as_ref().as_ptr(), pointer);
+        retained
+    };
     assert_eq!(retained.owner().as_ref(), HEAD);
 }
