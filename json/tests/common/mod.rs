@@ -45,7 +45,7 @@ impl Bytes for [u8] {
         budget: &resident::Budget<'d>,
     ) -> Result<Vec<Shared<resident::State<'d>>>, resident::AllocError> {
         self.chunks(1)
-            .map(|bytes| resident::Exact::try_copy(budget, bytes).map(resident::Exact::into_shared))
+            .map(|bytes| resident::Exact::try_copy(*budget, bytes).map(resident::Exact::into_shared))
             .collect()
     }
 

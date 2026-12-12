@@ -7,6 +7,7 @@ use o3::{
     depot::{
         arena::slab::key::{Generation, Handle, Parts},
         capacity::Count,
+        heap::keyed,
     },
 };
 use sark_core::deadline::{self, config::Config, timeline};
@@ -100,6 +101,7 @@ fn head_replaces_progress() {
     timeline.transition(&config, timeline::Transition::HeadAdmitted, Seconds(0));
     timeline.transition(&config, timeline::Transition::BodyProgress, Seconds(1));
     timeline.transition(&config, timeline::Transition::AwaitingHead, Seconds(2));
+    assert!(timeline.progress(&config, Seconds(3)) == timeline::Change::Unchanged);
     assert!(
         timeline.pop_due(3)
             == Some(timeline::Expiry {
@@ -164,7 +166,7 @@ fn resident_generation() {
             &mut agenda,
             next,
             deadline::Scheduled::expire(13_u64, deadline::Phase::Head),
-        ) == Err(deadline::Error::Conflict {
+        ) == Err(keyed::Error::Conflict {
             requested: next,
             current: first,
         })
@@ -183,7 +185,7 @@ fn range_error_keeps_domain() {
     let outside = Slots::key(1);
 
     let item = deadline::Scheduled::expire(11_u64, deadline::Phase::Head);
-    let error = deadline::Error::OutOfRange {
+    let error = keyed::Error::OutOfRange {
         key: outside,
         capacity: 1,
     };
@@ -193,6 +195,19 @@ fn range_error_keeps_domain() {
     let mut agenda = agenda.expect("agenda allocation");
     assert!(deadline::Book::schedule(&mut exact, outside, item) == Err(error));
     assert!(deadline::Book::schedule(&mut agenda, outside, item) == Err(error));
+}
+
+#[test]
+fn defers_due_head() {
+    use deadline::Book;
+
+    let key = Slots::key(0);
+    let item = deadline::Scheduled::expire(11_u64, deadline::Phase::Head);
+    let mut book = deadline::Exact::try_new(Count::new(1)).expect("exact allocation");
+    assert!(book.schedule(key, item).is_ok());
+    assert!(book.due(10).is_none());
+    assert!(book.due(11).is_some());
+    assert!(book.pop_due(11) == Some(deadline::Expired { key, scheduled: item }));
 }
 
 #[test]

@@ -2,17 +2,13 @@
 
 mod admitted;
 mod coding;
-mod date;
 mod fields;
 mod parts;
 pub mod raw;
-mod server;
 
 pub use admitted::Admitted;
 pub use coding::Coding;
-pub use date::Date;
 pub use parts::Parts;
-pub use server::Server;
 
 use core::convert::Infallible;
 
@@ -87,7 +83,7 @@ impl<S: buffer::raw::Source + write::Sink> State<S> {
     }
 }
 
-impl State<staging::Buf<'_>> {
+impl<P> State<staging::Buf<'_, P>> {
     pub fn try_reserve(&mut self, target: usize) -> Result<(), reserve::Error> {
         self.source.try_reserve(target)
     }

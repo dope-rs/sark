@@ -1,13 +1,20 @@
 use lanes::entry;
 use o3::{
     alloc,
-    depot::{array::Index, capacity, queue::indexed::lanes},
+    depot::{
+        array::Index,
+        capacity,
+        map::{self, keyed::exact::phase},
+        queue::indexed::lanes,
+    },
 };
 
 use crate::manifold::{
     self,
-    schedule::{Insert, LANES},
+    schedule::{Insert, LANES, Slot},
 };
+
+type Vacant<'a, K, T, const N: usize, I> = (Slot<'a, K, T, N, phase::Vacant>, I);
 
 /// Fixed resident values and their one canonical queue membership.
 pub struct Records<K: manifold::raw::Key, T, const N: usize = LANES> {
@@ -17,17 +24,17 @@ pub struct Records<K: manifold::raw::Key, T, const N: usize = LANES> {
 
 impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
     pub(super) fn try_new(
-        cap: capacity::Count,
+        cap: map::Plan,
         limit: capacity::Count,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
             slots: lanes::Table::try_new(cap)?,
-            limit: limit.min(cap),
+            limit: limit.min(cap.capacity()),
         })
     }
 
     pub fn capacity(&self) -> usize {
-        self.slots.capacity()
+        self.slots.limit()
     }
 
     pub fn len(&self) -> usize {
@@ -54,12 +61,12 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
         &mut self,
         stream: K,
         value: I,
-    ) -> Result<(entry::raw::Slot<'_, K, T, N, false>, I), Insert<K, I>> {
+    ) -> Result<Vacant<'_, K, T, N, I>, Insert<K, I>> {
         let used = self.slots.len();
         let limit = self.limit.get();
         let vacant = match self.slots.try_vacant(stream) {
             Ok(vacant) => vacant,
-            Err(error) => return Err(Insert::from_direct(error, value)),
+            Err(error) => return Err(Insert::refused(error, value)),
         };
         if used == limit {
             return Err(Insert::Full {
@@ -72,7 +79,10 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
         Ok((vacant, value))
     }
 
-    pub fn front(&mut self, lane: Index<N>) -> Option<entry::raw::Slot<'_, K, T, N, true>> {
+    pub fn front(
+        &mut self,
+        lane: Index<N>,
+    ) -> Option<Slot<'_, K, T, N>> {
         self.slots.front(lane)
     }
 
@@ -85,10 +95,10 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
     }
 
     pub fn get_mut(&mut self, stream: K) -> Option<&mut T> {
-        self.slots.entry(stream).map(entry::raw::Slot::into_mut)
+        self.slots.occupied(stream).map(entry::raw::Slot::detach)
     }
 
     pub fn remove(&mut self, stream: K) -> Option<T> {
-        self.slots.entry(stream).map(entry::raw::Slot::remove)
+        self.slots.occupied(stream).map(entry::raw::Slot::remove)
     }
 }

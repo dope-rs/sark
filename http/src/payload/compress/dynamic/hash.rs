@@ -70,6 +70,10 @@ impl Digest {
         [self.name, self.exact]
     }
 
+    pub(super) const fn tags(self) -> [u32; 2] {
+        [self.name as u32, self.exact as u32]
+    }
+
     pub const fn name(self) -> u64 {
         self.name
     }
@@ -117,6 +121,10 @@ impl<'a> Needle<'a> {
 
     pub const fn hash(self) -> u64 {
         self.hash
+    }
+
+    pub(super) const fn tag(self) -> u32 {
+        self.hash as u32
     }
 }
 

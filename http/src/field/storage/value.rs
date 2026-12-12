@@ -20,7 +20,7 @@ impl<T: Copy> Clone for Value<T> {
 
 impl<T: storage::Bytes> Value<T> {
     pub fn new(value: T) -> Result<Self, Error> {
-        Error::value(value.as_bytes())?;
+        Error::check::<false, false>(value.as_bytes())?;
         Ok(Self(value))
     }
 
@@ -41,7 +41,7 @@ impl<T> Value<T> {
 
 impl<'a> Value<&'a [u8]> {
     pub const fn try_bytes(value: &'a [u8]) -> Result<Self, Error> {
-        match Error::value(value) {
+        match Error::check::<false, false>(value) {
             Ok(()) => Ok(Self(value)),
             Err(cause) => Err(cause),
         }
@@ -54,7 +54,7 @@ impl<'a> Value<&'a [u8]> {
 
 impl Value<Cow<'_, [u8]>> {
     pub fn try_copy(value: &[u8]) -> Result<Self, storage::Error> {
-        Error::value(value).map_err(storage::Error::Syntax)?;
+        Error::check::<false, false>(value).map_err(storage::Error::Syntax)?;
         Ok(Self(Cow::Owned(
             Box::try_copy(value)
                 .map_err(storage::Error::Allocation)?

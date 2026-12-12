@@ -24,7 +24,6 @@ pub struct Tagged {
     known: head::Name,
     tag: storage::Tag,
     indexing: crate::field::Indexing,
-    scan: block::Value,
 }
 
 impl Tagged {
@@ -43,7 +42,6 @@ impl Tagged {
             known,
             tag,
             indexing,
-            scan: block::Value::new(),
         })
     }
 
@@ -68,21 +66,14 @@ impl Payload for Tagged {
             .try_prefix::<{ storage::Tag::PREFIX_LEN }>(self.start)
             .map_err(|cause| lower::StringError::Store(lower::Error::Edit(cause)))?;
         let rest = cursor.remaining();
-        let mut scan = self.scan;
-        let sink = lower::Writer {
-            bytes: edit,
-            scan: &mut scan,
-        };
-        match cursor.feed_into(input, sink) {
-            Ok((_, sink)) => {
-                let mut edit = sink.bytes;
+        match cursor.feed_into(input, edit) {
+            Ok((_, mut edit)) => {
                 if matches!(cursor.completion(), strings::Completion::Complete) {
                     let len = current - self.value_at() + edit.len();
                     edit.prefix()
                         .copy_from_slice(&self.tag.prefix_u32(len as u32, self.indexing));
                 }
                 edit.commit();
-                self.scan = scan;
                 Ok(())
             }
             Err(decoder::Failure {
@@ -97,7 +88,7 @@ impl Payload for Tagged {
                 decoder::DecodeError::Sink(cause) => {
                     Err(lower::StringError::Store(lower::Error::SinkProgress {
                         cause,
-                        stored: [current, current + sink.bytes.len()],
+                        stored: [current, current + sink.len()],
                         remaining: rest,
                         input: [input.len(), progress.consumed(), progress.decoded()],
                     }))
@@ -115,11 +106,12 @@ impl<P: rules::Plan, C: block::Initial> Commit<state::Decoder<P, C>> for Tagged 
         scratch: &mut storage::Scratch,
     ) {
         let (range, field) = sealed::value(&self, lease);
-        rules::Validate::value(state, self.scan.finish());
         let keep = if self.known == head::Name::Path && self.tag == storage::Tag::PATH {
             state.path(field.value, range.start)
         } else {
-            state.retain::<A>(self.known, field, lease.as_slice(), scratch.authority())
+            let value = block::Valued::from(field.value);
+            rules::Validate::value(state, value.validation());
+            state.retain::<A>(self.known, value, lease.as_slice(), scratch.authority())
         };
         match keep {
             rules::Retention::Discard => self.cancel(lease, scratch),
@@ -138,8 +130,9 @@ impl<C: block::Initial> Commit<fixed::Discard<C>> for Tagged {
         scratch: &mut storage::Scratch,
     ) {
         let (range, field) = sealed::value(&self, lease);
-        rules::Validate::value(state, self.scan.finish());
-        match state.retain::<A>(self.known, field, lease.as_slice(), scratch.authority()) {
+        let value = block::Valued::from(field.value);
+        rules::Validate::value(state, value.validation());
+        match state.retain::<A>(self.known, value, lease.as_slice(), scratch.authority()) {
             rules::Retention::Discard => self.cancel(lease, scratch),
             rules::Retention::Retain => state.store(range),
         }

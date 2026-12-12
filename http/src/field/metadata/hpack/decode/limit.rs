@@ -10,9 +10,11 @@ use crate::{
 
 use crate::field::metadata::hpack::decode::{self, Admission, mode, strings};
 
+const MAX_LITERAL_LEN: u64 = 1 << 24;
+
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Limit(usize);
+pub(super) struct Limit(pub(super) usize);
 
 impl Limit {
     pub(super) const UNBOUNDED: Self = Self(usize::MAX);
@@ -22,10 +24,6 @@ impl Limit {
             Some(limit) => Self(limit),
             None => Self::UNBOUNDED,
         }
-    }
-
-    pub(super) fn option(self) -> Option<usize> {
-        (self != Self::UNBOUNDED).then_some(self.0)
     }
 
     pub(super) fn admit(self, len: usize) -> Admission {
@@ -141,56 +139,41 @@ pub(crate) enum Integer {
     DynamicSize,
 }
 
-#[repr(u8)]
-pub(super) enum Progress {
-    Complete,
-    Pending,
-}
-
-const _: () = assert!(std::mem::size_of::<Progress>() == std::mem::size_of::<bool>());
-
-pub(crate) struct Number(integer::Continuation);
-
 pub(crate) struct LengthState {
-    pub(super) number: Number,
+    number: integer::Continuation,
     encoding: Encoding,
 }
 
 impl LengthState {
     pub(super) fn prefix(first: u8) -> ControlFlow<(usize, Encoding), Self> {
-        let (value, encoding) = strings::prefix(first);
+        let value = first & 0x7f;
+        let encoding = strings::encoding(first);
         if value < 0x7f {
             ControlFlow::Break((usize::from(value), encoding))
         } else {
             ControlFlow::Continue(Self {
-                number: Number::new(u64::from(value)),
+                number: integer::Continuation::new(u64::from(value)),
                 encoding,
             })
         }
     }
 
-    pub(super) fn finish(&self) -> Result<(usize, Encoding), decode::Error> {
-        Ok((strings::length(self.number.value())?, self.encoding))
+    pub(super) fn feed(
+        &mut self,
+        input: &mut &[u8],
+    ) -> Result<ControlFlow<(usize, Encoding)>, decode::Error> {
+        Ok(match self.number.try_feed(input)? {
+            ControlFlow::Break(value) => ControlFlow::Break((literal_len(value)?, self.encoding)),
+            ControlFlow::Continue(()) => ControlFlow::Continue(()),
+        })
     }
 }
 
-impl Number {
-    pub(super) const fn new(prefix: u64) -> Self {
-        Self(integer::Continuation::new(prefix))
-    }
-
-    pub(super) const fn value(&self) -> u64 {
-        self.0.value()
-    }
-
-    pub(super) fn feed(&mut self, input: &mut &[u8]) -> Result<Progress, decode::Error> {
-        while let Some((&byte, rest)) = input.split_first() {
-            *input = rest;
-            if self.0.try_push(byte)?.is_break() {
-                return Ok(Progress::Complete);
-            }
-        }
-        Ok(Progress::Pending)
+fn literal_len(value: u64) -> Result<usize, decode::Error> {
+    if value > MAX_LITERAL_LEN {
+        Err(decode::Error::BadString)
+    } else {
+        Ok(value as usize)
     }
 }
 

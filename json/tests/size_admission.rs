@@ -18,12 +18,16 @@ fn rejects_with_owner() {
             drops: &drops,
         },
     });
+    let Err(rejected) = encoded::Source::<true>::try_prepare(body) else {
+        panic!("oversized document");
+    };
+    let (body, cause) = rejected.into_parts();
     assert_eq!(
-        encoded::Source::<true>::try_limit(&body),
-        Err(exact::Overflow {
+        cause,
+        exact::Overflow {
             current: 9,
             added: NonZero::<usize>::MAX
-        })
+        }
     );
     assert_eq!(drops.get(), 0);
     drop(body);
@@ -41,7 +45,11 @@ fn sizes_once() {
             drops: &drops,
         },
     });
-    let len = encoded::Source::<true>::try_limit(&body).expect("size");
+    use encoded::raw::Prepared as _;
+
+    let (len, body) = encoded::Source::<true>::try_prepare(body)
+        .unwrap_or_else(|_| panic!("size"))
+        .into_parts();
     assert_eq!(len, 14);
     let encoded = Encoded::<true>.build(body, len).expect("encode");
     assert_eq!(encoded.as_ref(), br#"{"value":true}"#);
@@ -64,7 +72,11 @@ fn rejects_size_mismatch() {
     ));
     assert_eq!(out, b"prefix");
     let body = Body::new(value);
-    let len = encoded::Source::<true>::try_limit(&body).expect("size");
+    use encoded::raw::Prepared as _;
+
+    let (len, body) = encoded::Source::<true>::try_prepare(body)
+        .unwrap_or_else(|_| panic!("size"))
+        .into_parts();
     let required = NonZero::new(b"true".len()).expect("nonempty JSON token");
     assert_eq!(
         Encoded::<true>.build(body, len).err(),

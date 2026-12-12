@@ -121,9 +121,7 @@ fn short_owner_rolls_back() {
     let mut owner =
         (storage::Owned::try_with(3)).expect("the three-byte destination must allocate");
     {
-        let failure = (Encoded::new(&encoded).write_to(owner.spare()))
-            .err()
-            .expect("the bounded sink must reject longer output");
+        let failure = (Encoded::new(&encoded).write_to(owner.spare())).err().expect("the bounded sink must reject longer output");
         let error = match failure.cause {
             DecodeError::Sink(error) => Some(error),
             _ => None,
@@ -142,9 +140,7 @@ fn invalid_owner_rolls_back() {
     let mut owner =
         (storage::Owned::try_with(16)).expect("the sixteen-byte destination must allocate");
     {
-        let failure = (Encoded::new(invalid).write_to(owner.spare()))
-            .err()
-            .expect("invalid input must be rejected");
+        let failure = (Encoded::new(invalid).write_to(owner.spare())).err().expect("invalid input must be rejected");
         assert!(matches!(
             failure.cause,
             DecodeError::InvalidEncoding(decoder::Error)

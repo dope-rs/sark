@@ -2,26 +2,84 @@ use std::num;
 
 use crate::payload::compress::dynamic::{ENTRY_OVERHEAD, mode, plan::layout, table};
 
-mod sealed;
-pub(super) use sealed::{Pop, Ready};
+pub(super) mod sealed;
 
-/// Retained ring bounds are `start < count` and `offset <= count`.
-pub(in crate::payload::compress::dynamic::table) const fn position(
-    count: num::NonZero<u32>,
-    start: u32,
-    offset: u32,
-) -> u32 {
-    let suffix = count.get() - start;
-    if offset < suffix {
-        start + offset
-    } else {
-        offset - suffix
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub(in crate::payload::compress::dynamic) struct Row(num::NonZero<u32>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub(in crate::payload::compress::dynamic) struct Place(u32);
+
+impl Row {
+    pub(in crate::payload::compress::dynamic) const FIRST: Self = Self(num::NonZero::<u32>::MIN);
+
+    pub(in crate::payload::compress::dynamic) const fn nth(ordinal: u32) -> Self {
+        Self(Self::FIRST.0.saturating_add(ordinal))
+    }
+
+    pub(in crate::payload::compress::dynamic) const fn link(code: u32) -> Option<Self> {
+        match num::NonZero::new(code) {
+            Some(code) => Some(Self(code)),
+            None => None,
+        }
+    }
+
+    pub(in crate::payload::compress::dynamic) const fn code(self) -> u32 {
+        self.0.get()
+    }
+
+    pub(in crate::payload::compress::dynamic) const fn place(self) -> Place {
+        Place(self.0.get())
+    }
+
+    pub(in crate::payload::compress::dynamic) const fn older(
+        self,
+        by: u32,
+        period: num::NonZero<u32>,
+    ) -> Place {
+        let code = self.0.get() + by;
+        Place(if code > period.get() {
+            code - period.get()
+        } else {
+            code
+        })
+    }
+
+    pub(in crate::payload::compress::dynamic) const fn since(
+        self,
+        front: Self,
+        period: num::NonZero<u32>,
+    ) -> u32 {
+        let code = self.0.get();
+        let front = front.0.get();
+        if code >= front {
+            code - front
+        } else {
+            code + period.get() - front
+        }
     }
 }
 
-pub(in crate::payload::compress::dynamic::table) enum Admission<'a, M: mode::Kind> {
-    Evict(Pop<'a, M>),
-    Ready(Ready<'a, M>),
+impl Place {
+    pub(in crate::payload::compress::dynamic) const fn index(self) -> usize {
+        self.0 as usize - 1
+    }
+
+    pub(in crate::payload::compress::dynamic) const fn is_row(self, row: Row) -> bool {
+        self.0 == row.0.get()
+    }
+
+    pub(in crate::payload::compress::dynamic) const fn newer(
+        self,
+        period: num::NonZero<u32>,
+    ) -> Row {
+        Row(match num::NonZero::new(self.0 - 1) {
+            Some(code) => code,
+            None => period,
+        })
+    }
 }
 
 pub(in crate::payload::compress::dynamic) struct State<M: mode::Kind> {
@@ -32,7 +90,7 @@ pub(in crate::payload::compress::dynamic) struct State<M: mode::Kind> {
 }
 
 pub(in crate::payload::compress::dynamic) struct Entries {
-    front: u32,
+    front: Row,
     len: u32,
     tail: table::raw::Cursor,
     size: u32,
@@ -54,7 +112,7 @@ impl<M: mode::Kind> State<M> {
         Self {
             layout,
             entries: Entries {
-                front: 0,
+                front: Row::FIRST,
                 len: 0,
                 tail: table::raw::Cursor::ZERO,
                 size: 0,
@@ -71,7 +129,7 @@ impl<M: mode::Kind> State<M> {
 }
 
 impl Entries {
-    pub(in crate::payload::compress::dynamic::table) const fn front(&self) -> u32 {
+    pub(in crate::payload::compress::dynamic::table) const fn front(&self) -> Row {
         self.front
     }
 
@@ -95,13 +153,6 @@ impl Entries {
         self.len == 1
     }
 
-    fn reset(&mut self) {
-        if self.len == 0 {
-            self.front = 0;
-            self.tail = table::raw::Cursor::ZERO;
-        }
-    }
-
     pub(in crate::payload::compress::dynamic) fn set_limit(
         &mut self,
         limit: usize,
@@ -111,7 +162,6 @@ impl Entries {
     }
 
     pub(in crate::payload::compress::dynamic) fn clear(&mut self) {
-        self.front = 0;
         self.len = 0;
         self.tail = table::raw::Cursor::ZERO;
         self.size = 0;
@@ -142,5 +192,7 @@ impl Size {
 
 const _: () = {
     assert!(core::mem::size_of::<Size>() == core::mem::size_of::<u32>());
+    assert!(core::mem::size_of::<Option<Row>>() == core::mem::size_of::<u32>());
+    assert!(core::mem::size_of::<Place>() == core::mem::size_of::<u32>());
     assert!(core::mem::size_of::<<mode::Staged as mode::Private>::Hash>() == 0);
 };

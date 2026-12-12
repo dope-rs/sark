@@ -1,4 +1,4 @@
-use crate::field::{self, scan};
+use crate::field::{self, scan::Bytes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -9,7 +9,7 @@ pub enum Error {
 }
 
 pub(super) fn token(value: &[u8]) -> Result<(&[u8], &[u8]), Error> {
-    let (token, tail) = scan::split_token(value);
+    let (token, tail) = Bytes::new(value).token();
     if token.is_empty() {
         return Err(if value.is_empty() {
             Error::Empty

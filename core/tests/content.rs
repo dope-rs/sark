@@ -20,9 +20,12 @@ fn retains_allocated_bytes() {
     Commit::commit(spare);
     let capacity = bytes.capacity();
     let value: Content<'_> = Convert::into(storage::NonEmpty::try_new(bytes).expect("body bytes"));
-    assert_eq!(value.len(), 2);
-    assert_eq!(value.retained(), capacity);
-    assert_eq!(value.charge(), Charge::from_commit(2, capacity, 1));
+    let extent = value.extent::<true>();
+    assert_eq!((extent.bytes().get(), extent.resident().get()), (2, capacity));
+    assert_eq!(
+        value.measure::<true>(),
+        (2, Charge::from_commit(2, capacity, 1))
+    );
 }
 
 #[test]
@@ -33,8 +36,10 @@ fn compressed_owner_returns() {
     let len = owner.len();
     let value: Content<'_> = Content::Frozen(owner);
     assert_eq!(value.len(), len);
-    assert_eq!(value.charge().resident_bytes, Gzip::CAPACITY.get());
-    assert_eq!(value.charge().owners, 1);
+    assert_eq!(
+        value.measure::<false>(),
+        (0, Charge::from_commit(len, Gzip::CAPACITY.get(), 1))
+    );
     drop(gzip);
     let mut position = Default::default();
     // SAFETY: the compressed output owns a complete nonempty gzip frame.

@@ -33,6 +33,7 @@ fn rejects_literal_controls() {
 fn admits_gzip_quality() {
     for (raw, gzip) in [
         (b"gzip, br".as_slice(), true),
+        (b",\tGZip ; Q=0.001 \t, ,br,,".as_slice(), true),
         (b"br".as_slice(), false),
         (b"gzip;q=1.0, deflate;q=0.5".as_slice(), true),
         (b"gzip;q=0".as_slice(), false),
@@ -125,12 +126,22 @@ fn rejects_invalid_values() {
         b"gzip;\0".as_slice(),
         b"gzip;q=1.001".as_slice(),
         b"gzip;q=0.0001".as_slice(),
+        b"gzip, ;q=1".as_slice(),
+        b"gzip;q=0.1 br".as_slice(),
         b"gzip;q=2".as_slice(),
         b"gzip;\x7f".as_slice(),
     ] {
         let mut fields = Fields::default();
         let mut flags = Flags::default();
         let line = [raw, b"\r\n"].concat();
+        let partial = &line[..line.len() - 1];
+        let pending =
+            Known::AcceptEncoding.scan_line(&mut fields, &mut flags, partial, Version::Eleven);
+        assert!(if sark_http::field::Value::try_bytes(raw).is_ok() {
+            matches!(pending, Ok(None))
+        } else {
+            pending == Err(head::Error::Value)
+        });
         assert!(
             Known::AcceptEncoding.scan_line(&mut fields, &mut flags, &line, Version::Eleven)
                 == Err(head::Error::Value)

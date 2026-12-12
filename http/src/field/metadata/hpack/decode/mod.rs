@@ -61,7 +61,7 @@ impl<P: rules::Policy, C: Initial> Block<P, C> {
         idle: mem::raw::Vacant<'_, impl From<(Decoder, storage::Scratch)>>,
     ) -> Result<(Final<P, C>, Admission), Failure<lower::Error>> {
         let mut place = MaybeUninit::uninit();
-        let mut header = slot::raw::Vacant::new(&mut place).insert(self.header);
+        let mut header = slot::Vacant::new(&mut place).insert(self.header);
         let decoder = self
             .phase
             .finish(header.get_mut())

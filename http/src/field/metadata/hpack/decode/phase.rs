@@ -1,15 +1,15 @@
 use core::ops::ControlFlow;
 
 use crate::{
-    field::metadata::{section::rules, strings::Completion},
-    payload::compress::dynamic::insert::stages,
+    field::metadata::{integer::Continuation, section::rules, strings::Completion},
+    payload::compress::dynamic::insert::{self, stages},
 };
 
 use crate::field::metadata::hpack::decode::decoder::literal::{Literal, Named};
 use crate::field::metadata::hpack::decode::{
-    self, Admission,
+    self,
     decoder::{Core, complete, literal, payload, repr},
-    limit::{self, Integer, LengthState, Number, StringState},
+    limit::{self, Integer, LengthState, StringState},
     mode, strings,
 };
 
@@ -61,19 +61,19 @@ impl<M: mode::Kind> Phase<M> {
 
 pub(super) enum State<M: mode::Kind> {
     Representation(stages::Ready),
-    Integer(stages::Ready, Number, Integer),
+    Integer(stages::Ready, Continuation, Integer),
     ReadyNamePrefix(stages::Ready, Literal),
-    StagedNamePrefix(stages::Name, Literal),
+    StagedNamePrefix(insert::Name, Literal),
     ReadyValuePrefix(stages::Ready, Named<M>),
-    StagedValuePrefix(stages::Value, Named<M>),
+    StagedValuePrefix(insert::Value, Named<M>),
     ReadyNameLength(stages::Ready, Literal, LengthState),
-    StagedNameLength(stages::Name, Literal, LengthState),
+    StagedNameLength(insert::Name, Literal, LengthState),
     ReadyValueLength(stages::Ready, Named<M>, LengthState),
-    StagedValueLength(stages::Value, Named<M>, LengthState),
+    StagedValueLength(insert::Value, Named<M>, LengthState),
     ReadyNameString(stages::Ready, Literal, StringState),
-    StagedNameString(stages::Name, Literal, StringState),
+    StagedNameString(insert::Name, Literal, StringState),
     ReadyValueString(stages::Ready, Named<M>, StringState),
-    StagedValueString(stages::Value, Named<M>, StringState),
+    StagedValueString(insert::Value, Named<M>, StringState),
 }
 
 impl<M: mode::Kind> State<M> {
@@ -111,27 +111,32 @@ impl<M: mode::Kind> State<M> {
         while let Some((&first, rest)) = input.split_first() {
             phase = match phase {
                 State::Representation(decoder) => {
-                    match complete::run::<M, A>(core, decoder, &mut input, budget, sink) {
-                        complete::Outcome::Complete(decoder) => State::Representation(decoder),
+                    match complete::run::<M, A>(core, decoder, input, budget, sink) {
+                        complete::Outcome::Complete(decoder) => {
+                            return Ok(State::Representation(decoder));
+                        }
                         complete::Outcome::Failed(cause) => return Err(cause),
                         complete::Outcome::Integer(table, number, target) => {
                             if !matches!(target, Integer::DynamicSize) {
                                 core.field(budget)?;
                             }
-                            State::Integer(table, number, target)
+                            return Ok(State::Integer(table, number, target));
                         }
-                        complete::Outcome::Literal(table, index, name) => {
+                        complete::Outcome::Literal(table, index, name, tail) => {
                             core.field(budget)?;
+                            input = tail;
                             literal::start::<M>(core, table, budget, name, index, sink)?
                         }
                     }
                 }
-                State::Integer(decoder, mut number, target) => match number.feed(&mut input)? {
-                    limit::Progress::Complete => {
-                        repr::apply::<M, A>(core, decoder, budget, number.value(), target, sink)?
+                State::Integer(decoder, mut number, target) => {
+                    match number.try_feed(&mut input).map_err(decode::Error::from)? {
+                        ControlFlow::Break(value) => {
+                            repr::apply::<M, A>(core, decoder, budget, value, target, sink)?
+                        }
+                        ControlFlow::Continue(()) => State::Integer(decoder, number, target),
                     }
-                    limit::Progress::Pending => State::Integer(decoder, number, target),
-                },
+                }
                 State::ReadyNamePrefix(decoder, context) => {
                     input = rest;
                     match LengthState::prefix(first) {
@@ -144,16 +149,16 @@ impl<M: mode::Kind> State<M> {
                     }
                 }
                 State::ReadyNameLength(decoder, context, mut length) => {
-                    if matches!(length.number.feed(&mut input)?, limit::Progress::Pending) {
+                    let ControlFlow::Break(parsed) = length.feed(&mut input)? else {
                         return Ok(State::ReadyNameLength(decoder, context, length));
-                    }
-                    repr::name_length(core, decoder, context, length.finish()?, sink)?
+                    };
+                    repr::name_length(core, decoder, context, parsed, sink)?
                 }
                 State::StagedNamePrefix(decoder, context) => {
                     input = rest;
                     match LengthState::prefix(first) {
                         ControlFlow::Break(parsed) => {
-                            repr::staged_name_length(core, decoder, context, parsed, sink)?
+                            repr::staged_name_length(decoder, context, parsed, sink)?
                         }
                         ControlFlow::Continue(length) => {
                             State::StagedNameLength(decoder, context, length)
@@ -161,10 +166,10 @@ impl<M: mode::Kind> State<M> {
                     }
                 }
                 State::StagedNameLength(decoder, context, mut length) => {
-                    if matches!(length.number.feed(&mut input)?, limit::Progress::Pending) {
+                    let ControlFlow::Break(parsed) = length.feed(&mut input)? else {
                         return Ok(State::StagedNameLength(decoder, context, length));
-                    }
-                    repr::staged_name_length(core, decoder, context, length.finish()?, sink)?
+                    };
+                    repr::staged_name_length(decoder, context, parsed, sink)?
                 }
                 State::ReadyValuePrefix(decoder, context) => {
                     input = rest;
@@ -178,15 +183,11 @@ impl<M: mode::Kind> State<M> {
                     }
                 }
                 State::ReadyValueLength(decoder, context, mut length) => {
-                    let parsed = match length.number.feed(&mut input) {
-                        Ok(limit::Progress::Pending) => {
+                    match length.feed(&mut input) {
+                        Ok(ControlFlow::Continue(())) => {
                             return Ok(State::ReadyValueLength(decoder, context, length));
                         }
-                        Ok(limit::Progress::Complete) => length.finish(),
-                        Err(error) => Err(error),
-                    };
-                    match parsed {
-                        Ok(parsed) => repr::value_length::<M, A>(
+                        Ok(ControlFlow::Break(parsed)) => repr::value_length::<M, A>(
                             core, decoder, budget, context, parsed, sink,
                         )?,
                         Err(error) => {
@@ -198,7 +199,7 @@ impl<M: mode::Kind> State<M> {
                     input = rest;
                     match LengthState::prefix(first) {
                         ControlFlow::Break(parsed) => repr::staged_value_length::<M, A>(
-                            core, decoder, budget, context, parsed, sink,
+                            decoder, budget, context, parsed, sink,
                         )?,
                         ControlFlow::Continue(length) => {
                             State::StagedValueLength(decoder, context, length)
@@ -206,16 +207,12 @@ impl<M: mode::Kind> State<M> {
                     }
                 }
                 State::StagedValueLength(decoder, context, mut length) => {
-                    let parsed = match length.number.feed(&mut input) {
-                        Ok(limit::Progress::Pending) => {
+                    match length.feed(&mut input) {
+                        Ok(ControlFlow::Continue(())) => {
                             return Ok(State::StagedValueLength(decoder, context, length));
                         }
-                        Ok(limit::Progress::Complete) => length.finish(),
-                        Err(error) => Err(error),
-                    };
-                    match parsed {
-                        Ok(parsed) => repr::staged_value_length::<M, A>(
-                            core, decoder, budget, context, parsed, sink,
+                        Ok(ControlFlow::Break(parsed)) => repr::staged_value_length::<M, A>(
+                            decoder, budget, context, parsed, sink,
                         )?,
                         Err(error) => {
                             return Err(M::failed(decoder, context.mode, sink, error.into()));
@@ -233,26 +230,20 @@ impl<M: mode::Kind> State<M> {
                     let amount = input.len().min(string.string.remaining());
                     let bytes = &input[..amount];
                     input = &input[amount..];
-                    match payload::feed(&mut decoder, &mut string, bytes)? {
+                    match payload::feed(decoder.writer(), &mut string, bytes)? {
                         payload::Outcome::Stored => {
                             Self::staged_name(decoder, context, string, sink)?
                         }
                         payload::Outcome::Overflow => {
-                            let retain = match M::NAMES {
-                                strings::Retention::Retained => {
-                                    match context.limit.admit(string.string.decoded_len()) {
-                                        Admission::Admitted => strings::Retention::Retained,
-                                        Admission::Exceeded => strings::Retention::Counted,
-                                    }
-                                }
-                                strings::Retention::Counted => strings::Retention::Counted,
-                            };
-                            core.name_scratch.clear();
+                            let retain =
+                                M::RETENTION.admit(context.limit, string.string.decoded_len());
                             if matches!(retain, strings::Retention::Retained) {
                                 let prefix = decoder.prefix().map_err(decode::Error::from)?;
                                 core.name_scratch
                                     .copy_prefix(prefix)
                                     .map_err(decode::Error::Allocation)?;
+                            } else {
+                                core.name_scratch.clear();
                             }
                             let decoder = decoder.discard();
                             string.retention = retain;
@@ -285,7 +276,7 @@ impl<M: mode::Kind> State<M> {
                     let amount = input.len().min(string.string.remaining());
                     let bytes = &input[..amount];
                     input = &input[amount..];
-                    let outcome = match payload::feed(&mut decoder, &mut string, bytes) {
+                    let outcome = match payload::feed(decoder.writer(), &mut string, bytes) {
                         Ok(outcome) => outcome,
                         Err(error) => {
                             return Err(M::failed(decoder, context.mode, sink, error.into()));
@@ -296,21 +287,8 @@ impl<M: mode::Kind> State<M> {
                             Self::staged_value::<A>(decoder, context, string, budget, sink)?
                         }
                         payload::Outcome::Overflow => {
-                            let limit = context.limit();
-                            let retain = match context.route() {
-                                mode::Route::Retain => {
-                                    match limit.admit(string.string.decoded_len()) {
-                                        Admission::Admitted => strings::Retention::Retained,
-                                        Admission::Exceeded => strings::Retention::Counted,
-                                    }
-                                }
-                                mode::Route::Count
-                                | mode::Route::Validate(_)
-                                | mode::Route::Direct(_)
-                                | mode::Route::Scratch(_) => strings::Retention::Counted,
-                            };
-                            core.name_scratch.clear();
-                            core.value_scratch.clear();
+                            let retain =
+                                M::RETENTION.admit(context.limit(), string.string.decoded_len());
                             if matches!(retain, strings::Retention::Retained) {
                                 core.name_scratch
                                     .copy_from(decoder.named().map_err(decode::Error::from)?)
@@ -320,6 +298,9 @@ impl<M: mode::Kind> State<M> {
                                         decoder.value_prefix().map_err(decode::Error::from)?,
                                     )
                                     .map_err(decode::Error::Allocation)?;
+                            } else {
+                                core.name_scratch.clear();
+                                core.value_scratch.clear();
                             }
                             let decoder = decoder.discard();
                             string.retention = retain;
@@ -382,7 +363,7 @@ impl<M: mode::Kind> State<M> {
     }
 
     fn staged_name(
-        decoder: stages::Name,
+        decoder: insert::Name,
         context: Literal,
         string: limit::StringState,
         sink: &mut M,
@@ -397,7 +378,7 @@ impl<M: mode::Kind> State<M> {
     }
 
     fn staged_value<A: rules::Push>(
-        decoder: stages::Value,
+        decoder: insert::Value,
         context: Named<M>,
         string: limit::StringState,
         budget: &mut limit::Budget,

@@ -60,3 +60,6 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
+
+[workspace.lints.clippy]
+err_expect = "allow"

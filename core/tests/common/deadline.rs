@@ -1,7 +1,4 @@
-use o3::depot::arena::{
-    hash::runtime::Domain,
-    slab::key::{Generation, Handle, Parts},
-};
+use o3::depot::arena::slab::key::{Generation, Handle, Parts};
 use sark_core::deadline::config::Window;
 use std::ops::Add;
 
@@ -19,7 +16,7 @@ impl Add<Window> for Seconds {
 pub enum Slots {}
 
 impl Slots {
-    pub fn key(index: u32) -> Handle<Domain<Self>> {
+    pub fn key(index: u32) -> Handle<Self> {
         Handle::from_parts(Parts::new(index, Generation::MIN))
     }
 }

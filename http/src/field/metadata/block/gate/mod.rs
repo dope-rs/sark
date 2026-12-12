@@ -10,11 +10,15 @@ use crate::{
         Error,
         head::Name,
         metadata::{
-            block::{Connect, Framing, Initial, Kind, Plan, Response, Validation, Version},
+            block::{
+                Connect, Framing, Initial, Kind, Plan, Response, Validation, Version,
+                table::Token,
+            },
             map::record::Span,
         },
     },
-    uri::{Parsed, Scheme, path},
+    method::Known,
+    uri::{Origin, Scheme, path},
 };
 
 use method::Method;
@@ -115,10 +119,31 @@ impl<C: Initial> Gate<C> {
         if self.names.check != Validation::Valid {
             return self.names.check;
         }
+        self.admit(name, value, Token::Plain)
+    }
+
+    pub(in crate::field::metadata) fn admit(
+        &mut self,
+        name: Name,
+        value: Span<'_>,
+        token: Token,
+    ) -> Validation {
         match name {
-            Name::Method => match Method::parse(value, self.kind == Kind::PushPromise) {
-                Ok(method) => self.method = method,
-                Err(check) => self.names.check = check,
+            Name::Method => match token {
+                Token::Method(key) => {
+                    self.method = match key {
+                        Known::Get => Method::Other,
+                        Known::Head => Method::Head,
+                        _ if self.kind == Kind::PushPromise => return Validation::RejectPush,
+                        Known::Options => Method::Options,
+                        Known::Connect => Method::Connect,
+                        Known::Post | Known::Put | Known::Patch | Known::Delete => Method::Other,
+                    };
+                }
+                _ => match Method::parse(value, self.kind == Kind::PushPromise) {
+                    Ok(method) => self.method = method,
+                    Err(check) => self.names.check = check,
+                },
             },
             Name::Status => match status(value) {
                 Some(code) => self.status = Some(code),
@@ -129,24 +154,23 @@ impl<C: Initial> Gate<C> {
                     self.names.check = check;
                 }
             }
-            Name::Scheme => match Scheme::parse_span(value) {
-                Ok(scheme) => self.scheme = scheme,
-                Err(_) => self.names.check = Validation::Malformed,
+            Name::Scheme => match token {
+                Token::Http => self.scheme = Scheme::Http,
+                Token::Https => self.scheme = Scheme::Https,
+                _ => match Scheme::parse_span(value) {
+                    Ok(scheme) => self.scheme = scheme,
+                    Err(_) => self.names.check = Validation::Malformed,
+                },
             },
             Name::Path => {
                 self.accept_path(value);
             }
-            Name::Authority | Name::Host => match Parsed::parse(value) {
-                Ok(parsed) if name == Name::Authority => {
-                    self.flags = (self.flags & !AUTHORITY_PORT)
-                        | (u8::from(parsed.has_port()) * AUTHORITY_PORT);
-                }
-                Ok(_) => {}
-                Err(_) if self.kind == Kind::PushPromise && name == Name::Authority => {
-                    self.names.check = Validation::RejectPush;
-                }
-                Err(_) => self.names.check = Validation::Malformed,
-            },
+            Name::Authority => {
+                self.authority(value, &mut None);
+            }
+            Name::Host if Origin::parse(value, &mut None).is_err() => {
+                self.names.check = Validation::Malformed
+            }
             Name::Protocol
                 if value.is_empty() || !value.iter().copied().all(Error::is_name_byte) =>
             {
@@ -155,6 +179,26 @@ impl<C: Initial> Gate<C> {
             _ => {}
         }
         self.names.check
+    }
+
+    pub(in crate::field::metadata) fn authority(
+        &mut self,
+        value: Span<'_>,
+        output: &mut Option<Origin>,
+    ) {
+        match Origin::parse(value, output) {
+            Ok(origin) => {
+                self.flags = (self.flags & !AUTHORITY_PORT)
+                    | (u8::from(origin.has_port(value.len())) * AUTHORITY_PORT);
+            }
+            Err(_) => {
+                self.names.check = if self.kind == Kind::PushPromise {
+                    Validation::RejectPush
+                } else {
+                    Validation::Malformed
+                };
+            }
+        }
     }
 
     pub(in crate::field::metadata) fn accept_path(&mut self, value: Span<'_>) -> Option<usize> {

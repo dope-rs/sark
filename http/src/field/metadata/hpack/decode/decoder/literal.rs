@@ -21,7 +21,7 @@ use crate::field::metadata::hpack::{
 
 pub(in crate::field::metadata::hpack::decode) enum Path {
     Ready(stages::Ready),
-    Staged(stages::Value),
+    Staged(insert::Value),
 }
 
 pub(crate) struct Literal {
@@ -77,7 +77,7 @@ impl Literal {
     pub(in crate::field::metadata::hpack::decode) fn retention<M: mode::Kind>(
         &self,
     ) -> limit::Limit {
-        match M::NAMES {
+        match M::RETENTION {
             strings::Retention::Retained => self.limit,
             strings::Retention::Counted => limit::Limit::new(Some(0)),
         }
@@ -90,10 +90,9 @@ impl Literal {
         index: NonZero<usize>,
         sink: &mut M,
     ) -> Result<Named<M>, M::Error> {
-        let name = lookup::get(table, index.get())?.name();
+        let (name, _) = lookup::get(table, index.get())?;
         let len = name.span().len();
         let scratch = &mut core.name_scratch;
-        scratch.clear();
         let span = match self.retention::<M>().admit(len) {
             Admission::Admitted => {
                 scratch.copy_from(name).map_err(decode::Error::Allocation)?;
@@ -106,7 +105,7 @@ impl Literal {
 
     fn staged<M: mode::Kind>(
         self,
-        table: &stages::Value,
+        table: &insert::Value,
         sink: &mut M,
     ) -> Result<Named<M>, M::Error> {
         let name = table.named().map_err(decode::Error::from)?;
@@ -162,7 +161,7 @@ impl<M: mode::Kind> Named<M> {
     }
 }
 
-fn copy_name(table: stages::Name, index: NonZero<usize>) -> Result<Path, decode::Error> {
+fn copy_name(table: insert::Name, index: NonZero<usize>) -> Result<Path, decode::Error> {
     let index = index.get();
     let copied = if index < statics::FIRST_DYNAMIC {
         let Some(field) = statics::TABLE.get(index) else {
@@ -174,13 +173,16 @@ fn copy_name(table: stages::Name, index: NonZero<usize>) -> Result<Path, decode:
     };
     match copied {
         Ok(table) => Ok(Path::Staged(table)),
-        Err((table, insert::Error::Capacity { .. } | insert::Error::Length { .. })) => {
-            Ok(Path::Ready(table.discard()))
+        Err(rejected) => {
+            let (table, error) = rejected.into_parts();
+            match error {
+                insert::Error::Capacity { .. } | insert::Error::Length { .. } => {
+                    Ok(Path::Ready(table.discard()))
+                }
+                insert::Error::Index { .. } => Err(decode::Error::BadIndex),
+                error => Err(decode::Error::from(error)),
+            }
         }
-        Err((_, error)) => Err(match error {
-            insert::Error::Index { .. } => decode::Error::BadIndex,
-            error => decode::Error::from(error),
-        }),
     }
 }
 
@@ -244,19 +246,19 @@ pub(in crate::field::metadata::hpack::decode) fn value<M: mode::Kind, A: Push>(
 }
 
 pub(in crate::field::metadata::hpack::decode) fn staged_name<M: mode::Kind>(
-    table: stages::Name,
+    table: insert::Name,
     context: Literal,
     sink: &mut M,
-) -> Result<(stages::Value, Named<M>), M::Error> {
+) -> Result<(insert::Value, Named<M>), M::Error> {
     let decoder = table
         .finish()
-        .map_err(|error| decode::Error::from(error.1))?;
+        .map_err(|rejected| decode::Error::from(rejected.discard()))?;
     let context = context.staged(&decoder, sink)?;
     Ok((decoder, context))
 }
 
 pub(in crate::field::metadata::hpack::decode) fn staged_value<M: mode::Kind, A: Push>(
-    table: stages::Value,
+    table: insert::Value,
     budget: &mut limit::Budget,
     context: Named<M>,
     sink: &mut M,
@@ -269,7 +271,7 @@ pub(in crate::field::metadata::hpack::decode) fn staged_value<M: mode::Kind, A: 
         budget,
         mode::Record::Retained(name, value),
     )?;
-    Ok(table.commit())
+    Ok(stages::Ready::new(table.commit()))
 }
 
 const _: () = assert!(core::mem::size_of::<usize>() >= core::mem::size_of::<u64>());

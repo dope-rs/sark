@@ -1,10 +1,11 @@
 pub mod common;
 
 use common::sequence::{Borrowed, Containers, Document, Row, Rows, Slice};
+use o3::buffer::write;
 use sark_json::writing::{EncodeError, TryEncode};
 
 #[test]
-fn encodes_owner_views() {
+fn encodes_owner_views() -> Result<(), &'static str> {
     let name = String::from("borrowed\"name");
     let names = [Row::from(name.as_str())];
     let value = Document::<Rows<'_>> {
@@ -14,6 +15,16 @@ fn encodes_owner_views() {
         value.try_encode().expect("borrowed owner views"),
         br#"{"rows":[{"name":"borrowed\"name"}]}"#,
     );
+    const HEAD: &[u8] = br#"{"rows":"#;
+    let mut bytes = [0; HEAD.len()];
+    let mut out = write::raw::Slice::new(&mut bytes);
+    let Err(error) = value.try_write(&mut out) else {
+        return Err("array opener");
+    };
+    let (added, room) = error.into_parts();
+    assert_eq!((added.get(), room), (1, 0));
+    assert_eq!(out.as_ref(), HEAD);
+    Ok(())
 }
 
 #[test]

@@ -4,13 +4,13 @@ use crate::{
 };
 
 pub mod delta;
-pub mod edit;
+mod edit;
 pub(in crate::payload::compress::dynamic) mod raw;
 pub(super) mod slot;
 pub(super) mod state;
 mod view;
 
-use edit::input::Input;
+pub use edit::Edit;
 pub use view::View;
 
 pub struct Table<M: mode::Kind = mode::Staged> {
@@ -42,8 +42,8 @@ impl<M: mode::Kind> Table<M> {
         View::new(self.storage.memory())
     }
 
-    pub fn edit(&mut self) -> edit::Edit<'_, M> {
-        edit::Edit::new(self)
+    pub fn edit(&mut self) -> Edit<'_, M> {
+        Edit::new(self)
     }
 }
 
@@ -68,7 +68,7 @@ impl Table<mode::Direct> {
 }
 
 impl Table<mode::Staged> {
-    pub fn try_begin(&mut self) -> Result<insert::Name<'_>, insert::Capacity> {
+    pub fn try_begin(&mut self) -> Result<insert::Name<&mut Self>, insert::Capacity> {
         let state = self.storage.state();
         let limit = state.entries.limit();
         if limit < ENTRY_OVERHEAD {
@@ -82,11 +82,11 @@ impl Table<mode::Staged> {
         Ok(insert::Name::new(self))
     }
 
-    pub(in crate::payload::compress::dynamic) fn name(&mut self) -> insert::Name<'_> {
+    pub(in crate::payload::compress::dynamic) fn name(&mut self) -> insert::Name<&mut Self> {
         insert::Name::new(self)
     }
 
-    pub(in crate::payload::compress::dynamic) fn value(&mut self) -> insert::Value<'_> {
+    pub(in crate::payload::compress::dynamic) fn value(&mut self) -> insert::Value<&mut Self> {
         insert::Value::new(self)
     }
 }

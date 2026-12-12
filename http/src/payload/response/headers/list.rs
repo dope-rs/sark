@@ -47,7 +47,7 @@ impl<'field, N> List<'field, N> {
     }
 
     fn try_append(&mut self, field: Field<'field, N>) -> Result<(), alloc::Error> {
-        alloc::VecExt::try_vacant(&mut self.entries)?.insert(field);
+        alloc::VecExt::try_vacant::<true>(&mut self.entries)?.insert(field);
         Ok(())
     }
 }

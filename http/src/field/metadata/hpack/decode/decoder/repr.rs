@@ -1,13 +1,12 @@
 use crate::field::metadata::hpack::decode::{
-    Admission,
-    decoder::{Core, literal, lookup},
+    decoder::{Core, literal},
     limit, mode,
     phase::State,
     strings,
 };
 use crate::{
     field::metadata::{section::rules, strings::Encoding},
-    payload::compress::dynamic::insert::stages,
+    payload::compress::dynamic::insert::{self, stages},
 };
 
 pub(in crate::field::metadata::hpack::decode) fn apply<M: mode::Kind, A: rules::Push>(
@@ -20,8 +19,7 @@ pub(in crate::field::metadata::hpack::decode) fn apply<M: mode::Kind, A: rules::
 ) -> Result<State<M>, M::Error> {
     match target {
         limit::Integer::Indexed => {
-            let field = lookup::get(&table, value as usize)?;
-            M::field::<A>(sink, budget, field.name(), field.valued())?;
+            M::field::<A>(sink, budget, &table, value as usize)?;
             Ok(State::Representation(table))
         }
         limit::Integer::LiteralName(index) => {
@@ -41,13 +39,9 @@ pub(in crate::field::metadata::hpack::decode) fn name_length<M: mode::Kind>(
     (len, encoding): (usize, Encoding),
     sink: &mut M,
 ) -> Result<State<M>, M::Error> {
-    let retain = match (M::NAMES, encoding) {
-        (strings::Retention::Retained, Encoding::Huffman) => strings::Retention::Retained,
-        (strings::Retention::Retained, Encoding::Plain) => match context.limit.admit(len) {
-            Admission::Admitted => strings::Retention::Retained,
-            Admission::Exceeded => strings::Retention::Counted,
-        },
-        (strings::Retention::Counted, _) => strings::Retention::Counted,
+    let retain = match encoding {
+        Encoding::Huffman => M::RETENTION,
+        Encoding::Plain => M::RETENTION.admit(context.limit, len),
     };
     core.name_scratch.clear();
     let string = limit::StringState::new(len, encoding, retain);
@@ -69,10 +63,7 @@ pub(in crate::field::metadata::hpack::decode) fn value_length<M: mode::Kind, A: 
     let limit = context.limit();
     let retain = match (context.route(), encoding) {
         (mode::Route::Retain, Encoding::Huffman) => strings::Retention::Retained,
-        (mode::Route::Retain, Encoding::Plain) => match limit.admit(len) {
-            Admission::Admitted => strings::Retention::Retained,
-            Admission::Exceeded => strings::Retention::Counted,
-        },
+        (mode::Route::Retain, Encoding::Plain) => strings::Retention::Retained.admit(limit, len),
         (
             mode::Route::Count
             | mode::Route::Validate(_)
@@ -91,13 +82,11 @@ pub(in crate::field::metadata::hpack::decode) fn value_length<M: mode::Kind, A: 
 }
 
 pub(in crate::field::metadata::hpack::decode) fn staged_name_length<M: mode::Kind>(
-    core: &mut Core,
-    table: stages::Name,
+    table: insert::Name,
     context: literal::Literal,
     (len, encoding): (usize, Encoding),
     sink: &mut M,
 ) -> Result<State<M>, M::Error> {
-    core.name_scratch.clear();
     let string = limit::StringState::new(len, encoding, strings::Retention::Retained);
     if len != 0 {
         return Ok(State::StagedNameString(table, context, string));
@@ -110,14 +99,12 @@ pub(in crate::field::metadata::hpack::decode) fn staged_value_length<
     M: mode::Kind,
     A: rules::Push,
 >(
-    core: &mut Core,
-    table: stages::Value,
+    table: insert::Value,
     budget: &mut limit::Budget,
     context: literal::Named<M>,
     (len, encoding): (usize, Encoding),
     sink: &mut M,
 ) -> Result<State<M>, M::Error> {
-    core.value_scratch.clear();
     let string = limit::StringState::new(len, encoding, strings::Retention::Retained);
     if len != 0 {
         return Ok(State::StagedValueString(table, context, string));

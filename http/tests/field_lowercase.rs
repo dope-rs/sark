@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use dope_test::alloc::Tracker;
-use sark_http::field::{Entry, Lower, Name, Value};
+use sark_http::field::{self, Entry, Lower, Name, Value};
 use sark_http::literal;
 
 #[global_allocator]
@@ -20,6 +20,13 @@ fn borrows_canonical_name() {
 
 #[test]
 fn normalizes_at_admission() {
+    assert_eq!(
+        Lower::try_bytes(b"X-Token"),
+        Err(field::Error::InvalidByte {
+            index: 0,
+            byte: b'X',
+        })
+    );
     let name = literal!(Name::try_bytes(b"X-Token"));
     assert!(Tracker::fail_after(0, || Lower::<Cow<'_, [u8]>>::try_from(name)).is_err());
     let lower = Lower::<Cow<'_, [u8]>>::try_from(name).expect("normalized name");

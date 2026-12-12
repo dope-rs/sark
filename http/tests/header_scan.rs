@@ -1,10 +1,51 @@
 pub mod common;
 
 use common::wire::scan::{LANE_OFFSETS, LENGTHS, STARTS};
-use sark_http::field::scan::{
-    Bytes,
-    Outcome::{Found, Invalid, Partial},
+use sark_http::field::{
+    head::Flags,
+    scan::{
+        Bytes,
+        Outcome::{Found, Invalid, Partial},
+    },
 };
+use sark_http::h1::{
+    field::Cursor,
+    head::{self, line::Version, request::Fields},
+};
+
+#[test]
+fn field_after_colon() {
+    for name in 1..=20 {
+        let mut wire = vec![b'+'; name + 19];
+        wire[name] = b':';
+        wire.extend_from_slice(b"\r\n\r\n");
+        for at in name + 1..name + 19 {
+            for byte in [0, b'\t', b'\n', b'\r', b' ', b':', 0x7f, 0x80, 0xff] {
+                wire[at] = byte;
+                let found = Cursor::fields(1)
+                    .scan::<(), (), false>(
+                        &mut (),
+                        &mut (),
+                        &mut Fields::default(),
+                        &mut Flags::default(),
+                        &wire,
+                        Version::Eleven,
+                    )
+                    .map(|end| end.map(|end| end.wire_len().get() as usize));
+                match byte {
+                    0 | b'\n' | 0x7f => assert!(
+                        matches!(found, Err(head::Error::Value { offset, actual }) if offset == at && actual == byte)
+                    ),
+                    b'\r' => assert!(
+                        matches!(found, Err(head::Error::Value { offset, actual }) if offset == at + 1 && actual == wire[offset])
+                    ),
+                    _ => assert!(found.is_ok_and(|end| end == Some(wire.len()))),
+                }
+                wire[at] = b'+';
+            }
+        }
+    }
+}
 
 #[test]
 fn classifies_lane_octets() {

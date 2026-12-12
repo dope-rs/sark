@@ -21,7 +21,7 @@ impl<T: Copy> Clone for Name<T> {
 
 impl<T: storage::Bytes> Name<T> {
     pub fn new(name: T) -> Result<Self, Error> {
-        Error::name(name.as_bytes())?;
+        Error::check::<true, false>(name.as_bytes())?;
         Ok(Self(name))
     }
 
@@ -46,7 +46,7 @@ impl<T> Name<T> {
 
 impl<'a> Name<&'a [u8]> {
     pub const fn try_bytes(name: &'a [u8]) -> Result<Self, Error> {
-        match Error::name(name) {
+        match Error::check::<true, false>(name) {
             Ok(()) => Ok(Self(name)),
             Err(cause) => Err(cause),
         }

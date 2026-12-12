@@ -71,22 +71,15 @@ impl Failure for storage::AllocError {
 impl Failure for parsing::Error<'_> {
     fn reject(&self) -> Reject {
         use parsing::Error::{Missing, Parse};
-        use sark_json::{Error, Storage};
+        use sark_json::Error;
         match self {
             Missing(_) => Reject::BadRequest,
             Parse(Error::Invalid | Error::Depth | Error::Token(_)) => Reject::BadRequest,
+            Parse(Error::Storage(error)) => error.reject(),
+            Parse(Error::Allocation(error)) => error.reject(),
+            Parse(Error::Exhausted(_) | Error::Retain(_)) => Reject::Unavailable,
             Parse(
-                Error::Storage(Storage::Exhausted(_))
-                | Error::Allocation(alloc::Error::Exhausted)
-                | Error::Exhausted(_)
-                | Error::Retain(_),
-            ) => Reject::Unavailable,
-            Parse(
-                Error::Storage(Storage::Capacity(_))
-                | Error::Allocation(alloc::Error::Overflow)
-                | Error::InputLength { .. }
-                | Error::InputSegments { .. }
-                | Error::OutputLength(_),
+                Error::InputLength { .. } | Error::InputSegments { .. } | Error::OutputLength(_),
             ) => Reject::Internal,
         }
     }

@@ -4,7 +4,6 @@ use crate::field::metadata::block;
 
 mod field;
 pub mod hash;
-pub mod index;
 pub mod insert;
 pub mod mode;
 pub mod plan;

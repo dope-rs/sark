@@ -1,6 +1,6 @@
 use std::num::NonZero;
 
-use o3::depot::{arena::slab::key, queue::indexed::lanes::entry};
+use o3::depot::{arena::slab::key, map::keyed::exact::phase, queue::indexed::lanes::entry};
 use sark_core::manifold::schedule::{self, LANES, drive::Advance};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -41,7 +41,7 @@ impl Driver {
     fn turn(
         &mut self,
         permit: NonZero<usize>,
-        mut slot: entry::raw::Slot<'_, key::Handle, usize, LANES, true>,
+        mut slot: entry::raw::Slot<'_, key::Handle, usize, LANES, phase::Occupied>,
         advance: Advance<'_, key::Handle, Block>,
     ) {
         let class = advance.class();

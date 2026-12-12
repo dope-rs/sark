@@ -72,7 +72,7 @@ fn contiguous_coalesces() {
         .try_body::<body::Contiguous, (), ()>(source.expect("nonempty source"))
         .expect("body storage");
     let mut storage = MaybeUninit::uninit();
-    let body = slot::raw::Vacant::new(&mut storage).insert(body);
+    let body = slot::Vacant::new(&mut storage).insert(body);
     let Err(failure) = Tracker::fail_after(0, || flow::raw::Receiver::complete(body)) else {
         panic!("coalescing must return the buffered receiver");
     };
@@ -93,7 +93,7 @@ fn discarded_keeps_len() {
         .try_empty::<(), (), ()>(Default::default())
         .expect("discarded body");
     let mut storage = MaybeUninit::uninit();
-    let body = slot::raw::Vacant::new(&mut storage).insert(body);
+    let body = slot::Vacant::new(&mut storage).insert(body);
     let len = flow::raw::Receiver::complete(body)
         .ok()
         .expect("discarded projection");
@@ -114,7 +114,7 @@ fn retained_moves_storage() {
         .try_body::<body::Contiguous, (), ()>(source)
         .expect("retained storage");
     let mut storage = MaybeUninit::uninit();
-    let body = slot::raw::Vacant::new(&mut storage).insert(body);
+    let body = slot::Vacant::new(&mut storage).insert(body);
     let (result, count) = Tracker::count(|| flow::raw::Receiver::complete(body));
     assert_eq!(count, 0);
     let owner = result.ok().expect("retained projection");

@@ -217,9 +217,11 @@ impl<'req, 'd, S, Kind> dispatch::Transaction<'req, 'd, S, (), Kind> for Capture
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done {
         self = self.head(Status::code(status), &headers)?;
-        let limit = match body.try_limit() {
-            Ok(limit) => limit,
-            Err(error) => return Err((Error::Size(error.into()), self)),
+        use encoded::raw::Prepared as _;
+
+        let (limit, body) = match body.try_prepare() {
+            Ok(prepared) => prepared.into_parts(),
+            Err(error) => return Err((Error::Size(error.discard().into()), self)),
         };
         if let Err(error) = self
             .body

@@ -1,34 +1,45 @@
-use crate::payload::compress::dynamic::hash;
-
 use crate::{
-    field::metadata::map::record::Entry,
-    payload::compress::dynamic::table::delta::{self},
+    field::{Origin, metadata::map::record::Entry},
+    payload::compress::dynamic::{
+        hash, mode, table,
+        table::delta::{self, buffer::Storage},
+    },
 };
 
 /// Retains the original table and journal through the transaction.
-pub struct Draft<T: delta::raw::Source> {
-    pub(super) owner: T,
+pub struct Draft<'table> {
+    pub(super) table: &'table mut table::Table<mode::Direct>,
+    pub(super) pending: &'table mut Storage,
     pub(super) change: delta::Change,
 }
 
-const _: () = assert!(size_of::<Draft<delta::Borrow<'_>>>() == 4 * size_of::<usize>());
+const _: () = assert!(size_of::<Draft<'_>>() == 4 * size_of::<usize>());
 
-impl<T: delta::raw::Source> Draft<T> {
-    pub fn new(mut owner: T) -> Self {
-        let (table, pending) = owner.parts_mut();
+impl<'table> Draft<'table> {
+    pub fn new(
+        table: &'table mut table::Table<mode::Direct>,
+        pending: &'table mut Storage,
+    ) -> Self {
         let change = delta::Change::new(table, pending);
-        Self { owner, change }
+        Self {
+            table,
+            pending,
+            change,
+        }
     }
 
-    pub fn query<'a, 'field>(&'a mut self, field: Entry<'field>) -> delta::Query<'a, 'field, T> {
+    pub fn query<'a, 'field>(
+        &'a mut self,
+        field: Entry<'field>,
+    ) -> delta::Query<'a, 'field, 'table> {
         delta::Query::new(self, field)
     }
 
-    pub fn is_newest(&self, field: Entry<'_>) -> bool {
-        let (table, pending) = self.owner.parts();
-        let newest = match pending.len().checked_sub(1) {
-            Some(last) => delta::raw::get(pending, last),
-            None => table.field(0),
+    pub fn is_newest(&self, source: impl Origin) -> bool {
+        let field = source.record();
+        let newest = match self.pending.len().checked_sub(1) {
+            Some(last) => delta::raw::get(self.pending, last),
+            None => self.table.field(0),
         };
         newest.is_some_and(|entry| {
             entry.name.is_equal(field.name) && entry.value.is_equal(field.value)
@@ -36,40 +47,46 @@ impl<T: delta::raw::Source> Draft<T> {
     }
 
     pub fn needle<'a>(&self, name: &'a [u8]) -> hash::Needle<'a> {
-        self.owner.parts().0.needle(name)
+        self.table.needle(name)
     }
 
-    pub fn staged<'a>(&'a self, needle: hash::Needle<'a>) -> impl Iterator<Item = usize> + 'a {
-        let (_, pending) = self.owner.parts();
-        pending.needle(needle, self.change.staged as usize)
+    pub fn staged(&self, needle: hash::Needle<'_>, first: usize) -> Option<usize> {
+        delta::raw::newest(
+            self.pending,
+            [needle.name()],
+            needle.tag(),
+            first,
+            self.change.staged as usize,
+        )
     }
 
-    pub fn base<'a>(&'a self, needle: hash::Needle<'a>) -> impl Iterator<Item = usize> + 'a {
-        let (table, _) = self.owner.parts();
-        table.view().needle(needle, self.change.base_len(table))
+    pub fn base(&self, needle: hash::Needle<'_>, first: usize) -> Option<usize> {
+        self.table
+            .view()
+            .needle(needle, first, self.change.base_len(self.table))
     }
 
     pub fn needle_index(&self, name: &[u8]) -> Option<usize> {
         let needle = self.needle(name);
-        match self.staged(needle).min() {
+        match self.staged(needle, 0) {
             Some(relative) => Some(relative),
-            None => {
-                let (_, pending) = self.owner.parts();
-                self.change.relative(pending, self.base(needle).min()?)
-            }
+            None => self.change.relative(self.pending, self.base(needle, 0)?),
         }
     }
 
     pub fn max_size(&self) -> usize {
-        self.owner.parts().0.max_size()
+        self.table.max_size()
     }
 
-    pub fn finish(self) -> delta::Commit<T> {
-        delta::Commit { owner: self.owner }
+    pub fn finish(self) -> delta::raw::Commit<'table> {
+        self.pending.block.header_mut().change = self.change;
+        delta::raw::Commit {
+            table: self.table,
+            pending: self.pending,
+        }
     }
 
-    pub fn rollback(mut self) -> T {
-        self.owner.parts_mut().1.clear();
-        self.owner
+    pub fn rollback(self) {
+        self.pending.clear();
     }
 }

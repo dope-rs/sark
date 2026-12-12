@@ -4,7 +4,6 @@ use o3::{buffer::storage, mem::Rejected};
 use sark_http::request;
 
 use crate::{
-    Bytes,
     bytes::sealed::{self, escape},
     input::Input as _,
     source::string::Checked,
@@ -266,17 +265,5 @@ impl Raw<storage::Shared> {
         Raw {
             text: self.text.into_request(id),
         }
-    }
-}
-
-impl Text<Bytes<'_>> {
-    pub fn try_share(self) -> Result<Text<storage::Shared>, Rejected<Self, storage::AllocError>> {
-        self.owner
-            .try_share()
-            .map(Text::admitted)
-            .map_err(|rejected| {
-                let (owner, error) = rejected.into_parts();
-                Rejected::new(Text::admitted(owner), error)
-            })
     }
 }

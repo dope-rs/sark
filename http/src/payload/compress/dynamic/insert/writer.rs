@@ -7,25 +7,27 @@ use crate::{
     field::metadata::block,
     payload::compress::dynamic::{
         ENTRY_OVERHEAD,
-        insert::{state::Length, write::Error},
+        insert::{
+            state::Length,
+            write::{Error, Phase},
+        },
         mode, table,
     },
 };
 
-pub struct Writer<'a> {
+pub struct Writer<'a, S> {
     state: &'a mut State<mode::Staged>,
     arena: table::raw::Buf<'a>,
-    mark: Mark,
+    mark: Mark<S>,
 }
 
-struct Mark {
+struct Mark<S> {
     tail: table::raw::Cursor,
     len: Length,
-    name: block::Scan,
-    value: block::Value,
+    scan: S,
 }
 
-impl<'a> Writer<'a> {
+impl<'a, S: Phase> Writer<'a, S> {
     pub(super) fn new(table: &'a mut table::Table<mode::Staged>) -> Self {
         let parts = table.storage.parts_mut();
         let state = parts.state;
@@ -33,8 +35,7 @@ impl<'a> Writer<'a> {
         let mark = Mark {
             tail: state.insert.tail,
             len: state.insert.len,
-            name: state.insert.name,
-            value: state.insert.value,
+            scan: *S::scan(&mut state.insert.name, &mut state.insert.value),
         };
         Self { state, arena, mark }
     }
@@ -43,8 +44,7 @@ impl<'a> Writer<'a> {
     pub fn rollback(self) {
         self.state.insert.tail = self.mark.tail;
         self.state.insert.len = self.mark.len;
-        self.state.insert.name = self.mark.name;
-        self.state.insert.value = self.mark.value;
+        *S::scan(&mut self.state.insert.name, &mut self.state.insert.value) = self.mark.scan;
     }
 
     pub fn written(&self) -> usize {
@@ -84,17 +84,11 @@ impl<'a> Writer<'a> {
         }
         let start = self.state.insert.tail;
         self.state.insert.tail = self.arena.write(start, bytes);
-        if self.state.insert.is_finished() {
-            self.state.insert.value.extend(bytes);
-        } else {
-            for &byte in bytes {
-                self.state.insert.name.push(byte);
-            }
-        }
+        S::scan(&mut self.state.insert.name, &mut self.state.insert.value).extend(bytes);
     }
 }
 
-impl Sink for Writer<'_> {
+impl<S: Phase> Sink for Writer<'_, S> {
     type Error = Error;
 
     fn write_byte(&mut self, byte: u8) -> Result<(), Self::Error> {
@@ -134,6 +128,8 @@ impl Sink for Writer<'_> {
     }
 }
 
-const _: () = assert!(
-    mem::size_of::<Writer<'_>>() <= 3 * mem::size_of::<usize>() + 4 * mem::size_of::<u32>()
-);
+const _: () = {
+    let limit = 3 * mem::size_of::<usize>() + 4 * mem::size_of::<u32>();
+    assert!(mem::size_of::<Writer<'_, block::Scan>>() <= limit);
+    assert!(mem::size_of::<Writer<'_, block::Value>>() <= limit);
+};

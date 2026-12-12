@@ -1,8 +1,8 @@
-use core::num::NonZero;
+use core::{num::NonZero, ops::ControlFlow};
 
 use crate::{
     field::metadata::{
-        block::{self, buffer},
+        integer::Continuation,
         section::rules,
     },
     payload::compress::dynamic::insert::stages,
@@ -12,16 +12,16 @@ use crate::field::metadata::hpack::decode::{
     self, Admission,
     decoder::{
         Core,
-        literal::{self, Literal, Named, Path},
+        literal::{self, Literal, Path},
         lookup, payload,
     },
     limit, mode, strings,
 };
 
-pub(in crate::field::metadata::hpack::decode) enum Outcome<E> {
+pub(in crate::field::metadata::hpack::decode) enum Outcome<'a, E> {
     Complete(stages::Ready),
-    Integer(stages::Ready, limit::Number, limit::Integer),
-    Literal(stages::Ready, mode::Index, usize),
+    Integer(stages::Ready, Continuation, limit::Integer),
+    Literal(stages::Ready, mode::Index, usize, &'a [u8]),
     Failed(E),
 }
 
@@ -41,13 +41,13 @@ fn literal_parts<'a>(
     Ok((name, strings::Encoded::take(input)?))
 }
 
-pub(in crate::field::metadata::hpack::decode) fn run<M: mode::Kind, A: rules::Push>(
+pub(in crate::field::metadata::hpack::decode) fn run<'a, M: mode::Kind, A: rules::Push>(
     core: &mut Core,
     mut table: stages::Ready,
-    input: &mut &[u8],
+    mut input: &'a [u8],
     budget: &mut limit::Budget,
     sink: &mut M,
-) -> Outcome<M::Error> {
+) -> Outcome<'a, M::Error> {
     while let Some((&first, mut tail)) = input.split_first() {
         let (mask, target) = match first {
             0x80.. => (0x7f, limit::Integer::Indexed),
@@ -60,25 +60,26 @@ pub(in crate::field::metadata::hpack::decode) fn run<M: mode::Kind, A: rules::Pu
         let value = if prefix < mask {
             usize::from(prefix)
         } else {
-            let mut number = limit::Number::new(u64::from(mask));
-            match number.feed(&mut tail) {
-                Ok(limit::Progress::Complete) => number.value() as usize,
-                Ok(limit::Progress::Pending) => {
-                    *input = tail;
+            let mut number = Continuation::new(u64::from(mask));
+            match number.try_feed(&mut tail) {
+                Ok(ControlFlow::Break(value)) => value as usize,
+                Ok(ControlFlow::Continue(())) => {
                     return Outcome::Integer(table, number, target);
                 }
-                Err(cause) => return Outcome::Failed(cause.into()),
+                Err(cause) => return Outcome::Failed(decode::Error::from(cause).into()),
             }
         };
         let result = match target {
-            limit::Integer::Indexed => indexed::<M, A>(core, &table, value, budget, sink),
+            limit::Integer::Indexed => match core.field(budget) {
+                Ok(()) => M::field::<A>(sink, budget, &table, value),
+                Err(cause) => Err(cause.into()),
+            },
             limit::Integer::LiteralName(index) => {
                 let mut bytes = tail;
                 let (name, encoded) = match literal_parts(value, &mut bytes) {
                     Ok(field) => field,
                     Err(decode::Error::NeedMore) => {
-                        *input = tail;
-                        return Outcome::Literal(table, index, value);
+                        return Outcome::Literal(table, index, value, tail);
                     }
                     Err(cause) => return Outcome::Failed(cause.into()),
                 };
@@ -98,21 +99,9 @@ pub(in crate::field::metadata::hpack::decode) fn run<M: mode::Kind, A: rules::Pu
         if let Err(cause) = result {
             return Outcome::Failed(cause);
         }
-        *input = tail;
+        input = tail;
     }
     Outcome::Complete(table)
-}
-
-fn indexed<M: mode::Kind, A: rules::Push>(
-    core: &Core,
-    table: &stages::Ready,
-    index: usize,
-    budget: &mut limit::Budget,
-    sink: &mut M,
-) -> Result<(), M::Error> {
-    core.field(budget)?;
-    let field = lookup::get(table, index)?;
-    M::field::<A>(sink, budget, field.name(), field.valued())
 }
 
 fn read_literal<M: mode::Kind, A: rules::Push>(
@@ -145,22 +134,23 @@ fn read_plain<M: mode::Kind, A: rules::Push>(
     let context = Literal::new(&table, budget, index);
     let (len, name) = match name {
         Name::Literal(encoded) => {
-            encoded.decode_named(&mut core.name_scratch, context.retention::<M>().option())?
+            encoded.try_retain(&mut core.name_scratch, context.retention::<M>())?
         }
         Name::Indexed(index) => {
-            let field = lookup::get(&table, index.get())?;
-            let name = match context.retention::<M>().admit(field.name().span().len()) {
-                Admission::Admitted => Some(field.name()),
+            let (name, _) = lookup::get(&table, index.get())?;
+            let len = name.span().len();
+            let retained = match context.retention::<M>().admit(len) {
+                Admission::Admitted => Some(name),
                 Admission::Exceeded => None,
             };
-            (field.name().span().len(), name)
+            (len, retained)
         }
     };
     let mut context = context.begin(sink, name, len)?;
     let limit = context.limit();
     let result = match context.route() {
         mode::Route::Retain => value
-            .decode_span(&mut core.value_scratch, limit.option())
+            .try_retain(&mut core.value_scratch, limit)
             .map_err(M::Error::from),
         mode::Route::Count => value
             .decoded_len()
@@ -197,10 +187,10 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
     sink: &mut M,
 ) -> Result<stages::Ready, M::Error> {
     let context = Literal::new(&table, budget, mode::Index::Indexed);
-    let (path, mut context) = match name {
+    let (path, context) = match name {
         Name::Literal(encoded) => {
             let insert = match table.begin() {
-                stages::Begin::Name(mut decoder) => match payload::store(&mut decoder, encoded)? {
+                stages::Begin::Name(mut decoder) => match payload::store(decoder.writer(), encoded)? {
                     payload::Outcome::Stored => stages::Begin::Name(decoder),
                     payload::Outcome::Overflow => stages::Begin::Omitted(decoder.discard()),
                 },
@@ -213,7 +203,7 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
                 }
                 stages::Begin::Omitted(decoder) => {
                     let decoded = encoded
-                        .decode_into(&mut core.name_scratch, context.retention::<M>().option())?;
+                        .decode_into(&mut core.name_scratch, context.retention::<M>().0)?;
                     let next = context.saved(core, decoded.len, decoded.retention, sink)?;
                     (Path::Ready(decoder), next)
                 }
@@ -223,25 +213,31 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
     };
     let decoder = match path {
         Path::Ready(decoder) => decoder,
-        Path::Staged(mut decoder) => match payload::store(&mut decoder, value)? {
+        Path::Staged(mut decoder) => match payload::store(decoder.writer(), value)? {
             payload::Outcome::Stored => {
                 return literal::staged_value::<M, A>(decoder, budget, context, sink);
             }
             payload::Outcome::Overflow => {
-                core.name_scratch.clear();
-                if matches!(context.route(), mode::Route::Retain) {
-                    let name = decoder.named().map_err(decode::Error::from)?;
-                    core.name_scratch
-                        .copy_from(name)
-                        .map_err(decode::Error::Allocation)?;
+                match M::RETENTION {
+                    strings::Retention::Retained => {
+                        let name = decoder.named().map_err(decode::Error::from)?;
+                        core.name_scratch
+                            .copy_from(name)
+                            .map_err(decode::Error::Allocation)?;
+                    }
+                    strings::Retention::Counted => core.name_scratch.clear(),
                 }
                 decoder.discard()
             }
         },
     };
-    let decoded = match read_value::<M>(&mut context, sink, value, &mut core.value_scratch) {
+    let cap = match M::RETENTION {
+        strings::Retention::Retained => context.limit().0,
+        strings::Retention::Counted => 0,
+    };
+    let decoded = match value.decode_into(&mut core.value_scratch, cap) {
         Ok(decoded) => decoded,
-        Err(error) => return Err(M::failed(decoder, context.mode, sink, error)),
+        Err(error) => return Err(M::failed(decoder, context.mode, sink, error.into())),
     };
     literal::value::<M, A>(
         core,
@@ -252,28 +248,6 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
         decoded.retention,
         sink,
     )
-}
-
-fn read_value<M: mode::Kind>(
-    context: &mut Named<M>,
-    sink: &mut M,
-    input: strings::Encoded<'_>,
-    buf: &mut buffer::Buffer<block::Value>,
-) -> Result<strings::Decoded, M::Error> {
-    let limit = context.limit();
-    match context.route() {
-        mode::Route::Retain => input
-            .decode_into(buf, limit.option())
-            .map_err(M::Error::from),
-        mode::Route::Count => input.decode_into(buf, Some(0)).map_err(M::Error::from),
-        mode::Route::Validate(check) => {
-            let (decoded, valid) = input.validate()?;
-            M::validate(sink, check, valid);
-            Ok(decoded)
-        }
-        mode::Route::Direct(field) => input.emit(sink, field),
-        mode::Route::Scratch(field) => input.emit(sink, field),
-    }
 }
 
 const _: () = {

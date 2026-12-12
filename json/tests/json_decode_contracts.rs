@@ -12,6 +12,7 @@ use common::{
         NullableText, Ordered, PLAIN_SEQUENCE_ESCAPED, RAW_SEQUENCE, RawSequence,
         SAME_LENGTH_NAMES, SEQUENCE, Scalars, Sequence,
     },
+    segment::DecoderExt as _,
 };
 use dope_test::alloc::Tracker;
 use o3::{
@@ -41,7 +42,8 @@ fn borrowed_scalars() {
 
 #[test]
 fn same_length_names() {
-    let value = <Scalars as Request>::decode(SAME_LENGTH_NAMES).expect("name selection");
+    let value = Tracker::fail_after(0, || <Scalars as Request>::decode(SAME_LENGTH_NAMES))
+        .expect("name selection");
     assert_eq!(value.value, Some(7));
     assert_eq!(value.token.as_bytes(), b"[1]");
     assert!(value.flag);
@@ -49,7 +51,10 @@ fn same_length_names() {
 
 #[test]
 fn ignored_value_grammar() {
-    for input in INVALID_IGNORED_VALUES {
+    for input in INVALID_IGNORED_VALUES
+        .into_iter()
+        .chain([br#"{"extra\q":false,"flag":true,"token":[1]}"#.as_slice()])
+    {
         assert!(matches!(
             <Scalars as Request>::decode(input),
             Err(parsing::Error::Parse(Error::Invalid)),
@@ -85,7 +90,7 @@ fn complete_document() {
     assert!(<Exact as Request>::decode(b"{\"value\":1").is_err());
     assert!(<Exact as Request>::decode(b"{garbage\"value\":1}").is_err());
     assert_eq!(
-        <Exact as Request>::decode(b"{\"value\":1} \r\n\t")
+        <Exact as Request>::decode(b"{\"v\\u0061lue\":1} \r\n\t")
             .expect("complete exact document")
             .value,
         1,
@@ -180,13 +185,9 @@ fn raw_sequence() {
     );
     let input = RAW_SEQUENCE.try_segments().expect("raw sequence owners");
     let mut decoder = Decoder::<RawSequence>::new(input).expect("raw decoder");
-    let decoded = loop {
-        let next = decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(()));
-        assert!(!matches!(next, Poll::Ready(Err(_))));
-        if let Poll::Ready(Ok(ControlFlow::Break(((), value)))) = next {
-            break value;
-        }
-    };
+    let decoded = decoder
+        .finish(NonZero::<usize>::MIN)
+        .expect("segmented raw sequence");
     assert_eq!(
         decoded.try_encode().expect("raw sequence encoding"),
         RAW_SEQUENCE

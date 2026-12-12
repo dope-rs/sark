@@ -1,19 +1,9 @@
 use std::cell::Cell;
 
-use o3::depot::{arena::slab::key, queue::indexed::lanes::entry};
+use o3::depot::{arena::slab::key, map::keyed::exact::phase, queue::indexed::lanes::entry};
 use sark_core::manifold::schedule::{self, LANES, drive::Advance};
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Blocked {
-    Stream,
-}
 
-impl schedule::Block for Blocked {
-    fn wait(self) -> schedule::Wait {
-        match self {
-            Self::Stream => schedule::Wait::Stream,
-        }
-    }
-}
+use crate::common::schedule::turns::Blocked;
 
 pub struct Permit<'a>(&'a Cell<bool>);
 
@@ -36,7 +26,7 @@ pub struct Reject<'a> {
 impl Reject<'_> {
     fn settle(
         &mut self,
-        mut slot: entry::raw::Slot<'_, key::Handle, Box<usize>, LANES, true>,
+        mut slot: entry::raw::Slot<'_, key::Handle, Box<usize>, LANES, phase::Occupied>,
         terminal: Result<(), usize>,
     ) {
         self.repeat |= self
@@ -44,9 +34,9 @@ impl Reject<'_> {
             .replace((**slot.get_mut(), self.calls, terminal, self.dropped.get()))
             .is_some();
         if self.retain {
-            slot.unlink::<false>();
+            slot.idle();
         } else {
-            slot.unlink::<true>();
+            slot.retire();
         }
     }
 }
@@ -73,7 +63,7 @@ impl<'a> Reject<'a> {
     fn turn(
         &mut self,
         permit: Permit<'a>,
-        slot: entry::raw::Slot<'_, key::Handle, Box<usize>, LANES, true>,
+        slot: entry::raw::Slot<'_, key::Handle, Box<usize>, LANES, phase::Occupied>,
         advance: Advance<'_, key::Handle, Blocked>,
     ) {
         match advance.class() {

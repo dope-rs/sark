@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::{borrow::Cow, mem};
+use std::mem;
 
 use common::{
     field::storage::Auth,
@@ -9,7 +9,7 @@ use common::{
 use dope_test::alloc::Tracker;
 use sark_http::{
     field::{
-        self, Lower, Name, Value,
+        self, Name, Value,
         head::{self, headers::Known},
         metadata::block::{self, Scan},
         storage::{self, Static},
@@ -23,22 +23,22 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn accepts_rfc_token_names() {
     for name in ["content-type", "x-request_id", "x!#$%&'*+-.^_`|~"] {
-        assert!(field::Error::name(name.as_bytes()) == Ok(()));
+        assert!(Name::try_bytes(name.as_bytes()).is_ok());
     }
 }
 
 #[test]
 fn rejects_invalid_names() {
-    assert!(field::Error::name(b"") == Err(field::Error::Empty));
+    assert!(Name::try_bytes(b"") == Err(field::Error::Empty));
     assert!(
-        field::Error::name(b"x bad")
+        Name::try_bytes(b"x bad")
             == Err(field::Error::InvalidByte {
                 index: 1,
                 byte: b' '
             })
     );
     assert!(
-        field::Error::name(b"x:bad")
+        Name::try_bytes(b"x:bad")
             == Err(field::Error::InvalidByte {
                 index: 1,
                 byte: b':'
@@ -59,10 +59,8 @@ fn rejects_managed_names() {
         "Upgrade",
         "TE",
     ] {
-        let name = Name::new(Cow::Borrowed(name)).expect("field name");
-        let name = field::Lower::try_name(name).expect("lowercase field name");
         assert!(matches!(
-            storage::Lower::try_app(name),
+            storage::Lower::try_header(name.to_ascii_lowercase().as_bytes()),
             Err(headers::Error::Managed)
         ));
     }
@@ -73,7 +71,7 @@ fn validates_value_octets() {
     for byte in 0u8..=u8::MAX {
         let expected = byte == b'\t' || matches!(byte, 0x20..=0x7e | 0x80..=0xff);
         assert_eq!(
-            field::Error::value(&[byte]).is_ok(),
+            Value::try_bytes(&[byte]).is_ok(),
             expected,
             "byte {byte:#04x}"
         );
@@ -114,7 +112,15 @@ fn preserves_header_owners() {
 
 #[test]
 fn shares_request_names() {
-    for known in head::Name::H1 {
+    for known in [
+        head::Name::Host,
+        head::Name::Connection,
+        head::Name::ContentLength,
+        head::Name::TransferEncoding,
+        head::Name::Expect,
+        head::Name::AcceptEncoding,
+        head::Name::Upgrade,
+    ] {
         let wire = known.wire();
         assert!((head::Name::from_h1(wire)) == (Some(known)));
 
@@ -124,9 +130,18 @@ fn shares_request_names() {
 
         let semantic = Known::from_name(wire).expect("semantic H1 name");
         upper.push(b':');
-        assert!(Known::from_prefix(&upper) == Some((semantic, wire.len())));
+        assert!(Known::from_prefix(&upper) == (Some(semantic), [].as_slice()));
+        for (index, byte) in wire.iter().chain([&b':']).enumerate() {
+            if !byte.is_ascii_alphabetic() {
+                upper[index] ^= 0x20;
+                let (matched, rest) = Known::from_prefix(&upper);
+                assert!(matched.is_none() && upper.len() - rest.len() <= index);
+                upper[index] ^= 0x20;
+            }
+        }
         for end in 0..upper.len() {
-            assert!(Known::from_prefix(&upper[..end]).is_none());
+            let (matched, rest) = Known::from_prefix(&upper[..end]);
+            assert!(matched.is_none() && upper[..end].ends_with(rest));
         }
     }
 
@@ -135,12 +150,26 @@ fn shares_request_names() {
         Some(head::Name::KeepAlive)
     );
     assert!(Known::from_name(b"kEeP-aLiVe").is_none());
-    for raw in [
-        b"keep-alive:".as_slice(),
-        b"conNeCtIoX:",
-        b"contEntXlength:",
+    for (raw, suffix) in [
+        (b"keep-alive:".as_slice(), b"-alive:".as_slice()),
+        (b"conNeCtIoX:", b"X:"),
+        (b"contEntXlength:", b"Xlength:"),
+        (b"host-extra:", b"-extra:"),
     ] {
-        assert!(Known::from_prefix(raw).is_none());
+        assert!(Known::from_prefix(raw) == (None, suffix));
+    }
+    for index in 0..4 {
+        let mut raw = *b"xaaa:";
+        for byte in 0..=u8::MAX {
+            raw[index] = byte;
+            let (field, tail) = Known::from_prefix(&raw);
+            assert!(field.is_none());
+            assert!(
+                raw[..raw.len() - tail.len()]
+                    .iter()
+                    .all(u8::is_ascii_alphabetic)
+            );
+        }
     }
     for name in [b"".as_slice(), b"hoss", b"te", b"proxy-connection"] {
         assert_eq!(head::Name::from_h1(name), None);
@@ -167,28 +196,6 @@ fn shares_request_names() {
     ] {
         assert!((block::Name::classify(name).head()) == (head::Name::Invalid));
     }
-}
-
-#[test]
-fn mandates_h1_admission() {
-    for known in [
-        head::Name::Host,
-        head::Name::Connection,
-        head::Name::ContentLength,
-        head::Name::TransferEncoding,
-        head::Name::Expect,
-    ] {
-        assert!(
-            known.is_required(),
-            "{:?} changes protocol admission and cannot be route-selective",
-            known.wire(),
-        );
-    }
-
-    assert!(
-        !head::Name::AcceptEncoding.is_required(),
-        "representation negotiation may remain route-selective",
-    );
 }
 
 #[test]
@@ -224,36 +231,6 @@ fn resumes_name_proof() {
 }
 
 #[test]
-fn round_trips_name_proof() {
-    use head::Name;
-
-    for known in [
-        Name::Invalid,
-        Name::Method,
-        Name::Scheme,
-        Name::Path,
-        Name::Status,
-        Name::Authority,
-        Name::Protocol,
-        Name::Host,
-        Name::Connection,
-        Name::ContentLength,
-        Name::TransferEncoding,
-        Name::Expect,
-        Name::AcceptEncoding,
-        Name::Te,
-        Name::KeepAlive,
-        Name::ProxyConnection,
-        Name::Upgrade,
-        Name::Regular,
-    ] {
-        let proof = block::Name::from_head(known);
-        assert!((block::Name::from_compact(proof.compact())) == (Some(proof)));
-    }
-    assert!(block::Name::from_compact(u8::MAX).is_none());
-}
-
-#[test]
 fn standard_names_borrow() {
     for standard in STANDARD {
         let upper = standard.to_ascii_uppercase();
@@ -280,11 +257,6 @@ fn field_copy_failures() {
     assert!(matches!(
         Tracker::fail_after(0, || Value::try_copy(OPAQUE)),
         Err(Error::Allocation(o3::alloc::Exhausted))
-    ));
-    let name = Name::new(Cow::Borrowed("X-Private")).expect("admitted name");
-    assert!(matches!(
-        Tracker::fail_after(0, || Lower::try_name(name)),
-        Err(o3::alloc::Exhausted)
     ));
     assert!(matches!(
         Tracker::fail_after(0, || Name::try_copy(b"")),

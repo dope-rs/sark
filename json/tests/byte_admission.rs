@@ -60,9 +60,7 @@ fn raw_rejects_with_owner() {
 fn raw_from_text() {
     for input in [RAW_TEXT, r#""é한\uD83D\uDE00""#] {
         let original = (input.as_ptr(), input.as_bytes());
-        let (raw, usage) =
-            Tracker::usage(|| Raw::try_from(Text::from(input)).expect("raw grammar"));
-        assert_eq!(usage, (0, 0));
+        let raw = Tracker::no_alloc(|| Raw::try_from(Text::from(input)).expect("raw grammar"));
         assert_eq!((raw.as_ptr(), raw.as_slice()), original);
     }
 

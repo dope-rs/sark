@@ -67,13 +67,13 @@ impl Decoder {
         let mut tail = self.tail;
         let mut decoded = 0usize;
         for &byte in input {
-            let entry = BYTE_TABLE[state][byte as usize];
-            if entry.flags & BYTE_ERROR != 0 {
+            let [_, _, flags, next] = BYTE_TABLE[state][byte as usize].to_le_bytes();
+            if flags & BYTE_ERROR != 0 {
                 return Err(Error);
             }
-            decoded += usize::from(entry.flags & BYTE_DECODE_MASK);
-            state = entry.next_state as usize;
-            tail = Tail::from_flags(entry.flags);
+            decoded += usize::from(flags & BYTE_DECODE_MASK);
+            state = next as usize;
+            tail = Tail::from_flags(flags);
         }
         self.state = state as u8;
         self.tail = tail;
@@ -93,25 +93,25 @@ impl Decoder {
         };
         let cause = 'decode: {
             for &byte in input {
-                let entry = BYTE_TABLE[state][byte as usize];
-                if entry.flags & BYTE_ERROR != 0 {
+                let [first, second, flags, next] = BYTE_TABLE[state][byte as usize].to_le_bytes();
+                if flags & BYTE_ERROR != 0 {
                     break 'decode DecodeError::InvalidEncoding(Error);
                 }
-                let count = entry.flags & BYTE_DECODE_MASK;
-                if count != 0 {
-                    if let Err(cause) = sink.write_byte(entry.first) {
-                        break 'decode DecodeError::Sink(cause);
-                    }
-                    progress.decoded += 1;
+                let count = flags & BYTE_DECODE_MASK;
+                if count != 0
+                    && let Err(cause) = sink.write_byte(first)
+                {
+                    break 'decode DecodeError::Sink(cause);
                 }
-                if count == 2 {
-                    if let Err(cause) = sink.write_byte(entry.second) {
-                        break 'decode DecodeError::Sink(cause);
-                    }
+                if count == 2
+                    && let Err(cause) = sink.write_byte(second)
+                {
                     progress.decoded += 1;
+                    break 'decode DecodeError::Sink(cause);
                 }
-                state = entry.next_state as usize;
-                tail = Tail::from_flags(entry.flags);
+                progress.decoded += usize::from(count);
+                state = next as usize;
+                tail = Tail::from_flags(flags);
                 progress.consumed += 1;
             }
             self.state = state as u8;

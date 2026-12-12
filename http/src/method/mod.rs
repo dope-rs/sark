@@ -44,7 +44,7 @@ impl Method {
         if bytes == b"QUERY" {
             return Ok(Self::QUERY);
         }
-        field::Error::name(bytes).map_err(Error::Syntax)?;
+        field::Name::try_bytes(bytes).map_err(Error::Syntax)?;
         Ok(Self(match inline::Bytes::from_slice(bytes) {
             Ok(short) => Kind::Inline(short),
             Err(_) => Kind::Owned(Box::try_copy(bytes).map_err(Error::Allocation)?),

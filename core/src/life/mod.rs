@@ -105,6 +105,7 @@ pub trait Mode<C: Copy, S: Copy> {
 
     /// Whether stream-chunk acquisition needs exact retained-owner charges.
     const STREAM_CHARGE: bool = true;
+    const RESPONSE_CHARGE: bool = true;
 
     type Retention: evidence::Mode<Projection: Into<hold::Charge>>;
     type Observer: Observer<C, S>;

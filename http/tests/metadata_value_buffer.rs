@@ -1,9 +1,6 @@
 use dope_test::alloc::Tracker;
 use o3::{alloc, buffer::write::Sink};
-use sark_http::field::metadata::{
-    block::{Validation, Value, Valued, buffer::Buffer},
-    map::record::Span,
-};
+use sark_http::field::metadata::block::{Validation, Value, Valued, buffer::Buffer};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -12,10 +9,10 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn rollback_restores_proof() {
     let mut buffer = Buffer::<Value>::new();
     buffer
-        .writer(None)
+        .writer(usize::MAX)
         .write_slice(b"text")
         .expect("value prefix");
-    let mut writer = buffer.writer(None);
+    let mut writer = buffer.writer(usize::MAX);
     writer
         .write_slice(b"\r\n")
         .expect("retained malformed bytes");
@@ -23,7 +20,7 @@ fn rollback_restores_proof() {
     assert_eq!(buffer.as_slice(), b"text");
     assert_eq!(Valued::from(&buffer).validation(), Validation::Valid);
     buffer
-        .writer(None)
+        .writer(usize::MAX)
         .write_slice(b"\n")
         .expect("retained malformed bytes");
     assert_eq!(Valued::from(&buffer).validation(), Validation::Malformed);
@@ -33,11 +30,14 @@ fn rollback_restores_proof() {
 fn final_fragment_validates() {
     let mut buffer = Buffer::<Value>::new();
     buffer
-        .writer(None)
+        .writer(usize::MAX)
         .write_slice(b"a ")
         .expect("value prefix");
     assert_eq!(Valued::from(&buffer).validation(), Validation::Malformed);
-    buffer.writer(None).write_slice(b"b").expect("value suffix");
+    buffer
+        .writer(usize::MAX)
+        .write_slice(b"b")
+        .expect("value suffix");
     assert_eq!(Valued::from(&buffer).validation(), Validation::Valid);
 }
 
@@ -45,12 +45,16 @@ fn final_fragment_validates() {
 fn append_failure() {
     let mut buffer = Buffer::<Value>::new();
     buffer
-        .copy_from(Valued::from(Span::new(b"\r", b"x")))
-        .expect("cached malformed value");
-    buffer.writer(None).write_slices([]).expect("empty append");
+        .writer(usize::MAX)
+        .write_slices([b"\r", b"x"])
+        .expect("malformed value");
+    buffer
+        .writer(usize::MAX)
+        .write_slices([])
+        .expect("empty append");
     assert_eq!(Valued::from(&buffer).validation(), Validation::Malformed);
     {
-        let mut writer = buffer.writer(None);
+        let mut writer = buffer.writer(usize::MAX);
         assert_eq!(
             Tracker::fail_after(0, || writer.write_slices([b"long-", b"value"])),
             Err(alloc::Error::Exhausted)
@@ -60,17 +64,9 @@ fn append_failure() {
     assert_eq!(buffer.as_slice(), b"\rx");
     assert_eq!(Valued::from(&buffer).validation(), Validation::Malformed);
     buffer
-        .writer(None)
+        .writer(usize::MAX)
         .write_slice(b"y")
         .expect("resume append");
     assert_eq!(buffer.as_slice(), b"\rxy");
     assert_eq!(Valued::from(&buffer).validation(), Validation::Malformed);
-    assert_eq!(
-        Tracker::fail_after(0, || {
-            buffer.copy_from(Valued::from(Span::new(b"long-", b"value")))
-        }),
-        Err(alloc::Error::Exhausted)
-    );
-    assert!(buffer.is_empty());
-    assert_eq!(Valued::from(&buffer).validation(), Validation::Valid);
 }

@@ -1,19 +1,20 @@
 //! Parsing and state updates for HTTP headers with protocol-level semantics.
 
-use core::mem;
+use core::{mem, num::NonZero};
 
 use crate::{
     field::{
-        head::{Error, Flags, Name},
+        head::{Error, Flags, known},
         scan::{Bytes, Outcome},
         text::{Ascii, IntError},
-        trim_ows_start,
+        trim_ows_end, trim_ows_start,
     },
     h1::{
         field,
         head::{line::Version, request},
         target,
     },
+    request::span::Span,
     uri,
 };
 
@@ -36,46 +37,54 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    const fn new(tail: usize, start: usize, end: usize) -> Self {
+    pub(crate) const fn new(tail: usize, start: usize, end: usize) -> Self {
         Self { tail, start, end }
     }
 
-    fn literal<const N: usize>(raw: &[u8], expected: &[u8; N]) -> Option<Self> {
-        let start = usize::from(raw.first() == Some(&b' '));
-        let end = start + N;
-        if raw.len() < end + 2
-            || !raw[start..end].eq_ignore_ascii_case(expected)
-            || raw[end] != b'\r'
-            || raw[end + 1] != b'\n'
-        {
-            return None;
+    pub(crate) fn host(raw: &[u8]) -> Result<Option<Self>, Error> {
+        let (start, rest) = match raw {
+            [b' ', rest @ ..] => (1, rest),
+            _ => (0, raw),
+        };
+        let (_, tail) = uri::Source::name_port(rest, false);
+        if tail.starts_with(b"\r\n") {
+            let end = raw.len() - tail.len();
+            return Ok(Some(Self::new(end, start, end)));
         }
-        Some(Self::new(end, start, end))
+        let Some((bounds, value)) = Self::trim(raw)? else {
+            return Ok(None);
+        };
+        target::Host::from_trimmed(value)
+            .map_err(target::HostError::Authority)
+            .map_err(Error::Host)?;
+        Ok(Some(bounds))
+    }
+
+    fn literal<const TEXT: u128>(raw: &[u8]) -> Option<Self> {
+        let start = usize::from(raw.first() == Some(&b' '));
+        let len = width(TEXT);
+        let end = start + len - 2;
+        (matched::<TEXT, 0, 8>(&raw[start..]) == len).then_some(Self::new(end, start, end))
     }
 
     pub(super) fn trim(raw: &[u8]) -> Result<Option<(Self, &[u8])>, Error> {
         let rest = trim_ows_start(raw);
         let start = raw.len() - rest.len();
-        let Some((tail, value)) = Self::suffix(rest)? else {
-            return Ok(None);
-        };
-        Ok(Some((
-            Self::new(start + tail, start, start + value.len()),
-            value,
-        )))
-    }
-
-    fn suffix(rest: &[u8]) -> Result<Option<(usize, &[u8])>, Error> {
-        let mut text = match Bytes::new(rest).line() {
+        let text = match Bytes::new(rest).line() {
             Outcome::Found(text) => text,
             Outcome::Partial => return Ok(None),
             Outcome::Invalid { .. } => return Err(Error::Value),
         };
-        let tail = text.len();
-        while let [prefix @ .., b' ' | b'\t'] = text {
-            text = prefix;
-        }
-        Ok(Some((tail, text)))
+        let value = trim_ows_end(text);
+        Ok(Some((
+            Self::new(start + text.len(), start, start + value.len()),
+            value,
+        )))
+    }
+
+    pub(crate) fn span(self, base: usize) -> Span {
+        Span::from_start((self.end - self.start) as u32)
+            .shifted_to(NonZero::<u32>::MIN.saturating_add((base + self.start) as u32))
     }
 
     pub const fn tail(self) -> usize {
@@ -103,56 +112,149 @@ fn parse_connection(raw: &[u8]) -> Result<field::Connection, Error> {
         .map_err(Error::Connection)
 }
 
+const fn packed(text: &str, start: usize) -> u128 {
+    let bytes = text.as_bytes();
+    let mut word = 0;
+    let mut index = start;
+    while index < bytes.len() {
+        word |= (bytes[index] as u128) << ((index - start) * 8);
+        index += 1;
+    }
+    word
+}
+
+const fn name_tail(name: &str) -> u128 {
+    packed(name, 4) | ((b':' as u128) << ((name.len() - 4) * 8))
+}
+
+const fn width(word: u128) -> usize {
+    16 - word.leading_zeros() as usize / 8
+}
+
+fn word_prefix<const WORD: u128, const START: usize, const MAX: usize>(word: u64) -> usize {
+    let text = (WORD >> (START * 8)) as u64;
+    let len = (width(WORD) - START).min(MAX);
+    let fold = (text >> 1) & 0x2020_2020_2020_2020;
+    let mask = u64::MAX >> ((8 - len) * 8);
+    let diff = ((word | fold) ^ text) & mask;
+    if diff == 0 {
+        len
+    } else {
+        (diff.trailing_zeros() / 8) as usize
+    }
+}
+
+fn matched<const WORD: u128, const START: usize, const NEXT: usize>(raw: &[u8]) -> usize {
+    fn prefix<const WORD: u128, const START: usize>(raw: &[u8]) -> usize {
+        if let Some(bytes) = raw.first_chunk::<8>() {
+            return word_prefix::<WORD, START, 8>(u64::from_le_bytes(*bytes));
+        }
+        let text = (WORD >> (START * 8)) as u64;
+        raw.iter()
+            .zip(text.to_le_bytes())
+            .take(width(WORD) - START)
+            .take_while(|(byte, expected)| byte.to_ascii_lowercase() == *expected)
+            .count()
+    }
+    let n = prefix::<WORD, START>(raw);
+    if n == 8 && width(WORD) > NEXT {
+        n + prefix::<WORD, NEXT>(&raw[8..])
+    } else {
+        n
+    }
+}
+
+const fn lead(name: &str) -> u32 {
+    let bytes = name.as_bytes();
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
 impl Known {
     pub fn from_name(name: &[u8]) -> Option<Self> {
-        Self::from_kind(Name::from_h1(name)?)
-    }
-
-    /// Recognizes a complete canonical field name and its following colon.
-    /// The exact literal match also establishes the name's token grammar.
-    pub fn from_prefix(raw: &[u8]) -> Option<(Self, usize)> {
-        match raw.first()?.to_ascii_lowercase() {
-            b'h' => Self::Host.prefix(raw, Name::Host.wire()),
-            b'c' => match raw.get(3)?.to_ascii_lowercase() {
-                b'n' => Self::Connection.prefix(raw, Name::Connection.wire()),
-                b't' => Self::ContentLength.prefix(raw, Name::ContentLength.wire()),
-                _ => None,
-            },
-            b't' => Self::TransferEncoding.prefix(raw, Name::TransferEncoding.wire()),
-            b'e' => Self::Expect.prefix(raw, Name::Expect.wire()),
-            b'a' => Self::AcceptEncoding.prefix(raw, Name::AcceptEncoding.wire()),
-            b'u' => Self::Upgrade.prefix(raw, Name::Upgrade.wire()),
-            _ => None,
+        let (field, end) = Self::keyword::<false>(name);
+        if usize::from(end) == name.len() {
+            field
+        } else {
+            None
         }
     }
 
-    fn prefix(self, raw: &[u8], wire: &[u8]) -> Option<(Self, usize)> {
-        let len = wire.len();
-        (raw.get(len) == Some(&b':') && raw[..len].eq_ignore_ascii_case(wire))
-            .then_some((self, len))
+    pub(crate) const fn is_host(word: u64) -> bool {
+        ((word & 0xff_ffff_ffff) | 0x2020_2020) == u64::from_le_bytes(*b"host:\0\0\0")
     }
 
-    fn from_kind(name: Name) -> Option<Self> {
-        match name {
-            Name::AcceptEncoding => Some(Self::AcceptEncoding),
-            Name::ContentLength => Some(Self::ContentLength),
-            Name::TransferEncoding => Some(Self::TransferEncoding),
-            Name::Expect => Some(Self::Expect),
-            Name::Host => Some(Self::Host),
-            Name::Connection => Some(Self::Connection),
-            Name::Upgrade => Some(Self::Upgrade),
-            Name::Invalid
-            | Name::Method
-            | Name::Scheme
-            | Name::Path
-            | Name::Status
-            | Name::Authority
-            | Name::Protocol
-            | Name::Te
-            | Name::KeepAlive
-            | Name::ProxyConnection
-            | Name::Regular => None,
+    fn word(raw: &[u8]) -> Option<u32> {
+        raw.first_chunk().copied().map(u32::from_le_bytes)
+    }
+
+    /// Returns the bytes after a recognized colon or after the proved name prefix.
+    pub fn from_prefix(raw: &[u8]) -> (Option<Self>, &[u8]) {
+        let (field, end) = Self::keyword::<true>(raw);
+        (field, &raw[usize::from(end)..])
+    }
+
+    pub(crate) fn probe<const WIRE: bool>(raw: &[u8], probe: Option<u64>) -> (Option<Self>, u8) {
+        let Some(word) = probe.map(|word| word as u32).or_else(|| Self::word(raw)) else {
+            return (None, 0);
+        };
+        let word = word | 0x2020_2020;
+        let suffix = &raw[4..];
+        let upper = probe.map(|word| word >> 32);
+        match word as u8 {
+            b'h' if word == lead(known::HOST) => {
+                Self::Host.suffix::<{ name_tail(known::HOST) }, WIRE>(suffix, upper)
+            }
+            b'c' if word == lead(known::CONNECTION) => {
+                Self::Connection.suffix::<{ name_tail(known::CONNECTION) }, WIRE>(suffix, upper)
+            }
+            b'c' if word == lead(known::CONTENT_LENGTH) => {
+                Self::ContentLength
+                    .suffix::<{ name_tail(known::CONTENT_LENGTH) }, WIRE>(suffix, upper)
+            }
+            b't' if word == lead(known::TRANSFER_ENCODING) => {
+                Self::TransferEncoding
+                    .suffix::<{ name_tail(known::TRANSFER_ENCODING) }, WIRE>(suffix, upper)
+            }
+            b'a' if word == lead(known::ACCEPT_ENCODING) => {
+                Self::AcceptEncoding
+                    .suffix::<{ name_tail(known::ACCEPT_ENCODING) }, WIRE>(suffix, upper)
+            }
+            b'e' if word == lead(known::EXPECT) => {
+                Self::Expect.suffix::<{ name_tail(known::EXPECT) }, WIRE>(suffix, upper)
+            }
+            b'u' if word == lead(known::UPGRADE) => {
+                Self::Upgrade.suffix::<{ name_tail(known::UPGRADE) }, WIRE>(suffix, upper)
+            }
+            _ => {
+                let outside =
+                    word | word.wrapping_sub(0x6161_6161) | word.wrapping_add(0x0505_0505);
+                (None, if outside & 0x8080_8080 == 0 { 4 } else { 0 })
+            }
         }
+    }
+
+    fn keyword<const WIRE: bool>(raw: &[u8]) -> (Option<Self>, u8) {
+        Self::probe::<WIRE>(raw, raw.first_chunk().copied().map(u64::from_le_bytes))
+    }
+
+    fn suffix<const WORD: u128, const WIRE: bool>(
+        self,
+        raw: &[u8],
+        upper: Option<u64>,
+    ) -> (Option<Self>, u8) {
+        let n = match upper {
+            Some(word) => {
+                let n = word_prefix::<WORD, 0, 4>(word);
+                if n == 4 && width(WORD) > 4 {
+                    n + matched::<WORD, 4, 12>(&raw[4..])
+                } else {
+                    n
+                }
+            }
+            None => matched::<WORD, 0, 8>(raw),
+        };
+        let full = width(WORD) - usize::from(!WIRE);
+        ((n == full).then_some(self), 4 + n as u8)
     }
 
     pub fn apply(
@@ -182,14 +284,11 @@ impl Known {
                 scan.message = scan.message.with_expect(value);
                 Ok(())
             }
-            Self::Host => {
-                scan.routing.authority = scan
-                    .routing
-                    .authority
-                    .try_host(value)
-                    .map_err(Error::Host)?;
-                Ok(())
-            }
+            Self::Host => scan
+                .routing
+                .host
+                .record_value(value, None)
+                .map_err(Error::Host),
             Self::Connection => {
                 let value = parse_connection(value)?;
                 scan.routing.connection.append(value);
@@ -213,13 +312,8 @@ impl Known {
         version: Version,
     ) -> Result<Option<Bounds>, Error> {
         match self {
-            Self::AcceptEncoding => {
-                let Some((bounds, value)) = Bounds::trim(raw)? else {
-                    return Ok(None);
-                };
-                flags.try_apply(&mut scan.message, value)?;
-                Ok(Some(bounds))
-            }
+            Self::AcceptEncoding => Ok(super::Qualities::line::<0>(&mut scan.message, flags, raw)?
+                .map(|(bounds, [])| bounds)),
             Self::Upgrade => {
                 let Some((bounds, value)) = Bounds::trim(raw)? else {
                     return Ok(None);
@@ -249,7 +343,7 @@ impl Known {
                 }
             }
             Self::TransferEncoding => {
-                let (bounds, message) = match Bounds::literal(raw, b"chunked") {
+                let (bounds, message) = match Bounds::literal::<{ packed("chunked\r\n", 0) }>(raw) {
                     Some(bounds) => (bounds, scan.message.try_append(field::Transfer::CHUNKED)),
                     None => {
                         let Some((bounds, value)) = Bounds::trim(raw)? else {
@@ -262,45 +356,23 @@ impl Known {
                 Ok(Some(bounds))
             }
             Self::Expect => expect_line(scan, raw),
-            Self::Host => host_line(&mut scan.routing.authority, raw),
+            Self::Host => {
+                let bounds = Bounds::host(raw)?;
+                if let Some(bounds) = bounds {
+                    scan.routing
+                        .host
+                        .record(bounds.start == bounds.end, None)
+                        .map_err(Error::Host)?;
+                }
+                Ok(bounds)
+            }
             Self::Connection => conn_line(scan, raw),
         }
     }
 }
 
-fn host_line(state: &mut target::Request, raw: &[u8]) -> Result<Option<Bounds>, Error> {
-    let value = trim_ows_start(raw);
-    let mut rest = value.iter();
-    let port = uri::registered::<true>(&mut rest);
-    let rest = rest.as_slice();
-    let start = raw.len() - value.len();
-    let end = raw.len() - rest.len();
-    let (tail, suffix) = if rest.starts_with(b"\r\n") {
-        (0, [].as_slice())
-    } else {
-        let Some(parsed) = Bounds::suffix(rest)? else {
-            return Ok(None);
-        };
-        parsed
-    };
-    let host = if suffix.is_empty() {
-        if start == end {
-            target::Host::Empty
-        } else {
-            target::Host::Authority
-        }
-    } else if value.starts_with(b"[") {
-        target::Host::trimmed(suffix).map_err(|e| Error::Host(target::HostError::Authority(e)))?
-    } else {
-        let cause = uri::registered_error(port.is_some(), suffix.iter().copied());
-        return Err(Error::Host(target::HostError::Authority(cause)));
-    };
-    *state = state.with_host(host).map_err(Error::Host)?;
-    Ok(Some(Bounds::new(end + tail, start, end + suffix.len())))
-}
-
 fn expect_line(scan: &mut request::Fields, raw: &[u8]) -> Result<Option<Bounds>, Error> {
-    let (bounds, value) = match Bounds::literal(raw, b"100-continue") {
+    let (bounds, value) = match Bounds::literal::<{ packed("100-continue\r\n", 0) }>(raw) {
         Some(bounds) => (bounds, b"100-continue".as_slice()),
         None => {
             let Some(parsed) = Bounds::trim(raw)? else {
@@ -314,17 +386,18 @@ fn expect_line(scan: &mut request::Fields, raw: &[u8]) -> Result<Option<Bounds>,
 }
 
 fn conn_line(scan: &mut request::Fields, raw: &[u8]) -> Result<Option<Bounds>, Error> {
-    let (value, bounds) = if let Some(bounds) = Bounds::literal(raw, b"keep-alive") {
-        (field::Connection::KEEP_ALIVE, bounds)
-    } else if let Some(bounds) = Bounds::literal(raw, b"close") {
-        (field::Connection::CLOSE, bounds)
-    } else {
-        let Some((bounds, raw)) = Bounds::trim(raw)? else {
-            return Ok(None);
+    let (value, bounds) =
+        if let Some(bounds) = Bounds::literal::<{ packed("keep-alive\r\n", 0) }>(raw) {
+            (field::Connection::KEEP_ALIVE, bounds)
+        } else if let Some(bounds) = Bounds::literal::<{ packed("close\r\n", 0) }>(raw) {
+            (field::Connection::CLOSE, bounds)
+        } else {
+            let Some((bounds, raw)) = Bounds::trim(raw)? else {
+                return Ok(None);
+            };
+            let value = parse_connection(raw)?;
+            (value, bounds)
         };
-        let value = parse_connection(raw)?;
-        (value, bounds)
-    };
     scan.routing.connection.append(value);
     Ok(Some(bounds))
 }

@@ -7,15 +7,25 @@ use o3::buffer::hold::evidence;
 use crate::{
     body::credit,
     life,
-    life::{endpoint, exchange, sequence},
+    life::{endpoint, exchange, sequence, session::report::Report},
 };
 
+#[repr(transparent)]
 #[derive(Clone, Copy, Default)]
-pub struct Disabled;
+pub struct Disabled<T = ()>(pub T);
 
-impl<C: Copy, S: Copy> life::Mode<C, S> for Disabled {
+impl<C, S, P, T: Report<C, S, P>> Report<C, S, P> for Disabled<T> {
+    type Sink = T::Sink;
+
+    fn sink(&mut self) -> Option<&mut T::Sink> {
+        self.0.sink()
+    }
+}
+
+impl<C: Copy, S: Copy, T> life::Mode<C, S> for Disabled<T> {
     const ENABLED: bool = false;
     const STREAM_CHARGE: bool = false;
+    const RESPONSE_CHARGE: bool = false;
 
     type Retention = evidence::Off;
     type Observer = Infallible;
@@ -40,7 +50,7 @@ impl<C: Copy, S: Copy> life::Mode<C, S> for Disabled {
     }
 }
 
-impl<E, O> endpoint::Mode<E, O> for Disabled {
+impl<E, O, T> endpoint::Mode<E, O> for Disabled<T> {
     const ENABLED: bool = false;
 
     type Observer = Infallible;

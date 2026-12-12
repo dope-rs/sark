@@ -33,10 +33,6 @@ impl State {
         }
     }
 
-    pub(super) const fn is_finished(&self) -> bool {
-        self.packed_name.is_finished()
-    }
-
     pub(super) const fn name_len(&self) -> u32 {
         self.packed_name.len()
     }
@@ -92,10 +88,6 @@ impl Packed {
 
     const fn new(name_len: u32, proof: block::Name) -> Self {
         Self(name_len | (proof.compact() as u32) << field::NAME_LEN_BITS)
-    }
-
-    const fn is_finished(self) -> bool {
-        self.0 >> field::NAME_LEN_BITS != 31
     }
 
     const fn len(self) -> u32 {

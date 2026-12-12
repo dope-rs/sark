@@ -110,7 +110,7 @@ fn write_row(rows: &mut Vec<Row>, end: &mut usize, offset: u32, size: u32) {
 
 pub(super) fn plain<'d>(table: &mut Input<'d>, owner: storage::Shared<resident::State<'d>>) {
     table.len += owner.len();
-    part(table, Kind::Plain(owner));
+    part(table, Kind::Plain(owner, table.extra.len() as u32));
 }
 
 pub(super) fn group<'d>(
@@ -139,7 +139,7 @@ pub(super) fn append<'d>(split: &mut Split<'d>, source: &Input<'d>) -> crate::Re
     let row = split.next.row;
     let part = source.parts.get(index).ok_or(Error::Invalid)?;
     match &part.kind {
-        Kind::Plain(owner) => {
+        Kind::Plain(owner, _) => {
             let base = source.start(index).ok_or(Error::Invalid)?;
             let start = base.max(split.range.start) - base;
             let end = part.end.min(split.range.end) - base;

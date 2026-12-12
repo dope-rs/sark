@@ -1,6 +1,7 @@
 //! Response state, encoding, and ownership handoff.
 
 use o3::buffer::{
+    self,
     resident::bound::{AtMost, Unbounded},
     segments, storage,
     write::{self, Sink, consume},
@@ -95,6 +96,12 @@ impl<const EXACT: bool> Encoded<EXACT> {
         body: impl Encode,
         mut target: write::raw::Slice<'_, impl BorrowMut<usize>>,
     ) -> Result<usize, storage::BuildError<consume::Error>> {
+        if EXACT
+            && let Some(init) = body.initializer()
+            && let Some(written) = target.try_fill(init)
+        {
+            return Ok(written);
+        }
         body.encode(&mut target.reborrow())
             .map_err(storage::BuildError::Build)?;
         let written = target.len();
@@ -111,10 +118,9 @@ impl Encoded<false> {
         body: impl Encode,
         limit: usize,
     ) -> Result<storage::Owned, storage::BuildError<consume::Error>> {
-        let mut owner = storage::Owned::try_with(limit)?;
-        body.encode(&mut write::raw::Slice::from(&mut owner))
-            .map_err(storage::BuildError::Build)?;
-        Ok(owner)
+        use encoded::raw::Prepared as _;
+
+        (limit, body).build()
     }
 }
 
@@ -254,14 +260,34 @@ impl Content {
         }
     }
 
+    pub const fn allows_data(self) -> bool {
+        matches!(self, Self::Allowed | Self::Tunnel)
+    }
+
+    pub fn has_length(self, status: Code) -> bool {
+        self == Self::Allowed || self == Self::Suppressed && status != Code::RESET_CONTENT
+    }
+
+    pub fn sized_static<'field, const N: usize>(
+        self,
+        status: Code,
+        body: &[u8; N],
+    ) -> (Option<field::Entry<'field>>, fixed::Body<'_>) {
+        let length = self
+            .has_length(status)
+            .then_some(field::Entry::fixed_len::<N>());
+        (
+            length,
+            fixed::Body::new(if self.allows_data() { body } else { &[] }),
+        )
+    }
+
     pub fn length<S: dispatch::Source<Kind>, Kind>(
         self,
         status: Code,
         source: Option<&S>,
     ) -> Option<u64> {
-        if S::remaining(&mut S::Count::default()).is_some()
-            && (self == Self::Allowed || self == Self::Suppressed && status != Code::RESET_CONTENT)
-        {
+        if S::remaining(&mut S::Count::default()).is_some() && self.has_length(status) {
             Some(source.map_or(0, S::length))
         } else {
             None
@@ -274,9 +300,14 @@ pub trait Encode: Sized {
     /// Upper bound for the admitted encoding limit, or usize::MAX when unknown.
     const MAX_LEN: usize = usize::MAX;
 
+    /// Supplies the same encoding through an exact initializer when available.
+    fn initializer(&self) -> Option<impl buffer::raw::Initializer + '_> {
+        None::<&[u8; 0]>
+    }
+
     fn encode<W>(self, out: &mut W) -> Result<(), consume::Error>
     where
-        W: Sink<Error = consume::Error>;
+        W: write::Init<Error = consume::Error>;
 }
 
 impl Encode for Infallible {
@@ -307,10 +338,6 @@ impl<'field, B, T, S, N> Response<'field, B, T, S, N> {
 
     pub fn body(&self) -> &B {
         &self.body
-    }
-
-    pub fn body_mut(&mut self) -> &mut B {
-        &mut self.body
     }
 
     pub fn into_body(self) -> B {

@@ -38,12 +38,10 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn headers_stay_structured() {
-    let raw = field::Name::try_bytes(b"X-Dynamic").expect("field name");
-    let name = Lower::try_app(field::Lower::try_from(raw).expect("normalized owner"))
-        .expect("response name");
-    let (field, allocs) =
-        Tracker::usage(|| field::Entry::new(name.borrow(), literal!(Value::try_bytes(b"value"))));
-    assert_eq!(allocs, (0, 0));
+    let name = Lower::try_header(b"x-dynamic").expect("response name");
+    let field = Tracker::no_alloc(|| {
+        field::Entry::new(name.borrow(), literal!(Value::try_bytes(b"value")))
+    });
     assert_eq!(field.name().as_ptr(), name.as_bytes().as_ptr());
     let response = Output::<_, _>::new(Code::CREATED, (STATIC, [field]), Body::new(b"body"));
 
@@ -312,17 +310,21 @@ fn admits_status_extensions() {
     assert_eq!(last.reason(), None);
     assert_eq!(Code::OK.reason(), Some(status::OK_REASON));
     for invalid in [status::SHORT, status::LONG] {
-        assert!(matches!(Code::from_u16(invalid), Err(error) if error.actual() == invalid));
+        assert!(Code::from_u16(invalid).is_err());
     }
 }
 
 #[test]
 fn direct_underflow() {
+    use encoded::raw::Prepared as _;
+
     let mut bytes = [0xa5; 3];
     let mut out = Slice::new(&mut bytes);
-    let limit = encoded::Source::<true>::try_limit(&Short).expect("exact length");
+    let (limit, short) = encoded::Source::<true>::try_prepare(Short)
+        .unwrap_or_else(|_| panic!("exact length"))
+        .into_parts();
     let direct = Encoded::<true>.write(
-        Short,
+        short,
         out.stage().body().try_limit(limit, 0).expect("exact span"),
     );
     let expected = Some(storage::BuildError::Length(Error::new(

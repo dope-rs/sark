@@ -1,8 +1,7 @@
-use std::num::NonZero;
-
-use sark_http::uri::{Error, PortError};
+use sark_http::uri::PortError;
 
 pub const NAMES: &[(&[u8], &[u8], bool)] = &[
+    (b"abcdefgh:443", b"abcdefg%68:00000000443", true),
     (b"a", b"%41", true),
     (b"%2f", b"%2F", true),
     (b"!", b"%21", false),
@@ -41,6 +40,7 @@ pub const IPV6: &[(&[u8], [u16; 8])] = &[
 ];
 
 pub const REJECTED_IPV6: &[&[u8]] = &[
+    b"[]",
     b"[1::2::3]",
     b"[1:2:3:4:5:6:7:8::]",
     b"[1:2:3:4:5:6:7:8:9]",
@@ -48,14 +48,6 @@ pub const REJECTED_IPV6: &[&[u8]] = &[
     b"[::ffff:192.0.2.1.1]",
     b"[v.x]",
     b"[v1.]",
-];
-
-pub const REJECTED_HOSTS: &[(&str, Option<NonZero<u16>>, Error)] = &[
-    ("bad host", None, Error::InvalidHost),
-    ("bad:host", None, Error::InvalidHost),
-    ("", Some(NonZero::<u16>::MIN), Error::InvalidHost),
-    ("[::1]:80", Some(NonZero::<u16>::MIN), Error::InvalidPort),
-    ("[::1]:", Some(NonZero::<u16>::MIN), Error::InvalidPort),
 ];
 
 pub const AUTHORITY_ONLY: &str = "http:80";

@@ -3,7 +3,7 @@ use o3::buffer::storage;
 use crate::{
     Error, Token,
     segment::{
-        Cursor, Stored, ValueKind,
+        Stored, ValueKind,
         input::{Input, Split},
         state,
     },
@@ -46,7 +46,7 @@ impl<'a, 'd> Value<'a, 'd> {
 
     pub fn frame(&self) -> crate::Result<crate::Text<storage::Shared>> {
         let shared = match self.value.kind {
-            ValueKind::String { escapes: 0 } => self.materialize(1, 1),
+            ValueKind::String { escapes: 0 } => self.materialize::<true>(),
             ValueKind::String { escapes: 1.. } => match &self.value.stored {
                 Stored::Decoded(decoded) => decoded.try_clone().map_err(Error::Retain),
                 _ => Err(Error::Invalid),
@@ -58,70 +58,79 @@ impl<'a, 'd> Value<'a, 'd> {
 
     pub fn plain(&self) -> crate::Result<crate::Plain<storage::Shared>> {
         let shared = match self.value.kind {
-            ValueKind::String { escapes: 0 } => self.materialize(1, 1),
+            ValueKind::String { escapes: 0 } => self.materialize::<true>(),
             _ => Err(Error::Invalid),
         };
         shared.map(crate::Plain::admitted)
     }
 
     pub fn raw(&self) -> crate::Result<crate::Raw<storage::Shared>> {
-        self.materialize(0, 0).map(crate::Raw::admitted)
+        self.materialize::<false>().map(crate::Raw::admitted)
     }
 
     pub fn inline_plain<const N: usize>(&self) -> crate::Result<crate::Plain<Token<N>>> {
         let token = match self.value.kind {
-            ValueKind::String { escapes: 0 } => self.inline(1, 1),
+            ValueKind::String { escapes: 0 } => self.inline::<N, true>(),
             _ => Err(Error::Invalid),
         };
         token.map(crate::Plain::admitted)
     }
 
     pub fn inline_raw<const N: usize>(&self) -> crate::Result<crate::Raw<Token<N>>> {
-        self.inline(0, 0).map(crate::Raw::admitted)
+        self.inline::<N, false>().map(crate::Raw::admitted)
     }
 
     pub(super) fn split(&self) -> crate::Result<Split<'d>> {
-        let Stored::Segments(range) = &self.value.stored else {
+        let (Stored::Segments(span), ValueKind::Compound(last)) =
+            (&self.value.stored, self.value.kind)
+        else {
             return Err(Error::Invalid);
         };
-        if !matches!(self.value.kind, ValueKind::Compound) {
-            return Err(Error::Invalid);
-        }
-        Split::new(self.input, range.clone())
+        Split::between(
+            self.input,
+            span.start.absolute..span.end,
+            span.start.segment,
+            last,
+        )
     }
 
-    fn materialize(&self, head: usize, tail: usize) -> crate::Result<storage::Shared> {
+    fn materialize<const QUOTED: bool>(&self) -> crate::Result<storage::Shared> {
+        let trim = usize::from(QUOTED);
         match &self.value.stored {
-            Stored::Bytes(range) | Stored::Frame(range) | Stored::Segments(range) => {
-                self.input.project(range.start + head..range.end - tail)
+            Stored::Bytes(span) | Stored::Frame(span) | Stored::Segments(span) => {
+                span.project::<QUOTED>(self.input)
             }
             Stored::Copied(shared) => shared
-                .try_get(head..shared.len() - tail)
+                .try_get(trim..shared.len() - trim)
                 .map_err(Error::Retain)?
                 .ok_or(Error::Invalid),
             _ => Err(Error::Invalid),
         }
     }
 
-    fn inline<const N: usize>(&self, head: usize, tail: usize) -> crate::Result<Token<N>> {
+    fn inline<const N: usize, const QUOTED: bool>(&self) -> crate::Result<Token<N>> {
         const { assert!(N <= u8::MAX as usize) }
+        let trim = usize::from(QUOTED);
         match &self.value.stored {
-            Stored::Bytes(range) | Stored::Frame(range) | Stored::Segments(range) => {
+            Stored::Bytes(span) | Stored::Frame(span) | Stored::Segments(span) => {
                 let mut token = Token::default();
-                let start = range.start + head;
-                let end = range.end - tail;
-                let mut cursor = Cursor::at(self.input, start).ok_or(Error::Invalid)?;
+                let end = span.end - trim;
+                let mut cursor = span.content::<QUOTED>(self.input)?;
                 while cursor.absolute < end {
-                    let (byte, advance) = cursor.read(self.input).ok_or(Error::Invalid)?;
-                    token.push(byte)?;
-                    cursor.advance(advance);
+                    let chunk = cursor.chunk(self.input).ok_or(Error::Invalid)?;
+                    let bytes = chunk.bytes();
+                    let bytes = &bytes[..bytes.len().min(end - cursor.absolute)];
+                    for byte in bytes {
+                        token.push(*byte)?;
+                    }
+                    cursor.advance(chunk.advance(bytes));
                 }
                 Ok(token)
             }
             Stored::Copied(shared) => {
                 let mut token = Token::default();
-                let end = shared.len() - tail;
-                for byte in shared.as_ref().get(head..end).ok_or(Error::Invalid)? {
+                let end = shared.len() - trim;
+                for byte in shared.as_ref().get(trim..end).ok_or(Error::Invalid)? {
                     token.push(*byte)?;
                 }
                 Ok(token)

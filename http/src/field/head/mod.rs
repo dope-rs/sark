@@ -1,17 +1,47 @@
 pub mod headers;
 pub(super) mod known;
 
-use core::{mem, num::NonZero};
+use core::{fmt::NumBuffer, mem, num::NonZero};
 use headers::Bounds;
 
 use crate::{
-    field::text::IntError,
+    field::{
+        Entry, Sink, Source,
+        metadata::map::record,
+        scan::{Bytes, Outcome},
+        text::IntError,
+        trim_ows_end, trim_ows_start,
+    },
     h1::{
         field::{self, TokenError, value},
         head::request::{Coding, Message},
         switch, target,
     },
+    payload::compress::dynamic::ENTRY_OVERHEAD,
 };
+
+pub struct Length<'a>(Option<&'a [u8]>);
+
+impl<'a> Length<'a> {
+    pub fn new(value: Option<u64>, digits: &'a mut NumBuffer<u64>) -> Self {
+        Self(value.map(|value| value.format_into(digits).as_bytes()))
+    }
+}
+
+impl Source for Length<'_> {
+    const SECTION_SIZE: Option<usize> =
+        Some(Name::ContentLength.wire().len() + u64::MAX.ilog10() as usize + 1 + ENTRY_OVERHEAD);
+
+    fn emit<'field, Out: Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
+        match self.0 {
+            Some(digits) => sink.entry(Entry::from_record(record::Entry::new(
+                Name::ContentLength.wire(),
+                digits,
+            ))),
+            None => Ok(sink),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -21,7 +51,6 @@ pub enum Error {
     TransferEncoding(value::Error),
     Host(target::HostError),
     Message(field::Error),
-    Routing(target::Invalid),
     Upgrade(switch::UpgradeError),
 }
 
@@ -98,16 +127,6 @@ pub enum Name {
 }
 
 impl Name {
-    pub const H1: [Self; 7] = [
-        Self::Host,
-        Self::Connection,
-        Self::ContentLength,
-        Self::TransferEncoding,
-        Self::Expect,
-        Self::AcceptEncoding,
-        Self::Upgrade,
-    ];
-
     pub const fn wire(&self) -> &[u8] {
         match self {
             Self::Method => b":method",
@@ -128,18 +147,6 @@ impl Name {
             Self::Upgrade => known::UPGRADE.as_bytes(),
             Self::Invalid | Self::Regular => b"",
         }
-    }
-
-    pub const fn is_required(self) -> bool {
-        matches!(
-            self,
-            Self::Host
-                | Self::Connection
-                | Self::ContentLength
-                | Self::TransferEncoding
-                | Self::Expect
-                | Self::Upgrade
-        )
     }
 
     pub fn from_h1(name: &[u8]) -> Option<Self> {
@@ -165,9 +172,11 @@ const BR: usize = 1;
 const IDENTITY: usize = 2;
 const WILDCARD: usize = 3;
 
+type Weights<const N: usize> = [NonZero<u16>; N];
+
 /// Coding qualities use 0..=1000; repeated explicit qualities use their minimum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Qualities([NonZero<u16>; 4]);
+pub struct Qualities(Weights<4>);
 
 impl Default for Qualities {
     fn default() -> Self {
@@ -196,11 +205,30 @@ impl Qualities {
         flags: &mut Flags,
         raw: &[u8],
     ) -> Result<Option<(Bounds, Self)>, Error> {
-        let Some((bounds, raw)) = Bounds::trim(raw)? else {
-            return Ok(None);
-        };
-        let encoding = Self::try_apply(message, flags, raw)?;
-        Ok(Some((bounds, encoding)))
+        Ok(Self::line::<4>(message, flags, raw)?.map(|(bounds, values)| (bounds, Self(values))))
+    }
+
+    fn line<const N: usize>(
+        message: &mut Message,
+        flags: &mut Flags,
+        raw: &[u8],
+    ) -> Result<Option<(Bounds, Weights<N>)>, Error> {
+        let value = trim_ows_start(raw);
+        let (next, values, rest) = Self::members::<N>(value);
+        match rest {
+            [b'\r', b'\n', ..] => {
+                let tail = raw.len() - rest.len();
+                let start = raw.len() - value.len();
+                let end = start + trim_ows_end(&value[..tail - start]).len();
+                message.set_coding(flags.append(next));
+                Ok(Some((Bounds::new(tail, start, end), values)))
+            }
+            [] | [b'\r'] => Ok(None),
+            rest => match Bytes::new(rest).line() {
+                Outcome::Partial => Ok(None),
+                Outcome::Found(_) | Outcome::Invalid { .. } => Err(Error::Value),
+            },
+        }
     }
 
     pub fn append(&mut self, other: Self) {
@@ -233,23 +261,25 @@ impl Qualities {
         }
     }
 
-    fn scan<const N: usize>(raw: &[u8]) -> Result<(Flags, [NonZero<u16>; N]), Error> {
+    fn scan<const N: usize>(raw: &[u8]) -> Result<(Flags, Weights<N>), Error> {
+        match Self::members(trim_ows_start(raw)) {
+            (next, values, []) => Ok((next, values)),
+            _ => Err(Error::Value),
+        }
+    }
+
+    fn members<const N: usize>(mut raw: &[u8]) -> (Flags, Weights<N>, &[u8]) {
         let mut next = Flags::default();
         let mut values = [NonZero::<u16>::MAX; N];
-        for member in raw.split(|&byte| byte == b',') {
-            let member = crate::field::Error::trim_ows(member);
-            if member.is_empty() {
-                continue;
-            }
-            let end = member
-                .iter()
-                .position(|&byte| !crate::field::Error::is_name_byte(byte))
-                .unwrap_or(member.len());
-            if end == 0 {
-                return Err(Error::Value);
-            }
-            let token = &member[..end];
-            let quality = Self::quality::<N>(&member[end..])?;
+        while !raw.is_empty() {
+            let (token, rest) = Bytes::new(raw).token();
+            let (quality, rest) = match trim_ows_start(rest) {
+                rest @ [b';', param @ ..] if !token.is_empty() => match Self::quality::<N>(param) {
+                    Ok(pair) => pair,
+                    Err(_) => return (next, values, rest),
+                },
+                rest => (if N == 0 { 1 } else { 1000 }, rest),
+            };
             let slot = if token.eq_ignore_ascii_case(b"gzip") {
                 next.set(Flags::GZIP_SEEN);
                 if quality == 0 {
@@ -272,67 +302,46 @@ impl Qualities {
                 }
                 IDENTITY
             } else {
-                continue;
+                N
             };
             if let Some(target) = values.get_mut(slot)
                 && let Some(value) = NonZero::new(quality + 1)
             {
                 *target = (*target).min(value);
             }
+            match rest {
+                [b',', tail @ ..] => raw = trim_ows_start(tail),
+                _ => return (next, values, rest),
+            }
         }
-        Ok((next, values))
+        (next, values, raw)
     }
 
     /// The quality grammar has only four significant digits; parsing it directly
     /// keeps malformed controls and parameters out of the admitted field value.
-    fn quality<const N: usize>(raw: &[u8]) -> Result<u16, Error> {
-        let raw = crate::field::Error::trim_ows(raw);
-        if raw.is_empty() {
-            return Ok(if N != 0 { 1000 } else { 1 });
-        }
-        let Some(raw) = raw.strip_prefix(b";") else {
+    fn quality<const N: usize>(param: &[u8]) -> Result<(u16, &[u8]), Error> {
+        let [b'q' | b'Q', b'=', whole @ (b'0' | b'1'), rest @ ..] = trim_ows_start(param) else {
             return Err(Error::Value);
         };
-        let raw = crate::field::Error::trim_ows(raw);
-        let Some((&name, raw)) = raw.split_first() else {
-            return Err(Error::Value);
-        };
-        if !name.eq_ignore_ascii_case(&b'q') {
-            return Err(Error::Value);
-        }
-        let Some(raw) = raw.strip_prefix(b"=") else {
-            return Err(Error::Value);
-        };
-        let Some((&whole, rest)) = raw.split_first() else {
-            return Err(Error::Value);
-        };
-        if !matches!(whole, b'0' | b'1') {
-            return Err(Error::Value);
-        }
-        let fraction = if rest.is_empty() {
-            rest
-        } else {
-            rest.strip_prefix(b".").ok_or(Error::Value)?
-        };
-        if fraction.len() > 3 {
-            return Err(Error::Value);
-        }
-        let mut quality = u16::from(whole == b'1');
-        if N != 0 {
-            quality *= 1000;
-        }
-        let mut scale = 100;
-        for &byte in fraction {
-            if !byte.is_ascii_digit() || (whole == b'1' && byte != b'0') {
-                return Err(Error::Value);
-            }
-            if N != 0 {
-                quality += u16::from(byte - b'0') * scale;
-                scale /= 10;
-            } else {
-                quality |= u16::from(byte != b'0');
+        let mut quality = u16::from(*whole == b'1') * if N == 0 { 1 } else { 1000 };
+        let mut tail = rest;
+        if let Some(fraction) = rest.strip_prefix(b".") {
+            tail = fraction;
+            for scale in [100, 10, 1] {
+                let [digit @ b'0'..=b'9', next @ ..] = tail else {
+                    break;
+                };
+                if *whole == b'1' && *digit != b'0' {
+                    return Err(Error::Value);
+                }
+                if N == 0 {
+                    quality |= u16::from(*digit != b'0');
+                } else {
+                    quality += u16::from(*digit - b'0') * scale;
+                }
+                tail = next;
             }
         }
-        Ok(quality)
+        Ok((quality, trim_ows_start(tail)))
     }
 }

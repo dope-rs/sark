@@ -1,47 +1,42 @@
-use std::num::NonZero;
+use std::{num::NonZero, task::Poll};
 
 use o3::alloc::VecExt as _;
 
 use crate::{
     Error,
-    segment::{Cursor, Document, Stored, ValueKind, cursor::Replay},
+    segment::{Document, Layout, Stored, ValueKind, cursor::Replay},
 };
 
 /// Decode plans originate from validated string fields of the same document.
 /// The document retains their original ranges until the copy commits.
-pub(super) enum Plan {
-    Fields { index: usize },
-    Copy { field: usize, replay: Replay },
-}
-
-pub(super) enum Prepare {
-    Complete,
-    Pending(NonZero<usize>),
+#[derive(Default)]
+pub(in crate::segment) struct Plan {
+    next: usize,
+    copy: Option<(usize, Replay)>,
+    copied: bool,
 }
 
 impl Plan {
-    fn copy(field: usize, cursor: Cursor, end: usize, output: Vec<u8>, decoded: bool) -> Self {
-        Self::Copy {
-            field,
-            replay: Replay::new(cursor, end, output, decoded),
-        }
-    }
-
-    pub(super) fn try_step(
+    pub(super) fn try_step<F: Layout>(
         &mut self,
-        scan: &mut Document<'_>,
-        budget: NonZero<usize>,
-    ) -> crate::Result<Prepare> {
-        match self {
-            Self::Copy { field, replay } => {
-                if !replay.is_done() {
-                    let copied = replay.try_copy(&scan.input, budget)?;
-                    return Ok(Prepare::Pending(copied));
-                }
+        scan: &mut Document<'_, F>,
+        declared: &[usize],
+        retained: Option<usize>,
+        left: &mut usize,
+    ) -> crate::Result<Poll<bool>> {
+        while let Some(budget) = NonZero::new(*left) {
+            if let Some((_, replay)) = &mut self.copy
+                && !replay.is_done()
+            {
+                *left -= replay.try_copy(&scan.input, budget)?.get();
+                continue;
+            }
+            *left -= 1;
+            if let Some((field, replay)) = &mut self.copy {
                 let value = scan
                     .fields
                     .get_mut(*field)
-                    .and_then(Option::as_mut)
+                    .and_then(|entry| entry.value.as_mut())
                     .ok_or(Error::Invalid)?;
                 let output = replay.try_finish()?;
                 value.stored = if replay.is_decoded() {
@@ -49,42 +44,45 @@ impl Plan {
                 } else {
                     Stored::Copied(output)
                 };
-                *self = Self::Fields { index: *field + 1 };
-                Ok(Prepare::Pending(NonZero::<usize>::MIN))
-            }
-            Self::Fields { index } => {
-                let fields = scan.fields.len();
-                if *index != fields {
-                    let field = *index;
-                    let Some(value) = scan.fields.get(field).and_then(Option::as_ref) else {
-                        *index += 1;
-                        return Ok(Prepare::Pending(NonZero::<usize>::MIN));
+                self.copy = None;
+                self.copied = true;
+            } else {
+                let field = match retained {
+                    Some(count) => scan.fields[..count]
+                        .get(self.next)
+                        .map(|entry| entry.retained),
+                    None => declared.get(self.next).copied(),
+                };
+                let Some(field) = field else {
+                    return Ok(Poll::Ready(self.copied));
+                };
+                self.next += 1;
+                if let Some(value) = scan
+                    .fields
+                    .get(field)
+                    .and_then(|entry| entry.value.as_ref())
+                {
+                    let (cursor, end, len, decoded) = match (&value.stored, value.kind) {
+                        (Stored::Frame(span), ValueKind::String { escapes }) if escapes != 0 => {
+                            let cursor = span.content::<true>(&scan.input)?;
+                            let end = span.end - 1;
+                            (cursor, end, end - cursor.absolute - escapes, true)
+                        }
+                        (Stored::Bytes(span) | Stored::Frame(span), _)
+                            if span
+                                .start
+                                .needs_copy(&scan.input, span.len())
+                                .ok_or(Error::Invalid)? =>
+                        {
+                            (span.start, span.end, span.len(), false)
+                        }
+                        _ => continue,
                     };
-                    if let Stored::Frame(range) = &value.stored
-                        && let ValueKind::String { escapes } = value.kind
-                        && escapes != 0
-                    {
-                        let start = range.start + 1;
-                        let end = range.end - 1;
-                        let out_len = end - start - escapes;
-                        let cursor = Cursor::at(&scan.input, start).ok_or(Error::Invalid)?;
-                        let output = Vec::try_new(out_len).map_err(Error::Allocation)?;
-                        *self = Self::copy(field, cursor, end, output, true);
-                        return Ok(Prepare::Pending(NonZero::<usize>::MIN));
-                    }
-                    if let Stored::Bytes(range) | Stored::Frame(range) = &value.stored
-                        && let Some(cursor) = Cursor::try_copy(&scan.input, range)?
-                    {
-                        let len = range.len();
-                        let output = Vec::try_new(len).map_err(Error::Allocation)?;
-                        *self = Self::copy(field, cursor, range.end, output, false);
-                        return Ok(Prepare::Pending(NonZero::<usize>::MIN));
-                    }
-                    *index += 1;
-                    return Ok(Prepare::Pending(NonZero::<usize>::MIN));
+                    let output = Vec::try_new(len).map_err(Error::Allocation)?;
+                    self.copy = Some((field, Replay::new(cursor, end, output, decoded)));
                 }
-                Ok(Prepare::Complete)
             }
         }
+        Ok(Poll::Pending)
     }
 }

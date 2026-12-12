@@ -19,6 +19,13 @@ pub struct General {
     pub number: Shared,
 }
 
+#[sark_json::json]
+pub struct Titles {
+    pub before: Option<Shared>,
+    pub after: Option<Shared>,
+    pub extra: Option<Shared>,
+}
+
 #[sark_json::json(ordered, plain)]
 pub struct Plain {
     pub text: Shared,

@@ -112,9 +112,7 @@ fn exact_capacity_failure() {
         .expect("complete head");
     let parent = trace::Parent::from_ids(&[1; 16], &[2; 8]);
     let (result, count) = Tracker::measure(|| head.with_parent(&parent));
-    let (need, room) = result
-        .err()
-        .expect("no space for the first write")
+    let (need, room) = result.err().expect("no space for the first write")
         .into_parts();
     assert_eq!(need.get(), trace::Parent::HEADER_BYTES);
     assert_eq!(room, 0);

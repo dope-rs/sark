@@ -1,14 +1,10 @@
 use crate::payload::compress::dynamic::{ENTRY_OVERHEAD, hash, mode, table, table::state::Size};
 
-mod borrow;
 pub mod buffer;
-mod commit;
 mod draft;
 mod query;
 pub mod raw;
 
-pub use borrow::Borrow;
-pub use commit::Commit;
 pub use draft::Draft;
 pub use query::Query;
 
@@ -33,21 +29,12 @@ impl Position {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fault {
-    Remove { current: usize, removed: usize },
-    Counter { position: Position, current: u32 },
-    Missing(Position),
-    Exhausted { size: usize, limit: usize },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Length { name: usize, value: usize },
     Capacity { required: usize, limit: usize },
     Name { actual: usize, limit: usize },
     Entries { len: usize, limit: usize },
     Bytes { required: usize, limit: usize },
-    Fault(Fault),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +49,7 @@ impl From<Failure> for Error {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Change {
     size: usize,
     base: u32,
@@ -135,11 +122,11 @@ impl Change {
         table: &table::Table<mode::Direct>,
         records: &buffer::Storage,
         room: usize,
-    ) -> Result<Self, Failure> {
+    ) -> Self {
         while self.size > room {
-            self.evict_one(table, records, room)?;
+            raw::evict_one(&mut self, table, records);
         }
-        Ok(self)
+        self
     }
 
     fn try_evict(
@@ -150,69 +137,17 @@ impl Change {
         oldest: Position,
     ) -> Result<Self, Error> {
         while self.size > room {
-            let position = self.evict_one(table, records, room)?;
+            let position = raw::evict_one(&mut self, table, records);
             if !position.is_older(oldest) {
                 return Err(Error::Eviction(position));
             }
         }
         Ok(self)
     }
-
-    fn evict_one(
-        &mut self,
-        table: &table::Table<mode::Direct>,
-        records: &buffer::Storage,
-        limit: usize,
-    ) -> Result<Position, Failure> {
-        let base = self.base as usize;
-        let count = table.entry_count();
-        let (position, size, current) = if base < count {
-            let relative = count - base - 1;
-            let position = Position::Base(relative);
-            let entry = table
-                .storage
-                .memory()
-                .get(relative)
-                .ok_or(Fault::Missing(position))
-                .map_err(Failure::Fault)?;
-            (position, entry.size().get(), self.base)
-        } else if (self.staged as usize) < records.len() {
-            let ordinal = self.staged as usize;
-            let position = Position::Staged(ordinal);
-            let size = raw::size(records, ordinal)
-                .map(Size::get)
-                .ok_or(Fault::Missing(position))
-                .map_err(Failure::Fault)?;
-            (position, size, self.staged)
-        } else {
-            return Err(Failure::Fault(Fault::Exhausted {
-                size: self.size,
-                limit,
-            }));
-        };
-        let counter = current
-            .checked_add(1)
-            .ok_or(Fault::Counter { position, current })
-            .map_err(Failure::Fault)?;
-        self.size = self
-            .size
-            .checked_sub(size)
-            .ok_or(Fault::Remove {
-                current: self.size,
-                removed: size,
-            })
-            .map_err(Failure::Fault)?;
-        match position {
-            Position::Base(_) => self.base = counter,
-            Position::Staged(_) => self.staged = counter,
-        }
-        Ok(position)
-    }
 }
 
 const _: () = {
     assert!(core::mem::size_of::<Change>() == 2 * core::mem::size_of::<usize>());
-    assert!(core::mem::size_of::<Fault>() == 3 * core::mem::size_of::<usize>());
     assert!(core::mem::size_of::<Failure>() == 3 * core::mem::size_of::<usize>());
     assert!(core::mem::size_of::<Error>() == 3 * core::mem::size_of::<usize>());
 };

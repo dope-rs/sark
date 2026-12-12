@@ -1,16 +1,21 @@
 use crate::payload::compress::dynamic;
-use dynamic::{Field, mode, table};
+use dynamic::{mode, table};
 
-use crate::field::metadata::hpack::{decode, statics};
+use crate::field::metadata::{
+    block::{self, table::Entry},
+    hpack::{decode, statics},
+};
 
 pub(in crate::field::metadata::hpack::decode) fn get<'a>(
     dynamic: &'a table::Table<mode::Staged>,
     index: usize,
-) -> Result<Field<'a>, decode::Error> {
+) -> Result<(block::Named<'a>, block::Valued<'a>), decode::Error> {
     if index < statics::FIRST_DYNAMIC {
-        return statics::TABLE.get(index).ok_or(decode::Error::BadIndex);
+        statics::TABLE.get(index).map(Entry::field)
+    } else {
+        dynamic
+            .field(index - statics::FIRST_DYNAMIC)
+            .map(|field| (field.name(), field.valued()))
     }
-    dynamic
-        .field(index - statics::FIRST_DYNAMIC)
-        .ok_or(decode::Error::BadIndex)
+    .ok_or(decode::Error::BadIndex)
 }

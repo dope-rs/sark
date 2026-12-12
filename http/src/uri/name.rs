@@ -5,23 +5,50 @@ use crate::{
     uri::parser::Parser,
 };
 
-pub(super) fn is_same(left: record::Span<'_>, right: record::Span<'_>) -> bool {
-    match (left.get(0) == Some(b'['), right.get(0) == Some(b'[')) {
-        (false, false) => Name(left.iter()).eq(Name(right.iter())),
-        (true, true) if matches!(left.get(1), Some(b'V' | b'v')) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right.iter())
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        }
-        (true, true) => v6(left).is_some_and(|ip| v6(right) == Some(ip)),
-        (true, false) | (false, true) => false,
+pub(super) enum Kind<A> {
+    Registered,
+    Future,
+    V6(A),
+}
+
+pub(super) trait Address {
+    fn address(&self, host: record::Span<'_>) -> Option<net::Ipv6Addr>;
+}
+
+impl Address for net::Ipv6Addr {
+    fn address(&self, _: record::Span<'_>) -> Option<Self> {
+        Some(*self)
     }
 }
 
-fn v6(host: record::Span<'_>) -> Option<net::Ipv6Addr> {
-    Parser::new(host.slice(1..host.len().checked_sub(1)?)?).v6()
+impl Address for () {
+    fn address(&self, host: record::Span<'_>) -> Option<net::Ipv6Addr> {
+        Parser::new(host.slice(1..host.len().checked_sub(1)?)?).v6()
+    }
+}
+
+impl<A: Address> Kind<A> {
+    pub(super) fn matches(
+        &self,
+        left: record::Span<'_>,
+        other: &Kind<impl Address>,
+        right: record::Span<'_>,
+    ) -> bool {
+        match (self, other) {
+            (Self::Registered, Kind::Registered) => Name(left.iter()).eq(Name(right.iter())),
+            (Self::Future, Kind::Future) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right.iter())
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            }
+            (Self::V6(a), Kind::V6(b)) => a
+                .address(left)
+                .is_some_and(|ip| b.address(right) == Some(ip)),
+            _ => false,
+        }
+    }
 }
 
 struct Name<I>(I);

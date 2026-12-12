@@ -61,6 +61,22 @@ pub trait Storage<'d>: Sized {
     ) -> Target;
 }
 
+pub trait Charge<Quotas, const COUNT: usize> {
+    fn counters(quotas: &mut Quotas) -> [&mut u32; COUNT];
+}
+
+#[must_use]
+pub struct Available<'a, const COUNT: usize>([&'a mut u32; COUNT]);
+
+impl<'a, const COUNT: usize> Available<'a, COUNT> {
+    pub fn charge(mut self) -> Quota<'a, COUNT> {
+        for left in &mut self.0 {
+            **left -= 1;
+        }
+        Quota(self.0)
+    }
+}
+
 #[repr(transparent)]
 pub struct Quota<'a, const COUNT: usize>([&'a mut u32; COUNT]);
 
@@ -68,6 +84,15 @@ impl<'a, const COUNT: usize> Quota<'a, COUNT> {
     pub const fn new(counters: [&'a mut u32; COUNT]) -> Self {
         const { assert!(COUNT <= 1) };
         Self(counters)
+    }
+
+    pub fn available(counters: [&'a mut u32; COUNT]) -> Option<Available<'a, COUNT>> {
+        for left in &counters {
+            if **left == 0 {
+                return None;
+            }
+        }
+        Some(Available(counters))
     }
 
     /// Discard the selected pinned product before returning its exact route quota.
@@ -94,7 +119,7 @@ impl<'a, const COUNT: usize> Quota<'a, COUNT> {
         self.refund();
     }
 
-    fn refund(self) {
+    pub fn refund(self) {
         for left in self.0 {
             *left += 1;
         }

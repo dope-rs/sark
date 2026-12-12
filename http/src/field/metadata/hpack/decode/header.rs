@@ -6,7 +6,7 @@ use o3::{
 use crate::field::metadata::{
     block::{self, Connect, Initial, Kind},
     hpack::decode::{
-        self, Admission, Block, Decoder, Failure, limit, mode, phase::Phase, strings::Retention,
+        self, Admission, Block, Decoder, Failure, decoder::lookup, limit, mode, phase::Phase, strings::Retention,
     },
     lower::{self, Commit, Payload},
     section::{
@@ -19,6 +19,7 @@ use crate::field::metadata::{
     },
     strings::Cursor,
 };
+use crate::payload::compress::dynamic::insert::stages;
 use mode::{Facts, Index, Mode, Record, Route};
 
 type State<P, C> = <P as rules::Policy>::State<C>;
@@ -144,7 +145,7 @@ impl<P: rules::Policy, C: block::Initial> Header<P, C> {
         sink: &mut Self,
         budget: &mut limit::Budget,
         name_len: usize,
-        value: block::Valued<'_>,
+        value: &block::Valued<'_>,
     ) {
         rules::Validate::value(&mut sink.state, value.validation());
         budget.admit(name_len, value.span().len());
@@ -155,8 +156,8 @@ impl<P: rules::Policy, C: block::Initial> Header<P, C> {
         budget: &mut limit::Budget,
         facts: Facts,
         rule: <State<P, C> as complete::Sink<P, C>>::Rule,
-        name: block::Named<'_>,
-        value: block::Valued<'_>,
+        name: &block::Named<'_>,
+        value: &block::Valued<'_>,
     ) -> Result<(), decode::Failure<lower::Error>> {
         match budget.admit(facts.len, value.span().len()) {
             Admission::Admitted => {
@@ -167,7 +168,7 @@ impl<P: rules::Policy, C: block::Initial> Header<P, C> {
                     &mut sink.scratch,
                     rule,
                     name.span(),
-                    value.span(),
+                    *value,
                     facts.index.indexing(),
                 )
                 .map_err(|cause| decode::Failure::Sink(cause.into()))
@@ -191,7 +192,7 @@ impl<P: rules::Policy, C: block::Initial> mode::Kind for Header<P, C> {
     type Check = ();
     type Error = decode::Failure<lower::Error>;
 
-    const NAMES: Retention = Retention::Retained;
+    const RETENTION: Retention = Retention::Retained;
 
     fn facts(active: &Self::Active) -> Facts {
         active.facts
@@ -240,19 +241,22 @@ impl<P: rules::Policy, C: block::Initial> mode::Kind for Header<P, C> {
     fn field<A: rules::Push>(
         sink: &mut Self,
         budget: &mut limit::Budget,
-        name: block::Named<'_>,
-        value: block::Valued<'_>,
+        table: &stages::Ready,
+        index: usize,
     ) -> Result<(), Self::Error> {
+        let (name, value) = lookup::get(table, index)?;
         let facts = Facts {
             len: name.span().len(),
             index: Index::Indexed,
         };
         match complete::Sink::<P, C>::select(&mut sink.state, name) {
             Indexed::Skip => {
-                Self::skip(sink, budget, facts.len, value);
+                Self::skip(sink, budget, facts.len, &value);
                 Ok(())
             }
-            Indexed::Buffered(rule) => Self::buffered::<A>(sink, budget, facts, rule, name, value),
+            Indexed::Buffered(rule) => {
+                Self::buffered::<A>(sink, budget, facts, rule, &name, &value)
+            }
         }
     }
 
@@ -264,18 +268,18 @@ impl<P: rules::Policy, C: block::Initial> mode::Kind for Header<P, C> {
     ) -> Result<(), Self::Error> {
         let Active { facts, state } = active;
         match state {
-            Mode::Validate | Mode::IndexOnly => match record {
+            Mode::Validate | Mode::IndexOnly => match &record {
                 Record::Retained(_, value) => Self::skip(sink, budget, facts.len, value),
                 Record::Counted(len) => {
-                    budget.admit(facts.len, len);
+                    budget.admit(facts.len, *len);
                 }
             },
-            Mode::Buffered(rule) => match record {
+            Mode::Buffered(rule) => match &record {
                 Record::Retained(name, value) => {
                     return Self::buffered::<A>(sink, budget, facts, rule, name, value);
                 }
                 Record::Counted(len) => {
-                    budget.exceed(facts.len, len);
+                    budget.exceed(facts.len, *len);
                     rules::Validate::value(&mut sink.state, block::Validation::Malformed);
                 }
             },

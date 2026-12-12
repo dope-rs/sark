@@ -7,14 +7,15 @@ use crate::{
     payload::{
         self, fixed,
         response::{
-            dispatch, headers,
+            dispatch::{self, route::PolicyOf},
+            headers,
             status::{self, Code},
         },
     },
 };
 
 /// An input-independent response whose fields and body are admitted constants.
-pub trait Spec: headers::Fields {
+pub trait Spec: headers::Fields + PolicyOf {
     const STATUS: Code;
     const BODY: &'static [u8];
     const HEAD: Head<'static, Reply<Self>>;
@@ -35,6 +36,7 @@ impl<'req, 'd, Ranges: Copy + 'd, D, S: Spec> dispatch::Emit<'req, 'd, D, Ranges
     type Stream = dispatch::Never;
     type Bound = Unbounded;
     const BODY: payload::Kind = payload::Kind::Inline;
+    const MAX_LEN: usize = S::BODY.len();
     const DECLARED: Option<Head<'d, Self>> = Some(S::HEAD);
 
     fn consume<W: dispatch::Transaction<'req, 'd, dispatch::Never, Ranges>>(

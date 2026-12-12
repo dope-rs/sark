@@ -5,7 +5,7 @@ use o3::buffer::{resident, storage};
 use crate::{
     Nesting,
     segment::{
-        Admitted, Cursor, Decode, Decoder, End,
+        self, Admitted, Cursor, Decode, Sequence,
         input::{Input, Split},
     },
 };
@@ -16,21 +16,25 @@ pub struct Nested<'d, T: Decode<C>, C: Copy = ()> {
     pub(in crate::segment) input: Input<'d>,
     pub(in crate::segment) cursor: Cursor,
     pub(in crate::segment) state: State<'d, T, C>,
+    pub(in crate::segment) spare: Option<segment::raw::Spare<'d, T::State<'d>, T::Fields>>,
     pub(in crate::segment) context: C,
     pub(in crate::segment) values: Vec<T>,
     pub(in crate::segment) error: Option<Result<(), crate::parsing::Error<'d>>>,
 }
 
 pub(in crate::segment) enum State<'d, T: Decode<C>, C: Copy> {
-    Leading,
-    Element { end: End },
-    Group { start: usize, nesting: Nesting },
-    Projecting(Split<'d>),
-    Starting(Admitted<'d>),
-    Decoding(Box<Decoder<'d, T, C>>),
-    Delimiter,
-    Trailing,
-    Release,
+    Array(Sequence),
+    Object {
+        row: Row<'d>,
+        table: segment::raw::Selection<T::Fields>,
+    },
+    Invalid(Nesting),
+    Decoding(Box<segment::raw::Phase<'d, T::State<'d>, (), T::Fields>>),
+}
+
+pub(in crate::segment) struct Row<'d> {
+    pub(in crate::segment) scan: Option<(Cursor, segment::State<'d>)>,
+    pub(in crate::segment) parts: Option<Split<'d>>,
 }
 
 impl<'d, T: Decode> Nested<'d, T> {
@@ -69,7 +73,8 @@ impl<'d, T: Decode<C>, C: Copy> Nested<'d, T, C> {
         Self {
             input,
             cursor: Cursor::new(),
-            state: State::Leading,
+            state: State::Array(Sequence::Leading),
+            spare: None,
             values: Vec::new(),
             context,
             error: None,

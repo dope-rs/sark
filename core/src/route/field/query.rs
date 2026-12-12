@@ -4,7 +4,7 @@ use sark_http::{
     h1::head::line,
     request::{
         RangeError,
-        query::{Entries, Entry},
+        query::{Entries, Syntax},
     },
 };
 
@@ -24,29 +24,17 @@ pub trait Fields<R: Schema> {
         line: &line::Request<S, P>,
     ) -> Result<(), R::Error> {
         if Self::READ
-            && let Some(entries) = line.query()
+            && let Some(mut entries) = line.query()
         {
-            Self::parse(headers, entries)?;
+            Self::parse(headers, &mut entries)?;
         }
         Ok(())
     }
 
-    fn set<const WIRE: bool>(
+    fn parse<const WIRE: bool, P: Syntax>(
         headers: &mut R::RawHeaders,
-        entry: Entry<'_, WIRE>,
+        entries: &mut Entries<'_, WIRE, P>,
     ) -> Result<(), R::Error>;
-
-    fn parse<const WIRE: bool>(
-        headers: &mut R::RawHeaders,
-        entries: Entries<'_, WIRE>,
-    ) -> Result<(), R::Error> {
-        if Self::READ {
-            for entry in entries {
-                Self::set(headers, entry)?;
-            }
-        }
-        Ok(())
-    }
 
     fn try_range(
         headers: &mut R::RawHeaders,
@@ -57,7 +45,7 @@ pub trait Fields<R: Schema> {
         R::Error: From<RangeError>,
     {
         if Self::READ {
-            Self::parse(headers, Entries::try_new(bytes, range)?)?;
+            Self::parse(headers, &mut Entries::try_new(bytes, range)?)?;
         }
         Ok(())
     }
@@ -77,7 +65,10 @@ impl<R: Schema<Query = Self>> Fields<R> for Discard {
         Ok(())
     }
 
-    fn set<const WIRE: bool>(_: &mut R::RawHeaders, _: Entry<'_, WIRE>) -> Result<(), R::Error> {
+    fn parse<const WIRE: bool, P: Syntax>(
+        _: &mut R::RawHeaders,
+        _: &mut Entries<'_, WIRE, P>,
+    ) -> Result<(), R::Error> {
         Ok(())
     }
 }

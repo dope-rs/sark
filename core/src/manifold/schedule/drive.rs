@@ -1,9 +1,8 @@
 use crate::manifold::{
     self,
-    schedule::{Block, Report, Runtime, WorkClass, policy::Policy},
+    schedule::{Block, Report, Runtime, Slot, WorkClass, policy::Policy},
 };
 use core::{cell, marker};
-use o3::depot::{array::Index, queue::indexed::lanes::entry};
 
 enum Phase {
     Start,
@@ -52,9 +51,7 @@ impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize, const ONCE: bool>
         }
     }
 
-    pub fn next_entry(
-        &mut self,
-    ) -> Option<(entry::raw::Slot<'_, K, T, N, true>, Advance<'_, K, B>)> {
+    pub fn next_entry(&mut self) -> Option<(Slot<'_, K, T, N>, Advance<'_, K, B>)> {
         let domain = &mut self.runtime.records.slots;
         let policy = &mut self.runtime.policy;
         let state = &mut self.state;
@@ -67,9 +64,9 @@ impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize, const ONCE: bool>
                     state.tail = if policy.is_blocked() {
                         None
                     } else {
-                        domain.back(Index::at::<1>())
+                        domain.back(WorkClass::Data.ready_lane())
                     };
-                    let control = !domain.is_vacant(Index::at::<0>());
+                    let control = !domain.is_vacant(WorkClass::Control.ready_lane());
                     let data = state.tail.is_some();
                     if !control && !data {
                         return None;
@@ -148,10 +145,10 @@ impl<K: manifold::raw::Key, B: Block> Advance<'_, K, B> {
 
     pub fn complete<T, const N: usize>(
         self,
-        slot: entry::raw::Slot<'_, K, T, N, true>,
+        slot: Slot<'_, K, T, N>,
         activity: WorkClass,
     ) {
-        slot.unlink::<true>();
+        slot.retire();
         self.completed(activity);
     }
 
@@ -162,16 +159,16 @@ impl<K: manifold::raw::Key, B: Block> Advance<'_, K, B> {
 
     pub fn idle<T, const N: usize>(
         self,
-        slot: entry::raw::Slot<'_, K, T, N, true>,
+        mut slot: Slot<'_, K, T, N>,
         activity: WorkClass,
     ) {
-        slot.unlink::<false>();
+        slot.idle();
         self.record(activity);
     }
 
     pub fn progress<T, const N: usize>(
         self,
-        mut slot: entry::raw::Slot<'_, K, T, N, true>,
+        mut slot: Slot<'_, K, T, N>,
         next: WorkClass,
         activity: WorkClass,
     ) {
@@ -181,7 +178,7 @@ impl<K: manifold::raw::Key, B: Block> Advance<'_, K, B> {
 
     pub fn blocked<T, const N: usize>(
         self,
-        mut slot: entry::raw::Slot<'_, K, T, N, true>,
+        mut slot: Slot<'_, K, T, N>,
         block: B,
         activity: WorkClass,
     ) {

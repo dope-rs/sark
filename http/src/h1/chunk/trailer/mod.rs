@@ -4,7 +4,7 @@ use o3::{
     buffer::{
         resident,
         storage::Owned,
-        write::{Commit, Sink as _, SpareExt as _, consume},
+        write::{Sink as _, consume},
     },
     mem::Rejected,
 };
@@ -95,16 +95,26 @@ pub struct Plan<'input, 'd, P = ()> {
 }
 
 #[must_use]
-pub struct Append<'input, 'd>(Plan<'input, 'd>);
+pub struct Append<'input, 'd, P = ()>(Plan<'input, 'd, P>);
 
-impl<'input, 'd> Append<'input, 'd> {
-    pub fn cancel(self) -> Plan<'input, 'd> {
+impl<'input, 'd, P> Append<'input, 'd, P> {
+    pub fn cancel(self) -> Plan<'input, 'd, P> {
         self.0
     }
+}
 
+impl<'d> Append<'_, 'd> {
     pub fn commit(mut self) -> Owned<resident::Budget<'d>> {
-        sealed::write(&mut self);
+        sealed::complete(&mut self);
         self.0.state.source
+    }
+}
+
+impl<'d> Append<'_, 'd, Cursor> {
+    pub fn commit(mut self) -> State<'d> {
+        sealed::partial(&mut self);
+        self.0.state.parser = self.0.next;
+        self.0.state
     }
 }
 
@@ -219,19 +229,8 @@ impl<'d, P> Plan<'_, 'd, P> {
     }
 }
 
-impl Plan<'_, '_, Cursor> {
-    pub fn try_append(&mut self) -> Result<(), consume::Error> {
-        let mut spare = self.state.source.spare();
-        spare.write_slice(self.bytes)?;
-        Commit::commit(spare);
-        self.state.parser = self.next;
-        self.bytes = &[];
-        Ok(())
-    }
-}
-
-impl<'input, 'd> Plan<'input, 'd> {
-    pub fn try_append(self) -> Result<Append<'input, 'd>, Rejected<Self, consume::Error>> {
+impl<'input, 'd, P> Plan<'input, 'd, P> {
+    pub fn try_append(self) -> Result<Append<'input, 'd, P>, Rejected<Self, consume::Error>> {
         let source = &self.state.source;
         match consume::Error::check(self.bytes.len(), source.capacity() - source.len()) {
             Ok(()) => Ok(Append(self)),

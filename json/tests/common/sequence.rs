@@ -1,6 +1,6 @@
 use std::{cell::Cell, iter, slice};
 
-use sark_json::writing::TryEncode;
+use sark_json::writing::{TryEncode, TrySize};
 
 #[derive(Clone, Copy)]
 #[sark_json::json(try_encode)]
@@ -18,7 +18,7 @@ impl<'a> From<&'a str> for Row<'a> {
 pub struct Document<r#__W>
 where
     for<'a> &'a r#__W: IntoIterator,
-    for<'a> <&'a r#__W as IntoIterator>::Item: TryEncode,
+    for<'a> <&'a r#__W as IntoIterator>::Item: TryEncode + TrySize,
 {
     #[field(seq, nested)]
     pub rows: r#__W,
@@ -35,7 +35,7 @@ pub struct Containers<'a> {
 }
 
 #[sark_json::json(try_encode)]
-pub struct Slice<'a, T: self::TryEncode> {
+pub struct Slice<'a, T: self::TryEncode + self::TrySize> {
     #[field(seq, nested)]
     pub rows: &'a [T],
 }

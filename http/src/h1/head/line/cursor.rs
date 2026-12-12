@@ -1,9 +1,9 @@
-use line::error;
-
 use crate::{
     field::scan::Match,
-    h1::head::{Boundary, line},
+    h1::head::Boundary,
+    method::Known,
 };
+use core::num::NonZero;
 
 /// Owner-free progress to the end of one growing start line.
 #[derive(Clone, Copy, Default)]
@@ -11,19 +11,6 @@ use crate::{
 pub(in crate::h1::head) struct Cursor(u32);
 
 impl Cursor {
-    pub(in crate::h1::head) fn pending(bytes: &[u8]) -> Result<Self, error::Request> {
-        match Match::find(b'\r', bytes) {
-            None => Ok(Self::at(bytes.len())),
-            Some(end) => {
-                if end.suffix().is_empty() {
-                    Ok(Self::at(end.start()))
-                } else {
-                    Err(error::Request::Syntax)
-                }
-            }
-        }
-    }
-
     pub(in crate::h1::head) fn at(position: usize) -> Self {
         if position >= u32::MAX as usize {
             Self(u32::MAX)
@@ -92,3 +79,36 @@ impl Cursor {
 }
 
 const _: () = assert!(core::mem::size_of::<Cursor>() == 4);
+
+pub(super) fn known(bytes: &[u8]) -> Option<(Known, &[u8], NonZero<u8>)> {
+    match bytes.strip_prefix(b"GET ") {
+        Some(tail) => Some((Known::Get, tail, NonZero::<u8>::MIN.saturating_add(4))),
+        None => other_method(bytes),
+    }
+}
+
+fn other_method(input: &[u8]) -> Option<(Known, &[u8], NonZero<u8>)> {
+    use Known::{Connect, Delete, Head, Options, Patch, Post, Put};
+
+    fn token<'a, const N: usize>(
+        input: &'a [u8],
+        literal: &[u8; N],
+        method: Known,
+    ) -> Option<(Known, &'a [u8], NonZero<u8>)> {
+        let tail = input.strip_prefix(literal)?;
+        let first = NonZero::<u8>::MIN.saturating_add(2 + N as u8);
+        Some((method, tail, first))
+    }
+
+    let (first, rest) = input.split_first_chunk::<2>()?;
+    match first {
+        b"PO" => token(rest, b"ST ", Post),
+        b"PU" => token(rest, b"T ", Put),
+        b"PA" => token(rest, b"TCH ", Patch),
+        b"DE" => token(rest, b"LETE ", Delete),
+        b"HE" => token(rest, b"AD ", Head),
+        b"OP" => token(rest, b"TIONS ", Options),
+        b"CO" => token(rest, b"NNECT ", Connect),
+        _ => None,
+    }
+}

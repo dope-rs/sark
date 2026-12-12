@@ -1,4 +1,4 @@
-use o3::mem::slot::raw::Vacant;
+use o3::mem::slot::Vacant;
 use sark_json::segment::raw::Materialize;
 use std::{convert::Infallible, hint::black_box, mem::MaybeUninit};
 use std::{ops::ControlFlow, task::Poll};
@@ -14,12 +14,41 @@ use o3::{
     buffer::{resident, segments::raw::Data, storage::Shared},
 };
 use sark_json::{
-    Error,
+    Error, parsing,
     segment::{Decoder, Nested, Outcome, PushError},
 };
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
+
+#[test]
+fn preserves_copy_order() {
+    use common::decode::Titles;
+
+    for (wire, len) in [
+        (br#"{"after":"wire\nfirst","before":"a\n"}"#.as_slice(), 2),
+        (br#"{"after":"wire\nfirst"}"#, 10),
+    ] {
+        let input = Shared::try_copy(wire).expect("input");
+        let mut decoder = Decoder::<Titles>::new([input]).expect("decoder");
+        let (result, usage) = Tracker::usage(|| {
+            Tracker::fail_after(1, || {
+                loop {
+                    if let Poll::Ready(result) =
+                        decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(()))
+                    {
+                        break result;
+                    }
+                }
+            })
+        });
+        assert!(matches!(
+            result,
+            Err(parsing::Error::Parse(Error::Exhausted(_)))
+        ));
+        assert_eq!(usage, (1, len));
+    }
+}
 
 #[test]
 fn understated_input() {
@@ -43,7 +72,7 @@ fn understated_input() {
 #[test]
 fn push_retries() {
     let mut output = MaybeUninit::uninit();
-    let mut decoder = Decoder::<Number>::try_feed((), Vacant::new(&mut output)).expect("decoder");
+    let mut decoder = Decoder::<Number>::feed((), Vacant::new(&mut output));
     let owner = Shared::try_copy(br#"{"value":123}"#).expect("input owner");
     let pointer = owner.as_ref().as_ptr();
     let owner = Data::<(), Infallible>::new(Shared::<resident::State<'_>>::from(owner));
@@ -73,4 +102,16 @@ fn push_retries() {
             .poll(NonZero::<usize>::MAX, ControlFlow::Break(())),
         Poll::Ready(Ok(ControlFlow::Break(((), Number { value: 123 }))))
     ));
+}
+
+#[test]
+fn scalar_row_allocations() {
+    const COUNT: usize = 32;
+    let rows = [r#"{"value":7}"#; COUNT].join(",");
+    let input = Shared::try_copy(format!("[{rows}]").as_bytes()).expect("JSON rows");
+    let (values, (allocs, _)) = Tracker::usage(|| <Vec<Number> as parsing::Decode>::decode(input));
+    let values = values.expect("scalar rows");
+    assert_eq!(values.len(), COUNT);
+    assert!(values.iter().all(|row| row.value == 7));
+    assert!(allocs <= 6, "{allocs} allocations for {COUNT} rows");
 }

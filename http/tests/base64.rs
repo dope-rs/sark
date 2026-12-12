@@ -3,7 +3,7 @@ pub mod common;
 use std::ops;
 
 use common::wire::base64::VECTORS;
-use o3::buffer::write::Staged;
+use o3::buffer::write::Reserved;
 use sark_http::field::{
     Encode as _,
     base64::{Decoder, Encoded, Encoder, Error},
@@ -15,7 +15,9 @@ fn accepts_padding_forms() {
         for (value, expected) in [(Encoder::new(raw), plain), (Encoder::padded(raw), padded)] {
             let len = value.encoded_len();
             let mut out = Vec::with_capacity(len);
-            let mut writer = Staged::try_new(&mut out, len).expect("admitted capacity");
+            let mut writer = Reserved::try_new(&mut out, len)
+                .expect("admitted capacity")
+                .into_staged();
             value.try_write(&mut writer).expect("field emission");
             writer.try_complete().expect("exact field length").commit();
             assert_eq!(out, expected);
@@ -24,17 +26,6 @@ fn accepts_padding_forms() {
                 .expect("valid vector");
             assert_eq!(&out[..decoded], raw);
         }
-    }
-}
-
-#[test]
-fn decodes_overlaps_safely() {
-    let encoded = b"AQIDBAUG";
-    for dst in [0, 8, 10] {
-        let mut owner = [0xa5; 24];
-        owner[8..16].copy_from_slice(encoded);
-        assert!(Decoder::new(&mut owner).decode(8..16, dst) == Ok(6));
-        assert_eq!(&owner[dst..dst + 6], &[1, 2, 3, 4, 5, 6]);
     }
 }
 
@@ -54,6 +45,7 @@ fn matches_all_overlaps() {
                 (17, 16),
                 (17, 17),
                 (17, 18),
+                (17, 19),
                 (17, 17 + encoded.len() / 2),
                 (17, 18 + encoded.len()),
             ];

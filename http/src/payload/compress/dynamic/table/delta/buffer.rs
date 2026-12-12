@@ -1,11 +1,7 @@
 use o3::alloc::{self, tail};
-use std::{alloc::Layout, mem, ops::Range};
+use std::{alloc::Layout, mem};
 
-use crate::payload::compress::dynamic::{
-    hash,
-    index::{self, Search, State},
-    table::delta,
-};
+use crate::payload::compress::dynamic::table::{self, delta};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -16,10 +12,6 @@ pub enum Error {
     Entries {
         actual: usize,
         maximum: usize,
-    },
-    Index {
-        entries: usize,
-        cause: index::Error,
     },
     Records {
         entries: usize,
@@ -44,17 +36,20 @@ pub enum Error {
 }
 
 pub(super) struct Header {
-    pub(super) indices: Range<usize>,
-    pub(super) index: State,
+    pub(super) data: usize,
+    pub(super) cells: u32,
     pub(super) len: u32,
     pub(super) used: u32,
     pub(super) bytes: u32,
     pub(super) entries: u32,
+    pub(super) change: delta::Change,
 }
 
 pub struct Storage {
     pub(super) block: tail::raw::Block<Header, mem::MaybeUninit<u8>>,
 }
+
+const ENTRIES: usize = 1 << 29;
 
 impl Storage {
     pub fn try_new(bytes: usize, entries: usize) -> Result<Self, Error> {
@@ -65,21 +60,19 @@ impl Storage {
                 maximum,
             });
         }
-        if entries > maximum {
+        if entries > ENTRIES {
             return Err(Error::Entries {
                 actual: entries,
-                maximum,
+                maximum: ENTRIES,
             });
         }
-        let (state, indexed) = match index::State::new(entries, 0) {
-            Ok(index) => index,
-            Err(cause) => return Err(Error::Index { entries, cause }),
-        };
         let width = mem::size_of::<delta::raw::Record>();
         let index = match entries.checked_mul(width) {
             Some(len) => len,
             None => return Err(Error::Records { entries, width }),
         };
+        let cells = 2 * entries.max(1).next_power_of_two();
+        let indexed = cells.saturating_mul(2 * mem::size_of::<Option<table::raw::Tip>>());
         let data = match index.checked_add(indexed) {
             Some(end) => end,
             None => {
@@ -105,12 +98,13 @@ impl Storage {
             cause: cause.into(),
         })?;
         let block = memory.init(Header {
-            indices: index..data,
-            index: state,
+            data,
+            cells: 2 * cells as u32,
             len: 0,
             used: 0,
             bytes: bytes as u32,
             entries: entries as u32,
+            change: delta::Change::default(),
         });
         let mut storage = Self { block };
         delta::raw::initialize(&mut storage);
@@ -124,28 +118,6 @@ impl Storage {
 
     pub(super) fn len(&self) -> usize {
         self.header().len as usize
-    }
-
-    pub(super) fn exact(
-        &self,
-        probe: hash::Probe<'_>,
-        oldest: usize,
-    ) -> impl Iterator<Item = usize> {
-        let field = probe.field();
-        Search::new(
-            self,
-            [field.name, field.value],
-            self.len().saturating_sub(oldest),
-        )
-        .matches(probe.digest().exact())
-    }
-
-    pub(super) fn needle(
-        &self,
-        needle: hash::Needle<'_>,
-        oldest: usize,
-    ) -> impl Iterator<Item = usize> {
-        Search::new(self, [needle.name()], self.len().saturating_sub(oldest)).matches(needle.hash())
     }
 
     pub fn clear(&mut self) {
@@ -162,6 +134,11 @@ impl Storage {
 const _: () = {
     assert!(!mem::needs_drop::<delta::raw::Record>());
     assert!(mem::align_of::<Header>() >= mem::align_of::<delta::raw::Record>());
+    assert!(mem::align_of::<Header>() >= mem::align_of::<Option<table::raw::Tip>>());
+    assert!(
+        mem::size_of::<delta::raw::Record>()
+            .is_multiple_of(mem::align_of::<Option<table::raw::Tip>>())
+    );
     assert!(mem::size_of::<Storage>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Error>() <= 5 * mem::size_of::<usize>());
 };

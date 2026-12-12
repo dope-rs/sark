@@ -1,6 +1,9 @@
 use std::cell::Cell;
 
-use o3::buffer::{write, write::consume};
+use o3::{
+    buffer::{write, write::consume},
+    mem::Rejected,
+};
 use sark_http::payload::response::{Encode, bounded, encoded, exact};
 
 pub struct Body<'a, B> {
@@ -10,18 +13,21 @@ pub struct Body<'a, B> {
 }
 
 impl bounded::Body for Body<'_, usize> {
-    fn max_len(&self) -> usize {
-        self.bound
+    fn prepare(self) -> impl encoded::raw::Prepared {
+        (self.bound, self)
     }
 }
 
 impl encoded::Source<false> for Body<'_, (Result<usize, exact::Overflow>, &Cell<usize>)> {
     type Error = exact::Overflow;
 
-    fn try_limit(&self) -> Result<usize, Self::Error> {
+    fn try_prepare(self) -> Result<impl encoded::raw::Prepared, Rejected<Self, Self::Error>> {
         let (limit, calls) = self.bound;
         calls.set(calls.get() + 1);
-        limit
+        match limit {
+            Ok(len) => Ok((len, self)),
+            Err(error) => Err(Rejected::new(self, error)),
+        }
     }
 }
 

@@ -1,20 +1,28 @@
 use o3::{
     alloc,
-    depot::{arena::slab::key, capacity},
+    depot::{arena::slab::key, capacity, map},
 };
-use sark_core::manifold::schedule::{self, Runtime};
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Blocked {
-    Connection,
-    Stream,
+use sark_core::manifold::{
+    self,
+    schedule::{Activation, Block, Insert, Records, Runtime},
+};
+
+use crate::common::schedule::turns::Blocked;
+
+pub trait TryInsert<K, T, B> {
+    fn try_insert(&mut self, stream: K, value: T, next: Activation<B>) -> Result<(), Insert<K, T>>;
 }
 
-impl schedule::Block for Blocked {
-    fn wait(self) -> schedule::Wait {
-        match self {
-            Self::Connection => schedule::Wait::Connection,
-            Self::Stream => schedule::Wait::Stream,
+impl<K: manifold::raw::Key, T, B: Block, const N: usize> TryInsert<K, T, B>
+    for Runtime<K, T, B, N>
+{
+    fn try_insert(&mut self, stream: K, value: T, next: Activation<B>) -> Result<(), Insert<K, T>> {
+        let (vacant, value) = Records::try_vacant(self, stream, value)?;
+        vacant.insert(value);
+        if let Some(mut entry) = self.entry(stream) {
+            entry.activate(next);
         }
+        Ok(())
     }
 }
 
@@ -24,7 +32,7 @@ pub trait Bounded: Sized {
 
 impl<T> Bounded for Runtime<key::Handle, T, Blocked> {
     fn try_new() -> Result<Self, alloc::Error> {
-        Self::try_bounded(capacity::Count::new(4), capacity::Count::new(1))
+        Self::try_bounded(map::Plan::fixed::<4>(), capacity::Count::new(1))
     }
 }
 

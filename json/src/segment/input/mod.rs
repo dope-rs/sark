@@ -1,4 +1,4 @@
-use std::{iter, num::NonZero, ops, task::Poll};
+use std::{iter, task::Poll};
 
 use o3::{
     alloc::{self, VecExt as _},
@@ -6,10 +6,7 @@ use o3::{
     mem::Rejected,
 };
 
-use crate::{
-    Error,
-    segment::{self, scanner::Released},
-};
+use crate::{Error, segment::scanner::Released};
 use part::{Entry, Kind, Part, Row, Spans};
 
 pub(in crate::segment) mod part;
@@ -34,6 +31,17 @@ pub(super) struct Position {
 impl Position {
     pub(super) const START: Self = Self { group: 0, row: 0 };
 
+    pub(super) fn relative(self, first: Self) -> Self {
+        Self {
+            group: self.group - first.group,
+            row: if self.group == first.group {
+                self.row - first.row
+            } else {
+                self.row
+            },
+        }
+    }
+
     pub(super) fn next(self, last: bool) -> Self {
         if last {
             Self {
@@ -55,32 +63,12 @@ impl Position {
         }
     }
 
-    pub(super) fn at(input: &Input<'_>, index: usize) -> Option<(Position, usize)> {
-        let group = input.parts.partition_point(|part| part.end <= index);
-        let part = input.parts.get(group)?;
-        let mut start = input.start(group)?;
-        let row = match &part.kind {
-            Kind::Plain(_) => 0,
-            Kind::Ranges(_, Spans { extra, .. }) => {
-                let rows = input.extra.get(extra.start as usize..extra.end as usize)?;
-                let row = rows.partition_point(|row| row.start <= index);
-                if let Some(previous) = row.checked_sub(1) {
-                    start = rows.get(previous)?.start;
-                }
-                row as u32
-            }
+    fn extra(self, part: &Part<'_>) -> u32 {
+        let start = match &part.kind {
+            Kind::Plain(_, start) => *start,
+            Kind::Ranges(_, spans) => spans.extra.start,
         };
-        Some((
-            Position {
-                group: group as u32,
-                row,
-            },
-            index - start,
-        ))
-    }
-
-    pub(in crate::segment) fn following(self, input: &Input<'_>) -> Option<Position> {
-        Some(self.next(input.parts.get(self.group as usize)?.is_last(self.row)))
+        start + self.row
     }
 
     pub(super) fn tail<'a, 'd>(
@@ -152,7 +140,7 @@ impl<'d> Input<'d> {
                 kind => {
                     if CREDIT {
                         released.record(match kind {
-                            Kind::Plain(owner) => owner.len(),
+                            Kind::Plain(owner, _) => owner.len(),
                             Kind::Ranges(_, Spans { first, .. }) => {
                                 first.live.map_or(0, |len| len.get() as usize)
                             }
@@ -208,23 +196,15 @@ impl<'d> Input<'d> {
                 current: input.len,
                 add,
             })?;
-            alloc::VecExt::try_vacant(&mut input.parts)
+            alloc::VecExt::try_vacant::<true>(&mut input.parts)
                 .map_err(Error::Allocation)?
                 .insert(Part {
-                    kind: Kind::Plain(owner),
+                    kind: Kind::Plain(owner, 0),
                     end,
                 });
             input.len = end;
         }
         Ok(input)
-    }
-
-    pub(super) fn validate(&self, range: &ops::Range<usize>) -> crate::Result<()> {
-        if range.start > range.end || range.end > self.len {
-            Err(Error::Invalid)
-        } else {
-            Ok(())
-        }
     }
 
     pub(in crate::segment) fn start(&self, group: usize) -> Option<usize> {
@@ -233,37 +213,5 @@ impl<'d> Input<'d> {
         } else {
             Some(self.parts.get(group - 1)?.end)
         }
-    }
-
-    pub(super) fn try_own(
-        &self,
-        range: ops::Range<usize>,
-    ) -> crate::Result<Option<storage::Shared>> {
-        self.validate(&range)?;
-        if range.is_empty() {
-            return Ok(Some(storage::Shared::new()));
-        }
-        let (position, local) = Position::at(self, range.start).ok_or(Error::Invalid)?;
-        let (tail, _) = position.tail(self, local).ok_or(Error::Invalid)?;
-        let Some(view) = tail.get(0..range.len()) else {
-            return Ok(None);
-        };
-        view.try_own().map_err(Error::Retain)
-    }
-
-    pub(super) fn project(&self, range: ops::Range<usize>) -> crate::Result<storage::Shared> {
-        self.validate(&range)?;
-        let Some(len) = NonZero::new(range.len()) else {
-            return Ok(storage::Shared::new());
-        };
-        let (position, local) = Position::at(self, range.start).ok_or(Error::Invalid)?;
-        let (tail, last) = position.tail(self, local).ok_or(Error::Invalid)?;
-        if let Some(view) = tail.get(0..len.get()) {
-            return match view.try_own().map_err(Error::Retain)? {
-                Some(shared) => Ok(shared),
-                None => storage::Shared::try_copy(view.as_slice()).map_err(Error::from),
-            };
-        }
-        segment::raw::copy(position.next(last), self, tail.as_slice(), len)
     }
 }

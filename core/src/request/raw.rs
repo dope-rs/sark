@@ -15,7 +15,11 @@ use sark_http::{
         },
     },
     request,
-    request::{Bound, Error, Fields, Id, Layout, Slot, Source, Target, query::Entries, span::Span},
+    request::{
+        Bound, Error, Fields, Id, Layout, Slot, Source, Target,
+        query::{Entries, Syntax},
+        span::Span,
+    },
 };
 
 use crate::{
@@ -107,21 +111,6 @@ impl<P, const PREFIX: usize> From<Head<packed::Decoded<pool::Span, PREFIX>, P>>
 }
 
 impl<P: proof::Proof> Head<Bytes, P> {
-    pub fn from_path(
-        owner: Bytes,
-        target: ops::Range<usize>,
-        path_len: usize,
-        peer: Option<ops::Range<usize>>,
-    ) -> Result<Self, BindError> {
-        let error = |cause| BindError::Layout(request::Error::Span(cause));
-        let target = Span::from_range(target).map_err(error)?;
-        let route = Span::checked(target.start(), path_len).map_err(error)?;
-        let target = Target::from_span(request::Form::Path, target).map_err(BindError::Layout)?;
-        let peer = peer.map(Span::from_range).transpose().map_err(error)?;
-        let layout = request::Layout::new(target, peer, Some(route));
-        Self::bind(owner, layout)
-    }
-
     pub fn retain(self) -> Head<storage::Shared, P> {
         Head {
             owner: self.owner.into(),
@@ -169,9 +158,9 @@ fn query<R: Schema, const QUERY: bool>(
 ) -> Result<(), R::Error> {
     if QUERY
         && matches!(form, Form::Path | Form::ExtendedConnect)
-        && let Some(entries) = target.after(path_end)
+        && let Some(mut entries) = target.after(path_end)
     {
-        return <R::Query as query::Fields<R>>::parse(headers, entries);
+        return <R::Query as query::Fields<R>>::parse(headers, &mut entries);
     }
     Ok(())
 }
@@ -198,10 +187,17 @@ impl<H: request::raw::Bind> Bind for H {}
 
 pub trait Compressed<R: route::Schema>: Projection<R> {
     type Query;
-    fn query<const QUERY: bool>(_: &Entries<'_, true>, _: usize) -> Option<Self::Query> {
+    fn query<const QUERY: bool, const WIRE: bool, P: Syntax>(
+        _: Option<&mut Entries<'_, WIRE, P>>,
+    ) -> Option<Self::Query> {
         None
     }
+    fn resume_query<const WIRE: bool, P: Syntax>(
+        input: &mut Self::Query,
+        entries: &mut Entries<'_, WIRE, P>,
+    );
     fn from_query(input: Self::Query) -> Result<Self::Data<Bytes>, R::Error>;
+    fn query_fields(input: &Self::Query) -> Option<R::RawHeaders>;
 
     /// # Safety
     /// The native head admitted these field ranges, route captures and schema values.
@@ -220,6 +216,17 @@ pub trait Compressed<R: route::Schema>: Projection<R> {
 
 impl<R: route::Schema> Compressed<R> for Wire {
     type Query = Infallible;
+
+    fn resume_query<const WIRE: bool, P: Syntax>(
+        input: &mut Self::Query,
+        _: &mut Entries<'_, WIRE, P>,
+    ) {
+        match *input {}
+    }
+
+    fn query_fields(input: &Self::Query) -> Option<R::RawHeaders> {
+        match *input {}
+    }
 
     fn from_query(input: Self::Query) -> Result<Self::Data<Bytes>, R::Error> {
         match input {}
@@ -248,13 +255,33 @@ impl<R: route::Schema<Frame = proof::Maybe, RawParams = ()>, T: From<R::RawHeade
 {
     type Query = Result<R::RawHeaders, R::Error>;
 
-    fn query<const QUERY: bool>(target: &Entries<'_, true>, end: usize) -> Option<Self::Query> {
-        let mut headers = R::RawHeaders::default();
-        Some(query::<R, QUERY>(&mut headers, Form::Path, target, end).map(|()| headers))
+    fn query<const QUERY: bool, const WIRE: bool, P: Syntax>(
+        entries: Option<&mut Entries<'_, WIRE, P>>,
+    ) -> Option<Self::Query> {
+        let mut input = Ok(R::RawHeaders::default());
+        if QUERY && let Some(entries) = entries {
+            <Self as Compressed<R>>::resume_query(&mut input, entries);
+        }
+        Some(input)
+    }
+
+    fn resume_query<const WIRE: bool, P: Syntax>(
+        input: &mut Self::Query,
+        entries: &mut Entries<'_, WIRE, P>,
+    ) {
+        if let Ok(headers) = input
+            && let Err(cause) = <R::Query as query::Fields<R>>::parse(headers, entries)
+        {
+            *input = Err(cause);
+        }
     }
 
     fn from_query(input: Self::Query) -> Result<T, R::Error> {
         input.map(T::from)
+    }
+
+    fn query_fields(input: &Self::Query) -> Option<R::RawHeaders> {
+        input.as_ref().ok().copied()
     }
 
     unsafe fn compressed<H: Bind>(

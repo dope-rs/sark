@@ -1,7 +1,10 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, ops};
 
 use o3::{
-    alloc::{self, array::Plan},
+    alloc::{
+        self,
+        array::{self, Plan},
+    },
     buffer::storage::Shared,
 };
 
@@ -54,7 +57,16 @@ impl<T: Bytes + ?Sized> Sealed for Box<T> {
 pub(super) fn lower(name: Name<&[u8]>) -> Result<String, alloc::Exhausted> {
     let bytes = name.get();
     let block = Plan::from_slice(bytes).try_allocate(())?;
-    let owned = block.init(|i| bytes[i].to_ascii_lowercase()).into_vec();
+    let mut fill = array::raw::Fill::new(block);
+    let owned = loop {
+        fill = match fill.next() {
+            ops::ControlFlow::Continue(vacant) => {
+                let byte = bytes[vacant.index()].to_ascii_lowercase();
+                vacant.insert(byte)
+            }
+            ops::ControlFlow::Break(block) => break block.into_vec(),
+        };
+    };
     // SAFETY: Name admits ASCII tokens, and ASCII lowercasing preserves UTF-8.
     Ok(unsafe { String::from_utf8_unchecked(owned) })
 }

@@ -63,11 +63,11 @@ impl Core {
     pub(super) fn decode_to<M: mode::Kind, A: rules::Push>(
         &mut self,
         table: stages::Ready,
-        mut input: &[u8],
+        input: &[u8],
         budget: &mut limit::Budget,
         sink: &mut M,
     ) -> Result<stages::Ready, M::Error> {
-        match complete::run::<M, A>(self, table, &mut input, budget, sink) {
+        match complete::run::<M, A>(self, table, input, budget, sink) {
             complete::Outcome::Complete(table) => {
                 self.check_resize()?;
                 Ok(table)

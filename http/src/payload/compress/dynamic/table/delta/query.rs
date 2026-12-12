@@ -6,60 +6,64 @@ use crate::{
     },
 };
 
-pub struct Query<'a, 'field, T: delta::raw::Source> {
-    draft: &'a mut Draft<T>,
+pub struct Query<'a, 'field, 'table> {
+    draft: &'a mut Draft<'table>,
     probe: hash::Probe<'field>,
 }
 
-impl<'a, 'field, T: delta::raw::Source> Query<'a, 'field, T> {
-    pub(super) fn new(draft: &'a mut Draft<T>, field: Entry<'field>) -> Self {
+impl<'a, 'field, 'table> Query<'a, 'field, 'table> {
+    pub(super) fn new(draft: &'a mut Draft<'table>, field: Entry<'field>) -> Self {
         Self {
-            probe: draft.owner.parts().0.probe(field),
+            probe: draft.table.probe(field),
             draft,
         }
     }
 
-    pub fn staged_exact(&self) -> impl Iterator<Item = usize> + '_ {
-        let (_, pending) = self.draft.owner.parts();
-        pending.exact(self.probe, self.draft.change.staged as usize)
+    pub fn staged_exact(&self, first: usize) -> Option<usize> {
+        let field = self.probe.field();
+        let [_, tag] = self.probe.digest().tags();
+        delta::raw::newest(
+            self.draft.pending,
+            [field.name, field.value],
+            tag,
+            first,
+            self.draft.change.staged as usize,
+        )
     }
 
-    pub fn staged_name(&self) -> impl Iterator<Item = usize> + '_ {
-        let (_, pending) = self.draft.owner.parts();
-        pending.needle(self.probe.needle(), self.draft.change.staged as usize)
+    pub fn staged_name(&self, first: usize) -> Option<usize> {
+        self.draft.staged(self.probe.needle(), first)
     }
 
-    pub fn base_exact(&self) -> impl Iterator<Item = usize> + '_ {
-        let (table, _) = self.draft.owner.parts();
+    pub fn base_exact(&self, first: usize) -> Option<usize> {
+        let table = &*self.draft.table;
         table
             .view()
-            .exact(self.probe, self.draft.change.base_len(table))
+            .exact(self.probe, first, self.draft.change.base_len(table))
     }
 
-    pub fn base_name(&self) -> impl Iterator<Item = usize> + '_ {
-        self.draft.base(self.probe.needle())
+    pub fn base_name(&self, first: usize) -> Option<usize> {
+        self.draft.base(self.probe.needle(), first)
     }
 
     pub fn both_index(&self) -> Match<usize> {
-        if let Some(exact) = self.staged_exact().min() {
+        if let Some(exact) = self.staged_exact(0) {
             return Match {
                 exact: Some(exact),
                 name: Some(exact),
             };
         }
-        let name = self.staged_name().min();
-        let (_, pending) = self.draft.owner.parts();
+        let name = self.staged_name(0);
+        let pending = &*self.draft.pending;
         let exact = self
-            .base_exact()
-            .min()
+            .base_exact(0)
             .and_then(|relative| self.draft.change.relative(pending, relative));
         let name = match name {
             Some(name) => Some(name),
             None => match exact {
                 Some(exact) => Some(exact),
                 None => self
-                    .base_name()
-                    .min()
+                    .base_name(0)
                     .and_then(|relative| self.draft.change.relative(pending, relative)),
             },
         };
@@ -67,34 +71,40 @@ impl<'a, 'field, T: delta::raw::Source> Query<'a, 'field, T> {
     }
 
     pub fn exact_index(&self) -> Option<usize> {
-        match self.staged_exact().min() {
+        match self.staged_exact(0) {
             Some(relative) => Some(relative),
-            None => {
-                let (_, pending) = self.draft.owner.parts();
-                self.draft
-                    .change
-                    .relative(pending, self.base_exact().min()?)
-            }
+            None => self
+                .draft
+                .change
+                .relative(self.draft.pending, self.base_exact(0)?),
         }
     }
 
-    pub fn try_insert(&mut self) -> Result<(), delta::Failure> {
-        let (table, pending) = self.draft.owner.parts_mut();
+    pub fn try_insert<const NAME: bool>(&mut self) -> Result<(), delta::Failure> {
+        let Draft {
+            table,
+            pending,
+            change,
+        } = &mut *self.draft;
         let (entry, room) = delta::Insertion::new(&self.probe, table.max_size())?;
-        let next = self.draft.change.evict(table, pending, room)?;
+        let next = change.evict(table, pending, room);
         let size = entry.size;
-        delta::raw::append(pending, entry)?;
-        self.draft.change = next.added(size);
+        delta::raw::append::<NAME>(pending, entry)?;
+        *change = next.added(size);
         Ok(())
     }
 
     pub fn try_admit(&mut self, oldest: delta::Position) -> Result<(), delta::Error> {
-        let (table, pending) = self.draft.owner.parts_mut();
+        let Draft {
+            table,
+            pending,
+            change,
+        } = &mut *self.draft;
         let (entry, room) = delta::Insertion::new(&self.probe, table.max_size())?;
-        let next = self.draft.change.try_evict(table, pending, room, oldest)?;
+        let next = change.try_evict(table, pending, room, oldest)?;
         let size = entry.size;
-        delta::raw::append(pending, entry)?;
-        self.draft.change = next.added(size);
+        delta::raw::append::<true>(pending, entry)?;
+        *change = next.added(size);
         Ok(())
     }
 

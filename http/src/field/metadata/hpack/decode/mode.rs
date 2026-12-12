@@ -5,7 +5,8 @@ use crate::field::{
     metadata::{block, section::rules, strings::Cursor},
 };
 
-use crate::field::metadata::hpack::decode::{self, limit, strings::Retention};
+use crate::field::metadata::hpack::decode::{self, decoder::lookup, limit, strings::Retention};
+use crate::payload::compress::dynamic::insert::stages;
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,7 +78,7 @@ pub(super) trait Kind: Sized {
     type Check;
     type Error: From<decode::Error>;
 
-    const NAMES: Retention;
+    const RETENTION: Retention;
     fn facts(active: &Self::Active) -> Facts;
     fn route(active: &mut Self::Active) -> Route<'_, Self::Direct, Self::Scratch, Self::Check>;
     fn validate(sink: &mut Self, check: Self::Check, value: block::Validation);
@@ -89,8 +90,8 @@ pub(super) trait Kind: Sized {
     fn field<A: rules::Push>(
         sink: &mut Self,
         budget: &mut limit::Budget,
-        name: block::Named<'_>,
-        value: block::Valued<'_>,
+        table: &stages::Ready,
+        index: usize,
     ) -> Result<(), Self::Error>;
     fn finish<A: rules::Push>(
         active: Self::Active,
@@ -117,7 +118,7 @@ impl Kind for () {
     type Check = Infallible;
     type Error = decode::Error;
 
-    const NAMES: Retention = Retention::Counted;
+    const RETENTION: Retention = Retention::Counted;
     fn facts(active: &Facts) -> Facts {
         *active
     }
@@ -137,9 +138,10 @@ impl Kind for () {
     fn field<A: rules::Push>(
         _: &mut (),
         budget: &mut limit::Budget,
-        name: block::Named<'_>,
-        value: block::Valued<'_>,
+        table: &stages::Ready,
+        index: usize,
     ) -> Result<(), decode::Error> {
+        let (name, value) = lookup::get(table, index)?;
         budget.admit(name.span().len(), value.span().len());
         Ok(())
     }

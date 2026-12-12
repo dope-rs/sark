@@ -1,5 +1,5 @@
-use crate::payload::response::Encode;
+use crate::payload::response::encoded;
 
-pub trait Body: Encode {
-    fn max_len(&self) -> usize;
+pub trait Body: Sized {
+    fn prepare(self) -> impl encoded::raw::Prepared;
 }

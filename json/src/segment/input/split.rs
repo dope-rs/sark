@@ -19,27 +19,26 @@ impl<'d> Split<'d> {
     }
 
     /// The caller retains this input unchanged until the transfer finishes.
-    pub(in crate::segment) fn new(
+    pub(in crate::segment) fn between(
         source: &Input<'d>,
         range: ops::Range<usize>,
+        next: Position,
+        last: Position,
     ) -> crate::Result<Self> {
-        source.validate(&range)?;
-        if range.is_empty() {
-            return Ok(Self {
-                range,
-                next: Position::START,
-                end: Position::START,
-                output: Input {
-                    admitted: true,
-                    ..Input::empty()
-                },
-            });
-        }
-        let (next, _) = Position::at(source, range.start).ok_or(Error::Invalid)?;
-        let (last, _) = Position::at(source, range.end - 1).ok_or(Error::Invalid)?;
-        let end = last.following(source).ok_or(Error::Invalid)?;
-        let first = source.extra.partition_point(|row| row.start <= range.start);
-        let limit = source.extra.partition_point(|row| row.start < range.end);
+        let part = source
+            .parts
+            .get(last.group as usize)
+            .ok_or(Error::Invalid)?;
+        let end = last.next(part.is_last(last.row));
+        let rows = if next.group == last.group {
+            last.row - next.row
+        } else {
+            let first = source
+                .parts
+                .get(next.group as usize)
+                .ok_or(Error::Invalid)?;
+            last.extra(part) - next.extra(first)
+        };
         Ok(Self {
             range,
             next,
@@ -47,7 +46,7 @@ impl<'d> Split<'d> {
             output: Input {
                 parts: Vec::try_new((last.group - next.group + 1) as usize)
                     .map_err(Error::Allocation)?,
-                extra: Vec::try_new(limit - first).map_err(Error::Allocation)?,
+                extra: Vec::try_new(rows as usize).map_err(Error::Allocation)?,
                 len: 0,
                 admitted: true,
             },

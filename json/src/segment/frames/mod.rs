@@ -5,7 +5,7 @@ use sark_http::request;
 
 use crate::{
     Nesting, Plain, Raw, Text,
-    segment::{self, Atom, Cursor, End, cursor::Replay, input::Input},
+    segment::{self, Atom, Cursor, Sequence, cursor::Replay, input::Input},
     source::string::Scan,
 };
 
@@ -97,15 +97,11 @@ pub struct Frames<'d, C: Context = (), F: Capture<C> = Text<storage::Shared>> {
 }
 
 pub(in crate::segment) enum State {
-    Leading,
-    Element { end: End },
-    String { start: usize, string: Scan },
-    Atom { start: usize, atom: Atom },
-    Compound { start: usize, nesting: Nesting },
+    Array(Sequence),
+    String { start: Cursor, string: Scan },
+    Atom { start: Cursor, atom: Atom },
+    Compound { start: Cursor, nesting: Nesting },
     Copy(Replay),
-    Delimiter,
-    Trailing,
-    Release,
     Failed(Option<crate::Error>),
 }
 
@@ -124,7 +120,7 @@ impl<'d, C: Context, F: Capture<C>> Frames<'d, C, F> {
         Self {
             input,
             cursor: Cursor::new(),
-            state: State::Leading,
+            state: State::Array(Sequence::Leading),
             values: Vec::new(),
             context,
             marker: marker::PhantomData,

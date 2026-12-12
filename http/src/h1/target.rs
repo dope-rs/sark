@@ -1,8 +1,13 @@
 //! HTTP/1 request-target and authority admission.
 
+use core::{convert::Infallible, num::NonZero};
+
 use crate::{
-    field::{self, scan::Match},
-    h1::head::line::Version,
+    field::{
+        self,
+        scan::{self, Match},
+    },
+    h1::head::line::{self, Capture, Version},
     method::Known,
     request::{self, span},
     uri::{self, path},
@@ -65,8 +70,14 @@ pub enum Host {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct Request {
-    host: Option<Host>,
+pub struct Request<H = ()>(Received<H>);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Received<H> {
+    #[default]
+    Missing,
+    Empty,
+    Authority(H),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,31 +103,24 @@ enum Kind {
 /// Validated target ranges, relative until [`Target::shifted`] binds an owner.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Target {
-    pub(super) ranges: Ranges,
-    pub(super) shape: Shape,
+    ranges: Ranges,
+    shape: Shape,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Shape {
+struct Shape {
     authority: Option<span::Span>,
     kind: Kind,
 }
 
-impl Shape {
-    pub(super) const ORIGIN: Self = Self {
-        authority: None,
-        kind: Kind::Origin,
-    };
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Ranges {
+struct Ranges {
     path: span::Span,
     query: Option<span::Span>,
 }
 
 impl Ranges {
-    pub(super) fn try_new(scan: path::Plan, base: usize) -> Result<Self, Error> {
+    fn try_new(scan: path::Plan, base: usize) -> Result<Self, Error> {
         let path = Operation::Path.check(base, scan.path_end())?;
         let query = match scan.query() {
             Some(start) => {
@@ -129,11 +133,42 @@ impl Ranges {
 }
 
 impl Target {
+    pub(super) const fn from_parts(path: span::Span, plan: Option<Self>) -> Self {
+        match plan {
+            Some(plan) => plan,
+            None => Self {
+                ranges: Ranges { path, query: None },
+                shape: Shape {
+                    authority: None,
+                    kind: Kind::Origin,
+                },
+            },
+        }
+    }
+
+    /// The admitted path and optional query bound the entire origin span.
+    pub(super) fn origin(
+        scan: path::Plan,
+        base: usize,
+    ) -> Result<(span::Span, Option<Self>), Error> {
+        let ranges = Ranges::try_new(scan, base)?;
+        if ranges.query.is_none() {
+            return Ok((ranges.path, None));
+        }
+        let first = NonZero::<u32>::MIN.saturating_add(base as u32);
+        let whole = span::Span::from_start(scan.end() as u32).shifted_to(first);
+        let shape = Shape {
+            authority: None,
+            kind: Kind::Origin,
+        };
+        Ok((whole, Some(Self { ranges, shape })))
+    }
+
     pub fn parse(method: &[u8], target: &[u8]) -> Result<Self, Error> {
-        if field::Error::name(method).is_err() {
+        if field::Name::try_bytes(method).is_err() {
             return Err(Error::InvalidTarget);
         }
-        Self::for_method(Self::method(method), target)
+        Self::for_method::<Infallible>(Self::method(method), target, 0, None)
     }
 
     pub(super) fn method(bytes: &[u8]) -> Option<Known> {
@@ -144,7 +179,12 @@ impl Target {
         }
     }
 
-    fn for_method(method: Option<Known>, target: &[u8]) -> Result<Self, Error> {
+    fn for_method<C: Capture>(
+        method: Option<Known>,
+        target: &[u8],
+        base: usize,
+        capture: Option<(Known, &mut C)>,
+    ) -> Result<Self, Error> {
         if target.is_empty() {
             return Err(Error::InvalidTarget);
         }
@@ -176,10 +216,8 @@ impl Target {
         }
         if target[0] == b'/' {
             let scan = path::Scan::new(target).complete().map_err(Error::Path)?;
-            return Ok(Self {
-                ranges: Ranges::try_new(scan, 0)?,
-                shape: Shape::ORIGIN,
-            });
+            let (whole, plan) = Self::origin(scan, 0)?;
+            return Ok(Self::from_parts(whole, plan));
         }
 
         let rest = scheme(target).ok_or(Error::InvalidTarget)?;
@@ -201,7 +239,9 @@ impl Target {
             (None, rest_at, rest)
         };
 
-        let scan = path::Scan::new(suffix).complete().map_err(Error::Path)?;
+        let rest = scan::after::<{ scan::PATH }>(suffix);
+        let (scan, _) = line::scan_target::<false, _>(suffix, rest, base + path_at, capture)
+            .map_err(Error::Path)?;
         let ranges = Ranges::try_new(scan, path_at)?;
         let kind = if ranges.path.is_empty() {
             Kind::AbsoluteRoot
@@ -219,8 +259,13 @@ impl Target {
         })
     }
 
-    pub(super) fn at(method: Option<Known>, bytes: &[u8], base: usize) -> Result<Self, Error> {
-        Self::for_method(method, bytes)?.shifted(base)
+    pub(super) fn at<C: Capture>(
+        method: Option<Known>,
+        bytes: &[u8],
+        base: usize,
+        capture: Option<(Known, &mut C)>,
+    ) -> Result<Self, Error> {
+        Self::for_method(method, bytes, base, capture)?.shifted(base)
     }
 
     pub fn shifted(self, base: usize) -> Result<Self, Error> {
@@ -267,20 +312,18 @@ impl Target {
         self.shape.authority
     }
 
-    pub(crate) fn layout(
+    pub(super) fn projection(
         self,
-        target: span::Span,
-        span: span::Span,
-    ) -> Result<request::Layout, Error> {
+        peer: span::Span,
+    ) -> (request::Form, Option<span::Span>, Option<span::Span>) {
         let (form, route) = match self.shape.kind {
             Kind::Origin | Kind::AbsolutePath => (request::Form::Path, Some(self.ranges.path)),
+            Kind::Asterisk => (request::Form::Asterisk, None),
             Kind::AbsoluteRoot => (request::Form::Root, Some(self.ranges.path)),
             Kind::AbsoluteOpaque => (request::Form::Path, None),
-            Kind::Authority => (request::Form::Authority, None),
-            Kind::Asterisk => (request::Form::Asterisk, None),
+            Kind::Authority => return (request::Form::Authority, None, None),
         };
-        let selected = (!matches!(form, request::Form::Authority)).then_some(span);
-        request::Layout::try_new(form, target, selected, route).map_err(Error::Layout)
+        (form, Some(peer), route)
     }
 
     /// Projects the path used by an origin router without allocating or
@@ -303,6 +346,39 @@ pub enum Source {
     Target,
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::h1) enum Selected<H> {
+    Empty,
+    Host(H),
+    Target(span::Span),
+}
+
+impl<H> Selected<H> {
+    pub(super) fn source(&self) -> Source {
+        match self {
+            Self::Empty => Source::Empty,
+            Self::Host(_) => Source::Host,
+            Self::Target(_) => Source::Target,
+        }
+    }
+}
+
+impl Selected<Option<span::Span>> {
+    pub(super) fn location(self) -> Option<Option<span::Span>> {
+        match self {
+            Self::Empty => None,
+            Self::Host(span) => Some(span),
+            Self::Target(span) => Some(Some(span)),
+        }
+    }
+
+    pub(super) fn span(self) -> Result<span::Span, Error> {
+        self.location()
+            .ok_or(Error::EmptyAuthority)?
+            .ok_or(Error::InvalidHost)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Policy {
@@ -311,47 +387,72 @@ pub enum Policy {
 }
 
 impl Request {
-    pub fn try_host(self, value: &[u8]) -> Result<Self, HostError> {
-        let host = Host::parse(value).map_err(HostError::Authority)?;
-        self.with_host(host)
-    }
-
-    pub(crate) fn with_host(self, host: Host) -> Result<Self, HostError> {
-        match self.host {
-            None => Ok(Self { host: Some(host) }),
-            Some(_) => Err(HostError::Duplicate),
-        }
-    }
-
-    pub const fn has_host(self) -> bool {
-        self.host.is_some()
+    pub fn try_host(mut self, value: &[u8]) -> Result<Self, HostError> {
+        self.record_value(value, ())?;
+        Ok(self)
     }
 
     /// Finalizes authority semantics from a request-target that was already
     /// validated by the request-line parser.
     pub fn finish(self, target: Target, version: Version, policy: Policy) -> Result<Source, Error> {
-        if version == Version::Eleven && self.host.is_none() {
-            return Err(Error::MissingHost);
-        }
+        Ok(self.select(target, version, policy)?.source())
+    }
+}
 
-        match target.form() {
-            Form::Authority => Ok(Source::Target),
-            Form::Absolute if target.shape.authority.is_some() => Ok(Source::Target),
-            Form::Origin | Form::Asterisk if self.host == Some(Host::Authority) => Ok(Source::Host),
-            _ => match policy {
-                Policy::Require => Err(Error::EmptyAuthority),
-                Policy::AllowEmpty => Ok(Source::Empty),
-            },
+impl<H> Request<H> {
+    pub(crate) fn record_value(&mut self, value: &[u8], location: H) -> Result<(), HostError> {
+        let host = Host::parse(value).map_err(HostError::Authority)?;
+        self.record(matches!(host, Host::Empty), location)
+    }
+
+    pub(crate) fn record(&mut self, empty: bool, location: H) -> Result<(), HostError> {
+        if !matches!(self.0, Received::Missing) {
+            return Err(HostError::Duplicate);
         }
+        self.0 = if empty {
+            Received::Empty
+        } else {
+            Received::Authority(location)
+        };
+        Ok(())
+    }
+
+    pub(super) fn select(
+        self,
+        target: Target,
+        version: Version,
+        policy: Policy,
+    ) -> Result<Selected<H>, Error> {
+        let selected = self.lookup(target, version).ok_or(Error::MissingHost)?;
+        if matches!(selected, Selected::Empty) && matches!(policy, Policy::Require) {
+            return Err(Error::EmptyAuthority);
+        }
+        Ok(selected)
+    }
+
+    pub(super) fn lookup(self, target: Target, version: Version) -> Option<Selected<H>> {
+        match self.0 {
+            Received::Authority(host)
+                if matches!(target.shape.kind, Kind::Origin | Kind::Asterisk) =>
+            {
+                return Some(Selected::Host(host));
+            }
+            Received::Missing if version == Version::Eleven => return None,
+            _ => {}
+        }
+        Some(match target.shape.authority {
+            Some(span) => Selected::Target(span),
+            None => Selected::Empty,
+        })
     }
 }
 
 impl Host {
     pub fn parse(value: &[u8]) -> Result<Self, uri::Error> {
-        Self::trimmed(field::Error::trim_ows(value))
+        Self::from_trimmed(field::Error::trim_ows(value))
     }
 
-    pub(crate) fn trimmed(value: &[u8]) -> Result<Self, uri::Error> {
+    pub(crate) fn from_trimmed(value: &[u8]) -> Result<Self, uri::Error> {
         if value.is_empty() {
             return Ok(Self::Empty);
         }

@@ -12,7 +12,7 @@ use o3::{
     depot::{
         arena::slab::{self, key::Handle},
         capacity::Count,
-        heap,
+        heap::{self, keyed},
     },
 };
 use sark_core::deadline::{self, Book as _, Phase, Scheduled};
@@ -22,7 +22,7 @@ pub enum Error {
     Storage(alloc::Error),
     Deadlines(heap::Error),
     Full(u32),
-    Schedule(deadline::Error<Handle>),
+    Schedule(keyed::Error<Handle>),
     Clock,
     Missing(Handle),
     Output(io::Error),

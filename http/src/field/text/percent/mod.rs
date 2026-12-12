@@ -4,10 +4,7 @@
 
 pub mod decoder;
 mod error;
-mod length;
 pub(crate) mod octet;
-pub mod raw;
 mod scan;
 
 pub use error::Error;
-pub use length::Length;

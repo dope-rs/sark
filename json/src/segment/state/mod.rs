@@ -4,18 +4,17 @@ use o3::{buffer::storage, mem::slice::Ext as _};
 
 use crate::{
     Nesting,
-    segment::{Atom, Cursor, Projection, ValueKind},
+    segment::{Atom, Cursor, Field, Projection, ValueKind, cursor::Span},
     source::string::Scan,
 };
 
-mod name;
-pub(super) use name::Name;
+pub(super) mod name;
 
 pub(super) enum Stored {
     None,
-    Bytes(ops::Range<usize>),
-    Frame(ops::Range<usize>),
-    Segments(ops::Range<usize>),
+    Bytes(Span),
+    Frame(Span),
+    Segments(Span),
     Copied(storage::Shared),
     Decoded(storage::Shared),
 }
@@ -26,89 +25,73 @@ pub(super) struct Value {
 }
 
 impl Value {
-    pub(super) fn is_retained(&self, segment: &ops::Range<usize>) -> bool {
+    pub(super) fn original(&self) -> Option<ops::Range<usize>> {
         match &self.stored {
-            Stored::Bytes(range) | Stored::Frame(range) | Stored::Segments(range) => {
-                is_overlap(range, segment)
+            Stored::Bytes(span) | Stored::Frame(span) | Stored::Segments(span) => {
+                Some(span.start.absolute..span.end)
             }
-            _ => false,
+            _ => None,
         }
     }
 }
 
-pub(super) struct Capture {
-    field: Option<usize>,
-    mode: Projection,
-    start: usize,
+pub(super) enum Capture {
+    Scalar(Option<usize>),
+    Bytes(usize, Cursor),
+    Frame(usize, Cursor),
+    Segments(usize, Cursor),
 }
 
 impl Capture {
-    pub(super) fn new(field: Option<usize>, mode: Projection, cursor: &Cursor) -> Self {
-        Self {
-            field,
-            mode,
-            start: cursor.absolute,
+    pub(super) fn new<const ROW: bool>(
+        field: Option<usize>,
+        mode: Projection,
+        cursor: Cursor,
+        origin: &Cursor,
+    ) -> Self {
+        let Some(field) = field else {
+            return Self::Scalar(None);
+        };
+        let start = || if ROW { cursor.relative(origin) } else { cursor };
+        match mode {
+            Projection::None | Projection::Scalar => Self::Scalar(Some(field)),
+            Projection::Bytes => Self::Bytes(field, start()),
+            Projection::Frame => Self::Frame(field, start()),
+            Projection::Segments => Self::Segments(field, start()),
         }
     }
 
-    pub(super) fn is_original(&self) -> bool {
-        self.field.is_some()
-            && matches!(
-                self.mode,
-                Projection::Bytes | Projection::Frame | Projection::Segments
-            )
-    }
-
-    pub(super) fn start(&self) -> usize {
-        self.start
-    }
-
     pub(super) fn finish(self, end: usize, kind: ValueKind) -> Option<(usize, Value)> {
-        let field = self.field?;
-        Some((
-            field,
-            Value {
-                stored: match self.mode {
-                    Projection::None | Projection::Scalar => Stored::None,
-                    Projection::Bytes => Stored::Bytes(self.start..end),
-                    Projection::Frame => Stored::Frame(self.start..end),
-                    Projection::Segments => Stored::Segments(self.start..end),
-                },
-                kind,
-            },
-        ))
+        let span = |start| Span { start, end };
+        let (field, stored) = match self {
+            Self::Scalar(field) => (field?, Stored::None),
+            Self::Bytes(field, start) => (field, Stored::Bytes(span(start))),
+            Self::Frame(field, start) => (field, Stored::Frame(span(start))),
+            Self::Segments(field, start) => (field, Stored::Segments(span(start))),
+        };
+        Some((field, Value { stored, kind }))
+    }
+
+    fn pin(&self, end: usize) -> Pin {
+        match self {
+            Self::Scalar(_) => Pin::Free,
+            Self::Bytes(_, start) | Self::Frame(_, start) | Self::Segments(_, start) => {
+                Pin::Range(start.absolute..end)
+            }
+        }
     }
 }
 
-pub(super) enum State {
+pub(super) enum State<'a> {
     Leading,
     NameOrEnd,
     NameStart,
-    Name {
-        start: usize,
-        string: Scan,
-    },
-    Colon {
-        name: ops::Range<usize>,
-        escaped: bool,
-    },
-    Select(Name),
-    ValueStart {
-        field: Option<usize>,
-        projection: Projection,
-    },
-    String {
-        capture: Capture,
-        string: Scan,
-    },
-    Compound {
-        capture: Capture,
-        nesting: Nesting,
-    },
-    Atom {
-        capture: Capture,
-        atom: Atom,
-    },
+    Name(name::Name<'a>),
+    Colon(Option<&'a Field<'a>>),
+    ValueStart(Option<&'a Field<'a>>),
+    String { capture: Capture, string: Scan },
+    Compound { capture: Capture, nesting: Nesting },
+    Atom { capture: Capture, atom: Atom },
     Trailing,
     Done,
 }
@@ -118,62 +101,40 @@ pub(super) enum Pin {
     Range(ops::Range<usize>),
 }
 
-impl State {
+impl State<'_> {
     pub(super) const fn is_done(&self) -> bool {
         matches!(self, Self::Done)
     }
 
-    pub(super) const fn can_wait(&self) -> bool {
-        match self {
-            Self::Leading
-            | Self::NameOrEnd
-            | Self::NameStart
-            | Self::Name { .. }
-            | Self::Colon { .. }
-            | Self::ValueStart { .. }
-            | Self::String { .. }
-            | Self::Compound { .. }
-            | Self::Atom { .. }
-            | Self::Trailing => true,
-            Self::Select(..) | Self::Done => false,
-        }
-    }
-
     /// Returns only a prefix whose grammar has been validated and whose bytes
     /// leave the current state unchanged.
-    pub(super) fn skip<'a>(&self, chunk: &'a [u8]) -> &'a [u8] {
+    pub(super) fn skip<'a>(&mut self, chunk: &'a [u8], first: Option<&name::First>) -> &'a [u8] {
         match self {
             Self::Leading
             | Self::NameOrEnd
             | Self::NameStart
-            | Self::Colon { .. }
-            | Self::ValueStart { .. }
+            | Self::Colon(_)
+            | Self::ValueStart(_)
             | Self::Trailing => {
                 chunk
                     .split_while(|byte| crate::input::is_whitespace(*byte))
                     .0
             }
-            Self::Name { string, .. } | Self::String { string, .. } => string.skip(chunk),
+            Self::Name(name) => name.skip(chunk, first),
+            Self::String { string, .. } => string.skip(chunk),
             Self::Compound { nesting, .. } => nesting.skip(chunk),
-            Self::Select(..) | Self::Atom { .. } | Self::Done => &chunk[..0],
+            Self::Atom { .. } | Self::Done => &chunk[..0],
         }
     }
 
     pub(super) fn pin(&self, end: usize) -> Pin {
         match self {
-            Self::Name { start, .. } => Pin::Range(*start..end),
-            Self::Colon { name, .. } => Pin::Range(name.clone()),
-            Self::Select(name) => Pin::Range(name.range()),
             Self::String { capture, .. }
             | Self::Compound { capture, .. }
-            | Self::Atom { capture, .. } => {
-                if capture.is_original() {
-                    Pin::Range(capture.start()..end)
-                } else {
-                    Pin::Free
-                }
-            }
-            Self::ValueStart { .. }
+            | Self::Atom { capture, .. } => capture.pin(end),
+            Self::Name(_)
+            | Self::Colon(_)
+            | Self::ValueStart(_)
             | Self::Leading
             | Self::NameOrEnd
             | Self::NameStart
@@ -181,10 +142,6 @@ impl State {
             | Self::Done => Pin::Free,
         }
     }
-}
-
-pub(super) fn is_delimiter(byte: u8) -> bool {
-    crate::input::is_whitespace(byte) || matches!(byte, b',' | b'}' | b']')
 }
 
 pub(super) fn is_overlap(left: &ops::Range<usize>, right: &ops::Range<usize>) -> bool {

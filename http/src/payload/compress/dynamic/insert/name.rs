@@ -1,54 +1,70 @@
-use core::ops;
+use core::{borrow::BorrowMut, ops};
 
-use insert::{Draft, Value, state::Length, write};
+use insert::{Draft, Value, draft, stages::Ready, state::Length};
 use o3::mem;
 use table::state;
 
 use crate::{
-    field::metadata::block,
-    payload::compress::dynamic::{ENTRY_OVERHEAD, field::NAME_LEN_MASK, insert, mode, table},
+    field::metadata::block::{self, buffer::Prefix},
+    payload::compress::dynamic::{ENTRY_OVERHEAD, field::NAME_LEN_MASK, insert, table},
 };
 
 /// Exclusive name-writing phase of one dynamic-table insertion.
-pub struct Name<'a>(Draft<'a>);
+pub struct Name<T = table::Table>(Draft<T, block::Scan>);
 
-impl<'a> Name<'a> {
-    pub(in crate::payload::compress::dynamic) fn new(
-        table: &'a mut table::Table<mode::Staged>,
-    ) -> Self {
+impl<T> Name<T> {
+    pub(in crate::payload::compress::dynamic) const fn new(table: T) -> Self {
         Self(Draft::new(table))
     }
+}
 
-    pub fn into_writer(self) -> insert::Writer<'a> {
-        insert::Writer::new(self.0.table)
+impl<T: BorrowMut<table::Table>> Name<T> {
+    pub fn prefix(&self) -> Result<Prefix<'_, block::Scan>, insert::Error> {
+        let table = self.table();
+        let state = &table.storage.state().insert;
+        Ok(Prefix::from_scanned(
+            draft::span(table, state.len.get())?,
+            state.name,
+        ))
     }
 
-    pub fn writer(&mut self) -> insert::Writer<'_> {
-        self.0.writer()
-    }
-
-    pub fn push(&mut self, bytes: &[u8]) -> Result<(), write::Error> {
-        self.0.push(bytes)
-    }
-
-    pub fn finish(self) -> Result<Value<'a>, mem::Rejected<Self, insert::Error>> {
-        match self.0.table.storage.state_mut().insert.finish() {
-            Ok(()) => Ok(Value::from(self.0)),
+    pub fn finish(mut self) -> Result<Value<T>, mem::Rejected<Self, insert::Error>> {
+        match self
+            .0
+            .table
+            .borrow_mut()
+            .storage
+            .state_mut()
+            .insert
+            .finish()
+        {
+            Ok(()) => Ok(Value::new(self.0.table)),
             Err(error) => Err(mem::Rejected::new(self, error)),
         }
     }
 
     /// Replaces the pending name with a complete classified table name.
-    pub fn copy(mut self, index: usize) -> Result<Value<'a>, mem::Rejected<Self, insert::Error>> {
+    pub fn copy(mut self, index: usize) -> Result<Value<T>, mem::Rejected<Self, insert::Error>> {
         match self.copy_name(index) {
-            Ok(()) => Ok(Value::from(self.0)),
+            Ok(()) => Ok(Value::new(self.0.table)),
+            Err(error) => Err(mem::Rejected::new(self, error)),
+        }
+    }
+
+    pub fn set_name(
+        mut self,
+        name: block::Named<'_>,
+    ) -> Result<Value<T>, mem::Rejected<Self, insert::Error>> {
+        match self.replace_name(name) {
+            Ok(()) => Ok(Value::new(self.0.table)),
             Err(error) => Err(mem::Rejected::new(self, error)),
         }
     }
 
     pub(super) fn copy_name(&mut self, index: usize) -> Result<(), insert::Error> {
-        let (slot, size, tail) = self.0.table.storage.copy::<true>(index)?;
-        let insert = &mut self.0.table.storage.state_mut().insert;
+        let table = self.0.table.borrow_mut();
+        let (slot, size, tail) = table.storage.copy::<true>(index)?;
+        let insert = &mut table.storage.state_mut().insert;
         insert.tail = tail;
         insert.len = Length::from_size(size);
         insert.finish_copy(slot);
@@ -64,12 +80,13 @@ impl<'a> Name<'a> {
             });
         }
         let required = bytes.len() + ENTRY_OVERHEAD;
-        let limit = self.0.table.max_size();
+        let table = self.0.table.borrow_mut();
+        let limit = table.max_size();
         if required > limit {
             return Err(insert::Error::Capacity { required, limit });
         }
-        let start = self.0.table.storage.state().entries.tail();
-        let parts = self.0.table.storage.parts_mut();
+        let start = table.storage.state().entries.tail();
+        let parts = table.storage.parts_mut();
         let (first, second) = bytes.parts();
         let mut arena = table::raw::Buf::new(parts.arena);
         let tail = arena.write(start, first);
@@ -80,12 +97,25 @@ impl<'a> Name<'a> {
     }
 }
 
-impl<'a> ops::Deref for Name<'a> {
-    type Target = Draft<'a>;
+const _: () =
+    assert!(core::mem::size_of::<Name<&mut table::Table>>() == core::mem::size_of::<usize>());
+
+impl Name {
+    pub fn discard(self) -> Ready {
+        Ready::new(self.0.table)
+    }
+}
+
+impl<T> ops::Deref for Name<T> {
+    type Target = Draft<T, block::Scan>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-const _: () = assert!(core::mem::size_of::<Name<'_>>() == core::mem::size_of::<usize>());
+impl<T> ops::DerefMut for Name<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}

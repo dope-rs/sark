@@ -2,6 +2,7 @@
 
 pub mod percent;
 
+use crate::request::query::Syntax;
 use percent::octet;
 
 pub(crate) const fn hex(byte: u8) -> Option<u8> {
@@ -37,24 +38,25 @@ impl<'a> Ascii<'a> {
     }
 
     pub fn parse_u8(&self) -> Result<u8, IntError> {
-        Ok(parse::<{ u8::MAX as u64 }, false>(self.bytes, 0)?.0 as u8)
+        Ok(parse::<{ u8::MAX as u64 }, false, false, false, ()>(self.bytes, 0).0? as u8)
     }
 
     pub fn parse_u16(&self) -> Result<u16, IntError> {
-        Ok(parse::<{ u16::MAX as u64 }, false>(self.bytes, 0)?.0 as u16)
+        Ok(parse::<{ u16::MAX as u64 }, false, false, false, ()>(self.bytes, 0).0? as u16)
     }
 
     pub fn parse_usize(&self) -> Result<usize, IntError> {
-        Ok(parse::<{ usize::MAX as u64 }, false>(self.bytes, 0)?.0 as usize)
+        Ok(parse::<{ usize::MAX as u64 }, false, false, false, ()>(self.bytes, 0).0? as usize)
     }
 
     pub fn prefix(&self) -> Result<(usize, &'a [u8]), IntError> {
-        let (value, tail) = parse::<{ usize::MAX as u64 }, true>(self.bytes, 0)?;
-        Ok((value as usize, tail))
+        let (value, tail, _) =
+            parse::<{ usize::MAX as u64 }, false, true, false, ()>(self.bytes, 0);
+        Ok((value? as usize, tail))
     }
 
     pub fn parse_u64(&self) -> Result<u64, IntError> {
-        Ok(parse::<{ u64::MAX }, false>(self.bytes, 0)?.0)
+        parse::<{ u64::MAX }, false, false, false, ()>(self.bytes, 0).0
     }
 
     /// Continues an unsigned decimal across fragments, starting with `Err(IntError::Empty)`.
@@ -67,33 +69,48 @@ impl<'a> Ascii<'a> {
             Err(IntError::Empty) => 0,
             Err(error) => return Err(error),
         };
-        Ok(parse::<{ u64::MAX }, false>(self.bytes, value)?.0)
+        parse::<{ u64::MAX }, false, false, false, ()>(self.bytes, value).0
     }
 }
 
-fn parse<const MAX: u64, const PREFIX: bool>(
+pub(crate) fn query<const MAX: u64, const SIGNED: bool, P: Syntax>(
+    bytes: &[u8],
+) -> (Result<u64, IntError>, &[u8], usize) {
+    parse::<MAX, SIGNED, false, true, P>(bytes, 0)
+}
+
+fn parse<const MAX: u64, const SIGNED: bool, const PREFIX: bool, const QUERY: bool, P: Syntax>(
     bytes: &[u8],
     mut value: u64,
-) -> Result<(u64, &[u8]), IntError> {
-    if bytes.is_empty() {
-        return Err(IntError::Empty);
-    }
-
-    let checked = value != 0 || bytes.len() > MAX.ilog10() as usize;
+) -> (Result<u64, IntError>, &[u8], usize) {
+    let maximum = const { MAX + SIGNED as u64 };
+    let checked = value != 0 || bytes.len() > maximum.checked_ilog10().unwrap_or(0) as usize;
     let mut rest = bytes;
-    while let Some((&byte, tail)) = rest.split_first() {
+    let next = loop {
+        let Some((&byte, tail)) = rest.split_first() else {
+            break rest;
+        };
         if !byte.is_ascii_digit() {
-            if PREFIX && rest.len() != bytes.len() {
-                break;
+            if QUERY && byte == b'&' {
+                break tail;
             }
-            return Err(IntError::InvalidByte);
+            if QUERY && P::LINE && byte == b' ' || PREFIX && rest.len() != bytes.len() {
+                break rest;
+            }
+            return (Err(IntError::InvalidByte), rest, bytes.len() - rest.len());
         }
         let digit = u64::from(byte - b'0');
-        if checked && (value > MAX / 10 || value == MAX / 10 && digit > MAX % 10) {
-            return Err(IntError::Overflow);
+        if checked && (value > maximum / 10 || value == maximum / 10 && digit > maximum % 10) {
+            return (Err(IntError::Overflow), rest, bytes.len() - rest.len());
         }
         value = value * 10 + digit;
         rest = tail;
-    }
-    Ok((value, rest))
+    };
+    let len = bytes.len() - rest.len();
+    let value = if len == 0 {
+        Err(IntError::Empty)
+    } else {
+        Ok(value)
+    };
+    (value, next, len)
 }

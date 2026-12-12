@@ -1,15 +1,28 @@
-use crate::field::{
-    Origin,
-    metadata::{
-        block,
-        map::record::{Match, Span},
+use crate::{
+    field::{
+        Origin, head,
+        metadata::{
+            block, is_equal,
+            map::record::{Match, Span},
+        },
     },
+    method::Known,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::field::metadata) enum Token {
+    Plain,
+    Method(Known),
+    Http,
+    Https,
+}
+
+const _: () = assert!(size_of::<Token>() == 1);
+
 /// Immutable entries with admitted values and cached name classes.
-pub struct Table<'a, const N: usize> {
+pub struct Table<'a, const N: usize, const ONE_BASED: bool> {
     entries: [(&'a [u8], &'a [u8]); N],
-    names: [block::Name; N],
+    classes: [(block::Name, Token); N],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,44 +35,106 @@ pub struct Error {
 pub struct Entry<'table, 'data> {
     bytes: &'table (&'data [u8], &'data [u8]),
     proof: block::Name,
+    token: Token,
 }
 
-impl<'a, const N: usize> Table<'a, N> {
-    pub const fn try_new(entries: [(&'a [u8], &'a [u8]); N]) -> Result<Self, Error> {
-        let mut names = [block::Name::REGULAR; N];
-        let mut index = 0;
-        while index < N {
-            let (name, value) = entries[index];
-            let mut scan = block::Value::new();
-            let mut offset = 0;
-            while offset < value.len() {
-                scan.push(value[offset]);
-                offset += 1;
+#[derive(Clone, Copy)]
+pub struct Group<'a, const RUNS: usize> {
+    name: &'a [u8],
+    runs: [(usize, &'a [&'a [u8]]); RUNS],
+}
+
+impl<const RUNS: usize> Group<'_, RUNS> {
+    pub const fn name(&self) -> &[u8] {
+        self.name
+    }
+
+    pub const fn first(&self) -> usize {
+        self.runs[0].0
+    }
+
+    pub fn exact(&self, value: &[u8]) -> Option<usize> {
+        for &(start, rows) in &self.runs {
+            if let Some(offset) = rows.iter().position(|entry| *entry == value) {
+                return Some(start + offset);
             }
-            if !scan.is_valid() {
-                return Err(Error { index });
-            }
-            names[index] = block::Name::classify(name);
-            index += 1;
         }
-        Ok(Self { entries, names })
+        None
+    }
+}
+
+impl<'a, const N: usize, const ONE_BASED: bool> Table<'a, N, ONE_BASED> {
+    pub const fn try_new<const G: usize, const R: usize>(
+        fields: &[(&'a [u8], &'a [&'a [u8]])],
+    ) -> Result<(Self, [Group<'a, R>; G]), Error> {
+        let mut entries: [(&[u8], &[u8]); N] = [(&[], &[]); N];
+        let mut classes = [(block::Name::REGULAR, Token::Plain); N];
+        let mut groups = [Group {
+            name: &[],
+            runs: [(0, &[]); R],
+        }; G];
+        let mut count = 0;
+        let mut row = 0;
+        let mut fields = fields;
+        while let Some((&(name, values), tail)) = fields.split_first() {
+            let mut group = 0;
+            while group < count && !is_equal(groups[group].name, name) {
+                group += 1;
+            }
+            if group == G || values.is_empty() {
+                return Err(Error { index: row });
+            }
+            if group == count {
+                groups[group].name = name;
+                count += 1;
+            }
+            let mut run = 0;
+            while run < R && !groups[group].runs[run].1.is_empty() {
+                run += 1;
+            }
+            if run == R {
+                return Err(Error { index: row });
+            }
+            groups[group].runs[run] = (row + ONE_BASED as usize, values);
+            let class = block::Name::classify(name);
+            let mut values = values;
+            while let Some((&value, next)) = values.split_first() {
+                let mut scan = block::Value::new();
+                let mut bytes = value;
+                while let Some((&byte, rest)) = bytes.split_first() {
+                    scan.push(byte);
+                    bytes = rest;
+                }
+                if row == N || !scan.is_valid() {
+                    return Err(Error { index: row });
+                }
+                entries[row] = (name, value);
+                let token = match class.head() {
+                    head::Name::Method => match Known::from_bytes(value) {
+                        Some(method) => Token::Method(method),
+                        None => Token::Plain,
+                    },
+                    head::Name::Scheme if is_equal(value, b"http") => Token::Http,
+                    head::Name::Scheme if is_equal(value, b"https") => Token::Https,
+                    _ => Token::Plain,
+                };
+                classes[row] = (class, token);
+                row += 1;
+                values = next;
+            }
+            fields = tail;
+        }
+        if count != G || row != N {
+            return Err(Error { index: row });
+        }
+        Ok((Self { entries, classes }, groups))
     }
 
-    pub const fn len(&self) -> usize {
-        N
+    pub const fn end(&self) -> usize {
+        N + ONE_BASED as usize
     }
 
-    pub const fn is_empty(&self) -> bool {
-        N == 0
-    }
-
-    pub const fn entries(&self) -> &[(&'a [u8], &'a [u8]); N] {
-        &self.entries
-    }
-
-    pub const fn declared<F: Origin, const ONE_BASED: bool>(
-        &self,
-    ) -> Option<Option<Match<usize, usize>>> {
+    pub const fn declared<F: Origin>(&self) -> Option<Option<Match<usize, usize>>> {
         let Some(field) = F::FIELD else { return None };
         let field = field.as_record();
         let mut found = None;
@@ -89,26 +164,15 @@ impl<'a, const N: usize> Table<'a, N> {
     }
 
     pub fn get(&self, index: usize) -> Option<Entry<'_, 'a>> {
+        let index = index.checked_sub(ONE_BASED as usize)?;
         let bytes = self.entries.get(index)?;
+        let (proof, token) = self.classes[index];
         Some(Entry {
             bytes,
-            proof: self.names[index],
+            proof,
+            token,
         })
     }
-}
-
-const fn is_equal(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
 }
 
 impl<'a> Entry<'_, 'a> {
@@ -121,7 +185,17 @@ impl<'a> Entry<'_, 'a> {
     }
 
     pub const fn valued(self) -> block::Valued<'a> {
-        block::Valued::from_scanned(Span::from_slice(self.bytes.1), block::Validation::Valid)
+        block::Valued {
+            span: Span::from_slice(self.bytes.1),
+            validation: block::Validation::Valid,
+            token: self.token,
+        }
+    }
+
+    pub(in crate::field::metadata) const fn field(self) -> (block::Named<'a>, block::Valued<'a>) {
+        let mut value = self.valued();
+        value.validation = self.validation();
+        (self.name(), value)
     }
 
     pub const fn validation(self) -> block::Validation {

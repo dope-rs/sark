@@ -4,11 +4,10 @@ use crate::body::{
     flow::{self, PushError},
     ingress::{self, Ranges},
 };
-use crate::route::Reject;
 use core::{
     convert::Infallible,
     fmt::Debug,
-    mem::{MaybeUninit, align_of, size_of},
+    mem::{align_of, size_of},
     num::NonZero,
     ops::ControlFlow,
     ptr,
@@ -39,19 +38,19 @@ pub trait Codec<'d>: Seal + Sized {
     type InitError: flow::raw::Failure;
     type SeedError: Debug + Into<BranchError<Self::InitError, Self::JoinError>>;
     fn start<'a, I: Copy, R: Copy, A: Default, B: admit::Extent>(
-        output: slot::raw::Vacant<'a, OpenReceiver<'d, Self, I, R, A, B>>,
+        output: slot::Vacant<'a, OpenReceiver<'d, Self, I, R, A, B>>,
         id: Id<'d>,
         scan: <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
         track: admit::Track<admit::Open, B>,
     ) -> Installed<'a, OpenReceiver<'d, Self, I, R, A, B>, Self::InitError>;
     fn buffered<'a, I: Copy, R: Copy>(
-        output: slot::raw::Vacant<'a, Self::Finished<I, R>>,
+        output: slot::Vacant<'a, Self::Finished<I, R>>,
         context: Id<'d>,
         source: <Self::Buffer as flow::raw::Buffer<'d>>::Storage<I, R>,
         scan: &mut <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
     ) -> Installed<'a, Self::Finished<I, R>, Self::InitError>;
     fn seed<'a, I: Copy, R: Copy>(
-        output: slot::raw::Vacant<'a, Self::Open<I, R>>,
+        output: slot::Vacant<'a, Self::Open<I, R>>,
         context: Id<'d>,
         source: <Self::Buffer as flow::raw::Buffer<'d>>::Storage<I, R>,
         scan: &mut <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
@@ -59,7 +58,7 @@ pub trait Codec<'d>: Seal + Sized {
     /// # Safety
     /// This vacancy owns both codec layouts and contains the sole initialized Open value.
     unsafe fn close_at<'a, I: Copy, R: Copy>(
-        output: slot::raw::Vacant<'a, Self::Finished<I, R>>,
+        output: slot::Vacant<'a, Self::Finished<I, R>>,
     ) -> slot::Occupied<'a, Self::Finished<I, R>>;
     fn poll_open<I: Copy, R: Copy, B: admit::Extent, O: credit::Origin, E: credit::Evidence>(
         loan: flow::raw::Loan<'_, 'd, Self, I, R, admit::Open, O, B>,
@@ -111,18 +110,6 @@ pub trait Codec<'d>: Seal + Sized {
         flow::raw::Ingress::push_to(pages, loan, ledger, event, rmax, cmax)
             .map_err(|error| Second(error.discard()))
     }
-    fn reject(error: &Self::Error) -> Reject {
-        flow::raw::Failure::reject(error)
-    }
-    fn reject_init(error: &Self::InitError) -> Reject {
-        flow::raw::Failure::reject(error)
-    }
-    fn reject_push(error: &Self::PushError) -> Reject {
-        flow::raw::Failure::reject(error)
-    }
-    fn reject_join(error: &Self::JoinError) -> Reject {
-        flow::raw::Failure::reject(error)
-    }
 }
 
 impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
@@ -137,7 +124,7 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
     type InitError = Infallible;
     type SeedError = Infallible;
     fn start<'a, I: Copy, R: Copy, A: Default, N: admit::Extent>(
-        output: slot::raw::Vacant<'a, OpenReceiver<'d, Self, I, R, A, N>>,
+        output: slot::Vacant<'a, OpenReceiver<'d, Self, I, R, A, N>>,
         _: Id<'d>,
         scan: B::Scan,
         track: admit::Track<admit::Open, N>,
@@ -145,7 +132,7 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
         Ok(flow::raw::Receiver::start(output, scan, track))
     }
     fn buffered<'a, I: Copy, R: Copy>(
-        output: slot::raw::Vacant<'a, Self::Finished<I, R>>,
+        output: slot::Vacant<'a, Self::Finished<I, R>>,
         _: Id<'d>,
         source: B::Storage<I, R>,
         _: &mut B::Scan,
@@ -153,7 +140,7 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
         Ok(output.insert(source.into()))
     }
     fn seed<'a, I: Copy, R: Copy>(
-        output: slot::raw::Vacant<'a, Self::Open<I, R>>,
+        output: slot::Vacant<'a, Self::Open<I, R>>,
         _: Id<'d>,
         source: B::Storage<I, R>,
         _: &mut B::Scan,
@@ -161,7 +148,7 @@ impl<'d, B: flow::raw::Buffer<'d>> Codec<'d> for B {
         Ok(output.insert(source))
     }
     unsafe fn close_at<'a, I: Copy, R: Copy>(
-        mut output: slot::raw::Vacant<'a, Self::Finished<I, R>>,
+        mut output: slot::Vacant<'a, Self::Finished<I, R>>,
     ) -> slot::Occupied<'a, Self::Finished<I, R>> {
         const {
             assert!(size_of::<Self::Open<I, R>>() <= size_of::<Self::Finished<I, R>>());
@@ -243,7 +230,7 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
     type SeedError = BranchError<Self::InitError, Self::JoinError>;
 
     fn start<'a, I: Copy, R: Copy, A: Default, N: admit::Extent>(
-        mut output: slot::raw::Vacant<'a, OpenReceiver<'d, Self, I, R, A, N>>,
+        mut output: slot::Vacant<'a, OpenReceiver<'d, Self, I, R, A, N>>,
         id: Id<'d>,
         scan: <Self::Buffer as flow::raw::Buffer<'d>>::Scan,
         track: admit::Track<admit::Open, N>,
@@ -251,22 +238,18 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
         let credit = A::default();
         let pointer = output.get_mut().as_mut_ptr();
         // SAFETY: this vacancy owns the whole receiver; the decoder is one disjoint field.
-        let codec = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::addr_of_mut!((*pointer).source).cast::<MaybeUninit<Self::Open<I, R>>>(),
-            )
-        };
-        let codec = Self::try_feed(id, codec)?;
+        let codec = unsafe { slot::raw::Adopt::vacant(ptr::addr_of_mut!((*pointer).source)) };
+        let codec = Self::feed(id, codec);
         // SAFETY: the initialized decoder and these vacant fields are disjoint.
         unsafe {
             flow::raw::Receiver::write_tail(pointer, track, scan, credit);
         }
         codec.into_uninit();
         // SAFETY: every field is initialized in this original final destination.
-        Ok(unsafe { output.assume_init() })
+        Ok(unsafe { slot::raw::Init::assume_init(output) })
     }
     fn buffered<'a, I: Copy, R: Copy>(
-        output: slot::raw::Vacant<'a, Self>,
+        output: slot::Vacant<'a, Self>,
         context: Id<'d>,
         source: flow::raw::Segments<'d, I, R>,
         _: &mut [AsciiU64; 0],
@@ -274,28 +257,16 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
         Self::try_scoped(source, context, output)
     }
     fn seed<'a, I: Copy, R: Copy>(
-        output: slot::raw::Vacant<'a, Self::Open<I, R>>,
+        output: slot::Vacant<'a, Self::Open<I, R>>,
         context: Id<'d>,
         source: flow::raw::Segments<'d, I, R>,
         _: &mut [AsciiU64; 0],
     ) -> Installed<'a, Self::Open<I, R>, BranchError<Self::InitError, Self::JoinError>> {
-        let mut owner = match Self::try_feed(context, output) {
-            Ok(owner) => owner,
-            Err(error) => {
-                drop(source);
-                return Err(BranchError::First(error));
-            }
-        };
-        if let Err(rejected) = owner.get_mut().try_push(source) {
-            let (source, error) = rejected.into_parts();
-            drop(source);
-            drop(owner);
-            return Err(BranchError::Second(error));
-        }
-        Ok(owner)
+        segment::Decoder::try_scoped(source, context, output)
+            .map_err(|error| BranchError::Second(segment::PushError::Allocation(error)))
     }
     unsafe fn close_at<'a, I: Copy, R: Copy>(
-        mut output: slot::raw::Vacant<'a, Self>,
+        mut output: slot::Vacant<'a, Self>,
     ) -> slot::Occupied<'a, Self> {
         const {
             assert!(size_of::<Self::Open<I, R>>() == size_of::<Self>());
@@ -303,18 +274,12 @@ impl<'d, T: segment::Decode<Id<'d>>> Codec<'d> for segment::Decoder<'d, T, Id<'d
         }
         // SAFETY: the decoder's equal layouts retain their initialized phase in this one vacancy.
         let owner = unsafe {
-            slot::raw::Vacant::new(
-                &mut *output
-                    .get_mut()
-                    .as_mut_ptr()
-                    .cast::<MaybeUninit<Self::Open<I, R>>>(),
-            )
-            .assume_init()
+            slot::raw::Adopt::occupied(output.get_mut().as_mut_ptr().cast::<Self::Open<I, R>>())
         };
         let owner = Self::close(owner);
         owner.into_uninit();
         // SAFETY: closing the decoder preserves every initialized field of this final layout.
-        unsafe { output.assume_init() }
+        unsafe { slot::raw::Init::assume_init(output) }
     }
 
     fn poll_open<I: Copy, R: Copy, B: admit::Extent, O: credit::Origin, E: credit::Evidence>(

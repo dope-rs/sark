@@ -53,9 +53,24 @@ impl Value {
     pub fn from_span(value: record::Span<'_>) -> Self {
         let mut scan = Self::new();
         let (first, second) = value.parts();
-        scan.extend(first);
-        scan.extend(second);
+        scan.run(first);
+        scan.run(second);
         scan
+    }
+
+    fn run(&mut self, bytes: &[u8]) {
+        let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+            return;
+        };
+        let text = bytes
+            .iter()
+            .fold(true, |text, &byte| text & crate::field::Error::is_text(byte));
+        let led = matches!(self.0, State::Empty) & matches!(first, b' ' | b'\t');
+        self.0 = match (self.0, text & !led, last) {
+            (State::Invalid, ..) | (_, false, _) => State::Invalid,
+            (_, true, b' ' | b'\t') => State::Whitespace,
+            (_, true, _) => State::Text,
+        };
     }
 }
 
@@ -82,13 +97,13 @@ impl write::Sink for Value {
     }
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.extend(bytes);
+        self.run(bytes);
         Ok(())
     }
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
         for bytes in slices {
-            self.extend(bytes);
+            self.run(bytes);
         }
         Ok(())
     }

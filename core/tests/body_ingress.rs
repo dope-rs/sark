@@ -22,7 +22,7 @@ fn failed_join_keeps_credit() {
         .expect("native metadata");
         let mut storage = MaybeUninit::uninit();
         let body = flow::raw::Receiver::<'_, Segmented, (), Infallible>::start(
-            slot::raw::Vacant::new(&mut storage),
+            slot::Vacant::new(&mut storage),
             Default::default(),
             BodyStorage::retained(6).expect("unfinished body"),
         );
@@ -39,7 +39,7 @@ fn failed_join_keeps_credit() {
                     &mut ledger,
                     &mut trace,
                     segments::raw::Data::new(Shared::<resident::State<'_>>::from(bytes.as_slice())),
-                    root.get(),
+                    &root,
                     LIMITS,
                     LIMITS,
                 )
@@ -105,9 +105,10 @@ fn completion_keeps_owners() {
         Account::new().scope(|mut ledger| {
             let pool = pool::Pool::try_new(1, 8).expect("one retained input slot");
             let source = pool
-                .try_copy(b"abc")
+                .try_copy_mut(b"abc")
                 .expect("input fits")
-                .expect("vacant slot");
+                .expect("vacant slot")
+                .freeze();
             let pointer = source.as_ref().as_ptr();
             let mut storage = MaybeUninit::uninit();
             let mut body = BodyStorage::<Segmented>::start(

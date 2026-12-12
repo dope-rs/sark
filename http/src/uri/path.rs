@@ -1,8 +1,9 @@
 use std::num::NonZero;
 
-use crate::{field::metadata::map::record, uri::Source};
-
-const LANE: usize = 16;
+use crate::{
+    field::{metadata::map::record, scan},
+    uri::Source,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -17,6 +18,22 @@ pub enum Error {
     },
 }
 
+impl Error {
+    pub(crate) fn relative(self, base: usize) -> Self {
+        match self {
+            Self::Byte { at, byte } => Self::Byte {
+                at: at - base,
+                byte,
+            },
+            Self::Escape { at, first, second } => Self::Escape {
+                at: at - base,
+                first,
+                second,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Plan {
     end: usize,
@@ -24,6 +41,10 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) const fn new(end: usize, query: Option<NonZero<usize>>) -> Self {
+        Self { end, query }
+    }
+
     pub(crate) const fn end(self) -> usize {
         self.end
     }
@@ -40,12 +61,6 @@ impl Plan {
     }
 }
 
-pub(crate) enum Outcome {
-    Complete(Plan),
-    Incomplete,
-    Invalid(Error),
-}
-
 #[repr(transparent)]
 pub(crate) struct Scan<'a>(&'a [u8]);
 
@@ -54,79 +69,13 @@ impl<'a> Scan<'a> {
         Self(bytes)
     }
 
-    pub(crate) fn prefix(self) -> Outcome {
-        match run::<true>(self.0) {
-            Ok(Stage::Found(plan)) => Outcome::Complete(plan),
-            Ok(Stage::Exhausted(_)) => Outcome::Incomplete,
-            Err(error) => Outcome::Invalid(error),
-        }
-    }
-
     /// Parses the whole input; reaching its end is a completed plan.
     pub(crate) fn complete(self) -> Result<Plan, Error> {
-        let len = self.0.len();
-        match run::<false>(self.0)? {
-            Stage::Found(plan) => Ok(plan),
-            Stage::Exhausted(query) => Ok(Plan { end: len, query }),
-        }
+        whole(self.0)
     }
 
-    pub(super) fn locate(self, start: usize, query: bool) -> Progress {
-        let Some(input) = self.0.get(start..) else {
-            return Progress::End;
-        };
-        let (lanes, tail) = input.as_chunks::<LANE>();
-        let Some((first, rest)) = lanes.split_first() else {
-            return Progress::Tail(start);
-        };
-        if let Some(offset) = Self::first(Self::mask(*first, query)) {
-            return Progress::Special(start + offset);
-        }
-        let mut index = start + LANE;
-        let (groups, rest) = rest.as_chunks::<4>();
-        for group in groups {
-            let masks = group.map(|chunk| Self::mask(chunk, query));
-            if masks[0] | masks[1] | masks[2] | masks[3] != 0 {
-                for (lane, mask) in masks.into_iter().enumerate() {
-                    if let Some(offset) = Self::first(mask) {
-                        return Progress::Special(index + lane * LANE + offset);
-                    }
-                }
-            }
-            index += 4 * LANE;
-        }
-        for lane in rest {
-            if let Some(offset) = Self::first(Self::mask(*lane, query)) {
-                return Progress::Special(index + offset);
-            }
-            index += LANE;
-        }
-        if tail.is_empty() {
-            Progress::End
-        } else {
-            Progress::Tail(index)
-        }
-    }
-
-    /// Offset of the first nonzero byte in a little-endian lane bitmap.
-    fn first(bits: u128) -> Option<usize> {
-        (bits != 0).then(|| bits.trailing_zeros() as usize / u8::BITS as usize)
-    }
-
-    fn mask(chunk: [u8; LANE], query: bool) -> u128 {
-        u128::from_le_bytes(chunk.map(|byte| u8::from(!Self::is_path(byte, query)).wrapping_neg()))
-    }
-
-    fn is_path(byte: u8, query: bool) -> bool {
-        byte.is_ascii_alphabetic()
-            | (byte.wrapping_sub(b'&') <= b';' - b'&')
-            | (byte == b'!')
-            | (byte == b'$')
-            | (byte == b'=')
-            | (byte == b'@')
-            | (byte == b'_')
-            | (byte == b'~')
-            | (query & (byte == b'?'))
+    pub(crate) fn front<const LINE: bool>(self, rest: &'a [u8]) -> Result<&'a [u8], Error> {
+        tail::<LINE, true, _>(self.0.len(), rest).map(|(end, _query)| end)
     }
 }
 
@@ -139,83 +88,103 @@ pub(crate) fn complete_span(value: record::Span<'_>) -> Result<Plan, Error> {
     if first.is_empty() {
         return Scan::new(second).complete();
     }
-    match run::<false>(value)? {
-        Stage::Found(plan) => Ok(plan),
-        Stage::Exhausted(query) => Ok(Plan {
-            end: value.len(),
-            query,
-        }),
-    }
+    whole(value)
 }
 
-fn run<'a, const PREFIX: bool>(source: impl Source<'a>) -> Result<Stage, Error> {
-    let mut cursor = 0;
+fn whole<'a>(value: impl Source<'a>) -> Result<Plan, Error> {
+    let (_, query) = tail::<false, false, _>(value.len(), value.after::<{ scan::PATH }>())?;
+    Ok(Plan {
+        end: value.len(),
+        query,
+    })
+}
+
+fn tail<'a, const PREFIX: bool, const STOP: bool, S: Source<'a>>(
+    len: usize,
+    mut rest: S,
+) -> Result<(S, Option<NonZero<usize>>), Error> {
     let mut query = None;
     loop {
-        let in_query = query.is_some();
-        let at = match source.locate(cursor, in_query) {
-            Progress::Special(at) => at,
-            Progress::Tail(at) => {
-                let Some(tail) = source.sub(at, source.len()) else {
-                    return Ok(Stage::Exhausted(query));
-                };
-                let Some(offset) = tail
-                    .span()
-                    .iter()
-                    .position(|byte| !Scan::is_path(*byte, in_query))
-                else {
-                    return Ok(Stage::Exhausted(query));
-                };
-                at + offset
-            }
-            Progress::End => return Ok(Stage::Exhausted(query)),
+        let Some(byte) = rest.get(0) else {
+            return Ok((rest, query));
         };
-        let Some(byte) = source.get(at) else {
-            return Ok(Stage::Exhausted(query));
-        };
-        match byte {
-            b' ' if PREFIX => return Ok(Stage::Found(Plan { end: at, query })),
-            b'?' if !in_query => {
-                cursor = at + 1;
-                query = NonZero::new(cursor);
+        let at = len - rest.len();
+        let skip = match byte {
+            b' ' if PREFIX => return Ok((rest, query)),
+            b'?' if STOP => return Ok((rest, None)),
+            b'?' => {
+                query = NonZero::new(at + 1);
+                1
             }
-            b'%' => match escape(source, at) {
-                Ok(next) => cursor = next,
-                Err(Error::Escape { first, second, .. })
-                    if PREFIX
-                        && second.is_none()
-                        && first.is_none_or(|byte| byte.is_ascii_hexdigit()) =>
-                {
-                    return Ok(Stage::Exhausted(query));
-                }
-                Err(error) => return Err(error),
-            },
+            b'%' if escape::<PREFIX>(at, rest.get(1), rest.get(2))? => 3,
+            b'%' => return Ok((rest, query)),
             byte => return Err(Error::Byte { at, byte }),
-        }
+        };
+        let Some(next) = rest.sub(skip, rest.len()) else {
+            return Ok((rest, query));
+        };
+        rest = if query.is_some() {
+            next.after::<{ scan::QUERY }>()
+        } else {
+            next.after::<{ scan::PATH }>()
+        };
     }
 }
 
-fn escape<'a>(source: impl Source<'a>, at: usize) -> Result<usize, Error> {
-    let first = at.checked_add(1).and_then(|index| source.get(index));
-    let second = at.checked_add(2).and_then(|index| source.get(index));
+fn escape<const PREFIX: bool>(
+    at: usize,
+    first: Option<u8>,
+    second: Option<u8>,
+) -> Result<bool, Error> {
     if first.is_some_and(|byte| byte.is_ascii_hexdigit())
         && second.is_some_and(|byte| byte.is_ascii_hexdigit())
     {
-        return at.checked_add(3).ok_or(Error::Escape { at, first, second });
+        Ok(true)
+    } else if PREFIX && second.is_none() && first.is_none_or(|byte| byte.is_ascii_hexdigit()) {
+        Ok(false)
+    } else {
+        Err(Error::Escape { at, first, second })
     }
-    Err(Error::Escape { at, first, second })
 }
 
-pub(super) enum Progress {
-    Special(usize),
-    Tail(usize),
-    End,
+pub(crate) fn field<const LINE: bool>(bytes: &[u8], start: usize) -> Result<(&[u8], &[u8]), Error> {
+    let rest = query_end::<LINE, true>(bytes, start)?;
+    let value = &bytes[..bytes.len() - rest.len()];
+    Ok((value, rest.strip_prefix(b"&").unwrap_or(rest)))
 }
 
-/// Terminal of one scan: a located terminator, or the input running out.
-enum Stage {
-    Found(Plan),
-    Exhausted(Option<NonZero<usize>>),
+pub(crate) fn query_end<const LINE: bool, const FIELD: bool>(
+    bytes: &[u8],
+    start: usize,
+) -> Result<&[u8], Error> {
+    let after = |bytes| {
+        if FIELD {
+            scan::after::<{ scan::COMPONENT }>(bytes)
+        } else {
+            scan::after::<{ scan::QUERY }>(bytes)
+        }
+    };
+    let mut rest = after(bytes);
+    loop {
+        let len = bytes.len() - rest.len();
+        match rest {
+            [] => return Ok(rest),
+            [b'&', ..] if FIELD => return Ok(rest),
+            [b' ', ..] if LINE => return Ok(rest),
+            [b'%', tail @ ..] => {
+                if !escape::<LINE>(start + len, tail.first().copied(), tail.get(1).copied())? {
+                    return Ok(rest);
+                }
+                rest = after(&tail[2..]);
+            }
+            [byte, ..] => {
+                return Err(Error::Byte {
+                    at: start + len,
+                    byte: *byte,
+                });
+            }
+        }
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<Scan<'_>>() == core::mem::size_of::<&[u8]>());

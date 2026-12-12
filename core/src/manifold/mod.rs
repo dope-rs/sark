@@ -1,8 +1,11 @@
-use core::{convert::Infallible, marker::PhantomData, mem};
+use core::{convert::Infallible, mem};
 
 use o3::buffer::{resident::bound, segments, storage};
 use sark_http::{
-    payload::response::{declared, dispatch},
+    payload::response::{
+        declared,
+        dispatch::{self, route::PolicyOf},
+    },
     payload::{compress, fixed},
     request,
 };
@@ -10,6 +13,7 @@ use sark_http::{
 use crate::route;
 
 pub mod client;
+pub mod lane;
 pub mod raw;
 pub mod schedule;
 pub mod server;
@@ -33,16 +37,11 @@ impl EmptyState {
     pub const REF: &'static Self = &Self;
 }
 
-/// The built-in unit request and its input-independent declared reply.
-pub struct Declaration<R: ?Sized>(PhantomData<fn(&R) -> &R>);
-
-pub trait Route<State>: Sized {
+pub trait Route<State>: Sized + PolicyOf {
     type Request: route::Schema;
     type Kind;
     type Stream<'d>: dispatch::Extent<Self::Kind>;
     type Bound<'d>: bound::Bound + 'd;
-
-    const DECLARATION: Option<Declaration<Self>> = None;
 }
 
 pub trait Invoke<'d, State, B, Ranges: Copy + 'd = ()>:
@@ -75,8 +74,6 @@ impl<D: declared::Spec, State> Route<State> for D {
     type Kind = dispatch::Sync;
     type Stream<'d> = dispatch::Never;
     type Bound<'d> = <declared::Reply<D> as dispatch::Emit<'d, 'd, D>>::Bound;
-
-    const DECLARATION: Option<Declaration<Self>> = Some(Declaration(PhantomData));
 }
 
 impl<'d, D: declared::Spec, State, Ranges: Copy + 'd>

@@ -1,6 +1,6 @@
 //! Lossless absolute-URI and client-target proofs.
 
-use std::{fmt, num, str};
+use std::{num, str};
 
 use o3::alloc;
 
@@ -198,54 +198,6 @@ impl Target {
         Self::join(head, "", raw, origin)
     }
 
-    pub fn from_host(
-        host: &str,
-        port: Option<num::NonZero<u16>>,
-        origin: Origin<'_>,
-    ) -> Result<Self, Error> {
-        let brackets = !host.starts_with('[') && host.contains(':');
-        let length = host.len() + usize::from(brackets) * 2;
-        let host_end = if brackets {
-            if !uri::Authority::is_ip(host.as_bytes()) {
-                return Err(Error::Authority(uri::Error::InvalidHost));
-            }
-            length
-        } else {
-            if host.is_empty() && port.is_some() {
-                return Err(Error::Authority(uri::Error::InvalidHost));
-            }
-            let len = uri::host_end(host.as_bytes()).map_err(Error::Authority)?;
-            if port.is_some() && len != host.len() {
-                return Err(Error::Authority(uri::Error::InvalidPort));
-            }
-            len
-        };
-        let mut digits = fmt::NumBuffer::new();
-        let port = port.map(|port| port.get().format_into(&mut digits));
-        let end = length + port.map_or(0, |port| port.len() + 1);
-        let (left, right) = if brackets { ("[", "]") } else { ("", "") };
-        let sep = if port.is_some() { ":" } else { "" };
-        let bytes = [
-            left,
-            host,
-            right,
-            sep,
-            port.unwrap_or_default(),
-            origin.prefix(),
-            origin.value,
-        ];
-        let output = raw::Parts::new(&bytes)?;
-        let path_end = end.checked_add(origin.path_end()).ok_or(Error::Length)?;
-        let head = Head::new(None, host_end, end)?;
-        let path_end = narrow(path_end)?;
-        let value = output.try_copy()?;
-        Ok(Self {
-            value,
-            head,
-            path_end,
-        })
-    }
-
     pub fn scheme_str(&self) -> Option<&str> {
         raw::scheme(self)
     }
@@ -268,23 +220,12 @@ impl Target {
         raw::host(self)
     }
 
-    pub fn host(&self) -> &str {
-        let host = self.host_raw();
-        host.strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(host)
-    }
-
     pub fn path(&self) -> &str {
         raw::path(self)
     }
 
     pub fn path_query(&self) -> &str {
         raw::origin(self)
-    }
-
-    pub fn query(&self) -> Option<&str> {
-        raw::query(self)
     }
 
     pub fn retarget(self, raw: &str) -> Result<Self, Error> {

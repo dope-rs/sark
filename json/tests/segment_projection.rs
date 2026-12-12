@@ -1,4 +1,4 @@
-use std::num::NonZero;
+use std::{mem::MaybeUninit, num::NonZero};
 use std::{ops::ControlFlow, task::Poll};
 pub mod common;
 
@@ -7,6 +7,10 @@ use common::{
     segment::{Projected, RawField},
 };
 use dope_test::alloc::Tracker;
+use o3::{
+    buffer::{hold::raw::Set, segments::raw::Data, storage::Shared},
+    mem::slot::Vacant,
+};
 use sark_json::{Error, parsing, segment::Decoder};
 
 #[global_allocator]
@@ -57,13 +61,25 @@ fn split_budget() {
 
 #[test]
 fn projection_capacity() {
-    let mut decoder = Decoder::<Projected>::new(br#"{"value":{}}"#.try_split(9).expect("segments"))
-        .expect("decoder");
-    let (result, (allocs, _)) =
-        Tracker::usage(|| decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())));
+    let owner = Shared::try_copy(br#"{_"value":[_1,"#).expect("range owner");
+    let ranges = Set::try_new(&owner, &[(0u32, 1), (2, 11), (12, 14)], 12).expect("ranges");
+    let mut output = MaybeUninit::uninit();
+    let mut decoder = Decoder::<Projected>::feed((), Vacant::new(&mut output));
+    for part in [
+        ranges.try_retain().expect("retain"),
+        Data::new(Shared::try_copy(b"2]}").expect("tail").into()),
+    ] {
+        assert!(decoder.get_mut().try_push(part).is_ok());
+    }
+    let mut decoder = Decoder::<Projected>::close(decoder);
+    let (result, (allocs, _)) = Tracker::usage(|| {
+        decoder
+            .get_mut()
+            .poll(NonZero::<usize>::MAX, ControlFlow::Break(()))
+    });
     assert!(matches!(
         result,
         Poll::Ready(Ok(ControlFlow::Break(((), _))))
     ));
-    assert_eq!(allocs, 1);
+    assert_eq!(allocs, 2);
 }

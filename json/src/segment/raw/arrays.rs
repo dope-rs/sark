@@ -1,156 +1,97 @@
 use std::{
-    marker, mem,
+    convert::Infallible,
+    marker,
+    mem::{self, MaybeUninit},
     num::NonZero,
-    ops::{self, ControlFlow},
+    ops::ControlFlow,
+    ptr,
     task::Poll,
 };
 
-use o3::{alloc, buffer::storage, mem::slot};
+use o3::{
+    alloc::{self, BoxExt},
+    buffer::storage,
+    mem::slot,
+};
 
 use crate::{
     Error, Nesting,
-    input::is_whitespace,
+    input::is_delimiter,
     segment::{
-        Admitted, Atom, Cursor, Decode, Decoder, End, Nested, Outcome,
-        cursor::{Advance, Replay},
+        Atom, Cursor, Decode, Layout, Nested, Outcome, Sequence, State,
+        cursor::Replay,
         frames::{self, Capture, Captured, Frames, Mode},
         input::{Input, Split},
-        is_delimiter, nested,
+        nested,
+        scanner::{Object, Released, Stream},
     },
     source::string::Scan,
 };
 
-trait Sequence: Sized {
-    const FIRST: Self;
-    const NEXT: Self;
-    const TRAILING: Self;
-    const RELEASE: Self;
+#[repr(transparent)]
+pub(in crate::segment) struct Spare<'d, S, F: Layout>(Box<MaybeUninit<super::Phase<'d, S, (), F>>>);
 
-    fn open(
-        &mut self,
-        cursor: &mut Cursor,
-        input: &Input<'_>,
-        left: &mut usize,
-    ) -> crate::Result<()> {
-        let (byte, advance) = cursor.read(input).ok_or(Error::Invalid)?;
-        if byte == b'[' {
-            *self = Self::FIRST;
-        } else if !is_whitespace(byte) {
-            return Err(Error::Invalid);
-        }
-        cursor.advance(advance);
-        *left -= 1;
-        Ok(())
+impl<'d, S, F: Layout> Spare<'d, S, F> {
+    fn try_new() -> crate::Result<Self> {
+        Ok(Self(
+            BoxExt::try_new(MaybeUninit::uninit()).map_err(Error::Exhausted)?,
+        ))
     }
 
-    fn element(
-        &mut self,
-        cursor: &mut Cursor,
-        input: &Input<'_>,
-        end: End,
-        left: &mut usize,
-    ) -> crate::Result<Option<(u8, Advance)>> {
-        let (byte, advance) = cursor.read(input).ok_or(Error::Invalid)?;
-        if end == End::Allowed && byte == b']' {
-            *self = Self::TRAILING;
-        } else if !is_whitespace(byte) {
-            return Ok(Some((byte, advance)));
+    // SAFETY: the caller relinquishes the completed row's field table.
+    unsafe fn prepare(
+        mut self,
+        input: Input<'d>,
+        table: &super::Selection<F>,
+    ) -> Box<super::Phase<'d, S, (), F>> {
+        unsafe {
+            super::prepare(self.0.as_mut_ptr(), input, table, Stream::new(), ());
+            self.0.assume_init()
         }
-        cursor.advance(advance);
-        *left -= 1;
-        Ok(None)
     }
 
-    fn delimit(
-        &mut self,
-        cursor: &mut Cursor,
-        input: &Input<'_>,
-        left: &mut usize,
-    ) -> crate::Result<()> {
-        let (byte, advance) = cursor.read(input).ok_or(Error::Invalid)?;
-        match byte {
-            b',' => *self = Self::NEXT,
-            b']' => *self = Self::TRAILING,
-            _ if is_whitespace(byte) => {}
-            _ => return Err(Error::Invalid),
-        }
-        cursor.advance(advance);
-        *left -= 1;
-        Ok(())
+    // SAFETY: polling the worker consumed its last active payload.
+    unsafe fn recycle(worker: Box<super::Phase<'d, S, (), F>>) -> Self {
+        let pointer = Box::into_raw(worker).cast();
+        Self(unsafe { Box::from_raw(pointer) })
     }
-
-    fn tail(
-        &mut self,
-        cursor: &mut Cursor,
-        input: &Input<'_>,
-        left: &mut usize,
-    ) -> crate::Result<()> {
-        if cursor.absolute == input.len() {
-            *self = Self::RELEASE;
-        } else {
-            let (byte, advance) = cursor.read(input).ok_or(Error::Invalid)?;
-            if !is_whitespace(byte) {
-                return Err(Error::Invalid);
-            }
-            cursor.advance(advance);
-            *left -= 1;
-        }
-        Ok(())
-    }
-}
-
-impl Sequence for frames::State {
-    const FIRST: Self = Self::Element { end: End::Allowed };
-    const NEXT: Self = Self::Element {
-        end: End::Forbidden,
-    };
-    const TRAILING: Self = Self::Trailing;
-    const RELEASE: Self = Self::Release;
-}
-
-impl<T: Decode<C>, C: Copy> Sequence for nested::State<'_, T, C> {
-    const FIRST: Self = Self::Element { end: End::Allowed };
-    const NEXT: Self = Self::Element {
-        end: End::Forbidden,
-    };
-    const TRAILING: Self = Self::Trailing;
-    const RELEASE: Self = Self::Release;
 }
 
 fn capture<'d, C: frames::Context, F: Capture<C>>(
     frames: &mut Frames<'d, C, F>,
-    range: ops::Range<usize>,
+    start: Cursor,
+    end: usize,
     removed: usize,
 ) -> crate::Result<()> {
-    alloc::VecExt::try_reserve(&mut frames.values, 1).map_err(Error::Allocation)?;
+    let len = end - start.absolute;
+    let slot = alloc::VecExt::try_vacant::<true>(&mut frames.values).map_err(Error::Allocation)?;
     let owned = if removed == 0 {
-        frames.input.try_own(range.clone())?
+        start.try_own(&frames.input, len)?
     } else {
         None
     };
-    if let Some(shared) = owned {
-        store(frames, shared);
+    frames.state = if let Some(shared) = owned {
+        store::<C, F>(slot, frames.context, shared)
     } else {
-        let output = alloc::VecExt::try_new(range.len() - removed).map_err(Error::Allocation)?;
-        let cursor = Cursor::at(&frames.input, range.start).ok_or(Error::Invalid)?;
-        frames.state = frames::State::Copy(Replay::new(cursor, range.end, output, removed != 0));
-    }
+        let output = alloc::VecExt::try_new(len - removed).map_err(Error::Allocation)?;
+        frames::State::Copy(Replay::new(start, end, output, removed != 0))
+    };
     Ok(())
 }
 
-fn store<'d, C: frames::Context, F: Capture<C>>(
-    frames: &mut Frames<'d, C, F>,
+fn store<C: frames::Context, F: Capture<C>>(
+    slot: alloc::raw::Vacant<'_, F::Value>,
+    context: C,
     bytes: storage::Shared,
-) {
-    // SAFETY: capture reserved this slot; copying preserves the exclusive values table.
-    (unsafe { alloc::raw::Vacant::new(&mut frames.values) }).insert(F::bind(
-        frames.context,
+) -> frames::State {
+    slot.insert(F::bind(
+        context,
         Captured {
             bytes,
             marker: marker::PhantomData,
         },
     ));
-    frames.state = frames::State::Delimiter;
+    frames::State::Array(Sequence::Delimiter)
 }
 
 fn frames<'d, C: frames::Context, F: Capture<C>>(
@@ -159,61 +100,55 @@ fn frames<'d, C: frames::Context, F: Capture<C>>(
 ) -> crate::Result<ControlFlow<Vec<F::Value>>> {
     let mut left = budget.get();
     while let Some(budget) = NonZero::new(left) {
-        let input = &frames.input;
+        let input = &mut frames.input;
         match &mut frames.state {
             frames::State::Failed(_) => break,
-            frames::State::Leading => frames.state.open(&mut frames.cursor, input, &mut left)?,
-            frames::State::Element { end } => {
-                let end = *end;
-                if let Some((byte, advance)) =
-                    frames
-                        .state
-                        .element(&mut frames.cursor, input, end, &mut left)?
-                {
-                    if byte == b'"' {
-                        frames.cursor.advance(advance);
-                        left -= 1;
-                        frames.state = frames::State::String {
-                            start: frames.cursor.absolute,
-                            string: Scan::new(input.is_admitted()),
-                        };
-                    } else if F::MODE != Mode::Raw {
-                        return Err(Error::Invalid);
-                    } else if matches!(byte, b'{' | b'[') {
-                        let nesting = if input.is_admitted() {
-                            Nesting::admitted()
-                        } else {
-                            Nesting::start(byte)?
-                        };
-                        let start = frames.cursor.absolute;
-                        frames.cursor.advance(advance);
-                        left -= 1;
-                        frames.state = frames::State::Compound { start, nesting };
-                    } else {
-                        let atom = Atom::new(byte, false)?;
-                        frames.state = frames::State::Atom {
-                            start: frames.cursor.absolute,
-                            atom,
-                        };
+            frames::State::Array(seq) => {
+                let (byte, start) = match seq.next(&mut frames.cursor, input, &mut left)? {
+                    Poll::Pending => break,
+                    Poll::Ready(None) => {
+                        return Ok(ControlFlow::Break(mem::take(&mut frames.values)));
                     }
+                    Poll::Ready(Some(element)) => element,
+                };
+                if byte == b'"' {
+                    frames.state = frames::State::String {
+                        start: if F::MODE == Mode::Raw {
+                            start
+                        } else {
+                            frames.cursor
+                        },
+                        string: Scan::new(input.is_admitted()),
+                    };
+                } else if F::MODE != Mode::Raw {
+                    return Err(Error::Invalid);
+                } else if matches!(byte, b'{' | b'[') {
+                    let nesting = if input.is_admitted() {
+                        Nesting::admitted()
+                    } else {
+                        Nesting::start(byte)?
+                    };
+                    frames.state = frames::State::Compound { start, nesting };
+                } else {
+                    let atom = Atom::new(byte, false)?;
+                    frames.state = frames::State::Atom { start, atom };
                 }
             }
             frames::State::String { start, string } => {
                 let (byte, advance) = frames.cursor.read(input).ok_or(Error::Invalid)?;
                 let decoded = string.step(byte)?;
                 if decoded.is_none() {
-                    let (range, removed) = match F::MODE {
-                        Mode::Raw => (*start - 1..frames.cursor.absolute + 1, 0),
+                    let (end, removed) = match F::MODE {
+                        Mode::Raw => (frames.cursor.absolute + 1, 0),
                         Mode::Plain if string.removed() != 0 => {
                             return Err(Error::Invalid);
                         }
-                        Mode::Plain | Mode::Frame => {
-                            (*start..frames.cursor.absolute, string.removed())
-                        }
+                        Mode::Plain | Mode::Frame => (frames.cursor.absolute, string.removed()),
                     };
                     frames.cursor.advance(advance);
                     left -= 1;
-                    capture(frames, range, removed)?;
+                    let start = *start;
+                    capture(frames, start, end, removed)?;
                 } else {
                     frames.cursor.advance(advance);
                     left -= 1;
@@ -222,9 +157,9 @@ fn frames<'d, C: frames::Context, F: Capture<C>>(
             frames::State::Atom { start, atom } => {
                 let (byte, advance) = frames.cursor.read(input).ok_or(Error::Invalid)?;
                 if is_delimiter(byte) {
-                    atom.finish()?;
-                    let range = *start..frames.cursor.absolute;
-                    capture(frames, range, 0)?;
+                    atom.finish::<()>()?;
+                    let start = *start;
+                    capture(frames, start, frames.cursor.absolute, 0)?;
                 } else {
                     *atom = atom.step(byte)?;
                     frames.cursor.advance(advance);
@@ -232,31 +167,20 @@ fn frames<'d, C: frames::Context, F: Capture<C>>(
                 }
             }
             frames::State::Compound { start, nesting } => {
-                let (byte, advance) = frames.cursor.read(input).ok_or(Error::Invalid)?;
-                let done = nesting.step(byte)?;
-                frames.cursor.advance(advance);
-                left -= 1;
-                if done {
-                    let range = *start..frames.cursor.absolute;
-                    capture(frames, range, 0)?;
+                if frames.cursor.compound(input, nesting, &mut left)? {
+                    let start = *start;
+                    capture(frames, start, frames.cursor.absolute, 0)?;
                 }
             }
             frames::State::Copy(replay) => {
                 if replay.is_done() {
                     let shared = replay.try_finish()?;
-                    store(frames, shared);
+                    // SAFETY: capture reserved this slot; copying preserves the exclusive values table.
+                    let slot = unsafe { alloc::raw::Vacant::new(&mut frames.values) };
+                    frames.state = store::<C, F>(slot, frames.context, shared);
                 } else {
                     let copied = replay.try_copy(input, budget)?;
                     left -= copied.get();
-                }
-            }
-            frames::State::Delimiter => {
-                frames.state.delimit(&mut frames.cursor, input, &mut left)?
-            }
-            frames::State::Trailing => frames.state.tail(&mut frames.cursor, input, &mut left)?,
-            frames::State::Release => {
-                if frames.input.release(&mut left).is_ready() {
-                    return Ok(ControlFlow::Break(mem::take(&mut frames.values)));
                 }
             }
         }
@@ -270,68 +194,109 @@ fn nested<'d, T: Decode<C>, C: Copy>(
 ) -> Result<ControlFlow<Vec<T>>, crate::parsing::Error<'d>> {
     let mut left = budget.get();
     while let Some(work) = NonZero::new(left) {
-        let input = &rows.input;
+        let input = &mut rows.input;
+        let phase = ptr::addr_of_mut!(rows.state);
         match &mut rows.state {
-            nested::State::Leading => rows.state.open(&mut rows.cursor, input, &mut left)?,
-            nested::State::Element { end } => {
-                let end = *end;
-                if let Some((byte, advance)) =
-                    rows.state
-                        .element(&mut rows.cursor, input, end, &mut left)?
-                {
-                    if !matches!(byte, b'{' | b'[') {
-                        return Err(Error::Invalid.into());
+            nested::State::Array(seq) => {
+                let (byte, start) = match seq.next(&mut rows.cursor, input, &mut left)? {
+                    Poll::Pending => break,
+                    Poll::Ready(None) => {
+                        return Ok(ControlFlow::Break(mem::take(&mut rows.values)));
                     }
-                    let nesting = if input.is_admitted() {
-                        Nesting::admitted()
-                    } else {
-                        Nesting::start(byte)?
+                    Poll::Ready(Some(element)) => element,
+                };
+                let next = match byte {
+                    b'{' => nested::State::Object {
+                        row: nested::Row {
+                            scan: Some((start, State::NameOrEnd)),
+                            parts: None,
+                        },
+                        table: super::Selection::new(super::Table::slots()),
+                    },
+                    b'[' if !input.is_admitted() => nested::State::Invalid(Nesting::start(byte)?),
+                    _ => return Err(Error::Invalid.into()),
+                };
+                // SAFETY: the active Array contains only the Copy sequence.
+                unsafe { phase.write(next) };
+            }
+            nested::State::Invalid(nesting) => {
+                if rows.cursor.compound(input, nesting, &mut left)? {
+                    return Err(Error::Invalid.into());
+                }
+            }
+            nested::State::Object { row, table } => {
+                if let Some((start, state)) = &mut row.scan {
+                    let last = loop {
+                        if left == 0 {
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                        let last = rows.cursor.segment;
+                        Object::advance::<true>(
+                            state,
+                            table,
+                            T::Fields::declaration(T::SCHEMA),
+                            input,
+                            &mut rows.cursor,
+                            start,
+                            &mut left,
+                        )?;
+                        if matches!(state, State::Trailing) {
+                            break last;
+                        }
                     };
-                    let start = rows.cursor.absolute;
-                    rows.cursor.advance(advance);
-                    left -= 1;
-                    rows.state = nested::State::Group { start, nesting };
-                }
-            }
-            nested::State::Group { start, nesting } => {
-                let (byte, advance) = rows.cursor.read(input).ok_or(Error::Invalid)?;
-                let done = nesting.step(byte)?;
-                rows.cursor.advance(advance);
-                left -= 1;
-                if done {
-                    let parts = Split::new(input, *start..rows.cursor.absolute)?;
+                    let parts = if table.retained == 0 {
+                        None
+                    } else {
+                        Some(Split::between(
+                            input,
+                            start.absolute..rows.cursor.absolute,
+                            start.segment,
+                            last,
+                        )?)
+                    };
+                    row.parts = parts;
+                    row.scan = None;
                     alloc::VecExt::try_reserve(&mut rows.values, 1).map_err(Error::Allocation)?;
-                    rows.state = nested::State::Projecting(parts);
+                }
+                let parts = &mut row.parts;
+                if let Some(split) = parts
+                    && !super::transfer(split, input, &mut left)?
+                {
+                    break;
+                }
+                let slot = match rows.spare.take() {
+                    Some(worker) => worker,
+                    None => Spare::try_new()?,
+                };
+                let input = parts.take().map_or_else(Input::empty, |split| split.output);
+                // SAFETY: the split is consumed and this finished row owns only its field
+                // table. The vacant worker and its infallible initialization precede publication.
+                unsafe {
+                    ptr::write(phase, nested::State::Decoding(slot.prepare(input, table)));
                 }
             }
-            nested::State::Projecting(parts) => {
-                let ready = parts.step(input, &mut left)?;
-                if let Some(input) = ready {
-                    rows.state = nested::State::Starting(Admitted { input });
-                }
-            }
-            nested::State::Starting(input) => {
-                let worker = Decoder::try_admitted(input, rows.context)?;
-                rows.state = nested::State::Decoding(worker);
-            }
-            nested::State::Decoding(worker) => match worker.poll(work, ControlFlow::Break(())) {
+            nested::State::Decoding(worker) => match worker.poll::<T, C, Infallible>(
+                work,
+                ControlFlow::Break(()),
+                rows.context,
+                &mut Released::new(),
+            ) {
                 Poll::Ready(Ok(ControlFlow::Continue(never))) => match never {},
                 Poll::Pending => return Ok(ControlFlow::Continue(())),
                 Poll::Ready(Ok(ControlFlow::Break(((), value)))) => {
-                    // SAFETY: Group reserved this slot; projection and decoding preserve it.
+                    // SAFETY: the completed object scan reserved this slot before starting the materializer.
                     (unsafe { alloc::raw::Vacant::new(&mut rows.values) }).insert(value);
-                    rows.state = nested::State::Delimiter;
+                    // SAFETY: poll consumed the worker state. Transfer its allocation and
+                    // replace the active variant before the parent regains access.
+                    unsafe {
+                        let worker = ptr::read(worker);
+                        ptr::write(phase, nested::State::Array(Sequence::Delimiter));
+                        rows.spare = Some(Spare::recycle(worker));
+                    }
                     return Ok(ControlFlow::Continue(()));
                 }
                 Poll::Ready(Err(error)) => return Err(error),
             },
-            nested::State::Delimiter => rows.state.delimit(&mut rows.cursor, input, &mut left)?,
-            nested::State::Trailing => rows.state.tail(&mut rows.cursor, input, &mut left)?,
-            nested::State::Release => {
-                if rows.input.release(&mut left).is_ready() {
-                    return Ok(ControlFlow::Break(mem::take(&mut rows.values)));
-                }
-            }
         }
     }
     Ok(ControlFlow::Continue(()))
@@ -388,15 +353,16 @@ unsafe impl<'d, T: Decode<C>, C: Copy> super::Materialize<'d, Vec<T>> for Nested
     fn release(&mut self, budget: &mut usize) -> Poll<()> {
         self.error.get_or_insert(Ok(()));
         let state = match &mut self.state {
-            nested::State::Projecting(parts) => parts.release(budget),
-            nested::State::Starting(input) => input.release(budget),
-            nested::State::Decoding(worker) => worker.release(budget),
-            nested::State::Leading
-            | nested::State::Element { .. }
-            | nested::State::Group { .. }
-            | nested::State::Delimiter
-            | nested::State::Trailing
-            | nested::State::Release => Poll::Ready(()),
+            nested::State::Object { row, table } => {
+                if let Some(split) = &mut row.parts
+                    && split.release(budget).is_pending()
+                {
+                    return Poll::Pending;
+                }
+                super::Table::retire(&mut table.values, budget)
+            }
+            nested::State::Decoding(worker) => worker.release::<T>(budget),
+            nested::State::Array(_) | nested::State::Invalid(_) => Poll::Ready(()),
         };
         if state.is_pending() {
             return Poll::Pending;

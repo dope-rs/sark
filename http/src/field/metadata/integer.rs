@@ -32,8 +32,14 @@ impl Continuation {
         }
     }
 
-    pub const fn value(&self) -> u64 {
-        self.value
+    pub(crate) fn try_feed(&mut self, input: &mut &[u8]) -> Result<ControlFlow<u64>, Overflow> {
+        while let Some((&byte, tail)) = input.split_first() {
+            *input = tail;
+            if let ControlFlow::Break(value) = self.try_push(byte)? {
+                return Ok(ControlFlow::Break(value));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
 
     /// Consumes one continuation byte, preserving the accumulator on failure.

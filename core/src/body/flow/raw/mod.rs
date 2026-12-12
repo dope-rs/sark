@@ -8,11 +8,11 @@ mod scalar;
 
 pub use buffer::Buffer;
 pub use codec::Codec;
+pub use failure::Failure;
 pub use ingress::Ingress;
 pub use pages::Pages;
 pub use receiver::Receiver;
 
-pub(super) use failure::Failure;
 pub(super) use scalar::Scalar;
 
 use crate::body::{Transition, credit};

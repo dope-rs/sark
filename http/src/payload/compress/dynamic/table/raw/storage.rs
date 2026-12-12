@@ -1,9 +1,12 @@
 use core::{mem, ptr};
 
-use o3::alloc::{self, tail};
+use o3::{
+    alloc::{self, tail},
+    depot::map::keyed,
+};
 
 use crate::payload::compress::dynamic::{
-    ENTRY_OVERHEAD, hash, index, insert, mode, plan,
+    ENTRY_OVERHEAD, hash, insert, mode, plan,
     plan::layout::Layout,
     table::{self, slot::Slot, state},
 };
@@ -17,28 +20,21 @@ pub(in crate::payload::compress::dynamic) struct Memory<'a, M: mode::Kind> {
     block: tail::raw::View<'a, state::State<M>, u8>,
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::payload::compress::dynamic) struct Parts<'a, M: mode::Kind> {
     pub(in crate::payload::compress::dynamic) state: &'a state::State<M>,
     pub(in crate::payload::compress::dynamic) ledger: &'a [M::Record],
-    pub(in crate::payload::compress::dynamic) index: &'a [u8],
     pub(in crate::payload::compress::dynamic) arena: &'a [u8],
 }
 
 pub(in crate::payload::compress::dynamic) struct PartsMut<'a, M: mode::Kind> {
     pub(in crate::payload::compress::dynamic) state: &'a mut state::State<M>,
     pub(in crate::payload::compress::dynamic) ledger: &'a mut [M::Record],
-    pub(in crate::payload::compress::dynamic) index: &'a mut [u8],
+    pub(in crate::payload::compress::dynamic) index: &'a mut [Option<table::raw::Tip>],
     pub(in crate::payload::compress::dynamic) arena: &'a mut [u8],
 }
 
 impl Storage<mode::Direct> {
-    pub(in crate::payload::compress::dynamic) fn clear(&mut self) {
-        let parts = self.parts_mut();
-        // SAFETY: the same exclusive owner retires both directories and all live records.
-        unsafe { index::raw::reset(&parts.state.layout.index, parts.index) };
-        parts.state.clear();
-    }
-
     pub(in crate::payload::compress::dynamic) fn try_new(
         plan: plan::Plan<mode::Direct>,
         limit: usize,
@@ -46,15 +42,7 @@ impl Storage<mode::Direct> {
     ) -> Result<Self, alloc::Error> {
         let state = state::State::new(plan.layout, limit, seed, ());
         let memory = plan.allocation.try_allocate()?;
-        let block = memory.fill(state, |state, offset| {
-            let start = state.layout.ledger_len as usize;
-            let end = state.layout.arena_start as usize;
-            if offset >= start && offset < end {
-                state.layout.index.byte(offset - start)
-            } else {
-                0
-            }
-        });
+        let block = memory.repeat(state, 0);
         Ok(Self { block })
     }
 }
@@ -148,19 +136,55 @@ impl<'a, M: mode::Kind> Memory<'a, M> {
 
     pub(in crate::payload::compress::dynamic) fn parts(self) -> Parts<'a, M> {
         let state = self.state();
-        let (ledger, index, arena) =
-            planes(&state.layout, self.block.as_slice().as_ptr().cast_mut());
+        let (ledger, _, arena) = planes(&state.layout, self.block.as_slice().as_ptr().cast_mut());
         // SAFETY: the block retains initialized, aligned planes for this shared borrow.
         unsafe {
             Parts {
                 state,
                 ledger: &*ledger,
-                index: &*index,
                 arena: &*arena,
             }
         }
     }
 
+}
+
+impl<'a> Memory<'a, mode::Direct> {
+    fn plane<const N: usize>(self) -> keyed::Cells<&'a [Option<table::raw::Tip>]> {
+        let state = self.state();
+        let (_, index, _) = planes(&state.layout, self.block.as_slice().as_ptr().cast_mut());
+        unsafe { table::raw::Tip::half::<N>(&*index) }
+    }
+
+    pub(in crate::payload::compress::dynamic::table) fn newest<const N: usize>(
+        self,
+        field: [&[u8]; N],
+        tag: u32,
+        first: usize,
+        retained: usize,
+    ) -> Option<usize> {
+        let parts = self.parts();
+        let plane = self.plane::<N>();
+        let tip = plane.get(table::raw::Find::new(parts, field, tag))?;
+        let state = parts.state;
+        let period = state.layout.period;
+        let front = state.entries.front();
+        let mut row = tip.row();
+        let mut relative = row.since(front, period);
+        while (relative as usize) < first {
+            let record = unsafe { parts.ledger.get_unchecked(row.place().index()) };
+            row = record.chain.older::<N>()?;
+            let hop = row.since(front, period);
+            if hop <= relative || hop as usize >= retained {
+                return None;
+            }
+            relative = hop;
+        }
+        ((relative as usize) < retained).then_some(relative as usize)
+    }
+}
+
+impl<'a, M: mode::Kind> Memory<'a, M> {
     pub(in crate::payload::compress::dynamic::table) fn get(
         self,
         index: usize,
@@ -188,23 +212,29 @@ impl<'a, M: mode::Kind> Memory<'a, M> {
 
     /// # Safety
     /// The relative index must be live in this memory.
-    unsafe fn read(self, relative: u32) -> table::raw::Entry<'a, M> {
+    pub(in crate::payload::compress::dynamic::table) unsafe fn read(
+        self,
+        relative: u32,
+    ) -> table::raw::Entry<'a, M> {
         let state = self.state();
-        let physical = state::position(state.layout.period, state.entries.front(), relative);
+        let place = state.entries.front().older(relative, state.layout.period);
         // SAFETY: the caller admits a live relative index in this owner.
-        unsafe { table::raw::Entry::read(self, relative, physical) }
+        unsafe { table::raw::Entry::read(self.parts(), place) }
     }
 }
 
 fn planes<M: mode::Kind>(
     layout: &Layout<M>,
     base: *mut u8,
-) -> (*mut [M::Record], *mut [u8], *mut [u8]) {
+) -> (*mut [M::Record], *mut [Option<table::raw::Tip>], *mut [u8]) {
     let ledger = layout.ledger_len as usize;
     let arena = layout.arena_start as usize;
     (
         ptr::slice_from_raw_parts_mut(base.cast(), ledger / size_of::<M::Record>()),
-        ptr::slice_from_raw_parts_mut(base.wrapping_add(ledger), arena - ledger),
+        ptr::slice_from_raw_parts_mut(
+            base.wrapping_add(ledger).cast(),
+            (arena - ledger) / size_of::<Option<table::raw::Tip>>(),
+        ),
         ptr::slice_from_raw_parts_mut(base.wrapping_add(arena), layout.arena_len as usize),
     )
 }
@@ -217,6 +247,11 @@ const _: () = {
     assert!(
         mem::align_of::<state::State<mode::Staged>>()
             >= mem::align_of::<<mode::Staged as mode::Private>::Record>()
+    );
+    assert!(mem::align_of::<state::State<mode::Direct>>() >= mem::align_of::<Option<table::raw::Tip>>());
+    assert!(
+        mem::size_of::<<mode::Direct as mode::Private>::Record>() % mem::align_of::<Option<table::raw::Tip>>()
+            == 0
     );
     assert!(mem::size_of::<Storage<mode::Direct>>() == mem::size_of::<usize>());
     assert!(mem::size_of::<Storage<mode::Staged>>() == mem::size_of::<usize>());

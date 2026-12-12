@@ -35,7 +35,7 @@ fn generic_members() {
 }
 
 #[test]
-fn encodes_flat_object() {
+fn encodes_and_appends_flat() {
     let name = String::from("A\"B");
     let category = String::from("goods");
     let item = Item::new(&name, &category);
@@ -45,20 +45,13 @@ fn encodes_flat_object() {
     assert_eq!((allocs, bytes), (1, wire.len()));
     assert!(std::ptr::eq(item.name.as_ptr(), name.as_ptr()));
     assert!(std::ptr::eq(item.category.as_ptr(), category.as_ptr()));
-}
 
-#[test]
-fn writes_borrowed_buffer() {
-    let name = String::from("borrowed");
-    let item = Item::new(&name, "goods");
-    let expected = item.try_encode().expect("encode");
     let mut wire = Vec::with_capacity(3 + expected.len());
     wire.extend_from_slice(b"pre");
     let (_, (allocs, bytes)) = Tracker::usage(|| item.try_append(&mut wire).expect("encode"));
     assert_eq!((allocs, bytes), (0, 0));
     assert_eq!(&wire[..3], b"pre");
-    assert_eq!(&wire[3..], expected);
-    assert!(std::ptr::eq(item.name.as_ptr(), name.as_ptr()));
+    assert_eq!(&wire[3..], expected.as_slice());
 }
 
 #[test]
