@@ -22,17 +22,6 @@ impl Key {
         buf
     }
 
-    pub fn apply_next<'buf>(&mut self, buf: &'buf mut [u8]) -> &'buf mut [u8] {
-        raw::apply(self.0, buf);
-        *self = self.advanced(buf.len());
-        buf
-    }
-
-    /// Copies and unmasks the common prefix of both slices.
-    pub fn copy<'dst>(self, dst: &'dst mut [u8], src: &[u8]) -> &'dst mut [u8] {
-        raw::copy(self.0, dst, src)
-    }
-
     pub(crate) fn initializer(self, source: &[u8]) -> raw::Init<'_> {
         raw::Init {
             word: self.0,

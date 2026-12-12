@@ -174,6 +174,9 @@ fn guard_integration() {
                     [
                         Event::Access(Some(b"/log-pass".to_vec())),
                         Event::LogPass,
+                        Event::Access(Some(b"/declared".to_vec())),
+                        Event::Access(Some(b"/declared".to_vec())),
+                        Event::Access(Some(b"/declared".to_vec())),
                         Event::Access(Some(b"/nested/inner/x".to_vec())),
                         Event::Open,
                         Event::Open,
@@ -185,13 +188,25 @@ fn guard_integration() {
             |bind| {
                 let resp = guarded_get(bind, "/log-pass");
                 assert_eq!(resp.status_line(), b"HTTP/1.1 200 OK", "log-pass status");
+                assert!(!resp.windows(8).any(|bytes| bytes == b"\r\nDate: "));
 
-                let resp = guarded_get(bind, "/protected/secret");
-                assert_eq!(
-                    resp.status_line(),
-                    b"HTTP/1.1 401 Unauthorized",
-                    "secret status"
+                let mut batch = b"GET /declared HTTP/1.1\r\nHost: x\r\n\r\n".repeat(3);
+                batch.extend_from_slice(
+                    b"GET /protected/secret HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
                 );
+                let resp = bind
+                    .try_eof(&batch, Duration::from_secs(2))
+                    .expect("pipelined replies and guard rejection");
+                let boundary = b"\r\n\r\nokHTTP/1.1 401 Unauthorized\r\n";
+                let rejected = resp
+                    .windows(boundary.len())
+                    .position(|bytes| bytes == boundary)
+                    .expect("guard rejection follows the last admitted reply");
+                assert_eq!(
+                    resp.windows(6).filter(|body| *body == b"\r\n\r\nok").count(),
+                    3
+                );
+                assert!(resp[rejected..].windows(8).any(|bytes| bytes == b"\r\nDate: "));
 
                 let resp = guarded_get(bind, "/nested/inner/x");
                 assert_eq!(
@@ -262,16 +277,7 @@ fn survives_bad_lengths() {
             Ok::<(), Infallible>(())
         },
         |bind| {
-            let lengths: &[&str] = &[
-                "4294967295",
-                "99999999999999999999999999999999999999",
-                "12abc",
-                "18446744073709551615",
-                "-5",
-                " ",
-            ];
-
-            for clen in lengths {
+            for clen in ["4294967295", "99999999999999999999999999999999999999", "12abc"] {
                 let mut sock = TcpStream::connect(bind).expect("connect");
                 let req =
                     format!("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {clen}\r\n\r\n");

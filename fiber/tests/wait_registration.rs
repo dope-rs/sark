@@ -33,7 +33,7 @@ fn rearms_after_failure() {
             let deadline = client.sleep(Duration::from_secs(3)).expect("wait deadline");
             let wait = Reconnect::new(client.wait_active(), address);
             assert!(matches!(
-                scope.app.drive(Race::new(deadline, wait)),
+                scope.app.drive((),Race::new(deadline, wait)),
                 Ok(Either::Right(Ok(Ok(()))))
             ));
         },
@@ -75,7 +75,7 @@ fn rearms_reserved() {
                         });
                         let result = scope
                             .app
-                            .drive(Race::new(deadline, requests))
+                            .drive((),Race::new(deadline, requests))
                             .expect("drive request tasks");
                         let Either::Right(replies) = result else {
                             panic!("admission wake lost");
@@ -136,7 +136,7 @@ fn ready_survives_cancel() {
             });
             let result = scope
                 .app
-                .drive(Race::new(deadline, waits))
+                .drive((),Race::new(deadline, waits))
                 .expect("drive wait tasks");
             let Either::Right(replies) = result else {
                 panic!("readiness wake lost");
@@ -234,7 +234,7 @@ fn dispatch_survives_cancel() {
                 }
                 path
             });
-            let result = scope.app.drive(Race::new(deadline, Join::new(peer, requests)))
+            let result = scope.app.drive((),Race::new(deadline, Join::new(peer, requests)))
                 .expect("drive request tasks");
             let Either::Right((wire, replies)) = result else {
                 panic!("dispatch wake lost");
@@ -279,12 +279,12 @@ fn dynamic_survives_cancel() {
                             let client = scope.handle;
                             let mut held = scope
                                 .app
-                                .drive(client.stream_get("/held"))
+                                .drive((),client.stream_get("/held"))
                                 .expect("drive held request")
                                 .expect("held stream");
                             let head = scope
                                 .app
-                                .drive(&mut held)
+                                .drive((),&mut held)
                                 .expect("drive held response")
                                 .expect("response head")
                                 .expect("held response");
@@ -296,7 +296,7 @@ fn dynamic_survives_cancel() {
                             let gate = Cell::<Option<Waker<'_>>>::new(None);
                             let mut pool = scope
                                 .app
-                                .drive(batch::Pool::<2>::acquire())
+                                .drive((),batch::Pool::<2>::acquire())
                                 .expect("drive task pool")
                                 .expect("request task pool");
                             let waits = batch::Join::from_fn(&mut pool, |index| {
@@ -337,7 +337,7 @@ fn dynamic_survives_cancel() {
                             let requests = Join::new(release, waits);
                             let result = scope
                                 .app
-                                .drive(Race::new(deadline, requests))
+                                .drive((),Race::new(deadline, requests))
                                 .expect("drive request tasks");
                             let Either::Right(((), replies)) = result else {
                                 panic!("dynamic dispatch wake lost");

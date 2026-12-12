@@ -127,7 +127,7 @@ fn reset_reuses_slot() {
                 move |context, listener| {
                     let server = Server::new(config, 1, State::default());
                     server
-                        .try_run(context, listener, mode::Disabled)
+                        .try_run(context, listener, mode::Disabled(()))
                         .inspect(|()| {
                             if streamed {
                                 assert!(server.state.stream.polls.get() >= 2);

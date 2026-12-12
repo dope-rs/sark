@@ -251,7 +251,7 @@ fn burst_socket_per_request() {
                             Join::new(client.get("/1"), client.get("/2")),
                             Join::new(client.get("/3"), client.get("/4")),
                         );
-                        let ((a, b), (c, d)) = app.app.drive(burst).expect("burst drive");
+                        let ((a, b), (c, d)) = app.app.drive((), burst).expect("burst drive");
                         [a, b, c, d].map(|result| result.expect("burst response").status().as_u16())
                     },
                     &mut Shutdown,

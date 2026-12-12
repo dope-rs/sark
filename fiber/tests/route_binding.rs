@@ -1,4 +1,6 @@
-use dope::core::executor::{Build as _, session::OBSERVE};
+use dope_test::harness::Executor;
+use dope::core::executor::{session::OBSERVE};
+use dope::manifold::network::listener::native::Fixed;
 use dope_test::reclaim::Events;
 pub mod common;
 
@@ -36,35 +38,33 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn duplex_bind_no_gzip() {
     let mut retired = Events::default();
-    ().run(
+    Executor(
+        (),
         settings::Config::for_profile::<sark_fiber::Throughput>(),
-        (),
-        (),
-        &mut retired,
-        |(), _, core| {
-            let driver = core.driver();
-            let clock = date::Clock::new().expect("HTTP date clock");
-            let binding = Binding::new(
-                driver.driver_ref().timer(),
-                owner::Capacity::new(NonZero::<u32>::MIN),
-            );
-            let config = Config::new(1).with_budget(Budget::new(Bound::new(4096), 0));
-            let (bound, allocs) = Tracker::count(|| {
-                SingleDuplexApplication::<KeyTag<0>, 1>::try_new::<Identity, KeyTag<0>, _, _>(
-                    &DUPLEX_STATE,
-                    config,
-                    mode::Disabled,
-                    binding,
-                    policies::HeadOnly,
-                    &clock,
-                )
-            });
-            let bound = bound.expect("duplex application binding");
-            assert_eq!(allocs, 0);
-            hint::black_box(&bound);
-        },
-        |native| native.expect("native lifecycle"),
-    );
+    )
+    .try_run(&mut retired, |core, _: &mut (), _| {
+        let driver = core.driver();
+        let clock = date::Clock::new().expect("HTTP date clock");
+        let binding = Binding::new(
+            driver.driver_ref().timer(),
+            owner::Capacity::new(NonZero::<u32>::MIN),
+        );
+        let config = Config::new(1).with_budget(Budget::new(Bound::new(4096), 0));
+        let (bound, allocs) = Tracker::count(|| {
+            SingleDuplexApplication::<KeyTag<0>, 1>::try_new::<Identity, KeyTag<0>, Fixed, _, _>(
+                &DUPLEX_STATE,
+                config,
+                mode::Disabled(()),
+                binding,
+                policies::HeadOnly,
+                &clock,
+            )
+        });
+        let bound = bound.expect("duplex application binding");
+        assert_eq!(allocs, 0);
+        hint::black_box(&bound);
+    })
+    .expect("native lifecycle");
     assert!(
         retired.0.is_empty(),
         "unexpected retired operations: {:?}",
@@ -99,18 +99,19 @@ fn native_routes() {
                     .expect("H2 resources");
                 let mut reports = Reports::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
                 {
-                    let result = source.run(
-                        layout,
-                        (),
-                        (),
-                        &mut reports,
-                        |(), _, core| {
+                    let result = Executor(source, layout)
+                        .try_run(&mut reports, |core, domains, root| {
                             let mut watch = listener::Watch::new();
                             let driver = core.driver();
                             let hash = HashState::new(driver, listener::Domain::for_listener(0));
                             let (pending, prepared) = plan
                                 .tasks(1)
-                                .prepare_in(Identity, hash, driver)
+                                .prepare_in(
+                                    Identity,
+                                    hash,
+                                    driver,
+                                    root.split().1.split().1.rank::<0>(),
+                                )
                                 .expect("H2 storage");
                             let app = AgnApp::try_h2(
                                 EmptyState::REF,
@@ -121,16 +122,17 @@ fn native_routes() {
                             .expect("H2 application");
                             let result = {
                                 let (watch, wait) = watch.split();
-                                let listener =
-                                    prepared.build(app, watch, driver).expect("H2 listener");
-                                OBSERVE.run_for(core, listener, Duration::from_secs(2), |app| {
-                                    app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
+                                let listener = prepared
+                                    .build(app, watch, driver, domains)
+                                    .expect("H2 listener");
+                                OBSERVE.run(core, listener, Duration::from_secs(2), |app| {
+                                    app.drive_until((), wait)
+                                        .map(|exit| exit.map_continue(|_| ()))
                                 })
                             };
                             watch.finish(result)
-                        },
-                        |native| native.expect("native lifecycle"),
-                    );
+                        })
+                        .expect("native lifecycle");
                     let (drive, shutdown) = result.expect("H2 session");
                     assert!(shutdown.is_none(), "{shutdown:?}");
                     drive.expect("H2 execution");
@@ -143,24 +145,21 @@ fn native_routes() {
                     Peer::try_connect(address, Duration::from_secs(3)).expect("H2 peer");
                 let mut peer = Peer::new(&mut socket, &mut client);
                 peer.try_settings().expect("H2 settings");
-                for (fields, extra, code, body) in [
-                    (
-                        agnostic::FIELDS.as_slice(),
-                        [].as_slice(),
-                        b"418".as_slice(),
-                        Some(b"named-pair".as_slice()),
-                    ),
+                let mut reversed = agnostic::FIELDS;
+                reversed.swap(0, 2);
+                let named = (b"418".as_slice(), Some(b"named-pair".as_slice()));
+                for (fields, extra, (code, body)) in [
+                    (agnostic::FIELDS.as_slice(), [].as_slice(), named),
+                    (reversed.as_slice(), &[], named),
                     (
                         agnostic::FIELDS.as_slice(),
                         agnostic::BAD_ENCODING.as_slice(),
-                        b"400".as_slice(),
-                        None,
+                        (b"400".as_slice(), None),
                     ),
                     (
                         agnostic::ASTERISK.as_slice(),
                         [].as_slice(),
-                        b"200".as_slice(),
-                        Some(b"ok".as_slice()),
+                        (b"200".as_slice(), Some(b"ok".as_slice())),
                     ),
                 ] {
                     let stream = peer

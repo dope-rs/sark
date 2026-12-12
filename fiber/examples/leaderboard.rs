@@ -1,7 +1,7 @@
 use std::process::{ExitCode, Termination};
 
 use cartel_redis::protocol::parser::frame::Groups;
-use o3::buffer::write::Sink;
+use o3::buffer::write::Init;
 use sark::http::request::Bytes;
 use sark_http::payload::response::{exact::Overflow, status::Code};
 use sark_json::writing::{TryEncode, TrySize};
@@ -16,6 +16,7 @@ const REDIS_CONNECTOR_ID: u8 = 2;
 mod error;
 pub mod input;
 mod output;
+mod provider;
 mod scores;
 pub mod store;
 
@@ -42,7 +43,7 @@ impl<T: TrySize> TrySize for Line<T> {
 }
 
 impl<T: TryEncode> TryEncode for Line<T> {
-    fn try_write<W: Sink>(&self, writer: &mut W) -> Result<(), W::Error> {
+    fn try_write<W: Init>(&self, writer: &mut W) -> Result<(), W::Error> {
         self.0.try_write(writer)?;
         writer.write_slice(b"\n")
     }
@@ -51,12 +52,12 @@ impl<T: TryEncode> TryEncode for Line<T> {
 #[sark::response(json)]
 #[header("content-type", "application/json")]
 #[header("x-board-key", "sark:leaderboard")]
-struct Reply<T: TryEncode> {
+struct Reply<T: TryEncode + TrySize> {
     status: Code,
     body: Line<T>,
 }
 
-impl<T: TryEncode> Reply<T> {
+impl<T: TryEncode + TrySize> Reply<T> {
     fn ok(body: T) -> Self {
         Self {
             status: Code::OK,
@@ -131,9 +132,9 @@ sark::define_route! {
                     value: value.into_inner(), error,
                 })),
             };
-            let added = redis.float::<u64, false>(b"ZADD", BOARD_KEY, score, user.as_slice())
-                .await.map_err(|error| Error::from(store::Failure::Reply(error)))?;
-            let total = redis.command(&[b"ZCARD", BOARD_KEY]).await
+            let added = redis.zadd(BOARD_KEY, score, user.as_slice())
+                .await.map_err(store::Failure::Reply)?;
+            let total = redis.zcard(BOARD_KEY).await
                 .map_err(|error| Error::new(store::Failure::Reply(error), Some(added)))?;
             Ok(Reply::ok(Added { ok: true, added, total }))
         },
@@ -145,8 +146,8 @@ sark::define_route! {
                 Error::from(store::Failure::Count { value: value.into_inner(), error })
             })?;
             let stop = count.saturating_sub(1).clamp(0, i64::from(store::FRAME_VALUES));
-            let rows = redis.range(b"ZREVRANGE", &[b"WITHSCORES"], BOARD_KEY, 0, stop)
-                .await.map_err(|error| Error::from(store::Failure::Reply(error)))?;
+            let rows = redis.zrev_range_with_scores(BOARD_KEY, 0, stop)
+                .await.map_err(store::Failure::Reply)?;
             Groups::try_text(rows)
                 .map(|rows| Reply::ok(Scores(rows)))
                 .map_err(|error| Error::from(store::Failure::Member(error)))
@@ -158,11 +159,10 @@ sark::define_route! {
             if user.is_empty() {
                 return Err(Error::from(store::Failure::EmptyUser));
             }
-            let rank = redis.command(&[b"ZREVRANK", BOARD_KEY, user.as_slice()])
-                .await.map_err(|error| Error::from(store::Failure::Reply(error)))?;
-            let rank = Option::ok_or(rank, store::Failure::Missing).map_err(Error::from)?;
-            let score = redis.command(&[b"ZSCORE", BOARD_KEY, user.as_slice()])
-                .await.map_err(|error| Error::from(store::Failure::Reply(error)))?;
+            let rank = redis.zrev_rank(BOARD_KEY, user.as_slice())
+                .await.map_err(store::Failure::Reply)?.ok_or(store::Failure::Missing)?;
+            let score = redis.zscore(BOARD_KEY, user.as_slice())
+                .await.map_err(store::Failure::Reply)?;
             Ok(Reply::ok(Position { user, rank, score }))
         },
     }

@@ -1,20 +1,31 @@
-use std::borrow::BorrowMut;
+use o3::buffer::{
+    storage,
+    write::{Init as _, consume},
+};
 
-use o3::buffer::{storage, write, write::consume};
+use crate::{frame, server::Single};
 
-use crate::frame;
-
-pub(crate) fn try_write(
-    frame: &frame::Frame<'_>,
-    output: &mut write::raw::Slice<'_, impl BorrowMut<usize>>,
+pub(crate) fn write_server(
+    grant: Single<'_>,
+    opcode: u8,
+    data: &[u8],
 ) -> Result<(), consume::Error> {
-    let size = frame.wire_len();
-    // SAFETY: the count advances only after the admitted suffix is initialized.
-    let (used, spare) = unsafe { output.spare_parts() };
-    consume::Error::check(size, spare.len())?;
-    // SAFETY: this byte count and immutable source describe the same frame.
-    unsafe { frame::raw::write(frame, spare.as_mut_ptr().cast()) };
-    *used += size;
+    let (plan, mut output) = grant.into_parts();
+    if data.len() != plan.wire_len - plan.header.len(plan.masked) {
+        return output.try_init(&frame::Frame::server(opcode, data));
+    }
+    let frame = frame::Frame {
+        header: frame::Header::new(opcode, true, plan.header.width),
+        payload: data,
+        mask: None,
+    };
+    // SAFETY: the consuming grant retains the complete plan's initially reserved
+    // output. This matching payload and unmasked header fit that extent.
+    unsafe {
+        let (used, spare) = output.spare_parts();
+        frame::raw::write(&frame, spare.as_mut_ptr().cast());
+        *used += frame.wire_len();
+    }
     Ok(())
 }
 

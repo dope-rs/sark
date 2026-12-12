@@ -33,40 +33,49 @@ fn ws_storage_layout() {
         let config = config.expect("WebSocket configuration");
         let plan = Factory::<KeyTag<0>>::new(config.message(1).outbound(1), 1, 1);
         let plan = plan.expect("WebSocket factory");
-        ().run(
-            settings::Config::for_profile::<Balanced>(),
-            plan,
-            (),
-            &mut retired,
-            |(), storage, _| {
-                assert!(matches!(
-                    storage
-                        .pinned()
-                        .get_ref()
-                        .plan(time::Duration::ZERO, time::Duration::ZERO),
-                    Err(PlanError::Backoff(health::Error::Base))
-                ));
-                let base = time::Duration::from_millis(1);
-                let max = time::Duration::from_millis(2);
-                let actual = storage.pinned().get_ref().plan(base, max);
-                let expected = plan::Plan::<KeyTag<0>, { u32::MAX as usize }>::new(
-                    1,
-                    plan::Spec::new(base, max)
-                        .expect("valid backoff")
-                        .with_egress(egress::Config::shared(egress::Credit::new(
-                            egress::Entries::new(2),
-                            egress::Resident::new(16_523),
-                        ))),
-                );
-                let actual = actual.expect("installed WebSocket plan");
-                let expected = expected.expect("expected WebSocket plan");
-                assert!(
-                    actual == expected,
-                    "the installed WebSocket port retains its exact egress plan"
-                );
-            },
-            |native| native.expect("WebSocket storage lifecycle"),
-        );
+        let mut place = Default::default();
+        ().try_build(settings::Config::for_profile::<Balanced>(), &mut place)
+            .map_err(|error| format!("{:?}", error.kind()))
+            .expect("WebSocket driver")
+            .try_run(
+                plan,
+                (),
+                |(), storage, _, _: &mut (), _| {
+                    assert!(matches!(
+                        storage
+                            .pinned()
+                            .get_ref()
+                            .plan(time::Duration::ZERO, time::Duration::ZERO),
+                        Err(PlanError::Backoff(health::Error::Base))
+                    ));
+                    let base = time::Duration::from_millis(1);
+                    let max = time::Duration::from_millis(2);
+                    let actual = storage.pinned().get_ref().plan(base, max);
+                    let expected = plan::Plan::<KeyTag<0>, { u32::MAX as usize }>::new(
+                        1,
+                        plan::Spec::new(base, max)
+                            .expect("valid backoff")
+                            .with_egress(egress::Config::shared(egress::Credit::new(
+                                egress::Entries::new(2),
+                                egress::Resident::new(16_523),
+                            ))),
+                    );
+                    let actual = actual.expect("installed WebSocket plan");
+                    let expected = expected.expect("expected WebSocket plan");
+                    assert!(
+                        actual == expected,
+                        "the installed WebSocket port retains its exact egress plan"
+                    );
+                },
+                &mut retired,
+            )
+            .map_err(|error| {
+                format!(
+                    "{:?}",
+                    error.cause().map_storage(|rejected| &rejected.cause)
+                )
+            })
+            .expect("WebSocket storage lifecycle");
     };
     retired.assert_stops();
 }

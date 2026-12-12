@@ -1,4 +1,4 @@
-use std::{cell::Cell, convert::Infallible, fmt, ops::ControlFlow, time::Duration};
+use std::{cell::Cell, convert::Infallible, fmt, mem::MaybeUninit, ops::ControlFlow, time::Duration};
 
 use dope::{
     core::{
@@ -33,6 +33,7 @@ use crate::common::{
     h1::retained::NestedReq,
     route::keep::events::Recorded,
     server::{DATE_UPDATER_ID, HTTP_LISTENER_ID, MAX_CONNECTIONS, Plan},
+    support::Reply,
 };
 
 pub struct State {
@@ -48,19 +49,10 @@ pub struct Challenge {
     pub challenge: storage::Shared,
 }
 
-#[sark_fiber::response(raw)]
-pub struct Reply {
-    pub status: status::Code,
-    pub body: Vec<u8>,
-}
-
 #[sark_fiber::handler]
 pub(crate) fn complete(request: Challenge, state: &State) -> Reply {
     state.admit(request.challenge);
-    Reply {
-        status: status::Code::OK,
-        body: request.challenge.to_vec(),
-    }
+    Reply::ok(request.challenge.to_vec())
 }
 
 #[sark_fiber::handler]
@@ -70,19 +62,13 @@ pub(crate) async fn cancel(request: Challenge, state: &State, timer: Timer<'_>) 
         Ok(sleep) => sleep.await,
         Err(error) => state.sleep.set(Some(error)),
     }
-    Reply {
-        status: status::Code::OK,
-        body: b"unexpected completion".to_vec(),
-    }
+    Reply::ok(b"unexpected completion".to_vec())
 }
 
 #[sark_fiber::handler]
 pub(crate) async fn invalid_json(_: NestedReq, state: &State) -> Reply {
     state.invalid.set(true);
-    Reply {
-        status: status::Code::INTERNAL_SERVER_ERROR,
-        body: Vec::new(),
-    }
+    Reply::new(status::Code::INTERNAL_SERVER_ERROR, Vec::new())
 }
 
 sark_fiber::define_route! {
@@ -122,15 +108,15 @@ impl State {
             .try_build(layout, &mut place)
             .map_err(|cause| format!("driver creation: {:?}", cause.kind()))?;
         let mut reports = Plan::reports(layout);
-        let _done = exec.observe(
+        let result = exec.run(
             (),
             (probe, plan, clock),
-            |(probe, plan, clock), _, session| {
+            |(probe, plan, clock), _, session, domains, seed| {
                 let outcome = Token::scope(|brand| {
                     let (install, deadline) = plan.into_install(wire::Identity);
                     let hash = HashState::new(session.driver(), listener::Domain::for_listener(0));
                     let prepared = install
-                        .prepare(hash, session.driver())
+                        .prepare(hash, session.driver(), seed.split().1.split().1.rank::<0>())
                         .map_err(manifold::BuildError::Create)?;
                     let binding = prepared.binding(session.driver().driver_ref());
                     let app = Routes::try_new(
@@ -145,13 +131,13 @@ impl State {
                     .map_err(manifold::BuildError::Factory)?;
                     let watch = listener::Watch::new();
                     let listener = prepared
-                        .build(app, &watch, session.driver())
+                        .build(app, &watch, session.driver(), domains)
                         .map_err(manifold::BuildError::Create)?;
                     let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(session.driver())
                         .map_err(manifold::BuildError::Create)?;
                     let root = run::Root::new(listener, &clock, date);
                     let outcome =
-                        session::OBSERVE.run_for(session, root, Duration::from_secs(2), |app| {
+                        session::OBSERVE.run(session, root, Duration::from_secs(2), |app| {
                             app.run(()).map(ControlFlow::Continue)
                         });
                     Ok(watch.finish(outcome))
@@ -161,12 +147,9 @@ impl State {
                 outcome.map_err(lending::Error::Run)
             },
             &mut reports,
-            |report, result| {
-                provider::Diagnostic::finish(report, result, |_, result| {
-                    result.map_err(|failure| format!("server execution: {:?}", failure.cause))
-                })
-            },
-        )?;
+        );
+        let _done = provider::Failure::resolve(result, &mut MaybeUninit::uninit())
+            .map_err(|error| format!("server execution: {:?}", error.diagnostic().cause))?;
         Shutdown
             .try_observe(reports)
             .map_err(|cause| format!("native reclamation: {cause:?}"))

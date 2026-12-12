@@ -1,16 +1,11 @@
 use std::time::Duration;
 
-use sark_http::payload::response::status;
-
-use crate::common::{h1::retained::State, route::body::OwnedReply};
+use crate::common::{h1::retained::State, support::Reply};
 #[sark_fiber::handler]
-pub(crate) async fn wait_twice<'state>(state: &State<'state>, timer: Timer<'_>) -> OwnedReply {
+pub(crate) async fn wait_twice<'state>(state: &State<'state>, timer: Timer<'_>) -> Reply {
     state.delay(timer, Duration::from_millis(50)).await;
     state.delay(timer, Duration::from_millis(50)).await;
-    OwnedReply {
-        status: status::Code::OK,
-        body: b"two slept".to_vec(),
-    }
+    Reply::ok(b"two slept".to_vec())
 }
 
 sark_fiber::define_route! {

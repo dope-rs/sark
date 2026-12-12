@@ -24,3 +24,6 @@ dope.workspace = true
 sark-h3.workspace = true
 dope-quic.workspace = true
 o3.workspace = true
+
+[lints]
+workspace = true

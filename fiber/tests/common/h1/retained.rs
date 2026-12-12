@@ -1,11 +1,12 @@
 use std::{cell::Cell, time::Duration};
 
-use crate::common::route::body::OwnedReply;
 use dope::core::driver::schedule::clock::timer::Timer;
 use dope::core::executor::task::{Fiber, time::sleep};
 use dope_test::harness::observe::VecCellExt as _;
 use o3::buffer::{segments, storage};
 use sark_http::{payload::response::status, request};
+
+use crate::common::support::Reply;
 
 #[derive(Debug)]
 pub enum Failure {
@@ -88,18 +89,12 @@ pub struct Catalog {
 #[json_body(Catalog)]
 pub struct NestedReq {}
 
-#[sark_fiber::response(raw)]
-pub struct BytesReply<'d> {
-    status: status::Code,
-    body: request::Bytes<'d>,
-}
-
 #[sark_fiber::handler]
 pub(crate) async fn echo_handler<'state>(
     request: EchoReq,
     state: &State<'state>,
     timer: Timer<'_>,
-) -> OwnedReply {
+) -> Reply {
     state.delay(timer, Duration::from_millis(40)).await;
     let mut body = Vec::new();
     body.extend_from_slice(b"id=");
@@ -108,10 +103,7 @@ pub(crate) async fn echo_handler<'state>(
     body.extend_from_slice(request.req.as_slice());
     body.extend_from_slice(b" payload=");
     body.extend_from_slice(request.payload.as_slice());
-    OwnedReply {
-        status: status::Code::OK,
-        body,
-    }
+    Reply::ok(body)
 }
 
 #[sark_fiber::handler]
@@ -119,7 +111,7 @@ pub(crate) async fn echo_bytes<'d, 'state>(
     request: EchoReq,
     state: &State<'state>,
     timer: Timer<'_>,
-) -> BytesReply<'d> {
+) -> Reply<request::Bytes<'d>> {
     let source = request.payload.as_slice().as_ptr();
     let id = request.payload.id();
     let owners = [
@@ -138,10 +130,7 @@ pub(crate) async fn echo_bytes<'d, 'state>(
     state.delay(timer, Duration::from_millis(40)).await;
     let body = request.payload;
     state.pointer(source, body.as_slice().as_ptr());
-    BytesReply {
-        status: status::Code::OK,
-        body,
-    }
+    Reply::ok(body)
 }
 
 #[sark_fiber::handler]
@@ -149,15 +138,12 @@ pub(crate) async fn json_bytes<'d, 'state>(
     request: JsonReq,
     state: &State<'state>,
     timer: Timer<'_>,
-) -> BytesReply<'d> {
+) -> Reply<request::Bytes<'d>> {
     let source = request.body.value.as_slice().as_ptr();
     state.delay(timer, Duration::from_millis(40)).await;
     let body = request.body.value.into_inner();
     state.pointer(source, body.as_slice().as_ptr());
-    BytesReply {
-        status: status::Code::OK,
-        body,
-    }
+    Reply::ok(body)
 }
 
 #[sark_fiber::handler]
@@ -165,7 +151,7 @@ pub(crate) async fn nested_handler<'d, 'state>(
     request: NestedReq,
     state: &State<'state>,
     timer: Timer<'_>,
-) -> Result<BytesReply<'d>, OwnedReply> {
+) -> Result<Reply<request::Bytes<'d>>, Reply> {
     let tag = request
         .body
         .items
@@ -180,10 +166,7 @@ pub(crate) async fn nested_handler<'d, 'state>(
     }
     let mut items = request.body.items.into_iter();
     let Some(first) = items.next() else {
-        return Err(OwnedReply {
-            status: status::Code::INTERNAL_SERVER_ERROR,
-            body: Vec::new(),
-        });
+        return Err(Reply::new(status::Code::INTERNAL_SERVER_ERROR, Vec::new()));
     };
     let source = first.value.as_slice().as_ptr();
     state.delay(timer, Duration::from_millis(40)).await;
@@ -191,10 +174,7 @@ pub(crate) async fn nested_handler<'d, 'state>(
     drop(first.tags);
     drop(items);
     state.pointer(source, body.as_slice().as_ptr());
-    Ok(BytesReply {
-        status: status::Code::OK,
-        body,
-    })
+    Ok(Reply::ok(body))
 }
 
 sark_fiber::define_route! {

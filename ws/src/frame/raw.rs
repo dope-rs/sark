@@ -1,4 +1,18 @@
+use std::mem::MaybeUninit;
+
+use o3::buffer;
+
 use crate::{frame::Frame, mask};
+
+unsafe impl buffer::raw::Initializer for &Frame<'_> {
+    fn len(&self) -> usize {
+        self.wire_len()
+    }
+
+    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
+        unsafe { write(self, target.as_mut_ptr().cast()) };
+    }
+}
 
 /// # Safety
 /// `dst` must hold this frame's complete wire bytes, exclusively and

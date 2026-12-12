@@ -1,13 +1,16 @@
 use o3::buffer::write::{self, Sink as _, consume};
 
-use crate::{
-    frame::{Frame, sealed},
-    inbound,
-};
+use crate::{frame::Frame, inbound, server::Single};
 
 /// The application may write only within its admitted response budget.
 pub struct Response<'a> {
     pub(super) write: write::raw::Slice<'a, &'a mut usize>,
+}
+
+impl<'a> From<Single<'a, usize>> for Response<'a> {
+    fn from(grant: Single<'a, usize>) -> Self {
+        Self { write: grant.write }
+    }
 }
 
 impl<'a> Response<'a> {
@@ -38,7 +41,7 @@ impl<'a> Response<'a> {
     }
 
     fn put(&mut self, opcode: u8, data: &[u8]) -> Result<(), consume::Error> {
-        sealed::try_write(&Frame::server(opcode, data), &mut self.write)
+        write::Init::try_init(&mut self.write, &Frame::server(opcode, data))
     }
 
     pub(super) fn try_reply<'p>(

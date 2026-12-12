@@ -88,9 +88,7 @@ fn parses_boundaries() {
 #[test]
 fn rejects_noncanonical() {
     assert_eq!(
-        frame::Head::parse(&[0x82, 126, 0, 125], 0, usize::MAX)
-            .err()
-            .expect("short extended length must be rejected"),
+        frame::Head::parse(&[0x82, 126, 0, 125], 0, usize::MAX).err().expect("short extended length must be rejected"),
         frame::Error::NonCanonical {
             marker: 126,
             length: 125,
@@ -100,9 +98,7 @@ fn rejects_noncanonical() {
     let mut wire = vec![0x82, 127];
     wire.extend_from_slice(&65_535u64.to_be_bytes());
     assert_eq!(
-        frame::Head::parse(&wire, 0, usize::MAX)
-            .err()
-            .expect("noncanonical wide length must be rejected"),
+        frame::Head::parse(&wire, 0, usize::MAX).err().expect("noncanonical wide length must be rejected"),
         frame::Error::NonCanonical {
             marker: 127,
             length: 65_535,

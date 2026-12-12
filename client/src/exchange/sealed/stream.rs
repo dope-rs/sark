@@ -1,26 +1,21 @@
-use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, task};
+use std::{convert::Infallible, num::NonZero, task};
 
-use crate::{Error, Failure, Safety, exchange::capacity, exchange::timeout, protocol::response};
-use dope::core::driver::schedule::clock::Check;
+use crate::{Error, Failure, Safety, protocol::response};
 use dope::core::executor::task::{
     Fiber,
     context::{Context, PollCall},
-    time::budget,
 };
 use dope::{
     core::client,
     core::driver::route::Identity,
-    manifold::client::{
-        close, conn,
-        port::{self, Slot, error::Write},
-    },
+    manifold::client::{close, conn, port},
 };
-use dope_fiber::reply::{self, recv};
-use o3::{buffer::pool, mem::slot};
+use dope_fiber::reply;
+use o3::buffer::pool;
 
 use crate::{
     config::report,
-    exchange::{Responses, net, request::Encoded, response::phases},
+    exchange::{Responses, net, response::phases},
 };
 
 #[must_use = "the response stream must be consumed to observe the response"]
@@ -38,70 +33,21 @@ pub struct Stream<
     state: client::Bound<'app, 'd, B, NonZero<u8>>,
 }
 
-impl<'app, 'd, B: ?Sized, ID: Identity> Stream<'app, 'd, B, ID> {
-    pub(crate) fn submit<'turn, const CLOSE: bool, Tag, E: 'app, F>(
+impl<'app, 'd, B: ?Sized, ID: Identity, E, F: report::raw::Policy<E>>
+    Stream<'app, 'd, B, ID, E, F>
+{
+    pub(in crate::exchange) fn new(
+        conn: conn::Id<'d, ID>,
+        reply: reply::raw::Receiver<&'app Responses<'d, F::Stored>>,
         io: &'app port::Port<'d, pool::Cursor, ID>,
         bound: client::Bound<'app, 'd, B>,
-        mut claim: net::Claim<'app, 'turn, 'd, ID, Tag, E, F>,
-        req: Encoded,
-        check: Check<'d, budget::Elapsed>,
-    ) -> Result<Stream<'app, 'd, B, ID, E, F>, Error<F::Detail<'app>>>
-    where
-        Tag: net::PoolTag<'d, ID>,
-        F: report::raw::Policy<E>,
-    {
-        let error = 'submit: {
-            let conn = claim.connection();
-            let lane = claim.lane();
-            let (wire, kind) = req.into_parts();
-            let mut storage = MaybeUninit::uninit();
-            let mut item = match Slot::try_new(
-                io,
-                claim.region(),
-                conn,
-                wire,
-                (),
-                slot::raw::Vacant::new(&mut storage),
-            ) {
-                Ok(Ok(item)) => item,
-                Ok(Err(_wire)) => break 'submit Error::NotConnected,
-                Err(rejected) => {
-                    break 'submit match rejected.into_parts().1 {
-                        Write::Unknown | Write::Inactive => Error::NotConnected,
-                        Write::Rejected(cause) => {
-                            Error::Capacity(capacity::Error::RequestEgress(cause))
-                        }
-                    };
-                }
-            };
-            if let Err(elapsed) = check.check() {
-                break 'submit Error::Timeout(timeout::Phase::Dispatch.expire(elapsed));
-            }
-            let reply = match reply::raw::Receiver::try_new(
-                lane,
-                item.get_mut().token(),
-                [recv::Accepted::Payload],
-                kind,
-            ) {
-                Ok(reply) => reply,
-                Err(error) => break 'submit Error::Reply(error),
-            };
-            let stream = Stream {
-                conn,
-                reply: Some(reply),
-                io,
-                state: bound.bind(NonZero::<u8>::MIN),
-            };
-            Slot::publish(item);
-            claim.commit();
-            return Ok(stream);
-        };
-        if CLOSE || matches!(error, Error::NotConnected) {
-            claim.retire();
-        } else {
-            claim.release();
+    ) -> Self {
+        Self {
+            conn,
+            reply: Some(reply),
+            io,
+            state: bound.bind(NonZero::<u8>::MIN),
         }
-        Err(error)
     }
 }
 

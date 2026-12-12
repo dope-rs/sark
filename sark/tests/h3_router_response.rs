@@ -22,13 +22,8 @@ fn retains_used_authority() {
     let plain = H3PlainRouter::new();
 
     assert_eq!(
-        with.try_retained()
-            .expect("H3 admission")
-            .expect("retained header"),
-        plain
-            .try_retained()
-            .expect("H3 admission")
-            .expect("retained header")
+        with.try_retained().expect("retained header"),
+        plain.try_retained().expect("retained header")
             + Tag::PREFIX_LEN
             + b"x".len(),
         "authority retention must cost exactly one tagged value and no raw field name",
@@ -69,17 +64,7 @@ fn decodes_huffman_plan() {
             ],
         )
         .expect("Huffman request");
-    let mut server = app.try_conn().expect("H3 connection");
-    Receive::new(&mut server)
-        .append(Id::ZERO, wire, Boundary::End)
-        .expect("Huffman ingress");
-    let head = loop {
-        match server.events().poll_token().expect("H3 request event") {
-            Step::Item(Event::Headers { head, .. }) => break head,
-            Step::Item(_) | Step::More => {}
-            Step::Idle => panic!("missing Huffman head"),
-        }
-    };
+    let head = app.try_ingress(wire).expect("Huffman request head");
     assert!(
         head.fields()
             .iter_from(0)

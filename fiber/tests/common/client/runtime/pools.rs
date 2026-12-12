@@ -1,5 +1,5 @@
 use dope::core::dope_sys::io::reactor::event;
-use std::{fmt::Debug, net, time};
+use std::{fmt::Debug, mem::MaybeUninit, net, time};
 
 use dope::core::driver::schedule::clock;
 use dope::core::executor;
@@ -84,39 +84,44 @@ impl Plan {
     {
         let Self { http, address } = self;
         let (plan, layout) = super::topology(&http, BACKOFF).map_err(super::diagnostic)?;
-        super::executor(context, layout, &mut Default::default())?.observe(
-            (),
-            (http, plan, address, run),
-            |(http, plan, address, run), _, core| {
-                let port = http
-                    .try_build(core.driver())
-                    .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
-                let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
-                let snapshot = service::Snapshot::from_one(
-                    service::Revision::new(1),
-                    service::Endpoint::new(address, address),
-                );
-                let (limits, app) = port.bind();
-                let wire = wire::Identity;
-                let pool = plan
-                    .bind(wire, hash)
-                    .prepare::<_, _, _, sync::Preserve, _, Network, 16>(
-                        limits,
-                        failures::Root,
-                        app,
-                        snapshot,
-                        core.driver(),
-                    )
-                    .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
-                PROPAGATE
-                    .run_for(core, pool, GUARD, |app| {
-                        let handle = app.root_client();
-                        run(Scope { app, handle })
-                    })
-                    .map_err(lending::Error::Run)
-            },
-            report,
-            super::completed,
+        super::completed(
+            super::executor(context, layout, &mut Default::default())?.run(
+                (),
+                (http, plan, address, run),
+                |(http, plan, address, run), _, core, (domain, inner): &mut (_, _), root| {
+                    let (outer, routes) = root.split();
+                    let key = routes.split().1.rank::<0>();
+                    let (origin, leaf) = key.split();
+                    let mut place = MaybeUninit::uninit();
+                    let port = http
+                        .try_build(core.driver(), &mut place, outer, domain)
+                        .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
+                    let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
+                    let snapshot = service::Snapshot::from_one(
+                        service::Revision::new(1),
+                        service::Endpoint::new(address, address),
+                    );
+                    let (limits, app) = port.bind();
+                    let wire = wire::Identity;
+                    let pool = plan
+                        .bind(wire, hash, origin, leaf, inner)
+                        .prepare::<_, _, _, sync::Preserve, _, Network, 16>(
+                            limits,
+                            failures::Root,
+                            app,
+                            snapshot,
+                            core.driver(),
+                        )
+                        .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
+                    PROPAGATE
+                        .run(core, pool, GUARD, |app| {
+                            let handle = app.root_client();
+                            run(Scope { app, handle })
+                        })
+                        .map_err(lending::Error::Run)
+                },
+                report,
+            ),
         )
     }
 
@@ -124,18 +129,23 @@ impl Plan {
         self,
         offset: time::Duration,
         run: impl for<'borrow, 'app, 'env, 's, 'd> FnOnce(
-            Clock<'borrow, 'app, 'env, 's, 'd, Report>,
+            Scope<'borrow, 'app, 'env, 's, 'd, Report>,
+            clock::Deadline<'d>,
         ) -> R,
         report: &mut Report,
     ) -> Result<R, String> {
         let Self { http, address } = self;
         let (plan, layout) = super::topology(&http, BACKOFF).map_err(super::diagnostic)?;
-        super::executor((), layout, &mut Default::default())?.observe(
+        super::completed(super::executor((), layout, &mut Default::default())?.run(
             (),
             (http, plan, address, offset, run),
-            |(http, plan, address, offset, run), _, core| {
+            |(http, plan, address, offset, run), _, core, (domain, inner): &mut (_, _), root| {
+                let (outer, routes) = root.split();
+                let key = routes.split().1.rank::<0>();
+                let (origin, leaf) = key.split();
+                let mut place = MaybeUninit::uninit();
                 let port = http
-                    .try_build(core.driver())
+                    .try_build(core.driver(), &mut place, outer, domain)
                     .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
                 let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
                 let snapshot = service::Snapshot::from_one(
@@ -145,7 +155,7 @@ impl Plan {
                 let (limits, app) = port.bind();
                 let wire = wire::Identity;
                 let pool = plan
-                    .bind(wire, hash)
+                    .bind(wire, hash, origin, leaf, inner)
                     .prepare::<_, _, _, sync::Preserve, _, Network, 16>(
                         limits,
                         failures::Root,
@@ -162,15 +172,14 @@ impl Plan {
                     .try_add(offset)
                     .map_err(|error| lending::Error::Build(Failure::Clock(error)))?;
                 PROPAGATE
-                    .run_at(core, pool, start, GUARD, |app| {
+                    .run(core, pool, (start, GUARD), |app| {
                         let handle = app.root_client();
-                        run(Clock { app, handle, start })
+                        run(Scope { app, handle }, start)
                     })
                     .map_err(lending::Error::Run)
             },
             report,
-            super::completed,
-        )
+        ))
     }
 }
 
@@ -210,7 +219,7 @@ where
         let mut status = None;
         let mut body = 0;
         let mut extras = 0;
-        while let Some(event) = self.app.drive(&mut *stream).map_err(Exchange::Drive)? {
+        while let Some(event) = self.app.drive((), &mut *stream).map_err(Exchange::Drive)? {
             match event.map_err(|error| Exchange::Response(error.widen()))? {
                 response::Event::Head(head) => status = Some(head.status().as_u16()),
                 response::Event::Data(data) => body += data.len(),
@@ -219,18 +228,4 @@ where
         }
         Ok((extras, status, body))
     }
-}
-
-/// Logical-clock fixed client bound to one application lifetime.
-pub struct Clock<
-    'borrow,
-    'app: 'borrow,
-    'env: 'd,
-    's,
-    'd: 'app,
-    Report: event::Report<Event = crate::common::Reported>,
-> {
-    pub app: &'borrow mut session::App<'app, 'env, 'd, Owner<'s, 'd>, Report>,
-    pub handle: Handle<'app, 'd, Provider<'s, 'd>>,
-    pub start: clock::Deadline<'d>,
 }

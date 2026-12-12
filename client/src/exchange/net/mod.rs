@@ -37,16 +37,14 @@ use reuse::Reuse;
 use sark_http::h1::framing;
 
 mod budgets;
-mod claim;
 mod outcome;
 pub(crate) mod pools;
 mod queues;
 pub(crate) mod reuse;
 pub(crate) mod waiters;
 
-pub(crate) use claim::Claim;
-use claim::{Acquire, Arm};
 pub(crate) use outcome::Outcome;
+pub(crate) use pools::Claim;
 pub(crate) use queues::PoolTag;
 
 type Lane<'s, 'd, D> =
@@ -144,7 +142,7 @@ where
     ) {
         if !matches!(close, CloseStatus::Open) {
             self.pool.begin_close(region, id);
-        } else if let Some(tag) = self.pool.input(region, id, input) {
+        } else if let Some(tag) = self.pool.input(id, input) {
             self.waiters.wake(tag);
         }
     }
@@ -178,7 +176,10 @@ where
                 reuse.pending = None;
                 current.seal();
             }
-            let outcome = Outcome::from_result(event);
+            let outcome = match event {
+                Ok(event) => Outcome::Event(event),
+                Err(error) => Outcome::Error(error),
+            };
             let Err(rejected) =
                 reply::raw::Push::new(current.lane(), driver.region_token()).try_push(outcome)
             else {

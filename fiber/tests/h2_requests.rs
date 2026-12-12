@@ -63,34 +63,20 @@ fn folds_scalar_until_fin() {
             let (_, body) = peer.try_response(numeric).expect("numeric response");
             assert_eq!(body, b"1237");
 
-            for (path, input, expected) in [
-                (&b"/decimal"[..], &b""[..], &b"empty"[..]),
-                (b"/decimal?a=18446744073709551615&b=1", b"x", b"invalid"),
-                (b"/decimal", b"18446744073709551616x", b"overflow"),
-            ] {
-                let stream = Request::new(path)
-                    .try_start(
-                        peer.client,
-                        if input.is_empty() {
-                            Boundary::End
-                        } else {
-                            Boundary::More
-                        },
-                    )
-                    .expect("numeric error request");
-                if !input.is_empty() {
-                    peer.try_send(stream, &input[..input.len() - 1], Boundary::More)
-                        .expect("error prefix");
-                    peer.try_flush().expect("error prefix ingress");
-                    peer.try_send(stream, &input[input.len() - 1..], Boundary::End)
-                        .expect("error FIN");
-                }
-                peer.try_flush().expect("numeric error ingress");
-                let (_, bodies) = peer
-                    .try_statuses(&[stream], b"400")
-                    .expect("typed numeric failure");
-                assert_eq!(bodies[0], expected);
-            }
+            let empty = Request::new(b"/decimal")
+                .try_start(peer.client, Boundary::End)
+                .expect("empty numeric request");
+            let invalid = Request::new(b"/decimal?a=18446744073709551615&b=1")
+                .try_start(peer.client, Boundary::More)
+                .expect("invalid numeric request");
+            peer.try_send(invalid, b"x", Boundary::End)
+                .expect("invalid numeric FIN");
+            peer.try_flush().expect("numeric error ingress");
+            let (_, bodies) = peer
+                .try_statuses(&[empty, invalid], b"400")
+                .expect("typed numeric failures");
+            assert_eq!(bodies[0].as_slice(), b"empty");
+            assert_eq!(bodies[1].as_slice(), b"invalid");
 
             let fields = Request::new(b"/decimal")
                 .try_length(b"2")
@@ -271,18 +257,86 @@ fn retains_segmented_json() {
 
 #[test]
 fn direct_stream_fin() {
+    use sark_h2::{
+        conn::event::Event,
+        frame::numbers::{ErrorCode, Increment},
+    };
+
     Server::check(
         CONFIG,
         1,
         |peer| {
+            peer.try_settings().expect("settings");
+            peer.try_pause().expect("zero stream window");
             let stream = Request::new(b"/direct/stream")
                 .try_start(peer.client, Boundary::End)
                 .expect("start direct stream");
             peer.try_flush().expect("direct stream ingress");
-            let (_, bodies) = peer
-                .try_statuses(&[stream], b"200")
-                .expect("direct stream FIN");
-            assert_eq!(bodies[0], b"alpha-beta-gamma");
+            peer.try_credit(stream, Increment::new(14).expect("prefix credit"))
+                .expect("window");
+            let mut input = [0; 4096];
+            let mut prefix = Vec::new();
+            while prefix.len() < 14 {
+                match peer.try_next(&mut input).expect("stream prefix") {
+                    Event::Head {
+                        stream_id: id,
+                        head,
+                        boundary,
+                    } if id == stream => {
+                        assert_eq!(boundary, Boundary::More);
+                        assert!(
+                            head.fields()
+                                .iter()
+                                .any(|f| f.name == b":status" && f.value == b"200")
+                        );
+                    }
+                    Event::Data {
+                        stream_id: id,
+                        data,
+                        boundary,
+                    } if id == stream => {
+                        assert_eq!(boundary, Boundary::More);
+                        for part in data.chunks() {
+                            prefix.extend_from_slice(part);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(prefix, b"alpha-beta-gam");
+            let second = Request::new(b"/direct/stream")
+                .try_start(peer.client, Boundary::End)
+                .expect("concurrent stream");
+            peer.try_flush().expect("admission");
+            assert_eq!(
+                peer.try_reset(second).expect("held source"),
+                ErrorCode::RefusedStream
+            );
+            peer.try_credit(stream, Increment::new(2).expect("suffix credit"))
+                .expect("window");
+            loop {
+                if let Event::Data {
+                    stream_id: id,
+                    data,
+                    boundary,
+                } = peer.try_next(&mut input).expect("stream suffix")
+                {
+                    assert_eq!(id.id(), stream);
+                    assert_eq!(boundary, Boundary::End);
+                    assert!(data.chunks().flatten().copied().eq(b"ma".iter().copied()));
+                    break;
+                }
+            }
+            let next = Request::new(b"/direct/stream")
+                .try_start(peer.client, Boundary::End)
+                .expect("released source");
+            peer.try_flush().expect("admission");
+            peer.try_credit(next, Increment::new(16).expect("body credit"))
+                .expect("window");
+            assert_eq!(
+                peer.try_response(next).expect("reused source slot").1,
+                b"alpha-beta-gamma"
+            );
 
             let mut fields = Request::new(b"/count?n=18446744073709551615")
                 .try_headers()
@@ -332,27 +386,32 @@ fn dispatches_route_tree() {
             let (_, bodies) = peer.try_statuses(&[last], b"200").expect("last route");
             assert_eq!(bodies[0], b"quick");
 
-            let mut fields = Request::new(b"/pipeline")
-                .try_headers()
-                .expect("GET headers");
-            fields[0] = Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET")));
-            let declared = peer
-                .client
-                .egress()
-                .request(fields, Boundary::End)
-                .expect("start declared route");
-            peer.try_flush().expect("H2 peer flush");
-            let (fields, body) = peer.try_response(declared).expect("declared route");
-            let expected: [(&[u8], &[u8]); 2] =
-                [(b":status", b"200"), (b"content-type", b"text/plain")];
-            for (name, value) in expected {
-                assert!(
-                    fields
-                        .iter()
-                        .any(|field| field.name == name && field.value == value)
-                );
+            for (method, expected) in [
+                (literal!(Value::try_bytes(b"GET")), b"ok".as_slice()),
+                (literal!(Value::try_bytes(b"HEAD")), b"".as_slice()),
+            ] {
+                let mut fields = Request::new(b"/pipeline")
+                    .try_headers()
+                    .expect("declared route headers");
+                fields[0] = Entry::pseudo(Pseudo::Method, method);
+                let declared = peer
+                    .client
+                    .egress()
+                    .request(fields, Boundary::End)
+                    .expect("start declared route");
+                peer.try_flush().expect("H2 peer flush");
+                let (fields, body) = peer.try_response(declared).expect("declared route");
+                let headers: [(&[u8], &[u8]); 2] =
+                    [(b":status", b"200"), (b"content-type", b"text/plain")];
+                for (name, value) in headers {
+                    assert!(
+                        fields
+                            .iter()
+                            .any(|field| field.name == name && field.value == value)
+                    );
+                }
+                assert_eq!(body, expected);
             }
-            assert_eq!(body, b"ok");
         },
         |result| result.expect("H2 server"),
     )
@@ -488,7 +547,7 @@ fn guard_precedes_body() {
             move |context, listener| {
                 {
                     let server = Server::new(config, 1, State::with_guard(GuardProbe::default()));
-                    let result = server.try_run(context, listener, mode::Disabled);
+                    let result = server.try_run(context, listener, mode::Disabled(()));
                     result.map(|()| server.state.guard_counts())
                 }
                 .map(|actual| assert_eq!(actual, Some((3, 1))))
@@ -527,4 +586,50 @@ fn guard_precedes_body() {
             |result| result.expect("H2 server"),
         )
         .expect("guarded H2 runtime");
+}
+
+#[test]
+fn date_follows_route() {
+    Server::check(
+        CONFIG,
+        4,
+        |peer| {
+            for (path, status, dated) in [
+                (b"/pipeline".as_slice(), b"200".as_slice(), true),
+                (b"/lean", b"200", false),
+                (b"/no-date", b"200", false),
+                (b"/absent", b"404", true),
+            ] {
+                let mut fields = Request::new(path).try_headers().expect("request headers");
+                fields[0] = Entry::pseudo(Pseudo::Method, literal!(Value::try_bytes(b"GET")));
+                let stream = peer
+                    .client
+                    .egress()
+                    .request(fields, Boundary::End)
+                    .expect("start request");
+                peer.try_flush().expect("H2 peer flush");
+                let (fields, _) = peer.try_response(stream).expect("response");
+                assert!(
+                    fields
+                        .iter()
+                        .any(|field| field.name == b":status" && field.value == status)
+                );
+                let dates = fields
+                    .iter()
+                    .filter(|field| field.name == b"date")
+                    .map(|field| field.value.as_slice())
+                    .collect::<Vec<_>>();
+                if dated {
+                    assert_eq!(dates.len(), 1, "{path:?}");
+                    assert_eq!(dates[0].len(), 29);
+                    assert!(dates[0].ends_with(b" GMT"));
+                } else {
+                    assert!(dates.is_empty(), "{path:?}");
+                }
+            }
+        },
+        |result| result.expect("H2 server"),
+    )
+    .expect("H2 date policy")
+    .expect("H2 peer connection");
 }

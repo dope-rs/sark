@@ -6,7 +6,6 @@ use std::{
     task::Poll,
 };
 
-use clap::Parser as _;
 use dope::core::executor::task::{self, context::PollCall};
 use dope::core::{BranchError, platform::affinity::Cpu};
 

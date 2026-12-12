@@ -1,12 +1,9 @@
 use std::cell::Cell;
 
 use sark_fiber::request::BodyLen;
-use sark_http::{
-    field::head::Qualities,
-    payload::{fixed, response::status::Code},
-};
+use sark_http::{field::head::Qualities, payload::response::status::Code};
 
-use crate::common::{h1::fields, route::chunked::apps::JsonReq};
+use crate::common::{h1::fields, route::chunked::apps::JsonReq, support::Fixed};
 
 mod drop;
 
@@ -38,14 +35,8 @@ pub struct Inspected {
     pub encoding: Option<Qualities>,
 }
 
-#[sark_fiber::response(raw)]
-pub struct Reply<'d> {
-    pub status: Code,
-    body: fixed::Body<'d>,
-}
-
 #[sark_fiber::handler]
-pub(crate) async fn inspect(request: Inspected) -> Reply<'d> {
+pub(crate) async fn inspect(request: Inspected) -> Fixed<'d> {
     let proof = request.proof.as_ref().map(|value| value.as_slice());
     let body: &[u8] = match (proof, request.len.len(), request.encoding) {
         (Some(b"kept"), 0, None) => b"empty",
@@ -57,62 +48,50 @@ pub(crate) async fn inspect(request: Inspected) -> Reply<'d> {
         }
         _ => b"invalid",
     };
-    Reply {
-        status: Code::OK,
-        body: fixed::Body::new(body),
-    }
+    Fixed::ok(body)
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn plain(_: Request, calls: &Cell<usize>) -> Reply<'d> {
+pub(crate) async fn plain(_: Request, calls: &Cell<usize>) -> Fixed<'d> {
     calls.set(calls.get() + 1);
-    Reply {
-        status: Code::OK,
-        body: fixed::Body::new(b"ok"),
-    }
+    Fixed::ok(b"ok")
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn tracked(request: Tracked, calls: &Cell<usize>) -> Reply<'d> {
+pub(crate) async fn tracked(request: Tracked, calls: &Cell<usize>) -> Fixed<'d> {
     calls.set(calls.get() + 1);
     drop(request);
-    Reply {
-        status: Code::OK,
-        body: fixed::Body::new(b"ok"),
-    }
+    Fixed::ok(b"ok")
 }
 
 #[sark_fiber::handler]
-pub(crate) async fn built(request: JsonReq, calls: &Cell<usize>) -> Reply<'d> {
+pub(crate) async fn built(request: JsonReq, calls: &Cell<usize>) -> Fixed<'d> {
     calls.set(calls.get() + 1);
-    Reply {
-        status: if request.body.value.as_slice() == b"ok" {
+    Fixed::new(
+        if request.body.value.as_slice() == b"ok" {
             Code::OK
         } else {
             Code::BAD_REQUEST
         },
-        body: fixed::Body::new(b"ok"),
-    }
+        b"ok",
+    )
 }
 
 #[sark_fiber::handler(impl tracked)]
-async fn tracked_tuple(_request: Tracked, calls: &(Cell<usize>,)) -> Reply<'d> {
+async fn tracked_tuple(_request: Tracked, calls: &(Cell<usize>,)) -> Fixed<'d> {
     calls.0.set(calls.0.get() + 1);
-    Reply {
-        status: Code::OK,
-        body: fixed::Body::new(b"ok"),
-    }
+    Fixed::ok(b"ok")
 }
 
 #[sark_fiber::handler(impl built)]
-async fn built_tuple(request: JsonReq, calls: &(Cell<usize>,)) -> Reply<'d> {
+async fn built_tuple(request: JsonReq, calls: &(Cell<usize>,)) -> Fixed<'d> {
     calls.0.set(calls.0.get() + 1);
-    Reply {
-        status: if request.body.value.as_slice() == b"ok" {
+    Fixed::new(
+        if request.body.value.as_slice() == b"ok" {
             Code::OK
         } else {
             Code::BAD_REQUEST
         },
-        body: fixed::Body::new(b"ok"),
-    }
+        b"ok",
+    )
 }

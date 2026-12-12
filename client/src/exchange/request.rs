@@ -101,8 +101,8 @@ impl<'headers> Headers<'headers> {
         fields: &'headers [(&'headers str, &'headers str)],
     ) -> Result<Self, RequestError> {
         for (name, value) in fields {
-            field::Error::name(name.as_bytes()).map_err(RequestError::HeaderName)?;
-            field::Error::value(value.as_bytes()).map_err(RequestError::HeaderValue)?;
+            field::Name::try_bytes(name.as_bytes()).map_err(RequestError::HeaderName)?;
+            field::Value::try_bytes(value.as_bytes()).map_err(RequestError::HeaderValue)?;
             if is_reserved(name) {
                 return Err(RequestError::ReservedHeader);
             }
@@ -181,8 +181,8 @@ impl Request {
         self.policy.max_redirects
     }
 
-    pub(crate) fn retry(&self) -> retry::Policy {
-        self.policy.retry
+    pub(crate) fn retries(&self, request: &Admitted<'_>) -> retry::State {
+        retry::State::new(self.policy.retry, request.method()).with_prior(request.safety())
     }
 
     pub(crate) fn timeout(&self) -> time::Duration {

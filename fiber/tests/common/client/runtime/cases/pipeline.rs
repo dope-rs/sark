@@ -78,16 +78,16 @@ impl Capture {
             Fiber<'d, Output = Option<Result<Event<'d>, sark_client::Failure>>>,
     {
         let mut head = runtime
-            .drive(client.stream_with(Method::HEAD, "/head", &[], &[]))
+            .drive((), client.stream_with(Method::HEAD, "/head", &[], &[]))
             .map_err(Exchange::Drive)?
             .map_err(Exchange::from)?;
         let mut get = runtime
-            .drive(client.stream_get("/get"))
+            .drive((), client.stream_get("/get"))
             .map_err(Exchange::Drive)?
             .map_err(Exchange::from)?;
         let (mut first, mut second) = (Self::default(), Self::default());
         for (stream, capture) in [(&mut head, &mut first), (&mut get, &mut second)] {
-            while let Some(event) = runtime.drive(&mut *stream).map_err(Exchange::Drive)? {
+            while let Some(event) = runtime.drive((), &mut *stream).map_err(Exchange::Drive)? {
                 match event.map_err(|error| Exchange::Response(error.widen()))? {
                     Event::Informational(head) => {
                         capture.informational += 1;

@@ -82,6 +82,7 @@ pub enum Dispatch {
     AfterCancellation,
     AfterFailure,
     AfterGoAway,
+    AfterResponse,
 }
 
 pub(crate) struct Connect {
@@ -104,6 +105,8 @@ pub enum CancelAction {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Readiness {
+    Sent,
+    ClientOpened,
     ExchangeOpened,
     HeadAdmitted,
     TaskPollPending,
@@ -304,6 +307,7 @@ impl Endpoint {
 impl Network {
     pub(crate) fn limits(
         streams: u64,
+        segments: usize,
         send: Option<num::NonZero<usize>>,
     ) -> Result<Options, ConfigError> {
         let params = param::Set::builder()
@@ -319,6 +323,7 @@ impl Network {
         use dope_quic::conn::life::options::Config;
         let mut options = Config::default();
         options.path.params = params;
+        options.streams.receive_segments = options.streams.receive_segments.max(segments);
         if let Some(limit) = send {
             options.streams.max_send_bytes = limit.get();
         }
@@ -342,6 +347,11 @@ impl Proof<'_> {
         assert_eq!(self.stream.polls.get(), polls);
         assert_eq!(self.stream.drops.get(), drops);
         assert!(!self.stream.moved.get());
+    }
+
+    pub fn is_immediate(&self, slot: usize) -> bool {
+        self.exchange(slot)
+            .is_some_and(|id| self.trace.is_immediate(id.stream()))
     }
 
     pub fn exchange(&self, slot: usize) -> Option<exchange::Id<ConnKey, Id>> {
@@ -430,6 +440,9 @@ impl<'a> Proof<'a> {
                 )))
             };
         }
+        let unseen = usize::from(self.cancel.request.is_some_and(|cancel| {
+            cancel.readiness == Readiness::Sent && cancel.action != CancelAction::StopSending
+        }));
         self.trace
             .verify(
                 &self.network.endpoint,
@@ -437,6 +450,7 @@ impl<'a> Proof<'a> {
                 self.requests
                     .iter()
                     .zip(&self.replies.streams)
+                    .skip(unseen)
                     .map(|(request, stream)| (*stream, request.expect.input_finished)),
             )
             .map_err(Error::Verification)?;
@@ -475,7 +489,7 @@ impl<'a> Proof<'a> {
             },
             cancel: Cancel {
                 request: cancel,
-                ready: false,
+                ready: cancel.is_some_and(|cancel| cancel.readiness == Readiness::ClientOpened),
                 issued: false,
                 retired: false,
                 followup: false,

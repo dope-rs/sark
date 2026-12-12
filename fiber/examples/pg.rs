@@ -1,5 +1,5 @@
-use clap::Parser as _;
 use std::{
+    mem::MaybeUninit,
     io,
     net::SocketAddr,
     process::{ExitCode, Termination},
@@ -13,6 +13,7 @@ mod text;
 use error::Error;
 pub mod input;
 mod output;
+mod provider;
 use output::Output;
 
 use cartel_pg::{
@@ -20,11 +21,11 @@ use cartel_pg::{
     port::{Port, config, ready},
 };
 use dope::core::driver::route::table::conn;
-use dope::core::{BranchError, executor};
+use dope::core::{BranchError, client::provider::Failure, executor};
 use dope::manifold::{app::env, network::wire::Identity, service, service::health};
 use dope::net::tcp::Tcp;
 use dope::runtime::process;
-use sark_fiber::Throughput;
+use sark_fiber::{Throughput, server::Place};
 use sark_h1::server::listener;
 
 const MAX_CONNECTIONS: usize = 1024;
@@ -57,10 +58,10 @@ cartel_pg::pg_database! {
             Self::filter(|user| user.id.eq(id)).one()
         }
 
-        pub fn above(id: i64) -> Vec<User> {
+        pub fn above(id: i64) -> cartel_pg::Rows<User> {
             Self::filter(|user| user.id.gt(id))
                 .order_by(|user| user.id.asc())
-                .all()
+                .rows()
         }
 
         pub fn rename(id: i64, new_name: &str) {
@@ -97,7 +98,8 @@ struct Server {
 }
 
 fn serve<'run>(
-    (input, limits): (Server, config::Config<impl ready::Policy + 'run>),
+    input: Server,
+    limits: config::Config<impl ready::Policy + 'run>,
     context: process::Context<'run>,
 ) -> Result<executor::Requested<process::Shutdown<'run>>, Setup> {
     let Server {
@@ -109,7 +111,7 @@ fn serve<'run>(
     } = input;
     let auth = Config::new(user, secret, database)
         .map_err(|error| BranchError::First(BranchError::First(error)))?;
-    let port = Port::<Schema, PG_CONNECTOR_ID>::plan(auth, limits);
+    let port = Port::<(Schema, _), PG_CONNECTOR_ID>::plan(auth, limits);
     let snapshot = service::Snapshot::from_one(
         service::Revision::new(1),
         service::Endpoint::new(addr, addr),
@@ -121,61 +123,82 @@ fn serve<'run>(
             Duration::from_secs(30),
         )
         .map_err(|error| BranchError::First(BranchError::Second(error)))?;
-    sark::serve! {
-        plan: server.plan::<KeyTag<DATE_UPDATER_ID>>(),
-        context,
-        provider: assembly,
-        config: sark_fiber::Config::new(MAX_CONNECTIONS),
-        report: (&mut Output::default(), Output::finish),
-        routes: {
-            GET "/users/:id" => request(path)
-            async(capacity = MAX_CONNECTIONS, body = discarded)
-            async |request: Lookup<'_>, pg| -> Result<_, text::Text<&[u8], _>> {
-                let key = text::key(request.id)?;
-                let result = async {
-                    let user = User::by_id(pg, text::id(key.as_bytes())?).await?;
-                    text::one("user ", user.decode()?)
-                }.await;
-                Ok(text::reply(key, result))
-            },
-            POST "/tx/:id/:name" => request(path)
-            async(capacity = MAX_CONNECTIONS, body = discarded)
-            async |request: Rename<'_>, pg| -> Result<_, text::Text<&[u8], _>> {
-                let key = text::key(request.id)?;
-                let result = async {
-                    let id = text::id(key.as_bytes())?;
-                    let name = std::str::from_utf8(request.name.as_slice())?;
-                    let tx = pg.begin().await?;
-                    let changed = async {
-                        User::rename(&tx, id, name).await?;
-                        User::by_id(&tx, id).await
-                    }.await;
-                    let user = match (changed, tx.rollback().await) {
-                        (Ok(row), Ok(())) => row,
-                        (Err(error), Ok(())) => return Err(error.into()),
-                        (Ok(row), Err(error)) => {
-                            drop(row);
-                            return Err(error.into());
-                        }
-                        (Err(ref operation), Err(ref rollback)) => {
-                            return Err(text::Error::rollback(operation, rollback));
-                        }
+    let plan = server.plan::<KeyTag<DATE_UPDATER_ID>>();
+    let mut place = Default::default();
+    let mut close = MaybeUninit::uninit();
+    let mut failure = None;
+    let mut output = Output::default();
+    let result =
+        provider::prepare(&plan, &assembly, context, &mut place).and_then(|(clock, native)| {
+            let result = native.run(
+                (),
+                (plan, assembly),
+                |(plan, assembly), _storage, core, (source, input): &mut (_, _), root| {
+                    let (routes, listener) = root.split().1.split();
+                    let (_, client) = routes.split().0.split();
+                    let result = sark::serve! {
+                    plan,
+                    provider: assembly,
+                    config: sark_fiber::Config::new(MAX_CONNECTIONS),
+                    clock: &clock,
+                    core,
+                    client: (source, client.rank::<PG_CONNECTOR_ID>()),
+                    listener: (input,listener.rank::<HTTP_LISTENER_ID>()),
+                    routes: {
+                        GET "/users/:id" => request(path)
+                        async(capacity = MAX_CONNECTIONS, body = discarded)
+                        async |request: Lookup<'_>, pg| -> Result<_, text::Text<&[u8], _>> {
+                            let key = text::key(request.id)?;
+                            let result = async {
+                                let user = User::by_id(pg, text::id(key.as_bytes())?).await?;
+                                text::one("user ", user.decode()?)
+                            }.await;
+                            Ok(text::reply(key, result))
+                        },
+                        POST "/tx/:id/:name" => request(path)
+                        async(capacity = MAX_CONNECTIONS, body = discarded)
+                        async |request: Rename<'_>, pg| -> Result<_, text::Text<&[u8], _>> {
+                            let key = text::key(request.id)?;
+                            let result = async {
+                                let id = text::id(key.as_bytes())?;
+                                let name = std::str::from_utf8(request.name.as_slice())?;
+                                let tx = pg.begin().await?;
+                                let changed = async {
+                                    User::rename(&tx, id, name).await?;
+                                    User::by_id(&tx, id).await
+                                }.await;
+                                let user = match (changed, tx.rollback().await) {
+                                    (Ok(row), Ok(())) => row,
+                                    (Err(error), Ok(())) => return Err(error.into()),
+                                    (Ok(row), Err(error)) => {
+                                        drop(row);
+                                        return Err(error.into());
+                                    }
+                                    (Err(ref operation), Err(ref rollback)) => {
+                                        return Err(text::Error::rollback(operation, rollback));
+                                    }
+                                };
+                                text::one("inside-tx user ", user.decode()?)
+                            }.await;
+                            Ok(text::reply(key, result))
+                        },
+                        GET "/users" => async(capacity = MAX_CONNECTIONS, body = discarded)
+                        async |_: (), pg| {
+                            let result = async {
+                                let rows = User::above(pg, 0).await?;
+                                text::list(&rows)
+                            }.await;
+                            text::reply(text::EMPTY, result)
+                        },
+                    }
                     };
-                    text::one("inside-tx user ", user.decode()?)
-                }.await;
-                Ok(text::reply(key, result))
-            },
-            GET "/users" => async(capacity = MAX_CONNECTIONS, body = discarded)
-            async |_: (), pg| {
-                let result = async {
-                    let rows = User::above(pg, 0).await?;
-                    text::list(&rows)
-                }.await;
-                text::reply(text::EMPTY, result)
-            },
-        }
-    }
-    .map_err(BranchError::Second)
+                    Place::retain(result, &mut failure)
+                },
+                &mut output,
+            );
+            Failure::resolve(result, &mut close)
+        });
+    output.finish(result).map_err(BranchError::Second)
 }
 
 fn prepare(
@@ -237,14 +260,18 @@ fn start() -> Result<(), Error<config::Error, Setup>> {
             let limits = config::Config::<ready::RoundRobin>::new(caps)?;
             let (layout, server) = prepare(input)?;
             layout
-                .run([(server, limits)], |input, context| serve(input, context))
+                .run([(server, limits)], |(server, limits), context| {
+                    serve(server, limits, context)
+                })
                 .map_err(Error::Run)
         }
         input::PickPolicy::LeastInflight => {
             let limits = config::Config::<ready::LeastLoad>::new(caps)?;
             let (layout, server) = prepare(input)?;
             layout
-                .run([(server, limits)], |input, context| serve(input, context))
+                .run([(server, limits)], |(server, limits), context| {
+                    serve(server, limits, context)
+                })
                 .map_err(Error::Run)
         }
     }

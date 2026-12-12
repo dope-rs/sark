@@ -1,7 +1,6 @@
-use sark_core::life::exchange;
+use sark_core::life::session::report::{Cause, Event, Scope, Sink};
 use std::{
     cell::Cell,
-    convert::Infallible,
     fmt, io, iter, mem,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     task::Poll,
@@ -39,14 +38,13 @@ use sark_grpc::{
     server::{
         call,
         config::{Call, Limits},
-        runtime::{run, state},
+        runtime::state,
     },
 };
 use sark_h2::{
     conn,
-    frame::numbers::ErrorCode,
     server::{
-        app::{self, Fault},
+        app::link,
         runtime,
         task::{
             self,
@@ -58,12 +56,12 @@ use sark_h2::{
 use sark_http::{
     field::{Entry, Pseudo, Value},
     literal,
-    payload::{fixed, response::status},
 };
 
 use crate::common::{
     h2::apps::{DuplexEcho, DuplexReq},
     route::body::tunnels::Connect,
+    support::Fixed,
 };
 
 pub const RESPONSE: &[u8] = b"shared async route";
@@ -83,56 +81,23 @@ pub struct WireFaults<'a> {
     pub terminals: &'a Cell<Result<usize, &'a str>>,
 }
 
-impl<'d> app::Response<exchange::Id<Id<'d, KeyTag<2>>, Key>> for WireFaults<'_> {
-    type Target = Self;
-
-    fn target(&mut self) -> Option<&mut Self> {
-        Some(self)
-    }
-
-    fn response<E: fmt::Debug + ?Sized>(
-        target: &mut Self::Target,
-        _: exchange::Id<Id<'d, KeyTag<2>>, Key>,
-        _: &E,
+impl<'d> Sink<Id<'d, KeyTag<2>>, Key, conn::Error> for WireFaults<'_> {
+    fn report<A: fmt::Debug + ?Sized>(
+        &mut self,
+        event: Event<'_, Id<'d, KeyTag<2>>, Key, conn::Error, A>,
     ) {
-        target.terminals.set(
-            target
-                .terminals
-                .get()
-                .and(Err("unexpected H2 task wire failure")),
-        );
+        match event {
+            Event::Failure(..) => self.terminals.set(
+                self.terminals
+                    .get()
+                    .and(Err("unexpected H2 task wire failure")),
+            ),
+            Event::Closed(_, close) => assert!(close.owners.is_empty(), "{close:?}"),
+        }
     }
 }
 
-impl<'d> app::Diagnostic<Infallible, Id<'d, KeyTag<2>>> for WireFaults<'_> {
-    fn diagnostic(&mut self, _: Id<'d, KeyTag<2>>, _: app::Error<Infallible>) {
-        self.terminals.set(
-            self.terminals
-                .get()
-                .and(Err("unexpected H2 task wire failure")),
-        );
-    }
-}
-
-impl<'d> app::Response<Id<'d, KeyTag<2>>> for WireFaults<'_> {
-    type Target = Self;
-
-    fn target(&mut self) -> Option<&mut Self> {
-        Some(self)
-    }
-
-    fn response<E: fmt::Debug + ?Sized>(target: &mut Self::Target, _: Id<'d, KeyTag<2>>, _: &E) {
-        target.terminals.set(
-            target
-                .terminals
-                .get()
-                .and(Err("unexpected H2 task wire failure")),
-        );
-    }
-}
-
-impl<'d>
-    Fault<'d, Tls<rustls::ServerConnection>, Infallible, KeyTag<2>, runtime::Build<task::Build>>
+impl<'d> link::Wire<'d, Tls<rustls::ServerConnection>, KeyTag<2>, runtime::Build<task::Build>>
     for WireFaults<'_>
 {
     fn open<'w>(&mut self, cause: open::Error<'w, Tls<rustls::ServerConnection>>)
@@ -179,15 +144,6 @@ impl<'d>
                 .and(Err("unexpected H2 task wire failure")),
         );
     }
-
-    fn failed(&mut self, _: Id<'d, KeyTag<2>>, cause: app::Error<Infallible>) -> ErrorCode {
-        self.terminals.set(
-            self.terminals
-                .get()
-                .and(Err("unexpected H2 task wire failure")),
-        );
-        ErrorCode::from(&cause)
-    }
 }
 
 pub struct MixedFaults<'a> {
@@ -195,57 +151,40 @@ pub struct MixedFaults<'a> {
     pub pressure: bool,
 }
 
-impl<'d> app::Response<exchange::Id<Id<'d, KeyTag<2>>, Key>> for MixedFaults<'_> {
-    type Target = Self;
-
-    fn target(&mut self) -> Option<&mut Self> {
-        Some(self)
-    }
-
-    fn response<E: fmt::Debug + ?Sized>(
-        target: &mut Self::Target,
-        _: exchange::Id<Id<'d, KeyTag<2>>, Key>,
-        cause: &E,
+impl<'d> Sink<Id<'d, KeyTag<2>>, Key, conn::Error> for MixedFaults<'_> {
+    fn report<A: fmt::Debug + ?Sized>(
+        &mut self,
+        event: Event<'_, Id<'d, KeyTag<2>>, Key, conn::Error, A>,
     ) {
-        let previous = target.terminal.replace(Ok(None));
-        target
-            .terminal
-            .set(previous.and(Err(format!("mixed response: {cause:?}"))));
-    }
-}
-
-impl<'d> app::Diagnostic<run::Failure, Id<'d, KeyTag<2>>> for MixedFaults<'_> {
-    fn diagnostic(&mut self, _: Id<'d, KeyTag<2>>, cause: app::Error<run::Failure>) {
+        let (scope, cause) = match event {
+            Event::Failure(scope, cause) => (scope, cause),
+            Event::Closed(_, close) => {
+                assert!(close.owners.is_empty(), "{close:?}");
+                return;
+            }
+        };
         let previous = self.terminal.replace(Ok(None));
-        self.terminal
-            .set(previous.and(Err(format!("mixed drive: {cause:?}"))));
-    }
-}
-
-impl<'d> app::Response<Id<'d, KeyTag<2>>> for MixedFaults<'_> {
-    type Target = Self;
-
-    fn target(&mut self) -> Option<&mut Self> {
-        Some(self)
-    }
-
-    fn response<E: fmt::Debug + ?Sized>(
-        target: &mut Self::Target,
-        _: Id<'d, KeyTag<2>>,
-        cause: &E,
-    ) {
-        let previous = target.terminal.replace(Ok(None));
-        target
-            .terminal
-            .set(previous.and(Err(format!("mixed output: {cause:?}"))));
+        self.terminal.set(match (scope, self.pressure, &cause) {
+            (Scope::Connection(_), false, Cause::Protocol(conn::Error::CriticalDeadline))
+            | (
+                Scope::Connection(_),
+                true,
+                Cause::Protocol(conn::Error::HeaderDecodeFull { used: 1, limit: 1 }),
+            ) => match previous {
+                Ok(None) => Ok(Some(false)),
+                Ok(Some(_)) => Err("duplicate mixed terminal".to_owned()),
+                error => error,
+            },
+            (Scope::Exchange(_), ..) => previous.and(Err(format!("mixed response: {cause:?}"))),
+            _ => previous.and(Err(format!("mixed drive: {cause:?}"))),
+        });
     }
 }
 
 impl<'d>
-    Fault<
+    link::Wire<
         'd,
         Tls<rustls::ServerConnection>,
-        run::Failure,
         KeyTag<2>,
         runtime::Build<task::Build<state::Error>>,
     > for MixedFaults<'_>
@@ -288,26 +227,6 @@ impl<'d>
             error => error,
         });
     }
-
-    fn failed(&mut self, _: Id<'d, KeyTag<2>>, cause: app::Error<run::Failure>) -> ErrorCode {
-        let previous = self.terminal.replace(Ok(None));
-        self.terminal.set(match (self.pressure, &cause) {
-            (false, app::Error::Connection(conn::Error::CriticalDeadline))
-            | (
-                true,
-                app::Error::Connection(conn::Error::HeaderDecodeFull {
-                    used: 1,
-                    limit: 1,
-                }),
-            ) => match previous {
-                Ok(None) => Ok(Some(false)),
-                Ok(Some(_)) => Err("duplicate mixed terminal".to_owned()),
-                error => error,
-            },
-            _ => previous.and(Err(format!("mixed drive: {cause:?}"))),
-        });
-        ErrorCode::from(&cause)
-    }
 }
 
 pub struct Deadlines(pub Config, pub bool);
@@ -329,24 +248,15 @@ impl<'d> Policy<'d> for Deadlines {
     }
 }
 
-#[sark_fiber::response(raw)]
-pub struct Reply<'d> {
-    status: status::Code,
-    body: fixed::Body<'d>,
-}
-
 #[sark_fiber::handler]
-pub(crate) async fn shared(request: DuplexReq, state: &State) -> Reply<'d> {
+pub(crate) async fn shared(request: DuplexReq, state: &State) -> Fixed<'d> {
     if !request.marker.is_empty() {
         drop(request);
         PollFn::new(|_| Poll::<()>::Pending).await;
     }
     Yield::new().await;
     state.0.set(state.0.get() + 1);
-    Reply {
-        status: status::Code::OK,
-        body: fixed::Body::new(RESPONSE),
-    }
+    Fixed::ok(RESPONSE)
 }
 
 #[sark_fiber::duplex]

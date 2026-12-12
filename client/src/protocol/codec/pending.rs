@@ -37,7 +37,7 @@ impl<'d> Pending<'d> {
         let owner = match self.owner.as_mut() {
             Some(owner) => owner,
             None => self.owner.insert(
-                Owned::try_allocate(&budget, output::DATA_LIMIT)
+                Owned::try_allocate(budget, output::DATA_LIMIT)
                     .map_err(|error| Error::Retention(hold::Error::Resident(error.into())))?,
             ),
         };

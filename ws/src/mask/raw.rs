@@ -40,14 +40,6 @@ pub(super) fn apply(word: u32, buf: &mut [u8]) {
     unsafe { xor::<true>(word, pointer, pointer, buf.len()) };
 }
 
-pub(super) fn copy<'dst>(word: u32, dst: &'dst mut [u8], src: &[u8]) -> &'dst mut [u8] {
-    let len = dst.len().min(src.len());
-    // SAFETY: both borrowed slices retain this prefix, and the exclusive
-    // destination cannot overlap the immutable source.
-    unsafe { xor::<false>(word, dst.as_mut_ptr(), src.as_ptr(), len) };
-    &mut dst[..len]
-}
-
 /// # Safety
 /// `dst` is writable for `len` bytes. For in-place masking those bytes must be
 /// initialized. Otherwise `src` must provide `len` readable, disjoint bytes.

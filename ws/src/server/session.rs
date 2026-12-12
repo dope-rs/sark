@@ -12,7 +12,7 @@ use crate::server::{
 /// The existing frame engine after a carrier commits its opening response.
 pub struct Session<H: Sink> {
     user: H,
-    state: ConnState<()>,
+    state: ConnState,
     limit: usize,
 }
 
@@ -20,7 +20,7 @@ impl<H: Sink> Session<H> {
     pub fn new(user: H, frame: usize, message: usize) -> Self {
         Self {
             user,
-            state: ConnState::new(Phase::Active, message),
+            state: ConnState::new(message),
             limit: frame.min(WS_MAX_FRAME),
         }
     }

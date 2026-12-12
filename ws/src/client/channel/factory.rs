@@ -57,6 +57,8 @@ impl<ID: Identity> Factory<ID> {
 }
 
 impl<ID: Identity> settings::Resource for Factory<ID> {
+    type Domains = ();
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         Ok(needs)
     }

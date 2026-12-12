@@ -52,7 +52,7 @@ fn retained_metadata() {
         request::Target::from_span(Form::Path, path).expect("representable request target");
     let layout = Layout::new(target, Some(auth), Some(path));
     Executor((), Default::default())
-        .try_clean(|driver| {
+        .try_clean(|driver, _: &mut (), _| {
             let binding = driver::Binding::new(
                 driver.driver_ref().timer(),
                 owner::Capacity::new(NonZero::<u32>::MIN),
@@ -99,7 +99,7 @@ fn retained_metadata() {
                 (),
                 Finished,
                 _,
-            >::buffered(slot::raw::Vacant::new(&mut storage), id, body)
+            >::buffered(slot::Vacant::new(&mut storage), id, body)
             .expect("retained request body");
             let part = match body.get_mut().poll(NonZero::<usize>::MAX) {
                 Poll::Ready(output) => Some(output),

@@ -40,7 +40,7 @@ fn sent_completes_drain() {
                         Positive::from_millis::<250>(),
                         Positive::from_secs::<10>(),
                     ))
-                    .try_run(context, listener, mode::Disabled)
+                    .try_run(context, listener, mode::Disabled(()))
             },
             |address| {
                 let (mut socket, mut client) =
@@ -253,9 +253,10 @@ fn releases_before_notify() {
                 {
                     let pool = pool::Pool::try_new(1, 16).expect("one response slot");
                     let body = pool
-                        .try_copy(b"retained")
+                        .try_copy_mut(b"retained")
                         .expect("response fits")
                         .expect("free slot")
+                        .freeze()
                         .into_shared();
                     let state = State::default();
                     state.body.set(Some(body));

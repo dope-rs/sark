@@ -1,7 +1,5 @@
 use std::num::NonZero;
 
-use o3::buffer::resident;
-
 use crate::protocol::codec::chunks::Chunks;
 
 #[derive(Clone, Copy)]
@@ -20,15 +18,13 @@ pub(crate) enum Framing<'d> {
 pub struct State<'d> {
     pub(crate) framing: Framing<'d>,
     pub(super) informational: usize,
-    pub(super) budget: resident::Budget<'d>,
 }
 
-impl<'d> State<'d> {
-    pub(super) fn new(budget: resident::Budget<'d>) -> Self {
+impl State<'_> {
+    pub(super) fn new() -> Self {
         Self {
             framing: Framing::Head,
             informational: 0,
-            budget,
         }
     }
 }

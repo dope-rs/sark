@@ -87,10 +87,7 @@ fn owned_headers_are_unique() {
         let req = thread::Join::scope(
             move || {
                 let (mut stream, _) = sock.accept().expect("accept handshake probe");
-                let req = app::Upgrade::new(&stream).try_head().expect("request head");
-                app::Upgrade::new(&stream)
-                    .try_respond(&app::Head::new(&req).try_accept().expect("opening accept"))
-                    .expect("opening response");
+                let req = app::Upgrade::new(&stream).try_open().expect("upgrade");
                 while stream.read(&mut [0; 64]).expect("client close") != 0 {}
                 req
             },

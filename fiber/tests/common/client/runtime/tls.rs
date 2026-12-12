@@ -1,6 +1,6 @@
 use dope::core::dope_sys::io::reactor::event;
 use dope_tls::rustls;
-use std::{cell::Cell, convert::Infallible, net::SocketAddr, rc::Rc, time};
+use std::{cell::Cell, convert::Infallible, mem::MaybeUninit, net::SocketAddr, rc::Rc, time};
 
 use dope::core::driver::route::table::conn::Capacity;
 use dope::core::driver::route::{KeyTag, table};
@@ -173,12 +173,19 @@ impl Plan {
         let consumer = failures.clone();
         let mut place = Default::default();
         let native = super::executor((), layout, &mut place).map_err(Error::Execution)?;
-        let value = native.observe(
+        let result = native.run(
             storage::Value::new(tls),
             (http, address, endpoint, plan, consumer, run),
-            |(http, address, endpoint, plan, consumer, run), storage, core| {
+            |(http, address, endpoint, plan, consumer, run),
+             storage,
+             core,
+             (domain, inner): &mut (_, _),
+             root| {
+                let (outer, routes) = root.split();
+                let (origin, leaf) = routes.split().1.rank::<0>().split();
+                let mut place = MaybeUninit::uninit();
                 let port = http
-                    .try_build(core.driver())
+                    .try_build(core.driver(), &mut place, outer, domain)
                     .map_err(|error| lending::Error::Build(Failure::Port(error)))?;
                 let hash = HashState::new(core.driver(), health::Domain::DEFAULT);
                 let snapshot = service::Snapshot::from_one(
@@ -191,7 +198,7 @@ impl Plan {
                 };
                 let (limits, app) = port.bind_with(consumer);
                 let pool = plan
-                    .bind(wire, hash)
+                    .bind(wire, hash, origin, leaf, inner)
                     .prepare::<_, _, _, sync::Preserve, _, Network, 16>(
                         limits,
                         failures::Root,
@@ -201,15 +208,16 @@ impl Plan {
                     )
                     .map_err(|error| lending::Error::Build(Failure::Connector(error)))?;
                 OBSERVE
-                    .run_for(core, pool, GUARD, |app| {
+                    .run(core, pool, GUARD, |app| {
                         let handle = app.root_client();
                         Ok::<R, Infallible>(run(Scope { app, handle }))
                     })
                     .map_err(lending::Error::Run)
             },
             report,
-            |report, result| provider::Diagnostic::finish(report, result, server::Plan::finish),
         );
+        let value = provider::Failure::resolve(result, &mut MaybeUninit::uninit())
+            .map_err(server::Plan::failure);
         failures.finish(value.map_err(Error::Execution)?)
     }
 }

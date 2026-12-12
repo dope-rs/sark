@@ -1,4 +1,5 @@
-use dope::core::executor::{Build as _, session::OBSERVE};
+use dope_test::harness::Executor;
+use dope::core::executor::{session::OBSERVE};
 use std::convert::Infallible;
 use std::net::TcpStream;
 
@@ -120,17 +121,18 @@ fn static_uses_zero_flights() {
                     .expect("H2 layout");
                 let mut reports =
                     reclaim::Reports::<1>::new(layout, [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-                let outcome = context.run(
-                    layout,
-                    (),
-                    plan,
-                    &mut reports,
-                    |plan, _, core| {
+                let outcome = Executor(context, layout)
+                    .try_run(&mut reports, |core, domains, root| {
                         let driver = core.driver();
                         let hash = HashState::new(driver, listener::Domain::for_listener(0));
                         let (pending, prepared) = plan
                             .tasks(1)
-                            .prepare_in(wire::Identity, hash, driver)
+                            .prepare_in(
+                                wire::Identity,
+                                hash,
+                                driver,
+                                root.split().1.split().1.rank::<0>(),
+                            )
                             .map_err(manifold::BuildError::Create)?;
                         let app = StaticRouter::try_h2(
                             sark::EmptyState::REF,
@@ -143,14 +145,13 @@ fn static_uses_zero_flights() {
                         let result = {
                             let (watch, wait) = watch.split();
                             let native = prepared
-                                .build(app, watch, driver)
+                                .build(app, watch, driver, domains)
                                 .map_err(manifold::BuildError::Create)?;
-                            OBSERVE.run(core, native, |app| app.drive_until(wait))
+                            OBSERVE.run(core, native, (), |app| app.drive_until((), wait))
                         };
                         Ok::<_, manifold::BuildError<_>>(watch.finish(result))
-                    },
-                    |native| native.expect("native lifecycle"),
-                );
+                    })
+                    .expect("native lifecycle");
                 let result = outcome.as_ref().expect("H2 installation");
                 let (result, shutdown) = result
                     .as_ref()

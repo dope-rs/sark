@@ -1,5 +1,6 @@
 use crate::{reply, reply::decode::Decoder};
 use dope::{core::driver::storage, manifold::app::creation};
+use o3::{base::cell::region, buffer::resident};
 use reply::decode::Policy;
 
 const DEFAULT_BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -12,17 +13,19 @@ pub(crate) struct Decode {
 }
 
 impl Decode {
-    pub(crate) fn try_build<'d>(
+    pub(crate) fn try_build<'d, P, N>(
         self,
         context: &storage::Context<'_, 'd>,
+        seed: region::Seed<'d, P, N>,
+        domain: &'d mut resident::Domain,
     ) -> Result<Decoder<'d>, creation::Error> {
-        let budget = context
-            .budget(storage::Resident::bytes(self.resident_capacity))
+        let budget = domain
+            .try_budget(self.resident_capacity, seed)
             .map_err(creation::Error::Resident)?;
         Ok(Decoder::new(
             self.policy,
             self.body_limit,
-            budget,
+            budget.any(),
             context.region(),
         ))
     }

@@ -2,10 +2,8 @@ pub mod common;
 
 use std::{cell::Cell, convert::Infallible, num::NonZero, str};
 
-use common::{
-    route::keep::events::Log,
-    server::{self, peer::Endpoint as _},
-};
+use common::server::{self, peer::Endpoint as _};
+use dope::manifold::network::listener::conn::write::HEADER_CAPACITY;
 use sark_http::payload::compress::Gzip;
 
 #[test]
@@ -13,16 +11,8 @@ fn frames_compressed() {
     let (harness, plan) = server::Plan::isolated().expect("isolated listener");
     let mut errors = Vec::new();
     harness.run(|context, listener| {
-        let events = Cell::new(Vec::new());
-        let audits = Cell::new(None);
-        server::Plan::try_run(
-            plan,
-            context,
-            listener,
-            Log::<&str>(&events, &audits, Cell::from_mut(&mut errors)),
-        )
-        .expect("prepare listener");
-        assert_eq!(audits.get(), None);
+        errors = server::Plan::try_observe::<&str>(plan, context, listener, &Cell::default())
+            .expect("prepare listener");
         Ok::<_, Infallible>(())
     }, |bind| {
         for (path, shape, len, encoding, accepts, status, zipped, fields) in [
@@ -51,6 +41,7 @@ fn frames_compressed() {
             ("encoding", 4, 0, 0, "identity", 500, false, 1),
             ("encoding-gzip", 4, 0, 0, "gzip", 500, false, 1),
             ("encoding", 5, 0, 0, "identity", 500, false, 1),
+            ("encoding-required", 0, 512, 4, "gzip", 500, false, 1),
         ] {
             let calls = usize::from((2..=5).contains(&shape));
             let request = format!(
@@ -115,7 +106,7 @@ fn frames_compressed() {
         h1::head::request::Coding,
         payload::response::{exact, status::Code},
     };
-    let padded = 145 + b"vary: Accept-Encoding\r\n".len();
+    let padded = 131 + b"vary: Accept-Encoding\r\n".len();
     let overflow = Error::Overflow {
         base: padded - 20 + usize::MAX.ilog10() as usize + 1,
         added: usize::MAX,
@@ -133,6 +124,10 @@ fn frames_compressed() {
         Error::Wire(response::Error::PlanOverflow {
             current: padded,
             added: usize::MAX,
+        }),
+        Error::Wire(response::Error::WriteCapacity {
+            required: HEADER_CAPACITY + 1,
+            actual: HEADER_CAPACITY,
         }),
         Error::Informational(Code::EARLY_HINTS),
     ]

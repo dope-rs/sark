@@ -11,15 +11,6 @@ pub(crate) enum Outcome<'d, E = Infallible> {
     Transport(conn::Error<E>),
 }
 
-impl<'d, E> Outcome<'d, E> {
-    pub(crate) fn from_result(emission: Result<response::Event<'d>, protocol::Error>) -> Self {
-        match emission {
-            Ok(event) => Self::Event(event),
-            Err(error) => Self::Error(error),
-        }
-    }
-}
-
 impl<E> usage::Footprint for Outcome<'_, E> {
     type Amount = usage::Usage;
 

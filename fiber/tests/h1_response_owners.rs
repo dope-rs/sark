@@ -16,7 +16,7 @@ use common::{
         chunked::peer::Peer,
         keep::{
             LARGE_STATIC_BODY,
-            events::{Identity, Log},
+            events::Identity,
         },
     },
     server,
@@ -28,20 +28,13 @@ fn rejects_one_exchange() {
     let mut events = Vec::new();
     pair.run(
         |context, listener| {
-            let audits = Cell::new(None);
-            let mut faults = Vec::new();
-            server::Plan::try_run(
+            let faults = server::Plan::try_observe::<&str>(
                 plan,
                 context,
                 listener,
-                Log::<&str>(
-                    Cell::from_mut(&mut events),
-                    &audits,
-                    Cell::from_mut(&mut faults),
-                ),
+                Cell::from_mut(&mut events),
             )
             .expect("prepare listener");
-            assert_eq!(audits.get(), None);
             assert!(faults.is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },
@@ -95,20 +88,13 @@ fn keeps_connection_open() {
     let mut events = Vec::new();
     pair.run(
         |context, listener| {
-            let audits = Cell::new(None);
-            let mut faults = Vec::new();
-            server::Plan::try_run(
+            let faults = server::Plan::try_observe::<&str>(
                 plan,
                 context,
                 listener,
-                Log::<&str>(
-                    Cell::from_mut(&mut events),
-                    &audits,
-                    Cell::from_mut(&mut faults),
-                ),
+                Cell::from_mut(&mut events),
             )
             .expect("prepare listener");
-            assert_eq!(audits.get(), None);
             assert!(faults.is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },
@@ -218,20 +204,13 @@ fn orders_owner_release() {
     harness
         .run(
             |context, listener| {
-                let audits = Cell::new(None);
-                let mut faults = Vec::new();
-                server::Plan::try_run(
+                let faults = server::Plan::try_observe::<Identity>(
                     server,
                     context,
                     listener,
-                    Log::<Identity>(
-                        Cell::from_mut(&mut events),
-                        &audits,
-                        Cell::from_mut(&mut faults),
-                    ),
+                    Cell::from_mut(&mut events),
                 )
                 .expect("prepare listener");
-                assert_eq!(audits.get(), None);
                 assert!(faults.is_empty(), "{faults:?}");
                 Ok::<_, Infallible>(())
             },
@@ -247,7 +226,7 @@ fn orders_owner_release() {
                 socket
                     .write_all(
                         b"st: x\r\n\r\n\
-                          GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                          GET /large-exact HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
                     )
                     .expect("write pipelined requests");
 
@@ -261,6 +240,9 @@ fn orders_owner_release() {
                     "response: {response}"
                 );
                 assert!(response.len() >= 64 * 1024, "response too short");
+                let prefix = response.len() - LARGE_STATIC_BODY.len();
+                assert_eq!(response.as_bytes()[prefix..], LARGE_STATIC_BODY);
+                assert_eq!(response.matches("Content-Length: 32768\r\n").count(), 2);
             },
         )
         .expect("orders_owner_release server shutdown");
@@ -287,16 +269,13 @@ fn static_stays_borrowed() {
     let mut events = Vec::new();
     pair.run(
         |context, listener| {
-            let audits = Cell::new(None);
-            let mut faults = Vec::new();
-            server::Plan::try_run(
+            let faults = server::Plan::try_observe::<&str>(
                 plan,
                 context,
                 listener,
-                Log::<&str>(Cell::from_mut(&mut events), &audits, Cell::from_mut(&mut faults)),
+                Cell::from_mut(&mut events),
             )
             .expect("prepare listener");
-            assert_eq!(audits.get(), None);
             assert!(faults.is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },
@@ -350,20 +329,13 @@ fn suspended_body_owns() {
     let mut events = Vec::new();
     pair.run(
         |context, listener| {
-            let audits = Cell::new(None);
-            let mut faults = Vec::new();
-            server::Plan::try_run(
+            let faults = server::Plan::try_observe::<&str>(
                 plan,
                 context,
                 listener,
-                Log::<&str>(
-                    Cell::from_mut(&mut events),
-                    &audits,
-                    Cell::from_mut(&mut faults),
-                ),
+                Cell::from_mut(&mut events),
             )
             .expect("prepare listener");
-            assert_eq!(audits.get(), None);
             assert!(faults.is_empty(), "{faults:?}");
             Ok::<_, Infallible>(())
         },

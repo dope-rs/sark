@@ -1,14 +1,9 @@
-use sark_http::payload::response::status;
-
-use crate::common::route::body::OwnedReply;
+use crate::common::support::Reply;
 
 #[sark_fiber::handler]
 #[gzip(required)]
-pub(crate) fn gzip() -> OwnedReply {
-    OwnedReply {
-        status: status::Code::OK,
-        body: b"hello".to_vec(),
-    }
+pub(crate) fn gzip() -> Reply {
+    Reply::ok(b"hello".to_vec())
 }
 
 sark_fiber::define_route! {

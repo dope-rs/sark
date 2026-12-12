@@ -46,7 +46,7 @@ fn decodes_gzip_body() -> Result<(), peer::Run> {
 
 #[test]
 fn decodes_fragmented_gzip() {
-    let mut member = Fragmented::new();
+    let mut member = Fragmented::default();
     AcceptScript::with(
         move |acceptor| {
             peer::Conn::serve::<false, peer::Error>(acceptor, move |stream: &Stream<'_>, request: peer::Request<'_>| {

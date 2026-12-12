@@ -109,11 +109,6 @@ impl<'d, ID: Identity> SharedState<'d, ID> {
         }
     }
 
-    pub(super) fn set_waiter(&self, plan: batch::Plan, wake: wake::Waker<'d>) {
-        self.send_plan.set(Some(plan));
-        self.send_waiter.set(wake);
-    }
-
     pub(super) fn clear_waiter(&self) {
         self.send_waiter.clear();
         self.send_plan.set(None);

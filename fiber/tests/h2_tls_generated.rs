@@ -42,7 +42,10 @@ use o3::base::cell::region::Token;
 use o3::buffer::hold::limits::Bound;
 use sark_core::{
     deadline::{self, config::Config},
-    life::{mode, session},
+    life::{
+        mode,
+        session::{self, report::On},
+    },
     manifold::stream::Boundary,
 };
 use sark_grpc::{
@@ -126,127 +129,149 @@ fn shared_driver_tls() {
                         .try_server([b"h2"], reject.then_some(1))
                         .expect("TLS server config"),
                 );
-                context.run(
-                    layout,
-                    storage,
-                    (),
-                    &mut reports,
-                    |(), storage, session| {
-                        let wire = storage
-                            .pinned()
-                            .get_ref()
-                            .0
-                            .bind(wire)
-                            .expect("TLS binding");
-                        Token::scope(|h1_brand| {
-                            Token::scope(|h2_brand| {
-                                let driver = session.driver();
-                                {
-                                    let mut h1_watch = listener::Watch::new();
-                                    let (h1, deadline) = h1
-                                        .prepare_in(
-                                            wire::Identity,
-                                            &storage.pinned().get_ref().1,
-                                            driver,
-                                        )
-                                        .expect("H1 listener preparation");
-                                    let tasks = h2.tasks(1);
-                                    let tasks = if phase == Some(deadline::Phase::Total) {
-                                        tasks.with_age(
-                                            session::Config::try_new(
-                                                Duration::from_secs(1),
-                                                Duration::from_secs(4),
-                                            )
-                                            .expect("graceful lifetime before Total"),
-                                        )
-                                    } else {
-                                        tasks
-                                    };
+                let mut place = Default::default();
+                context
+                    .try_build(layout, &mut place)
+                    .map_err(|error| format!("{:?}", error.kind()))
+                    .expect("driver creation")
+                    .run(
+                        storage,
+                        (),
+                        |(), storage, session, (first, domains): &mut (_, _), root| {
+                            let (routes, listen) = root.split().1.split();
+                            let (_, second) = routes.split().0.split();
+                            let wire = storage
+                                .pinned()
+                                .get_ref()
+                                .0
+                                .bind(wire)
+                                .expect("TLS binding");
+                            Token::scope(|h1_brand| {
+                                Token::scope(|h2_brand| {
+                                    let driver = session.driver();
                                     {
-                                        let watch = listener::Watch::new();
-                                        let hash = HashState::new(
-                                            driver,
-                                            listener::Domain::for_listener(2),
-                                        );
-                                        let (pending, prepared) = tasks
-                                            .observe(Log(&facts, &mut causes))
-                                            .report(tls::WireFaults {
-                                                opens: &opens,
-                                                terminals: &ends,
-                                            })
-                                            .prepare_in(wire, hash, driver)
-                                            .expect("TLS listener preparation");
+                                        let mut h1_watch = listener::Watch::new();
+                                        let (h1, deadline) = h1
+                                            .prepare_in(
+                                                wire::Identity,
+                                                &storage.pinned().get_ref().1,
+                                                driver,
+                                                listen.rank::<0>(),
+                                            )
+                                            .expect("H1 listener preparation");
+                                        let tasks = h2.tasks(1);
+                                        let tasks = if phase == Some(deadline::Phase::Total) {
+                                            tasks.with_age(
+                                                session::Config::try_new(
+                                                    Duration::from_secs(1),
+                                                    Duration::from_secs(4),
+                                                )
+                                                .expect("graceful lifetime before Total"),
+                                            )
+                                        } else {
+                                            tasks
+                                        };
+                                        {
+                                            let watch = listener::Watch::new();
+                                            let hash = HashState::new(
+                                                driver,
+                                                listener::Domain::for_listener(2),
+                                            );
+                                            let (pending, prepared) = tasks
+                                                .observe(Log(&facts, &mut causes))
+                                                .report(On(tls::WireFaults {
+                                                    opens: &opens,
+                                                    terminals: &ends,
+                                                }))
+                                                .prepare_in(wire, hash, driver, second.rank::<2>())
+                                                .expect("TLS listener preparation");
 
-                                        let state =
-                                            pin::pin!(State(Cell::new(0), half && phase.is_none()));
-                                        let state = state.as_ref().get_ref();
-                                        let h1_app =
-                                            Shared::try_new::<wire::Identity, KeyTag<0>, _, _>(
+                                            let state = pin::pin!(State(
+                                                Cell::new(0),
+                                                half && phase.is_none()
+                                            ));
+                                            let state = state.as_ref().get_ref();
+                                            let h1_app = Shared::try_new::<
+                                                wire::Identity,
+                                                KeyTag<0>,
+                                                _,
+                                                _,
+                                                _,
+                                            >(
                                                 h1_brand,
                                                 state,
                                                 sark_fiber::Config::new(server::MAX_CONNECTIONS)
                                                     .with_budget(Budget::new(Bound::new(4096), 0)),
-                                                mode::Disabled,
+                                                mode::Disabled(()),
                                                 h1.binding(driver.driver_ref()),
                                                 deadline,
                                                 &storage.pinned().get_ref().1,
                                             )
                                             .expect("H1 application");
-                                        let (h1_ref, wait) = h1_watch.split();
-                                        let root = h1
-                                            .build(h1_app, h1_ref, driver)
-                                            .expect("late H1 listener");
-                                        let due = phase.map(|phase| {
-                                            Config::try_new(phase, Duration::from_secs(2))
-                                                .expect("H2 handler deadline")
-                                                .try_with(
-                                                    deadline::Phase::Head,
-                                                    Duration::from_secs(2),
-                                                )
-                                                .expect("partial HTTP head deadline")
-                                        });
-                                        let h2_app = Shared::try_h2(
-                                            h2_brand,
-                                            state,
-                                            sark_fiber::Config::new(1),
-                                            pending,
-                                            prepared.binding(driver.driver_ref()),
-                                        )
-                                        .expect("H2 application");
-                                        let outcome = match due {
-                                            Some(timer) => {
-                                                let listener = prepared
-                                                    .build(h2_app.with_timer(timer), &watch, driver)
-                                                    .expect("timed TLS listener");
-                                                OBSERVE.run(
-                                                    session,
-                                                    Listeners::new(root, listener),
-                                                    |app| app.drive_until(wait),
-                                                )
-                                            }
-                                            None => {
-                                                let listener = prepared
-                                                    .build(h2_app, &watch, driver)
-                                                    .expect("TLS listener");
-                                                OBSERVE.run(
-                                                    session,
-                                                    Listeners::new(root, listener),
-                                                    |app| app.drive_until(wait),
-                                                )
-                                            }
+                                            let (h1_ref, wait) = h1_watch.split();
+                                            let root = h1
+                                                .build(h1_app, h1_ref, driver, first)
+                                                .expect("late H1 listener");
+                                            let due = phase.map(|phase| {
+                                                Config::try_new(phase, Duration::from_secs(2))
+                                                    .expect("H2 handler deadline")
+                                                    .try_with(
+                                                        deadline::Phase::Head,
+                                                        Duration::from_secs(2),
+                                                    )
+                                                    .expect("partial HTTP head deadline")
+                                            });
+                                            let h2_app = Shared::try_h2(
+                                                h2_brand,
+                                                state,
+                                                sark_fiber::Config::new(1),
+                                                pending,
+                                                prepared.binding(driver.driver_ref()),
+                                            )
+                                            .expect("H2 application");
+                                            let outcome = match due {
+                                                Some(timer) => {
+                                                    let listener = prepared
+                                                        .build(
+                                                            h2_app.with_timer(timer),
+                                                            &watch,
+                                                            driver,
+                                                            domains,
+                                                        )
+                                                        .expect("timed TLS listener");
+                                                    OBSERVE.run(
+                                                        session,
+                                                        Listeners::new(root, listener),
+                                                        (),
+                                                        |app| app.drive_until((), wait),
+                                                    )
+                                                }
+                                                None => {
+                                                    let listener = prepared
+                                                        .build(h2_app, &watch, driver, domains)
+                                                        .expect("TLS listener");
+                                                    OBSERVE.run(
+                                                        session,
+                                                        Listeners::new(root, listener),
+                                                        (),
+                                                        |app| app.drive_until((), wait),
+                                                    )
+                                                }
+                                            };
+                                            let (drive, shutdown) =
+                                                h1_ref.finish(outcome).expect("TLS session");
+                                            assert!(shutdown.is_none(), "{shutdown:?}");
+                                            let _done = drive.expect("H1 native completion");
+                                            calls.set(state.0.get());
                                         };
-                                        let (drive, shutdown) =
-                                            h1_ref.finish(outcome).expect("TLS session");
-                                        assert!(shutdown.is_none(), "{shutdown:?}");
-                                        let _done = drive.expect("H1 native completion");
-                                        calls.set(state.0.get());
                                     };
-                                };
-                            })
-                        });
-                    },
-                    |native| native.expect("native lifecycle"),
-                );
+                                })
+                            });
+                        },
+                        &mut reports,
+                    )
+                    .map_err(|error| error.failure())
+                    .expect("native lifecycle");
                 assert_eq!(
                     calls.get(),
                     if reject || phase == Some(deadline::Phase::Total) {
@@ -619,12 +644,9 @@ fn tls_mixed_lifecycle() {
                     .and_then(|needs| needs.resolve::<timing::Throughput>()).expect("mixed resource claims");
                 let mut reports = server::Plan::reports(layout);
                 let terminal = Cell::new(Ok(None));
-                context.run(
-                    layout,
-                    storage,
-                    (),
-                    &mut reports,
-                    |(), storage, session| {
+                let mut place = Default::default();
+                context.try_build(layout, &mut place).map_err(|error| format!("{:?}",error.kind())).expect("driver creation")
+                    .run(storage, (), |(), storage, session, domains, root| {
                     let (owner, bank) = storage.pinned().get_ref();
                     let wire = owner.bind(endpoint::Config::from(
                         Keys::new(&SEED).try_server([b"h2"], None).expect("mixed TLS config"),
@@ -636,8 +658,8 @@ fn tls_mixed_lifecycle() {
                         Token::scope(|brand| {
                             let driver = session.driver();
                         let (pending, prepared) = plan.tasks(1).report(
-                        tls::MixedFaults { terminal: &terminal, pressure },
-                    ).prepare_in(wire, hash, driver).expect("mixed TLS preparation");
+                        On(tls::MixedFaults { terminal: &terminal, pressure }),
+                    ).prepare_in(wire, hash, driver, root.split().1.split().0.split().0.split().1.rank::<2>()).expect("mixed TLS preparation");
 
                             let state = pin::pin!(State(Cell::new(0), false));
                             let state = state.as_ref().get_ref();
@@ -656,9 +678,9 @@ fn tls_mixed_lifecycle() {
                                                ).expect("H2 application").with_timer(due);
                                 let outcome = {
                                     let (watch, wait) = watch.split();
-                                    let listener = prepared.build(factory, watch, driver).expect("mixed TLS listener");
-                                    OBSERVE.run_for(session, listener, Duration::from_secs(2), |app| {
-                                        app.drive_until(wait).map(|exit| exit.map_continue(|_| ()))
+                                    let listener = prepared.build(factory, watch, driver,domains).expect("mixed TLS listener");
+                                    OBSERVE.run(session, listener, Duration::from_secs(2), |app| {
+                                        app.drive_until((), wait).map(|exit| exit.map_continue(|_| ()))
                                     })
                                 };
                                 let (drive, shutdown) = watch.finish(outcome).expect("mixed session");
@@ -669,8 +691,8 @@ fn tls_mixed_lifecycle() {
 
                     };
                 },
-                    |native| native.expect("native lifecycle"),
-                );
+                    &mut reports,
+                ).map_err(|error|error.failure()).expect("native lifecycle");
                 reports.assert_empty();
                 assert_eq!(terminal.replace(Ok(None)), Ok(Some(reject)));
                 Ok::<_, Infallible>(())

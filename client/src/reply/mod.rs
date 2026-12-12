@@ -36,7 +36,10 @@ impl<'a> Headers<'a, '_> {
 
 /// Incoming response retaining its metadata-pool borrow and driver-bound bytes.
 pub struct Scoped<'a, 'd> {
-    body: segments::raw::Partition<'a, 'd>,
+    body: segments::raw::Lane<
+        'd,
+        &'a segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
+    >,
     status: status::Code,
     coding: Option<Coding>,
     pub(crate) headers: response::Fields<'d>,
@@ -82,7 +85,7 @@ impl<'a, 'd> Scoped<'a, 'd> {
                     coding: Some(coding),
                     headers,
                     trailers: None,
-                    body: segments::raw::Partition::new(pool),
+                    body: segments::raw::Lane::new(pool),
                 }))
             }
             Event::Data(_) => Err(sequence(sequence::Phase::Head, sequence::Event::Data)),

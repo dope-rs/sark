@@ -17,7 +17,6 @@ use common::{
 };
 use dope::core::executor::task::{PollFn, Task, context::Context};
 use dope_test::harness::signals::{Gate, Progress as _};
-use o3::base::cell::local::Access;
 use sark_ws::{
     client::{self, mode},
     inbound::Close,
@@ -30,15 +29,7 @@ fn close_seals_generation() {
         let address = listener.local_addr().expect("peer address");
         let peer = move || {
             let (mut stream, _) = listener.accept().expect("accept client");
-            let request = app::Upgrade::new(&stream)
-                .try_head()
-                .expect("WebSocket operation");
-            let accept = app::Head::new(&request)
-                .try_accept()
-                .expect("WebSocket operation");
-            app::Upgrade::new(&stream)
-                .try_respond(&accept)
-                .expect("WebSocket operation");
+            app::Upgrade::new(&stream).try_open().expect("upgrade");
             let mut frames = Vec::new();
             let (fin, opcode, payload) = stream.try_client(&mut frames).expect("client close");
             assert_eq!((fin, opcode, payload.len()), (true, 8, 0));
@@ -57,15 +48,7 @@ fn close_seals_generation() {
             );
             if !direct {
                 let (mut stream, _) = listener.accept().expect("accept next generation");
-                let request = app::Upgrade::new(&stream)
-                    .try_head()
-                    .expect("WebSocket operation");
-                let accept = app::Head::new(&request)
-                    .try_accept()
-                    .expect("WebSocket operation");
-                app::Upgrade::new(&stream)
-                    .try_respond(&accept)
-                    .expect("WebSocket operation");
+                app::Upgrade::new(&stream).try_open().expect("second upgrade");
                 let (opcode, payload) = stream.try_next(&mut frames).expect("next generation data");
                 assert_eq!((opcode, payload.len()), (1, 4));
                 stream
@@ -116,14 +99,14 @@ fn close_seals_generation() {
                                 handle.close(Close::parse(&[]).expect("empty close"))
                             ));
                             let mut send = handle.try_driver().expect("exclusive sender");
-                            app.drive(PollFn::new(|cx: &mut Context<'_, '_>| {
+                            app.drive((), PollFn::new(|cx: &mut Context<'_, '_>| {
                                 match cx.poll(close.as_mut()) {
                                     Poll::Pending => return Poll::Pending,
                                     Poll::Ready(result) => result.expect("WebSocket operation"),
                                 }
                                 let wake = cx.completion();
                                 assert!(matches!(
-                                    send.poll_text(Access::new(cx.region_token()), "late", wake),
+                                    send.poll_text(cx.region_token(), "late", wake),
                                     Poll::Ready(Err(client::Error::Closing))
                                 ));
                                 Poll::Ready(())
@@ -140,7 +123,7 @@ fn close_seals_generation() {
                                 .as_ref()
                                 .map_err(|cause| cause.cause())
                                 .expect("WebSocket wait");
-                            app.drive(handle.send_text("next"))
+                            app.drive((), handle.send_text("next"))
                                 .expect("next generation driver")
                                 .expect("WebSocket operation");
                             fibers::TEST
@@ -163,15 +146,7 @@ fn close_rejection_open() {
     let address = listener.local_addr().expect("peer address");
     let peer = move || {
         let (mut stream, _) = listener.accept().expect("accept client");
-        let request = app::Upgrade::new(&stream)
-            .try_head()
-            .expect("WebSocket operation");
-        let accept = app::Head::new(&request)
-            .try_accept()
-            .expect("WebSocket operation");
-        app::Upgrade::new(&stream)
-            .try_respond(&accept)
-            .expect("WebSocket operation");
+        app::Upgrade::new(&stream).try_open().expect("upgrade");
         stream.read_to_end(&mut Vec::new()).expect("retire peer");
     };
     thread::Join::scope(peer, process::STACK, |_| {

@@ -1,4 +1,6 @@
-use sark_http::payload::{fixed, response::status};
+use sark_http::payload::response::status;
+
+use crate::common::support::Fixed;
 
 #[sark_fiber::request(full)]
 pub struct FullReq {}
@@ -11,38 +13,26 @@ pub struct RoutedReq {
     tag: storage::Shared,
 }
 
-#[sark_fiber::response(raw)]
-pub struct Reply<'d> {
-    status: status::Code,
-    body: fixed::Body<'d>,
-}
-
 #[sark_fiber::handler]
-pub(crate) fn minimal() -> Reply<'d> {
-    Reply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"minimal"),
-    }
+pub(crate) fn minimal() -> Fixed<'d> {
+    Fixed::ok(b"minimal")
 }
 
 #[sark_fiber::handler(request = FullReq)]
-pub(crate) fn full() -> Reply<'d> {
-    Reply {
-        status: status::Code::OK,
-        body: fixed::Body::new(b"full"),
-    }
+pub(crate) fn full() -> Fixed<'d> {
+    Fixed::ok(b"full")
 }
 
 #[sark_fiber::handler]
-pub(crate) fn routed(req: RoutedReq) -> Reply<'d> {
-    Reply {
-        status: if req.id == b"42" && req.tag == b"rust" {
+pub(crate) fn routed(req: RoutedReq) -> Fixed<'d> {
+    Fixed::new(
+        if req.id == b"42" && req.tag == b"rust" {
             status::Code::IM_A_TEAPOT
         } else {
             status::Code::OK
         },
-        body: fixed::Body::new(b"routed"),
-    }
+        b"routed",
+    )
 }
 
 sark_fiber::define_route! {

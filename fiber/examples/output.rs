@@ -27,9 +27,9 @@ impl Report for Output {
 }
 
 impl Output {
-    pub(super) fn finish<B: fmt::Debug, T, E: fmt::Debug, X: fmt::Debug>(
+    pub(super) fn finish<B: fmt::Debug, T, E: fmt::Debug, X: fmt::Debug, Q>(
         &mut self,
-        result: Result<T, provider::Diagnostic<'_, B, T, E, X>>,
+        result: Result<T, provider::Failure<'_, B, T, E, X, Q>>,
     ) -> Result<T, Error> {
         match result {
             Ok(value) => match self.error.take() {
@@ -37,6 +37,7 @@ impl Output {
                 None => Ok(value),
             },
             Err(error) => {
+                let error = error.diagnostic();
                 let cause = error.cause;
                 self.write(format_args!("worker failure: {cause:?}"));
                 match cause {

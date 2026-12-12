@@ -1,17 +1,8 @@
-use sark_http::payload::response::status;
-
-#[sark_fiber::response(raw)]
-pub struct OwnedReply {
-    pub status: status::Code,
-    pub body: Vec<u8>,
-}
+use crate::common::support::Reply;
 
 #[sark_fiber::handler]
-pub(crate) fn ping() -> OwnedReply {
-    OwnedReply {
-        status: status::Code::OK,
-        body: b"pong".to_vec(),
-    }
+pub(crate) fn ping() -> Reply {
+    Reply::ok(b"pong".to_vec())
 }
 
 pub mod discard;

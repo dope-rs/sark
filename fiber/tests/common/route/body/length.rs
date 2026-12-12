@@ -1,12 +1,8 @@
-use crate::common::route::body::OwnedReply;
-use sark_http::payload::response::status;
+use crate::common::support::Reply;
 
 #[sark_fiber::handler]
-pub(crate) fn echo() -> OwnedReply {
-    OwnedReply {
-        status: status::Code::OK,
-        body: b"echoed".to_vec(),
-    }
+pub(crate) fn echo() -> Reply {
+    Reply::ok(b"echoed".to_vec())
 }
 
 sark_fiber::define_route! {

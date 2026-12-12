@@ -31,6 +31,52 @@ use sark_client::{Ready, config::Config};
 pub mod common;
 
 #[test]
+fn fresh_reply_full() {
+    use common::client::runtime::origins;
+    use dope_fiber::reply::recv::attach;
+    use sark_client::{Error, Safety, protocol::response};
+
+    AcceptScript::with(
+        |acceptor| -> Result<(), peer::Error> {
+            {
+                let first = acceptor.accept()?;
+                let mut conn = Conn::new(&first);
+                conn.try_request()?.ok_or(peer::Error::UnexpectedEof)?;
+                conn.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
+            }
+            let next = acceptor.accept_in(Some(GUARD))?;
+            next.read_wait(Some(GUARD))?;
+            Conn::new(&next).closed()
+        },
+        |server| {
+            let config = Config::new(server.addr().to_string()).inflight(1);
+            origins::Plan::new(config, 1, 1, 1)
+                .expect("one response slot")
+                .enter(
+                    (),
+                    |app| {
+                        let client = app.handle;
+                        let dispatch = app.app.drive((),client.stream_get("/first")).expect("first dispatch");
+                        let mut first = dispatch.expect("first stream");
+                        let event = app.app.drive((),&mut first).expect("first response");
+                        assert!(matches!(event, Some(Ok(response::Event::Head(head))) if head.status().as_u16() == 204));
+                        let dispatch = app.app.drive((),client.stream_get("/denied")).expect("replacement dispatch");
+                        let failure = dispatch.err().expect("occupied reply slot");
+                        assert_eq!(failure.safety(), Safety::BeforeSubmit);
+                        assert!(matches!(failure.cause(), Error::Reply(attach::Error::Full { len, capacity })
+                            if len.get() == 1 && capacity.get() == 1));
+                        assert!(app.app.drive((),&mut first).expect("first completion").is_none());
+                    },
+                    &mut Shutdown,
+                )
+                .expect("dynamic client");
+            server.finish().expect("peer thread").expect("empty replacement connection");
+        },
+    )
+    .expect("spawn saturation peer");
+}
+
+#[test]
 fn saturates_each_lane() {
     for lanes in 1..=SATURATION_MAX_CONNECTIONS {
         AcceptScript::with(
@@ -124,7 +170,7 @@ fn saturates_each_lane() {
                                 "all client lanes must become active"
                             );
                             app.app
-                                .drive(fibers::Yield::new())
+                                .drive((),fibers::Yield::new())
                                 .expect("lane readiness driver");
                         }
 
@@ -132,7 +178,7 @@ fn saturates_each_lane() {
                         for _ in 0..SATURATION_WAVES {
                             let streams = app
                                 .app
-                                .drive(fibers::TEST.poll_once(
+                                .drive((),fibers::TEST.poll_once(
                                     dope_fiber::fiber!('_ => async move {
                                         let mut streams = Vec::with_capacity(batch);
                                         for _ in 0..batch {
@@ -164,7 +210,7 @@ fn saturates_each_lane() {
 
                         let mut tail = app
                             .app
-                            .drive(fibers::TEST.poll_once(client.stream_get(SATURATION_PATH)))
+                            .drive((),fibers::TEST.poll_once(client.stream_get(SATURATION_PATH)))
                             .expect("tail admission driver")
                             .expect("released response lane must admit immediately")
                             .expect("tail response stream");

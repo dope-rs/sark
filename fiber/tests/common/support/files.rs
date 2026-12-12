@@ -1,10 +1,13 @@
+use crate::common::Grant;
+use o3::base::cell::region::Seed;
 use dope::core::{
     dope_sys::{io::reactor::event::Report, table::token::host::Flight},
     driver::{retained::flight::Complete, settings},
     executor::{self, session, task},
 };
 use dope_test::fibers;
-use sark_fiber::files::{Body, CHUNK_BYTES, Error};
+use sark_fiber::files::{CHUNK_BYTES, Error};
+use sark_http::payload::response::dispatch::chunk::Chunk;
 use std::pin::pin;
 
 pub const ORIGINAL: &[u8] = &[b'a'; CHUNK_BYTES + 3];
@@ -18,10 +21,17 @@ impl settings::Profile for Profile {
     const QUEUES: settings::QueueLayout = settings::QueueLayout::fixed::<64, 128>();
     const SCHEDULER: settings::Schedule = settings::Schedule::fixed::<16, 1>();
     const RECEIVE: settings::Receive = settings::Receive::fixed::<2, 4096>();
-    const RESIDENT_DOMAINS: settings::Domain = settings::Domain::ONE;
 }
 
 impl Profile {
+    pub fn grants(root: Seed<'_, ((), ())>) -> (Grant<'_, 0>, Grant<'_, 12>) {
+        let (next, http) = root.split().1.split();
+        let next = next.split().0.split().0.split().0.split().0;
+        let next = next.split().0.split().0.split().0.split().0;
+        let (_, files) = next.split().0.split().0.split().0.split();
+        (http.rank(), files.rank())
+    }
+
     pub fn collect<'d>(
         app: &mut session::App<
             '_,
@@ -31,7 +41,7 @@ impl Profile {
             impl Report<Event = <Complete<'d> as Flight>::Reported>,
             impl executor::Startup,
         >,
-        body: Option<Body<'_, 'd>>,
+        body: Option<impl task::Stream<'d, Item = Result<Chunk<'d>, Error>>>,
     ) -> Result<Result<Vec<u8>, Error>, fibers::Run> {
         let mut bytes = Vec::new();
         if let Some(body) = body {

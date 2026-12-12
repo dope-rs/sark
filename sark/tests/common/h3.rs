@@ -12,7 +12,7 @@ use sark_h3::{
 };
 use sark_http::field::metadata::{
     block,
-    section::{rules::RejectPush, storage::Block},
+    section::{rules::RejectPush, state::decode::Head, storage::Block},
 };
 use sark_http::{
     field::{self, Entry, Pseudo, Value},
@@ -27,7 +27,7 @@ pub trait Routing<'d>: Decode<'d> + Sized {
         plan::Config::new(Default::default())?.build::<_, _, block::Plan>()
     }
 
-    fn try_retained(&self) -> Result<Option<usize>, Build> {
+    fn try_retained(&self) -> Result<usize, Build> {
         let mut qpack = Encoder::new();
         let wire = qpack.try_frame(
             Id::ZERO,
@@ -44,18 +44,20 @@ pub trait Routing<'d>: Decode<'d> + Sized {
                 },
             ],
         )?;
+        let (fields, _, _) = self.try_ingress(wire)?.into_parts();
+        Ok(Block::into_bytes(fields).as_ref().len())
+    }
+
+    fn try_ingress(&self, wire: Vec<u8>) -> Result<Head<Self::Plan>, Build> {
         let mut server = self.try_conn().map_err(Build::Config)?;
         Receive::new(&mut server)
             .append(Id::ZERO, wire, Boundary::End)
             .map_err(Build::Connection)?;
         loop {
             match server.events().poll_token().map_err(Build::Connection)? {
-                Step::Item(Event::Headers { head, .. }) => {
-                    let (fields, _, _) = head.into_parts();
-                    return Ok(Some(Block::into_bytes(fields).as_ref().len()));
-                }
+                Step::Item(Event::Headers { head, .. }) => return Ok(head),
                 Step::Item(_) | Step::More => {}
-                Step::Idle => return Ok(None),
+                Step::Idle => return Err(Build::MissingHead),
             }
         }
     }
@@ -69,6 +71,7 @@ pub enum Build {
     Connection(conn::Error),
     Encode(encoder::Error),
     Frame(frame::EncodeError),
+    MissingHead,
 }
 
 #[sark::response(raw)]

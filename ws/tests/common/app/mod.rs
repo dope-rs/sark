@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     io::{self, Read, Write},
     marker::PhantomPinned,
     net::TcpStream,
@@ -17,6 +17,8 @@ pub mod meter;
 
 #[derive(Debug)]
 pub enum Error {
+    Read(io::Error),
+    Write(io::Error),
     Text(Utf8Error),
     Missing,
     Key(upgrade::KeyError),
@@ -30,39 +32,40 @@ impl<'a> Upgrade<'a> {
     pub fn new(stream: &'a TcpStream) -> Self {
         Self { stream }
     }
-    pub fn try_head(mut self) -> io::Result<Vec<u8>> {
-        self.stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    pub fn try_head(&self) -> io::Result<Vec<u8>> {
+        let mut stream = self.stream;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         let mut head = Vec::new();
         let mut chunk = [0; 1024];
         loop {
-            let read = self.stream.read(&mut chunk)?;
+            let scan = head.len().saturating_sub(3);
+            let read = stream.read(&mut chunk)?;
             if read == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             head.extend_from_slice(&chunk[..read]);
-            if head.windows(4).any(|window| window == b"\r\n\r\n") {
+            if head[scan..].windows(4).any(|window| window == b"\r\n\r\n") {
                 return Ok(head);
             }
         }
     }
 
-    pub fn try_respond(mut self, accept: &[u8; 28]) -> io::Result<()> {
-        self.stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")?;
-        self.stream.write_all(accept)?;
-        self.stream.write_all(b"\r\n\r\n")
+    pub fn try_open(&self) -> Result<Vec<u8>, Error> {
+        let head = self.try_head().map_err(Error::Read)?;
+        self.try_respond(&head)?;
+        Ok(head)
     }
-}
 
-pub struct Head<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> Head<'a> {
-    pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
+    pub fn try_respond(&self, head: &[u8]) -> Result<(), Error> {
+        let accept = Self::try_key(head)?;
+        let mut stream = self.stream;
+        stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ").map_err(Error::Write)?;
+        stream.write_all(&accept).map_err(Error::Write)?;
+        stream.write_all(b"\r\n\r\n").map_err(Error::Write)
     }
-    pub fn try_accept(self) -> Result<[u8; 28], Error> {
-        let req = str::from_utf8(self.bytes).map_err(Error::Text)?;
+
+    pub fn try_key(head: &[u8]) -> Result<[u8; 28], Error> {
+        let req = str::from_utf8(head).map_err(Error::Text)?;
         let value = req
             .split("\r\n")
             .find_map(|line| {
@@ -84,17 +87,15 @@ pub struct Reply<'a> {
 }
 
 impl Sink for Reply<'_> {
-    fn capacity(&self, _: usize) -> Result<usize, server::Error> {
-        Ok(frame::Plan::new(0x1, true, self.text.len(), false)?.wire_len())
-    }
+    type Capacity = frame::Plan;
 
     fn message(
         &self,
         message: server::Message<'_>,
-        out: &mut server::Response<'_>,
+        out: server::Single<'_>,
     ) -> Result<ControlFlow<()>, server::Error> {
         if matches!(message, server::Message::Text("ping")) {
-            out.try_text(self.text)?;
+            out.try_send(server::Message::Text(self.text))?;
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -109,6 +110,8 @@ pub mod saturate;
 pub struct Limited(pub Cell<Option<server::Error>>);
 
 impl Sink for Limited {
+    type Capacity = usize;
+
     fn capacity(&self, _: usize) -> Result<usize, server::Error> {
         Ok(4)
     }
@@ -116,7 +119,7 @@ impl Sink for Limited {
     fn message(
         &self,
         _: server::Message<'_>,
-        out: &mut server::Response<'_>,
+        mut out: server::Response<'_>,
     ) -> Result<ControlFlow<()>, server::Error> {
         out.try_text("ok")?;
         out.try_text("!")?;
@@ -125,67 +128,5 @@ impl Sink for Limited {
 
     fn failed(&self, error: server::Error) {
         self.0.set(Some(error));
-    }
-}
-
-pub struct Authorized<'a> {
-    pub openings: &'a Cell<usize>,
-    pub messages: &'a Cell<usize>,
-    pub failures: &'a RefCell<Vec<server::Error>>,
-}
-
-impl Sink for Authorized<'_> {
-    fn opening(&self, request: server::Opening<'_>) -> Result<(), server::Error> {
-        self.openings.set(self.openings.get() + 1);
-        assert_eq!(request.authority, "x");
-        assert_eq!(request.target, "/");
-        if request.origin == Some(b"https://allowed.test")
-            && request.cookie == Some(b"session=good")
-        {
-            Ok(())
-        } else {
-            Err(server::Error::Forbidden)
-        }
-    }
-
-    fn capacity(&self, _: usize) -> Result<usize, server::Error> {
-        Ok(0)
-    }
-
-    fn message(
-        &self,
-        _: server::Message<'_>,
-        _: &mut server::Response<'_>,
-    ) -> Result<ControlFlow<()>, server::Error> {
-        self.messages.set(self.messages.get() + 1);
-        Ok(ControlFlow::Break(()))
-    }
-
-    fn failed(&self, error: server::Error) {
-        self.failures.borrow_mut().push(error);
-    }
-}
-
-pub struct Reader<'a> {
-    pub messages: &'a Cell<usize>,
-    pub failures: &'a RefCell<Vec<server::Error>>,
-}
-
-impl Sink for Reader<'_> {
-    fn capacity(&self, _: usize) -> Result<usize, server::Error> {
-        Ok(0)
-    }
-
-    fn message(
-        &self,
-        _: server::Message<'_>,
-        _: &mut server::Response<'_>,
-    ) -> Result<ControlFlow<()>, server::Error> {
-        self.messages.set(self.messages.get() + 1);
-        Ok(ControlFlow::Continue(()))
-    }
-
-    fn failed(&self, error: server::Error) {
-        self.failures.borrow_mut().push(error);
     }
 }

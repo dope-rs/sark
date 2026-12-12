@@ -1,3 +1,5 @@
+use dope::core::driver::storage::Value;
+use std::mem::MaybeUninit;
 use dope_tls::rustls;
 use std::{convert::Infallible, fmt::Debug, net, ops::ControlFlow, time};
 
@@ -34,14 +36,18 @@ use dope_test::{
 use sark_core::life::{self, mode};
 use sark_fiber::{
     Config, Throughput,
-    server::{Build, Serve},
+    server::{Build, Place, Serve},
 };
 use sark_h1::server::{listener, run, run::prepare};
 
 use crate::common::{
     Topology,
     client::{Shutdown, tls::Keys},
-    route::keep::KeepAliveDispatch,
+    h1::retained,
+    route::keep::{
+        KeepAliveDispatch,
+        events::{Log, Recorded},
+    },
 };
 
 /// Maximum connection count shared by deterministic server scenarios.
@@ -60,6 +66,30 @@ pub struct Plan {
     buffers: Option<Buffer>,
 }
 
+#[derive(Default)]
+pub struct Retained(Cell<Vec<retained::Failure>>);
+
+impl Retained {
+    pub fn serve<'a, A: Serve<retained::State<'a>, Config = Config>>(
+        &'a self,
+        plan: Topology,
+        context: process::Shutdown<'_>,
+        listener: Listener,
+        capacity: usize,
+    ) -> Result<(), Infallible> {
+        let outcome = Plan::try_serve::<A, _>(
+            plan.with_bound(listener),
+            context,
+            retained::State(&self.0),
+            Config::new(capacity),
+        );
+        std::assert_matches!(outcome, Ok(()), "server claims and reclamation");
+        let failures = self.0.take();
+        assert!(failures.is_empty(), "retention: {failures:?}");
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Prepare(BranchError<prepare::Error, errors::Claim>),
@@ -70,11 +100,10 @@ pub enum Error {
 }
 
 impl Plan {
-    pub fn finish<B: Debug, T, E: Debug, X: Debug, R>(
-        _: &mut R,
-        outcome: Result<T, provider::Diagnostic<'_, B, T, E, X>>,
-    ) -> Result<T, String> {
-        outcome.map_err(|failure| format!("{:?}", failure.cause))
+    pub fn failure<B: Debug, T, E: Debug, X: Debug, Q>(
+        error: provider::Failure<'_, B, T, E, X, Q>,
+    ) -> String {
+        format!("{:?}", error.diagnostic().cause)
     }
 
     pub fn try_run<O>(
@@ -95,50 +124,49 @@ impl Plan {
             .try_build(layout, &mut place)
             .map_err(|cause| Error::Execute(format!("driver creation: {:?}", cause.kind())))?;
         let mut reports = Self::reports(layout);
-        let _done = exec
-            .observe(
-                (),
-                (observer, plan, clock),
-                |(observer, plan, clock), _, session| {
-                    let (install, deadline) = plan.into_install(wire::Identity);
-                    let hash = HashState::new(session.driver(), Domain::for_listener(0));
-                    let prepared = install
-                        .prepare(hash, session.driver())
-                        .map_err(manifold::BuildError::Create)
-                        .map_err(Build::<Infallible>::Listener)
-                        .map_err(lending::Error::Build)?;
-                    let binding = prepared.binding(session.driver().driver_ref());
-                    let app = KeepAliveDispatch::try_new(
-                        &(),
-                        Config::new(MAX_CONNECTIONS),
-                        mode::Observed::new(observer),
-                        binding,
-                        deadline,
-                        &clock,
-                    )
-                    .map_err(manifold::BuildError::Factory)
+        let result = exec.run(
+            (),
+            (observer, plan, clock),
+            |(observer, plan, clock), _, session, domains, seed| {
+                let (install, deadline) = plan.into_install(wire::Identity);
+                let hash = HashState::new(session.driver(), Domain::for_listener(0));
+                let prepared = install
+                    .prepare(hash, session.driver(), seed.split().1.split().1.rank::<0>())
+                    .map_err(manifold::BuildError::Create)
+                    .map_err(Build::<Infallible>::Listener)
+                    .map_err(lending::Error::Build)?;
+                let binding = prepared.binding(session.driver().driver_ref());
+                let app = KeepAliveDispatch::try_new(
+                    &(),
+                    Config::new(MAX_CONNECTIONS),
+                    mode::Observed::new(observer),
+                    binding,
+                    deadline,
+                    &clock,
+                )
+                .map_err(manifold::BuildError::Factory)
+                .map_err(Build::Listener)
+                .map_err(lending::Error::Build)?;
+                let watch = Watch::new();
+                let listener = prepared
+                    .build(app, &watch, session.driver(), domains)
+                    .map_err(manifold::BuildError::Create)
                     .map_err(Build::Listener)
                     .map_err(lending::Error::Build)?;
-                    let watch = Watch::new();
-                    let listener = prepared
-                        .build(app, &watch, session.driver())
-                        .map_err(manifold::BuildError::Create)
-                        .map_err(Build::Listener)
-                        .map_err(lending::Error::Build)?;
-                    let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(session.driver())
-                        .map_err(manifold::BuildError::Create)
-                        .map_err(Build::Listener)
-                        .map_err(lending::Error::Build)?;
-                    let root = run::Root::new(listener, &clock, date);
-                    let outcome =
-                        OBSERVE.run_for(session, root, time::Duration::from_secs(2), |app| {
-                            app.run(()).map(ControlFlow::Continue)
-                        });
-                    watch.finish(outcome).map_err(lending::Error::Run)
-                },
-                &mut reports,
-                |report, result| provider::Diagnostic::finish(report, result, Self::finish),
-            )
+                let date = Interval::<KeyTag<DATE_UPDATER_ID>>::every_second(session.driver())
+                    .map_err(manifold::BuildError::Create)
+                    .map_err(Build::Listener)
+                    .map_err(lending::Error::Build)?;
+                let root = run::Root::new(listener, &clock, date);
+                let outcome = OBSERVE.run(session, root, time::Duration::from_secs(2), |app| {
+                    app.run(()).map(ControlFlow::Continue)
+                });
+                watch.finish(outcome).map_err(lending::Error::Run)
+            },
+            &mut reports,
+        );
+        let _done = provider::Failure::resolve(result, &mut MaybeUninit::uninit())
+            .map_err(Self::failure)
             .map_err(Error::Execute)?;
         Shutdown.try_observe(reports).map_err(Error::Reclaim)
     }
@@ -147,6 +175,24 @@ impl Plan {
         let pair = Pair::bind()?;
         let plan = Self::new(pair.addr(), time::Duration::from_secs(10)).build();
         Ok((pair, plan))
+    }
+
+    pub fn try_observe<T: Recorded>(
+        plan: Topology,
+        context: process::Shutdown<'_>,
+        listener: Listener,
+        events: &Cell<Vec<T>>,
+    ) -> Result<Vec<String>, Error> {
+        let audits = Cell::new(None);
+        let mut faults = Vec::new();
+        Self::try_run(
+            plan,
+            context,
+            listener,
+            Log(events, &audits, Cell::from_mut(&mut faults)),
+        )?;
+        assert_eq!(audits.get(), None);
+        Ok(faults)
     }
 
     pub fn try_serve<A: Serve<S>, S>(
@@ -166,8 +212,16 @@ impl Plan {
         config: A::Config,
     ) -> Result<Reports<1>, Error> {
         let mut reports = Self::try_reports(&plan)?;
-        let _done = A::serve(plan, context, state, config, &mut reports, Self::finish)
-            .map_err(Error::Execute)?;
+        let mut place = Place::default();
+        let _done = place.run::<A, _, _, _>(
+            plan,
+            context,
+            state,
+            config,
+            &mut reports,
+        )
+        .map_err(Self::failure)
+        .map_err(Error::Execute)?;
         Ok(reports)
     }
 
@@ -179,17 +233,39 @@ impl Plan {
         keys: Keys,
     ) -> Result<(), Error> {
         let wire = endpoint::Config::from(keys.try_server([], None).map_err(Error::Tls)?);
-        let mut reports = Self::try_reports(&plan)?;
-        let _done = A::serve_with(
-            plan,
-            wire,
-            context,
-            state,
-            config,
+        let plan = A::plan(plan);
+        let owner = plan
+            .owner::<tls::Tls<rustls::ServerConnection>>()
+            .map_err(|cause| Error::Prepare(BranchError::First(prepare::Error::Resource(cause))))?;
+        let (plan, clock, layout) = plan.prepare().map_err(Error::Prepare)?;
+        let mut reports = Self::reports(layout);
+        let mut place = Default::default();
+        let native = context
+            .try_build(layout, &mut place)
+            .map_err(|error| Error::Execute(format!("{:?}", error.kind())))?;
+        let result = native.run(
+            Value::new(owner),
+            (state, config, plan, wire),
+            |(state, config, plan, wire), store, core, domains, seed| {
+                let wire = match store.pinned().get_ref().bind(wire) {
+                    Ok(wire) => wire,
+                    Err(never) => match never {},
+                };
+                A::run::<_, _, _, _, _, _, _, _, Infallible>(
+                    &state,
+                    config,
+                    plan,
+                    wire,
+                    &clock,
+                    core,
+                    (domains, seed.split().1.split().1.rank::<0>()),
+                )
+            },
             &mut reports,
-            Self::finish,
-        )
-        .map_err(Error::Execute)?;
+        );
+        let _done = provider::Failure::resolve(result, &mut MaybeUninit::uninit())
+            .map_err(Self::failure)
+            .map_err(Error::Execute)?;
         Shutdown.try_observe(reports).map_err(Error::Reclaim)
     }
 

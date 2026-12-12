@@ -16,7 +16,6 @@ use common::{
 };
 use dope::core::executor::task::PollFn;
 use dope_test::harness::{observe::Trace, signals::Gate};
-use o3::base::cell::local::Access;
 use sark_ws::client::{self, mode};
 
 #[test]
@@ -29,7 +28,7 @@ fn selected_stops_redial() {
         let (mut second, _) = listener.accept().expect("second connection");
         let next = app::Upgrade::new(&second).try_head().expect("second head");
         app::Upgrade::new(&first)
-            .try_respond(&app::Head::new(&head).try_accept().expect("first key"))
+            .try_respond(&head)
             .expect("first upgrade");
         let mut buf = Vec::new();
         for expected in [b"filler".as_slice(), b"filler", b"selected"] {
@@ -37,7 +36,7 @@ fn selected_stops_redial() {
             assert_eq!((opcode, data.as_slice()), (1, expected));
         }
         app::Upgrade::new(&second)
-            .try_respond(&app::Head::new(&next).try_accept().expect("second key"))
+            .try_respond(&next)
             .expect("second upgrade");
         assert_eq!(second.read(&mut [0]).expect("second retired"), 0);
         let (_, opcode, data) = first.try_client(&mut buf).expect("retained send");
@@ -78,8 +77,7 @@ fn selected_stops_redial() {
                                 while sent < 3 {
                                     let wake = cx.completion();
                                     let data = if sent == 2 { "selected" } else { "filler" };
-                                    match send.poll_text(Access::new(cx.region_token()), data, wake)
-                                    {
+                                    match send.poll_text(cx.region_token(), data, wake) {
                                         Poll::Pending => {
                                             assert_eq!(sent, 2);
                                             parked = true;
@@ -97,7 +95,7 @@ fn selected_stops_redial() {
                     fibers::TEST
                         .try_wait(app, &closed, 1)
                         .expect("second retirement");
-                    app.drive(handle.send_text("retained"))
+                    app.drive((), handle.send_text("retained"))
                         .expect("send driver")
                         .expect("selected send");
                     fibers::TEST

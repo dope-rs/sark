@@ -61,25 +61,19 @@ fn recycles_failures() {
                     (app.wait()).as_ref().expect("first TLS connection");
                     let first = (app
                         .app
-                        .drive(client.send(Method::POST, PATHS[0], &[]))
-                        .expect("drive first truncated request"))
-                    .err()
-                    .expect("first truncated request must fail");
+                        .drive((),client.send(Method::POST, PATHS[0], &[]))
+                        .expect("drive first truncated request")).err().expect("first truncated request must fail");
                     (app.wait()).as_ref().expect("second TLS connection");
                     let second = (app
                         .app
-                        .drive(client.send(Method::POST, PATHS[1], &[]))
-                        .expect("drive second truncated request"))
-                    .err()
-                    .expect("second truncated request must fail");
+                        .drive((),client.send(Method::POST, PATHS[1], &[]))
+                        .expect("drive second truncated request")).err().expect("second truncated request must fail");
                     (app.wait()).as_ref().expect("third TLS connection");
 
                     let denied = (app
                         .app
-                        .drive(client.send(Method::POST, "/must-not-submit", &[]))
-                        .expect("drive request with exhausted report capacity"))
-                    .err()
-                    .expect("report-capacity rejection must fail");
+                        .drive((),client.send(Method::POST, "/must-not-submit", &[]))
+                        .expect("drive request with exhausted report capacity")).err().expect("report-capacity rejection must fail");
                     assert!((denied.safety()) == (Safety::BeforeSubmit));
                     assert!(matches!(
                         denied.cause(),
@@ -98,10 +92,8 @@ fn recycles_failures() {
                 };
                 let recycled = (app
                     .app
-                    .drive(client.send(Method::POST, PATHS[2], &[]))
-                    .expect("drive request after report release"))
-                .err()
-                .expect("request after report release must fail");
+                    .drive((),client.send(Method::POST, PATHS[2], &[]))
+                    .expect("drive request after report release")).err().expect("request after report release must fail");
                 for failure in [&second, &recycled] {
                     assert!(
                         matches!(failure.cause(), sark_client::Error::Transport(error)
@@ -159,23 +151,21 @@ fn skips_blocked_report() {
                 let started = Instant::now();
                 while client.connections() != 2 {
                     assert!(started.elapsed() < GUARD, "two TLS connections");
-                    app.app.drive(fibers::Yield::new()).expect("TLS readiness");
+                    app.app.drive((),fibers::Yield::new()).expect("TLS readiness");
                 }
                 let retained = app
                     .app
-                    .drive(client.send(Method::POST, failed, &[]))
-                    .expect("failure driver")
-                    .err()
-                    .expect("retained TLS failure");
+                    .drive((),client.send(Method::POST, failed, &[]))
+                    .expect("failure driver").err().expect("retained TLS failure");
                 assert!(matches!(retained.cause(), sark_client::Error::Transport(_)));
                 let started = Instant::now();
                 while client.connections() != 1 {
                     assert!(started.elapsed() < GUARD, "failed connection retired");
-                    app.app.drive(fibers::Yield::new()).expect("TLS retirement");
+                    app.app.drive((),fibers::Yield::new()).expect("TLS retirement");
                 }
                 let first = app
                     .app
-                    .drive(client.stream_get(first))
+                    .drive((),client.stream_get(first))
                     .expect("first admission driver")
                     .ok()
                     .expect("first stream");
@@ -183,24 +173,24 @@ fn skips_blocked_report() {
                 while client.connections() != 2 {
                     assert!(started.elapsed() < GUARD, "replacement TLS connection");
                     app.app
-                        .drive(fibers::Yield::new())
+                        .drive((),fibers::Yield::new())
                         .expect("TLS replacement");
                 }
                 let second = app
                     .app
-                    .drive(client.stream_get(second))
+                    .drive((),client.stream_get(second))
                     .expect("second admission driver")
                     .ok()
                     .expect("armed lane reused");
                 let third = app
                     .app
-                    .drive(client.stream_get(third))
+                    .drive((),client.stream_get(third))
                     .expect("third admission driver")
                     .ok()
                     .expect("blocked lane skipped");
                 for mut stream in [first, second, third] {
                     let mut status = None;
-                    while let Some(event) = app.app.drive(&mut stream).expect("response driver") {
+                    while let Some(event) = app.app.drive((),&mut stream).expect("response driver") {
                         if let response::Event::Head(head) =
                             event.ok().expect("response on armed lane")
                         {
@@ -210,7 +200,7 @@ fn skips_blocked_report() {
                     assert_eq!(status, Some(200));
                 }
                 app.app
-                    .drive(client.get(finish))
+                    .drive((),client.get(finish))
                     .expect("final request driver")
                     .ok()
                     .expect("released report reused");

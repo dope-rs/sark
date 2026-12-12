@@ -1,30 +1,23 @@
-use common::client::Failure;
-use common::client::Goal;
-use common::server::Plan;
 use dope::core::platform::thread;
 use dope::runtime::process;
 use dope_test::fibers;
-use std::{cell, convert, io::Read, marker::PhantomPinned, net::TcpListener, rc};
+use std::{
+    cell,
+    io::{Read, Write},
+    net::TcpListener,
+    rc,
+};
 
 use common::{
     app::{self, meter::Meter},
-    client::{Probe, topology},
+    client::{Failure, Goal, Probe, topology},
+    peer::Peer as _,
 };
-use dope::{
-    core::{
-        driver::route::{FrameworkTag, Tag, kind},
-        io::socket::Backlog,
-    },
-    manifold::app::env::quota,
-};
-use dope_test::{alloc::Tracker, harness::server::Pair, reclaim};
+use dope_test::{alloc::Tracker, reclaim};
 use sark_ws::{
     client,
     client::{headers, mode},
-    server,
 };
-
-use crate::common::app::Reply;
 
 pub mod common;
 
@@ -40,16 +33,7 @@ fn opening_has_one_owner() {
         let (proof, len) = thread::Join::scope(
             move || {
                 let (mut stream, _) = sock.accept().expect("accept allocation probe");
-                let req = app::Upgrade::new(&stream)
-                    .try_head()
-                    .expect("WebSocket operation");
-                app::Upgrade::new(&stream)
-                    .try_respond(
-                        &app::Head::new(&req)
-                            .try_accept()
-                            .expect("WebSocket operation"),
-                    )
-                    .expect("WebSocket operation");
+                let req = app::Upgrade::new(&stream).try_open().expect("upgrade");
                 while stream.read(&mut [0; 64]).expect("client close") != 0 {}
                 req.len()
             },
@@ -99,64 +83,31 @@ fn opening_has_one_owner() {
 
 #[test]
 fn codec_round_trip() -> Result<(), Failure> {
-    {
-        let rig = Pair::bind().expect("harness");
-        let addr = rig.addr();
-        let cfg = server::Config {
-            bind: addr,
-            max_connections: 1024,
-            per_ip: Some(quota::PerIp::fixed::<512>()),
-            backlog: Backlog::fixed::<4096>(),
-            path: "/ws".into(),
-            max_frame_payload: 16 * 1024 * 1024,
-            max_message_size: 16 * 1024 * 1024,
-        };
-
-        rig.run(
-            |ctx, sock| {
-                let failures = cell::RefCell::new(Vec::new());
-                let failed = |error| failures.borrow_mut().push(error);
-                let (plan, app) = Plan::try_new(
-                    cfg,
-                    Reply {
-                        text: "pong",
-                        _pin: PhantomPinned,
-                        failed: &failed,
-                    },
-                )
-                .expect("WebSocket layout");
-                let mut reports =
-                    reclaim::Reports::new(plan.layout(), [<FrameworkTag<kind::Any> as Tag>::ROUTE]);
-                plan.run(
-                    app,
-                    sock,
-                    ctx,
-                    |app, wait| {
-                        let exit = app.drive_until(wait).expect("WebSocket drive");
-                        assert!(exit.is_continue());
-                    },
-                    &mut reports,
-                    |native| assert!(matches!(&native, Ok(Ok((Ok(()), None)))), "{native:?}"),
-                );
-                assert!(
-                    failures.borrow().is_empty(),
-                    "WebSocket reply: {:?}",
-                    failures.borrow()
-                );
-                reports.assert_empty();
-                Ok::<(), convert::Infallible>(())
-            },
-            |addr| {
-                let mut retired = reclaim::Events(Vec::new());
-                let config = client::Config::new("127.0.0.1", "/ws");
-                let config = config.expect("WebSocket configuration");
-                let seen = Probe::new(addr, config).run(Goal::Echo("ping"), &mut retired)?;
-                assert_eq!(seen.reply(), Some("pong"));
-                retired.assert_stops();
-                Ok::<_, Failure>(())
-            },
-        )
-        .expect("harness")?;
-    };
-    Ok(())
+    let sock = TcpListener::bind("127.0.0.1:0").expect("bind peer");
+    let addr = sock.local_addr().expect("peer address");
+    thread::Join::scope(
+        move || {
+            let (mut stream, _) = sock.accept().expect("accept client");
+            app::Upgrade::new(&stream).try_open().expect("upgrade");
+            let mut buf = Vec::new();
+            let (fin, opcode, data) = stream.try_client(&mut buf).expect("client message");
+            assert_eq!(
+                (fin, opcode, data.as_slice()),
+                (true, 1, b"ping".as_slice())
+            );
+            stream.write_all(b"\x81\x04pong").expect("reply");
+            while stream.read(&mut [0; 64]).expect("client close") != 0 {}
+        },
+        process::STACK,
+        |join| {
+            let mut retired = reclaim::Events(Vec::new());
+            let config = client::Config::new("127.0.0.1", "/ws").expect("WebSocket configuration");
+            let seen = Probe::new(addr, config).run(Goal::Echo("ping"), &mut retired)?;
+            assert_eq!(seen.reply(), Some("pong"));
+            retired.assert_stops();
+            join.finish();
+            Ok::<_, Failure>(())
+        },
+    )
+    .expect("scripted peer")
 }

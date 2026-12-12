@@ -1,4 +1,5 @@
-use dope::core::executor::{Build as _, session::PROPAGATE};
+use dope_test::harness::Executor;
+use dope::core::executor::{session::PROPAGATE};
 pub mod common;
 
 use std::{array, cell::Cell, net::SocketAddr, task::Poll, time::Duration};
@@ -77,7 +78,7 @@ fn completion_yields_build() {
                 Server::new(CONFIG, 128, State::default()).try_run(
                     context,
                     listener,
-                    mode::Disabled,
+                    mode::Disabled(()),
                 )
             },
             |address| {
@@ -140,12 +141,8 @@ fn close_cancels_once() {
         let mut reports = Plan::reports(layout);
         let facts = Cell::new(Vec::new());
         let mut faults = Vec::new();
-        ().run(
-            layout,
-            (),
-            (),
-            &mut reports,
-            |(), _, session| {
+        Executor((), layout)
+            .try_run(&mut reports, |session, domains, root| {
                 Token::scope(|brand| {
                     let wire = wire::Identity;
                     {
@@ -155,7 +152,7 @@ fn close_cancels_once() {
                         let (pending, prepared) = plan
                             .tasks(2)
                             .observe(Log(&facts, &mut faults))
-                            .prepare_in(wire, hash, driver)
+                            .prepare_in(wire, hash, driver, root.split().1.split().1.rank::<0>())
                             .expect("install");
 
                         let router = H2TaskApp::try_h2(
@@ -167,10 +164,10 @@ fn close_cancels_once() {
                         )
                         .expect("H2 application");
                         let listener = prepared
-                            .build(router, &watch, driver)
+                            .build(router, &watch, driver, domains)
                             .expect("observed H2 listener");
                         PROPAGATE
-                            .run_for(session, listener, Duration::from_secs(3), |app| {
+                            .run(session, listener, Duration::from_secs(3), |app| {
                                 let (mut socket, mut client) =
                                     Peer::try_connect(address, Duration::from_secs(3))
                                         .expect("H2 peer connection");
@@ -270,9 +267,8 @@ fn close_cancels_once() {
                             .expect("runtime");
                     };
                 })
-            },
-            |result| result.expect("H2 topology"),
-        );
+            })
+            .expect("H2 topology");
         assert_eq!(server.state.observed(), (false, None), "{faults:?}");
         reports.assert_empty();
     }
@@ -291,12 +287,8 @@ fn burst_wakes_siblings() {
     let mut reports = Plan::reports(layout);
     let facts = Cell::new(Vec::new());
     let mut faults = Vec::new();
-    ().run(
-        layout,
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
+    Executor((), layout)
+        .try_run(&mut reports, |session, domains, root| {
             Token::scope(|brand| {
                 let wire = wire::Identity;
                 {
@@ -306,7 +298,7 @@ fn burst_wakes_siblings() {
                     let (pending, prepared) = plan
                         .tasks(TASKS)
                         .observe(Log(&facts, &mut faults))
-                        .prepare_in(wire, hash, driver)
+                        .prepare_in(wire, hash, driver, root.split().1.split().1.rank::<0>())
                         .expect("H2 storage");
 
                     let router = H2TaskApp::try_h2(
@@ -317,11 +309,13 @@ fn burst_wakes_siblings() {
                         prepared.binding(driver.driver_ref()),
                     )
                     .expect("H2 application");
-                    let listener = prepared.build(router, &watch, driver).expect("H2 listener");
+                    let listener = prepared
+                        .build(router, &watch, driver, domains)
+                        .expect("H2 listener");
 
                     let start = driver.driver_ref().clock().now().into();
                     PROPAGATE
-                        .run_at(session, listener, start, Duration::from_secs(3), |app| {
+                        .run(session, listener, (start, Duration::from_secs(3)), |app| {
                             let (mut socket, mut client) =
                                 Peer::try_connect(address, Duration::from_secs(3))
                                     .expect("H2 peer connection");
@@ -338,7 +332,7 @@ fn burst_wakes_siblings() {
                                 facts: &facts,
                                 event: "task-poll-pending",
                             };
-                            app.drive_on(
+                            app.drive(
                                 (start, Duration::from_secs(3)),
                                 PollFn::new(|context| {
                                     if pending.hits() < TASKS as u32 {
@@ -355,7 +349,7 @@ fn burst_wakes_siblings() {
                                 .expect("second wait time");
                             let mut yielded = false;
                             let snapshot = app
-                                .drive_on(
+                                .drive(
                                     (next, Duration::from_secs(3)),
                                     PollFn::new(|context| {
                                         if !yielded {
@@ -374,7 +368,7 @@ fn burst_wakes_siblings() {
                                 facts: &facts,
                                 event: "task-cancelled",
                             };
-                            app.drive_on(
+                            app.drive(
                                 (next, Duration::from_secs(3)),
                                 PollFn::new(|context| {
                                     if cancels.hits() < TASKS as u32 {
@@ -390,9 +384,8 @@ fn burst_wakes_siblings() {
                         .expect("runtime");
                 };
             })
-        },
-        |result| result.expect("H2 topology"),
-    );
+        })
+        .expect("H2 topology");
     assert_eq!(server.state.observed(), (false, None), "{faults:?}");
     reports.assert_empty();
 }
@@ -417,12 +410,8 @@ fn renewals_precede_tasks() {
     let mut reports = Plan::reports(layout);
     let facts = Cell::new(Vec::new());
     let mut faults = Vec::new();
-    ().run(
-        layout,
-        (),
-        (),
-        &mut reports,
-        |(), _, session| {
+    Executor((), layout)
+        .try_run(&mut reports, |session, domains, root| {
             Token::scope(|brand| {
                 let timer = Config::try_new(deadline::Phase::BodyIdle, Duration::from_secs(1))
                     .expect("body deadline")
@@ -436,7 +425,7 @@ fn renewals_precede_tasks() {
                     let (pending, prepared) = plan
                         .tasks(1)
                         .observe(Log(&facts, &mut faults))
-                        .prepare_in(wire, hash, driver)
+                        .prepare_in(wire, hash, driver, root.split().1.split().1.rank::<0>())
                         .expect("H2 storage");
                     let due = timer;
                     let router = H2TaskApp::try_h2(
@@ -448,11 +437,13 @@ fn renewals_precede_tasks() {
                     )
                     .expect("H2 application")
                     .with_timer(due);
-                    let listener = prepared.build(router, &watch, driver).expect("H2 listener");
+                    let listener = prepared
+                        .build(router, &watch, driver, domains)
+                        .expect("H2 listener");
 
                     let start = driver.driver_ref().clock().now().into();
                     PROPAGATE
-                        .run_at(session, listener, start, Duration::from_secs(3), |app| {
+                        .run(session, listener, (start, Duration::from_secs(3)), |app| {
                             let mut socket = Peer::try_open(address, Duration::from_secs(3))
                                 .expect("H2 peer connection");
                             let mut config = protocol;
@@ -478,7 +469,7 @@ fn renewals_precede_tasks() {
                                 facts: &facts,
                                 event: "response-committed",
                             };
-                            app.drive_on(
+                            app.drive(
                                 (start, Duration::from_secs(3)),
                                 PollFn::new(|context| {
                                     if heads.hits() < STREAMS as u32 + 1 || commit.hits() == 0 {
@@ -503,7 +494,7 @@ fn renewals_precede_tasks() {
                                 facts: &facts,
                                 event: "task-poll-pending",
                             };
-                            app.drive_on(
+                            app.drive(
                                 (handler, Duration::from_secs(3)),
                                 PollFn::new(|context| {
                                     if pending.hits() == 0 {
@@ -529,7 +520,7 @@ fn renewals_precede_tasks() {
                             let partial = start
                                 .try_add(Duration::from_millis(500))
                                 .expect("partial body time");
-                            app.drive_on(
+                            app.drive(
                                 (partial, Duration::from_secs(3)),
                                 PollFn::new(|context| {
                                     let observed = facts.take();
@@ -570,7 +561,7 @@ fn renewals_precede_tasks() {
                                 facts: &facts,
                                 event: "task-cancelled",
                             };
-                            app.drive_on(
+                            app.drive(
                                 (due, Duration::from_secs(3)),
                                 PollFn::new(|context| {
                                     if cancels.hits() == 0 {
@@ -595,9 +586,8 @@ fn renewals_precede_tasks() {
                         .expect("runtime");
                 };
             })
-        },
-        |result| result.expect("H2 topology"),
-    );
+        })
+        .expect("H2 topology");
     assert_eq!(server.state.observed(), (false, None), "{faults:?}");
     reports.assert_empty();
 }
@@ -626,7 +616,7 @@ fn deferred_guard_resumes() {
                         ..Default::default()
                     });
                     server
-                        .try_run(context, listener, mode::Disabled)
+                        .try_run(context, listener, mode::Disabled(()))
                         .map(|()| server.state.guard_counts())
                 }
                 .map(|actual| assert_eq!(actual, Some((4, 0))))

@@ -1,6 +1,5 @@
 use dope::core::{Backend, dope_sys::io::socket::option::Source as _};
 use dope_test::harness::peer::Error;
-use std::convert::Infallible;
 pub mod common;
 
 use std::{
@@ -11,12 +10,11 @@ use std::{
 };
 
 use crate::common::{
-    h1::retained,
     route::{
         chunked::{peer, wire::Request},
         glue::storage::{self, GlobalBudgetApp, MixedStorageApp},
     },
-    server::{MAX_CONNECTIONS, Plan},
+    server::{MAX_CONNECTIONS, Plan, Retained},
 };
 
 #[test]
@@ -24,17 +22,7 @@ fn heterogeneous_routes() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let failures = &Default::default();
-            Plan::try_serve::<MixedStorageApp, _>(
-                plan.with_bound(listener),
-                context,
-                retained::State(failures),
-                sark_fiber::Config::new(MAX_CONNECTIONS),
-            )
-            .expect("server claims and reclamation");
-            let failures = failures.take();
-            assert!(failures.is_empty(), "retention: {failures:?}");
-            Ok::<(), Infallible>(())
+            Retained::default().serve::<MixedStorageApp>(plan, context, listener, MAX_CONNECTIONS)
         },
         |bind| {
             for (path, expected) in [
@@ -63,17 +51,7 @@ fn quota_is_reusable() {
     let (pair, plan) = Plan::isolated().expect("isolated listener");
     pair.run(
         |context, listener| {
-            let failures = &Default::default();
-            Plan::try_serve::<GlobalBudgetApp, _>(
-                plan.with_bound(listener),
-                context,
-                retained::State(failures),
-                sark_fiber::Config::new(1),
-            )
-            .expect("server claims and reclamation");
-            let failures = failures.take();
-            assert!(failures.is_empty(), "retention: {failures:?}");
-            Ok::<(), Infallible>(())
+            Retained::default().serve::<GlobalBudgetApp>(plan, context, listener, 1)
         },
         |bind| {
             {

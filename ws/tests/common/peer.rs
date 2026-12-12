@@ -1,118 +1,25 @@
-//! Shared harness for ws integration tests: spin up the real echo server and
-//! talk to it over a socket with masked client frames.
-
 use std::{
-    io::{self, ErrorKind, Read as _, Write as _},
+    io::{self, ErrorKind, Read as _},
     mem,
-    net::{SocketAddr, TcpStream},
-    task::Poll,
-    time::Duration,
+    net::TcpStream,
 };
 
-use dope::core::dope_sys::io::reactor::event;
-use dope::core::executor::{self, session, task::PollFn};
-use dope_test::fibers;
 use sark_ws::{frame, mask};
-
-use crate::common::{echo::OPENING, upgrade::client::ACCEPT};
 
 #[derive(Debug)]
 pub enum Read {
     Io(io::Error),
-    Drive(fibers::Run),
     Frame(frame::Error),
-    Head(Vec<u8>),
     Unmasked,
 }
 
 pub trait Peer: Sized {
-    fn try_poll<'d, T>(
-        app: &mut session::App<
-            '_,
-            '_,
-            'd,
-            impl executor::raw::App<'d>,
-            impl event::Report<Event = crate::common::Reported>,
-            impl executor::Startup,
-        >,
-        run: &mut impl FnMut() -> Result<T, Read>,
-    ) -> Result<T, Read> {
-        fibers::TEST
-            .try_run(
-                app,
-                PollFn::new(|cx| match run() {
-                    Err(Read::Io(error))
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::WouldBlock | ErrorKind::Interrupted
-                        ) =>
-                    {
-                        cx.wake();
-                        Poll::Pending
-                    }
-                    result => Poll::Ready(result),
-                }),
-            )
-            .map_err(Read::Drive)?
-    }
-
-    fn try_write<'d>(
-        app: &mut session::App<
-            '_,
-            '_,
-            'd,
-            impl executor::raw::App<'d>,
-            impl event::Report<Event = crate::common::Reported>,
-            impl executor::Startup,
-        >,
-        mut socket: &TcpStream,
-        mut bytes: &[u8],
-    ) -> Result<(), Read> {
-        Self::try_poll(app, &mut || {
-            while !bytes.is_empty() {
-                let written = socket.write(bytes).map_err(Read::Io)?;
-                if written == 0 {
-                    return Err(Read::Io(ErrorKind::WriteZero.into()));
-                }
-                bytes = &bytes[written..];
-            }
-            Ok(())
-        })
-    }
-
-    fn try_socket(bind: SocketAddr) -> io::Result<Self>;
-    fn try_connect(bind: SocketAddr) -> Result<(Self, Vec<u8>), Read>;
-    fn try_upgrade(&self, buf: &mut Vec<u8>) -> Result<Vec<u8>, Read>;
     fn try_head(&self, buf: &mut Vec<u8>) -> io::Result<(Vec<u8>, Vec<u8>)>;
     fn try_next(&self, buf: &mut Vec<u8>) -> Result<(u8, Vec<u8>), Read>;
     fn try_client(&self, buf: &mut Vec<u8>) -> Result<(bool, u8, Vec<u8>), Read>;
 }
 
 impl Peer for TcpStream {
-    fn try_socket(bind: SocketAddr) -> io::Result<Self> {
-        let sock = Self::connect(bind)?;
-        sock.set_nodelay(true)?;
-        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
-        Ok(sock)
-    }
-
-    fn try_connect(bind: SocketAddr) -> Result<(Self, Vec<u8>), Read> {
-        let mut sock = Self::try_socket(bind).map_err(Read::Io)?;
-        sock.write_all(OPENING).map_err(Read::Io)?;
-        let tail = sock.try_upgrade(&mut Vec::new())?;
-        Ok((sock, tail))
-    }
-
-    fn try_upgrade(&self, buf: &mut Vec<u8>) -> Result<Vec<u8>, Read> {
-        let (head, tail) = self.try_head(buf).map_err(Read::Io)?;
-        if !head.starts_with(b"HTTP/1.1 101")
-            || !head.windows(ACCEPT.len()).any(|part| part == ACCEPT)
-        {
-            return Err(Read::Head(head));
-        }
-        Ok(tail)
-    }
-
     fn try_head(&self, buf: &mut Vec<u8>) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let mut sock = self;
         let mut tmp = [0u8; 1024];

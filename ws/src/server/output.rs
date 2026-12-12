@@ -1,4 +1,3 @@
-use dope::manifold::network::{conn::egress, listener::conn::write::End};
 use o3::buffer::{
     storage::{self, NonEmpty, Shared},
     write::{self, consume::Consume as _},
@@ -7,7 +6,7 @@ use sark_core::duplex::Directive;
 
 use crate::{
     fragment, frame, inbound,
-    server::{ConnState, Error, Message, Phase, Response, app::Sink},
+    server::{ConnState, Error, Message, Phase, Response, Single, app::Sink},
 };
 
 pub(super) struct Output<'a> {
@@ -27,17 +26,18 @@ impl<'a> Output<'a> {
 
     pub(super) fn try_message<H: Sink>(
         &mut self,
-        required: usize,
+        budget: H::Capacity,
         message: inbound::Message<'_, '_, inbound::ClientPeer>,
         user: &H,
     ) -> Result<Option<Phase>, Error> {
+        let required = budget.into();
         if let Ok(write) = self
             .response
             .write
             .reborrow()
             .try_limit(required, frame::MAX_SERVER_CONTROL_WIRE)
         {
-            return Self::dispatch(user, message.commit(), &mut Response { write }).map(Some);
+            return Self::dispatch(user, message.commit(), Single { write, budget }).map(Some);
         }
         if self.response.write.len() != self.start {
             return Ok(None);
@@ -48,8 +48,9 @@ impl<'a> Output<'a> {
         let result = Self::dispatch(
             user,
             message.commit(),
-            &mut Response {
+            Single {
                 write: stage.body(),
+                budget,
             },
         );
         stage.commit();
@@ -62,7 +63,7 @@ impl<'a> Output<'a> {
     fn dispatch<H: Sink>(
         user: &H,
         message: fragment::Message<'_>,
-        out: &mut Response<'_>,
+        out: Single<'_, H::Capacity>,
     ) -> Result<Phase, Error> {
         let view = match &message {
             fragment::Message::WholeText(text) => Message::Text(text),
@@ -70,39 +71,14 @@ impl<'a> Output<'a> {
             fragment::Message::JoinedText(text) => Message::Text(text),
             fragment::Message::JoinedBinary(data) => Message::Binary(data),
         };
-        Ok(if user.message(view, out)?.is_break() {
+        Ok(if user.message(view, out.into())?.is_break() {
             Phase::Closed
         } else {
             Phase::Active
         })
     }
 
-    pub(super) fn stage(self, state: &mut ConnState, user: &impl Sink) -> End {
-        if state.eof {
-            self.settle(state);
-        }
-        let Some(owner) = self.body else {
-            return if state.phase == Phase::Closed {
-                End::Close
-            } else {
-                End::Open
-            };
-        };
-        match egress::NonEmpty::try_new(owner.into_storage()) {
-            Ok(value) => {
-                state.pending = Some((value, ()));
-                End::Open
-            }
-            Err(rejected) => {
-                let (_, cause) = rejected.into_parts();
-                user.failed(Error::Egress(cause));
-                state.phase = Phase::Closed;
-                End::Close
-            }
-        }
-    }
-
-    pub(super) fn settle<P>(&self, state: &mut ConnState<P>) -> Directive {
+    pub(super) fn settle(&self, state: &mut ConnState) -> Directive {
         let active = state.phase == Phase::Active;
         if active && self.body.is_some() && !state.acc.is_empty() {
             return Directive::Activate;

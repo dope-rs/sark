@@ -39,16 +39,12 @@ fn is_same(a: &target::Target, b: &target::Target) -> bool {
         })
 }
 
-fn resolve(base: &target::Target, location: &str) -> Result<target::Target, crate::Error> {
-    let location = location.split_once('#').map_or(location, |split| split.0);
-    if location.is_empty() {
-        return base
-            .try_clone()
-            .map_err(target::Error::Allocation)
-            .map_err(Error::Parts)
-            .map_err(crate::Error::Redirect);
-    }
-    if let Some(scheme) = location
+fn without_fragment(location: &str) -> &str {
+    location.split_once('#').map_or(location, |split| split.0)
+}
+
+fn resolve(base: &target::Target, location: &str) -> Result<(target::Target, bool), crate::Error> {
+    let target = if let Some(scheme) = location
         .split_inclusive([':', '/', '?'])
         .next()
         .and_then(|part| part.strip_suffix(':'))
@@ -60,9 +56,8 @@ fn resolve(base: &target::Target, location: &str) -> Result<target::Target, crat
                 .map_err(crate::Error::Redirect)?;
             return Err(crate::Error::Origin(crate::OriginError::UnsupportedScheme));
         }
-        return absolute(target::Target::parse(location));
-    }
-    if location.starts_with("//") {
+        target::Target::parse(location)
+    } else if location.starts_with("//") {
         let scheme = base
             .scheme_str()
             .ok_or(crate::Error::Redirect(Error::MissingScheme))?;
@@ -79,35 +74,36 @@ fn resolve(base: &target::Target, location: &str) -> Result<target::Target, crat
         absolute.push_str(scheme);
         absolute.push(':');
         absolute.push_str(location);
-        return self::absolute(match target::Plan::parse(absolute) {
-            Ok(plan) => plan.try_build().map_err(target::Error::Allocation),
-            Err(error) => Err(error),
-        });
+        target::Plan::parse(absolute)
+            .and_then(|plan| plan.try_build().map_err(target::Error::Allocation))
+    } else {
+        let target = if location.is_empty() {
+            base.try_clone().map_err(target::Error::Allocation)
+        } else {
+            target::Relative::parse(location)
+                .map_err(|error| crate::Error::Redirect(Error::Uri(error)))?
+                .resolve(base)
+        }
+        .map_err(|error| crate::Error::Redirect(Error::Parts(error)))?;
+        return Ok((target, base.scheme_str().is_some()));
     }
-
-    target::Relative::parse(location)
-        .map_err(|error| crate::Error::Redirect(Error::Uri(error)))?
-        .resolve(base)
-        .map_err(|error| crate::Error::Redirect(Error::Parts(error)))
-}
-
-fn absolute(target: Result<target::Target, target::Error>) -> Result<target::Target, crate::Error> {
-    let target = target.map_err(Error::Uri).map_err(crate::Error::Redirect)?;
-    target
-        .normalize()
-        .map_err(|error| crate::Error::Redirect(Error::Parts(error)))
+    .map_err(Error::Uri)
+    .map_err(crate::Error::Redirect)?
+    .normalize()
+    .map_err(|error| crate::Error::Redirect(Error::Parts(error)))?;
+    let local = is_same(base, &target);
+    Ok((target, local))
 }
 
 fn follow(current: &target::Target, location: &str) -> Result<target::Target, crate::Error> {
-    let next = resolve(current, location)?;
-    if !is_same(current, &next) {
-        return Err(crate::Error::Request(crate::RequestError::CrossOrigin));
+    match resolve(current, location)? {
+        (next, true) => Ok(next),
+        (_, false) => Err(crate::Error::Request(crate::RequestError::CrossOrigin)),
     }
-    Ok(next)
 }
 
 enum Current<'a> {
-    Borrowed(&'a str),
+    Borrowed(target::Relative<'a>),
     Owned { visited: History, local: bool },
 }
 
@@ -243,12 +239,13 @@ pub struct State<'a> {
 
 impl<'a> State<'a> {
     pub fn new(limit: u32, base: &'a target::Target, path: &'a str) -> Result<Self, crate::Error> {
-        let current = match borrowable_target(base, path) {
+        let path = without_fragment(path);
+        let current = match borrowable_target(base, path)? {
             Some(path) => Current::Borrowed(path),
             None => {
-                let target = resolve(base, path)?;
+                let (target, local) = resolve(base, path)?;
                 Current::Owned {
-                    local: is_same(base, &target),
+                    local,
                     visited: History {
                         current: target,
                         prior: Vec::new(),
@@ -289,9 +286,12 @@ impl<'a> State<'a> {
         if self.limit == 0 {
             return Err(crate::Error::Redirect(Error::Limit));
         }
+        let location = without_fragment(location);
         match &mut self.current {
             Current::Borrowed(path) => {
-                let initial = resolve(self.base, path)?;
+                let initial = path
+                    .resolve(self.base)
+                    .map_err(|error| crate::Error::Redirect(Error::Parts(error)))?;
                 let next = follow(&initial, location)?;
                 if !changed && initial.path_query() == next.path_query() {
                     return Err(crate::Error::Redirect(Error::Loop));
@@ -329,24 +329,27 @@ impl<'a> State<'a> {
 impl Target for State<'_> {
     fn origin_form(&self) -> &str {
         match &self.current {
-            Current::Borrowed(path) => path,
+            Current::Borrowed(path) => path.as_str(),
             Current::Owned { visited, .. } => visited.current.path_query(),
         }
     }
 }
 
-fn borrowable_target<'a>(base: &'a target::Target, target: &'a str) -> Option<&'a str> {
-    let target = target.split_once('#').map_or(target, |split| split.0);
+fn borrowable_target<'a>(
+    base: &'a target::Target,
+    target: &'a str,
+) -> Result<Option<target::Relative<'a>>, crate::Error> {
     if target.is_empty() {
-        return Some(base.path_query());
+        return Ok(Some(target::Relative::from_target(base)));
     }
     let path = target.split_once('?').map_or(target, |split| split.0);
-    if !path.starts_with('/') || path.starts_with("//") || has_dot_segment(path) {
-        return None;
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
+        return Ok(None);
     }
-    target::Origin::parse(target).is_ok().then_some(target)
-}
-
-fn has_dot_segment(path: &str) -> bool {
-    path.split('/').any(|segment| matches!(segment, "." | ".."))
+    target::Relative::parse(target)
+        .map(Some)
+        .map_err(|error| crate::Error::Redirect(Error::Uri(error)))
 }

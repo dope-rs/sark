@@ -1,7 +1,6 @@
 use dope::core::driver::schedule::clock;
-use dope_quic::runtime::mux::handler::{Observe, SocketEvent};
 use dope_quic::runtime::mux::{Disposition, handler::Change};
-use std::{pin::Pin, rc};
+use std::{net::SocketAddr, pin::Pin, rc};
 
 use dope_quic::{
     conn::{
@@ -9,7 +8,7 @@ use dope_quic::{
         stream::{self, BoundEvent},
         wire::ingress::events,
     },
-    errors::detail::Diagnostic,
+    errors::{self, detail::Diagnostic},
     runtime::mux::{
         self,
         handler::{self, writable},
@@ -35,7 +34,10 @@ use sark_http::{
     payload::compress::dynamic::hash,
 };
 
-use crate::common::h3::proof::{DIALER, Dispatch, Failure, Shared, connection_key};
+use crate::common::h3::{
+    apps::{cancel_stream, stop_stream},
+    proof::{CancelAction, DIALER, Dispatch, Failure, Readiness, Shared, connection_key},
+};
 
 pub(crate) struct Link<'d> {
     pub(crate) h3: Session<'d>,
@@ -198,6 +200,21 @@ impl<'d> Link<'d> {
         if dispatch == Dispatch::Initial {
             self.sent = true;
         }
+        let mut proof = proof.write()?;
+        if let Some(cancel) = proof.cancel.request
+            && cancel.readiness == Readiness::Sent
+            && requests[0].dispatch == dispatch
+            && let Some((_, stream)) = proof.replies.streams[0]
+        {
+            let code = ErrorCode::RequestCancelled;
+            match cancel.action {
+                CancelAction::StopSending => stop_stream(quic, stream, code),
+                _ => cancel_stream(quic, stream, code),
+            }
+            .map_err(Failure::Stream)?;
+            proof.cancel.issued = true;
+            proof.cancel.retired = cancel.action != CancelAction::StopSending;
+        }
         Ok(())
     }
 }
@@ -323,6 +340,19 @@ impl Client<'_> {
                         {
                             return Err(Failure::Scenario(format!(
                                 "stream {} missing response field {name:?} = {value:?}",
+                                stream.get()
+                            )));
+                        }
+                        if let Some(wanted) = request.expect.date
+                            && wanted
+                                != fields.iter().any(|field| {
+                                    field.name == b"date"
+                                        && field.value.len() == 29
+                                        && field.value.ends_with(b" GMT")
+                                })
+                        {
+                            return Err(Failure::Scenario(format!(
+                                "stream {} response date presence is not {wanted}",
                                 stream.get()
                             )));
                         }
@@ -495,14 +525,10 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
                 Ok(mut proof) => {
                     if let Some(slot) = proof.slot(connection_key(link.handle), id) {
                         match proof.requests[slot].read_after_polls {
-                            Some(0) => {}
-                            Some(n) if proof.stream.polls.get() >= n => {
-                                assert_eq!(
-                                    proof.stream.drops.get(),
-                                    0,
-                                    "final chunk must still be held"
-                                );
-                                proof.requests[slot].read_after_polls = Some(0);
+                            Some((0, _)) => {}
+                            Some((polls, drops)) if proof.stream.polls.get() >= polls => {
+                                assert_eq!(proof.stream.drops.get(), drops);
+                                proof.requests[slot].read_after_polls = Some((0, 0));
                             }
                             _ => return mux::Disposition::Defer,
                         }
@@ -520,19 +546,8 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
         mux::Disposition::Accept
     }
 
-    fn observer(
-        self: Pin<&mut Self>,
-        interest: handler::Interest,
-    ) -> Option<impl for<'event> Observe<SocketEvent<'event, id::Driver<'d>, DIALER>>> {
-        matches!(interest, handler::Interest::Transport).then_some(self)
-    }
-}
-
-impl<'event, 'd> Observe<SocketEvent<'event, id::Driver<'d>, DIALER>> for Pin<&mut Client<'_>> {
-    fn observe(self, event: SocketEvent<'event, id::Driver<'d>, DIALER>) {
-        if let SocketEvent::Packet(_, _, _) = event {
-            self.proof.reject();
-        }
+    fn packet_error(self: Pin<&mut Self>, _: SocketAddr, _: errors::Receive, _: usize) {
+        self.proof.reject();
     }
 }
 

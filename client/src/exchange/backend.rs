@@ -3,7 +3,6 @@ use std::{convert, num::NonZero};
 use dope::core::driver;
 use dope::core::driver::route::Identity;
 use dope::core::driver::schedule::clock::Check;
-use dope::core::driver::schedule::clock::timer;
 use dope::core::driver::schedule::ready::wake::queue;
 use dope::core::executor::task::{self, context, time::budget};
 use dope::core::io::socket::option;
@@ -12,23 +11,21 @@ use dope::manifold::client::close;
 use dope::manifold::network::wire;
 use dope::manifold::network::wire::terminal;
 use dope::net::tcp;
-use o3::{
-    buffer::{resident, segments, storage},
-    depot::{arena::slab::Vacancy, queue::resident::Fixed},
-};
-use reply::decode::Decoder;
+use o3::depot::{arena::slab::Vacancy, queue::resident::Fixed};
 
 use crate::{
     Error, RequestError,
-    channel::dynamic::{self, origin},
+    channel::{
+        Exchange,
+        dynamic::{self, origin},
+    },
     config::report,
     conn::connect,
     exchange::{
         Handle, Stream, capacity, net,
-        request::{self, Encoded, Headers, Request},
+        request::{self, Encoded, Headers},
         response::phases,
     },
-    reply,
 };
 
 pub(crate) enum Admit<S, D, R> {
@@ -58,15 +55,7 @@ pub(crate) trait Backend<'app, 'd>: Copy + Unpin {
     type Lanes: 'app;
     type Connecting: task::Fiber<'d> + Unpin;
 
-    fn decoder(self) -> &'app Decoder<'d>;
-
-    fn requests(self) -> &'app Request;
-
-    fn segments(
-        self,
-    ) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>;
-
-    fn timer(self) -> timer::Timer<'d>;
+    fn exchange(self) -> &'app Exchange<'d>;
 
     fn prepare(
         self,
@@ -113,22 +102,8 @@ where
     type Lanes = Fixed<1>;
     type Connecting = convert::Infallible;
 
-    fn decoder(self) -> &'app Decoder<'d> {
-        &self.port.protocol.decode
-    }
-
-    fn requests(self) -> &'app Request {
-        &self.port.protocol.requests
-    }
-
-    fn segments(
-        self,
-    ) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
-        self.port.protocol.response_segments.get()
-    }
-
-    fn timer(self) -> timer::Timer<'d> {
-        self.port.protocol.timer
+    fn exchange(self) -> &'app Exchange<'d> {
+        &self.port.protocol.exchange
     }
 
     fn prepare(
@@ -140,8 +115,7 @@ where
             return Err(Error::Request(RequestError::CrossOrigin));
         }
         let encoded = self
-            .port
-            .protocol
+            .exchange()
             .requests
             .encode(request, headers)
             .map_err(Error::generalize)?;
@@ -165,7 +139,8 @@ where
             return Ok(Admit::Wait(prepared));
         };
         let ((), encoded) = prepared;
-        Stream::submit::<false, _, _, _>(&protocol.io, self.bound, claim, encoded, check)
+        claim
+            .submit(&protocol.io, self.bound, encoded, check)
             .map(Admit::Stream)
     }
 
@@ -212,22 +187,8 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Backend<'app, 'd>
     type Connecting =
         mailbox::Lease<'app, 'd, tcp::Tcp, origin::Index<ID>, dynamic::Outcome<'d, ID>, ID>;
 
-    fn decoder(self) -> &'app Decoder<'d> {
-        &self.port.protocol.decode
-    }
-
-    fn requests(self) -> &'app Request {
-        &self.port.protocol.requests
-    }
-
-    fn segments(
-        self,
-    ) -> &'app segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>> {
-        self.port.protocol.response_segments.get()
-    }
-
-    fn timer(self) -> timer::Timer<'d> {
-        self.port.protocol.timer
+    fn exchange(self) -> &'app Exchange<'d> {
+        &self.port.protocol.exchange
     }
 
     fn prepare(
@@ -240,7 +201,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Backend<'app, 'd>
             .transport
             .pool
             .origins
-            .encode(&protocol.requests, request, headers)
+            .encode(&protocol.exchange.requests, request, headers)
             .map_err(Error::widen)
     }
 
@@ -256,15 +217,10 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Backend<'app, 'd>
             net::Claim::try_acquire(&protocol.transport, driver, origin.index(), &protocol.io)
                 .map_err(Error::widen)?
         {
-            return Stream::submit::<false, _, _, _>(
-                &protocol.io,
-                self.bound,
-                claim,
-                encoded,
-                check,
-            )
-            .map(Admit::Stream)
-            .map_err(Error::widen);
+            return claim
+                .submit(&protocol.io, self.bound, encoded, check)
+                .map(Admit::Stream)
+                .map_err(Error::widen);
         }
         let vacant = match self.port.pending.try_reserve() {
             Ok(vacant) => vacant,
@@ -313,9 +269,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity> Backend<'app, 'd>
         };
         let protocol = &self.port.protocol;
         let result = match net::Claim::try_new(&protocol.transport, context.driver(), conn) {
-            Ok(claim) => {
-                Stream::submit::<true, _, _, _>(&protocol.io, self.bound, claim, encoded, check)
-            }
+            Ok(claim) => claim.submit(&protocol.io, self.bound, encoded, check),
             Err(error) => Err(error),
         };
         match result {

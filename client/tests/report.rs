@@ -1,6 +1,5 @@
 use dope::core::driver::schedule;
-use dope::core::executor::Build as _;
-use dope_test::reclaim::Events;
+use dope_test::{harness::Executor, reclaim::Events};
 use std::convert::Infallible;
 
 use dope::core::Errno;
@@ -79,16 +78,19 @@ fn retains_wire_borrow() {
     let pool =
         <Retain as report::raw::Policy<&str>>::try_pool(Count::new(1)).expect("failure store");
     let mut retired = Events::default();
-    ().run(
-        settings::Config::for_profile::<Balanced>(),
-        (),
-        (),
+    Executor((), settings::Config::for_profile::<Balanced>()).try_run(
         &mut retired,
-        |(), _, core| {
+        |core, _: &mut (), _| {
             let (_, life, control) = core.split();
             let driver = life.context();
-            let layout = layout::Layout::single(
-                layout::Entries::new(2),
+            let layout = layout::Layout::new(
+                layout::Capacity::new(
+                    layout::Lanes::new(1),
+                    layout::Entries::new(2),
+                    layout::Data::new(1),
+                    usage::Bytes::new(1),
+                    1,
+                ),
                 layout::Limit::new(
                     layout::Data::new(1),
                     usage::Bytes::new(1),
@@ -105,9 +107,10 @@ fn retains_wire_borrow() {
                     .try_arena::<Error, ()>()
                     .expect("reply arena");
                 let lane = arena.try_lane(reply::raw::LaneIndex::ZERO).expect("reply lane");
-                let first = reply::raw::Receiver::try_new(lane, driver.region_token(), [recv::Accepted::Unit], ())
+                let (io, issue) = driver.regions_mut();
+                let first = reply::raw::Receiver::try_new(lane, io, issue, [recv::Accepted::Unit], ())
                     .expect("first reply");
-                let second = reply::raw::Receiver::try_new(lane, driver.region_token(), [recv::Accepted::Unit], ())
+                let second = reply::raw::Receiver::try_new(lane, io, issue, [recv::Accepted::Unit], ())
                     .expect("second reply");
                 let state = <Retain as report::raw::Policy<&str>>::vacant(driver.region_token());
                 assert!(matches!(
@@ -144,7 +147,8 @@ fn retains_wire_borrow() {
                         )
                     };
                     assert_eq!(matches!(progress, Progress::Pending(_)), pending);
-                    assert_eq!(progress.depth().get(), usize::from(pending));
+                    let (Progress::Complete(depth) | Progress::Pending(depth)) = progress;
+                    assert_eq!(depth.get(), usize::from(pending));
                     if pending {
                         assert!(matches!(
                             unsafe { <Retain as report::raw::Policy<&str>>::arm(&pool, &state, driver.region_token()) },
@@ -185,8 +189,7 @@ fn retains_wire_borrow() {
                 <Retain as report::raw::Policy<&str>>::clear(&state, driver.region_token());
             }
         },
-        |native| native.expect("native life"),
-    );
+    ).expect("native life");
     assert!(
         retired.0.is_empty(),
         "unexpected retired operations: {:?}",

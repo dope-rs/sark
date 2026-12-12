@@ -141,7 +141,7 @@ where
                     let (state, mut quic) = conn.map_err(Failure::Access)?;
                     assert!(!quic.view().output().lifecycle.state.is_closing(), "late DATA closed the connection");
                     let recv = quic.registry().resolve_recv(stream).map_err(Failure::Stream)?;
-                    if !quic.registry().is_recv_eof(recv) {
+                    if !quic.registry().is_recv_eof(recv) || quic.view().has_events() {
                         return Ok(false);
                     }
                     assert!(matches!(state.phase(&mut quic, stream).map_err(Failure::Receive)?, Phase::Missing));

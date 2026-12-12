@@ -77,7 +77,7 @@ fn assert_invalid_head<'d, B: ?Sized, E>(
     report::Never: report::raw::Policy<E>,
 {
     let result = loop {
-        match app.drive(&mut response) {
+        match app.drive((),&mut response) {
             Ok(Some(Ok(_))) => {}
             result => break result,
         }
@@ -119,7 +119,7 @@ fn retains_commitment() {
                         let mut observed = 0;
                         let result = app
                             .app
-                            .drive(handle.observed(
+                            .drive((),handle.observed(
                                 Method::GET,
                                 "/retry",
                                 &[],
@@ -239,7 +239,7 @@ fn stream_failure_commits() {
                                 app.wait().expect("fixed stream failure readiness");
                                 let response = app
                                     .app
-                                    .drive(app.handle.stream(Method::POST, "/effect", b"effect"))
+                                    .drive((),app.handle.stream(Method::POST, "/effect", b"effect"))
                                     .expect("fixed stream failure driver")
                                     .expect("fixed response stream");
                                 assert_invalid_head(app.app, response);
@@ -253,7 +253,7 @@ fn stream_failure_commits() {
                             |app| {
                                 let response = app
                                     .app
-                                    .drive(app.handle.stream(Method::POST, "/effect", b"effect"))
+                                    .drive((),app.handle.stream(Method::POST, "/effect", b"effect"))
                                     .expect("on-demand stream failure driver")
                                     .expect("on-demand response stream");
                                 assert_invalid_head(app.app, response);

@@ -21,9 +21,7 @@ fn rejects_erased_errors() {
             .response(
                 status::Code::FOUND,
                 format!("Location: {location}\r\n").as_bytes(),
-            )
-            .err()
-            .expect("invalid location");
+            ).err().expect("invalid location");
         assert!(matches!(
             failure.cause(),
             Error::Redirect(redirect::Error::Uri(target::Error::Origin(error)))
@@ -39,9 +37,7 @@ fn location_utf8_error() {
     for (fields, offset) in [(b"".as_slice(), None), (BAD_UTF8, Some(6))] {
         let request = Machine::new(1, &base, "/start", Method::GET, &[]).expect("request");
         let failure = request
-            .response(status::Code::FOUND, fields)
-            .err()
-            .expect("invalid location");
+            .response(status::Code::FOUND, fields).err().expect("invalid location");
         let expected = match offset {
             None => matches!(failure.cause(), Error::Redirect(redirect::Error::Location)),
             Some(at) => {

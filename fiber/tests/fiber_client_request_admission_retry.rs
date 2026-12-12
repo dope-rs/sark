@@ -87,9 +87,7 @@ fn rejects_invalid_headers() {
                 &[],
             )
             .run(|outcome| {
-                let failure = (outcome)
-                    .err()
-                    .expect("invalid headers must fail before submission");
+                let failure = (outcome).err().expect("invalid headers must fail before submission");
                 assert!((failure.safety()) == (Safety::BeforeSubmit));
                 assert!(matches!(
                     failure.cause(),
@@ -114,7 +112,7 @@ fn failed_origin_keeps_slot() -> Result<(), peer::Run> {
                     let client = app.handle;
                     let failed = app
                         .app
-                        .drive(client.send(Method::POST, "/", &calls::OVERSIZED))
+                        .drive((),client.send(Method::POST, "/", &calls::OVERSIZED))
                         .expect("request encoding");
                     let failed = failed.err().expect("bounded request bytes");
                     assert_eq!(failed.attempt(), 1);
@@ -125,7 +123,7 @@ fn failed_origin_keeps_slot() -> Result<(), peer::Run> {
                     ));
                     let failed = app
                         .app
-                        .drive(client.get(calls::INVALID))
+                        .drive((),client.get(calls::INVALID))
                         .expect("resolve request");
                     let failed = failed.err().expect("invalid host");
                     assert_eq!(failed.attempt(), 1);
@@ -135,18 +133,16 @@ fn failed_origin_keeps_slot() -> Result<(), peer::Run> {
                     ));
                     let failed = app
                         .app
-                        .drive(client.send(Method::CONNECT, calls::INVALID, &[]))
+                        .drive((),client.send(Method::CONNECT, calls::INVALID, &[]))
                         .expect("combined failure request");
                     assert!(matches!(
-                        failed
-                            .err()
-                            .expect("request error precedes resolve")
+                        failed.err().expect("request error precedes resolve")
                             .cause(),
                         Error::Request(RequestError::UnsupportedTransition)
                     ));
                     let failed = app
                         .app
-                        .drive(client.send(Method::CONNECT, calls::REJECTED, &[]))
+                        .drive((),client.send(Method::CONNECT, calls::REJECTED, &[]))
                         .expect("encoding request");
                     assert!(matches!(
                         failed.err().expect("unsupported method").cause(),
@@ -154,7 +150,7 @@ fn failed_origin_keeps_slot() -> Result<(), peer::Run> {
                     ));
                     let reply = app
                         .app
-                        .drive(client.get("/"))
+                        .drive((),client.get("/"))
                         .expect("valid request")
                         .expect("origin capacity retained");
                     assert_eq!(reply.status().as_u16(), 204);
@@ -180,9 +176,7 @@ fn rejects_connect() {
             &[],
         )
         .run(|outcome| {
-            let failure = (outcome)
-                .err()
-                .expect("CONNECT must not reach HTTP message mode");
+            let failure = (outcome).err().expect("CONNECT must not reach HTTP message mode");
             assert!((failure.safety()) == (Safety::BeforeSubmit));
             assert!(
                 matches!(

@@ -6,26 +6,16 @@ use dope_tls::{config::keys::Identity, rustls, tls::client::Plan};
 use sark::http::payload::response::dispatch::{Stream, chunk::Chunk};
 use sark_fiber::Config;
 use sark_fiber::fiber::{IntoStream as _, IterStream};
-use sark_http::payload::response::status;
 
-use crate::common::server;
+use crate::common::{server, support::Reply};
 
 pub const SEED: [u8; 32] = [11; 32];
 
 pub const XML: &[u8] = b"<whoami><bookmaker_details/></whoami>";
 
-#[sark_fiber::response(raw)]
-pub struct XmlReply {
-    pub status: status::Code,
-    pub body: Vec<u8>,
-}
-
 #[sark_fiber::handler]
-pub(crate) fn xml() -> XmlReply {
-    XmlReply {
-        status: status::Code::OK,
-        body: XML.to_vec(),
-    }
+pub(crate) fn xml() -> Reply {
+    Reply::ok(XML.to_vec())
 }
 
 #[sark_fiber::handler]

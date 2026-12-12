@@ -25,11 +25,15 @@ where
 {
     pub(crate) io: port::Port<'d, pool::Cursor, ID>,
     pub(crate) codec: Codec,
-    pub(crate) decode: Decoder<'d>,
     pub(crate) ingress: ingress::Plan<ingress::Local>,
     pub(crate) transport: net::Transport<'d, ID, Tag, E, F>,
+    pub(crate) exchange: Exchange<'d>,
+}
+
+pub(crate) struct Exchange<'d> {
+    pub(crate) decode: Decoder<'d>,
     pub(crate) requests: request::Request,
-    pub(crate) response_segments: mem::raw::Owner<
+    pub(crate) segments: mem::raw::Owner<
         segments::raw::Header<storage::NonEmpty<storage::Shared<resident::State<'d>>>>,
     >,
     pub(crate) timer: timer::Timer<'d>,
