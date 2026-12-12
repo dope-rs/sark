@@ -1,17 +1,10 @@
 pub mod common;
 
-use std::{num, str};
-
-use common::uri::{
-    AUTHORITY_ONLY, BASE, IPV6, NAMES, PORTS, REJECTED_HOSTS, REJECTED_IPV6, RELATIVE, RESOLVED,
-};
+use common::uri::{AUTHORITY_ONLY, BASE, IPV6, NAMES, PORTS, REJECTED_IPV6, RELATIVE, RESOLVED};
 use dope_test::alloc::Tracker;
-use sark_http::{
-    field::metadata::map::record::Span,
-    uri::{
-        self, Authority, Scheme, path,
-        target::{Absolute, Error, Origin, Plan, Relative, Target},
-    },
+use sark_http::uri::{
+    self, Authority, Scheme, path,
+    target::{Absolute, Error, Origin, Plan, Relative, Target},
 };
 
 #[global_allocator]
@@ -22,28 +15,25 @@ fn borrows_absolute_parts() {
     let parsed = (Absolute::parse("wss://[2001:db8::1]:9443/tickets?node=1"))
         .expect("test operation must succeed");
     assert_eq!(parsed.scheme(), "wss");
-    assert_eq!(parsed.authority().hostname(), b"2001:db8::1");
+    assert_eq!(parsed.authority().host(), b"[2001:db8::1]");
     assert_eq!(parsed.authority().port(), Some(b"9443".as_slice()));
-    let host = str::from_utf8(parsed.authority().hostname()).expect("source is UTF-8");
-    let port = num::NonZero::<u16>::new(9443).expect("nonzero fixture port");
-    let target = (Target::from_host(host, Some(port), parsed.origin()))
-        .expect("test operation must succeed");
+    let target =
+        (Target::new("[2001:db8::1]:9443", parsed.origin())).expect("test operation must succeed");
     assert_eq!(target.authority(), "[2001:db8::1]:9443");
-    assert_eq!(target.host(), "2001:db8::1");
+    assert_eq!(target.host_raw(), "[2001:db8::1]");
     assert_eq!(target.path_query(), "/tickets?node=1");
 }
 
 #[test]
 fn canonicalizes_paths() {
     let root = (Absolute::parse("https://example.test")).expect("test operation must succeed");
-    let target = (Target::from_host("example.test", None, root.origin()))
-        .expect("test operation must succeed");
+    let target = (Target::new("example.test", root.origin())).expect("test operation must succeed");
     assert_eq!(target.path(), "/");
 
     let query =
         (Absolute::parse("https://example.test?node=1")).expect("test operation must succeed");
-    let target = (Target::from_host("example.test", None, query.origin()))
-        .expect("test operation must succeed");
+    let target =
+        (Target::new("example.test", query.origin())).expect("test operation must succeed");
     assert_eq!(target.path_query(), "/?node=1");
 }
 
@@ -82,31 +72,27 @@ fn mutates_target_safely() {
     assert!(target.parts().is_same(other, uri::Scheme::Https));
     assert_eq!(target.scheme_str(), Some("https"));
     assert_eq!(target.path(), "/two");
-    assert_eq!(target.query(), Some("q=1"));
     assert_eq!(target.path_query(), "/two?q=1");
 }
 
 #[test]
 fn measures_uri_allocations() {
-    let (absolute, alloc) = Tracker::usage(|| {
+    let absolute = Tracker::no_alloc(|| {
         (Absolute::parse("wss://example.test/tickets?node=1")).expect("test operation must succeed")
     });
-    assert_eq!(alloc, (0, 0));
 
     let expected = "example.test/tickets?node=1".len();
     let (target, alloc) = Tracker::usage(|| {
-        (Target::from_host("example.test", None, absolute.origin()))
-            .expect("test operation must succeed")
+        (Target::new("example.test", absolute.origin())).expect("test operation must succeed")
     });
     assert_eq!(alloc, (1, expected));
 
-    let (_, alloc) = Tracker::usage(|| {
+    Tracker::no_alloc(|| {
         assert_eq!(target.authority(), "example.test");
         assert_eq!(target.path_query(), "/tickets?node=1");
         let other = uri::Authority::parse(b"EXAMPLE.test:443").expect("valid comparison authority");
         assert!(target.parts().is_same(other, uri::Scheme::Https));
     });
-    assert_eq!(alloc, (0, 0));
 }
 
 #[test]
@@ -114,16 +100,13 @@ fn owns_absolute_target() {
     let value = "HTTPS://[2001:db8::1]:0443/a%2Fb?node=1";
     let (target, alloc) = Tracker::usage(|| value.parse::<Target>().expect("absolute target"));
     assert_eq!(alloc, (1, value.len()));
-    let (_, alloc) = Tracker::usage(|| {
+    Tracker::no_alloc(|| {
         assert_eq!(target.as_ref(), value);
         assert_eq!(target.scheme_str(), Some("HTTPS"));
         assert_eq!(target.host_raw(), "[2001:db8::1]");
-        assert_eq!(target.host(), "2001:db8::1");
         assert_eq!(target.parts().try_port_u16(), Ok(Some(443)));
-        assert_eq!(target.path(), "/a%2Fb");
-        assert_eq!(target.query(), Some("node=1"));
+        assert_eq!(target.path_query(), "/a%2Fb?node=1");
     });
-    assert_eq!(alloc, (0, 0));
     assert_eq!(
         target,
         "https://[2001:DB8::1]:0443/a%2Fb?node=1"
@@ -134,7 +117,6 @@ fn owns_absolute_target() {
         .with_origin(Origin::parse("/next?").expect("origin form"))
         .expect("retained authority");
     assert_eq!(relative.as_ref(), "HTTPS://[2001:db8::1]:0443/next?");
-    assert_eq!(relative.query(), Some(""));
 }
 
 #[test]
@@ -221,34 +203,39 @@ fn normalizes_authorities() {
     for &(left, right, equal) in NAMES {
         for (left, right) in [(left, right), (right, left)] {
             assert_eq!(same(left, right, Scheme::Https), equal);
-            let parsed = Authority::parse(left).expect("name authority");
-            for split in 0..=right.len() {
-                let (first, second) = right.split_at(split);
-                assert_eq!(
-                    parsed.compare_span(Span::new(first, second), Scheme::Https),
-                    Ok(equal)
-                );
-            }
         }
     }
 }
 
 #[test]
-fn split_authority_errors() {
-    let name = Authority::parse(b"ab:443").expect("valid reference");
-    for (value, expected) in [
-        (b"a%62:443".as_slice(), Ok(true)),
-        (b"a%6:443", Err(uri::Error::InvalidHost)),
-        (b":80", Err(uri::Error::InvalidHost)),
-        (b"a:4x", Err(uri::Error::InvalidPort)),
-        (b"a:4x:", Err(uri::Error::InvalidHost)),
-    ] {
-        for split in 0..=value.len() {
-            let (first, second) = value.split_at(split);
-            assert_eq!(
-                name.compare_span(Span::new(first, second), Scheme::Https),
-                expected
-            );
+fn authority_byte_classes() {
+    let mut raw = [b'1'; 82];
+    raw[..2].copy_from_slice(b"a:");
+    for len in [8, 16, 64, 80] {
+        let input = &mut raw[..len + 2];
+        for at in 0..len {
+            for byte in 0..=u8::MAX {
+                input[at + 2] = byte;
+                let host = Authority::parse(&input[2..])
+                    .map(|a| (a.host().len(), a.port().map(<[u8]>::len)));
+                let expected = match byte {
+                    b':' if at != 0 => Ok((at, Some(len - at - 1))),
+                    b'%' if at + 2 < len => Ok((len, None)),
+                    b if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&b) => {
+                        Ok((len, None))
+                    }
+                    _ => Err(uri::Error::InvalidHost),
+                };
+                assert_eq!(host, expected, "host {len} {at} {byte}");
+                let port = Authority::parse(input).map(|a| a.port().map(<[u8]>::len));
+                let expected = match byte {
+                    b'0'..=b'9' => Ok(Some(len)),
+                    b':' => Err(uri::Error::InvalidHost),
+                    _ => Err(uri::Error::InvalidPort),
+                };
+                assert_eq!(port, expected, "port {len} {at} {byte}");
+            }
+            input[at + 2] = b'1';
         }
     }
 }
@@ -266,24 +253,10 @@ fn parses_ip_literals() {
             Ok(IpAddr::V6(Ipv6Addr::from(words)))
         );
         let parsed = Authority::parse(source).expect("valid IPv6 authority");
-        for split in 0..=source.len() {
-            let (first, second) = source.split_at(split);
-            assert_eq!(
-                parsed.compare_span(Span::new(first, second), Scheme::Https),
-                Ok(true)
-            );
-        }
+        assert!(parsed.is_same(parsed, Scheme::Https));
     }
-    let parsed = Authority::parse(b"[::]").expect("valid IPv6 authority");
     for &source in REJECTED_IPV6 {
         assert_eq!(Authority::parse_ip(source), Err(Host::Invalid));
-        for split in 0..=source.len() {
-            let (first, second) = source.split_at(split);
-            assert_eq!(
-                parsed.compare_span(Span::new(first, second), Scheme::Https),
-                Err(uri::Error::InvalidHost)
-            );
-        }
     }
     assert!((Authority::parse_ip(b"example.com")) == (Err(Host::Name)));
     assert_eq!(Authority::parse_ip(b"v1.fe80"), Err(Host::Name));
@@ -297,20 +270,6 @@ fn port_range() {
         let parsed = Authority::parse(source).expect("authority syntax");
         assert_eq!(parsed.try_port_u16(), expected);
     }
-}
-
-#[test]
-fn host_admission() {
-    for &(host, port, expected) in REJECTED_HOSTS {
-        let (result, usage) = Tracker::usage(|| Target::from_host(host, port, Origin::ROOT));
-        assert_eq!(result.err(), Some(Error::Authority(expected)));
-        assert_eq!(usage, (0, 0));
-    }
-    let (target, usage) = Tracker::usage(|| Target::from_host("[::1]:", None, Origin::ROOT));
-    let target = target.expect("empty port in authority");
-    assert_eq!(target.host_raw(), "[::1]");
-    assert_eq!(target.parts().port(), Some(b"".as_slice()));
-    assert_eq!(usage, (1, target.as_ref().len()));
 }
 
 #[test]
@@ -330,7 +289,7 @@ fn resolves_once() {
         assert_eq!(resolved.as_ref(), expected);
         let expected = Target::parse(expected).expect("expected target");
         assert_eq!(resolved.path(), expected.path());
-        assert_eq!(resolved.query(), expected.query());
+        assert_eq!(resolved.path_query(), expected.path_query());
         assert_eq!(resolved.host_raw(), expected.host_raw());
         assert_eq!(resolved.scheme_str(), expected.scheme_str());
     }
@@ -367,6 +326,5 @@ fn retains_alloc_failure() {
         Err(Error::Allocation(o3::alloc::Exhausted))
     );
     let resolved = relative.resolve(&base).expect("normalized target");
-    assert_eq!(resolved.path(), "/c");
-    assert_eq!(resolved.query(), Some("new"));
+    assert_eq!(resolved.path_query(), "/c?new");
 }

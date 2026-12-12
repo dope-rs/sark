@@ -262,9 +262,7 @@ fn copy_rejects_prefix() {
     let target = vec![b'x'];
     let (result, activity) = Tracker::measure(|| state.try_copy(target));
     assert_eq!(activity, [0; 4]);
-    let (target, cause) = result
-        .err()
-        .expect("nonempty destination rejects relocation");
+    let (target, cause) = result.err().expect("nonempty destination rejects relocation");
     assert_eq!(state.as_ref(), source);
     assert_eq!(target, b"x");
     assert!(matches!(cause, CopyError::Prefix(len) if len.get() == 1));

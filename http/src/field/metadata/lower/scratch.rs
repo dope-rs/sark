@@ -16,7 +16,6 @@ use crate::field::{
 
 pub struct Scratch {
     bytes: Vec<u8>,
-    scan: block::Value,
     indexing: field::Indexing,
 }
 
@@ -27,11 +26,7 @@ impl Scratch {
     ) -> Self {
         let mut bytes = mem::take(&mut scratch.authority);
         bytes.clear();
-        Self {
-            bytes,
-            scan: block::Value::new(),
-            indexing,
-        }
+        Self { bytes, indexing }
     }
 }
 
@@ -42,14 +37,9 @@ impl<P: rules::Plan, C: block::Initial> Commit<state::Decoder<P, C>> for Scratch
         lease: &mut pool::Span,
         scratch: &mut storage::Scratch,
     ) {
-        rules::Validate::value(state, self.scan.finish());
-        let value = record::Span::from_slice(&self.bytes);
-        match state.retain::<A>(
-            head::Name::Authority,
-            record::View::new(record::Span::from_slice(&[]), value).with_index(self.indexing),
-            lease.as_slice(),
-            &self.bytes,
-        ) {
+        let value = block::Valued::from(record::Span::from_slice(&self.bytes));
+        rules::Validate::value(state, value.validation());
+        match state.retain::<A>(head::Name::Authority, value, lease.as_slice(), &self.bytes) {
             rules::Retention::Discard => self.bytes.clear(),
             rules::Retention::Retain => state.store(
                 head::Name::Authority,
@@ -82,13 +72,10 @@ impl Payload for Scratch {
             .map_err(|cause| lower::StringError::Store(lower::Error::Scratch(cause)))?;
         let current = self.bytes.len();
         let rest = cursor.remaining();
-        let sink = lower::Writer {
-            bytes: write::Reserved::from(&mut self.bytes).into_staged(),
-            scan: &mut self.scan,
-        };
+        let sink = write::Reserved::from(&mut self.bytes).into_staged();
         match cursor.feed_into(input, sink) {
             Ok((_, sink)) => {
-                sink.bytes.commit();
+                sink.commit();
                 Ok(())
             }
             Err(decoder::Failure {
@@ -96,8 +83,8 @@ impl Payload for Scratch {
                 cause,
                 progress,
             }) => {
-                let stored = [current, current + sink.bytes.len()];
-                sink.bytes.commit();
+                let stored = [current, current + sink.len()];
+                sink.commit();
                 match cause {
                     decoder::DecodeError::InvalidEncoding(cause) => {
                         Err(lower::StringError::Decode {

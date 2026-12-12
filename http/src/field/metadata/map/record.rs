@@ -98,11 +98,6 @@ impl<'a> Span<'a> {
                 .zip(bytes.iter().copied())
                 .all(|(left, right)| left.eq_ignore_ascii_case(&right))
     }
-
-    pub fn extend(self, out: &mut impl Extend<u8>) {
-        out.extend(self.first.iter().copied());
-        out.extend(self.second.iter().copied());
-    }
 }
 
 impl PartialEq for Span<'_> {

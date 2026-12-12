@@ -46,27 +46,3 @@ impl Capability {
         Self(self.0 | other.0)
     }
 }
-
-/// Fixed-width, pointer-free projection of one lifecycle audit snapshot.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Projection {
-    known: Capability,
-    values: [usize; 16],
-}
-
-impl Projection {
-    pub const fn from_parts(known: Capability, values: [usize; 16]) -> Self {
-        Self { known, values }
-    }
-
-    pub const fn into_parts(self) -> (Capability, [usize; 16]) {
-        (self.known, self.values)
-    }
-
-    pub const fn restore(self) -> Snapshot {
-        Snapshot {
-            known: self.known,
-            values: self.values,
-        }
-    }
-}

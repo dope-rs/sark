@@ -1,10 +1,10 @@
 pub mod common;
 
 use dope_test::alloc::Tracker;
-use o3::depot::{arena::slab::key, capacity};
+use o3::depot::{arena::slab::key, capacity, map};
 use sark_core::manifold::schedule;
 
-use crate::common::schedule::drive::*;
+use crate::common::schedule::{drive::*, vacant::TryInsert as _};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -16,7 +16,7 @@ fn retains_blocked_work() {
         schedule::Activation::data(None),
     ] {
         let mut runtime = schedule::Runtime::<key::Handle, usize, Block>::try_bounded(
-            capacity::Count::new(2),
+            map::Plan::fixed::<2>(),
             capacity::Count::new(2),
         )
         .expect("two scheduler entries");
@@ -69,7 +69,7 @@ fn retains_blocked_work() {
 #[test]
 fn alternates_one_permit() {
     let mut runtime = schedule::Runtime::<key::Handle, usize, Block>::try_bounded(
-        capacity::Count::new(2),
+        map::Plan::fixed::<2>(),
         capacity::Count::new(2),
     )
     .expect("two scheduler entries");

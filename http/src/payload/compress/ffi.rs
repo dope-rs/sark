@@ -1,15 +1,23 @@
-use std::{num, ptr::NonNull};
+use std::{mem::MaybeUninit, num::NonZero, ptr::NonNull};
 
-use o3::{alloc, buffer};
+use o3::{
+    alloc,
+    buffer::{self, pool, pool::state},
+};
 
 use crate::payload::{
-    compress::{Error, Frozen, Gzip},
-    crc32::Hasher,
+    compress::{Backing, Capacity, Frozen},
+    crc32::Engine,
 };
 
 const HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
 const TRAILER: usize = 8;
-const FRAMING: usize = HEADER.len() + TRAILER;
+pub(super) const FRAMING: usize = HEADER.len() + TRAILER;
+
+pub(super) const fn wire_len(member: &Frozen) -> Capacity {
+    // SAFETY: write freezes only complete nonempty members within the fixed slot.
+    unsafe { Capacity::from_proven(member.0.len() as u32) }
+}
 
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut std::ffi::c_void;
@@ -18,7 +26,7 @@ unsafe extern "C" {
 
 pub(super) struct Codec {
     compressor: NonNull<libdeflate_sys::libdeflate_compressor>,
-    checksum: Hasher,
+    crc: Engine,
 }
 
 impl Codec {
@@ -34,38 +42,55 @@ impl Codec {
                 .ok_or(alloc::Error::Exhausted)?;
         Ok(Self {
             compressor: codec,
-            checksum: Hasher::new(),
+            crc: Engine::new(),
         })
+    }
+
+    /// # Safety
+    /// The output has at least the admitted capacity.
+    unsafe fn try_write(
+        &mut self,
+        src: &[u8],
+        limit: Capacity,
+        out: &mut [MaybeUninit<u8>],
+    ) -> Option<NonZero<usize>> {
+        // SAFETY: Capacity covers both framing parts and fits the output.
+        let (header, body) = unsafe { out.split_at_mut_unchecked(HEADER.len()) };
+        let room = unsafe { limit.into_usize().unchecked_sub(FRAMING) };
+        // SAFETY: the borrows are disjoint and room leaves the trailer within the output.
+        let wrote = unsafe {
+            libdeflate_sys::libdeflate_deflate_compress(
+                self.compressor.as_ptr(),
+                src.as_ptr().cast(),
+                src.len(),
+                body.as_mut_ptr().cast(),
+                room,
+            )
+        };
+        let wrote = NonZero::new(wrote)?;
+        header.write_copy_of_slice(&HEADER);
+        // SAFETY: a nonzero native result fits room, leaving the trailer inside body.
+        let trailer = unsafe { body.get_unchecked_mut(wrote.get()..wrote.get() + TRAILER) };
+        trailer[..4].write_copy_of_slice(&self.crc.checksum(src).to_le_bytes());
+        trailer[4..].write_copy_of_slice(&(src.len() as u32).to_le_bytes());
+        // SAFETY: the initialized length fits the admitted capacity and is nonzero.
+        Some(unsafe { NonZero::new_unchecked(wrote.get() + FRAMING) })
     }
 }
 
-pub(super) fn encode(gzip: &mut Gzip, src: &[u8], maximum: usize) -> Result<Frozen, Error> {
-    let mut lease = gzip.pool.acquire().ok_or(Error::Exhausted)?;
-    // SAFETY: the new lease exclusively owns the entire unpublished slot.
-    let output = unsafe { buffer::raw::Target::spare(&mut lease) };
-    let (header, body) = output[..maximum].split_at_mut(HEADER.len());
-    // SAFETY: this worker owns the compressor and the input and output are disjoint.
-    // Both callers reserve the trailer inside this fixed slot.
-    let wrote = unsafe {
-        libdeflate_sys::libdeflate_deflate_compress(
-            gzip.codec.compressor.as_ptr(),
-            src.as_ptr().cast(),
-            src.len(),
-            body.as_mut_ptr().cast(),
-            body.len() - TRAILER,
-        )
-    };
-    let wrote = num::NonZero::new(wrote).ok_or(Error::Output { capacity: maximum })?;
-    header.write_copy_of_slice(&HEADER);
-    let mut checksum = gzip.codec.checksum.clone();
-    checksum.update(src);
-    // SAFETY: a nonzero native result fits the supplied room, leaving eight bytes.
-    let trailer = unsafe { body.get_unchecked_mut(wrote.get()..wrote.get() + TRAILER) };
-    trailer[..4].write_copy_of_slice(&checksum.finalize().to_le_bytes());
-    trailer[4..].write_copy_of_slice(&(src.len() as u32).to_le_bytes());
-    // SAFETY: header, native output and trailer are initialized in this slot.
-    unsafe { buffer::raw::Target::complete(&mut lease, wrote.get() + FRAMING) };
-    Ok(Frozen(lease.freeze()))
+pub(super) fn write(
+    codec: &mut Codec,
+    src: &[u8],
+    limit: Capacity,
+    mut slot: pool::Span<Backing, pool::Owned, state::Uninit>,
+) -> Option<Frozen> {
+    // SAFETY: this fresh slot exclusively owns its full fixed-capacity buffer.
+    let out = unsafe { buffer::raw::Target::spare(&mut slot) };
+    // SAFETY: the admitted limit fits the full capacity of this slot.
+    let written = unsafe { codec.try_write(src, limit, out) }?;
+    // SAFETY: this exact prefix was initialized by the codec.
+    unsafe { buffer::raw::Target::complete(&mut slot, written.get()) };
+    Some(Frozen(slot.freeze()))
 }
 
 impl Drop for Codec {

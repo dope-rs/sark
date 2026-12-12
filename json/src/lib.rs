@@ -36,7 +36,7 @@ pub enum Error {
     Invalid,
     Depth,
     Token(consume::Error),
-    Storage(Storage),
+    Storage(storage::AllocError),
     Allocation(alloc::Error),
     Exhausted(alloc::Exhausted),
     Retain(rc::Error),
@@ -51,18 +51,9 @@ pub enum Error {
     OutputLength(consume::Error),
 }
 
-#[derive(Debug)]
-pub enum Storage {
-    Capacity(consume::Error),
-    Exhausted(alloc::Exhausted),
-}
-
 impl From<storage::AllocError> for Error {
     fn from(error: storage::AllocError) -> Self {
-        Self::Storage(match error {
-            storage::AllocError::Capacity(error) => Storage::Capacity(error),
-            storage::AllocError::Exhausted(error) => Storage::Exhausted(error),
-        })
+        Self::Storage(error)
     }
 }
 

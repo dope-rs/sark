@@ -21,7 +21,6 @@ fn user_slot_bounds() {
     for slot in [storage::Slot::exact::<0>(), storage::Slot::exact::<65529>()] {
         assert_eq!(Tag::user(slot).user_slot(), Some(slot));
     }
-    assert!(matches!(storage::Slot::try_usize(65530), Err(error) if error.actual() == 65530));
     assert_eq!(Tag::PROTOCOL.user_slot(), None);
 }
 

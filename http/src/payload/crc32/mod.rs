@@ -29,31 +29,46 @@ cfg_select! {
 #[derive(Clone, Debug)]
 pub struct Hasher {
     value: u32,
-    engine: Option<Enabled>,
+    engine: Engine,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Engine {
+    enabled: Option<Enabled>,
     _thread: ThreadBound,
+}
+
+impl Engine {
+    pub(super) fn new() -> Self {
+        Self {
+            enabled: Enabled::admit(),
+            _thread: ThreadBound::NEW,
+        }
+    }
+
+    pub(super) fn checksum(&self, bytes: &[u8]) -> u32 {
+        !self.update(u32::MAX, bytes)
+    }
+
+    fn update(&self, value: u32, bytes: &[u8]) -> u32 {
+        match &self.enabled {
+            Some(enabled) => enabled.update(value, bytes),
+            None => table::update(value, bytes),
+        }
+    }
 }
 
 impl Hasher {
     pub fn new() -> Self {
         Self {
             value: u32::MAX,
-            engine: Enabled::admit(),
-            _thread: ThreadBound::NEW,
+            engine: Engine::new(),
         }
-    }
-
-    pub fn hash(bytes: &[u8]) -> u32 {
-        let mut state = Self::new();
-        state.update(bytes);
-        state.finalize()
     }
 
     /// Appends bytes without changing the initial or final XOR convention.
     pub fn update(&mut self, bytes: &[u8]) {
-        self.value = match &self.engine {
-            Some(enabled) => enabled.update(self.value, bytes),
-            None => table::update(self.value, bytes),
-        };
+        self.value = self.engine.update(self.value, bytes);
     }
 
     pub const fn finalize(self) -> u32 {

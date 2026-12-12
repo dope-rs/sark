@@ -8,12 +8,25 @@ pub(crate) const unsafe fn pair(out: *mut u8, value: usize) {
     };
 }
 
-pub(super) const fn write<const N: usize>(mut value: u64, buf: &mut [u8; N]) -> &[u8] {
+pub(super) const fn write<const N: usize>(value: u64, buf: &mut [u8; N]) -> &[u8] {
     const { assert!(N == 10 || N == 20) };
-    let mut start = N;
-    let out = buf.as_mut_ptr();
-    while value >= 100 {
-        let (rem, next) = if N == 10 || usize::BITS <= 32 {
+    // SAFETY: the fixed buffer covers the value's host integer domain.
+    let start =
+        unsafe { write_at::<false>(value, buf.as_mut_ptr(), N, N == 10 || usize::BITS <= 32) };
+    // SAFETY: start only moved across the suffix just written in this array.
+    unsafe { buf.split_at_unchecked(start).1 }
+}
+
+/// # Safety
+/// The writable range covers the decimal width. Narrow values fit u32 and short values are below 100.
+const unsafe fn write_at<const SHORT: bool>(
+    mut value: u64,
+    out: *mut u8,
+    mut start: usize,
+    narrow: bool,
+) -> usize {
+    while !SHORT && value >= 100 {
+        let (rem, next) = if narrow {
             let word = value as u32;
             ((word % 100) as usize, (word / 100) as u64)
         } else {
@@ -24,7 +37,8 @@ pub(super) const fn write<const N: usize>(mut value: u64, buf: &mut [u8; N]) -> 
         unsafe { pair(out.add(start), rem) };
         value = next;
     }
-    if value < 10 {
+    let single = if SHORT { start == 1 } else { value < 10 };
+    if single {
         start -= 1;
         // SAFETY: the fixed buffer has room for the leading digit.
         unsafe { out.add(start).write(b'0' + value as u8) };
@@ -33,6 +47,60 @@ pub(super) const fn write<const N: usize>(mut value: u64, buf: &mut [u8; N]) -> 
         // SAFETY: the leading pair is below 100 and fits the remaining prefix.
         unsafe { pair(out.add(start), value as usize) };
     }
-    // SAFETY: start only moved across the suffix just written in this array.
-    unsafe { buf.split_at_unchecked(start).1 }
+    start
+}
+
+use crate::payload::response::{Encode, encoded};
+use core::{mem::MaybeUninit, num::NonZero};
+use o3::{
+    base::num::bounded,
+    buffer::{self, storage, write::consume},
+};
+
+pub(super) fn short<const MIN: u32, const MAX: u32>(
+    value: bounded::raw::NonZeroU32<MIN, MAX>,
+    pairs: &[[u8; 2]; super::PAIRS.len()],
+) -> &[u8; 2] {
+    const { assert!(MAX < super::PAIRS.len() as u32) };
+    // SAFETY: the retained upper bound indexes the decimal-pair table.
+    unsafe { pairs.get_unchecked(value.into_usize()) }
+}
+
+pub(super) struct Digits<const SHORT: bool> {
+    pub(super) value: u64,
+    pub(super) width: NonZero<usize>,
+}
+
+// SAFETY: the width belongs to this unchanged decimal value.
+unsafe impl<const SHORT: bool> encoded::raw::Prepared for Digits<SHORT> {
+    const EXACT_MAX: Option<NonZero<usize>> = NonZero::new(super::Decimal::<SHORT>::MAX_LEN);
+
+    fn limit(&self) -> usize {
+        self.width.get()
+    }
+
+    fn into_parts(self) -> (usize, impl Encode) {
+        (self.width.get(), super::Decimal(self))
+    }
+
+    unsafe fn write_exact(
+        self,
+        target: &mut [MaybeUninit<u8>],
+    ) -> Result<usize, storage::BuildError<consume::Error>> {
+        // SAFETY: the target is the admitted extent of this preparation.
+        unsafe { buffer::raw::Initializer::initialize(&self, target) };
+        Ok(target.len())
+    }
+}
+
+// SAFETY: construction records the exact decimal width of the immutable value.
+unsafe impl<const SHORT: bool> buffer::raw::Initializer for &Digits<SHORT> {
+    fn len(&self) -> usize {
+        self.width.get()
+    }
+
+    unsafe fn initialize(self, target: &mut [MaybeUninit<u8>]) {
+        // SAFETY: admission supplies the exact width and the short constructor admits values below 100.
+        unsafe { write_at::<SHORT>(self.value, target.as_mut_ptr().cast(), target.len(), false) };
+    }
 }

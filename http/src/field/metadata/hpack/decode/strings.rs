@@ -1,7 +1,8 @@
+use core::ops::ControlFlow;
+
 use crate::field::metadata::{
     block::{self, buffer},
     hpack::huffman::source,
-    integer,
     map::record,
     strings,
 };
@@ -9,21 +10,11 @@ use o3::buffer::write::Sink as _;
 
 use crate::field::metadata::hpack::decode::{self, Admission, limit, mode};
 
-const MAX_LITERAL_LEN: usize = 1 << 24;
-
-pub(super) fn prefix(first: u8) -> (u8, strings::Encoding) {
-    let encoding = match first & 0x80 {
-        0 => strings::Encoding::Plain,
-        _ => strings::Encoding::Huffman,
-    };
-    (first & 0x7f, encoding)
-}
-
-pub(super) fn length(value: u64) -> Result<usize, decode::Error> {
-    if value > MAX_LITERAL_LEN as u64 {
-        Err(decode::Error::BadString)
+pub(super) fn encoding(first: u8) -> strings::Encoding {
+    if first & 0x80 == 0 {
+        strings::Encoding::Plain
     } else {
-        Ok(value as usize)
+        strings::Encoding::Huffman
     }
 }
 
@@ -32,11 +23,34 @@ pub(crate) struct Decoded {
     pub(super) retention: Retention,
 }
 
+impl Decoded {
+    fn new(len: usize, retained: bool) -> Self {
+        Self {
+            len,
+            retention: if retained {
+                Retention::Retained
+            } else {
+                Retention::Counted
+            },
+        }
+    }
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy)]
 pub(crate) enum Retention {
     Retained,
     Counted,
+}
+
+impl Retention {
+    pub(super) fn admit(self, limit: limit::Limit, len: usize) -> Self {
+        if matches!(self, Self::Retained) && matches!(limit.admit(len), Admission::Admitted) {
+            Self::Retained
+        } else {
+            Self::Counted
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -47,12 +61,14 @@ pub(crate) struct Encoded<'a> {
 
 impl<'a> Encoded<'a> {
     pub(super) fn take(input: &mut &'a [u8]) -> Result<Self, decode::Error> {
-        let Some(&first) = input.first() else {
-            return Err(decode::Error::NeedMore);
+        let (&first, mut tail) = input.split_first().ok_or(decode::Error::NeedMore)?;
+        let (len, encoding) = match limit::LengthState::prefix(first) {
+            ControlFlow::Break(parsed) => parsed,
+            ControlFlow::Continue(mut number) => match number.feed(&mut tail)? {
+                ControlFlow::Break(parsed) => parsed,
+                ControlFlow::Continue(()) => return Err(decode::Error::NeedMore),
+            },
         };
-        let (_, encoding) = prefix(first);
-        let mut tail = *input;
-        let len = length(integer::PrefixedInt::<7>::take(&mut tail)?.get())?;
         let (payload, tail) = tail.split_at_checked(len).ok_or(decode::Error::NeedMore)?;
         *input = tail;
         Ok(Self { payload, encoding })
@@ -65,96 +81,54 @@ impl<'a> Encoded<'a> {
     ) -> Result<Decoded, M::Error> {
         let mut cursor = strings::Cursor::new(self.payload.len(), self.encoding);
         output.write(sink, &mut cursor, self.payload)?;
-        Ok(Decoded {
-            len: cursor.finish().map_err(decode::Error::from)?,
-            retention: Retention::Counted,
-        })
+        Ok(Decoded::new(
+            cursor.finish().map_err(decode::Error::from)?,
+            false,
+        ))
     }
 
-    pub(super) fn decode_named<'b>(
+    /// Complete plain literals retain the caller's input borrow through emission.
+    pub(super) fn try_retain<'b, S, T>(
         self,
-        out: &'b mut buffer::Buffer<block::Scan>,
-        cap: Option<usize>,
-    ) -> Result<(usize, Option<block::Named<'b>>), decode::Error>
+        out: &'b mut buffer::Buffer<S>,
+        limit: limit::Limit,
+    ) -> Result<(usize, Option<T>), decode::Error>
     where
         'a: 'b,
+        S: buffer::Scanner,
+        T: From<record::Span<'b>> + From<&'b buffer::Buffer<S>>,
     {
         if matches!(self.encoding, strings::Encoding::Plain) {
-            let name = match limit::Limit::new(cap).admit(self.payload.len()) {
-                Admission::Admitted => {
-                    Some(block::Named::from(record::Span::from_slice(self.payload)))
-                }
+            let len = self.payload.len();
+            let retained = match limit.admit(len) {
+                Admission::Admitted => Some(T::from(record::Span::from_slice(self.payload))),
                 Admission::Exceeded => None,
             };
-            return Ok((self.payload.len(), name));
+            return Ok((len, retained));
         }
-        let decoded = self.decode_into(out, cap)?;
-        let name = match decoded.retention {
-            Retention::Retained => Some(block::Named::from(&*out)),
+        let decoded = huffman(source::Encoded::new(self.payload), out, limit.0)?;
+        let retained = match decoded.retention {
+            Retention::Retained => Some(T::from(&*out)),
             Retention::Counted => None,
         };
-        Ok((decoded.len, name))
+        Ok((decoded.len, retained))
     }
 
     pub(super) fn decode_into<S: buffer::Scanner>(
         self,
         out: &mut buffer::Buffer<S>,
-        cap: Option<usize>,
+        cap: usize,
     ) -> Result<Decoded, decode::Error> {
-        out.clear();
-        let writer = out.writer(cap);
-        let (writer, len) = match self.encoding {
-            strings::Encoding::Huffman => match source::Encoded::new(self.payload).write_to(writer)
-            {
-                Ok(value) => value,
-                Err(failure) => {
-                    failure.sink.rollback();
-                    return Err(decode::Error::retention(failure.cause, failure.progress));
-                }
-            },
-            strings::Encoding::Plain => {
-                let mut writer = writer;
-                if let Err(error) = writer.write_slice(self.payload) {
-                    writer.rollback();
-                    return Err(decode::Error::Allocation(error));
-                }
-                (writer, self.payload.len())
-            }
-        };
-        Ok(Decoded {
-            len,
-            retention: if writer.is_retained() {
-                Retention::Retained
-            } else {
-                Retention::Counted
-            },
-        })
-    }
-
-    /// Complete plain literals retain the caller's input borrow through emission.
-    pub(super) fn decode_span<'b>(
-        self,
-        out: &'b mut buffer::Buffer<block::Value>,
-        cap: Option<usize>,
-    ) -> Result<(usize, Option<block::Valued<'b>>), decode::Error>
-    where
-        'a: 'b,
-    {
-        if matches!(self.encoding, strings::Encoding::Plain) {
-            let span = match limit::Limit::new(cap).admit(self.payload.len()) {
-                Admission::Admitted => {
-                    Some(block::Valued::from(record::Span::from_slice(self.payload)))
-                }
-                Admission::Exceeded => None,
-            };
-            return Ok((self.payload.len(), span));
+        if matches!(self.encoding, strings::Encoding::Huffman) {
+            return huffman(source::Encoded::new(self.payload), out, cap);
         }
-        let decoded = self.decode_into(out, cap)?;
-        let span = match decoded.retention {
-            Retention::Retained => Some(block::Valued::from(&*out)),
-            Retention::Counted => None,
-        };
-        Ok((decoded.len, span))
+        out.clear();
+        let mut writer = out.writer(cap);
+        if let Err(error) = writer.write_slice(self.payload) {
+            writer.rollback();
+            return Err(decode::Error::Allocation(error));
+        }
+        Ok(Decoded::new(self.payload.len(), writer.is_retained()))
     }
 
     pub(super) fn decoded_len(self) -> Result<Decoded, decode::Error> {
@@ -164,10 +138,7 @@ impl<'a> Encoded<'a> {
                 .map_err(decode::Error::from)?,
             strings::Encoding::Plain => self.payload.len(),
         };
-        Ok(Decoded {
-            len,
-            retention: Retention::Counted,
-        })
+        Ok(Decoded::new(len, false))
     }
 
     pub(super) fn validate(self) -> Result<(Decoded, block::Validation), decode::Error> {
@@ -176,14 +147,21 @@ impl<'a> Encoded<'a> {
             .feed_into(self.payload, block::Value::new())
             .map_err(|failure| decode::Error::encoding(failure.cause, failure.progress))?;
         let len = cursor.finish().map_err(decode::Error::from)?;
-        Ok((
-            Decoded {
-                len,
-                retention: Retention::Counted,
-            },
-            value.finish(),
-        ))
+        Ok((Decoded::new(len, false), value.finish()))
     }
+}
+
+fn huffman<S: buffer::Scanner>(
+    input: source::Encoded<'_>,
+    out: &mut buffer::Buffer<S>,
+    cap: usize,
+) -> Result<Decoded, decode::Error> {
+    out.clear();
+    let (writer, len) = input.write_to(out.writer(cap)).map_err(|failure| {
+        failure.sink.rollback();
+        decode::Error::retention(failure.cause, failure.progress)
+    })?;
+    Ok(Decoded::new(len, writer.is_retained()))
 }
 
 const _: () = {

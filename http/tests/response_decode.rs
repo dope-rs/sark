@@ -91,7 +91,7 @@ fn header_repeats_preserved() {
     let cookies: Vec<_> = response
         .headers()
         .iter()
-        .filter(|entry| entry.0.as_str() == "set-cookie")
+        .filter(|entry| entry.0.as_ref() == b"set-cookie")
         .map(|entry| entry.1.as_bytes())
         .collect();
 
@@ -104,9 +104,16 @@ fn header_repeats_preserved() {
     let names: Vec<_> = response
         .headers()
         .iter()
-        .map(|(name, _)| name.as_str())
+        .map(|(name, _)| name.as_ref())
         .collect();
-    assert_eq!(names, ["set-cookie", "set-cookie", "content-length"]);
+    assert_eq!(
+        names,
+        [
+            b"set-cookie".as_slice(),
+            b"set-cookie",
+            b"content-length"
+        ]
+    );
 }
 
 #[test]

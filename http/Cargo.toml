@@ -20,3 +20,6 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 
 [dev-dependencies]
 dope-test.workspace = true
+
+[lints]
+workspace = true

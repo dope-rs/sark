@@ -5,7 +5,7 @@ use crate::{
         hpack::huffman::{decoder, source},
         strings::{Cursor, Encoding},
     },
-    payload::compress::dynamic::insert::{self, stages, write},
+    payload::compress::dynamic::insert::{self, write},
 };
 use o3::buffer::write::Sink;
 
@@ -22,7 +22,7 @@ pub(in crate::field::metadata::hpack::decode) enum Outcome {
 const _: () = assert!(std::mem::size_of::<Outcome>() == std::mem::size_of::<bool>());
 
 fn failed(
-    failure: decoder::Failure<insert::Writer<'_>, write::Error>,
+    failure: decoder::Failure<insert::Writer<'_, impl write::Phase>, write::Error>,
 ) -> Result<Outcome, decode::Error> {
     let progress = failure.progress;
     let cause = failure.cause;
@@ -38,29 +38,29 @@ fn failed(
     }
 }
 
-pub(in crate::field::metadata::hpack::decode) fn feed<T: stages::Write>(
-    stage: &mut T,
+pub(in crate::field::metadata::hpack::decode) fn feed(
+    writer: insert::Writer<'_, impl write::Phase>,
     string: &mut limit::StringState,
     payload: &[u8],
 ) -> Result<Outcome, decode::Error> {
-    match string.string.feed_into(payload, stage.writer()) {
+    match string.string.feed_into(payload, writer) {
         Ok(_) => Ok(Outcome::Stored),
         Err(failure) => failed(failure),
     }
 }
 
-pub(in crate::field::metadata::hpack::decode) fn store<T: stages::Write>(
-    stage: &mut T,
+pub(in crate::field::metadata::hpack::decode) fn store(
+    writer: insert::Writer<'_, impl write::Phase>,
     encoded: strings::Encoded<'_>,
 ) -> Result<Outcome, decode::Error> {
     match encoded.encoding {
         Encoding::Huffman => {
-            if let Err(failure) = source::Encoded::new(encoded.payload).write_to(stage.writer()) {
+            if let Err(failure) = source::Encoded::new(encoded.payload).write_to(writer) {
                 return failed(failure);
             }
         }
         Encoding::Plain => {
-            let mut writer = stage.writer();
+            let mut writer = writer;
             match writer.write_slice(encoded.payload) {
                 Ok(()) => {}
                 Err(write::Error::Capacity { .. } | write::Error::Length { .. }) => {
@@ -79,7 +79,7 @@ pub(in crate::field::metadata::hpack::decode) fn name<M: mode::Kind>(
     context: &literal::Literal,
     payload: &[u8],
 ) -> Result<(), decode::Error> {
-    match M::NAMES {
+    match M::RETENTION {
         strings::Retention::Retained => retain(buf, string, context.limit, payload),
         strings::Retention::Counted => discard(buf, string, context.index, context.limit, payload),
     }
@@ -118,7 +118,7 @@ fn retain(
 ) -> Result<(), decode::Error> {
     match string.retention {
         strings::Retention::Counted => count(&mut string.string, payload),
-        strings::Retention::Retained => append(string, buf.writer(limit.option()), payload),
+        strings::Retention::Retained => append(string, buf.writer(limit.0), payload),
     }
 }
 
@@ -136,7 +136,7 @@ fn discard(
             Admission::Admitted
         )
     {
-        return append(string, buf.writer(Some(0)), payload);
+        return append(string, buf.writer(0), payload);
     }
     count(&mut string.string, payload)
 }

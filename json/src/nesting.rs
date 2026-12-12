@@ -5,7 +5,7 @@ use o3::mem::slice::Ext as _;
 use crate::{
     Error,
     bytes::sealed::escape,
-    input::is_whitespace,
+    input::{is_delimiter, is_whitespace},
     source::{
         atom::Atom,
         string::{Admitted, Checked, String},
@@ -63,6 +63,18 @@ impl<const UTF8: bool> Nesting<UTF8> {
                     .0
             }
         }
+    }
+
+    /// Returns the consumed length when this chunk closes the compound.
+    pub(crate) fn finish_in(&mut self, bytes: &[u8]) -> crate::Result<Option<usize>> {
+        let mut rest = bytes;
+        while let Some([byte, tail @ ..]) = rest.get(self.skip(rest).len()..) {
+            if self.step(*byte)? {
+                return Ok(Some(bytes.len() - tail.len()));
+            }
+            rest = tail;
+        }
+        Ok(None)
     }
 
     pub(crate) fn start(open: u8) -> crate::Result<Self> {
@@ -134,10 +146,10 @@ impl<const UTF8: bool> Nesting<UTF8> {
                 };
             }
             Mode::Atom(atom) => {
-                if !is_whitespace(byte) && !matches!(byte, b',' | b'}' | b']') {
+                if !is_delimiter(byte) {
                     self.mode = Mode::Atom(atom.step(byte)?);
                 } else {
-                    atom.finish()?;
+                    atom.finish::<()>()?;
                     self.transition(byte)?;
                 }
             }
@@ -193,7 +205,7 @@ impl<const UTF8: bool> Nesting<UTF8> {
                 let mode = if byte == b'"' {
                     Mode::String(String::new())
                 } else {
-                    Mode::Atom(Atom::new(byte, false)?.step(byte)?)
+                    Mode::Atom(Atom::new(byte, false)?)
                 };
                 self.phase = if self.phase == Phase::ObjectValue {
                     Phase::ObjectNext

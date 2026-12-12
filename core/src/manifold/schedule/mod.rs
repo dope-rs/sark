@@ -6,7 +6,7 @@ mod policy;
 mod records;
 mod runtime;
 
-use o3::depot::{array::Index, map::direct, queue::indexed::lanes::entry};
+use o3::depot::{array::Index, map::keyed::exact::{self, phase}, queue::indexed::lanes::entry};
 pub use occupied::Occupied;
 pub use records::Records;
 pub use runtime::Runtime;
@@ -14,6 +14,8 @@ pub use runtime::Runtime;
 use crate::manifold;
 
 pub const LANES: usize = 7;
+
+type Slot<'a, K, T, const N: usize, P = phase::Occupied> = entry::raw::Slot<'a, K, T, N, P>;
 
 /// Physical resource that owns a blocked stream's next wakeup.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,7 +77,15 @@ impl WorkClass {
         }
     }
 
-    const fn blocked_lane<const N: usize>(self, blocked: Option<Wait>) -> Index<N> {
+    pub const fn egress_lane<const N: usize>(self, full: bool) -> Index<N> {
+        if full {
+            self.blocked_lane(Some(Wait::Egress))
+        } else {
+            self.ready_lane()
+        }
+    }
+
+    pub const fn blocked_lane<const N: usize>(self, blocked: Option<Wait>) -> Index<N> {
         match (blocked, self) {
             (None, class) => class.ready_lane(),
             (Some(Wait::Egress), Self::Control) => Index::<N>::at::<4>(),
@@ -89,7 +99,7 @@ impl WorkClass {
 
     fn park<K: manifold::raw::Key, T, const N: usize>(
         self,
-        slot: &mut entry::raw::Slot<'_, K, T, N, true>,
+        slot: &mut Slot<'_, K, T, N>,
         wait: Wait,
     ) -> Index<N> {
         let lane = self.blocked_lane(Some(wait));
@@ -140,11 +150,11 @@ impl<B: Block> ControlTurn<B> {
     /// Applies the selected turn to the same resident slot.
     pub fn apply<K: manifold::raw::Key, T, const N: usize>(
         self,
-        mut slot: entry::raw::Slot<'_, K, T, N, true>,
+        mut slot: Slot<'_, K, T, N>,
     ) -> Self {
         match self.step {
-            DataTurn::Complete => slot.unlink::<true>(),
-            DataTurn::Idle => slot.unlink::<false>(),
+            DataTurn::Complete => slot.retire(),
+            DataTurn::Idle => slot.idle(),
             DataTurn::Progress(next) => slot.move_to_back(next.ready_lane()),
             DataTurn::Blocked(block) => {
                 self.activity.park(&mut slot, block.wait());
@@ -164,36 +174,22 @@ pub enum DataTurn<B> {
 }
 
 /// Whether a successful record transaction also makes it runnable.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum Activation<B> {
-    #[default]
-    Keep,
-    Activate {
-        blocked: Option<B>,
-        class: WorkClass,
-    },
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Activation<B> {
+    pub(super) blocked: Option<B>,
+    pub(super) class: WorkClass,
 }
 
 impl<B> Activation<B> {
-    pub const fn ready(class: Option<WorkClass>) -> Self {
-        match class {
-            Some(class) => Self::Activate {
-                blocked: None,
-                class,
-            },
-            None => Self::Keep,
-        }
-    }
-
     pub const fn data(blocked: Option<B>) -> Self {
-        Self::Activate {
+        Self {
             blocked,
             class: WorkClass::Data,
         }
     }
 
     pub const fn control(blocked: Option<B>) -> Self {
-        Self::Activate {
+        Self {
             blocked,
             class: WorkClass::Control,
         }
@@ -231,19 +227,15 @@ pub enum Insert<K, T> {
 }
 
 impl<K: manifold::raw::Key, T> Insert<K, T> {
-    pub(super) fn from_direct(error: direct::Error<K>, value: T) -> Self {
+    pub(super) fn refused(error: exact::Refusal<K>, value: T) -> Self {
         match error {
-            direct::Error::Outside {
-                key,
-                index,
-                capacity,
-            } => Self::Excluded {
+            exact::Refusal::Outside { key, index, limit } => Self::Excluded {
                 stream: key,
                 value,
                 index,
-                capacity,
+                capacity: limit,
             },
-            direct::Error::Occupied { key, stored } => Self::Occupied {
+            exact::Refusal::Held { key, stored } => Self::Occupied {
                 stream: key,
                 stored,
                 value,

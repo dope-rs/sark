@@ -1,6 +1,6 @@
 //! Validated request ownership and projection.
 
-use std::{borrow::Borrow, mem, ops};
+use std::{borrow::Borrow, mem};
 
 use o3::{buffer::storage, mem::rc};
 use sark_http::{
@@ -152,33 +152,6 @@ pub struct Parts<'d, P = proof::Maybe> {
 impl<'d, P: proof::Proof> Parts<'d, P> {
     pub fn from_head(id: Id<'d>, head: raw::Head<storage::Shared, P>) -> Self {
         Self { head, id }
-    }
-
-    pub fn try_frame_at(
-        &self,
-        range: ops::Range<usize>,
-    ) -> Result<request::Bytes<'d>, frame::Error<rc::Error>> {
-        let start = range.start;
-        let end = range.end;
-        let capacity = self.head.as_ref().len();
-        if start > end {
-            return Err(frame::Error::Order {
-                start,
-                end,
-                capacity,
-            });
-        }
-        let frame = self
-            .head
-            .owner()
-            .try_get(start..end)
-            .map_err(frame::Error::Retain)?
-            .ok_or(frame::Error::Bounds {
-                start,
-                end,
-                capacity,
-            })?;
-        Ok(request::Bytes::from_shared(self.id, frame))
     }
 
     #[doc(hidden)]

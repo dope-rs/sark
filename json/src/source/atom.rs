@@ -3,7 +3,7 @@ use std::mem;
 use crate::Error;
 
 #[derive(Clone, Copy)]
-pub(crate) enum ValueKind {
+pub(crate) enum ValueKind<C = ()> {
     String { escapes: usize },
     Unsigned(u64),
     Negative(u64),
@@ -11,10 +11,10 @@ pub(crate) enum ValueKind {
     True,
     False,
     Null,
-    Compound,
+    Compound(C),
 }
 
-impl ValueKind {
+impl<C> ValueKind<C> {
     pub(crate) fn i64(self) -> crate::Result<i64> {
         match self {
             Self::Unsigned(value) => 0_i64.checked_add_unsigned(value).ok_or(Error::Invalid),
@@ -54,7 +54,7 @@ impl Literal {
         }
     }
 
-    fn finish(self) -> ValueKind {
+    fn finish<C>(self) -> ValueKind<C> {
         match self {
             Self::True => ValueKind::True,
             Self::False => ValueKind::False,
@@ -72,7 +72,6 @@ impl Literal {
 
 #[derive(Clone, Copy)]
 pub(crate) enum NumberState {
-    Start,
     Minus,
     Zero,
     NegativeZero,
@@ -88,9 +87,6 @@ pub(crate) enum NumberState {
 impl NumberState {
     fn next(self, byte: u8) -> crate::Result<Self> {
         match self {
-            Self::Start if byte == b'-' => Ok(Self::Minus),
-            Self::Start if byte == b'0' => Ok(Self::Zero),
-            Self::Start if byte.is_ascii_digit() => Ok(Self::Integer),
             Self::Minus if byte == b'0' => Ok(Self::NegativeZero),
             Self::Minus if matches!(byte, b'1'..=b'9') => Ok(Self::NegativeInteger),
             Self::Zero | Self::NegativeZero if byte == b'.' => Ok(Self::Dot),
@@ -114,21 +110,26 @@ impl NumberState {
 
 impl Atom {
     pub(crate) fn new(byte: u8, retain: bool) -> crate::Result<Self> {
-        let literal = match byte {
-            b't' => Literal::True,
-            b'f' => Literal::False,
-            b'n' => Literal::Null,
-            b'-' | b'0'..=b'9' => {
-                return Ok(Self::Number {
-                    state: NumberState::Start,
-                    value: retain.then_some(0),
+        let (state, value) = match byte {
+            b'-' => (NumberState::Minus, 0),
+            b'0' => (NumberState::Zero, 0),
+            b'1'..=b'9' => (NumberState::Integer, u64::from(byte - b'0')),
+            _ => {
+                let literal = match byte {
+                    b't' => Literal::True,
+                    b'f' => Literal::False,
+                    b'n' => Literal::Null,
+                    _ => return Err(Error::Invalid),
+                };
+                return Ok(Self::Literal {
+                    literal,
+                    matched: 1,
                 });
             }
-            _ => return Err(Error::Invalid),
         };
-        Ok(Self::Literal {
-            literal,
-            matched: 0,
+        Ok(Self::Number {
+            state,
+            value: retain.then_some(value),
         })
     }
 
@@ -157,8 +158,6 @@ impl Atom {
                             .checked_mul(10)
                             .and_then(|value| value.checked_add(u64::from(byte - b'0')))
                     })
-                } else if matches!(next, NumberState::Minus) {
-                    value
                 } else {
                     None
                 };
@@ -167,7 +166,7 @@ impl Atom {
         }
     }
 
-    pub(crate) fn finish(self) -> crate::Result<ValueKind> {
+    pub(crate) fn finish<C>(self) -> crate::Result<ValueKind<C>> {
         match self {
             Self::Literal { literal, matched } if matched == literal.len() => Ok(literal.finish()),
             Self::Number {

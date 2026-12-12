@@ -35,7 +35,7 @@ impl Validation for Admitted {
 
 /// Incremental string grammar, independent of the backing owner and segment boundaries.
 #[derive(Clone, Copy)]
-pub(crate) struct String<M = Checked> {
+pub(crate) struct String<M = Checked, const LENGTH: bool = false> {
     escape: Escape,
     utf8: Utf8,
     removed: usize,
@@ -44,12 +44,12 @@ pub(crate) struct String<M = Checked> {
 
 /// String traversal bound to an input that either needs admission or already has it.
 #[derive(Clone, Copy)]
-pub(crate) enum Scan {
-    Checked(String),
-    Admitted(String<Admitted>),
+pub(crate) enum Scan<const LENGTH: bool = true> {
+    Checked(String<Checked, LENGTH>),
+    Admitted(String<Admitted, LENGTH>),
 }
 
-impl Scan {
+impl<const LENGTH: bool> Scan<LENGTH> {
     pub(crate) fn new(admitted: bool) -> Self {
         if admitted {
             Self::Admitted(String::new())
@@ -65,13 +65,6 @@ impl Scan {
         }
     }
 
-    pub(crate) fn removed(&self) -> usize {
-        match self {
-            Self::Checked(string) => string.removed,
-            Self::Admitted(string) => string.removed,
-        }
-    }
-
     pub(crate) fn step(&mut self, byte: u8) -> crate::Result<Option<Decoded>> {
         match self {
             Self::Checked(string) => string.step(byte),
@@ -79,11 +72,17 @@ impl Scan {
                 if matches!(string.escape, Escape::Plain) && byte == b'"' {
                     return Ok(None);
                 }
-                let decoded = string.decode(byte);
-                string.removed += 1;
-                string.removed -= decoded.as_slice().len();
-                Ok(Some(decoded))
+                Ok(Some(string.decode(byte)))
             }
+        }
+    }
+}
+
+impl Scan<true> {
+    pub(crate) fn removed(&self) -> usize {
+        match self {
+            Self::Checked(string) => string.removed(),
+            Self::Admitted(string) => string.removed(),
         }
     }
 }
@@ -169,11 +168,13 @@ impl Decoded {
     }
 }
 
-impl<const UTF8: bool> String<Checked<UTF8>> {
+impl<M> String<M, true> {
     pub(crate) const fn removed(&self) -> usize {
         self.removed
     }
+}
 
+impl<const UTF8: bool, const LENGTH: bool> String<Checked<UTF8>, LENGTH> {
     pub(crate) fn step(&mut self, byte: u8) -> crate::Result<Option<Decoded>> {
         if matches!(self.escape, Escape::Plain) && (!UTF8 || self.utf8.left == 0) && byte == b'"' {
             return Ok(None);
@@ -182,7 +183,7 @@ impl<const UTF8: bool> String<Checked<UTF8>> {
     }
 }
 
-impl String<Admitted> {
+impl<const LENGTH: bool> String<Admitted, LENGTH> {
     pub(crate) fn decode(&mut self, byte: u8) -> Decoded {
         match self.content(byte) {
             Ok(decoded) => decoded,
@@ -191,7 +192,7 @@ impl String<Admitted> {
     }
 }
 
-impl<M: Validation> String<M> {
+impl<M: Validation, const LENGTH: bool> String<M, LENGTH> {
     pub(crate) const fn new() -> Self {
         Self {
             escape: Escape::Plain,
@@ -207,10 +208,14 @@ impl<M: Validation> String<M> {
 
     /// Returns an admitted plain run that leaves every state field unchanged.
     pub(crate) fn skip<'a>(&self, chunk: &'a [u8]) -> &'a [u8] {
+        self.split(chunk).0
+    }
+
+    pub(crate) fn split<'a>(&self, chunk: &'a [u8]) -> (&'a [u8], &'a [u8]) {
         if !matches!(self.escape, Escape::Plain) || (M::UTF8 && self.utf8.left != 0) {
-            return &chunk[..0];
+            return (&chunk[..0], chunk);
         }
-        escape::split_plain::<M>(chunk).0
+        escape::split_plain::<M>(chunk)
     }
 
     fn content(&mut self, byte: u8) -> Result<Decoded, M::Error> {
@@ -312,9 +317,9 @@ impl<M: Validation> String<M> {
                 Decoded::empty()
             }
         };
-        if M::CHECK {
+        if LENGTH {
             self.removed += 1;
-            self.removed -= output.as_slice().len();
+            self.removed -= usize::from(output.len);
         }
         Ok(output)
     }

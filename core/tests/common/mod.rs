@@ -66,7 +66,7 @@ where
             .as_mut_ptr()
             .cast::<flow::raw::Receiver<'d, C, (), Infallible>>();
         // SAFETY: this one union owns both complete layouts at their common base.
-        let vacant = unsafe { slot::raw::Vacant::new(&mut *pointer.cast()) };
+        let vacant = unsafe { slot::raw::Adopt::vacant(pointer) };
         let owner =
             flow::raw::Receiver::<'d, C, (), Infallible>::start(vacant, Default::default(), track);
         owner.into_uninit();
@@ -101,7 +101,7 @@ impl<'d> BodyStorage<'d, Segmented> {
                 ledger,
                 event,
                 Some(source.into()),
-                root.get(),
+                &root,
                 LIMITS,
                 LIMITS,
             )

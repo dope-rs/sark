@@ -8,13 +8,13 @@ use state::{decode, fixed};
 use crate::field::{
     head,
     metadata::{
-        block,
+        block::{self, table::Token},
         map::record,
         packed, section,
         section::{state, storage},
     },
 };
-use crate::request::query::Entries;
+use crate::request::query::{Entries, Uri};
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +87,7 @@ pub struct Observation<'a, P: ?Sized> {
     policy: &'a mut P,
     field: record::View<'a>,
     retained: &'a pool::Span,
+    token: Token,
 }
 
 pub struct Commit<'a, P: ?Sized> {
@@ -123,11 +124,20 @@ impl<'a, P: ?Sized> Observation<'a, P> {
         policy: &'a mut P,
         field: record::View<'a>,
         retained: &'a pool::Span,
+        token: Token,
     ) -> Self {
         Self {
             policy,
             field,
             retained,
+            token,
+        }
+    }
+
+    pub const fn method(&self) -> Option<crate::method::Known> {
+        match self.token {
+            Token::Method(method) => Some(method),
+            _ => None,
         }
     }
 
@@ -175,7 +185,13 @@ pub trait Plan: section::Policy<Block = storage::Fields> + Default {
     const SKIP_DISCARDED: bool;
 
     fn disposition(input: Candidate<'_, Self>) -> Disposition<Self::Inspect>;
-    fn path(&mut self, _: &Entries<'_, true>, _: usize) -> Retention {
+    fn path(
+        &mut self,
+        _: Option<&[u8]>,
+        _: ops::Range<usize>,
+        _: usize,
+        _: Option<&mut Entries<'_, false, Uri<false>>>,
+    ) -> Retention {
         Retention::Retain
     }
     fn inspect(token: Self::Inspect, input: Observation<'_, Self>) -> block::Validation;

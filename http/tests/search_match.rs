@@ -16,7 +16,6 @@ fn keeps_exact_source() {
                 (index, index + 1, byte)
             );
             assert!(ptr::eq(found.prefix(), &bytes[..index]));
-            assert!(ptr::eq(found.through(), &bytes[..index + 1]));
             assert!(ptr::eq(found.tail(), &bytes[index..]));
             assert!(ptr::eq(found.suffix(), &bytes[index + 1..]));
         }

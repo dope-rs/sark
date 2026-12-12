@@ -85,7 +85,7 @@ impl<S: AsRef<[u8]>, const PREFIX: usize> Decoded<S, PREFIX> {
     pub fn try_to_owned(&self) -> Result<Vec<Owned>, alloc::Error> {
         let mut fields = Vec::new();
         for field in self.iter() {
-            alloc::VecExt::try_vacant(&mut fields)?.insert(Owned::try_from(field)?);
+            alloc::VecExt::try_vacant::<true>(&mut fields)?.insert(Owned::try_from(field)?);
         }
         Ok(fields)
     }

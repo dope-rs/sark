@@ -1,4 +1,3 @@
-use std::fmt::NumBuffer;
 #[doc(hidden)]
 pub mod base64;
 pub mod date;
@@ -30,7 +29,7 @@ macro_rules! literal {
 }
 
 use crate::h1::codec::numbers;
-use metadata::map::record;
+use metadata::{hpack::huffman::source::Shorter, map::record, section::ListSize};
 use storage::encoded;
 
 use crate::payload::{
@@ -76,10 +75,12 @@ pub trait Encode: encoded::Encoded {
 
 pub trait Constant<Scope: Copy = ()> {
     const ENTRY: Entry<'static, Scope>;
+    const HUFFMAN: Option<Shorter<'static>> = None;
 }
 
 pub trait Origin: Copy {
     const FIELD: Option<Entry<'static>>;
+    const HUFFMAN: Option<Shorter<'static>> = None;
     fn record(&self) -> record::Entry<'_>;
 }
 
@@ -92,6 +93,7 @@ impl Origin for record::Entry<'_> {
 
 impl<C: Constant> Origin for PhantomData<C> {
     const FIELD: Option<Entry<'static>> = Some(C::ENTRY);
+    const HUFFMAN: Option<Shorter<'static>> = C::HUFFMAN;
     fn record(&self) -> record::Entry<'_> {
         C::ENTRY.as_record()
     }
@@ -101,6 +103,7 @@ struct Wire<C>(PhantomData<fn() -> C>);
 
 impl<C: Constant<Application>> Constant for Wire<C> {
     const ENTRY: Entry<'static> = Entry::from_record(C::ENTRY.as_record());
+    const HUFFMAN: Option<Shorter<'static>> = C::HUFFMAN;
 }
 
 /// Receives one synchronous semantic field plan without staging storage.
@@ -119,8 +122,7 @@ pub trait Sink<'field, Scope: Copy = ()>: Sized {
     where
         Self: Sink<'field, Application>,
     {
-        let fields = &const { <D::Lines as headers::Sequence<D>>::GROUP };
-        fields.emit(self)
+        const { &Group::declared(PhantomData::<D>) }.emit(self)
     }
 
     /// Breaks after writing the whole group. Continue leaves the sink untouched.
@@ -155,7 +157,9 @@ pub trait Sink<'field, Scope: Copy = ()>: Sized {
 
 /// Borrows and synchronously emits one semantic field plan.
 pub trait Source<Scope: Copy = ()> {
+    const GROUP: Option<&'static Group<'static>> = None;
     const SECTION_SIZE: Option<usize> = None;
+    const EXACT_SECTION: Option<ListSize<Self, Scope>> = None;
 
     fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error>;
 }
@@ -183,14 +187,20 @@ impl<F> Response<F> {
 }
 
 impl<F: Source<Application>, S> Response<F, S> {
+    const STATUS_SIZE: usize = b":status".len() + 3 + dynamic::ENTRY_OVERHEAD;
     const SIZE: Option<usize> = match F::SECTION_SIZE {
-        Some(fields) => fields.checked_add(b":status".len() + 3 + dynamic::ENTRY_OVERHEAD),
+        Some(fields) => fields.checked_add(Self::STATUS_SIZE),
+        None => None,
+    };
+    const EXACT: Option<ListSize<Self, ()>> = match F::EXACT_SECTION {
+        Some(fields) => ListSize::measured(fields.size().checked_add(Self::STATUS_SIZE)),
         None => None,
     };
 }
 
 impl<F: Source<Application>> Source for Response<F> {
     const SECTION_SIZE: Option<usize> = Self::SIZE;
+    const EXACT_SECTION: Option<ListSize<Self, ()>> = Self::EXACT;
 
     fn emit<'field, Out: Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
         self.fields
@@ -205,6 +215,7 @@ impl<F, S: status::Constant> Constant for Response<F, PhantomData<fn() -> S>> {
 
 impl<F: Source<Application>, S: status::Constant> Source for Response<F, PhantomData<fn() -> S>> {
     const SECTION_SIZE: Option<usize> = Self::SIZE;
+    const EXACT_SECTION: Option<ListSize<Self, ()>> = Self::EXACT;
 
     fn emit<'field, Out: Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
         self.fields.emit(sink.constant::<Self>()?)
@@ -234,7 +245,12 @@ impl<T: storage::Bytes> Encode for Value<T> {
 }
 
 impl<Scope: Copy, S: Source<Scope> + ?Sized> Source<Scope> for &S {
+    const GROUP: Option<&'static Group<'static>> = S::GROUP;
     const SECTION_SIZE: Option<usize> = S::SECTION_SIZE;
+    const EXACT_SECTION: Option<ListSize<Self, Scope>> = match S::EXACT_SECTION {
+        Some(section) => ListSize::measured(Some(section.size())),
+        None => None,
+    };
 
     fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
         (**self).emit(sink)
@@ -242,6 +258,11 @@ impl<Scope: Copy, S: Source<Scope> + ?Sized> Source<Scope> for &S {
 }
 
 impl<Scope: Copy, A: Source<Scope>, B: Source<Scope>> Source<Scope> for (A, B) {
+    const SECTION_SIZE: Option<usize> = match (A::SECTION_SIZE, B::SECTION_SIZE) {
+        (Some(first), Some(second)) => first.checked_add(second),
+        _ => None,
+    };
+
     fn emit<'field, Out: Sink<'field, Scope>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
         let sink = self.0.emit(sink)?;
         self.1.emit(sink)
@@ -320,28 +341,16 @@ pub(crate) fn trim_ows_start(mut value: &[u8]) -> &[u8] {
     value
 }
 
+pub(crate) fn trim_ows_end(mut value: &[u8]) -> &[u8] {
+    while let [rest @ .., b' ' | b'\t'] = value {
+        value = rest;
+    }
+    value
+}
+
 impl Error {
     pub fn trim_ows(value: &[u8]) -> &[u8] {
-        let mut value = trim_ows_start(value);
-        while matches!(value.last(), Some(b' ' | b'\t')) {
-            value = &value[..value.len() - 1];
-        }
-        value
-    }
-
-    pub const fn name(name: &[u8]) -> Result<(), Self> {
-        if name.is_empty() {
-            return Err(Self::Empty);
-        }
-        let mut index = 0;
-        while index < name.len() {
-            let byte = name[index];
-            if !Self::is_name_byte(byte) {
-                return Err(Self::InvalidByte { index, byte });
-            }
-            index += 1;
-        }
-        Ok(())
+        trim_ows_end(trim_ows_start(value))
     }
 
     pub const fn is_name_byte(byte: u8) -> bool {
@@ -355,11 +364,19 @@ impl Error {
             | (byte == b'~')
     }
 
-    pub const fn value(value: &[u8]) -> Result<(), Self> {
+    const fn check<const NAME: bool, const LOWER: bool>(bytes: &[u8]) -> Result<(), Self> {
+        if NAME && bytes.is_empty() {
+            return Err(Self::Empty);
+        }
         let mut index = 0;
-        while index < value.len() {
-            let byte = value[index];
-            if !Self::is_text(byte) {
+        while index < bytes.len() {
+            let byte = bytes[index];
+            let valid = if NAME {
+                Self::is_name_byte(byte) && (!LOWER || !byte.is_ascii_uppercase())
+            } else {
+                Self::is_text(byte)
+            };
+            if !valid {
                 return Err(Self::InvalidByte { index, byte });
             }
             index += 1;
@@ -394,13 +411,6 @@ impl<'a> Entry<'a> {
         Entry::from_record(record::Entry::new(
             head::Name::ContentLength.wire(),
             digits.0.split_at(digits.1).1,
-        ))
-    }
-
-    pub fn length(value: u64, digits: &'a mut NumBuffer<u64>) -> Self {
-        Self::from_record(record::Entry::new(
-            head::Name::ContentLength.wire(),
-            value.format_into(digits).as_bytes(),
         ))
     }
 

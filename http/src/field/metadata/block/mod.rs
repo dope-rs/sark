@@ -195,10 +195,17 @@ impl<'a> Named<'a> {
 
 /// Value bytes with their retained admission verdict.
 /// A rejected source field remains rejected when its value is reused.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq)]
 pub struct Valued<'a> {
     span: Span<'a>,
     validation: Validation,
+    pub(super) token: table::Token,
+}
+
+impl PartialEq for Valued<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.validation == other.validation && self.span == other.span
+    }
 }
 
 impl<'a> From<Span<'a>> for Valued<'a> {
@@ -212,6 +219,7 @@ impl<'a> Valued<'a> {
         Self {
             span,
             validation: check,
+            token: table::Token::Plain,
         }
     }
 

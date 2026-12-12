@@ -133,7 +133,7 @@ impl Gzip {
         }
         let free = buffer::raw::Policy::available(*budget);
         let seed = plan.size_hint.min(STEP);
-        let mut output = Owned::try_allocate(budget, seed).map_err(|cause| {
+        let mut output = Owned::try_allocate(*budget, seed).map_err(|cause| {
             Checked::Work(DecodeError::Allocation {
                 requested: seed,
                 available: free,
@@ -165,7 +165,7 @@ impl Gzip {
                     .min(current.saturating_add(free))
                     .max(current + 1)
                     .min(limit);
-                output.try_reserve(budget, target).map_err(|cause| {
+                output.try_reserve(*budget, target).map_err(|cause| {
                     Checked::Work(DecodeError::Allocation {
                         requested: target,
                         available: free,

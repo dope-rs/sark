@@ -1,5 +1,3 @@
-use std::pin::Pin;
-
 use o3::{
     base::cell::region,
     buffer::{resident, storage::Owned},
@@ -9,11 +7,8 @@ use sark_http::h1::{chunk, codec::decode::chunks};
 #[test]
 fn growth_keeps_admission() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let budget = domain
-            .get_mut()
-            .try_budget(16, token.proof())
-            .expect("budget");
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain.try_budget(16, seed).expect("budget").any();
         let decoder = chunks::Decoder::with_limit(0);
         let pending = decoder
             .decode(b"0\r\nX: a")
@@ -23,7 +18,7 @@ fn growth_keeps_admission() {
             .expect("partial trailer");
         assert_eq!(pending.consumed().get(), 7);
         let state = pending
-            .try_store(Owned::try_allocate(&budget, 4).expect("owner"))
+            .try_store(Owned::try_allocate(budget, 4).expect("owner"))
             .ok()
             .expect("store");
         let (plan, consumed) = state
@@ -36,7 +31,7 @@ fn growth_keeps_admission() {
         let (required, room) = error.into_parts();
         assert_eq!((required.get(), room), (4, 0));
         assert_eq!(plan.len(), 4);
-        plan.try_grow(Owned::try_allocate(&budget, 8).expect("larger owner"))
+        plan.try_grow(Owned::try_allocate(budget, 8).expect("larger owner"))
             .expect("same prefix");
         let plan = plan.try_append().ok().expect("capacity").cancel();
         assert_eq!(plan.len(), 4);
@@ -49,11 +44,8 @@ fn growth_keeps_admission() {
 #[test]
 fn split_forbidden_name() {
     let mut domain = resident::Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let budget = domain
-            .get_mut()
-            .try_budget(32, token.proof())
-            .expect("budget");
+    region::Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain.try_budget(32, seed).expect("budget").any();
         let pending = chunks::Decoder::with_limit(0)
             .decode(b"0\r\nContent-Len")
             .expect("chunk prefix")
@@ -61,16 +53,22 @@ fn split_forbidden_name() {
             .ok()
             .expect("partial name");
         let state = pending
-            .try_store(Owned::try_allocate(&budget, 32).expect("owner"))
+            .try_store(Owned::try_allocate(budget, 32).expect("owner"))
             .ok()
             .expect("store");
+        let (plan, consumed) = state
+            .prepare(b"gth")
+            .ok()
+            .expect("admitted prefix")
+            .continue_value()
+            .expect("partial trailer");
+        assert_eq!(consumed.map(usize::from), Some(3));
+        let state = plan.try_append().ok().expect("capacity").commit();
         let (state, error) = state
-            .prepare(b"gth: 1\r\n\r\n")
-            .err()
-            .expect("forbidden")
+            .prepare(b": 1\r\n\r\n").err().expect("forbidden")
             .into_parts();
         assert!(matches!(error, chunk::Error::Forbidden { .. }));
-        assert_eq!(state.len(), 11);
+        assert_eq!(state.len(), 14);
         let error = state.prepare(&[b'x'; 16_384]).err().expect("trailer limit");
         assert!(matches!(
             error.discard(),

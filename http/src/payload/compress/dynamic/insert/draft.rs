@@ -1,49 +1,41 @@
-use core::mem;
+use core::{borrow::BorrowMut, marker::PhantomData, mem};
 
 use o3::buffer::write::Sink;
 
 use crate::{
     field::metadata::map::record::Span,
-    payload::compress::dynamic::{insert, insert::write, mode, table},
+    payload::compress::dynamic::{insert, insert::write, table},
 };
 
-/// Common byte-writing capability shared by the name and value phases.
-pub struct Draft<'a> {
-    pub(super) table: &'a mut table::Table<mode::Staged>,
+pub struct Draft<T, S, const STANDALONE: bool = true> {
+    pub(super) table: T,
+    scan: PhantomData<fn() -> S>,
 }
 
-impl<'a> Draft<'a> {
-    pub(super) fn new(table: &'a mut table::Table<mode::Staged>) -> Self {
-        Self { table }
+impl<T, S, const STANDALONE: bool> Draft<T, S, STANDALONE> {
+    pub(super) const fn new(table: T) -> Self {
+        Self {
+            table,
+            scan: PhantomData,
+        }
+    }
+}
+
+impl<T: BorrowMut<table::Table>, S: write::Phase, const STANDALONE: bool> Draft<T, S, STANDALONE> {
+    pub fn table(&self) -> &table::Table {
+        self.table.borrow()
     }
 
-    pub fn written(&self) -> usize {
-        self.table.storage.state().insert.len.get() as usize
+    pub fn writer(&mut self) -> insert::Writer<'_, S> {
+        insert::Writer::new(self.table.borrow_mut())
     }
 
-    pub fn writer(&mut self) -> insert::Writer<'_> {
-        insert::Writer::new(self.table)
-    }
-
-    pub(super) fn push(&mut self, bytes: &[u8]) -> Result<(), write::Error> {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), write::Error> {
         self.writer().write_slice(bytes)
     }
-
-    pub fn name(&self) -> Result<Span<'_>, insert::Error> {
-        let state = self.table.storage.state();
-        let len = if state.insert.is_finished() {
-            state.insert.name_len()
-        } else {
-            state.insert.len.get()
-        };
-        span(self.table, len)
-    }
 }
 
-pub(super) fn span(
-    table: &table::Table<mode::Staged>,
-    len: u32,
-) -> Result<Span<'_>, insert::Error> {
+pub(super) fn span(table: &table::Table, len: u32) -> Result<Span<'_>, insert::Error> {
     let state = table.storage.state();
     let parts = table.storage.memory().parts();
     let start = state.entries.tail();
@@ -57,4 +49,4 @@ pub(super) fn span(
     }
 }
 
-const _: () = assert!(mem::size_of::<Draft<'_>>() == mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Draft<&mut table::Table, ()>>() == mem::size_of::<usize>());

@@ -2,19 +2,34 @@ use o3::{
     buffer::storage::Shared,
     mem::slot::{self, Occupied},
 };
-use std::{mem::MaybeUninit, num::NonZero, ptr, task::Poll};
+use std::{num::NonZero, ops::ControlFlow, ptr, task::Poll};
 
 use crate::common::schema::Sequence;
 
 use sark_json::{
     Raw, parsing,
-    segment::{self, Decode, Document, Field, Order, Outcome, Project, Projection, Ready},
+    segment::{self, Decode, Document, Field, Order, Outcome, Project, Projection, Ready, Schema},
 };
 
 pub struct Compound;
 
 pub struct Number {
     pub value: u64,
+}
+
+pub trait DecoderExt<'d, T> {
+    fn finish(&mut self, budget: NonZero<usize>) -> Result<T, parsing::Error<'d>>;
+}
+
+impl<'d, T: Decode> DecoderExt<'d, T> for segment::Decoder<'d, T> {
+    fn finish(&mut self, budget: NonZero<usize>) -> Result<T, parsing::Error<'d>> {
+        loop {
+            if let Poll::Ready(result) = self.poll(budget, ControlFlow::Break(())) {
+                let ControlFlow::Break(((), value)) = result?;
+                return Ok(value);
+            }
+        }
+    }
 }
 
 /// Supplies input beyond its reported reservation hint.
@@ -37,24 +52,25 @@ impl<I: Iterator> ExactSizeIterator for Short<I> {}
 pub struct RawField<const SEGMENTED: bool = false>(pub Raw<Shared>);
 
 impl<const SEGMENTED: bool> Decode for RawField<SEGMENTED> {
-    type State<'d> = Ready<'d, Self>;
-    const ORDER: Order = Order::Ordered;
+    type State<'d> = Ready<'d, Self, Self::Fields>;
+    type Fields = segment::Fields<1>;
+    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> = &Schema::new(
+        Order::Ordered,
+        [Field::new(
+            b"value",
+            if SEGMENTED {
+                Projection::Segments
+            } else {
+                Projection::Scalar
+            },
+        )],
+    );
 
-    fn fields<'d>() -> &'d [Field<'d>] {
-        const {
-            &[Field::new(
-                b"value",
-                if SEGMENTED {
-                    Projection::Segments
-                } else {
-                    Projection::Scalar
-                },
-            )]
-        }
-    }
-
-    fn start<'d>(doc: Document<'d>, _: ()) -> Self::State<'d> {
-        let value = doc.raw(0).map(Self).map_err(parsing::Error::from);
+    fn start<'d>(doc: Document<'d, Self::Fields>, _: ()) -> Self::State<'d> {
+        let value = doc
+            .field(0)
+            .and_then(|value| value.ok_or(sark_json::Error::Invalid)?.raw())
+            .map(Self).map_err(parsing::Error::from);
         Ready::try_new(value, doc)
     }
 
@@ -68,22 +84,19 @@ pub struct Projected<const CANCEL: bool = false> {
 }
 
 pub struct ProjectState<'d, const CANCEL: bool = false> {
-    project: Project<'d>,
+    project: Project<'d, <Projected<CANCEL> as Decode>::Fields>,
     pending: usize,
 }
 
 impl<const CANCEL: bool> Decode for Projected<CANCEL> {
     type State<'d> = ProjectState<'d, CANCEL>;
-    const ORDER: Order = Order::Ordered;
+    type Fields = segment::Fields<1>;
+    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> =
+        &Schema::new(Order::Ordered, [Field::new(b"value", Projection::Segments)]);
 
-    fn fields<'d>() -> &'d [Field<'d>] {
-        const FIELDS: &[Field<'_>] = &[Field::new(b"value", Projection::Segments)];
-        FIELDS
-    }
-
-    fn start<'d>(doc: Document<'d>, _: ()) -> Self::State<'d> {
+    fn start<'d>(doc: Document<'d, Self::Fields>, _: ()) -> Self::State<'d> {
         ProjectState {
-            project: doc.project(0),
+            project: doc.project(()),
             pending: 0,
         }
     }
@@ -102,40 +115,34 @@ unsafe impl<'d, const CANCEL: bool> segment::raw::Materialize<'d, Projected<CANC
         budget: NonZero<usize>,
     ) -> Outcome<'d, Occupied<'a, Self>, Projected<CANCEL>> {
         let state = owner.get_mut();
+        let mut left = budget.get();
+        if state.pending == 0 {
+            match state.project.select(0) {
+                Ok(true) => {}
+                Ok(false) => return Outcome::Failed(sark_json::Error::Invalid.into()),
+                Err(error) => return Outcome::Failed(error.into()),
+            }
+        }
         if CANCEL && (1..=3).contains(&state.pending) {
-            let mut zero = 0;
-            let _ = segment::raw::Materialize::release(&mut state.project, &mut zero);
-            let mut left = budget.get();
-            let _ = segment::raw::Materialize::release(&mut state.project, &mut left);
+            let _ = state.project.retire(&mut 0);
+            let _ = state.project.retire(&mut left);
             state.pending += 1;
             return Outcome::Pending(owner);
         }
-        let pending = state.pending;
-        let project = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::from_mut(&mut state.project).cast::<MaybeUninit<Project<'d>>>(),
-            )
-            .assume_init()
-        };
-        match segment::raw::Materialize::step(project, budget) {
-            Outcome::Pending(project) => {
-                project.into_uninit();
-                owner.get_mut().pending = pending + 1;
+        match state.project.advance(&mut left) {
+            Ok(Poll::Ready(_)) => Outcome::Ready(Projected {
+                pending: state.pending,
+            }),
+            Ok(Poll::Pending) => {
+                state.pending += 1;
                 Outcome::Pending(owner)
             }
-            Outcome::Ready(_) => {
-                owner.into_uninit();
-                Outcome::Ready(Projected { pending })
-            }
-            Outcome::Failed(error) => {
-                owner.into_uninit();
-                Outcome::Failed(error)
-            }
+            Err(error) => Outcome::Failed(error.into()),
         }
     }
 
     fn release(&mut self, budget: &mut usize) -> Poll<()> {
-        segment::raw::Materialize::release(&mut self.project, budget)
+        self.project.retire(budget)
     }
 }
 
@@ -148,13 +155,10 @@ pub struct CancelState<'d> {
 
 impl Decode for Cancel {
     type State<'d> = CancelState<'d>;
-    const ORDER: Order = <Sequence as Decode>::ORDER;
+    type Fields = <Sequence as Decode>::Fields;
+    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> = <Sequence as Decode>::SCHEMA;
 
-    fn fields<'d>() -> &'d [Field<'d>] {
-        <Sequence as Decode>::fields()
-    }
-
-    fn start<'d>(doc: Document<'d>, _: ()) -> Self::State<'d> {
+    fn start<'d>(doc: Document<'d, Self::Fields>, _: ()) -> Self::State<'d> {
         CancelState {
             state: <Sequence as Decode>::start(doc, ()),
             released: false,
@@ -181,13 +185,7 @@ unsafe impl<'d> segment::raw::Materialize<'d, Cancel> for CancelState<'d> {
             state.released = true;
             return Outcome::Pending(owner);
         }
-        let state = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::from_mut(&mut state.state)
-                    .cast::<MaybeUninit<<Sequence as Decode>::State<'d>>>(),
-            )
-            .assume_init()
-        };
+        let state = unsafe { slot::raw::Adopt::occupied(ptr::from_mut(&mut state.state)) };
         match segment::raw::Materialize::step(state, budget) {
             Outcome::Pending(state) => {
                 state.into_uninit();
@@ -216,16 +214,13 @@ pub const ESCAPED_ARRAY: &[u8] = r#"["é€🙂prefix\n\t\uD83D\uDE00suffix\\\"t
 pub const ESCAPED_VALUE: &[u8] = "é€🙂prefix\n\t\u{1f600}suffix\\\"tail".as_bytes();
 
 impl Decode for Compound {
-    type State<'d> = Ready<'d, Self>;
+    type State<'d> = Ready<'d, Self, Self::Fields>;
 
-    const ORDER: Order = Order::Ordered;
+    type Fields = segment::Fields<1>;
+    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> =
+        &Schema::new(Order::Ordered, [Field::new(b"value", Projection::None)]);
 
-    fn fields<'d>() -> &'d [Field<'d>] {
-        const FIELDS: &[Field<'_>] = &[Field::new(b"value", Projection::None)];
-        FIELDS
-    }
-
-    fn start<'d>(doc: Document<'d>, _: ()) -> Self::State<'d> {
+    fn start<'d>(doc: Document<'d, Self::Fields>, _: ()) -> Self::State<'d> {
         Ready::new(Self, doc)
     }
 
@@ -235,18 +230,16 @@ impl Decode for Compound {
 }
 
 impl Decode for Number {
-    type State<'d> = Ready<'d, Self>;
+    type State<'d> = Ready<'d, Self, Self::Fields>;
 
-    const ORDER: Order = Order::Ordered;
+    type Fields = segment::Fields<1>;
+    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> =
+        &Schema::new(Order::Ordered, [Field::new(b"value", Projection::Scalar)]);
 
-    fn fields<'d>() -> &'d [Field<'d>] {
-        const FIELDS: &[Field<'_>] = &[Field::new(b"value", Projection::Scalar)];
-        FIELDS
-    }
-
-    fn start<'d>(doc: Document<'d>, _: ()) -> Self::State<'d> {
+    fn start<'d>(doc: Document<'d, Self::Fields>, _: ()) -> Self::State<'d> {
         let value = doc
-            .u64(0)
+            .field(0)
+            .and_then(|value| value.ok_or(sark_json::Error::Invalid)?.u64())
             .map(|value| Self { value })
             .map_err(parsing::Error::from);
         Ready::try_new(value, doc)
@@ -279,21 +272,19 @@ pub struct Wide {
 }
 
 impl Decode for Wide {
-    type State<'d> = Ready<'d, Self>;
-    const ORDER: Order = Order::Unordered;
-
-    fn fields<'d>() -> &'d [Field<'d>] {
-        const FIELDS: [Field<'static>; 64] = {
-            let mut fields = [Field::new(b"other", Projection::None); 64];
+    type State<'d> = Ready<'d, Self, Self::Fields>;
+    type Fields = segment::Fields<64>;
+    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> =
+        &Schema::new(Order::Unordered, {
+            let mut fields = [Field::new(b"valuez", Projection::None); 64];
             fields[63] = Field::new(b"value", Projection::Scalar);
             fields
-        };
-        &FIELDS
-    }
+        });
 
-    fn start<'d>(doc: Document<'d>, _: ()) -> Self::State<'d> {
+    fn start<'d>(doc: Document<'d, Self::Fields>, _: ()) -> Self::State<'d> {
         let value = doc
-            .u64(63)
+            .field(63)
+            .and_then(|value| value.ok_or(sark_json::Error::Invalid)?.u64())
             .map(|value| Self { value })
             .map_err(parsing::Error::from);
         Ready::try_new(value, doc)

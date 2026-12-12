@@ -30,6 +30,10 @@ impl Limit {
         self.body_bytes
     }
 
+    pub const fn is_bodyless(&self) -> bool {
+        matches!(self.framing.body_axis, Axis::ForbiddenContent)
+    }
+
     pub const NO_CONTENT: Self = Self {
         body_bytes: 0,
         framing: Framing {

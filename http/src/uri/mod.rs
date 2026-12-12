@@ -6,13 +6,13 @@ pub mod path;
 mod scheme;
 pub mod target;
 
-use core::{net, num::NonZero};
+use core::net;
 
 pub use error::Error;
 pub use host::Host;
 pub use scheme::Scheme;
 
-use crate::field::metadata::map::record;
+use crate::field::{metadata::map::record, scan};
 
 /// An admitted decimal port outside the transport's `u16` domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +30,7 @@ impl<'a> Authority<'a> {
     }
 
     pub fn parse(value: &'a [u8]) -> Result<Self, Error> {
-        let (host, port) = authority(value)?;
+        let (host, port) = parts(value, host_end(value)?)?;
         Ok(Self { host, port })
     }
 
@@ -40,14 +40,12 @@ impl<'a> Authority<'a> {
     }
 
     pub fn is_same(self, other: Self, scheme: Scheme) -> bool {
-        self.spanned().is_same(other.spanned(), scheme)
+        let left = self.spanned();
+        let right = other.spanned();
+        left.is_same(&right, &left.borrowed(), &right.borrowed(), scheme)
     }
 
-    pub fn compare_span(self, other: record::Span<'_>, scheme: Scheme) -> Result<bool, Error> {
-        Ok(self.spanned().is_same(Parsed::parse(other)?, scheme))
-    }
-
-    pub(crate) fn spanned(self) -> Parsed<'a> {
+    fn spanned(self) -> Parsed<'a> {
         Parsed {
             host: record::Span::from_slice(self.host),
             port: self.port.map(record::Span::from_slice),
@@ -56,18 +54,6 @@ impl<'a> Authority<'a> {
 
     pub const fn host(self) -> &'a [u8] {
         self.host
-    }
-
-    pub fn hostname(self) -> &'a [u8] {
-        if let Some(host) = self
-            .host
-            .strip_prefix(b"[")
-            .and_then(|host| host.strip_suffix(b"]"))
-        {
-            host
-        } else {
-            self.host
-        }
     }
 
     pub const fn port(self) -> Option<&'a [u8]> {
@@ -110,54 +96,65 @@ impl<'a> Authority<'a> {
         if let Some(ip) = parser::Parser::new(span).v6().map(net::IpAddr::V6) {
             return Ok(ip);
         }
-        let mut name = value.iter();
-        let _ = registered::<false>(&mut name);
-        if !value.is_empty() && name.as_slice().is_empty() {
+        let end = value.after::<{ scan::REGISTERED }>();
+        let (name, _) = escaped::<false, _>((end, end));
+        if !value.is_empty() && name.is_empty() {
             Err(Host::Name)
         } else {
             Err(Host::Invalid)
         }
     }
-
-    pub(crate) fn is_ip(value: &[u8]) -> bool {
-        let value = record::Span::from_slice(value);
-        is_future_span(value) || parser::Parser::new(value).v6().is_some()
-    }
 }
 
-/// Authority admission retained on its exact immutable record span.
-pub(crate) struct Parsed<'a> {
+struct Parsed<'a> {
     host: record::Span<'a>,
     port: Option<record::Span<'a>>,
 }
 
-impl<'a> Parsed<'a> {
-    pub(crate) fn parse(value: record::Span<'a>) -> Result<Self, Error> {
-        let (host, port) = authority(value)?;
-        Ok(Self { host, port })
+impl Parsed<'_> {
+    fn borrowed(&self) -> name::Kind<()> {
+        if self.host.get(0) != Some(b'[') {
+            name::Kind::Registered
+        } else if matches!(self.host.get(1), Some(b'V' | b'v')) {
+            name::Kind::Future
+        } else {
+            name::Kind::V6(())
+        }
     }
 
-    /// Whether this admitted authority has a nonempty explicit decimal port.
-    pub(crate) fn has_port(self) -> bool {
-        self.port.is_some_and(|port| !port.is_empty())
-    }
-
-    pub(crate) fn is_same(&self, other: Parsed<'_>, scheme: Scheme) -> bool {
-        name::is_same(self.host, other.host) && port(self.port, scheme) == port(other.port, scheme)
+    fn is_same(
+        &self,
+        other: &Parsed<'_>,
+        left: &name::Kind<impl name::Address>,
+        right: &name::Kind<impl name::Address>,
+        scheme: Scheme,
+    ) -> bool {
+        left.matches(self.host, right, other.host)
+            && port(self.port, scheme) == port(other.port, scheme)
     }
 }
 
 /// Borrowed URI bytes: one contiguous slice or one two-segment record
 /// span, whose geometry [`Source::sub`] proves once for every later use.
-trait Source<'a>: Copy {
+pub(crate) trait Source<'a>: Copy {
     fn span(self) -> record::Span<'a>;
-
-    fn locate(self, start: usize, _: bool) -> path::Progress {
-        path::Progress::Tail(start)
-    }
 
     /// The bytes in `start..end`, or `None` when that range is not inside `self`.
     fn sub(self, start: usize, end: usize) -> Option<Self>;
+
+    fn after<const CLASS: u8>(self) -> Self;
+
+    fn name_port(self, started: bool) -> (Self, Self) {
+        let name = self.after::<{ scan::REGISTERED }>();
+        if (started || name.len() != self.len())
+            && name.get(0) == Some(b':')
+            && let Some(port) = name.sub(1, name.len())
+        {
+            (name, port.after::<{ scan::DIGITS }>())
+        } else {
+            (name, name)
+        }
+    }
 
     fn len(self) -> usize {
         self.span().len()
@@ -177,8 +174,12 @@ impl<'a> Source<'a> for &'a [u8] {
         self.get(start..end)
     }
 
-    fn locate(self, start: usize, query: bool) -> path::Progress {
-        path::Scan::new(self).locate(start, query)
+    fn after<const CLASS: u8>(self) -> Self {
+        scan::after::<CLASS>(self)
+    }
+
+    fn name_port(self, started: bool) -> (Self, Self) {
+        scan::colon::<{ scan::REGISTERED }, { scan::DIGITS }>(self, started)
     }
 }
 
@@ -190,10 +191,17 @@ impl<'a> Source<'a> for record::Span<'a> {
     fn sub(self, start: usize, end: usize) -> Option<Self> {
         record::Span::slice(self, start..end)
     }
+
+    fn after<const CLASS: u8>(self) -> Self {
+        let (first, second) = self.parts();
+        match scan::after::<CLASS>(first) {
+            [] => Self::from_slice(scan::after::<CLASS>(second)),
+            rest => Self::new(rest, second),
+        }
+    }
 }
 
-fn authority<'a, S: Source<'a>>(value: S) -> Result<(S, Option<S>), Error> {
-    let end = host_end(value)?;
+fn parts<'a, S: Source<'a>>(value: S, end: usize) -> Result<(S, Option<S>), Error> {
     let len = value.len();
     if end == len {
         return Ok((value, None));
@@ -203,31 +211,81 @@ fn authority<'a, S: Source<'a>>(value: S) -> Result<(S, Option<S>), Error> {
 }
 
 fn host_end<'a>(value: impl Source<'a>) -> Result<usize, Error> {
-    let span = value.span();
-    if span.is_empty() {
-        return Err(Error::Empty);
+    Ok(Origin::parse(value, &mut None)?.end)
+}
+
+pub(crate) struct Origin {
+    end: usize,
+    host: name::Kind<net::Ipv6Addr>,
+}
+
+impl Origin {
+    pub(crate) fn has_port(&self, len: usize) -> bool {
+        len - self.end > 1
     }
-    let mut rest = span.iter();
-    if value.get(0) == Some(b'[') {
-        let close = rest
-            .position(|&byte| byte == b']')
-            .ok_or(Error::InvalidHost)?;
-        let ip = value.sub(1, close).ok_or(Error::InvalidHost)?.span();
-        if close == 1 || (!is_future_span(ip) && parser::Parser::new(ip).v6().is_none()) {
-            return Err(Error::InvalidHost);
+
+    pub(crate) fn matches(
+        &self,
+        saved: &[u8],
+        incoming: &Self,
+        value: record::Span<'_>,
+        scheme: Scheme,
+    ) -> bool {
+        let Ok(left) = self.spanned(record::Span::from_slice(saved)) else {
+            return false;
+        };
+        incoming
+            .spanned(value)
+            .is_ok_and(|right| left.is_same(&right, &self.host, &incoming.host, scheme))
+    }
+
+    fn spanned<'a>(&self, value: record::Span<'a>) -> Result<Parsed<'a>, Error> {
+        let (host, port) = parts(value, self.end)?;
+        Ok(Parsed { host, port })
+    }
+
+    pub(crate) fn parse<'a>(
+        value: impl Source<'a>,
+        output: &mut Option<Self>,
+    ) -> Result<&Self, Error> {
+        let span = value.span();
+        if span.is_empty() {
+            return Err(Error::Empty);
         }
-        if let Some(&byte) = rest.next()
-            && (byte != b':' || !rest.all(u8::is_ascii_digit))
-        {
-            return Err(Error::InvalidPort);
+        if value.get(0) == Some(b'[') {
+            let mut rest = span.iter();
+            let close = rest
+                .position(|&byte| byte == b']')
+                .filter(|close| *close > 1)
+                .ok_or(Error::InvalidHost)?;
+            let ip = value.sub(1, close).ok_or(Error::InvalidHost)?.span();
+            let host = if is_future_span(ip) {
+                name::Kind::Future
+            } else {
+                name::Kind::V6(parser::Parser::new(ip).v6().ok_or(Error::InvalidHost)?)
+            };
+            if let Some(&byte) = rest.next()
+                && (byte != b':' || !rest.all(u8::is_ascii_digit))
+            {
+                return Err(Error::InvalidPort);
+            }
+            Ok(output.insert(Self {
+                end: close + 1,
+                host,
+            }))
+        } else {
+            let (name, rest) = escaped::<true, _>(value.name_port(false));
+            if !rest.span().is_empty() {
+                return Err(registered_error(
+                    name.len() != rest.len(),
+                    rest.span().iter().copied(),
+                ));
+            }
+            Ok(output.insert(Self {
+                end: span.len() - name.len(),
+                host: name::Kind::Registered,
+            }))
         }
-        Ok(close + 1)
-    } else {
-        let port = registered::<true>(&mut rest);
-        if rest.clone().next().is_some() {
-            return Err(registered_error(port.is_some(), rest.copied()));
-        }
-        Ok(port.map_or(span.len(), NonZero::get))
     }
 }
 
@@ -248,35 +306,22 @@ fn port(port: Option<record::Span<'_>>, scheme: Scheme) -> Option<record::Span<'
     }
 }
 
-pub(crate) fn registered<'a, const WITH_PORT: bool>(
-    rest: &mut (impl Iterator<Item = &'a u8> + Clone),
-) -> Option<NonZero<usize>> {
-    let mut used = 0;
-    let mut port = None;
-    let mut next = rest.clone();
-    while let Some(&byte) = next.next() {
-        if is_reg_byte(byte) {
-            used += 1;
-        } else if byte == b'%'
-            && next.next().is_some_and(u8::is_ascii_hexdigit)
-            && next.next().is_some_and(u8::is_ascii_hexdigit)
-        {
-            used += 3;
+pub(crate) fn escaped<'a, const WITH_PORT: bool, S: Source<'a>>(
+    (mut name, mut end): (S, S),
+) -> (S, S) {
+    while name.get(0) == Some(b'%')
+        && name.get(1).is_some_and(|b| b.is_ascii_hexdigit())
+        && name.get(2).is_some_and(|b| b.is_ascii_hexdigit())
+        && let Some(next) = name.sub(3, name.len())
+    {
+        (name, end) = if WITH_PORT {
+            next.name_port(true)
         } else {
-            if WITH_PORT
-                && byte == b':'
-                && let Some(len) = NonZero::new(used)
-            {
-                port = Some(len);
-                used += 1 + next.take_while(|byte| byte.is_ascii_digit()).count();
-            }
-            break;
-        }
+            let tail = next.after::<{ scan::REGISTERED }>();
+            (tail, tail)
+        };
     }
-    if used != 0 {
-        rest.nth(used - 1);
-    }
-    port
+    (name, end)
 }
 
 pub(crate) fn registered_error(port: bool, mut tail: impl Iterator<Item = u8>) -> Error {
@@ -287,7 +332,7 @@ pub(crate) fn registered_error(port: bool, mut tail: impl Iterator<Item = u8>) -
     }
 }
 
-fn is_reg_byte(byte: u8) -> bool {
+pub(crate) const fn is_reg_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         | (byte.wrapping_sub(b'&') <= b'.' - b'&')
         | matches!(byte, b'!' | b'$' | b';' | b'=' | b'_' | b'~')

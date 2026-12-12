@@ -7,7 +7,6 @@ use crate::{
     parsing::Depth,
     source::{
         atom::{Atom, ValueKind},
-        outputs,
         string::{Checked, String},
     },
 };
@@ -22,9 +21,7 @@ pub trait Input {
     fn ws(&self, index: &mut usize);
     fn take_byte(&self, index: &mut usize, want: u8) -> Taken;
     fn expect_byte(&self, index: &mut usize, want: u8) -> crate::Result<()>;
-    fn expect_prop(&self, index: &mut usize, first: bool, want: &[u8]) -> crate::Result<()>;
     fn finish(&self, index: &mut usize) -> crate::Result<()>;
-    fn name(&self, index: &mut usize) -> crate::Result<Name<'_>>;
     fn take_null(&self, index: &mut usize) -> Taken;
     fn skip_value(&self, index: &mut usize) -> crate::Result<()>;
     #[doc(hidden)]
@@ -59,12 +56,6 @@ impl Input for [u8] {
         Ok(())
     }
 
-    fn expect_prop(&self, index: &mut usize, first: bool, want: &[u8]) -> crate::Result<()> {
-        let next = prop_at(self, *index, first, want)?;
-        *index = next;
-        Ok(())
-    }
-
     fn finish(&self, index: &mut usize) -> crate::Result<()> {
         let next = ws_at(self, *index);
         if next != self.len() {
@@ -74,17 +65,13 @@ impl Input for [u8] {
         Ok(())
     }
 
-    fn name(&self, index: &mut usize) -> crate::Result<Name<'_>> {
-        self.string_span(index).map(Name::new)
-    }
-
     fn take_null(&self, index: &mut usize) -> Taken {
-        match null_at(self, *index) {
-            Some(next) => {
-                *index = next;
+        match index.checked_add(4) {
+            Some(end) if self.get(*index..end) == Some(b"null") => {
+                *index = end;
                 Taken::Yes
             }
-            None => Taken::No,
+            _ => Taken::No,
         }
     }
 
@@ -126,9 +113,13 @@ impl Input for [u8] {
     }
 
     fn parse_bool(&self, index: &mut usize) -> crate::Result<bool> {
-        let (value, next) = bool_at(self, *index)?;
+        let first = *self.get(*index).ok_or(Error::Invalid)?;
+        if !matches!(first, b't' | b'f') {
+            return Err(Error::Invalid);
+        }
+        let (kind, next) = atom_with::<false>(self, *index, first, None)?;
         *index = next;
-        Ok(value)
+        Ok(matches!(kind, ValueKind::True))
     }
 }
 
@@ -151,54 +142,9 @@ pub struct StringSpan<'a> {
 }
 
 #[doc(hidden)]
-pub struct Name<'a> {
-    content: Content<'a>,
-    decoded_len: usize,
-    escaped: bool,
-}
-
-impl<'a> Name<'a> {
-    fn new(span: StringSpan<'a>) -> Self {
-        Self {
-            content: span.content,
-            decoded_len: span.decoded_len,
-            escaped: span.escaped,
-        }
-    }
-
-    pub const fn len(&self) -> usize {
-        self.decoded_len
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.decoded_len == 0
-    }
-
-    pub fn is_equal(&self, expected: &[u8]) -> bool {
-        if !self.escaped {
-            return self.content.bytes() == expected;
-        }
-        if self.decoded_len != expected.len() {
-            return false;
-        }
-        outputs::Decoder::new(self.content).eq(expected.iter().copied())
-    }
-}
-
-fn prop_at(input: &[u8], index: usize, first: bool, want: &[u8]) -> crate::Result<usize> {
-    let mut next = ws_at(input, index);
-    if !first {
-        next = byte_at(input, next, b',').ok_or(Error::Invalid)?;
-        next = ws_at(input, next);
-    }
-    let span = StringSpan::parse(input, next, None)?;
-    let end = span.end + 1;
-    if !Name::new(span).is_equal(want) {
-        return Err(Error::Invalid);
-    }
-    next = ws_at(input, end);
-    next = byte_at(input, next, b':').ok_or(Error::Invalid)?;
-    Ok(ws_at(input, next))
+pub enum Name<'a> {
+    Plain(&'a [u8]),
+    Field(Option<usize>),
 }
 
 #[derive(Clone, Copy)]
@@ -279,10 +225,7 @@ fn value_with<const UTF8: bool>(
     match first {
         b'"' => Ok(StringSpan::scan::<UTF8>(rest, index + 1, limit)?.end + 1),
         b'{' | b'[' => group_after::<UTF8>(rest, index + 1, first, limit, depth),
-        b't' | b'f' | b'n' | b'-' | b'0'..=b'9' => {
-            Ok(atom_with::<false>(input, index, first, limit)?.1)
-        }
-        _ => Err(Error::Invalid),
+        _ => Ok(atom_with::<false>(input, index, first, limit)?.1),
     }
 }
 
@@ -293,17 +236,18 @@ fn atom_with<const INTEGER: bool>(
     limit: Option<Limit>,
 ) -> crate::Result<(ValueKind, usize)> {
     let mut atom = Atom::new(first, INTEGER)?;
-    let mut next = index;
-    while let Some(&byte) = input.get(next) {
-        if is_whitespace(byte) || matches!(byte, b',' | b'}' | b']') {
-            break;
-        }
-        atom = atom.step(byte)?;
+    let mut next = index + 1;
+    loop {
         if INTEGER && !matches!(atom, Atom::Number { value: Some(_), .. }) {
             return Err(Error::Invalid);
         }
-        next += 1;
         check_limit(limit, next)?;
+        let Some(&byte) = input.get(next) else { break };
+        if is_delimiter(byte) {
+            break;
+        }
+        atom = atom.step(byte)?;
+        next += 1;
     }
     Ok((atom.finish()?, next))
 }
@@ -322,7 +266,7 @@ impl<'a> StringSpan<'a> {
         limit: Option<Limit>,
     ) -> crate::Result<Self> {
         let body = limit.map_or(rest, |limit| limit.after_open(rest));
-        let mut string = String::<Checked<UTF8>>::new();
+        let mut string = String::<Checked<UTF8>, true>::new();
         let mut suffix = body;
         loop {
             let skipped = string.skip(suffix);
@@ -359,30 +303,17 @@ fn group_after<const UTF8: bool>(
     check_limit(limit, start)?;
     let mut nesting = Nesting::<UTF8>::start_depth(open, depth)?;
     let body = limit.map_or(rest, |limit| limit.after_open(rest));
-    let mut suffix = body;
-    while let Some([byte, tail @ ..]) = suffix.get(nesting.skip(suffix).len()..) {
-        suffix = tail;
-        if nesting.step(*byte)? {
-            let end = start + (body.len() - tail.len());
-            check_limit(limit, end)?;
-            return Ok(end);
-        }
+    if let Some(consumed) = nesting.finish_in(body)? {
+        let end = start + consumed;
+        check_limit(limit, end)?;
+        return Ok(end);
     }
     check_limit(limit, start + body.len())?;
     Err(Error::Invalid)
 }
 
-fn bool_at(input: &[u8], index: usize) -> crate::Result<(bool, usize)> {
-    let first = *input.get(index).ok_or(Error::Invalid)?;
-    if !matches!(first, b't' | b'f') {
-        return Err(Error::Invalid);
-    }
-    let (kind, next) = atom_with::<false>(input, index, first, None)?;
-    match kind {
-        ValueKind::True => Ok((true, next)),
-        ValueKind::False => Ok((false, next)),
-        _ => Err(Error::Invalid),
-    }
+pub(crate) const fn is_delimiter(byte: u8) -> bool {
+    is_whitespace(byte) || matches!(byte, b',' | b'}' | b']')
 }
 
 pub(crate) const fn is_whitespace(byte: u8) -> bool {
@@ -403,11 +334,6 @@ fn byte_at(input: &[u8], index: usize, want: u8) -> Option<usize> {
     } else {
         None
     }
-}
-
-fn null_at(input: &[u8], index: usize) -> Option<usize> {
-    let end = index.checked_add(4)?;
-    (input.get(index..end) == Some(b"null")).then_some(end)
 }
 
 const _: () = assert!(size_of::<Taken>() == size_of::<bool>());

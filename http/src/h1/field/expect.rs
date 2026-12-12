@@ -1,4 +1,7 @@
-use crate::{field, h1::framing};
+use crate::{
+    field,
+    h1::{framing, head::line::Version},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -45,16 +48,24 @@ impl State {
     }
 
     pub const fn finish(self, body: framing::RequestBody) -> Result<Decision, Error> {
+        self.for_version(Version::Eleven, body)
+    }
+
+    pub(in crate::h1) const fn for_version(
+        self,
+        version: Version,
+        body: framing::RequestBody,
+    ) -> Result<Decision, Error> {
+        if self.0 == 0 || matches!(version, Version::Ten) {
+            return Ok(Decision::None);
+        }
         if self.0 & Self::UNSUPPORTED != 0 {
             return Err(Error::Unsupported);
         }
-        Ok(
-            if self.0 & Self::CONTINUE != 0 && !matches!(body, framing::RequestBody::Empty) {
-                Decision::Continue
-            } else {
-                Decision::None
-            },
-        )
+        Ok(match body {
+            framing::RequestBody::Empty => Decision::None,
+            _ => Decision::Continue,
+        })
     }
 }
 

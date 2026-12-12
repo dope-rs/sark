@@ -19,7 +19,7 @@ impl<S> StreamSlot<S> for () {
     }
 }
 
-impl<'a, S> StreamSlot<S> for slot::raw::Vacant<'a, S> {
+impl<'a, S> StreamSlot<S> for slot::Vacant<'a, S> {
     type Owner = Option<slot::Occupied<'a, S>>;
 
     fn insert(self, source: Option<S>) -> Self::Owner {
@@ -27,9 +27,7 @@ impl<'a, S> StreamSlot<S> for slot::raw::Vacant<'a, S> {
     }
 }
 
-impl<'a, Tag, S, Held> StreamSlot<S>
-    for (slot::raw::Vacant<'a, super::Body<Tag, S, Held>>, Tag, Held)
-{
+impl<'a, Tag, S, Held> StreamSlot<S> for (slot::Vacant<'a, super::Body<Tag, S, Held>>, Tag, Held) {
     type Owner = Option<slot::Occupied<'a, super::Body<Tag, S, Held>>>;
 
     fn insert(self, source: Option<S>) -> Self::Owner {
@@ -38,8 +36,12 @@ impl<'a, Tag, S, Held> StreamSlot<S>
     }
 }
 
-impl<'a, 's, 'd, F, D, A: slab::Storage, Tag, S> StreamSlot<S>
-    for (direct::raw::Admit<'a, 's, 'd, F, D, A>, Tag)
+impl<'a, 's, 'd, F, D, A: slab::Storage, Tag, S, const COUNT: usize> StreamSlot<S>
+    for (
+        direct::raw::Admit<'a, 's, 'd, F, D, A>,
+        Tag,
+        super::Available<'_, COUNT>,
+    )
 where
     F: From<super::Body<Tag, S, ()>>,
 {
@@ -49,18 +51,20 @@ where
     )>;
 
     fn insert(self, source: Option<S>) -> Self::Owner {
-        let (place, tag) = self;
+        let (place, tag, quota) = self;
         source.map(|stream| {
-            place.insert(F::from(super::Body {
+            let member = place.insert(F::from(super::Body {
                 tag,
                 held: (),
                 stream,
-            }))
+            }));
+            quota.charge();
+            member
         })
     }
 }
 
-impl<F, S> StreamSlot<S> for (slot::raw::Vacant<'_, F>, ()) {
+impl<F, S> StreamSlot<S> for (slot::Vacant<'_, F>, ()) {
     type Owner = Option<(Infallible, Infallible)>;
 
     fn insert(self, source: Option<S>) -> Self::Owner {
@@ -69,7 +73,7 @@ impl<F, S> StreamSlot<S> for (slot::raw::Vacant<'_, F>, ()) {
     }
 }
 
-impl<F, Tag, S> StreamSlot<S> for (slot::raw::Vacant<'_, F>, (Tag,))
+impl<F, Tag, S> StreamSlot<S> for (slot::Vacant<'_, F>, (Tag,))
 where
     F: From<super::Body<Tag, S, ()>>,
 {

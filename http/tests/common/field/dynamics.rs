@@ -1,10 +1,17 @@
 use std::{iter, num::NonZero};
 
 use dope_core::driver::Seed;
-use sark_http::payload::compress::dynamic::{
-    ENTRY_OVERHEAD, hash,
-    insert::{self, write},
-    mode, table,
+use sark_http::{
+    field::metadata::map::record::{Entry, Match},
+    payload::compress::dynamic::{
+        ENTRY_OVERHEAD, hash,
+        insert::{self, write},
+        mode,
+        table::{
+            self,
+            delta::{Draft, Failure, buffer::Storage},
+        },
+    },
 };
 
 pub const NAME: &[u8] = b"x";
@@ -44,6 +51,27 @@ impl Insert for table::Table<mode::Staged> {
         writer.push(value).map_err(Error::Write)?;
         writer.commit();
         Ok(())
+    }
+}
+
+pub trait Direct {
+    fn find(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Match<usize>;
+    fn insert(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Result<(), Failure>;
+}
+
+impl Direct for table::Table<mode::Direct> {
+    fn find(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Match<usize> {
+        let mut draft = Draft::new(self, pending);
+        let found = draft.query(Entry::new(name, value)).both_index();
+        draft.rollback();
+        found
+    }
+
+    fn insert(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Result<(), Failure> {
+        let mut draft = Draft::new(self, pending);
+        let outcome = draft.query(Entry::new(name, value)).try_insert::<true>();
+        draft.finish().apply();
+        outcome
     }
 }
 

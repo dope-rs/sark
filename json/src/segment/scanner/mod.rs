@@ -3,14 +3,15 @@ use std::{mem, num::NonZero, task::Poll};
 use o3::buffer::segments;
 
 use crate::segment::{
-    input, is_overlap,
+    Entry, input, is_overlap,
     state::{Pin, Value},
 };
 mod plan;
 mod prepared;
 mod scan;
+pub(super) use plan::Plan;
 pub(super) use prepared::Prepared;
-pub(super) use scan::Scanning;
+pub(super) use scan::{Object, Scanning};
 
 pub(super) struct Released {
     pub(super) bytes: usize,
@@ -52,19 +53,16 @@ impl Stream {
             released: Released::new(),
         }
     }
-    fn advance(&mut self, next: input::Position) {
-        self.release = next;
-        self.field = 0;
-    }
     fn restart(&mut self) {
         self.release = input::Position::START;
         self.field = 0;
     }
-    /// Charges each comparison and owner release to the same work budget.
+    /// Each unit advances one owner or one retained field in original input order.
     fn reap(
         &mut self,
         input: &mut input::Input<'_>,
-        fields: &[Option<Value>],
+        fields: &[Entry],
+        retained: usize,
         end: input::Position,
         pin: Pin,
         budget: &mut usize,
@@ -79,7 +77,7 @@ impl Stream {
             let next = part.next;
             let Some(bytes) = NonZero::new(part.len()) else {
                 *budget -= 1;
-                self.advance(next);
+                self.release = next;
                 continue;
             };
             let range = &part.range;
@@ -88,27 +86,28 @@ impl Stream {
             {
                 return Poll::Ready(());
             }
-            let mut retained = false;
-            while let Some(value) = fields.get(self.field) {
-                if *budget == 0 {
-                    return Poll::Pending;
-                }
-                *budget -= 1;
-                self.field += 1;
-                if value.as_ref().is_some_and(|value| value.is_retained(range)) {
-                    retained = true;
-                    break;
+            *budget -= 1;
+            if let Some(entry) = fields[..retained].get(self.field) {
+                let original = fields[entry.retained]
+                    .value
+                    .as_ref()
+                    .and_then(Value::original);
+                match original {
+                    Some(original) if original.end > range.start => {
+                        if original.start < range.end {
+                            self.release = next;
+                            continue;
+                        }
+                    }
+                    _ => {
+                        self.field += 1;
+                        continue;
+                    }
                 }
             }
-            if !retained {
-                if *budget == 0 {
-                    return Poll::Pending;
-                }
-                *budget -= 1;
-                part.clear();
-                self.released.record(bytes.get());
-            }
-            self.advance(next);
+            part.clear();
+            self.released.record(bytes.get());
+            self.release = next;
         }
         Poll::Ready(())
     }

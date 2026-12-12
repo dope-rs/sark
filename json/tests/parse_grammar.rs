@@ -1,10 +1,10 @@
 use std::num::NonZero;
-use std::{ops::ControlFlow, task::Poll};
 pub mod common;
 
 use common::{
     Bytes as _,
     decode::{self, General, Selective},
+    segment::DecoderExt as _,
 };
 use sark_json::{
     Error,
@@ -20,14 +20,7 @@ fn raw_value_spans() {
         assert!(borrowed.number.as_slice().is_within(input));
         let mut decoder =
             Decoder::<General>::new(input.try_segments().expect("segments")).expect("decoder");
-        let value = loop {
-            match decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())) {
-                Poll::Pending => {}
-                Poll::Ready(Ok(ControlFlow::Break(((), value)))) => break Some(value),
-                _ => break None,
-            }
-        }
-        .expect("decode");
+        let value = decoder.finish(NonZero::<usize>::MIN).expect("decode");
         assert_eq!(value.number.as_slice(), expected);
     }
 }
@@ -41,15 +34,10 @@ fn validate_ignored_values() {
         ));
         let mut decoder =
             Decoder::<Selective>::new(input.try_segments().expect("segments")).expect("decoder");
-        let error = loop {
-            match decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())) {
-                Poll::Pending => {}
-                Poll::Ready(Err(error)) => break Some(error),
-                _ => break None,
-            }
-        }
-        .expect("failure");
-        assert!(matches!(error, parsing::Error::Parse(Error::Invalid)));
+        assert!(matches!(
+            decoder.finish(NonZero::<usize>::MIN),
+            Err(parsing::Error::Parse(Error::Invalid))
+        ));
     }
 }
 
@@ -60,14 +48,7 @@ fn unicode_segments() {
     let mut decoder =
         Decoder::<decode::Strings>::new(decode::UNICODE.try_segments().expect("segments"))
             .expect("decoder");
-    let value = loop {
-        match decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())) {
-            Poll::Pending => {}
-            Poll::Ready(Ok(ControlFlow::Break(((), value)))) => break Some(value),
-            _ => break None,
-        }
-    }
-    .expect("unicode");
+    let value = decoder.finish(NonZero::<usize>::MIN).expect("unicode");
     assert_eq!(value.values[0].as_slice(), decode::DECODED);
     assert_eq!(value.values[1].as_slice(), b"plain");
 }

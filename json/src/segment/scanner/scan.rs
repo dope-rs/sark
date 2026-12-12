@@ -2,141 +2,112 @@ use std::{mem, num::NonZero, ops::ControlFlow, task::Poll};
 
 use crate::{
     Error, Nesting,
-    input::Taken,
+    input::is_delimiter,
     segment::{
-        self, Atom, Capture, Cursor, Document, Order, Projection, Release, State, ValueKind,
-        input::Input, is_delimiter, state::Name,
+        self, Atom, Capture, Cursor, Document, Field, Layout, Names, Order, Projection, Release,
+        State, ValueKind, input::Input, state::name::Name,
     },
     source::string,
 };
 
-pub(in crate::segment) struct Scanning<'d> {
+pub(in crate::segment) struct Scanning<'d, F: Layout> {
     pub(in crate::segment) input: Input<'d>,
     pub(in crate::segment) cursor: Cursor,
-    pub(in crate::segment) state: State,
-    pub(in crate::segment) selection: segment::raw::Table<'d>,
+    pub(in crate::segment) object: Object<'d, F>,
     pub(in crate::segment) stream: super::Stream,
 }
 
-impl Scanning<'_> {
-    pub(super) fn skip(&mut self, budget: usize) -> usize {
-        let Some(chunk) = self.cursor.chunk(&self.input) else {
-            return 0;
-        };
-        let full = chunk.bytes();
-        let skipped = self.state.skip(&full[..full.len().min(budget)]);
-        let consumed = skipped.len();
-        if consumed != 0 {
-            self.cursor.advance(chunk.advance(skipped));
-        }
-        consumed
-    }
+pub(in crate::segment) struct Object<'d, F: Layout> {
+    pub(in crate::segment) state: State<'d>,
+    pub(in crate::segment) selection: segment::raw::Selection<F>,
+}
 
-    pub(super) fn transition(&mut self, budget: &mut usize) -> crate::Result<()> {
-        let before = self.cursor.absolute;
-        let state = mem::replace(&mut self.state, State::Done);
-        if let State::Select(name) = state {
-            self.state = name.step(
-                &self.input,
-                self.selection.fields,
-                self.selection.order,
-                &mut self.selection.next,
-                budget,
-            )?;
-            return Ok(());
-        }
-        self.state = match state {
-            State::Leading => {
-                if self.cursor.take(&self.input, b'{') == Taken::No {
+impl<'d, F: Layout> Object<'d, F> {
+    pub(in crate::segment) fn advance<const ROW: bool>(
+        phase: &mut State<'d>,
+        table: &mut segment::raw::Selection<F>,
+        schema: &'d Names<[Field<'d>]>,
+        input: &Input<'_>,
+        cursor: &mut Cursor,
+        origin: &Cursor,
+        left: &mut usize,
+    ) -> crate::Result<()> {
+        let next = if let Some(chunk) = cursor.chunk(input) {
+            let bytes = chunk.bytes();
+            let skipped = phase.skip(&bytes[..bytes.len().min(*left)], schema.first.as_ref());
+            if !skipped.is_empty() {
+                cursor.advance(chunk.advance(skipped));
+                *left -= skipped.len();
+                return Ok(());
+            }
+            chunk.read()
+        } else {
+            None
+        };
+        *left -= 1;
+        let (byte, advance) = next.unzip();
+        let offset = cursor.absolute - origin.absolute;
+        let state = mem::replace(phase, State::Done);
+        *phase = match (state, byte) {
+            (State::Leading, Some(b'{')) => State::NameOrEnd,
+            (State::NameOrEnd, Some(b'}')) => {
+                if matches!(schema.order, Order::Ordered) && table.next != schema.fields.len() {
                     return Err(Error::Invalid);
                 }
-                State::NameOrEnd
+                State::Trailing
             }
-            State::NameOrEnd => {
-                if self.cursor.take(&self.input, b'}') == Taken::Yes {
-                    if matches!(self.selection.order, Order::Ordered)
-                        && self.selection.next != self.selection.fields.len()
-                    {
-                        return Err(Error::Invalid);
-                    }
-                    State::Trailing
-                } else if self.selection.comma {
-                    if self.cursor.take(&self.input, b',') == Taken::No {
-                        return Err(Error::Invalid);
-                    }
-                    State::NameStart
+            (State::NameOrEnd, Some(byte)) if table.comma => {
+                if byte != b',' {
+                    return Err(Error::Invalid);
+                }
+                State::NameStart
+            }
+            (State::NameOrEnd | State::NameStart, Some(b'"')) => {
+                State::Name(Name::new(schema, table.next, input.is_admitted()))
+            }
+            (State::Name(mut name), Some(byte)) => {
+                if name.step(byte, schema.first.as_ref())? {
+                    State::Colon(name.selected())
                 } else {
-                    if self.cursor.take(&self.input, b'"') == Taken::No {
+                    State::Name(name)
+                }
+            }
+            (State::Colon(field), Some(b':')) => {
+                if matches!(schema.order, Order::Ordered) {
+                    if field.is_some() {
+                        table.next += 1;
+                    } else if ROW && !input.is_admitted() {
+                        table.next = usize::MAX;
+                    } else {
                         return Err(Error::Invalid);
                     }
-                    State::Name {
-                        start: self.cursor.absolute,
-                        string: string::Scan::new(self.input.is_admitted()),
-                    }
                 }
+                State::ValueStart(field)
             }
-            State::NameStart => {
-                if self.cursor.take(&self.input, b'"') == Taken::No {
-                    return Err(Error::Invalid);
-                }
-                State::Name {
-                    start: self.cursor.absolute,
-                    string: string::Scan::new(self.input.is_admitted()),
-                }
-            }
-            State::Name { start, mut string } => {
-                let (byte, advance) = self.cursor.read(&self.input).ok_or(Error::Invalid)?;
-                self.cursor.advance(advance);
-                if string.step(byte)?.is_none() {
-                    State::Colon {
-                        name: start..self.cursor.absolute - 1,
-                        escaped: string.removed() != 0,
-                    }
-                } else {
-                    State::Name { start, string }
-                }
-            }
-            State::Colon { name, escaped } => {
-                if self.cursor.take(&self.input, b':') == Taken::No {
-                    return Err(Error::Invalid);
-                }
-                let field = match self.selection.order {
-                    Order::Unordered => 0,
-                    Order::Ordered => self.selection.next,
-                };
-                let cursor = Cursor::at(&self.input, name.start).ok_or(Error::Invalid)?;
-                State::Select(Name::new(cursor, name.end, escaped, field))
-            }
-            State::ValueStart {
-                field,
-                projection: mode,
-            } => {
-                let (byte, advance) = self.cursor.read(&self.input).ok_or(Error::Invalid)?;
-                let field = field.filter(|&index| {
-                    !self
-                        .selection
+            (State::ValueStart(field), Some(byte)) => {
+                let mode = field.map_or(Projection::None, |field| field.projection);
+                let field = field.map(|field| field.index).filter(|&index| {
+                    table
                         .values
                         .get(index)
-                        .is_some_and(Option::is_some)
+                        .is_some_and(|entry| entry.value.is_none())
                 });
                 let mode = if mode == Projection::Frame && byte != b'"' {
                     Projection::Scalar
                 } else {
                     mode
                 };
-                let capture = Capture::new(field, mode, &self.cursor);
+                let capture = Capture::new::<ROW>(field, mode, *cursor, origin);
                 match byte {
-                    b'"' => {
-                        self.cursor.advance(advance);
-                        State::String {
-                            capture,
-                            string: string::Scan::new(self.input.is_admitted()),
-                        }
-                    }
+                    b'"' => State::String {
+                        capture,
+                        string: string::Scan::new(input.is_admitted()),
+                    },
                     b'{' | b'[' => {
-                        self.cursor.advance(advance);
-                        let nesting = if self.input.is_admitted() {
+                        let nesting = if input.is_admitted() {
                             Nesting::admitted()
+                        } else if ROW {
+                            Nesting::start_depth(byte, crate::parsing::Depth::ROOT.child()?)?
                         } else {
                             Nesting::start(byte)?
                         };
@@ -148,16 +119,17 @@ impl Scanning<'_> {
                     },
                 }
             }
-            State::String {
-                capture,
-                mut string,
-            } => {
-                let (byte, advance) = self.cursor.read(&self.input).ok_or(Error::Invalid)?;
-                self.cursor.advance(advance);
+            (
+                State::String {
+                    capture,
+                    mut string,
+                },
+                Some(byte),
+            ) => {
                 if string.step(byte)?.is_none() {
-                    self.selection.finish(
+                    table.finish(
                         capture,
-                        self.cursor.absolute,
+                        offset + 1,
                         ValueKind::String {
                             escapes: string.removed(),
                         },
@@ -167,88 +139,90 @@ impl Scanning<'_> {
                     State::String { capture, string }
                 }
             }
-            State::Compound {
-                capture,
-                mut nesting,
-            } => {
-                let (byte, advance) = self.cursor.read(&self.input).ok_or(Error::Invalid)?;
-                self.cursor.advance(advance);
+            (
+                State::Compound {
+                    capture,
+                    mut nesting,
+                },
+                Some(byte),
+            ) => {
                 if nesting.step(byte)? {
-                    self.selection
-                        .finish(capture, self.cursor.absolute, ValueKind::Compound);
+                    table.finish(
+                        capture,
+                        offset + 1,
+                        ValueKind::Compound(cursor.segment.relative(origin.segment)),
+                    );
                     State::NameOrEnd
                 } else {
                     State::Compound { capture, nesting }
                 }
             }
-            State::Atom { capture, atom } => match self.cursor.read(&self.input) {
-                Some((byte, advance)) if !is_delimiter(byte) => {
-                    self.cursor.advance(advance);
-                    State::Atom {
-                        capture,
-                        atom: atom.step(byte)?,
-                    }
-                }
-                None | Some(_) => {
-                    let kind = atom.finish()?;
-                    self.selection.finish(capture, self.cursor.absolute, kind);
-                    State::NameOrEnd
-                }
+            (State::Atom { capture, atom }, Some(byte)) if !is_delimiter(byte) => State::Atom {
+                capture,
+                atom: atom.step(byte)?,
             },
-            State::Trailing => {
-                if self.cursor.absolute == self.input.len() {
-                    State::Done
-                } else {
-                    return Err(Error::Invalid);
-                }
+            (State::Atom { capture, atom }, _) => {
+                table.finish(capture, offset, atom.finish()?);
+                *phase = State::NameOrEnd;
+                return Ok(());
             }
-            State::Select(name) => State::Select(name),
-            State::Done => State::Done,
+            (State::Trailing, None) if cursor.absolute == input.len() => State::Done,
+            _ => return Err(Error::Invalid),
         };
-        *budget -= (self.cursor.absolute - before).max(1);
+        if let Some(advance) = advance {
+            cursor.advance(advance);
+        }
         Ok(())
     }
 }
 
-impl<'d> Scanning<'d> {
-    pub(in crate::segment) fn release(self) -> Release<'d> {
-        Document::new(self.input, self.selection.values).release()
+impl<'d, F: Layout> Scanning<'d, F> {
+    pub(in crate::segment) fn release(self) -> Release<'d, F> {
+        Document::new(self.input, self.object.selection.values).release()
     }
 
     pub(in crate::segment) fn step<E, W>(
         &mut self,
+        schema: &'d Names<[Field<'d>]>,
         budget: NonZero<usize>,
         boundary: ControlFlow<E, W>,
     ) -> crate::Result<Poll<(ControlFlow<E, W>, usize)>> {
         let mut left = budget.get();
         while left != 0 {
-            let pin = self.state.pin(self.cursor.absolute);
+            let pin = self.object.state.pin(self.cursor.absolute);
             let end = self.cursor.segment;
             if self
                 .stream
-                .reap(&mut self.input, &self.selection.values, end, pin, &mut left)
+                .reap(
+                    &mut self.input,
+                    &self.object.selection.values,
+                    self.object.selection.retained,
+                    end,
+                    pin,
+                    &mut left,
+                )
                 .is_pending()
             {
                 break;
             }
-            if self.state.is_done() {
+            if self.object.state.is_done() {
                 return Ok(Poll::Ready((boundary, left)));
             }
-            if boundary.is_continue()
-                && self.cursor.absolute == self.input.len()
-                && self.state.can_wait()
-            {
+            if boundary.is_continue() && self.cursor.absolute == self.input.len() {
                 return Ok(Poll::Ready((boundary, left)));
             }
             if left == 0 {
                 break;
             }
-            let skipped = self.skip(left);
-            if skipped != 0 {
-                left -= skipped;
-            } else {
-                self.transition(&mut left)?;
-            }
+            Object::advance::<false>(
+                &mut self.object.state,
+                &mut self.object.selection,
+                schema,
+                &self.input,
+                &mut self.cursor,
+                &Cursor::new(),
+                &mut left,
+            )?;
         }
         Ok(Poll::Pending)
     }

@@ -4,69 +4,52 @@ use sark_http::{
 };
 
 #[test]
-fn fixed() {
+fn fixed_and_head() {
     let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-    let head = (Decoder::new(Method::Other).collect(raw))
-        .expect("response must decode")
-        .expect("test input must contain a complete head");
-    assert!(head.status == Code::OK);
-    assert!(matches!(head.payload, ResponseBody::Fixed(5)));
-    assert!(!head.fields.is_empty());
-    assert_eq!(&raw[head.header_len.get() as usize..], b"hello");
-}
-
-#[test]
-fn chunked() {
-    let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-    let head = (Decoder::new(Method::Other).collect(raw))
-        .expect("response must decode")
-        .expect("test input must contain a complete head");
-    assert!(matches!(head.payload, ResponseBody::Chunked));
-}
-
-#[test]
-fn bodyless_status() {
-    for (raw, status) in [
-        (
-            b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(),
-            Code::NO_CONTENT,
-        ),
-        (b"HTTP/1.1 304 Not Modified\r\n\r\n", Code::NOT_MODIFIED),
-        (b"HTTP/1.1 100 Continue\r\n\r\n", Code::CONTINUE),
+    for (method, body) in [
+        (Method::Other, ResponseBody::Fixed(5)),
+        (Method::Head, ResponseBody::None),
     ] {
-        let head = (Decoder::new(Method::Other).collect(raw))
+        let head = Decoder::new(method)
+            .collect(raw)
             .expect("response must decode")
-            .expect("test input must contain a complete head");
-        assert!(head.status == status);
-        assert!(matches!(head.payload, ResponseBody::None));
+            .expect("complete head");
+        assert!(head.status == Code::OK && head.payload == body);
+        assert!(!head.fields.is_empty());
+        assert_eq!(&raw[head.header_len.get() as usize..], b"hello");
     }
 }
 
 #[test]
-fn head_request() {
-    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-    let head = (Decoder::new(Method::Head).collect(raw))
-        .expect("response must decode")
-        .expect("test input must contain a complete head");
-    assert!(matches!(head.payload, ResponseBody::None));
+fn body_framing() {
+    use ResponseBody::{Chunked, None, UntilEof};
+
+    for (raw, status, body) in [
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            Code::OK,
+            Chunked,
+        ),
+        (b"HTTP/1.1 200 OK\r\n\r\n", Code::OK, UntilEof),
+        (b"HTTP/1.1 204 No Content\r\n\r\n", Code::NO_CONTENT, None),
+        (
+            b"HTTP/1.1 304 Not Modified\r\n\r\n",
+            Code::NOT_MODIFIED,
+            None,
+        ),
+        (b"HTTP/1.1 100 Continue\r\n\r\n", Code::CONTINUE, None),
+    ] {
+        let head = Decoder::new(Method::Other)
+            .collect(raw)
+            .expect("response must decode")
+            .expect("complete head");
+        assert!(head.status == status && head.payload == body, "{raw:?}");
+    }
 }
 
 #[test]
-fn until_eof() {
-    let raw = b"HTTP/1.1 200 OK\r\n\r\n";
-    let head = (Decoder::new(Method::Other).collect(raw))
-        .expect("response must decode")
-        .expect("test input must contain a complete head");
-    assert!(matches!(head.payload, ResponseBody::UntilEof));
-}
-
-#[test]
-fn partial() {
-    let raw = b"HTTP/1.1 200 OK\r\n";
-    assert!(matches!(Decoder::new(Method::Other).collect(raw), Ok(None)));
-}
-
-#[test]
-fn empty() {
-    assert!(matches!(Decoder::new(Method::Other).collect(b""), Ok(None)));
+fn incomplete_head_pending() {
+    for raw in [b"HTTP/1.1 200 OK\r\n".as_slice(), b""] {
+        assert!(matches!(Decoder::new(Method::Other).collect(raw), Ok(None)));
+    }
 }

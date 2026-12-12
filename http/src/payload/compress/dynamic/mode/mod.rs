@@ -5,7 +5,7 @@ pub mod records;
 pub(crate) use private::Private;
 use slot::Slot;
 
-use crate::payload::compress::dynamic::{hash, index, insert, table::slot};
+use crate::payload::compress::dynamic::{hash, insert, table::slot};
 
 /// A statically selected dynamic-table layout.
 pub trait Kind: Private + Copy {}
@@ -20,7 +20,6 @@ pub enum Staged {}
 
 impl Private for Direct {
     type Hash = hash::Seed;
-    type Index = index::State;
     type Insert = ();
     type Record = records::Direct;
 
@@ -35,7 +34,6 @@ impl Kind for Direct {}
 
 impl Private for Staged {
     type Hash = ();
-    type Index = ();
     type Insert = insert::State;
     type Record = records::Staged;
 

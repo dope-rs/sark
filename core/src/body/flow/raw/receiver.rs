@@ -5,7 +5,7 @@ use crate::body::{
 };
 use core::{
     convert::Infallible,
-    mem::{MaybeUninit, align_of, offset_of, size_of},
+    mem::{align_of, offset_of, size_of},
     num::NonZero,
     ops::Deref,
     ptr,
@@ -88,7 +88,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Buffer<'d>, A: Default, B: admit::Exten
     Receiver<'d, C, I, R, admit::Open, A, B>
 {
     pub fn start<'a>(
-        mut output: slot::raw::Vacant<'a, Self>,
+        mut output: slot::Vacant<'a, Self>,
         scan: C::Scan,
         track: admit::Track<admit::Open, B>,
     ) -> slot::Occupied<'a, Self> {
@@ -100,7 +100,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Buffer<'d>, A: Default, B: admit::Exten
             Self::write_tail(pointer, track, scan, credit);
         }
         // SAFETY: all fields were initialized once in this original final destination.
-        unsafe { output.assume_init() }
+        unsafe { slot::raw::Init::assume_init(output) }
     }
 }
 
@@ -141,15 +141,15 @@ impl<'d, C: flow::raw::Buffer<'d>, B: admit::Extent>
             // SAFETY: this sole vacancy admits the same prefix and its shorter completed layout.
             if let Err(error) = unsafe { Self::into_body_at(pointer) } {
                 // SAFETY: rejection wrote nothing and retains the original initialized body.
-                return Err(Rejected::new(unsafe { output.assume_init() }, error));
+                return Err(Rejected::new(
+                    unsafe { slot::raw::Init::assume_init(output) },
+                    error,
+                ));
             }
             pointer
         };
         // SAFETY: the transition initialized the complete successor in this same backing.
-        Ok(unsafe {
-            slot::raw::Vacant::new(&mut *pointer.cast::<MaybeUninit<Buffered<'d, C>>>())
-                .assume_init()
-        })
+        Ok(unsafe { slot::raw::Adopt::occupied(pointer.cast::<Buffered<'d, C>>()) })
     }
 }
 
@@ -209,7 +209,7 @@ where
 
 impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>, A> Receiver<'d, C, I, R, admit::Finished, A> {
     pub fn buffered<'a>(
-        mut output: slot::raw::Vacant<'a, Self>,
+        mut output: slot::Vacant<'a, Self>,
         context: Id<'d>,
         body: Receiver<'d, C::Buffer, I, R, admit::Buffered, A>,
     ) -> Result<slot::Occupied<'a, Self>, C::InitError> {
@@ -221,11 +221,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>, A> Receiver<'d, C, I, R, adm
         } = body;
         let pointer = output.get_mut().as_mut_ptr();
         // SAFETY: the selected root retains the full final receiver vacancy.
-        let codec = unsafe {
-            slot::raw::Vacant::new(
-                &mut *ptr::addr_of_mut!((*pointer).source).cast::<MaybeUninit<C::Finished<I, R>>>(),
-            )
-        };
+        let codec = unsafe { slot::raw::Adopt::vacant(ptr::addr_of_mut!((*pointer).source)) };
         let codec = C::buffered::<I, R>(codec, context, source, &mut scan)?;
         // SAFETY: initialized codec and these vacant fields are disjoint.
         unsafe {
@@ -233,7 +229,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>, A> Receiver<'d, C, I, R, adm
         }
         codec.into_uninit();
         // SAFETY: all fields are initialized in this original final destination.
-        Ok(unsafe { output.assume_init() })
+        Ok(unsafe { slot::raw::Init::assume_init(output) })
     }
 }
 
@@ -296,7 +292,7 @@ impl<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy, P: admit::Phase, B: admit::E
     // SAFETY: the two offsets designate these exact receiver layouts, with one live source and
     // no other loans. The target source field also has room for the codec's open state.
     unsafe fn seed_from<S, T, O: credit::Origin>(
-        loan: &mut credit::raw::Loan<slot::raw::Vacant<'_, T>, O>,
+        loan: &mut credit::raw::Loan<slot::Vacant<'_, T>, O>,
         previous: usize,
         output: usize,
         context: Id<'d>,
@@ -332,8 +328,7 @@ impl<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy, P: admit::Phase, B: admit::E
         };
         let field = unsafe { ptr::addr_of_mut!((*target).source) };
         // SAFETY: the target field is exclusively owned and admits the open codec.
-        let vacant =
-            unsafe { slot::raw::Vacant::new(&mut *field.cast::<MaybeUninit<C::Open<I, R>>>()) };
+        let vacant = unsafe { slot::raw::Adopt::vacant(field.cast::<C::Open<I, R>>()) };
         let codec = match C::seed::<I, R>(vacant, context, source, &mut scan) {
             Ok(codec) => codec,
             Err(error) => return Err((credit::Release::new(credit.into(), loan.origin), error)),
@@ -352,7 +347,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>, B: admit::Extent>
     /// Both offsets select admitted layouts in this backing. The previous open buffer is its
     /// sole initialized source and all other live fields are disjoint from the destination.
     pub unsafe fn seed_at<T, O: credit::Origin>(
-        loan: &mut credit::raw::Loan<slot::raw::Vacant<'_, T>, O>,
+        loan: &mut credit::raw::Loan<slot::Vacant<'_, T>, O>,
         previous: usize,
         output: usize,
         context: Id<'d>,
@@ -367,7 +362,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>> Receiver<'d, C, I, R, admit:
     /// Both offsets select admitted layouts in this backing. The previous buffered body is its
     /// sole initialized source, and the destination admits both phases of the codec.
     pub unsafe fn seed_at<T, O: credit::Origin>(
-        loan: &mut credit::raw::Loan<slot::raw::Vacant<'_, T>, O>,
+        loan: &mut credit::raw::Loan<slot::Vacant<'_, T>, O>,
         previous: usize,
         output: usize,
         context: Id<'d>,
@@ -375,7 +370,7 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>> Receiver<'d, C, I, R, admit:
         let field =
             unsafe { Self::seed_from::<admit::Buffered, _, _>(loan, previous, output, context) }?;
         // SAFETY: the open codec occupies the original finished field, whose full layout this call owns.
-        let codec = unsafe { C::close_at::<I, R>(slot::raw::Vacant::new(&mut *field.cast())) };
+        let codec = unsafe { C::close_at::<I, R>(slot::raw::Adopt::vacant(field.cast())) };
         codec.into_uninit();
         Ok(())
     }
@@ -408,9 +403,9 @@ impl<'d, I: Copy, R: Copy, C: flow::raw::Codec<'d>, A: Copy, B: admit::Extent>
         let target = pointer.cast::<Receiver<'d, C, I, R, admit::Finished, A>>();
         // SAFETY: the original backing owns the initialized Open codec and its full successor.
         let codec = unsafe {
-            C::close_at::<I, R>(slot::raw::Vacant::new(
-                &mut *ptr::addr_of_mut!((*target).source).cast(),
-            ))
+            C::close_at::<I, R>(slot::raw::Adopt::vacant(ptr::addr_of_mut!(
+                (*target).source
+            )))
         };
         codec.into_uninit();
         // SAFETY: the codec occupies only its field; its saved tail is now initialized once.

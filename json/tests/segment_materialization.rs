@@ -1,4 +1,4 @@
-use o3::mem::slot::raw::Vacant;
+use o3::mem::slot::Vacant;
 use sark_json::segment::raw::Materialize;
 use std::mem::MaybeUninit;
 use std::{ops::ControlFlow, task::Poll};

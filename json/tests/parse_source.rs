@@ -3,7 +3,10 @@ pub mod common;
 use common::{Bytes as _, encode::Quoted};
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::Shared;
-use sark_json::Source;
+use sark_json::{
+    Source,
+    writing::{TrySize, Write as _},
+};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -33,26 +36,34 @@ fn unescaped_borrows() {
 
 #[test]
 fn string_word_lanes() {
-    for value in [
-        '\0',
-        ' ',
-        '\u{7f}',
-        '"',
-        '\\',
-        '\n',
+    for value in ('\0'..='\u{7f}').chain([
         '\u{80}',
+        '\u{7ff}',
         '\u{800}',
+        '\u{ffff}',
         '\u{10000}',
-    ] {
+        '\u{10ffff}',
+    ]) {
+        let parse = matches!(
+            value,
+            '\0' | ' ' | '\u{7f}' | '"' | '\\' | '\n' | '\u{80}' | '\u{800}' | '\u{10000}'
+        );
         for offset in 0..24 {
             let quoted = Quoted::try_new(value, offset).expect("scalar lane");
-            let input = quoted.output.as_slice();
-            let mut pos = 0;
-            let frame = Source::frame(input, &mut pos).expect("string");
-            assert_eq!(frame.as_slice(), quoted.input.as_bytes());
-            assert_eq!(pos, input.len());
-            if value >= ' ' && !matches!(value, '"' | '\\') {
-                assert_eq!(frame.as_slice().as_ptr(), input[1..].as_ptr());
+            let mut output = Vec::new();
+            assert!(output.put_str(&quoted.input).is_ok());
+            assert_eq!(output, quoted.output);
+            assert_eq!(quoted.input.try_size().expect("size"), output.len());
+
+            if parse {
+                let input = quoted.output.as_slice();
+                let mut pos = 0;
+                let frame = Source::frame(input, &mut pos).expect("string");
+                assert_eq!(frame.as_slice(), quoted.input.as_bytes());
+                assert_eq!(pos, input.len());
+                if value >= ' ' && !matches!(value, '"' | '\\') {
+                    assert_eq!(frame.as_slice().as_ptr(), input[1..].as_ptr());
+                }
             }
         }
     }
@@ -120,16 +131,6 @@ fn frames_keep_bounds() {
     let pframe = Source::frame_plain(plain, &mut ppos).expect("plain frame");
     assert_eq!(pframe, b"alpha");
     assert_eq!(ppos, 7);
-
-    let raw: &[u8] = b"12345,next";
-    let mut rpos = 0;
-    let rframe = Source::frame_raw(raw, &mut rpos).expect("raw frame");
-    assert_eq!(rframe, b"12345");
-    assert_eq!(rpos, 5);
-
-    let mut beyond = raw.len() + 1;
-    assert!(Source::frame_raw(raw, &mut beyond).is_err());
-    assert_eq!(beyond, raw.len() + 1);
 }
 
 #[test]

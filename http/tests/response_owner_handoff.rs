@@ -1,4 +1,4 @@
-use dope_core::executor::Build as _;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 use o3::buffer::raw::Input;
 pub mod common;
@@ -18,12 +18,8 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn projects_request_owner() {
     let mut retired = Events::default();
-    ().run(
-        settings::Config::for_profile::<Tasks>(),
-        (),
-        (),
-        &mut retired,
-        |(), _, core| {
+    Executor((), settings::Config::for_profile::<Tasks>())
+        .try_run(&mut retired, |core, _: &mut (), _| {
             let ids = Tasks::ids(core.driver_ref());
             let id = ids.try_next().expect("request identity");
             let bytes = storage::Shared::try_copy(b"prefixpongtrailer").expect("request fixture");
@@ -54,9 +50,8 @@ fn projects_request_owner() {
                 (),
                 Destination,
             >(Some((selected, owner)), (), Some(id),));
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         retired.0.is_empty(),
         "unexpected retired operations: {:?}",
@@ -67,12 +62,8 @@ fn projects_request_owner() {
 #[test]
 fn preserves_foreign_id() {
     let mut retired = Events::default();
-    ().run(
-        settings::Config::for_profile::<Tasks>(),
-        (),
-        (),
-        &mut retired,
-        |(), _, core| {
+    Executor((), settings::Config::for_profile::<Tasks>())
+        .try_run(&mut retired, |core, _: &mut (), _| {
             let ids = Tasks::ids(core.driver_ref());
             let expected = ids.try_next().expect("expected request identity");
             let foreign = ids.try_next().expect("foreign request identity");
@@ -90,9 +81,8 @@ fn preserves_foreign_id() {
                 (),
                 Destination,
             >(Some((selected, owner)), (), Some(expected),));
-        },
-        |native| native.expect("native lifecycle"),
-    );
+        })
+        .expect("native lifecycle");
     assert!(
         retired.0.is_empty(),
         "unexpected retired operations: {:?}",

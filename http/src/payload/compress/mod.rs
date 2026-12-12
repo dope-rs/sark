@@ -2,6 +2,7 @@ use std::{num, ops::Deref};
 
 use o3::{
     alloc,
+    base::num::bounded,
     buffer::{
         self,
         pool::{self, owners, state},
@@ -17,6 +18,9 @@ type Backing = owners::Plain<pool::Fixed<{ Gzip::SLOTS.get() }, { Gzip::CAPACITY
 
 /// Compression storage selected when constructing a protocol connection.
 pub trait Compression: Sized {
+    /// Optional encoding always retains inputs shorter than this.
+    const OPTIONAL_MIN: usize = 0;
+
     fn try_new() -> Result<Self, alloc::Error>;
 
     /// Returns a smaller gzip body or keeps the original bytes unchanged.
@@ -27,6 +31,12 @@ pub trait Compression: Sized {
 
 /// A completed gzip member retaining its original output slot.
 pub struct Frozen(pool::Span<Backing, pool::Owned, pool::Frozen>);
+
+impl Frozen {
+    pub const fn wire_len(&self) -> Capacity {
+        ffi::wire_len(self)
+    }
+}
 
 impl Deref for Frozen {
     type Target = [u8];
@@ -64,10 +74,12 @@ impl Gzip {
 /// Level 1 closes nonfinal blocks at 65,535 bytes or 8,192 matches of at least four bytes.
 /// At most eight blocks and three extra stored chunks fit with framing in one slot.
 const MAX_INPUT: usize = 262_035;
-/// libdeflate 1.27 at level 1 emits stored blocks through 51 bytes.
-const MIN_COMPRESSIBLE: usize = 52;
+type Capacity = bounded::raw::U32<{ (ffi::FRAMING + 1) as u32 }, { Gzip::CAPACITY.get() as u32 }>;
 
 impl Compression for Gzip {
+    /// libdeflate 1.27 at level 1 emits stored blocks through 51 bytes.
+    const OPTIONAL_MIN: usize = 52;
+
     fn try_new() -> Result<Self, alloc::Error> {
         Ok(Self {
             pool: pool::Pool::try_from(pool::Fixed::new())?,
@@ -76,10 +88,12 @@ impl Compression for Gzip {
     }
 
     fn encode(&mut self, src: &[u8]) -> Option<Frozen> {
-        if !(MIN_COMPRESSIBLE..=MAX_INPUT).contains(&src.len()) {
-            return None;
-        }
-        ffi::encode(self, src, src.len() - 1).ok()
+        let limit = bounded::raw::U32::<
+            { (Self::OPTIONAL_MIN - 1) as u32 },
+            { (MAX_INPUT - 1) as u32 },
+        >::from_usize(src.len().wrapping_sub(1))?;
+        let slot = self.pool.acquire()?;
+        ffi::write(&mut self.codec, src, limit.widen(), slot)
     }
 
     fn try_encode(&mut self, src: &[u8]) -> Result<Frozen, Error> {
@@ -89,7 +103,11 @@ impl Compression for Gzip {
                 limit: MAX_INPUT,
             });
         }
-        ffi::encode(self, src, Self::CAPACITY.get())
+        let slot = self.pool.acquire().ok_or(Error::Exhausted)?;
+        let limit = Capacity::exact::<{ Self::CAPACITY.get() as u32 }>();
+        ffi::write(&mut self.codec, src, limit, slot).ok_or(Error::Output {
+            capacity: limit.into_usize(),
+        })
     }
 }
 

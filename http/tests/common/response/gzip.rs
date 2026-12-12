@@ -1,6 +1,10 @@
+use std::convert::Infallible;
+
 use miniz_oxide::deflate;
 use o3::buffer::{storage, write};
-use sark_http::payload::crc32::Hasher;
+use sark_http::payload::compress::inflate::{self, Checked, Failure, Plan};
+
+use crate::common::response::crc32::Crc as _;
 
 pub const HEADER_LEN: usize = 10 + 5 + b"fixture.bin\0segmented\0".len();
 pub const BACKREF: &[u8] = &[0x03, 0x02, 0x00];
@@ -30,7 +34,7 @@ impl Encode for [u8] {
     fn gzip(&self) -> Vec<u8> {
         let mut bytes = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
         bytes.extend_from_slice(&deflate::compress_to_vec(self, 3));
-        bytes.extend_from_slice(&Hasher::hash(self).to_le_bytes());
+        bytes.extend_from_slice(&self.crc32().to_le_bytes());
         bytes.extend_from_slice(&(self.len() as u32).to_le_bytes());
         bytes
     }
@@ -43,10 +47,20 @@ impl Encode for [u8] {
         wrapped.extend_from_slice(&[3, 0, b'x', b't', b'r']);
         wrapped.extend_from_slice(b"fixture.bin\0segmented\0");
         if checksum {
-            let check = Hasher::hash(&wrapped) as u16;
+            let check = wrapped.crc32() as u16;
             wrapped.extend_from_slice(&check.to_le_bytes());
         }
         wrapped.extend_from_slice(&self[10..]);
         wrapped
     }
 }
+
+pub trait Segments<'a>: Iterator<Item = &'a [u8]> + Sized {
+    fn plan(self, hint: usize) -> Result<Plan<'a, Self>, Failure> {
+        inflate::Gzip::default()
+            .try_plan::<0, _, Infallible>(self, hint, &[])
+            .map_err(Checked::into_work)
+    }
+}
+
+impl<'a, I: Iterator<Item = &'a [u8]>> Segments<'a> for I {}

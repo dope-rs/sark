@@ -10,7 +10,10 @@ use core::{
     ptr,
 };
 use o3::{
-    buffer::{segments, storage, write::SpareExt as _},
+    buffer::{
+        segments, storage,
+        write::{Fill, SpareExt as _},
+    },
     mem::{Rejected, slot},
 };
 use sark_http::h1::chunk::Boundary;
@@ -92,7 +95,7 @@ where
     }
 
     fn start<'a>(
-        slot: slot::raw::Vacant<'a, Self>,
+        slot: slot::Vacant<'a, Self>,
         ranges: &mut Ranges,
         shape: Shape,
     ) -> slot::Occupied<'a, Self> {
@@ -116,7 +119,10 @@ where
         part: &[u8],
         body_len: NonZero<usize>,
     ) -> Result<(), Error> {
-        self.push_bytes(ranges, part, body_len.min(PAGE))
+        let Ok(part) = storage::NonEmpty::try_new(part) else {
+            return Ok(());
+        };
+        self.push_bytes(ranges, part, body_len.min(PAGE), &mut [])
     }
 
     /// # Safety
@@ -124,12 +130,9 @@ where
     unsafe fn push_segment(
         &mut self,
         ranges: &mut Ranges,
-        mut part: &[u8],
+        part: storage::NonEmpty<&[u8]>,
         boundary: Boundary,
     ) -> Result<(), Error> {
-        if part.is_empty() {
-            return Ok(());
-        }
         if self.segment_start.is_none()
             && <P as Page<'d, C>>::is_full(&self.page_parts, ranges)
             && let Shape::Segmented = self.shape
@@ -138,22 +141,15 @@ where
             self.page_parts = <P as Page<'d, C>>::start(ranges);
         }
         if let Shape::Flat = self.shape {
-            return self.push_bytes(ranges, part, PAGE);
+            return self.push_bytes(ranges, part, PAGE, &mut []);
         }
-        let mut start = match self.segment_start.take() {
+        let start = match self.segment_start.take() {
             Some(start) => start,
             None => self.staging_len() as u16,
         };
-        while !part.is_empty() {
-            if self.try_fill(&mut part, PAGE)? {
-                <P as Page<'d, C>>::record(&mut self.page_parts, ranges, start, PAGE_BYTES as u16)?;
-                // SAFETY: push_segment receives the issuing root's original ranges.
-                unsafe {
-                    self.flush(ranges)?;
-                }
-                start = 0;
-            }
-        }
+        let mut starts = [start];
+        self.push_bytes(ranges, part, PAGE, &mut starts)?;
+        let [start] = starts;
         match boundary {
             Boundary::End => {
                 if let Some(page) = &self.staging {
@@ -264,32 +260,44 @@ where
         }
     }
 
-    fn push_bytes(
+    fn push_bytes<const N: usize>(
         &mut self,
         ranges: &mut Ranges,
-        mut part: &[u8],
+        part: storage::NonEmpty<&[u8]>,
         capacity: NonZero<usize>,
+        starts: &mut [u16; N],
     ) -> Result<(), Error> {
-        while !part.is_empty() {
-            if self.try_fill(&mut part, capacity)? {
+        let mut part = part.into_storage();
+        loop {
+            if let Fill::Full = self.try_fill(&mut part, capacity)? {
+                if let [start] = starts.as_mut_slice() {
+                    <P as Page<'d, C>>::record(
+                        &mut self.page_parts,
+                        ranges,
+                        *start,
+                        PAGE_BYTES as u16,
+                    )?;
+                    *start = 0;
+                }
                 // SAFETY: callers pass the original ranges from push_flat or push_segment.
                 unsafe {
                     flow::raw::Ingress::flush(self, ranges)?;
                 }
             }
+            if part.is_empty() {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
-    fn try_fill(&mut self, part: &mut &[u8], capacity: NonZero<usize>) -> Result<bool, Error> {
+    fn try_fill(&mut self, part: &mut &[u8], capacity: NonZero<usize>) -> Result<Fill, Error> {
         let page = match &mut self.staging {
             Some(page) => page,
             slot @ None => {
                 slot.insert(storage::Owned::try_with(capacity.get()).map_err(Error::Storage)?)
             }
         };
-        page.spare().drain(part);
-        Ok(page.len() == capacity.get())
+        Ok(page.spare().drain(part))
     }
 
     fn staging_len(&self) -> usize {

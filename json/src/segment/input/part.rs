@@ -13,7 +13,7 @@ pub(in crate::segment) struct Part<'d> {
 }
 
 pub(in crate::segment) enum Kind<'d> {
-    Plain(storage::Shared<resident::State<'d>>),
+    Plain(storage::Shared<resident::State<'d>>, u32),
     Ranges(Backing<'d>, Spans),
 }
 
@@ -86,7 +86,7 @@ impl Backing<'_> {
 impl<'d> Part<'d> {
     pub(in crate::segment) fn is_last(&self, row: u32) -> bool {
         match &self.kind {
-            Kind::Plain(_) => true,
+            Kind::Plain(..) => true,
             Kind::Ranges(_, Spans { extra, .. }) => row == extra.end - extra.start,
         }
     }
@@ -97,7 +97,7 @@ impl<'d> Part<'d> {
         row: u32,
     ) -> Option<(&'a storage::Shared<resident::State<'d>>, ops::Range<usize>)> {
         Some(match &self.kind {
-            Kind::Plain(owner) => (owner, 0..owner.len()),
+            Kind::Plain(owner, _) => (owner, 0..owner.len()),
             Kind::Ranges(backing, Spans { extra, first }) => {
                 let span = if row == 0 {
                     *first
@@ -106,7 +106,7 @@ impl<'d> Part<'d> {
                 };
                 let start = span.start as usize;
                 (
-                    backing.owner.as_ref()?.get().source(),
+                    backing.owner.as_ref()?.source(),
                     start..start + span.live?.get() as usize,
                 )
             }
@@ -120,7 +120,7 @@ impl<'d> Part<'d> {
         position: Position,
     ) -> Option<Entry<'a, 'd>> {
         let (range, last, release) = match &mut self.kind {
-            Kind::Plain(owner) => (start..self.end, true, Release::Plain(owner)),
+            Kind::Plain(owner, _) => (start..self.end, true, Release::Plain(owner)),
             Kind::Ranges(backing, Spans { extra, first }) => {
                 let index = extra.start as usize + position.row as usize;
                 let last = index == extra.end as usize;

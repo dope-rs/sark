@@ -1,8 +1,8 @@
-use core::{mem, num};
+use core::{marker::PhantomData, mem, num};
 
 use plan::{Error, Footprint};
 
-use crate::payload::compress::dynamic::{ENTRY_OVERHEAD, index, mode, plan};
+use crate::payload::compress::dynamic::{ENTRY_OVERHEAD, mode, plan, table};
 
 struct Shape {
     capacity: u32,
@@ -18,7 +18,7 @@ pub(in crate::payload::compress::dynamic) struct Layout<M: mode::Kind> {
     pub(in crate::payload::compress::dynamic) arena_start: u32,
     pub(in crate::payload::compress::dynamic) arena_len: u32,
     pub(in crate::payload::compress::dynamic) period: num::NonZero<u32>,
-    pub(in crate::payload::compress::dynamic) index: M::Index,
+    mode: PhantomData<M>,
 }
 
 impl Shape {
@@ -57,7 +57,7 @@ impl Shape {
         })
     }
 
-    fn finish<M: mode::Kind>(self, index: M::Index, indexed: usize) -> Result<Layout<M>, Error> {
+    fn finish<M: mode::Kind>(self, indexed: usize) -> Result<Layout<M>, Error> {
         let maximum = u32::MAX as usize;
         let ledger = self.ledger as usize;
         let prefix = ledger
@@ -83,7 +83,7 @@ impl Shape {
             arena_start: prefix as u32,
             arena_len: self.bytes,
             period: num::NonZero::<u32>::MIN.saturating_add(self.entries.saturating_sub(1)),
-            index,
+            mode: PhantomData,
         })
     }
 }
@@ -91,15 +91,15 @@ impl Shape {
 impl Layout<mode::Direct> {
     pub(super) fn new(capacity: usize) -> Result<Self, Error> {
         let shape = Shape::new::<mode::Direct>(capacity)?;
-        let (index, indexed) =
-            index::State::new(shape.entries as usize, 0).map_err(Error::Index)?;
-        shape.finish(index, indexed)
+        let rows = shape.entries.max(1).next_power_of_two() as usize;
+        let indexed = rows.saturating_mul(4 * mem::size_of::<Option<table::raw::Tip>>());
+        shape.finish(indexed)
     }
 }
 
 impl Layout<mode::Staged> {
     pub(super) fn new(capacity: usize) -> Result<Self, Error> {
-        Shape::new::<mode::Staged>(capacity)?.finish((), 0)
+        Shape::new::<mode::Staged>(capacity)?.finish(0)
     }
 }
 
@@ -124,7 +124,7 @@ impl<M: mode::Kind> Layout<M> {
 }
 
 const _: () = {
-    assert!(mem::size_of::<Layout<mode::Direct>>() == 44);
+    assert!(mem::size_of::<Layout<mode::Direct>>() == 20);
     assert!(mem::size_of::<Layout<mode::Staged>>() == 20);
     assert!(mem::align_of::<Layout<mode::Direct>>() == 4);
     assert!(mem::align_of::<Layout<mode::Staged>>() == 4);

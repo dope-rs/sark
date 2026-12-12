@@ -30,6 +30,12 @@ impl<'d> Chunk<'d> {
     }
 }
 
+impl<'d> From<NonEmpty<Shared<resident::State<'d>>>> for Chunk<'d> {
+    fn from(owner: NonEmpty<Shared<resident::State<'d>>>) -> Self {
+        Self(owner)
+    }
+}
+
 impl<'d> Empty<'d> {
     pub const fn owner(&self) -> &Shared<resident::State<'d>> {
         &self.0

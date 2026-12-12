@@ -42,13 +42,14 @@ impl<'d, R: route::Schema> Path<'_, request::raw::Parsed<request::Parts<'d, R::F
     /// Retains a capture within this route, whose end fits the immutable owner.
     pub fn try_get(self) -> Result<Bytes<'d>, rc::Error> {
         let range = self.cap.range();
-        Ok(match self.req.owner().head.target.route {
+        let request = self.req.owner();
+        Ok(match request.head.target.route {
             Route::Frame(path) => {
-                let start = path.start() + range.start;
-                let end = path.start() + range.end;
-                let owner = self.req.owner().head.owner();
-                let frame = unsafe { buffer::raw::Segment::try_project(owner, start..end) }?;
-                Bytes::from_shared(self.req.owner().id, frame)
+                let start = path.start();
+                let range = start + range.start..start + range.end;
+                let frame =
+                    unsafe { buffer::raw::Segment::try_project(request.head.owner(), range) }?;
+                Bytes::from_shared(request.id, frame)
             }
             Route::Literal(Literal::Root) => self.static_path(b"/", range),
             Route::Literal(Literal::Star) => self.static_path(b"*", range),

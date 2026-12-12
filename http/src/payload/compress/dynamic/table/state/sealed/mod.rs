@@ -1,168 +1,193 @@
-use crate::payload::compress::dynamic::{
-    ENTRY_OVERHEAD, Field, hash,
-    mode::{self, records},
-    table::{
-        self,
-        slot::Slot,
-        state::{Admission, Size, position},
+use crate::{
+    field::metadata::map::record::Entry,
+    payload::compress::dynamic::{
+        ENTRY_OVERHEAD, Whole,
+        mode::{self, records},
+        table::{
+            self,
+            slot::Slot,
+            state::{Entries, Place, Row, Size, State},
+        },
     },
 };
 
 mod raw;
 
-struct Change<'a, M: mode::Kind> {
-    storage: &'a mut table::raw::Storage<M>,
-    physical: u32,
-    len: u32,
-    size: u32,
+pub(in crate::payload::compress::dynamic::table) struct Fresh<'a> {
+    pub(in crate::payload::compress::dynamic::table) field: Entry<'a>,
+    pub(in crate::payload::compress::dynamic::table) check: Whole,
+    pub(in crate::payload::compress::dynamic::table) name: Option<u32>,
+    pub(in crate::payload::compress::dynamic::table) exact: u32,
+    pub(in crate::payload::compress::dynamic::table) size: Size,
 }
 
-pub(in crate::payload::compress::dynamic::table) struct Ready<'a, M: mode::Kind>(Change<'a, M>);
+pub(in crate::payload::compress::dynamic::table) trait Records:
+    mode::Kind
+{
+    unsafe fn remove(
+        parts: &mut table::raw::PartsMut<'_, Self>,
+        place: Place,
+        left: u32,
+    ) -> (Option<Row>, table::raw::Cursor);
+}
 
-pub(in crate::payload::compress::dynamic::table) struct Pop<'a, M: mode::Kind>(
-    &'a mut table::raw::Storage<M>,
-);
-
-impl<'a, M: mode::Kind> Ready<'a, M> {
-    pub(in crate::payload::compress::dynamic::table) fn admit(
-        storage: &'a mut table::raw::Storage<M>,
-        add: Size,
-    ) -> Admission<'a, M> {
-        let state = storage.state();
-        let entries = &state.entries;
-        let count = state.layout.period.get();
-        if entries.len != 0
-            && (entries.size as u64 + add.get() as u64 > u64::from(entries.limit)
-                || entries.len >= count)
-        {
-            return Admission::Evict(Pop(storage));
+impl Records for mode::Direct {
+    unsafe fn remove(
+        parts: &mut table::raw::PartsMut<'_, Self>,
+        place: Place,
+        left: u32,
+    ) -> (Option<Row>, table::raw::Cursor) {
+        unsafe {
+            raw::remove(parts, place);
+            prior(parts, place, left)
         }
-        let physical = if entries.len == 0 {
-            0
-        } else if entries.front == 0 {
-            count - 1
-        } else {
-            entries.front - 1
+    }
+}
+
+impl Records for mode::Staged {
+    unsafe fn remove(
+        parts: &mut table::raw::PartsMut<'_, Self>,
+        place: Place,
+        left: u32,
+    ) -> (Option<Row>, table::raw::Cursor) {
+        unsafe { prior(parts, place, left) }
+    }
+}
+
+unsafe fn write<M: mode::Kind>(
+    parts: &mut table::raw::PartsMut<'_, M>,
+    row: Row,
+    record: M::Record,
+) {
+    // SAFETY: admission selected this exclusive slot outside the live range.
+    unsafe { *parts.ledger.get_unchecked_mut(row.place().index()) = record };
+}
+
+unsafe fn prior<M: mode::Kind>(
+    parts: &table::raw::PartsMut<'_, M>,
+    place: Place,
+    left: u32,
+) -> (Option<Row>, table::raw::Cursor) {
+    if left == 0 {
+        return (None, table::raw::Cursor::ZERO);
+    }
+    let row = place.newer(parts.state.layout.period);
+    // SAFETY: the live predecessor is in the ledger.
+    let start = M::slot(unsafe { parts.ledger.get_unchecked(row.place().index()) }).start();
+    (Some(row), start)
+}
+
+/// A retained prefix of a multi-row table occupies less than one arena turn.
+fn evict<M: Records>(parts: &mut table::raw::PartsMut<'_, M>, limit: u32) {
+    let state = &*parts.state;
+    if state.entries.size <= limit {
+        return;
+    }
+    let capacity = state.layout.arena_len;
+    let tail = state.entries.tail;
+    let mut len = state.entries.len;
+    let mut place = state.entries.front.older(len - 1, state.layout.period);
+    loop {
+        len -= 1;
+        // SAFETY: the row is still live and len denotes its remaining predecessors.
+        let (next, start) = unsafe { M::remove(parts, place, len) };
+        let Some(next) = next else {
+            parts.state.entries.clear();
+            return;
         };
-        let len = entries.len + 1;
-        let size = entries.size + ENTRY_OVERHEAD as u32 + add.0;
-        Admission::Ready(Self(Change {
-            storage,
-            physical,
-            len,
-            size,
-        }))
-    }
-
-    fn write(&mut self, record: M::Record) {
-        let parts = self.0.storage.parts_mut();
-        // SAFETY: admission selected this exact bounded slot for the new record.
-        unsafe { *parts.ledger.get_unchecked_mut(self.0.physical as usize) = record };
-    }
-
-    fn publish_row(self, tail: table::raw::Cursor) {
-        let change = self.0;
-        let entries = &mut change.storage.state_mut().entries;
-        entries.front = change.physical;
-        entries.len = change.len;
-        entries.tail = tail;
-        entries.size = change.size;
-    }
-}
-
-impl Ready<'_, mode::Direct> {
-    pub(in crate::payload::compress::dynamic::table) fn insert(
-        mut self,
-        field: Field<'_>,
-        digest: hash::Digest,
-    ) {
-        let parts = self.0.storage.parts_mut();
-        let start = parts.state.entries.tail();
-        let slot = Slot::pack(start, field.name.len(), field.validation);
-        let mut ring = table::raw::Buf::new(parts.arena);
-        let (first, second) = field.name.parts();
-        let cursor = ring.write(start, first);
-        let cursor = ring.write(cursor, second);
-        let (first, second) = field.value.parts();
-        let cursor = ring.write(cursor, first);
-        let tail = ring.write(cursor, second);
-        self.write(records::Direct::new(slot, digest));
-        // SAFETY: this initialized row belongs to neither directory before publication.
-        unsafe { raw::insert(self.0.storage, self.0.physical) };
-        self.publish_row(tail);
-    }
-}
-
-impl Ready<'_, mode::Staged> {
-    pub(in crate::payload::compress::dynamic::table) fn publish(
-        mut self,
-        record: records::Staged,
-        tail: table::raw::Cursor,
-    ) {
-        self.write(record);
-        self.publish_row(tail);
-    }
-}
-
-impl<'a, M: mode::Kind> Pop<'a, M> {
-    pub(in crate::payload::compress::dynamic::table) fn oldest(
-        storage: &'a mut table::raw::Storage<M>,
-    ) -> Option<Self> {
-        let entries = &storage.state().entries;
-        if entries.len == 0 || entries.size <= entries.limit {
-            return None;
+        let size = len * ENTRY_OVERHEAD as u32 + start.distance(tail, capacity);
+        if size <= limit {
+            parts.state.entries.len = len;
+            parts.state.entries.size = size;
+            return;
         }
-        Some(Self(storage))
+        place = next.place();
     }
+}
 
-    fn last(self) -> Change<'a, M> {
-        let memory = self.0.memory();
-        let entries = &memory.state().entries;
-        let count = memory.state().layout.period;
-        let len = entries.len - 1;
-        let physical = position(count, entries.front, len);
-        // SAFETY: Pop owns the oldest live row; len and physical denote that same row.
-        let entry = unsafe { table::raw::Entry::read(memory, len, physical) };
-        let size = entries.size - entry.size().get() as u32;
-        Change {
-            storage: self.0,
-            physical,
-            len,
-            size,
+pub(in crate::payload::compress::dynamic::table) fn trim<M: Records>(
+    storage: &mut table::raw::Storage<M>,
+    limit: usize,
+) {
+    let mut parts = storage.parts_mut();
+    parts
+        .state
+        .entries
+        .set_limit(limit, parts.state.layout.capacity());
+    let keep = parts.state.entries.limit;
+    evict(&mut parts, keep);
+}
+
+/// The admitted bytes include each row's overhead and therefore bound the ledger count.
+fn vacancy<M: mode::Kind>(state: &State<M>) -> Row {
+    state.entries.front.place().newer(state.layout.period)
+}
+
+fn commit(entries: &mut Entries, row: Row, tail: table::raw::Cursor, size: Size) {
+    entries.front = row;
+    entries.tail = tail;
+    entries.len += 1;
+    entries.size += size.get() as u32;
+}
+
+unsafe fn append(parts: &mut table::raw::PartsMut<'_, mode::Direct>, fresh: Fresh<'_>) {
+    let row = vacancy(parts.state);
+    let start = parts.state.entries.tail;
+    let slot = Slot::pack(start, fresh.field.name.len(), fresh.check);
+    let mut ring = table::raw::Buf::new(parts.arena);
+    let cursor = ring.write(start, fresh.field.name);
+    let tail = ring.write(cursor, fresh.field.value);
+    // SAFETY: admission selected this unindexed slot for the newly written field.
+    unsafe { raw::insert(parts, &fresh, slot, row) };
+    commit(&mut parts.state.entries, row, tail, fresh.size);
+}
+
+/// # Safety
+/// The journal was finished against this unchanged table, with the stated eviction count.
+pub(in crate::payload::compress::dynamic::table) unsafe fn apply<'a>(
+    storage: &mut table::raw::Storage<mode::Direct>,
+    removed: u32,
+    fields: impl Iterator<Item = Fresh<'a>>,
+) {
+    let mut parts = storage.parts_mut();
+    let entries = &parts.state.entries;
+    if removed != 0 {
+        let left = entries.len - removed;
+        let period = parts.state.layout.period;
+        let mut place = entries.front.older(entries.len - 1, period);
+        for _ in 0..removed {
+            // SAFETY: this exact suffix was excluded by the finished journal.
+            unsafe { raw::remove(&mut parts, place) };
+            place = place.newer(period).place();
+        }
+        if left == 0 {
+            parts.state.entries.clear();
+        } else {
+            let state = &mut *parts.state;
+            let oldest = unsafe { parts.ledger.get_unchecked(place.index()) };
+            let start = <mode::Direct as mode::Private>::slot(oldest).start();
+            state.entries.len = left;
+            state.entries.size = left * ENTRY_OVERHEAD as u32
+                + start.distance(state.entries.tail, state.layout.arena_len);
         }
     }
-}
-
-impl<'a, M: mode::Kind> Change<'a, M> {
-    fn retire(self) -> &'a mut table::raw::Storage<M> {
-        let entries = &mut self.storage.state_mut().entries;
-        entries.size = self.size;
-        entries.len = self.len;
-        entries.reset();
-        self.storage
+    for fresh in fields {
+        // SAFETY: all remaining fields fit together with the retained base.
+        unsafe { append(&mut parts, fresh) };
     }
 }
 
-impl<'a> Pop<'a, mode::Direct> {
-    pub(in crate::payload::compress::dynamic::table) fn remove(
-        self,
-    ) -> &'a mut table::raw::Storage<mode::Direct> {
-        let change = self.last();
-        // SAFETY: the oldest live row is still a member of both directories.
-        unsafe { raw::remove(change.storage, change.physical) };
-        change.retire()
-    }
+pub(in crate::payload::compress::dynamic::table) fn publish(
+    storage: &mut table::raw::Storage<mode::Staged>,
+    slot: Slot,
+    tail: table::raw::Cursor,
+    size: Size,
+) {
+    let mut parts = storage.parts_mut();
+    let keep = parts.state.entries.limit - size.get() as u32;
+    evict(&mut parts, keep);
+    let row = vacancy(parts.state);
+    // SAFETY: admission selected this slot outside the live range.
+    unsafe { write(&mut parts, row, records::Staged::new(slot)) };
+    commit(&mut parts.state.entries, row, tail, size);
 }
-
-impl<'a> Pop<'a, mode::Staged> {
-    pub(in crate::payload::compress::dynamic::table) fn remove(
-        self,
-    ) -> &'a mut table::raw::Storage<mode::Staged> {
-        self.last().retire()
-    }
-}
-
-const _: () = {
-    assert!(size_of::<Pop<'_, mode::Direct>>() == size_of::<usize>());
-    assert!(size_of::<Ready<'_, mode::Direct>>() == size_of::<(usize, [u32; 3])>());
-};

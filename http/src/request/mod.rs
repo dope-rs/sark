@@ -222,16 +222,19 @@ impl Target {
     }
 
     pub const fn from_span(form: Form, span: Span) -> Result<Self, Error> {
-        let start = span.start();
-        if let Err(error) = Self::check_start(start) {
+        if let Err(error) = Self::check_start(span.start()) {
             return Err(error);
         }
-        let packed = ((start as u32) << Self::FORM_BITS) | form as u32;
+        Ok(Self::packed(form, span))
+    }
+
+    pub(crate) const fn packed(form: Form, span: Span) -> Self {
+        let packed = ((span.start() as u32) << Self::FORM_BITS) | form as u32;
         let packed = NonZero::<u32>::MIN.saturating_add(packed);
-        Ok(Self {
+        Self {
             packed_start_form_plus_one: packed,
             len: span.len() as u32,
-        })
+        }
     }
 
     pub const fn form(self) -> Form {

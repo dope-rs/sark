@@ -8,21 +8,7 @@ use sark_json::{
     segment,
 };
 
-use crate::common::decode::*;
-
-fn finish<'d, T: segment::Decode>(
-    decoder: &mut segment::Decoder<'d, T>,
-    budget: NonZero<usize>,
-) -> Result<(T, usize), parsing::Error<'d>> {
-    let mut turns = 0;
-    loop {
-        turns += 1;
-        if let Poll::Ready(result) = decoder.poll(budget, ControlFlow::Break(())) {
-            let ControlFlow::Break(((), value)) = result?;
-            return Ok((value, turns));
-        }
-    }
-}
+use crate::common::{decode::*, segment::DecoderExt as _};
 
 #[test]
 fn generic_decode_paths() {
@@ -64,9 +50,9 @@ fn field_span_ownership() {
         Shared::try_copy(br#"pha"}"#).expect("the second literal fragment must allocate"),
     ])
     .expect("decoder input");
-    let (decoded, turns) = finish(&mut decoder, NonZero::<usize>::MIN.saturating_add(1))
-        .expect("complete plain input");
-    assert!(turns > 1);
+    let budget = NonZero::<usize>::MIN.saturating_add(1);
+    assert!(decoder.poll(budget, ControlFlow::Break(())).is_pending());
+    let decoded = decoder.finish(budget).expect("complete plain input");
     assert_eq!(decoded.text.as_slice(), b"alpha");
 }
 
@@ -76,10 +62,30 @@ fn escaped_owner_join() {
     let second = Shared::try_copy(b"\"b\",\"number\":42}").expect("allocate second JSON fragment");
     let mut decoder =
         segment::Decoder::<General>::new(vec![first, second]).expect("admit segmented JSON input");
-    let (decoded, _) = finish(&mut decoder, NonZero::<usize>::MIN).expect("complete escaped input");
+    let decoded = decoder
+        .finish(NonZero::<usize>::MIN)
+        .expect("complete escaped input");
 
     assert_eq!(decoded.text.as_slice(), b"a\"b");
     assert_eq!(decoded.number.as_slice(), b"42");
+}
+
+#[test]
+fn match_unordered_names() {
+    let owners = [
+        br#"{"extra":"last","afterward":false,"\u00"#.as_slice(),
+        br#"61fter":"first","after":"duplicate","be":"prefix","before":"middle"}"#,
+    ]
+    .map(|bytes| Shared::try_copy(bytes).expect("allocate JSON fragment"));
+    let mut decoder =
+        segment::Decoder::<Titles>::new(Vec::from(owners)).expect("admit segmented JSON input");
+    let decoded = decoder
+        .finish(NonZero::<usize>::MIN)
+        .expect("complete escaped input");
+
+    assert_eq!(decoded.after.expect("after").as_slice(), b"first");
+    assert_eq!(decoded.before.expect("before").as_slice(), b"middle");
+    assert_eq!(decoded.extra.expect("extra").as_slice(), b"last");
 }
 
 #[test]
@@ -93,9 +99,7 @@ fn skips_discarded_values() {
         let ignored = Shared::try_from(&mut ignored).expect("ignored owner");
         let skipped = ignored.len();
         let mut output = MaybeUninit::uninit();
-        let mut decoder =
-            segment::Decoder::<Selective>::try_feed((), slot::raw::Vacant::new(&mut output))
-                .expect("decoder");
+        let mut decoder = segment::Decoder::<Selective>::feed((), slot::Vacant::new(&mut output));
         for owner in [selected, ignored] {
             assert!(
                 decoder
@@ -135,11 +139,10 @@ fn skips_discarded_values() {
             "closing owner rejected"
         );
         let mut decoder = segment::Decoder::<Selective>::close(decoder);
-        let (decoded, _) = finish(
-            decoder.get_mut(),
-            NonZero::<usize>::MIN.saturating_add(1023),
-        )
-        .expect("complete selective input");
+        let decoded = decoder
+            .get_mut()
+            .finish(NonZero::<usize>::MIN.saturating_add(1023))
+            .expect("complete selective input");
         assert_eq!(decoded.text.as_slice(), b"alpha");
         assert_eq!(decoded.text.as_slice().as_ptr(), ptr);
     }

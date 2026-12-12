@@ -8,10 +8,10 @@ use sark_http::{field::date::Stamp, o3::base::time};
 #[test]
 fn known_imf_fixdates() {
     let epoch = const { Stamp::from_unix(time::Unix::ZERO) };
-    assert_eq!(epoch.map(|stamp| *stamp.as_bytes()), Some(*CASES[0].1));
+    assert_eq!(epoch.map(|stamp| *stamp), Some(*CASES[0].1));
     for (seconds, expected) in CASES {
         let stamp = Stamp::from_unix(time::Unix::new(seconds)).expect("supported civil year");
-        assert_eq!(stamp.as_bytes(), expected);
+        assert_eq!(&*stamp, expected);
     }
 }
 
@@ -43,7 +43,7 @@ fn every_day_matches_ref() {
                         offset % 60
                     )
                     .expect("string formatting");
-                    assert_eq!(stamp.as_bytes().as_slice(), expected.as_bytes());
+                    assert_eq!(stamp.as_slice(), expected.as_bytes());
                 }
                 elapsed += 1;
             }

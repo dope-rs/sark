@@ -9,11 +9,10 @@ static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn plain_uses_no_storage() {
-    let (_, allocs) = Tracker::usage(|| {
+    Tracker::no_alloc(|| {
         <() as Compression>::try_new().expect("plain construction is infallible");
         assert!(().encode(b"response").is_none());
     });
-    assert_eq!(allocs, (0, 0));
 }
 
 #[test]
@@ -72,7 +71,7 @@ fn admission_failures() {
 #[test]
 fn reuses_released_output() {
     let mut gzip = Gzip::try_new().expect("gzip storage");
-    let (_, allocs) = Tracker::usage(|| {
+    Tracker::no_alloc(|| {
         let mut held: [_; Gzip::SLOTS.get()] = array::from_fn(|_| {
             let output = gzip.encode(&[b'x'; 256]);
             assert!(output.is_some());
@@ -82,14 +81,13 @@ fn reuses_released_output() {
         drop(held[0].take());
         assert!(gzip.encode(&[b'x'; 256]).is_some());
     });
-    assert_eq!(allocs, (0, 0));
 }
 
 #[test]
 fn keeps_unprofitable_plain() {
     let mut gzip = Gzip::try_new().expect("gzip storage");
     let bytes = array::from_fn::<_, 256, _>(|index| index as u8);
-    let (_, allocs) = Tracker::usage(|| {
+    Tracker::no_alloc(|| {
         assert!(gzip.encode(b"response").is_none());
         assert!(gzip.encode(&[b'x'; 51]).is_none());
         assert!(gzip.encode(&[b'x'; 52]).is_some());
@@ -97,5 +95,4 @@ fn keeps_unprofitable_plain() {
         let output = gzip.encode(&[b'x'; 256]).expect("compressible body");
         assert!(output.len() < 256);
     });
-    assert_eq!(allocs, (0, 0));
 }

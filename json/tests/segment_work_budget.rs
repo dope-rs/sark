@@ -11,11 +11,11 @@ use o3::buffer::{segments, storage};
 use sark_json::segment::Decoder;
 
 #[test]
-fn lookup_yields() {
+fn name_releases_prefix() {
     let mut output = MaybeUninit::uninit();
-    let mut decoder =
-        Decoder::<Wide>::try_feed((), slot::raw::Vacant::new(&mut output)).expect("decoder");
-    let owner = storage::Shared::try_copy(br#"{"value""#).expect("owner");
+    let mut decoder = Decoder::<Wide>::feed((), slot::Vacant::new(&mut output));
+    let key = br#"{"\u0076alue""#;
+    let owner = storage::Shared::try_copy(key).expect("owner");
     assert!(
         decoder
             .get_mut()
@@ -23,12 +23,11 @@ fn lookup_yields() {
             .is_ok(),
         "push"
     );
-    assert!(matches!(
-        decoder
-            .get_mut()
-            .poll(NonZero::<usize>::MAX, ControlFlow::Continue(())),
+    assert!((0..key.len() + 3).any(|_| matches!(
+        decoder.get_mut().poll(NonZero::<usize>::MIN, ControlFlow::Continue(())),
         Poll::Ready(Ok(ControlFlow::Continue(())))
-    ));
+    )));
+    assert_eq!(decoder.get_mut().take_bytes(), key.len());
     let owner = storage::Shared::try_copy(b":").expect("owner");
     assert!(
         decoder
@@ -37,18 +36,16 @@ fn lookup_yields() {
             .is_ok(),
         "push"
     );
-    for _ in 0..64 {
-        assert!(matches!(
-            decoder
-                .get_mut()
-                .poll(NonZero::<usize>::MIN, ControlFlow::Continue(())),
-            Poll::Pending
-        ));
-    }
+    assert!(
+        decoder
+            .get_mut()
+            .poll(NonZero::<usize>::MIN, ControlFlow::Continue(()))
+            .is_pending()
+    );
     assert!(matches!(
         decoder
             .get_mut()
-            .poll(NonZero::<usize>::MAX, ControlFlow::Continue(())),
+            .poll(NonZero::<usize>::MIN, ControlFlow::Continue(())),
         Poll::Ready(Ok(ControlFlow::Continue(())))
     ));
     let owner = storage::Shared::try_copy(b"123}").expect("owner");

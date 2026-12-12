@@ -1,4 +1,9 @@
-use crate::{field::date::Stamp, h1::codec::numbers};
+use crate::{field::date::{Omit, Stamp}, h1::codec::numbers};
+
+pub trait Sealed {}
+
+impl Sealed for Omit {}
+impl Sealed for Stamp {}
 
 const DAYS: [[u8; 3]; 7] = [
     *b"Thu", *b"Fri", *b"Sat", *b"Sun", *b"Mon", *b"Tue", *b"Wed",

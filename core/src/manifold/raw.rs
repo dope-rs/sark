@@ -1,6 +1,7 @@
 use crate::manifold::Content;
-use core::{convert::Infallible, num::NonZero};
+use core::convert::Infallible;
 use dope_net::link::egress::data::{self, position::State as _};
+use dope_net::link::egress::{Charge, ResidentSize, WireBytes};
 use o3::{
     base::Either,
     buffer::{
@@ -8,28 +9,19 @@ use o3::{
         segments::{self, scatter},
         storage::{self, NonEmpty, Shared},
     },
-    depot::{self, arena::slab::key},
+    depot::{self, arena::slab::key, map::keyed::exact},
     mem,
 };
 use sark_http::payload::{compress::Frozen, fixed};
 
 /// One-word generation-bearing identity for a connection-local slot.
-/// # Safety
-/// `identity` is nonzero and its low word is exactly `slot`.
-pub unsafe trait Key: depot::raw::Key<Raw = u64> {
-    fn identity(self) -> NonZero<u64>;
-
+pub trait Key: depot::raw::Key<Raw = u64> + exact::Index {
     fn slot(self) -> usize {
-        depot::raw::Key::index(self)
+        exact::Index::index(self)
     }
 }
 
-// SAFETY: O3 slab handles store a nonzero generation above their u32 slot.
-unsafe impl<Tag, const MAX: u32> Key for key::Handle<Tag, MAX> {
-    fn identity(self) -> NonZero<u64> {
-        self.parts().into_raw()
-    }
-}
+impl<Tag, const MAX: u32> Key for key::Handle<Tag, MAX> {}
 
 // SAFETY: each variant retains its immutable bytes, charge, and cursor.
 // Shared access fixes the selected owner until native retirement.
@@ -55,7 +47,7 @@ unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d
         }
     }
 
-    fn charge(&self) -> hold::Charge {
+    fn measure<const WIRE: bool>(&self) -> (usize, hold::Charge) {
         let (logical, resident) = match self {
             Self::Owned(body) => (body.len().get(), body.as_inner().capacity()),
             Self::Allocated(body) => (body.len().get(), body.as_inner().capacity()),
@@ -63,24 +55,36 @@ unsafe impl<'d, S: data::raw::Payload<'d>> data::raw::Payload<'d> for Content<'d
                 let len = body.as_ref().len();
                 (len, len)
             }
-            Self::Retained(body) => return body.charge(),
+            Self::Retained(body) => return data::raw::Payload::measure::<WIRE>(body),
             Self::Frozen(body) => (body.len(), body.resident()),
-            Self::Fixed(_) => return hold::Charge::default(),
-            Self::Stream(body) => return body.charge(),
+            Self::Fixed(body) => {
+                return (if WIRE { body.len() } else { 0 }, hold::Charge::default());
+            }
+            Self::Stream(body) => return body.measure::<WIRE>(),
         };
-        hold::Charge::from_owner(logical, resident)
+        (
+            if WIRE { logical } else { 0 },
+            hold::Charge::from_owner(logical, resident),
+        )
     }
 
-    fn retained(&self) -> usize {
-        match self {
-            Self::Owned(body) => body.as_inner().capacity(),
-            Self::Allocated(body) => body.as_inner().capacity(),
-            Self::Complete(body) => body.as_ref().len(),
-            Self::Retained(body) => body.resident(),
-            Self::Frozen(body) => body.resident(),
-            Self::Fixed(_) => 0,
-            Self::Stream(body) => body.retained(),
-        }
+    fn extent<const WIRE: bool>(&self) -> Charge {
+        let (wire, resident) = match self {
+            Self::Owned(body) => (body.len().get(), body.as_inner().capacity()),
+            Self::Allocated(body) => (body.len().get(), body.as_inner().capacity()),
+            Self::Complete(body) => {
+                let len = body.as_ref().len();
+                (len, len)
+            }
+            Self::Retained(body) => return body.extent::<WIRE>(),
+            Self::Frozen(body) => (body.len(), body.resident()),
+            Self::Fixed(body) => (body.len(), 0),
+            Self::Stream(body) => return body.extent::<WIRE>(),
+        };
+        Charge::new(
+            WireBytes::new(if WIRE { wire } else { 0 }),
+            ResidentSize::new(resident),
+        )
     }
 
     unsafe fn resume(

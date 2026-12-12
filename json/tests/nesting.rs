@@ -1,10 +1,10 @@
-use o3::mem::slot::raw::Vacant;
+use o3::mem::slot::Vacant;
 use std::mem::MaybeUninit;
 use std::{ops::ControlFlow, task::Poll};
 
-use std::{num::NonZero, pin::Pin};
+use std::num::NonZero;
 
-use o3::base::cell::region::Token;
+use o3::base::cell::region::Seed;
 pub mod common;
 
 use dope_test::alloc::Tracker;
@@ -75,14 +75,14 @@ fn flat_depth_limit() {
 fn scoped_admission() {
     const PAYLOAD: usize = 64 * 1024;
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let budget = domain
-            .get_mut()
-            .try_budget(PAYLOAD, token.proof())
-            .expect("resident test domain must admit its budget");
+            .try_budget(PAYLOAD, seed)
+            .expect("resident test domain must admit its budget")
+            .any();
         let mut input = vec![b' '; PAYLOAD];
         input[..11].copy_from_slice(br#"{"value":1}"#);
-        let owner = (resident::Exact::try_copy(&budget, &input))
+        let owner = (resident::Exact::try_copy(budget, &input))
             .expect("the scoped JSON fixture must fit its resident budget");
         let owner = owner.into_shared();
         let segments = vec![owner];
@@ -93,8 +93,8 @@ fn scoped_admission() {
             bytes < 4096,
             "decoder admission copied a {PAYLOAD}-byte driver owner ({bytes} bytes allocated)",
         );
-        let number =
-            drive(&mut decoder, segment::DEFAULT_STEP_BUDGET).expect("decode scoped JSON fixture");
+        let number = drive(&mut decoder, NonZero::<usize>::MIN.saturating_add(4095))
+            .expect("decode scoped JSON fixture");
         assert_eq!(number.value, 1);
     });
 }
@@ -151,5 +151,26 @@ fn rejects_delimiters() {
         Some(Outcome::Failed(sark_json::parsing::Error::Parse(
             sark_json::Error::Invalid
         )))
+    ));
+}
+
+#[test]
+fn row_error_order() {
+    let mut input = br#"[{"wrong":"#.to_vec();
+    input.extend(Compound::arrays(NonZero::new(128).expect("nesting depth")));
+    input.extend_from_slice(b"}]");
+    let mut place = MaybeUninit::uninit();
+    let rows = Nested::<Number>::new(input.try_segments().expect("row fragments")).expect("rows");
+    let mut owner = Vacant::new(&mut place).insert(rows);
+    let error = loop {
+        match segment::raw::Materialize::step(owner, NonZero::<usize>::MIN) {
+            Outcome::Pending(next) => owner = next,
+            Outcome::Failed(error) => break error,
+            Outcome::Ready(_) => panic!("accepted over-depth row"),
+        }
+    };
+    assert!(matches!(
+        error,
+        parsing::Error::Parse(sark_json::Error::Depth)
     ));
 }

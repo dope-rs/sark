@@ -54,12 +54,6 @@ pub(super) fn port(t: &Target) -> Option<&[u8]> {
     (start != end).then(|| unsafe { t.value.as_bytes().get_unchecked(start + 1..end) })
 }
 
-pub(super) fn query(t: &Target) -> Option<&str> {
-    let end = t.path_end as usize;
-    // SAFETY: a nonterminal admitted path ends at the ASCII query separator.
-    (end != t.value.len()).then(|| unsafe { t.value.get_unchecked(end + 1..) })
-}
-
 pub(super) fn clone(value: &str) -> Result<Box<str>, alloc::Exhausted> {
     let value = value.try_to_owned()?;
     // SAFETY: StrExt creates an exact allocation for the copied UTF-8.

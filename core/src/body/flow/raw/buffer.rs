@@ -1,8 +1,7 @@
 use crate::body::{AsciiU64, Contiguous, Intake, Seal, Segmented, admit, credit, flow};
-use crate::route::Reject;
 use core::{
-    borrow::BorrowMut, convert::Infallible, fmt::Debug, mem::MaybeUninit, num::NonZero,
-    ops::ControlFlow, ptr, task::Poll,
+    borrow::BorrowMut, convert::Infallible, fmt::Debug, num::NonZero, ops::ControlFlow, ptr,
+    task::Poll,
 };
 use o3::{
     buffer::{self, hold, resident, segments, storage},
@@ -99,13 +98,6 @@ pub trait Buffer<'d>: Seal + Sized {
     where
         Self: 'a,
         'd: 'a;
-    fn reject(error: &Self::Error) -> Reject {
-        flow::raw::Failure::reject(error)
-    }
-    fn reject_join(error: &Self::JoinError) -> Reject {
-        flow::raw::Failure::reject(error)
-    }
-
     fn fresh<'a>(source: &'a [u8], scan: Self::Scan, len: usize) -> Self::Ready<'a>;
     fn ranges<'frame, 'ranges, N: buffer::raw::Length + 'ranges>(
         source: hold::raw::Set<'ranges, &'frame [u8], N>,
@@ -271,7 +263,7 @@ impl<'d> Buffer<'d> for Segmented {
     {
         owner.into_uninit();
         // SAFETY: source keeps the retired parent's original loan; the caller owns the other fields.
-        Ok(unsafe { slot::raw::Vacant::new(&mut *source.cast::<MaybeUninit<_>>()).assume_init() })
+        Ok(unsafe { slot::raw::Adopt::occupied(source.cast()) })
     }
 
     type Ready<'a> = &'a [u8];

@@ -91,7 +91,7 @@ impl<S: Scanner> Buffer<S> {
         scan.extend(bytes);
     }
 
-    pub fn writer(&mut self, limit: Option<usize>) -> Writer<'_, S> {
+    pub fn writer(&mut self, limit: usize) -> Writer<'_, S> {
         let mark = (self.bytes.len(), self.state);
         Writer {
             buffer: self,
@@ -138,17 +138,11 @@ impl<'a> From<&'a Buffer<Value>> for Valued<'a> {
     }
 }
 
-impl Buffer<Value> {
-    pub fn copy_from(&mut self, value: Valued<'_>) -> Result<(), alloc::Error> {
-        self.replace(value.span(), State::Complete(value.validation()))
-    }
-}
-
 /// One append transaction, including its owner-bound rollback checkpoint.
 pub struct Writer<'a, S: Scanner> {
     buffer: &'a mut Buffer<S>,
     mark: (usize, State<S>),
-    limit: Option<usize>,
+    limit: usize,
     retained: bool,
 }
 
@@ -174,8 +168,7 @@ impl<S: Scanner> Writer<'_, S> {
         if !self.retained {
             return Ok(None);
         }
-        let limit = self.limit.unwrap_or(usize::MAX);
-        let Some(end) = end.filter(|&end| end <= limit) else {
+        let Some(end) = end.filter(|&end| end <= self.limit) else {
             self.retained = false;
             return Ok(None);
         };
@@ -197,6 +190,16 @@ impl<S: Scanner> Writer<'_, S> {
 
 impl<S: Scanner> Sink for Writer<'_, S> {
     type Error = alloc::Error;
+
+    fn write_byte(&mut self, byte: u8) -> Result<(), Self::Error> {
+        let end = self.buffer.len().checked_add(1);
+        if let Some(mut scan) = self.reserve(end)? {
+            self.buffer.bytes.push(byte);
+            scan.extend([&byte]);
+            self.buffer.state = State::Partial(scan);
+        }
+        Ok(())
+    }
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
         let end = self.buffer.len().checked_add(bytes.len());

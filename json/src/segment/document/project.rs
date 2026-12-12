@@ -1,88 +1,94 @@
-use std::{num::NonZero, task::Poll};
+use std::{ops::ControlFlow, task::Poll};
 
-use o3::mem::slot;
-
-use crate::segment::{
-    self, Admitted, Document, Outcome,
-    input::{Input, Split},
+use crate::{
+    Error,
+    segment::{Admitted, Document, Layout, input::Split},
 };
 
-/// Retains the source document until its admitted child transfer completes.
-pub struct Project<'d> {
-    pub(in crate::segment) doc: Document<'d>,
-    pub(in crate::segment) parts: Option<Split<'d>>,
-    field: usize,
-    error: Option<Result<(), crate::parsing::Error<'d>>>,
+/// Keeps the source stationary while a field transfer and its worker share storage.
+pub struct Project<'d, F: Layout, W = (), K = usize> {
+    doc: Document<'d, F>,
+    state: State<'d, W, K>,
+    closing: bool,
 }
 
-impl<'d> Project<'d> {
-    pub(in crate::segment) fn new(doc: Document<'d>, field: usize) -> Self {
-        Self {
-            doc,
-            parts: None,
-            field,
-            error: None,
-        }
-    }
+enum State<'d, W, K> {
+    Work(W),
+    Transfer(K, Split<'d>),
+}
 
-    pub(in crate::segment) fn with_parts(doc: Document<'d>, parts: Split<'d>) -> Self {
-        Self {
-            doc,
-            parts: Some(parts),
-            field: 0,
-            error: None,
-        }
-    }
+pub struct Vacated<'a, 'd, W, K>(&'a mut State<'d, W, K>);
 
-    fn try_step(&mut self, budget: &mut usize) -> crate::Result<Option<Input<'d>>> {
-        if self.parts.is_none() {
-            let value = self.doc.field(self.field)?.ok_or(crate::Error::Invalid)?;
-            self.parts = Some(value.split()?);
-        }
-        match &mut self.parts {
-            Some(parts) => parts.step(&self.doc.input, budget),
-            None => Ok(None),
-        }
+impl<W, K> Vacated<'_, '_, W, K> {
+    pub fn put(self, worker: W) {
+        *self.0 = State::Work(worker);
     }
 }
 
-// SAFETY: Pending returns the same owner; terminal projection consumes its exact fields.
-unsafe impl<'d> segment::raw::Materialize<'d, (Document<'d>, Admitted<'d>)> for Project<'d> {
-    fn release(&mut self, budget: &mut usize) -> Poll<()> {
-        self.error.get_or_insert(Ok(()));
-        if let Some(parts) = &mut self.parts
+impl<'d, F: Layout, W: Default, K: Copy + Into<usize>> Project<'d, F, W, K> {
+    pub(in crate::segment) fn new(doc: Document<'d, F>, worker: W) -> Self {
+        Self {
+            doc,
+            state: State::Work(worker),
+            closing: false,
+        }
+    }
+
+    pub fn stage(&self) -> ControlFlow<K, &W> {
+        match &self.state {
+            State::Work(work) => ControlFlow::Continue(work),
+            State::Transfer(field, _) => ControlFlow::Break(*field),
+        }
+    }
+
+    pub fn parts(&mut self) -> ControlFlow<K, (&Document<'d, F>, &mut W)> {
+        match &mut self.state {
+            State::Work(work) => ControlFlow::Continue((&self.doc, work)),
+            State::Transfer(field, _) => ControlFlow::Break(*field),
+        }
+    }
+
+    /// Begins a field transfer and gives up the preceding worker.
+    pub fn select(&mut self, field: K) -> crate::Result<bool> {
+        if self.closing || matches!(self.state, State::Transfer(..)) {
+            return Err(Error::Invalid);
+        }
+        let Some(value) = self.doc.field(field.into())? else {
+            return Ok(false);
+        };
+        self.state = State::Transfer(field, value.split()?);
+        Ok(true)
+    }
+
+    pub fn reset(&mut self) {
+        self.state = State::Work(W::default());
+    }
+
+    pub fn advance(
+        &mut self,
+        budget: &mut usize,
+    ) -> crate::Result<Poll<(Vacated<'_, 'd, W, K>, Admitted<'d>)>> {
+        if self.closing {
+            let _ = self.retire(budget);
+            return Ok(Poll::Pending);
+        }
+        let State::Transfer(_, parts) = &mut self.state else {
+            return Err(Error::Invalid);
+        };
+        let Some(input) = parts.step(&self.doc.input, budget)? else {
+            return Ok(Poll::Pending);
+        };
+        self.reset();
+        Ok(Poll::Ready((Vacated(&mut self.state), Admitted { input })))
+    }
+
+    pub fn retire(&mut self, budget: &mut usize) -> Poll<()> {
+        self.closing = true;
+        if let State::Transfer(_, parts) = &mut self.state
             && parts.release(budget).is_pending()
         {
             return Poll::Pending;
         }
         self.doc.retire(budget)
-    }
-
-    fn step<'a>(
-        mut owner: slot::Occupied<'a, Self>,
-        budget: NonZero<usize>,
-    ) -> Outcome<'d, slot::Occupied<'a, Self>, (Document<'d>, Admitted<'d>)> {
-        let state = owner.get_mut();
-        let mut left = budget.get();
-        if state.error.is_some() {
-            if segment::raw::Materialize::release(state, &mut left).is_pending() {
-                return Outcome::Pending(owner);
-            }
-            return match state.error.take() {
-                Some(Err(error)) => Outcome::Failed(error),
-                error => {
-                    state.error = error;
-                    Outcome::Pending(owner)
-                }
-            };
-        }
-        match state.try_step(&mut left) {
-            Ok(None) => Outcome::Pending(owner),
-            Ok(Some(input)) => Outcome::Ready(segment::raw::project(owner, input)),
-            Err(error) => {
-                state.error = Some(Err(error.into()));
-                Outcome::Pending(owner)
-            }
-        }
     }
 }

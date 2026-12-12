@@ -52,10 +52,6 @@ pub trait Source: Copy + sealed::Source {
         Token::from_slice(content.bytes()).map(Plain::admitted)
     }
 
-    fn frame_raw(self, idx: &mut usize) -> crate::Result<Raw<Self::Slice>> {
-        self.raw_depth(idx, Depth::ROOT)
-    }
-
     #[doc(hidden)]
     fn raw_depth(self, idx: &mut usize, depth: Depth) -> crate::Result<Raw<Self::Slice>> {
         let input = self.input();

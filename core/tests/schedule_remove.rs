@@ -1,9 +1,9 @@
 pub mod common;
 use std::{cell::Cell, ptr};
 
-use common::schedule::remove::{Blocked, Reject};
+use common::schedule::{remove::Reject, turns::Blocked, vacant::TryInsert as _};
 use dope_test::alloc::Tracker;
-use o3::depot::{arena::slab::key, capacity};
+use o3::depot::{arena::slab::key, capacity, map};
 use sark_core::manifold::schedule::{self, Runtime};
 
 #[global_allocator]
@@ -13,7 +13,7 @@ static ALLOCATOR: Tracker = Tracker::new();
 fn settle_control_failure() {
     for retain in [false, true] {
         let mut run = Runtime::<key::Handle, Box<usize>, Blocked>::try_bounded(
-            capacity::Count::new(1),
+            map::Plan::fixed::<1>(),
             capacity::Count::new(1),
         )
         .expect("bounded runtime fixture");

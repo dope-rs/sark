@@ -14,7 +14,7 @@ use crate::{
             state,
             tail::Tail,
         },
-        switch, target,
+        switch,
     },
     payload::response::Method,
     request,
@@ -33,9 +33,7 @@ pub struct Plan {
 
 #[derive(Clone, Copy)]
 pub(in crate::h1::head) struct Start {
-    target: span::Span,
-    plan: target::Target,
-    version: line::Version,
+    line: line::Parts,
     transition: Method,
     fields: u32,
 }
@@ -56,9 +54,7 @@ impl Start {
     ) -> Result<Self, Boundary> {
         let fields = Boundary::fields(line.end())?;
         Ok(Self {
-            target: line.target_span(),
-            plan: line.plan(),
-            version: line.version(),
+            line: *line,
             transition: Method::from_bytes(line.method()),
             fields,
         })
@@ -135,24 +131,24 @@ impl state::Kind for Plan {
         fields: Fields,
         field: &field::Entry<'_>,
     ) -> Result<Fields, Semantic> {
-        fields.apply(field, start.version)
+        fields.apply(field, start.line.version())
     }
 
     fn finish<E>(fields: Fields, start: Start, tail: Tail) -> Result<Plan, ParseError<E>> {
         let conn = fields.connection();
         let upgrades = fields.upgrades();
         let intent = fields
-            .transition(start.transition, start.version)
+            .transition(start.transition, start.line.version())
             .map_err(ParseError::Semantic)?;
         let (permit, request, auth) = fields
-            .admit_parts(start.plan, start.target, start.version)
+            .admit_parts(&start.line)
             .map_err(ParseError::Semantic)?;
         Ok(Plan {
             admission: permit,
             route: route::Line::new(request, auth, intent, permit.expectation()),
             connection: conn,
             upgrades,
-            version: start.version,
+            version: start.line.version(),
             tail,
         })
     }

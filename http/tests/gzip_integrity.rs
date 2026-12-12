@@ -1,21 +1,21 @@
 pub mod common;
 
-use std::{array, convert::Infallible, iter, pin::Pin, time::Duration};
+use std::{array, convert::Infallible, iter, time::Duration};
 
 use common::response::{
-    crc32,
-    gzip::{BACKREF, EMPTY_LARGE_HINT, Encode as _, HEADER_LEN, Output as _},
+    crc32::{self, Crc as _},
+    gzip::{BACKREF, EMPTY_LARGE_HINT, Encode as _, HEADER_LEN, Output as _, Segments as _},
 };
 use dope_core::driver::schedule::clock;
 use dope_test::alloc::Tracker;
 use o3::{
-    base::cell::region::Token,
+    base::cell::region::Seed,
     buffer::{resident, storage::Owned},
 };
 use sark_http::payload::{
     compress::{
         Compression, Gzip,
-        inflate::{self, Count, Error, HeaderFault, Plan},
+        inflate::{self, Count, Error, HeaderFault},
     },
     crc32::Hasher,
 };
@@ -32,7 +32,9 @@ fn reuses_decoder() {
         b"second gzip member".repeat(32),
     ] {
         let encoded = encoder.encode(&plain).expect("compressible member");
-        let plan = Plan::try_segments(iter::once(encoded.as_ref()), plain.len()).expect("header");
+        let plan = iter::once(encoded.as_ref())
+            .plan(plain.len())
+            .expect("header");
         let mut output = Owned::try_with(plain.len()).expect("output");
         decoder
             .decode_plan(plan, output.initialized())
@@ -62,7 +64,7 @@ fn decodes_members() {
             .flat_map(|bytes| [b"".as_slice(), bytes])
             .chain(iter::once(b"".as_slice()));
         let (result, allocs) = Tracker::usage(|| {
-            let plan = Plan::try_segments(chunks, expected.len())?;
+            let plan = chunks.plan(expected.len())?;
             inflate::Gzip::default().decode_plan(plan, target)
         });
         result.expect("members");
@@ -78,7 +80,7 @@ fn decodes_members() {
 fn verifies_each_member() {
     let first = b"first".gzip();
     let second = b"second".gzip();
-    let crc = Hasher::hash(b"second");
+    let crc = b"second".crc32();
     for (offset, mask, written, error) in [
         (
             3,
@@ -142,13 +144,13 @@ fn grows_one_owner() {
     expected.push(b'!');
     let mut encoded = [expected.gzip(), b"".gzip()].concat();
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let budget = domain
-            .get_mut()
-            .try_budget(expected.len(), token.proof())
-            .expect("budget");
+            .try_budget(expected.len(), seed)
+            .expect("budget")
+            .any();
         {
-            let plan = Plan::try_segments(encoded.chunks(1), 0).expect("header");
+            let plan = encoded.chunks(1).plan(0).expect("header");
             let output = inflate::Gzip::default()
                 .decode_owned::<0, _, Infallible>(plan, 4096, &budget, &[])
                 .expect("members");
@@ -157,7 +159,7 @@ fn grows_one_owner() {
         }
         let trailer = encoded.len() - 8;
         encoded[trailer] ^= 1;
-        let plan = Plan::try_segments(encoded.chunks(1), 0).expect("header");
+        let plan = encoded.chunks(1).plan(0).expect("header");
         assert!(matches!(
             inflate::Gzip::default().decode_owned::<0, _, Infallible>(plan, 4096, &budget, &[]),
             Err(inflate::Checked::Work(inflate::DecodeError::Stream(failure)))
@@ -172,12 +174,9 @@ fn grows_one_owner() {
 fn bounds_unverified_hint() {
     let (encoded, hint) = EMPTY_LARGE_HINT;
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let budget = domain
-            .get_mut()
-            .try_budget(64 * 1024, token.proof())
-            .expect("budget");
-        let plan = Plan::try_segments(iter::once(encoded), hint).expect("header");
+    Seed::scope(&mut domain, |seed, domain| {
+        let budget = domain.try_budget(64 * 1024, seed).expect("budget").any();
+        let plan = iter::once(encoded).plan(hint).expect("header");
         assert!(matches!(
             inflate::Gzip::default().decode_owned::<0, _, Infallible>(plan, hint, &budget, &[]),
             Err(inflate::Checked::Work(inflate::DecodeError::Stream(failure)))
@@ -196,13 +195,15 @@ fn checked_windows() {
     let encoded = expected.gzip();
     assert!(expected.len() > 64 * 1024 && encoded.len() > 64 * 1024);
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let budget = domain
-            .get_mut()
-            .try_budget(expected.len(), token.proof())
-            .expect("resident budget");
+            .try_budget(expected.len(), seed)
+            .expect("resident budget")
+            .any();
         let hint = 64 * 1024 + 1;
-        let plan = Plan::try_segments(iter::once(encoded.as_slice()), hint).expect("member header");
+        let plan = iter::once(encoded.as_slice())
+            .plan(hint)
+            .expect("member header");
         let mut decoder = inflate::Gzip::default();
         let (output, allocs) = Tracker::count(|| {
             clock::Scope::run(|clock| {
@@ -221,9 +222,8 @@ fn preserves_header_errors() {
     let encoded = b"".gzip();
     for checksum in [false, true] {
         let wrapped = encoded.wrap(checksum);
-        let failure = Plan::try_segments(wrapped[..HEADER_LEN - 1].chunks(1), 0)
-            .err()
-            .expect("unterminated comment");
+        let failure = (wrapped[..HEADER_LEN - 1].chunks(1))
+            .plan(0).err().expect("unterminated comment");
         assert_eq!(
             failure.error(),
             Error::Eof {
@@ -236,9 +236,7 @@ fn preserves_header_errors() {
     let mut wrapped = encoded.wrap(true);
     let actual = u16::from_le_bytes([wrapped[HEADER_LEN], wrapped[HEADER_LEN + 1]]);
     wrapped[HEADER_LEN] ^= 1;
-    let failure = Plan::try_segments(wrapped.chunks(1), 0)
-        .err()
-        .expect("incorrect FHCRC");
+    let failure = wrapped.chunks(1).plan(0).err().expect("incorrect FHCRC");
     assert_eq!(
         failure.error(),
         Error::Header {
@@ -277,7 +275,7 @@ fn preserves_errors() {
             },
         ),
     ] {
-        let plan = Plan::try_segments(encoded.chunks(3), hint).expect("header");
+        let plan = encoded.chunks(3).plan(hint).expect("header");
         let Err(failure) = inflate::Gzip::default().decode_plan(plan, output.initialized()) else {
             panic!("short output");
         };
@@ -302,7 +300,7 @@ fn preserves_errors() {
 
 #[test]
 fn streams_ieee() {
-    assert_eq!(Hasher::hash(b"123456789"), 0xcbf4_3926);
+    assert_eq!(b"123456789".crc32(), 0xcbf4_3926);
     for offset in [0, 1, 15] {
         let data: [u8; 4111] = array::from_fn(|index| {
             (index.wrapping_sub(offset) as u8)
@@ -311,7 +309,7 @@ fn streams_ieee() {
         });
         for (len, expected) in crc32::VECTORS {
             let bytes = &data[offset..offset + len];
-            assert_eq!(Hasher::hash(bytes), expected);
+            assert_eq!(bytes.crc32(), expected);
             for width in [1, 7, 16, 63, 64, 127, 128, 257] {
                 let mut state = Hasher::new();
                 for chunk in bytes.chunks(width) {

@@ -327,15 +327,21 @@ fn split_last_lf() {
 }
 
 #[test]
-fn one() {
-    let data = b"5\r\nhello\r\n0\r\n\r\n";
-    assert!(matches!(Decoder::body(data), Ok(Some(body)) if body.as_slice() == b"hello"));
-}
-
-#[test]
-fn empty() {
-    let data = b"0\r\n\r\n";
-    assert!(matches!(Decoder::body(data), Ok(Some(body)) if body.is_empty()));
+fn collects_complete_bodies() {
+    for (wire, expected) in [
+        (b"5\r\nhello\r\n0\r\n\r\n".as_slice(), b"hello".as_slice()),
+        (b"0\r\n\r\n", b""),
+        (b"3\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n", b"abcdefg"),
+        (b"a\r\n0123456789\r\n0\r\n\r\n", b"0123456789"),
+        (b"A\r\n0123456789\r\n0\r\n\r\n", b"0123456789"),
+        (b"5;ext=val\r\nhello\r\n0\r\n\r\n", b"hello"),
+        (b"6\r\nab\r\ncd\r\n0\r\n\r\n", b"ab\r\ncd"),
+    ] {
+        assert!(
+            matches!(Decoder::body(wire), Ok(Some(body)) if body == expected),
+            "{wire:?}"
+        );
+    }
 }
 
 #[test]
@@ -358,9 +364,7 @@ fn completion_is_once() {
 }
 
 #[test]
-fn many() {
-    let data = b"3\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n";
-    assert!(matches!(Decoder::body(data), Ok(Some(body)) if body.as_slice() == b"abcdefg"));
+fn body_alloc_fails() {
     assert!(matches!(
         Tracker::fail_after(0, || Decoder::body(chunks::ALLOCATION)),
         Err(Error::Allocation(o3::alloc::Error::Exhausted))
@@ -368,9 +372,10 @@ fn many() {
 }
 
 #[test]
-fn partial() {
-    let data = b"5\r\nhel";
-    assert!(matches!(Decoder::body(data), Ok(None)));
+fn incomplete_body_pending() {
+    for wire in [b"5\r\nhel".as_slice(), b"5\r\nhello\r\n0\r\n"] {
+        assert!(matches!(Decoder::body(wire), Ok(None)), "{wire:?}");
+    }
 }
 
 #[test]
@@ -443,37 +448,17 @@ fn every_split() {
 }
 
 #[test]
-fn invalid_hex() {
-    let data = b"xyz\r\nhello\r\n0\r\n\r\n";
-    assert!(Decoder::body(data).is_err());
-}
-
-#[test]
-fn partial_end() {
-    let data = b"5\r\nhello\r\n0\r\n";
-    assert!(matches!(Decoder::body(data), Ok(None)));
-}
-
-#[test]
-fn oversized() {
-    let data = b"FFFFFFFF\r\nhello\r\n0\r\n\r\n";
-    assert!(Decoder::body(data).is_err());
-}
-
-#[test]
-fn hex_case() {
-    for data in [
-        b"a\r\n0123456789\r\n0\r\n\r\n".as_slice(),
-        b"A\r\n0123456789\r\n0\r\n\r\n",
+fn rejects_invalid_bodies() {
+    for wire in [
+        b"xyz\r\nhello\r\n0\r\n\r\n".as_slice(),
+        b"FFFFFFFF\r\nhello\r\n0\r\n\r\n",
+        b"5\r\nhello\r\n0\r\nmissing-colon\r\n\r\n",
     ] {
-        assert!(matches!(Decoder::body(data), Ok(Some(body)) if body.as_slice() == b"0123456789"));
+        assert!(
+            matches!(Decoder::body(wire), Err(Error::Framing(_))),
+            "{wire:?}"
+        );
     }
-}
-
-#[test]
-fn extension() {
-    let data = b"5;ext=val\r\nhello\r\n0\r\n\r\n";
-    assert!(matches!(Decoder::body(data), Ok(Some(body)) if body.as_slice() == b"hello"));
 }
 
 #[test]
@@ -495,16 +480,4 @@ fn extension_error_offsets() {
             })
         );
     }
-}
-
-#[test]
-fn bad_trailer() {
-    let data = b"5\r\nhello\r\n0\r\nmissing-colon\r\n\r\n";
-    assert!(Decoder::body(data).is_err());
-}
-
-#[test]
-fn crlf_payload() {
-    let data = b"6\r\nab\r\ncd\r\n0\r\n\r\n";
-    assert!(matches!(Decoder::body(data), Ok(Some(body)) if body.as_slice() == b"ab\r\ncd"));
 }

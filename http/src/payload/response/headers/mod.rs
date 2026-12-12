@@ -4,7 +4,13 @@ pub mod list;
 
 use std::marker::PhantomData;
 
-use crate::{field, payload::compress::dynamic};
+use crate::{
+    field::{
+        self,
+        metadata::{hpack::huffman::source::Shorter, section::ListSize},
+    },
+    payload::compress::dynamic,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -20,6 +26,7 @@ pub enum Application {}
 pub struct Group<'a, Scope = Application> {
     entries: &'a [field::Entry<'a, Scope>],
     wire: &'a [u8],
+    encodings: usize,
 }
 
 /// The first byte where a field sequence and its wire encoding differ.
@@ -42,9 +49,11 @@ impl<'a, Scope: Copy> Group<'a, Scope> {
     ) -> Result<Self, Mismatch> {
         let mut cursor = Cursor { wire, offset: 0 };
         let mut index = 0;
+        let mut count = 0;
         while index < entries.len() {
             let entry = entries[index];
-            let parts = [entry.name(), b": ", entry.value().get(), b"\r\n"];
+            let name = entry.name();
+            let parts = [name, b": ", entry.value().get(), b"\r\n"];
             let mut part = 0;
             while part < parts.len() {
                 if let Err(error) = cursor.check(parts[part]) {
@@ -52,6 +61,7 @@ impl<'a, Scope: Copy> Group<'a, Scope> {
                 }
                 part += 1;
             }
+            count += Self::is_encoding(name) as usize;
             index += 1;
         }
         if let Some((&actual, _)) = cursor.wire.split_first() {
@@ -61,7 +71,11 @@ impl<'a, Scope: Copy> Group<'a, Scope> {
                 actual: Some(actual),
             });
         }
-        Ok(Self { entries, wire })
+        Ok(Self {
+            entries,
+            wire,
+            encodings: count,
+        })
     }
 
     pub const fn entries(&self) -> &'a [field::Entry<'a, Scope>] {
@@ -70,6 +84,14 @@ impl<'a, Scope: Copy> Group<'a, Scope> {
 
     pub const fn wire(&self) -> &'a [u8] {
         self.wire
+    }
+
+    pub const fn encodings(&self) -> usize {
+        self.encodings
+    }
+
+    pub const fn is_encoding(name: &[u8]) -> bool {
+        matches!(name, b"content-encoding")
     }
 
     pub const fn section_size(&self) -> Option<usize> {
@@ -107,6 +129,7 @@ impl Cursor<'_> {
 
 pub trait Fields: Sized {
     const FIELDS: Group<'static>;
+    const HUFFMAN: &'static [Shorter<'static>] = &[];
     type Lines: Sequence<Self>;
 }
 
@@ -114,8 +137,15 @@ impl Fields for () {
     const FIELDS: Group<'static> = Group {
         entries: &[],
         wire: &[],
+        encodings: 0,
     };
     type Lines = ();
+}
+
+impl<'a> Group<'a> {
+    pub const fn declared<D: Fields>(_: PhantomData<D>) -> Self {
+        <D::Lines as Sequence<D>>::GROUP
+    }
 }
 
 mod sequence;
@@ -127,16 +157,24 @@ pub struct Line<D, const I: usize, L = (), R = ()>(LineTypes<D, L, R>);
 
 impl<D: Fields, const I: usize, L, R> field::Constant<Application> for Line<D, I, L, R> {
     const ENTRY: field::Entry<'static, Application> = D::FIELDS.entries()[I];
+    const HUFFMAN: Option<Shorter<'static>> = if I < D::HUFFMAN.len() {
+        Some(D::HUFFMAN[I])
+    } else {
+        None
+    };
 }
 
 impl<D: Fields> field::Source<Application> for PhantomData<D> {
+    const GROUP: Option<&'static Group<'static>> = Some(&Group::declared(PhantomData::<D>));
     const SECTION_SIZE: Option<usize> = <D::Lines as Sequence<D>>::GROUP.section_size();
+    const EXACT_SECTION: Option<ListSize<Self, Application>> =
+        ListSize::measured(Self::SECTION_SIZE);
 
     fn emit<'field, Out: field::Sink<'field, Application>>(
         &'field self,
         out: Out,
     ) -> Result<Out, Out::Error> {
-        if const { <D::Lines as Sequence<D>>::GROUP.entries().is_empty() } {
+        if const { Group::declared(PhantomData::<D>).entries().is_empty() } {
             Ok(out)
         } else {
             field::Sink::<Application>::declared::<D>(out)

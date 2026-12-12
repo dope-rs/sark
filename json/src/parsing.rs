@@ -49,8 +49,7 @@ pub trait Decode: Sized {
 impl<T: segment::Decode> Decode for Vec<T> {
     fn decode<'a>(input: storage::Shared) -> Result<Self, Error<'a>> {
         let mut storage = MaybeUninit::uninit();
-        let mut decoder =
-            slot::raw::Vacant::new(&mut storage).insert(Nested::<T>::try_json(input)?);
+        let mut decoder = slot::Vacant::new(&mut storage).insert(Nested::<T>::try_json(input)?);
         loop {
             match segment::raw::Materialize::step(decoder, NonZero::<usize>::MAX) {
                 Outcome::Pending(next) => decoder = next,
@@ -63,7 +62,7 @@ impl<T: segment::Decode> Decode for Vec<T> {
 
 /// Decodes a request-scoped view without copying the complete JSON body.
 pub trait Request {
-    type View<'req>: writing::TryEncode;
+    type View<'req>: writing::TryEncode + writing::TrySize;
 
     fn decode<'req, 'input: 'req>(input: &'input [u8]) -> Result<Self::View<'req>, Error<'input>> {
         let (view, mut index) = Self::prefix(input, 0, Depth::ROOT)?;

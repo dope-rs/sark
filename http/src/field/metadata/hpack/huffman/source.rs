@@ -2,8 +2,9 @@ use core::num::NonZero;
 
 use o3::{alloc, buffer::write::Sink};
 
-use crate::field::metadata::hpack::huffman::decoder::{
-    DecodeError, Decoder, Error, Failure, Progress,
+use crate::field::metadata::{
+    hpack::huffman::decoder::{DecodeError, Decoder, Error, Failure, Progress},
+    is_equal,
 };
 
 #[repr(transparent)]
@@ -35,6 +36,22 @@ struct Chunk<'a>(&'a [u8]);
 /// Bytes carrying an HPACK/QPACK Huffman bit stream.
 pub struct Encoded<'a>(&'a [u8]);
 
+pub struct Literal<'a, const N: usize> {
+    plain: &'a [u8],
+    coded: [u8; N],
+}
+
+#[derive(Clone, Copy)]
+pub struct Shorter<'a> {
+    plain: &'a [u8],
+    coded: &'a [u8],
+}
+
+struct Bits {
+    value: u64,
+    width: u32,
+}
+
 impl<'a> Source<'a> {
     pub const fn new(input: &'a [u8]) -> Self {
         Self(input)
@@ -44,12 +61,7 @@ impl<'a> Source<'a> {
     /// Slice length and `u8` code lengths bound the total by `u128`, avoiding
     /// checked arithmetic within the byte loop.
     pub fn try_measure(self) -> Result<Measured<'a>, Overflow> {
-        let mut input = self.0;
-        let mut bits = u128::from(Chunk::take(&mut input).bits());
-        while !input.is_empty() {
-            bits += u128::from(Chunk::take(&mut input).bits());
-        }
-        let encoded = bits.div_ceil(8);
+        let encoded = self.encoded_len();
         let len = encoded as usize;
         if let Some(high) = NonZero::new((encoded >> usize::BITS) as usize) {
             return Err(Overflow { high, low: len });
@@ -57,25 +69,106 @@ impl<'a> Source<'a> {
         Ok(Measured { source: self, len })
     }
 
+    const fn encoded_len(self) -> u128 {
+        let mut input = self.0;
+        let mut bits = Chunk::take(&mut input).bits() as u128;
+        while !input.is_empty() {
+            bits += Chunk::take(&mut input).bits() as u128;
+        }
+        bits.div_ceil(8)
+    }
+
+    pub const fn shorter_len(self) -> usize {
+        let encoded = self.encoded_len();
+        if encoded < self.0.len() as u128 {
+            encoded as usize
+        } else {
+            0
+        }
+    }
+
     pub fn try_encode<W: Sink>(self, out: &mut W) -> Result<(), W::Error> {
-        let mut buffer: u64 = 0;
-        let mut bits_in: u32 = 0;
+        let mut bits = Bits::EMPTY;
         for &byte in self.0 {
-            let (code, len) = super::CODES[byte as usize];
-            let len = len as u32;
-            buffer = (buffer << len) | u64::from(code);
-            bits_in += len;
-            while bits_in >= 8 {
-                bits_in -= 8;
-                out.write_byte((buffer >> bits_in) as u8)?;
+            bits.push(byte);
+            while let Some(byte) = bits.take() {
+                out.write_byte(byte)?;
             }
         }
-        if bits_in > 0 {
-            let pad_bits = 8 - bits_in;
-            buffer = (buffer << pad_bits) | ((1u64 << pad_bits) - 1);
-            out.write_byte(buffer as u8)?;
+        if let Some(last) = bits.finish() {
+            out.write_byte(last)?;
         }
         Ok(())
+    }
+}
+
+impl Bits {
+    const EMPTY: Self = Self { value: 0, width: 0 };
+
+    const fn push(&mut self, byte: u8) {
+        let (code, width) = super::CODES[byte as usize];
+        self.value = (self.value << width) | code as u64;
+        self.width += width as u32;
+    }
+
+    const fn take(&mut self) -> Option<u8> {
+        if self.width < 8 {
+            return None;
+        }
+        self.width -= 8;
+        Some((self.value >> self.width) as u8)
+    }
+
+    const fn finish(self) -> Option<u8> {
+        if self.width == 0 {
+            return None;
+        }
+        let padding = 8 - self.width;
+        Some(((self.value << padding) | ((1 << padding) - 1)) as u8)
+    }
+}
+
+impl<'a, const N: usize> Literal<'a, N> {
+    pub const fn try_new(plain: &'a [u8]) -> Result<Self, usize> {
+        let length = Source::new(plain).shorter_len();
+        if N != length {
+            return Err(length);
+        }
+        let mut coded = [0; N];
+        if N != 0 {
+            let mut bits = Bits::EMPTY;
+            let mut input = plain;
+            let mut written = 0;
+            while let Some((&byte, rest)) = input.split_first() {
+                input = rest;
+                bits.push(byte);
+                while let Some(byte) = bits.take() {
+                    coded[written] = byte;
+                    written += 1;
+                }
+            }
+            if let Some(last) = bits.finish() {
+                coded[written] = last;
+            }
+        }
+        Ok(Self { plain, coded })
+    }
+
+    pub const fn shorter(&self) -> Shorter<'_> {
+        Shorter {
+            plain: self.plain,
+            coded: &self.coded,
+        }
+    }
+}
+
+impl<'a> Shorter<'a> {
+    pub const fn for_bytes(self, plain: &[u8]) -> Option<&'a [u8]> {
+        if is_equal(plain, self.plain) {
+            Some(self.coded)
+        } else {
+            None
+        }
     }
 }
 
@@ -103,16 +196,23 @@ impl<'a> Chunk<'a> {
         NonZero::<usize>::MIN.saturating_add((u64::MAX / u8::MAX as u64) as usize - 1)
     };
 
-    fn take(input: &mut &'a [u8]) -> Self {
-        let (bytes, tail) = input.split_at(input.len().min(Self::CAPACITY.get()));
+    const fn take(input: &mut &'a [u8]) -> Self {
+        let n = if input.len() > Self::CAPACITY.get() {
+            Self::CAPACITY.get()
+        } else {
+            input.len()
+        };
+        let (bytes, tail) = input.split_at(n);
         *input = tail;
         Self(bytes)
     }
 
-    fn bits(self) -> u64 {
+    const fn bits(self) -> u64 {
         let mut bits = 0;
-        for &byte in self.0 {
-            bits += u64::from(super::CODES[byte as usize].1);
+        let mut input = self.0;
+        while let Some((&byte, rest)) = input.split_first() {
+            bits += super::CODES[byte as usize].1 as u64;
+            input = rest;
         }
         bits
     }

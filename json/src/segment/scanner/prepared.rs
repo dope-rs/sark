@@ -1,63 +1,59 @@
-use std::{num::NonZero, task::Poll};
+use std::task::Poll;
 
 use crate::segment::{
-    Document,
+    Decode, Document, Layout, Order,
     input::Position,
-    scanner::{
-        Scanning, Stream,
-        plan::{Plan, Prepare},
-    },
+    scanner::{Stream, plan::Plan},
     state::Pin,
 };
 
-pub(in crate::segment) struct Prepared<'d> {
-    pub(in crate::segment) document: Document<'d>,
-    plan: Plan,
+pub(in crate::segment) struct Prepared<'d, F: Layout> {
+    pub(in crate::segment) document: Document<'d, F>,
+    pub(in crate::segment) plan: Option<Plan>,
     pub(in crate::segment) stream: Stream,
-    sweep: bool,
+    pub(in crate::segment) retained: usize,
 }
-impl<'d> Prepared<'d> {
-    pub(in crate::segment) fn new(scan: Scanning<'d>) -> Self {
-        Self {
-            document: Document::new(scan.input, scan.selection.values),
-            plan: Plan::Fields { index: 0 },
-            stream: scan.stream,
-            sweep: false,
-        }
-    }
-    pub(in crate::segment) fn release(self) -> crate::segment::Release<'d> {
+impl<'d, F: Layout> Prepared<'d, F> {
+    pub(in crate::segment) fn release(self) -> crate::segment::Release<'d, F> {
         self.document.release()
     }
 
-    pub(in crate::segment) fn step(&mut self, budget: usize) -> crate::Result<Poll<usize>> {
+    pub(in crate::segment) fn step<T: Decode<C, Fields = F>, C: Copy>(
+        &mut self,
+        budget: usize,
+    ) -> crate::Result<Poll<usize>> {
+        let declared = F::preparation(T::SCHEMA);
+        if self.retained == 0 || declared.is_empty() {
+            return Ok(Poll::Ready(budget));
+        }
         let mut left = budget;
-        while let Some(budget) = NonZero::new(left) {
-            if self.sweep {
-                let end = Position::end(&self.document.input);
-                if self
-                    .stream
-                    .reap(
-                        &mut self.document.input,
-                        &self.document.fields,
-                        end,
-                        Pin::Free,
-                        &mut left,
-                    )
-                    .is_ready()
-                {
-                    return Ok(Poll::Ready(left));
-                }
-            } else {
-                match self.plan.try_step(&mut self.document, budget)? {
-                    Prepare::Complete => {
-                        left -= 1;
-                        self.stream.restart();
-                        self.sweep = true;
-                    }
-                    Prepare::Pending(spent) => left -= spent.get(),
+        if let Some(plan) = &mut self.plan {
+            let ordered = F::declaration(T::SCHEMA).order == Order::Ordered;
+            let retained = (self.retained < declared.len() && (self.retained == 1 || ordered))
+                .then_some(self.retained);
+            match plan.try_step(&mut self.document, declared, retained, &mut left)? {
+                Poll::Pending => return Ok(Poll::Pending),
+                Poll::Ready(false) => return Ok(Poll::Ready(left)),
+                Poll::Ready(true) => {
+                    self.stream.restart();
+                    self.plan = None;
                 }
             }
         }
-        Ok(Poll::Pending)
+        if left == 0 {
+            return Ok(Poll::Pending);
+        }
+        let end = Position::end(&self.document.input);
+        Ok(self
+            .stream
+            .reap(
+                &mut self.document.input,
+                &self.document.fields,
+                self.retained,
+                end,
+                Pin::Free,
+                &mut left,
+            )
+            .map(|()| left))
     }
 }

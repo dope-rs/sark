@@ -5,7 +5,7 @@ use crate::body::{
 };
 use core::{num::NonZero, ptr};
 use o3::{
-    buffer::segments::assembly,
+    buffer::{segments::assembly, storage},
     mem::{Rejected, slot},
 };
 use sark_http::h1::chunk::Boundary;
@@ -25,8 +25,9 @@ pub trait Ingress<'d, C: flow::raw::Buffer<'d>>: Sized {
         C: 'a,
         'd: 'a;
 
+    /// Prepares the reusable range scratch for this ingress.
     fn start<'a>(
-        slot: slot::raw::Vacant<'a, Self>,
+        slot: slot::Vacant<'a, Self>,
         ranges: &mut Ranges,
         shape: Shape,
     ) -> slot::Occupied<'a, Self>;
@@ -45,7 +46,7 @@ pub trait Ingress<'d, C: flow::raw::Buffer<'d>>: Sized {
     unsafe fn push_segment(
         &mut self,
         ranges: &mut Ranges,
-        part: &[u8],
+        part: storage::NonEmpty<&[u8]>,
         boundary: Boundary,
     ) -> Result<(), Error>;
 
@@ -108,7 +109,7 @@ where
         unsafe { C::complete::<(), (), _>(source, value, scan, &(), len) }
     }
     fn start<'a>(
-        slot: slot::raw::Vacant<'a, Self>,
+        slot: slot::Vacant<'a, Self>,
         _: &mut Ranges,
         _: Shape,
     ) -> slot::Occupied<'a, Self> {
@@ -122,7 +123,12 @@ where
     ) -> Result<(), Error> {
         Ok(())
     }
-    unsafe fn push_segment(&mut self, _: &mut Ranges, _: &[u8], _: Boundary) -> Result<(), Error> {
+    unsafe fn push_segment(
+        &mut self,
+        _: &mut Ranges,
+        _: storage::NonEmpty<&[u8]>,
+        _: Boundary,
+    ) -> Result<(), Error> {
         Ok(())
     }
     unsafe fn flush(&mut self, _: &mut Ranges) -> Result<(), Error> {

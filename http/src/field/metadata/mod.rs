@@ -18,3 +18,17 @@ pub trait Metadata {
 
     fn fields(&self) -> Self::Iter<'_>;
 }
+
+const fn is_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}

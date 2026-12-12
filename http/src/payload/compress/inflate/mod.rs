@@ -1,4 +1,4 @@
-use std::{convert::Infallible, mem};
+use std::mem;
 
 use dope_core::driver::schedule::clock::Check;
 use miniz_oxide::inflate::TINFLStatus;
@@ -99,12 +99,6 @@ where
 }
 
 impl<'a, I: Iterator<Item = &'a [u8]>> Plan<'a, I> {
-    /// Validates the header while retaining the segmented source.
-    /// `hint` is the untrusted final member size, not the combined decoded size.
-    pub fn try_segments(segments: I, hint: usize) -> Result<Self, Failure> {
-        Self::try_header::<0, Infallible>(segments, hint, None, &[]).map_err(Checked::into_work)
-    }
-
     fn try_header<const N: usize, E: Copy>(
         mut segments: I,
         hint: usize,

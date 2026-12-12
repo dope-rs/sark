@@ -7,7 +7,7 @@ use crate::{
     payload::{
         fixed::Body,
         response::{
-            self, declared, encoded, exact, headers,
+            self, declared, encoded, headers,
             status::{self, Code},
         },
     },
@@ -15,6 +15,7 @@ use crate::{
 
 pub mod chunk;
 mod counter;
+pub mod route;
 pub(crate) use counter::Counter;
 
 pub enum Sync {}
@@ -55,6 +56,8 @@ impl<S> Source<Polled> for S {
 
 pub trait Transaction<'req, 'd, S, Ranges: Copy + 'd = (), Kind = Sync>: Sized {
     type Done;
+
+    const RESIDENT: bool = false;
 
     fn fixed<Status: status::Source, H, B>(
         self,
@@ -97,11 +100,6 @@ pub trait Transaction<'req, 'd, S, Ranges: Copy + 'd = (), Kind = Sync>: Sized {
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done;
 
-    fn exact<R: exact::Reply>(self, value: R) -> Self::Done {
-        let (status, fields, body) = value.into_parts();
-        self.encoded::<true, R::Status>(status, fields, body)
-    }
-
     fn stream<Status: status::Source>(
         self,
         status: Status::Value,
@@ -110,6 +108,18 @@ pub trait Transaction<'req, 'd, S, Ranges: Copy + 'd = (), Kind = Sync>: Sized {
     ) -> Self::Done
     where
         S: Source<Kind>;
+
+    fn resident<Status: status::Source>(
+        self,
+        status: Status::Value,
+        fields: impl field::Source<headers::Application>,
+        body: chunk::Chunk<'d>,
+    ) -> Self::Done
+    where
+        S: From<chunk::Chunk<'d>> + Source<Kind>,
+    {
+        self.stream::<Status>(status, fields, Some(S::from(body)))
+    }
 }
 
 pub trait Emit<'req, 'd, D = (), Ranges: Copy + 'd = ()>: Sized {
@@ -118,11 +128,8 @@ pub trait Emit<'req, 'd, D = (), Ranges: Copy + 'd = ()>: Sized {
     type Bound: bound::Bound + 'd;
 
     const BODY: payload::Kind;
+    const MAX_LEN: usize = usize::MAX;
     const DECLARED: Option<declared::Head<'d, Self>> = None;
-
-    fn into_exact(self) -> Result<impl exact::Reply, Self> {
-        Err::<(Code, PhantomData<()>, Infallible), _>(self)
-    }
 
     fn consume<W: Transaction<'req, 'd, Self::Stream, Ranges, Self::Kind>>(
         self,
@@ -170,6 +177,11 @@ where
     type Bound = bound::Max<L::Bound, R::Bound>;
 
     const BODY: payload::Kind = payload::Kind::Inline;
+    const MAX_LEN: usize = if L::MAX_LEN > R::MAX_LEN {
+        L::MAX_LEN
+    } else {
+        R::MAX_LEN
+    };
 
     fn consume<W: Transaction<'req, 'd, Never, Ranges>>(self, writer: W) -> W::Done {
         match self {
@@ -189,13 +201,11 @@ where
     type Bound = bound::Max<T::Bound, E::Bound>;
 
     const BODY: payload::Kind = payload::Kind::Inline;
-
-    fn into_exact(self) -> Result<impl exact::Reply, Self> {
-        match self {
-            Ok(value) => <T as Emit<'req, 'd, D, Ranges>>::into_exact(value).map_err(Ok),
-            Err(error) => Err(Err(error)),
-        }
-    }
+    const MAX_LEN: usize = if T::MAX_LEN > E::MAX_LEN {
+        T::MAX_LEN
+    } else {
+        E::MAX_LEN
+    };
 
     fn consume<W: Transaction<'req, 'd, Never, Ranges>>(self, writer: W) -> W::Done {
         match self {

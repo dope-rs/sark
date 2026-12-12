@@ -1,9 +1,8 @@
 pub mod common;
 
 use common::field::percent::{REPAIRED, WINDOWS};
-use o3::buffer::write::Staged;
 use percent::decoder::Decoder;
-use sark_http::field::{Encode as _, text::percent};
+use sark_http::field::text::percent;
 
 #[test]
 fn rejects_reversed_source() {
@@ -16,19 +15,6 @@ fn rejects_reversed_source() {
             destination: 0,
         })
     ));
-}
-
-#[test]
-fn encodes_field_text() {
-    use percent::raw;
-    let text = "literal %\r\n\0\u{2603}";
-    let encoder = raw::Encoder::new(text).expect("representable text");
-    let len = encoder.encoded_len();
-    let mut wire = Vec::with_capacity(len);
-    let mut writer = Staged::try_new(&mut wire, len).expect("admitted capacity");
-    encoder.try_write(&mut writer).expect("field emission");
-    writer.try_complete().expect("exact field length").commit();
-    assert_eq!(wire, b"literal %25%0D%0A%00%E2%98%83");
 }
 
 #[test]

@@ -16,14 +16,13 @@ use crate::{
     field::head::Name,
     h1::{
         field::{self, Connection, Transfer, expect},
-        framing,
+        framing::{self, Admission},
         head::{self, Semantic, line},
         switch, target,
     },
     payload::response::Method,
     request::{self, span},
 };
-use core::convert::Infallible;
 
 #[derive(Clone, Copy, Default)]
 pub struct Fields {
@@ -31,7 +30,65 @@ pub struct Fields {
     pub routing: Routing,
 }
 
+pub struct Admitted {
+    pub framing: Admission<(), ()>,
+    pub layout: request::Layout,
+    pub connection: Connection,
+    pub coding: Coding,
+}
+
+fn layout(
+    line: &line::Parts,
+    target: target::Target,
+    peer: span::Span,
+) -> Result<request::Layout, target::Error> {
+    let (form, peer, route) = target.projection(peer);
+    let target =
+        request::Target::from_span(form, line.target_span()).map_err(target::Error::Layout)?;
+    Ok(request::Layout::new(target, peer, route))
+}
+
+fn authority<E, A>(
+    host: target::Request<Option<span::Span>>,
+    target: target::Target,
+    version: line::Version,
+) -> Result<Option<span::Span>, head::Error<E, A>> {
+    let error =
+        |cause| head::Error::Target(Semantic::Admission(framing::RequestError::Authority(cause)));
+    host.lookup(target, version)
+        .ok_or_else(|| error(target::Error::MissingHost))?
+        .location()
+        .ok_or_else(|| error(target::Error::EmptyAuthority))
+}
+
+impl Admitted {
+    pub(in crate::h1) fn from_host<E, A>(
+        line: &line::Parts,
+        host: target::Request<Option<span::Span>>,
+    ) -> Result<Self, head::Error<E, A>> {
+        let target = line.plan();
+        let peer = authority(host, target, line.version())?
+            .ok_or(head::Error::Layout(target::Error::InvalidHost))?;
+        Ok(Self {
+            layout: layout(line, target, peer).map_err(head::Error::Layout)?,
+            framing: Admission::new((), (), framing::RequestBody::Empty, expect::Decision::None),
+            connection: Connection::default(),
+            coding: Coding::Plain,
+        })
+    }
+}
+
 impl Fields {
+    pub(in crate::h1) fn with_host(host: target::Request<Option<span::Span>>) -> Self {
+        Self {
+            routing: Routing {
+                host,
+                ..Routing::default()
+            },
+            message: Message::default(),
+        }
+    }
+
     pub fn apply(
         mut self,
         field: &field::Entry<'_>,
@@ -50,12 +107,10 @@ impl Fields {
                 self.message = self.message.try_coding(value).map_err(Semantic::Field)?;
             }
             Name::Host => {
-                self.routing.authority = self
-                    .routing
-                    .authority
-                    .try_host(value)
+                self.routing
+                    .host
+                    .record_value(value, Some(field.value_span()))
                     .map_err(Semantic::Host)?;
-                self.routing.host = Some(field.value_span());
             }
             Name::Expect => {
                 self.message = self.message.with_expect(value);
@@ -94,16 +149,13 @@ impl Fields {
         target: target::Target,
         version: line::Version,
         policy: target::Policy,
-    ) -> Result<framing::Admission, Semantic> {
-        framing::Admission::admit(
-            self.message.framing,
-            self.routing.authority,
-            self.message.expectation,
-            target,
-            version,
-            policy,
-        )
-        .map_err(Semantic::Admission)
+    ) -> Result<Admission, Semantic> {
+        let source = self
+            .routing
+            .host
+            .select(target, version, policy)
+            .map_err(|cause| Semantic::Admission(framing::RequestError::Authority(cause)))?;
+        self.message.retained(target, source.source(), version)
     }
 
     pub fn transition(
@@ -122,36 +174,53 @@ impl Fields {
 
     pub fn admit_parts(
         self,
-        target: target::Target,
-        range: span::Span,
-        version: line::Version,
-    ) -> Result<(framing::Admission, request::Layout, span::Span), Semantic> {
-        let admit = self.admit_target(target, version, target::Policy::Require)?;
-        let auth = admit
-            .auth_span(self.routing.host)
-            .map_err(Semantic::Authority)?;
-        let request = target.layout(range, auth).map_err(Semantic::Authority)?;
-        Ok((admit, request, auth))
+        parts: &line::Parts,
+    ) -> Result<(Admission, request::Layout, span::Span), Semantic> {
+        let target = parts.plan();
+        let version = parts.version();
+        let source = self
+            .routing
+            .host
+            .select(target, version, target::Policy::Require)
+            .map_err(|cause| Semantic::Admission(framing::RequestError::Authority(cause)))?;
+        let message = self.message.retained(target, source.source(), version)?;
+        let auth = source.span().map_err(Semantic::Authority)?;
+        let layout = layout(parts, target, auth).map_err(Semantic::Authority)?;
+        Ok((message, layout, auth))
     }
 
-    pub fn try_admit(
+    pub fn try_admit<E, A>(
         &self,
         parts: &line::Parts,
         method: Method,
-    ) -> Result<(framing::Admission, request::Layout), head::Error<Infallible, Infallible>> {
+    ) -> Result<Admitted, head::Error<E, A>> {
         let version = parts.version();
-        let framing = self
-            .admit_target(parts.plan(), version, target::Policy::Require)
-            .map_err(head::Error::Target)?;
+        let reject = |cause| head::Error::Target(Semantic::Admission(cause));
+        let target = parts.plan();
+        let auth = authority(self.routing.host, target, version)?;
+        let (body, other) = self
+            .message
+            .framing
+            .request(version)
+            .map_err(|cause| reject(framing::RequestError::Framing(cause)))?;
+        let expect = self
+            .message
+            .expectation
+            .for_version(version, body)
+            .map_err(|cause| reject(framing::RequestError::Expectation(cause)))?;
         self.transition(method, version)
             .map_err(head::Error::Method)?;
-        let layout = framing
-            .layout(parts.target_span(), self.routing.host_span())
-            .map_err(head::Error::Layout)?;
-        if self.message.has_other() {
+        let auth = auth.ok_or(head::Error::Layout(target::Error::InvalidHost))?;
+        let layout = layout(parts, target, auth).map_err(head::Error::Layout)?;
+        if other {
             return Err(head::Error::UnsupportedTransferEncoding);
         }
-        Ok((framing, layout))
+        Ok(Admitted {
+            framing: Admission::new((), (), body, expect),
+            layout,
+            connection: self.routing.connection,
+            coding: self.message.coding(),
+        })
     }
 
     pub(super) const fn connection(self) -> Connection {
@@ -204,6 +273,16 @@ pub struct Message {
 }
 
 impl Message {
+    fn retained(
+        self,
+        target: target::Target,
+        source: target::Source,
+        version: line::Version,
+    ) -> Result<Admission, Semantic> {
+        Admission::from_fields(self.framing, self.expectation, target, source, version)
+            .map_err(Semantic::Admission)
+    }
+
     pub fn try_length(mut self, length: usize) -> Result<Self, field::Error> {
         self.framing = self.framing.try_set(length)?;
         Ok(self)
@@ -252,27 +331,18 @@ impl Message {
 
 #[derive(Clone, Copy, Default)]
 pub struct Routing {
-    pub(crate) authority: target::Request,
+    pub(crate) host: target::Request<Option<span::Span>>,
     pub(crate) connection: Connection,
-    pub(in crate::h1::head::request) host: Option<span::Span>,
     pub(in crate::h1::head::request) upgrades: switch::Offers,
 }
 
 impl Routing {
+    pub(crate) fn record_host(&mut self, span: span::Span) -> Result<(), target::HostError> {
+        self.host.record(span.is_empty(), Some(span))
+    }
+
     pub const fn connection(self) -> Connection {
         self.connection
-    }
-
-    pub fn try_host(mut self, span: span::Span) -> Result<Self, target::Invalid> {
-        if !self.authority.has_host() || self.host.is_some() {
-            return Err(target::Invalid);
-        }
-        self.host = Some(span);
-        Ok(self)
-    }
-
-    pub const fn host_span(self) -> Option<span::Span> {
-        self.host
     }
 
     pub fn try_upgrade(

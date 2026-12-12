@@ -49,14 +49,6 @@ impl Name {
         self.0 as u8
     }
 
-    pub const fn from_compact(value: u8) -> Option<Self> {
-        if (value as usize) < Self::COMPACT.len() {
-            Some(Self::COMPACT[value as usize])
-        } else {
-            None
-        }
-    }
-
     pub const fn is_forbidden(self) -> bool {
         matches!(
             self.0,

@@ -3,11 +3,19 @@
 use o3::buffer::hold::evidence;
 use sequence::observed::{Session, Tag};
 
-use crate::life::{self, endpoint, exchange, response::Record, sequence};
+use crate::life::{self, endpoint, exchange, response::Record, sequence, session::report::Report};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
 pub struct Observed<O>(O);
+
+impl<C, S, P, O: Report<C, S, P>> Report<C, S, P> for Observed<O> {
+    type Sink = O::Sink;
+
+    fn sink(&mut self) -> Option<&mut O::Sink> {
+        self.0.sink()
+    }
+}
 
 impl<O> Observed<O> {
     pub const fn new(observer: O) -> Self {

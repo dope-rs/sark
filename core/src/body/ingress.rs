@@ -7,10 +7,8 @@ use o3::{
         hold::{self, ranges},
         resident, segments, storage,
     },
-    mem::{Rejected, rc},
+    mem::Rejected,
 };
-use ranges::retain;
-use retain::Error::{Metadata, Retain};
 use segments::assembly;
 use storage::range;
 
@@ -25,7 +23,6 @@ pub enum Error {
     Assembly(assembly::Error),
     Ranges(ranges::Error<u16>),
     Metadata(alloc::Error),
-    Retain(rc::Error),
     Reserve(collections::TryReserveError),
 }
 
@@ -38,15 +35,6 @@ impl From<alloc::Error> for Error {
 impl From<assembly::Error> for Error {
     fn from(error: assembly::Error) -> Self {
         Self::Assembly(error)
-    }
-}
-
-impl From<retain::Error> for Error {
-    fn from(error: retain::Error) -> Self {
-        match error {
-            Metadata(error) => Self::Metadata(error),
-            Retain(error) => Self::Retain(error),
-        }
     }
 }
 
@@ -75,15 +63,20 @@ impl Ranges {
         }
     }
 
-    pub fn clear(&mut self) {
-        let spare = match self {
-            Self::Inline { spare, .. } | Self::Heap(spare) => spare,
-        };
-        spare.clear();
-        *self = Self::Inline {
-            end: None,
-            spare: mem::take(spare),
-        };
+    pub(super) fn clear(&mut self) {
+        match self {
+            Self::Inline { end, spare } => {
+                *end = None;
+                spare.clear();
+            }
+            Self::Heap(spare) => {
+                spare.clear();
+                *self = Self::Inline {
+                    end: None,
+                    spare: mem::take(spare),
+                };
+            }
+        }
     }
 
     /// Records an ordered range from the same ingress page.
@@ -115,29 +108,33 @@ impl Ranges {
         page: storage::Shared,
         retained: &mut Option<segments::raw::Data<'d>>,
     ) -> Result<(), Error> {
-        let result = {
-            let page = page;
-            let result = match self {
-                Self::Inline { end, .. } => match *end {
-                    None => Ok(segments::raw::Data::new(storage::Shared::<
-                        resident::State<'_>,
-                    >::from(page))),
-                    Some(end) => match page.project(0..usize::from(end)) {
-                        Ok(part) => Ok(segments::raw::Data::new(storage::Shared::<
-                            resident::State<'_>,
-                        >::from(
-                            part
-                        ))),
-                        Err(rejected) => Err(Error::Range(rejected.into_parts().1)),
-                    },
-                },
-                Self::Heap(ranges) => hold::raw::Set::try_new(&page, ranges, page.len())
-                    .map_err(|rejected| Error::Ranges(rejected.into_parts().1))
-                    .and_then(|parts| parts.try_retain().map_err(Error::from)),
-            };
-            self.clear();
-            result
+        let result = match self {
+            Self::Inline { end, .. } => {
+                let page = match *end {
+                    None => Ok(page),
+                    Some(end) => page
+                        .project(0..usize::from(end))
+                        .map_err(|rejected| Error::Range(rejected.discard())),
+                };
+                page.map(|page| segments::raw::Data::new(storage::Shared::from(page)))
+            }
+            Self::Heap(ranges) => {
+                let len = page.len();
+                hold::raw::Set::try_new(
+                    storage::Shared::<resident::State<'_>>::from(page),
+                    ranges,
+                    len,
+                )
+                .map_err(|rejected| Error::Ranges(rejected.discard()))
+                .and_then(|parts| {
+                    parts
+                        .try_retain()
+                        .map_err(Rejected::discard)
+                        .map_err(Error::from)
+                })
+            }
         };
+        self.clear();
         if let Some(source) = result? {
             segments::raw::Data::try_extend(retained, source).map_err(Rejected::discard)?;
         }

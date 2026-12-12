@@ -5,7 +5,7 @@ use o3::alloc::{self, tail};
 pub use overflow::Overflow;
 use table::state::State;
 
-use crate::payload::compress::dynamic::{hash, index, mode, table};
+use crate::payload::compress::dynamic::{hash, mode, table};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -23,7 +23,6 @@ pub enum Error {
         width: usize,
         maximum: usize,
     },
-    Index(index::Error),
     Prefix {
         ledger: usize,
         indexed: usize,

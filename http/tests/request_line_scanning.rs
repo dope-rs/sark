@@ -1,16 +1,18 @@
 pub mod common;
 
-use std::iter;
+use std::{iter, ops};
 
 use common::head::{self, Request as _, method};
+use common::{QUERY_BYTES, QUERY_FIELDS};
 use dope_test::alloc::Tracker;
 use sark_http::{
-    field,
+    field::{self, text::IntError},
     h1::{
         head::line::{Request, Version, error},
         target,
     },
     method::{Error, Known, Method},
+    request::{RangeError, query, query::Entries},
     uri::path,
 };
 
@@ -43,13 +45,102 @@ fn classifies_failures() {
 }
 
 #[test]
+fn rereads_signed_query() {
+    let wire = b"GET /?n=-9223372036854775808 HTTP/1.1\r\n";
+    for cut in [8, 9, 16] {
+        let mut signed = head::Signed::<1>::default();
+        assert!(matches!(
+            Request::try_route(&wire[..cut], Known::ALL, Some(&mut signed)),
+            Ok(None)
+        ));
+        let mut signed = head::Signed::<1>::default();
+        Request::try_route(wire.as_slice(), Known::ALL, Some(&mut signed))
+            .expect("valid line")
+            .expect("complete line");
+        assert_eq!(signed.0, Some(i64::MIN), "{cut}");
+    }
+}
+
+#[test]
+fn exact_suffixes() {
+    let plain = b"GET /pipeline HTTP/1.1\r\nHost: a\r\n\r\n";
+    let mut signed = head::Signed::<1>::default();
+    assert!(Request::queried(plain.as_slice(), Known::Get, 9, Some(&mut signed)).is_none());
+    let line = Request::matched(plain.as_slice(), Known::Get, 9).expect("space after the route");
+    assert_eq!(line.target(), b"/pipeline");
+    assert_eq!(line.path(), Some(b"/pipeline".as_slice()));
+    assert!(line.query().is_none());
+    assert!(line.version() == Version::Eleven);
+    assert_eq!(line.matched(), Some(Known::Get));
+    assert_eq!(&plain[line.end()..], b"Host: a\r\n\r\n");
+    assert_eq!(signed.0, None);
+
+    let query = b"GET /pipeline?n=-42 HTTP/1.0\r\n\r\n";
+    let mut signed = head::Signed::<1>::default();
+    assert!(Request::matched(query.as_slice(), Known::Get, 9).is_none());
+    let line = Request::queried(query.as_slice(), Known::Get, 9, Some(&mut signed))
+        .expect("query after the route");
+    let whole = Request::parse(query.as_slice())
+        .expect("valid line")
+        .expect("complete line");
+    assert_eq!(signed.0, Some(-42));
+    assert_eq!(line.target(), whole.target());
+    assert_eq!(line.path(), whole.path());
+    assert_eq!(
+        line.query().map(|query| query.as_bytes()),
+        Some(b"n=-42".as_slice())
+    );
+    assert!(line.version() == whole.version());
+    assert_eq!(line.end(), whole.end());
+
+    let mut signed = head::Signed::<1>::default();
+    for wire in [
+        b"GET /pipelineX HTTP/1.1\r\n".as_slice(),
+        b"GET /pipeline HTTP/1.1\r",
+        b"GET /pipeline HTTP/2.0\r\n",
+        b"GET /pipeline?n=1",
+        b"GET /pipeline?n=\x01 HTTP/1.1\r\n",
+        b"GET /pipe",
+    ] {
+        assert!(Request::matched(wire, Known::Get, 9).is_none());
+        assert!(Request::queried(wire, Known::Get, 9, Some(&mut signed)).is_none());
+    }
+}
+
+#[test]
+fn resumes_name_escape() {
+    let mut signed = head::Signed::<2>::default();
+    assert!(
+        Request::try_route(b"GET /?a%31 HTTP/1.1\r\n", Known::ALL, Some(&mut signed))
+            .expect("valid escape")
+            .is_some()
+    );
+    assert_eq!(signed.0, Some(31));
+    assert_eq!(
+        Request::try_route(b"GET /?a%3g HTTP/1.1\r\n", Known::ALL, Some(&mut signed))
+            .err(),
+        Some(error::Request::Target(target::Error::Path(
+            path::Error::Escape {
+                at: 3,
+                first: Some(b'3'),
+                second: Some(b'g'),
+            }
+        ))),
+    );
+}
+
+#[test]
 fn prefixes_stay_partial() {
     let raw = head::ESCAPED_REQUEST_LINE;
-    for end in 0..raw.len() {
-        assert!(
-            matches!(Request::parse(&raw[..end]), Ok(None)),
-            "prefix {end} was classified as complete or malformed",
-        );
+    for line in [
+        raw,
+        b"GET /items HTTP/1.1\r\n",
+        b"CONNECT host:80 HTTP/1.1\r\n",
+    ] {
+        for end in 0..line.len() {
+            let prefix = &line[..end];
+            assert!(matches!(Request::parse(prefix), Ok(None)), "{end}");
+        }
     }
     let line = (Request::parse(raw))
         .expect("complete request line must parse")
@@ -283,4 +374,83 @@ fn retains_token_failure() {
             byte: 255
         })),
     );
+}
+
+#[test]
+fn tokens_keep_offsets() {
+    for (end, count) in [(30, 5), (35, 6), (36, 6)] {
+        let mut entries = Entries::try_new(QUERY_BYTES, 2..end).expect("query range");
+        for [(name, range), (value, span)] in QUERY_FIELDS.iter().take(count) {
+            let (key, field) = entries.next().expect("query field").split();
+            assert_eq!(key.as_bytes(), *name);
+            assert_eq!(key.range(), *range);
+            let actual = field.as_bytes();
+            assert_eq!((actual, field.start()), (*value, span.start));
+            assert_eq!(actual.as_ptr(), QUERY_BYTES[span.start..].as_ptr());
+            let actual = field.try_span().expect("span");
+            assert_eq!(actual.start()..actual.end(), *span);
+        }
+        assert!(entries.next().is_none());
+    }
+}
+
+#[test]
+fn fold_resumes() {
+    let mut entries = Entries::try_new(QUERY_BYTES, 2..35).expect("query range");
+    let (seen, stopped) = entries
+        .by_ref()
+        .try_fold(0, |seen, entry| {
+            let (name, _) = entry.split();
+            if name.as_bytes() == QUERY_FIELDS[1][0].0 {
+                ops::ControlFlow::Break((seen, name))
+            } else {
+                ops::ControlFlow::Continue(seen + 1)
+            }
+        })
+        .break_value()
+        .expect("stop");
+    assert_eq!(seen, 1);
+    assert_eq!(stopped.range(), QUERY_FIELDS[1][0].1);
+    assert_eq!(
+        entries.try_for_each(|entry| Err::<(), _>(entry.split().0.range())),
+        Err(QUERY_FIELDS[2][0].1.clone())
+    );
+    assert_eq!(
+        entries.next().expect("resumed").split().0.range(),
+        QUERY_FIELDS[3][0].1
+    );
+    assert_eq!(
+        stopped.as_bytes().as_ptr(),
+        QUERY_BYTES[QUERY_FIELDS[1][0].1.start..].as_ptr()
+    );
+    assert_eq!(entries.try_fold(0, |seen, _| Some(seen + 1)), Some(2));
+    assert!(entries.next().is_none());
+}
+
+#[test]
+fn range_errors_are_exact() {
+    let capacity = QUERY_BYTES.len();
+    assert!(matches!(
+        Entries::try_new(QUERY_BYTES, ops::Range { start: 2, end: 1 }),
+        Err(RangeError::Order { start: 2, end: 1, capacity: actual }) if actual == capacity
+    ));
+    assert!(matches!(
+        Entries::try_new(QUERY_BYTES, 0..capacity + 1),
+        Err(RangeError::Bounds { start: 0, end, capacity: actual })
+            if end == capacity + 1 && actual == capacity
+    ));
+}
+
+#[test]
+fn zero_integer_limit() {
+    let mut entries = Entries::try_new(b"a=0&b=1", 0..7).expect("query range");
+    assert!(matches!(
+        entries.field(1).take_integer::<0, false, true>(),
+        Ok(0)
+    ));
+    assert!(matches!(
+        entries.field(1).take_integer::<0, false, true>(),
+        Err(query::NumberError::Integer(entry, IntError::Overflow)) if entry.range() == (6..7)
+    ));
+    assert!(entries.next().is_none());
 }

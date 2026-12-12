@@ -1,8 +1,8 @@
-use dope_core::executor::Build as _;
+use dope_test::harness::Executor;
 use dope_test::reclaim::Events;
 pub mod common;
 
-use std::{num::NonZero, ops};
+use std::num::NonZero;
 
 use common::requests::{HEAD_LEN, Schema, WIRE};
 use dope_core::driver::{Binding, schedule::ready::task::owner::Capacity, settings};
@@ -28,12 +28,8 @@ fn rejects_foreign_span() {
 #[test]
 fn splits_without_alloc() {
     let mut events = Events::default();
-    ().run(
-        settings::Config::default(),
-        (),
-        (),
-        &mut events,
-        |(), _, core| {
+    Executor((), settings::Config::default())
+        .try_run(&mut events, |core, _: &mut (), _| {
             let binding = Binding::new(
                 core.driver_ref().timer(),
                 Capacity::new(NonZero::<u32>::MIN),
@@ -43,38 +39,16 @@ fn splits_without_alloc() {
                 .try_next()
                 .expect("request id namespace must remain available");
             let request = storage::Shared::try_copy(&WIRE[..HEAD_LEN]).expect("head storage");
-            let pointer = request.as_ref().as_ptr();
             let layout = Schema::try_layout().expect("request layout");
-            let (parts, allocs) = Tracker::count(|| {
+            let allocs = Tracker::count(|| {
                 let head = Head::<_>::bind(request, layout).expect("retained head");
                 Parts::from_head(id, head)
-            });
+            })
+            .1;
             assert_eq!(allocs, 0);
-            let head = parts
-                .try_frame_at(0..HEAD_LEN)
-                .expect("head projection must fit the retained frame");
-            assert_eq!(head.as_slice().as_ptr(), pointer);
-            assert!(matches!(
-                parts.try_frame_at(ops::Range { start: 2, end: 1 }),
-                Err(frame::Error::Order {
-                    start: 2,
-                    end: 1,
-                    capacity: HEAD_LEN
-                })
-            ));
-            assert!(matches!(
-                parts.try_frame_at(0..HEAD_LEN + 1),
-                Err(frame::Error::Bounds { start: 0, end, capacity: HEAD_LEN })
-                    if end == HEAD_LEN + 1
-            ));
-        },
-        |native| native.expect("native lifecycle"),
-    );
-    assert!(
-        events.0.is_empty(),
-        "unexpected reclaimed operations: {:?}",
-        events.0
-    );
+        })
+        .expect("native lifecycle");
+    events.assert_empty();
 }
 
 #[test]

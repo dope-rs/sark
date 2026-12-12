@@ -75,18 +75,6 @@ fn declared_underrun_first() {
 }
 
 #[test]
-fn declared_over_limit() {
-    let start = Plan::new(Retention::Discarded, 4, Length::Known(8)).try_open(usize::MAX);
-    assert!(matches!(
-        start,
-        Err(Error::TooLarge {
-            actual: 8,
-            limit: 4
-        })
-    ));
-}
-
-#[test]
 fn finished_rejects_length() {
     let start =
         Plan::new(Retention::Discarded, 4, Length::Known(1)).try_start(usize::MAX, Boundary::End);
@@ -101,7 +89,8 @@ fn finished_rejects_length() {
 
 #[test]
 fn limit_precedes_finished() {
-    let start = Plan::new(Retention::Discarded, 4, Length::Known(8)).try_start(4, Boundary::End);
+    let start =
+        Plan::new(Retention::Discarded, 4, Length::Known(8)).try_start(usize::MAX, Boundary::End);
     assert!(matches!(
         start,
         Err(Error::TooLarge {

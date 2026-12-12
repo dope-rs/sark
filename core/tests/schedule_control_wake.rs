@@ -1,7 +1,10 @@
 pub mod common;
 
-use common::schedule::turns::{Blocked, Stage, Writer};
-use o3::depot::{arena::slab::key, capacity};
+use common::schedule::{
+    turns::{Blocked, Stage, Writer},
+    vacant::TryInsert as _,
+};
+use o3::depot::{arena::slab::key, capacity, map};
 use sark_core::manifold::schedule::{Activation, Report, Runtime, Wake};
 
 #[test]
@@ -11,7 +14,7 @@ fn resumes_blocked_control() {
         (Blocked::Connection, Wake::Connection),
         (Blocked::Stream, Wake::Stream(key)),
     ] {
-        let mut run = Runtime::try_bounded(capacity::Count::new(1), capacity::Count::new(1))
+        let mut run = Runtime::try_bounded(map::Plan::fixed::<1>(), capacity::Count::new(1))
             .expect("one resident slot");
         run.try_insert(key, Stage::Head, Activation::control(None))
             .expect("control insertion");
@@ -37,7 +40,7 @@ fn resumes_inserted_control() {
         (Blocked::Connection, Wake::Connection),
         (Blocked::Stream, Wake::Stream(key)),
     ] {
-        let mut run = Runtime::try_bounded(capacity::Count::new(1), capacity::Count::new(1))
+        let mut run = Runtime::try_bounded(map::Plan::fixed::<1>(), capacity::Count::new(1))
             .expect("one resident slot");
         run.try_insert(key, Stage::Trailer, Activation::control(Some(block)))
             .expect("vacant control slot");
@@ -57,7 +60,7 @@ fn preserves_egress_order() {
     let keys =
         [0, 1].map(|index| key::Handle::from_parts(key::Parts::new(index, key::Generation::MIN)));
     for fused in [false, true] {
-        let mut run = Runtime::try_bounded(capacity::Count::new(2), capacity::Count::new(2))
+        let mut run = Runtime::try_bounded(map::Plan::fixed::<2>(), capacity::Count::new(2))
             .expect("two resident slots");
         let (stage, start) = if fused {
             (Stage::Fused, Activation::control(None))

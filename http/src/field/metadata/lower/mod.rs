@@ -8,9 +8,8 @@ pub(in crate::field::metadata) mod tagged;
 
 use o3::buffer::{
     pool,
-    write::{self, consume},
+    write::{consume, edit},
 };
-use write::edit;
 
 use crate::field::{
     Indexing, head,
@@ -110,28 +109,35 @@ pub(super) fn push<P: rules::Plan, A: rules::Push>(
     scratch: &mut storage::Scratch,
     decision: rules::Decision<P::Inspect>,
     name: record::Span<'_>,
-    value: record::Span<'_>,
+    field: block::Valued<'_>,
     indexing: Indexing,
 ) -> Result<(), Error> {
-    let field = record::View::new(name, value).with_index(indexing);
+    let value = field.span();
     match decision {
         rules::Decision::Discard(known) => {
             state.retain::<A>(known, field, lease.as_slice(), scratch.authority());
         }
         rules::Decision::Inspect(token, known) => {
-            state.inspect::<A>(token, known, field, lease, scratch.authority());
+            state.inspect::<A>(
+                (token, known),
+                name,
+                field,
+                indexing,
+                lease,
+                scratch.authority(),
+            );
         }
         rules::Decision::Skip => {}
         rules::Decision::Scratch => {
-            let (first, second) = value.parts();
             scratch
-                .try_replace([first, second])
+                .try_replace(value, indexing)
                 .map_err(Error::Scratch)?;
-            scratch.indexing = indexing;
             let keep = state.retain::<A>(
                 head::Name::Authority,
-                record::View::new(name, record::Span::from_slice(scratch.authority()))
-                    .with_index(indexing),
+                block::Valued::from_scanned(
+                    record::Span::from_slice(scratch.authority()),
+                    field.validation(),
+                ),
                 lease.as_slice(),
                 scratch.authority(),
             );
@@ -171,27 +177,4 @@ pub(super) fn push<P: rules::Plan, A: rules::Push>(
         }
     }
     Ok(())
-}
-
-struct Writer<'a, W> {
-    bytes: W,
-    scan: &'a mut block::Value,
-}
-
-impl<W: write::Sink> write::Sink for Writer<'_, W> {
-    type Error = W::Error;
-
-    fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.bytes.write_slice(bytes)?;
-        self.scan.extend(bytes);
-        Ok(())
-    }
-
-    fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        self.bytes.write_slices(slices)?;
-        for bytes in slices {
-            self.scan.extend(bytes);
-        }
-        Ok(())
-    }
 }

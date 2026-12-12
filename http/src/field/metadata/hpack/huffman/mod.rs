@@ -63,24 +63,6 @@ struct DecodeEntry {
     flags: u8,
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct ByteEntry {
-    next_state: u8,
-    first: u8,
-    second: u8,
-    flags: u8,
-}
-
-impl ByteEntry {
-    const EMPTY: Self = Self {
-        next_state: 0,
-        first: 0,
-        second: 0,
-        flags: 0,
-    };
-}
-
 impl DecodeEntry {
     const EMPTY: Self = Self {
         next_state: 0,
@@ -103,46 +85,34 @@ impl TreeNode {
 }
 
 const DECODE_TABLE: [[DecodeEntry; 16]; STATE_COUNT] = build_decode_table();
-static BYTE_TABLE: [[ByteEntry; 256]; STATE_COUNT] = build_byte_table();
+static BYTE_TABLE: [[u32; 256]; STATE_COUNT] = build_byte_table();
 
-const fn build_byte_table() -> [[ByteEntry; 256]; STATE_COUNT] {
-    let mut table = [[ByteEntry::EMPTY; 256]; STATE_COUNT];
+const fn build_byte_table() -> [[u32; 256]; STATE_COUNT] {
+    let mut table = [[0; 256]; STATE_COUNT];
     let mut state = 0usize;
     while state < STATE_COUNT {
         let mut byte = 0usize;
         while byte < 256 {
             let high = DECODE_TABLE[state][byte >> 4];
             if high.flags & ERROR != 0 {
-                table[state][byte].flags = BYTE_ERROR;
+                table[state][byte] = u32::from_le_bytes([0, 0, BYTE_ERROR, 0]);
                 byte += 1;
                 continue;
             }
             let low = DECODE_TABLE[high.next_state as usize][byte & 0x0f];
-            let mut entry = ByteEntry {
-                next_state: low.next_state,
-                first: 0,
-                second: 0,
-                flags: 0,
+            let first = if high.flags & DECODED != 0 {
+                high.byte
+            } else {
+                low.byte
             };
-            if high.flags & DECODED != 0 {
-                entry.first = high.byte;
-                entry.flags = 1;
-            }
-            if low.flags & DECODED != 0 {
-                if entry.flags == 0 {
-                    entry.first = low.byte;
-                } else {
-                    entry.second = low.byte;
-                }
-                entry.flags += 1;
-            }
+            let mut flags = (high.flags & DECODED) + (low.flags & DECODED);
             if low.flags & ERROR != 0 {
-                entry.flags |= BYTE_ERROR;
+                flags |= BYTE_ERROR;
             }
             if low.flags & MAYBE_EOS != 0 {
-                entry.flags |= BYTE_MAYBE_EOS;
+                flags |= BYTE_MAYBE_EOS;
             }
-            table[state][byte] = entry;
+            table[state][byte] = u32::from_le_bytes([first, low.byte, flags, low.next_state]);
             byte += 1;
         }
         state += 1;

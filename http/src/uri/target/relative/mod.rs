@@ -12,11 +12,15 @@ pub struct Relative<'a> {
 }
 
 impl<'a> Relative<'a> {
-    pub(super) fn from_target(target: &'a Target) -> Self {
+    pub fn from_target(target: &'a Target) -> Self {
         Self {
             value: target.path_query(),
             path_end: target.path_end - target.head.end,
         }
+    }
+
+    pub const fn as_str(&self) -> &'a str {
+        self.value
     }
 
     pub fn parse(value: &'a str) -> Result<Self, Error> {

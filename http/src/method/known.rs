@@ -32,7 +32,7 @@ impl Known {
         }
     }
 
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    pub(crate) const fn from_bytes(bytes: &[u8]) -> Option<Self> {
         match bytes {
             b"GET" => Some(Self::Get),
             b"POST" => Some(Self::Post),

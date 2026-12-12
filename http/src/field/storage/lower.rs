@@ -39,11 +39,7 @@ impl<T: storage::Bytes, Scope> Lower<T, Scope> {
     }
 }
 
-impl<T: storage::Text, Scope> Lower<T, Scope> {
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
+impl<T: storage::Text, Scope> Lower<T, Scope> {}
 
 impl<T, Scope> Lower<T, Scope> {
     const fn admitted(owner: T) -> Self {
@@ -67,18 +63,10 @@ impl<T> field::Lower<T> {
 
 impl<'a> field::Lower<&'a [u8]> {
     pub const fn try_bytes(name: &'a [u8]) -> Result<Self, Error> {
-        if name.is_empty() {
-            return Err(Error::Empty);
+        match Error::check::<true, true>(name) {
+            Ok(()) => Ok(Self::admitted(name)),
+            Err(cause) => Err(cause),
         }
-        let mut index = 0;
-        while index < name.len() {
-            let byte = name[index];
-            if !Error::is_name_byte(byte) || byte.is_ascii_uppercase() {
-                return Err(Error::InvalidByte { index, byte });
-            }
-            index += 1;
-        }
-        Ok(Self::admitted(name))
     }
 
     const fn is_managed(self) -> bool {
@@ -128,24 +116,6 @@ impl<Scope> Lower<Cow<'_, str>, Scope> {
 }
 
 impl<'a> field::Lower<Cow<'a, str>> {
-    pub fn try_name(name: Name<Cow<'a, str>>) -> Result<Self, alloc::Exhausted> {
-        let text = name.0;
-        if !text.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            return Ok(Self::admitted(text));
-        }
-        if let Some(name) = known::NAMES.get(text.as_bytes()) {
-            return Ok(Self::admitted(Cow::Borrowed(name)));
-        }
-        let owned = match text {
-            Cow::Borrowed(text) => sealed::lower(Name(text.as_bytes()))?,
-            Cow::Owned(mut text) => {
-                text.make_ascii_lowercase();
-                text
-            }
-        };
-        Ok(Self::admitted(Cow::Owned(owned)))
-    }
-
     pub(crate) fn try_entry(entry: Entry<'_>) -> Result<Self, alloc::Exhausted> {
         let name = entry.name();
         Ok(Self::admitted(match known::NAMES.get(name) {
@@ -162,15 +132,6 @@ impl<'a> field::Lower<Cow<'a, str>> {
 impl<T: storage::Bytes, Scope> AsRef<[u8]> for Lower<T, Scope> {
     fn as_ref(&self) -> &[u8] {
         self.0.as_bytes()
-    }
-}
-
-impl<T: storage::Bytes> Lower<T, Application> {
-    pub fn try_app(name: field::Lower<T>) -> Result<Self, headers::Error> {
-        if name.borrow().is_managed() {
-            return Err(headers::Error::Managed);
-        }
-        Ok(Self::admitted(name.0))
     }
 }
 

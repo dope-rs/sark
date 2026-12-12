@@ -7,6 +7,8 @@ use o3::{
     buffer::{self, storage},
 };
 
+pub mod report;
+
 /// Retained byte ownership accepted by a protocol-independent session.
 pub trait Storage: buffer::raw::Segment + From<storage::Shared> {}
 

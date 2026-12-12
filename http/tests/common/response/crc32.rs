@@ -1,3 +1,5 @@
+use sark_http::payload::crc32::Hasher;
+
 /// IEEE CRC32 reference values independently calculated with zlib for this byte stream.
 pub const VECTORS: [(usize, u32); 22] = [
     (0, 0x0000_0000),
@@ -23,3 +25,15 @@ pub const VECTORS: [(usize, u32); 22] = [
     (513, 0xa51c_53ff),
     (4096, 0xbcd1_100a),
 ];
+
+pub trait Crc {
+    fn crc32(&self) -> u32;
+}
+
+impl Crc for [u8] {
+    fn crc32(&self) -> u32 {
+        let mut state = Hasher::new();
+        state.update(self);
+        state.finalize()
+    }
+}

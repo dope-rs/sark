@@ -3,37 +3,34 @@
 use core::cmp;
 use std::{mem, ops::Add, ptr::NonNull};
 
-use o3::depot::{capacity, heap, map};
+use o3::depot::{
+    capacity,
+    heap::{self, keyed},
+    map,
+};
 
 use crate::manifold;
 
 pub mod config;
+pub mod control;
 mod exact;
-mod sealed;
+pub mod staging;
 pub mod timeline;
 pub use exact::Exact;
-
-type ResidentTree<K, V, R> = sealed::Tree<K, V, R, NonNull<R>>;
+type ResidentTree<K, V, R> = keyed::raw::Table<K, V, R, NonNull<R>>;
 
 /// The exchange phase whose progress authority expires.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Phase {
+    Total,
     Head,
     BodyIdle,
-    Total,
     Handler,
     ResponseAdmission,
 }
 
 impl Phase {
-    const fn rank(self) -> u8 {
-        match self {
-            Self::Total => 0,
-            _ => self as u8 + 1,
-        }
-    }
-
     const fn lane(self) -> usize {
         match self {
             Self::Total => 0,
@@ -61,10 +58,10 @@ pub enum Action<W = WakeReason> {
 impl<W: Ord> Ord for Action<W> {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         match (self, other) {
-            (Self::Expire(left), Self::Expire(right)) => left.rank().cmp(&right.rank()),
+            (Self::Expire(left), Self::Expire(right)) => left.cmp(right),
+            (Self::Wake(left), Self::Wake(right)) => left.cmp(right),
             (Self::Expire(_), Self::Wake(_)) => cmp::Ordering::Less,
             (Self::Wake(_), Self::Expire(_)) => cmp::Ordering::Greater,
-            (Self::Wake(left), Self::Wake(right)) => left.cmp(right),
         }
     }
 }
@@ -82,6 +79,15 @@ pub struct Scheduled<P, W = WakeReason> {
     pub action: Action<W>,
 }
 
+impl<P: Ord, W: Ord> Ord for Scheduled<P, W> {
+    fn cmp(&self, other: &Self) -> cmp::Ordering {
+        match self.at.cmp(&other.at) {
+            cmp::Ordering::Equal => self.action.cmp(&other.action),
+            order => order,
+        }
+    }
+}
+
 impl<P, W> Scheduled<P, W> {
     pub const fn expire(at: P, phase: Phase) -> Self {
         Self {
@@ -95,14 +101,6 @@ impl<P, W> Scheduled<P, W> {
             at,
             action: Action::Wake(reason),
         }
-    }
-}
-
-impl<P: Ord, W: Ord> Ord for Scheduled<P, W> {
-    fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.at
-            .cmp(&other.at)
-            .then_with(|| self.action.cmp(&other.action))
     }
 }
 
@@ -125,28 +123,23 @@ impl Mutation {
         matches!(self, Self::Earliest)
     }
 
-    fn between<P: PartialEq>(before: Option<P>, after: Option<P>) -> Self {
-        if before == after {
-            Self::Contents
-        } else {
-            Self::Earliest
-        }
-    }
-
-    fn at(position: usize) -> Self {
-        if position == 0 {
+    fn changed(earliest: bool) -> Self {
+        if earliest {
             Self::Earliest
         } else {
             Self::Contents
         }
     }
-}
 
-/// A schedule request that cannot name a live slot in this fixed domain.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error<K> {
-    OutOfRange { key: K, capacity: usize },
-    Conflict { requested: K, current: K },
+    fn cancel<K: manifold::raw::Key, P: Copy + Ord, R, X>(
+        heap: &mut keyed::raw::Table<K, P, R, X>,
+        key: K,
+    ) -> Self {
+        match heap.try_entry(key) {
+            Ok(map::Entry::Occupied(row)) => Self::changed(row.remove() == 0),
+            _ => Self::Unchanged,
+        }
+    }
 }
 
 /// One due entry removed from the exact book.
@@ -154,6 +147,19 @@ pub enum Error<K> {
 pub struct Expired<K, P, W = WakeReason> {
     pub key: K,
     pub scheduled: Scheduled<P, W>,
+}
+
+/// The due head of an exclusively borrowed book. Dropping it leaves the head scheduled.
+pub struct Due<'a, K, P>(keyed::raw::Minimum<'a, K, Scheduled<P>, (), ()>);
+
+impl<K: manifold::raw::Key, P: Copy + Ord> Due<'_, K, P> {
+    pub fn remove(self) -> Expired<K, P> {
+        let (key, item) = self.0.remove();
+        Expired {
+            key,
+            scheduled: item,
+        }
+    }
 }
 
 /// Result of visiting at most one due entry in a deadline book.
@@ -169,7 +175,7 @@ pub enum Poll<T> {
 
 /// Fixed-capacity deadline storage.
 pub trait Book<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord = WakeReason> {
-    fn schedule(&mut self, key: K, item: Scheduled<P, W>) -> Result<(), Error<K>>;
+    fn schedule(&mut self, key: K, item: Scheduled<P, W>) -> Result<(), keyed::Error<K>>;
     fn cancel(&mut self, key: K) -> Mutation;
     fn cancel_one(&mut self, key: K, action: Action<W>) -> Mutation;
     fn peek(&self) -> Option<(K, Scheduled<P, W>)>;
@@ -269,7 +275,7 @@ impl<P: Copy + Ord, W: Copy + Ord> Lane<P, W> {
 impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
     pub fn try_new(capacity: capacity::Count) -> Result<Self, heap::Error> {
         Ok(Self {
-            heap: sealed::Tree::repeat(capacity, Lane::EMPTY)?,
+            heap: keyed::raw::Table::repeat(capacity, Lane::EMPTY)?,
         })
     }
 
@@ -279,8 +285,8 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
         config: &config::Config,
         change: timeline::Transition,
         now: impl Copy + Add<config::Window, Output = P>,
-    ) -> Result<(), Error<K>> {
-        match self.heap.entry(key)? {
+    ) -> Result<(), keyed::Error<K>> {
+        match self.heap.try_entry(key)? {
             map::Entry::Vacant(mut row) => {
                 if matches!(
                     change,
@@ -301,14 +307,14 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
                     row.resident().phases.progress(config, now);
                 }
                 timeline::Transition::Retired => {
-                    row.commit::<false>(None);
+                    row.remove();
                 }
                 change => {
                     let lane = row.resident();
                     if lane.phases.apply(config, change, now) == timeline::Change::Changed {
                         let next = lane.next();
                         if next != Some(row.value()) {
-                            row.commit::<true>(next);
+                            row.commit(next);
                         }
                     }
                 }
@@ -319,8 +325,8 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
 }
 
 impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agenda<K, P, W> {
-    fn schedule(&mut self, key: K, item: Scheduled<P, W>) -> Result<(), Error<K>> {
-        match self.heap.entry(key)? {
+    fn schedule(&mut self, key: K, item: Scheduled<P, W>) -> Result<(), keyed::Error<K>> {
+        match self.heap.try_entry(key)? {
             map::Entry::Vacant(mut row) => {
                 let lane = row.resident();
                 *lane = Lane::EMPTY;
@@ -342,18 +348,18 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agen
                 } else {
                     return Ok(());
                 };
-                row.commit::<true>(Some(next));
+                row.replace(next);
             }
         }
         Ok(())
     }
 
     fn cancel(&mut self, key: K) -> Mutation {
-        self.heap.cancel(key)
+        Mutation::cancel(&mut self.heap, key)
     }
 
     fn cancel_one(&mut self, key: K, action: Action<W>) -> Mutation {
-        let Ok(map::Entry::Occupied(mut row)) = self.heap.entry(key) else {
+        let Ok(map::Entry::Occupied(mut row)) = self.heap.try_entry(key) else {
             return Mutation::Unchanged;
         };
         let first = row.value().action;
@@ -366,7 +372,7 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agen
             return Mutation::Contents;
         }
         let next = lane.next();
-        row.commit::<false>(next)
+        Mutation::changed(row.commit(next) == 0)
     }
 
     fn peek(&self) -> Option<(K, Scheduled<P, W>)> {
@@ -374,9 +380,11 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agen
     }
 
     fn poll_due(&mut self, now: P) -> Poll<Expired<K, P, W>> {
-        let Some((mut row, item)) = self.heap.due(now) else {
+        let Some(head) = self.heap.first_mut().filter(|head| head.priority.at <= now) else {
             return Poll::Idle;
         };
+        let item = head.priority;
+        let mut row = head.row;
         let key = row.key();
         let lane = row.resident();
         let renewed = item.action == Action::Expire(Phase::BodyIdle)
@@ -385,7 +393,7 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agen
             lane.retire(item.action);
         }
         let next = lane.next();
-        row.commit::<true>(next);
+        row.commit(next);
         if renewed {
             Poll::Renewed
         } else {
@@ -398,5 +406,9 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agen
 
     fn len(&self) -> usize {
         self.heap.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.heap.is_empty()
     }
 }

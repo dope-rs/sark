@@ -18,7 +18,7 @@ use o3::{
 use crate::{
     Error, parsing,
     segment::{
-        self, Decode, Decoder, Document, Field, Order, Outcome, Page, PushError, Ready, Release,
+        self, Decode, Decoder, Document, Layout, Outcome, Page, PushError, Ready, Release,
         input::{Input, Position, Split},
         scanner::{self, Prepared, Released, Scanning},
         state,
@@ -28,7 +28,8 @@ use crate::{
 mod arrays;
 mod input;
 mod table;
-pub(super) use table::Table;
+pub(super) use arrays::Spare;
+pub(super) use table::{Selection, Table};
 
 /// # Safety
 /// Pending must return the exact initialized owner supplied to step.
@@ -44,7 +45,7 @@ pub unsafe trait Materialize<'d, T>: Sized {
 }
 
 // SAFETY: Pending returns owner unchanged; terminal extraction consumes its exact fields.
-unsafe impl<'d, T> Materialize<'d, T> for Ready<'d, T> {
+unsafe impl<'d, T, F: Layout> Materialize<'d, T> for Ready<'d, T, F> {
     fn step<'a>(
         mut owner: slot::Occupied<'a, Self>,
         budget: NonZero<usize>,
@@ -72,20 +73,20 @@ unsafe impl<'d, T> Materialize<'d, T> for Ready<'d, T> {
 }
 
 #[repr(u8)]
-pub(super) enum Phase<'d, S, E, Scan = Scanning<'d>> {
+pub(super) enum Phase<'d, S, E, F: Layout, Scan = Scanning<'d, F>, Prepare = Prepared<'d, F>> {
     Empty = 0,
     Scan(Scan) = 1,
-    Preparing(Prepared<'d>, E) = 2,
-    Start(Document<'d>, E) = 3,
+    Preparing(Prepare, E) = 2,
+    Start(Document<'d, F>, E) = 3,
     Build(S, E) = 4,
     Release {
-        release: Release<'d>,
+        release: Release<'d, F>,
         error: Option<parsing::Error<'d>>,
     } = 5,
     ReleaseBuild(S, E) = 6,
 }
 
-impl<'d, S, E: Copy> Phase<'d, S, E> {
+impl<'d, S, E: Copy, F: Layout> Phase<'d, S, E, F> {
     pub(super) fn release<T>(&mut self, budget: &mut usize) -> Poll<()>
     where
         S: Materialize<'d, T>,
@@ -142,7 +143,7 @@ impl<'d, S, E: Copy> Phase<'d, S, E> {
         credit: &mut Released,
     ) -> Poll<segment::Progress<'d, E, T, W>>
     where
-        T: Decode<C, State<'d> = S>,
+        T: Decode<C, State<'d> = S, Fields = F>,
         S: Materialize<'d, T>,
     {
         let phase = ptr::from_mut(self);
@@ -180,7 +181,7 @@ impl<'d, S, E: Copy> Phase<'d, S, E> {
                     continue;
                 }
                 Phase::Preparing(prepared, end) => {
-                    let progress = prepared.step(left);
+                    let progress = prepared.step::<T, C>(left);
                     credit.append(prepared.stream.drain());
                     match progress {
                         Ok(Poll::Pending) => return Poll::Pending,
@@ -210,11 +211,13 @@ impl<'d, S, E: Copy> Phase<'d, S, E> {
                 }
                 Phase::Scan(scan) => scan,
             };
-            match scan.step(budget, boundary) {
+            match scan.step(F::declaration(T::SCHEMA), budget, boundary) {
                 Ok(Poll::Ready((ControlFlow::Break(end), rest))) => {
                     // SAFETY: scan is the active payload; only this transition consumes it.
-                    let prepared = Prepared::new(unsafe { take(phase, scan) });
-                    *self = Phase::Preparing(prepared, end);
+                    let scan = unsafe { take(phase, scan) };
+                    let table = ManuallyDrop::new(scan.object.selection);
+                    // SAFETY: the phase is empty and the consumed scan relinquishes its table.
+                    unsafe { prepare(phase, scan.input, &table, scan.stream, end) };
                     left = rest;
                 }
                 Ok(Poll::Pending) => {
@@ -241,39 +244,57 @@ impl<'d, S, E: Copy> Phase<'d, S, E> {
     }
 }
 
-const fn tag(phase: Phase<'_, (), (), ()>) -> u8 {
+const fn tag(phase: Phase<'_, (), (), segment::Fields<0>, (), ()>) -> u8 {
     let phase = ManuallyDrop::new(phase);
     // SAFETY: repr(u8) places the initialized discriminant in the first byte.
     unsafe { *ptr::from_ref(&phase).cast::<u8>() }
 }
 
 #[repr(C)]
-struct Scan<'d> {
+struct Payload<V, E = ()> {
     tag: u8,
-    value: scanner::Scanning<'d>,
+    value: V,
+    end: E,
+}
+
+// SAFETY: phase is vacant and disjoint from the table. The caller gives up the
+// source fields without dropping them. Each repr(u8) variant has C field order.
+unsafe fn prepare<'d, S, E, F: Layout>(
+    phase: *mut Phase<'d, S, E, F>,
+    input: Input<'d>,
+    table: &Selection<F>,
+    stream: scanner::Stream,
+    end: E,
+) {
+    let target = phase.cast::<Payload<Prepared<'d, F>, E>>();
+    unsafe {
+        (&raw mut (*target).value.document.input).write(input);
+        ptr::copy_nonoverlapping(&table.values, &raw mut (*target).value.document.fields, 1);
+        (&raw mut (*target).value.plan).write(Some(scanner::Plan::default()));
+        (&raw mut (*target).value.stream).write(stream);
+        (&raw mut (*target).value.retained).write(table.retained);
+        (&raw mut (*target).end).write(end);
+        (&raw mut (*target).tag).write(const { tag(Phase::Preparing((), ())) });
+    }
 }
 
 pub(super) fn initialize<'a, 'd, T: Decode<C>, C: Copy, E, W>(
-    mut output: slot::raw::Vacant<'a, Decoder<'d, T, C, E, W>>,
+    mut output: slot::Vacant<'a, Decoder<'d, T, C, E, W>>,
     input: Input<'d>,
-    fields: &'d [Field<'d>],
-    order: Order,
-    values: Vec<Option<state::Value>>,
     context: C,
 ) -> slot::Occupied<'a, Decoder<'d, T, C, E, W>> {
     let decoder = output.get_mut().as_mut_ptr();
-    // SAFETY: Scan is the repr(u8) variant's C-layout payload. Publication follows initialization.
+    // SAFETY: Payload has the Scan variant's C field order. Publication follows initialization.
     unsafe {
         let phase = ptr::addr_of_mut!((*decoder).phase);
-        let scan = ptr::addr_of_mut!((*phase.cast::<Scan<'d>>()).value);
+        let scan = ptr::addr_of_mut!((*phase.cast::<Payload<Scanning<'d, T::Fields>>>()).value);
         ptr::addr_of_mut!((*scan).input).write(input);
         ptr::addr_of_mut!((*scan).cursor).write(segment::Cursor::new());
-        ptr::addr_of_mut!((*scan).state).write(state::State::Leading);
-        let table = ptr::addr_of_mut!((*scan).selection);
-        ptr::addr_of_mut!((*table).fields).write(fields);
-        ptr::addr_of_mut!((*table).order).write(order);
+        ptr::addr_of_mut!((*scan).object.state).write(state::State::Leading);
+        let table = ptr::addr_of_mut!((*scan).object.selection);
+        ptr::addr_of_mut!((*table).retained).write(0);
         ptr::addr_of_mut!((*table).next).write(0);
-        ptr::addr_of_mut!((*table).values).write(values);
+        ptr::addr_of_mut!((*table).values).write(Table::slots());
         ptr::addr_of_mut!((*table).comma).write(false);
         ptr::addr_of_mut!((*scan).stream).write(scanner::Stream::new());
         phase.cast::<u8>().write(const { tag(Phase::Scan(())) });
@@ -281,28 +302,24 @@ pub(super) fn initialize<'a, 'd, T: Decode<C>, C: Copy, E, W>(
         ptr::addr_of_mut!((*decoder).credit).write(Released::new());
         ptr::addr_of_mut!((*decoder).marker).write(marker::PhantomData);
         ptr::addr_of_mut!((*decoder).bound).write(ThreadBound::NEW);
-        output.assume_init()
+        slot::raw::Init::assume_init(output)
     }
 }
 
 pub(super) fn boxed<'d, T: Decode<C>, C: Copy>(
-    mut output: Box<MaybeUninit<Decoder<'d, T, C>>>,
-    input: Input<'d>,
-    fields: &'d [Field<'d>],
-    values: Vec<Option<state::Value>>,
+    input: &mut segment::Admitted<'d>,
     context: C,
-) -> Box<Decoder<'d, T, C>> {
+) -> crate::Result<Box<Decoder<'d, T, C>>> {
+    let mut output: Box<_> =
+        alloc::BoxExt::try_new(MaybeUninit::uninit()).map_err(Error::Exhausted)?;
     let entry = initialize(
-        slot::raw::Vacant::new(output.as_mut()),
-        input,
-        fields,
-        T::ORDER,
-        values,
+        slot::Vacant::new(output.as_mut()),
+        mem::replace(&mut input.input, Input::empty()),
         context,
     );
     entry.into_uninit();
     // SAFETY: initialize wrote every field in this unchanged allocation.
-    unsafe { output.assume_init() }
+    Ok(unsafe { output.assume_init() })
 }
 
 pub(super) fn close<'a, 'd, T: Decode<C>, C: Copy>(
@@ -310,12 +327,12 @@ pub(super) fn close<'a, 'd, T: Decode<C>, C: Copy>(
 ) -> slot::Occupied<'a, Decoder<'d, T, C>> {
     const {
         assert!(
-            mem::size_of::<Phase<'d, T::State<'d>, Infallible>>()
-                == mem::size_of::<Phase<'d, T::State<'d>, ()>>()
+            mem::size_of::<Phase<'d, T::State<'d>, Infallible, T::Fields>>()
+                == mem::size_of::<Phase<'d, T::State<'d>, (), T::Fields>>()
         );
         assert!(
-            mem::align_of::<Phase<'d, T::State<'d>, Infallible>>()
-                == mem::align_of::<Phase<'d, T::State<'d>, ()>>()
+            mem::align_of::<Phase<'d, T::State<'d>, Infallible, T::Fields>>()
+                == mem::align_of::<Phase<'d, T::State<'d>, (), T::Fields>>()
         );
     }
     let mut vacant = ManuallyDrop::new(owner.into_uninit());
@@ -323,9 +340,7 @@ pub(super) fn close<'a, 'd, T: Decode<C>, C: Copy>(
     // SAFETY: both zero-sized tokens have alignment one. repr(C) Decoder and the
     // repr(u8) variants have identical layouts. Open inhabits only Empty, Scan,
     // or Release, which contain neither token and remain valid without writes.
-    unsafe {
-        slot::raw::Vacant::new(&mut *value.cast::<MaybeUninit<Decoder<'d, T, C>>>()).assume_init()
-    }
+    unsafe { slot::raw::Adopt::occupied(value) }
 }
 
 const _: () = {
@@ -336,14 +351,14 @@ const _: () = {
 };
 
 // SAFETY: value is the active payload of phase, borrowed by the matching arm.
-unsafe fn take<S, E, T>(phase: *mut Phase<'_, S, E>, value: &mut T) -> T {
+unsafe fn take<S, E, T, F: Layout>(phase: *mut Phase<'_, S, E, F>, value: &mut T) -> T {
     let value = unsafe { ptr::read(value) };
     unsafe { ptr::write(phase, Phase::Empty) };
     value
 }
 
 // SAFETY: Build and ReleaseBuild carry the same ordered (S, E) fields.
-unsafe fn cancel<S, E>(phase: *mut Phase<'_, S, E>) {
+unsafe fn cancel<S, E, F: Layout>(phase: *mut Phase<'_, S, E, F>) {
     unsafe {
         phase
             .cast::<u8>()
@@ -352,14 +367,14 @@ unsafe fn cancel<S, E>(phase: *mut Phase<'_, S, E>) {
 }
 
 // SAFETY: state is the exact Build payload; the parent is inaccessible during step.
-unsafe fn materialize<'d, S: Materialize<'d, T>, T, E, W>(
-    phase: *mut Phase<'d, S, E>,
+unsafe fn materialize<'d, S: Materialize<'d, T>, T, E, W, F: Layout>(
+    phase: *mut Phase<'d, S, E, F>,
     state: &mut S,
     end: E,
     budget: NonZero<usize>,
 ) -> Poll<segment::Progress<'d, E, T, W>> {
     let value = ptr::from_mut(state).cast::<MaybeUninit<S>>();
-    let owner = unsafe { slot::raw::Vacant::new(&mut *value).assume_init() };
+    let owner = unsafe { slot::raw::Adopt::occupied(value.cast()) };
     let output = match S::step(owner, budget) {
         Outcome::Pending(owner) => {
             owner.into_uninit();
@@ -372,25 +387,12 @@ unsafe fn materialize<'d, S: Materialize<'d, T>, T, E, W>(
     output
 }
 
-pub(super) fn project<'d>(
-    owner: slot::Occupied<'_, segment::Project<'d>>,
-    input: Input<'d>,
-) -> (Document<'d>, segment::Admitted<'d>) {
-    let mut vacant = owner.into_uninit();
-    let owner = vacant.get_mut().as_mut_ptr();
-    // SAFETY: these are the two owning fields; error and field are non-owning values.
-    unsafe {
-        let document = ptr::read(ptr::addr_of!((*owner).doc));
-        ptr::drop_in_place(ptr::addr_of_mut!((*owner).parts));
-        (document, segment::Admitted { input })
-    }
-}
-
 pub(super) fn try_new<'d, I: Copy, R: Copy>(
     source: segments::raw::Data<'d, I, R>,
 ) -> Result<Input<'d>, alloc::Error> {
-    let parts = source.part_count().get() as usize;
-    let extra = source.count().get() as usize - parts;
+    let (_, count, parts) = source.measure::<false>();
+    let parts = parts.get() as usize;
+    let extra = count.get() as usize - parts;
     let mut input = Input {
         parts: Vec::try_new(parts)?,
         extra: Vec::try_new(extra)?,
@@ -407,7 +409,8 @@ pub(super) fn push<'d, I: Copy, R: Copy>(
     let Some(source) = source else {
         return Ok(());
     };
-    if let Err(error) = input::reserve(table, source.len(), source.count(), source.part_count()) {
+    let (_, count, parts) = source.measure::<false>();
+    if let Err(error) = input::reserve(table, source.len(), count, parts) {
         return Err(Rejected::new(Some(source), error));
     }
     input::extend(table, Some(source));

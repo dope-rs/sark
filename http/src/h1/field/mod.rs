@@ -5,8 +5,8 @@ use core::{mem, num::NonZero};
 use crate::{
     field::{
         self,
-        head::{Error::Routing, Flags, Name, Qualities, headers::Known},
-        scan::{self, Match},
+        head::{Flags, Name, Qualities, headers::Known},
+        scan::{Bytes, Match},
         text::{Ascii, IntError},
     },
     h1::head::{self, Admission, line::Version, request::Fields},
@@ -77,34 +77,34 @@ impl<'owner> Entry<'owner> {
         flags: &mut Flags,
         version: Version,
     ) -> Result<(), head::Error<R::Error, A::Error>> {
+        use crate::field::head::Error;
+
         let slot = R::slice(self.name);
-        let known = Known::from_name(self.name);
+        let failure = |cause| head::Error::Field {
+            start: self.line_span.start(),
+            available: self.line_span.len(),
+            cause,
+        };
         let mut encoding = None;
-        if let Some(known) = known {
+        if let Some(known) = Known::from_name(self.name) {
             let skip =
                 matches!(known, Known::AcceptEncoding) && slot.is_none() && !R::FULL && !NEGOTIATE;
             if !skip {
-                encoding = if R::ENCODING && matches!(known, Known::AcceptEncoding) {
-                    Qualities::try_apply(&mut fields.message, flags, self.value).map(Some)
-                } else {
-                    known
-                        .apply(fields, flags, self.value, version)
-                        .map(|()| None)
-                }
-                .map_err(|cause| head::Error::Field {
-                    start: self.line_span.start(),
-                    available: self.line_span.len(),
-                    cause,
-                })?;
-            }
-            if matches!(known, Known::Host) {
-                fields.routing = fields.routing.try_host(self.value_span).map_err(|cause| {
-                    head::Error::Field {
-                        start: self.line_span.start(),
-                        available: self.line_span.len(),
-                        cause: Routing(cause),
+                encoding = match known {
+                    Known::Host => fields
+                        .routing
+                        .host
+                        .record_value(self.value, Some(self.value_span))
+                        .map_err(Error::Host)
+                        .map(|()| None),
+                    Known::AcceptEncoding if R::ENCODING => {
+                        Qualities::try_apply(&mut fields.message, flags, self.value).map(Some)
                     }
-                })?;
+                    _ => known
+                        .apply(fields, flags, self.value, version)
+                        .map(|()| None),
+                }
+                .map_err(failure)?;
             }
         }
         if let Some(slot) = slot {
@@ -143,9 +143,9 @@ impl Line {
         let end = (self.end - self.start) as usize;
         let name = bytes.get(..raw - 1).ok_or(syntax::Error::Invalid)?;
         let text = bytes.get(raw..end).ok_or(syntax::Error::Invalid)?;
-        let trimmed = text.trim_ascii_start();
+        let trimmed = crate::field::trim_ows_start(text);
         let pos = self.end as usize - trimmed.len();
-        let value = crate::field::Error::trim_ows(trimmed);
+        let value = crate::field::trim_ows_end(trimmed);
         Ok(Entry {
             name,
             value,
@@ -160,7 +160,6 @@ impl Line {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct End {
-    fields: u32,
     wire: NonZero<u32>,
 }
 
@@ -183,12 +182,12 @@ impl End {
         None
     }
 
-    const fn new(fields: u32, wire: NonZero<u32>) -> Self {
-        Self { fields, wire }
+    const fn new(wire: NonZero<u32>) -> Self {
+        Self { wire }
     }
 
     pub const fn fields(self) -> u32 {
-        self.fields
+        self.wire.get() - 2
     }
 
     pub const fn wire_len(self) -> NonZero<u32> {
@@ -197,8 +196,8 @@ impl End {
 }
 
 const _: () = {
-    assert!(mem::size_of::<End>() == 8);
-    assert!(mem::size_of::<Option<End>>() == 8);
+    assert!(mem::size_of::<End>() == 4);
+    assert!(mem::size_of::<Option<End>>() == 4);
 };
 
 pub enum Progress {
@@ -261,7 +260,7 @@ impl Connection {
     pub fn try_push(mut self, value: &[u8]) -> Result<Self, TokenError> {
         let mut rest = value;
         while !rest.is_empty() {
-            let (token, tail) = scan::split_token(field::trim_ows_start(rest));
+            let (token, tail) = Bytes::new(field::trim_ows_start(rest)).token();
             if token.eq_ignore_ascii_case(b"close") {
                 self.0 |= Self::CLOSE.0;
             } else if token.eq_ignore_ascii_case(b"keep-alive") {

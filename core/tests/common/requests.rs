@@ -1,4 +1,4 @@
-use std::{convert::Infallible, ops::Range};
+use std::convert::Infallible;
 
 use sark_core::{
     body::admit::{self, Length, Retention},
@@ -15,24 +15,12 @@ use sark_http::{
 pub const WIRE: &[u8] = b"POST /items HTTP/1.1\r\n\r\nbody";
 pub const HEAD_LEN: usize = WIRE.len() - 4;
 
-pub const RAW: &[u8] = b"..a=1&&flag&n=x=y&=empty&tail=&bare&..";
-pub const QUERIES: &[(usize, usize)] = &[(30, 5), (35, 6), (36, 6)];
-
 pub const HEAD: &[u8] = b"GET / HTTP/1.1\r\nx-token: hi\r\n\r\n";
 
 pub const ORIGIN_AUTHORITY: &[u8] = b"origin.example:443";
 pub const GUARD_PATHS: [(Method, Form, &[u8]); 2] = [
     (Method::OPTIONS, Form::Asterisk, b"*"),
     (Method::CONNECT, Form::Extended, b"/tunnel"),
-];
-
-pub const FIELDS: &[[(&[u8], Range<usize>); 2]] = &[
-    [(b"a", 2..3), (b"1", 4..5)],
-    [(b"flag", 7..11), (b"", 11..11)],
-    [(b"n", 12..13), (b"x=y", 14..17)],
-    [(b"", 18..18), (b"empty", 19..24)],
-    [(b"tail", 25..29), (b"", 30..30)],
-    [(b"bare", 31..35), (b"", 35..35)],
 ];
 
 pub struct Schema;

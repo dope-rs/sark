@@ -1,5 +1,5 @@
 pub mod common;
-use core::mem;
+use core::{array, mem};
 
 use common::life::{Events, NativeStream};
 use o3::buffer::hold;
@@ -47,7 +47,7 @@ fn erases_disabled_tag() {
     assert_eq!(mem::size_of::<Disabled>(), mem::size_of::<Observed<()>>());
     assert_eq!(mem::align_of::<Disabled>(), mem::align_of::<Observed<()>>());
 
-    let mode = Disabled;
+    let mode = Disabled(());
     let exchange = exchange::Id::new(7, 11);
     let tag = sequence::Mode::tag(&mode, exchange, hold::Charge::from_owner(41, 64));
     assert_eq!(mem::size_of::<Tag>(), 0);
@@ -98,10 +98,11 @@ fn round_trips_audit() {
         .owner(5, 6, 7)
         .task(8, 9, 10)
         .streams(11, 12, 13)
-        .response(14, 15, 16);
-    let view = snapshot.projection();
-    let (caps, values) = view.into_parts();
-    let restored = audit::Projection::from_parts(caps, values).restore();
-
-    assert!((restored) == (snapshot));
+        .h3_bytes(14)
+        .wire_bytes(15)
+        .stage_bytes(16);
+    let values = array::from_fn(|i| i + 1);
+    let caps = audit::Capability::ALL;
+    assert_eq!(snapshot.as_parts(), (caps, &values));
+    assert_eq!(audit::Snapshot::from_parts(caps, values), snapshot);
 }

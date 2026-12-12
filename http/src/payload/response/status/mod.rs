@@ -4,7 +4,7 @@ pub(crate) use seal::Seal;
 use std::num::NonZero;
 
 use crate::{
-    field,
+    field::{self, date},
     payload::response::{dispatch, headers::Application},
 };
 
@@ -23,12 +23,16 @@ pub trait Source: Seal {
 
     fn code(value: Self::Value) -> Code;
 
-    fn fields<F: field::Source<Application>>(
+    fn fields<F: field::Source<Application>, V: date::Value>(
         value: Self::Value,
         fields: F,
+        stamp: Option<V>,
     ) -> (Code, impl field::Source) {
         let code = Self::code(value);
-        (code, field::Response::new(code, fields))
+        (
+            code,
+            date::Dated::new(field::Response::new(code, fields), stamp),
+        )
     }
 }
 
@@ -47,8 +51,15 @@ impl<S: Constant> Source for S {
         S::CODE
     }
 
-    fn fields<F: field::Source<Application>>(_: (), fields: F) -> (Code, impl field::Source) {
-        (S::CODE, field::Response::declared::<S>(fields))
+    fn fields<F: field::Source<Application>, V: date::Value>(
+        _: (),
+        fields: F,
+        stamp: Option<V>,
+    ) -> (Code, impl field::Source) {
+        (
+            S::CODE,
+            date::Dated::new(field::Response::declared::<S>(fields), stamp),
+        )
     }
 }
 
@@ -63,66 +74,30 @@ impl Source for Code {
 impl Code {
     pub const CONTINUE: Self = Self::exact::<100>();
     pub const SWITCHING_PROTOCOLS: Self = Self::exact::<101>();
-    pub const PROCESSING: Self = Self::exact::<102>();
     pub const EARLY_HINTS: Self = Self::exact::<103>();
     pub const OK: Self = Self::exact::<200>();
     pub const CREATED: Self = Self::exact::<201>();
     pub const ACCEPTED: Self = Self::exact::<202>();
-    pub const NON_AUTHORITATIVE_INFORMATION: Self = Self::exact::<203>();
     pub const NO_CONTENT: Self = Self::exact::<204>();
     pub const RESET_CONTENT: Self = Self::exact::<205>();
-    pub const PARTIAL_CONTENT: Self = Self::exact::<206>();
-    pub const MULTI_STATUS: Self = Self::exact::<207>();
-    pub const ALREADY_REPORTED: Self = Self::exact::<208>();
-    pub const IM_USED: Self = Self::exact::<226>();
-    pub const MULTIPLE_CHOICES: Self = Self::exact::<300>();
     pub const MOVED_PERMANENTLY: Self = Self::exact::<301>();
     pub const FOUND: Self = Self::exact::<302>();
     pub const SEE_OTHER: Self = Self::exact::<303>();
     pub const NOT_MODIFIED: Self = Self::exact::<304>();
-    pub const USE_PROXY: Self = Self::exact::<305>();
     pub const TEMPORARY_REDIRECT: Self = Self::exact::<307>();
     pub const PERMANENT_REDIRECT: Self = Self::exact::<308>();
     pub const BAD_REQUEST: Self = Self::exact::<400>();
     pub const UNAUTHORIZED: Self = Self::exact::<401>();
-    pub const PAYMENT_REQUIRED: Self = Self::exact::<402>();
     pub const FORBIDDEN: Self = Self::exact::<403>();
     pub const NOT_FOUND: Self = Self::exact::<404>();
-    pub const METHOD_NOT_ALLOWED: Self = Self::exact::<405>();
     pub const NOT_ACCEPTABLE: Self = Self::exact::<406>();
-    pub const PROXY_AUTHENTICATION_REQUIRED: Self = Self::exact::<407>();
-    pub const REQUEST_TIMEOUT: Self = Self::exact::<408>();
     pub const CONFLICT: Self = Self::exact::<409>();
-    pub const GONE: Self = Self::exact::<410>();
-    pub const LENGTH_REQUIRED: Self = Self::exact::<411>();
-    pub const PRECONDITION_FAILED: Self = Self::exact::<412>();
     pub const PAYLOAD_TOO_LARGE: Self = Self::exact::<413>();
-    pub const URI_TOO_LONG: Self = Self::exact::<414>();
-    pub const UNSUPPORTED_MEDIA_TYPE: Self = Self::exact::<415>();
-    pub const RANGE_NOT_SATISFIABLE: Self = Self::exact::<416>();
-    pub const EXPECTATION_FAILED: Self = Self::exact::<417>();
     pub const IM_A_TEAPOT: Self = Self::exact::<418>();
-    pub const MISDIRECTED_REQUEST: Self = Self::exact::<421>();
-    pub const UNPROCESSABLE_ENTITY: Self = Self::exact::<422>();
-    pub const LOCKED: Self = Self::exact::<423>();
-    pub const FAILED_DEPENDENCY: Self = Self::exact::<424>();
-    pub const TOO_EARLY: Self = Self::exact::<425>();
-    pub const UPGRADE_REQUIRED: Self = Self::exact::<426>();
-    pub const PRECONDITION_REQUIRED: Self = Self::exact::<428>();
-    pub const TOO_MANY_REQUESTS: Self = Self::exact::<429>();
-    pub const REQUEST_HEADER_FIELDS_TOO_LARGE: Self = Self::exact::<431>();
-    pub const UNAVAILABLE_FOR_LEGAL_REASONS: Self = Self::exact::<451>();
     pub const INTERNAL_SERVER_ERROR: Self = Self::exact::<500>();
     pub const NOT_IMPLEMENTED: Self = Self::exact::<501>();
     pub const BAD_GATEWAY: Self = Self::exact::<502>();
     pub const SERVICE_UNAVAILABLE: Self = Self::exact::<503>();
-    pub const GATEWAY_TIMEOUT: Self = Self::exact::<504>();
-    pub const HTTP_VERSION_NOT_SUPPORTED: Self = Self::exact::<505>();
-    pub const VARIANT_ALSO_NEGOTIATES: Self = Self::exact::<506>();
-    pub const INSUFFICIENT_STORAGE: Self = Self::exact::<507>();
-    pub const LOOP_DETECTED: Self = Self::exact::<508>();
-    pub const NOT_EXTENDED: Self = Self::exact::<510>();
-    pub const NETWORK_AUTHENTICATION_REQUIRED: Self = Self::exact::<511>();
 
     /// Admits known and extension statuses within the five HTTP status classes.
     pub const fn from_u16(actual: u16) -> Result<Self, Error> {
@@ -146,11 +121,7 @@ impl Code {
     }
 
     pub const fn is_info(&self) -> bool {
-        self.as_u16() / 100 == 1
-    }
-
-    pub const fn is_success(&self) -> bool {
-        self.as_u16() / 100 == 2
+        self.as_u16() < 200
     }
 
     pub const fn reason(&self) -> Option<&str> {
@@ -239,11 +210,7 @@ impl From<Code> for u16 {
     }
 }
 
-impl Error {
-    pub const fn actual(self) -> u16 {
-        self.actual
-    }
-}
+impl Error {}
 
 const _: () = {
     assert!(size_of::<Code>() == size_of::<u16>());

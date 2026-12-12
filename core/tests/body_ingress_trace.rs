@@ -39,9 +39,10 @@ fn release_follows_drop() {
     Account::new().scope(|mut ledger| {
         let pool = pool::Pool::try_new(1, 8).expect("one input slot");
         let source = pool
-            .try_copy(b"abc")
+            .try_copy_mut(b"abc")
             .expect("input fits")
-            .expect("vacant slot");
+            .expect("vacant slot")
+            .freeze();
         let mut storage = MaybeUninit::uninit();
         let mut body = BodyStorage::<Segmented>::start(
             &mut storage,

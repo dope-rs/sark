@@ -4,11 +4,7 @@ use std::num::NonZero;
 
 use common::head::{self, budget};
 use dope_test::alloc::Tracker;
-use o3::buffer::{
-    bytes::window::Snapshot,
-    storage::AllocError,
-    write::{Sink as _, consume},
-};
+use o3::buffer::{bytes::window::Snapshot, write::Sink as _};
 use sark_http::{
     h1::head::{
         Boundary, Limit, ParseError,
@@ -28,9 +24,7 @@ fn continues_borrowed_line() {
         .expect("line")
         .expect("complete");
     let end = line.end();
-    let error = scan::State::try_request(line, Limit::DEFAULT.with_bytes(end - 1))
-        .err()
-        .expect("line limit");
+    let error = scan::State::try_request(line, Limit::DEFAULT.with_bytes(end - 1)).err().expect("line limit");
     assert_eq!(
         error,
         ParseError::Boundary(Boundary::TooLarge {
@@ -85,26 +79,6 @@ fn retains_scanned_fields() {
 }
 
 #[test]
-fn rejects_large_snapshot() {
-    let request = Request::parse(budget::REQUEST)
-        .expect("line")
-        .expect("complete");
-    let state = scan::State::try_request(request, Limit::DEFAULT).expect("fields");
-    let (errors, allocs) = Tracker::count(|| {
-        [
-            request.try_snapshot::<8>(NonZero::<usize>::MIN).err(),
-            state.try_snapshot::<8>(NonZero::<usize>::MIN).err(),
-        ]
-    });
-    assert_eq!(allocs, 0);
-    let size = NonZero::new(budget::REQUEST.len()).expect("request");
-    assert_eq!(
-        errors,
-        [Some(AllocError::Capacity(consume::Error::new(size, 8))); 2]
-    );
-}
-
-#[test]
 fn continues_owned_line() {
     let input = budget::REQUEST;
     for (methods, matched) in [
@@ -114,17 +88,13 @@ fn continues_owned_line() {
         let mut source = Snapshot::<256>::new();
         source.write_slices([input, input]).expect("input");
         let pointer = source.as_ref().as_ptr();
-        let source = line::Request::try_parse(source, methods)
-            .ok()
+        let source = line::Request::parse_with(source, methods)
             .expect("line")
-            .continue_value()
             .expect("complete");
         assert!(source.request().matched() == matched);
         assert_eq!(source.request().method().as_ptr(), pointer);
         let end = source.request().end();
-        let rejected = scan::State::try_line(source, Limit::DEFAULT.with_bytes(end - 1))
-            .err()
-            .expect("line limit");
+        let rejected = scan::State::try_line(source, Limit::DEFAULT.with_bytes(end - 1)).err().expect("line limit");
         let (source, error) = rejected.into_parts();
         assert_eq!(
             error,
@@ -156,15 +126,13 @@ fn continues_owned_line() {
 fn continues_owned_fields() {
     let input = budget::REQUEST;
     let mut source =
-        Snapshot::<256>::try_with(NonZero::new(128).expect("capacity")).expect("owner");
+        Snapshot::<256>::try_copy(&[], NonZero::new(128).expect("capacity")).expect("owner");
     source
         .write_slice(&input[..input.len() - 2])
         .expect("prefix");
     let pointer = source.as_ref().as_ptr();
-    let source = line::Request::try_parse(source, Known::ALL)
-        .ok()
+    let source = line::Request::parse(source)
         .expect("line")
-        .continue_value()
         .expect("complete");
     let mut state = scan::State::try_line(source, Limit::DEFAULT)
         .ok()
@@ -187,30 +155,15 @@ fn continues_owned_fields() {
 }
 
 #[test]
-fn returns_unparsed_owner() {
+fn rejects_split_version() {
     let input = head::ESCAPED_REQUEST_LINE;
     let mut source = Snapshot::<256>::new();
     source
         .write_slices([&input[..input.len() - 4], &input[input.len() - 2..]])
         .expect("input");
-    let pointer = source.as_ref().as_ptr();
-    assert!(matches!(Request::parse(source.as_ref()), Ok(None)));
-    let source = line::Request::try_parse(source, Known::ALL)
-        .ok()
-        .expect("partial")
-        .break_value()
-        .expect("partial");
-    assert_eq!(source.as_ref().as_ptr(), pointer);
-
-    let mut source = Snapshot::<256>::new();
-    source.write_slice(head::CONNECT_ORIGIN).expect("input");
-    let pointer = source.as_ref().as_ptr();
-    let expected = Request::parse(source.as_ref()).err().expect("target");
-    let rejected = line::Request::try_parse(source, Known::ALL)
-        .err()
-        .expect("target");
-    let (source, error) = rejected.into_parts();
-    assert_eq!(source.as_ref().as_ptr(), pointer);
-    assert_eq!(source.as_ref(), head::CONNECT_ORIGIN);
-    assert_eq!(error, expected);
+    assert_eq!(
+        Request::parse(source.as_ref()).err(),
+        Some(line::error::Request::Syntax)
+    );
+    assert!(Request::parse(head::CONNECT_ORIGIN).is_err());
 }

@@ -1,12 +1,12 @@
 use o3::buffer::segments::raw::Data;
-use o3::mem::slot::{Occupied, raw::Vacant};
+use o3::mem::slot::{Occupied, Vacant};
 use sark_json::segment::raw::Materialize;
 use std::{convert::Infallible, mem::MaybeUninit};
 use std::{ops::ControlFlow, task::Poll};
 
 pub mod common;
 
-use std::{num::NonZero, pin::Pin};
+use std::num::NonZero;
 
 use common::{
     Bytes as _,
@@ -16,7 +16,7 @@ use common::{
     segment,
 };
 use dope_test::alloc::Tracker;
-use o3::{base::cell::region::Token, buffer::resident};
+use o3::{base::cell::region::Seed, buffer::resident};
 use sark_json::{
     Error, parsing,
     segment::{Decode, Decoder, Nested, Outcome, PushError, frames::Frames},
@@ -74,11 +74,11 @@ fn drops_partial_object() {
 #[test]
 fn compound_release_budget() {
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
-            .get_mut()
-            .try_budget(segment::COMPOUND.len(), token.proof())
-            .expect("resident budget");
+            .try_budget(segment::COMPOUND.len(), seed)
+            .expect("resident budget")
+            .any();
         let owners = segment::COMPOUND
             .try_scoped(&resident)
             .expect("compound owners");
@@ -107,11 +107,11 @@ fn compound_release_budget() {
 #[test]
 fn frames_release_budget() {
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
-            .get_mut()
-            .try_budget(segment::FRAMES.len(), token.proof())
-            .expect("resident budget");
+            .try_budget(segment::FRAMES.len(), seed)
+            .expect("resident budget")
+            .any();
         let owners = segment::FRAMES.try_scoped(&resident).expect("frame owners");
         let mut place = MaybeUninit::uninit();
         let mut frames =
@@ -138,11 +138,11 @@ fn frames_release_budget() {
 #[test]
 fn nested_release_budget() {
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
-            .get_mut()
-            .try_budget(segment::NESTED.len(), token.proof())
-            .expect("resident budget");
+            .try_budget(segment::NESTED.len(), seed)
+            .expect("resident budget")
+            .any();
         let owners = segment::NESTED
             .try_scoped(&resident)
             .expect("nested owners");
@@ -173,11 +173,11 @@ fn nested_release_budget() {
 
 fn failed_bytes<T: Decode>(input: &[u8]) -> usize {
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
-            .get_mut()
-            .try_budget(input.len(), token.proof())
-            .expect("resident budget");
+            .try_budget(input.len(), seed)
+            .expect("resident budget")
+            .any();
         let measure = Tracker::begin();
         let owners = input.try_scoped(&resident).expect("input owners");
         let mut decoder = Decoder::<T>::new(owners).expect("decoder");
@@ -218,22 +218,18 @@ fn scan_error_budget() {
 #[test]
 fn returns_rejected_owner() {
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
-            .get_mut()
-            .try_budget(
-                segment::INVALID_FIRST.len() + segment::COPIED.len(),
-                token.proof(),
-            )
-            .expect("resident budget");
+            .try_budget(segment::INVALID_FIRST.len() + segment::COPIED.len(), seed)
+            .expect("resident budget")
+            .any();
         let measure = Tracker::begin();
         let owners = segment::INVALID_FIRST
             .try_scoped(&resident)
             .expect("input owners");
         let held = owners[0].try_clone().expect("retained input owner");
         let mut output = MaybeUninit::uninit();
-        let mut decoder =
-            Decoder::<segment::Number>::try_feed((), Vacant::new(&mut output)).expect("decoder");
+        let mut decoder = Decoder::<segment::Number>::feed((), Vacant::new(&mut output));
         for owner in owners {
             assert!(
                 decoder
@@ -251,7 +247,7 @@ fn returns_rejected_owner() {
         assert_eq!(resident.resident(), segment::INVALID_FIRST.len());
         assert_eq!(decoder.get_mut().take_bytes(), 0);
         assert_eq!(decoder.get_mut().take_chunks().into_raw(), 0);
-        let foreign = resident::Exact::try_copy(&resident, segment::COPIED)
+        let foreign = resident::Exact::try_copy(resident, segment::COPIED)
             .expect("foreign owner")
             .into_shared();
         let pointer = foreign.as_ref().as_ptr();
@@ -295,11 +291,11 @@ fn returns_rejected_owner() {
 #[test]
 fn drops_failed_scan() {
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
-            .get_mut()
-            .try_budget(segment::INVALID_FIRST.len(), token.proof())
-            .expect("resident budget");
+            .try_budget(segment::INVALID_FIRST.len(), seed)
+            .expect("resident budget")
+            .any();
         let measure = Tracker::begin();
         let owners = segment::INVALID_FIRST
             .try_scoped(&resident)
@@ -332,11 +328,11 @@ fn decode_error_budget() {
 #[test]
 fn frames_error_budget() {
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
-            .get_mut()
-            .try_budget(segment::INVALID_FRAMES.len(), token.proof())
-            .expect("resident budget");
+            .try_budget(segment::INVALID_FRAMES.len(), seed)
+            .expect("resident budget")
+            .any();
         let measure = Tracker::begin();
         let owners = segment::INVALID_FRAMES
             .try_scoped(&resident)
@@ -368,11 +364,11 @@ fn frames_error_budget() {
 #[test]
 fn nested_error_budget() {
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
-            .get_mut()
-            .try_budget(segment::INVALID_NESTED.len(), token.proof())
-            .expect("resident budget");
+            .try_budget(segment::INVALID_NESTED.len(), seed)
+            .expect("resident budget")
+            .any();
         let measure = Tracker::begin();
         let owners = segment::INVALID_NESTED
             .try_scoped(&resident)
@@ -428,14 +424,14 @@ fn retire_sequence<'d, S: Materialize<'d, T>, T>(
 #[test]
 fn release_is_final() {
     let mut domain = resident::Domain::new();
-    Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
+    Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
-            .get_mut()
             .try_budget(
                 segment::COMPOUND.len().max(segment::INVALID_FIRST.len()),
-                token.proof(),
+                seed,
             )
-            .expect("resident budget");
+            .expect("resident budget")
+            .any();
 
         let owners = segment::FRAMES.try_scoped(&resident).expect("frame owners");
         let mut place = MaybeUninit::uninit();

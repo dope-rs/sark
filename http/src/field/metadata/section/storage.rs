@@ -9,7 +9,10 @@ use o3::{
 use crate::{
     field::{
         self,
-        metadata::packed::{Decoded, prefix},
+        metadata::{
+            map::record,
+            packed::{Decoded, prefix},
+        },
     },
     payload::compress::dynamic::ENTRY_OVERHEAD,
     request::query::Entries,
@@ -23,10 +26,6 @@ const MAX_SLOT: u32 = u16::MAX as u32 - Tag::USER_BASE as u32;
 pub struct Slot(bounded::raw::U32<0, MAX_SLOT>);
 
 impl Slot {
-    pub fn try_usize(value: usize) -> Result<Self, bounded::Overflow<MAX_SLOT>> {
-        Ok(Self(bounded::raw::U32::try_usize(value)?))
-    }
-
     pub const fn exact<const VALUE: u32>() -> Self {
         Self(bounded::raw::U32::exact::<VALUE>())
     }
@@ -405,30 +404,33 @@ impl Scratch {
         &self.authority
     }
 
-    fn total<const N: usize>(slices: &[&[u8]; N]) -> Result<usize, Error> {
-        slices.iter().try_fold(0usize, |current, slice| {
-            let add = slice.len();
-            current
-                .checked_add(add)
-                .filter(|total| *total <= u32::MAX as usize)
-                .ok_or(Error::Capacity {
-                    current,
-                    additional: add,
-                })
-        })
-    }
-
-    pub(in crate::field::metadata) fn try_replace<const N: usize>(
+    pub(in crate::field::metadata) fn try_replace(
         &mut self,
-        slices: [&[u8]; N],
+        value: record::Span<'_>,
+        indexing: field::Indexing,
     ) -> Result<(), Error> {
-        let needed = Scratch::total(&slices)?;
-        let buf = &mut self.authority;
-        try_reserve(buf, needed.saturating_sub(buf.len()))?;
-        buf.clear();
-        for slice in slices {
-            buf.extend_from_slice(slice);
+        let (first, second) = value.parts();
+        let needed = value.len();
+        if needed > u32::MAX as usize {
+            let (current, added) = if first.len() > u32::MAX as usize {
+                (0, first.len())
+            } else {
+                (first.len(), second.len())
+            };
+            return Err(Error::Capacity {
+                current,
+                additional: added,
+            });
         }
+        let buf = &mut self.authority;
+        buf.try_reserve(needed.saturating_sub(buf.len()))
+            .map_err(Error::Reserve)?;
+        buf.clear();
+        buf.extend_from_slice(first);
+        if !second.is_empty() {
+            buf.extend_from_slice(second);
+        }
+        self.indexing = indexing;
         Ok(())
     }
 }

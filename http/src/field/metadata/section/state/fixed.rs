@@ -36,18 +36,19 @@ impl<C: block::Initial, S: rules::RawSelection> Raw<C, S> {
     pub(in crate::field::metadata) fn retain<A: rules::Push>(
         &mut self,
         known: head::Name,
-        field: record::View<'_>,
+        name: record::Span<'_>,
+        value: block::Valued<'_>,
         retained: &[u8],
         scratch: &[u8],
     ) -> rules::Retention {
-        let keep = self.core.check::<A>(known, field, retained, scratch);
+        let keep = self.core.check::<A>(known, value, retained, scratch);
         if let Some((matched, base)) = S::CONTENT_TYPE
             && known == head::Name::Regular
             && keep == rules::Retention::Retain
             && self.core.control.is_request()
             && self.selection != matched
-            && field.name.is_equal(b"content-type")
-            && field.value.is_media(base)
+            && name.is_equal(b"content-type")
+            && value.span().is_media(base)
         {
             self.selection = matched;
         }
@@ -77,7 +78,7 @@ impl<C: block::Initial> Discard<C> {
     pub(in crate::field::metadata) fn retain<A: rules::Push>(
         &mut self,
         known: head::Name,
-        field: record::View<'_>,
+        field: block::Valued<'_>,
         retained: &[u8],
         scratch: &[u8],
     ) -> rules::Retention {
@@ -86,15 +87,15 @@ impl<C: block::Initial> Discard<C> {
 
     #[doc(hidden)]
     pub(in crate::field::metadata) fn store(&mut self, range: ops::Range<usize>) {
-        self.core.record(range);
+        self.core.record::<false>(range);
     }
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<Raw<block::Plan>>() == 24);
-    assert!(core::mem::size_of::<Raw<block::Response>>() == 24);
-    assert!(core::mem::size_of::<Discard<block::Plan>>() == 24);
-    assert!(core::mem::size_of::<Discard<block::Response>>() == 24);
+    assert!(size_of::<Raw<block::Plan>>() == size_of::<state::Core<block::Plan>>());
+    assert!(size_of::<Raw<block::Response>>() == size_of::<state::Core<block::Response>>());
+    assert!(size_of::<Discard<block::Plan>>() == size_of::<state::Core<block::Plan>>());
+    assert!(size_of::<Discard<block::Response>>() == size_of::<state::Core<block::Response>>());
 };
 
 impl<C: block::Initial, S> rules::Validate for Raw<C, S> {

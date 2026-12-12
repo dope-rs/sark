@@ -2,11 +2,19 @@ use crate::life::audit;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    pub(super) known: audit::Capability,
-    pub(super) values: [usize; 16],
+    known: audit::Capability,
+    values: [usize; 16],
 }
 
 impl Snapshot {
+    pub const fn from_parts(known: audit::Capability, values: [usize; 16]) -> Self {
+        Self { known, values }
+    }
+
+    pub const fn as_parts(&self) -> (audit::Capability, &[usize; 16]) {
+        (self.known, &self.values)
+    }
+
     pub const fn capabilities(self) -> audit::Capability {
         self.known
     }
@@ -67,18 +75,6 @@ impl Snapshot {
         self
     }
 
-    pub const fn response(mut self, h3: usize, wire: usize, stage: usize) -> Self {
-        self.values[13] = h3;
-        self.values[14] = wire;
-        self.values[15] = stage;
-        self.known = self
-            .known
-            .union(audit::Capability::H3_RESPONSE_OWNER_BYTES)
-            .union(audit::Capability::TRANSPORT_RESPONSE_OWNER_BYTES)
-            .union(audit::Capability::RESPONSE_STAGING_OWNER_BYTES);
-        self
-    }
-
     pub const fn owner_bytes(mut self, bytes: usize) -> Self {
         self.values[4] = bytes;
         self.known = self.known.union(audit::Capability::REQUEST_OWNER_BYTES);
@@ -131,10 +127,6 @@ impl Snapshot {
             .known
             .union(audit::Capability::RESPONSE_STAGING_OWNER_BYTES);
         self
-    }
-
-    pub const fn projection(self) -> audit::Projection {
-        audit::Projection::from_parts(self.known, self.values)
     }
 
     pub const fn is_zero(self, required: audit::Capability) -> bool {

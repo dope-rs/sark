@@ -1,43 +1,50 @@
-use o3::depot::{capacity, heap, map};
-
-use crate::{
-    deadline::{self, sealed},
-    manifold,
+use o3::depot::{
+    capacity,
+    heap::{self, keyed},
+    map,
 };
+
+use crate::{deadline, manifold};
 
 /// Specialized one-action book with the minimum resident footprint.
 pub struct Exact<K: manifold::raw::Key, P: Copy + Ord> {
-    heap: sealed::Tree<K, deadline::Scheduled<P>>,
+    heap: keyed::raw::Table<K, deadline::Scheduled<P>>,
 }
 
 impl<K: manifold::raw::Key, P: Copy + Ord> Exact<K, P> {
     pub fn try_new(capacity: capacity::Count) -> Result<Self, heap::Error> {
         Ok(Self {
-            heap: sealed::Tree::try_new(capacity)?,
+            heap: keyed::raw::Table::try_new(capacity)?,
         })
+    }
+
+    pub fn due(&mut self, now: P) -> Option<deadline::Due<'_, K, P>> {
+        let head = self.heap.minimum()?;
+        (head.priority().at <= now).then_some(deadline::Due(head))
     }
 }
 
 impl<K: manifold::raw::Key, P: Copy + Ord> deadline::Book<K, P> for Exact<K, P> {
-    fn schedule(&mut self, key: K, item: deadline::Scheduled<P>) -> Result<(), deadline::Error<K>> {
-        match self.heap.entry(key)? {
-            map::Entry::Vacant(row) => row.insert(item),
-            map::Entry::Occupied(row) if row.value() != item => {
-                row.commit::<true>(Some(item));
+    fn schedule(&mut self, key: K, item: deadline::Scheduled<P>) -> Result<(), keyed::Error<K>> {
+        match self.heap.try_entry(key)? {
+            map::Entry::Vacant(row) => {
+                row.insert(item);
             }
-            map::Entry::Occupied(_) => {}
+            map::Entry::Occupied(row) => {
+                row.replace(item);
+            }
         }
         Ok(())
     }
 
     fn cancel(&mut self, key: K) -> deadline::Mutation {
-        self.heap.cancel(key)
+        deadline::Mutation::cancel(&mut self.heap, key)
     }
 
     fn cancel_one(&mut self, key: K, action: deadline::Action) -> deadline::Mutation {
-        match self.heap.entry(key) {
+        match self.heap.try_entry(key) {
             Ok(map::Entry::Occupied(row)) if row.value().action == action => {
-                row.commit::<false>(None)
+                deadline::Mutation::changed(row.remove() == 0)
             }
             _ => deadline::Mutation::Unchanged,
         }
@@ -48,18 +55,17 @@ impl<K: manifold::raw::Key, P: Copy + Ord> deadline::Book<K, P> for Exact<K, P> 
     }
 
     fn poll_due(&mut self, now: P) -> deadline::Poll<deadline::Expired<K, P>> {
-        let Some((row, item)) = self.heap.due(now) else {
-            return deadline::Poll::Idle;
-        };
-        let key = row.key();
-        row.commit::<false>(None);
-        deadline::Poll::Expired(deadline::Expired {
-            key,
-            scheduled: item,
-        })
+        match self.due(now) {
+            Some(due) => deadline::Poll::Expired(due.remove()),
+            None => deadline::Poll::Idle,
+        }
     }
 
     fn len(&self) -> usize {
         self.heap.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.heap.is_empty()
     }
 }

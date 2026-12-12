@@ -1,8 +1,11 @@
 use std::{cmp, ops::Add};
 
-use crate::deadline::{
-    self,
-    config::{Config, Window},
+use crate::{
+    deadline::{
+        self,
+        config::{Config, Window},
+    },
+    life::{self, exchange},
 };
 
 const PHASE_LANES: usize = 3;
@@ -16,9 +19,10 @@ pub struct Expiry<P> {
 
 impl<P: Ord> Ord for Expiry<P> {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.at
-            .cmp(&other.at)
-            .then_with(|| self.phase.rank().cmp(&other.phase.rank()))
+        match self.at.cmp(&other.at) {
+            cmp::Ordering::Equal => self.phase.cmp(&other.phase),
+            order => order,
+        }
     }
 }
 
@@ -45,19 +49,48 @@ pub enum Transition {
     Retired,
 }
 
+impl Transition {
+    pub fn of<C, K>(event: life::Event<C, K>) -> Option<(exchange::Id<C, K>, Self)> {
+        match event {
+            life::Event::ExchangeOpened(exchange) => Some((exchange, Self::Open)),
+            life::Event::HeadAdmitted(exchange) => Some((exchange, Self::HeadAdmitted)),
+            life::Event::InputFinished(exchange) => Some((exchange, Self::InputFinished)),
+            life::Event::ResponseCommitted { exchange, .. } => {
+                Some((exchange, Self::ResponseCommitted))
+            }
+            life::Event::ExchangeRetired(exchange) => Some((exchange, Self::Retired)),
+            life::Event::SessionOpened(_)
+            | life::Event::SessionEstablished(_)
+            | life::Event::PreAdmissionReserved { .. }
+            | life::Event::PreAdmissionReleased { .. }
+            | life::Event::RequestOwnerAcquired { .. }
+            | life::Event::RequestOwnerScopeClosed(_)
+            | life::Event::BuildReady(_)
+            | life::Event::TaskAdmitted(_)
+            | life::Event::TaskPollPending(_)
+            | life::Event::TaskPollReady(_)
+            | life::Event::TaskCancelled(_)
+            | life::Event::ResponseBodyCopied { .. }
+            | life::Event::ResponseOwnership(_)
+            | life::Event::Terminal { .. }
+            | life::Event::ExchangeDeadlineExpired { .. }
+            | life::Event::SessionClosing(_)
+            | life::Event::SessionClosed(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Change {
+pub enum Change {
     Unchanged,
     Changed,
 }
 
 impl Change {
     const fn merge(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Unchanged, Self::Unchanged) => Self::Unchanged,
-            (Self::Unchanged, Self::Changed)
-            | (Self::Changed, Self::Unchanged)
-            | (Self::Changed, Self::Changed) => Self::Changed,
+        match self {
+            Self::Unchanged => other,
+            Self::Changed => self,
         }
     }
 }
@@ -82,12 +115,11 @@ impl<P: Copy + Ord> Timeline<P> {
         step: Transition,
         now: impl Copy + Add<Window, Output = P>,
     ) -> deadline::Mutation {
-        let before = self.next();
-        let changed = self.apply(config, step, now);
-        if changed == Change::Unchanged {
-            deadline::Mutation::Unchanged
+        let before = (step != Transition::BodyProgress).then(|| self.next());
+        if self.apply(config, step, now) == Change::Changed {
+            deadline::Mutation::changed(before.is_some_and(|previous| previous != self.next()))
         } else {
-            deadline::Mutation::between(before, self.next())
+            deadline::Mutation::Unchanged
         }
     }
 
@@ -200,7 +232,7 @@ impl<P: Copy + Ord> Timeline<P> {
     }
 
     /// Checks the active idle lane once before evaluating and retaining progress.
-    pub(super) fn progress(
+    pub fn progress(
         &mut self,
         config: &Config,
         now: impl Copy + Add<Window, Output = P>,
