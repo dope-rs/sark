@@ -4,7 +4,8 @@ use common::{Bytes as _, encode::Quoted};
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::Shared;
 use sark_json::{
-    Source,
+    Source, Token,
+    parsing::Depth,
     writing::{TrySize, Write as _},
 };
 
@@ -12,26 +13,37 @@ use sark_json::{
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn unescaped_borrows() {
-    let input: &[u8] = br#""alpha","tail""#;
-    let mut bpos = 0;
-    let (borrowed, (balloc, _)) = Tracker::usage(|| Source::frame(input, &mut bpos));
-    let borrowed = borrowed.expect("borrowed frame");
-    assert_eq!(borrowed.as_slice(), b"alpha");
-    assert_eq!(bpos, 7);
-    assert_eq!(balloc, 0);
-    assert!(borrowed.as_slice().is_within(input));
+fn frame_storage() {
+    for (input, expected, escaped) in [
+        (br#""alpha","tail""#.as_slice(), b"alpha".as_slice(), false),
+        (
+            br#""a\"b\\c\/d\b\f\n\r\t","tail""#,
+            b"a\"b\\c/d\x08\x0c\n\r\t",
+            true,
+        ),
+    ] {
+        let mut end = 0;
+        let (frame, (allocs, _)) = Tracker::usage(|| input.frame(&mut end));
+        let frame = frame.expect("borrowed frame");
+        assert_eq!(frame.as_slice(), expected);
+        assert_eq!(&input[end..], br#","tail""#);
+        assert_eq!(allocs, usize::from(escaped));
+        assert_eq!(frame.as_slice().is_within(input), !escaped);
 
-    let owner = Shared::try_copy(input).expect("owned input");
-    let mut rpos = 0;
-    let (retained, (ralloc, _)) = Tracker::usage(|| Source::frame(&owner, &mut rpos));
-    let retained = retained.expect("retained frame");
-    assert_eq!(retained.as_slice(), b"alpha");
-    assert_eq!(rpos, bpos);
-    assert_eq!(ralloc, 0);
-    assert_eq!(retained.as_slice().as_ptr(), owner.as_ref()[1..].as_ptr());
-    drop(owner);
-    assert_eq!(retained.as_slice(), b"alpha");
+        let owner = Shared::try_copy(input).expect("owned input");
+        let mut pos = 0;
+        let (frame, (allocs, _)) = Tracker::usage(|| Source::frame(&owner, &mut pos));
+        let frame = frame.expect("retained frame");
+        assert_eq!(frame.as_slice(), expected);
+        assert_eq!((pos, allocs), (end, usize::from(escaped)));
+        if escaped {
+            assert!(!frame.as_slice().is_within(owner.as_ref()));
+        } else {
+            assert_eq!(frame.as_ptr(), owner.as_ref()[1..].as_ptr());
+        }
+        drop(owner);
+        assert_eq!(frame.as_slice(), expected);
+    }
 }
 
 #[test]
@@ -49,17 +61,17 @@ fn string_word_lanes() {
             '\0' | ' ' | '\u{7f}' | '"' | '\\' | '\n' | '\u{80}' | '\u{800}' | '\u{10000}'
         );
         for offset in 0..24 {
-            let quoted = Quoted::try_new(value, offset).expect("scalar lane");
+            let Quoted { plain, wire } = Quoted::new(value, offset);
             let mut output = Vec::new();
-            assert!(output.put_str(&quoted.input).is_ok());
-            assert_eq!(output, quoted.output);
-            assert_eq!(quoted.input.try_size().expect("size"), output.len());
+            assert!(output.put_str(&plain).is_ok());
+            assert_eq!(output, wire);
+            assert_eq!(plain.try_size().expect("size"), output.len());
 
             if parse {
-                let input = quoted.output.as_slice();
+                let input = wire.as_slice();
                 let mut pos = 0;
                 let frame = Source::frame(input, &mut pos).expect("string");
-                assert_eq!(frame.as_slice(), quoted.input.as_bytes());
+                assert_eq!(frame.as_slice(), plain.as_bytes());
                 assert_eq!(pos, input.len());
                 if value >= ' ' && !matches!(value, '"' | '\\') {
                     assert_eq!(frame.as_slice().as_ptr(), input[1..].as_ptr());
@@ -71,25 +83,26 @@ fn string_word_lanes() {
 
 #[test]
 fn string_word_boundaries() {
+    let Quoted { plain, mut wire } = Quoted::new('a', 0);
     for offset in 0..24 {
-        let mut quoted = Quoted::try_new('a', offset).expect("scalar lane");
         for byte in (0..0x20).chain(0x80..=u8::MAX).chain(*b"\\") {
-            quoted.output[1 + offset] = byte;
+            wire[1 + offset] = byte;
             let mut pos = 0;
             assert!(matches!(
-                Source::frame(quoted.output.as_slice(), &mut pos),
+                Source::frame(wire.as_slice(), &mut pos),
                 Err(sark_json::Error::Invalid)
             ));
             assert_eq!(pos, 0);
         }
 
-        quoted.output[1 + offset] = b'"';
-        let input = quoted.output.as_slice();
+        wire[1 + offset] = b'"';
+        let input = wire.as_slice();
         let mut pos = 0;
         let frame = Source::frame(input, &mut pos).expect("closing quote");
-        assert_eq!(frame.as_slice(), &quoted.input.as_bytes()[..offset]);
+        assert_eq!(frame.as_slice(), &plain.as_bytes()[..offset]);
         assert_eq!(frame.as_slice().as_ptr(), input[1..].as_ptr());
         assert_eq!(pos, offset + 2);
+        wire[1 + offset] = b'a';
     }
 
     let mut pos = 0;
@@ -98,30 +111,6 @@ fn string_word_boundaries() {
         Err(sark_json::Error::Invalid)
     ));
     assert_eq!(pos, 0);
-}
-
-#[test]
-fn escaped_allocates() {
-    let input: &[u8] = br#""a\"b\\c\/d\b\f\n\r\t","tail""#;
-    let expected = b"a\"b\\c/d\x08\x0c\n\r\t";
-
-    let mut bpos = 0;
-    let (borrowed, (balloc, _)) = Tracker::usage(|| Source::frame(input, &mut bpos));
-    let borrowed = borrowed.expect("borrowed escaped frame");
-    assert_eq!(borrowed.as_slice(), expected);
-    assert_eq!(balloc, 1);
-    assert!(!borrowed.as_slice().is_within(input));
-
-    let owner = Shared::try_copy(input).expect("owned input");
-    let mut rpos = 0;
-    let (retained, (ralloc, _)) = Tracker::usage(|| Source::frame(&owner, &mut rpos));
-    let retained = retained.expect("retained escaped frame");
-    assert_eq!(retained.as_slice(), expected);
-    assert_eq!(rpos, bpos);
-    assert_eq!(ralloc, 1);
-    assert!(!retained.as_slice().is_within(owner.as_ref()));
-    drop(owner);
-    assert_eq!(retained.as_slice(), expected);
 }
 
 #[test]
@@ -150,14 +139,14 @@ fn errors_keep_offsets() {
 fn inline_capacity() {
     let plain = br#""abc",next"#;
     let mut pos = 0;
-    let token = Source::inline_plain::<3>(&plain[..], &mut pos).expect("inline plain");
-    assert_eq!(token.as_bytes(), b"abc");
+    let token = Token::<3>::plain((&plain[..], &mut pos)).expect("inline plain");
+    assert_eq!(token.as_slice(), b"abc");
     assert_eq!(pos, 5);
 
     let overflow = br#""abcd",next"#;
     let mut pos = 0;
     assert!(matches!(
-        Source::inline_plain::<3>(&overflow[..], &mut pos),
+        Token::<3>::plain((&overflow[..], &mut pos)),
         Err(sark_json::Error::Token(error)) if {
             let (required, available) = error.into_parts();
             required.get() == 4 && available == 3
@@ -166,19 +155,16 @@ fn inline_capacity() {
     assert_eq!(pos, 0);
 
     let raw = b"123,next";
-    let mut pos = 0;
-    let token = Source::inline_raw::<3>(&raw[..], &mut pos).expect("inline raw");
-    assert_eq!(token.as_bytes(), b"123");
-    assert_eq!(pos, 3);
-
-    let mut pos = 0;
-    let token = Source::inline_raw::<3>(b"[1],next".as_slice(), &mut pos).expect("inline group");
-    assert_eq!(token.as_bytes(), b"[1]");
-    assert_eq!(pos, 3);
+    for input in [raw, b"[1],next"] {
+        let mut pos = 0;
+        let token = Token::<3>::raw((input.as_slice(), &mut pos, Depth::ROOT)).expect("inline raw");
+        assert_eq!(token.as_slice(), &input[..3]);
+        assert_eq!(pos, 3);
+    }
 
     let mut pos = 0;
     assert!(matches!(
-        Source::inline_raw::<3>(b"[12]".as_slice(), &mut pos),
+        Token::<3>::raw((b"[12]".as_slice(), &mut pos, Depth::ROOT)),
         Err(sark_json::Error::Token(error)) if {
             let (required, available) = error.into_parts();
             required.get() == 4 && available == 3
@@ -187,6 +173,6 @@ fn inline_capacity() {
     assert_eq!(pos, 0);
 
     let mut beyond = raw.len() + 1;
-    assert!(Source::inline_raw::<3>(&raw[..], &mut beyond).is_err());
+    assert!(Token::<3>::raw((&raw[..], &mut beyond, Depth::ROOT)).is_err());
     assert_eq!(beyond, raw.len() + 1);
 }

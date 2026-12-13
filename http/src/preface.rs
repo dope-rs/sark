@@ -1,3 +1,5 @@
+use core::mem;
+
 pub const CLIENT: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 #[derive(Debug, Default)]
@@ -27,6 +29,17 @@ impl AsRef<[u8]> for Prefix {
 }
 
 impl Prefix {
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn take(&mut self) -> Option<Self> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(mem::take(self))
+    }
+
     pub fn read<'a>(
         self,
         chunks: impl IntoIterator<Item = &'a [u8]>,

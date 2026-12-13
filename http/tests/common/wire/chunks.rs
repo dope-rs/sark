@@ -1,15 +1,4 @@
-use sark_http::h1::{chunk, codec::decode::chunks};
-
-pub trait Commit {
-    fn try_take<'a>(&mut self, input: &'a [u8]) -> Result<chunks::Event<'a>, chunks::Error>;
-}
-
-impl Commit for chunks::Decoder {
-    fn try_take<'a>(&mut self, input: &'a [u8]) -> Result<chunks::Event<'a>, chunks::Error> {
-        let plan = self.decode(input)?;
-        Ok(plan.commit(self))
-    }
-}
+use sark_http::h1::chunk;
 
 pub const TRAILER_PREFIX: &[u8] = b"0\r\nx-pro";
 pub const TRAILER_SUFFIX: &[u8] = b"of: yes\r\n\r\nNEXT";

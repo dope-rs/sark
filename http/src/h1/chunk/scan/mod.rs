@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use o3::buffer::storage::NonEmpty;
 
 use crate::h1::chunk::{Boundary, Fragment, trailer};
 
@@ -7,7 +8,12 @@ pub(super) mod state;
 /// Output selection for the shared framing machine. Whole scans continue at
 /// data boundaries; fragment decodes retain each narrowed transition result.
 pub(in crate::h1) trait Mode<'input>: Sized {
-    fn data(consumed: NonZero<usize>, bytes: &'input [u8], boundary: Boundary) -> Option<Self>;
+    fn data(
+        consumed: NonZero<usize>,
+        bytes: NonEmpty<&'input [u8]>,
+        rest: &'input [u8],
+        boundary: Boundary,
+    ) -> Option<Self>;
 
     fn pending(input: &'input [u8], consumed: usize) -> Self;
 
@@ -15,13 +21,20 @@ pub(in crate::h1) trait Mode<'input>: Sized {
 
     fn complete(input: &'input [u8], consumed: NonZero<usize>, bytes: &'input [u8]) -> Self;
 
-    fn finished(input: &'input [u8]) -> Self;
+    fn finished(input: &'input [u8]) -> Self {
+        Self::pending(input, 0)
+    }
 }
 
-impl<'input, T: From<trailer::Pending<'input>>> Mode<'input> for Fragment<'input, T> {
-    fn data(consumed: NonZero<usize>, bytes: &'input [u8], boundary: Boundary) -> Option<Self> {
+impl<'input> Mode<'input> for Fragment<'input> {
+    fn data(
+        _: NonZero<usize>,
+        bytes: NonEmpty<&'input [u8]>,
+        rest: &'input [u8],
+        boundary: Boundary,
+    ) -> Option<Self> {
         Some(Self::Data {
-            consumed,
+            rest,
             bytes,
             boundary,
         })
@@ -36,15 +49,33 @@ impl<'input, T: From<trailer::Pending<'input>>> Mode<'input> for Fragment<'input
     }
 
     fn complete(_: &'input [u8], consumed: NonZero<usize>, bytes: &'input [u8]) -> Self {
-        Self::Complete {
-            consumed,
-            bytes: bytes
-                .split_last_chunk::<2>()
-                .map_or(&bytes[..0], |pair| pair.0),
-        }
+        Self::Complete { consumed, bytes }
+    }
+}
+
+impl<'input> Mode<'input> for &'input [u8] {
+    fn data(
+        _: NonZero<usize>,
+        _: NonEmpty<&'input [u8]>,
+        _: &'input [u8],
+        _: Boundary,
+    ) -> Option<Self> {
+        None
     }
 
-    fn finished(_: &'input [u8]) -> Self {
-        Self::More(0)
+    fn pending(input: &'input [u8], _: usize) -> Self {
+        input
+    }
+
+    fn trailer(_: trailer::Pending<'input>) -> Option<Self> {
+        None
+    }
+
+    fn complete(prefix: &'input [u8], _: NonZero<usize>, _: &'input [u8]) -> Self {
+        prefix
+    }
+
+    fn finished(input: &'input [u8]) -> Self {
+        &input[..0]
     }
 }

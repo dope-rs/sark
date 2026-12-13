@@ -60,51 +60,28 @@ fn admits_gzip_quality() {
 }
 
 #[test]
-fn admits_identity() {
+fn retains_line_exclusions() {
     assert!(Fields::default().message.coding() == Coding::Plain);
-    for (values, expected) in [
+    let cases: &[(&[&[u8]], Coding)] = &[
+        (&[b"*;q=0", b"identity;q=1", b"gzip;q=1"], Coding::Gzip),
+        (&[b"gzip;q=1", b"identity;q=1", b"*;q=0"], Coding::Gzip),
         (
-            [b"*;q=0".as_slice(), b"identity;q=1", b"gzip;q=1"].as_slice(),
-            Coding::Gzip,
-        ),
-        (
-            [b"gzip;q=1".as_slice(), b"identity;q=1", b"*;q=0"].as_slice(),
-            Coding::Gzip,
-        ),
-        (
-            [b"identity;q=0".as_slice(), b"identity;q=1", b"gzip;q=1"].as_slice(),
+            &[b"identity;q=0", b"identity;q=1", b"gzip;q=1"],
             Coding::GzipOnly,
         ),
-        (
-            [b"identity;q=0".as_slice(), b"gzip;q=0"].as_slice(),
-            Coding::Refused,
-        ),
-    ] {
+        (&[b"identity;q=0", b"gzip;q=0"], Coding::Refused),
+        (&[b"gzip;q=0", b"*;q=1", b"gzip;q=1"], Coding::Plain),
+        (&[b"*;q=1", b"gzip;q=1", b"gzip;q=0"], Coding::Plain),
+    ];
+    for &(values, expected) in cases {
         let mut fields = Fields::default();
         let mut flags = Flags::default();
-        for value in values {
+        for &value in values {
             Known::AcceptEncoding
                 .apply(&mut fields, &mut flags, value, Version::Eleven)
                 .expect("field");
         }
-        assert!(fields.message.coding() == expected);
-    }
-}
-
-#[test]
-fn retains_line_exclusions() {
-    for values in [
-        [b"gzip;q=0".as_slice(), b"*;q=1", b"gzip;q=1"],
-        [b"*;q=1".as_slice(), b"gzip;q=1", b"gzip;q=0"],
-    ] {
-        let mut fields = Fields::default();
-        let mut flags = Flags::default();
-        for value in values {
-            Known::AcceptEncoding
-                .apply(&mut fields, &mut flags, value, Version::Eleven)
-                .expect("field");
-        }
-        assert!(fields.message.coding() == Coding::Plain);
+        assert!(fields.message.coding() == expected, "{values:?}");
     }
 }
 
@@ -122,26 +99,27 @@ fn retains_encoding_quality() {
 
 #[test]
 fn rejects_invalid_values() {
-    for raw in [
-        b"gzip;\0".as_slice(),
-        b"gzip;q=1.001".as_slice(),
-        b"gzip;q=0.0001".as_slice(),
-        b"gzip, ;q=1".as_slice(),
-        b"gzip;q=0.1 br".as_slice(),
-        b"gzip;q=2".as_slice(),
-        b"gzip;\x7f".as_slice(),
+    for (raw, pending) in [
+        (b"gzip;\0".as_slice(), Err(head::Error::Value)),
+        (b"gzip;q=1.001", Ok(None)),
+        (b"gzip;q=0.0001", Ok(None)),
+        (b"gzip, ;q=1", Ok(None)),
+        (b"gzip;q=0.1 br", Ok(None)),
+        (b"gzip;q=2", Ok(None)),
+        (b"gzip;\x7f", Err(head::Error::Value)),
     ] {
         let mut fields = Fields::default();
         let mut flags = Flags::default();
         let line = [raw, b"\r\n"].concat();
         let partial = &line[..line.len() - 1];
-        let pending =
-            Known::AcceptEncoding.scan_line(&mut fields, &mut flags, partial, Version::Eleven);
-        assert!(if sark_http::field::Value::try_bytes(raw).is_ok() {
-            matches!(pending, Ok(None))
-        } else {
-            pending == Err(head::Error::Value)
-        });
+        assert_eq!(
+            sark_http::field::Value::try_bytes(raw).is_ok(),
+            pending.is_ok()
+        );
+        assert!(
+            Known::AcceptEncoding.scan_line(&mut fields, &mut flags, partial, Version::Eleven)
+                == pending
+        );
         assert!(
             Known::AcceptEncoding.scan_line(&mut fields, &mut flags, &line, Version::Eleven)
                 == Err(head::Error::Value)

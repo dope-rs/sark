@@ -1,41 +1,33 @@
-use crate::payload::compress::dynamic::{hash, mode, table};
+use o3::depot::map::ledger;
+
+use crate::payload::compress::dynamic::{Field, mode};
 
 #[derive(Clone, Copy)]
-pub struct View<'a, M: mode::Kind> {
-    memory: table::raw::Memory<'a, M>,
-}
+pub struct View<'a, M: mode::Kind = mode::Staged>(&'a ledger::Table<M>);
 
 impl<'a, M: mode::Kind> View<'a, M> {
-    pub(super) const fn new(memory: table::raw::Memory<'a, M>) -> Self {
-        Self { memory }
-    }
-}
-
-impl View<'_, mode::Direct> {
-    pub(in crate::payload::compress::dynamic::table) fn exact(
-        self,
-        probe: hash::Probe<'_>,
-        first: usize,
-        retained: usize,
-    ) -> Option<usize> {
-        let field = probe.field();
-        let [_, tag] = probe.digest().tags();
-        self.memory
-            .newest([field.name, field.value], tag, first, retained)
+    pub(in crate::payload::compress::dynamic) const fn new(table: &'a ledger::Table<M>) -> Self {
+        Self(table)
     }
 
-    pub(in crate::payload::compress::dynamic::table) fn needle(
-        self,
-        needle: hash::Needle<'_>,
-        first: usize,
-        retained: usize,
-    ) -> Option<usize> {
-        self.memory
-            .newest([needle.name()], needle.tag(), first, retained)
+    pub fn field(self, index: usize) -> Option<Field<'a>> {
+        Some(Field::stored(self.0.get(index)?.parts()))
+    }
+
+    pub fn entry_count(self) -> usize {
+        self.0.len()
+    }
+
+    pub fn max_size(self) -> usize {
+        self.0.limit()
+    }
+
+    pub fn capacity(self) -> usize {
+        self.0.capacity()
     }
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<View<'static, mode::Direct>>() == core::mem::size_of::<usize>());
-    assert!(core::mem::size_of::<View<'static, mode::Staged>>() == core::mem::size_of::<usize>());
+    assert!(size_of::<View<'_, mode::Direct>>() == size_of::<usize>());
+    assert!(size_of::<View<'_, mode::Staged>>() == size_of::<usize>());
 };

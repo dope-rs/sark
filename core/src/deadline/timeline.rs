@@ -65,6 +65,7 @@ impl Transition {
             | life::Event::PreAdmissionReleased { .. }
             | life::Event::RequestOwnerAcquired { .. }
             | life::Event::RequestOwnerScopeClosed(_)
+            | life::Event::InputFailed { .. }
             | life::Event::BuildReady(_)
             | life::Event::TaskAdmitted(_)
             | life::Event::TaskPollPending(_)

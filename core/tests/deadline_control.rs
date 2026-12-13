@@ -1,12 +1,11 @@
 pub mod common;
 
-use std::time::Duration;
-
-use common::deadline::Slots;
+use common::deadline::{HANDLED, Slots};
 use dope_core::driver::schedule::clock;
 use o3::{
     base::time::Positive,
-    depot::{arena::slab::key::Handle, capacity::Count},
+    buffer::hold,
+    depot::{arena::slab::key::Handle, capacity::Count, heap::keyed},
 };
 use sark_core::deadline::{
     Phase, Poll,
@@ -14,40 +13,33 @@ use sark_core::deadline::{
     control::{Change, Disabled, Due, Policy, Project, State, Transitions},
     timeline::Transition,
 };
-
-fn config() -> Config {
-    Config::new(Phase::Total, Positive::from_secs::<100>())
-        .with(Phase::Head, Positive::from_secs::<10>())
-        .with(Phase::BodyIdle, Positive::from_secs::<5>())
-        .with(Phase::Handler, Positive::from_secs::<20>())
-}
-
-fn at<'d>(origin: clock::Moment<'d>, secs: u64) -> clock::Moment<'d> {
-    origin.moment_at(origin.into_raw() + Duration::from_secs(secs))
-}
+use sark_core::life::{self, exchange, mode};
 
 #[test]
 fn rearm_reports_change() {
     clock::Scope::run(|scope| {
         let origin = scope.now();
         let key = Slots::key(0);
-        let mut state = Policy::try_state(&config(), Count::new(1)).expect("control allocation");
+        let mut state = Slots::try_state(1).expect("control allocation");
         assert!(state.deadline().is_none());
         assert!(state.transition(key, Transition::AwaitingHead, origin) == Ok(Change::Changed));
-        assert!(state.deadline() == Some(at(origin, 10).into()));
+        assert!(state.deadline() == Some(Slots::at(origin, 10).into()));
         assert!(
-            state.transition(key, Transition::HeadAdmitted, at(origin, 1)) == Ok(Change::Changed)
+            state.transition(key, Transition::HeadAdmitted, Slots::at(origin, 1))
+                == Ok(Change::Changed)
         );
-        assert!(state.deadline() == Some(at(origin, 6).into()));
+        assert!(state.deadline() == Some(Slots::at(origin, 6).into()));
         assert!(
-            state.transition(key, Transition::BodyProgress, at(origin, 5)) == Ok(Change::Unchanged)
+            state.transition(key, Transition::BodyProgress, Slots::at(origin, 5))
+                == Ok(Change::Unchanged)
         );
-        assert!(state.poll_due(at(origin, 6)) == Poll::Renewed);
-        assert!(state.deadline() == Some(at(origin, 10).into()));
+        assert!(state.poll_due(Slots::at(origin, 6)) == Poll::Renewed);
+        assert!(state.deadline() == Some(Slots::at(origin, 10).into()));
         assert!(
-            state.transition(key, Transition::InputFinished, at(origin, 7)) == Ok(Change::Changed)
+            state.transition(key, Transition::InputFinished, Slots::at(origin, 7))
+                == Ok(Change::Changed)
         );
-        assert!(state.deadline() == Some(at(origin, 100).into()));
+        assert!(state.deadline() == Some(Slots::at(origin, 100).into()));
         assert!(state.cancel(key) == Change::Changed);
         assert!(state.deadline().is_none());
     });
@@ -58,12 +50,15 @@ fn total_survives_open() {
     clock::Scope::run(|scope| {
         let origin = scope.now();
         let key = Slots::key(0);
-        let mut state = Policy::try_state(&config(), Count::new(1)).expect("control allocation");
-        assert!(state.set_total(key, at(origin, 3).into()) == Ok(()));
-        assert!(state.transition(key, Transition::Open, at(origin, 1)) == Ok(Change::Unchanged));
-        assert!(state.deadline() == Some(at(origin, 3).into()));
+        let mut state = Slots::try_state(1).expect("control allocation");
+        let total = Slots::at(origin, 3);
+        assert!(state.set_total(key, total.into()) == Ok(()));
         assert!(
-            state.poll_due(at(origin, 3))
+            state.transition(key, Transition::Open, Slots::at(origin, 1)) == Ok(Change::Unchanged)
+        );
+        assert!(state.deadline() == Some(total.into()));
+        assert!(
+            state.poll_due(total)
                 == Poll::Expired(Due {
                     key,
                     phase: Phase::Total,
@@ -77,30 +72,93 @@ fn project_folds_open() {
     clock::Scope::run(|scope| {
         let origin = scope.now();
         let [key, retired] = [0, 1].map(Slots::key);
-        let steps = [
-            Transition::Open,
-            Transition::HeadAdmitted,
-            Transition::InputFinished,
-            Transition::HandlerStarted,
-        ];
-        let mut direct = Policy::try_state(&config(), Count::new(1)).expect("control allocation");
-        for step in steps {
-            assert!(direct.transition(key, step, origin).is_ok());
-        }
-        let mut folded = Policy::try_state(&config(), Count::new(2)).expect("control allocation");
+        let mut direct = Slots::try_state(1).expect("direct state");
+        let mut folded = Slots::try_state(2).expect("projected state");
         let mut mode = ();
         let mut project = Project::new(&mut mode, &mut folded, origin);
-        for step in steps {
+        for step in HANDLED {
+            assert!(direct.step(key, step, origin).is_ok());
             project.transition(key, step);
         }
         project.transition(retired, Transition::Open);
         project.transition(retired, Transition::Retired);
         assert!(project.finish() == (Change::Changed, None));
-        assert!(folded.deadline() == Some(at(origin, 20).into()));
+        assert!(folded.deadline() == Some(Slots::at(origin, 20).into()));
         assert!(folded.deadline() == direct.deadline());
         assert!(folded.cancel(retired) == Change::Unchanged);
         assert!(folded.cancel(key) == Change::Changed);
         assert!(folded.deadline().is_none());
+    });
+}
+
+#[test]
+fn ending_skips_commit() {
+    clock::Scope::run(|scope| {
+        let origin = scope.now();
+        let key = Slots::key(0);
+        let mut state = Slots::try_state(1).expect("control allocation");
+        let mut quiet = mode::Disabled(());
+        let mut project = Project::new(&mut quiet, &mut state, origin);
+        for step in HANDLED {
+            project.transition(key, step);
+        }
+        project.transition(key, Transition::ResponseReady);
+        let call = exchange::Id::new((), key);
+        life::Mode::ending(
+            &mut project,
+            call,
+            hold::Charge::default(),
+            hold::Charge::default(),
+        );
+        call.retire(&mut project, life::Outcome::Completed);
+        assert!(project.finish() == (Change::Unchanged, None));
+        assert!(state.deadline().is_none());
+    });
+}
+
+#[test]
+fn empty_draft_skips_key() {
+    clock::Scope::run(|scope| {
+        let now = scope.now();
+        let key = Slots::key(1);
+        let config = Config::new(Phase::Handler, Positive::from_secs::<1>());
+        let mut state = Policy::try_state(&config, Count::new(1)).expect("control allocation");
+        let mut mode = ();
+        let mut project = Project::new(&mut mode, &mut state, now);
+        project.transition(key, Transition::Open);
+        assert!(project.finish() == (Change::Unchanged, None));
+
+        let error = keyed::Error::OutOfRange { key, capacity: 1 };
+        let mut project = Project::new(&mut mode, &mut state, now);
+        project.transition(key, Transition::Open);
+        project.transition(key, Transition::HandlerStarted);
+        assert!(project.finish() == (Change::Unchanged, Some(error)));
+        assert!(state.step(key, Transition::HandlerStarted, now) == Err(error));
+        assert!(state.deadline().is_none());
+    });
+}
+
+#[test]
+fn closed_head_keeps_work() {
+    clock::Scope::run(|scope| {
+        let now = scope.now();
+        let key = Slots::key(0);
+        let mut state = Slots::try_state(1).expect("control allocation");
+        let mut mode = ();
+        let mut project = Project::new(&mut mode, &mut state, now);
+        project.transition(key, Transition::Open);
+        project.transition(key, Transition::HeadAdmitted);
+        project.transition(key, Transition::InputFinished);
+        project.transition(key, Transition::HandlerStarted);
+        assert!(project.finish() == (Change::Changed, None));
+        assert!(
+            state.poll_due(Slots::at(now, 20))
+                == Poll::Expired(Due {
+                    key,
+                    phase: Phase::Handler,
+                })
+        );
+        assert!(state.deadline() == Some(Slots::at(now, 100).into()));
     });
 }
 
@@ -117,7 +175,7 @@ fn disabled_is_inert() {
         assert!(state.transition(key, Transition::AwaitingHead, origin) == Ok(Change::Unchanged));
         assert!(state.set_total(key, origin.into()) == Ok(()));
         assert!(State::<Handle<Slots>>::deadline(&state).is_none());
-        assert!(State::<Handle<Slots>>::poll_due(&mut state, at(origin, 200)) == Poll::Idle);
+        assert!(State::<Handle<Slots>>::poll_due(&mut state, Slots::at(origin, 200)) == Poll::Idle);
         let mut mode = ();
         let mut project = Project::new(&mut mode, &mut state, origin);
         project.transition(key, Transition::AwaitingHead);
@@ -131,19 +189,18 @@ fn ties_expire_by_key() {
     clock::Scope::run(|scope| {
         let origin = scope.now();
         let [first, second] = [0, 1].map(Slots::key);
-        let mut state = Policy::try_state(&config(), Count::new(2)).expect("control allocation");
+        let mut state = Slots::try_state(2).expect("control allocation");
         assert!(state.transition(second, Transition::AwaitingHead, origin) == Ok(Change::Changed));
         assert!(state.transition(first, Transition::AwaitingHead, origin) == Ok(Change::Unchanged));
-        let due = |key| {
-            Poll::Expired(Due {
+        let now = Slots::at(origin, 10);
+        for key in [first, second] {
+            let due = Due {
                 key,
                 phase: Phase::Head,
-            })
-        };
-        let now = at(origin, 10);
-        assert!(state.poll_due(now) == due(first));
-        assert!(state.poll_due(now) == due(second));
+            };
+            assert!(state.poll_due(now) == Poll::Expired(due));
+        }
         assert!(state.poll_due(now) == Poll::Idle);
-        assert!(state.deadline() == Some(at(origin, 100).into()));
+        assert!(state.deadline() == Some(Slots::at(origin, 100).into()));
     });
 }

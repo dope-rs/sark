@@ -1,22 +1,145 @@
 mod cursor;
 pub mod error;
 mod request;
-mod sealed;
 mod version;
 
 pub(in crate::h1::head) use cursor::Cursor;
 pub use request::Request;
+
+#[derive(Clone, Copy)]
+pub struct Literal<'a>(&'a [u8]);
+
+impl<'a> Literal<'a> {
+    pub const fn new(path: &'a str) -> Option<Self> {
+        let [b'/', suffix @ ..] = path.as_bytes() else {
+            return None;
+        };
+        let mut rest = suffix;
+        while let [byte, tail @ ..] = rest {
+            if *byte == b'?' || !scan::is_query_byte(*byte) {
+                return None;
+            }
+            rest = tail;
+        }
+        Some(Self(path.as_bytes()))
+    }
+}
+
+pub struct Prefix<S> {
+    source: S,
+    first: NonZero<u8>,
+    method: Known,
+}
+
+impl<S: buffer::raw::Source> Prefix<S> {
+    pub fn new(source: S) -> Option<Self> {
+        let (method, _, first) = cursor::known(source.as_ref())?;
+        if method == Known::Connect {
+            return None;
+        }
+        Some(Self {
+            source,
+            first,
+            method,
+        })
+    }
+
+    pub const fn method(&self) -> Known {
+        self.method
+    }
+
+    pub fn target(&self) -> &[u8] {
+        &self.source.as_ref()[self.start()..]
+    }
+
+    fn start(&self) -> usize {
+        usize::from(self.first.get())
+    }
+
+    pub fn delimiter(self, path: Literal<'_>) -> Result<Delimiter<S>, Self> {
+        let Some(rest) = self.target().strip_prefix(path.0) else {
+            return Err(self);
+        };
+        match rest {
+            [b' ', ..] => {
+                let at = self.start() + path.0.len();
+                Ok(Delimiter::Space(Spaced(self, at)))
+            }
+            [b'?', ..] => Ok(Delimiter::Query(Queried(self, path.0.len()))),
+            _ => Err(self),
+        }
+    }
+}
+
+pub enum Delimiter<S> {
+    Space(Spaced<S>),
+    Query(Queried<S>),
+}
+
+pub struct Spaced<S>(Prefix<S>, usize);
+
+pub struct Queried<S>(Prefix<S>, usize);
+
+impl<S: buffer::raw::Source> Spaced<S> {
+    pub fn matched(self) -> Option<Request<S>> {
+        let Self(prefix, end) = self;
+        let end = u32::try_from(end).ok()?;
+        let suffix = prefix.source.as_ref().get(end as usize..)?.first_chunk()?;
+        let version = request::version(suffix)?;
+        request::bind(
+            prefix.source,
+            prefix.first.into(),
+            end,
+            None,
+            version,
+            Some(prefix.method),
+        )
+        .ok()
+    }
+}
+
+impl<S: buffer::raw::Source> Queried<S> {
+    pub fn queried<C: Capture>(self, capture: Option<&mut C>) -> Option<Request<S>> {
+        let Self(prefix, path) = self;
+        let start = prefix.start();
+        let target = prefix.target();
+        let (route, rest) = target.split_at(path);
+        let from = NonZero::<usize>::MIN.saturating_add(path);
+        let mut entries = Uri::<true>::entries(&rest[1..], start + from.get());
+        if let Some(capture) = capture {
+            capture.query(prefix.method, route, &mut entries);
+        }
+        let rest = entries.finish().ok()?;
+        let scan = path::Plan::new(target.len() - rest.len(), Some(from));
+        let (whole, plan) = target::Target::origin(scan, start).ok()?;
+        let version = request::version(rest.first_chunk()?)?;
+        request::bind(
+            prefix.source,
+            prefix.first.into(),
+            whole.end() as u32,
+            plan,
+            version,
+            Some(prefix.method),
+        )
+        .ok()
+    }
+}
+
 pub use version::Version;
 
-use core::{borrow::Borrow, convert::Infallible, num::NonZero};
-use o3::buffer;
+use core::{borrow::Borrow, convert::Infallible, num::NonZero, ops::Deref};
+use o3::buffer::{self, storage};
 
 use crate::{
-    field::{self, scan::Match},
+    field::{
+        self,
+        scan::{self, Match},
+    },
     h1::target,
     method::Known,
     payload::response::status::Code,
     request::{
+        Form, Target,
         query::{Entries, Uri},
         span,
     },
@@ -84,22 +207,60 @@ pub(in crate::h1::head) enum Progress<T> {
 
 #[derive(Clone, Copy)]
 pub struct Parts {
-    first: NonZero<u32>,
-    end: u32,
-    plan: Option<target::Target>,
+    route: Option<target::Route>,
     version: Version,
     matched: Option<Known>,
 }
 
+type Columns = storage::Columns<Parts, { span::MAX_START }>;
+
+pub trait Data: Borrow<Columns> {
+    fn packed(&self, form: Form) -> Target {
+        let line = self.borrow();
+        Target::from_checked(form, span::Start(line.first()), line.stop())
+    }
+
+    fn target_span(&self) -> span::Span {
+        let line = self.borrow();
+        span::Start(line.first()).to(line.stop())
+    }
+
+    fn plan(&self) -> target::Target {
+        let line = self.borrow();
+        let Some(route) = line.route else {
+            return target::Target::from_parts(self.target_span(), None);
+        };
+        let query = line.mark().map(|start| {
+            span::Span::from_start(line.stop() - start.get()).shifted_to(start.saturating_add(1))
+        });
+        route.target(query)
+    }
+
+    fn version(&self) -> Version {
+        self.borrow().version
+    }
+}
+
+impl<P: Borrow<Columns>> Data for P {}
+
+#[derive(Clone, Copy)]
+pub struct Summary(Columns);
+
+impl Deref for Summary {
+    type Target = Parts;
+
+    fn deref(&self) -> &Parts {
+        &self.0
+    }
+}
+
+impl Borrow<Columns> for Summary {
+    fn borrow(&self) -> &Columns {
+        &self.0
+    }
+}
+
 impl Parts {
-    pub const fn target_span(&self) -> span::Span {
-        span::Span::from_start(self.end - (self.first.get() - 1)).shifted_to(self.first)
-    }
-
-    pub const fn plan(&self) -> target::Target {
-        target::Target::from_parts(self.target_span(), self.plan)
-    }
-
     pub const fn version(&self) -> Version {
         self.version
     }
@@ -107,21 +268,11 @@ impl Parts {
     pub const fn matched(&self) -> Option<Known> {
         self.matched
     }
-
-    pub const fn end(&self) -> usize {
-        self.end as usize + 11
-    }
 }
 
 impl<S> From<Request<S>> for Parts {
     fn from(owner: Request<S>) -> Self {
-        *owner.borrow()
-    }
-}
-
-impl<S: buffer::raw::Source, P: Borrow<Parts>> From<(&Request<S, P>, NonZero<usize>)> for Parts {
-    fn from((line, _): (&Request<S, P>, NonZero<usize>)) -> Self {
-        **line
+        *owner
     }
 }
 

@@ -18,7 +18,7 @@ pub(in crate::segment) enum Kind<'d> {
 }
 
 pub(in crate::segment) struct Backing<'d> {
-    pub(in crate::segment) owner: Option<mem::raw::Owner<ranges::raw::Header<'d>>>,
+    pub(in crate::segment) owner: Option<mem::raw::Owner<ranges::Header<'d>>>,
     pub(in crate::segment) left: usize,
 }
 

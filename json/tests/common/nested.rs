@@ -1,6 +1,6 @@
 use std::num::NonZero;
 
-use o3::{alloc::VecExt, buffer::storage::Shared};
+use o3::{alloc::Global, buffer::storage::Shared};
 use sark_json::{Error, Text};
 
 #[sark_json::json(ordered)]
@@ -80,7 +80,11 @@ impl Node {
 }
 
 impl Item {
-    pub fn try_new() -> Result<Self, Error> {
+    pub fn try_new(tags: &[&str]) -> Result<Self, Error> {
+        let mut values = Global.try_vec(tags.len()).map_err(Error::Allocation)?;
+        for tag in tags {
+            values.push(Text::try_copy(tag)?);
+        }
         Ok(Self {
             id: 1,
             name: Text::try_copy("Alpha")?,
@@ -90,12 +94,7 @@ impl Item {
                 quantity: 15,
                 active: true,
             },
-            tags: {
-                let mut tags = Vec::try_new(2).map_err(Error::Allocation)?;
-                tags.push(Text::try_copy("fast")?);
-                tags.push(Text::try_copy("new")?);
-                tags
-            },
+            tags: values,
             rating: Rating {
                 score: 48,
                 count: 127,
@@ -107,11 +106,9 @@ impl Item {
 
 impl Catalog {
     pub fn try_new(count: u32) -> Result<Self, Error> {
-        let mut items = Vec::new();
+        let mut items = Global.try_vec(count as usize).map_err(Error::Allocation)?;
         for _ in 0..count {
-            let item = Item::try_new()?;
-            VecExt::try_reserve(&mut items, 1).map_err(Error::Allocation)?;
-            items.push(item);
+            items.push(Item::try_new(&["fast", "new"])?);
         }
         Ok(Self {
             items,

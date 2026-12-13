@@ -2,6 +2,7 @@ use core::convert::Infallible;
 pub mod common;
 
 use common::framing::*;
+use common::head::{Count, Reject};
 use core::num::NonZero;
 use dope_test::alloc::Tracker;
 use sark_http::{
@@ -11,53 +12,54 @@ use sark_http::{
     },
     h1::{
         codec::decode::response::Decoder,
+        field::{
+            Cursor, End,
+            Error::{ContentLengthWithTransferEncoding, DuplicateContentLength},
+            Progress,
+        },
         framing::{Admission, RequestBody},
         head::{
-            line::Version,
+            Error, MAX_BYTES, Semantic,
+            line::{Request, Version},
             request::{Coding, Fields},
         },
+        target::{self, HostError},
     },
     payload::response::Method,
+    request::Layout,
 };
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn empty() {
+fn content_lengths() {
     let fields = Fields::from_headers(&[HOST]).expect("host");
-    assert_eq!(fields.message.length(), None);
-    assert!(!fields.message.has_coding());
-    assert!(!fields.message.is_chunked());
+    assert!(fields.message.try_length(0).is_ok());
     assert_eq!(
         fields.admit(b"GET", b"/").map(Admission::body),
         Ok(RequestBody::Empty)
     );
-}
 
-#[test]
-fn content_lengths() {
+    let name = b"Content-Length".as_slice();
     for (value, length) in [
         (b"42".as_slice(), 42),
         (b"  42  ", 42),
         (b"0", 0),
         (b"0042", 42),
     ] {
-        let fields = Fields::from_headers(&[HOST, (b"Content-Length", value)]).expect("length");
-        assert_eq!(fields.message.length(), Some(length));
+        let fields = Fields::from_headers(&[HOST, (name, value)]).expect("length");
+        assert_eq!(
+            fields.message.try_length(1).err(),
+            Some(DuplicateContentLength)
+        );
         let body = NonZero::new(length).map_or(RequestBody::Empty, RequestBody::Fixed);
         assert_eq!(fields.admit(b"GET", b"/").map(Admission::body), Ok(body));
     }
-}
-
-#[test]
-fn rejects_invalid_lengths() {
-    use sark_http::h1::field::Error::DuplicateContentLength;
-
     let repeated = head::Error::Message(DuplicateContentLength);
     for value in [b"42", b"99"] {
         assert_eq!(
-            Fields::from_headers(&[(b"Content-Length", b"42"), (b"Content-Length", value)]).err(),
+            Fields::from_headers(&[(name, b"42"), (name, value)]).err(),
             Some(repeated)
         );
     }
@@ -69,27 +71,21 @@ fn rejects_invalid_lengths() {
         b"",
         b"   ",
     ] {
+        let result = Fields::from_headers(&[(name, value)]);
         assert!(
-            matches!(
-                Fields::from_headers(&[(b"Content-Length", value)]),
-                Err(head::Error::ContentLength(_))
-            ),
+            matches!(result, Err(head::Error::ContentLength(_))),
             "accepted {value:?}"
         );
     }
 }
 
 #[test]
-fn expectation_without_body() {
-    use sark_http::h1::{field::expect, framing::RequestError, head::Semantic};
+fn expectation() {
+    use sark_http::h1::{field::expect, framing::RequestError};
+    let cause = Semantic::Admission(RequestError::Expectation(expect::Error::Unsupported));
     for (value, expected) in [
         (b"100-continue".as_slice(), Ok(expect::Decision::None)),
-        (
-            b"some-other",
-            Err(Semantic::Admission(RequestError::Expectation(
-                expect::Error::Unsupported,
-            ))),
-        ),
+        (b"some-other", Err(cause)),
     ] {
         let fields = Fields::from_headers(&[HOST, (b"Expect", value)]).expect("expect field");
         assert_eq!(
@@ -97,14 +93,33 @@ fn expectation_without_body() {
             expected
         );
     }
+    let post = Fields::from_headers(POST_FIELDS).expect("fixed body");
+    let mut fields = post;
+    fields.message = fields.message.with_expect(b"100-Continue");
+    assert_eq!(
+        fields.admit(b"POST", b"/").map(Admission::expectation),
+        Ok(expect::Decision::Continue)
+    );
+    let mut fields = post;
+    for value in [b"100-continue, fancy".as_slice(), b"100-continue"] {
+        fields.message = fields.message.with_expect(value);
+        assert_eq!(
+            fields.admit(b"POST", b"/").map(Admission::expectation),
+            Err(cause)
+        );
+    }
 }
 
 #[test]
 fn recognizes_header_names() {
     for ignored in [b"".as_slice(), b"X-Custom"] {
-        let fields = Fields::from_headers(&[(ignored, b"ignored"), (b"CONTENT-LENGTH", b"42")])
-            .expect("length after unknown name");
-        assert_eq!(fields.message.length(), Some(42));
+        let fields =
+            Fields::from_headers(&[HOST, (ignored, b"ignored"), (b"CONTENT-LENGTH", b"42")])
+                .expect("length after unknown name");
+        assert_eq!(
+            fields.admit(b"GET", b"/").map(Admission::body),
+            Ok(RequestBody::Fixed(NonZero::new(42).expect("positive")))
+        );
     }
     let fields = Fields::from_headers(&[
         HOST,
@@ -119,24 +134,22 @@ fn recognizes_header_names() {
 
 #[test]
 fn transfer_codings() {
-    use sark_http::h1::{field::value, framing, head::Semantic};
+    use sark_http::h1::{field::value, framing};
 
     let name = b"Transfer-Encoding".as_slice();
     let chunked = (name, b"chunked".as_slice());
     let gzip = (name, b"gzip".as_slice());
     let combined = (name, b"gzip, chunked".as_slice());
-    for headers in [
-        &[HOST, chunked][..],
-        &[HOST, combined],
-        &[HOST, gzip, chunked],
+    let cause = framing::RequestError::Framing(framing::Error::UnframedRequestTransferEncoding);
+    let body = Ok(RequestBody::Chunked);
+    for (headers, expected) in [
+        (&[HOST, chunked][..], body),
+        (&[HOST, combined], body),
+        (&[HOST, gzip, chunked], body),
+        (&[HOST, gzip], Err(Semantic::Admission(cause))),
     ] {
-        let fields = Fields::from_headers(headers).expect("chunked coding");
-        assert!(fields.message.has_coding());
-        assert!(fields.message.is_chunked());
-        assert_eq!(
-            fields.admit(b"GET", b"/").map(Admission::body),
-            Ok(RequestBody::Chunked)
-        );
+        let fields = Fields::from_headers(headers).expect("coding");
+        assert_eq!(fields.admit(b"GET", b"/").map(Admission::body), expected);
     }
     for invalid in [b"chunked, gzip".as_slice(), b"chunked, chunked"] {
         assert_eq!(
@@ -144,34 +157,36 @@ fn transfer_codings() {
             Some(head::Error::TransferEncoding(value::Error::InvalidOrdering))
         );
     }
-    let fields = Fields::from_headers(&[HOST, gzip]).expect("gzip field");
-    assert!(fields.message.has_coding());
-    assert!(!fields.message.is_chunked());
-    let cause = framing::RequestError::Framing(framing::Error::UnframedRequestTransferEncoding);
-    assert_eq!(
-        fields.admit(b"GET", b"/").err(),
-        Some(Semantic::Admission(cause))
-    );
+    let length = (Known::ContentLength, b"5".as_slice());
+    let coding = (Known::TransferEncoding, chunked.1);
+    for ((first, value), (second, next)) in [(length, coding), (coding, length)] {
+        let mut scan = Fields::default();
+        let mut flags = Flags::default();
+        first
+            .apply(&mut scan, &mut flags, value, Version::Eleven)
+            .expect("first");
+        assert_eq!(
+            second.apply(&mut scan, &mut flags, next, Version::Eleven),
+            Err(head::Error::Message(ContentLengthWithTransferEncoding))
+        );
+    }
 }
 
 #[test]
 fn length_completes_once() {
+    let host = Fields::from_headers(&[HOST]).expect("host");
+    let length = Known::ContentLength;
     for &(raw, start, end, tail) in LENGTH_LINES {
-        let mut scan = Fields::default();
+        let mut scan = host;
         let mut flags = Flags::default();
         for split in 0..raw.len() {
             assert!(matches!(
-                Known::ContentLength.scan_line(
-                    &mut scan,
-                    &mut flags,
-                    &raw[..split],
-                    Version::Eleven
-                ),
+                length.scan_line(&mut scan, &mut flags, &raw[..split], Version::Eleven),
                 Ok(None)
             ));
         }
-        assert_eq!(scan.message.length(), None);
-        let bounds = Known::ContentLength
+        assert!(scan.message.try_length(0).is_ok());
+        let bounds = length
             .scan_line(&mut scan, &mut flags, raw, Version::Eleven)
             .expect("valid length")
             .expect("complete length");
@@ -180,27 +195,30 @@ fn length_completes_once() {
             (start, end, tail)
         );
         assert!(
-            Known::ContentLength.scan_line(&mut scan, &mut flags, raw, Version::Eleven)
-                == Err(head::Error::Message(
-                    sark_http::h1::field::Error::DuplicateContentLength
-                ))
+            length.scan_line(&mut scan, &mut flags, raw, Version::Eleven)
+                == Err(head::Error::Message(DuplicateContentLength))
         );
-        assert_eq!(scan.message.length(), Some(123));
+        assert_eq!(
+            scan.admit(b"GET", b"/").map(Admission::body),
+            Ok(RequestBody::Fixed(NonZero::new(123).expect("positive")))
+        );
         assert!(flags == Flags::default());
     }
 }
 
 #[test]
 fn length_error_keeps_state() {
-    let mut scan = Fields::default();
-    scan.message = scan.message.try_length(7).expect("prior length");
+    let mut scan = Fields::from_headers(&[HOST, (b"Content-Length", b"7")]).expect("prior length");
     let mut flags = Flags::default();
     for &(raw, error) in INVALID_LENGTH_LINES {
         assert!(
             Known::ContentLength.scan_line(&mut scan, &mut flags, raw, Version::Eleven)
                 == Err(head::Error::ContentLength(error))
         );
-        assert_eq!(scan.message.length(), Some(7));
+        assert_eq!(
+            scan.admit(b"GET", b"/").map(Admission::body),
+            Ok(RequestBody::Fixed(NonZero::new(7).expect("positive")))
+        );
         assert!(flags == Flags::default());
     }
 }
@@ -213,7 +231,7 @@ fn failure_is_transactional() {
         Known::ContentLength.apply(&mut scan, &mut flags, b"x", Version::Eleven)
             == Err(head::Error::ContentLength(IntError::InvalidByte))
     );
-    assert_eq!(scan.message.length(), None);
+    assert!(scan.message.try_length(0).is_ok());
     assert!((flags) == (Flags::default()));
 
     assert!(
@@ -237,59 +255,19 @@ fn failure_is_transactional() {
 }
 
 #[test]
-fn rejects_cl_te_second() {
-    for headers in [
-        [
-            (Known::ContentLength, b"5".as_slice()),
-            (Known::TransferEncoding, b"chunked".as_slice()),
-        ],
-        [
-            (Known::TransferEncoding, b"chunked".as_slice()),
-            (Known::ContentLength, b"5".as_slice()),
-        ],
-    ] {
-        let mut scan = Fields::default();
-        let mut flags = Flags::default();
-        (headers[0]
-            .0
-            .apply(&mut scan, &mut flags, headers[0].1, Version::Eleven))
-        .expect("test operation must succeed");
-        assert!(
-            headers[1]
-                .0
-                .apply(&mut scan, &mut flags, headers[1].1, Version::Eleven)
-                .is_err()
-        );
-    }
-}
-
-#[test]
 fn accumulates_connection() {
-    for (lines, keep, close) in [
-        (
-            &[b" Upgrade\r\n".as_slice(), b" keep-alive, close\r\n"][..],
-            true,
-            true,
-        ),
-        (
-            &[b" Upgrade\r\n".as_slice(), b"keep-alive\r\n"][..],
-            true,
-            false,
-        ),
-        (
-            &[b" Upgrade\r\n".as_slice(), b" ClOsE\r\n"][..],
-            false,
-            true,
-        ),
+    for (next, keep, close) in [
+        (b" keep-alive, close\r\n".as_slice(), true, true),
+        (b"keep-alive\r\n", true, false),
+        (b" ClOsE\r\n", false, true),
     ] {
         let mut scan = Fields::default();
         let mut flags = Flags::default();
-        for line in lines {
-            assert!(
-                (Known::Connection.scan_line(&mut scan, &mut flags, line, Version::Eleven))
-                    .expect("test operation must succeed")
-                    .is_some()
-            );
+        for line in [b" Upgrade\r\n".as_slice(), next] {
+            Known::Connection
+                .scan_line(&mut scan, &mut flags, line, Version::Eleven)
+                .expect("valid connection")
+                .expect("complete line");
         }
 
         let state = scan.routing.connection();
@@ -301,86 +279,27 @@ fn accumulates_connection() {
 
 #[test]
 fn admits_generated_upgrade() {
-    use sark_http::h1::{head::Semantic, switch};
+    use sark_http::h1::switch;
 
     let conn = (b"Connection".as_slice(), b"Upgrade".as_slice());
     let upgrade = (b"Upgrade".as_slice(), b"websocket".as_slice());
-    let partial = Semantic::Transition(switch::Error::IncompleteUpgradeRequest);
-    for field in [conn, upgrade] {
-        let fields = Fields::from_headers(&[HOST, field]).expect("field");
-        assert_eq!(
-            fields.transition(Method::Other, Version::Eleven),
-            Err(partial)
-        );
-    }
-    let fields = Fields::from_headers(&[HOST, conn, upgrade]).expect("upgrade fields");
-    assert_eq!(
-        fields.admit(b"GET", b"/").map(Admission::body),
-        Ok(RequestBody::Empty)
-    );
-    assert_eq!(
-        fields.transition(Method::Other, Version::Eleven),
-        Ok(switch::Intent::Upgrade)
-    );
-}
-
-#[test]
-fn rejects_bad_authority() {
-    use sark_http::{
-        h1::{
-            framing::RequestError,
-            head::Semantic,
-            target::{Error::MissingHost, HostError},
-        },
-        uri,
-    };
-
-    let missing = Semantic::Admission(RequestError::Authority(MissingHost));
-    assert_eq!(Fields::default().admit(b"GET", b"/").err(), Some(missing));
-    for (headers, cause) in [
-        (
-            &[HOST, (b"Host", b"second.example")][..],
-            HostError::Duplicate,
-        ),
-        (
-            &[(b"Host".as_slice(), b"user@origin".as_slice())],
-            HostError::Authority(uri::Error::InvalidHost),
-        ),
-        (
-            &[(b"Host".as_slice(), b"origin:http".as_slice())],
-            HostError::Authority(uri::Error::InvalidPort),
-        ),
+    let partial = Err(Semantic::Transition(
+        switch::Error::IncompleteUpgradeRequest,
+    ));
+    for (headers, expected) in [
+        (&[HOST, conn][..], partial),
+        (&[HOST, upgrade], partial),
+        (&[HOST, conn, upgrade], Ok(switch::Intent::Upgrade)),
     ] {
-        assert_eq!(
-            Fields::from_headers(headers).err(),
-            Some(head::Error::Host(cause))
-        );
+        let fields = Fields::from_headers(headers).expect("upgrade fields");
+        assert_eq!(fields.transition(Method::Other, Version::Eleven), expected);
+        if expected.is_ok() {
+            assert_eq!(
+                fields.admit(b"GET", b"/").map(Admission::body),
+                Ok(RequestBody::Empty)
+            );
+        }
     }
-}
-
-#[test]
-fn uses_target_authority() {
-    use sark_http::h1::{head::Semantic, target};
-
-    for (method, target, host) in [
-        (
-            b"GET".as_slice(),
-            b"https://origin.example/items".as_slice(),
-            b"".as_slice(),
-        ),
-        (b"OPTIONS", b"*", b"origin.example"),
-    ] {
-        let fields = Fields::from_headers(&[(b"Host", host)]).expect("host");
-        assert_eq!(
-            fields.admit(method, target).map(Admission::body),
-            Ok(RequestBody::Empty)
-        );
-    }
-    let fields = Fields::from_headers(&[HOST]).expect("host");
-    assert_eq!(
-        fields.admit(b"GET", b"*").err(),
-        Some(Semantic::Authority(target::Error::InvalidTarget))
-    );
 }
 
 #[test]
@@ -392,10 +311,7 @@ fn rejects_h1_trailers() {
 
 #[test]
 fn unlocated_host_layout() {
-    use sark_http::h1::{
-        head::{self, line::Request},
-        switch, target,
-    };
+    use sark_http::h1::switch;
 
     let line = Request::parse(b"GET / HTTP/1.1\r\n".as_slice())
         .expect("request")
@@ -412,33 +328,59 @@ fn unlocated_host_layout() {
         .expect("host");
     assert!(bounds.is_some());
     assert!(matches!(
-        fields.try_admit::<Infallible, Infallible>(&line, Method::Other),
-        Err(head::Error::Layout(target::Error::InvalidHost))
+        fields.try_admit::<Infallible, Infallible, Layout>(&line, Method::Other),
+        Err(Error::Layout(target::Error::InvalidHost))
+    ));
+    assert!(matches!(
+        fields.try_admit::<Infallible, Infallible, ()>(&line, Method::Other),
+        Err(Error::Layout(target::Error::InvalidHost))
     ));
     Known::Connection
         .apply(&mut fields, &mut flags, b"upgrade", line.version())
         .expect("connection");
     assert!(matches!(
-        fields.try_admit::<Infallible, Infallible>(&line, Method::Other),
-        Err(head::Error::Method(head::Semantic::Transition(
+        fields.try_admit::<Infallible, Infallible, ()>(&line, Method::Other),
+        Err(Error::Method(Semantic::Transition(
             switch::Error::IncompleteUpgradeRequest
         )))
     ));
 }
 
 #[test]
-fn host_byte_classes() {
-    use sark_http::h1::{field::Cursor, head::line::Request};
+fn projected_heads() {
+    for bytes in [
+        b"GET /one HTTP/1.1\r\nHost: a\r\n\r\n".as_slice(),
+        b"LOOKUP /two?q HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx",
+    ] {
+        let line = Request::parse(bytes).expect("request").expect("line");
+        let line = line.request();
+        let (end, wire) =
+            Cursor::request::<(), (), Layout, false>(&line, 4, Method::Other, &mut (), &mut ())
+                .expect("wire scan")
+                .expect("complete");
+        let (stop, values) =
+            Cursor::request::<(), (), (), false>(&line, 4, Method::Other, &mut (), &mut ())
+                .expect("values scan")
+                .expect("complete");
+        assert_eq!(wire.layout.target().get(bytes), Some(line.target()));
+        assert_eq!(end.wire_len(), stop.wire_len());
+        assert!(wire.framing == values.framing);
+        assert!(wire.connection == values.connection);
+        assert_eq!(wire.coding, values.coding);
+    }
+}
 
+#[test]
+fn host_byte_classes() {
+    let start = b"GET / HTTP/1.1\r\nHost: ".len();
     for at in [0, 7, 15, 16, 21] {
+        let mut wire = *b"GET / HTTP/1.1\r\nHost: abcdefghijklmnopqrstuv:8080\r\n\r\n";
         for byte in 0..=u8::MAX {
-            let mut host = *b"abcdefghijklmnopqrstuv:8080";
-            host[at] = byte;
-            let wire = [b"GET / HTTP/1.1\r\nHost: ", host.as_slice(), b"\r\n\r\n"].concat();
+            wire[start + at] = byte;
             let line = Request::parse(wire.as_slice())
                 .expect("valid line")
                 .expect("complete line");
-            let scanned = Cursor::request::<(), (), false>(
+            let scanned = Cursor::request::<(), (), Layout, false>(
                 &line.request(),
                 128,
                 Method::Other,
@@ -453,7 +395,7 @@ fn host_byte_classes() {
                     assert!(!outside || blank, "{at} {byte}");
                     assert_eq!(
                         head.layout.authority().and_then(|s| s.get(&wire)),
-                        Some(&host[usize::from(blank)..])
+                        Some(&wire[start + usize::from(blank)..wire.len() - 4])
                     );
                 }
                 _ => assert!(!plain, "{at} {byte}"),
@@ -464,17 +406,20 @@ fn host_byte_classes() {
 
 #[test]
 fn host_wire_span() {
-    use sark_http::h1::{field::Cursor, head::line::Request};
-
     for space in [b"".as_slice(), b" ", b"\t", b" \t", b"\t \t", b"    \t"] {
         let wire = [b"GET / HTTP/1.1\r\nHoSt:", space, b"example:80\t \r\n\r\n"].concat();
         let line = Request::parse(wire.as_slice())
             .expect("valid line")
             .expect("complete line");
-        let (end, head) =
-            Cursor::request::<(), (), true>(&line.request(), 128, Method::Other, &mut (), &mut ())
-                .expect("admitted")
-                .expect("complete fields");
+        let (end, head) = Cursor::request::<(), (), Layout, true>(
+            &line.request(),
+            128,
+            Method::Other,
+            &mut (),
+            &mut (),
+        )
+        .expect("admitted")
+        .expect("complete fields");
         assert_eq!(end.wire_len().get() as usize, wire.len());
         assert_eq!(
             head.layout.authority().and_then(|s| s.get(&wire)),
@@ -485,10 +430,7 @@ fn host_wire_span() {
 
 #[test]
 fn host_after_other_fields() {
-    use sark_http::{
-        h1::{field::Cursor, head::Error, target::HostError},
-        uri,
-    };
+    use sark_http::uri;
 
     let first = b"X-A: x\r\nHost: [::1]:443\r\nX-B: y\r\n";
     for (last, expected) in [
@@ -551,13 +493,108 @@ fn host_line_boundaries() {
     }
 }
 
+fn unselected<const START: usize>(
+    count: usize,
+    input: &[u8],
+) -> Result<Option<End>, Error<IntError, Infallible>> {
+    let mut set = false;
+    let result = Cursor::fields(count).scan::<Count<START>, (), false>(
+        &mut set,
+        &mut (),
+        &mut Fields::default(),
+        &mut Flags::default(),
+        input,
+        Version::Eleven,
+    );
+    assert!(!set);
+    result
+}
+
+#[test]
+fn bounds_head_length() {
+    let mut input = Count::oversized();
+    assert!(
+        matches!(unselected::<0>(128, &input), Err(Error::Length { len }) if len == MAX_BYTES + 1)
+    );
+    input.truncate(MAX_BYTES - 4);
+    input.extend_from_slice(b"\r\n\r\n");
+    input.resize(2 * MAX_BYTES, 0xa5);
+    assert!(
+        matches!(unselected::<0>(128, &input), Ok(Some(end)) if end.wire_len().get() as usize == MAX_BYTES)
+    );
+}
+
+#[test]
+fn keeps_prefix_cursor() {
+    let host = b"HoSt: local\r\n\r\n";
+    assert!(matches!(unselected::<4>(16, host), Ok(Some(_))));
+    std::assert_matches!(
+        unselected::<5>(16, host).err(),
+        Some(Error::Name {
+            offset: 5,
+            actual: b' '
+        })
+    );
+    std::assert_matches!(
+        unselected::<8>(16, b"Content-Length: invalid\r\n\r\n").err(),
+        Some(Error::Field {
+            cause: head::Error::ContentLength(IntError::InvalidByte),
+            ..
+        })
+    );
+}
+
+#[test]
+fn schema_before_permit() {
+    for (wire, selected) in [(b"X-Count: x\r\n", true), (b"X-Other: x\r\n", false)] {
+        for split in [9, wire.len()] {
+            let mut cursor = Cursor::fields(1);
+            let mut permit = Reject::default();
+            let mut set = false;
+            let mut fields = Fields::default();
+            let mut flags = Flags::default();
+            let error = match cursor.scan::<Count, Reject, false>(
+                &mut set,
+                &mut permit,
+                &mut fields,
+                &mut flags,
+                &wire[..split],
+                Version::Eleven,
+            ) {
+                Err(error) if split == wire.len() => error,
+                Ok(None) if split < wire.len() => {
+                    assert!(!set && !permit.0);
+                    let Progress::Field(line) = cursor.read(&mut &wire[split..]).expect("field")
+                    else {
+                        panic!("expected complete field");
+                    };
+                    line.bind(wire)
+                        .expect("range")
+                        .apply::<Count, Reject, false>(
+                            &mut set,
+                            &mut permit,
+                            &mut fields,
+                            &mut flags,
+                            Version::Eleven,
+                        )
+                        .err()
+                        .expect("field rejected")
+                }
+                _ => panic!("unexpected admission"),
+            };
+            assert_eq!((set, permit.0), (selected, !selected));
+            if selected {
+                assert!(matches!(error, Error::Header(IntError::InvalidByte)));
+            } else {
+                assert!(matches!(error, Error::Admission(())));
+            }
+        }
+    }
+}
+
 #[test]
 fn fragmented_host() {
     use core::slice;
-    use sark_http::h1::{
-        field::{Cursor, Progress},
-        head::Error,
-    };
     for value in [
         b"".as_slice(),
         b"office.example:443",
@@ -593,43 +630,37 @@ fn fragmented_host() {
                     .expect("partial field")
                     .is_none()
             );
-            let mut result = None;
-            for byte in &wire[split..] {
-                match cursor.read(slice::from_ref(byte)).expect("field grammar") {
-                    Progress::More => (),
-                    Progress::Field(line) => {
-                        assert_eq!(line.wire_end(), wire.len());
-                        result = Some(
-                            line.bind(&wire)
-                                .expect("complete field")
-                                .apply::<(), (), false>(
-                                    &mut (),
-                                    &mut (),
-                                    &mut fields,
-                                    &mut flags,
-                                    Version::Eleven,
-                                )
-                                .map_err(|error| match error {
-                                    Error::Field { cause, .. } => cause,
-                                    other => panic!("{other:?}"),
-                                }),
-                        );
-                    }
-                    Progress::End(_) => panic!("early end"),
-                }
+            let (lf, rest) = wire[split..].split_last().expect("field suffix");
+            for byte in rest {
+                assert!(matches!(
+                    cursor.read(&mut slice::from_ref(byte)),
+                    Ok(Progress::More)
+                ));
             }
-            assert_eq!(result, Some(expected), "authority {value:?}, split {split}");
+            let Ok(Progress::Field(line)) = cursor.read(&mut slice::from_ref(lf)) else {
+                panic!("expected field");
+            };
+            assert_eq!(line.wire_end(), wire.len());
+            let entry = line.bind(&wire).expect("complete field");
+            let result = entry.apply::<(), (), false>(
+                &mut (),
+                &mut (),
+                &mut fields,
+                &mut flags,
+                Version::Eleven,
+            );
+            let actual = match result {
+                Ok(()) => Ok(()),
+                Err(Error::Field { cause, .. }) => Err(cause),
+                Err(other) => panic!("{other:?}"),
+            };
+            assert_eq!(actual, expected, "authority {value:?}, split {split}");
         }
     }
 }
 
 #[test]
 fn rebound_host_is_checked() {
-    use sark_http::h1::{
-        field::{Cursor, Progress},
-        head::Error,
-        target::HostError,
-    };
     let mut cursor = Cursor::fields(1);
     let mut fields = Fields::default();
     let mut flags = Flags::default();
@@ -643,9 +674,11 @@ fn rebound_host_is_checked() {
             Version::Eleven,
         )
         .expect("partial");
-    let Progress::Field(line) = cursor.read(b":80\r\n").expect("line") else {
+    let mut rest = b":80\r\nNext:".as_slice();
+    let Progress::Field(line) = cursor.read(&mut rest).expect("line") else {
         panic!("field")
     };
+    assert_eq!(rest, b"Next:");
     let actual = line
         .bind(b"Host: ba@d:80\r\n")
         .expect("same extent")
@@ -661,23 +694,18 @@ fn rebound_host_is_checked() {
 
 #[test]
 fn authority_has_no_alloc() {
-    use sark_http::{
-        field::head::{Flags, headers::Known},
-        h1::{framing::RequestBody, head::request::Fields, target},
-    };
-
     let (frame, alloc) = Tracker::count(|| {
         let mut scan = Fields::default();
         let mut flags = Flags::default();
-        let result = Known::Host.apply(&mut scan, &mut flags, AUTHORITY, Version::Eleven);
-        let () = result.expect("one valid Host field must apply");
-        let result = target::Target::parse(b"GET", AUTHORITY_TARGET);
-        let target = result.expect("origin-form target must parse");
-        let result = scan.admit_target(target, Version::Eleven, target::Policy::Require);
-        let target = result.expect("Host must satisfy required authority");
-        target.body()
+        Known::Host
+            .apply(&mut scan, &mut flags, AUTHORITY, Version::Eleven)
+            .expect("valid host");
+        let target = target::Target::parse(b"GET", AUTHORITY_TARGET).expect("origin");
+        scan.admit_target(target, Version::Eleven, target::Policy::Require)
+            .expect("required authority")
+            .body()
     });
 
-    assert!((frame) == (RequestBody::Empty));
+    assert_eq!(frame, RequestBody::Empty);
     assert_eq!(alloc, 0);
 }

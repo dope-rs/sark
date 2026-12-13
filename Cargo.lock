@@ -82,7 +82,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cartel-core"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "cartel-gen"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "cartel-pg"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "base64",
  "cartel-core",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "cartel-redis"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "cartel-core",
  "cartel-gen",
@@ -156,7 +156,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
- "clap_derive",
 ]
 
 [[package]]
@@ -167,18 +166,6 @@ checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstyle",
  "clap_lex",
-]
-
-[[package]]
-name = "clap_derive"
-version = "4.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -227,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "dope"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-core",
  "dope-gen",
@@ -238,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "dope-core"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-gen",
  "dope-kqueue",
@@ -250,17 +237,26 @@ dependencies = [
 
 [[package]]
 name = "dope-fiber"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope",
- "dope-gen",
+ "dope-fiber-gen",
  "o3",
  "pin-project",
 ]
 
 [[package]]
+name = "dope-fiber-gen"
+version = "0.79.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "dope-gen"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -269,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "dope-kqueue"
-version = "0.78.0"
+version = "0.79.0"
 dependencies = [
  "dope-sys",
  "libc",
@@ -278,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "dope-manifold"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-core",
  "dope-gen",
@@ -290,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "dope-net"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-core",
  "o3",
@@ -298,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "dope-quic"
-version = "0.78.0"
+version = "0.79.0"
 dependencies = [
  "aws-lc-rs",
  "dope",
@@ -313,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "dope-runtime"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-core",
  "o3",
@@ -322,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "dope-sys"
-version = "0.78.0"
+version = "0.79.0"
 dependencies = [
  "libc",
  "o3",
@@ -330,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "dope-test"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "clap",
  "dope-core",
@@ -342,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "dope-tls"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope",
  "o3",
@@ -352,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "dope-uring"
-version = "0.77.0"
+version = "0.79.0"
 dependencies = [
  "dope-sys",
  "libc",
@@ -549,7 +545,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "o3"
-version = "0.63.0"
+version = "0.64.0"
 
 [[package]]
 name = "once_cell"
@@ -787,7 +783,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sark"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "dope",
  "dope-quic",
@@ -805,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "sark-client"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -818,9 +814,10 @@ dependencies = [
 
 [[package]]
 name = "sark-core"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "dope-core",
+ "dope-fiber",
  "dope-manifold",
  "dope-net",
  "dope-test",
@@ -832,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "sark-fiber"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "cartel-pg",
  "cartel-redis",
@@ -860,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "sark-gen"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -870,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "sark-grpc"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "dope",
  "dope-fiber",
@@ -885,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "sark-grpc-build"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "clap",
  "prost-build",
@@ -893,9 +890,10 @@ dependencies = [
 
 [[package]]
 name = "sark-h1"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "dope",
+ "dope-fiber",
  "dope-test",
  "o3",
  "pin-project",
@@ -906,10 +904,11 @@ dependencies = [
 
 [[package]]
 name = "sark-h2"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "clap",
  "dope",
+ "dope-fiber",
  "dope-test",
  "dope-tls",
  "o3",
@@ -921,9 +920,10 @@ dependencies = [
 
 [[package]]
 name = "sark-h3"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "dope",
+ "dope-fiber",
  "dope-quic",
  "dope-test",
  "o3",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "sark-http"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "dope-core",
  "dope-runtime",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "sark-json"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "dope-core",
  "dope-test",
@@ -960,9 +960,10 @@ dependencies = [
 
 [[package]]
 name = "sark-ws"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "dope",
+ "dope-fiber",
  "dope-test",
  "o3",
  "pin-project",

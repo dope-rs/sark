@@ -16,9 +16,29 @@ pub enum Fit<'a, K> {
     Held,
 }
 
-impl<K: Copy + Eq> Staging<K> {
-    pub const EMPTY: Self = Self(None);
+pub trait Store<K> {
+    const EMPTY: Self;
 
+    fn active(&mut self) -> Option<&mut Staging<K>>;
+}
+
+impl<K> Store<K> for () {
+    const EMPTY: Self = ();
+
+    fn active(&mut self) -> Option<&mut Staging<K>> {
+        None
+    }
+}
+
+impl<K> Store<K> for Staging<K> {
+    const EMPTY: Self = Self(None);
+
+    fn active(&mut self) -> Option<&mut Staging<K>> {
+        Some(self)
+    }
+}
+
+impl<K: Copy + Eq> Staging<K> {
     pub fn append(&mut self, key: K, step: Transition) -> Fit<'_, K> {
         match &mut self.0 {
             None => Fit::Vacant(Seat(self)),
@@ -50,7 +70,19 @@ impl<K: Copy + Eq> Staging<K> {
             && let Some(config) = state.config()
         {
             let mut draft = Draft::EMPTY;
-            for &step in steps.iter().take(usize::from(len)) {
+            let (pending, count) = match &steps {
+                [
+                    Transition::Open,
+                    Transition::HeadAdmitted,
+                    Transition::InputFinished,
+                    rest @ ..,
+                ] if len >= 3 => {
+                    draft.step(config, Transition::Open, now);
+                    (rest.as_slice(), len - 3)
+                }
+                _ => (steps.as_slice(), len),
+            };
+            for &step in pending.iter().take(usize::from(count)) {
                 draft.step(config, step, now);
             }
             state.admit(key, draft)

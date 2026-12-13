@@ -19,34 +19,48 @@ pub(in crate::segment) struct First {
 impl First {
     pub(in crate::segment) const fn new(fields: &[Field<'_>]) -> Option<Self> {
         let mut indices = [None; 32];
-        if fields.len() < 2 || fields.len() > indices.len() {
-            return None;
-        }
-        let Some(&base) = fields[0].name.first() else {
+        let Some((head, mut rest)) = fields.split_first() else {
             return None;
         };
-        let mut index = 0;
-        while index < fields.len() {
-            let Some(&byte) = fields[index].name.first() else {
+        if rest.is_empty() || rest.len() >= indices.len() {
+            return None;
+        }
+        let Some(&base) = head.name.first() else {
+            return None;
+        };
+        indices[0] = Some(NonZero::<u8>::MIN);
+        let mut prev = base;
+        let mut index = 1;
+        while let Some((field, tail)) = rest.split_first() {
+            let Some(&byte) = field.name.first() else {
                 return None;
             };
             let slot = byte.wrapping_sub(base) as usize;
-            if slot >= indices.len() || indices[slot].is_some() {
+            if byte <= prev || slot >= indices.len() {
                 return None;
             }
-            indices[slot] = NonZero::new((index + 1) as u8);
             index += 1;
+            indices[slot] = NonZero::new(index);
+            prev = byte;
+            rest = tail;
         }
         Some(Self { base, indices })
     }
 
-    fn select<'a>(&self, byte: u8, fields: &'a [Field<'a>]) -> &'a [Field<'a>] {
-        self.indices
+    fn select<'a>(
+        &self,
+        byte: u8,
+        fields: &'a [Field<'a>],
+        base: usize,
+    ) -> Option<(&'a [Field<'a>], usize)> {
+        let absolute = self
+            .indices
             .get(byte.wrapping_sub(self.base) as usize)
             .copied()
             .flatten()
-            .and_then(|index| fields.get(usize::from(index.get()) - 1))
-            .map_or(&[][..], slice::from_ref)
+            .and_then(|index| usize::from(index.get()).checked_sub(1))?;
+        let relative = absolute.checked_sub(base)?;
+        Some((slice::from_ref(fields.get(relative)?), absolute))
     }
 }
 
@@ -71,7 +85,7 @@ pub(in crate::segment) fn member<'r>(
             break input::Name::Plain(prefix);
         }
         if *byte == b'\\' {
-            let mut matches = Candidates::new(fields);
+            let mut matches = Candidates::new(fields, 0);
             matches.consume(prefix, first);
             loop {
                 let (plain, slow) = string.split(tail);
@@ -97,12 +111,15 @@ impl<'a> Name<'a> {
         next: usize,
         admitted: bool,
     ) -> Self {
-        let fields = match schema.order {
-            Order::Ordered => schema.fields.get(next).map_or(&[][..], slice::from_ref),
-            Order::Unordered => &schema.fields,
+        let (fields, base) = match schema.order {
+            Order::Ordered => (
+                schema.fields.get(next).map_or(&[][..], slice::from_ref),
+                next,
+            ),
+            Order::Unordered => (&schema.fields, 0),
         };
         Self {
-            matches: Candidates::new(fields),
+            matches: Candidates::new(fields, base),
             string: Scan::new(admitted),
         }
     }
@@ -137,12 +154,17 @@ impl<'a> Name<'a> {
 
 struct Candidates<'a> {
     fields: &'a [Field<'a>],
+    base: usize,
     matched: usize,
 }
 
 impl<'a> Candidates<'a> {
-    fn new(fields: &'a [Field<'a>]) -> Self {
-        Self { fields, matched: 0 }
+    fn new(fields: &'a [Field<'a>], base: usize) -> Self {
+        Self {
+            fields,
+            base,
+            matched: 0,
+        }
     }
 
     fn selected(&self) -> Option<&'a Field<'a>> {
@@ -165,15 +187,23 @@ impl<'a> Candidates<'a> {
                 }
                 fields => {
                     let at = self.matched;
-                    self.fields = if at == 0
-                        && let Some(first) = first
-                    {
-                        first.select(*byte, fields)
-                    } else {
-                        let start = fields.partition_point(|field| field.name.get(at) < Some(byte));
-                        let tail = &fields[start..];
-                        let count = tail.partition_point(|field| field.name.get(at) == Some(byte));
-                        &tail[..count]
+                    self.fields = match first {
+                        Some(first) if at == 0 => match first.select(*byte, fields, self.base) {
+                            Some((selected, absolute)) => {
+                                self.base = absolute;
+                                selected
+                            }
+                            None => &[],
+                        },
+                        _ => {
+                            let start =
+                                fields.partition_point(|field| field.name.get(at) < Some(byte));
+                            let tail = &fields[start..];
+                            let count =
+                                tail.partition_point(|field| field.name.get(at) == Some(byte));
+                            self.base += start;
+                            &tail[..count]
+                        }
                     };
                     self.matched += 1;
                     bytes = rest;

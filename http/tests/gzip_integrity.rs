@@ -63,12 +63,11 @@ fn decodes_members() {
             .chunks(width)
             .flat_map(|bytes| [b"".as_slice(), bytes])
             .chain(iter::once(b"".as_slice()));
-        let (result, allocs) = Tracker::usage(|| {
+        Tracker::no_alloc(|| {
             let plan = chunks.plan(expected.len())?;
             inflate::Gzip::default().decode_plan(plan, target)
-        });
-        result.expect("members");
-        assert_eq!(allocs, (0, 0));
+        })
+        .expect("members");
         assert_eq!(output.as_ref(), expected);
     }
     inflate::Gzip::default()
@@ -113,10 +112,10 @@ fn verifies_each_member() {
         let mut encoded = [first.as_slice(), second.as_slice()].concat();
         encoded[first.len() + offset] ^= mask;
         let mut output = Owned::try_with(11).expect("output");
-        let Err(failure) = inflate::Gzip::default().decode(encoded.chunks(1), output.initialized())
-        else {
-            panic!("corrupt second member");
-        };
+        let failure = inflate::Gzip::default()
+            .decode(encoded.chunks(1), output.initialized())
+            .err()
+            .expect("corrupt second member");
         assert_eq!((failure.error(), failure.written()), (error, written));
         assert!(output.is_empty());
     }
@@ -129,10 +128,10 @@ fn resets_member_history() {
     second.splice(10..second.len() - 8, BACKREF.iter().copied());
     let encoded = [first, second].concat();
     let mut output = Owned::try_with(4).expect("output");
-    let Err(failure) = inflate::Gzip::default().decode(encoded.chunks(2), output.initialized())
-    else {
-        panic!("backreference across members");
-    };
+    let failure = inflate::Gzip::default()
+        .decode(encoded.chunks(2), output.initialized())
+        .err()
+        .expect("backreference across members");
     assert!(matches!(failure.error(), Error::Inflate { .. }));
     assert_eq!(failure.written(), 1);
     assert!(output.is_empty());
@@ -223,7 +222,9 @@ fn preserves_header_errors() {
     for checksum in [false, true] {
         let wrapped = encoded.wrap(checksum);
         let failure = (wrapped[..HEADER_LEN - 1].chunks(1))
-            .plan(0).err().expect("unterminated comment");
+            .plan(0)
+            .err()
+            .expect("unterminated comment");
         assert_eq!(
             failure.error(),
             Error::Eof {
@@ -276,18 +277,19 @@ fn preserves_errors() {
         ),
     ] {
         let plan = encoded.chunks(3).plan(hint).expect("header");
-        let Err(failure) = inflate::Gzip::default().decode_plan(plan, output.initialized()) else {
-            panic!("short output");
-        };
+        let failure = inflate::Gzip::default()
+            .decode_plan(plan, output.initialized())
+            .err()
+            .expect("short output");
         assert_eq!((failure.error(), failure.written()), (error, written));
         assert!(output.is_empty());
     }
     encoded.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
     let mut output = Owned::try_with(length).expect("output");
-    let Err(failure) = inflate::Gzip::default().decode(encoded.chunks(7), output.initialized())
-    else {
-        panic!("trailing input");
-    };
+    let failure = inflate::Gzip::default()
+        .decode(encoded.chunks(7), output.initialized())
+        .err()
+        .expect("trailing input");
     assert_eq!(
         failure.error(),
         Error::Trailing {

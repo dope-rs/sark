@@ -8,35 +8,25 @@ use sark_http::field::metadata::{
 };
 
 #[test]
-fn rejects_short_prefix() {
-    let mut lease = pool::Span::try_new(1).expect("allocate");
-    lease.try_append(&[0]).expect("capacity").commit();
-    assert!(matches!(
-        packed::Decoded::try_from(lease),
-        Err(storage::Fault::Packed {
-            offset: 0,
-            cause: prefix::Error::Prefix {
-                required: Prefix::LEN,
-                available: 1
-            }
-        })
-    ));
-}
-
-#[test]
-fn rejects_short_payload() {
-    let mut lease = pool::Span::try_new(Prefix::LEN).expect("allocate");
-    lease
-        .try_append(&[1, 0, 0, 0, 1, 0, 0, 0, 0])
-        .expect("capacity")
-        .commit();
-    assert!(matches!(
-        packed::Decoded::try_from(lease),
-        Err(storage::Fault::Packed {
-            offset: 0,
-            cause: prefix::Error::Payload { .. }
-        })
-    ));
+fn rejects_short_records() {
+    let mut bytes = [0; 2 * Prefix::LEN];
+    bytes[Prefix::LEN..2 * Prefix::LEN - 1].fill(u8::MAX);
+    let short = prefix::Error::Prefix {
+        required: Prefix::LEN,
+        available: 1,
+    };
+    let payload = prefix::Error::Payload {
+        required: 2 * u32::MAX as usize,
+        available: 0,
+    };
+    for (input, offset, cause) in [(&bytes[..1], 0, short), (&bytes[..], Prefix::LEN, payload)] {
+        let mut lease = pool::Span::try_new(input.len()).expect("allocate");
+        lease.try_append(input).expect("capacity").commit();
+        assert_eq!(
+            packed::Decoded::try_from(lease).err(),
+            Some(storage::Fault::Packed { offset, cause })
+        );
+    }
 }
 
 #[test]

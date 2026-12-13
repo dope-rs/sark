@@ -1,17 +1,12 @@
-use core::{
-    marker, mem,
-    num::{self, NonZero},
-    ops::ControlFlow,
-    ptr,
-};
+use core::{mem, num, ops::ControlFlow};
 
-use scan::{Mode, state};
+use o3::buffer::storage::NonEmpty;
+use scan::state;
 
 pub mod ban;
 mod error;
 mod limit;
 pub(in crate::h1) mod scan;
-mod sealed;
 mod size;
 mod syntax;
 pub mod trailer;
@@ -28,15 +23,14 @@ pub enum Boundary {
     End,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Fragment<'input, T = num::NonZero<usize>> {
+pub enum Fragment<'input> {
     More(usize),
     Data {
-        consumed: num::NonZero<usize>,
-        bytes: &'input [u8],
+        rest: &'input [u8],
+        bytes: NonEmpty<&'input [u8]>,
         boundary: Boundary,
     },
-    Trailer(T),
+    Trailer(num::NonZero<usize>),
     Complete {
         consumed: num::NonZero<usize>,
         /// The trailer suffix in this input, excluding the terminating empty line.
@@ -99,7 +93,7 @@ impl Framer {
         &mut self,
         input: &'input [u8],
         limits: &Limit,
-    ) -> Result<Run<'input>, Error> {
+    ) -> Result<&'input [u8], Error> {
         self.advance(input, limits.body_bytes, &limits.framing, usize::MAX)
     }
 
@@ -149,12 +143,12 @@ impl Framer {
                     }
                     Active::Data(left) => {
                         let tail = &input[pos..];
-                        let Some(amount) = num::NonZero::new(left.get().min(tail.len()).min(data))
-                        else {
+                        let (bytes, rest) = tail.split_at(left.get().min(tail.len()).min(data));
+                        let Ok(bytes) = NonEmpty::try_new(bytes) else {
                             break;
                         };
+                        let amount = bytes.len();
                         wire = Self::wire(wire, amount.get(), limits)?;
-                        let bytes = &tail[..amount.get()];
                         let consumed = amount.saturating_add(pos);
                         pos = consumed.get();
                         let left = num::NonZero::new(left.get() - amount.get());
@@ -163,7 +157,7 @@ impl Framer {
                         } else {
                             Boundary::End
                         };
-                        let output = M::data(consumed, bytes, boundary);
+                        let output = M::data(consumed, bytes, rest, boundary);
                         let phase = if output.is_some() {
                             &mut *resident
                         } else {
@@ -189,15 +183,14 @@ impl Framer {
                     }
                     Active::Trailer(state) => {
                         let cursor = trailer::Cursor { state, wire };
-                        let (progress, bytes) = cursor.scan(&input[pos..], limits)?;
+                        let (progress, prefix) = cursor.scan(input, pos, limits)?;
                         match progress {
                             trailer::Progress::More { next, consumed } => {
                                 wire = next.wire;
                                 *resident = Active::Trailer(next.state);
-                                if let Some(step) = consumed {
-                                    let consumed = step.saturating_add(pos);
+                                if let Some(consumed) = consumed {
                                     if let Some(output) = M::trailer(trailer::Pending {
-                                        bytes,
+                                        bytes: &input[pos..],
                                         consumed,
                                         cursor: next,
                                     }) {
@@ -214,11 +207,10 @@ impl Framer {
                             } => {
                                 wire = end;
                                 self.phase = ControlFlow::Break(trailers);
-                                break 'scan M::complete(
-                                    input,
-                                    consumed.saturating_add(pos),
-                                    bytes,
-                                );
+                                let lines = prefix
+                                    .get(pos..prefix.len().saturating_sub(2))
+                                    .unwrap_or(&input[pos..pos]);
+                                break 'scan M::complete(prefix, consumed, lines);
                             }
                         }
                     }
@@ -313,63 +305,4 @@ pub enum Axis {
     Name,
     Size,
     ForbiddenContent,
-}
-
-#[must_use]
-pub struct Run<'input> {
-    source: ptr::NonNull<u8>,
-    state: usize,
-    borrow: marker::PhantomData<&'input [u8]>,
-}
-
-impl<'input> Run<'input> {
-    const COMPLETE: usize = 1 << (usize::BITS - 1);
-
-    /// A scan that consumed the whole chunk framing: the `scanned` bytes of
-    /// `input` the scan loop read.
-    fn closed(input: &'input [u8], scanned: usize) -> Self {
-        let mut run = Self::pending(input, scanned);
-        run.state |= Self::COMPLETE;
-        run
-    }
-
-    pub const fn is_complete(&self) -> bool {
-        sealed::parts(self).1
-    }
-
-    pub const fn into_slice(self) -> &'input [u8] {
-        sealed::parts(&self).0
-    }
-}
-
-const _: () = {
-    assert!(mem::size_of::<Run<'static>>() == 2 * mem::size_of::<usize>());
-    assert!(mem::align_of::<Run<'static>>() == mem::align_of::<usize>());
-    assert!(!mem::needs_drop::<Run<'static>>());
-};
-
-impl<'input> Mode<'input> for Run<'input> {
-    fn data(_: NonZero<usize>, _: &'input [u8], _: Boundary) -> Option<Self> {
-        None
-    }
-
-    fn pending(input: &'input [u8], consumed: usize) -> Self {
-        Self {
-            source: ptr::NonNull::from(input).cast(),
-            state: consumed,
-            borrow: marker::PhantomData,
-        }
-    }
-
-    fn trailer(_: trailer::Pending<'input>) -> Option<Self> {
-        None
-    }
-
-    fn complete(input: &'input [u8], consumed: NonZero<usize>, _: &'input [u8]) -> Self {
-        Self::closed(input, consumed.get())
-    }
-
-    fn finished(input: &'input [u8]) -> Self {
-        Self::closed(input, 0)
-    }
 }

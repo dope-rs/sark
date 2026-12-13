@@ -1,37 +1,25 @@
-use std::convert;
-
+use o3::alloc;
 use sark_core::decode::HeadError;
-use sark_http::payload::response::status::Code;
+use sark_http::{
+    field::{self, text::IntError},
+    method,
+    payload::response::status::Code,
+};
+use std::convert::Infallible;
 
 #[test]
 fn maps_head_statuses() {
-    assert_eq!(
-        HeadError::<convert::Infallible>::BadRequest.status(),
-        Code::BAD_REQUEST,
-    );
-    assert_eq!(
-        HeadError::<convert::Infallible>::ContentLength(sark_http::field::text::IntError::Empty)
-            .status(),
-        Code::BAD_REQUEST,
-    );
-    assert_eq!(
-        HeadError::<convert::Infallible>::NotFound.status(),
-        Code::NOT_FOUND,
-    );
-    assert_eq!(
-        HeadError::<convert::Infallible>::Method(sark_http::method::Error::Syntax(
-            sark_http::field::Error::Empty,
-        ))
-        .status(),
-        Code::BAD_REQUEST,
-    );
-    assert_eq!(
-        HeadError::<convert::Infallible>::Method(sark_http::method::Error::Allocation(
-            o3::alloc::Exhausted,
-        ))
-        .status(),
-        Code::INTERNAL_SERVER_ERROR,
-    );
+    let syntax = method::Error::Syntax(field::Error::Empty);
+    let oom = method::Error::Allocation(alloc::Exhausted);
+    for (error, status) in [
+        (HeadError::<Infallible>::BadRequest, Code::BAD_REQUEST),
+        (HeadError::ContentLength(IntError::Empty), Code::BAD_REQUEST),
+        (HeadError::NotFound, Code::NOT_FOUND),
+        (HeadError::Method(syntax), Code::BAD_REQUEST),
+        (HeadError::Method(oom), Code::INTERNAL_SERVER_ERROR),
+    ] {
+        assert_eq!(error.status(), status);
+    }
 
     let error = HeadError::Schema(7_u8);
     assert_eq!(error.status(), Code::BAD_REQUEST);

@@ -1,7 +1,7 @@
 //! Protocol-neutral contracts for accepted byte streams.
 use core::convert::Infallible;
 use o3::buffer::{segments, write};
-use sark_http::field::metadata::block;
+use sark_http::field::metadata::{block, section::storage::Bytes};
 use sark_http::request;
 
 pub mod input;
@@ -10,7 +10,11 @@ pub mod machine;
 type Prepared<'t, 'o, 'd, D, L> =
     Result<Option<machine::Emission<'t, 'o, 'd, D, L>>, machine::Violation>;
 
-use crate::route;
+use crate::{
+    body::flow,
+    request::Projection,
+    route::{self, Project, Schema},
+};
 
 /// Failure before a carrier committed its successful establishment response.
 #[repr(u8)]
@@ -104,17 +108,51 @@ pub trait Construct<S, const FAMILY: usize> {
 
 /// Synchronous admission whose session depends only on the state lifetime.
 pub trait Route<'state, State>: Sized {
-    type Request: route::Schema;
+    type Request: Schema;
     type Session: 'state;
 
     fn open<'req, 'd, O: request::Source + 'req, B, Ranges: Copy + 'd>(
-        request: <Self::Request as route::Schema>::View<'req, 'd, O, B>,
+        request: <Self::Request as Schema>::View<'req, 'd, O, B>,
         state: &'state State,
     ) -> Self::Session
     where
         'd: 'req + 'state,
-        Self::Request: route::Project<'d, B, Ranges>,
+        Self::Request: Project<'d, B, Ranges>,
         Self::Session: Session<'d>;
+
+    fn try_open<'req, 'd, O: request::Source + 'req, B: 'req, Ranges: Copy + 'd>(
+        parsed: &'req <<Self::Request as Schema>::Head as Projection<Self::Request>>::Data<O>,
+        body: B,
+        state: &'state State,
+    ) -> Result<Self::Session, route::Reject>
+    where
+        'd: 'req + 'state,
+        Self::Request: Project<'d, B, Ranges>,
+        Self::Session: Session<'d>,
+    {
+        let view = <Self::Request as Project<'d, B, Ranges>>::try_view::<O>(parsed, body)
+            .map_err(<Self::Request as Project<'d, B, Ranges>>::reject)?;
+        Ok(Self::open::<O, B, Ranges>(view, state))
+    }
+
+    fn try_empty<'d: 'state>(
+        head: &<<Self::Request as Schema>::Head as Projection<Self::Request>>::Data<Bytes>,
+        state: &'state State,
+    ) -> Result<Self::Session, route::Reject>
+    where
+        for<'value> Self::Request: Project<
+                'd,
+                &'value mut <<Self::Request as Schema>::Body as flow::Buffer<'d>>::Ready<'state>,
+                Infallible,
+            >,
+        Self::Session: Session<'d>,
+    {
+        use flow::Buffer;
+
+        let mut body: <<Self::Request as Schema>::Body as Buffer<'d>>::Ready<'state> =
+            <<Self::Request as Schema>::Body as Buffer<'d>>::empty_at(&[]);
+        Self::try_open::<Bytes, _, Infallible>(head, &mut body, state)
+    }
 }
 
 const _: () = {

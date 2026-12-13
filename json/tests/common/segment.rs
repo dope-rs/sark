@@ -1,32 +1,49 @@
-use o3::{
-    buffer::storage::Shared,
-    mem::slot::{self, Occupied},
-};
-use std::{num::NonZero, ops::ControlFlow, ptr, task::Poll};
+use o3::buffer::storage::Shared;
+use std::{num::NonZero, ops::ControlFlow, task::Poll};
 
-use crate::common::schema::Sequence;
+use crate::common::{
+    decode,
+    schema::{RawSequence, Sequence},
+};
 
 use sark_json::{
     Raw, parsing,
-    segment::{self, Decode, Document, Field, Order, Outcome, Project, Projection, Ready, Schema},
+    segment::{
+        self, Decode, Document, Field, Order, Project, Projection, Ready, Schema, frames::Frames,
+    },
 };
 
 pub struct Compound;
 
-pub struct Number {
+pub struct Number<const N: usize = 1> {
     pub value: u64,
 }
 
 pub trait DecoderExt<'d, T> {
-    fn finish(&mut self, budget: NonZero<usize>) -> Result<T, parsing::Error<'d>>;
+    fn drive(
+        &mut self,
+        budget: NonZero<usize>,
+        limit: usize,
+    ) -> Result<(usize, T), parsing::Error<'d>>;
+
+    fn finish(&mut self, budget: NonZero<usize>) -> Result<T, parsing::Error<'d>> {
+        self.drive(budget, usize::MAX).map(|(_, value)| value)
+    }
 }
 
 impl<'d, T: Decode> DecoderExt<'d, T> for segment::Decoder<'d, T> {
-    fn finish(&mut self, budget: NonZero<usize>) -> Result<T, parsing::Error<'d>> {
+    fn drive(
+        &mut self,
+        budget: NonZero<usize>,
+        limit: usize,
+    ) -> Result<(usize, T), parsing::Error<'d>> {
+        let mut turns = 0;
         loop {
+            assert!(turns < limit, "decoder exceeded its turn limit");
+            turns += 1;
             if let Poll::Ready(result) = self.poll(budget, ControlFlow::Break(())) {
                 let ControlFlow::Break(((), value)) = result?;
-                return Ok(value);
+                return Ok((turns, value));
             }
         }
     }
@@ -70,7 +87,8 @@ impl<const SEGMENTED: bool> Decode for RawField<SEGMENTED> {
         let value = doc
             .field(0)
             .and_then(|value| value.ok_or(sark_json::Error::Invalid)?.raw())
-            .map(Self).map_err(parsing::Error::from);
+            .map(Self)
+            .map_err(parsing::Error::from);
         Ready::try_new(value, doc)
     }
 
@@ -88,11 +106,46 @@ pub struct ProjectState<'d, const CANCEL: bool = false> {
     pending: usize,
 }
 
+fn check_cancelled<'d, T, S: segment::Materialize<'d, T>>(
+    mut worker: S,
+) -> Result<(), parsing::Error<'d>> {
+    assert!(worker.release(&mut 0).is_pending());
+    match worker.step(NonZero::<usize>::MAX) {
+        Poll::Pending => {
+            assert!(worker.release(&mut 0).is_ready());
+            Ok(())
+        }
+        Poll::Ready(Ok(_)) => Err(sark_json::Error::Invalid.into()),
+        Poll::Ready(Err(error)) => Err(error),
+    }
+}
+
+impl<'d, const CANCEL: bool> ProjectState<'d, CANCEL> {
+    fn select(&mut self) -> Result<(), parsing::Error<'d>> {
+        if CANCEL {
+            for nested in [false, true] {
+                assert!(self.project.select(0)?);
+                let Poll::Ready((_, input)) = self.project.advance(&mut PROJECT.len())? else {
+                    return Err(sark_json::Error::Invalid.into());
+                };
+                if nested {
+                    check_cancelled(segment::Nested::<Number>::admitted(input, ()))?;
+                } else {
+                    check_cancelled(Frames::<()>::admitted(input, ()))?;
+                }
+            }
+        }
+        if !self.project.select(0)? {
+            return Err(sark_json::Error::Invalid.into());
+        }
+        Ok(())
+    }
+}
+
 impl<const CANCEL: bool> Decode for Projected<CANCEL> {
     type State<'d> = ProjectState<'d, CANCEL>;
     type Fields = segment::Fields<1>;
-    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> =
-        &Schema::new(Order::Ordered, [Field::new(b"value", Projection::Segments)]);
+    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> = RawField::<true>::SCHEMA;
 
     fn start<'d>(doc: Document<'d, Self::Fields>, _: ()) -> Self::State<'d> {
         ProjectState {
@@ -106,39 +159,27 @@ impl<const CANCEL: bool> Decode for Projected<CANCEL> {
     }
 }
 
-// SAFETY: project is the sole owning field; Pending restores that exact field.
-unsafe impl<'d, const CANCEL: bool> segment::raw::Materialize<'d, Projected<CANCEL>>
+impl<'d, const CANCEL: bool> segment::Materialize<'d, Projected<CANCEL>>
     for ProjectState<'d, CANCEL>
 {
-    fn step<'a>(
-        mut owner: Occupied<'a, Self>,
+    fn step(
+        &mut self,
         budget: NonZero<usize>,
-    ) -> Outcome<'d, Occupied<'a, Self>, Projected<CANCEL>> {
-        let state = owner.get_mut();
+    ) -> Poll<Result<Projected<CANCEL>, parsing::Error<'d>>> {
         let mut left = budget.get();
-        if state.pending == 0 {
-            match state.project.select(0) {
-                Ok(true) => {}
-                Ok(false) => return Outcome::Failed(sark_json::Error::Invalid.into()),
-                Err(error) => return Outcome::Failed(error.into()),
-            }
+        if self.pending == 0 {
+            self.select()?;
         }
-        if CANCEL && (1..=3).contains(&state.pending) {
-            let _ = state.project.retire(&mut 0);
-            let _ = state.project.retire(&mut left);
-            state.pending += 1;
-            return Outcome::Pending(owner);
+        if CANCEL && (1..=3).contains(&self.pending) {
+            let _ = self.project.retire(&mut 0);
+            let _ = self.project.retire(&mut left);
+        } else if self.project.advance(&mut left)?.is_ready() {
+            return Poll::Ready(Ok(Projected {
+                pending: self.pending,
+            }));
         }
-        match state.project.advance(&mut left) {
-            Ok(Poll::Ready(_)) => Outcome::Ready(Projected {
-                pending: state.pending,
-            }),
-            Ok(Poll::Pending) => {
-                state.pending += 1;
-                Outcome::Pending(owner)
-            }
-            Err(error) => Outcome::Failed(error.into()),
-        }
+        self.pending += 1;
+        Poll::Pending
     }
 
     fn release(&mut self, budget: &mut usize) -> Poll<()> {
@@ -170,47 +211,27 @@ impl Decode for Cancel {
     }
 }
 
-// SAFETY: state is the sole owning field; Pending restores that exact field.
-unsafe impl<'d> segment::raw::Materialize<'d, Cancel> for CancelState<'d> {
-    fn step<'a>(
-        mut owner: Occupied<'a, Self>,
-        budget: NonZero<usize>,
-    ) -> Outcome<'d, Occupied<'a, Self>, Cancel> {
-        let state = owner.get_mut();
-        if !state.released {
-            let mut zero = 0;
-            let _ = segment::raw::Materialize::release(&mut state.state, &mut zero);
-            let mut left = budget.get();
-            let _ = segment::raw::Materialize::release(&mut state.state, &mut left);
-            state.released = true;
-            return Outcome::Pending(owner);
+impl<'d> segment::Materialize<'d, Cancel> for CancelState<'d> {
+    fn step(&mut self, budget: NonZero<usize>) -> Poll<Result<Cancel, parsing::Error<'d>>> {
+        if !self.released {
+            let _ = self.release(&mut 0);
+            let _ = self.release(&mut budget.get());
+            self.released = true;
+            return Poll::Pending;
         }
-        let state = unsafe { slot::raw::Adopt::occupied(ptr::from_mut(&mut state.state)) };
-        match segment::raw::Materialize::step(state, budget) {
-            Outcome::Pending(state) => {
-                state.into_uninit();
-                Outcome::Pending(owner)
-            }
-            Outcome::Ready(_) => {
-                owner.into_uninit();
-                Outcome::Ready(Cancel)
-            }
-            Outcome::Failed(error) => {
-                owner.into_uninit();
-                Outcome::Failed(error)
-            }
-        }
+        segment::Materialize::step(&mut self.state, budget).map_ok(|_| Cancel)
     }
 
     fn release(&mut self, budget: &mut usize) -> Poll<()> {
-        segment::raw::Materialize::release(&mut self.state, budget)
+        segment::Materialize::release(&mut self.state, budget)
     }
 }
 
 pub const COPIED: &[u8] = &[b'x'; 128];
 pub const MESSAGE: [&[u8]; 3] = [b"{\"message\":\"", COPIED, b"\"}"];
-pub const ARRAY: [&[u8]; 3] = [b"[\"", COPIED, b"\"]"];
-pub const ESCAPED_ARRAY: &[u8] = r#"["é€🙂prefix\n\t\uD83D\uDE00suffix\\\"tail"]"#.as_bytes();
+pub const ARRAY: [&[u8]; 3] = [br#"{"values":[""#, COPIED, br#""]}"#];
+pub const ESCAPED_ARRAY: &[u8] =
+    r#"{"values":["é€🙂prefix\n\t\uD83D\uDE00suffix\\\"tail"]}"#.as_bytes();
 pub const ESCAPED_VALUE: &[u8] = "é€🙂prefix\n\t\u{1f600}suffix\\\"tail".as_bytes();
 
 impl Decode for Compound {
@@ -229,16 +250,25 @@ impl Decode for Compound {
     }
 }
 
-impl Decode for Number {
+impl<const N: usize> Decode for Number<N> {
     type State<'d> = Ready<'d, Self, Self::Fields>;
-
-    type Fields = segment::Fields<1>;
-    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> =
-        &Schema::new(Order::Ordered, [Field::new(b"value", Projection::Scalar)]);
+    type Fields = segment::Fields<N>;
+    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> = &Schema::new(
+        if N == 1 {
+            Order::Ordered
+        } else {
+            Order::Unordered
+        },
+        {
+            let mut fields = [Field::new(b"valuez", Projection::None); N];
+            fields[N - 1] = Field::new(b"value", Projection::Scalar);
+            fields
+        },
+    );
 
     fn start<'d>(doc: Document<'d, Self::Fields>, _: ()) -> Self::State<'d> {
         let value = doc
-            .field(0)
+            .field(N - 1)
             .and_then(|value| value.ok_or(sark_json::Error::Invalid)?.u64())
             .map(|value| Self { value })
             .map_err(parsing::Error::from);
@@ -267,34 +297,6 @@ impl Compound {
     }
 }
 
-pub struct Wide {
-    pub value: u64,
-}
-
-impl Decode for Wide {
-    type State<'d> = Ready<'d, Self, Self::Fields>;
-    type Fields = segment::Fields<64>;
-    const SCHEMA: <Self::Fields as segment::Layout>::Schema<'static> =
-        &Schema::new(Order::Unordered, {
-            let mut fields = [Field::new(b"valuez", Projection::None); 64];
-            fields[63] = Field::new(b"value", Projection::Scalar);
-            fields
-        });
-
-    fn start<'d>(doc: Document<'d, Self::Fields>, _: ()) -> Self::State<'d> {
-        let value = doc
-            .field(63)
-            .and_then(|value| value.ok_or(sark_json::Error::Invalid)?.u64())
-            .map(|value| Self { value })
-            .map_err(parsing::Error::from);
-        Ready::try_new(value, doc)
-    }
-
-    fn release(&mut self, _: &mut usize) -> Poll<()> {
-        Poll::Ready(())
-    }
-}
-
 #[sark_json::json(ordered)]
 pub struct Scalars {
     #[field(raw)]
@@ -315,17 +317,29 @@ pub struct Scalars {
     pub h: sark_json::Token<3>,
 }
 
+#[sark_json::json(ordered)]
+pub struct Rows {
+    #[field(seq, nested)]
+    pub rows: Vec<decode::Number>,
+}
+
+#[sark_json::json(ordered)]
+pub struct RawRows {
+    #[field(seq, nested)]
+    pub rows: Vec<RawSequence>,
+}
+
 pub const SCALARS: &[u8] = br#"{"a":[1],"b":[1],"c":[1],"d":[1],"e":[1],"f":[1],"g":[1],"h":[1]}"#;
 pub const COMPOUND: &[u8] = br#"{"values":["first","second"]}"#;
-pub const PROJECT: &[u8] = br#"{"value":[1,2,3]}"#;
-pub const FRAMES: &[u8] = br#"["first","second"]"#;
+pub const PROJECT: &[u8] = br#"{"value":[]}"#;
 pub const VALUES: [&[u8]; 2] = [b"first", b"second"];
-pub const NESTED: &[u8] = br#"[{"value":1},{"value":2}]"#;
+pub const NESTED: &[u8] = br#"{"rows":[{"value":1},{"value":2}]}"#;
+pub const EMPTY_ROWS: &[u8] = br#"{"rows":[]}"#;
 pub const INVALID_FIRST: &[u8] = b"!...............................";
 pub const INVALID_AFTER_VALUE: &[u8] = br#"{"value":123}!trailing"#;
 pub const INVALID_MATERIALIZE: &[u8] =
     br#"{"values":["first","second","third","fourth","fifth","sixth","seventh","eighth","bad\n"]}"#;
 pub const INVALID_FRAMES: &[u8] =
-    br#"["first","second","third","fourth","fifth","sixth","seventh","eighth",!]"#;
+    br#"{"values":["first","second","third","fourth","fifth","sixth","seventh","eighth",0]}"#;
 pub const INVALID_NESTED: &[u8] =
-    br#"[{"values":["first","second","third","fourth","fifth","sixth","seventh","eighth"]},{}]"#;
+    br#"{"rows":[{"values":["first","second","third","fourth","fifth","sixth","seventh","eighth"]},{}]}"#;

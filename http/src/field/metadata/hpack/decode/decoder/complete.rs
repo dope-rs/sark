@@ -1,10 +1,7 @@
 use core::{num::NonZero, ops::ControlFlow};
 
 use crate::{
-    field::metadata::{
-        integer::Continuation,
-        section::rules,
-    },
+    field::metadata::{block, integer::Continuation, section::rules},
     payload::compress::dynamic::insert::stages,
 };
 
@@ -70,7 +67,7 @@ pub(in crate::field::metadata::hpack::decode) fn run<'a, M: mode::Kind, A: rules
             }
         };
         let result = match target {
-            limit::Integer::Indexed => match core.field(budget) {
+            limit::Integer::Indexed => match core.check_resize() {
                 Ok(()) => M::field::<A>(sink, budget, &table, value),
                 Err(cause) => Err(cause.into()),
             },
@@ -113,7 +110,7 @@ fn read_literal<M: mode::Kind, A: rules::Push>(
     budget: &mut limit::Budget,
     sink: &mut M,
 ) -> Result<stages::Ready, M::Error> {
-    core.field(budget)?;
+    core.check_resize()?;
     match index {
         mode::Index::Plain | mode::Index::Never => {
             read_plain::<M, A>(core, table, index, name, value, budget, sink)
@@ -147,8 +144,8 @@ fn read_plain<M: mode::Kind, A: rules::Push>(
         }
     };
     let mut context = context.begin(sink, name, len)?;
-    let limit = context.limit();
-    let result = match context.route() {
+    let limit = context.limit::<M>();
+    let result = match context.route::<M>() {
         mode::Route::Retain => value
             .try_retain(&mut core.value_scratch, limit)
             .map_err(M::Error::from),
@@ -166,16 +163,22 @@ fn read_plain<M: mode::Kind, A: rules::Push>(
         mode::Route::Direct(field) => value.emit(sink, field).map(|value| (value.len, None)),
         mode::Route::Scratch(field) => value.emit(sink, field).map(|value| (value.len, None)),
     };
-    let (len, value) = match result {
+    let value = match result {
         Ok(value) => value,
         Err(error) => return Err(M::failed(table, context.mode, sink, error)),
     };
-    let record = match (name, value) {
+    M::finish::<A>(context.mode, sink, budget, record(name, value))?;
+    Ok(table)
+}
+
+fn record<'a>(
+    name: Option<block::Named<'a>>,
+    (len, value): (usize, Option<block::Valued<'a>>),
+) -> mode::Record<'a> {
+    match (name, value) {
         (Some(name), Some(value)) => mode::Record::Retained(name, value),
         _ => mode::Record::Counted(len),
-    };
-    M::finish::<A>(context.mode, sink, budget, record)?;
-    Ok(table)
+    }
 }
 
 fn read_indexed<M: mode::Kind, A: rules::Push>(
@@ -190,10 +193,12 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
     let (path, context) = match name {
         Name::Literal(encoded) => {
             let insert = match table.begin() {
-                stages::Begin::Name(mut decoder) => match payload::store(decoder.writer(), encoded)? {
-                    payload::Outcome::Stored => stages::Begin::Name(decoder),
-                    payload::Outcome::Overflow => stages::Begin::Omitted(decoder.discard()),
-                },
+                stages::Begin::Name(mut decoder) => {
+                    match payload::store(decoder.writer(), encoded)? {
+                        payload::Outcome::Stored => stages::Begin::Name(decoder),
+                        payload::Outcome::Overflow => stages::Begin::Omitted(decoder.discard()),
+                    }
+                }
                 stages::Begin::Omitted(decoder) => stages::Begin::Omitted(decoder),
             };
             match insert {
@@ -202,8 +207,8 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
                     (Path::Staged(decoder), next)
                 }
                 stages::Begin::Omitted(decoder) => {
-                    let decoded = encoded
-                        .decode_into(&mut core.name_scratch, context.retention::<M>().0)?;
+                    let decoded =
+                        encoded.decode_into(&mut core.name_scratch, context.retention::<M>().0)?;
                     let next = context.saved(core, decoded.len, decoded.retention, sink)?;
                     (Path::Ready(decoder), next)
                 }
@@ -211,43 +216,39 @@ fn read_indexed<M: mode::Kind, A: rules::Push>(
         }
         Name::Indexed(index) => context.indexed(core, table, index, sink)?,
     };
-    let decoder = match path {
-        Path::Ready(decoder) => decoder,
+    let path = match path {
         Path::Staged(mut decoder) => match payload::store(decoder.writer(), value)? {
             payload::Outcome::Stored => {
                 return literal::staged_value::<M, A>(decoder, budget, context, sink);
             }
-            payload::Outcome::Overflow => {
-                match M::RETENTION {
-                    strings::Retention::Retained => {
-                        let name = decoder.named().map_err(decode::Error::from)?;
-                        core.name_scratch
-                            .copy_from(name)
-                            .map_err(decode::Error::Allocation)?;
-                    }
-                    strings::Retention::Counted => core.name_scratch.clear(),
-                }
-                decoder.discard()
-            }
+            payload::Outcome::Overflow => Path::Staged(decoder),
         },
+        ready => ready,
     };
-    let cap = match M::RETENTION {
-        strings::Retention::Retained => context.limit().0,
-        strings::Retention::Counted => 0,
+    let (name, limit) = match M::RETENTION {
+        strings::Retention::Retained => {
+            let name = match &path {
+                Path::Staged(decoder) => Some(decoder.named()),
+                Path::Ready(_) => match context.name {
+                    strings::Retention::Retained => Some(block::Named::from(&core.name_scratch)),
+                    strings::Retention::Counted => None,
+                },
+            };
+            (name, context.limit::<M>())
+        }
+        strings::Retention::Counted => (None, limit::Limit(0)),
     };
-    let decoded = match value.decode_into(&mut core.value_scratch, cap) {
-        Ok(decoded) => decoded,
-        Err(error) => return Err(M::failed(decoder, context.mode, sink, error.into())),
+    let value = match value.try_retain(&mut core.value_scratch, limit) {
+        Ok(value) => value,
+        Err(error) => return Err(M::failed(path, context.mode, sink, error.into())),
     };
-    literal::value::<M, A>(
-        core,
-        decoder,
-        budget,
-        context,
-        decoded.len,
-        decoded.retention,
-        sink,
-    )
+    M::finish::<A>(context.mode, sink, budget, record(name, value))?;
+    let mut table = match path {
+        Path::Ready(table) => table,
+        Path::Staged(decoder) => decoder.discard(),
+    };
+    table.edit().reject();
+    Ok(table)
 }
 
 const _: () = {

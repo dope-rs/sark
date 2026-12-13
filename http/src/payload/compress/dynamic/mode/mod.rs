@@ -1,14 +1,12 @@
 mod private;
-#[doc(hidden)]
-pub mod records;
 
-pub(crate) use private::Private;
-use slot::Slot;
+use o3::depot::map::ledger;
+pub(in crate::payload::compress::dynamic::mode) use private::Private;
 
-use crate::payload::compress::dynamic::{hash, insert, table::slot};
+use crate::payload::compress::dynamic::{ENTRY_OVERHEAD, field, hash, insert};
 
 /// A statically selected dynamic-table layout.
-pub trait Kind: Private + Copy {}
+pub trait Kind: Private + ledger::Format {}
 
 /// Complete fields committed directly by HPACK and QPACK encoders.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,30 +16,20 @@ pub enum Direct {}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Staged {}
 
-impl Private for Direct {
-    type Hash = hash::Seed;
-    type Insert = ();
-    type Record = records::Direct;
-
-    const ARENAS: usize = 1;
-
-    fn slot(record: &Self::Record) -> Slot {
-        record.slot
-    }
+impl ledger::Format for Direct {
+    type Header = hash::Seed;
+    type Mode = ledger::Direct;
+    const CHARGE: u32 = ENTRY_OVERHEAD as u32;
+    const BITS: u32 = field::NAME_LEN_BITS;
 }
 
 impl Kind for Direct {}
 
-impl Private for Staged {
-    type Hash = ();
-    type Insert = insert::State;
-    type Record = records::Staged;
-
-    const ARENAS: usize = 2;
-
-    fn slot(record: &Self::Record) -> Slot {
-        record.0
-    }
+impl ledger::Format for Staged {
+    type Header = insert::State;
+    type Mode = ledger::Staged;
+    const CHARGE: u32 = ENTRY_OVERHEAD as u32;
+    const BITS: u32 = field::NAME_LEN_BITS;
 }
 
 impl Kind for Staged {}

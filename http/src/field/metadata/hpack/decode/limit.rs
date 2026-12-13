@@ -51,19 +51,11 @@ pub(crate) struct Budget {
     pub(super) max: Limit,
     pub(super) used: usize,
     pub(crate) admission: Admission,
-    resize: Resize,
-}
-
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Resize {
-    Leading,
-    Closed,
 }
 
 const _: () = {
     assert!(std::mem::size_of::<Admission>() == std::mem::size_of::<bool>());
-    assert!(std::mem::size_of::<Resize>() == std::mem::size_of::<bool>());
+    assert!(dynamic::ENTRY_OVERHEAD > 0);
     assert!(std::mem::size_of::<Budget>() == 3 * std::mem::size_of::<usize>());
 };
 
@@ -73,29 +65,17 @@ impl Budget {
             max: Limit::new(max),
             used: 0,
             admission: Admission::Admitted,
-            resize: Resize::Leading,
-        }
-    }
-
-    pub(super) fn close_resize(&mut self, required: Option<usize>) -> Result<(), decode::Error> {
-        match self.resize {
-            Resize::Closed => Ok(()),
-            Resize::Leading => {
-                if let Some(limit) = required {
-                    return Err(decode::Error::MissingResize { limit });
-                }
-                self.resize = Resize::Closed;
-                Ok(())
-            }
         }
     }
 
     pub(super) fn admit_resize(&self, actual: usize, limit: usize) -> Result<(), decode::Error> {
-        match self.resize {
-            Resize::Closed => Err(decode::Error::LateResize),
-            Resize::Leading if actual > limit => Err(decode::Error::Resize { actual, limit }),
-            Resize::Leading => Ok(()),
+        if self.used != 0 || self.admission == Admission::Exceeded {
+            return Err(decode::Error::LateResize);
         }
+        if actual > limit {
+            return Err(decode::Error::Resize { actual, limit });
+        }
+        Ok(())
     }
 
     pub(super) fn retention(&self) -> Limit {

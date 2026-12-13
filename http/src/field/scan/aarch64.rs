@@ -1,88 +1,88 @@
 use core::arch::aarch64::*;
 use core::num::NonZero;
 
-#[derive(Clone, Copy)]
-pub(super) struct Lane(uint8x16_t);
+pub(super) enum Lane {}
 
 impl Lane {
-    pub(super) fn new<const CLASS: u8, const WIDTH: usize>(bytes: &[u8; WIDTH]) -> Self {
-        const {
-            assert!(WIDTH == 8 || WIDTH == 16);
-        }
-        // SAFETY: NEON and the load width are admitted at compile time.
-        let lane = unsafe {
-            if WIDTH == 16 {
-                vld1q_u8(bytes.as_ptr())
-            } else {
-                vcombine_u8(vld1_u8(bytes.as_ptr()), vdup_n_u8(0))
-            }
-        };
-        Self::classify::<CLASS>(lane)
+    #[target_feature(enable = "neon")]
+    pub(super) fn first<const CLASS: u8, const WIDTH: usize>(bytes: &[u8; WIDTH]) -> Option<usize> {
+        let keep = u64::MAX >> ((16 - WIDTH) * 4);
+        offset(bits(classify::<CLASS, WIDTH>(bytes)) & keep)
     }
 
-    fn classify<const CLASS: u8>(lane: uint8x16_t) -> Self {
-        let nibbles = const {
-            let mut table = [0; 16];
-            let mut i = 0;
-            while i < 128 {
-                table[i & 15] |= ((super::CLASSES[i] & CLASS != 0) as u8) << (i >> 4);
-                i += 1;
-            }
-            table
-        };
-        // SAFETY: the target supports NEON and both lookup tables are full lanes.
-        unsafe {
-            let bad = if CLASS == super::NAME {
-                vmvnq_u8(valid_mask(lane))
-            } else if CLASS == super::VALUE {
-                let ctl = vcleq_u8(lane, vdupq_n_u8(0x1f));
-                let tab = vceqq_u8(lane, vdupq_n_u8(b'\t'));
-                vorrq_u8(vbicq_u8(ctl, tab), vceqq_u8(lane, vdupq_n_u8(0x7f)))
-            } else if CLASS != super::DIGITS {
-                let lo = vqtbl1q_u8(vld1q_u8(nibbles.as_ptr()), vandq_u8(lane, vdupq_n_u8(15)));
-                let hi = vqtbl1q_u8(
-                    vld1q_u8([1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0].as_ptr()),
-                    vshrq_n_u8::<4>(lane),
-                );
-                vmvnq_u8(vtstq_u8(lo, hi))
-            } else {
-                vcgtq_u8(vsubq_u8(lane, vdupq_n_u8(b'0')), vdupq_n_u8(9))
-            };
-            Self(bad)
-        }
-    }
-
-    pub(super) fn group<const CLASS: u8>(group: &[[u8; 16]; 4]) -> Option<usize> {
-        let masks = group.each_ref().map(Self::new::<CLASS, 16>);
-        let [a, b, c, d] = masks;
-        // SAFETY: the selected target supports NEON.
-        let present = unsafe { vmaxvq_u8(vorrq_u8(vorrq_u8(a.0, b.0), vorrq_u8(c.0, d.0))) != 0 };
-        if present { super::first(masks) } else { None }
-    }
-
-    fn bits(self) -> u64 {
-        // SAFETY: each store and load fits its full local array under NEON.
-        unsafe {
-            let mut words = [0; 8];
-            vst1q_u16(words.as_mut_ptr(), vreinterpretq_u16_u8(self.0));
-            let words = words.map(u16::from_le);
-            let pairs = vshrn_n_u16::<4>(vld1q_u16(words.as_ptr()));
-            let mut bytes = [0; 8];
-            vst1_u8(bytes.as_mut_ptr(), pairs);
-            u64::from_le_bytes(bytes)
-        }
-    }
-
-    pub(super) fn first<const WIDTH: usize>(self) -> Option<usize> {
-        let bits = self.bits() & (u64::MAX >> ((16 - WIDTH) * 4));
-        NonZero::new(bits).map(|n| (n.trailing_zeros() >> 2) as usize)
-    }
-
+    #[target_feature(enable = "neon")]
     pub(super) fn next<const CLASS: u8>(bytes: &[u8; 16], at: usize) -> Option<usize> {
-        let mask = Self::new::<CLASS, 16>(bytes);
-        let bits = mask.bits() & ((u64::MAX << (at * 4)) << 4);
-        NonZero::new(bits).map(|n| (n.trailing_zeros() >> 2) as usize)
+        let keep = (u64::MAX << (at * 4)) << 4;
+        offset(bits(classify::<CLASS, 16>(bytes)) & keep)
     }
+
+    #[target_feature(enable = "neon")]
+    pub(super) fn group<const CLASS: u8>(group: &[[u8; 16]; 4]) -> Option<usize> {
+        let masks = group.each_ref().map(|bytes| classify::<CLASS, 16>(bytes));
+        let [a, b, c, d] = masks;
+        if vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) != 0 {
+            super::first(masks.into_iter().map(|mask| offset(bits(mask))))
+        } else {
+            None
+        }
+    }
+}
+
+fn offset(bits: u64) -> Option<usize> {
+    NonZero::new(bits).map(|n| (n.trailing_zeros() >> 2) as usize)
+}
+
+#[target_feature(enable = "neon")]
+fn classify<const CLASS: u8, const WIDTH: usize>(bytes: &[u8; WIDTH]) -> uint8x16_t {
+    let lane = load(bytes);
+    let nibbles = const {
+        let mut table = [0; 16];
+        let mut i = 0;
+        while i < 128 {
+            table[i & 15] |= ((super::CLASSES[i] & CLASS != 0) as u8) << (i >> 4);
+            i += 1;
+        }
+        table
+    };
+    if CLASS == super::NAME {
+        vmvnq_u8(valid_mask(lane))
+    } else if CLASS == super::VALUE {
+        let ctl = vcleq_u8(lane, vdupq_n_u8(0x1f));
+        let tab = vceqq_u8(lane, vdupq_n_u8(b'\t'));
+        vorrq_u8(vbicq_u8(ctl, tab), vceqq_u8(lane, vdupq_n_u8(0x7f)))
+    } else if CLASS != super::DIGITS {
+        let lo = vqtbl1q_u8(load(&nibbles), vandq_u8(lane, vdupq_n_u8(15)));
+        let hi = vqtbl1q_u8(
+            load(&[1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]),
+            vshrq_n_u8::<4>(lane),
+        );
+        vmvnq_u8(vtstq_u8(lo, hi))
+    } else {
+        vcgtq_u8(vsubq_u8(lane, vdupq_n_u8(b'0')), vdupq_n_u8(9))
+    }
+}
+
+#[target_feature(enable = "neon")]
+fn bits(mask: uint8x16_t) -> u64 {
+    let bits = u128::from_le(vreinterpretq_p128_u8(mask));
+    let pairs = vshrn_n_u16::<4>(vreinterpretq_u16_u8(vector(bits)));
+    vget_lane_u64::<0>(vreinterpret_u64_u8(pairs))
+}
+
+#[target_feature(enable = "neon")]
+fn load<const WIDTH: usize>(bytes: &[u8; WIDTH]) -> uint8x16_t {
+    const { assert!(WIDTH == 8 || WIDTH == 16) };
+    let bits = if WIDTH == 16 {
+        u128::from_ne_bytes(bytes.as_chunks::<16>().0[0])
+    } else {
+        u128::from(u64::from_ne_bytes(bytes.as_chunks::<8>().0[0]))
+    };
+    vector(bits)
+}
+
+#[target_feature(enable = "neon")]
+fn vector(bits: u128) -> uint8x16_t {
+    vcombine_u8(vcreate_u8(bits as u64), vcreate_u8((bits >> 64) as u64))
 }
 
 #[target_feature(enable = "neon")]

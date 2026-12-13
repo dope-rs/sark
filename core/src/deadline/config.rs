@@ -1,7 +1,7 @@
 use std::{ops::Add, time};
 
 use dope_core::driver::schedule::clock;
-use o3::base::time::{Positive, Zero};
+use o3::base::{Zero, time::Positive};
 
 use crate::deadline;
 

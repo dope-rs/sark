@@ -1,4 +1,4 @@
-use core::{borrow::Borrow, mem, ops};
+use core::{mem, ops};
 use o3::buffer;
 use sark_http::{
     h1::head::line,
@@ -19,7 +19,7 @@ pub trait Fields<R: Schema> {
         input: &Self::Input<line::Request<S>, line::Parts>,
     ) -> Result<(), R::Error>;
 
-    fn parse_line<S: buffer::raw::Source, P: Borrow<line::Parts>>(
+    fn parse_line<S: buffer::raw::Source, P: line::Data>(
         headers: &mut R::RawHeaders,
         line: &line::Request<S, P>,
     ) -> Result<(), R::Error> {

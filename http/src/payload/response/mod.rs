@@ -13,9 +13,8 @@ use std::{
     marker::PhantomData,
 };
 
-use crate::field::storage::Lower;
 use crate::{
-    field,
+    field::{self, Lower},
     payload::{self, fixed},
 };
 use headers::{Application, list::List};
@@ -118,7 +117,7 @@ impl Encoded<false> {
         body: impl Encode,
         limit: usize,
     ) -> Result<storage::Owned, storage::BuildError<consume::Error>> {
-        use encoded::raw::Prepared as _;
+        use encoded::Prepared as _;
 
         (limit, body).build()
     }
@@ -264,7 +263,7 @@ impl Content {
         matches!(self, Self::Allowed | Self::Tunnel)
     }
 
-    pub fn has_length(self, status: Code) -> bool {
+    fn has_length(self, status: Code) -> bool {
         self == Self::Allowed || self == Self::Suppressed && status != Code::RESET_CONTENT
     }
 
@@ -282,12 +281,16 @@ impl Content {
         )
     }
 
+    pub fn is_counted<S: dispatch::Source<Kind>, Kind>(self, status: Code) -> bool {
+        S::remaining(&mut S::Count::default()).is_some() && self.has_length(status)
+    }
+
     pub fn length<S: dispatch::Source<Kind>, Kind>(
         self,
         status: Code,
         source: Option<&S>,
     ) -> Option<u64> {
-        if S::remaining(&mut S::Count::default()).is_some() && self.has_length(status) {
+        if self.is_counted::<S, Kind>(status) {
             Some(source.map_or(0, S::length))
         } else {
             None
@@ -316,6 +319,22 @@ impl Encode for Infallible {
     }
 }
 
+impl<const SHORT: bool> Encode for write::Digits<SHORT> {
+    const MAX_LEN: usize = if SHORT { 2 } else { 20 };
+
+    fn initializer(&self) -> Option<impl buffer::raw::Initializer + '_> {
+        Some(self)
+    }
+
+    fn encode<W>(self, out: &mut W) -> Result<(), consume::Error>
+    where
+        W: write::Init<Error = consume::Error>,
+    {
+        out.try_init(&self)?;
+        Ok(())
+    }
+}
+
 pub struct Response<'field, B = [u8; 0], T = (), S = Code, N = Lower<Cow<'field, str>, Application>>
 {
     pub(crate) status: S,
@@ -338,10 +357,6 @@ impl<'field, B, T, S, N> Response<'field, B, T, S, N> {
 
     pub fn body(&self) -> &B {
         &self.body
-    }
-
-    pub fn into_body(self) -> B {
-        self.body
     }
 
     pub fn with_body<U>(self, body: U) -> Response<'field, U, T, S, N> {

@@ -1,0 +1,33 @@
+use std::arch::aarch64;
+
+use crate::payload::sealed::crc::enabled::Enabled;
+
+#[derive(Clone, Debug)]
+pub(super) struct Kernel;
+
+impl Kernel {
+    pub(super) const AVAILABLE: Option<Self> = Some(Self);
+
+    pub(super) fn update(_: &Enabled, value: u32, bytes: &[u8]) -> u32 {
+        // SAFETY: this retained admission was created after detecting CRC support.
+        unsafe { update(value, bytes) }
+    }
+}
+
+#[target_feature(enable = "crc")]
+fn update(mut value: u32, bytes: &[u8]) -> u32 {
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    for block in blocks {
+        for word in block.as_chunks::<8>().0 {
+            value = aarch64::__crc32d(value, u64::from_le_bytes(*word));
+        }
+    }
+    let (words, tail) = tail.as_chunks::<8>();
+    for word in words {
+        value = aarch64::__crc32d(value, u64::from_le_bytes(*word));
+    }
+    for byte in tail {
+        value = aarch64::__crc32b(value, *byte);
+    }
+    value
+}

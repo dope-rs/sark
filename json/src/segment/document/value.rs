@@ -2,10 +2,10 @@ use o3::buffer::storage;
 
 use crate::{
     Error, Token,
+    bytes::sealed::Inline,
     segment::{
-        Stored, ValueKind,
+        Entry, Stored, ValueKind,
         input::{Input, Split},
-        state,
     },
 };
 
@@ -13,11 +13,11 @@ use crate::{
 /// Its validated kind and retained range survive every projection through this borrow.
 pub struct Value<'a, 'd> {
     input: &'a Input<'d>,
-    value: &'a state::Value,
+    value: &'a Entry,
 }
 
 impl<'a, 'd> Value<'a, 'd> {
-    pub(super) fn new(input: &'a Input<'d>, value: &'a state::Value) -> Self {
+    pub(super) fn new(input: &'a Input<'d>, value: &'a Entry) -> Self {
         Self { input, value }
     }
 
@@ -68,18 +68,6 @@ impl<'a, 'd> Value<'a, 'd> {
         self.materialize::<false>().map(crate::Raw::admitted)
     }
 
-    pub fn inline_plain<const N: usize>(&self) -> crate::Result<crate::Plain<Token<N>>> {
-        let token = match self.value.kind {
-            ValueKind::String { escapes: 0 } => self.inline::<N, true>(),
-            _ => Err(Error::Invalid),
-        };
-        token.map(crate::Plain::admitted)
-    }
-
-    pub fn inline_raw<const N: usize>(&self) -> crate::Result<crate::Raw<Token<N>>> {
-        self.inline::<N, false>().map(crate::Raw::admitted)
-    }
-
     pub(super) fn split(&self) -> crate::Result<Split<'d>> {
         let (Stored::Segments(span), ValueKind::Compound(last)) =
             (&self.value.stored, self.value.kind)
@@ -107,35 +95,33 @@ impl<'a, 'd> Value<'a, 'd> {
             _ => Err(Error::Invalid),
         }
     }
+}
 
-    fn inline<const N: usize, const QUOTED: bool>(&self) -> crate::Result<Token<N>> {
-        const { assert!(N <= u8::MAX as usize) }
-        let trim = usize::from(QUOTED);
+impl<const PLAIN: bool> Inline<PLAIN> for Value<'_, '_> {
+    fn token<const N: usize>(self) -> crate::Result<Token<N>> {
+        if PLAIN && !matches!(self.value.kind, ValueKind::String { escapes: 0 }) {
+            return Err(Error::Invalid);
+        }
+        let trim = usize::from(PLAIN);
+        let mut token = Token::default();
         match &self.value.stored {
             Stored::Bytes(span) | Stored::Frame(span) | Stored::Segments(span) => {
-                let mut token = Token::default();
                 let end = span.end - trim;
-                let mut cursor = span.content::<QUOTED>(self.input)?;
+                let mut cursor = span.content::<PLAIN>(self.input)?;
                 while cursor.absolute < end {
                     let chunk = cursor.chunk(self.input).ok_or(Error::Invalid)?;
                     let bytes = chunk.bytes();
                     let bytes = &bytes[..bytes.len().min(end - cursor.absolute)];
-                    for byte in bytes {
-                        token.push(*byte)?;
-                    }
+                    token.extend(bytes)?;
                     cursor.advance(chunk.advance(bytes));
                 }
-                Ok(token)
             }
             Stored::Copied(shared) => {
-                let mut token = Token::default();
                 let end = shared.len() - trim;
-                for byte in shared.as_ref().get(trim..end).ok_or(Error::Invalid)? {
-                    token.push(*byte)?;
-                }
-                Ok(token)
+                token.extend(shared.as_ref().get(trim..end).ok_or(Error::Invalid)?)?;
             }
-            _ => Err(Error::Invalid),
+            _ => return Err(Error::Invalid),
         }
+        Ok(token)
     }
 }

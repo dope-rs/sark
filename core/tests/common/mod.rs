@@ -1,19 +1,14 @@
-use core::{
-    convert::Infallible,
-    mem::{ManuallyDrop, MaybeUninit},
-};
+use core::convert::Infallible;
 use o3::{
     alloc,
-    base::Either,
     buffer::{
-        resident, segments,
+        pool, resident, segments,
         storage::{self, Shared},
     },
-    mem::slot,
 };
 use sark_core::body::{
     self, Segmented,
-    admit::{Buffered, Finished, Length, Open, Plan, Retention, Track},
+    admit::{self, Length, Plan, Retention},
     credit, flow,
 };
 
@@ -23,7 +18,6 @@ pub mod life;
 pub mod requests;
 pub mod schedule;
 
-pub const LIMITS: credit::Limits = credit::Limits::new(16, 4);
 pub const CREDIT: credit::Amount = credit::Amount::new(3, segments::Count::ONE);
 
 #[derive(Default)]
@@ -39,73 +33,106 @@ impl credit::Evidence for Trace {
     }
 }
 
-#[repr(C)]
-pub union BodyStorage<'d, C: flow::raw::Codec<'d>> {
-    open: ManuallyDrop<flow::raw::Receiver<'d, C, (), Infallible>>,
-    finished: ManuallyDrop<flow::raw::Receiver<'d, C, (), Infallible, Finished>>,
-    buffered: ManuallyDrop<flow::raw::Receiver<'d, C::Buffer, (), Infallible, Buffered>>,
+impl Trace {
+    pub fn released(&self, kind: credit::Disposition) {
+        let release = credit::Mutation::Released {
+            credit: CREDIT,
+            disposition: kind,
+        };
+        assert!(self.changes == [credit::Mutation::Reserved(CREDIT), release]);
+    }
 }
 
-type BodyLoan<'a, 'd, C, O> =
-    credit::raw::Loan<slot::Occupied<'a, flow::raw::Receiver<'d, C, (), Infallible>>, O>;
-type SeedError<'d> = Either<
-    alloc::Error,
-    flow::PushError<Option<segments::raw::Data<'d, (), Infallible>>, segments::Error>,
+pub struct Released<'a> {
+    pub pool: &'a pool::Pool,
+    pub available: Option<usize>,
+}
+
+impl credit::Evidence for Released<'_> {
+    type Change = credit::Mutation;
+
+    fn record(&mut self, change: Self::Change) {
+        if matches!(change, credit::Mutation::Released { .. }) {
+            self.available = Some(self.pool.available());
+        }
+    }
+}
+
+type Body<'d, C> = flow::Receiver<'d, C, (), Infallible>;
+type Joined<'d, C> = Result<
+    usize,
+    flow::PushError<
+        Option<segments::raw::Data<'d, (), Infallible>>,
+        <C as flow::Buffer<'d>>::JoinError,
+    >,
 >;
+type Inputs<'d, const N: usize> = [Option<storage::NonEmpty<Shared<resident::State<'d>>>>; N];
+type Seeded<'d, O, const N: usize> = (
+    credit::Loan<Body<'d, Segmented>, O>,
+    Result<[Joined<'d, Segmented>; N], alloc::Error>,
+);
 
-impl<'d, C> BodyStorage<'d, C>
-where
-    C: flow::raw::Buffer<'d>,
-{
-    pub fn start<'a, O: credit::Origin>(
-        storage: &'a mut MaybeUninit<Self>,
-        track: Track<Open>,
-        ledger: &credit::raw::Ledger<'_, O>,
-    ) -> BodyLoan<'a, 'd, C, O> {
-        let pointer = storage
-            .as_mut_ptr()
-            .cast::<flow::raw::Receiver<'d, C, (), Infallible>>();
-        // SAFETY: this one union owns both complete layouts at their common base.
-        let vacant = unsafe { slot::raw::Adopt::vacant(pointer) };
-        let owner =
-            flow::raw::Receiver::<'d, C, (), Infallible>::start(vacant, Default::default(), track);
-        owner.into_uninit();
-        // SAFETY: fresh zero-credit input belongs only to this ledger; the old
-        // occupied owner has relinquished destruction without moving its value.
-        unsafe { ledger.bind_mut(&mut *pointer).into_slot() }
-    }
-}
+pub struct Ingress;
 
-impl<'d> BodyStorage<'d, Segmented> {
-    pub fn retained(len: usize) -> Result<Track<Open>, body::Error> {
-        Plan::new(Retention::Retained, 16, Length::Known(len)).try_open(usize::MAX)
+impl Ingress {
+    const LIMITS: credit::Limits = credit::Limits::new(16, 4);
+
+    pub fn try_track(
+        mode: Retention,
+        len: usize,
+    ) -> Result<admit::Track<admit::Finished>, body::Error> {
+        Plan::new(mode, len, Length::Known(len)).try_admit(len, len)
     }
 
-    /// # Safety
-    /// The receiver is the fresh empty body returned by BodyStorage::start, with no data loans.
-    pub unsafe fn seed<O: credit::Origin, E: credit::Evidence>(
-        state: &mut BodyLoan<'_, 'd, Segmented, O>,
-        ledger: &mut credit::raw::Ledger<'_, O>,
-        event: &mut E,
+    pub fn try_three<'d, O: credit::Origin>(
+        declared: usize,
+        ledger: &mut credit::Ledger<'_, O>,
+        event: &mut impl credit::Evidence,
         source: storage::NonEmpty<Shared<resident::State<'d>>>,
-    ) -> Result<(), SeedError<'d>> {
+    ) -> Result<credit::Loan<Body<'d, Segmented>, O>, body::Error> {
+        let (body, result) = Self::try_retained(declared, ledger, event, [Some(source)])?;
+        assert!(matches!(result, Ok([Ok(3)])));
+        Ok(body)
+    }
+
+    pub fn try_seed<
+        'd,
+        C: flow::Buffer<'d>,
+        O: credit::Origin,
+        E: credit::Evidence,
+        const N: usize,
+    >(
+        mut loan: credit::Loan<&mut Body<'d, C>, O>,
+        ledger: &mut credit::Ledger<'_, O>,
+        event: &mut E,
+        inputs: Inputs<'d, N>,
+    ) -> Result<[Joined<'d, C>; N], alloc::Error> {
         let root = segments::raw::Header::try_new(segments::Plan {
             segments: 1,
             chains: 0,
-        })
-        .map_err(Either::Left)?;
-        // SAFETY: the receiver is empty and this contiguous owner has no foreign metadata key.
-        unsafe {
-            flow::raw::Receiver::join(
-                &mut state.reborrow(),
+        })?;
+        Ok(inputs.map(|source| {
+            flow::Receiver::join(
+                &mut loan,
                 ledger,
                 event,
-                Some(source.into()),
+                source.map(Into::into),
                 &root,
-                LIMITS,
-                LIMITS,
+                Self::LIMITS,
+                Self::LIMITS,
             )
-        }
-        .map_err(Either::Right)
+        }))
+    }
+
+    pub fn try_retained<'d, O: credit::Origin, E: credit::Evidence, const N: usize>(
+        len: usize,
+        ledger: &mut credit::Ledger<'_, O>,
+        event: &mut E,
+        inputs: Inputs<'d, N>,
+    ) -> Result<Seeded<'d, O, N>, body::Error> {
+        let track = Plan::new(Retention::Retained, 16, Length::Known(len)).try_open(usize::MAX)?;
+        let mut body = ledger.start(track);
+        let result = Self::try_seed(body.borrow(), ledger, event, inputs);
+        Ok((body, result))
     }
 }

@@ -1,9 +1,10 @@
 use std::ops::ControlFlow;
 
 use dope_test::alloc::Tracker;
-use o3::{
-    alloc,
-    buffer::{storage, write},
+use o3::alloc::Exhausted;
+use o3::buffer::{
+    storage::{AllocError, BuildError, alloc::Error::Allocation},
+    write,
 };
 use sark_http::payload::{owned, response::Body};
 
@@ -25,26 +26,25 @@ fn copies_within_capacity() {
             <&mut &[u8] as Body<'_>>::try_inline(&mut input, &mut write::raw::Slice::new(&mut out));
         assert!(matches!(result, Ok(ControlFlow::Break(5))));
         assert_eq!(out, source);
-        assert!(matches!(
+        let failed = AllocError::Alloc(Allocation(Exhausted));
+        assert_eq!(
             <&[u8] as Body<'_>>::try_inline(
                 source.as_slice(),
                 &mut write::raw::Slice::new(&mut out[..4]),
-            ),
-            Err(owned::Error::Storage(storage::AllocError::Exhausted(
-                alloc::Exhausted
-            )))
-        ));
-        assert!(matches!(
+            )
+            .err(),
+            Some(owned::Error::Storage(failed))
+        );
+        assert_eq!(
             Tracker::fail_after(0, || {
                 <&mut &[u8] as Body<'_>>::try_inline(
                     &mut input,
                     &mut write::raw::Slice::new(&mut out[..4]),
                 )
-            }),
-            Err(owned::Error::Build(storage::BuildError::Exhausted(
-                alloc::Exhausted
-            )))
-        ));
+            })
+            .err(),
+            Some(owned::Error::Build(BuildError::Storage(failed)))
+        );
         assert!(matches!(
             <&[u8] as Body<'_>>::try_inline(&[], &mut write::raw::Slice::new(&mut out)),
             Ok(ControlFlow::Continue(None))

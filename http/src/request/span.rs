@@ -1,6 +1,33 @@
 use core::{num::NonZero, ops};
 
-use crate::request::Target;
+use crate::request::{self, Target};
+use o3::base::num::bounded;
+
+pub(crate) const MAX_START: u32 = (1 << (u32::BITS - Target::FORM_BITS)) - 1;
+#[derive(Clone, Copy)]
+pub(crate) struct Start(pub(crate) bounded::raw::NonZeroU32<1, MAX_START>);
+
+impl From<NonZero<u8>> for Start {
+    fn from(first: NonZero<u8>) -> Self {
+        Self(bounded::raw::NonZeroU32::from_u16(first.into()))
+    }
+}
+
+impl Start {
+    pub(crate) fn checked(start: usize) -> Result<Self, request::Error> {
+        bounded::raw::NonZeroU32::from_usize(start)
+            .map(Self)
+            .ok_or(request::Error::OutOfBounds)
+    }
+
+    pub(crate) const fn offset(self) -> u32 {
+        self.0.get()
+    }
+
+    pub(crate) const fn to(self, end: u32) -> Span {
+        Span::pack(self.0.into_usize(), end - self.offset())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -84,6 +111,10 @@ impl Span {
 
     pub const fn end(self) -> usize {
         self.start() + self.len()
+    }
+
+    pub const fn slot(self) -> (NonZero<u32>, u32) {
+        (self.start_plus_one, self.len)
     }
 
     /// The range moved to a successor start its owner's growth check admitted.

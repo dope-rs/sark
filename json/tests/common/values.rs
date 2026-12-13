@@ -19,6 +19,7 @@ pub struct BorrowedText<'a> {
     pub raw: &'a [u8],
 }
 
+#[derive(Default)]
 #[sark_json::json(encode)]
 pub struct Sparse {
     pub count: Option<u64>,
@@ -29,6 +30,7 @@ pub struct Sparse {
     pub text: Text,
 }
 
+#[derive(Default)]
 #[sark_json::json(encode)]
 pub struct Text {
     pub name: Option<String>,

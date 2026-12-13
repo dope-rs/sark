@@ -2,9 +2,9 @@
 //! Encoding escapes percent and bytes outside printable ASCII. Decoding keeps
 //! malformed escapes literal and replaces each invalid UTF-8 byte with `?`.
 
-pub mod decoder;
+mod decoder;
 mod error;
 pub(crate) mod octet;
-mod scan;
 
+pub use decoder::Decoder;
 pub use error::Error;

@@ -2,18 +2,12 @@
 
 use std::{borrow::Cow, marker::PhantomData};
 
-use o3::alloc::{self, StrExt as _};
+use o3::alloc;
 
 pub(in crate::field) mod encoded;
-mod lower;
-mod name;
-mod sealed;
-mod value;
+mod owner;
 
-pub use lower::Lower;
-pub use name::Name;
-pub(crate) use sealed::Sealed;
-pub use value::Value;
+pub(super) use owner::Owner;
 
 /// Failure to validate and own one field component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,21 +16,14 @@ pub enum Error {
     Allocation(alloc::Exhausted),
 }
 
-fn try_own(value: Cow<'_, str>) -> Result<String, alloc::Exhausted> {
-    match value {
-        Cow::Borrowed(value) => value.try_to_owned(),
-        Cow::Owned(value) => Ok(value),
-    }
-}
-
 /// Immutable bytes while their field owner is shared.
-pub trait Bytes: Sealed {
+pub trait Bytes: Owner {
     fn as_bytes(&self) -> &[u8] {
         self.as_ref().as_bytes()
     }
 }
 
-impl<T: Sealed> Bytes for T {}
+impl<T: Owner> Bytes for T {}
 impl Bytes for str {}
 impl Bytes for [u8] {
     fn as_bytes(&self) -> &[u8] {

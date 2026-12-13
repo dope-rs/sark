@@ -82,27 +82,6 @@ fn rejects_invalid_names() {
 }
 
 #[test]
-fn rejects_request_pseudos() {
-    for fields in [
-        [
-            (head::Name::Method, b"GET".as_slice()),
-            (head::Name::Scheme, b"https"),
-            (head::Name::Path, b"/asset"),
-            (head::Name::Status, b"200"),
-        ],
-        [
-            (head::Name::Method, b"GET".as_slice()),
-            (head::Name::Scheme, b"https"),
-            (block::Name::classify(b"content-type").head(), b"text/plain"),
-            (head::Name::Path, b"/asset"),
-        ],
-    ] {
-        let (_, verdict) = H2_REQUEST.fields(&fields);
-        assert_eq!(verdict, Validation::Malformed);
-    }
-}
-
-#[test]
 fn rejects_response_pseudos() {
     let mut gate = H2_RESPONSE;
     let name = block::Name::classify(b"content-type").head();
@@ -130,16 +109,18 @@ fn rejects_response_pseudos() {
 
 #[test]
 fn validates_discarded() {
-    for value in [b"a\r\nb".as_slice(), b"a\0b", b" a", b"a\t"] {
+    for (value, split, expected) in [
+        (b"a\r\nb".as_slice(), 1, Validation::Malformed),
+        (b"a\0b", 1, Validation::Malformed),
+        (b" a", 1, Validation::Malformed),
+        (b"a\t", 1, Validation::Malformed),
+        (b"a\t b", 2, Validation::Valid),
+    ] {
         let mut scan = block::Value::new();
-        scan.extend(&value[..1]);
-        scan.extend(&value[1..]);
-        assert_eq!(scan.finish(), block::Validation::Malformed);
+        scan.extend(&value[..split]);
+        scan.extend(&value[split..]);
+        assert_eq!(scan.finish(), expected);
     }
-    let mut scan = block::Value::new();
-    scan.extend(b"a\t");
-    scan.extend(b" b");
-    assert_eq!(scan.finish(), block::Validation::Valid);
 }
 
 #[test]
@@ -166,23 +147,35 @@ fn required_request_fields() {
         (head::Name::Path, b"/asset"),
         (head::Name::Authority, b"example.test"),
     ];
-    for index in 0..3 {
+    let [method, scheme, path, _] = request;
+    let status = (head::Name::Status, b"200".as_slice());
+    let content = (
+        block::Name::classify(b"content-type").head(),
+        b"text/plain".as_slice(),
+    );
+    for fields in [
+        [method, scheme, path, status],
+        [method, scheme, content, path],
+    ] {
+        assert_eq!(H2_REQUEST.fields(&fields).1, Validation::Malformed);
+    }
+    let mut fields = Vec::with_capacity(request.len() + 1);
+    for (index, &field) in request[..3].iter().enumerate() {
         for repeat in [false, true] {
-            let mut fields = request.to_vec();
+            fields.clear();
+            fields.extend_from_slice(&request);
             if repeat {
-                fields.insert(index, request[index]);
+                fields.insert(index, field);
             } else {
                 fields.remove(index);
             }
-            let (_, verdict) = H2_REQUEST.fields(&fields);
-            assert_eq!(verdict, Validation::Malformed);
+            assert_eq!(H2_REQUEST.fields(&fields).1, Validation::Malformed);
         }
     }
     for (index, value) in [(0, b"bad method".as_slice()), (2, b""), (2, b"asset")] {
         let mut fields = request;
         fields[index].1 = value;
-        let (_, verdict) = H2_REQUEST.fields(&fields);
-        assert_eq!(verdict, Validation::Malformed);
+        assert_eq!(H2_REQUEST.fields(&fields).1, Validation::Malformed);
     }
 }
 

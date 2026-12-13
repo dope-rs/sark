@@ -179,7 +179,7 @@ impl<'a> Source<'a> for &'a [u8] {
     }
 
     fn name_port(self, started: bool) -> (Self, Self) {
-        scan::colon::<{ scan::REGISTERED }, { scan::DIGITS }>(self, started)
+        scan::colon(self, started)
     }
 }
 

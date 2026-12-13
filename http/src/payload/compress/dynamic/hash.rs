@@ -13,6 +13,10 @@ pub struct Seed {
 }
 
 impl Seed {
+    pub fn try_acquire() -> Result<Self, dope_core::Errno> {
+        Ok(Self::new(&driver::Seed::acquire()?))
+    }
+
     pub fn new(seed: &driver::Seed) -> Self {
         const DOMAIN: Namespace = Namespace::new(*b"sarkhttp");
         Self {
@@ -66,20 +70,8 @@ pub struct Digest {
 }
 
 impl Digest {
-    pub const fn words(self) -> [u64; 2] {
-        [self.name, self.exact]
-    }
-
     pub(super) const fn tags(self) -> [u32; 2] {
         [self.name as u32, self.exact as u32]
-    }
-
-    pub const fn name(self) -> u64 {
-        self.name
-    }
-
-    pub const fn exact(self) -> u64 {
-        self.exact
     }
 }
 
@@ -99,7 +91,7 @@ impl<'a> Probe<'a> {
         self.digest
     }
 
-    pub(super) const fn needle(self) -> Needle<'a> {
+    pub const fn needle(self) -> Needle<'a> {
         Needle {
             name: self.field.name,
             hash: self.digest.name,
@@ -117,10 +109,6 @@ pub struct Needle<'a> {
 impl<'a> Needle<'a> {
     pub const fn name(self) -> &'a [u8] {
         self.name
-    }
-
-    pub const fn hash(self) -> u64 {
-        self.hash
     }
 
     pub(super) const fn tag(self) -> u32 {

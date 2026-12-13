@@ -1,6 +1,8 @@
 pub mod common;
 
-use common::uri::{AUTHORITY_ONLY, BASE, IPV6, NAMES, PORTS, REJECTED_IPV6, RELATIVE, RESOLVED};
+use common::uri::{
+    AUTHORITY_ONLY, BASE, HTTP, IPV6, NAMES, PORTS, REJECTED_IPV6, RELATIVE, RESOLVED,
+};
 use dope_test::alloc::Tracker;
 use sark_http::uri::{
     self, Authority, Scheme, path,
@@ -26,15 +28,15 @@ fn borrows_absolute_parts() {
 
 #[test]
 fn canonicalizes_paths() {
-    let root = (Absolute::parse("https://example.test")).expect("test operation must succeed");
-    let target = (Target::new("example.test", root.origin())).expect("test operation must succeed");
-    assert_eq!(target.path(), "/");
-
-    let query =
-        (Absolute::parse("https://example.test?node=1")).expect("test operation must succeed");
-    let target =
-        (Target::new("example.test", query.origin())).expect("test operation must succeed");
-    assert_eq!(target.path_query(), "/?node=1");
+    for (input, expected) in [
+        ("https://example.test", "/"),
+        ("https://example.test?node=1", "/?node=1"),
+    ] {
+        let parsed = Absolute::parse(input).expect("absolute URI");
+        let target = Target::new("example.test", parsed.origin()).expect("target");
+        assert_eq!(target.path(), "/");
+        assert_eq!(target.path_query(), expected);
+    }
 }
 
 #[test]
@@ -51,14 +53,12 @@ fn rejects_invalid_uris() {
         Absolute::parse("wss://user@example.test/tickets"),
         Err(Error::UserInfo)
     ));
-    assert_eq!(
-        "/tickets".parse::<Target>(),
-        Err(Error::Authority(uri::Error::InvalidHost))
-    );
-    assert_eq!(
-        "https:///tickets".parse::<Target>(),
-        Err(Error::Authority(uri::Error::Empty))
-    );
+    for (input, cause) in [
+        ("/tickets", uri::Error::InvalidHost),
+        ("https:///tickets", uri::Error::Empty),
+    ] {
+        assert_eq!(input.parse::<Target>(), Err(Error::Authority(cause)));
+    }
 }
 
 #[test]
@@ -150,7 +150,10 @@ fn consumes_owned_plan() {
             true,
         ),
     ] {
-        for capacity in [source.len(), expected.len(), expected.len() + 16] {
+        let parsed = expected.parse::<Target>().expect("canonical target");
+        let short = (source.len() < expected.len()).then_some(source.len());
+        let sizes = [expected.len(), expected.len() + 16];
+        for capacity in short.into_iter().chain(sizes) {
             let mut owned = String::with_capacity(capacity);
             owned.push_str(source);
             let pointer = owned.as_ptr();
@@ -174,35 +177,19 @@ fn consumes_owned_plan() {
                 assert_eq!(target.as_ref().as_ptr(), pointer);
             }
             assert_eq!(target.as_ref(), expected);
-            assert_eq!(
-                target,
-                expected.parse::<Target>().expect("canonical target")
-            );
+            assert_eq!(target, parsed);
         }
     }
 }
 
 #[test]
 fn normalizes_authorities() {
-    let same = |left, right, scheme| {
-        (Authority::parse(left))
-            .expect("test operation must succeed")
-            .is_same(
-                (Authority::parse(right)).expect("test operation must succeed"),
-                scheme,
-            )
-    };
-    assert!(same(b"EXAMPLE.com:080", b"example.com", Scheme::Http));
-    assert!(same(b"%65xample.com", b"example.com", Scheme::Https,));
-    assert!(same(
-        b"[2001:0db8::1]:0443",
-        b"[2001:db8:0:0::1]",
-        Scheme::Https,
-    ));
-    assert!(!same(b"example.com:81", b"example.com", Scheme::Http,));
-    for &(left, right, equal) in NAMES {
-        for (left, right) in [(left, right), (right, left)] {
-            assert_eq!(same(left, right, Scheme::Https), equal);
+    for (scheme, pairs) in [(Scheme::Http, HTTP), (Scheme::Https, NAMES)] {
+        for &(left, right, equal) in pairs {
+            let left = Authority::parse(left).expect("left authority");
+            let right = Authority::parse(right).expect("right authority");
+            assert_eq!(left.is_same(right, scheme), equal);
+            assert_eq!(right.is_same(left, scheme), equal);
         }
     }
 }
@@ -280,18 +267,24 @@ fn absolute_separator() {
 
 #[test]
 fn resolves_once() {
-    for &(base, relative, expected) in RESOLVED {
-        let base = Target::parse(base).expect("base target");
-        let relative = Relative::parse(relative).expect("relative target");
-        let (resolved, usage) = Tracker::usage(|| relative.resolve(&base));
-        let resolved = resolved.expect("resolved target");
-        assert_eq!(usage, (1, expected.len()));
-        assert_eq!(resolved.as_ref(), expected);
-        let expected = Target::parse(expected).expect("expected target");
-        assert_eq!(resolved.path(), expected.path());
-        assert_eq!(resolved.path_query(), expected.path_query());
-        assert_eq!(resolved.host_raw(), expected.host_raw());
-        assert_eq!(resolved.scheme_str(), expected.scheme_str());
+    assert_eq!(
+        Relative::parse("é").err(),
+        Some(Error::Origin(path::Error::Byte { at: 0, byte: 0xc3 }))
+    );
+    for cases in RESOLVED.chunk_by(|a, b| a.0 == b.0) {
+        let base = Target::parse(cases[0].0).expect("base target");
+        for &(_, relative, expected) in cases {
+            let relative = Relative::parse(relative).expect("relative target");
+            let (resolved, usage) = Tracker::usage(|| relative.resolve(&base));
+            let resolved = resolved.expect("resolved target");
+            assert_eq!(usage, (1, expected.len()));
+            assert_eq!(resolved.as_ref(), expected);
+            let expected = Target::parse(expected).expect("expected target");
+            assert_eq!(resolved.path(), expected.path());
+            assert_eq!(resolved.path_query(), expected.path_query());
+            assert_eq!(resolved.host_raw(), expected.host_raw());
+            assert_eq!(resolved.scheme_str(), expected.scheme_str());
+        }
     }
 }
 

@@ -9,48 +9,6 @@ use sark_http::h1::head::{Boundary, Limit, ParseError, request, response};
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn request_splits() {
-    let wire = b"POST /items?q=1 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbody";
-    let head_len = wire.len() - b"body".len();
-    let fields = [
-        (b"Host".as_slice(), b"example.test".as_slice()),
-        (b"Content-Length".as_slice(), b"4".as_slice()),
-        (b"Connection".as_slice(), b"keep-alive".as_slice()),
-    ];
-    for split in 0..=head_len {
-        let mut state = scan::State::new(wire[..split].to_vec(), Limit::DEFAULT);
-        let mut seen = 0;
-        let parts = 'parse: {
-            for turn in 0..2 {
-                if turn != 0 {
-                    state.try_extend(&wire[split..]).expect("remaining head");
-                }
-                while let Some(field) = state.read::<()>().expect("valid fragment") {
-                    assert_eq!(
-                        Some((field.name(), field.value())),
-                        fields.get(seen).copied(),
-                        "field {seen} at split {split}"
-                    );
-                    seen += 1;
-                }
-                state = match state.finish() {
-                    scan::Progress::More(state) => state,
-                    scan::Progress::Complete(parts) => break 'parse Some(parts),
-                };
-            }
-            None
-        }
-        .expect("complete head");
-        assert_eq!(parts.wire_len().get() as usize, head_len, "split {split}");
-        assert_eq!(
-            parts.as_ref().line(),
-            (b"POST".as_slice(), b"/items?q=1".as_slice())
-        );
-        assert_eq!(seen, 3, "split {split}");
-    }
-}
-
-#[test]
 fn response_splits() {
     let wire =
         b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\nnext";
@@ -62,7 +20,7 @@ fn response_splits() {
     for split in 0..=head_len {
         let mut source =
             response::State::new(wire[..split].to_vec(), Method::Other, Limit::DEFAULT);
-        let mut seen = 0;
+        let mut expected = fields.iter().copied();
         for turn in 0..2 {
             if turn != 0 {
                 source.try_extend(&wire[split..]).expect("remaining head");
@@ -71,10 +29,9 @@ fn response_splits() {
             while let Some(field) = progress.read::<()>().expect("fragment") {
                 assert_eq!(
                     Some((field.name(), field.value())),
-                    fields.get(seen).copied(),
-                    "field {seen} at split {split}"
+                    expected.next(),
+                    "field at split {split}"
                 );
-                seen += 1;
             }
             if progress.parts().is_some() {
                 break;
@@ -84,7 +41,7 @@ fn response_splits() {
         let parts = progress.parts().expect("complete response");
         assert_eq!(parts.wire_len().get() as usize, head_len, "split {split}");
         assert_eq!(parts.status().as_u16(), 204);
-        assert_eq!(seen, 2, "split {split}");
+        assert!(expected.next().is_none(), "split {split}");
         assert!(progress.read::<()>().expect("completed parser").is_none());
         assert_eq!(
             progress.parts().expect("retained completion").wire_len(),
@@ -97,32 +54,45 @@ fn response_splits() {
 fn request_grammar() {
     let cases = [
         (
+            b"POST /items?q=1 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbody".as_slice(),
+            true,
+            b"body".len(),
+        ),
+        (
             b"GET / HTTP/1.1\r\nHost: example.test\r\nX-abcdefghijklmnopqrstuvwxyz0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ: 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n\r\n".as_slice(),
             true,
+            0,
         ),
-        (b"GET / HTTP/1.1\r\nHost: example.test\r\n Folded: no\r\n\r\n".as_slice(), false),
-        (b"GET / HTTP/1.1\r\nHost: example.test\n\n".as_slice(), false),
-        (b"GET / HTTP/1.1\r\nHost: example.test\r\nX-A: a\0b\r\n\r\n".as_slice(), false),
-        (b"GET / HTTP/1.1\r\nHost: example.test\r".as_slice(), false),
+        (b"GET / HTTP/1.1\r\nHost: example.test\r\n Folded: no\r\n\r\n", false, 0),
+        (b"GET / HTTP/1.1\r\nHost: example.test\n\n", false, 0),
+        (b"GET / HTTP/1.1\r\nHost: example.test\r\nX-A: a\0b\r\n\r\n", false, 0),
+        (b"GET / HTTP/1.1\r\nHost: example.test\r", false, 0),
     ];
-    for (wire, accepted) in cases {
+    for (wire, accepted, tail) in cases {
+        let end = wire.len() - tail;
         let mut parser = scan::State::new(wire, Limit::DEFAULT);
         let mut whole = Vec::new();
-        let complete = 'parse: {
-            loop {
-                match parser.field::<()>() {
-                    Ok(Some(field)) => whole.push((field.name_span(), field.value_span())),
-                    Ok(None) => break,
-                    Err(_) => break 'parse false,
+        let complete = loop {
+            match parser.field::<()>() {
+                Ok(Some(field)) => whole.push(field),
+                Ok(None) => {
+                    break matches!(parser.finish(), scan::Progress::Complete(head)
+                        if head.wire_len().get() as usize == end);
                 }
+                Err(_) => break false,
             }
-            matches!(parser.finish(), scan::Progress::Complete(head)
-                if head.wire_len().get() as usize == wire.len())
         };
         assert_eq!(complete, accepted);
-        for split in 0..=wire.len() {
+        if tail != 0 {
+            assert!(whole.iter().map(|field| (field.name(), field.value())).eq([
+                (b"Host".as_slice(), b"example.test".as_slice()),
+                (b"Content-Length", b"4"),
+                (b"Connection", b"keep-alive"),
+            ]));
+        }
+        for split in 0..=end {
             let mut state = scan::State::new(wire[..split].to_vec(), Limit::DEFAULT);
-            let mut part = Vec::new();
+            let mut expected = whole.iter();
             let split_ok = 'parse: {
                 for turn in 0..2 {
                     if turn != 0 {
@@ -130,7 +100,10 @@ fn request_grammar() {
                     }
                     loop {
                         match state.read::<()>() {
-                            Ok(Some(field)) => part.push((field.name_span(), field.value_span())),
+                            Ok(Some(field)) => assert!(
+                                expected.next() == Some(&field),
+                                "field at split {split}: {wire:?}"
+                            ),
                             Ok(None) => break,
                             Err(error) => {
                                 assert!(!matches!(error, ParseError::Sink(())));
@@ -143,14 +116,23 @@ fn request_grammar() {
                     state = match state.finish() {
                         scan::Progress::More(state) => state,
                         scan::Progress::Complete(head) => {
-                            break 'parse head.wire_len().get() as usize == wire.len();
+                            if tail != 0 {
+                                assert_eq!(
+                                    head.as_ref().line(),
+                                    (b"POST".as_slice(), b"/items?q=1".as_slice())
+                                );
+                            }
+                            break 'parse head.wire_len().get() as usize == end;
                         }
                     };
                 }
                 false
             };
             assert_eq!(split_ok, complete, "split {split}: {wire:?}");
-            assert_eq!(part, whole, "field spans at split {split}: {wire:?}");
+            assert!(
+                expected.next().is_none(),
+                "missing field at split {split}: {wire:?}"
+            );
         }
     }
 }
@@ -178,23 +160,15 @@ fn response_borrows_owner() {
 fn start_line_limit() {
     let wire = b"GET /\r";
     let limit = Limit::DEFAULT.with_bytes(5);
-    assert!(matches!(
-        request::Parts::scan(wire, limit),
-        Err(ParseError::Boundary(Boundary::TooLarge {
-            actual: 7,
-            limit: 5
-        }))
-    ));
+    let cause = ParseError::Boundary(Boundary::TooLarge {
+        actual: 7,
+        limit: 5,
+    });
+    assert_eq!(request::Parts::scan(wire, limit).err(), Some(cause));
     let mut state = scan::State::new(wire[..5].to_vec(), limit);
     assert!(state.read::<()>().expect("partial line").is_none());
     state.try_extend(&wire[5..]).expect("remaining line");
-    assert!(matches!(
-        state.read::<()>(),
-        Err(ParseError::Boundary(Boundary::TooLarge {
-            actual: 7,
-            limit: 5
-        }))
-    ));
+    assert_eq!(state.read::<std::convert::Infallible>().err(), Some(cause));
     assert_eq!(state.as_ref(), wire);
 }
 
@@ -256,13 +230,26 @@ fn copy_preserves_progress() {
 }
 
 #[test]
-fn copy_rejects_prefix() {
+fn rejected_copy_retries() {
+    use o3::buffer::storage::inline;
     let source = b"GET / HTTP/1.1\r\nHost: example.test\r\n";
     let state = scan::State::new(source.as_slice(), Limit::DEFAULT);
+    let target = inline::Bytes::<4>::new();
+    let (result, activity) = Tracker::measure(|| state.try_copy(target));
+    assert_eq!(activity, [0; 4]);
+    let (target, cause) = result.err().expect("the prefix exceeds the destination");
+    let CopyError::Write(cause) = cause else {
+        panic!("the empty destination fails only its write admission");
+    };
+    let (required, room) = cause.into_parts();
+    assert_eq!((required.get(), room), (source.len(), 4));
+    assert_eq!(state.as_ref(), source);
+    assert!(target.is_empty());
+
     let target = vec![b'x'];
     let (result, activity) = Tracker::measure(|| state.try_copy(target));
     assert_eq!(activity, [0; 4]);
-    let (target, cause) = result.err().expect("nonempty destination rejects relocation");
+    let (target, cause) = result.err().expect("nonempty destination");
     assert_eq!(state.as_ref(), source);
     assert_eq!(target, b"x");
     assert!(matches!(cause, CopyError::Prefix(len) if len.get() == 1));
@@ -274,23 +261,4 @@ fn copy_rejects_prefix() {
         .expect("complete the original head");
     while state.read::<()>().expect("retained head").is_some() {}
     assert!(matches!(state.finish(), scan::Progress::Complete(_)));
-}
-
-#[test]
-fn copy_rejects_capacity() {
-    use o3::buffer::storage::inline;
-    let prefix = b"GET / HTTP/1.1\r\nHost: example.test\r\n";
-    let state = scan::State::new(prefix.as_slice(), Limit::DEFAULT);
-    let target = inline::Bytes::<4>::new();
-    let (result, activity) = Tracker::measure(|| state.try_copy(target));
-    assert_eq!(activity, [0; 4]);
-    let (target, cause) = result.err().expect("the prefix exceeds the destination");
-    let CopyError::Write(cause) = cause else {
-        panic!("the empty destination fails only its write admission");
-    };
-    let (required, room) = cause.into_parts();
-    assert_eq!(required.get(), prefix.len());
-    assert_eq!(room, 4);
-    assert_eq!(state.as_ref(), prefix);
-    assert!(target.is_empty());
 }

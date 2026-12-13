@@ -1,18 +1,21 @@
 use core::{convert::Infallible, fmt};
 
 use dope_core::driver::schedule::clock;
-use o3::depot::{
-    capacity,
-    heap::{self, keyed},
-    map,
+use o3::{
+    buffer::hold,
+    depot::{
+        capacity,
+        heap::{self, keyed},
+        map,
+    },
 };
 
 use crate::{
     deadline::{
         Action, Agenda, Book, Lane, Phase, Poll, Scheduled,
         config::Config,
-        staging::{Fit, Staging},
-        timeline::{Timeline, Transition},
+        staging::{Fit, Staging, Store},
+        timeline::{Expiry, Timeline, Transition},
     },
     life::{self, audit, exchange},
     manifold,
@@ -49,6 +52,7 @@ pub trait Policy<'d, K> {
 pub trait State<'d, K> {
     const ENABLED: bool;
     type Due;
+    type Staged: Store<K>;
 
     fn transition(
         &mut self,
@@ -57,7 +61,9 @@ pub trait State<'d, K> {
         now: clock::Moment<'d>,
     ) -> Result<Change, keyed::Error<K>>;
     fn config(&self) -> Option<&Config>;
-    fn is_fresh(&self, key: K) -> bool;
+    fn take_open(&mut self, _: K) -> Option<Change> {
+        None
+    }
     fn admit(&mut self, key: K, draft: Draft<'d>) -> Result<Change, keyed::Error<K>>;
     fn set_total(&mut self, key: K, at: clock::Deadline<'d>) -> Result<(), keyed::Error<K>>;
     fn cancel(&mut self, key: K) -> Change;
@@ -72,7 +78,7 @@ pub trait Transitions<K> {
     fn cancel(&mut self, key: K);
 }
 
-pub struct Control<'d, K: manifold::raw::Key> {
+pub struct Control<'d, K: manifold::Key> {
     config: Config,
     book: Agenda<K, clock::Deadline<'d>, Infallible>,
 }
@@ -80,13 +86,13 @@ pub struct Control<'d, K: manifold::raw::Key> {
 #[derive(Clone, Copy)]
 pub struct Draft<'d>(Timeline<clock::Deadline<'d>>);
 
-pub struct Project<'a, 'd, M, S, K> {
+pub struct Project<'a, 'd, M, S: State<'d, K>, K> {
     pub mode: &'a mut M,
     state: &'a mut S,
     now: clock::Moment<'d>,
     change: Change,
     error: Option<keyed::Error<K>>,
-    staged: Staging<K>,
+    staged: S::Staged,
 }
 
 impl<'d, K> Policy<'d, K> for Disabled {
@@ -97,7 +103,7 @@ impl<'d, K> Policy<'d, K> for Disabled {
     }
 }
 
-impl<'d, K: manifold::raw::Key> Policy<'d, K> for Config {
+impl<'d, K: manifold::Key> Policy<'d, K> for Config {
     type State = Control<'d, K>;
 
     fn try_state(&self, capacity: capacity::Count) -> Result<Self::State, heap::Error> {
@@ -111,6 +117,7 @@ impl<'d, K: manifold::raw::Key> Policy<'d, K> for Config {
 impl<'d, K> State<'d, K> for () {
     const ENABLED: bool = false;
     type Due = Infallible;
+    type Staged = ();
 
     fn transition(
         &mut self,
@@ -123,10 +130,6 @@ impl<'d, K> State<'d, K> for () {
 
     fn config(&self) -> Option<&Config> {
         None
-    }
-
-    fn is_fresh(&self, _: K) -> bool {
-        false
     }
 
     fn admit(&mut self, _: K, _: Draft<'d>) -> Result<Change, keyed::Error<K>> {
@@ -154,23 +157,11 @@ impl<'d> Draft<'d> {
     pub(super) const EMPTY: Self = Self(Timeline::EMPTY);
 
     pub(super) fn step(&mut self, config: &Config, change: Transition, now: clock::Moment<'d>) {
-        let vacant = self.0.next().is_none();
-        match change {
-            Transition::BodyProgress if vacant => {}
-            Transition::BodyProgress => {
-                self.0.progress(config, now);
-            }
-            change => {
-                if vacant {
-                    self.0 = Timeline::EMPTY;
-                }
-                self.0.apply(config, change, now);
-            }
-        }
+        self.0.apply(config, change, now);
     }
 }
 
-impl<'d, K: manifold::raw::Key> Control<'d, K> {
+impl<'d, K: manifold::Key> Control<'d, K> {
     pub fn window(&self, phase: Phase, now: clock::Moment<'d>) -> Option<clock::Deadline<'d>> {
         self.config.deadline(phase, now)
     }
@@ -179,44 +170,28 @@ impl<'d, K: manifold::raw::Key> Control<'d, K> {
         Book::cancel_one(&mut self.book, key, Action::Expire(phase));
     }
 
-    pub fn since(&self, before: Option<clock::Deadline<'d>>) -> Change {
-        if before == State::deadline(self) {
-            Change::Unchanged
-        } else {
-            Change::Changed
-        }
-    }
-}
-
-impl<'d, K: manifold::raw::Key> State<'d, K> for Control<'d, K> {
-    const ENABLED: bool = true;
-    type Due = Due<K>;
-
-    fn transition(
+    pub fn step(
         &mut self,
         key: K,
         change: Transition,
         now: clock::Moment<'d>,
-    ) -> Result<Change, keyed::Error<K>> {
-        let before = State::deadline(self);
-        self.book.transition(key, &self.config, change, now)?;
-        Ok(self.since(before))
+    ) -> Result<(), keyed::Error<K>> {
+        self.book.transition(key, &self.config, change, now)
     }
 
-    fn config(&self) -> Option<&Config> {
-        Some(&self.config)
+    pub fn insert(&mut self, key: K, draft: Draft<'d>) -> Result<(), keyed::Error<K>> {
+        if let Some(next) = draft.0.next() {
+            self.install(key, draft, next)?;
+        }
+        Ok(())
     }
 
-    fn is_fresh(&self, _: K) -> bool {
-        true
-    }
-
-    fn admit(&mut self, key: K, draft: Draft<'d>) -> Result<Change, keyed::Error<K>> {
-        let phases = draft.0;
-        let Some(next) = phases.next() else {
-            return Ok(Change::Unchanged);
-        };
-        let before = State::deadline(self);
+    fn install(
+        &mut self,
+        key: K,
+        Draft(phases): Draft<'d>,
+        next: Expiry<clock::Deadline<'d>>,
+    ) -> Result<(), keyed::Error<K>> {
         let next = Scheduled::expire(next.at, next.phase);
         let lane = Lane { phases, wake: None };
         match self.book.heap.try_entry(key)? {
@@ -229,6 +204,44 @@ impl<'d, K: manifold::raw::Key> State<'d, K> for Control<'d, K> {
                 row.replace(next);
             }
         }
+        Ok(())
+    }
+
+    pub fn since(&self, before: Option<clock::Deadline<'d>>) -> Change {
+        if before == State::deadline(self) {
+            Change::Unchanged
+        } else {
+            Change::Changed
+        }
+    }
+}
+
+impl<'d, K: manifold::Key> State<'d, K> for Control<'d, K> {
+    const ENABLED: bool = true;
+    type Due = Due<K>;
+    type Staged = Staging<K>;
+
+    fn transition(
+        &mut self,
+        key: K,
+        change: Transition,
+        now: clock::Moment<'d>,
+    ) -> Result<Change, keyed::Error<K>> {
+        let before = State::deadline(self);
+        self.step(key, change, now)?;
+        Ok(self.since(before))
+    }
+
+    fn config(&self) -> Option<&Config> {
+        Some(&self.config)
+    }
+
+    fn admit(&mut self, key: K, draft: Draft<'d>) -> Result<Change, keyed::Error<K>> {
+        let Some(next) = draft.0.next() else {
+            return Ok(Change::Unchanged);
+        };
+        let before = State::deadline(self);
+        self.install(key, draft, next)?;
         Ok(self.since(before))
     }
 
@@ -275,7 +288,7 @@ where
             now,
             change: Change::Unchanged,
             error: None,
-            staged: Staging::EMPTY,
+            staged: S::Staged::EMPTY,
         }
     }
 
@@ -310,26 +323,10 @@ where
     }
 
     fn flush(&mut self) {
-        if S::ENABLED {
-            let (_, result) = self.staged.flush(self.state, self.now);
+        if let Some(staged) = self.staged.active() {
+            let (_, result) = staged.flush(self.state, self.now);
             self.apply(result);
         }
-    }
-
-    fn is_opening(state: &S, key: K, step: Transition) -> bool {
-        step == Transition::Open && state.is_fresh(key)
-    }
-
-    fn settle(&mut self, key: K, step: Transition) {
-        let (seat, flushed) = self.staged.flush(self.state, self.now);
-        let stepped = if Self::is_opening(self.state, key, step) {
-            seat.start(key, step);
-            Ok(Change::Unchanged)
-        } else {
-            self.state.transition(key, step, self.now)
-        };
-        self.apply(flushed);
-        self.apply(stepped);
     }
 }
 
@@ -341,14 +338,26 @@ where
     const ENABLED: bool = S::ENABLED;
 
     fn transition(&mut self, key: K, step: Transition) {
-        if !S::ENABLED {
+        let Some(staged) = self.staged.active() else {
             return;
-        }
-        match self.staged.append(key, step) {
-            Fit::Kept => {}
-            Fit::Vacant(seat) if Self::is_opening(self.state, key, step) => seat.start(key, step),
-            Fit::Vacant(_) | Fit::Held => self.settle(key, step),
-        }
+        };
+        let (seat, flushed) = match staged.append(key, step) {
+            Fit::Kept => return,
+            Fit::Vacant(seat) => (seat, Ok(Change::Unchanged)),
+            Fit::Held => staged.flush(self.state, self.now),
+        };
+        let stepped = match step {
+            Transition::Open => match self.state.take_open(key) {
+                Some(change) => Ok(change),
+                None => {
+                    seat.start(key, step);
+                    Ok(Change::Unchanged)
+                }
+            },
+            _ => self.state.transition(key, step, self.now),
+        };
+        self.apply(flushed);
+        self.apply(stepped);
     }
 
     fn cancel(&mut self, key: K) {
@@ -395,6 +404,10 @@ where
 
     fn observer(&mut self) -> Option<&mut Self::Observer> {
         Some(self)
+    }
+
+    fn ending(&mut self, exchange: exchange::Id<C, K>, charge: hold::Charge, linked: hold::Charge) {
+        self.mode.ending(exchange, charge, linked);
     }
 
     fn audit<F>(&mut self, conn: C, project: F)

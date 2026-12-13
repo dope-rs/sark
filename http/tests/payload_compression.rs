@@ -12,15 +12,8 @@ fn plain_uses_no_storage() {
     Tracker::no_alloc(|| {
         <() as Compression>::try_new().expect("plain construction is infallible");
         assert!(().encode(b"response").is_none());
+        assert!(matches!(().try_encode(b""), Err(Error::Unavailable)));
     });
-}
-
-#[test]
-fn fixed_capacity_boundary() {
-    let mut gzip = Gzip::try_new().expect("gzip storage");
-    let bytes = vec![b'x'; 262_036];
-    assert!(gzip.encode(&bytes[..262_035]).is_some());
-    assert!(gzip.encode(&bytes).is_none());
 }
 
 #[test]
@@ -52,12 +45,14 @@ fn required_members() {
 
 #[test]
 fn admission_failures() {
-    assert!(matches!(().try_encode(b""), Err(Error::Unavailable)));
     let mut gzip = Gzip::try_new().expect("gzip storage");
+    let bytes = vec![b'x'; 262_036];
+    assert!(gzip.encode(&bytes[..262_035]).is_some());
+    assert!(gzip.encode(&bytes).is_none());
     let held: [_; Gzip::SLOTS.get()] =
         array::from_fn(|_| gzip.try_encode(b"").expect("required member"));
     assert!(matches!(
-        gzip.try_encode(&vec![b'x'; 262_036]),
+        gzip.try_encode(&bytes),
         Err(Error::Input {
             actual: 262_036,
             limit: 262_035,
@@ -71,28 +66,17 @@ fn admission_failures() {
 #[test]
 fn reuses_released_output() {
     let mut gzip = Gzip::try_new().expect("gzip storage");
-    Tracker::no_alloc(|| {
-        let mut held: [_; Gzip::SLOTS.get()] = array::from_fn(|_| {
-            let output = gzip.encode(&[b'x'; 256]);
-            assert!(output.is_some());
-            output
-        });
-        assert!(gzip.encode(&[b'x'; 256]).is_none());
-        drop(held[0].take());
-        assert!(gzip.encode(&[b'x'; 256]).is_some());
-    });
-}
-
-#[test]
-fn keeps_unprofitable_plain() {
-    let mut gzip = Gzip::try_new().expect("gzip storage");
     let bytes = array::from_fn::<_, 256, _>(|index| index as u8);
+    let plain = [b'x'; 256];
     Tracker::no_alloc(|| {
         assert!(gzip.encode(b"response").is_none());
         assert!(gzip.encode(&[b'x'; 51]).is_none());
         assert!(gzip.encode(&[b'x'; 52]).is_some());
         assert!(gzip.encode(&bytes).is_none());
-        let output = gzip.encode(&[b'x'; 256]).expect("compressible body");
-        assert!(output.len() < 256);
+        let mut held: [_; Gzip::SLOTS.get()] =
+            array::from_fn(|_| Some(gzip.encode(&plain).expect("compressible body")));
+        assert!(gzip.encode(&plain).is_none());
+        assert!(held[0].take().expect("first slot").len() < plain.len());
+        assert!(gzip.encode(&plain).is_some());
     });
 }

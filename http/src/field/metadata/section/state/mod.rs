@@ -293,12 +293,12 @@ impl<P: rules::Plan, C: block::Initial> Decoder<P, C> {
     pub(in crate::field::metadata) fn path(
         &mut self,
         value: record::Span<'_>,
-        start: usize,
+        span: ops::Range<usize>,
     ) -> rules::Retention {
         if self.core.control.validation() != block::Validation::Valid {
             return rules::Retention::Discard;
         }
-        let span = start..start + value.len();
+        let start = span.start;
         let bytes = value
             .as_slice()
             .filter(|_bytes| Target::check_start(start).is_ok());

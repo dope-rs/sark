@@ -1,10 +1,9 @@
 pub mod common;
 use std::{cell::Cell, ptr};
 
-use common::schedule::{remove::Reject, turns::Blocked, vacant::TryInsert as _};
+use common::schedule::{Drive as _, Rows, TURN, remove::Reject};
 use dope_test::alloc::Tracker;
-use o3::depot::{arena::slab::key, capacity, map};
-use sark_core::manifold::schedule::{self, Runtime};
+use sark_core::manifold::schedule::Activation;
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -12,37 +11,24 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn settle_control_failure() {
     for retain in [false, true] {
-        let mut run = Runtime::<key::Handle, Box<usize>, Blocked>::try_bounded(
-            map::Plan::fixed::<1>(),
-            capacity::Count::new(1),
-        )
-        .expect("bounded runtime fixture");
-        let key = key::Handle::from_parts(key::Parts::new(0, key::Generation::MIN));
+        let mut run = Rows::try_runtime::<_, 1>().expect("one row");
+        let key = Rows::key(0);
         let value = Box::new(7);
         let address = ptr::from_ref(&*value);
-        assert!(
-            run.try_insert(key, value, schedule::Activation::control(None))
-                .is_ok()
-        );
+        Rows::try_insert(&mut run, key, value, Activation::control(None)).expect("control owner");
         let dropped = Cell::new(false);
         let mut driver = Reject {
             calls: 0,
             settled: None,
-            repeat: false,
-            data: false,
             retain,
-            live: false,
             dropped: &dropped,
         };
-        let (report, allocs) = Tracker::count(|| driver.drive(&mut run));
-        assert_eq!(allocs, 0);
+        let measure = Tracker::begin();
+        let report = driver.drive(&mut run);
+        assert_eq!(measure.finish().allocations, 0);
         assert_eq!(driver.calls, 1);
-        assert!(driver.live);
         assert!(matches!(driver.settled, Some((7, 1, Err(13), true))));
-        assert!(!driver.repeat);
-        assert!(!driver.data);
-        assert_eq!(report.turns, 1);
-        assert_eq!(report.completed, 0);
+        assert!(report == TURN);
         assert!(!run.has_runnable());
         assert_eq!(
             run.get(key).map(|value| ptr::from_ref(&**value)),

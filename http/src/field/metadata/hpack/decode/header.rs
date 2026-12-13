@@ -1,16 +1,9 @@
-use o3::{
-    buffer::pool,
-    mem::{self, slot::Occupied},
-};
-
 use crate::field::metadata::{
     block::{self, Connect, Initial, Kind},
-    hpack::decode::{
-        self, Admission, Block, Decoder, Failure, decoder::lookup, limit, mode, phase::Phase, strings::Retention,
-    },
+    hpack::decode::{self, Admission, Failure, decoder::lookup, limit, mode, strings::Retention},
     lower::{self, Commit, Payload},
     section::{
-        rules,
+        self, rules,
         state::{
             complete,
             decode::{Final, Indexed, Sink},
@@ -22,95 +15,58 @@ use crate::field::metadata::{
 use crate::payload::compress::dynamic::insert::stages;
 use mode::{Facts, Index, Mode, Record, Route};
 
+type Lease<P> = <<P as section::Policy>::Block as storage::Block>::Format;
 type State<P, C> = <P as rules::Policy>::State<C>;
 
-pub struct Header<P: rules::Policy, C: Initial> {
+pub(super) struct Header<P: rules::Policy, C: Initial> {
     state: State<P, C>,
     writer: storage::Writer<P::Block>,
-    scratch: storage::Scratch,
 }
 
 impl<P: rules::Policy, C: Initial> Header<P, C> {
-    pub fn try_new(
-        lease: pool::Span,
-        kind: Kind,
-        connect: Connect,
-        mut scratch: storage::Scratch,
-    ) -> Result<Self, (storage::Scratch, lower::Error)> {
-        let writer = match storage::Writer::try_new(lease) {
-            Ok(writer) => writer,
-            Err(cause) => return Err((scratch, lower::Error::Capacity { cause })),
-        };
-        scratch.clear();
-        Ok(Self {
+    pub(super) fn new(writer: storage::Writer<P::Block>, kind: Kind, connect: Connect) -> Self {
+        Self {
             state: <P::State<C> as complete::Sink<P, C>>::new(kind, connect, block::Version::Two),
             writer,
-            scratch,
-        })
-    }
-
-    pub fn into_block(self, decoder: Decoder) -> Block<P, C> {
-        let budget = decoder.budget();
-        Block {
-            phase: Phase::new(decoder),
-            budget,
-            header: self,
         }
     }
 
-    pub fn decode<A: rules::Push>(
-        mut header: Occupied<'_, Self>,
-        mut decoder: Decoder,
-        input: &[u8],
-        idle: mem::raw::Vacant<'_, impl From<(Decoder, storage::Scratch)>>,
-    ) -> Result<(Final<P, C>, Admission), Failure<lower::Error>> {
-        let mut budget = decoder.budget();
-        decoder.dyn_table = decoder.core.decode_to::<Self, A>(
-            decoder.dyn_table,
-            input,
-            &mut budget,
-            header.get_mut(),
-        )?;
-        Self::finish(header, decoder, budget.admission, idle)
+    pub(super) fn step<'a>(&'a mut self, scratch: &'a mut storage::Scratch) -> Step<'a, P, C> {
+        Step {
+            state: &mut self.state,
+            writer: &mut self.writer,
+            scratch,
+        }
     }
 
     pub(super) fn finish(
-        header: Occupied<'_, Self>,
-        decoder: Decoder,
-        admit: Admission,
-        idle: mem::raw::Vacant<'_, impl From<(Decoder, storage::Scratch)>>,
-    ) -> Result<(Final<P, C>, Admission), Failure<lower::Error>> {
-        let Self {
-            state,
-            writer,
-            mut scratch,
-        } = header.into_inner();
-        let head = state
-            .seal(writer, &mut scratch)
-            .map_err(|cause| Failure::Sink(cause.into()))?;
-        idle.insert((decoder, scratch).into());
-        Ok((head, admit))
-    }
-
-    pub(super) fn recycle(self) -> storage::Scratch {
-        let Self {
-            state,
-            writer,
-            mut scratch,
-        } = self;
-        drop(state);
-        drop(writer);
-        scratch.clear();
-        scratch
+        self,
+        scratch: &mut storage::Scratch,
+    ) -> Result<Final<P, C>, Failure<lower::Error>> {
+        self.state
+            .seal(self.writer, scratch)
+            .map_err(|cause| Failure::Sink(cause.into()))
     }
 }
 
-pub(super) struct Active<R, D, S> {
+pub(super) struct Step<'a, P: rules::Policy, C: Initial> {
+    state: &'a mut State<P, C>,
+    writer: &'a mut storage::Writer<P::Block>,
+    scratch: &'a mut storage::Scratch,
+}
+
+type Current<P, C> = Mode<
+    <State<P, C> as complete::Sink<P, C>>::Rule,
+    <State<P, C> as Sink<P, C>>::Direct,
+    <State<P, C> as Sink<P, C>>::Scratch,
+>;
+
+pub(super) struct Active<P: rules::Policy, C: Initial> {
     facts: Facts,
-    state: Mode<R, D, S>,
+    state: Current<P, C>,
 }
 
-impl<P: rules::Policy, C: block::Initial> Header<P, C> {
+impl<P: rules::Policy, C: Initial> Step<'_, P, C> {
     fn string_error(cause: lower::StringError) -> decode::Failure<lower::Error> {
         match cause {
             lower::StringError::Bound(cause) => decode::Error::from(cause).into(),
@@ -121,22 +77,26 @@ impl<P: rules::Policy, C: block::Initial> Header<P, C> {
         }
     }
 
-    fn store<A: rules::Push, F: Commit<State<P, C>>>(&mut self, field: F, admit: Admission) {
+    fn store<A: rules::Push, F: Commit<State<P, C>, Lease<P>>>(
+        &mut self,
+        field: F,
+        admit: Admission,
+    ) {
         match admit {
             Admission::Admitted => {
-                field.commit::<A>(&mut self.state, &mut self.writer.lease, &mut self.scratch)
+                field.commit::<A>(self.state, &mut self.writer.lease, self.scratch)
             }
             Admission::Exceeded => {
-                field.cancel(&mut self.writer.lease, &mut self.scratch);
-                rules::Validate::value(&mut self.state, block::Validation::Malformed);
+                field.cancel(&mut self.writer.lease, self.scratch);
+                rules::Validate::value(self.state, block::Validation::Malformed);
             }
         }
     }
 
     fn cancel(&mut self, active: <Self as mode::Kind>::Active) {
         match active.state {
-            Mode::Direct(value) => value.cancel(&mut self.writer.lease, &mut self.scratch),
-            Mode::Scratch(value) => value.cancel(&mut self.writer.lease, &mut self.scratch),
+            Mode::Direct(value) => value.cancel(&mut self.writer.lease, self.scratch),
+            Mode::Scratch(value) => value.cancel(&mut self.writer.lease, self.scratch),
             Mode::Validate | Mode::IndexOnly | Mode::Buffered(_) => {}
         }
     }
@@ -147,7 +107,7 @@ impl<P: rules::Policy, C: block::Initial> Header<P, C> {
         name_len: usize,
         value: &block::Valued<'_>,
     ) {
-        rules::Validate::value(&mut sink.state, value.validation());
+        rules::Validate::value(sink.state, value.validation());
         budget.admit(name_len, value.span().len());
     }
 
@@ -161,11 +121,11 @@ impl<P: rules::Policy, C: block::Initial> Header<P, C> {
     ) -> Result<(), decode::Failure<lower::Error>> {
         match budget.admit(facts.len, value.span().len()) {
             Admission::Admitted => {
-                rules::Validate::value(&mut sink.state, value.validation());
+                rules::Validate::value(sink.state, value.validation());
                 complete::Sink::<P, C>::push::<A>(
-                    &mut sink.state,
-                    &mut sink.writer,
-                    &mut sink.scratch,
+                    sink.state,
+                    sink.writer,
+                    sink.scratch,
                     rule,
                     name.span(),
                     *value,
@@ -174,19 +134,15 @@ impl<P: rules::Policy, C: block::Initial> Header<P, C> {
                 .map_err(|cause| decode::Failure::Sink(cause.into()))
             }
             Admission::Exceeded => {
-                rules::Validate::value(&mut sink.state, block::Validation::Malformed);
+                rules::Validate::value(sink.state, block::Validation::Malformed);
                 Ok(())
             }
         }
     }
 }
 
-impl<P: rules::Policy, C: block::Initial> mode::Kind for Header<P, C> {
-    type Active = Active<
-        <State<P, C> as complete::Sink<P, C>>::Rule,
-        <State<P, C> as Sink<P, C>>::Direct,
-        <State<P, C> as Sink<P, C>>::Scratch,
-    >;
+impl<P: rules::Policy, C: Initial> mode::Kind for Step<'_, P, C> {
+    type Active = Active<P, C>;
     type Direct = <State<P, C> as Sink<P, C>>::Direct;
     type Scratch = <State<P, C> as Sink<P, C>>::Scratch;
     type Check = ();
@@ -208,7 +164,7 @@ impl<P: rules::Policy, C: block::Initial> mode::Kind for Header<P, C> {
     }
 
     fn validate(sink: &mut Self, (): (), value: block::Validation) {
-        rules::Validate::value(&mut sink.state, value);
+        rules::Validate::value(sink.state, value);
     }
 
     fn begin(
@@ -220,19 +176,14 @@ impl<P: rules::Policy, C: block::Initial> mode::Kind for Header<P, C> {
             (Index::Indexed, None) => Mode::IndexOnly,
             (Index::Plain | Index::Never, None) => Mode::Validate,
             (Index::Indexed, Some(name)) => {
-                match complete::Sink::<P, C>::select(&mut sink.state, name) {
+                match complete::Sink::<P, C>::select(sink.state, name) {
                     Indexed::Skip => Mode::IndexOnly,
                     Indexed::Buffered(rule) => Mode::Buffered(rule),
                 }
             }
             (Index::Plain | Index::Never, Some(name)) => sink
                 .state
-                .begin(
-                    &mut sink.writer,
-                    &mut sink.scratch,
-                    name,
-                    facts.index.indexing(),
-                )
+                .begin(sink.writer, sink.scratch, name, facts.index.indexing())
                 .map_err(decode::Failure::Sink)?,
         };
         Ok(Active { facts, state })
@@ -249,7 +200,7 @@ impl<P: rules::Policy, C: block::Initial> mode::Kind for Header<P, C> {
             len: name.span().len(),
             index: Index::Indexed,
         };
-        match complete::Sink::<P, C>::select(&mut sink.state, name) {
+        match complete::Sink::<P, C>::select(sink.state, name) {
             Indexed::Skip => {
                 Self::skip(sink, budget, facts.len, &value);
                 Ok(())
@@ -280,7 +231,7 @@ impl<P: rules::Policy, C: block::Initial> mode::Kind for Header<P, C> {
                 }
                 Record::Counted(len) => {
                     budget.exceed(facts.len, *len);
-                    rules::Validate::value(&mut sink.state, block::Validation::Malformed);
+                    rules::Validate::value(sink.state, block::Validation::Malformed);
                 }
             },
             Mode::Direct(value) => sink.store::<A, _>(value, budget.admit(facts.len, record.len())),
@@ -315,14 +266,14 @@ impl<P: rules::Policy, C: block::Initial> mode::Kind for Header<P, C> {
     }
 }
 
-impl<P: rules::Policy, C: Initial, F: Payload> mode::Output<Header<P, C>> for F {
+impl<'a, P: rules::Policy, C: Initial, F: Payload<Lease<P>>> mode::Output<Step<'a, P, C>> for F {
     fn write(
         &mut self,
-        sink: &mut Header<P, C>,
+        sink: &mut Step<'a, P, C>,
         cursor: &mut Cursor,
         bytes: &[u8],
     ) -> Result<(), Failure<lower::Error>> {
         self.feed(&mut sink.writer.lease, cursor, bytes)
-            .map_err(Header::<P, C>::string_error)
+            .map_err(Step::<P, C>::string_error)
     }
 }

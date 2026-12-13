@@ -1,8 +1,11 @@
 use crate::{
     Error,
-    segment::input::{Input, Position},
+    segment::{
+        input::{Input, Position},
+        sealed,
+    },
 };
-use o3::alloc::VecExt as _;
+use o3::alloc::Global;
 use std::{mem::replace, ops, task::Poll};
 
 /// A bounded transfer of an admitted range into its final owner table.
@@ -44,9 +47,10 @@ impl<'d> Split<'d> {
             next,
             end,
             output: Input {
-                parts: Vec::try_new((last.group - next.group + 1) as usize)
+                parts: Global
+                    .try_vec((last.group - next.group + 1) as usize)
                     .map_err(Error::Allocation)?,
-                extra: Vec::try_new(rows as usize).map_err(Error::Allocation)?,
+                extra: Global.try_vec(rows as usize).map_err(Error::Allocation)?,
                 len: 0,
                 admitted: true,
             },
@@ -58,9 +62,7 @@ impl<'d> Split<'d> {
         source: &Input<'d>,
         budget: &mut usize,
     ) -> crate::Result<Option<Input<'d>>> {
-        use crate::segment;
-
-        Ok(segment::raw::transfer(self, source, budget)?
+        Ok(sealed::transfer(self, source, budget)?
             .then(|| replace(&mut self.output, Input::empty())))
     }
 }

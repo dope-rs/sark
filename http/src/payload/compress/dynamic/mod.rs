@@ -82,10 +82,6 @@ impl Whole {
     const fn compact(self) -> u8 {
         self.0
     }
-
-    const fn from_packed(packed: u32) -> Self {
-        Self((packed >> field::NAME_LEN_BITS) as u8)
-    }
 }
 
 const _: () = assert!(core::mem::size_of::<Whole>() == 1);

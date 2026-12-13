@@ -1,56 +1,26 @@
-use std::num::NonZero;
-
-use o3::buffer::pool;
 use sark_http::{
     field::{
-        self, Indexing,
+        self, Indexing, Lower,
         metadata::map::{self, record::Entry},
-        storage::Lower,
     },
     literal,
     payload::response::headers::{self, Application},
 };
-
-use crate::common::field::blocks;
-
-pub trait Invalid: Sized {
-    fn try_invalid(len: NonZero<usize>) -> Result<Self, blocks::Error>;
-}
-
-impl Invalid for pool::Span {
-    fn try_invalid(len: NonZero<usize>) -> Result<Self, blocks::Error> {
-        let mut lease = pool::Span::try_new(len.get()).map_err(blocks::Error::Pool)?;
-        for _ in 1..len.get() {
-            lease
-                .try_append(&[0])
-                .map_err(blocks::Error::Write)?
-                .commit();
-        }
-        lease
-            .try_append(&[2])
-            .map_err(blocks::Error::Write)?
-            .commit();
-        Ok(lease)
-    }
-}
 
 pub const FIELDS: [Entry<'static>; 2] = [
     Entry::new(b"authorization", b"secret").with_index(Indexing::Never),
     Entry::new(b"x-generated", b"private").with_index(Indexing::Never),
 ];
 
-const GROUP_ENTRIES: [field::Entry<'static, Application>; 2] = [
+const fn entry<'a, const I: usize>() -> field::Entry<'a, Application> {
     field::Entry::new(
-        literal!(Lower::try_header(FIELDS[0].name)),
-        literal!(field::Value::try_bytes(FIELDS[0].value)),
+        literal!(Lower::try_header(FIELDS[I].name)),
+        literal!(field::Value::try_bytes(FIELDS[I].value)),
     )
-    .with_index(FIELDS[0].indexing),
-    field::Entry::new(
-        literal!(Lower::try_header(FIELDS[1].name)),
-        literal!(field::Value::try_bytes(FIELDS[1].value)),
-    )
-    .with_index(FIELDS[1].indexing),
-];
+    .with_index(FIELDS[I].indexing)
+}
+
+const GROUP_ENTRIES: [field::Entry<'static, Application>; 2] = [entry::<0>(), entry::<1>()];
 
 pub const GROUP: headers::Group<'static> = literal!(headers::Group::try_new(
     &GROUP_ENTRIES,

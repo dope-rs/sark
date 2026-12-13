@@ -47,10 +47,6 @@ impl State {
         self
     }
 
-    pub const fn finish(self, body: framing::RequestBody) -> Result<Decision, Error> {
-        self.for_version(Version::Eleven, body)
-    }
-
     pub(in crate::h1) const fn for_version(
         self,
         version: Version,

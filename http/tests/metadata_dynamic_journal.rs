@@ -1,77 +1,112 @@
 pub mod common;
 
-use common::field::dynamics::{Acquire as _, Direct as _, INVALID, Insert as _, NAME, SPACE, VALID};
-use o3::buffer::write::Sink;
+use common::field::dynamics::{Direct as _, INVALID, Insert as _, NAME, SPACE, VALID};
+use o3::{buffer::write::Sink, depot::map::ledger};
 use sark_http::{
     field::{
         head,
-        metadata::{block, map::record::Entry},
+        metadata::{
+            block::{
+                self, Validation,
+                Validation::{Malformed, Valid},
+            },
+            map::record::Entry,
+        },
     },
     payload::compress::dynamic::{
         hash::Seed,
         insert::stages,
         mode, plan,
-        table::delta::{self, buffer::Storage},
+        table::{
+            Table,
+            delta::{self, buffer::Storage},
+        },
     },
 };
 
 #[test]
 fn delta_searches_future() {
-    let result = plan::Plan::<mode::Direct>::new(68);
-    let plan = result.expect("test operation must succeed");
-    let mut base = (plan.try_table(plan.capacity(), Seed::try_acquire().expect("test entropy")))
-        .expect("test operation must succeed");
-    let mut storage = (Storage::try_new(68, 2)).expect("test operation must succeed");
-    assert!(base.insert(&mut storage, b"a", b"1") == Ok(()));
-    assert!(base.insert(&mut storage, b"b", b"2") == Ok(()));
+    let mut base = Table::try_direct(68).expect("base");
+    let mut storage = Storage::try_new(68, 2).expect("journal");
+    base.insert(&mut storage, b"a", b"1").expect("first");
+    base.insert(&mut storage, b"b", b"2").expect("second");
     let mut draft = delta::Draft::new(&mut base, &mut storage);
-    assert!(draft.is_newest(Entry::new(b"b", b"2")));
-    assert!(!draft.is_newest(Entry::new(b"b", b"1")));
+    assert_eq!(draft.newest(Entry::new(b"b", b"2")), Some(true));
+    assert_eq!(draft.newest(Entry::new(b"b", b"1")), Some(false));
 
-    for (name, value) in [(b"c".as_slice(), b"3".as_slice()), (b"d", b"4")] {
-        let mut query = draft.query(Entry::new(name, value));
-        assert!(query.try_insert::<true>() == Ok(()));
+    for entry in [Entry::new(b"c", b"3"), Entry::new(b"d", b"4")] {
+        draft.query(entry).try_insert::<true>().expect("stage");
     }
     for (name, value, relative) in [(b"d", b"4", 0), (b"c", b"3", 1)] {
         let field = Entry::new(name, value);
-        assert_eq!(draft.is_newest(field), relative == 0);
+        assert_eq!(draft.newest(field), Some(relative == 0));
         let query = draft.query(field);
         assert_eq!(query.exact_index(), Some(relative));
     }
     assert_eq!(draft.needle_index(b"c"), Some(1));
-    {
-        let query = draft.query(Entry::new(b"b", b"2"));
-        assert_eq!(query.exact_index(), None);
-    }
+    assert_eq!(draft.query(Entry::new(b"b", b"2")).exact_index(), None);
     let mut query = draft.query(Entry::new(b"e", b"55"));
-    let oldest = delta::Position::Staged(1);
-    assert_eq!(query.try_admit(oldest), Err(delta::Error::Eviction(oldest)));
-    assert!(query.try_insert::<true>() == Err(delta::Failure::Entries { len: 2, limit: 2 }));
+    let oldest = ledger::Position::Staged(1);
+    assert_eq!(
+        query.try_admit(oldest),
+        Err(ledger::Error::Eviction(oldest))
+    );
+    assert_eq!(
+        query.try_insert::<true>(),
+        Err(ledger::Failure::Entries { len: 2, limit: 2 })
+    );
     assert_eq!(draft.query(Entry::new(b"c", b"3")).exact_index(), Some(1));
 
     draft.finish().apply();
-    assert!(
-        (base.field(0))
-            .expect("test value must be present")
-            .name()
-            .span()
-            .is_equal(b"d")
-    );
-    assert!(
-        (base.field(1))
-            .expect("test value must be present")
-            .name()
-            .span()
-            .is_equal(b"c")
-    );
+    for (index, name) in [b"d", b"c"].into_iter().enumerate() {
+        let field = base.field(index).expect("retained");
+        assert!(field.name().span().is_equal(name));
+    }
+}
+
+#[test]
+fn journal_applies_once() {
+    let plan = plan::Plan::<mode::Direct>::new(102).expect("table plan");
+    let seed = Seed::try_acquire().expect("test entropy");
+    let mut origin = plan.try_table(102, seed.clone()).expect("origin");
+    let mut pending = Storage::try_new(2, 1).expect("journal");
+    let mut draft = delta::Draft::new(&mut origin, &mut pending);
+    let old = Entry::new(b"x", b"0");
+    draft.query(old).try_insert::<true>().expect("origin field");
+    draft.finish();
+
+    let table = plan.try_table(102, seed).expect("table");
+    let mut journal = delta::Journal::new(table, pending);
+    journal.apply();
+    let mut draft = journal.draft();
+    assert_eq!(draft.newest(old), None);
+    let kept = Entry::new(b"a", b"1");
+    draft.query(kept).try_insert::<true>().expect("field");
+    draft.finish();
+    journal.apply();
+    journal.apply();
+    let mut draft = journal.draft();
+    assert_eq!(draft.base(draft.needle(b"a"), 1), None);
+    draft.query(old).try_insert::<true>().expect("unpublished");
+    draft.finish();
+    let mut draft = journal.draft();
+    draft.query(old).try_insert::<true>().expect("abandoned");
+    journal.apply();
+    let mut draft = journal.draft();
+    assert_eq!(draft.newest(kept), Some(true));
+    draft
+        .query(old)
+        .try_insert::<true>()
+        .expect("before resize");
+    draft.finish();
+    journal.set_limit(34);
+    journal.apply();
+    assert_eq!(journal.draft().newest(kept), Some(true));
 }
 
 #[test]
 fn commits_retained_suffix() {
-    let plan = plan::Plan::<mode::Direct>::new(68).expect("table plan");
-    let mut table = plan
-        .try_table(68, Seed::try_acquire().expect("test entropy"))
-        .expect("table storage");
+    let mut table = Table::try_direct(68).expect("table");
     let mut pending = Storage::try_new(6, 3).expect("journal storage");
     for name in [b"a", b"b"] {
         table.insert(&mut pending, name, b"1").expect("insert");
@@ -104,175 +139,121 @@ fn commits_retained_suffix() {
 
 #[test]
 fn reuses_rollback_indices() {
-    let plan = plan::Plan::<mode::Direct>::new(128).expect("table plan");
-    let mut table = plan
-        .try_table(128, Seed::try_acquire().expect("test entropy"))
-        .expect("table storage");
+    let mut table = Table::try_direct(128).expect("table");
     let mut pending = Storage::try_new(128, 2).expect("journal storage");
     let mut draft = delta::Draft::new(&mut table, &mut pending);
-    assert!(
-        draft
-            .query(Entry::new(b"x-old", b"one"))
-            .try_insert::<true>()
-            .is_ok()
-    );
+    let old = Entry::new(b"x-old", b"one");
+    assert!(draft.query(old).try_insert::<true>().is_ok());
     draft.rollback();
 
     delta::Draft::new(&mut table, &mut pending).rollback();
     let mut draft = delta::Draft::new(&mut table, &mut pending);
-    assert_eq!(
-        draft.query(Entry::new(b"x-old", b"one")).exact_index(),
-        None
-    );
-    assert!(
-        draft
-            .query(Entry::new(b"x-new", b"two"))
-            .try_insert::<true>()
-            .is_ok()
-    );
+    assert_eq!(draft.newest(old), None);
+    assert_eq!(draft.query(old).exact_index(), None);
+    let new = Entry::new(b"x-new", b"two");
+    draft.query(new).try_insert::<true>().expect("reuse slot");
     draft.finish().apply();
 
     let mut draft = delta::Draft::new(&mut table, &mut pending);
-    assert_eq!(
-        draft.query(Entry::new(b"x-new", b"two")).exact_index(),
-        Some(0)
-    );
+    assert_eq!(draft.query(new).exact_index(), Some(0));
     draft.rollback();
 }
 
 #[test]
 fn rejects_before_publish() {
-    let plan = plan::Plan::<mode::Direct>::new(128).expect("table plan");
-    let mut table = plan
-        .try_table(128, Seed::try_acquire().expect("test entropy"))
-        .expect("table");
+    let mut table = Table::try_direct(128).expect("table");
     let mut pending = Storage::try_new(2, 2).expect("journal");
     let mut draft = delta::Draft::new(&mut table, &mut pending);
     assert_eq!(
-        draft
-            .query(Entry::new(b"a", &[0; 97]))
-            .try_insert::<true>(),
-        Err(delta::Failure::Capacity {
+        draft.query(Entry::new(b"a", &[0; 97])).try_insert::<true>(),
+        Err(ledger::Failure::Capacity {
             required: 130,
             limit: 128
         })
     );
+    let mut query = draft.query(Entry::new(b"a", b"bc"));
     assert_eq!(
-        draft.query(Entry::new(b"a", b"bc")).try_insert::<true>(),
-        Err(delta::Failure::Bytes {
+        query.try_insert::<true>(),
+        Err(ledger::Failure::Bytes {
             required: 3,
             limit: 2
         })
     );
-    assert_eq!(draft.query(Entry::new(b"a", b"bc")).exact_index(), None);
-    assert!(
-        draft
-            .query(Entry::new(b"a", b"b"))
-            .try_insert::<true>()
-            .is_ok()
-    );
+    assert_eq!(query.exact_index(), None);
+    draft
+        .query(Entry::new(b"a", b"b"))
+        .try_insert::<true>()
+        .expect("fits journal");
     draft.finish().apply();
     assert_eq!(table.entry_count(), 1);
-    assert!(
-        table
-            .field(0)
-            .expect("committed field")
-            .value()
-            .is_equal(b"b")
-    );
+    let field = table.field(0).expect("committed field");
+    assert!(field.value().is_equal(b"b"));
+}
+
+fn verdicts<M: mode::Kind>(table: &Table<M>, expected: &[Validation]) {
+    for (index, &verdict) in expected.iter().enumerate() {
+        let field = table.field(index).expect("entry");
+        assert_eq!(field.valued().validation(), verdict);
+    }
 }
 
 #[test]
 fn preserves_validation() {
-    let plan = plan::Plan::<mode::Direct>::new(128).expect("plan");
-    let mut table = plan
-        .try_table(128, Seed::try_acquire().expect("test entropy"))
-        .expect("table");
+    let mut table = Table::try_direct(128).expect("table");
     let mut pending = Storage::try_new(128, 2).expect("journal");
     table.insert(&mut pending, NAME, INVALID).expect("insert");
-    assert_eq!(
-        table.field(0).expect("entry").validation().validation(),
-        block::Validation::Malformed
-    );
+    verdicts(&table, &[Malformed]);
 
     let mut draft = delta::Draft::new(&mut table, &mut pending);
-    assert!(
+    for bytes in [VALID, INVALID] {
         draft
-            .query(Entry::new(NAME, VALID))
+            .query(Entry::new(NAME, bytes))
             .try_insert::<true>()
-            .is_ok()
-    );
-    assert!(
-        draft
-            .query(Entry::new(NAME, INVALID))
-            .try_insert::<true>()
-            .is_ok()
-    );
+            .expect("stage");
+    }
     draft.finish().apply();
-    assert_eq!(
-        table.field(0).expect("entry").validation().validation(),
-        block::Validation::Malformed
-    );
-    assert_eq!(
-        table.field(1).expect("entry").validation().validation(),
-        block::Validation::Valid
-    );
+    verdicts(&table, &[Malformed, Valid]);
 }
 
 #[test]
 fn revalidates_retained() -> Result<(), &'static str> {
-    let plan = plan::Plan::<mode::Staged>::new(128).expect("plan");
-    let ready = stages::Ready::new(plan.try_table(128).expect("table"));
+    let ready = stages::Ready::new(Table::try_staged(128).expect("table"));
     let stages::Begin::Name(mut name) = ready.begin() else {
         return Err("table must admit an insertion name");
     };
     assert!(name.push(NAME).is_ok());
     let mut value = name.finish().ok().expect("value");
-    assert!(value.push(INVALID).is_ok());
-    assert_eq!(value.validation(), block::Validation::Malformed);
+    value.push(INVALID).expect("malformed");
+    assert_eq!(value.validation(), Malformed);
     assert!(value.truncate(NAME.len() + VALID.len()).is_ok());
-    assert_eq!(value.validation(), block::Validation::Valid);
-    assert!(value.push(SPACE).is_ok());
-    assert_eq!(value.validation(), block::Validation::Malformed);
-    assert!(value.push(VALID).is_ok());
-    assert_eq!(value.validation(), block::Validation::Valid);
+    assert_eq!(value.validation(), Valid);
+    for (bytes, expected) in [(SPACE, Malformed), (VALID, Valid)] {
+        value.push(bytes).expect("extend");
+        assert_eq!(value.validation(), expected);
+    }
     let mut ready = value.commit();
-    assert_eq!(
-        ready.field(0).expect("entry").validation().validation(),
-        block::Validation::Valid
-    );
+    verdicts(&ready, &[Valid]);
     assert!(ready.edit().duplicate(0).is_ok());
-    assert_eq!(
-        ready.field(0).expect("entry").validation().validation(),
-        block::Validation::Valid
-    );
+    verdicts(&ready, &[Valid]);
     Ok(())
 }
 
 #[test]
 fn validates_copied_name() {
-    let plan = plan::Plan::<mode::Staged>::new(128).expect("plan");
-    let mut table = plan.try_table(128).expect("table");
+    let mut table = Table::try_staged(128).expect("table");
     table.try_insert(NAME, INVALID).expect("dynamic entry");
     assert!(table.edit().duplicate(0).is_ok());
-    assert_eq!(
-        table.field(0).expect("entry").validation().validation(),
-        block::Validation::Malformed
-    );
+    verdicts(&table, &[Malformed]);
     let name = table.try_begin().expect("name");
     let mut value = name.copy(0).ok().expect("copy");
     assert!(value.push(VALID).is_ok());
     value.commit();
-    assert_eq!(
-        table.field(0).expect("entry").validation().validation(),
-        block::Validation::Valid
-    );
+    verdicts(&table, &[Valid]);
 }
 
 #[test]
 fn preserves_name_classes() {
-    let plan = plan::Plan::<mode::Staged>::new(128).expect("plan");
-    let mut table = plan.try_table(128).expect("table");
+    let mut table = Table::try_staged(128).expect("table");
     for head in [
         head::Name::Invalid,
         head::Name::Method,
@@ -299,25 +280,24 @@ fn preserves_name_classes() {
         } else {
             head.wire()
         };
+        let proof = block::Name::classify(wire);
         for bytes in [VALID, INVALID] {
-            let proof = block::Name::classify(wire);
             table.try_insert(wire, bytes).expect("dynamic entry");
             let field = table.field(0).expect("entry");
             assert!(field.name().proof() == proof);
             let expected = if bytes == INVALID || proof.is_forbidden() {
-                block::Validation::Malformed
+                Malformed
             } else {
-                block::Validation::Valid
+                Valid
             };
-            assert_eq!(field.validation().validation(), expected);
+            assert_eq!(field.valued().validation(), expected);
         }
     }
 }
 
 #[test]
 fn rollback_keeps_name_scan() {
-    let plan = plan::Plan::<mode::Staged>::new(128).expect("plan");
-    let mut table = plan.try_table(128).expect("table");
+    let mut table = Table::try_staged(128).expect("table");
     let mut name = table.try_begin().expect("name");
     name.push(b"con").expect("prefix");
     let mut writer = name.writer();
@@ -327,8 +307,5 @@ fn rollback_keeps_name_scan() {
     name.finish().ok().expect("value").commit();
     let field = table.field(0).expect("entry");
     assert!(field.name().span().is_equal(b"connection"));
-    assert_eq!(
-        field.validation().validation(),
-        block::Validation::Malformed
-    );
+    assert_eq!(field.valued().validation(), Malformed);
 }

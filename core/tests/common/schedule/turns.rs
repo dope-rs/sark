@@ -1,7 +1,8 @@
 use std::num::NonZero;
 
-use o3::depot::{arena::slab::key, map::keyed::exact::phase, queue::indexed::lanes::entry};
-use sark_core::manifold::schedule::{self, LANES, drive::Advance};
+use sark_core::manifold::schedule;
+
+use crate::common::schedule::{Drive, Slot, Step};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Blocked {
@@ -20,7 +21,7 @@ impl schedule::Block for Blocked {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Stage {
     Head,
     Fused,
@@ -36,39 +37,21 @@ pub struct Writer {
     pub data: usize,
     pub idle: usize,
     pub closed: usize,
-    pub invalid: bool,
 }
 
-impl Writer {
-    pub fn drive(
-        &mut self,
-        run: &mut schedule::Runtime<key::Handle, Stage, Blocked>,
-    ) -> schedule::Report {
-        let mut round = run.round::<false>();
-        while let Some((entry, advance)) = round.next_entry() {
-            let Some(permit) = self.permit() else {
-                break;
-            };
-            self.turn(permit, entry, advance);
-        }
-        round.finish().1
-    }
+impl Drive<Stage> for Writer {
+    type Permit = NonZero<usize>;
 
-    fn permit(&mut self) -> Option<NonZero<usize>> {
+    fn permit(&mut self) -> Option<Self::Permit> {
         let permit = NonZero::new(self.remaining)?;
         self.remaining -= 1;
         Some(permit)
     }
 
-    fn turn(
-        &mut self,
-        permit: NonZero<usize>,
-        mut slot: entry::raw::Slot<'_, key::Handle, Stage, LANES, phase::Occupied>,
-        advance: Advance<'_, key::Handle, Blocked>,
-    ) {
+    fn turn(&mut self, permit: Self::Permit, mut slot: Slot<'_, Stage>, advance: Step<'_>) {
+        assert_eq!(permit.get(), self.remaining + 1);
         match advance.class() {
             schedule::WorkClass::Control => {
-                self.invalid |= permit.get() != self.remaining + 1;
                 self.control += 1;
                 let value = slot.get_mut();
                 match value {
@@ -103,8 +86,7 @@ impl Writer {
                 }
             }
             schedule::WorkClass::Data => {
-                self.invalid |=
-                    permit.get() != self.remaining + 1 || !matches!(slot.get_mut(), Stage::Body);
+                assert!(matches!(slot.get_mut(), Stage::Body));
                 self.data += 1;
                 if self.data == 1 {
                     advance.blocked(

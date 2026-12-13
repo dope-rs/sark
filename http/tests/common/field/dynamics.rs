@@ -1,15 +1,17 @@
-use std::{iter, num::NonZero};
-
-use dope_core::driver::Seed;
+use o3::{
+    alloc,
+    depot::map::ledger::{Capacity, Failure, WriteError},
+};
 use sark_http::{
     field::metadata::map::record::{Entry, Match},
     payload::compress::dynamic::{
-        ENTRY_OVERHEAD, hash,
-        insert::{self, write},
-        mode,
+        ENTRY_OVERHEAD,
+        hash::Seed,
+        insert, mode,
+        plan::{self, Plan},
         table::{
             self,
-            delta::{Draft, Failure, buffer::Storage},
+            delta::{Draft, buffer::Storage},
         },
     },
 };
@@ -21,27 +23,27 @@ pub const SPACE: &[u8] = b" ";
 
 #[derive(Debug)]
 pub enum Error {
-    Begin(insert::Capacity),
-    Write(write::Error),
+    Plan(plan::Error),
+    Seed(dope_core::Errno),
+    Alloc(alloc::Error),
+    Begin(Capacity),
+    Write(WriteError),
     Finish(insert::Error),
 }
 
-pub trait Acquire: Sized {
-    fn try_acquire() -> Result<Self, dope_core::Errno>;
-}
-
-impl Acquire for hash::Seed {
-    fn try_acquire() -> Result<Self, dope_core::Errno> {
-        let seed = Seed::acquire()?;
-        Ok(Self::new(&seed))
-    }
-}
-
-pub trait Insert {
+pub trait Insert: Sized {
+    fn try_staged(capacity: usize) -> Result<Self, Error>;
     fn try_insert(&mut self, name: &[u8], value: &[u8]) -> Result<(), Error>;
 }
 
 impl Insert for table::Table<mode::Staged> {
+    fn try_staged(capacity: usize) -> Result<Self, Error> {
+        Plan::<mode::Staged>::new(capacity)
+            .map_err(Error::Plan)?
+            .try_table(capacity)
+            .map_err(Error::Alloc)
+    }
+
     fn try_insert(&mut self, name: &[u8], value: &[u8]) -> Result<(), Error> {
         let mut writer = self.try_begin().map_err(Error::Begin)?;
         writer.push(name).map_err(Error::Write)?;
@@ -54,12 +56,20 @@ impl Insert for table::Table<mode::Staged> {
     }
 }
 
-pub trait Direct {
+pub trait Direct: Sized {
+    fn try_direct(capacity: usize) -> Result<Self, Error>;
     fn find(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Match<usize>;
     fn insert(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Result<(), Failure>;
 }
 
 impl Direct for table::Table<mode::Direct> {
+    fn try_direct(capacity: usize) -> Result<Self, Error> {
+        Plan::<mode::Direct>::new(capacity)
+            .map_err(Error::Plan)?
+            .try_table(capacity, Seed::try_acquire().map_err(Error::Seed)?)
+            .map_err(Error::Alloc)
+    }
+
     fn find(&mut self, pending: &mut Storage, name: &[u8], value: &[u8]) -> Match<usize> {
         let mut draft = Draft::new(self, pending);
         let found = draft.query(Entry::new(name, value)).both_index();
@@ -82,10 +92,11 @@ pub trait Model {
 
 impl Model for Vec<(Vec<u8>, Vec<u8>)> {
     fn trim(&mut self, limit: usize, incoming: usize) {
-        while self.size().saturating_add(incoming) > limit {
-            if self.pop().is_none() {
-                break;
-            }
+        let mut size = self.size();
+        while size.saturating_add(incoming) > limit
+            && let Some((name, value)) = self.pop()
+        {
+            size -= ENTRY_OVERHEAD + name.len() + value.len();
         }
     }
 
@@ -93,26 +104,5 @@ impl Model for Vec<(Vec<u8>, Vec<u8>)> {
         self.iter()
             .map(|(name, value)| ENTRY_OVERHEAD + name.len() + value.len())
             .sum()
-    }
-}
-
-pub struct Random(u64);
-
-impl Random {
-    pub const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    pub fn bytes(&mut self, bound: NonZero<usize>) -> Vec<u8> {
-        let len = self.advance() % bound;
-        iter::repeat_with(|| b'a' + (self.advance() % 26) as u8)
-            .take(len)
-            .collect()
-    }
-
-    pub fn advance(&mut self) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 as usize
     }
 }

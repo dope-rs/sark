@@ -1,9 +1,10 @@
 pub mod common;
 
-use common::wire::chunks::{self, Commit as _};
+use common::wire::chunks;
+use core::ptr;
 use dope_test::alloc::Tracker;
 use sark_http::h1::{
-    chunk::{self, Limit},
+    chunk::{self, Axis, Fragment, Framer, Limit},
     codec::decode::chunks::{Decoder, Error, Event},
 };
 
@@ -16,7 +17,7 @@ fn splits_preserve_framing() {
         let limits = Limit::with_body(maximum);
         let mut body = Vec::with_capacity(expected.len());
         for split in 0..=wire.len() {
-            let mut framer = chunk::Framer::default();
+            let mut framer = Framer::default();
             let mut complete = 0usize;
             let mut ends = 0usize;
             let mut total = 0usize;
@@ -27,20 +28,20 @@ fn splits_preserve_framing() {
                         let event = framer
                             .decode(input, &limits, usize::MAX)
                             .expect("valid chunk split");
-                        let used = match event {
-                            chunk::Fragment::Data {
+                        let rest = match event {
+                            Fragment::Data {
                                 bytes,
                                 boundary,
-                                consumed,
+                                rest,
                             } => {
                                 if boundary == chunk::Boundary::End {
                                     ends += 1;
                                 }
-                                body.extend_from_slice(bytes);
-                                consumed
+                                body.extend_from_slice(&bytes);
+                                rest
                             }
-                            chunk::Fragment::Trailer(consumed) => consumed,
-                            chunk::Fragment::Complete {
+                            Fragment::Trailer(consumed) => &input[consumed.get()..],
+                            Fragment::Complete {
                                 bytes: lines,
                                 consumed,
                             } => {
@@ -49,16 +50,17 @@ fn splits_preserve_framing() {
                                     "complete fragment must make progress within the bytes it consumed"
                                 );
                                 complete += 1;
-                                consumed
+                                &input[consumed.get()..]
                             }
-                            chunk::Fragment::More(used) => {
+                            Fragment::More(used) => {
                                 total += used;
                                 input = &input[used..];
                                 break;
                             }
                         };
-                        total += used.get();
-                        input = &input[used.get()..];
+                        assert!(rest.len() < input.len());
+                        total += input.len() - rest.len();
+                        input = rest;
                         if input.is_empty() || complete != 0 {
                             break;
                         }
@@ -79,14 +81,14 @@ fn splits_preserve_framing() {
 fn size_boundary() {
     let digits = [b'f'; size_of::<usize>() * 2];
     let limits = Limit::with_body(usize::MAX);
-    let mut framer = chunk::Framer::new();
+    let mut framer = Framer::new();
     framer
         .decode(&digits, &limits, 0)
         .expect("largest hex prefix");
     assert!(matches!(
         framer.decode(b"0", &limits, 0),
         Err(chunk::Error::Overflow {
-            axis: chunk::Axis::Size,
+            axis: Axis::Size,
             value: usize::MAX,
             added: 0,
         })
@@ -97,54 +99,46 @@ fn size_boundary() {
 
 #[test]
 fn limits_differ() {
-    let mut body = chunk::Framer::new();
-    assert!(matches!(
-        body.decode(b"2\r\nok\r\n0\r\n\r\n", &Limit::with_body(1), usize::MAX),
-        Err(chunk::Error::Limit {
-            axis: chunk::Axis::Body,
-            actual: 2,
-            maximum: 1
-        })
-    ));
-    let mut line = chunk::Framer::new();
-    assert!(matches!(
-        line.decode(
+    for (wire, limit, axis, maximum) in [
+        (
+            b"2\r\nok\r\n0\r\n\r\n".as_slice(),
+            Limit::with_body(1),
+            Axis::Body,
+            1,
+        ),
+        (
             b"1;extension=value\r\n",
-            &Limit::new(1024, usize::MAX, 4, 1024, 8),
-            usize::MAX
+            Limit::new(1024, usize::MAX, 4, 1024, 8),
+            Axis::Line,
+            4,
         ),
-        Err(chunk::Error::Limit {
-            axis: chunk::Axis::Line,
-            actual: 5,
-            maximum: 4
-        })
-    ));
-    let mut fields = chunk::Framer::new();
-    assert!(matches!(
-        fields.decode(
+        (
             b"0\r\nX: y\r\n\r\n",
-            &Limit::new(1024, usize::MAX, 1024, 1024, 0),
-            usize::MAX
+            Limit::new(1024, usize::MAX, 1024, 1024, 0),
+            Axis::Fields,
+            0,
         ),
-        Err(chunk::Error::Limit {
-            axis: chunk::Axis::Fields,
-            actual: 1,
-            maximum: 0
-        })
-    ));
-    assert!(
-        fields == chunk::Framer::new(),
-        "failed trailer must not advance the framer"
-    );
+    ] {
+        let mut framer = Framer::new();
+        assert_eq!(
+            framer.decode(wire, &limit, usize::MAX).err(),
+            Some(chunk::Error::Limit {
+                axis,
+                actual: maximum + 1,
+                maximum,
+            })
+        );
+        assert!(framer == Framer::new());
+    }
 }
 
 #[test]
 fn rejects_forbidden() {
     let limits = Limit::with_body(1024);
-    let mut framer = chunk::Framer::new();
+    let mut framer = Framer::new();
     assert!(matches!(
         framer.decode(b"0\r\nContent-Len", &limits, usize::MAX),
-        Ok(chunk::Fragment::Trailer(consumed)) if consumed.get() == 14
+        Ok(Fragment::Trailer(consumed)) if consumed.get() == 14
     ));
     assert!(matches!(
         framer.decode(b"gth: 1\r\n\r\n", &limits, usize::MAX),
@@ -157,72 +151,48 @@ fn rejects_forbidden() {
 
 #[test]
 fn bounds_data_only() {
-    let prefix = b"4000\r\n";
-    let mut wire = Vec::with_capacity(prefix.len() + chunks::DATA_BYTES + 7);
-    wire.extend_from_slice(prefix);
-    wire.resize(prefix.len() + chunks::DATA_BYTES, b'x');
-    wire.extend_from_slice(b"\r\n0\r\n\r\n");
-
-    let mut framer = chunk::Framer::new();
-    let (result, allocs) = Tracker::measure(|| {
-        framer.decode(
-            &wire,
-            &Limit::with_body(chunks::DATA_BYTES),
-            chunks::DATA_BYTES,
-        )
-    });
-    assert_eq!(allocs, [0; 4]);
-    let (consumed, bytes, boundary) = match result.expect("bounded chunk data") {
-        chunk::Fragment::Data {
-            consumed,
+    for (prefix, size, paused) in [
+        (b"4000\r\n".as_slice(), chunks::DATA_BYTES, false),
+        (b"1\r\n", 1, true),
+    ] {
+        let mut wire = Vec::with_capacity(prefix.len() + size + 7);
+        wire.extend_from_slice(prefix);
+        wire.resize(prefix.len() + size, b'x');
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        let tail = &wire[prefix.len()..];
+        let limits = Limit::with_body(size);
+        let mut framer = Framer::new();
+        let mut input = wire.as_slice();
+        if paused {
+            assert!(matches!(
+                framer.decode(input, &limits, 0),
+                Ok(Fragment::More(used)) if used == prefix.len()
+            ));
+            input = tail;
+            let before = framer;
+            assert!(matches!(
+                framer.decode(input, &limits, 0),
+                Ok(Fragment::More(0))
+            ));
+            assert!(framer == before);
+        }
+        let (result, allocs) = Tracker::measure(|| framer.decode(input, &limits, size));
+        assert_eq!(allocs, [0; 4]);
+        let Fragment::Data {
+            rest,
             bytes,
             boundary,
-        } => Some((consumed, bytes, boundary)),
-        _ => None,
+        } = result.expect("bounded chunk data")
+        else {
+            panic!("expected data")
+        };
+        assert_eq!(framer.body_bytes(), size);
+        assert!(ptr::eq(rest, &tail[size..]));
+        let bytes = bytes.into_storage();
+        assert_eq!(bytes, &tail[..size]);
+        assert_eq!(bytes.as_ptr(), tail.as_ptr());
+        assert!(boundary == chunk::Boundary::End);
     }
-    .expect("bounded chunk data");
-    assert_eq!(consumed.get(), prefix.len() + chunks::DATA_BYTES);
-    assert_eq!(framer.body_bytes(), chunks::DATA_BYTES);
-    assert_eq!(
-        bytes,
-        &wire[prefix.len()..prefix.len() + chunks::DATA_BYTES]
-    );
-    assert_eq!(bytes.as_ptr(), wire[prefix.len()..].as_ptr());
-    assert!((boundary) == (chunk::Boundary::End));
-}
-
-#[test]
-fn zero_keeps_payload() {
-    let wire = b"1\r\nx\r\n0\r\n\r\n";
-    let limits = Limit::with_body(1);
-    let mut framer = chunk::Framer::new();
-    assert!(matches!(
-        framer.decode(wire, &limits, 0),
-        Ok(chunk::Fragment::More(3))
-    ));
-    let tail = &wire[3..];
-    let before = framer;
-    assert!(matches!(
-        framer.decode(tail, &limits, 0),
-        Ok(chunk::Fragment::More(0))
-    ));
-    assert!(framer == before);
-    let (consumed, bytes, boundary) = match framer
-        .decode(tail, &limits, 1)
-        .expect("restored budget must resume the same payload")
-    {
-        chunk::Fragment::Data {
-            consumed,
-            bytes,
-            boundary,
-        } => Some((consumed, bytes, boundary)),
-        _ => None,
-    }
-    .expect("restored budget must resume the same payload");
-    assert_eq!(consumed.get(), 1);
-    assert_eq!(bytes, b"x");
-    assert_eq!(bytes.as_ptr(), tail.as_ptr());
-    assert!((boundary) == (chunk::Boundary::End));
 }
 
 #[test]
@@ -239,13 +209,12 @@ fn scan_keeps_prefix() {
         pipeline.extend_from_slice(b"NEXT");
         let limits = Limit::new(body, wire.len(), 1024, trailers as usize, 128);
         for split in 0..=wire.len() {
-            let mut framer = chunk::Framer::new();
+            let mut framer = Framer::new();
             let mut total = 0;
             for part in [&pipeline[..split], &pipeline[split..]] {
                 let (result, allocs) = Tracker::measure(|| framer.scan(part, &limits));
                 assert_eq!(allocs, [0; 4]);
-                let run = (result).expect("valid framing split {split}");
-                let prefix = run.into_slice();
+                let prefix = result.expect("valid framing split {split}");
                 assert_eq!(prefix.as_ptr(), part.as_ptr());
                 assert_eq!(prefix, &wire[total..total + prefix.len()]);
                 total += prefix.len();
@@ -256,29 +225,34 @@ fn scan_keeps_prefix() {
             }
             assert_eq!(total, wire.len());
             assert_eq!(framer.body_bytes(), body);
-            let run = (framer.scan(b"", &limits)).expect("completed scan");
-            assert!(run.is_complete(), "wire must be complete");
+            assert!(
+                framer
+                    .scan(b"", &limits)
+                    .expect("completed scan")
+                    .is_empty()
+            );
+            assert!(framer.trailers().is_some(), "wire must be complete");
             framer.reset();
             assert!(framer.trailers().is_none());
         }
     }
     for (limits, axis, actual, maximum) in [
-        (Limit::new(0, 10, 1024, 8, 1), chunk::Axis::Wire, 11, 10),
-        (Limit::new(0, 11, 1024, 7, 1), chunk::Axis::Trailer, 8, 7),
+        (Limit::new(0, 10, 1024, 8, 1), Axis::Wire, 11, 10),
+        (Limit::new(0, 11, 1024, 7, 1), Axis::Trailer, 8, 7),
     ] {
-        let mut framer = chunk::Framer::new();
+        let mut framer = Framer::new();
         let _ = framer
             .scan(b"0\r\nX: y\r\n\r", &limits)
             .expect("trailer prefix");
         let before = framer;
-        assert!(matches!(
+        assert_eq!(
             framer.scan(b"\n", &limits),
             Err(chunk::Error::Limit {
-                axis: found,
-                actual: used,
-                maximum: bound,
-            }) if found == axis && used == actual && bound == maximum
-        ));
+                axis,
+                actual,
+                maximum
+            })
+        );
         assert!(framer == before, "rejected scan must not publish progress");
     }
 }
@@ -286,79 +260,78 @@ fn scan_keeps_prefix() {
 #[test]
 fn trailer_suffix() {
     let limits = Limit::with_body(0);
-    let mut framer = chunk::Framer::new();
-    framer
-        .decode(chunks::TRAILER_PREFIX, &limits, usize::MAX)
-        .expect("trailer prefix");
-    let event = framer
-        .decode(chunks::TRAILER_SUFFIX, &limits, usize::MAX)
-        .expect("trailer suffix");
-    assert!(
-        matches!(event, chunk::Fragment::Complete { consumed, bytes }
-        if consumed.get() == chunks::TRAILER_FIELD_SUFFIX.len() + 2
-            && bytes == chunks::TRAILER_FIELD_SUFFIX
-            && bytes.as_ptr() == chunks::TRAILER_SUFFIX.as_ptr())
-    );
-}
-
-#[test]
-fn split_last_lf() {
-    let limits = Limit::with_body(0);
-    let prefix = b"0\r\nx-proof: yes\r\n\r";
-    let mut framer = chunk::Framer::new();
-    let event = framer
-        .decode(prefix, &limits, usize::MAX)
-        .expect("valid trailer prefix");
-    assert!(matches!(event, chunk::Fragment::Trailer(used) if used.get() == prefix.len()));
-    assert!(framer.trailers().is_none());
-
-    let tail = b"\nGET /ping HTTP/1.1\r\nHost: local\r\n\r\n";
-    let (result, allocs) = Tracker::measure(|| framer.decode(tail, &limits, usize::MAX));
-    assert_eq!(allocs, [0; 4]);
-    let event = result.expect("final LF completes the validated trailer");
-    assert!(matches!(
-        event,
-        chunk::Fragment::Complete { consumed, bytes }
-            if consumed.get() == 1 && bytes.is_empty() && bytes.as_ptr() == tail.as_ptr()
-    ));
-    assert_eq!(framer.wire_bytes(), prefix.len() + 1);
-    assert_eq!(framer.body_bytes(), 0);
-    assert_eq!(framer.trailers().map(|count| count.get()), Some(16));
-}
-
-#[test]
-fn collects_complete_bodies() {
-    for (wire, expected) in [
-        (b"5\r\nhello\r\n0\r\n\r\n".as_slice(), b"hello".as_slice()),
-        (b"0\r\n\r\n", b""),
-        (b"3\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n", b"abcdefg"),
-        (b"a\r\n0123456789\r\n0\r\n\r\n", b"0123456789"),
-        (b"A\r\n0123456789\r\n0\r\n\r\n", b"0123456789"),
-        (b"5;ext=val\r\nhello\r\n0\r\n\r\n", b"hello"),
-        (b"6\r\nab\r\ncd\r\n0\r\n\r\n", b"ab\r\ncd"),
+    for (prefix, tail, expected, ending) in [
+        (
+            chunks::TRAILER_PREFIX,
+            chunks::TRAILER_SUFFIX,
+            chunks::TRAILER_FIELD_SUFFIX,
+            2,
+        ),
+        (
+            b"0\r\nx-proof: yes\r\n\r",
+            b"\nGET /ping HTTP/1.1\r\nHost: local\r\n\r\n",
+            b"",
+            1,
+        ),
     ] {
-        assert!(
-            matches!(Decoder::body(wire), Ok(Some(body)) if body == expected),
-            "{wire:?}"
-        );
+        let mut framer = Framer::new();
+        assert!(matches!(
+            framer.decode(prefix, &limits, usize::MAX),
+            Ok(Fragment::Trailer(used)) if used.get() == prefix.len()
+        ));
+        assert!(framer.trailers().is_none());
+        let (result, allocs) = Tracker::measure(|| framer.decode(tail, &limits, usize::MAX));
+        assert_eq!(allocs, [0; 4]);
+        let used = expected.len() + ending;
+        assert!(matches!(result, Ok(Fragment::Complete { consumed, bytes })
+            if consumed.get() == used && bytes == expected && bytes.as_ptr() == tail.as_ptr()
+        ));
+        assert_eq!(framer.wire_bytes(), prefix.len() + used);
+        assert_eq!(framer.body_bytes(), 0);
+        assert_eq!(framer.trailers().map(|count| count.get()), Some(16));
     }
+}
+
+#[test]
+fn body_outcomes() {
+    for (wire, expected) in [
+        (
+            b"5\r\nhello\r\n0\r\n\r\n".as_slice(),
+            Ok(Some(b"hello".as_slice())),
+        ),
+        (b"0\r\n\r\n", Ok(Some(b""))),
+        (b"3\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n", Ok(Some(b"abcdefg"))),
+        (b"a\r\n0123456789\r\n0\r\n\r\n", Ok(Some(b"0123456789"))),
+        (b"A\r\n0123456789\r\n0\r\n\r\n", Ok(Some(b"0123456789"))),
+        (b"5;ext=val\r\nhello\r\n0\r\n\r\n", Ok(Some(b"hello"))),
+        (b"6\r\nab\r\ncd\r\n0\r\n\r\n", Ok(Some(b"ab\r\ncd"))),
+        (b"5\r\nhel", Ok(None)),
+        (b"5\r\nhello\r\n0\r\n", Ok(None)),
+        (b"xyz\r\nhello\r\n0\r\n\r\n", Err(())),
+        (b"FFFFFFFF\r\nhello\r\n0\r\n\r\n", Err(())),
+        (b"5\r\nhello\r\n0\r\nmissing-colon\r\n\r\n", Err(())),
+    ] {
+        match Decoder::body(wire) {
+            Ok(body) => assert_eq!(Ok(body.as_deref()), expected, "{wire:?}"),
+            Err(Error::Framing(_)) => assert_eq!(Err(()), expected, "{wire:?}"),
+            Err(error) => panic!("{wire:?}: {error:?}"),
+        }
+    }
+}
+
+fn try_take<'a>(decoder: &mut Decoder, input: &'a [u8]) -> Result<Event<'a>, Error> {
+    Ok(decoder.decode(input)?.commit(decoder))
 }
 
 #[test]
 fn completion_is_once() {
     let mut decoder = Decoder::with_limit(0);
-    let (consumed, fields) = match decoder
-        .try_take(b"0\r\n\r\n")
-        .expect("complete empty body must emit trailers")
-    {
-        Event::Done { consumed, fields } => Some((consumed, fields)),
-        _ => None,
-    }
-    .expect("complete empty body must emit trailers");
-    assert_eq!(consumed.get(), 5);
-    assert!(fields.section().is_empty());
     assert!(matches!(
-        decoder.try_take(b"next"),
+        try_take(&mut decoder, b"0\r\n\r\n"),
+        Ok(Event::Done { consumed, fields }) if consumed.get() == 5 && fields.section().is_empty()
+    ));
+    assert!(matches!(
+        try_take(&mut decoder, b"next"),
         Ok(Event::NeedMore(None))
     ));
 }
@@ -372,35 +345,28 @@ fn body_alloc_fails() {
 }
 
 #[test]
-fn incomplete_body_pending() {
-    for wire in [b"5\r\nhel".as_slice(), b"5\r\nhello\r\n0\r\n"] {
-        assert!(matches!(Decoder::body(wire), Ok(None)), "{wire:?}");
-    }
-}
-
-#[test]
 fn segments() {
     let mut decoder = Decoder::with_limit(16);
     assert!(matches!(
-        decoder.try_take(b"10\r\nabc"),
+        try_take(&mut decoder, b"10\r\nabc"),
         Ok(Event::Chunk { consumed, bytes: b"abc", boundary: chunk::Boundary::More })
             if consumed.get() == 7
     ));
     assert!(matches!(
-        decoder.try_take(b"defghijklmnop"),
+        try_take(&mut decoder, b"defghijklmnop"),
         Ok(Event::Chunk { consumed, bytes: b"defghijklmnop", boundary: chunk::Boundary::End })
             if consumed.get() == 13
     ));
     assert!(matches!(
         decoder.decode(b"\r\n1\r\n"),
         Err(Error::Framing(chunk::Error::Limit {
-            axis: chunk::Axis::Body,
+            axis: Axis::Body,
             actual: 17,
             maximum: 16,
         }))
     ));
     assert!(matches!(
-        decoder.try_take(b"\r\n0\r\n\r\n"),
+        try_take(&mut decoder, b"\r\n0\r\n\r\n"),
         Ok(Event::Done { consumed, fields }) if consumed.get() == 7 && fields.section().is_empty()
     ));
 }
@@ -408,17 +374,16 @@ fn segments() {
 #[test]
 fn every_split() {
     let wire = b"3;foo=bar\r\nabc\r\n4\r\ndefg\r\n0\r\nx-proof: yes\r\n\r\n";
-
+    let mut body = Vec::with_capacity(7);
     for split in 0..=wire.len() {
         let mut decoder = Decoder::with_limit(7);
         let mut cursor = 0usize;
-        let mut body = Vec::new();
-        let mut pending = Vec::new();
+        body.clear();
         let mut done = false;
-        for part in [&wire[..split], &wire[split..]] {
-            pending.extend_from_slice(part);
-            while !pending.is_empty() {
-                let event = (decoder.try_take(&pending)).expect("valid trailer split {split}");
+        for end in [split, wire.len()] {
+            while cursor < end && !done {
+                let event =
+                    try_take(&mut decoder, &wire[cursor..end]).expect("valid trailer split");
                 let used = match event {
                     Event::NeedMore(None) => break,
                     Event::NeedMore(Some(consumed)) => consumed,
@@ -435,10 +400,7 @@ fn every_split() {
                     }
                 };
                 cursor += used.get();
-                pending.drain(..used.get());
-                if done {
-                    break;
-                }
+                assert!(cursor <= end);
             }
         }
         assert!(done, "decoder did not finish at split {split}");
@@ -448,29 +410,15 @@ fn every_split() {
 }
 
 #[test]
-fn rejects_invalid_bodies() {
-    for wire in [
-        b"xyz\r\nhello\r\n0\r\n\r\n".as_slice(),
-        b"FFFFFFFF\r\nhello\r\n0\r\n\r\n",
-        b"5\r\nhello\r\n0\r\nmissing-colon\r\n\r\n",
-    ] {
-        assert!(
-            matches!(Decoder::body(wire), Err(Error::Framing(_))),
-            "{wire:?}"
-        );
-    }
-}
-
-#[test]
 fn extension_error_offsets() {
     let limits = Limit::with_body(1);
     for (wire, syntax) in chunks::SYNTAX_ERRORS {
         let offset = wire.len() - 1;
-        let mut framer = chunk::Framer::new();
+        let mut framer = Framer::new();
         let progress = framer
             .decode(&wire[..offset], &limits, usize::MAX)
             .expect("extension prefix");
-        assert!(matches!(progress, chunk::Fragment::More(used) if used == offset));
+        assert!(matches!(progress, Fragment::More(used) if used == offset));
         assert_eq!(
             framer.decode(&wire[offset..], &limits, usize::MAX).err(),
             Some(chunk::Error::Syntax {

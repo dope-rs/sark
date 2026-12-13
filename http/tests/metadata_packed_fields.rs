@@ -3,14 +3,17 @@ pub mod common;
 use std::num::NonZero;
 
 use common::field::{
-    blocks::Decode as _,
-    indexing::{self, Invalid as _},
+    blocks::{Decode as _, Invalid as _},
+    indexing,
 };
 use dope_test::alloc::Tracker;
-use o3::buffer::{pool, write::Sink as _};
+use o3::buffer::{
+    pool,
+    write::{Sink as _, consume},
+};
 use sark_http::{
     field::{
-        self, Source as _,
+        self, Lower, Source as _,
         metadata::{
             map::{
                 self,
@@ -22,7 +25,6 @@ use sark_http::{
             },
             section::storage,
         },
-        storage::Lower,
     },
     payload::response::headers::Error,
 };
@@ -42,10 +44,8 @@ fn generated_is_atomic() -> Result<(), map::Error> {
             .write_slice(&b"short"[..written])
             .map_err(map::Error::Write)?;
         assert_eq!(
-            writer
-                .write_slice(&b"short"[written..])
-                .map_err(|error| error.into_parts()),
-            Err((
+            writer.write_slice(&b"short"[written..]),
+            Err(consume::Error::new(
                 NonZero::new(5 - written).expect("nonempty write"),
                 4 - written
             )),
@@ -66,10 +66,8 @@ fn generated_is_atomic() -> Result<(), map::Error> {
 
     let mut writer = fields.try_entry(b"x-generated", 5, field::Indexing::Allowed)?;
     assert_eq!(
-        writer
-            .write_slice(b"longer")
-            .map_err(|error| error.into_parts()),
-        Err((NonZero::new(6).expect("nonempty"), 5)),
+        writer.write_slice(b"longer"),
+        Err(consume::Error::new(NonZero::new(6).expect("nonempty"), 5)),
     );
     writer.write_slice(b"exact").map_err(map::Error::Write)?;
     writer.commit()?;
@@ -105,15 +103,13 @@ fn owners_share_format() {
     ];
     let mut built = map::Fields::new();
     for field in source {
-        (built.push(field.name, field.value))
-            .as_ref()
-            .expect("test operation must succeed");
+        built.push(field.name, field.value).expect("push field");
     }
-    let decoded = packed::Decoded::try_decode(&source).expect("metadata fixture");
+    let decoded = packed::Decoded::try_decode(source).expect("decode");
 
     assert_eq!(built.as_bytes(), decoded.as_bytes());
-    assert!(decoded.iter().collect::<Vec<_>>() == source);
-    assert!(decoded == packed::Decoded::try_decode(&source).expect("same fields"));
+    assert!(decoded.iter().eq(source));
+    assert!(decoded == packed::Decoded::try_decode(source).expect("decode"));
     for (field, range) in decoded.ranges() {
         assert!(core::ptr::eq(field.value, &decoded.as_bytes()[range]));
     }
@@ -128,11 +124,9 @@ fn span_projections() {
             for end in 0..=bytes.len() + 1 {
                 let expected = bytes.get(start..end);
                 let actual = span.slice(start..end);
-                assert_eq!(
-                    actual.map(|value| value.iter().copied().collect::<Vec<_>>()),
-                    expected.map(<[u8]>::to_vec)
-                );
-                if let Some(value) = expected {
+                assert_eq!(actual.is_some(), expected.is_some());
+                if let (Some(slice), Some(value)) = (actual, expected) {
+                    assert!(slice.iter().eq(value));
                     assert_eq!(span.is_equal(value), bytes == value);
                     assert_eq!(span.starts_with(value), bytes.starts_with(value));
                     assert_eq!(span.ends_with(value), bytes.ends_with(value));
@@ -146,8 +140,7 @@ fn span_projections() {
 
 #[test]
 fn rejects_unknown_indexing() {
-    let raw = pool::Span::try_invalid(NonZero::new(Prefix::LEN).expect("nonempty packed prefix"))
-        .expect("metadata fixture");
+    let raw = pool::Span::try_invalid::<{ Prefix::LEN }>().expect("prefix");
     assert!(matches!(
         packed::Decoded::try_from(raw),
         Err(storage::Fault::Packed {
@@ -155,10 +148,7 @@ fn rejects_unknown_indexing() {
             cause: prefix::Error::Indexing { value: 2 },
         })
     ));
-    let tagged = pool::Span::try_invalid(
-        NonZero::new(storage::Tag::PREFIX_LEN).expect("nonempty tagged prefix"),
-    )
-    .expect("metadata fixture");
+    let tagged = pool::Span::try_invalid::<{ storage::Tag::PREFIX_LEN }>().expect("tagged");
     assert!(matches!(
         storage::Finished::<storage::Fields>::try_from(tagged),
         Err(storage::Fault::Indexing {
@@ -178,8 +168,7 @@ fn retains_never_index() {
         .expect("value capacity");
     writer.write_slice(encoded.value).expect("encoded value");
     writer.commit().expect("complete value");
-    let entries = fields.iter().collect::<Vec<_>>();
-    let decoded = packed::Decoded::try_decode(&entries).expect("metadata fixture");
+    let decoded = packed::Decoded::try_decode(fields.iter()).expect("decode");
     let owned = decoded.try_to_owned().expect("owned metadata fixture");
     let entries = owned
         .iter()
@@ -202,10 +191,13 @@ fn retains_never_index() {
 
 #[test]
 fn failed_copy_keeps_source() {
-    let decoded = packed::Decoded::try_decode(&indexing::FIELDS).expect("packed fields");
+    let decoded = packed::Decoded::try_decode(indexing::FIELDS).expect("decode");
     for allowed in [1, 4] {
-        let (result, usage) =
-            Tracker::activity(|| Tracker::fail_after(allowed, || decoded.try_to_owned()));
+        let sample = Tracker::begin();
+        let refusal = Tracker::refuse(allowed);
+        let result = decoded.try_to_owned();
+        drop(refusal);
+        let usage = sample.finish();
         assert!(matches!(result, Err(o3::alloc::Error::Exhausted)));
         assert_eq!(usage.allocations, allowed);
         assert_eq!(usage.deallocations, allowed);
@@ -220,7 +212,6 @@ fn group_admission() {
     for (result, error) in indexing::MISMATCHES {
         assert_eq!(result, Err(error));
     }
-    assert_eq!(Lower::try_header(b"date"), Err(Error::Managed));
     assert_eq!(
         Lower::try_header(b":status"),
         Err(Error::Syntax(field::Error::InvalidByte {

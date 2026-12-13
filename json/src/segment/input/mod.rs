@@ -1,7 +1,7 @@
 use std::{iter, task::Poll};
 
 use o3::{
-    alloc::{self, VecExt as _},
+    alloc::{self, Global},
     buffer::{self, resident, segments, storage},
     mem::Rejected,
 };
@@ -177,7 +177,7 @@ impl<'d> Input<'d> {
     {
         let owners = owners.into_iter();
         let mut input = Self {
-            parts: Vec::try_new(owners.len()).map_err(Error::Allocation)?,
+            parts: Global.try_vec(owners.len()).map_err(Error::Allocation)?,
             ..Self::empty()
         };
         for owner in owners {
@@ -196,7 +196,7 @@ impl<'d> Input<'d> {
                 current: input.len,
                 add,
             })?;
-            alloc::VecExt::try_vacant::<true>(&mut input.parts)
+            alloc::raw::Vacant::try_one::<true>(&mut input.parts)
                 .map_err(Error::Allocation)?
                 .insert(Part {
                     kind: Kind::Plain(owner, 0),

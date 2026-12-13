@@ -4,13 +4,15 @@ pub mod offers;
 mod parts;
 mod plan;
 pub mod pool;
-mod route;
 pub mod scan;
+mod seal;
+mod sealed;
 pub mod trace;
 
 pub use parts::Parts;
 pub use plan::Plan;
-pub use route::Route;
+pub(super) use seal::Seal;
+pub use sealed::route::Route;
 
 use crate::{
     field::head::Name,
@@ -30,26 +32,45 @@ pub struct Fields {
     pub routing: Routing,
 }
 
-pub struct Admitted {
+pub struct Admitted<L = request::Layout> {
     pub framing: Admission<(), ()>,
-    pub layout: request::Layout,
+    pub layout: L,
     pub connection: Connection,
     pub coding: Coding,
 }
 
-fn layout(
-    line: &line::Parts,
-    target: target::Target,
-    peer: span::Span,
-) -> Result<request::Layout, target::Error> {
+pub trait Projection: Copy + Seal {
+    fn project(
+        line: &impl line::Data,
+        target: target::Target,
+        peer: Option<span::Span>,
+    ) -> Option<Self>;
+}
+
+fn layout(line: &impl line::Data, target: target::Target, peer: span::Span) -> request::Layout {
     let (form, peer, route) = target.projection(peer);
-    let target =
-        request::Target::from_span(form, line.target_span()).map_err(target::Error::Layout)?;
-    Ok(request::Layout::new(target, peer, route))
+    request::Layout::new(line.packed(form), peer, route)
+}
+
+impl Projection for request::Layout {
+    fn project(
+        line: &impl line::Data,
+        target: target::Target,
+        peer: Option<span::Span>,
+    ) -> Option<Self> {
+        Some(layout(line, target, peer?))
+    }
+}
+
+impl Projection for () {
+    fn project(_: &impl line::Data, _: target::Target, peer: Option<span::Span>) -> Option<Self> {
+        peer?;
+        Some(())
+    }
 }
 
 fn authority<E, A>(
-    host: target::Request<Option<span::Span>>,
+    host: target::Request,
     target: target::Target,
     version: line::Version,
 ) -> Result<Option<span::Span>, head::Error<E, A>> {
@@ -61,16 +82,17 @@ fn authority<E, A>(
         .ok_or_else(|| error(target::Error::EmptyAuthority))
 }
 
-impl Admitted {
+impl<L: Projection> Admitted<L> {
     pub(in crate::h1) fn from_host<E, A>(
-        line: &line::Parts,
-        host: target::Request<Option<span::Span>>,
+        line: &impl line::Data,
+        host: target::Request,
     ) -> Result<Self, head::Error<E, A>> {
         let target = line.plan();
-        let peer = authority(host, target, line.version())?
+        let peer = authority(host, target, line.version())?;
+        let layout = L::project(line, target, peer)
             .ok_or(head::Error::Layout(target::Error::InvalidHost))?;
         Ok(Self {
-            layout: layout(line, target, peer).map_err(head::Error::Layout)?,
+            layout,
             framing: Admission::new((), (), framing::RequestBody::Empty, expect::Decision::None),
             connection: Connection::default(),
             coding: Coding::Plain,
@@ -79,7 +101,7 @@ impl Admitted {
 }
 
 impl Fields {
-    pub(in crate::h1) fn with_host(host: target::Request<Option<span::Span>>) -> Self {
+    pub(in crate::h1) fn with_host(host: target::Request) -> Self {
         Self {
             routing: Routing {
                 host,
@@ -174,7 +196,7 @@ impl Fields {
 
     pub fn admit_parts(
         self,
-        parts: &line::Parts,
+        parts: &impl line::Data,
     ) -> Result<(Admission, request::Layout, span::Span), Semantic> {
         let target = parts.plan();
         let version = parts.version();
@@ -185,15 +207,15 @@ impl Fields {
             .map_err(|cause| Semantic::Admission(framing::RequestError::Authority(cause)))?;
         let message = self.message.retained(target, source.source(), version)?;
         let auth = source.span().map_err(Semantic::Authority)?;
-        let layout = layout(parts, target, auth).map_err(Semantic::Authority)?;
+        let layout = layout(parts, target, auth);
         Ok((message, layout, auth))
     }
 
-    pub fn try_admit<E, A>(
+    pub fn try_admit<E, A, L: Projection>(
         &self,
-        parts: &line::Parts,
+        parts: &impl line::Data,
         method: Method,
-    ) -> Result<Admitted, head::Error<E, A>> {
+    ) -> Result<Admitted<L>, head::Error<E, A>> {
         let version = parts.version();
         let reject = |cause| head::Error::Target(Semantic::Admission(cause));
         let target = parts.plan();
@@ -210,8 +232,8 @@ impl Fields {
             .map_err(|cause| reject(framing::RequestError::Expectation(cause)))?;
         self.transition(method, version)
             .map_err(head::Error::Method)?;
-        let auth = auth.ok_or(head::Error::Layout(target::Error::InvalidHost))?;
-        let layout = layout(parts, target, auth).map_err(head::Error::Layout)?;
+        let layout = L::project(parts, target, auth)
+            .ok_or(head::Error::Layout(target::Error::InvalidHost))?;
         if other {
             return Err(head::Error::UnsupportedTransferEncoding);
         }
@@ -303,23 +325,6 @@ impl Message {
         self
     }
 
-    pub const fn length(self) -> Option<usize> {
-        self.framing.length()
-    }
-
-    pub const fn has_coding(self) -> bool {
-        self.framing.has_coding()
-    }
-
-    pub const fn is_chunked(self) -> bool {
-        self.framing.is_chunked()
-    }
-
-    /// Whether transfer codings remain after removing the final chunked framing.
-    pub const fn has_other(self) -> bool {
-        self.framing.has_other()
-    }
-
     pub(crate) fn set_coding(&mut self, coding: Coding) {
         self.coding = coding;
     }
@@ -331,7 +336,7 @@ impl Message {
 
 #[derive(Clone, Copy, Default)]
 pub struct Routing {
-    pub(crate) host: target::Request<Option<span::Span>>,
+    pub(crate) host: target::Request,
     pub(crate) connection: Connection,
     pub(in crate::h1::head::request) upgrades: switch::Offers,
 }

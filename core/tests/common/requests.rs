@@ -1,63 +1,37 @@
-use std::convert::Infallible;
+use std::{convert::Infallible, fmt::Debug};
 
 use sark_core::{
-    body::admit::{self, Length, Retention},
-    request::{self, BindError, frame::proof},
+    request::{self, field::Value, frame::proof},
     route,
     route::field::query,
 };
 use sark_http::{
-    field::{head::Qualities, metadata::map::record},
     method::Method,
-    request::{Discard, Error, Fields, Form, Layout, Prefix, Source, Target, span},
+    request::{Error, Form, Layout, RangeError, Source, Target, Unselected, query::Entries, span},
 };
 
 pub const WIRE: &[u8] = b"POST /items HTTP/1.1\r\n\r\nbody";
 pub const HEAD_LEN: usize = WIRE.len() - 4;
 
-pub const HEAD: &[u8] = b"GET / HTTP/1.1\r\nx-token: hi\r\n\r\n";
-
-pub const ORIGIN_AUTHORITY: &[u8] = b"origin.example:443";
-pub const GUARD_PATHS: [(Method, Form, &[u8]); 2] = [
+pub const GUARDS: [(Method, Form, &[u8]); 3] = [
+    (Method::CONNECT, Form::Authority, b"origin.example:443"),
     (Method::OPTIONS, Form::Asterisk, b"*"),
     (Method::CONNECT, Form::Extended, b"/tunnel"),
 ];
 
 pub struct Schema;
 
-impl Fields for Schema {
-    type Header = Discard;
-    type RawHeaders = ();
-    type Error = Infallible;
-
-    fn prefix(_: &[u8]) -> Prefix<Self::Header> {
-        Prefix::Miss(0)
-    }
-
-    fn slice(_: &[u8]) -> Option<Self::Header> {
-        None
-    }
-
-    fn span(_: record::Span<'_>) -> Option<Self::Header> {
-        None
-    }
-
-    fn set(
-        _: &mut (),
-        slot: Self::Header,
-        _: &[u8],
-        _: span::Span,
-        _: Option<Qualities>,
-    ) -> Result<(), Infallible> {
-        match slot {}
-    }
+impl Unselected for Schema {
+    type Storage = ();
+    type Failure = Infallible;
 }
 
 impl route::Schema for Schema {
     type Query = query::Discard;
-    type RawParams = ();
+    type RawParams = route::Captures<Self, 2>;
+    const PATH_NAMES: &'static [&'static [u8]] = &[b"first", b"last"];
     type Body = ();
-    type Frame = proof::Maybe;
+    type Frame = proof::Plan<2, 2, 2>;
     type Head = request::Wire;
     type View<'req, 'd, O: Source + 'req, B>
         = ()
@@ -65,38 +39,21 @@ impl route::Schema for Schema {
         'd: 'req;
 }
 
-#[derive(Debug)]
-pub enum Build {
-    Span(span::Error),
-    Target(Error),
-    Head(BindError),
-}
-
 impl Schema {
-    pub fn try_layout() -> Result<Layout, Build> {
-        let span = span::Span::checked(5, 6).map_err(Build::Span)?;
-        let target = Target::from_span(Form::Path, span).map_err(Build::Target)?;
+    pub fn try_layout(start: usize, len: usize) -> Result<Layout, Error> {
+        let span = span::Span::checked(start, len)?;
+        let target = Target::from_span(Form::Path, span)?;
         Ok(Layout::new(target, None, Some(span)))
     }
 
-    pub fn try_parse(
-        bytes: &[u8],
-    ) -> Result<request::raw::Parsed<request::raw::Head<&[u8]>, Self>, Build> {
-        let span = span::Span::checked(0, bytes.len()).map_err(Build::Span)?;
-        let target = Target::from_span(Form::Path, span).map_err(Build::Target)?;
-        let head = request::raw::Head::bind(bytes, Layout::new(target, None, Some(span)))
-            .map_err(Build::Head)?;
-        // SAFETY: this schema has no raw fields to associate with another head.
-        Ok(unsafe { request::raw::Parsed::new(head, (), ()) })
-    }
-}
-
-pub trait Plan {
-    fn plan(self, len: usize) -> admit::Plan;
-}
-
-impl Plan for Retention {
-    fn plan(self, len: usize) -> admit::Plan {
-        admit::Plan::new(self, len, Length::Known(len))
+    pub fn try_values<T: Value + Eq + Debug>(fields: &[&[u8]]) -> Result<(), RangeError> {
+        for &field in fields {
+            let mut entries = Entries::try_new(field, 0..field.len())?;
+            assert_eq!(
+                T::take_query::<true, _, _, _>(entries.field(1)),
+                T::parse(&field[2..], 2..field.len()),
+            );
+        }
+        Ok(())
     }
 }

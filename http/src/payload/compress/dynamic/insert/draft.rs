@@ -1,52 +1,70 @@
-use core::{borrow::BorrowMut, marker::PhantomData, mem};
+use core::marker::PhantomData;
 
-use o3::buffer::write::Sink;
+use o3::{buffer::write::Sink, depot::map::ledger};
 
 use crate::{
-    field::metadata::map::record::Span,
-    payload::compress::dynamic::{insert, insert::write, table},
+    field::metadata::block,
+    payload::compress::dynamic::{
+        Whole,
+        insert::{self, write},
+        mode::Staged,
+    },
 };
 
-pub struct Draft<T, S, const STANDALONE: bool = true> {
-    pub(super) table: T,
+pub struct Draft<T, S> {
+    pub(super) active: ledger::Active<T>,
     scan: PhantomData<fn() -> S>,
 }
 
-impl<T, S, const STANDALONE: bool> Draft<T, S, STANDALONE> {
-    pub(super) const fn new(table: T) -> Self {
+impl<T, S> Draft<T, S> {
+    pub(super) const fn new(active: ledger::Active<T>) -> Self {
         Self {
-            table,
+            active,
             scan: PhantomData,
         }
     }
 }
 
-impl<T: BorrowMut<table::Table>, S: write::Phase, const STANDALONE: bool> Draft<T, S, STANDALONE> {
-    pub fn table(&self) -> &table::Table {
-        self.table.borrow()
-    }
-
+impl<T: ledger::Access<Format = Staged>, S: write::Phase> Draft<T, S> {
     pub fn writer(&mut self) -> insert::Writer<'_, S> {
-        insert::Writer::new(self.table.borrow_mut())
+        insert::Writer::new(self.active.writer())
     }
 
-    pub fn push(&mut self, bytes: &[u8]) -> Result<(), write::Error> {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), ledger::WriteError> {
         self.writer().write_slice(bytes)
     }
 }
 
-pub(super) fn span(table: &table::Table, len: u32) -> Result<Span<'_>, insert::Error> {
-    let state = table.storage.state();
-    let parts = table.storage.memory().parts();
-    let start = state.entries.tail();
-    match table::raw::Ring::new(parts.arena).span(start, len as usize) {
-        Some(name) => Ok(name),
-        None => Err(insert::Error::Span(insert::Span::new(
-            start.into_u32(),
-            len,
-            state.layout.arena_len,
-        ))),
+impl<T: ledger::Access<Format = Staged>> Draft<T, block::Scan> {
+    pub(super) fn begin(mut active: ledger::Active<T>) -> Self {
+        *active.header_mut() = insert::State::default();
+        Self::new(active)
+    }
+
+    pub(super) fn finish_name(&mut self) -> Result<(), insert::Error> {
+        self.active.seal_prefix()?;
+        let state = self.active.header_mut();
+        state.proof = state.name.finish();
+        Ok(())
+    }
+
+    pub(super) fn copy_name(&mut self, index: usize) -> Result<(), insert::Error> {
+        let check = Whole(self.active.copy_prefix(index)?);
+        self.active.header_mut().proof = check.name();
+        Ok(())
+    }
+
+    pub(super) fn replace_name(&mut self, name: block::Named<'_>) -> Result<(), insert::Error> {
+        let (first, second) = name.span().parts();
+        self.active.set_prefix([first, second])?;
+        self.active.header_mut().proof = name.proof();
+        Ok(())
     }
 }
 
-const _: () = assert!(mem::size_of::<Draft<&mut table::Table, ()>>() == mem::size_of::<usize>());
+impl<T: ledger::Access<Format = Staged>> Draft<T, block::Value> {
+    pub(super) fn flags(&self) -> u8 {
+        let state = self.active.table().header();
+        Whole::from_value(state.proof, state.value).compact()
+    }
+}

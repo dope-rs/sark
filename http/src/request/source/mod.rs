@@ -1,8 +1,39 @@
+use o3::buffer::{
+    self,
+    pool::{self, owners, packed::Records},
+};
+
+use crate::field::metadata::{packed, section::storage::Bytes};
+
 mod seal;
 
 pub(super) use seal::Seal;
 
 /// Closed set of immutable byte owners accepted by a validated request.
-pub trait Source: AsRef<[u8]> + Seal {}
+pub trait Source: AsRef<[u8]> + Seal {
+    type Storage: buffer::raw::Source;
+}
 
-impl<T: AsRef<[u8]> + Seal> Source for T {}
+impl Source for &[u8] {
+    type Storage = Self;
+}
+
+impl<const N: usize> Source for &[u8; N] {
+    type Storage = Self;
+}
+
+impl Source for buffer::storage::Shared {
+    type Storage = Self;
+}
+
+impl Source for Bytes {
+    type Storage = pool::Span<owners::Plain, pool::Owned, pool::Frozen>;
+}
+
+impl<const PREFIX: usize> Source for packed::Decoded<pool::Span, PREFIX> {
+    type Storage = Records<pool::Span, PREFIX>;
+}
+
+impl<S: Source, const PREFIX: usize> Source for packed::Decoded<S, PREFIX> {
+    type Storage = Records<S::Storage, PREFIX>;
+}

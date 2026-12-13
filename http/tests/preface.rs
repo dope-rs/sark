@@ -29,12 +29,13 @@ fn retains_mismatch() -> Result<(), Read> {
         Ok((_, read)) => return Err(read),
         Err(error) => error,
     };
-    let (prefix, offset, expected, actual) = failure.into_parts();
+    let (mut prefix, offset, expected, actual) = failure.into_parts();
     assert_eq!(
-        prefix.as_ref(),
+        prefix.take().expect("matched prefix").as_ref(),
         b"P",
         "the current input remains with its caller"
     );
+    assert!(prefix.take().is_none());
     assert_eq!((offset, expected, actual), (2, b'I', b'X'));
     Ok(())
 }

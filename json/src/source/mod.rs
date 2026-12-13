@@ -3,7 +3,7 @@
 use std::ops;
 
 use o3::{
-    alloc::VecExt as _,
+    alloc::Global,
     buffer::{
         storage,
         write::{Commit, Sink as _, SpareExt as _},
@@ -16,7 +16,7 @@ pub(crate) mod string;
 
 use crate::bytes::sealed;
 
-use crate::{Bytes, Error, Plain, Raw, Text, Token, input, parsing::Depth};
+use crate::{Bytes, Error, Plain, Raw, Text, input, parsing::Depth};
 
 #[doc(hidden)]
 pub trait Source: Copy + sealed::Source {
@@ -46,12 +46,6 @@ pub trait Source: Copy + sealed::Source {
         self.get_slice(span.start..span.end).map(Plain::admitted)
     }
 
-    fn inline_plain<const N: usize>(self, idx: &mut usize) -> crate::Result<Plain<Token<N>>> {
-        let input = self.input();
-        let content = input::inline_plain(input, idx, inline_capacity::<N>())?;
-        Token::from_slice(content.bytes()).map(Plain::admitted)
-    }
-
     #[doc(hidden)]
     fn raw_depth(self, idx: &mut usize, depth: Depth) -> crate::Result<Raw<Self::Slice>> {
         let input = self.input();
@@ -59,21 +53,6 @@ pub trait Source: Copy + sealed::Source {
         let start = *idx;
         input::Input::skip_depth(input, idx, depth)?;
         self.get_slice(start..*idx).map(Raw::admitted)
-    }
-
-    fn inline_raw<const N: usize>(self, idx: &mut usize) -> crate::Result<Raw<Token<N>>> {
-        self.inline_depth(idx, Depth::ROOT)
-    }
-
-    #[doc(hidden)]
-    fn inline_depth<const N: usize>(
-        self,
-        idx: &mut usize,
-        depth: Depth,
-    ) -> crate::Result<Raw<Token<N>>> {
-        let input = self.input();
-        let range = input::inline_depth(input, idx, inline_capacity::<N>(), depth)?;
-        Token::from_slice(&input[range]).map(Raw::admitted)
     }
 }
 
@@ -94,7 +73,9 @@ impl<'req> Source for &'req [u8] {
     }
 
     fn decode_frame(span: input::StringSpan<'_>) -> crate::Result<Self::Frame> {
-        let mut decoded = Vec::try_new(span.decoded_len).map_err(Error::Allocation)?;
+        let mut decoded = Global
+            .try_vec(span.decoded_len)
+            .map_err(Error::Allocation)?;
         decoded.extend(outputs::Decoder::new(span.content));
         Ok(Bytes::owned(decoded))
     }
@@ -129,9 +110,4 @@ impl Source for &storage::Shared {
         let decoded = storage::Exact::try_from(decoded).map_err(Error::OutputLength)?;
         Ok(decoded.into_shared())
     }
-}
-
-fn inline_capacity<const N: usize>() -> u8 {
-    const { assert!(N <= u8::MAX as usize) }
-    N as u8
 }

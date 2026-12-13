@@ -1,5 +1,7 @@
 use core::convert::Infallible;
 
+use o3::buffer::pool;
+
 use crate::field::{
     self, head,
     metadata::{
@@ -7,6 +9,7 @@ use crate::field::{
         hpack::decode::mode::Mode,
         lower,
         lower::{scratch::Scratch, tagged::Tagged},
+        packed::Decoded,
         section::{
             self, rules,
             state::{self, complete, decode::Final, fixed},
@@ -18,8 +21,8 @@ use crate::field::{
 type Begin<R, D, S> = Result<Mode<R, D, S>, lower::Error>;
 
 pub trait Sink<P: section::Policy, C: block::Initial>: complete::Sink<P, C> {
-    type Direct: lower::Commit<Self>;
-    type Scratch: lower::Commit<Self>;
+    type Direct: lower::Commit<Self, <P::Block as storage::Block>::Format>;
+    type Scratch: lower::Commit<Self, <P::Block as storage::Block>::Format>;
 
     fn begin(
         &mut self,
@@ -63,9 +66,9 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
     }
 }
 
-impl<P, C: block::Initial, S: rules::RawSelection> Sink<P, C> for fixed::Raw<C, S>
+impl<P, C: block::Initial, S: rules::RawSelection, const N: usize> Sink<P, C> for fixed::Raw<C, S>
 where
-    P: section::Policy<Selection = S, Block: storage::Block<Format = storage::Raw>>,
+    P: section::Policy<Selection = S, Block = Decoded<pool::Span, N>>,
 {
     type Direct = Infallible;
     type Scratch = Infallible;

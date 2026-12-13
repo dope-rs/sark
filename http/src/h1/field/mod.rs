@@ -107,10 +107,7 @@ impl<'owner> Entry<'owner> {
                 .map_err(failure)?;
             }
         }
-        if let Some(slot) = slot {
-            R::set(raw, slot, self.value, self.value_span, encoding)
-                .map_err(head::Error::Header)?;
-        }
+        R::assign(raw, slot, self.value, self.value_span, encoding).map_err(head::Error::Header)?;
         if A::FIELDS {
             permit
                 .field(self.name, self.value, self.value_span)

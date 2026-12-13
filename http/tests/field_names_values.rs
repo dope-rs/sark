@@ -12,7 +12,7 @@ use sark_http::{
         self, Name, Value,
         head::{self, headers::Known},
         metadata::block::{self, Scan},
-        storage::{self, Static},
+        storage::Static,
     },
     payload::response::headers,
 };
@@ -21,46 +21,37 @@ use sark_http::{
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
-fn accepts_rfc_token_names() {
+fn admits_token_names() {
     for name in ["content-type", "x-request_id", "x!#$%&'*+-.^_`|~"] {
         assert!(Name::try_bytes(name.as_bytes()).is_ok());
     }
-}
-
-#[test]
-fn rejects_invalid_names() {
-    assert!(Name::try_bytes(b"") == Err(field::Error::Empty));
-    assert!(
-        Name::try_bytes(b"x bad")
-            == Err(field::Error::InvalidByte {
+    assert_eq!(Name::try_bytes(b""), Err(field::Error::Empty));
+    for name in [b"x bad", b"x:bad"] {
+        assert_eq!(
+            Name::try_bytes(name),
+            Err(field::Error::InvalidByte {
                 index: 1,
-                byte: b' '
+                byte: name[1],
             })
-    );
-    assert!(
-        Name::try_bytes(b"x:bad")
-            == Err(field::Error::InvalidByte {
-                index: 1,
-                byte: b':'
-            })
-    );
+        );
+    }
 }
 
 #[test]
 fn rejects_managed_names() {
     for name in [
         "date",
-        "Server",
-        "CONTENT-LENGTH",
-        "Connection",
-        "Transfer-Encoding",
-        "Keep-Alive",
-        "Proxy-Connection",
-        "Upgrade",
-        "TE",
+        "server",
+        "content-length",
+        "connection",
+        "transfer-encoding",
+        "keep-alive",
+        "proxy-connection",
+        "upgrade",
+        "te",
     ] {
         assert!(matches!(
-            storage::Lower::try_header(name.to_ascii_lowercase().as_bytes()),
+            field::Lower::try_header(name.as_bytes()),
             Err(headers::Error::Managed)
         ));
     }
@@ -124,8 +115,7 @@ fn shares_request_names() {
         let wire = known.wire();
         assert!((head::Name::from_h1(wire)) == (Some(known)));
 
-        let mut upper = wire.to_vec();
-        upper.make_ascii_uppercase();
+        let mut upper = wire.to_ascii_uppercase();
         assert!((head::Name::from_h1(&upper)) == (Some(known)));
 
         let semantic = Known::from_name(wire).expect("semantic H1 name");
@@ -176,56 +166,43 @@ fn shares_request_names() {
     }
 
     for (wire, expected) in [
-        (b":method".as_slice(), head::Name::Method),
         (b":path".as_slice(), head::Name::Path),
-        (b"content-length".as_slice(), head::Name::ContentLength),
-        (b"host".as_slice(), head::Name::Host),
-        (b"te".as_slice(), head::Name::Te),
-        (b"x-route".as_slice(), head::Name::Regular),
+        (b"te", head::Name::Te),
+        (b"x-route", head::Name::Regular),
+        (b"keep-alive", head::Name::Invalid),
+        (b"proxy-connection", head::Name::Invalid),
+        (b"transfer-encoding", head::Name::Invalid),
+        (b"upgrade", head::Name::Invalid),
+        (b"X-UPPER", head::Name::Invalid),
     ] {
-        assert!((block::Name::classify(wire).head()) == (expected));
-    }
-
-    for name in [
-        b"connection".as_slice(),
-        b"keep-alive".as_slice(),
-        b"proxy-connection".as_slice(),
-        b"transfer-encoding".as_slice(),
-        b"upgrade".as_slice(),
-        b"X-UPPER".as_slice(),
-    ] {
-        assert!((block::Name::classify(name).head()) == (head::Name::Invalid));
+        assert_eq!(block::Name::classify(wire).head(), expected);
     }
 }
 
 #[test]
 fn resumes_name_proof() {
-    for name in [
-        b"".as_slice(),
-        b":method".as_slice(),
-        b":protocol".as_slice(),
-        b":unknown".as_slice(),
-        b"host".as_slice(),
-        b"content-length".as_slice(),
-        b"content-lengt".as_slice(),
-        b"connection".as_slice(),
-        b"x-ordinary-header".as_slice(),
-        b"x-late-Upper".as_slice(),
+    for (name, head) in [
+        (b"".as_slice(), head::Name::Invalid),
+        (b":method", head::Name::Method),
+        (b":protocol", head::Name::Protocol),
+        (b":unknown", head::Name::Invalid),
+        (b"host", head::Name::Host),
+        (b"content-length", head::Name::ContentLength),
+        (b"content-lengt", head::Name::Regular),
+        (b"connection", head::Name::Invalid),
+        (b"x-ordinary-header", head::Name::Regular),
+        (b"x-late-Upper", head::Name::Invalid),
     ] {
         let expected = block::Name::classify(name);
+        assert_eq!(expected.head(), head);
+        let mut scan = Scan::new();
         for split in 0..=name.len() {
-            let mut scan = Scan::new();
-            for &byte in &name[..split] {
+            let mut resumed = scan;
+            resumed.extend(&name[split..]);
+            assert_eq!(resumed.finish(), expected, "name={name:?}, split={split}");
+            if let Some(&byte) = name.get(split) {
                 scan.push(byte);
             }
-            let mut resumed = scan;
-            for &byte in &name[split..] {
-                resumed.push(byte);
-            }
-            assert!(
-                (resumed.finish()) == (expected),
-                "name={name:?}, split={split}"
-            );
         }
     }
 }
@@ -235,10 +212,8 @@ fn standard_names_borrow() {
     for standard in STANDARD {
         let upper = standard.to_ascii_uppercase();
         for bytes in [standard.as_bytes(), upper.as_bytes()] {
-            let (result, usage) = Tracker::usage(|| field::Name::try_copy(bytes));
-            let name = result.expect("standard header name");
+            let name = Tracker::no_alloc(|| Name::try_copy(bytes)).expect("standard header name");
             assert_eq!(name.as_str(), standard);
-            assert_eq!(usage, (0, 0));
         }
     }
     let (result, count) = Tracker::count(|| field::Name::try_copy(PRIVATE.as_bytes()));

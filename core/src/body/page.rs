@@ -1,16 +1,15 @@
 use crate::body::{
     Contiguous, Segmented, flow,
-    ingress::{Error, MAX_CHUNK_PAYLOAD_RANGES, Ranges},
+    ingress::{Error, MAX_CHUNK_PAYLOAD_RANGES, Ranges, Shape},
 };
 use o3::{
     buffer::{resident, segments, storage},
     mem::Rejected,
 };
 
-pub trait Page<'d, C: flow::raw::Buffer<'d>>: Sized {
-    fn start(ranges: &mut Ranges) -> Self;
-    fn is_full(&self, ranges: &Ranges) -> bool;
-    fn record(&mut self, ranges: &mut Ranges, start: u16, end: u16) -> Result<(), Error>;
+pub trait Page<'d, C: flow::Buffer<'d>>: Default {
+    fn next_shape(&mut self, ranges: &mut Ranges) -> Shape;
+    fn record(&mut self, ranges: &mut Ranges, end: usize) -> Result<(), Error>;
     fn flush(
         &mut self,
         ranges: &mut Ranges,
@@ -20,15 +19,16 @@ pub trait Page<'d, C: flow::raw::Buffer<'d>>: Sized {
     ) -> Result<C::Parts, Error>;
 }
 
-impl<'d> Page<'d, Segmented> for () {
-    fn start(ranges: &mut Ranges) {
-        ranges.clear();
+impl<'d> Page<'d, Segmented> for segments::raw::Partition {
+    fn next_shape(&mut self, ranges: &mut Ranges) -> Shape {
+        if self.count() == MAX_CHUNK_PAYLOAD_RANGES {
+            self.clear(&mut ranges.0);
+            return Shape::Flat;
+        }
+        Shape::Segmented
     }
-    fn is_full(&self, ranges: &Ranges) -> bool {
-        ranges.len() == MAX_CHUNK_PAYLOAD_RANGES
-    }
-    fn record(&mut self, ranges: &mut Ranges, start: u16, end: u16) -> Result<(), Error> {
-        ranges.push(start, end)
+    fn record(&mut self, ranges: &mut Ranges, end: usize) -> Result<(), Error> {
+        self.try_push(end as u16, &mut ranges.0)
     }
     fn flush(
         &mut self,
@@ -37,21 +37,25 @@ impl<'d> Page<'d, Segmented> for () {
         _: (),
         page: storage::Owned,
     ) -> Result<(), Error> {
-        ranges.flush(page.freeze(), retained)
+        let result = self.try_retain::<Error>(page.freeze());
+        self.clear(&mut ranges.0);
+        if let Some(source) = result? {
+            segments::raw::Data::try_extend(retained, source).map_err(Rejected::discard)?;
+        }
+        Ok(())
     }
 }
 
 impl<'d> Page<'d, Contiguous> for u16 {
-    fn start(_: &mut Ranges) -> Self {
-        0
-    }
-    fn is_full(&self, _: &Ranges) -> bool {
-        usize::from(*self) == MAX_CHUNK_PAYLOAD_RANGES
-    }
-    fn record(&mut self, _: &mut Ranges, start: u16, end: u16) -> Result<(), Error> {
-        if start != end {
-            *self += 1;
+    fn next_shape(&mut self, _: &mut Ranges) -> Shape {
+        if usize::from(*self) == MAX_CHUNK_PAYLOAD_RANGES {
+            *self = 0;
+            return Shape::Flat;
         }
+        Shape::Segmented
+    }
+    fn record(&mut self, _: &mut Ranges, _: usize) -> Result<(), Error> {
+        *self += 1;
         Ok(())
     }
     fn flush(
@@ -62,8 +66,8 @@ impl<'d> Page<'d, Contiguous> for u16 {
         page: storage::Owned,
     ) -> Result<segments::Count, Error> {
         let added = segments::Count::new(u32::from(*self).max(1));
-        let next = <Contiguous as flow::raw::Buffer<'d>>::add_parts(current, added)
-            .map_err(Error::Assembly)?;
+        let next =
+            <Contiguous as flow::Buffer<'d>>::add_parts(current, added).map_err(Error::Assembly)?;
         let page = page.freeze();
         *self = 0;
         if let Some(source) =

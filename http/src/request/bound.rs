@@ -1,7 +1,13 @@
+use core::ops;
+
 use crate::{
     field::metadata::{
         block, packed,
-        section::{rules, state::decode::Head},
+        section::{
+            self, rules,
+            state::decode::Head,
+            storage::{self, Block},
+        },
     },
     request::{Error, Layout, Source, checked_span},
 };
@@ -23,6 +29,21 @@ impl<O: Source> Bound<O> {
         if !layout.is_valid(owner.as_ref()) {
             return Err(Error::InvalidRange);
         }
+        Ok(Self { owner, layout })
+    }
+}
+
+impl Bound<storage::Bytes> {
+    pub fn try_kept<P: section::Policy, S>(
+        head: Head<P, block::Plan, S>,
+        path: Option<ops::Range<usize>>,
+        path_len: usize,
+        pseudo: Option<ops::Range<usize>>,
+        host: Option<ops::Range<usize>>,
+    ) -> Result<Self, Error> {
+        let (fields, _, plan) = head.into_parts();
+        let owner = fields.into_bytes();
+        let layout = Layout::from_kept(owner.as_ref(), path, Some(path_len), pseudo, host, plan)?;
         Ok(Self { owner, layout })
     }
 }

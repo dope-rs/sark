@@ -3,16 +3,16 @@
 use std::time::Duration;
 
 use o3::{
-    base::time,
+    base::{Zero, time},
     buffer::{self, storage},
 };
 
 pub mod report;
 
 /// Retained byte ownership accepted by a protocol-independent session.
-pub trait Storage: buffer::raw::Segment + From<storage::Shared> {}
+pub trait Storage: buffer::raw::Retained + From<storage::Shared> {}
 
-impl<T: buffer::raw::Segment + From<storage::Shared>> Storage for T {}
+impl<T: buffer::raw::Retained + From<storage::Shared>> Storage for T {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Config {
@@ -22,8 +22,8 @@ pub struct Config {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
-    MaxAge { source: time::Zero },
-    DrainTimeout { source: time::Zero },
+    MaxAge { source: Zero },
+    DrainTimeout { source: Zero },
 }
 
 impl Config {

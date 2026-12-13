@@ -1,36 +1,19 @@
-//! Request frame projection failure.
+use sark_http::request::span::Span;
 
-use std::{convert, mem};
-
-use o3::mem::rc;
-
+pub mod capture;
 #[doc(hidden)]
 pub mod proof;
-pub mod raw;
 mod seal;
 
 pub(super) use seal::Seal;
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error<R = convert::Infallible> {
-    Order {
-        start: usize,
-        end: usize,
-        capacity: usize,
-    },
-    Bounds {
-        start: usize,
-        end: usize,
-        capacity: usize,
-    },
-    Retain(R),
+pub struct Fields<T, const N: usize> {
+    values: T,
+    spans: [Option<Span>; N],
 }
 
-const _: () = {
-    assert!(mem::size_of::<Error>() == mem::size_of::<usize>() * 4);
-    assert!(mem::size_of::<Option<Error>>() == mem::size_of::<Error>());
-    assert!(mem::size_of::<Result<(), Error>>() == mem::size_of::<Error>());
-    assert!(!mem::needs_drop::<Error>());
-    assert!(mem::size_of::<Error<rc::Error>>() == mem::size_of::<Error>());
-};
+impl<T, const N: usize> Fields<T, N> {
+    pub const fn new(values: T, spans: [Option<Span>; N]) -> Self {
+        Self { values, spans }
+    }
+}

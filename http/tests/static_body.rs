@@ -4,7 +4,7 @@ use sark_http::{
     field,
     payload::{
         fixed,
-        response::{Content, Method, status::Code},
+        response::{Body, Content, Method, status::Code},
     },
 };
 
@@ -14,7 +14,12 @@ fn is_one_slice() {
         mem::size_of::<fixed::Body>(),
         mem::size_of::<&'static [u8]>()
     );
-    assert_eq!(fixed::Body::new(b"static").as_slice(), b"static");
+    let body = fixed::Body::new(b"static");
+    assert_eq!(body.as_slice(), b"static");
+    let prepared = <_ as Body<'_>>::try_prepare(body)
+        .expect("static response")
+        .expect("nonempty body");
+    assert_eq!(prepared.as_ref(), b"static");
 }
 
 #[test]

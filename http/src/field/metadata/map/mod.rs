@@ -1,16 +1,18 @@
 //! Packed metadata maps and their borrowed records.
 
-use std::mem;
+use std::{mem, ops};
 
-use metadata::packed::{self, RangeIter, prefix::Prefix};
+use metadata::packed::{Iter, RangeIter};
 use o3::{
-    alloc,
-    alloc::{BoxSliceExt as _, VecExt as _},
-    buffer::write::{self, Sink as _, consume},
+    alloc::{self, Global},
+    buffer::{
+        pool::packed::{self, Grow, Records},
+        write::{self, Sink as _, consume},
+    },
 };
 use record::Entry;
 
-use crate::field::metadata;
+use crate::field::{self, Indexing, Lower, Value, base64::Encoder, metadata};
 
 pub mod record;
 
@@ -24,8 +26,8 @@ pub struct Owned {
 impl Owned {
     pub fn try_new(name: &[u8], value: &[u8]) -> Result<Self, alloc::Exhausted> {
         Ok(Self {
-            name: Box::<[u8]>::try_copy(name)?.into_vec(),
-            value: Box::<[u8]>::try_copy(value)?.into_vec(),
+            name: Global.try_copy(name)?.into_vec(),
+            value: Global.try_copy(value)?.into_vec(),
             indexing: crate::field::Indexing::Allowed,
         })
     }
@@ -83,7 +85,71 @@ impl metadata::Metadata for Vec<Owned> {
 /// One contiguous packed field block with no secondary-owner slot.
 #[derive(PartialEq, Eq)]
 pub struct Fields {
-    bytes: Vec<u8>,
+    bytes: Records<Vec<u8>>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub struct Outbound(Fields);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushError {
+    Bare,
+    Value(field::Error),
+    Pack(Error),
+}
+
+impl Outbound {
+    pub const fn new() -> Self {
+        Self(Fields::new())
+    }
+
+    pub fn try_with(capacity: usize) -> Result<Self, Error> {
+        Ok(Self(Fields::try_with(capacity)?))
+    }
+
+    pub fn push(
+        &mut self,
+        name: Lower<&[u8]>,
+        value: &[u8],
+        indexing: Indexing,
+    ) -> Result<(), PushError> {
+        let name = name.get();
+        if name.ends_with(b"-bin") {
+            if name.len() == 4 {
+                return Err(PushError::Bare);
+            }
+        } else {
+            Value::try_visible(value).map_err(PushError::Value)?;
+        }
+        self.0
+            .push_entry(Entry::new(name, value).with_index(indexing))
+            .map_err(PushError::Pack)
+    }
+}
+
+impl ops::Deref for Outbound {
+    type Target = Fields;
+
+    fn deref(&self) -> &Fields {
+        &self.0
+    }
+}
+
+impl field::Source for Outbound {
+    fn emit<'a, S: field::Sink<'a>>(&'a self, mut sink: S) -> Result<S, S::Error> {
+        for entry in self.iter() {
+            sink = if entry.name.ends_with(b"-bin") {
+                sink.encoded_with(
+                    Lower::admitted(entry.name),
+                    Encoder::new(entry.value),
+                    entry.indexing,
+                )?
+            } else {
+                sink.entry(field::Entry::from_record(entry))?
+            };
+        }
+        Ok(sink)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,28 +160,37 @@ pub enum Error {
     ValueLengthMismatch { expected: usize, actual: usize },
 }
 
-impl From<usize> for Error {
-    fn from(len: usize) -> Self {
-        Self::ComponentTooLarge { len }
+impl From<Grow> for Error {
+    fn from(error: Grow) -> Self {
+        match error {
+            Grow::Reserve(cause) => Self::Reserve(cause),
+            Grow::Write(cause) => Self::Write(cause),
+            Grow::ComponentTooLarge { len } => Self::ComponentTooLarge { len },
+            Grow::ValueLengthMismatch { expected, actual } => {
+                Self::ValueLengthMismatch { expected, actual }
+            }
+        }
     }
 }
 
 impl metadata::Metadata for Fields {
-    type Iter<'a> = packed::raw::Iter<'a>;
+    type Iter<'a> = Iter<'a>;
 
     fn fields(&self) -> Self::Iter<'_> {
-        packed::raw::Iter::from(self)
+        Iter(self.bytes.iter())
     }
 }
 
 impl Fields {
     pub const fn new() -> Self {
-        Self { bytes: Vec::new() }
+        Self {
+            bytes: Records::new(),
+        }
     }
 
     pub fn try_with(capacity: usize) -> Result<Self, Error> {
         Ok(Self {
-            bytes: Vec::try_new(capacity).map_err(Error::Reserve)?,
+            bytes: Records::try_with(capacity).map_err(Error::Reserve)?,
         })
     }
 
@@ -135,29 +210,18 @@ impl Fields {
         vlen: usize,
         indexing: crate::field::Indexing,
     ) -> Result<ValueWriter<'_>, Error> {
-        let nwire = Prefix::component(name.len())?;
-        let vwire = Prefix::component(vlen)?;
-        let added = Prefix::LEN
-            .checked_add(name.len())
-            .and_then(|added| added.checked_add(vlen))
-            .ok_or(Error::Reserve(alloc::Error::Overflow))?;
-        let mut stage = write::Staged::<usize>::try_reserve(&mut self.bytes, added)
-            .map_err(Error::Reserve)?;
-        stage
-            .write_slices([&Prefix::new(nwire, vwire, indexing).into_bytes(), name])
-            .map_err(Error::Write)?;
-        Ok(ValueWriter {
-            stage,
-            expected: vlen,
-        })
+        let stage = self
+            .bytes
+            .try_entry(name, vlen, indexing == Indexing::Never)?;
+        Ok(ValueWriter { stage })
     }
 
-    pub fn iter(&self) -> packed::raw::Iter<'_> {
-        packed::raw::Iter::from(self)
+    pub fn iter(&self) -> Iter<'_> {
+        Iter(self.bytes.iter())
     }
 
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
-        self.iter().value(name)
+        self.bytes.get(name)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -177,21 +241,12 @@ impl Default for Fields {
 
 /// One unpublished field value in its original packed owner.
 pub struct ValueWriter<'a> {
-    stage: write::Staged<'a, usize>,
-    expected: usize,
+    stage: packed::Value<'a>,
 }
 
 impl ValueWriter<'_> {
     pub fn commit(self) -> Result<(), Error> {
-        let missing = self.stage.capacity() - self.stage.len();
-        if missing != 0 {
-            return Err(Error::ValueLengthMismatch {
-                expected: self.expected,
-                actual: self.expected - missing,
-            });
-        }
-        self.stage.commit();
-        Ok(())
+        Ok(self.stage.commit()?)
     }
 }
 

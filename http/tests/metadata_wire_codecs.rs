@@ -3,17 +3,21 @@ pub mod common;
 use std::num::NonZero;
 
 use common::{
-    field::huffman::{self, Reference as _},
+    field::{
+        Random,
+        huffman::{self, Reference as _},
+    },
     wire::integer,
 };
 use o3::buffer::{
     storage,
-    write::{self, Commit, SpareExt as _},
+    write::{Commit, SpareExt as _, consume, raw::Slice},
 };
 use sark_http::field::metadata::{
+    block::Value,
     hpack::huffman::{
         decoder::{self, DecodeError, Decoder},
-        source::{Encoded, Source},
+        source::{Encoded, Literal, Source},
     },
     integer::{Error, Overflow, PrefixedInt, Width},
 };
@@ -29,7 +33,15 @@ fn rfc_authority() {
     source.try_encode(&mut encoded).expect("huffman output");
     assert_eq!(source.encoded_len(), expected.len());
     assert_eq!(encoded, expected);
-    assert!(matches!(Encoded::new(&encoded).decode(Vec::new()), Ok(decoded) if decoded == raw));
+    let encoded = Encoded::new(&encoded);
+    assert_eq!(encoded.decode(Vec::new()).expect("decode"), raw);
+    let mut out = Vec::with_capacity(huffman::PREFIX.len() + raw.len());
+    out.extend_from_slice(huffman::PREFIX);
+    let pointer = out.as_ptr();
+    let out = encoded.decode(out).expect("valid encoded suffix");
+    assert_eq!(out.as_ptr(), pointer);
+    assert_eq!(&out[..huffman::PREFIX.len()], huffman::PREFIX);
+    assert_eq!(&out[huffman::PREFIX.len()..], raw);
 }
 
 #[test]
@@ -41,6 +53,9 @@ fn split_state_round_trips() {
     let mut encoded = Vec::new();
     source.try_encode(&mut encoded).expect("huffman output");
     assert_eq!(source.encoded_len(), encoded.len());
+    let mut staged = Vec::new();
+    let block = Decoder::try_stage(&encoded, &mut staged).expect("stage");
+    assert_eq!(block.commit(), raw.as_slice());
 
     for split in 0..=encoded.len() {
         let mut decoder = Decoder::new();
@@ -68,26 +83,58 @@ fn split_state_round_trips() {
 
 #[test]
 fn rejects_eos_padding() {
+    let mut staged = b"old".to_vec();
     for encoded in huffman::BAD_TAILS {
         assert!(
             Encoded::new(encoded).decode(Vec::new())
                 == Err(DecodeError::InvalidEncoding(decoder::Error))
         );
+        assert!(matches!(
+            Decoder::try_stage(encoded, &mut staged),
+            Err(DecodeError::InvalidEncoding(decoder::Error))
+        ));
+        assert_eq!(staged, b"old");
+    }
+}
+
+#[test]
+fn literal_tail() {
+    let mut value = [b'a'; 8];
+    for index in 0..value.len() {
+        value[index] = b'b';
+        let literal = Literal::<6>::try_new(&value).expect("six octets");
+        let coded = literal.shorter().for_bytes(&value).expect("same field");
+        assert_eq!(coded.try_decode().expect("valid padding"), value);
     }
 }
 
 #[test]
 fn separates_sink_failure() {
-    let mut encoded = Vec::new();
-    Source::new(huffman::SHORT)
-        .try_encode(&mut encoded)
-        .expect("huffman output");
-    let Err(failure) = Encoded::new(&encoded).write_to(huffman::Reject) else {
-        panic!("failing sink must reject the encoded input");
+    let encoded = Encoded::new(&[0x00, 0x45]);
+    let Err(failure) = encoded.write_to(huffman::Reject) else {
+        panic!("first symbol must fail");
     };
-    assert!(failure.cause == DecodeError::Sink(b'a'));
+    assert_eq!(failure.cause, DecodeError::Sink(b'0'));
     assert_eq!(failure.progress.consumed(), 0);
     assert_eq!(failure.progress.decoded(), 0);
+
+    for width in 1..=3 {
+        let mut bytes = [0; 3];
+        let sink = Slice::new(&mut bytes[..width]);
+        match encoded.write_to(sink) {
+            Ok((sink, decoded)) => {
+                assert_eq!((width, decoded), (3, 3));
+                assert_eq!(sink.into_mut(), b"012");
+            }
+            Err(failure) => {
+                assert!(width < 3);
+                assert_eq!(failure.cause, DecodeError::Sink(SHORT));
+                assert_eq!(failure.progress.consumed(), 1);
+                assert_eq!(failure.progress.decoded(), width);
+                assert_eq!(failure.sink.into_mut(), &b"012"[..width]);
+            }
+        }
+    }
 }
 
 #[test]
@@ -99,10 +146,8 @@ fn owner_paths_match() {
         .expect("huffman output");
     let encoded = Encoded::new(&encoded);
 
-    assert!(matches!(encoded.decoded_len(), Ok(len) if len == raw.len()));
-
-    let mut owner =
-        (storage::Owned::try_with(raw.len() + 16)).expect("the destination must allocate");
+    assert_eq!(encoded.decoded_len(), Ok(raw.len()));
+    let mut owner = storage::Owned::try_with(raw.len() + 16).expect("destination");
     let (writer, decoded) = encoded
         .write_to(owner.spare())
         .map_err(|failure| failure.cause)
@@ -112,91 +157,77 @@ fn owner_paths_match() {
     assert_eq!(owner.as_ref(), raw);
 }
 
+const SHORT: consume::Error = consume::Error::empty(NonZero::<usize>::MIN);
+
 #[test]
-fn short_owner_rolls_back() {
+fn owner_rolls_back() {
     let mut encoded = Vec::new();
     Source::new(huffman::LONG)
         .try_encode(&mut encoded)
         .expect("huffman output");
-    let mut owner =
-        (storage::Owned::try_with(3)).expect("the three-byte destination must allocate");
-    {
-        let failure = (Encoded::new(&encoded).write_to(owner.spare())).err().expect("the bounded sink must reject longer output");
-        let error = match failure.cause {
-            DecodeError::Sink(error) => Some(error),
-            _ => None,
+    let invalid = DecodeError::InvalidEncoding(decoder::Error);
+    for (wire, capacity, expected) in [
+        (encoded.as_slice(), 3, DecodeError::Sink(SHORT)),
+        (huffman::INVALID, 16, invalid),
+    ] {
+        let mut owner = storage::Owned::try_with(capacity).expect("destination");
+        {
+            let failure = Encoded::new(wire)
+                .write_to(owner.spare())
+                .err()
+                .expect("decode failure");
+            assert_eq!(failure.cause, expected);
+            assert_eq!(failure.progress.decoded(), 3);
+            assert!(failure.progress.consumed() < wire.len());
         }
-        .expect("valid encoding must fail at the bounded sink");
-        assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
-        assert_eq!(failure.progress.decoded(), 3);
-        assert!(failure.progress.consumed() < encoded.len());
+        assert!(owner.as_ref().is_empty());
     }
-    assert!(owner.as_ref().is_empty());
 }
 
 #[test]
-fn invalid_owner_rolls_back() {
-    let invalid = huffman::INVALID;
-    let mut owner =
-        (storage::Owned::try_with(16)).expect("the sixteen-byte destination must allocate");
-    {
-        let failure = (Encoded::new(invalid).write_to(owner.spare())).err().expect("invalid input must be rejected");
-        assert!(matches!(
-            failure.cause,
-            DecodeError::InvalidEncoding(decoder::Error)
-        ));
-        assert_eq!(failure.progress.decoded(), 3);
-        assert!(failure.progress.consumed() < invalid.len());
+fn pair_grammar() {
+    let mut wire = Vec::new();
+    for a in [0, b' ', b'\t', b'0', b'a', 127, 255] {
+        for b in 0..=255 {
+            let raw = [a, b];
+            wire.clear();
+            Source::new(&raw).try_encode(&mut wire).expect("encode");
+            let (decoder, value, len) = Decoder::check(&wire)
+                .map_err(|failure| failure.cause)
+                .expect("check")
+                .into_parts();
+            decoder.finish().expect("padding");
+            let mut expected = Value::new();
+            expected.extend(&raw);
+            assert_eq!((len, value), (raw.len(), expected));
+        }
     }
-    assert!(owner.as_ref().is_empty());
-}
-
-#[test]
-fn keeps_prefix() {
-    let mut out = Vec::with_capacity(huffman::PREFIX.len() + huffman::AUTHORITY.len());
-    out.extend_from_slice(huffman::PREFIX);
-    let pointer = out.as_ptr();
-    let out = Encoded::new(huffman::AUTHORITY_ENCODED)
-        .decode(out)
-        .expect("valid encoded suffix");
-    assert_eq!(out.as_ptr(), pointer);
-    assert_eq!(&out[..huffman::PREFIX.len()], huffman::PREFIX);
-    assert_eq!(&out[huffman::PREFIX.len()..], huffman::AUTHORITY);
 }
 
 #[test]
 fn dfa_matches_reference() {
     for byte in 0..=u8::MAX {
-        let input = [byte];
-        assert!(
-            Encoded::new(&input).decode(Vec::new())
-                == input.try_decode().map_err(DecodeError::InvalidEncoding),
-            "{input:02x?}"
-        );
+        check_wire(&[byte]);
     }
 
-    let mut random = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = Random::new(0x9e37_79b9_7f4a_7c15);
     let mut input = [0u8; 8];
     for case in 0..8192usize {
-        random ^= random << 13;
-        random ^= random >> 7;
-        random ^= random << 17;
+        random.advance();
         let len = case % input.len() + 1;
         for byte in &mut input[..len] {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            *byte = random as u8;
+            *byte = random.advance() as u8;
         }
-        assert!(
-            Encoded::new(&input[..len]).decode(Vec::new())
-                == input[..len]
-                    .try_decode()
-                    .map_err(DecodeError::InvalidEncoding),
-            "{:02x?}",
-            &input[..len]
-        );
+        check_wire(&input[..len]);
     }
+}
+
+fn check_wire(input: &[u8]) {
+    assert_eq!(
+        Encoded::new(input).decode(Vec::new()),
+        input.try_decode().map_err(DecodeError::InvalidEncoding),
+        "{input:02x?}"
+    );
 }
 
 #[test]
@@ -213,47 +244,40 @@ fn roundtrips_boundaries() {
 
 #[test]
 fn separates_decode_errors() {
-    for bytes in [integer::TRUNCATED, integer::OVERFLOW] {
-        let mut input = bytes;
-        assert!(
-            PrefixedInt::<5>::take(&mut input)
-                == PrefixedInt::<5>::decode(bytes).map(|(value, _)| value)
-        );
-        assert_eq!(input, bytes);
-    }
-    assert!(PrefixedInt::<5>::decode(integer::TRUNCATED) == Err(Error::NeedMore));
-    assert!(
-        PrefixedInt::<5>::decode(integer::OVERFLOW)
-            == Err(Error::Overflow(Overflow {
-                value: (1 << 63) + 30,
-                shift: 63,
-                byte: 1,
-            }))
-    );
+    let overflow = Overflow {
+        value: (1 << 63) + 30,
+        shift: 63,
+        byte: 1,
+    };
+    reject(integer::TRUNCATED, Error::NeedMore);
+    reject(integer::OVERFLOW, Error::Overflow(overflow));
     let mut bytes = [0x80; 11];
     bytes[0] = 0x1f;
     for terminal in 2..=0x7f {
         bytes[10] = terminal;
-        assert!(
-            PrefixedInt::<5>::decode(&bytes)
-                == Err(Error::Overflow(Overflow {
-                    value: 31,
-                    shift: 63,
-                    byte: terminal,
-                })),
-            "terminal {terminal:#x} must not lose its high bits at shift 63",
-        );
+        let overflow = Overflow {
+            value: 31,
+            shift: 63,
+            byte: terminal,
+        };
+        reject(&bytes, Error::Overflow(overflow));
     }
+}
+
+fn reject(bytes: &[u8], error: Error) {
+    let mut input = bytes;
+    assert_eq!(PrefixedInt::<5>::take(&mut input).err(), Some(error));
+    assert_eq!(input, bytes);
 }
 
 #[test]
 fn preserves_write_error() {
     let mut bytes = [0xa5; 3];
-    let mut output = write::raw::Slice::new(&mut bytes[..2]);
-    let Err(error) = PrefixedInt::<5>::new(1337).try_encode(0, &mut output) else {
-        panic!("third byte exceeds the output");
-    };
-    assert_eq!(error.into_parts(), (NonZero::<usize>::MIN, 0));
+    let mut output = Slice::new(&mut bytes[..2]);
+    assert_eq!(
+        PrefixedInt::<5>::new(1337).try_encode(0, &mut output),
+        Err(SHORT)
+    );
     assert_eq!(output.len(), 2);
     assert_eq!(bytes, [31, 154, 0xa5]);
 }
@@ -262,21 +286,23 @@ fn check<const BITS: u8>(prefix: u8)
 where
     PrefixedInt<BITS>: Width,
 {
+    let mut encoded = Vec::new();
     for &value in integer::VALUES {
         let integer = PrefixedInt::<BITS>::new(value);
-        let mut encoded = Vec::new();
+        encoded.clear();
         assert!(integer.try_encode(prefix, &mut encoded).is_ok());
         assert_eq!(integer.encoded_len().get(), encoded.len());
-        assert!(PrefixedInt::<BITS>::decode(&encoded) == Ok((integer, integer.encoded_len())));
         assert_eq!(integer.pack::<11>(prefix).as_ref(), encoded);
         let mut bytes = [0; 11];
-        let mut output = write::raw::Slice::new(&mut bytes);
+        let mut output = Slice::new(&mut bytes);
         integer.try_encode(prefix, &mut output).expect("wire bytes");
         let written = output.len();
         assert_eq!(&bytes[..written], encoded);
-        encoded.push(0xa5);
-        let mut input = encoded.as_slice();
-        assert!(PrefixedInt::<BITS>::take(&mut input) == Ok(integer));
-        assert_eq!(input, &[0xa5]);
+        for suffix in [b"".as_slice(), &[0xa5]] {
+            encoded.extend_from_slice(suffix);
+            let mut input = encoded.as_slice();
+            assert!(PrefixedInt::<BITS>::take(&mut input) == Ok(integer));
+            assert_eq!(input, suffix);
+        }
     }
 }

@@ -6,7 +6,7 @@ use o3::alloc;
 use crate::{
     field::Lower,
     h1::{
-        codec::decode::{Parsed, chunks, sealed},
+        codec::decode::{Parsed, chunks},
         framing,
         head::{Limit, ParseError, response},
     },
@@ -22,7 +22,7 @@ mod head;
 pub use head::Head;
 
 type Collected<'field, B = Vec<u8>> =
-    Response<'field, B, List<'field>, status::Code, Lower<Cow<'field, str>>>;
+    Response<'field, B, List<'field>, status::Code, Lower<Cow<'field, [u8]>>>;
 
 #[derive(Debug)]
 pub enum Error<E> {
@@ -57,32 +57,35 @@ impl Decoder {
     }
 
     pub fn collect<'field>(&self, buf: &[u8]) -> Parsed<Head<List<'field>>, list::Error> {
-        let mut source =
-            response::State::new(buf, self.request, Limit::RESPONSE.with_bytes(buf.len()));
-        let mut parser = source.progress();
+        let Some((head, _)) = self.read(buf)? else {
+            return Ok(None);
+        };
+        Ok(Some(head))
+    }
+
+    fn read<'input, 'field>(
+        &self,
+        buf: &'input [u8],
+    ) -> Parsed<(Head<List<'field>>, &'input [u8]), list::Error> {
         let mut fields = List::new();
-        while let Some(field) = parser.read().map_err(Error::Head)? {
-            fields
-                .try_entry(field)
-                .map_err(ParseError::Sink)
-                .map_err(Error::Head)?;
-        }
-        let Some(plan) = parser.parts() else {
+        let Some((plan, body)) =
+            response::collect(buf, self.request, &mut fields).map_err(Error::Head)?
+        else {
             return Ok(None);
         };
         let head = plan.admit().map_err(Error::Framing)?;
-        Ok(Some(Head::from(head, fields)))
+        Ok(Some((Head::from(head, fields), body)))
     }
 
     pub fn decode<'field>(&self, buf: &[u8]) -> Parsed<Collected<'field>, list::Error> {
-        let Some((head, body)) = sealed::read(self, buf)? else {
+        let Some((head, body)) = self.read(buf)? else {
             return Ok(None);
         };
         head.body::<false>(body)
     }
 
     pub fn finish<'field>(&self, buf: &[u8]) -> Result<Collected<'field>, Error<list::Error>> {
-        let (head, body) = sealed::read(self, buf)?.ok_or(Error::IncompleteHead)?;
+        let (head, body) = self.read(buf)?.ok_or(Error::IncompleteHead)?;
         head.body::<true>(body)?.ok_or(Error::IncompleteBody)
     }
 }

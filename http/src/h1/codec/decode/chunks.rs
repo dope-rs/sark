@@ -1,21 +1,19 @@
-use std::num;
+use std::{num, ops::ControlFlow};
 
-use o3::alloc;
+use o3::{
+    alloc,
+    buffer::{storage::NonEmpty, write::Sink as _},
+};
 
 use crate::{
-    h1::{
-        chunk::{self, trailer},
-        codec::decode::sealed,
-    },
+    h1::chunk::{self, scan::Mode, trailer},
     payload::response::headers::list::{self, List},
 };
 
-pub(crate) struct Output<'field> {
-    pub(crate) body: Vec<u8>,
-    pub(crate) trailers: List<'field>,
+pub(super) struct Output<'field> {
+    pub(super) body: Vec<u8>,
+    pub(super) trailers: List<'field>,
 }
-
-const MAX_BODY_SIZE: usize = 100 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum Error {
@@ -42,6 +40,36 @@ pub enum Event<'a> {
         consumed: num::NonZero<usize>,
         fields: trailer::Fields<'a>,
     },
+}
+
+impl<'a> Mode<'a> for ControlFlow<trailer::Pending<'a>, Event<'a>> {
+    fn data(
+        consumed: num::NonZero<usize>,
+        bytes: NonEmpty<&'a [u8]>,
+        _: &'a [u8],
+        boundary: chunk::Boundary,
+    ) -> Option<Self> {
+        Some(Self::Continue(Event::Chunk {
+            consumed,
+            bytes: bytes.into_storage(),
+            boundary,
+        }))
+    }
+
+    fn pending(_: &'a [u8], consumed: usize) -> Self {
+        Self::Continue(Event::NeedMore(num::NonZero::new(consumed)))
+    }
+
+    fn trailer(pending: trailer::Pending<'a>) -> Option<Self> {
+        Some(Self::Break(pending))
+    }
+
+    fn complete(_: &'a [u8], consumed: num::NonZero<usize>, bytes: &'a [u8]) -> Self {
+        Self::Continue(Event::Done {
+            consumed,
+            fields: trailer::Fields::new(bytes),
+        })
+    }
 }
 
 pub struct Plan<'a> {
@@ -87,10 +115,10 @@ impl Default for Decoder {
 }
 
 impl Decoder {
-    pub const DEFAULT_MAX_BODY: usize = MAX_BODY_SIZE;
+    pub const DEFAULT_MAX_BODY: usize = 100 * 1024 * 1024;
 
     pub fn new() -> Self {
-        Self::with_limit(MAX_BODY_SIZE)
+        Self::with_limit(Self::DEFAULT_MAX_BODY)
     }
 
     pub fn with_limit(max_body: usize) -> Self {
@@ -109,32 +137,10 @@ impl Decoder {
             .advance(buf, next.max_body, &chunk::Framing::DEFAULT, max)
             .map_err(Error::Framing)?;
         let event = match event {
-            chunk::Fragment::Data {
-                consumed,
-                bytes,
-                boundary,
-            } => Event::Chunk {
-                consumed,
-                bytes,
-                boundary,
-            },
-            chunk::Fragment::Trailer(partial) => {
-                return Ok(Plan {
-                    event: Prepared::Trailer(partial),
-                });
-            }
-            chunk::Fragment::Complete {
-                consumed,
-                bytes: lines,
-            } => Event::Done {
-                consumed,
-                fields: trailer::Fields::new(lines),
-            },
-            chunk::Fragment::More(consumed) => Event::NeedMore(num::NonZero::new(consumed)),
+            ControlFlow::Continue(event) => Prepared::Event { next, event },
+            ControlFlow::Break(pending) => Prepared::Trailer(pending),
         };
-        Ok(Plan {
-            event: Prepared::Event { next, event },
-        })
+        Ok(Plan { event })
     }
 
     pub fn decode<'a>(&self, buf: &'a [u8]) -> Result<Plan<'a>, Error> {
@@ -142,7 +148,38 @@ impl Decoder {
     }
 
     pub fn body(buf: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        Ok(sealed::chunks(buf, MAX_BODY_SIZE)?.map(|result| result.body))
+        Ok(Self::collect(buf)?.map(|result| result.body))
+    }
+
+    pub(super) fn collect<'field>(mut input: &[u8]) -> Result<Option<Output<'field>>, Error> {
+        let mut framer = chunk::Framer::new();
+        let mut body = Vec::new();
+        loop {
+            let event: chunk::Fragment = framer
+                .advance(
+                    input,
+                    Self::DEFAULT_MAX_BODY,
+                    &chunk::Framing::DEFAULT,
+                    usize::MAX,
+                )
+                .map_err(Error::Framing)?;
+            match event {
+                chunk::Fragment::More(_) | chunk::Fragment::Trailer(_) => return Ok(None),
+                chunk::Fragment::Data { rest, bytes, .. } => {
+                    input = rest;
+                    body.write_slice(&bytes).map_err(Error::Allocation)?;
+                }
+                chunk::Fragment::Complete { bytes, .. } => {
+                    let mut trailers = List::new();
+                    for (field, (name, value)) in trailer::Fields::new(bytes).enumerate() {
+                        trailers
+                            .try_push(name, value)
+                            .map_err(|cause| Error::Field(Conversion { field, cause }))?;
+                    }
+                    return Ok(Some(Output { body, trailers }));
+                }
+            }
+        }
     }
 }
 

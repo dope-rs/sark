@@ -1,0 +1,265 @@
+use crate::body::{
+    self, Page, admit,
+    credit::{self, Balance, Parts},
+    flow::{self, PushError},
+    ingress::{self, Error, PAGE, PAGE_BYTES, Ranges, Shape},
+};
+use core::{
+    mem::{align_of, size_of, take},
+    num::NonZero,
+};
+use o3::{
+    buffer::{
+        segments, storage,
+        write::{Fill, SpareExt as _},
+    },
+    mem::{Rejected, slot},
+};
+use sark_http::h1::chunk::Boundary;
+use segments::assembly;
+
+pub struct Pages<'d, C: flow::Buffer<'d>, P> {
+    pub(in crate::body) retained: Option<segments::raw::Data<'d>>,
+    pub(in crate::body) parts: C::Parts,
+    pub(in crate::body) staging: Option<storage::Owned>,
+    pub(in crate::body) page_parts: P,
+    shape: Shape,
+}
+
+impl<'d, C, P> flow::Ingress<'d, C> for Pages<'d, C, P>
+where
+    C: flow::Buffer<'d, Storage<(), ()> = Option<segments::raw::Data<'d>>>,
+    P: Page<'d, C>,
+{
+    type Completed<'a>
+        = C::Completed<(), (), flow::Flushed<'a, Self>>
+    where
+        Self: 'a;
+
+    fn complete<'a>(
+        source: flow::Flushed<'a, Self>,
+        scan: C::Scan,
+        len: usize,
+    ) -> body::Transition<Self::Completed<'a>, flow::Flushed<'a, Self>, C::Error> {
+        let parts = *source.parts.parts();
+        C::complete::<(), (), _>(source, scan, &parts, len)
+    }
+
+    fn into_body<'a, B: admit::Extent>(
+        mut source: flow::Flushed<'a, Self>,
+        track: admit::Track<admit::Finished, B>,
+        scan: C::Scan,
+    ) -> body::Projection<'d, C, flow::Flushed<'a, Self>> {
+        if let Err(error) = track.try_storage(
+            source
+                .retained
+                .as_ref()
+                .map_or(0, |source| source.len().get()),
+        ) {
+            return Err(Rejected::new(source, error));
+        }
+        let ingress = source.0.get_mut();
+        let source = ingress.retained.take();
+        let parts = take(&mut ingress.parts);
+        Ok(flow::Receiver {
+            source,
+            length: body::Len(track.len()),
+            scan,
+            account: parts,
+        })
+    }
+
+    fn retained_len(&self) -> usize {
+        self.retained
+            .as_ref()
+            .map_or(0, |source| source.len().get())
+            + self.staging_len()
+    }
+
+    fn audit_chunks(&self) -> usize {
+        const { assert!(usize::BITS >= u32::BITS) };
+        let retained = Self::amount(&self.retained, &self.parts)
+            .chunks()
+            .into_raw() as usize;
+        retained + usize::from(self.staging.is_some())
+    }
+
+    fn start<G>(slot: slot::Vacant<'_, Self, G>, shape: Shape) -> slot::Occupied<'_, Self, G> {
+        slot.insert(Self {
+            retained: None,
+            parts: C::Parts::default(),
+            staging: None,
+            page_parts: P::default(),
+            shape,
+        })
+    }
+
+    fn push_flat(
+        &mut self,
+        ranges: &mut Ranges,
+        part: &[u8],
+        body_len: NonZero<usize>,
+    ) -> Result<(), Error> {
+        let Ok(part) = storage::NonEmpty::try_new(part) else {
+            return Ok(());
+        };
+        self.push_bytes::<false>(ranges, part, body_len.min(PAGE))
+    }
+
+    fn push_segment(
+        &mut self,
+        ranges: &mut Ranges,
+        part: storage::NonEmpty<&[u8]>,
+        boundary: Boundary,
+    ) -> Result<(), Error> {
+        if let Shape::Segmented = self.shape
+            && let Shape::Flat = self.page_parts.next_shape(ranges)
+        {
+            self.shape = Shape::Flat;
+        }
+        if let Shape::Flat = self.shape {
+            return self.push_bytes::<false>(ranges, part, PAGE);
+        }
+        self.push_bytes::<true>(ranges, part, PAGE)?;
+        if let Boundary::End = boundary
+            && let Some(page) = &self.staging
+        {
+            self.page_parts.record(ranges, page.len())?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, ranges: &mut Ranges) -> Result<(), Error> {
+        let Some(page) = self.staging.take() else {
+            return Ok(());
+        };
+        let next = <P as Page<'d, C>>::flush(
+            &mut self.page_parts,
+            ranges,
+            &mut self.retained,
+            self.parts,
+            page,
+        )?;
+        self.parts = next;
+        Ok(())
+    }
+
+    fn append_to<B: admit::Extent, E: credit::Evidence>(
+        &mut self,
+        receiver: &mut flow::Receiver<'d, C, (), (), admit::Open, C::Parts, B>,
+        event: &mut E,
+    ) -> Result<(), PushError<Option<segments::raw::Data<'d>>, assembly::Error>>
+    where
+        C: flow::Buffer<'d>,
+    {
+        let source = self.retained.take();
+        let parts = take(&mut self.parts);
+        let next = receiver
+            .length
+            .try_advance(source.as_ref().map_or(0, |source| source.len().get()))
+            .map_err(PushError::Body)?;
+        let total = match C::add_parts(receiver.account, parts) {
+            Ok(total) => total,
+            Err(error) => return Err(PushError::Codec(Rejected::new(source, error))),
+        };
+        let amount = Self::amount(&source, &parts);
+        <C as flow::Buffer<'d>>::push(&mut receiver.source, &mut receiver.scan, source)
+            .map_err(PushError::Codec)?;
+        receiver.account = total;
+        amount.reserved(event);
+        next.commit();
+        Ok(())
+    }
+
+    fn push_to<
+        D: flow::Codec<'d, Buffer = C>,
+        B: admit::Extent,
+        O: credit::Domain,
+        E: credit::Evidence,
+    >(
+        &mut self,
+        receiver: &mut credit::Loan<
+            &mut flow::Receiver<'d, D, (), (), admit::Open, C::Credit, B>,
+            O,
+        >,
+        ledger: &mut credit::Ledger<'_, O>,
+        event: &mut E,
+        rmax: credit::Limits,
+        cmax: <O::Total as credit::Balance>::Ceiling,
+    ) -> Result<(), PushError<Option<segments::raw::Data<'d>>, D::PushError>> {
+        let source = self.retained.take();
+        let parts = take(&mut self.parts);
+        let flow::Receiver {
+            length: track,
+            account: credit,
+            scan,
+            source: codec,
+        } = receiver.value;
+        let next = track
+            .try_advance(source.as_ref().map_or(0, |source| source.len().get()))
+            .map_err(PushError::Body)?;
+        let change = credit
+            .reserve(ledger.amount(), Self::amount(&source, &parts), rmax, cmax)
+            .map_err(body::Error::Credit)
+            .map_err(PushError::Body)?;
+        Into::<credit::Amount>::into(change).reserved(event);
+        D::push(codec, scan, source).map_err(PushError::Codec)?;
+        next.commit();
+        Ok(())
+    }
+}
+
+impl<'d, C, P> Pages<'d, C, P>
+where
+    C: flow::Buffer<'d, Storage<(), ()> = Option<segments::raw::Data<'d>>>,
+    P: Page<'d, C>,
+{
+    fn amount(source: &Option<segments::raw::Data<'d>>, parts: &C::Parts) -> credit::Amount {
+        match source {
+            Some(data) => C::retained::<(), ()>(source, data.len().get(), parts),
+            None => credit::Amount::default(),
+        }
+    }
+
+    fn push_bytes<const SEGMENTED: bool>(
+        &mut self,
+        ranges: &mut Ranges,
+        part: storage::NonEmpty<&[u8]>,
+        capacity: NonZero<usize>,
+    ) -> Result<(), Error> {
+        let mut part = part.into_storage();
+        loop {
+            if let Fill::Full = self.try_fill(&mut part, capacity)? {
+                if SEGMENTED {
+                    self.page_parts.record(ranges, PAGE_BYTES)?;
+                }
+                flow::Ingress::flush(self, ranges)?;
+            }
+            if part.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn try_fill(&mut self, part: &mut &[u8], capacity: NonZero<usize>) -> Result<Fill, Error> {
+        let page = match &mut self.staging {
+            Some(page) => page,
+            slot @ None => {
+                slot.insert(storage::Owned::try_with(capacity.get()).map_err(Error::Storage)?)
+            }
+        };
+        Ok(page.spare().drain(part))
+    }
+
+    fn staging_len(&self) -> usize {
+        self.staging.as_ref().map_or(0, |page| page.len())
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Shape>() == size_of::<bool>());
+    assert!(align_of::<Shape>() == align_of::<bool>());
+    assert!(PAGE_BYTES <= u16::MAX as usize);
+    assert!(ingress::MAX_CHUNK_PAYLOAD_RANGES < u16::MAX as usize);
+    assert!(size_of::<segments::raw::Partition>() <= size_of::<(Ranges, Option<u16>)>());
+};

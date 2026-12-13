@@ -26,17 +26,17 @@ name = "pg"
 name = "redis"
 
 [dependencies]
+dope-fiber.workspace = true
 sark-core.workspace = true
 sark-gen.workspace = true
 sark-h1.workspace = true
 sark-http.workspace = true
 dope.workspace = true
-dope-gen.workspace = true
 o3.workspace = true
 pin-project.workspace = true
 
 [dev-dependencies]
-dope-fiber.workspace = true
+dope-gen.workspace = true
 clap = { workspace = true, features = ["env"] }
 sark-client.workspace = true
 sark-grpc.workspace = true

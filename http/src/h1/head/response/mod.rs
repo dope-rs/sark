@@ -4,7 +4,6 @@ mod admitted;
 mod coding;
 mod fields;
 mod parts;
-pub mod raw;
 
 pub use admitted::Admitted;
 pub use coding::Coding;
@@ -19,11 +18,55 @@ use o3::buffer::{
 };
 
 use crate::h1::head::{Limit, ParseError, field, state};
-use crate::payload::response::Method;
+use crate::payload::response::{Method, headers::list};
+
+pub(in crate::h1) fn collect<'a>(
+    mut source: &'a [u8],
+    request: Method,
+    fields: &mut list::List<'_>,
+) -> Result<Option<(Parts, &'a [u8])>, ParseError<list::Error>> {
+    let mut parser = state::State::<Parts>::new(request, Limit::RESPONSE);
+    while let Some(field) = parser.read(&mut source)? {
+        fields.try_entry(field).map_err(ParseError::Sink)?;
+    }
+    Ok(parser.parts().map(|parts| (parts, source)))
+}
 
 pub struct State<S> {
     source: S,
     inner: state::State<Parts>,
+}
+
+pub struct Cursor(state::State<Parts>);
+
+type Field<'a> = (&'a [u8], &'a [u8]);
+
+impl Cursor {
+    pub const fn new(request: Method, limit: Limit) -> Self {
+        Self(state::State::new(request, limit))
+    }
+
+    pub fn read_from<'a, E>(
+        &mut self,
+        mut source: &'a [u8],
+    ) -> Result<Option<Field<'a>>, ParseError<E>> {
+        Ok(self
+            .0
+            .read(&mut source)?
+            .map(|field| (field.name(), field.value())))
+    }
+
+    pub fn parts(&self) -> Option<Parts> {
+        self.0.parts()
+    }
+
+    pub fn scan_from(
+        mut self,
+        source: &[u8],
+    ) -> Result<(Self, Option<Parts>), ParseError<Infallible>> {
+        let parts = self.0.scan(source)?;
+        Ok((self, parts))
+    }
 }
 
 pub struct Progress<'a> {
@@ -63,7 +106,7 @@ impl<S: buffer::raw::Source> State<S> {
 
 impl<'a> Progress<'a> {
     pub fn read<E>(&mut self) -> Result<Option<field::Entry<'a>>, ParseError<E>> {
-        self.inner.read(self.source)
+        self.inner.read(&mut self.source)
     }
 
     pub fn parts(&self) -> Option<Parts> {

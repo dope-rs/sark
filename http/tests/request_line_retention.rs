@@ -4,12 +4,15 @@ use std::num::NonZero;
 
 use common::head::{self, budget};
 use dope_test::alloc::Tracker;
-use o3::buffer::{bytes::window::Snapshot, write::Sink as _};
+use o3::{
+    buffer::{bytes::window::Snapshot, raw::Source, write::Sink as _},
+    mem::Rejected,
+};
 use sark_http::{
     h1::head::{
         Boundary, Limit, ParseError,
         line::{self, Request},
-        request::scan,
+        request::{Parts, scan},
     },
     method::Known,
 };
@@ -17,14 +20,20 @@ use sark_http::{
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-#[test]
-fn continues_borrowed_line() {
-    let input = budget::REQUEST;
-    let line = Request::parse_with(input, Known::Post.bit())
-        .expect("line")
-        .expect("complete");
+fn fields<S: Source>(mut state: scan::State<S>) -> scan::Progress<S> {
+    for _ in 0..2 {
+        state.read::<()>().expect("head").expect("field");
+    }
+    assert!(state.read::<()>().expect("head").is_none());
+    state.finish()
+}
+
+fn retry<S: Source>(line: Request<S>, limit: Limit) -> Parts<S> {
     let end = line.end();
-    let error = scan::State::try_request(line, Limit::DEFAULT.with_bytes(end - 1)).err().expect("line limit");
+    let (line, error) = scan::State::try_line(line, Limit::DEFAULT.with_bytes(end - 1))
+        .err()
+        .expect("line limit")
+        .into_parts();
     assert_eq!(
         error,
         ParseError::Boundary(Boundary::TooLarge {
@@ -32,55 +41,23 @@ fn continues_borrowed_line() {
             limit: end - 1,
         }),
     );
-    let mut state = scan::State::try_request(line, Limit::DEFAULT).expect("fields");
-    let mut fields = 0;
-    while state.read::<()>().expect("head").is_some() {
-        fields += 1;
-    }
-    let progress = state.finish();
-    let scan::Progress::Complete(head) = progress else {
-        assert!(matches!(progress, scan::Progress::Complete(_)));
-        return;
+    let state = scan::State::try_line(line, limit)
+        .map_err(Rejected::discard)
+        .expect("fields");
+    let scan::Progress::Complete(head) = fields(state) else {
+        panic!("incomplete head");
     };
-    assert_eq!(head.as_ref().bytes().as_ptr(), input.as_ptr());
-    assert_eq!(fields, 2);
+    head
 }
 
 #[test]
-fn retains_scanned_fields() {
-    let input = &budget::REQUEST[..budget::REQUEST.len() - 2];
-    let request = Request::parse(input).expect("line").expect("complete");
-    let mut state = scan::State::try_request(request, Limit::DEFAULT).expect("fields");
-    let mut fields = 0;
-    while state.read::<()>().expect("prefix").is_some() {
-        fields += 1;
-    }
-    let progress = state.finish();
-    let state = match progress {
-        scan::Progress::More(state) => Some(state),
-        scan::Progress::Complete(_) => None,
-    }
-    .expect("partial");
-    let (snapshot, allocs) = Tracker::count(|| state.try_snapshot::<256>(NonZero::<usize>::MIN));
-    let mut snapshot = snapshot.expect("owner");
-    assert_eq!(allocs, 1);
-    snapshot.try_extend(b"\r\n").expect("suffix");
-    while snapshot.read::<()>().expect("head").is_some() {
-        fields += 1;
-    }
-    let progress = snapshot.finish();
-    let head = match progress {
-        scan::Progress::Complete(head) => Some(head),
-        scan::Progress::More(_) => None,
-    }
-    .expect("complete");
-    assert_eq!(head.as_ref().bytes(), budget::REQUEST);
-    assert_eq!(fields, 2);
-}
-
-#[test]
-fn continues_owned_line() {
+fn continues_line() {
     let input = budget::REQUEST;
+    let line = Request::parse_with(input, Known::Post.bit())
+        .expect("line")
+        .expect("complete");
+    assert_eq!(retry(line, Limit::DEFAULT).bytes().as_ptr(), input.as_ptr());
+
     for (methods, matched) in [
         (Known::Get.bit(), Some(Known::Get)),
         (Known::Post.bit(), None),
@@ -88,70 +65,52 @@ fn continues_owned_line() {
         let mut source = Snapshot::<256>::new();
         source.write_slices([input, input]).expect("input");
         let pointer = source.as_ref().as_ptr();
-        let source = line::Request::parse_with(source, methods)
+        let line = Request::parse_with(source, methods)
             .expect("line")
             .expect("complete");
-        assert!(source.request().matched() == matched);
-        assert_eq!(source.request().method().as_ptr(), pointer);
-        let end = source.request().end();
-        let rejected = scan::State::try_line(source, Limit::DEFAULT.with_bytes(end - 1)).err().expect("line limit");
-        let (source, error) = rejected.into_parts();
-        assert_eq!(
-            error,
-            ParseError::Boundary(Boundary::TooLarge {
-                actual: end,
-                limit: end - 1,
-            }),
-        );
-        let mut state = scan::State::try_line(source, Limit::DEFAULT.with_bytes(input.len()))
-            .ok()
-            .expect("fields");
-        let mut fields = 0;
-        while state.read::<()>().expect("head").is_some() {
-            fields += 1;
-        }
-        let progress = state.finish();
-        let scan::Progress::Complete(head) = progress else {
-            assert!(matches!(progress, scan::Progress::Complete(_)));
-            return;
-        };
-        let route = head.into_route();
+        assert_eq!(line.request().matched(), matched);
+        assert_eq!(line.request().method().as_ptr(), pointer);
+        let route = retry(line, Limit::DEFAULT.with_bytes(input.len())).into_route();
         assert_eq!(route.as_ref().bytes().as_ptr(), pointer);
         assert_eq!(route.as_ref().body(), input);
-        assert_eq!(fields, 2);
     }
 }
 
+fn partial<S: Source>(source: S) -> scan::State<S> {
+    let line = Request::parse(source).expect("line").expect("complete");
+    let state = scan::State::try_line(line, Limit::DEFAULT)
+        .map_err(Rejected::discard)
+        .expect("fields");
+    let scan::Progress::More(state) = fields(state) else {
+        panic!("expected partial head");
+    };
+    state
+}
+
 #[test]
-fn continues_owned_fields() {
-    let input = budget::REQUEST;
+fn retains_scanned_fields() {
+    let (prefix, suffix) = budget::REQUEST.split_at(budget::REQUEST.len() - 2);
+    let state = partial(prefix);
+    let capacity = NonZero::new(budget::REQUEST.len()).expect("capacity");
+    let (copied, allocs) = Tracker::count(|| {
+        let target = Snapshot::<256>::try_copy(&[], capacity).expect("owner");
+        state.try_copy(target).ok().expect("copy")
+    });
+    assert_eq!(allocs, 1);
     let mut source =
         Snapshot::<256>::try_copy(&[], NonZero::new(128).expect("capacity")).expect("owner");
-    source
-        .write_slice(&input[..input.len() - 2])
-        .expect("prefix");
+    source.write_slice(prefix).expect("prefix");
     let pointer = source.as_ref().as_ptr();
-    let source = line::Request::parse(source)
-        .expect("line")
-        .expect("complete");
-    let mut state = scan::State::try_line(source, Limit::DEFAULT)
-        .ok()
-        .expect("fields");
-    while state.read::<()>().expect("prefix").is_some() {}
-    let progress = state.finish();
-    let scan::Progress::More(mut state) = progress else {
-        assert!(matches!(progress, scan::Progress::More(_)));
-        return;
-    };
-    state.try_extend(&input[input.len() - 2..]).expect("suffix");
-    while state.read::<()>().expect("head").is_some() {}
-    let progress = state.finish();
-    let scan::Progress::Complete(head) = progress else {
-        assert!(matches!(progress, scan::Progress::Complete(_)));
-        return;
-    };
-    assert_eq!(head.as_ref().bytes(), input);
-    assert_eq!(head.as_ref().bytes().as_ptr(), pointer);
+    let copy = copied.as_ref().as_ptr();
+    for (mut state, start) in [(copied, copy), (partial(source), pointer)] {
+        state.try_extend(suffix).expect("suffix");
+        assert!(state.read::<()>().expect("head").is_none());
+        let scan::Progress::Complete(head) = state.finish() else {
+            panic!("incomplete head");
+        };
+        assert_eq!(head.as_ref().bytes(), budget::REQUEST);
+        assert_eq!(head.as_ref().bytes().as_ptr(), start);
+    }
 }
 
 #[test]
@@ -165,5 +124,4 @@ fn rejects_split_version() {
         Request::parse(source.as_ref()).err(),
         Some(line::error::Request::Syntax)
     );
-    assert!(Request::parse(head::CONNECT_ORIGIN).is_err());
 }

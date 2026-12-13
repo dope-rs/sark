@@ -1,6 +1,9 @@
 use std::ops;
 
-use o3::buffer::write::{Sink, consume, edit};
+use o3::buffer::{
+    pool::packed,
+    write::{Sink, consume},
+};
 
 use crate::field::{
     Indexing,
@@ -9,19 +12,35 @@ use crate::field::{
 
 mod decoded;
 pub mod prefix;
-pub mod raw;
 
 pub use decoded::Decoded;
 use prefix::Prefix;
 use record::Entry;
 
+#[derive(Clone, Copy)]
+pub struct Iter<'a>(pub(in crate::field::metadata) packed::Iter<'a>);
+
+impl<'a> Iterator for Iter<'a> {
+    type Item = Entry<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let field = self.0.next()?;
+        let indexing = if field.flag {
+            Indexing::Never
+        } else {
+            Indexing::Allowed
+        };
+        Some(Entry::new(field.name, field.value).with_index(indexing))
+    }
+}
+
 pub struct RangeIter<'a> {
-    current: raw::Iter<'a>,
+    current: Iter<'a>,
     offset: usize,
 }
 
 impl<'a> RangeIter<'a> {
-    pub(in crate::field::metadata) fn new(current: raw::Iter<'a>, offset: usize) -> Self {
+    pub(in crate::field::metadata) fn new(current: Iter<'a>, offset: usize) -> Self {
         Self { current, offset }
     }
 }
@@ -38,18 +57,12 @@ impl<'a> Iterator for RangeIter<'a> {
 }
 
 pub struct Record<'a> {
-    output: edit::Edit<'a, { Prefix::LEN }>,
+    output: packed::Field<'a>,
 }
 
 impl Record<'_> {
-    pub fn finish(mut self, name: usize, indexing: Indexing) -> Result<(), Error> {
-        let payload = self.output.len() - Prefix::LEN;
-        let value = payload
-            .checked_sub(name)
-            .ok_or(Error::Layout([0, name, payload]))?;
-        *self.output.prefix() = Prefix::try_new(name, value, indexing)?.into_bytes();
-        self.output.commit();
-        Ok(())
+    pub fn finish(self, name: usize, indexing: Indexing) -> Result<(), Error> {
+        Ok(self.output.finish(name, indexing == Indexing::Never)?)
     }
 }
 

@@ -1,6 +1,4 @@
-use o3::mem::slot;
-use std::{convert::Infallible, mem::MaybeUninit, num::NonZero};
-use std::{ops::ControlFlow, task::Poll};
+use std::{convert::Infallible, num::NonZero, ops::ControlFlow, task::Poll};
 pub mod common;
 use o3::buffer::{segments, storage::Shared};
 use sark_json::{
@@ -8,7 +6,7 @@ use sark_json::{
     segment,
 };
 
-use crate::common::{decode::*, segment::DecoderExt as _};
+use crate::common::{Bytes as _, decode::*, segment::DecoderExt as _};
 
 #[test]
 fn generic_decode_paths() {
@@ -45,12 +43,9 @@ fn field_span_ownership() {
     assert_eq!(decoded.text.as_slice(), b"alpha");
     assert_eq!(decoded.text.as_slice().as_ptr(), expected);
 
-    let mut decoder = segment::Decoder::<Plain>::new(vec![
-        Shared::try_copy(br#"{"text":"al"#).expect("the first literal fragment must allocate"),
-        Shared::try_copy(br#"pha"}"#).expect("the second literal fragment must allocate"),
-    ])
-    .expect("decoder input");
-    let budget = NonZero::<usize>::MIN.saturating_add(1);
+    let mut decoder =
+        br#"{"text":"alpha"}"#.try_split::<Plain>(br#"{"text":"al"#.len()).expect("split");
+    let budget = NonZero::new(2).expect("budget");
     assert!(decoder.poll(budget, ControlFlow::Break(())).is_pending());
     let decoded = decoder.finish(budget).expect("complete plain input");
     assert_eq!(decoded.text.as_slice(), b"alpha");
@@ -58,11 +53,9 @@ fn field_span_ownership() {
 
 #[test]
 fn escaped_owner_join() {
-    let first = Shared::try_copy(b"{\"text\":\"a\\").expect("allocate first JSON fragment");
-    let second = Shared::try_copy(b"\"b\",\"number\":42}").expect("allocate second JSON fragment");
-    let mut decoder =
-        segment::Decoder::<General>::new(vec![first, second]).expect("admit segmented JSON input");
-    let decoded = decoder
+    let decoded = br#"{"text":"a\"b","number":42}"#
+        .try_split::<General>(br#"{"text":"a\"#.len())
+        .expect("split")
         .finish(NonZero::<usize>::MIN)
         .expect("complete escaped input");
 
@@ -77,8 +70,7 @@ fn match_unordered_names() {
         br#"61fter":"first","after":"duplicate","be":"prefix","before":"middle"}"#,
     ]
     .map(|bytes| Shared::try_copy(bytes).expect("allocate JSON fragment"));
-    let mut decoder =
-        segment::Decoder::<Titles>::new(Vec::from(owners)).expect("admit segmented JSON input");
+    let mut decoder = segment::Decoder::<Titles>::new(owners).expect("admit segmented JSON input");
     let decoded = decoder
         .finish(NonZero::<usize>::MIN)
         .expect("complete escaped input");
@@ -90,6 +82,7 @@ fn match_unordered_names() {
 
 #[test]
 fn skips_discarded_values() {
+    let budget = NonZero::new(1024).expect("budget");
     for prefix in IGNORED_VALUES {
         let selected = Shared::try_copy(SELECTED_PREFIX).expect("selected owner");
         let ptr = selected.as_ref()[9..].as_ptr();
@@ -98,12 +91,10 @@ fn skips_discarded_values() {
         ignored.resize(32 * 1024, b'x');
         let ignored = Shared::try_from(&mut ignored).expect("ignored owner");
         let skipped = ignored.len();
-        let mut output = MaybeUninit::uninit();
-        let mut decoder = segment::Decoder::<Selective>::feed((), slot::Vacant::new(&mut output));
+        let mut decoder = segment::Decoder::open(());
         for owner in [selected, ignored] {
             assert!(
                 decoder
-                    .get_mut()
                     .try_push(segments::raw::Data::<(), Infallible>::new(owner.into()))
                     .is_ok(),
                 "input owner rejected"
@@ -114,12 +105,9 @@ fn skips_discarded_values() {
         let mut chunks = 0;
         loop {
             turns += 1;
-            let progress = decoder.get_mut().poll(
-                NonZero::<usize>::MIN.saturating_add(1023),
-                ControlFlow::Continue(()),
-            );
-            released += decoder.get_mut().take_bytes();
-            chunks += decoder.get_mut().take_chunks().into_raw();
+            let progress = decoder.poll(budget, ControlFlow::Continue(()));
+            released += decoder.take_bytes();
+            chunks += decoder.take_chunks().into_raw();
             if let Poll::Ready(result) = progress {
                 assert!(matches!(result, Ok(ControlFlow::Continue(()))));
                 break;
@@ -127,21 +115,18 @@ fn skips_discarded_values() {
         }
         assert_eq!(released, skipped);
         assert_eq!(chunks, 1);
-        assert_eq!(decoder.get_mut().take_bytes(), 0);
-        assert_eq!(decoder.get_mut().take_chunks().into_raw(), 0);
+        assert_eq!(decoder.take_bytes(), 0);
+        assert_eq!(decoder.take_chunks().into_raw(), 0);
         assert!(turns >= 32);
         let end = Shared::try_copy(VALUE_END).expect("closing owner");
         assert!(
             decoder
-                .get_mut()
                 .try_push(segments::raw::Data::<(), Infallible>::new(end.into()))
                 .is_ok(),
             "closing owner rejected"
         );
-        let mut decoder = segment::Decoder::<Selective>::close(decoder);
-        let decoded = decoder
-            .get_mut()
-            .finish(NonZero::<usize>::MIN.saturating_add(1023))
+        let decoded = segment::Decoder::<Selective>::from(decoder)
+            .finish(budget)
             .expect("complete selective input");
         assert_eq!(decoded.text.as_slice(), b"alpha");
         assert_eq!(decoded.text.as_slice().as_ptr(), ptr);

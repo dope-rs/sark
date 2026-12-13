@@ -1,6 +1,6 @@
 use std::{num::NonZero, task::Poll};
 
-use o3::alloc::VecExt as _;
+use o3::alloc::Global;
 
 use crate::{
     Error,
@@ -78,7 +78,7 @@ impl Plan {
                         }
                         _ => continue,
                     };
-                    let output = Vec::try_new(len).map_err(Error::Allocation)?;
+                    let output = Global.try_vec(len).map_err(Error::Allocation)?;
                     self.copy = Some((field, Replay::new(cursor, end, output, decoded)));
                 }
             }

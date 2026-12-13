@@ -176,7 +176,7 @@ impl<S: Scanner> Writer<'_, S> {
         if extra == 0 {
             return Ok(None);
         }
-        alloc::VecExt::try_reserve(&mut self.buffer.bytes, extra)?;
+        alloc::Global.try_reserve(&mut self.buffer.bytes, extra)?;
         Ok(Some(match self.buffer.state {
             State::Partial(scan) => scan,
             State::Complete(_) => {

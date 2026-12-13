@@ -4,8 +4,8 @@ use crate::{
     Error, Nesting,
     input::is_delimiter,
     segment::{
-        self, Atom, Capture, Cursor, Document, Field, Layout, Names, Order, Projection, Release,
-        State, ValueKind, input::Input, state::name::Name,
+        Atom, Capture, Cursor, Document, Field, Layout, Names, Order, Release, State, ValueKind,
+        input::Input, sealed::Selection, state::name::Name,
     },
     source::string,
 };
@@ -19,13 +19,13 @@ pub(in crate::segment) struct Scanning<'d, F: Layout> {
 
 pub(in crate::segment) struct Object<'d, F: Layout> {
     pub(in crate::segment) state: State<'d>,
-    pub(in crate::segment) selection: segment::raw::Selection<F>,
+    pub(in crate::segment) selection: Selection<F>,
 }
 
 impl<'d, F: Layout> Object<'d, F> {
     pub(in crate::segment) fn advance<const ROW: bool>(
         phase: &mut State<'d>,
-        table: &mut segment::raw::Selection<F>,
+        table: &mut Selection<F>,
         schema: &'d Names<[Field<'d>]>,
         input: &Input<'_>,
         cursor: &mut Cursor,
@@ -85,19 +85,8 @@ impl<'d, F: Layout> Object<'d, F> {
                 State::ValueStart(field)
             }
             (State::ValueStart(field), Some(byte)) => {
-                let mode = field.map_or(Projection::None, |field| field.projection);
-                let field = field.map(|field| field.index).filter(|&index| {
-                    table
-                        .values
-                        .get(index)
-                        .is_some_and(|entry| entry.value.is_none())
-                });
-                let mode = if mode == Projection::Frame && byte != b'"' {
-                    Projection::Scalar
-                } else {
-                    mode
-                };
-                let capture = Capture::new::<ROW>(field, mode, *cursor, origin);
+                let mode = F::select(&mut table.values, field);
+                let capture = Capture::new::<ROW>(mode, byte, *cursor, origin);
                 match byte {
                     b'"' => State::String {
                         capture,
@@ -115,7 +104,7 @@ impl<'d, F: Layout> Object<'d, F> {
                     }
                     _ => State::Atom {
                         capture,
-                        atom: Atom::new(byte, field.is_some())?,
+                        atom: Atom::new(byte, mode.is_some())?,
                     },
                 }
             }
@@ -177,8 +166,12 @@ impl<'d, F: Layout> Object<'d, F> {
 }
 
 impl<'d, F: Layout> Scanning<'d, F> {
-    pub(in crate::segment) fn release(self) -> Release<'d, F> {
-        Document::new(self.input, self.object.selection.values).release()
+    pub(in crate::segment) fn release(&mut self) -> Release<'d, F> {
+        Document::new(
+            mem::replace(&mut self.input, Input::empty()),
+            F::take(&mut self.object.selection.values),
+        )
+        .release()
     }
 
     pub(in crate::segment) fn step<E, W>(
@@ -191,16 +184,10 @@ impl<'d, F: Layout> Scanning<'d, F> {
         while left != 0 {
             let pin = self.object.state.pin(self.cursor.absolute);
             let end = self.cursor.segment;
+            let (rows, retained) = F::view(&self.object.selection.values);
             if self
                 .stream
-                .reap(
-                    &mut self.input,
-                    &self.object.selection.values,
-                    self.object.selection.retained,
-                    end,
-                    pin,
-                    &mut left,
-                )
+                .reap(&mut self.input, rows, retained, end, pin, &mut left)
                 .is_pending()
             {
                 break;

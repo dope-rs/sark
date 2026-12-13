@@ -1,13 +1,16 @@
 use sark_core::body::flow;
 pub mod common;
 
-use common::{BodyStorage, CREDIT, LIMITS, Trace};
+use common::{CREDIT, Ingress, Trace};
 use dope_test::alloc::Tracker;
 use o3::buffer::storage::{NonEmpty, Shared};
 use o3::buffer::{pool, resident, segments};
-use o3::mem::slot;
-use sark_core::body::{self, Segmented, admit::Buffered, credit, credit::raw::Account};
-use std::{convert::Infallible, mem::MaybeUninit, ptr};
+use o3::mem::slot::Vacant;
+use sark_core::body::{
+    self,
+    credit::{self, Account},
+};
+use std::{mem::MaybeUninit, ptr};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
@@ -15,50 +18,28 @@ static ALLOCATOR: Tracker = Tracker::new();
 #[test]
 fn failed_join_keeps_credit() {
     Account::new().scope(|mut ledger| {
-        let root = segments::raw::Header::try_new(segments::Plan {
-            segments: 1,
-            chains: 0,
-        })
-        .expect("native metadata");
-        let mut storage = MaybeUninit::uninit();
-        let body = flow::raw::Receiver::<'_, Segmented, (), Infallible>::start(
-            slot::Vacant::new(&mut storage),
-            Default::default(),
-            BodyStorage::retained(6).expect("unfinished body"),
-        );
-        body.into_uninit();
-        // SAFETY: the old destructor ended; this account alone owns the initialized body.
-        let mut body = unsafe { ledger.bind_mut(storage.assume_init_mut()).into_slot() };
         let mut trace = Trace::default();
         let second = b"two";
-        let [first, rejected] = [b"one", second].map(|bytes| {
-            // SAFETY: both fresh inline owners have no foreign keys or loans; only root may join them.
-            unsafe {
-                flow::raw::Receiver::join(
-                    &mut body.reborrow(),
-                    &mut ledger,
-                    &mut trace,
-                    segments::raw::Data::new(Shared::<resident::State<'_>>::from(bytes.as_slice())),
-                    &root,
-                    LIMITS,
-                    LIMITS,
-                )
-            }
-        });
-        assert!(first.is_ok());
-        assert!(matches!(&rejected, Err(flow::PushError::Codec(_))));
-        if let Err(flow::PushError::Codec(rejected)) = rejected {
-            let (source, error) = rejected.into_parts();
-            assert!(matches!(error, segments::Error::SegmentCapacity(cause)
-                if cause.requested.get() == 2 && cause.available == 1));
-            assert_eq!(
-                source
-                    .expect("rejected owner")
-                    .contiguous()
-                    .map(<[u8]>::as_ptr),
-                Some(second.as_ptr())
-            );
-        }
+        let inputs = [b"one".as_slice(), b"", second]
+            .map(|bytes| NonEmpty::try_new(Shared::<resident::State<'_>>::from(bytes)).ok());
+        let (body, result) =
+            Ingress::try_retained(6, &mut ledger, &mut trace, inputs).expect("unfinished body");
+        let [first, empty, rejected] = result.expect("native metadata");
+        assert!(matches!((first, empty), (Ok(3), Ok(0))));
+        let Err(flow::PushError::Codec(rejected)) = rejected else {
+            panic!("expected segment cap rejection");
+        };
+        let (source, error) = rejected.into_parts();
+        assert!(
+            matches!(error, segments::raw::JoinError::Segments(segments::Error::SegmentCap(cause))
+            if cause.requested.get() == 2 && cause.available == 1)
+        );
+        let source = source.expect("rejected owner");
+        assert_eq!(
+            source.contiguous().map(<[u8]>::as_ptr),
+            Some(second.as_ptr())
+        );
+        drop(source);
         assert_eq!(body.len(), 3);
         assert_eq!(ledger.retained(), CREDIT);
         assert!(trace.changes == [credit::Mutation::Reserved(CREDIT)]);
@@ -71,28 +52,11 @@ fn failed_join_keeps_credit() {
 fn abandon_then_reset() {
     let mut account = Account::new();
     account.scope(|mut ledger| {
-        let mut storage = MaybeUninit::uninit();
-        let mut body = BodyStorage::<Segmented>::start(
-            &mut storage,
-            BodyStorage::retained(3).expect("unfinished body fixture"),
-            &ledger,
-        );
         let mut trace = Trace::default();
-        assert!(
-            unsafe { BodyStorage::seed(&mut body, &mut ledger, &mut trace, b"abc".into()) }.is_ok()
-        );
+        let body = Ingress::try_three(3, &mut ledger, &mut trace, b"abc".into()).expect("body");
         body.release().discard(&mut trace);
         assert_eq!(ledger.retained(), CREDIT);
-        assert!(
-            trace.changes
-                == [
-                    credit::Mutation::Reserved(CREDIT),
-                    credit::Mutation::Released {
-                        credit: CREDIT,
-                        disposition: credit::Disposition::Discarded
-                    },
-                ]
-        );
+        trace.released(credit::Disposition::Discarded);
     });
     assert_eq!(account.retained(), CREDIT);
     account = Account::new();
@@ -110,56 +74,23 @@ fn completion_keeps_owners() {
                 .expect("vacant slot")
                 .freeze();
             let pointer = source.as_ref().as_ptr();
-            let mut storage = MaybeUninit::uninit();
-            let mut body = BodyStorage::<Segmented>::start(
-                &mut storage,
-                BodyStorage::retained(declared).expect("unfinished body fixture"),
-                &ledger,
-            );
             let mut trace = Trace {
                 changes: Vec::with_capacity(2),
             };
-            assert!(
-                unsafe {
-                    BodyStorage::seed(
-                        &mut body,
-                        &mut ledger,
-                        &mut trace,
-                        NonEmpty::try_new(Shared::<resident::State<'_>>::from(
-                            source.into_shared(),
-                        ))
-                        .expect("nonempty retained input"),
-                    )
-                }
-                .is_ok()
-            );
+            let input = NonEmpty::try_new(source.into_shared().into()).expect("nonempty input");
+            let body = Ingress::try_three(declared, &mut ledger, &mut trace, input).expect("body");
             assert_eq!(ledger.retained(), CREDIT);
             assert_eq!(pool.available(), 0);
-            body.into_uninit();
-            let finished = storage.as_mut_ptr();
-            // SAFETY: the union retains both layouts and no body loan crosses the transition.
-            let (result, count) = Tracker::count(|| unsafe {
-                flow::raw::Receiver::<'_, Segmented, (), Infallible>::into_body_at(finished.cast())
-            });
-            assert_eq!(count, 0);
+            let result = Tracker::no_alloc(|| body.try_buffered());
             assert_eq!(pool.available(), 0);
             let kind = match result {
-                Ok(()) => {
-                    let body = unsafe {
-                        ledger
-                            .bind_mut(&mut *finished.cast::<flow::raw::Receiver<
-                                '_,
-                                Segmented,
-                                (),
-                                Infallible,
-                                Buffered,
-                            >>())
-                            .into_slot()
-                    };
+                Ok(body) => {
                     assert_eq!(declared, 3);
-                    let owner = body.admit(&mut ledger, &mut trace);
+                    let mut storage = MaybeUninit::uninit();
+                    let owner =
+                        Vacant::new(&mut storage).insert(body.admit(&mut ledger, &mut trace));
                     let slot = ptr::from_ref(&*owner).cast::<()>();
-                    let source = flow::raw::Receiver::complete(owner)
+                    let source = flow::Receiver::complete(owner)
                         .ok()
                         .expect("segmented projection");
                     assert_eq!(ptr::from_ref(&*source).cast::<()>(), slot);
@@ -175,17 +106,8 @@ fn completion_keeps_owners() {
                     drop(source);
                     credit::Disposition::Admitted
                 }
-                Err(error) => {
-                    let body = unsafe {
-                        ledger
-                            .bind_mut(&mut *finished.cast::<flow::raw::Receiver<
-                                '_,
-                                Segmented,
-                                (),
-                                Infallible,
-                            >>())
-                            .into_slot()
-                    };
+                Err(rejected) => {
+                    let (body, error) = rejected.into_parts();
                     assert_eq!(declared, 4);
                     assert_eq!(body.len(), 3);
                     assert_eq!(
@@ -203,16 +125,7 @@ fn completion_keeps_owners() {
             };
             assert_eq!(pool.available(), 1);
             assert!(ledger.retained().is_empty());
-            assert!(
-                trace.changes
-                    == [
-                        credit::Mutation::Reserved(CREDIT),
-                        credit::Mutation::Released {
-                            credit: CREDIT,
-                            disposition: kind
-                        },
-                    ]
-            );
+            trace.released(kind);
         });
     }
 }

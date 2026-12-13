@@ -78,9 +78,17 @@ fn rejects_invalid_chunks() {
 
 #[test]
 fn framed_bodies() {
+    let body: Vec<u8> = (0..=255).collect();
+    let mut binary = b"HTTP/1.1 200 OK\r\nContent-Length: 256\r\n\r\n".to_vec();
+    binary.extend_from_slice(&body);
     for (wire, body) in [
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(), b"".as_slice()),
+        (binary.as_slice(), body.as_slice()),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", b""),
         ("HTTP/1.1 200 OK™\r\nContent-Length: 0\r\n\r\n".as_bytes(), b""),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 0005\r\n\r\nhello", b"hello"),
+        (b"HTTP/1.1 200 OK\r\nContent-Length:  5 \r\n\r\nhello", b"hello"),
+        (b"HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 0005\r\n\r\nhello", b"hello"),
+        (b"HTTP/1.1 200 OK\r\nCONTENT-LENGTH:  5 \r\n\r\nhello", b"hello"),
         (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloHTTP/1.1 200 OK\r\n", b"hello"),
         (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext1=val1;ext2=val2\r\nhello\r\n0\r\n\r\n", b"hello"),
         (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\nf\r\n012345678901234\r\n0\r\n\r\n", b"012345678901234"),
@@ -130,9 +138,11 @@ fn field_values() {
 
 #[test]
 fn header_limit() {
+    use std::fmt::Write as _;
+
     let mut wire = String::from("HTTP/1.1 200 OK\r\n");
     for index in 0..99 {
-        wire.push_str(&format!("X-Header-{index}: value\r\n"));
+        write!(wire, "X-Header-{index}: value\r\n").expect("field");
     }
     let start = wire.len();
     wire.push_str("Content-Length: 0\r\n\r\n");
@@ -148,29 +158,6 @@ fn header_limit() {
         DECODER.decode(wire.as_bytes()),
         Err(Error::Head(_))
     ));
-}
-
-#[test]
-fn fixed_bodies() {
-    for name in ["Content-Length", "CONTENT-LENGTH"] {
-        for value in ["0005", " 5 "] {
-            let wire = format!("HTTP/1.1 200 OK\r\n{name}: {value}\r\n\r\nhello");
-            let reply = DECODER
-                .decode(wire.as_bytes())
-                .expect("length")
-                .expect("complete");
-            assert_eq!(reply.body().as_slice(), b"hello");
-        }
-    }
-    let body: Vec<u8> = (0..=255).collect();
-    let mut wire =
-        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
-    wire.extend_from_slice(&body);
-    let reply = DECODER
-        .decode(&wire)
-        .expect("binary body")
-        .expect("complete");
-    assert_eq!(reply.body().as_slice(), body);
 }
 
 #[test]

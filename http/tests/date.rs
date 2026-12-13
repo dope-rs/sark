@@ -2,13 +2,13 @@ pub mod common;
 
 use std::fmt::Write as _;
 
-use common::wire::date::{CASES, MAX_SECONDS, MONTHS, WEEKDAYS};
+use common::wire::date::{CASES, EPOCH, MAX_SECONDS, MONTHS, WEEKDAYS};
 use sark_http::{field::date::Stamp, o3::base::time};
 
 #[test]
 fn known_imf_fixdates() {
     let epoch = const { Stamp::from_unix(time::Unix::ZERO) };
-    assert_eq!(epoch.map(|stamp| *stamp), Some(*CASES[0].1));
+    assert_eq!(epoch.map(|stamp| *stamp), Some(EPOCH));
     for (seconds, expected) in CASES {
         let stamp = Stamp::from_unix(time::Unix::new(seconds)).expect("supported civil year");
         assert_eq!(&*stamp, expected);

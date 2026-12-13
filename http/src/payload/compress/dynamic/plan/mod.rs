@@ -1,11 +1,12 @@
-pub(super) mod layout;
 mod overflow;
 
-use o3::alloc::{self, tail};
+use o3::{
+    alloc,
+    depot::map::{keyed::PlaneError, ledger},
+};
 pub use overflow::Overflow;
-use table::state::State;
 
-use crate::payload::compress::dynamic::{hash, mode, table};
+use crate::payload::compress::dynamic::{hash, insert, mode, table};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -132,66 +133,100 @@ impl Footprint {
 }
 
 #[derive(Copy, Clone)]
-pub struct Plan<M: mode::Kind = mode::Staged> {
-    pub(super) layout: layout::Layout<M>,
-    pub(super) allocation: tail::Plan<State<M>, u8>,
+pub struct Plan<M: mode::Kind = mode::Staged>(ledger::Plan<M>);
+
+impl From<ledger::PlanError> for Error {
+    fn from(error: ledger::PlanError) -> Self {
+        let maximum = u32::MAX as usize;
+        match error {
+            ledger::PlanError::Capacity { actual, maximum } => Self::Capacity { actual, maximum },
+            ledger::PlanError::Bytes {
+                data,
+                arenas,
+                maximum,
+            } => Self::Bytes {
+                data,
+                arenas,
+                maximum,
+            },
+            ledger::PlanError::Plan(error) => match error {
+                PlaneError::Records { entries, width } => Self::Ledger {
+                    entries,
+                    width,
+                    maximum,
+                },
+                PlaneError::IndexEnd { start, len } => Self::Prefix {
+                    ledger: start,
+                    indexed: len,
+                    maximum,
+                },
+                PlaneError::DataEnd { start, len } => Self::Arena {
+                    prefix: start,
+                    bytes: len,
+                    maximum,
+                },
+                PlaneError::Resident { bytes, cause } => Self::Resident {
+                    bytes,
+                    cause: cause.into(),
+                },
+            },
+        }
+    }
 }
 
 impl<M: mode::Kind> Plan<M> {
-    fn from(layout: layout::Layout<M>) -> Result<Self, Error> {
-        let bytes = layout.tail_bytes();
-        let tail = match tail::Plan::try_new(bytes) {
-            Ok(tail) => tail,
-            Err(alloc::Overflow) => {
-                return Err(Error::Resident {
-                    bytes,
-                    cause: alloc::Error::Overflow,
-                });
-            }
-        };
-        Ok(Self {
-            layout,
-            allocation: tail,
-        })
+    pub fn new(capacity: usize) -> Result<Self, Error> {
+        Ok(Self(ledger::Plan::try_new(capacity)?))
     }
 
     pub const fn capacity(self) -> usize {
-        self.layout.capacity()
+        self.0.capacity()
     }
 
     pub const fn footprint(self) -> Footprint {
-        self.layout.footprint(self.allocation.size())
-    }
-
-    pub const fn tail_bytes(self) -> usize {
-        self.layout.tail_bytes()
+        Footprint::new(
+            self.0.arena_bytes(),
+            self.0.index_bytes(),
+            self.0.tail_bytes(),
+            self.0.size(),
+            1,
+        )
     }
 }
 
 impl Plan<mode::Direct> {
-    pub fn new(capacity: usize) -> Result<Self, Error> {
-        Self::from(layout::Layout::<mode::Direct>::new(capacity)?)
-    }
-
     pub fn try_table(
         self,
         limit: usize,
         seed: hash::Seed,
     ) -> Result<table::Table<mode::Direct>, alloc::Error> {
-        let storage = table::raw::Storage::<mode::Direct>::try_new(self, limit, seed)?;
+        let storage = self.0.try_allocate(limit, seed)?;
         Ok(table::Table { storage })
     }
 }
 
 impl Plan<mode::Staged> {
-    pub fn new(capacity: usize) -> Result<Self, Error> {
-        Self::from(layout::Layout::<mode::Staged>::new(capacity)?)
-    }
-
     pub fn try_table(self, limit: usize) -> Result<table::Table<mode::Staged>, alloc::Error> {
-        let storage = table::raw::Storage::<mode::Staged>::try_new(self, limit)?;
+        let storage = self.0.try_allocate(limit, insert::State::default())?;
         Ok(table::Table { storage })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pair {
+    Encoder {
+        requested: usize,
+        error: Error,
+    },
+    Decoder {
+        requested: usize,
+        error: Error,
+    },
+    Both {
+        encoder: usize,
+        decoder: usize,
+        error: Error,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -202,10 +237,28 @@ pub struct Plans {
 }
 
 impl Plans {
-    pub fn new(encoder: usize, decoder: usize) -> Result<Self, Error> {
-        let encoder = Plan::<mode::Direct>::new(encoder)?;
-        let decoder = Plan::<mode::Staged>::new(decoder)?;
-        Self::try_from((encoder, decoder))
+    pub fn new(encoder: usize, decoder: usize) -> Result<Self, Pair> {
+        let direct = Plan::<mode::Direct>::new(encoder).map_err(|error| Pair::Encoder {
+            requested: encoder,
+            error,
+        })?;
+        let staged = Plan::<mode::Staged>::new(decoder).map_err(|error| Pair::Decoder {
+            requested: decoder,
+            error,
+        })?;
+        let total = direct
+            .footprint()
+            .checked_add(staged.footprint())
+            .map_err(|error| Pair::Both {
+                encoder,
+                decoder,
+                error,
+            })?;
+        Ok(Self {
+            encoder: direct,
+            decoder: staged,
+            footprint: total,
+        })
     }
 
     pub const fn encoder(self) -> Plan<mode::Direct> {
@@ -218,21 +271,6 @@ impl Plans {
 
     pub const fn footprint(self) -> Footprint {
         self.footprint
-    }
-}
-
-impl TryFrom<(Plan<mode::Direct>, Plan<mode::Staged>)> for Plans {
-    type Error = Error;
-
-    fn try_from(
-        (encoder, decoder): (Plan<mode::Direct>, Plan<mode::Staged>),
-    ) -> Result<Self, Error> {
-        let total = encoder.footprint().checked_add(decoder.footprint())?;
-        Ok(Self {
-            encoder,
-            decoder,
-            footprint: total,
-        })
     }
 }
 

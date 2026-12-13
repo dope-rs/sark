@@ -120,21 +120,6 @@ impl Fields {
         Ok(Self(State::Coding(transfer)))
     }
 
-    pub const fn length(self) -> Option<usize> {
-        match self.0 {
-            State::Length(length) => Some(length),
-            _ => None,
-        }
-    }
-
-    pub const fn has_coding(self) -> bool {
-        matches!(self.0, State::Coding(_))
-    }
-
-    pub const fn is_chunked(self) -> bool {
-        matches!(self.0, State::Coding(transfer) if transfer.is_chunked())
-    }
-
     pub(in crate::h1) const fn has_other(self) -> bool {
         matches!(self.0, State::Coding(transfer) if transfer.has_other())
     }
@@ -152,7 +137,7 @@ impl Fields {
             State::Empty => Ok((RequestBody::Empty, false)),
             State::Length(length) => Ok((RequestBody::from_length(length), false)),
             State::Coding(_) if version == Version::Ten => Err(Error::Http10TransferEncoding),
-            State::Coding(coding) if coding.is_chunked() => {
+            State::Coding(coding) if matches!(coding.framing(), Transfer::Chunked) => {
                 Ok((RequestBody::Chunked, coding.has_other()))
             }
             State::Coding(_) => Err(Error::UnframedRequestTransferEncoding),
@@ -249,20 +234,6 @@ impl Admission {
         };
         let (form, peer, route) = self.target.projection(span);
         request::Layout::try_new(form, target, peer, route).map_err(target::Error::Layout)
-    }
-
-    pub fn admit(
-        fields: Fields,
-        auth: target::Request,
-        expect: expect::State,
-        target: target::Target,
-        version: Version,
-        policy: target::Policy,
-    ) -> Result<Self, RequestError> {
-        let source = auth
-            .finish(target, version, policy)
-            .map_err(RequestError::Authority)?;
-        Self::from_fields(fields, expect, target, source, version)
     }
 }
 

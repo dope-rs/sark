@@ -1,7 +1,7 @@
 use crate::life;
-use dope_core::executor::task::storage::fixed::{Id, direct};
+use dope_fiber::task::storage::fixed::{Admit, Id, schedule::entry};
 use o3::{depot::arena::slab, mem::slot};
-use std::convert::Infallible;
+use std::{convert::Infallible, pin::Pin};
 
 /// The actual destination of a fixed or streaming response.
 pub trait StreamSlot<S> {
@@ -27,21 +27,22 @@ impl<'a, S> StreamSlot<S> for slot::Vacant<'a, S> {
     }
 }
 
-impl<'a, Tag, S, Held> StreamSlot<S> for (slot::Vacant<'a, super::Body<Tag, S, Held>>, Tag, Held) {
-    type Owner = Option<slot::Occupied<'a, super::Body<Tag, S, Held>>>;
+impl<'a, 'd, F, T: Copy, Q: 'a, Tag, S, const DETACHED: bool> StreamSlot<S>
+    for (entry::Vacant<'a, 'd, F, T, Q, DETACHED>, Tag, bool)
+where
+    Tag: entry::Variant<F, Value = super::Body<Tag, S>>,
+{
+    type Owner = Option<entry::Record<'a, 'd, F, T, Q, DETACHED>>;
 
     fn insert(self, source: Option<S>) -> Self::Owner {
         let (place, tag, held) = self;
-        source.map(|stream| place.insert(super::Body { tag, held, stream }))
+        let stream = source?;
+        Some(place.insert::<Tag>(super::Body { tag, held, stream }))
     }
 }
 
 impl<'a, 's, 'd, F, D, A: slab::Storage, Tag, S, const COUNT: usize> StreamSlot<S>
-    for (
-        direct::raw::Admit<'a, 's, 'd, F, D, A>,
-        Tag,
-        super::Available<'_, COUNT>,
-    )
+    for (Admit<'a, 's, 'd, F, D, A>, Tag, super::Available<'_, COUNT>)
 where
     F: From<super::Body<Tag, S, ()>>,
 {
@@ -64,7 +65,7 @@ where
     }
 }
 
-impl<F, S> StreamSlot<S> for (slot::Vacant<'_, F>, ()) {
+impl<F, S> StreamSlot<S> for (Pin<&mut F>, ()) {
     type Owner = Option<(Infallible, Infallible)>;
 
     fn insert(self, source: Option<S>) -> Self::Owner {
@@ -73,7 +74,7 @@ impl<F, S> StreamSlot<S> for (slot::Vacant<'_, F>, ()) {
     }
 }
 
-impl<F, Tag, S> StreamSlot<S> for (slot::Vacant<'_, F>, (Tag,))
+impl<F, Tag, S> StreamSlot<S> for (Pin<&mut F>, (Tag,))
 where
     F: From<super::Body<Tag, S, ()>>,
 {
@@ -81,14 +82,13 @@ where
 
     fn insert(self, source: Option<S>) -> Self::Owner {
         let (mut place, (tag,)) = self;
-        source.map(|stream| {
-            place.get_mut().write(F::from(super::Body {
-                tag,
-                held: (),
-                stream,
-            }));
-            ((), ())
-        })
+        let stream = source?;
+        place.set(F::from(super::Body {
+            tag,
+            held: (),
+            stream,
+        }));
+        Some(((), ()))
     }
 }
 

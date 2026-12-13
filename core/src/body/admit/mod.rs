@@ -79,19 +79,19 @@ pub struct Empty(());
 #[derive(Clone, Copy, Debug)]
 pub struct Buffered;
 pub trait Phase: Copy {
-    type Storage<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy>;
+    type Storage<'d, C: flow::Codec<'d>, I: Copy, R: Copy>;
     type Track<B: Extent>: AsRef<usize>;
 }
 impl Phase for Open {
-    type Storage<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy> = C::Open<I, R>;
+    type Storage<'d, C: flow::Codec<'d>, I: Copy, R: Copy> = C::Open<I, R>;
     type Track<B: Extent> = Track<Self, B>;
 }
 impl Phase for Finished {
-    type Storage<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy> = C::Finished<I, R>;
+    type Storage<'d, C: flow::Codec<'d>, I: Copy, R: Copy> = C::Finished<I, R>;
     type Track<B: Extent> = crate::body::Len;
 }
 impl Phase for Buffered {
-    type Storage<'d, C: flow::raw::Codec<'d>, I: Copy, R: Copy> =
-        <C::Buffer as flow::raw::Buffer<'d>>::Storage<I, R>;
+    type Storage<'d, C: flow::Codec<'d>, I: Copy, R: Copy> =
+        <C::Buffer as flow::Buffer<'d>>::Storage<I, R>;
     type Track<B: Extent> = crate::body::Len;
 }

@@ -1,161 +1,157 @@
-use sark_core::body::flow;
 pub mod common;
-use common::BodyStorage;
+
+use common::Ingress;
 use sark_core::{
     body::{
         Error,
         admit::{Length, Plan, Retention, Start},
-        credit,
-        credit::raw::Account,
+        credit::{self, Account},
+        flow,
     },
     manifold::stream::Boundary,
 };
-use std::{convert::Infallible, mem::MaybeUninit};
+use std::convert::Infallible;
 
 #[test]
-fn rejects_body_overruns() {
-    for (max, declared, expected) in [
+fn push_lengths() {
+    let known = Length::Known(4);
+    for (max, declared, chunk, expected) in [
         (
             16,
-            Length::Known(4),
-            Error::LengthMismatch {
+            known,
+            b"abcde".into(),
+            Err(Error::LengthMismatch {
                 actual: 5,
                 declared: 4,
-            },
+            }),
         ),
         (
             4,
             Length::Unknown,
-            Error::TooLarge {
+            b"abcde".into(),
+            Err(Error::TooLarge {
                 actual: 5,
                 limit: 4,
-            },
+            }),
         ),
+        (16, known, b"abc".into(), Ok(3)),
     ] {
-        let mut open = Plan::new(Retention::Discarded, max, declared)
+        let open = Plan::new(Retention::Discarded, max, declared)
             .try_open(usize::MAX)
             .expect("open discarded input");
-        assert_eq!(open.advance(5), Err(expected));
-        assert_eq!(open.len(), 0);
+        Account::new().scope(|mut ledger| {
+            let mut body = ledger.start::<(), (), Infallible>(open);
+            let [join] = Ingress::try_seed(
+                body.borrow(),
+                &mut ledger,
+                &mut credit::Disabled,
+                [Some(chunk)],
+            )
+            .expect("native metadata");
+            let actual = match expected {
+                Err(error) => {
+                    assert!(matches!(join, Err(flow::PushError::Body(e)) if e == error));
+                    assert_eq!(body.len(), 0);
+                    assert!(ledger.retained().is_empty());
+                    return;
+                }
+                Ok(len) => len,
+            };
+            assert!(matches!(join, Ok(n) if n == actual));
+            let (body, error) = body.try_close().err().expect("underrun").into_parts();
+            assert_eq!(
+                error,
+                Error::LengthMismatch {
+                    actual,
+                    declared: 4
+                }
+            );
+            assert_eq!(body.len(), actual);
+            assert!(ledger.retained().is_empty());
+            assert!(
+                body.release()
+                    .try_abandon(&mut ledger, credit::Disabled)
+                    .is_ok()
+            );
+        });
     }
 }
 
 #[test]
-fn declared_underrun_first() {
-    Account::new().scope(|mut ledger| {
-        let mut open = Plan::new(Retention::Discarded, 16, Length::Known(4))
-            .try_open(usize::MAX)
-            .expect("declared input must remain open");
-        open.advance(3).expect("admitted discarded prefix");
-        let mut storage = MaybeUninit::uninit();
-        let body = BodyStorage::<()>::start(&mut storage, open, &ledger);
-        body.into_uninit();
-        let finished = storage.as_mut_ptr();
-        // SAFETY: The original union owns both layouts and its narrow loan has ended.
-        assert_eq!(
-            unsafe { flow::raw::Receiver::<'_, (), (), Infallible>::close_at(finished.cast()) },
-            Err(Error::LengthMismatch {
-                actual: 3,
-                declared: 4
-            })
-        );
-        let body = unsafe {
-            ledger
-                .bind_mut(&mut *finished.cast::<flow::raw::Receiver<'_, (), (), Infallible>>())
-                .into_slot()
-        };
-        assert_eq!(body.len(), 3);
-        assert!(ledger.retained().is_empty());
-        assert!(
-            body.release()
-                .try_abandon(&mut ledger, credit::Disabled)
-                .is_ok()
-        );
-    });
-}
-
-#[test]
-fn finished_rejects_length() {
-    let start =
-        Plan::new(Retention::Discarded, 4, Length::Known(1)).try_start(usize::MAX, Boundary::End);
-    assert!(matches!(
-        start,
-        Err(Error::LengthMismatch {
+fn finished_boundary() {
+    let end = Boundary::End;
+    let declared = Plan::new(Retention::Discarded, 4, Length::Known(1));
+    assert_eq!(
+        declared.try_start(usize::MAX, end).err(),
+        Some(Error::LengthMismatch {
             actual: 0,
             declared: 1
         })
-    ));
-}
-
-#[test]
-fn limit_precedes_finished() {
-    let start =
-        Plan::new(Retention::Discarded, 4, Length::Known(8)).try_start(usize::MAX, Boundary::End);
-    assert!(matches!(
-        start,
-        Err(Error::TooLarge {
+    );
+    assert_eq!(
+        Plan::try_framed::<()>(Some(8), 4, usize::MAX, end).err(),
+        Some(Error::TooLarge {
             actual: 8,
             limit: 4
         })
-    ));
-}
-
-#[test]
-fn finished_accepts_empty() {
-    let absent = Plan::new(Retention::Discarded, 4, Length::Unknown).try_start(4, Boundary::End);
-    let zero = Plan::new(Retention::Discarded, 4, Length::Known(0)).try_start(4, Boundary::End);
-    assert!(matches!(absent, Ok(Start::Finished(_))));
-    assert!(matches!(zero, Ok(Start::Finished(_))));
-}
-
-#[test]
-fn admit_declared_length() {
-    let short = Plan::new(Retention::Discarded, 8, Length::Known(4)).try_admit(8, 3);
-    assert!(matches!(
-        short,
-        Err(Error::LengthMismatch {
-            actual: 3,
-            declared: 4
-        })
-    ));
-    let exact = Plan::new(Retention::Discarded, 8, Length::Known(4))
-        .try_admit(8, 4)
-        .expect("complete declared body");
-    assert_eq!(exact.len(), 4);
-    assert_eq!(exact.bound(), 4);
+    );
+    let zero = Plan::new(Retention::Discarded, 4, Length::Known(0));
+    for start in [
+        Plan::try_framed::<()>(None, 4, 4, end),
+        zero.try_start(4, end),
+    ] {
+        assert!(matches!(start, Ok(Start::Finished(_))));
+    }
 }
 
 #[test]
 fn overflow_keeps_operands() {
-    let mut open = Plan::new(Retention::Discarded, usize::MAX, Length::Unknown)
+    let open = Plan::new(Retention::Discarded, usize::MAX, Length::Known(usize::MAX))
         .try_open(usize::MAX)
-        .expect("unbounded input");
-    assert_eq!(open.advance(usize::MAX), Ok(()));
-    assert_eq!(
-        open.advance(1),
-        Err(Error::Overflow {
-            current: usize::MAX,
-            added: 1
-        })
-    );
-    assert_eq!(open.len(), usize::MAX);
+        .expect("maximum length");
+    Account::new().scope(|mut ledger| {
+        let mut body = ledger.start::<(), (), Infallible>(open);
+        body.borrow()
+            .try_exact(usize::MAX - 1)
+            .expect("discarded total");
+        let (mut body, error) = body.try_close().err().expect("underrun").into_parts();
+        assert_eq!(
+            error,
+            Error::LengthMismatch {
+                actual: usize::MAX - 1,
+                declared: usize::MAX,
+            }
+        );
+        let result = Ingress::try_seed(
+            body.borrow(),
+            &mut ledger,
+            &mut credit::Disabled,
+            [Some(b"x".into()), Some(b"x".into())],
+        );
+        assert!(matches!(
+            result,
+            Ok([
+                Ok(1),
+                Err(flow::PushError::Body(Error::Overflow {
+                    current: usize::MAX,
+                    added: 1,
+                }))
+            ])
+        ));
+        assert_eq!(body.len(), usize::MAX);
+        assert!(ledger.retained().is_empty());
+    });
 }
 
 #[test]
 fn admit_keeps_policy() {
     for mode in [Retention::Retained, Retention::Discarded] {
-        for length in [Length::Known(3), Length::Unknown] {
+        for (length, bound) in [(Length::Known(3), 3), (Length::Unknown, 4)] {
             let open = Plan::new(mode, 8, length)
                 .try_open(4)
                 .expect("admitted policies");
             assert!(open.retention() == mode);
-            assert_eq!(
-                open.bound(),
-                match length {
-                    Length::Known(value) => value,
-                    Length::Unknown => 4,
-                }
-            );
+            assert_eq!(open.bound(), bound);
         }
     }
 }

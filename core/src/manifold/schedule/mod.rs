@@ -5,11 +5,19 @@ mod occupied;
 mod policy;
 mod records;
 mod runtime;
+mod sealed;
+pub mod seat;
 
-use o3::depot::{array::Index, map::keyed::exact::{self, phase}, queue::indexed::lanes::entry};
+use o3::depot::{
+    array::Index,
+    capacity,
+    map::keyed::exact::{self, phase},
+    queue::indexed::lanes::entry,
+};
 pub use occupied::Occupied;
 pub use records::Records;
 pub use runtime::Runtime;
+pub(in crate::manifold::schedule) use sealed::Sealed;
 
 use crate::manifold;
 
@@ -97,7 +105,7 @@ impl WorkClass {
         }
     }
 
-    fn park<K: manifold::raw::Key, T, const N: usize>(
+    fn park<K: manifold::Key, T, const N: usize>(
         self,
         slot: &mut Slot<'_, K, T, N>,
         wait: Wait,
@@ -148,10 +156,7 @@ impl<B: Block> ControlTurn<B> {
     }
 
     /// Applies the selected turn to the same resident slot.
-    pub fn apply<K: manifold::raw::Key, T, const N: usize>(
-        self,
-        mut slot: Slot<'_, K, T, N>,
-    ) -> Self {
+    pub fn apply<K: manifold::Key, T, const N: usize>(self, mut slot: Slot<'_, K, T, N>) -> Self {
         match self.step {
             DataTurn::Complete => slot.retire(),
             DataTurn::Idle => slot.idle(),
@@ -203,43 +208,52 @@ pub struct Report {
     pub completed: usize,
 }
 
+pub trait Limit: Sealed {
+    type Refusal<K: manifold::Key>: From<exact::Refusal<K>>;
+
+    fn check<K: manifold::Key>(usage: Self::Usage, stream: K) -> Result<(), Self::Refusal<K>>;
+}
+
+impl Limit for () {
+    type Refusal<K: manifold::Key> = exact::Refusal<K>;
+
+    fn check<K: manifold::Key>((): Self::Usage, _: K) -> Result<(), Self::Refusal<K>> {
+        Ok(())
+    }
+}
+
+impl Limit for capacity::Count {
+    type Refusal<K: manifold::Key> = Insert<K>;
+
+    fn check<K: manifold::Key>(
+        (used, limit): Self::Usage,
+        stream: K,
+    ) -> Result<(), Self::Refusal<K>> {
+        if used == limit {
+            return Err(Insert::Full {
+                stream,
+                used,
+                limit,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Exact rejection from one bounded resident-domain insertion.
-#[must_use = "a rejected resident owner must be handled"]
+#[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub enum Insert<K, T> {
+pub enum Insert<K> {
+    Physical(exact::Refusal<K>),
     Full {
         stream: K,
-        value: T,
         used: usize,
         limit: usize,
     },
-    Occupied {
-        stream: K,
-        stored: K,
-        value: T,
-    },
-    Excluded {
-        stream: K,
-        value: T,
-        index: usize,
-        capacity: usize,
-    },
 }
 
-impl<K: manifold::raw::Key, T> Insert<K, T> {
-    pub(super) fn refused(error: exact::Refusal<K>, value: T) -> Self {
-        match error {
-            exact::Refusal::Outside { key, index, limit } => Self::Excluded {
-                stream: key,
-                value,
-                index,
-                capacity: limit,
-            },
-            exact::Refusal::Held { key, stored } => Self::Occupied {
-                stream: key,
-                stored,
-                value,
-            },
-        }
+impl<K> From<exact::Refusal<K>> for Insert<K> {
+    fn from(error: exact::Refusal<K>) -> Self {
+        Self::Physical(error)
     }
 }

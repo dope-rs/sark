@@ -3,7 +3,7 @@ use core::ops::Range;
 use sark_http::{field::text, payload::response};
 
 use o3::buffer::{self, hold, resident, segments, storage};
-use o3::mem::Rejected;
+use o3::mem::{Rejected, slot};
 
 pub mod admit;
 pub mod credit;
@@ -13,7 +13,7 @@ mod page;
 mod seal;
 
 type Buffered<'d, C, I = (), R = ()> =
-    flow::raw::Receiver<'d, C, I, R, admit::Buffered, <C as flow::raw::Buffer<'d>>::Parts>;
+    flow::Receiver<'d, C, I, R, admit::Buffered, <C as flow::Buffer<'d>>::Parts>;
 type Transition<T, O, E = Error> = Result<T, Rejected<O, E>>;
 type Projection<'d, C, O, I = (), R = ()> = Transition<Buffered<'d, C, I, R>, O>;
 
@@ -65,6 +65,12 @@ impl From<AsciiU64> for Result<u64, text::IntError> {
 
 pub trait Release: Sized {
     fn amount(&self) -> credit::Amount;
+}
+
+impl<T: Copy, P, H, B: Release> Release for slot::Product<T, P, H, B> {
+    fn amount(&self) -> credit::Amount {
+        self.body.amount()
+    }
 }
 
 pub trait Policy<'d, Ranges: Copy + 'd>: response::Body<'d, Ranges> {

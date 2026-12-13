@@ -1,3 +1,5 @@
+use o3::depot::map::ledger;
+
 use crate::{
     field::metadata::{
         block::{self, table::Entry},
@@ -7,7 +9,10 @@ use crate::{
 };
 
 pub(super) const NAME_LEN_BITS: u32 = 27;
-pub(super) const NAME_LEN_MASK: u32 = (1 << NAME_LEN_BITS) - 1;
+
+pub(super) const fn span<'a>((first, second): (&'a [u8], &'a [u8])) -> Span<'a> {
+    Span::new(first, second)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Field<'a> {
@@ -18,6 +23,16 @@ pub struct Field<'a> {
 }
 
 impl<'a> Field<'a> {
+    pub(super) fn stored(parts: ledger::Parts<'a>) -> Self {
+        let whole = Whole(parts.flags);
+        Self {
+            name: span(parts.prefix),
+            value: span(parts.suffix),
+            proof: whole.name(),
+            validation: whole,
+        }
+    }
+
     pub const fn name(self) -> block::Named<'a> {
         block::Named::from_scanned(self.name, self.proof)
     }
@@ -29,10 +44,6 @@ impl<'a> Field<'a> {
     /// Retains the entry's admission verdict, including rejection of its name.
     pub const fn valued(self) -> block::Valued<'a> {
         block::Valued::from_scanned(self.value, self.validation.validation())
-    }
-
-    pub const fn validation(self) -> Whole {
-        self.validation
     }
 
     pub const fn data_len(self) -> usize {

@@ -3,6 +3,7 @@ use core::num::NonZero;
 use crate::{field::metadata::map::record::Span, payload::response};
 
 pub mod buffer;
+pub mod encode;
 mod gate;
 mod name;
 mod plan;

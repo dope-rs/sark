@@ -1,17 +1,31 @@
-use o3::buffer::write::{self, consume};
 use std::{borrow::BorrowMut, cell::Cell, collections::VecDeque, convert::Infallible};
 
 use dope_test::harness::observe::VecCellExt as _;
-use o3::buffer::segments;
 use o3::{
-    buffer::{resident, storage, write::Sink as _},
+    buffer::{
+        resident, segments, storage,
+        write::{self, Sink as _, consume},
+    },
     mem::Rejected,
 };
-use sark_core::duplex::{self, input, machine};
+use sark_core::duplex::{self, Directive, input, machine};
 
+#[derive(Default)]
 pub struct Buf(pub VecDeque<storage::NonEmpty<storage::Shared>>);
 
 impl Buf {
+    pub fn try_queue(machine: &mut machine::Machine<'_, Session<'_>>) -> Result<(), String> {
+        let machine::Access::Vacant(input) = machine.input() else {
+            return Err("expected vacant input".into());
+        };
+        let owner = storage::Shared::<resident::State<'_>>::from(b"input".as_slice());
+        let Some(data) = Data::new(owner) else {
+            unreachable!("input")
+        };
+        input.commit(data);
+        Ok(())
+    }
+
     pub fn commit<'turn, 'out, 'd, D: duplex::Session<'d>, L: BorrowMut<usize>>(
         prepared: Result<Option<machine::Emission<'turn, 'out, 'd, D, L>>, machine::Violation>,
     ) -> Result<Option<machine::After>, machine::Violation> {
@@ -54,8 +68,10 @@ impl<'d> input::Buf<'d> for Buf {
             Ok(source) => source,
             Err(_) => return Ok(()),
         };
-        let owned = storage::NonEmpty::<storage::Shared>::try_from(source)
-            .map_err(|error| Rejected::new(input, error))?;
+        let owned = match storage::NonEmpty::<storage::Shared>::try_from(source) {
+            Ok(owned) => owned,
+            Err(error) => return Err(Rejected::new(input, error)),
+        };
         self.0.push_back(owned);
         Ok(())
     }
@@ -81,182 +97,95 @@ pub enum Event {
     Finished,
 }
 
-pub struct Session<'a>(pub &'a Cell<Vec<Event>>);
-pub struct Idle<'a>(pub &'a Cell<Vec<Event>>);
-pub struct Terminal;
+type Data<'d> = segments::raw::Data<'d, (), Infallible>;
 
-pub struct Ending<'a>(pub &'a Cell<Vec<Event>>);
-
-impl<'d> duplex::Session<'d> for Ending<'_> {
-    fn receive(
-        &mut self,
-        _: segments::raw::Data<'d, (), Infallible>,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        duplex::Directive::Wait
-    }
-
-    fn activate(
-        &mut self,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        duplex::Directive::Activate
-    }
-
-    fn finish(
-        &mut self,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        self.0.push(Event::Finished);
-        *pending = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
-            b"end".as_slice(),
-        ));
-        duplex::Directive::FinishOutput
-    }
+pub enum Session<'a> {
+    Ordered(&'a Cell<Vec<Event>>),
+    Idle(&'a Cell<Vec<Event>>),
+    Terminal,
+    Ending(&'a Cell<Vec<Event>>),
+    Prefix {
+        calls: &'a Cell<usize>,
+        prefix: &'a [u8],
+        body: bool,
+    },
 }
 
 impl<'d> duplex::Session<'d> for Session<'_> {
     fn receive(
         &mut self,
-        input: segments::raw::Data<'d, (), Infallible>,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        let event = match input.contiguous() {
-            Some(b"first") => Event::First,
-            Some(b"second") => Event::Second,
-            _ => Event::Bad,
-        };
-        self.0.push(event);
-        duplex::Directive::Wait
-    }
-    fn activate(
-        &mut self,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        self.0.push(Event::Activate);
-        duplex::Directive::Activate
-    }
-    fn finish(
-        &mut self,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        self.0.push(Event::Finished);
-        duplex::Directive::FinishSession
-    }
-}
-
-impl<'d> duplex::Session<'d> for Terminal {
-    fn receive(
-        &mut self,
-        _: segments::raw::Data<'d, (), Infallible>,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        duplex::Directive::FinishSession
-    }
-    fn finish(
-        &mut self,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        duplex::Directive::FinishOutput
-    }
-    fn activate(
-        &mut self,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        duplex::Directive::FinishSession
-    }
-}
-
-impl<'d> duplex::Session<'d> for Idle<'_> {
-    fn receive(
-        &mut self,
-        _: segments::raw::Data<'d, (), Infallible>,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        self.0.push(Event::Bad);
-        duplex::Directive::Wait
-    }
-
-    fn activate(
-        &mut self,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        self.0.push(Event::Activate);
-        duplex::Directive::Wait
-    }
-
-    fn finish(
-        &mut self,
-        _: write::raw::Slice<'_, &mut usize>,
-        _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        self.0.push(Event::Finished);
-        duplex::Directive::Wait
-    }
-}
-
-pub struct Prefix<'a> {
-    pub calls: &'a Cell<usize>,
-    pub prefix: &'a [u8],
-    pub body: bool,
-}
-
-impl<'d> duplex::Session<'d> for Prefix<'_> {
-    fn receive(
-        &mut self,
-        _: segments::raw::Data<'d, (), Infallible>,
+        input: Data<'d>,
         output: write::raw::Slice<'_, &mut usize>,
         scratch: &mut Vec<u8>,
-        pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        self.finish(output, scratch, pending)
+        pending: &mut Option<Data<'d>>,
+    ) -> Directive {
+        match *self {
+            Self::Ordered(events) => events.push(match input.contiguous() {
+                Some(b"first") => Event::First,
+                Some(b"second") => Event::Second,
+                _ => Event::Bad,
+            }),
+            Self::Idle(events) => events.push(Event::Bad),
+            Self::Terminal => unreachable!("receive"),
+            Self::Ending(_) => {}
+            Self::Prefix { .. } => return self.finish(output, scratch, pending),
+        }
+        Directive::Wait
     }
 
     fn finish(
         &mut self,
         mut output: write::raw::Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
-        pending: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        self.calls.set(self.calls.get() + 1);
-        assert_eq!(output.write_slice(self.prefix), Ok(()));
-        if self.body {
-            *pending = segments::raw::Data::new(storage::Shared::<resident::State<'_>>::from(
-                b"end".as_slice(),
-            ));
+        pending: &mut Option<Data<'d>>,
+    ) -> Directive {
+        match *self {
+            Self::Ordered(events) => {
+                events.push(Event::Finished);
+                return Directive::FinishSession;
+            }
+            Self::Idle(events) => {
+                events.push(Event::Finished);
+                return Directive::Wait;
+            }
+            Self::Terminal => unreachable!("finish"),
+            Self::Ending(events) => events.push(Event::Finished),
+            Self::Prefix {
+                calls,
+                prefix,
+                body,
+            } => {
+                calls.set(calls.get() + 1);
+                assert_eq!(output.write_slice(prefix), Ok(()));
+                if !body {
+                    return Directive::FinishOutput;
+                }
+            }
         }
-        duplex::Directive::FinishOutput
+        *pending = Data::new(storage::Shared::<resident::State<'_>>::from(
+            b"end".as_slice(),
+        ));
+        Directive::FinishOutput
     }
 
     fn activate(
         &mut self,
         _: write::raw::Slice<'_, &mut usize>,
         _: &mut Vec<u8>,
-        _: &mut Option<segments::raw::Data<'d, (), Infallible>>,
-    ) -> duplex::Directive {
-        duplex::Directive::FinishOutput
+        _: &mut Option<Data<'d>>,
+    ) -> Directive {
+        match *self {
+            Self::Ordered(events) => {
+                events.push(Event::Activate);
+                Directive::Activate
+            }
+            Self::Idle(events) => {
+                events.push(Event::Activate);
+                Directive::Wait
+            }
+            Self::Terminal => Directive::FinishSession,
+            Self::Ending(_) => Directive::Activate,
+            Self::Prefix { .. } => Directive::FinishOutput,
+        }
     }
 }

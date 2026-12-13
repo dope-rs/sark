@@ -79,7 +79,8 @@ impl Parts<storage::Owned, trace::Fields> {
     ) -> Result<Option<Self>, ParseError<trace::Error>> {
         let mut fields = trace::Fields::default();
         let mut parser = state::State::<Plan>::new((), limit);
-        while let Some(field) = parser.read(source.as_ref())? {
+        let mut input = source.as_ref();
+        while let Some(field) = parser.read(&mut input)? {
             fields.observe(field).map_err(ParseError::Sink)?;
         }
         Ok(parser.parts().map(|head| Self {

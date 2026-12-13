@@ -3,43 +3,65 @@ use std::{cell::Cell, iter};
 use o3::buffer::write::Sink;
 use sark_json::writing::{Size, TryEncode};
 
-pub const ADJACENT: (&str, &[u8]) = (
-    "\0\u{8}\u{c}\n\r\t\"\\\u{1f}é",
-    r#""\u0000\b\f\n\r\t\"\\\u001fé""#.as_bytes(),
-);
+pub const SPELLING: [&str; 32] = [
+    "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007", "\\b",
+    "\\t", "\\n", "\\u000b", "\\f", "\\r", "\\u000e", "\\u000f", "\\u0010", "\\u0011", "\\u0012",
+    "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017", "\\u0018", "\\u0019", "\\u001a",
+    "\\u001b", "\\u001c", "\\u001d", "\\u001e", "\\u001f",
+];
+
+#[sark_json::json(encode)]
+pub struct Widths {
+    pub head: u64,
+    pub maybe: Option<u64>,
+    pub tail: u64,
+}
+
+impl Widths {
+    pub fn cases() -> impl Iterator<Item = u64> {
+        decades().chain([u64::MAX])
+    }
+}
+
+fn decades() -> impl Iterator<Item = u64> {
+    iter::successors(Some(1u64), |n| n.checked_mul(10)).flat_map(|n| [n - 1, n, n + 1])
+}
+
+#[sark_json::json(encode)]
+pub struct Signed {
+    pub head: i64,
+    pub maybe: Option<i64>,
+    pub tail: i64,
+}
+
+impl Signed {
+    pub fn cases() -> impl Iterator<Item = i64> {
+        decades()
+            .map_while(|n| i64::try_from(n).ok())
+            .chain([i64::MAX])
+    }
+}
 
 pub struct Quoted {
-    pub input: String,
-    pub output: Vec<u8>,
+    pub plain: String,
+    pub wire: Vec<u8>,
 }
 
 impl Quoted {
-    pub fn try_new(value: char, offset: usize) -> Option<Self> {
-        let suffix = 23usize.checked_sub(offset)?;
-        let mut input = "a".repeat(offset);
-        let mut scalar = [0; 4];
-        let scalar = value.encode_utf8(&mut scalar);
-        let mut output = Vec::new();
-        output.push(b'"');
-        output.extend_from_slice(input.as_bytes());
-        input.push_str(scalar);
-        input.extend(iter::repeat_n('a', suffix));
-        match value {
-            '"' => output.extend_from_slice(b"\\\""),
-            '\\' => output.extend_from_slice(b"\\\\"),
-            '\n' => output.extend_from_slice(b"\\n"),
-            '\r' => output.extend_from_slice(b"\\r"),
-            '\t' => output.extend_from_slice(b"\\t"),
-            '\u{8}' => output.extend_from_slice(b"\\b"),
-            '\u{c}' => output.extend_from_slice(b"\\f"),
-            '\0'..='\u{1f}' => {
-                output.extend_from_slice(format!("\\u{:04x}", value as u32).as_bytes())
-            }
-            _ => output.extend_from_slice(scalar.as_bytes()),
+    pub fn new(value: char, offset: usize) -> Self {
+        let (head, tail) = "aaaaaaaaaaaaaaaaaaaaaaa".split_at(offset);
+        let mut bytes = [0; 4];
+        let scalar: &str = value.encode_utf8(&mut bytes);
+        let escape = match value {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\0'..='\u{1f}' => SPELLING[value as usize],
+            _ => scalar,
+        };
+        Self {
+            plain: [head, scalar, tail].concat(),
+            wire: ["\"", head, escape, tail, "\""].concat().into_bytes(),
         }
-        output.extend(iter::repeat_n(b'a', suffix));
-        output.push(b'"');
-        Some(Self { input, output })
     }
 }
 
@@ -58,7 +80,7 @@ impl Size for Value<'_> {
 
 impl TryEncode for Value<'_> {
     fn try_write<W: Sink>(&self, out: &mut W) -> Result<(), W::Error> {
-        out.write_slice(b"true")
+        out.write_slice(if self.len == 0 { b"" } else { b"true" })
     }
 }
 

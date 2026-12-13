@@ -176,32 +176,18 @@ where
 
     /// Advances the input only after a complete integer has been admitted.
     pub fn take(input: &mut &[u8]) -> Result<Self, Error> {
-        let (value, tail) = Self::read(input)?;
-        *input = tail;
-        Ok(value)
-    }
-
-    pub fn decode(buf: &[u8]) -> Result<(Self, NonZero<usize>), Error> {
-        let (value, tail) = Self::read(buf)?;
-        let extra = buf.len() - 1 - tail.len();
-        Ok((value, NonZero::<usize>::MIN.saturating_add(extra)))
-    }
-
-    fn read(input: &[u8]) -> Result<(Self, &[u8]), Error> {
         let (&byte, mut tail) = input.split_first().ok_or(Error::NeedMore)?;
         let first = (byte & Self::MAX_PREFIX as u8) as u64;
-        if first < Self::MAX_PREFIX {
-            return Ok((Self(first), tail));
-        }
-
-        let mut number = Continuation::new(Self::MAX_PREFIX);
-        loop {
-            let (&byte, next) = tail.split_first().ok_or(Error::NeedMore)?;
-            if let ControlFlow::Break(value) = number.try_push(byte)? {
-                return Ok((Self(value), next));
+        let value = if first < Self::MAX_PREFIX {
+            first
+        } else {
+            match Continuation::new(first).try_feed(&mut tail)? {
+                ControlFlow::Break(value) => value,
+                ControlFlow::Continue(()) => return Err(Error::NeedMore),
             }
-            tail = next;
-        }
+        };
+        *input = tail;
+        Ok(Self(value))
     }
 }
 

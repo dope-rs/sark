@@ -1,170 +1,123 @@
+use core::num::NonZero;
 use sark_http::{
-    h1::{field, framing, switch},
-    payload::response::Method,
+    h1::{
+        field,
+        framing::{
+            self, Empty, Error, Fields, Message, Outcome, RequestBody, ResponseBody, Transfer,
+        },
+        switch,
+    },
+    payload::response::Method::{Connect, Head, Other},
 };
 
 #[test]
 fn fields_transaction() {
-    let fields =
-        (framing::Fields::default().try_length(b" 42\t")).expect("test operation must succeed");
-    assert_eq!(fields.length(), Some(42));
+    let fields = Fields::default().try_length(b" 42\t").expect("length");
     assert!(fields.try_set(7) == Err(field::Error::DuplicateContentLength));
-    assert_eq!(fields.length(), Some(42));
+    assert!(fields.finish() == Message::new(Some(42), Transfer::None));
 
-    let coding = (framing::Fields::default().try_coding(b"gzip; level=9"))
-        .expect("test operation must succeed");
-    let coding = (coding.try_coding(b"chunked")).expect("test operation must succeed");
-    assert!(coding.has_coding());
-    assert!(coding.is_chunked());
-    assert!(coding.finish().request() == Ok(framing::RequestBody::Chunked));
+    let coding = Fields::default()
+        .try_coding(b"gzip; level=9")
+        .expect("gzip");
+    let coding = coding.try_coding(b"chunked").expect("chunked");
+    assert_eq!(coding.finish().request(), Ok(RequestBody::Chunked));
 
-    let invalid =
-        (framing::Fields::default().try_coding(b"chunked")).expect("test operation must succeed");
-    assert!(
-        invalid.try_coding(b"gzip")
-            == Err(field::Error::InvalidTransferEncoding(
-                field::value::Error::InvalidOrdering
-            ))
+    let length = Fields::default().try_length(b"4").expect("length");
+    let chunked = Fields::default().try_coding(b"chunked").expect("chunked");
+    let conflict = field::Error::ContentLengthWithTransferEncoding;
+    assert_eq!(length.try_coding(b"chunked").err(), Some(conflict));
+    assert_eq!(
+        length.finish().request(),
+        Ok(RequestBody::Fixed(NonZero::new(4).expect("positive")))
     );
-    assert!(
-        invalid.is_chunked(),
-        "a rejected field must not mutate state"
+    assert_eq!(chunked.try_length(b"4").err(), Some(conflict));
+    assert!(chunked.finish().response(Other, 200) == Ok(ResponseBody::Chunked));
+    assert_eq!(
+        chunked.try_coding(b"gzip").err(),
+        Some(field::Error::InvalidTransferEncoding(
+            field::value::Error::InvalidOrdering
+        ))
     );
-}
-
-#[test]
-fn fields_conflict() {
-    let length =
-        (framing::Fields::default().try_length(b"4")).expect("test operation must succeed");
-    assert!(length.try_coding(b"chunked") == Err(field::Error::ContentLengthWithTransferEncoding));
-    assert!(
-        length.finish().request()
-            == Ok(framing::RequestBody::Fixed(
-                core::num::NonZero::new(4).expect("positive")
-            ))
-    );
-
-    let coding =
-        (framing::Fields::default().try_coding(b"chunked")).expect("test operation must succeed");
-    assert!(coding.try_length(b"4") == Err(field::Error::ContentLengthWithTransferEncoding));
-    assert!(coding.finish().response(Method::Other, 200) == Ok(framing::ResponseBody::Chunked));
+    assert_eq!(chunked.finish().request(), Ok(RequestBody::Chunked));
 }
 
 #[test]
 fn request_boundary() {
-    assert!(
-        framing::Message::new(None, framing::Transfer::None).request()
-            == Ok(framing::RequestBody::Empty)
-    );
-    assert!(
-        framing::Message::new(Some(7), framing::Transfer::None).request()
-            == Ok(framing::RequestBody::Fixed(
-                core::num::NonZero::new(7).expect("positive")
-            ))
-    );
-    assert!(
-        framing::Message::new(None, framing::Transfer::Chunked).request()
-            == Ok(framing::RequestBody::Chunked)
-    );
-    assert!(
-        framing::Message::new(None, framing::Transfer::Other).request()
-            == Err(framing::Error::UnframedRequestTransferEncoding)
-    );
-    assert!(
-        framing::Message::new(Some(7), framing::Transfer::Chunked).request()
-            == Err(framing::Error::ContentLengthWithTransferEncoding)
-    );
+    let fixed = RequestBody::Fixed(NonZero::new(7).expect("positive"));
+    let conflict = Error::ContentLengthWithTransferEncoding;
+    let unframed = Error::UnframedRequestTransferEncoding;
+    for (length, transfer, expected) in [
+        (None, Transfer::None, Ok(RequestBody::Empty)),
+        (Some(7), Transfer::None, Ok(fixed)),
+        (None, Transfer::Chunked, Ok(RequestBody::Chunked)),
+        (None, Transfer::Other, Err(unframed)),
+        (Some(7), Transfer::Chunked, Err(conflict)),
+    ] {
+        assert_eq!(Message::new(length, transfer).request(), expected);
+    }
 }
 
 #[test]
 fn response_boundary() {
-    let response = |request, status, message: framing::Message| message.response(request, status);
-    let none = framing::Message::new(None, framing::Transfer::None);
-    let fixed = framing::Message::new(Some(7), framing::Transfer::None);
-    let chunked = framing::Message::new(None, framing::Transfer::Chunked);
-
-    assert!(response(Method::Head, 200, fixed) == Ok(framing::ResponseBody::None));
-    assert!(response(Method::Other, 200, fixed) == Ok(framing::ResponseBody::Fixed(7)));
-    assert!(response(Method::Other, 200, chunked) == Ok(framing::ResponseBody::Chunked));
-    assert!(response(Method::Other, 200, none) == Ok(framing::ResponseBody::UntilEof));
-    assert!(
-        response(Method::Connect, 200, none) == Err(framing::Error::SuccessfulConnectIsTransition)
-    );
-    assert!(
-        response(Method::Connect, 205, none) == Err(framing::Error::SuccessfulConnectIsTransition)
-    );
-    assert!(
-        response(Method::Connect, 204, none) == Err(framing::Error::SuccessfulConnectIsTransition)
-    );
-    assert!(response(Method::Other, 304, fixed) == Ok(framing::ResponseBody::None));
-    assert!(response(Method::Other, 204, fixed) == Err(framing::Error::ForbiddenResponseFraming));
-    assert!(response(Method::Other, 205, fixed) == Err(framing::Error::ForbiddenResponseFraming));
-    assert!(
-        response(
-            Method::Other,
-            205,
-            framing::Message::new(Some(0), framing::Transfer::None),
-        ) == Ok(framing::ResponseBody::Empty(framing::Empty::Fixed))
-    );
-    assert!(
-        response(Method::Other, 205, chunked)
-            == Ok(framing::ResponseBody::Empty(framing::Empty::Chunked))
-    );
-    assert!(
-        response(Method::Other, 205, none)
-            == Ok(framing::ResponseBody::Empty(framing::Empty::UntilEof))
-    );
-    assert!(response(Method::Head, 204, fixed) == Err(framing::Error::ForbiddenResponseFraming));
-    assert!(
-        response(
-            Method::Head,
+    let none = Message::new(None, Transfer::None);
+    let fixed = Message::new(Some(7), Transfer::None);
+    let zero = Message::new(Some(0), Transfer::None);
+    let chunked = Message::new(None, Transfer::Chunked);
+    let conflict = Message::new(Some(7), Transfer::Chunked);
+    let invalid = Err(Error::ForbiddenResponseFraming);
+    for (method, status, message, expected) in [
+        (Head, 200, fixed, Ok(ResponseBody::None)),
+        (Other, 200, fixed, Ok(ResponseBody::Fixed(7))),
+        (Other, 200, chunked, Ok(ResponseBody::Chunked)),
+        (Other, 200, none, Ok(ResponseBody::UntilEof)),
+        (Other, 304, fixed, Ok(ResponseBody::None)),
+        (Other, 204, fixed, invalid),
+        (Other, 205, fixed, invalid),
+        (Other, 205, zero, Ok(ResponseBody::Empty(Empty::Fixed))),
+        (Other, 205, chunked, Ok(ResponseBody::Empty(Empty::Chunked))),
+        (Other, 205, none, Ok(ResponseBody::Empty(Empty::UntilEof))),
+        (Head, 204, fixed, invalid),
+        (
+            Head,
             200,
-            framing::Message::new(Some(7), framing::Transfer::Chunked),
-        ) == Err(framing::Error::ContentLengthWithTransferEncoding)
-    );
+            conflict,
+            Err(Error::ContentLengthWithTransferEncoding),
+        ),
+    ] {
+        assert!(
+            message.response(method, status) == expected,
+            "status {status}"
+        );
+    }
+    for status in [200, 204, 205] {
+        assert!(none.response(Connect, status) == Err(Error::SuccessfulConnectIsTransition));
+    }
 }
 
 #[test]
 fn response_outcome() {
-    let none = framing::Message::new(None, framing::Transfer::None);
-    let fixed = framing::Message::new(Some(7), framing::Transfer::None);
-
-    for framing in [
-        none,
-        fixed,
-        framing::Message::new(Some(0), framing::Transfer::Chunked),
-    ] {
-        assert!(
-            framing::Outcome::admit(
-                Method::Connect,
-                switch::Intent::Connect,
-                200,
-                framing,
-                field::Connection::default(),
-                None,
-            ) == Ok(framing::Outcome::Switch(switch::Kind::Connect))
-        );
-    }
-    assert!(
-        framing::Outcome::admit(
-            Method::Connect,
-            switch::Intent::Connect,
+    let none = Message::new(None, Transfer::None);
+    let fixed = Message::new(Some(7), Transfer::None);
+    let conflict = Message::new(Some(0), Transfer::Chunked);
+    let intent = switch::Intent::Connect;
+    let switched = Ok(Outcome::Switch(switch::Kind::Connect));
+    let rejected = Err(framing::Response::Transition(
+        switch::Error::UnexpectedSwitch,
+    ));
+    for (method, intent, status, message, expected) in [
+        (Connect, intent, 200, none, switched),
+        (Connect, intent, 200, fixed, switched),
+        (Connect, intent, 200, conflict, switched),
+        (
+            Connect,
+            intent,
             407,
             fixed,
-            field::Connection::default(),
-            None,
-        ) == Ok(framing::Outcome::Message(framing::ResponseBody::Fixed(7)))
-    );
-    assert!(
-        framing::Outcome::admit(
-            Method::Other,
-            switch::Intent::None,
-            101,
-            none,
-            field::Connection::default(),
-            None,
-        ) == Err(framing::Response::Transition(
-            switch::Error::UnexpectedSwitch
-        ))
-    );
+            Ok(Outcome::Message(ResponseBody::Fixed(7))),
+        ),
+        (Other, switch::Intent::None, 101, none, rejected),
+    ] {
+        let conn = field::Connection::default();
+        assert!(Outcome::admit(method, intent, status, message, conn, None) == expected);
+    }
 }

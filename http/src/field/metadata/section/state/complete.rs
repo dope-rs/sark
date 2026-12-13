@@ -13,7 +13,7 @@ use crate::field::{
     metadata::{
         block, lower,
         map::record,
-        packed::prefix::Prefix,
+        packed::Decoded,
         section::{self, rules, state, storage},
     },
 };
@@ -103,20 +103,21 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
                 };
                 let mut outcome = C::finish(&self.core.control);
                 if matches!(outcome, block::Outcome::Initial(control) if control.is_connect()) {
-                    let prefix = storage::Tag::AUTHORITY
-                        .prefix_with(value.len(), scratch.indexing)
-                        .ok_or(lower::Error::Prefix(storage::Tag::AUTHORITY, value.len()))?;
-                    let start = writer.lease.len();
-                    let append = pool::Append::try_prefixed(&mut writer.lease, prefix, [value])
+                    let tag = storage::Tag::AUTHORITY;
+                    let len = value.len();
+                    let prefix = tag
+                        .prefix_with(len, scratch.indexing)
+                        .ok_or(lower::Error::Prefix(tag, len))?;
+                    let lease = writer.lease.reset();
+                    let append = pool::Append::try_prefixed(lease, prefix, [value])
                         .map_err(lower::Error::Write)?;
-                    let value_at = start + storage::Tag::PREFIX_LEN;
                     append.commit();
-                    let value = value_at..writer.lease.len();
+                    let end = lease.len();
                     let status = P::commit(rules::Commit::new(
                         &mut self.policy,
-                        storage::Tag::AUTHORITY,
-                        value,
-                        &writer.lease,
+                        tag,
+                        end - len..end,
+                        lease,
                     ));
                     self.core.value(status);
                     let check = self.core.control.validation();
@@ -139,9 +140,9 @@ impl<P: rules::Plan, C: block::Initial> Sink<P, C> for state::Decoder<P, C> {
     }
 }
 
-impl<P, C: block::Initial, S: rules::RawSelection> Sink<P, C> for fixed::Raw<C, S>
+impl<P, C: block::Initial, S: rules::RawSelection, const N: usize> Sink<P, C> for fixed::Raw<C, S>
 where
-    P: section::Policy<Selection = S, Block: storage::Block<Format = storage::Raw>>,
+    P: section::Policy<Selection = S, Block = Decoded<pool::Span, N>>,
 {
     type Error = Infallible;
     type Rejected = plain::Error;
@@ -170,26 +171,21 @@ where
         value: block::Valued<'_>,
         indexing: field::Indexing,
     ) -> Result<(), Self::Rejected> {
-        let name_len = name.len();
         let len = value.span().len();
-        let prefix = Prefix::try_new(name_len, len, indexing)?.into_bytes();
-        let start = writer.lease.len();
-        let shape = [start, name_len, len];
-        let at = start
-            .checked_add(Prefix::LEN)
-            .and_then(|pos| pos.checked_add(name_len))
-            .ok_or(plain::Error::Layout(shape))?;
-        let end = at.checked_add(len).ok_or(plain::Error::Layout(shape))?;
         let (n1, n2) = name.parts();
         let (v1, v2) = value.span().parts();
-        let append = pool::Append::try_prefixed(&mut writer.lease, prefix, [n1, n2, v1, v2])
-            .map_err(plain::Error::Write)?;
+        let append = writer.lease.storage.try_append(
+            [n1, n2],
+            [v1, v2],
+            indexing == field::Indexing::Never,
+        )?;
         if self.retain::<A>(known, name, value, append.as_slice(), scratch.authority())
             == rules::Retention::Retain
         {
             append.commit();
             if known == head::Name::Authority && self.core.control.is_request() {
-                self.core.record::<false>(at..end);
+                let end = writer.lease.storage.owner().len();
+                self.core.record::<false>(end - len..end);
             }
         }
         Ok(())
@@ -239,25 +235,20 @@ impl<C: block::Initial> Sink<rules::Discard, C> for fixed::Discard<C> {
         writer: &mut storage::Writer<storage::Fields>,
         scratch: &mut storage::Scratch,
         rule: Self::Rule,
-        name: record::Span<'_>,
+        _: record::Span<'_>,
         value: block::Valued<'_>,
         indexing: field::Indexing,
     ) -> Result<(), Self::Rejected> {
         match rule {
             fixed::Omit::Authority => {
-                let start = writer.lease.len();
                 let len = value.span().len();
                 let tag = storage::Tag::AUTHORITY;
                 let prefix = tag
                     .prefix_with(len, indexing)
                     .ok_or(lower::Error::Prefix(tag, len))?;
-                let shape = [start, name.len(), len];
-                let at = start
-                    .checked_add(prefix.len())
-                    .ok_or(lower::Error::Layout(shape))?;
-                let end = at.checked_add(len).ok_or(lower::Error::Layout(shape))?;
                 let (first, second) = value.span().parts();
-                let append = pool::Append::try_prefixed(&mut writer.lease, prefix, [first, second])
+                let lease = writer.lease.reset();
+                let append = pool::Append::try_prefixed(lease, prefix, [first, second])
                     .map_err(lower::Error::Write)?;
                 if self.core.check::<A>(
                     head::Name::Authority,
@@ -267,12 +258,17 @@ impl<C: block::Initial> Sink<rules::Discard, C> for fixed::Discard<C> {
                 ) == rules::Retention::Retain
                 {
                     append.commit();
-                    self.core.record::<false>(at..end);
+                    let end = lease.len();
+                    self.core.record::<false>(end - len..end);
                 }
             }
             fixed::Omit::Discard(known) => {
-                self.core
-                    .check::<A>(known, value, writer.lease.as_slice(), scratch.authority());
+                self.core.check::<A>(
+                    known,
+                    value,
+                    writer.lease.owner().as_slice(),
+                    scratch.authority(),
+                );
             }
             fixed::Omit::Skip => {}
         }
@@ -286,7 +282,7 @@ impl<C: block::Initial> Sink<rules::Discard, C> for fixed::Discard<C> {
     ) -> Result<Final<rules::Discard, C>, Infallible> {
         let outcome = C::finish(&self.core.control);
         if !matches!(outcome, block::Outcome::Initial(control) if control.is_connect()) {
-            writer.lease.truncate(0);
+            writer.lease.reset().truncate(0);
         }
         scratch.clear();
         Ok(Final::new(
