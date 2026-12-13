@@ -1,16 +1,11 @@
 use std::{num::NonZero, ops::ControlFlow, task::Poll};
 
-use o3::base::cell::region::Seed;
-pub mod common;
-
 use dope_test::alloc::Tracker;
+use o3::base::cell::region::Seed;
 use o3::buffer::{resident, storage};
 use sark_json::{input::Input as _, parsing, segment::Decoder};
 
 use crate::common::{Bytes as _, nested::Node, segment::*};
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
 
 const LIMIT: usize = 16_384;
 

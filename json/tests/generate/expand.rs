@@ -1,8 +1,6 @@
-pub mod common;
-
 use std::fmt::Display;
 
-use common::{
+use crate::common::{
     decode::Number,
     encode::{Signed, Widths},
 };

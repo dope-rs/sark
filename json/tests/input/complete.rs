@@ -1,7 +1,4 @@
-use std::{convert::Infallible, num::NonZero, ops::ControlFlow, task::Poll};
-pub mod common;
-
-use common::{Bytes as _, decode::Strings, members::OwnedItem, schema::Sequence, segment};
+use crate::common::{Bytes as _, decode::Strings, members::OwnedItem, schema::Sequence, segment};
 use dope_test::alloc::Tracker;
 use o3::{
     base::cell::region::Seed,
@@ -11,9 +8,7 @@ use sark_json::{
     Error, parsing,
     segment::{Decode, Decoder, PushError},
 };
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
+use std::{convert::Infallible, num::NonZero, ops::ControlFlow, task::Poll};
 
 #[test]
 fn scalar_release_budget() {
@@ -91,7 +86,13 @@ fn compound_release_budget() {
     assert!(value.rows.iter().map(|row| row.value).eq([1, 2]));
 }
 
-fn failed_bytes<T: Decode>(input: &[u8], missing: Option<&str>) -> usize {
+enum Stop<'a> {
+    FirstCredit,
+    Invalid,
+    Missing(&'a str),
+}
+
+fn failed_bytes<T: Decode>(input: &[u8], stop: Stop<'_>) -> usize {
     let mut domain = resident::Domain::new();
     Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
@@ -102,30 +103,40 @@ fn failed_bytes<T: Decode>(input: &[u8], missing: Option<&str>) -> usize {
         let owners = input.scoped(resident).map(|s| s.expect("owner"));
         let mut decoder = Decoder::<T>::new(owners).expect("decoder");
         let mut released = 0;
-        let result = loop {
-            let before = resident.resident();
+        let mut held = resident.resident();
+        loop {
+            let before = held;
             let (progress, activity) =
                 Tracker::activity(|| decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())));
-            assert!(before - resident.resident() <= 1);
+            held = resident.resident();
+            assert!(before - held <= 1);
             assert!(activity.deallocations <= 3, "{activity:?}");
             let chunks = decoder.take_chunks().into_raw() as usize;
             assert!(chunks <= 1);
             assert_eq!(decoder.take_bytes(), chunks);
             released += chunks;
             assert!(released <= input.len());
-            if let Poll::Ready(result) = progress {
-                break result;
+            match (&stop, progress) {
+                (Stop::FirstCredit, Poll::Pending) if released > 0 => {
+                    assert!(released < input.len());
+                    assert_eq!(held, input.len() - released);
+                    drop(decoder);
+                    assert_eq!(resident.resident(), 0);
+                    break;
+                }
+                (_, Poll::Pending) => continue,
+                (Stop::Invalid, Poll::Ready(Err(parsing::Error::Parse(Error::Invalid)))) => {}
+                (Stop::Missing(expected), Poll::Ready(Err(parsing::Error::Missing(name)))) => {
+                    assert_eq!(name, *expected);
+                }
+                _ => panic!("unexpected sequence result"),
             }
-        };
-        match result {
-            Err(parsing::Error::Parse(Error::Invalid)) => assert!(missing.is_none()),
-            Err(parsing::Error::Missing(name)) => assert_eq!(missing, Some(name)),
-            _ => panic!("unexpected sequence result"),
+            assert_eq!(held, 0);
+            assert_eq!(decoder.take_bytes(), 0);
+            assert_eq!(decoder.take_chunks().into_raw(), 0);
+            drop(decoder);
+            break;
         }
-        assert_eq!(resident.resident(), 0);
-        assert_eq!(decoder.take_bytes(), 0);
-        assert_eq!(decoder.take_chunks().into_raw(), 0);
-        drop(decoder);
         let activity = measure.finish();
         assert_eq!(activity.allocations, activity.deallocations, "{activity:?}");
         released
@@ -134,12 +145,16 @@ fn failed_bytes<T: Decode>(input: &[u8], missing: Option<&str>) -> usize {
 
 #[test]
 fn decode_error_budget() {
+    failed_bytes::<segment::Number>(segment::INVALID_FIRST, Stop::FirstCredit);
     for bytes in [segment::INVALID_FIRST, segment::INVALID_AFTER_VALUE] {
-        assert_eq!(failed_bytes::<segment::Number>(bytes, None), bytes.len());
+        assert_eq!(
+            failed_bytes::<segment::Number>(bytes, Stop::Invalid),
+            bytes.len()
+        );
     }
-    failed_bytes::<Sequence>(segment::INVALID_MATERIALIZE, None);
-    failed_bytes::<Strings>(segment::INVALID_FRAMES, None);
-    failed_bytes::<segment::RawRows>(segment::INVALID_NESTED, Some("values"));
+    failed_bytes::<Sequence>(segment::INVALID_MATERIALIZE, Stop::Invalid);
+    failed_bytes::<Strings>(segment::INVALID_FRAMES, Stop::Invalid);
+    failed_bytes::<segment::RawRows>(segment::INVALID_NESTED, Stop::Missing("values"));
 }
 
 #[test]
@@ -208,71 +223,52 @@ fn returns_rejected_owner() {
     });
 }
 
-#[test]
-fn drops_failed_scan() {
-    let mut domain = resident::Domain::new();
-    Seed::scope(&mut domain, |seed, domain| {
-        let resident = domain
-            .try_budget(segment::INVALID_FIRST.len(), seed)
-            .expect("resident budget")
-            .any();
-        let measure = Tracker::begin();
-        let owners = segment::INVALID_FIRST
-            .scoped(resident)
-            .map(|s| s.expect("owner"));
-        let mut decoder = Decoder::<segment::Number>::new(owners).expect("decoder");
-        let mut released = 0;
-        while released == 0 {
-            assert!(matches!(
-                decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())),
-                Poll::Pending
-            ));
-            let chunks = decoder.take_chunks().into_raw() as usize;
-            assert_eq!(decoder.take_bytes(), chunks);
-            released += chunks;
-        }
-        assert!(released < segment::INVALID_FIRST.len());
-        assert_eq!(resident.resident(), segment::INVALID_FIRST.len() - released);
-        drop(decoder);
-        assert_eq!(resident.resident(), 0);
-        let activity = measure.finish();
-        assert_eq!(activity.allocations, activity.deallocations, "{activity:?}");
-    });
+enum CancelAt {
+    BeforePoll,
+    AfterPoll,
+    Materialization,
 }
 
-fn cancel<T: Decode>(input: &[u8], resident: resident::Budget<'_>) {
+fn cancel<T: Decode>(input: &[u8], resident: resident::Budget<'_>, at: CancelAt) {
     let owners = input.scoped(resident).map(|s| s.expect("owner"));
-    let mut decoder = Decoder::<T>::new(owners).expect("sequence decoder");
-    assert!(
-        decoder
-            .poll(NonZero::<usize>::MAX, ControlFlow::Break(()))
-            .is_pending()
-    );
-    let held = resident.resident();
-    assert!(held > 1);
-    assert!(decoder.release(&mut 0).is_pending());
-    let mut left = 1;
-    assert!(decoder.release(&mut left).is_pending());
-    assert_eq!(left, 0);
-    assert_eq!(resident.resident(), held);
-    drained(&mut decoder, resident, 3 * input.len());
-}
-
-fn drained<'d, T: Decode>(
-    decoder: &mut Decoder<'d, T>,
-    resident: resident::Budget<'d>,
-    turns: usize,
-) {
+    let mut decoder = Decoder::<T>::new(owners).expect("decoder");
+    let turns = match at {
+        CancelAt::BeforePoll => {
+            assert!(decoder.release(&mut 0).is_pending());
+            assert!(decoder.release(&mut 1).is_pending());
+            assert!(decoder.release(&mut 1).is_pending());
+            assert_eq!(resident.resident(), input.len() - 1);
+            input.len()
+        }
+        CancelAt::AfterPoll => {
+            assert!(
+                decoder
+                    .poll(NonZero::<usize>::MAX, ControlFlow::Break(()))
+                    .is_pending()
+            );
+            let held = resident.resident();
+            assert!(held > 1);
+            assert!(decoder.release(&mut 0).is_pending());
+            let mut left = 1;
+            assert!(decoder.release(&mut left).is_pending());
+            assert_eq!(left, 0);
+            assert_eq!(resident.resident(), held);
+            3 * input.len()
+        }
+        CancelAt::Materialization => 8 * input.len(),
+    };
+    let mut held = resident.resident();
     for _ in 0..turns {
-        let before = resident.resident();
+        let before = held;
         assert!(
             decoder
                 .poll(NonZero::<usize>::MIN, ControlFlow::Break(()))
                 .is_pending()
         );
-        assert!(before - resident.resident() <= 1);
+        held = resident.resident();
+        assert!(before - held <= 1);
     }
-    assert_eq!(resident.resident(), 0);
+    assert_eq!(held, 0);
     assert!(decoder.release(&mut 0).is_ready());
 }
 
@@ -288,29 +284,10 @@ fn release_is_final() {
             .expect("resident budget")
             .any();
 
-        cancel::<Strings>(segment::COMPOUND, resident);
-        cancel::<segment::Rows>(segment::NESTED, resident);
-
-        let owners = segment::INVALID_FIRST
-            .scoped(resident)
-            .map(|s| s.expect("owner"));
-        let mut decoder = Decoder::<segment::Number>::new(owners).expect("decoder");
-        assert!(decoder.release(&mut 0).is_pending());
-        assert!(decoder.release(&mut 1).is_pending());
-        assert!(decoder.release(&mut 1).is_pending());
-        assert_eq!(resident.resident(), segment::INVALID_FIRST.len() - 1);
-        drained(&mut decoder, resident, segment::INVALID_FIRST.len());
-        drop(decoder);
-
-        let owners = segment::PROJECT.scoped(resident).map(|s| s.expect("owner"));
-        let mut project = Decoder::<segment::Projected<true>>::new(owners).expect("projection");
-        drained(&mut project, resident, 8 * segment::PROJECT.len());
-        drop(project);
-
-        let owners = segment::COMPOUND
-            .scoped(resident)
-            .map(|s| s.expect("owner"));
-        let mut sequence = Decoder::<segment::Cancel>::new(owners).expect("materializer");
-        drained(&mut sequence, resident, 8 * segment::COMPOUND.len());
+        cancel::<Strings>(segment::COMPOUND, resident, CancelAt::AfterPoll);
+        cancel::<segment::Rows>(segment::NESTED, resident, CancelAt::AfterPoll);
+        cancel::<segment::Number>(segment::INVALID_FIRST, resident, CancelAt::BeforePoll);
+        cancel::<segment::Projected<true>>(segment::PROJECT, resident, CancelAt::Materialization);
+        cancel::<segment::Cancel>(segment::COMPOUND, resident, CancelAt::Materialization);
     });
 }

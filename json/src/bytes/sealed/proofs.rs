@@ -155,9 +155,6 @@ impl<T> Plain<T> {
             text: Text::admitted(owner),
         }
     }
-    pub fn into_inner(self) -> T {
-        self.text.owner
-    }
 }
 impl<T> Raw<T> {
     pub(crate) const fn admitted(owner: T) -> Self {

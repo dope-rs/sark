@@ -1,6 +1,4 @@
-pub mod common;
-
-use common::segment::{DecoderExt as _, Number};
+use crate::common::segment::{DecoderExt as _, Number};
 use o3::buffer::storage::Shared;
 use sark_json::segment::Decoder;
 use std::num::NonZero;

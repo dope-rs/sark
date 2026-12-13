@@ -1,14 +1,9 @@
-use common::{
+use crate::common::{
     Bytes as _,
     decode::{General, PlainBody},
 };
-pub mod common;
-
 use dope_test::alloc::Tracker;
 use sark_json::{parsing::Request, writing::TryEncode};
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn plain_borrows() {

@@ -1,8 +1,6 @@
-pub mod common;
-
 use std::{cell::Cell, num::NonZero};
 
-use common::encode::{Document, Value};
+use crate::common::encode::{Document, Value};
 use o3::buffer::{storage, write::consume};
 use sark_http::payload::response::{
     Encoded,

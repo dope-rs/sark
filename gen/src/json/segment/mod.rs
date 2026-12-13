@@ -124,15 +124,18 @@ fn emit(
         name: &input,
         others: admitted || workers > 1,
     };
+    let life = request.then(|| syn::parse_quote!('req));
     for (index, field) in fields.iter().enumerate() {
-        let ty = if request {
-            field
+        let mapped;
+        let ty = if let Some(life) = &life {
+            mapped = field
                 .mode
-                .task_type(paths, &field.ty, &syn::parse_quote!('req))?
+                .project(paths, &field.ty, field::Projection::Task(life))?;
+            &mapped
         } else {
-            field.ty.clone()
+            &field.ty
         };
-        let mut ty = field::proof_type(paths, &ty, field.mode)?;
+        let mut ty = field::proof_type(paths, ty, field.mode)?;
         imports.visit_type_mut(&mut ty);
         let slot = &field.bind;
         let (step, release) = if field.mode.nested || field.mode.seq {

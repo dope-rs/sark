@@ -221,34 +221,13 @@ pub(super) fn build(
 
     let request = {
         let view = quote::format_ident!("{}JsonView", name);
-        let items = plan
-            .fields
-            .iter()
-            .map(|field| {
-                Ok(plan::JsonField {
-                    ident: field.ident.clone(),
-                    bind: field.bind.clone(),
-                    ty: field::request_type(paths, &field.ty, field.mode)?,
-                    vis: field.vis.clone(),
-                    name: field.name.clone(),
-                    mode: field.mode,
-                })
-            })
-            .collect::<syn::Result<Vec<_>>>()?;
-        let shape = plan::Plan {
-            mode: &mode,
-            fields: items,
-        };
-        let decls = shape
-            .fields
-            .iter()
-            .map(|field| {
-                let ident = &field.ident;
-                let ty = field::proof_type(paths, &field.ty, field.mode)?;
-                let vis = &field.vis;
-                Ok(quote::quote!(#vis #ident: #ty))
-            })
-            .collect::<syn::Result<Vec<_>>>()?;
+        let mut shape = plan;
+        for field in &mut shape.fields {
+            field.ty = field
+                .mode
+                .project(paths, &field.ty, field::Projection::Request)?;
+        }
+        let decls = shape.declarations(paths)?;
         let locals = shape.locals(paths)?;
         let finals = shape.finals(paths);
         let body = shape.decode_body(paths)?;
@@ -257,7 +236,7 @@ pub(super) fn build(
         let encode = shape.object(paths, &generics, quote::quote!(#view<'req>), &names)?;
         quote::quote! {
             #vis struct #view<'req> {
-                #( #decls, )*
+                #decls
                 #[doc(hidden)]
                 #marker: ::core::marker::PhantomData<&'req ()>,
             }

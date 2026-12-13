@@ -1,7 +1,7 @@
 use std::{convert::Infallible, hint::black_box};
 use std::{ops::ControlFlow, task::Poll};
 
-pub mod common;
+use crate::common;
 
 use std::{iter, num::NonZero};
 
@@ -15,9 +15,6 @@ use sark_json::{
     Error, parsing,
     segment::{Decoder, PushError},
 };
-
-#[global_allocator]
-static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn preserves_copy_order() {
