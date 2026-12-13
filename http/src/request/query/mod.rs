@@ -276,11 +276,6 @@ impl<'a, const WIRE: bool> Entry<'a, WIRE> {
         )
     }
 
-    pub fn skip(self, len: usize) -> Self {
-        let (_, bytes) = self.bytes.split_at(len.min(self.bytes.len()));
-        Self { bytes, ..self }
-    }
-
     pub fn try_span(&self) -> Result<span::Span, span::Error> {
         Self::span(self.start(), self.bytes.len())
     }

@@ -27,11 +27,6 @@ use crate::client::{
     state::ticket::{Consume, Ticket},
 };
 
-type Wait<'a, 'target, 'd> = Option<(
-    &'a mut Option<table::Registration<'target, 'd>>,
-    &'a wake::Address<'d>,
-)>;
-
 type Halves<'app, 'life, 'd, P, ID> = (
     Call<'app, 'life, 'd, P, (), true, ID>,
     Call<'app, 'life, 'd, P, receive::StreamKey, false, ID>,
@@ -172,7 +167,8 @@ where
     pub(in crate::client::manifold) fn poll_receive<'target, D>(
         &mut self,
         token: &mut region::Token<region::Identity<'d, 1>>,
-        wait: Wait<'_, 'target, 'd>,
+        lease: &mut Option<table::Registration<'target, 'd>>,
+        wake: &wake::Address<'d>,
         decoder: D,
     ) -> task::Poll<Result<Delivery<'app, 'd, P, K::Output>, error::Error>>
     where
@@ -235,11 +231,9 @@ where
         if let Some(error) = state.terminal() {
             return task::Poll::Ready(Err(error));
         }
-        if let Some((lease, wake)) = wait {
-            pending
-                .try_keep(lease, wake)
-                .map_err(error::Error::Completion)?;
-        }
+        pending
+            .try_keep(lease, wake)
+            .map_err(error::Error::Completion)?;
         task::Poll::Pending
     }
 }
@@ -311,13 +305,6 @@ where
 }
 
 impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Call<'app, '_, 'd, P, receive::UnaryKey, false, ID> {
-    pub fn try_poll(
-        &mut self,
-        token: &mut region::Token<region::Identity<'d, 1>>,
-    ) -> task::Poll<Result<Delivery<'app, 'd, P, receive::UnaryResult<'d>>, error::Error>> {
-        self.poll_receive(token, None, ())
-    }
-
     pub fn recv_raw(
         &mut self,
     ) -> impl Fiber<
@@ -359,22 +346,6 @@ impl<'app, 'life, 'd, P: ?Sized + 'app, ID: Identity>
 
 /// Client-streaming request capability.
 impl<'app, 'd, P: ?Sized + 'app, ID: Identity> Call<'app, '_, 'd, P, receive::UnaryKey, true, ID> {
-    /// Sends immediately, returning the admission error if capacity is unavailable.
-    pub fn try_send<C: crate::Codec>(
-        &mut self,
-        token: &mut region::Token<region::Identity<'d, 1>>,
-        codec: &mut C,
-        message: &C::Encode,
-    ) -> Result<(), error::Error> {
-        match self.try_write(token, codec, message)? {
-            task::Poll::Ready(()) => Ok(()),
-            task::Poll::Pending => Err(error::Error::Protocol(crate::Status::new(
-                crate::Code::ResourceExhausted,
-                crate::Reason::RequestOwners,
-            ))),
-        }
-    }
-
     pub fn finish<'a, D: crate::Codec + 'a>(
         self,
         codec: D,
@@ -421,7 +392,7 @@ impl<'app, 'd, P: ?Sized + 'app, ID: Identity, D: crate::Codec> Fiber<'d>
             *this.call = None;
             return task::Poll::Ready(Err(error));
         }
-        let result = owner.poll_receive(token, Some((&mut *this.response, &wake)), this.codec);
+        let result = owner.poll_receive(token, this.response, &wake, this.codec);
         if result.is_ready() {
             *this.call = None;
             *this.response = None;

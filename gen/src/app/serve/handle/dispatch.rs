@@ -115,7 +115,6 @@ impl Shape {
             .idents(["__C", "__ID", "__M", "__P", "__S", "__W", "__Queued"]);
         use quote::quote;
 
-        let ns_core = &paths.core;
         let ns_fiber = &paths.fiber;
         let spec = context.plan.spec;
         let lives = &spec.state_generics.lifetimes;
@@ -163,7 +162,7 @@ impl Shape {
             core_generic_def: quote!(<#core_p #storage #tasks>),
             protocol_generic_def: quote!(<#params #g_target: Copy + 'd, #queued #tasks>),
             generic_use: quote!(<#core #app, #g_mode, #g_stamp>),
-            multiplexed_generic_use: quote!(<#core #mux, #ns_core::life::mode::Disabled, ()>),
+            multiplexed_generic_use: quote!(#core #mux),
             native_parameters: quote!(
                 #g_brand: #l_env, #l_env, #( #lives: #l_env, )* 'd: #l_env,
                 #( #decls, )*

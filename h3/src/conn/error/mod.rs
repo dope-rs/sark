@@ -3,11 +3,11 @@ use std::collections;
 use decoder::{ingress::error, state};
 use dope_quic::wire::varint;
 use o3::{
-    buffer::{segments, storage, write::consume},
+    buffer::{hold, segments, storage, write::consume},
     depot::queue::{group, ring},
     mem::rc,
 };
-use sark_core::route::fault::{Full, Overflow};
+use sark_core::route::fault::Full;
 use sark_http::{
     field::metadata::block,
     payload::{
@@ -41,7 +41,7 @@ pub enum Error {
     },
     Encode(encoder::Error),
     Response(owned::Error),
-    Retention(Overflow),
+    Retention(hold::Overflow),
     Retain(rc::Error),
     Build(storage::BuildError<consume::Error>),
     Size(exact::Overflow),

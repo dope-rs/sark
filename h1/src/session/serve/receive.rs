@@ -108,7 +108,7 @@ impl Receive {
         &'ranges mut self,
         space: &'root mut slot::Space<'sum, S, G>,
         reserve: slot::Reserve<'sum, S, T, G>,
-        head: &mut super::RequestHead<&'data O, Q>,
+        head: &mut super::RequestHead<'_, &'data O, Q>,
         message: serve::Message<conn::Id<'d, ID>, P::Id>,
         framing: RequestBody,
         mut proof: E,

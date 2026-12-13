@@ -72,11 +72,11 @@ impl<'d> State<'d> {
     }
 
     pub(in crate::client) fn try_plan(
-        plan: plan::Plan,
+        plan: &plan::Plan,
         conn: Connection<'d>,
     ) -> Result<Self, Create> {
-        let limits = plan.limits;
-        let records = schedule::Runtime::try_bounded(plan.calls, ())
+        let limits = &plan.limits;
+        let records = schedule::Runtime::try_new(plan.calls)
             .map_err(Create::CallDomain)?
             .try_lanes(limits.output().owner_count())
             .map_err(Create::CallRequests)?;

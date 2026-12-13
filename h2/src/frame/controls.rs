@@ -29,14 +29,6 @@ impl Priority {
         })
     }
 
-    pub const fn stream_id(&self) -> stream::Id {
-        self.stream_id.get()
-    }
-
-    pub const fn fields(&self) -> layout::Priority {
-        self.fields
-    }
-
     pub fn parse(header: layout::Header, payload: &[u8]) -> Result<Self, numbers::ParseError> {
         Self::read(header, numbers::Type::Priority.fixed(payload)?)
     }
@@ -118,18 +110,11 @@ impl RstStream {
     }
 
     pub(crate) fn wire_bytes(self) -> [u8; HEADER_LEN + 4] {
-        let header = layout::Header {
-            length: numbers::Length::FOUR,
-            kind: numbers::Type::RstStream,
-            flags: numbers::Flags::new(0),
-            stream_id: self.stream_id.get(),
-        }
-        .wire_bytes();
-        let error = (self.error as u32).to_be_bytes();
-        let mut wire = [0; HEADER_LEN + 4];
-        wire[..HEADER_LEN].copy_from_slice(&header);
-        wire[HEADER_LEN..].copy_from_slice(&error);
-        wire
+        frame::word(
+            numbers::Type::RstStream,
+            self.stream_id.get(),
+            (self.error as u32).to_be_bytes(),
+        )
     }
 }
 

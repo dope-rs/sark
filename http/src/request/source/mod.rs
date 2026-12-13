@@ -1,6 +1,7 @@
 use o3::buffer::{
     self,
     pool::{self, owners, packed::Records},
+    storage,
 };
 
 use crate::field::metadata::{packed, section::storage::Bytes};
@@ -22,7 +23,7 @@ impl<const N: usize> Source for &[u8; N] {
     type Storage = Self;
 }
 
-impl Source for buffer::storage::Shared {
+impl Source for storage::Shared {
     type Storage = Self;
 }
 

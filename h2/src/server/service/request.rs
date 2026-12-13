@@ -16,19 +16,11 @@ pub struct Request<H = Head<packed::Decoded>, B = ()> {
 }
 
 impl<'req, O: Source + 'req, B> Request<&'req Head<packed::Decoded<O>>, B> {
-    pub fn header(&self, name: &[u8]) -> Option<&'req [u8]> {
-        self.head.owner().get(name)
-    }
-
     pub fn path(&self) -> Option<&'req [u8]> {
         match self.head.form() {
             Form::Authority => None,
             _ => Some(self.head.path()),
         }
-    }
-
-    pub fn authority(&self) -> Option<&'req [u8]> {
-        self.head.authority()
     }
 }
 

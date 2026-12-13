@@ -2,7 +2,6 @@ use crate::{
     body::{self, credit},
     route::Reject,
 };
-use o3::buffer::{hold, segments};
 
 pub struct Codes<C> {
     pub message: C,
@@ -25,30 +24,21 @@ impl<C: Copy> Codes<C> {
     pub const fn body(&self, cause: &body::Error) -> C {
         match cause {
             body::Error::LengthMismatch { .. } | body::Error::InputFinished => self.message,
-            body::Error::TooLarge { .. }
-            | body::Error::Overflow { .. }
-            | body::Error::Credit(
-                credit::Error::ByteLimit { .. } | credit::Error::ChunkLimit { .. },
-            ) => self.calm,
-            body::Error::Credit(
-                credit::Error::ByteOverflow { .. } | credit::Error::ChunkOverflow { .. },
-            ) => self.overflow,
-            body::Error::SegmentMismatch
-            | body::Error::Credit(
-                credit::Error::ByteUnderflow { .. } | credit::Error::ChunkUnderflow { .. },
-            ) => self.internal,
+            body::Error::TooLarge { .. } | body::Error::Overflow { .. } => self.calm,
+            body::Error::SegmentMismatch => self.internal,
+            body::Error::Credit(error) => self.credit(error),
         }
     }
 
-    pub const fn segments(&self, cause: &segments::Error) -> C {
+    pub const fn credit(&self, cause: &credit::Error) -> C {
         match cause {
-            segments::Error::SegmentCap(_)
-            | segments::Error::ChainCap(_)
-            | segments::Error::Retain(_) => self.calm,
-            segments::Error::Count(_)
-            | segments::Error::Logical(_)
-            | segments::Error::Resident(_)
-            | segments::Error::Boundary(_) => self.internal,
+            credit::Error::ByteLimit { .. } | credit::Error::ChunkLimit { .. } => self.calm,
+            credit::Error::ByteOverflow { .. } | credit::Error::ChunkOverflow { .. } => {
+                self.overflow
+            }
+            credit::Error::ByteUnderflow { .. } | credit::Error::ChunkUnderflow { .. } => {
+                self.internal
+            }
         }
     }
 }
@@ -67,22 +57,5 @@ impl Full<()> {
             added: (),
             limit,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct Overflow(hold::Overflow);
-
-impl Overflow {
-    pub const fn try_add(left: hold::Charge, right: hold::Charge) -> Result<hold::Charge, Self> {
-        match left.try_add(right) {
-            Ok(total) => Ok(total),
-            Err(cause) => Err(Self(cause)),
-        }
-    }
-
-    pub const fn cause(self) -> hold::Overflow {
-        self.0
     }
 }

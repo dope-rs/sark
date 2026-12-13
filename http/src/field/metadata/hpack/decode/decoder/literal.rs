@@ -19,9 +19,11 @@ use crate::field::metadata::hpack::{
     statics,
 };
 
+type Value = insert::Draft<block::Value>;
+
 pub(in crate::field::metadata::hpack::decode) enum Path {
     Ready(stages::Ready),
-    Staged(insert::Value),
+    Staged(Value),
 }
 
 pub(crate) struct Literal {
@@ -105,7 +107,7 @@ impl Literal {
 
     fn staged<M: mode::Kind>(
         self,
-        table: &insert::Value,
+        table: &Value,
         sink: &mut M,
     ) -> Result<Named<M::Active>, M::Error> {
         let name = table.named();
@@ -165,7 +167,10 @@ impl<T> Named<T> {
     }
 }
 
-fn copy_name(table: insert::Name, index: NonZero<usize>) -> Result<Path, decode::Error> {
+fn copy_name(
+    table: insert::Draft<block::Scan>,
+    index: NonZero<usize>,
+) -> Result<Path, decode::Error> {
     let index = index.get();
     let copied = if index < statics::FIRST_DYNAMIC {
         let Some(field) = statics::TABLE.get(index) else {
@@ -248,10 +253,10 @@ pub(in crate::field::metadata::hpack::decode) fn value<M: mode::Kind, A: Push>(
 }
 
 pub(in crate::field::metadata::hpack::decode) fn staged_name<M: mode::Kind>(
-    table: insert::Name,
+    table: insert::Draft<block::Scan>,
     context: Literal,
     sink: &mut M,
-) -> Result<(insert::Value, Named<M::Active>), M::Error> {
+) -> Result<(Value, Named<M::Active>), M::Error> {
     let decoder = table
         .finish()
         .map_err(|rejected| decode::Error::from(rejected.discard()))?;
@@ -260,7 +265,7 @@ pub(in crate::field::metadata::hpack::decode) fn staged_name<M: mode::Kind>(
 }
 
 pub(in crate::field::metadata::hpack::decode) fn staged_value<M: mode::Kind, A: Push>(
-    table: insert::Value,
+    table: Value,
     budget: &mut limit::Budget,
     context: Named<M::Active>,
     sink: &mut M,

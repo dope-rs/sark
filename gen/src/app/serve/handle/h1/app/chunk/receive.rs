@@ -157,66 +157,60 @@ pub(super) fn arms(
     let http = &paths.http;
     let [input, line] = names.idents(["input", "line"]);
     let proof = tokens::local("__proof");
+    let empty = quote!(let #fields = #h1::session::serve::Query::default(););
     let mut fresh = TokenStream::new();
     let mut cases = BTreeMap::new();
     let mut receive = Vec::new();
     for (index, item, row) in plan.heads() {
         let variant = &item.prepared;
         let request = &item.schema;
-        let take = if target::is_scalar(item.entry) {
+        let scalar = target::is_scalar(item.entry);
+        let eager = item.entry.request.query && scalar;
+        let take = if scalar {
+            let loan = eager.then(|| quote!(ref mut));
             quote! {
-                let (#params, #fields) = match #stage {
+                let (#params, #loan #fields) = match #stage {
                     ::core::ops::ControlFlow::Continue((_, #params, _)) =>
                         (*#params, #h1::session::serve::Query::default()),
                     ::core::ops::ControlFlow::Break(query) =>
-                        ((), #h1::session::serve::Query::ready(
-                            <<#request as #core::route::Schema>::Head as #core::request::binding::Compressed<#request>>::query_fields(query),
-                        )),
+                        ((), #h1::session::serve::Query::ready::<#request>(query)),
                 };
             }
         } else {
             quote! {
                 let (_, #params, _) = #stage;
                 let #params = *#params;
-                let #fields = #h1::session::serve::Query::default();
+                #empty
             }
         };
         let pattern = quote!(#path::#variant(#stage));
         let fresh_e = head_entries(paths, context, index, item);
         if !context.plan.spec.route_plan.has_params(index) {
-            let (open, reader, close) = if target::is_scalar(item.entry) {
-                let query = item.entry.request.query;
+            let (open, reader, close) = if eager {
                 (
-                    quote!(let mut #fields = #h1::session::serve::Eager::<#request, #query>(
+                    quote!(let mut #fields = #h1::session::serve::Eager::<#request>(
                         #h1::session::serve::Query::default(),
                     );),
                     quote!(::core::option::Option::Some(&mut #fields)),
-                    quote!(let #fields = #fields.0;),
+                    quote!(let #fields = &mut #fields.0;),
                 )
             } else {
                 (
                     TokenStream::new(),
                     quote!(::core::option::Option::<&mut ::core::convert::Infallible>::None),
-                    quote!(let #fields = #h1::session::serve::Query::default();),
+                    empty.clone(),
                 )
             };
             let arm = quote! {
-                match #proof {
-                    #http::h1::head::line::Delimiter::Space(proof) => {
-                        if let ::core::option::Option::Some(#line) = proof.matched() {
-                            let #params = ();
-                            let #fields = #h1::session::serve::Query::default();
-                            #fresh_e
-                        }
-                    }
-                    #http::h1::head::line::Delimiter::Query(proof) => {
-                        #open
-                        if let ::core::option::Option::Some(#line) = proof.queried(#reader) {
-                            #close
-                            let #params = ();
-                            #fresh_e
-                        }
-                    }
+                #open
+                let #line = match #proof {
+                    #http::h1::head::line::Delimiter::Space(proof) => proof.matched(),
+                    #http::h1::head::line::Delimiter::Query(proof) => proof.queried(#reader),
+                };
+                if let ::core::option::Option::Some(#line) = #line {
+                    #close
+                    let #params = ();
+                    #fresh_e
                 }
             };
             cases.insert(index, arm);

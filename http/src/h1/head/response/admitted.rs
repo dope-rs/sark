@@ -3,14 +3,12 @@ use std::num::NonZero;
 use crate::{
     h1::{framing, head::line},
     payload::response::status::Code,
-    request::span,
 };
 
 /// Complete owner-free HTTP/1 response head.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Admitted {
     pub(super) coding: super::Coding,
-    pub(super) fields: span::Span,
     pub(super) body: framing::ResponseBody,
     pub(super) control: framing::Control,
     pub(super) wire: NonZero<u32>,
@@ -20,10 +18,6 @@ pub struct Admitted {
 impl Admitted {
     pub const fn coding(self) -> super::Coding {
         self.coding
-    }
-
-    pub const fn fields(self) -> span::Span {
-        self.fields
     }
 
     pub const fn body(self) -> framing::ResponseBody {

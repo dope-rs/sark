@@ -2,12 +2,9 @@ use std::{ops::ControlFlow, pin};
 
 use dope::core::driver::schedule::clock;
 use dope_quic::{conn::scope, runtime::mux, stream};
-use sark_core::{
-    deadline::timeline,
-    life::{
-        self, Mode as _, exchange,
-        session::report::{Report, Scope},
-    },
+use sark_core::life::{
+    self, Mode as _, exchange,
+    session::report::{Report, Scope},
 };
 
 use crate::{
@@ -57,7 +54,7 @@ where
             match state
                 .requests
                 .account
-                .enter(|entries, _ledger| entries.admit(ident.id(), &state.rotation))
+                .enter(|entries, _ledger| entries.admit(ident.id(), &state.rotation, now))
             {
                 Ok(ControlFlow::Break(true)) => break 'receive mux::Disposition::Accept,
                 Ok(ControlFlow::Break(false)) => {}
@@ -77,15 +74,6 @@ where
                         life.diagnostic(&error);
                         let error: manifold::Error = error.into();
                         manifold::close_connection_scoped(conn, error.code());
-                        break 'receive mux::Disposition::Accept;
-                    }
-                    if let Err(error) =
-                        state
-                            .deadline
-                            .stage(id.entry(), timeline::Transition::AwaitingHead, now)
-                    {
-                        life.diagnostic(&error);
-                        manifold::close_connection_scoped(conn, crate::frame::ErrorCode::Internal);
                         break 'receive mux::Disposition::Accept;
                     }
                 }
@@ -118,10 +106,10 @@ where
         }
         mux::Disposition::Accept
     };
-    if let Err(error) = state.deadline.flush(now) {
-        life.diagnostic(&error);
-        manifold::close_connection_scoped(conn, crate::frame::ErrorCode::Internal);
-    }
+    state
+        .requests
+        .account
+        .enter(|entries, _ledger| entries.rows.flush(now));
     conn.set_deadline(state.deadline());
     conn.set_ready(state.has_work());
     result

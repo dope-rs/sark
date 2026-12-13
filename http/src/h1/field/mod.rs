@@ -26,7 +26,6 @@ pub use transfer::Transfer;
 pub struct Entry<'owner> {
     name: &'owner [u8],
     value: &'owner [u8],
-    name_span: span::Span,
     value_span: span::Span,
     line_span: span::Span,
 }
@@ -55,10 +54,6 @@ impl<'owner> Entry<'owner> {
 
     pub fn value(&self) -> &'owner [u8] {
         self.value
-    }
-
-    pub const fn name_span(&self) -> span::Span {
-        self.name_span
     }
 
     pub const fn value_span(&self) -> span::Span {
@@ -117,7 +112,7 @@ impl<'owner> Entry<'owner> {
     }
 }
 
-const _: () = assert!(mem::size_of::<Entry<'_>>() == 56);
+const _: () = assert!(mem::size_of::<Entry<'_>>() == 48);
 
 pub struct Line {
     start: u32,
@@ -146,8 +141,6 @@ impl Line {
         Ok(Entry {
             name,
             value,
-            name_span: span::Span::from_range(start..self.raw as usize - 1)
-                .or(Err(syntax::Error::Invalid))?,
             value_span: span::Span::checked(pos, value.len()).or(Err(syntax::Error::Invalid))?,
             line_span: span::Span::from_range(start..self.end as usize + 2)
                 .or(Err(syntax::Error::Invalid))?,

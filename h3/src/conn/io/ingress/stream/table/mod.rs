@@ -9,6 +9,7 @@ use o3::{
         keyed::{Cells, Fixed, inline, ring},
     },
 };
+use sark_core::manifold::stream::FRONT;
 use sark_http::payload::response::Method;
 
 use crate::{
@@ -20,7 +21,8 @@ use crate::{
             wait,
         },
     },
-    stream::{self, FRONT, Keyed},
+    link::Status,
+    stream::{self, Keyed},
 };
 
 mod critical;
@@ -389,10 +391,7 @@ impl<'d> Table<'d> {
             .map_or(Barrier::Open, |state| state.data_barrier)
     }
 
-    pub(super) fn close(&mut self, id: Id) -> Result<(), conn::Error> {
-        if id.direction() == Direction::Uni && self.critical.contains(id) {
-            return Err(conn::Error::ClosedCriticalStream(id.get()));
-        }
+    pub(super) fn close(&mut self, id: Id) -> Result<Status, conn::Error> {
         let entry = self.entries.remove(id).ok_or(conn::Error::StreamMissing {
             stream_id: id.get(),
         })?;
@@ -405,7 +404,7 @@ impl<'d> Table<'d> {
                 held: credit,
             });
         }
-        Ok(())
+        Ok(Status::Open)
     }
 
     pub(in crate::conn) fn is_critical(&self, id: Id) -> bool {

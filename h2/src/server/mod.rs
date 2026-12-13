@@ -27,7 +27,6 @@ use crate::{
 
 pub mod app;
 pub mod lane;
-pub mod payload;
 #[doc(hidden)]
 pub mod response;
 #[doc(hidden)]

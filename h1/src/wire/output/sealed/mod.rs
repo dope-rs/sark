@@ -8,10 +8,7 @@ use crate::{
 };
 use dope::net::link::egress::data;
 use o3::buffer::{segments, storage, write::Digits};
-use sark_core::{
-    life::response::{Capture, Record},
-    manifold::task::response::StreamSlot,
-};
+use sark_core::life::response::{Capture, Record};
 use sark_http::payload::response::dispatch::route::PolicyOf;
 use sark_http::{
     field,
@@ -28,6 +25,7 @@ use sark_http::{
         },
     },
 };
+use sark_task::StreamSlot;
 
 pub(super) mod encoder;
 pub(super) mod head;

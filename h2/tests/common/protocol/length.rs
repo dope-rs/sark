@@ -53,4 +53,10 @@ pub const CONNECT: [field::Entry<'static>; 2] = [
     literal!(entry(b":authority", b"localhost:443")),
 ];
 
-pub const CONNECT_STATUSES: [&[u8]; 3] = [b"200", b"204", b"205"];
+pub const CONNECT_RESPONSES: [(&[u8], &[u8]); 5] = [
+    (b"200", b"42"),
+    (b"204", b"42"),
+    (b"205", b"42"),
+    (b"400", b"3"),
+    (b"400", b"4"),
+];

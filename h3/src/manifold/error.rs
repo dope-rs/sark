@@ -21,7 +21,6 @@ pub enum Error {
         expected: resident::Origin,
         found: resident::Origin,
     },
-    Allocation(alloc::Error),
     Retain(alloc::Exhausted),
     Credit(Credit),
     Budget {
@@ -43,7 +42,6 @@ impl Error {
             | Self::Stale(_)
             | Self::Foreign(_)
             | Self::Origin { .. }
-            | Self::Allocation(_)
             | Self::Retain(_)
             | Self::Credit(_)
             | Self::Release(_) => frame::ErrorCode::Internal,
@@ -84,12 +82,6 @@ impl From<resident::Stale> for Error {
 impl From<resident::Error> for Error {
     fn from(error: resident::Error) -> Self {
         Self::Resident(error)
-    }
-}
-
-impl From<alloc::Error> for Error {
-    fn from(error: alloc::Error) -> Self {
-        Self::Allocation(error)
     }
 }
 

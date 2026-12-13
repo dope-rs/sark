@@ -124,12 +124,21 @@ impl<const NAME: usize> line::Capture for Signed<NAME> {
     }
 }
 
-pub trait Request {
-    fn request(&self) -> Vec<u8>;
-}
+pub const START: usize = b"GET ".len();
+pub const SUFFIX: &[u8] = b" HTTP/1.1\r\n";
+const WIDTH: usize = START + 128 + SUFFIX.len();
 
-impl Request for [u8] {
-    fn request(&self) -> Vec<u8> {
-        [b"GET ".as_slice(), self, b" HTTP/1.1\r\n"].concat()
+pub struct Get([u8; WIDTH]);
+
+impl Get {
+    pub const EMPTY: Self = Self([0; WIDTH]);
+
+    pub fn line(&mut self, len: usize, fill: u8) -> &mut [u8] {
+        let end = START + len;
+        let raw = &mut self.0[..end + SUFFIX.len()];
+        raw[..START + 1].copy_from_slice(b"GET /");
+        raw[START + 1..end].fill(fill);
+        raw[end..].copy_from_slice(SUFFIX);
+        raw
     }
 }

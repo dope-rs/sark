@@ -135,7 +135,7 @@ pub(in crate::app::serve) fn build(
         if quota_n != 0 {
             cancel.push(quote! {
                 #arm.clear();
-                #task_ns::Quota::new(
+                #ns::sark_task::Quota::new(
                     <#case as #task_ns::Charge<#quota_t, #count>>::counters(#quotas),
                 ).discard(#entry)
             });
@@ -169,7 +169,7 @@ pub(in crate::app::serve) fn build(
         }
     };
     let storage = quote! {
-        impl<'d, #(#params),*> #task_ns::Storage<'d>
+        impl<'d, #(#params),*> #ns::sark_task::Storage<'d>
             for #layout
         {
             type Quotas = #quota_t;

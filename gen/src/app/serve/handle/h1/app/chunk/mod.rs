@@ -204,7 +204,7 @@ pub(super) fn bindings(
                 fn finish_head<#work, #l_input, #l_cursor: #l_input,
                     #l_fresh: #l_input, #out, #owner, #l_wire, #origin>(
                     self: ::core::pin::Pin<&mut Self>,
-                    scanned: #serve::Scanned<Self::Schema, Self::Admission, Self::Storage, #origin>,
+                    scanned: #serve::Scanned<'_, Self::Schema, Self::Admission, Self::Storage, #origin>,
                     #vacancy: <Self::Request as #h1::session::Request>::Empty<'_>,
                     turn: &mut #turn_ty,
                     lifecycle: &mut #mode,

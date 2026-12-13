@@ -39,7 +39,7 @@ use o3::{
     mem::slot,
 };
 use sark_core::{
-    deadline::control,
+    deadline::control::{self, State as _},
     life::{exchange, mode, owners, session::report::Report},
     manifold::schedule,
 };
@@ -61,7 +61,6 @@ pub struct App<'d, ID, A, W, P, M, D>
 where
     ID: Identity + 'd,
     A: app::Spec<'d, ID>,
-    D: timers::Policy<'d>,
 {
     #[pin]
     pub(in crate::server) app: A,
@@ -74,9 +73,7 @@ where
     wire: Wire<'d, W, ID>,
 }
 
-impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M, D: timers::Policy<'d>>
-    App<'d, ID, A, W, P, M, D>
-{
+impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M, D> App<'d, ID, A, W, P, M, D> {
     pub fn new(
         app: A,
         plan: server::Plan<Budget, A::Config, config::Validated<Plan>>,
@@ -100,7 +97,10 @@ impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M, D: timers::Policy<'d>
 impl<'d, ID: Identity + 'd, A: app::Spec<'d, ID>, W, P, M>
     App<'d, ID, A, W, P, M, control::Disabled>
 {
-    pub fn with_timer<D: timers::Policy<'d>>(self, timer: D) -> App<'d, ID, A, W, P, M, D> {
+    pub fn with_timer<D: control::Policy<'d, Key, timers::Critical<'d>>>(
+        self,
+        timer: D,
+    ) -> App<'d, ID, A, W, P, M, D> {
         App {
             app: self.app,
             plan: self.plan,
@@ -215,7 +215,6 @@ where
     W: wire::Spec + 'd,
     P: Report<Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
-    D: timers::Policy<'d>,
 {
     fn rejected(self, app: pin::Pin<&mut App<'d, ID, A, W, P, M, D>>) {
         let this = app.project();
@@ -247,7 +246,8 @@ where
     W: wire::Spec + 'd,
     P: Report<Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
-    D: timers::Policy<'d, State: control::State<'d, Key, Due: Into<A::Due>>>,
+    D: control::Policy<'d, Key, timers::Critical<'d>>,
+    D::State: control::State<'d, Key, Due: Into<A::Due>>,
 {
     type Conn = State<'d, ID, A, D>;
     type Build = runtime::Build<A::Build>;
@@ -262,7 +262,7 @@ where
     type Input = receive::Delivery<receive::Scoped, true, true>;
     type Peer = ();
     const NOTIFY: bool = true;
-    const TIMING: handler::Timing = if D::ENABLED || A::TIMING {
+    const TIMING: handler::Timing = if D::State::ENABLED || A::TIMING {
         handler::Timing::Managed
     } else {
         handler::Timing::Disabled
@@ -417,7 +417,8 @@ where
     W: wire::Spec + 'd,
     P: Report<Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
-    D: timers::Policy<'d, State: control::State<'d, Key, Due: Into<A::Due>>>,
+    D: control::Policy<'d, Key, timers::Critical<'d>>,
+    D::State: control::State<'d, Key, Due: Into<A::Due>>,
 {
     fn wake(
         self: pin::Pin<&mut Self>,
@@ -443,7 +444,8 @@ where
     W: wire::Spec + 'd,
     P: Report<Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
     M: Transport<'d, ID>,
-    D: timers::Policy<'d, State: control::State<'d, Key, Due: Into<A::Due>>>,
+    D: control::Policy<'d, Key, timers::Critical<'d>>,
+    D::State: control::State<'d, Key, Due: Into<A::Due>>,
 {
     fn closing(
         self: pin::Pin<&mut Self>,
@@ -470,7 +472,6 @@ where
     ID: Identity + 'd,
     A: app::Spec<'d, ID>,
     W: wire::Spec + 'd,
-    D: timers::Policy<'d>,
     Self: handler::Application<'w, 'd, ID, Wire = W>,
     P: Report<Id<'d, ID>, Key, Error, Sink: link::Wire<'d, W, ID, runtime::Build<A::Build>>>,
 {

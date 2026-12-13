@@ -1,9 +1,8 @@
 use crate::{
-    conn::{Refusal, io::replies::Pending},
+    conn::Refusal,
     frame::ErrorCode,
     manifold::{
-        self,
-        encoder::pending::Initial,
+        self, Staged,
         owners::Projection,
         requests,
         server::{
@@ -15,20 +14,16 @@ use crate::{
     },
 };
 use dope_quic::stream::release;
-use o3::{
-    depot::{arena::slab::key, map::keyed::exact::phase, queue::indexed::lanes::entry},
-    mem::slot,
-};
+use o3::depot::arena::slab::key;
 use sark_core::{
     body::credit::Origin,
     deadline::timeline::Transition,
     life::{Mode as _, Outcome, exchange},
-    manifold::task::{
-        Storage as _,
-        response::{self, State::Complete},
-    },
+    manifold::schedule::seat::exchange::{Bound, Clock},
+    manifold::task::response::{self, State::Complete},
 };
 use sark_http::payload::response::status::Code;
+use sark_task::Storage as _;
 use std::ops::{ControlFlow, Deref, DerefMut};
 
 mod book;
@@ -37,13 +32,8 @@ pub(in crate::manifold) use book::Book;
 pub(super) use book::Slot;
 pub(in crate::manifold) use states::Entry;
 
-type Row<'a, 'd, A, M, const ID: u8, O> = entry::raw::Slot<
-    'a,
-    key::Handle<requests::Tag>,
-    Slot<'d, A, M, ID, O>,
-    { book::LANES },
-    phase::Occupied,
->;
+type Row<'a, 'd, A, M, const ID: u8, O, E> =
+    Bound<'a, 'd, key::Handle<requests::Tag>, Slot<'d, A, M, ID, O>, { book::LANES }, E>;
 
 pub struct Occupied<
     'a,
@@ -52,12 +42,13 @@ pub struct Occupied<
     M: release::Mode,
     const ID: u8,
     O: Origin,
+    E: Clock<'d>,
 > {
-    row: Row<'a, 'd, A, M, ID, O>,
+    pub(in crate::manifold::server) row: Row<'a, 'd, A, M, ID, O, E>,
 }
 
-impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origin> Deref
-    for Occupied<'_, 'd, A, M, ID, O>
+impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origin, E: Clock<'d>>
+    Deref for Occupied<'_, 'd, A, M, ID, O, E>
 {
     type Target = Slot<'d, A, M, ID, O>;
 
@@ -66,24 +57,24 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
     }
 }
 
-impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origin> DerefMut
-    for Occupied<'_, 'd, A, M, ID, O>
+impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origin, E: Clock<'d>>
+    DerefMut for Occupied<'_, 'd, A, M, ID, O, E>
 {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.row.get_mut()
     }
 }
 
-impl<'a, 'd, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origin>
-    From<Row<'a, 'd, A, M, ID, O>> for Occupied<'a, 'd, A, M, ID, O>
+impl<'a, 'd, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origin, E: Clock<'d>>
+    From<Row<'a, 'd, A, M, ID, O, E>> for Occupied<'a, 'd, A, M, ID, O, E>
 {
-    fn from(row: Row<'a, 'd, A, M, ID, O>) -> Self {
+    fn from(row: Row<'a, 'd, A, M, ID, O, E>) -> Self {
         Self { row }
     }
 }
 
-impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origin>
-    Occupied<'_, 'd, A, M, ID, O>
+impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origin, E: Clock<'d>>
+    Occupied<'_, 'd, A, M, ID, O, E>
 {
     pub(in crate::manifold) fn id(&self) -> requests::Id {
         use requests::Id;
@@ -118,6 +109,7 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
             self.remove();
             Retirement::Removed { discard: !finished }
         } else {
+            self.row.disarm();
             self.idle();
             Retirement::Retained
         }
@@ -131,7 +123,7 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
     pub(super) fn send_reply<X>(
         mut self,
         id: requests::Id,
-        mut owner: slot::Occupied<'_, Pending<'d, Initial<M>>>,
+        mut owner: Staged<'_, 'd, M>,
         closing: bool,
         native: &mut head::Head<'_, '_, 'd, X, ID>,
     ) -> ControlFlow<()>
@@ -159,7 +151,7 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
     pub(super) fn stream<'plane, X, const N: usize>(
         mut self,
         id: requests::Id,
-        mut owner: slot::Occupied<'_, Pending<'d, Initial<M>>>,
+        mut owner: Staged<'_, 'd, M>,
         stored: super::Installed<'plane, '_, 'd, A::Task, A::Queued, ID, N>,
         native: &mut head::Head<'_, '_, 'd, X, ID>,
     ) -> ControlFlow<()>
@@ -178,6 +170,8 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
                 if A::Queued::clear_held(entry.value()).is_continue() =>
             {
                 drop(owner);
+                self.row
+                    .transition(Transition::ResponseCommitted, native.now);
                 self.entry = Entry::Streaming(task);
                 entry.wake();
                 self.idle();
@@ -196,7 +190,7 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
     pub(super) fn publish<X>(
         self,
         id: requests::Id,
-        reply: slot::Occupied<'_, Pending<'d, Initial<M>>>,
+        reply: Staged<'_, 'd, M>,
         closing: bool,
         native: &mut head::Head<'_, '_, 'd, X, ID>,
     ) -> ControlFlow<()>
@@ -205,8 +199,7 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
     {
         let cancel = ingress::cancelled(native, id);
         if !matches!(cancel, Ok(false)) {
-            Pending::discard(&reply, native.h3.h3_mut().reply(), (id.target(), None));
-            drop(reply);
+            head::discard(native, id, reply);
             return self.finish(native, id, closing, Ok(Outcome::Cancelled), cancel.err());
         }
         self.send_reply(id, reply, closing, native)
@@ -216,38 +209,23 @@ impl<'d, A: super::Application<'d, ID>, M: release::Mode, const ID: u8, O: Origi
     where
         X: Plan<'d, ID, App = A, Retention = M>,
     {
-        let id = self.id();
         let mut selected = self;
         selected.entry = Entry::Responding(code);
         selected.queue::<false, false>();
-        if native
-            .deadline
-            .stage(id.entry(), Transition::ResponseReady, native.now)
-            .is_err()
-        {
-            native.close(ErrorCode::Internal);
-        }
+        selected
+            .row
+            .transition(Transition::ResponseReady, native.now);
     }
 
     pub fn guarded<'scope, X>(
         mut self,
-        reply: slot::Occupied<'_, Pending<'d, Initial<M>>>,
+        reply: Staged<'_, 'd, M>,
         native: &mut head::Head<'_, 'scope, 'd, X, ID>,
     ) where
         X: Plan<'d, ID, App = A, Retention = M>,
     {
         let id = self.id();
-        if native
-            .deadline
-            .stage(id.entry(), Transition::ResponseReady, native.now)
-            .is_err()
-        {
-            let code = ErrorCode::Internal;
-            Pending::discard(&reply, native.h3.h3_mut().reply(), (id.target(), None));
-            drop(reply);
-            self.reserve();
-            return native.close(code);
-        }
+        self.row.transition(Transition::ResponseReady, native.now);
         let _ = self.publish(id, reply, true, native);
     }
 

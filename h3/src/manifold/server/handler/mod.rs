@@ -20,7 +20,7 @@ use dope_quic::{
     stream::{Retain, release, send::admit},
     wire::stream::Id,
 };
-use o3::{buffer::hold::evidence, depot::arena::slab::key};
+use o3::buffer::hold::evidence;
 use sark_core::{
     deadline::control,
     duplex,
@@ -29,7 +29,10 @@ use sark_core::{
         endpoint::{Event, Mode, Outcome, Snapshot},
         session::{self, report::Scope},
     },
-    manifold::task::app::Spec,
+    manifold::{
+        schedule::seat::exchange::Policy,
+        task::app::{Owners, Spec},
+    },
 };
 use sark_http::{field::metadata::block, payload::compress::dynamic::hash};
 use schedule::ready::node::owner;
@@ -37,7 +40,7 @@ use schedule::ready::node::owner;
 use crate::{
     frame, manifold,
     manifold::{
-        owners, requests,
+        owners,
         server::{self, Session, failure, lane, rotation, run, startup, task},
     },
 };
@@ -46,8 +49,7 @@ use task::receive;
 pub(super) mod mode;
 pub(super) mod tasks;
 
-type Lane<'d, R, O, E, B, const ID: u8> =
-    lane::Bundle<'d, R, O, <E as control::Policy<'d, key::Handle<requests::Tag>>>::State, B, ID>;
+type Lane<'d, R, O, E, B, const ID: u8> = lane::Bundle<'d, R, O, <E as Policy<'d>>::State, B, ID>;
 
 #[pin_project::pin_project(!Unpin)]
 pub struct Handler<'d, R: Spec<'d>, O, L = session::Disabled, E = control::Disabled> {
@@ -125,7 +127,7 @@ where
     R: run::Application<'d, ID>,
     O: server::Mode<'d, ID>,
     L: rotation::Policy<'d>,
-    E: control::Policy<'d, key::Handle<requests::Tag>>,
+    E: Policy<'d>,
     B: Retain<'d>,
 {
     type Connection = Session<'d, R, ID, L, E::State, O::Retention>;
@@ -150,10 +152,13 @@ where
                 return Err(handler::Rejected);
             }
         };
-        if let Err(cause) = run::Application::register(
-            self.as_ref().project_ref().router,
-            owner::Owner::from(handle),
-        ) {
+        if let Err(cause) = self
+            .as_ref()
+            .project_ref()
+            .router
+            .owners()
+            .register(owner::Owner::from(handle))
+        {
             life::Mode::diagnostic(self.project().observer, &cause);
             manifold::close_connection_scoped(&mut conn, frame::ErrorCode::Internal);
             return Err(handler::Rejected);
@@ -239,13 +244,17 @@ where
     ) {
         let mut this = self.project();
         let snapshot = state.cancel_owned(this.router.as_mut(), this.observer, handle);
-        if let Err(cause) =
-            run::Application::try_retire(this.router.as_ref(), owner::Owner::from(handle))
+        if let Err(cause) = this
+            .router
+            .as_ref()
+            .owners()
+            .try_retire(owner::Owner::from(handle))
         {
             life::Mode::diagnostic(this.observer, &cause);
         }
         if let Some(observer) = life::Mode::observer(this.observer) {
-            life::Observer::audit(observer, handle, snapshot.wire_bytes(0));
+            let closed = snapshot.conn_ready(0).h3_bytes(0).wire_bytes(0);
+            life::Observer::audit(observer, handle, closed);
             life::Observer::observe(observer, life::Event::SessionClosed(handle));
         }
     }
@@ -275,7 +284,7 @@ where
     R: run::Application<'d, ID>,
     O: server::Mode<'d, ID>,
     L: rotation::Policy<'d>,
-    E: control::Policy<'d, key::Handle<requests::Tag>>,
+    E: Policy<'d>,
 {
     fn observe(self, event: handler::SocketEvent<'event, id::Driver<'d>, ID>) {
         match event {

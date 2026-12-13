@@ -296,7 +296,7 @@ pub(super) struct BufferPlans {
 
 impl<R: block::Initial> Validated<R> {
     pub fn open<'d, F, C, A, E, P>(
-        self,
+        &self,
     ) -> Result<machine::Connection<'d, R, F, C, A, E, P>, conn::Build>
     where
         F: rules::Policy,
@@ -308,7 +308,7 @@ impl<R: block::Initial> Validated<R> {
     }
 
     pub fn open_seeded<'d, F, C, A, E, P>(
-        self,
+        &self,
         seed: hash::Seed,
     ) -> Result<machine::Connection<'d, R, F, C, A, E, P>, conn::Build>
     where
@@ -333,34 +333,26 @@ impl<R: block::Initial> Validated<R> {
     {
         use conn::Build;
 
-        let Self {
-            local,
-            recv_window_target: _,
-            streams,
-            egress,
-            hpack,
-            buffers,
-            marker: _,
-        } = *self;
-        let streams = states::Streams::try_new(streams).map_err(Build::Streams)?;
+        let buffers = &self.buffers;
+        let streams = states::Streams::try_new(self.streams).map_err(Build::Streams)?;
         Ok(machine::Connection {
             ingress: ingress::Ingress::try_new(ingress::Config {
                 capacity: buffers.ingress,
                 retention: buffers.retention,
                 headers: ingress::Fields {
                     plan: buffers.header_plan,
-                    decoder: hpack.decoder(),
+                    decoder: self.hpack.decoder,
                     cap: buffers.inbound_header_list_cap,
-                    connect: local.enable_connect_protocol,
+                    connect: self.local.enable_connect_protocol,
                 },
                 preface,
             })
             .map_err(Build::Ingress)?,
             protocol: machine::Protocol {
                 egress: outputs::Egress::try_new::<R>(
-                    egress,
+                    self.egress,
                     buffers.ingress.segments(),
-                    hpack.encoder(),
+                    self.hpack.encoder,
                     buffers.outbound_headers,
                     buffers.header_wire,
                     seed,
@@ -461,12 +453,6 @@ impl<R: block::Initial> Validated<R> {
     #[doc(hidden)]
     pub const fn stream_count(&self) -> map::Plan {
         self.streams
-    }
-
-    /// Exact heap footprint reserved for the HPACK tables.
-    #[doc(hidden)]
-    pub const fn hpack_foot(&self) -> plan::Footprint {
-        self.hpack.footprint()
     }
 
     /// Maximum number of DATA owners the connection can publish at once.

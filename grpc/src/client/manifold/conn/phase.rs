@@ -62,7 +62,7 @@ impl<'d, ID: Identity> Phase<'d, ID> {
         &mut self,
         lifetime: conn::Lifetime<'d, ID>,
         ready: ready::Target<'d>,
-        protocol: plan::Plan,
+        protocol: &plan::Plan,
         seed: &Seed,
         budget: resident::Budget<'d, ID::Path>,
     ) -> Result<(), close::Reason> {

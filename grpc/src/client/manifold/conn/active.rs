@@ -25,7 +25,7 @@ pub(in crate::client::manifold) struct Active<'d> {
 impl<'d> Active<'d> {
     pub(super) fn new<P: resident::Payer>(
         ready: ready::Target<'d>,
-        protocol: plan::Plan,
+        protocol: &plan::Plan,
         seed: &Seed,
         budget: resident::Budget<'d, P>,
     ) -> Result<Self, session::Create> {

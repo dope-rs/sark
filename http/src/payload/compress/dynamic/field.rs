@@ -45,10 +45,6 @@ impl<'a> Field<'a> {
     pub const fn valued(self) -> block::Valued<'a> {
         block::Valued::from_scanned(self.value, self.validation.validation())
     }
-
-    pub const fn data_len(self) -> usize {
-        self.name.len() + self.value.len()
-    }
 }
 
 impl<'a> From<Entry<'_, 'a>> for Field<'a> {

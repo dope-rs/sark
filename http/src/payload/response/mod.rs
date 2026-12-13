@@ -75,14 +75,6 @@ impl<H, B, F> Output<H, B, F> {
             form: PhantomData,
         }
     }
-
-    pub fn status(&self) -> Code {
-        self.status
-    }
-
-    pub fn body(&self) -> &B {
-        &self.body
-    }
 }
 
 pub enum Fixed {}

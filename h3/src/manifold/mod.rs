@@ -8,7 +8,7 @@ use conn::{
 };
 use dope_quic::{
     conn,
-    conn::stream::{event::Item, recv::credit},
+    conn::stream::{Event, event::Item, recv::credit},
     errors,
     stream::{Recv, Retain},
     wire::stream::{Direction, Id, Kind},
@@ -44,7 +44,7 @@ pub use error::Error;
 pub use session::Session;
 
 type Staged<'out, 'd, M> = slot::Occupied<'out, Pending<'d, Initial<M>>>;
-type Dispatched<T> = Result<T, Result<frame::ErrorCode, crate::conn::Error>>;
+type Output<'s, 'd, M, S, E = crate::conn::Error> = Result<(Staged<'s, 'd, M>, S), E>;
 
 #[derive(Debug)]
 pub enum Credit {
@@ -106,33 +106,6 @@ fn resident_target(handle: Handle<'_>) -> crate::stream::Target {
     crate::stream::Target::resident(local.id(), local.key())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    Writable,
-    Readable {
-        stream_id: Id,
-    },
-    Reset {
-        stream_id: Id,
-        error_code: errors::Code,
-    },
-    Stopped {
-        stream_id: Id,
-        error_code: errors::Code,
-    },
-}
-
-impl Event {
-    const fn stream_id(self) -> Option<Id> {
-        match self {
-            Self::Writable => None,
-            Self::Readable { stream_id: id }
-            | Self::Reset { stream_id: id, .. }
-            | Self::Stopped { stream_id: id, .. } => Some(id),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct Notification<'conn> {
     event: Event,
@@ -178,7 +151,7 @@ impl<'scope> BoundNote<'scope> {
                 session.h3.session.set_gate(Gate::Open)?;
                 return Ok(None);
             }
-            Event::Readable { stream_id: id } => {
+            Event::Readable { id } => {
                 if let Some(handle) = bound
                     && handle.try_attach(quic)? == Attach::Added
                     && PREPARE
@@ -216,7 +189,7 @@ impl<'scope> BoundNote<'scope> {
                 return Ok(Some(opened));
             }
             Event::Reset {
-                stream_id: id,
+                id,
                 error_code: code,
             } => (
                 id,
@@ -224,7 +197,7 @@ impl<'scope> BoundNote<'scope> {
                 cause::Staging::Reset,
             ),
             Event::Stopped {
-                stream_id: id,
+                id,
                 error_code: code,
             } => (
                 id,
@@ -247,14 +220,10 @@ impl<'scope> BoundNote<'scope> {
 impl<'conn> Notification<'conn> {
     pub fn resident(event: stream::BoundEvent<'conn>) -> Self {
         Self {
-            event: event.event().into(),
+            event: event.event(),
             key: event.key(),
             invariant: marker::PhantomData,
         }
-    }
-
-    pub const fn event(self) -> Event {
-        self.event
     }
 
     pub(in crate::manifold) fn bind<
@@ -270,17 +239,19 @@ impl<'conn> Notification<'conn> {
         quic: &mut scope::Access<'conn, 'd, ID, B, TRACKED>,
     ) -> Result<BoundNote<'conn>, Error> {
         let owner = session.bind_scope(quic)?.owner();
-        let handle = match (self.key, self.event) {
-            (Some(key), event) => event
-                .stream_id()
-                .map(|id| owner.bind(quic, Local::new(id, key)))
-                .transpose()?,
-            (None, event) => {
-                let handle = event.stream_id().and_then(|id| quic.registry().handle(id));
-                if handle.is_none() && matches!(event, Event::Readable { .. }) {
-                    return Err(stream::Error::InvalidStream.into());
+        let handle = match self.event {
+            Event::Writable => None,
+            Event::Readable { id } | Event::Reset { id, .. } | Event::Stopped { id, .. } => {
+                match self.key {
+                    Some(key) => Some(owner.bind(quic, Local::new(id, key))?),
+                    None => {
+                        let handle = quic.registry().handle(id);
+                        if handle.is_none() && matches!(self.event, Event::Readable { .. }) {
+                            return Err(stream::Error::InvalidStream.into());
+                        }
+                        handle
+                    }
                 }
-                handle
             }
         };
         Ok(BoundNote {
@@ -295,19 +266,19 @@ impl<'conn> From<Item<'conn>> for Notification<'conn> {
     fn from(event: Item<'conn>) -> Self {
         let event = match event {
             Item::Writable => Event::Writable,
-            Item::Readable { id } => Event::Readable { stream_id: id.id() },
+            Item::Readable { id } => Event::Readable { id: id.id() },
             Item::Reset {
                 id,
                 error_code: code,
             } => Event::Reset {
-                stream_id: id.id(),
+                id: id.id(),
                 error_code: code,
             },
             Item::Stopped {
                 id,
                 error_code: code,
             } => Event::Stopped {
-                stream_id: id.id(),
+                id: id.id(),
                 error_code: code,
             },
         };
@@ -315,29 +286,6 @@ impl<'conn> From<Item<'conn>> for Notification<'conn> {
             event,
             key: None,
             invariant: marker::PhantomData,
-        }
-    }
-}
-
-impl From<stream::Event> for Event {
-    fn from(event: stream::Event) -> Self {
-        match event {
-            stream::Event::Writable => Self::Writable,
-            stream::Event::Readable { id } => Self::Readable { stream_id: id },
-            stream::Event::Reset {
-                id,
-                error_code: code,
-            } => Self::Reset {
-                stream_id: id,
-                error_code: code,
-            },
-            stream::Event::Stopped {
-                id,
-                error_code: code,
-            } => Self::Stopped {
-                stream_id: id,
-                error_code: code,
-            },
         }
     }
 }

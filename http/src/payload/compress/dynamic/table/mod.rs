@@ -1,6 +1,9 @@
 use o3::{depot::map::ledger, mem::Rejected};
 
-use crate::payload::compress::dynamic::{Field, insert, mode};
+use crate::{
+    field::metadata::block,
+    payload::compress::dynamic::{Field, insert, mode},
+};
 
 pub mod delta;
 mod edit;
@@ -53,9 +56,10 @@ impl Table<mode::Direct> {
 impl Table<mode::Staged> {
     pub fn try_begin(
         &mut self,
-    ) -> Result<insert::Name<&mut ledger::Table<mode::Staged>>, ledger::Capacity> {
+    ) -> Result<insert::Draft<block::Scan, &mut ledger::Table<mode::Staged>>, ledger::Capacity>
+    {
         let active = ledger::Active::try_begin(&mut self.storage).map_err(Rejected::discard)?;
-        Ok(insert::Name::new(active))
+        Ok(insert::Draft::begin(active))
     }
 }
 

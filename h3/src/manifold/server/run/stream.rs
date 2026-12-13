@@ -1,11 +1,8 @@
-use crate::{
-    frame::ErrorCode,
-    manifold::server::{
-        Selected, failure,
-        lane::Plan,
-        rotation,
-        task::{flow, ingress, pending},
-    },
+use crate::manifold::server::{
+    Selected, failure,
+    lane::Plan,
+    rotation,
+    task::{flow, ingress, pending},
 };
 use dope::core::driver::{
     self,
@@ -23,6 +20,7 @@ use sark_http::{
     payload::response::dispatch::{self, route::PolicyOf},
     request::Id,
 };
+use sark_task::Quota;
 use std::{convert::Infallible, mem::MaybeUninit, ops::ControlFlow, task::Poll};
 
 pub trait Stream<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
@@ -33,7 +31,7 @@ pub trait Stream<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
         outcome: Poll<(V, Id<'d>)>,
         requeue: Requeue,
         (driver, life): (&mut driver::Local<'d>, &mut X::Mode),
-        (body_tag, quota): (Tag, task::Quota<'_, N>),
+        (body_tag, quota): (Tag, Quota<'_, N>),
         conns: super::Connections<'scope, 'd, Auth, X, ID, L>,
         parent: Option<ready::Target<'d>>,
     ) -> step::Flow
@@ -87,16 +85,9 @@ pub trait Stream<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
                     cancel.err(),
                 );
             }
-            if native
-                .deadline
-                .stage(id.entry(), Transition::ResponseReady, native.now)
-                .is_err()
-            {
-                drop(value);
-                quota.release(entry);
-                drop(task);
-                return selected.finish(&mut native, id, false, Err(ErrorCode::Internal), None);
-            }
+            selected
+                .row
+                .transition(Transition::ResponseReady, native.now);
             let mut pending = MaybeUninit::uninit();
             let writer = native.encoder(
                 id,
@@ -104,7 +95,7 @@ pub trait Stream<'d, R, X: Plan<'d, ID, App = Self>, const ID: u8>:
                 slot::Vacant::new(&mut pending),
                 Complete(Outcome::Completed),
             );
-            match writer.consume::<R, V, _>(request, value, (entry, body_tag, true)) {
+            match writer.consume::<R, V, _>(request, value, (entry, body_tag)) {
                 Ok((reply, Some(entry))) => {
                     selected.stream(id, reply, (task, entry, quota), &mut native)
                 }

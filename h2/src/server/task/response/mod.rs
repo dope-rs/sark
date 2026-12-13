@@ -18,7 +18,8 @@ use crate::{
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use dope_fiber::task::storage::fixed::schedule::entry::Record;
 use o3::depot::{map::keyed::exact::phase, queue::indexed::lanes::entry};
-use sark_core::manifold::task::{Quota, Storage, response::State};
+use sark_core::manifold::task::response::State;
+use sark_task::{Quota, Storage};
 use std::{convert::Infallible, mem};
 
 type Row<'row, I, const N: usize, Stage> = entry::raw::Slot<'row, crate::Key, I, N, Stage>;

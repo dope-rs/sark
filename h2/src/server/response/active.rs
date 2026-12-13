@@ -7,12 +7,13 @@ use crate::{
     },
     frame::numbers,
     server::{
-        Connection, Selected, payload, response,
+        Connection, Selected, response,
         task::{WORK_LANES, input::reject, run},
     },
 };
 use o3::buffer::{hold, write};
 use sark_core::{
+    body::flow,
     deadline::control::Transitions,
     duplex::{self, input, machine::FinishError},
     life::{self, exchange, owners, session::report::Report},
@@ -87,7 +88,7 @@ impl<'d, D: duplex::Session<'d>> DuplexState<Session<'d, D>> {
                         PushError::Buffer(rejected) => {
                             let (data, error) = rejected.into_parts();
                             data.discard();
-                            payload::Error::Segments(error).code()
+                            numbers::ErrorCode::CODES.reject(flow::Failure::reject(&error))
                         }
                         PushError::Finished(data) => {
                             data.discard();

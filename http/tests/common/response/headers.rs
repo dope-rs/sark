@@ -155,23 +155,20 @@ pub const STATIC: &[field::Entry<'static, Application>] = &[
 ];
 
 pub trait Admit: Sized {
-    fn fields(self, fields: &[(head::Name, &[u8])]) -> (Option<block::Plan>, Validation);
+    fn fields(self, fields: &[(head::Name, &[u8])]) -> block::Outcome<block::Plan>;
     fn response(version: Version, status: Span<'_>) -> block::Outcome<block::Response>;
 }
 
 impl Admit for Gate {
-    fn fields(mut self, fields: &[(head::Name, &[u8])]) -> (Option<block::Plan>, Validation) {
+    fn fields(mut self, fields: &[(head::Name, &[u8])]) -> block::Outcome<block::Plan> {
         for (name, value) in fields {
-            let check = self.accept_name(*name);
-            if check != Validation::Valid {
-                return (None, check);
-            }
+            self.accept_name(*name);
             let check = self.accept_value(*name, Span::from_slice(value));
             if check != Validation::Valid {
-                return (None, check);
+                return block::Outcome::Rejected(check);
             }
         }
-        block::Plan::finish(&self).into_parts()
+        block::Plan::finish(&self)
     }
 
     fn response(version: Version, status: Span<'_>) -> block::Outcome<block::Response> {

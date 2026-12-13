@@ -166,7 +166,6 @@ pub enum Reason {
     ReplyFailed,
     RequestUnknown,
     RetainedCapacity,
-    RequestOwners,
     RequestConsumed,
     RequestClosed,
     ResetUnknown,

@@ -177,7 +177,7 @@ pub(super) fn task_response(
         }
     };
     let mut arms = TokenStream::new();
-    for plan in &def.routes {
+    for (case, plan) in def.routes.iter().enumerate() {
         let item = plan.item;
         let schema = &item.schema;
         let open = &plan.open;
@@ -232,23 +232,23 @@ pub(super) fn task_response(
                 let family = family.index();
                 let head = &plan.head;
                 let opening = quote!(#h2::server::response::opening::Duplex::<#head, #h2::conn::event::Buf<'d>>);
-                let call = if item.entry.mode.is_upgrade() {
-                    quote! {
-                        #opening::reject::<_,_,_,_,_>(
-                            #row, #http::payload::response::status::Code::INTERNAL_SERVER_ERROR,
-                            (#turn.clock, #turn.now.into()), #conn, #turn.owner, #turn.mode, #turn.report,
-                        )
-                    }
-                } else {
-                    let project = select(phase, open, &value);
-                    quote! {
+                let code = quote!(#http::payload::response::status::Code);
+                if item.entry.mode.is_upgrade() {
+                    arms.extend(quote! {
+                        #phase::#open(_) => #opening::reject(#row, #code::INTERNAL_SERVER_ERROR, #conn, #turn),
+                    });
+                    continue;
+                }
+                arms.extend(quote! {
+                    #phase::#open(#value) if #value.nonempty_content_length =>
+                        #opening::reject(#row, #code::BAD_REQUEST, #conn, #turn),
+                    #phase::#open(_) => {
                         let #this = *#router.core.as_ref().project_ref().#f_state;
-                        #opening::open::<_, #ctor, #duplex, #schema, #route, #state, _, #family>(
-                            #row, #project, #this, #conn, #turn,
+                        #opening::open::<_, #ctor, #duplex, #schema, #route, #state, _, #family, #case>(
+                            #row, #this, #conn, #turn,
                         )
                     }
-                };
-                arms.extend(quote!(#phase::#open(_) => { #call }));
+                });
             }
         }
     }

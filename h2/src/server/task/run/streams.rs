@@ -4,7 +4,7 @@ use crate::{
     server::{
         self, RoutedInput, Selected, Vacant,
         lane::Plan,
-        payload, response,
+        response,
         task::{
             Connection, Product, WORK_LANES, identify,
             input::{admit::opened, reject},
@@ -21,9 +21,7 @@ use dope::manifold::network::listener::conn;
 use dope_fiber::task::{
     Fiber,
     context::wake,
-    storage::Scope,
-    storage::fixed,
-    storage::fixed::schedule::{entry, queue},
+    storage::{Scope, fixed, fixed::schedule::entry},
 };
 use o3::depot::array::Index;
 use o3::{
@@ -39,12 +37,13 @@ use sark_core::{
     manifold::{
         schedule::ControlTurn,
         stream::Boundary,
-        task::{Body, Charge, Handler, Quota, Storage, response::StreamSlot},
+        task::{Body, Charge, Handler},
     },
     route,
 };
 use sark_http::{field::metadata::section::rules, request::Id};
-use std::{convert::Infallible, num::NonZero, pin::Pin, task::Poll};
+use sark_task::{Denial as _, Quota, Storage, StreamSlot};
+use std::{convert::Infallible, pin::Pin, task::Poll};
 
 pub struct Streams<'slot, 'brand, 'd, F, ID: Identity + 'd, Case, Q> {
     pub scope: Scope<'brand, Pin<&'slot mut super::Pool<'d, F, ID>>>,
@@ -76,29 +75,14 @@ where
         let Some(source) = source else {
             return Ok(None);
         };
-        let binding = match self.table.vacant(self.index, self.key) {
-            Ok(binding) => binding,
-            Err(error) => {
-                drop(source);
-                return Err(Install::Binding(error));
-            }
-        };
-        let Some(quota) = Quota::available(self.quota) else {
-            drop(source);
-            drop(binding);
-            return Err(Install::Quota);
-        };
-        let admitted = match self
+        let binding = self
+            .table
+            .vacant(self.index, self.key)
+            .map_err(Install::Binding)?;
+        let quota = Quota::available(self.quota).ok_or(Install::Quota)?;
+        let admitted = self
             .scope
-            .into_admit(owner::Owner::from(self.connection), self.parent)
-        {
-            Ok(admitted) => admitted,
-            Err(error) => {
-                drop(source);
-                drop(binding);
-                return Err(error.into());
-            }
-        };
+            .into_admit(owner::Owner::from(self.connection), self.parent)?;
         let target = binding.target();
         let (id, state) = admitted.install::<Case>(
             Body {
@@ -141,8 +125,6 @@ where
         F: rules::Policy,
         M: life::Mode<conn::Id<'d, ID>, crate::Key, Observer: Transitions<crate::Key>>,
     {
-        use dope::core::driver::schedule::ready::node::Error;
-
         let key = row.key();
         let call = identify(self.connection, key);
         let mut evidence = mode.body(call);
@@ -183,39 +165,36 @@ where
                 return ControlTurn::idle();
             }
         };
-        let admitted = match Quota::available(Case::counters(self.quota)) {
-            None => Err(queue::Error::Task(Error::Capacity {
-                requested: NonZero::<usize>::MIN,
-                available: 0,
-            })),
-            Some(quota) => self
+        let denial = 'admit: {
+            let Some(quota) = Quota::available(Case::counters(self.quota)) else {
+                break 'admit route::Reject::Unavailable;
+            };
+            let admitted = match self
                 .scope
                 .into_admit(owner::Owner::from(self.connection), self.parent)
-                .map(|admitted| (admitted, quota)),
+            {
+                Ok(admitted) => admitted,
+                Err(error) => break 'admit error.reject(),
+            };
+            let target = binding.target();
+            let (id, state) = admitted.install::<Case>(
+                entry::Future {
+                    tag: self.tag,
+                    future: (*handler.make)((request, *handler.state, *handler.timer)),
+                    id,
+                },
+                target,
+            );
+            Return::return_item(state, ());
+            quota.charge();
+            binding.insert(id);
+            mode.observe(life::Event::TaskAdmitted(call));
+            return ControlTurn::idle();
         };
-        match admitted {
-            Ok((admitted, quota)) => {
-                let target = binding.target();
-                let (id, state) = admitted.install::<Case>(
-                    entry::Future {
-                        tag: self.tag,
-                        future: (*handler.make)((request, *handler.state, *handler.timer)),
-                        id,
-                    },
-                    target,
-                );
-                Return::return_item(state, ());
-                quota.charge();
-                binding.insert(id);
-                mode.observe(life::Event::TaskAdmitted(call));
-            }
-            Err(error) => {
-                drop(request);
-                drop(binding);
-                let code = ErrorCode::CODES.reject(route::Reject::from(error));
-                reject::close::<_, _, true>(carrier.egress(), call, code, mode);
-            }
-        }
+        drop(request);
+        drop(binding);
+        let code = ErrorCode::CODES.reject(denial);
+        reject::close::<_, _, true>(carrier.egress(), call, code, mode);
         ControlTurn::idle()
     }
 
@@ -276,7 +255,7 @@ where
                                 drop(permit);
                                 drop(evidence);
                                 mode.diagnostic(&error);
-                                payload::Error::Body(error).code()
+                                ErrorCode::CODES.body(&error)
                             }
                             flow::PushError::Codec(error) => {
                                 drop(evidence);
@@ -323,7 +302,7 @@ where
                     let (value, error) = rejected.into_parts();
                     mode.diagnostic(&error);
                     drop(fields);
-                    (value.release(), payload::Error::Body(error).code())
+                    (value.release(), ErrorCode::CODES.body(&error))
                 }
             }
         };

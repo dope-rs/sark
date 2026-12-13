@@ -1,16 +1,25 @@
 use sark_core::manifold::stream::Boundary;
 use sark_h2::{
+    conn::{event::Event, machine::Connection},
     frame::{
         self,
         layout::{Data, Header, Headers},
-        numbers::{ErrorCode, Flags, Length, ParseError, Type},
+        numbers::{ErrorCode, Flags, Length, Limit, ParseError, Type},
         payload::{Continuation, Payload, PushPromise},
     },
     stream::Id,
 };
-use sark_http::field::metadata::section::rules::Push;
+use sark_http::{
+    field::metadata::{block::Plan, section::rules::Push},
+    literal,
+};
 
-use crate::common::protocol::rules::Build;
+use crate::common::{
+    Key,
+    headers::entry,
+    hpack::{Fields, GET},
+    protocol::{ReplyError, Session, rules::Build},
+};
 
 pub const OK_RESPONSE: &[u8] = &[0x88];
 
@@ -32,6 +41,46 @@ pub struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
+    pub fn max_limit() -> Limit {
+        match Limit::new(Length::MAX) {
+            Some(limit) => limit,
+            None => unreachable!("limit"),
+        }
+    }
+
+    pub fn try_accept(
+        self,
+        conn: &mut Connection<'_, Plan>,
+        end: Boundary,
+    ) -> Result<Key, ReplyError> {
+        Session::new(conn)
+            .try_feed(self.try_headers(end, frame::Block::End))
+            .map_err(ReplyError::Frame)?;
+        match Session::new(conn)
+            .try_event()
+            .map_err(ReplyError::Protocol)?
+        {
+            Some(Event::Head { stream_id: key, .. }) => Ok(key),
+            _ => Err(ReplyError::MissingHeaders),
+        }
+    }
+
+    pub fn try_get(conn: &mut Connection<'_, Plan>) -> Result<Key, ReplyError> {
+        let block = Fields::new(&GET).try_encode().map_err(ReplyError::Hpack)?;
+        let key = Frame::new(1, &block).try_accept(conn, Boundary::End)?;
+        conn.consume(usize::MAX);
+        Ok(key)
+    }
+
+    pub fn try_body(conn: &mut Connection<'_, Plan>) -> Result<Key, ReplyError> {
+        let key = Self::try_get(conn)?;
+        conn.egress()
+            .respond_key(key, [literal!(entry(b":status", b"200"))], Boundary::More)
+            .map_err(ReplyError::Protocol)?;
+        conn.consume(usize::MAX);
+        Ok(key)
+    }
+
     pub fn try_header(length: usize, kind: Type, flags: u8, stream: u32) -> Result<Header, Build> {
         Ok(Header {
             length: Length::from_usize(length).ok_or(Build::HeaderLength(length))?,

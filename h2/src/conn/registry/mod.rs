@@ -16,7 +16,7 @@ use o3::{
         queue::links,
     },
 };
-use sark_core::manifold::stream::Boundary;
+use sark_core::manifold::stream::{Boundary, FRONT};
 use sark_http::field;
 
 use crate::block::{Initial, Response};
@@ -53,7 +53,7 @@ type Rows = pool::Sided<Queued<Row, record::Mark>, Counts>;
 
 type Seat = Option<spool::Tie<stream::Nonzero>>;
 
-type Front = Fixed<Seat, { stream::FRONT }>;
+type Front = Fixed<Seat, FRONT>;
 
 type Table = spool::Spool<Rows, stream::Nonzero, Front, Box<[Seat]>>;
 

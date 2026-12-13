@@ -24,15 +24,6 @@ pub enum Scheme {
     Https,
 }
 
-impl Scheme {
-    pub const fn as_bytes(&self) -> &[u8] {
-        match self {
-            Self::Http => b"http",
-            Self::Https => b"https",
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct Fields<'a> {
     scheme: Scheme,

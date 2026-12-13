@@ -1,7 +1,7 @@
 use core::ops::ControlFlow;
 
 use crate::{
-    field::metadata::{integer::Continuation, section::rules, strings::Completion},
+    field::metadata::{block, integer::Continuation, section::rules, strings::Completion},
     payload::compress::dynamic::insert::{self, stages},
 };
 
@@ -17,17 +17,17 @@ pub(super) enum Phase<T> {
     Representation(stages::Ready),
     Integer(stages::Ready, Continuation, Integer),
     ReadyNamePrefix(stages::Ready, Literal),
-    StagedNamePrefix(insert::Name, Literal),
+    StagedNamePrefix(insert::Draft<block::Scan>, Literal),
     ReadyValuePrefix(stages::Ready, Named<T>),
-    StagedValuePrefix(insert::Value, Named<T>),
+    StagedValuePrefix(insert::Draft<block::Value>, Named<T>),
     ReadyNameLength(stages::Ready, Literal, LengthState),
-    StagedNameLength(insert::Name, Literal, LengthState),
+    StagedNameLength(insert::Draft<block::Scan>, Literal, LengthState),
     ReadyValueLength(stages::Ready, Named<T>, LengthState),
-    StagedValueLength(insert::Value, Named<T>, LengthState),
+    StagedValueLength(insert::Draft<block::Value>, Named<T>, LengthState),
     ReadyNameString(stages::Ready, Literal, StringState),
-    StagedNameString(insert::Name, Literal, StringState),
+    StagedNameString(insert::Draft<block::Scan>, Literal, StringState),
     ReadyValueString(stages::Ready, Named<T>, StringState),
-    StagedValueString(insert::Value, Named<T>, StringState),
+    StagedValueString(insert::Draft<block::Value>, Named<T>, StringState),
 }
 
 impl<T> Phase<T> {
@@ -345,7 +345,7 @@ impl<T> Phase<T> {
     }
 
     fn staged_name<M: mode::Kind<Active = T>>(
-        decoder: insert::Name,
+        decoder: insert::Draft<block::Scan>,
         context: Literal,
         string: limit::StringState,
         sink: &mut M,
@@ -360,7 +360,7 @@ impl<T> Phase<T> {
     }
 
     fn staged_value<A: rules::Push, M: mode::Kind<Active = T>>(
-        decoder: insert::Value,
+        decoder: insert::Draft<block::Value>,
         context: Named<T>,
         string: limit::StringState,
         budget: &mut limit::Budget,

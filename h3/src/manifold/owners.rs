@@ -10,7 +10,7 @@ use dope_quic::{
 };
 use o3::buffer::hold::{self, evidence::Mode};
 use resident::Local;
-use sark_core::life::{self, Observer as _, audit, exchange, mode, owners};
+use sark_core::life::{self, Observer as _, exchange, mode, owners};
 use sark_http::{
     field::metadata::{block, section::rules},
     owner::{self, cause},
@@ -36,12 +36,6 @@ pub struct Projection<'a, O, C> {
 #[must_use]
 pub struct Closed(());
 
-impl Closed {
-    pub(in crate::manifold) fn apply(self, snapshot: audit::Snapshot) -> audit::Snapshot {
-        snapshot.conn_ready(0).h3_bytes(0)
-    }
-}
-
 impl<'a, O, C> Projection<'a, O, C> {
     pub const fn new(observer: &'a mut O, handle: C) -> Self {
         Self { observer, handle }
@@ -50,28 +44,32 @@ impl<'a, O, C> Projection<'a, O, C> {
 
 impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
     pub fn close<P: rules::Policy, H: block::Initial>(
-        mut self,
-        session: manifold::Session<'_, P, H>,
+        self,
+        mut session: manifold::Session<'_, P, H>,
     ) -> Closed {
-        if O::ENABLED {
-            let mut queues = session.h3.queues;
-            for class in [budget::WriteClass::Critical, budget::WriteClass::Regular] {
-                while let Some(front) = queues.writes.bind_front(class.lane()) {
-                    let write = front.unlink();
-                    let id = write.stream_id();
-                    if id.kind() == Kind::ClientBidi {
-                        let charge = write.content.retained();
-                        drop(write);
-                        self.apply(
-                            id,
-                            charge,
-                            owner::Change::StagingReleased(cause::Staging::Closed),
-                        );
-                    }
+        self.drain(&mut session);
+        Closed(())
+    }
+
+    pub(in crate::manifold) fn drain<P: rules::Policy, H: block::Initial>(
+        mut self,
+        session: &mut manifold::Session<'_, P, H>,
+    ) {
+        if !O::ENABLED {
+            return;
+        }
+        let writes = &mut session.h3.queues.writes;
+        for class in [budget::WriteClass::Critical, budget::WriteClass::Regular] {
+            while let Some(front) = writes.bind_front(class.lane()) {
+                let write = front.unlink();
+                let id = write.stream_id();
+                if id.kind() == Kind::ClientBidi {
+                    let charge = write.content.retained();
+                    drop(write);
+                    self.apply(id, charge, cause::Staging::Closed);
                 }
             }
         }
-        Closed(())
     }
 
     pub(in crate::manifold) fn retired(
@@ -80,16 +78,17 @@ impl<C: Copy, O: life::Mode<C, Id>> Projection<'_, O, C> {
         charge: hold::Charge,
         cause: cause::Staging,
     ) {
-        if O::ENABLED && !charge.is_empty() {
-            self.apply(id, charge, owner::Change::StagingReleased(cause));
+        if O::ENABLED && !charge.is_empty() && id.kind() == Kind::ClientBidi {
+            self.apply(id, charge, cause);
         }
     }
 
-    fn apply(&mut self, id: Id, charge: hold::Charge, change: owner::Change) {
-        if O::ENABLED && id.kind() == Kind::ClientBidi {
-            owners::Sink::new(self.observer, self.handle)
-                .apply(owner::Effect::new(id, charge, change));
-        }
+    fn apply(&mut self, id: Id, charge: hold::Charge, cause: cause::Staging) {
+        owners::Sink::new(self.observer, self.handle).apply(owner::Effect::new(
+            id,
+            charge,
+            owner::Change::StagingReleased(cause),
+        ));
     }
 }
 

@@ -1,9 +1,9 @@
 use crate::manifold::{
     self,
-    schedule::{Block, Limit, Report, Runtime, Slot, WorkClass, policy::Policy},
+    schedule::{Block, Report, Runtime, Slot, WorkClass, policy::Policy},
 };
 use core::{cell, marker};
-use o3::depot::queue::indexed::lanes::Position;
+use o3::depot::{array::Index, queue::indexed::lanes::Position};
 
 type Paired<'a, K, T, B, const N: usize, S> =
     (Slot<'a, K, T, N>, Advance<'a, K, B>, Position<'a, S>);
@@ -23,17 +23,8 @@ struct State<K> {
     phase: Phase,
 }
 
-pub struct Round<
-    'a,
-    K: manifold::Key,
-    T,
-    B: Block,
-    const N: usize,
-    const ONCE: bool,
-    L: Limit = (),
-    S = (),
-> {
-    runtime: &'a mut Runtime<K, T, B, N, L, S>,
+pub struct Round<'a, K: manifold::Key, T, B: Block, const N: usize, const ONCE: bool, S = ()> {
+    runtime: &'a mut Runtime<K, T, B, N, S>,
     state: State<K>,
 }
 
@@ -46,10 +37,10 @@ pub struct Advance<'a, K, B> {
     block: marker::PhantomData<cell::Cell<B>>,
 }
 
-impl<'a, K: manifold::Key, T, B: Block, const N: usize, const ONCE: bool, L: Limit, S>
-    Round<'a, K, T, B, N, ONCE, L, S>
+impl<'a, K: manifold::Key, T, B: Block, const N: usize, const ONCE: bool, S>
+    Round<'a, K, T, B, N, ONCE, S>
 {
-    pub(super) fn new(runtime: &'a mut Runtime<K, T, B, N, L, S>) -> Self {
+    pub(super) fn new(runtime: &'a mut Runtime<K, T, B, N, S>) -> Self {
         let budget = runtime.len();
         Self {
             runtime,
@@ -69,7 +60,7 @@ impl<'a, K: manifold::Key, T, B: Block, const N: usize, const ONCE: bool, L: Lim
         Some((slot, advance))
     }
 
-    pub fn next_paired(&mut self) -> Option<Paired<'_, K, T, B, N, S>> {
+    pub(super) fn next_paired(&mut self) -> Option<Paired<'_, K, T, B, N, S>> {
         let domain = &mut self.runtime.records.slots;
         let policy = &mut self.runtime.policy;
         let state = &mut self.state;
@@ -131,7 +122,7 @@ impl<'a, K: manifold::Key, T, B: Block, const N: usize, const ONCE: bool, L: Lim
         Some((entry, advance, position))
     }
 
-    pub fn finish(mut self) -> (&'a mut Runtime<K, T, B, N, L, S>, Report) {
+    pub fn finish(mut self) -> (&'a mut Runtime<K, T, B, N, S>, Report) {
         self.state.finish_round(&mut self.runtime.policy);
         (self.runtime, self.state.report)
     }
@@ -161,40 +152,22 @@ impl<K: manifold::Key, B: Block> Advance<'_, K, B> {
         self.source
     }
 
-    pub fn complete<T, const N: usize>(self, slot: Slot<'_, K, T, N>, activity: WorkClass) {
-        slot.retire();
-        self.completed(activity);
-    }
-
-    pub fn completed(self, activity: WorkClass) {
-        self.state.report.completed += 1;
-        self.record(activity);
-    }
-
-    pub fn idle<T, const N: usize>(self, mut slot: Slot<'_, K, T, N>, activity: WorkClass) {
-        slot.idle();
-        self.record(activity);
-    }
-
-    pub fn progress<T, const N: usize>(
-        self,
-        mut slot: Slot<'_, K, T, N>,
-        next: WorkClass,
-        activity: WorkClass,
-    ) {
-        slot.move_to_back(next.ready_lane());
-        self.record(activity);
-    }
-
-    pub fn blocked<T, const N: usize>(
-        self,
-        mut slot: Slot<'_, K, T, N>,
-        block: B,
-        activity: WorkClass,
-    ) {
-        if activity.park(&mut slot, block.wait()) == WorkClass::Data.ready_lane() {
+    pub(super) fn parked<const N: usize>(self, lane: Index<N>) {
+        let class = self.source;
+        if lane == WorkClass::Data.ready_lane() {
             self.policy.block_data();
         }
+        self.record(class);
+    }
+
+    pub(super) fn progress<T, const N: usize>(self, mut slot: Slot<'_, K, T, N>, next: WorkClass) {
+        let class = self.source;
+        slot.move_to_back(next.ready_lane());
+        self.record(class);
+    }
+
+    pub(super) fn completed(self, activity: WorkClass) {
+        self.state.report.completed += 1;
         self.record(activity);
     }
 

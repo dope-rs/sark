@@ -3,7 +3,7 @@ use core::{
     mem::{MaybeUninit, align_of, size_of},
     num::NonZero,
 };
-use sark_core::{life, route::fault::Overflow};
+use sark_core::life;
 use sark_http::owner::cause;
 
 use crate::{
@@ -196,11 +196,9 @@ impl<'d> Ledger<'d> {
         key: crate::Key,
         resident: usize,
     ) -> Result<Entry<'_, 'd>, conn::Error> {
-        Overflow::try_add(
-            hold::Charge::from_commit(0, self.resident, 0),
-            hold::Charge::from_commit(0, resident, 0),
-        )
-        .map_err(conn::Error::RetainedCharge)?;
+        hold::Charge::from_commit(0, self.resident, 0)
+            .try_add(hold::Charge::from_commit(0, resident, 0))
+            .map_err(conn::Error::RetainedCharge)?;
         self.try_reserve(u64::from(key.id().into_u32()))
             .map_err(conn::Error::Egress)
     }

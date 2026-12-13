@@ -27,7 +27,7 @@ fn poll(
     calls: Vec<Call>,
 ) -> TokenStream {
     let paths = context.paths;
-    let core = &paths.core;
+    let fiber = &paths.fiber;
     let names = &context.plan.spec.state_generics;
     let [item, driver, state, cx, permit, arm, outcome, requeue] = names.idents([
         "__item",
@@ -47,7 +47,7 @@ fn poll(
                 done,
             ),
             Call::Body(done) => (
-                quote!(let #outcome = #core::manifold::task::Chunked::poll(#arm, #cx.admitted(#permit));),
+                quote!(let #outcome = #fiber::sark_task::Chunked::poll(#arm, #cx.admitted(#permit));),
                 done,
             ),
             Call::Head(done) => (TokenStream::new(), done),
@@ -127,7 +127,7 @@ impl Tasks {
         let mut bodies = false;
         for task in context.exec.queued() {
             let (_, quota) = flat::quota(task.quota(), quote!(#this.#f_quotas));
-            let quota = quote!(#core::manifold::task::Quota::new(#quota));
+            let quota = quote!(#fiber::sark_task::Quota::new(#quota));
             let body = task.route.is_streaming();
             if matches!(task.route.mode, serve::Mode::Fiber { .. }) {
                 let route = task.route();
@@ -174,7 +174,7 @@ impl Tasks {
         };
         let stop = quote!(::core::ops::ControlFlow::Break(()));
         let next = quote!(::core::ops::ControlFlow::Continue(()));
-        let storage = quote!(<Self::Queued as #core::manifold::task::Storage<'d>>);
+        let storage = quote!(<Self::Queued as #fiber::sark_task::Storage<'d>>);
         let resume = if bodies {
             quote! {
                 #scope

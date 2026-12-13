@@ -3,7 +3,7 @@ use crate::{
     frame::ErrorCode,
     manifold::{
         self, Phase,
-        requests::{self, Error, exchange::Stop},
+        requests::{self, exchange::Stop},
         server::{
             failure, lane::Plan, rotation, run, session::retire, startup, task::ingress::head,
         },
@@ -14,12 +14,14 @@ use dope_quic::{
     stream::{Recv, release},
     wire::stream,
 };
-use o3::{alloc, buffer::segments, depot::array::Index};
+use o3::depot::array::Index;
 use sark_core::{
     body::credit,
-    deadline::timeline::Transition,
     life::{self, Mode as _, Outcome, audit::Snapshot, exchange},
-    manifold::stream::Boundary,
+    manifold::{
+        schedule::seat::exchange::{Clock, Policy},
+        stream::Boundary,
+    },
 };
 use sark_http::field::metadata::{block, section::state::decode};
 use std::pin::Pin;
@@ -38,36 +40,31 @@ pub(super) const fn lane_index<const WAIT: bool>() -> Index<LANES> {
     }
 }
 
-pub(in crate::manifold) struct Book<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8>
-{
+pub(in crate::manifold) struct Book<
+    'd,
+    A: run::Application<'d, ID>,
+    M: release::Mode,
+    const ID: u8,
+    E: Clock<'d>,
+> {
     pub(in crate::manifold) account: credit::Account<'d, Self>,
-    pub(in crate::manifold::server::run) buffers: run::Buffers<'d>,
 }
 
-impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> credit::Family
-    for Book<'d, A, M, ID>
+impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, E: Clock<'d>> credit::Family
+    for Book<'d, A, M, ID, E>
 {
-    type Rows<O: credit::Origin> = Entries<'d, A, M, ID, O>;
+    type Rows<O: credit::Origin> = Entries<'d, A, M, ID, O, E>;
 }
 
-impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A, M, ID> {
-    pub(in crate::manifold) fn try_new(plan: &startup::Setup) -> Result<Self, alloc::Error> {
-        let cap = plan.chunks.get();
+impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, E: Clock<'d>>
+    Book<'d, A, M, ID, E>
+{
+    pub(in crate::manifold) fn try_new(
+        plan: &startup::Setup,
+        policy: &impl Policy<'d, State = E>,
+    ) -> Result<Self, failure::Build> {
         Ok(Self {
-            account: credit::Account::<Self>::try_new(|_origin| {
-                Entries::try_new(
-                    plan.protocol.ready_plan(),
-                    plan.protocol.stream_plan().capacity(),
-                )
-            })?,
-            buffers: run::Buffers {
-                request: plan.request,
-                connection: plan.connection,
-                segments: segments::raw::Inbox::try_new(segments::Plan {
-                    segments: cap,
-                    chains: cap / 2,
-                })?,
-            },
+            account: credit::Account::<Self>::try_new(|_origin| Entries::try_new(plan, policy))?,
         })
     }
 
@@ -80,11 +77,11 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A
         rotation: &mut L,
         native: &mut head::Head<'_, 'scope, 'd, X, ID>,
     ) where
-        X: Plan<'d, ID, App = A, Retention = M>,
+        X: Plan<'d, ID, App = A, Retention = M, Timers = E>,
         L: rotation::State<'d>,
     {
         self.account.enter(|entries, mut ledger| {
-            let Some(live) = entries.resolve(owner, boundary == Boundary::End) else {
+            let Some((live, buffers)) = entries.resolve(owner, boundary == Boundary::End) else {
                 return failure::unbound(native.life, native.conn, owner);
             };
             let id = live.id();
@@ -92,22 +89,8 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A
                 Phase::Reserved => run::Input { live },
                 Phase::Stopped => {
                     if boundary == Boundary::End {
-                        if native
-                            .deadline
-                            .stage(id.entry(), Transition::InputFinished, native.now)
-                            .is_err()
-                        {
-                            return native.close(ErrorCode::Internal);
-                        }
                         live.remove();
-                        if let Err(code) = retire::removed(
-                            native.h3,
-                            native.deadline,
-                            native.now,
-                            native.conn,
-                            id,
-                            false,
-                        ) {
+                        if let Err(code) = retire::slot(native.h3, native.conn, id, false) {
                             native.close(code);
                         }
                     }
@@ -121,21 +104,13 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A
                     .reject_input(ErrorCode::RequestRejected, native);
             }
             reserved.live.method = head.control().method();
-            A::h3_begin(
-                app,
-                head,
-                reserved,
-                &mut ledger,
-                &self.buffers,
-                native,
-                boundary,
-            );
+            A::h3_begin(app, head, reserved, &mut ledger, buffers, native, boundary);
         });
     }
 
     /// Consumes every entry and its credit and queue roots before certifying closure.
-    pub(in crate::manifold) fn drain_owned<C: Copy, O>(
-        mut self,
+    pub(in crate::manifold::server) fn drain<C: Copy, O>(
+        &mut self,
         app: Pin<&mut A>,
         life: &mut O,
         handle: C,
@@ -156,7 +131,7 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A
     }
 
     pub(in crate::manifold) fn retire<'scope, X, O: credit::Origin>(
-        selected: run::Occupied<'_, 'd, A, M, ID, O>,
+        selected: run::Occupied<'_, 'd, A, M, ID, O, E>,
         ledger: &mut credit::Ledger<'_, O>,
         app: Pin<&mut A>,
         outcome: Outcome,
@@ -170,8 +145,8 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A
         let retire = match selected.row.remove().entry {
             Entry::Incoming(input) => {
                 let proof = native.life.body(flow);
-                if let Err(error) = A::release::<O>(input).try_abandon(ledger, proof) {
-                    return native.close(Error::from(error).code());
+                if A::release::<O>(input).try_abandon(ledger, proof).is_err() {
+                    return native.close(ErrorCode::Internal);
                 }
                 true
             }
@@ -192,14 +167,7 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A
                 true
             }
         };
-        let retired = retire::removed(
-            native.h3,
-            native.deadline,
-            native.now,
-            native.conn,
-            id,
-            false,
-        );
+        let retired = retire::slot(native.h3, native.conn, id, false);
         if retire {
             flow.retire(native.life, outcome);
         }
@@ -209,7 +177,7 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A
     }
 
     pub(in crate::manifold) fn stop<'scope, L, B, const SEND_STOP: bool, O: credit::Origin>(
-        mut selected: run::Occupied<'_, 'd, A, M, ID, O>,
+        mut selected: run::Occupied<'_, 'd, A, M, ID, O, E>,
         (h3, ledger): (
             &mut manifold::Session<'d, A::Plan, block::Plan>,
             &mut credit::Ledger<'_, O>,
@@ -219,7 +187,7 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A
         conn: &mut scope::Access<'scope, 'd, ID, B>,
         (resident, cancel): (Handle<'scope>, Option<Cancellation>),
         flow: exchange::Id<id::Handle<id::Driver<'d>, ID>, stream::Id>,
-    ) -> Result<(Stop, bool), Error>
+    ) -> Result<(Stop, bool), ErrorCode>
     where
         L: life::Mode<id::Handle<id::Driver<'d>, ID>, stream::Id, Retention = M>,
         B: Recv,
@@ -247,7 +215,9 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8> Book<'d, A
                 Entry::Incoming(input) => {
                     let released = A::release::<O>(input).try_abandon(ledger, proof);
                     let fate = selected.stop(false);
-                    released?;
+                    if released.is_err() {
+                        return Err(ErrorCode::Internal);
+                    }
                     (Stop::Exchange(0), fate)
                 }
                 active => {

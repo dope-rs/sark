@@ -122,11 +122,4 @@ impl<P: section::Policy, C> Final<P, C> {
             }),
         }
     }
-
-    pub fn framing(&self) -> Option<block::Framing> {
-        match self {
-            Self::Initial(_, framing) | Self::Other(_, framing) => Some(*framing),
-            Self::Rejected(_) => None,
-        }
-    }
 }

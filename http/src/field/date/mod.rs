@@ -14,7 +14,7 @@ use crate::{
         metadata::{map::record, section::ListSize},
     },
     h1::codec::numbers,
-    payload::compress::dynamic::ENTRY_OVERHEAD,
+    payload::{compress::dynamic::ENTRY_OVERHEAD, response::headers::Group},
 };
 
 mod sealed;
@@ -193,9 +193,14 @@ impl<F: Source, V: Value> Dated<F, V> {
     } else {
         0
     };
+
+    fn bytes(&self) -> Option<&[u8; Stamp::LEN]> {
+        V::bytes(self.stamp.as_ref()?.value())
+    }
 }
 
 impl<F: Source, V: Value> Source for Dated<F, V> {
+    const RESPONSE: Option<(Entry<'static>, &'static Group<'static>)> = F::RESPONSE;
     const SECTION_SIZE: Option<usize> = match F::SECTION_SIZE {
         Some(fields) => fields.checked_add(Self::SIZE),
         None => None,
@@ -205,13 +210,13 @@ impl<F: Source, V: Value> Source for Dated<F, V> {
         None => None,
     };
 
+    fn dates(&self) -> usize {
+        self.fields.dates() + usize::from(self.bytes().is_some())
+    }
+
     fn emit<'field, Out: Sink<'field>>(&'field self, sink: Out) -> Result<Out, Out::Error> {
         let sink = self.fields.emit(sink)?;
-        match self
-            .stamp
-            .as_ref()
-            .and_then(|stamp| V::bytes(stamp.value()))
-        {
+        match self.bytes() {
             Some(stamp) => sink.entry(Entry::from_record(record::Entry::new(b"date", stamp))),
             None => Ok(sink),
         }

@@ -13,8 +13,9 @@ use dope::manifold::network::listener::conn::Id;
 use o3::{alloc, depot::map};
 use sark_core::{
     body::{admit, credit},
-    manifold::{self, schedule::ControlTurn, stream::Boundary, task::response::StreamSlot},
+    manifold::{self, schedule::ControlTurn, stream::Boundary},
 };
+use sark_task::StreamSlot;
 use std::{convert::Infallible, ops::ControlFlow};
 
 pub trait Select<'d, ID: Identity + 'd, const N: usize, const TASK: bool = true>:

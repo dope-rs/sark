@@ -2,7 +2,7 @@
 
 use std::{mem, ops};
 
-use metadata::packed::{Iter, RangeIter};
+use metadata::packed::Iter;
 use o3::{
     alloc::{self, Global},
     buffer::{
@@ -220,16 +220,8 @@ impl Fields {
         Iter(self.bytes.iter())
     }
 
-    pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
-        self.bytes.get(name)
-    }
-
     pub fn as_bytes(&self) -> &[u8] {
         self.bytes.as_ref()
-    }
-
-    pub fn ranges(&self) -> RangeIter<'_> {
-        RangeIter::new(self.iter(), 0)
     }
 }
 

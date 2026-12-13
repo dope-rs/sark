@@ -1,6 +1,7 @@
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
+    ops::ControlFlow,
     time::Duration,
 };
 
@@ -8,6 +9,7 @@ use sark_core::manifold::stream::Boundary;
 use sark_h2::{
     conn::{config, event, machine::Connection},
     frame::{Ack, controls, numbers::ErrorCode},
+    stream::Id,
 };
 use sark_http::field::metadata::block::Response;
 use sark_http::field::{self, Entry, Lower, Pseudo, Value};
@@ -61,12 +63,7 @@ impl Peer<'_> {
                 Boundary::More,
             )
             .map_err(Failure::Protocol)?;
-        let sent = peer
-            .client
-            .egress()
-            .try_send(held, &[0; 3], Boundary::More)
-            .map_err(Failure::Protocol)?;
-        assert_eq!(sent, std::ops::ControlFlow::Continue(3));
+        peer.try_send(held, &[0; 3], Boundary::More)?;
         let mut codes = [ErrorCode::NoError; N];
         for code in &mut codes {
             let stream = peer
@@ -94,6 +91,19 @@ impl Peer<'_> {
             };
         }
         Ok(codes)
+    }
+
+    pub fn try_send(&mut self, id: Id, body: &[u8], boundary: Boundary) -> Result<(), Failure> {
+        let actual = self
+            .client
+            .egress()
+            .try_send(id, body, boundary)
+            .map_err(Failure::Protocol)?;
+        let expected = body.len();
+        if actual != ControlFlow::Continue(expected) {
+            return Err(Failure::Send { actual, expected });
+        }
+        Ok(())
     }
 
     pub fn try_flush(&mut self) -> Result<(), Failure> {

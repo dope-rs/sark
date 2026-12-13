@@ -27,11 +27,12 @@ use sark_core::{
     manifold::{
         self,
         schedule::{ControlTurn, WorkClass},
-        task::{Charge, Handler, Storage, response::StreamSlot},
+        task::{Charge, Handler},
     },
     route,
 };
 use sark_http::request::Id;
+use sark_task::{Storage, StreamSlot};
 use std::convert::Infallible;
 
 pub(in crate::server::task) fn buffered<

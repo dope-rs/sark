@@ -63,15 +63,6 @@ impl Progress {
     pub const fn new(head: Head, body: Body) -> Self {
         Self { head, body }
     }
-
-    pub fn merge(&mut self, next: Self) {
-        if !matches!(next.head, Head::Unchanged) {
-            self.head = next.head;
-        }
-        if matches!(next.body, Body::Progress) {
-            self.body = Body::Progress;
-        }
-    }
 }
 
 const _: () = {

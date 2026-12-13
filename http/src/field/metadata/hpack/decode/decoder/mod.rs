@@ -7,7 +7,6 @@ pub(in crate::field::metadata::hpack::decode) mod repr;
 use crate::{
     field::metadata::{
         block::{self, buffer},
-        map::record::Span,
         section::rules,
     },
     payload::compress::dynamic,
@@ -100,12 +99,6 @@ impl Decoder {
         }
     }
 
-    /// Applies an acknowledged maximum. The peer's next leading size update
-    /// performs any required eviction before another field can be decoded.
-    pub fn set_max_size(&mut self, n: usize) {
-        self.core.set_max_size(&self.dyn_table, n);
-    }
-
     pub fn set_max_list(&mut self, n: Option<usize>) {
         self.core.max_header_list_size = n;
     }
@@ -116,24 +109,5 @@ impl Decoder {
 
     pub fn dyn_size(&self) -> usize {
         self.dyn_table.current_size()
-    }
-
-    pub fn dyn_max(&self) -> usize {
-        self.dyn_table.max_size()
-    }
-
-    pub fn dyn_get(&self, index: usize) -> Option<(Span<'_>, Span<'_>)> {
-        let field = self.dyn_table.field(index)?;
-        Some((field.name, field.value))
-    }
-
-    pub fn discard(mut self, input: &[u8]) -> Result<Self, decode::Error> {
-        self.dyn_table = self.core.decode_to::<(), rules::RejectPush>(
-            self.dyn_table,
-            input,
-            &mut limit::Budget::new(None),
-            &mut (),
-        )?;
-        Ok(self)
     }
 }

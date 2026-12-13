@@ -3,7 +3,7 @@ use crate::{
         Origin, head,
         metadata::{
             block, is_equal,
-            map::record::{Match, Span},
+            map::record::{self, Match, Span},
         },
     },
     method::Known,
@@ -136,7 +136,10 @@ impl<'a, const N: usize, const ONE_BASED: bool> Table<'a, N, ONE_BASED> {
 
     pub const fn declared<F: Origin>(&self) -> Option<Option<Match<usize, usize>>> {
         let Some(field) = F::FIELD else { return None };
-        let field = field.as_record();
+        Some(self.find(field.as_record()))
+    }
+
+    pub const fn find(&self, field: record::Entry<'_>) -> Option<Match<usize, usize>> {
         let mut found = None;
         let mut row = 0;
         while row < N {
@@ -148,10 +151,10 @@ impl<'a, const N: usize, const ONE_BASED: bool> Table<'a, N, ONE_BASED> {
                     None => index,
                 };
                 if is_equal(value, field.value) {
-                    return Some(Some(Match {
+                    return Some(Match {
                         name: first,
                         exact: Some(index),
-                    }));
+                    });
                 }
                 found = Some(Match {
                     name: first,
@@ -160,7 +163,7 @@ impl<'a, const N: usize, const ONE_BASED: bool> Table<'a, N, ONE_BASED> {
             }
             row += 1;
         }
-        Some(found)
+        found
     }
 
     pub fn get(&self, index: usize) -> Option<Entry<'_, 'a>> {

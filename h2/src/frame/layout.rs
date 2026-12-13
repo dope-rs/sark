@@ -153,17 +153,6 @@ impl Priority {
         }
     }
 
-    pub fn parse(buf: &[u8]) -> Result<Self, numbers::ParseError> {
-        let Some(buf) = buf.first_chunk() else {
-            return Err(numbers::ParseError::FrameMinimum {
-                kind: numbers::Type::Priority,
-                actual: buf.len(),
-                minimum: 5,
-            });
-        };
-        Ok(Self::read(buf))
-    }
-
     pub(crate) fn read(buf: &[u8; 5]) -> Self {
         let raw = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
         Self {
@@ -308,14 +297,6 @@ impl<'a> Headers<'a> {
 
     pub const fn stream_id(&self) -> stream::Id {
         self.stream_id.get()
-    }
-
-    pub const fn priority(&self) -> Option<Priority> {
-        self.priority
-    }
-
-    pub const fn block(&self) -> &'a [u8] {
-        self.block
     }
 
     pub fn parse(header: Header, payload: &'a [u8]) -> Result<Self, numbers::ParseError> {

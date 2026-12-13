@@ -26,41 +26,11 @@ impl Limits {
         output: Output,
     ) -> Result<Self, Bound<Field>> {
         Ok(Self {
-            calls: Self::try_count(calls)?,
+            calls: Bound::try_nonzero(Field::Calls, calls)?,
             message_bytes: Bound::try_count(Field::MessageBytes, bytes)?,
             input,
             output,
         })
-    }
-
-    pub fn try_calls(self, calls: usize) -> Result<Self, Bound<Field>> {
-        Ok(Self {
-            calls: Self::try_count(calls)?,
-            ..self
-        })
-    }
-
-    pub fn try_bytes(self, bytes: usize) -> Result<Self, Bound<Field>> {
-        Ok(Self {
-            message_bytes: Bound::try_count(Field::MessageBytes, bytes)?,
-            ..self
-        })
-    }
-
-    fn try_count(calls: usize) -> Result<NonZero<u32>, Bound<Field>> {
-        Bound::try_narrow(Field::Calls, Bound::try_positive(Field::Calls, calls)?)
-    }
-
-    #[must_use]
-    pub const fn with_input(mut self, input: Input) -> Self {
-        self.input = input;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_output(mut self, output: Output) -> Self {
-        self.output = output;
-        self
     }
 
     pub const fn bytes(&self) -> usize {
@@ -93,5 +63,5 @@ impl Default for Limits {
 
 const _: () = {
     assert!(!core::mem::needs_drop::<Limits>());
-    assert!(core::mem::size_of::<Limits>() == 8 * core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<Limits>() == 6 * core::mem::size_of::<usize>());
 };

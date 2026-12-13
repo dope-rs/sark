@@ -8,13 +8,13 @@ use crate::{deadline, manifold};
 
 /// Specialized one-action book with the minimum resident footprint.
 pub struct Exact<K: manifold::Key, P: Copy + Ord> {
-    heap: keyed::raw::Table<K, deadline::Scheduled<P>>,
+    heap: keyed::Table<K, deadline::Scheduled<P>>,
 }
 
 impl<K: manifold::Key, P: Copy + Ord> Exact<K, P> {
     pub fn try_new(capacity: capacity::Count) -> Result<Self, heap::Error> {
         Ok(Self {
-            heap: keyed::raw::Table::try_new(capacity)?,
+            heap: keyed::Table::try_new(capacity)?,
         })
     }
 

@@ -12,7 +12,7 @@ impl Counted<'_> {
     const HEAD_ONLY: u64 = u64::MAX;
 
     pub(crate) fn reply(n: u64) -> dispatch::Stream<Self, (), true> {
-        dispatch::Stream::known((n != 0).then(|| Self {
+        dispatch::Stream::new((n != 0).then(|| Self {
             length: n,
             chunks: [Some(b"ab"), None, Some(b"cd")].into_iter(),
         }))

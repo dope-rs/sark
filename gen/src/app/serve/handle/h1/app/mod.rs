@@ -93,7 +93,7 @@ pub(super) fn build(
                 quote!(#fiber::dope::manifold::network::conn::egress::NonEmpty<#output, #bound>);
             quote!(#h1::session::output::Active<#key, (#pending, #tag)>)
         } else {
-            quote!(Option<#key>)
+            quote!(#h1::session::output::Active<#key>)
         }
     };
     let req_ty = &plan.state.ty;

@@ -152,51 +152,23 @@ pub(in crate::app::serve::handle::task) fn build(
     );
     let target = quote!(#h2::server::Target<'d, #id>);
     let scope = names.ident("__scope");
-    let error = names.ident("__error");
     let task_t = if active {
         quote!(#full<#brand, 'd, #id>)
     } else {
         quote!(::core::convert::Infallible)
     };
-    let (own, ret) = if active {
+    let (sarg, awake) = if active {
         (
-            quote!(#fiber::dope_fiber::task::storage::fixed::schedule::queue::OwnerCause),
-            quote!(#fiber::dope_fiber::task::storage::fixed::schedule::queue::RetireCause),
-        )
-    } else {
-        (
-            quote!(::core::convert::Infallible),
-            quote!(::core::convert::Infallible),
-        )
-    };
-    let [register, retire] = [quote!(register), quote!(try_retire)].map(|method| {
-        if active {
-            quote!(self.project_ref().#f_tasks.as_pin_ref().owners().#method(#owner).map_err(|#error| #error.cause()))
-        } else {
-            quote!(::core::result::Result::Ok(()))
-        }
-    });
-    let (has, awake) = if active {
-        (
-            quote!(match self.project_ref().#f_tasks.as_pin_ref().owners().readiness(#scope) {
-                #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Idle => false,
-                #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Ready
-                | #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Pending => true,
-            }),
+            quote!(#scope),
             quote!(self.project().#f_tasks.as_mut().reborrow().as_mut().try_wake(#scope)),
         )
     } else {
         (
-            quote!(false),
+            quote!(_),
             quote!(#fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake::Idle),
         )
     };
-    let oarg = if active { quote!(#owner) } else { quote!(_) };
-    let sarg = if active { quote!(#scope) } else { quote!(_) };
     let effects = quote! {
-        fn register(self: ::core::pin::Pin<&Self>, #oarg: #fiber::dope::core::driver::schedule::ready::node::owner::Owner<#target>) -> Result<(), Self::OwnerCause> { #register }
-        fn try_retire(self: ::core::pin::Pin<&Self>, #oarg: #fiber::dope::core::driver::schedule::ready::node::owner::Owner<#target>) -> Result<(), Self::RetireCause> { #retire }
-        fn has_work(self: ::core::pin::Pin<&Self>, #sarg: #fiber::dope::core::driver::schedule::ready::node::owner::Scope<#target>) -> bool { #has }
         fn wake(self: ::core::pin::Pin<&mut Self>, #sarg: #fiber::dope::core::driver::schedule::ready::node::owner::Scope<#target>) -> #fiber::dope_fiber::task::storage::fixed::schedule::queue::Wake { #awake }
     };
     let app = h2::application(paths, context, h2);
@@ -215,8 +187,6 @@ pub(in crate::app::serve::handle::task) fn build(
             type Task = #task_t;
             type Plan = #plan;
             type Egress = #egress;
-            type OwnerCause = #own;
-            type RetireCause = #ret;
             type Work = #graph;
 
             fn task_count(#index: &Self::Index) -> usize {
@@ -248,7 +218,7 @@ pub(in crate::app::serve::handle::task) fn build(
             {
                 #close
                 if let ::core::result::Result::Err(#cause) =
-                    <Self as #h2::server::task::run::Worker<'d, #id>>::try_retire(
+                    #core::manifold::task::app::Owners::try_retire(
                         self.as_ref(),
                         #fiber::dope::core::driver::schedule::ready::node::owner::Owner::from(#owner),
                     )

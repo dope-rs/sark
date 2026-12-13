@@ -6,16 +6,15 @@ use o3::{
     depot::{
         capacity,
         heap::{self, keyed},
-        map,
     },
 };
 
 use crate::{
     deadline::{
-        Action, Agenda, Book, Lane, Phase, Poll, Scheduled,
+        Action, Agenda, Book, Expired, Lane, Phase, Poll, Scheduled,
         config::Config,
-        staging::{Fit, Staging, Store},
-        timeline::{Expiry, Timeline, Transition},
+        staging::{Draft, Fit, Staging, Store},
+        timeline::Transition,
     },
     life::{self, audit, exchange},
     manifold,
@@ -34,6 +33,16 @@ pub struct Due<K> {
     pub phase: Phase,
 }
 
+impl<K, P> From<Expired<K, P, Infallible>> for Due<K> {
+    fn from(expired: Expired<K, P, Infallible>) -> Self {
+        let Action::Expire(phase) = expired.scheduled.action;
+        Self {
+            key: expired.key,
+            phase,
+        }
+    }
+}
+
 impl<K> From<Infallible> for Due<K> {
     fn from(never: Infallible) -> Self {
         match never {}
@@ -43,10 +52,44 @@ impl<K> From<Infallible> for Due<K> {
 #[derive(Clone, Copy, Default)]
 pub struct Disabled;
 
-pub trait Policy<'d, K> {
-    type State: State<'d, K, Due: Into<Due<K>>>;
+pub trait Extra<'d, K>: Default {
+    type Due: From<Infallible>;
+
+    fn alarm(&self) -> Option<(clock::Deadline<'d>, Self::Due)> {
+        None
+    }
+
+    fn deadline(&self) -> Option<clock::Deadline<'d>> {
+        Some(self.alarm()?.0)
+    }
+
+    fn opening(&self) -> Option<(K, Option<clock::Deadline<'d>>)> {
+        None
+    }
+
+    fn step(&self, _: K, step: Transition) -> Transition {
+        step
+    }
+
+    fn expired(&mut self, row: Due<K>) -> Self::Due;
+}
+
+impl<K> Extra<'_, K> for () {
+    type Due = Due<K>;
+
+    fn expired(&mut self, row: Due<K>) -> Self::Due {
+        row
+    }
+}
+
+pub trait Policy<'d, K: manifold::Key, H: Extra<'d, K> = ()> {
+    type State: State<'d, K, Due: Into<H::Due>>;
 
     fn try_state(&self, capacity: capacity::Count) -> Result<Self::State, heap::Error>;
+
+    fn controller(_: &mut Self::State) -> Option<&mut Control<'d, K, H>> {
+        None
+    }
 }
 
 pub trait State<'d, K> {
@@ -60,15 +103,18 @@ pub trait State<'d, K> {
         change: Transition,
         now: clock::Moment<'d>,
     ) -> Result<Change, keyed::Error<K>>;
-    fn config(&self) -> Option<&Config>;
-    fn take_open(&mut self, _: K) -> Option<Change> {
-        None
+    fn admit(
+        &mut self,
+        key: K,
+        draft: Draft,
+        now: clock::Moment<'d>,
+    ) -> Result<Change, keyed::Error<K>>;
+    fn discard(&mut self, _: K) -> Change {
+        Change::Unchanged
     }
-    fn admit(&mut self, key: K, draft: Draft<'d>) -> Result<Change, keyed::Error<K>>;
-    fn set_total(&mut self, key: K, at: clock::Deadline<'d>) -> Result<(), keyed::Error<K>>;
     fn cancel(&mut self, key: K) -> Change;
     fn deadline(&self) -> Option<clock::Deadline<'d>>;
-    fn poll_due(&mut self, now: clock::Moment<'d>) -> Poll<Self::Due>;
+    fn poll_due<const RETIRE: bool>(&mut self, now: clock::Moment<'d>) -> Poll<Self::Due>;
 }
 
 pub trait Transitions<K> {
@@ -78,13 +124,11 @@ pub trait Transitions<K> {
     fn cancel(&mut self, key: K);
 }
 
-pub struct Control<'d, K: manifold::Key> {
+pub struct Control<'d, K: manifold::Key, H = ()> {
     config: Config,
     book: Agenda<K, clock::Deadline<'d>, Infallible>,
+    extra: H,
 }
-
-#[derive(Clone, Copy)]
-pub struct Draft<'d>(Timeline<clock::Deadline<'d>>);
 
 pub struct Project<'a, 'd, M, S: State<'d, K>, K> {
     pub mode: &'a mut M,
@@ -95,7 +139,7 @@ pub struct Project<'a, 'd, M, S: State<'d, K>, K> {
     staged: S::Staged,
 }
 
-impl<'d, K> Policy<'d, K> for Disabled {
+impl<'d, K: manifold::Key, H: Extra<'d, K>> Policy<'d, K, H> for Disabled {
     type State = ();
 
     fn try_state(&self, _: capacity::Count) -> Result<Self::State, heap::Error> {
@@ -103,13 +147,18 @@ impl<'d, K> Policy<'d, K> for Disabled {
     }
 }
 
-impl<'d, K: manifold::Key> Policy<'d, K> for Config {
-    type State = Control<'d, K>;
+impl<'d, K: manifold::Key, H: Extra<'d, K>> Policy<'d, K, H> for Config {
+    type State = Control<'d, K, H>;
+
+    fn controller(state: &mut Self::State) -> Option<&mut Self::State> {
+        Some(state)
+    }
 
     fn try_state(&self, capacity: capacity::Count) -> Result<Self::State, heap::Error> {
         Ok(Control {
             config: *self,
             book: Agenda::try_new(capacity)?,
+            extra: H::default(),
         })
     }
 }
@@ -128,16 +177,8 @@ impl<'d, K> State<'d, K> for () {
         Ok(Change::Unchanged)
     }
 
-    fn config(&self) -> Option<&Config> {
-        None
-    }
-
-    fn admit(&mut self, _: K, _: Draft<'d>) -> Result<Change, keyed::Error<K>> {
+    fn admit(&mut self, _: K, _: Draft, _: clock::Moment<'d>) -> Result<Change, keyed::Error<K>> {
         Ok(Change::Unchanged)
-    }
-
-    fn set_total(&mut self, _: K, _: clock::Deadline<'d>) -> Result<(), keyed::Error<K>> {
-        Ok(())
     }
 
     fn cancel(&mut self, _: K) -> Change {
@@ -148,77 +189,46 @@ impl<'d, K> State<'d, K> for () {
         None
     }
 
-    fn poll_due(&mut self, _: clock::Moment<'d>) -> Poll<Self::Due> {
+    fn poll_due<const RETIRE: bool>(&mut self, _: clock::Moment<'d>) -> Poll<Self::Due> {
         Poll::Idle
     }
 }
 
-impl<'d> Draft<'d> {
-    pub(super) const EMPTY: Self = Self(Timeline::EMPTY);
-
-    pub(super) fn step(&mut self, config: &Config, change: Transition, now: clock::Moment<'d>) {
-        self.0.apply(config, change, now);
-    }
-}
-
-impl<'d, K: manifold::Key> Control<'d, K> {
-    pub fn window(&self, phase: Phase, now: clock::Moment<'d>) -> Option<clock::Deadline<'d>> {
-        self.config.deadline(phase, now)
-    }
-
-    pub fn cancel_phase(&mut self, key: K, phase: Phase) {
-        Book::cancel_one(&mut self.book, key, Action::Expire(phase));
-    }
-
-    pub fn step(
-        &mut self,
-        key: K,
-        change: Transition,
-        now: clock::Moment<'d>,
-    ) -> Result<(), keyed::Error<K>> {
-        self.book.transition(key, &self.config, change, now)
-    }
-
-    pub fn insert(&mut self, key: K, draft: Draft<'d>) -> Result<(), keyed::Error<K>> {
-        if let Some(next) = draft.0.next() {
-            self.install(key, draft, next)?;
-        }
-        Ok(())
-    }
-
-    fn install(
-        &mut self,
-        key: K,
-        Draft(phases): Draft<'d>,
-        next: Expiry<clock::Deadline<'d>>,
-    ) -> Result<(), keyed::Error<K>> {
-        let next = Scheduled::expire(next.at, next.phase);
-        let lane = Lane { phases, wake: None };
-        match self.book.heap.try_entry(key)? {
-            map::Entry::Vacant(mut row) => {
-                *row.resident() = lane;
-                row.insert(next);
-            }
-            map::Entry::Occupied(mut row) => {
-                *row.resident() = lane;
-                row.replace(next);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn since(&self, before: Option<clock::Deadline<'d>>) -> Change {
-        if before == State::deadline(self) {
-            Change::Unchanged
+impl Change {
+    pub(super) fn since<T: Eq>(before: Option<T>, after: Option<T>) -> Self {
+        if before == after {
+            Self::Unchanged
         } else {
-            Change::Changed
+            Self::Changed
         }
     }
 }
 
-impl<'d, K: manifold::Key> State<'d, K> for Control<'d, K> {
+impl<'d, K: manifold::Key, H: Extra<'d, K>> Control<'d, K, H> {
+    pub fn parts(&self) -> (&Config, &H) {
+        (&self.config, &self.extra)
+    }
+
+    pub fn observe(&mut self, extra: H, removed: Option<K>, ended: Option<(K, Phase)>) -> Change {
+        let mut root = self.book.root();
+        let before = Scheduled::first(root, self.extra.deadline());
+        self.extra = extra;
+        if let Some(key) = removed {
+            self.book.cancel(key);
+        }
+        if let Some((key, phase)) = ended {
+            self.book.cancel_one(key, Action::Expire(phase));
+        }
+        if removed.is_some() || ended.is_some() {
+            root = self.book.root();
+        }
+        Change::since(before, Scheduled::first(root, self.extra.deadline()))
+    }
+}
+
+impl<'d, K: manifold::Key, H: Extra<'d, K>> State<'d, K> for Control<'d, K, H> {
     const ENABLED: bool = true;
-    type Due = Due<K>;
+    type Due = H::Due;
     type Staged = Staging<K>;
 
     fn transition(
@@ -227,51 +237,74 @@ impl<'d, K: manifold::Key> State<'d, K> for Control<'d, K> {
         change: Transition,
         now: clock::Moment<'d>,
     ) -> Result<Change, keyed::Error<K>> {
-        let before = State::deadline(self);
-        self.step(key, change, now)?;
-        Ok(self.since(before))
-    }
-
-    fn config(&self) -> Option<&Config> {
-        Some(&self.config)
-    }
-
-    fn admit(&mut self, key: K, draft: Draft<'d>) -> Result<Change, keyed::Error<K>> {
-        let Some(next) = draft.0.next() else {
+        if change == Transition::BodyProgress {
+            self.book.transition(key, &self.config, change, now)?;
             return Ok(Change::Unchanged);
-        };
-        let before = State::deadline(self);
-        self.install(key, draft, next)?;
-        Ok(self.since(before))
-    }
-
-    fn set_total(&mut self, key: K, at: clock::Deadline<'d>) -> Result<(), keyed::Error<K>> {
-        Book::schedule(&mut self.book, key, Scheduled::expire(at, Phase::Total))
-    }
-
-    fn cancel(&mut self, key: K) -> Change {
-        if Book::cancel(&mut self.book, key).is_earliest() {
-            Change::Changed
+        }
+        let before = self.deadline();
+        if change == Transition::Open
+            && let Some((owner, total)) = self.extra.opening()
+            && owner == key
+        {
+            if let Some(at) = total {
+                self.book
+                    .schedule(key, Scheduled::expire(at, Phase::Total))?;
+            }
+            self.extra = H::default();
         } else {
-            Change::Unchanged
+            self.book
+                .transition(key, &self.config, self.extra.step(key, change), now)?;
+        }
+        Ok(Change::since(before, self.deadline()))
+    }
+
+    fn admit(
+        &mut self,
+        key: K,
+        draft: Draft,
+        now: clock::Moment<'d>,
+    ) -> Result<Change, keyed::Error<K>> {
+        draft.admit(key, now, &self.config, &mut self.book, &mut self.extra)
+    }
+
+    fn discard(&mut self, key: K) -> Change {
+        match self.extra.opening() {
+            Some((owner, _)) if owner == key => self.observe(H::default(), None, None),
+            _ => Change::Unchanged,
         }
     }
 
-    fn deadline(&self) -> Option<clock::Deadline<'d>> {
-        Book::peek(&self.book).map(|entry| entry.1.at)
+    fn cancel(&mut self, key: K) -> Change {
+        if let Some(at) = self.extra.deadline() {
+            let before = Scheduled::first(Some(at), self.book.root());
+            if self.book.cancel(key).is_earliest() {
+                return Change::since(before, Scheduled::first(Some(at), self.book.root()));
+            }
+        } else if self.book.cancel(key).is_earliest() {
+            return Change::Changed;
+        }
+        Change::Unchanged
     }
 
-    fn poll_due(&mut self, now: clock::Moment<'d>) -> Poll<Self::Due> {
-        match Book::poll_due(&mut self.book, now.into()) {
-            Poll::Idle => Poll::Idle,
-            Poll::Renewed => Poll::Renewed,
-            Poll::Expired(expired) => match expired.scheduled.action {
-                Action::Expire(phase) => Poll::Expired(Due {
-                    key: expired.key,
-                    phase,
-                }),
-                Action::Wake(never) => match never {},
+    fn deadline(&self) -> Option<clock::Deadline<'d>> {
+        Scheduled::first(self.book.root(), self.extra.deadline())
+    }
+
+    fn poll_due<const RETIRE: bool>(&mut self, now: clock::Moment<'d>) -> Poll<Self::Due> {
+        let (until, alarm) = match self.extra.alarm() {
+            Some((at, due)) if at <= now => (at, Some(due)),
+            _ => (now.into(), None),
+        };
+        match Lane::poll::<_, RETIRE, _>(&mut self.book.heap, until) {
+            Poll::Idle => match alarm {
+                Some(due) => {
+                    self.extra = H::default();
+                    Poll::Expired(due)
+                }
+                None => Poll::Idle,
             },
+            Poll::Renewed => Poll::Renewed,
+            Poll::Expired(due) => Poll::Expired(self.extra.expired(due)),
         }
     }
 }
@@ -297,12 +330,7 @@ where
         (self.change, self.error)
     }
 
-    pub fn state(&mut self) -> Option<(&mut S, clock::Moment<'d>)> {
-        self.flush();
-        S::ENABLED.then_some((&mut *self.state, self.now))
-    }
-
-    pub fn apply(&mut self, result: Result<Change, keyed::Error<K>>) {
+    fn apply(&mut self, result: Result<Change, keyed::Error<K>>) {
         match result {
             Ok(Change::Changed) => self.change = Change::Changed,
             Ok(Change::Unchanged) => {}
@@ -310,12 +338,12 @@ where
         }
     }
 
-    pub fn poll_due(&mut self) -> Poll<S::Due> {
+    pub fn poll_expiry(&mut self) -> Poll<S::Due> {
         if !S::ENABLED {
             return Poll::Idle;
         }
         self.flush();
-        let result = self.state.poll_due(self.now);
+        let result = self.state.poll_due::<true>(self.now);
         if !matches!(result, Poll::Idle) {
             self.change = Change::Changed;
         }
@@ -343,17 +371,18 @@ where
         };
         let (seat, flushed) = match staged.append(key, step) {
             Fit::Kept => return,
+            Fit::Retired => {
+                let change = self.state.discard(key);
+                return self.apply(Ok(change));
+            }
             Fit::Vacant(seat) => (seat, Ok(Change::Unchanged)),
             Fit::Held => staged.flush(self.state, self.now),
         };
         let stepped = match step {
-            Transition::Open => match self.state.take_open(key) {
-                Some(change) => Ok(change),
-                None => {
-                    seat.start(key, step);
-                    Ok(Change::Unchanged)
-                }
-            },
+            Transition::Open => {
+                seat.start(key, step);
+                Ok(Change::Unchanged)
+            }
             _ => self.state.transition(key, step, self.now),
         };
         self.apply(flushed);

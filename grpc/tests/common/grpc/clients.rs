@@ -231,7 +231,7 @@ impl Plan {
         F: for<'a> FnMut(open::Error<'a, wire::Identity>),
     {
         let capacity = Capacity::fixed::<1>();
-        let peer = server::Plan::<wire::Identity, KeyTag<1>>::new(capacity, wire::Identity)
+        let peer = server::Plan::new(capacity)
             .with_receive(read::Config {
                 slots: NonZero::<u32>::MIN.saturating_add(3),
                 chunks: NonZero::<u32>::MIN.saturating_add(3),

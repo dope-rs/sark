@@ -4,7 +4,6 @@ use o3::{
     depot::queue::group,
     mem::Rejected,
 };
-use sark_core::route::fault::Overflow;
 
 use crate::{
     conn::{
@@ -181,7 +180,7 @@ impl<'d> Queues<'d> {
             };
             while let Some(item) = drain.next_entry() {
                 let write = item.get();
-                let next = match Overflow::try_add(retired, write.content.retained()) {
+                let next = match retired.try_add(write.content.retained()) {
                     Ok(next) => next,
                     Err(error) => return Err((conn::Error::Retention(error), retired)),
                 };

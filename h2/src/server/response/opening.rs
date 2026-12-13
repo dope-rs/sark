@@ -4,7 +4,7 @@ use crate::{
     conn::event,
     frame::numbers,
     server::{
-        Connection, Selected, Vacant, lane, payload,
+        Connection, Selected, Vacant, lane,
         response::{
             self,
             active::{DuplexState, Held},
@@ -18,24 +18,25 @@ use sark_core::{
     body::flow,
     deadline::control::Transitions,
     duplex::{self, input, input::Buf},
-    life::{self, exchange, session::report::Report},
+    life::{self, exchange},
     manifold::{schedule::ControlTurn, stream::Boundary},
     request, route,
 };
 use sark_http::{
-    field::{
-        date,
-        metadata::section::{rules, storage},
-    },
+    field::metadata::section::{rules, storage},
     payload::response::status::Code,
 };
-use std::{convert::Infallible, time::Instant};
+use std::convert::Infallible;
 
 pub struct Duplex<H, B> {
     pub head: H,
     pub nonempty_content_length: bool,
     pub body: B,
     pub boundary: Boundary,
+}
+
+pub trait Opening<T, const CASE: usize> {
+    fn into_open(self) -> T;
 }
 
 impl<'d, H> Duplex<H, event::Buf<'d>> {
@@ -74,7 +75,9 @@ impl<'d, H> Duplex<H, event::Buf<'d>> {
                     let (data, error) = error.into_parts();
                     M::diagnostic(mode, &error);
                     data.discard();
-                    break 'applied Err(payload::Error::Segments(error).code());
+                    break 'applied Err(
+                        numbers::ErrorCode::CODES.reject(flow::Failure::reject(&error))
+                    );
                 }
             }
             if boundary == Boundary::End {
@@ -89,27 +92,24 @@ impl<'d, H> Duplex<H, event::Buf<'d>> {
         }
     }
 
-    pub fn reject<I, F, C: Copy, M, P>(
-        mut row: Selected<'_, I, WORK_LANES>,
+    pub fn reject<I: run::Incoming<'d>, X: lane::Plan<'d>>(
+        mut row: Selected<'_, I>,
         status: Code,
-        clock: (&date::Sampled, Instant),
-        carrier: &mut Connection<'d, F>,
-        owner: C,
-        mode: &mut M,
-        report: &mut P,
-    ) -> ControlTurn<crate::conn::DataBlock>
-    where
-        I: run::Incoming<'d>,
-        F: rules::Policy,
-        M: life::Mode<C, crate::Key, Observer: Transitions<crate::Key>>,
-        P: Report<C, crate::Key, crate::conn::Error>,
-    {
+        carrier: &mut Connection<'d, X::Fields>,
+        turn: &mut run::Turn<'_, '_, 'd, X>,
+    ) -> ControlTurn<crate::conn::DataBlock> {
         let Some(idle) = streams::Idle::acquire(carrier.egress()) else {
             return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
         };
         *row.get_mut() = I::status(status);
         status::admitted::<I, Retirement, _, _, _, WORK_LANES, true>(
-            row, status, clock, idle, owner, mode, report,
+            row,
+            status,
+            (turn.clock, turn.now.into()),
+            idle,
+            turn.owner,
+            turn.mode,
+            turn.report,
         )
     }
 
@@ -130,20 +130,18 @@ impl<'d, H> Duplex<H, event::Buf<'d>> {
         .move_to_back(lane);
     }
 
-    pub fn open<'env, I, Constructor, D, Q, Route, S, X, const FAMILY: usize>(
-        row: Selected<'_, I, WORK_LANES>,
-        select: impl FnOnce(I) -> Self,
+    pub fn open<'env, I, Constructor, D, Q, Route, S, X, const FAMILY: usize, const CASE: usize>(
+        row: Selected<'_, I>,
         app: &'env S,
         carrier: &mut Connection<'d, X::Fields>,
         turn: &mut run::Turn<'_, '_, 'd, X>,
     ) -> ControlTurn<crate::conn::DataBlock>
     where
-        I: run::Incoming<'d> + Held<input::State<'d, D, event::Buf<'d>>>,
+        I: run::Incoming<'d> + Held<input::State<'d, D, event::Buf<'d>>> + Opening<Self, CASE>,
         'd: 'env,
         D: duplex::Session<'d>,
         Q: route::Schema,
         Q::Head: request::Projection<Q, Data<storage::Bytes> = H>,
-        <Q as route::Schema>::Body: flow::Buffer<'d>,
         for<'value> Q: route::Project<
                 'd,
                 &'value mut <<Q as route::Schema>::Body as flow::Buffer<'d>>::Ready<'env>,
@@ -162,16 +160,12 @@ impl<'d, H> Duplex<H, event::Buf<'d>> {
             return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
         };
         let (input, vacant) = row.take();
-        let opening = select(input);
-        let session = if opening.nonempty_content_length {
-            Err(Code::BAD_REQUEST)
-        } else {
-            Route::try_empty(&opening.head, app).map_err(route::Reject::status)
-        };
-        let session = match session {
+        let opening = input.into_open();
+        let session = match Route::try_empty(&opening.head, app) {
             Ok(session) => session,
-            Err(status) => {
+            Err(error) => {
                 drop(opening);
+                let status = error.status();
                 return status::admitted::<I, Retirement, _, _, _, WORK_LANES, true>(
                     vacant.insert(I::status(status)),
                     status,

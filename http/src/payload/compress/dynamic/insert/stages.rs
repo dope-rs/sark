@@ -1,11 +1,11 @@
 use core::{marker::PhantomData, ops};
 
-use o3::depot::map::ledger;
+use o3::{depot::map::ledger, mem::Rejected};
 
 use crate::{
     field::metadata::block,
     payload::compress::dynamic::{
-        insert::{self, Draft, Name, Value, Writer, write},
+        insert::{self, Draft, Writer, write},
         mode::Staged,
         table,
     },
@@ -26,7 +26,7 @@ impl<'a, S: write::Phase> Window<'a, S> {
 
 /// Result of starting an owned insertion.
 pub enum Begin {
-    Name(Name),
+    Name(Draft<block::Scan>),
     Omitted(Ready),
 }
 
@@ -37,7 +37,7 @@ impl Ready {
 
     pub fn begin(self) -> Begin {
         match ledger::Active::try_begin(self.0.storage) {
-            Ok(active) => Begin::Name(Name::new(active)),
+            Ok(active) => Begin::Name(Draft::begin(active)),
             Err(rejected) => Begin::Omitted(Self(table::Table {
                 storage: rejected.into_parts().0,
             })),
@@ -81,7 +81,7 @@ pub enum Borrowed<'a, R, N, V> {
 }
 
 /// Exclusive projection of a stage and the same owner's protocol-state slot.
-pub struct Loan<'a, S, R, N, V>(Draft<ledger::Open<'a, Staged, R, Phase<N, V>>, S>);
+pub struct Loan<'a, S, R, N, V>(Draft<S, ledger::Open<'a, Staged, R, Phase<N, V>>>);
 
 pub struct Idle<'a, R, N, V>(ledger::Idle<'a, Staged, R, Phase<N, V>>);
 
@@ -146,21 +146,21 @@ impl<R, N, V> Loan<'_, block::Scan, R, N, V> {
         self.0.active.resume(Phase::Name(phase));
     }
 
-    pub fn copy(mut self, index: usize, phase: V) -> Result<(), insert::Error> {
-        self.0.copy_name(index)?;
-        self.0.active.resume(Phase::Value(phase));
+    pub fn copy(self, index: usize, phase: V) -> Result<(), insert::Error> {
+        let value = self.0.copy(index).map_err(Rejected::discard)?;
+        value.active.resume(Phase::Value(phase));
         Ok(())
     }
 
-    pub fn set_name(mut self, name: block::Named<'_>, phase: V) -> Result<(), insert::Error> {
-        self.0.replace_name(name)?;
-        self.0.active.resume(Phase::Value(phase));
+    pub fn set_name(self, name: block::Named<'_>, phase: V) -> Result<(), insert::Error> {
+        let value = self.0.set_name(name).map_err(Rejected::discard)?;
+        value.active.resume(Phase::Value(phase));
         Ok(())
     }
 
-    pub fn finish(mut self, phase: V) -> Result<(), insert::Error> {
-        self.0.finish_name()?;
-        self.0.active.resume(Phase::Value(phase));
+    pub fn finish(self, phase: V) -> Result<(), insert::Error> {
+        let value = self.0.finish().map_err(Rejected::discard)?;
+        value.active.resume(Phase::Value(phase));
         Ok(())
     }
 }
@@ -171,7 +171,7 @@ impl<R, N, V> Loan<'_, block::Value, R, N, V> {
     }
 
     pub fn commit(self, phase: R) {
-        let flags = self.0.flags();
+        let flags = self.0.active.table().header().flags();
         self.0.active.publish(flags, phase);
     }
 }
@@ -184,6 +184,6 @@ impl<S: write::Phase, R, N, V> Loan<'_, S, R, N, V> {
 
 const _: () = {
     assert!(core::mem::size_of::<Ready>() == core::mem::size_of::<usize>());
-    assert!(core::mem::size_of::<Name>() == core::mem::size_of::<usize>());
-    assert!(core::mem::size_of::<Value>() == core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<Draft<block::Scan>>() == core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<Draft<block::Value>>() == core::mem::size_of::<usize>());
 };

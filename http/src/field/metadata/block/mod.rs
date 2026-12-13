@@ -35,10 +35,6 @@ impl Framing {
         }
     }
 
-    pub const fn status(self) -> Option<NonZero<u16>> {
-        self.status
-    }
-
     pub const fn method(self) -> Option<response::Method> {
         self.method
     }
@@ -151,14 +147,6 @@ impl<C> Outcome<C> {
         match self {
             Self::Initial(_) | Self::Other => Validation::Valid,
             Self::Rejected(check) => *check,
-        }
-    }
-
-    pub fn into_parts(self) -> (Option<C>, Validation) {
-        match self {
-            Self::Initial(control) => (Some(control), Validation::Valid),
-            Self::Other => (None, Validation::Valid),
-            Self::Rejected(check) => (None, check),
         }
     }
 }

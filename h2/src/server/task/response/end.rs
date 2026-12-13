@@ -10,11 +10,9 @@ use o3::{
 };
 use sark_core::{
     life::{self, exchange},
-    manifold::{
-        stream::Boundary,
-        task::{Quota, Storage},
-    },
+    manifold::stream::Boundary,
 };
+use sark_task::{Quota, Storage};
 use std::{convert::Infallible, pin::Pin};
 
 pub trait End<'d, C: Copy>: Sized {

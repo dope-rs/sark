@@ -13,7 +13,7 @@ use std::{
 
 use dope::core::driver::life::domain;
 use dope::core::driver::settings::claim::Needs;
-use dope::core::driver::settings::{demands, errors};
+use dope::core::driver::settings::errors;
 use dope::core::executor::{
     self, Build as _,
     session::{self, PROPAGATE},
@@ -48,18 +48,16 @@ use dope_test::{
     harness::{GUARD, observe::VecCellExt as _},
     reclaim, turn,
 };
-use o3::{base::cell::region, depot::arena::slab::key, mem};
+use o3::{base::cell::region, depot::capacity, mem};
 use sark_core::{
     deadline::control,
     life,
     life::{mode::Observed, session::Disabled},
+    manifold::schedule::seat::exchange::Policy,
 };
 use sark_h3::{
     conn::options,
-    manifold::{
-        requests,
-        server::{self, failure, rotation, startup},
-    },
+    manifold::server::{self, failure, rotation, startup},
 };
 use sark_http::payload::compress::dynamic::hash;
 use std::iter::repeat_n;
@@ -123,7 +121,7 @@ pub enum Error<'a> {
     Endpoint(endpoint::PlanError),
     Application(server::ConfigError),
     Client(config::Error),
-    Capacity(demands::Overflow),
+    Capacity(capacity::Error),
     Claims(errors::Claim),
     Bind(startup::BindError<queue::PrepareError>),
     Dialer(endpoint::BindError),
@@ -161,7 +159,7 @@ pub(crate) fn qpack<'a>(
     mut scenario: Scenario<'a>,
     egress: options::Egress,
     context: &str,
-    policy: impl for<'d> control::Policy<'d, key::Handle<requests::Tag>>,
+    policy: impl for<'d> Policy<'d>,
 ) -> result::Result<(Proof<'a>, Vec<String>), String> {
     let errors = Cell::new(Vec::new());
     scenario.config.protocol.egress = egress;
@@ -185,7 +183,7 @@ impl<'a> Scenario<'a> {
     pub fn policies(
         self,
         lifetime: impl for<'d> rotation::Policy<'d>,
-        policy: impl for<'d> control::Policy<'d, key::Handle<requests::Tag>>,
+        policy: impl for<'d> Policy<'d>,
     ) -> result::Result<Proof<'a>, String> {
         self.observed(Default::default(), lifetime, policy, |cause| {
             eprintln!("lifecycle diagnostic: {cause:?}")
@@ -196,7 +194,7 @@ impl<'a> Scenario<'a> {
         mut self,
         protocol: options::Config,
         lifetime: impl for<'d> rotation::Policy<'d>,
-        policy: impl for<'d> control::Policy<'d, key::Handle<requests::Tag>>,
+        policy: impl for<'d> Policy<'d>,
         diagnose: impl Fn(&dyn fmt::Debug),
     ) -> result::Result<Proof<'a>, String> {
         let name = self.name;
@@ -694,7 +692,7 @@ impl<'a> Scenario<'a> {
         self,
         make: impl FnOnce((SocketAddr, UdpSocket), ServerConfig, Options, Config) -> Planned<'g, Q, P>,
         lifetime: L,
-        policy: impl for<'d> control::Policy<'d, key::Handle<requests::Tag>>,
+        policy: impl for<'d> Policy<'d>,
         diagnose: D,
         observe: impl FnOnce(Probe<'a, D>) -> result::Result<O, Failure>,
         done: impl for<'error> FnOnce(Result<'error, Proof<'a>>) -> Out,

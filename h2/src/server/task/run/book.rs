@@ -10,10 +10,7 @@ use crate::{
 use dope::{core::driver::route::Identity, manifold::network::listener::conn};
 use sark_core::{
     body::credit,
-    deadline::{
-        self,
-        control::{self, Transitions},
-    },
+    deadline::{self, control},
     life::{self, Mode, exchange, session::report::Close},
     manifold::{
         schedule::{Records, Runtime},
@@ -137,7 +134,7 @@ impl<I, O: credit::Origin> Book<'_, I, O, WORK_LANES> {
         S: control::State<'d, crate::Key, Due: Into<Due>>,
         F: rules::Policy,
     {
-        let due = match mode.poll_due() {
+        let due = match mode.poll_expiry() {
             deadline::Poll::Idle => return Deadline::Ready,
             deadline::Poll::Renewed => return Deadline::Wake,
             deadline::Poll::Expired(due) => due,
@@ -169,9 +166,6 @@ impl<I, O: credit::Origin> Book<'_, I, O, WORK_LANES> {
                         let done = if expiry.is_some() {
                             carrier.egress().retire(key, numbers::ErrorCode::Cancel)
                         } else {
-                            if let Some(observer) = mode.observer() {
-                                Transitions::cancel(observer, key);
-                            }
                             carrier.ingress().cancel(key, numbers::ErrorCode::Cancel)
                         };
                         if let Some(write) = done {
@@ -180,7 +174,7 @@ impl<I, O: credit::Origin> Book<'_, I, O, WORK_LANES> {
                     }
                 }
                 if let Some(expiry) = expiry {
-                    expiry.finish(mode);
+                    expiry.finish(mode.mode);
                 }
                 Deadline::Expired
             }

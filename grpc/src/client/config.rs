@@ -29,12 +29,6 @@ pub enum Field {
     InputBytes,
 }
 
-impl Field {
-    fn try_nonzero(self, value: usize) -> Result<NonZero<u32>, Bound<Self>> {
-        Bound::try_narrow(self, Bound::try_positive(self, value)?)
-    }
-}
-
 const DEFAULT_CALLS: NonZero<u32> = NonZero::<u32>::MIN.saturating_add(255);
 const DEFAULT_COMPLETED: NonZero<u32> = NonZero::<u32>::MIN.saturating_add(255);
 const DEFAULT_EVENTS: NonZero<u32> = NonZero::<u32>::MIN.saturating_add(8191);
@@ -69,11 +63,11 @@ impl Input {
         segments: usize,
         bytes: usize,
     ) -> Result<Self, Error> {
-        let segments = Field::InputSegments.try_nonzero(segments)?;
+        let segments = Bound::try_nonzero(Field::InputSegments, segments)?;
         Ok(Self {
-            completed: Field::CompletedResponses.try_nonzero(done)?,
-            events: Field::ResponseEvents.try_nonzero(events)?,
-            messages: Field::InputMessages.try_nonzero(messages)?,
+            completed: Bound::try_nonzero(Field::CompletedResponses, done)?,
+            events: Bound::try_nonzero(Field::ResponseEvents, events)?,
+            messages: Bound::try_nonzero(Field::InputMessages, messages)?,
             segments,
             bytes,
         })
@@ -81,14 +75,6 @@ impl Input {
 
     pub const fn completed(&self) -> usize {
         self.completed.get() as usize
-    }
-
-    pub const fn events(&self) -> usize {
-        self.events.get() as usize
-    }
-
-    pub const fn messages(&self) -> usize {
-        self.messages.get() as usize
     }
 
     pub const fn segments(&self) -> usize {
@@ -130,7 +116,7 @@ impl Output {
 
     pub fn try_new(messages: usize) -> Result<Self, Error> {
         Ok(Self {
-            messages: Field::OutputMessages.try_nonzero(messages)?,
+            messages: Bound::try_nonzero(Field::OutputMessages, messages)?,
         })
     }
 
@@ -185,20 +171,8 @@ impl Limits {
         input: Input,
         output: Output,
     ) -> Result<Self, Error> {
-        Self::try_parts(
-            Field::Calls.try_nonzero(calls)?,
-            Bound::try_count(Field::MessageBytes, bytes)?,
-            input,
-            output,
-        )
-    }
-
-    fn try_parts(
-        calls: NonZero<u32>,
-        bytes: capacity::Count,
-        input: Input,
-        output: Output,
-    ) -> Result<Self, Error> {
+        let calls = Bound::try_nonzero(Field::Calls, calls)?;
+        let bytes = Bound::try_count(Field::MessageBytes, bytes)?;
         let count = calls.get() as usize;
         let unary = Bound::try_count(Field::UnaryClaims, count + input.completed())?;
         let slots = Bound::try_count(Field::CompletionSlots, count + unary.get())?.get();
@@ -215,32 +189,6 @@ impl Limits {
             slots,
             input_max: inbound,
         })
-    }
-
-    pub fn try_calls(self, calls: usize) -> Result<Self, Error> {
-        Self::try_parts(
-            Field::Calls.try_nonzero(calls)?,
-            self.bytes,
-            self.input,
-            self.output,
-        )
-    }
-
-    pub fn try_bytes(self, bytes: usize) -> Result<Self, Error> {
-        Self::try_parts(
-            self.calls,
-            Bound::try_count(Field::MessageBytes, bytes)?,
-            self.input,
-            self.output,
-        )
-    }
-
-    pub fn try_input(self, input: Input) -> Result<Self, Error> {
-        Self::try_parts(self.calls, self.bytes, input, self.output)
-    }
-
-    pub fn try_output(self, output: Output) -> Result<Self, Error> {
-        Self::try_parts(self.calls, self.bytes, self.input, output)
     }
 
     pub const fn calls(&self) -> usize {

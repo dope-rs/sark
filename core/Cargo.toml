@@ -10,7 +10,6 @@ readme.workspace = true
 license.workspace = true
 
 [dependencies]
-dope-fiber.workspace = true
 dope-manifold.workspace = true
 dope-core.workspace = true
 dope-net.workspace = true

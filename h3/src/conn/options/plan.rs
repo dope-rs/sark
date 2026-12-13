@@ -43,50 +43,32 @@ use crate::{
     qpack::{decoder, decoder::state::State, encoder, ledger},
 };
 
-#[derive(Clone)]
-pub(super) struct Protocol {
-    pub(super) settings: frame::Settings,
-    pub(super) max_frame_bytes: usize,
-}
-
-#[derive(Clone)]
-pub(super) struct Streams {
-    pub(super) table: map::Plan,
-    pub(super) ready: map::Plan,
-}
-
-#[derive(Clone)]
-pub(super) struct Ingress {
-    pub(super) event_capacity: capacity::Count,
-    pub(super) retained_bytes: usize,
-    pub(super) segment_capacity: usize,
-}
-
-#[derive(Clone)]
-pub(super) struct Egress {
-    pub(super) write_capacity: Count<2>,
-    regular_writes: usize,
-    pub(super) wire_bytes: usize,
-    pub(super) resident_bytes: usize,
-}
-
-#[derive(Clone)]
-pub(super) struct Qpack {
-    pub(super) encoder_sections: packed::Plan<ledger::Id>,
-    pub(super) tables: plan::Plans,
-    pub(super) blocked: map::Plan,
-    pub(super) receive_credit_capacity: capacity::Count,
-    pub(super) max_field_section_bytes: usize,
-    pub(super) field_pool: pool::Layout,
-}
-
-#[derive(Clone)]
 pub struct Config {
-    pub(super) protocol: Protocol,
-    pub(super) streams: Streams,
-    pub(super) ingress: Ingress,
-    pub(super) egress: Egress,
-    pub(super) qpack: Qpack,
+    settings: frame::Settings,
+    max_frame_bytes: usize,
+    streams: map::Plan,
+    ready: map::Plan,
+    retained_bytes: usize,
+    segments: usize,
+    queues: Queues,
+    qpack: Qpack,
+}
+
+struct Queues {
+    events: capacity::Count,
+    credits: capacity::Count,
+    writes: Count<2>,
+    regular_writes: usize,
+    wire_bytes: usize,
+    resident_bytes: usize,
+}
+
+struct Qpack {
+    sections: packed::Plan<ledger::Id>,
+    tables: plan::Plans,
+    blocked: map::Plan,
+    field_section_bytes: usize,
+    fields: pool::Layout,
 }
 
 impl Config {
@@ -161,62 +143,55 @@ impl Config {
             error,
         })?;
         Ok(Self {
-            protocol: Protocol {
-                settings,
-                max_frame_bytes: protocol.max_frame_bytes,
-            },
-            streams: Streams { table, ready },
-            ingress: Ingress {
-                event_capacity: events,
-                retained_bytes: ingress.retained_bytes,
-                segment_capacity: segments,
-            },
-            egress: Egress {
-                write_capacity: writes,
+            settings,
+            max_frame_bytes: protocol.max_frame_bytes,
+            streams: table,
+            ready,
+            retained_bytes: ingress.retained_bytes,
+            segments,
+            queues: Queues {
+                events,
+                credits,
+                writes,
                 regular_writes: write::regular_limit(writes.get(), 64),
                 wire_bytes: egress.wire_bytes,
                 resident_bytes: egress.resident_bytes,
             },
             qpack: Qpack {
-                encoder_sections: sections,
+                sections,
                 tables,
                 blocked,
-                receive_credit_capacity: credits,
-                max_field_section_bytes: ingress.field_section_bytes,
-                field_pool: fields,
+                field_section_bytes: ingress.field_section_bytes,
+                fields,
             },
         })
     }
 
     pub fn settings(&self) -> &frame::Settings {
-        &self.protocol.settings
+        &self.settings
     }
 
     pub(crate) fn set_connect(&mut self) {
-        self.protocol.settings.enable();
+        self.settings.enable();
     }
 
     pub(crate) const fn stream_plan(&self) -> map::Plan {
-        self.streams.table
+        self.streams
     }
 
     pub(crate) const fn write_limit(&self) -> usize {
-        self.egress.regular_writes
+        self.queues.regular_writes
     }
 
     pub(crate) const fn windows(&self) -> (usize, usize) {
-        (self.ingress.retained_bytes, self.protocol.max_frame_bytes)
+        (self.retained_bytes, self.max_frame_bytes)
     }
 
     pub(crate) const fn ready_plan(&self) -> map::Plan {
-        self.streams.ready
+        self.ready
     }
 
-    pub const fn footprint(&self) -> plan::Footprint {
-        self.qpack.tables.footprint()
-    }
-
-    pub fn build<'d, P, A, H>(self) -> Result<conn::Connection<'d, P, A, H>, options::Error>
+    pub fn build<'d, P, A, H>(&self) -> Result<conn::Connection<'d, P, A, H>, options::Error>
     where
         P: rules::Policy,
         A: rules::Push,
@@ -227,8 +202,8 @@ impl Config {
     }
 
     /// Builds from an owning driver's already acquired entropy.
-    pub fn build_seeded<'d, P, A, H>(
-        self,
+    pub(crate) fn build_seeded<'d, P, A, H>(
+        &self,
         seed: hash::Seed,
     ) -> Result<conn::Connection<'d, P, A, H>, options::Error>
     where
@@ -236,59 +211,52 @@ impl Config {
         A: rules::Push,
         H: block::Initial,
     {
-        let Self {
-            protocol,
-            streams,
-            ingress,
-            egress,
-            qpack,
-        } = self;
-        let table = table::Table::try_new(streams.ready, streams.table.capacity())?;
+        let table = table::Table::try_new(self.ready, self.streams.capacity())?;
+        let qpack = &self.qpack;
         let blocked = blocked::Blocked::try_new(qpack.blocked)?;
-        let fields =
-            Writer::<P::Block>::try_layout(qpack.field_pool, qpack.max_field_section_bytes)
-                .map_err(|(capacity, error)| options::Error::Pool {
-                    slots: qpack.field_pool.slots() as usize,
-                    capacity,
-                    error,
-                })?;
+        let fields = Writer::<P::Block>::try_layout(qpack.fields, qpack.field_section_bytes)
+            .map_err(|(capacity, error)| options::Error::Pool {
+                slots: qpack.fields.slots() as usize,
+                capacity,
+                error,
+            })?;
         let state = conn::QpackState {
             qpack_encoder: encoder::State::try_plan(
-                qpack.tables.encoder(),
-                qpack.encoder_sections,
+                qpack.tables.encoder,
+                qpack.sections.clone(),
                 seed,
             )?,
             pending_encoder: None,
             qpack_decoder: decoder::Decoder::try_plans(
-                qpack.max_field_section_bytes,
-                qpack.tables.decoder(),
+                qpack.field_section_bytes,
+                qpack.tables.decoder,
                 fields,
             )?,
             feedback: State::new(),
             blocked,
         };
+        let queues = &self.queues;
         let session = conn::SessionState::new(
-            streams.table,
+            self.streams,
             if H::REQUEST {
-                egress.resident_bytes
+                queues.resident_bytes
             } else {
-                ingress.retained_bytes
+                self.retained_bytes
             },
         );
-        let waiters = wait::Table::try_new(streams.ready)?;
-        let credits = ring::Fifo::try_new(qpack.receive_credit_capacity)?;
-        let events = ring::Fifo::try_new(ingress.event_capacity)?;
-        let writes =
-            group::Ledger::try_new(egress.write_capacity).map_err(options::Error::Queue)?;
+        let waiters = wait::Table::try_new(self.ready)?;
+        let credits = ring::Fifo::try_new(queues.credits)?;
+        let events = ring::Fifo::try_new(queues.events)?;
+        let writes = group::Ledger::try_new(queues.writes).map_err(options::Error::Queue)?;
         let segments = segments::raw::Header::try_new(segments::Plan {
-            segments: ingress.segment_capacity,
-            chains: ingress.segment_capacity / 2,
+            segments: self.segments,
+            chains: self.segments / 2,
         })?;
         Ok(conn::Connection {
             settings: conn::Settings {
-                local_settings: protocol.settings,
+                local_settings: self.settings.clone(),
                 peer_settings: None,
-                max_frame_size: protocol.max_frame_bytes,
+                max_frame_size: self.max_frame_bytes,
             },
             qpack: state,
             session,
@@ -298,14 +266,14 @@ impl Config {
                 receive_credits: credits,
                 events,
                 cancellations: 0,
-                budget: conn::ByteBudget::new(ingress.retained_bytes),
+                budget: conn::ByteBudget::new(self.retained_bytes),
                 segments,
                 data_credit: conn::CreditMode::Open,
             },
             queues: write::Queues {
                 writes,
-                regular_write_limit: egress.regular_writes,
-                write_budget: budget::WriteBudget::new(egress.wire_bytes, egress.resident_bytes),
+                regular_write_limit: queues.regular_writes,
+                write_budget: budget::WriteBudget::new(queues.wire_bytes, queues.resident_bytes),
             },
             validation: marker::PhantomData,
         })

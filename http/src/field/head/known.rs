@@ -8,7 +8,6 @@ pub(in crate::field) const TE: &str = "te";
 pub(in crate::field) const KEEP_ALIVE: &str = "keep-alive";
 pub(in crate::field) const PROXY_CONNECTION: &str = "proxy-connection";
 pub(in crate::field) const UPGRADE: &str = "upgrade";
-pub(in crate::field) const CONTENT_TYPE: &str = "content-type";
 
 pub(in crate::field) struct Known<'a>(&'a [&'a [&'a str]]);
 
@@ -41,7 +40,7 @@ pub(in crate::field) const NAMES: Known<'_> = Known(&[
     &["forwarded"],
     &[CONNECTION, KEEP_ALIVE, "set-cookie", "user-agent"],
     &["retry-after"],
-    &["cache-status", CONTENT_TYPE, "max-forwards"],
+    &["cache-status", "content-type", "max-forwards"],
     &[
         "accept-ranges",
         "authorization",

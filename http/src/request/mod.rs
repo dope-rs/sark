@@ -280,16 +280,8 @@ impl Target {
         ((self.packed_start_form_plus_one.get() - 1) >> Self::FORM_BITS) as usize
     }
 
-    pub const fn len(self) -> usize {
-        self.len as usize
-    }
-
-    pub const fn is_empty(self) -> bool {
-        self.len == 0
-    }
-
     pub const fn end(self) -> usize {
-        self.start() + self.len()
+        self.start() + self.len as usize
     }
 
     pub fn get(self, input: &[u8]) -> Option<&[u8]> {
@@ -414,10 +406,6 @@ impl Layout {
             Form::Asterisk | Form::Authority => Some(b"*"),
             Form::Path | Form::Extended => self.route?.get(owner),
         }
-    }
-
-    pub fn authority_in(self, owner: &[u8]) -> Option<&[u8]> {
-        self.authority()?.get(owner)
     }
 
     pub const fn require(self) -> Result<Self, Error> {

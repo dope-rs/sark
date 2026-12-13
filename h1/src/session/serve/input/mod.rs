@@ -203,7 +203,7 @@ pub(super) fn buffer_task<
     Line,
     O,
 >(
-    head: &serve::RequestHead<&O, R>,
+    head: &serve::RequestHead<'_, &O, R>,
     id: request::Id<'d>,
     complete: super::Received<'ranges, 'pages, 'd, R::Codec>,
     scan: serve::Scan<'d, R::Codec>,

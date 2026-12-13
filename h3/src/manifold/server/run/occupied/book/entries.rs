@@ -4,20 +4,27 @@ use crate::{
     manifold::{
         Phase,
         encoder::pending::Initial,
-        requests::{self, Error, Tag},
-        server::{rotation, run},
+        requests::{self, Tag},
+        server::{failure::Build, rotation, run, startup},
     },
 };
+use dope::core::driver::schedule::clock::Moment;
 use dope_quic::{stream::release, wire::stream};
 use o3::{
-    alloc,
-    depot::{arena::slab::key, capacity, map},
+    buffer::segments,
+    depot::{
+        arena::slab::key,
+        map::{self, keyed::exact::phase},
+    },
 };
 use sark_core::{
     body::credit::{self, Discard},
     duplex,
     life::{self, Outcome},
-    manifold::schedule::{Insert, Records},
+    manifold::schedule::{
+        Insert, Records,
+        seat::exchange::{Bound, Clock, Policy, Streams},
+    },
 };
 use sark_http::payload::response::{Method, dispatch::chunk::Chunk, status::Code};
 use std::{ops::ControlFlow, pin::Pin};
@@ -28,16 +35,64 @@ pub(in crate::manifold) struct Entries<
     M: release::Mode,
     const ID: u8,
     O: credit::Origin,
+    E: Clock<'d>,
 > {
-    rows: Records<key::Handle<Tag>, Slot<'d, A, M, ID, O>, { super::LANES }, capacity::Count>,
+    pub(in crate::manifold) rows:
+        Streams<key::Handle<Tag>, Slot<'d, A, M, ID, O>, { super::LANES }, E>,
+    buffers: run::Buffers<'d>,
 }
 
-impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, O: credit::Origin>
-    Entries<'d, A, M, ID, O>
+type Input<'a, 'd, A, M, const ID: u8, O, E> =
+    (run::Occupied<'a, 'd, A, M, ID, O, E>, &'a run::Buffers<'d>);
+
+pub(in crate::manifold::server) struct Free<
+    'a,
+    'd,
+    A: run::Application<'d, ID>,
+    M: release::Mode,
+    const ID: u8,
+    O: credit::Origin,
+    E: Clock<'d>,
+> {
+    id: requests::Id,
+    row: Bound<'a, 'd, key::Handle<Tag>, Slot<'d, A, M, ID, O>, { super::LANES }, E, phase::Vacant>,
+}
+type Pick<'a, 'd, A, M, const ID: u8, O, E> = ControlFlow<
+    run::Occupied<'a, 'd, A, M, ID, O, E>,
+    Result<Free<'a, 'd, A, M, ID, O, E>, ErrorCode>,
+>;
+
+impl<
+    'd,
+    A: run::Application<'d, ID>,
+    M: release::Mode,
+    const ID: u8,
+    O: credit::Origin,
+    E: Clock<'d>,
+> Entries<'d, A, M, ID, O, E>
 {
-    pub(super) fn try_new(rows: map::Plan, limit: capacity::Count) -> Result<Self, alloc::Error> {
+    pub(super) fn try_new(
+        plan: &startup::Setup,
+        policy: &impl Policy<'d, State = E>,
+    ) -> Result<Self, Build> {
+        let rows = Records::try_new(
+            plan.protocol.ready_plan(),
+            plan.protocol.stream_plan().capacity(),
+        )
+        .map_err(Build::Requests)?;
+        let cap = plan.chunks.get();
+        let buffers = run::Buffers {
+            request: plan.request,
+            connection: plan.connection,
+            segments: segments::raw::Inbox::try_new(segments::Plan {
+                segments: cap,
+                chains: cap / 2,
+            })
+            .map_err(Build::Requests)?,
+        };
         Ok(Self {
-            rows: Records::try_new(rows, limit)?,
+            rows: Streams::try_attach(rows, policy).map_err(Build::Deadlines)?,
+            buffers,
         })
     }
 
@@ -45,38 +100,41 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, O: credit:
         &mut self,
         id: Option<requests::Id>,
         rotation: &impl rotation::State<'d>,
+        now: Moment<'d>,
     ) -> Result<ControlFlow<bool, requests::Id>, ErrorCode> {
-        let fresh = match id {
-            Some(id) => match self.rows.entry(id.entry()) {
-                Ok(map::Entry::Occupied(row)) => {
-                    return Ok(ControlFlow::Break(row.get().finished));
-                }
-                Ok(map::Entry::Vacant(row)) => Ok((id, row)),
-                Err(error) => Err(refusal(error)),
-            },
-            None => Err(ErrorCode::Internal),
+        let fresh = match self.pick(id) {
+            ControlFlow::Break(row) => return Ok(ControlFlow::Break(row.finished)),
+            ControlFlow::Continue(fresh) => fresh,
         };
         if let Err(rotation::Admission::Draining { .. }) = rotation.accepting() {
             return Err(ErrorCode::RequestRejected);
         }
-        let (id, row) = fresh?;
-        row.insert(Slot::new::<false>(id));
+        let free = fresh?;
+        let id = free.id;
+        free.insert(Some(now));
         Ok(ControlFlow::Continue(id))
     }
 
-    pub(in crate::manifold) fn reserve(
+    pub(in crate::manifold::server) fn pick(
         &mut self,
         id: Option<requests::Id>,
-    ) -> Result<run::Occupied<'_, 'd, A, M, ID, O>, ErrorCode> {
-        let id = id.ok_or(ErrorCode::Internal)?;
-        let row = self.rows.try_vacant(id.entry()).map_err(refusal)?;
-        Ok(run::Occupied::from(row.insert(Slot::new::<true>(id))))
+    ) -> Pick<'_, 'd, A, M, ID, O, E> {
+        ControlFlow::Continue(match id {
+            Some(id) => match self.rows.select(id.entry()) {
+                Ok(map::Entry::Occupied(row)) => {
+                    return ControlFlow::Break(run::Occupied::from(row));
+                }
+                Ok(map::Entry::Vacant(row)) => Ok(Free { id, row }),
+                Err(error) => Err(refusal(error)),
+            },
+            None => Err(ErrorCode::Internal),
+        })
     }
 
     pub(in crate::manifold) fn selected(
         &mut self,
         key: key::Handle<Tag>,
-    ) -> Option<run::Occupied<'_, 'd, A, M, ID, O>> {
+    ) -> Option<run::Occupied<'_, 'd, A, M, ID, O, E>> {
         self.rows.occupied(key).map(run::Occupied::from)
     }
 
@@ -84,16 +142,16 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, O: credit:
         &mut self,
         owner: Option<requests::Identity>,
         finished: bool,
-    ) -> Option<run::Occupied<'_, 'd, A, M, ID, O>> {
-        let mut entry = self.selected(owner?.entry()?)?;
+    ) -> Option<Input<'_, 'd, A, M, ID, O, E>> {
+        let mut entry = run::Occupied::from(self.rows.occupied(owner?.entry()?)?);
         if finished {
             entry.finished = true;
         }
-        Some(entry)
+        Some((entry, &self.buffers))
     }
 
     pub(in crate::manifold) fn phase(&self, owner: requests::Identity) -> Phase {
-        match owner.entry().and_then(|key| self.rows.get(key)) {
+        match owner.entry().and_then(|key| self.rows.rows().get(key)) {
             Some(slot) if slot.identity == owner => slot.entry.phase(),
             _ => Phase::Missing,
         }
@@ -102,24 +160,14 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, O: credit:
     pub(in crate::manifold) fn reserved(&self) -> impl Iterator<Item = requests::Identity> + '_ {
         use run::Entry;
         self.rows
+            .rows()
             .values()
             .filter_map(|slot| matches!(&slot.entry, Entry::Reserved).then_some(slot.identity))
     }
 
-    pub(in crate::manifold) fn entry(
-        &mut self,
-        id: requests::Id,
-    ) -> Result<run::Occupied<'_, 'd, A, M, ID, O>, Error> {
-        let selected = self.selected(id.entry()).ok_or(Error::Lookup)?;
-        if selected.identity != id.identity() {
-            return Err(Error::Identity);
-        }
-        Ok(selected)
-    }
-
     pub(in crate::manifold::server::run) fn front<const WAIT: bool>(
         &mut self,
-    ) -> Option<run::Occupied<'_, 'd, A, M, ID, O>> {
+    ) -> Option<run::Occupied<'_, 'd, A, M, ID, O, E>> {
         self.rows
             .front(super::lane_index::<WAIT>())
             .map(run::Occupied::from)
@@ -132,7 +180,7 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, O: credit:
     }
 
     pub(in crate::manifold) fn is_empty<const WAIT: bool>(&self) -> bool {
-        self.rows.is_vacant(super::lane_index::<WAIT>())
+        self.rows.rows().is_vacant(super::lane_index::<WAIT>())
     }
 
     /// Removes every resident entry through its canonical queue membership,
@@ -148,8 +196,10 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, O: credit:
         L: life::Mode<C, stream::Id, Retention = M>,
     {
         use run::Entry;
-        let mut indices = 0..self.rows.capacity();
-        while let Some(row) = self.rows.scan(&mut indices) {
+        let mut indices = 0..self.rows.rows().capacity();
+        while !self.rows.rows().is_empty()
+            && let Some(row) = self.rows.scan(&mut indices)
+        {
             let slot = row.remove();
             let flow = {
                 use life::exchange::Id;
@@ -172,8 +222,8 @@ impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, O: credit:
             flow.retire(life, Outcome::Cancelled);
         }
         Residual {
-            entries: self.rows.len(),
-            ready: usize::from(self.rows.has_work()),
+            entries: self.rows.rows().len(),
+            ready: usize::from(self.rows.rows().has_work()),
         }
     }
 }
@@ -208,19 +258,30 @@ fn refusal(error: Insert<key::Handle<Tag>>) -> ErrorCode {
     }
 }
 
-impl<'d, A: run::Application<'d, ID>, M: release::Mode, const ID: u8, O: credit::Origin>
-    Slot<'d, A, M, ID, O>
+impl<
+    'a,
+    'd,
+    A: run::Application<'d, ID>,
+    M: release::Mode,
+    const ID: u8,
+    O: credit::Origin,
+    E: Clock<'d>,
+> Free<'a, 'd, A, M, ID, O, E>
 {
-    fn new<const STOPPED: bool>(id: requests::Id) -> Self {
-        Self {
-            identity: id.identity(),
+    pub(in crate::manifold::server) fn insert(
+        self,
+        now: Option<Moment<'d>>,
+    ) -> run::Occupied<'a, 'd, A, M, ID, O, E> {
+        let value = Slot {
+            identity: self.id.identity(),
             finished: false,
             method: Method::Other,
-            entry: if STOPPED {
+            entry: if now.is_none() {
                 run::Entry::Stopped
             } else {
                 run::Entry::Reserved
             },
-        }
+        };
+        run::Occupied::from(self.row.insert(value, now))
     }
 }

@@ -4,7 +4,6 @@ use crate::{
     server::{
         ParsedHead, RequestHead, Vacant,
         lane::Plan,
-        payload,
         response::opening::Duplex,
         task::{
             self, Admitted, Connection, Product, Request, Tasks, Value, WORK_LANES, Waiting,
@@ -35,7 +34,7 @@ use sark_core::{
         self,
         schedule::{Runtime, WorkClass},
         stream::Boundary,
-        task::{Charge, Handler, Storage, response::StreamSlot},
+        task::{Charge, Handler},
     },
     request,
     route::{self, guard::Guard},
@@ -44,6 +43,7 @@ use sark_http::{
     method::Method,
     request::{Id, Seq},
 };
+use sark_task::{Storage, StreamSlot};
 use std::{convert::Infallible, ops::ControlFlow};
 
 /// Exclusive connection and request store while dispatching one admitted HEAD.
@@ -108,7 +108,7 @@ impl<'a, 'row, 'meta, 'work, 'd, I, O: Origin, X: Plan<'d>, const N: usize>
             self.turn
                 .observe_head(self.key, self.boundary, start.is_ok());
         }
-        start.map_err(|error| payload::Error::Body(error).code())
+        start.map_err(|error| numbers::ErrorCode::CODES.body(&error))
     }
 }
 

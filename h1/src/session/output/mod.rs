@@ -1,33 +1,38 @@
-mod active;
 mod activity;
 mod response;
 mod sealed;
+mod turn;
 
-pub use active::Active;
 pub use activity::Activity;
 pub use response::Response;
 pub(in crate::session::output) use sealed::Sealed;
+pub use turn::Turn;
 
+use core::convert::Infallible;
 use dope::{
-    core::driver::{self, route::Identity, schedule::app},
-    manifold::network::{listener::conn, wire::Spec},
+    core::{
+        driver::{route::Identity, schedule::app},
+        io::transfer,
+    },
+    manifold::network::{conn::egress, listener::conn, wire::Spec},
 };
-use dope_fiber::task::context::{self, Continue};
+use dope_fiber::task::{
+    context::{self, Continue},
+    storage::fixed::Id,
+};
 use o3::{
-    buffer::{segments::scatter, storage::inline, write},
+    buffer::{resident::bound::Bound, segments::scatter, storage::inline, write},
     depot::arena::slab,
-    mem::slot,
+    mem::{self, slot},
 };
-use sark_core::{
-    life::{self, audit::Snapshot, exchange, sequence},
-    manifold::task::Quota,
-};
-use sark_http::{field::date, payload::response::dispatch::chunk::Chunk};
+use sark_core::life::{self, audit::Snapshot, exchange, sequence};
+use sark_http::payload::response::dispatch::chunk::Chunk;
+use sark_task::Quota;
 
 use crate::{
     Content,
     server::deadline::Head,
-    session::{self, Completion, Dispatch, Output, Step, request::Pending, serve::Started},
+    session::{self, Completion, Dispatch, Output, Step, request, serve::Started},
     wire::{
         head::Connection,
         output::{Grant, Written},
@@ -43,6 +48,7 @@ const PREFIX_CAPACITY: usize = size_of::<usize>() * 2 + CRLF.len();
 /// One allocation-free H1 chunk frame retaining the original body owner.
 #[doc(hidden)]
 type Frame<'d> = scatter::ChargedParts<'d, PREFIX_CAPACITY, { CRLF.len() }, { TERMINATOR.len() }>;
+type Pending<'d, B, T> = (egress::NonEmpty<Content<'d, Frame<'d>>, B>, T);
 
 pub trait Encode {
     type Frame;
@@ -138,17 +144,78 @@ impl From<bool> for Polling<'_, '_> {
     }
 }
 
-pub struct Turn<'a, 'd, L, Native> {
-    pub(in crate::session) life: &'a mut L,
-    pub(in crate::session) clock: &'a date::Clock,
-    pub(in crate::session) ctx: &'a mut Native,
-    pub(in crate::session) driver: &'a mut driver::Local<'d>,
+pub struct Active<I, P = Infallible> {
+    key: Option<I>,
+    pending: mem::raw::Storage<P>,
+}
+
+const _: () = assert!(size_of::<mem::raw::Storage<Infallible>>() == 0);
+
+impl<I, P> Default for Active<I, P> {
+    fn default() -> Self {
+        Self {
+            key: None,
+            pending: mem::raw::Storage::new(()),
+        }
+    }
+}
+
+impl<I, P> Activity for Active<I, P> {
+    type Key = I;
+
+    fn key(&self) -> Option<&I> {
+        self.key.as_ref()
+    }
+
+    fn park(&mut self, never: Infallible) {
+        match never {}
+    }
+}
+
+impl<'s, 'd, D, P> Activity<Id<'s, 'd, D>> for Active<Id<'s, 'd, D>, P> {
+    type Key = Id<'s, 'd, D>;
+
+    fn key(&self) -> Option<&Self::Key> {
+        <Self as Activity>::key(self)
+    }
+
+    fn park(&mut self, key: Self::Key) {
+        self.key = Some(key);
+    }
+}
+
+impl<'d, Key, B: Bound, Tag: Copy> Active<Key, Pending<'d, B, Tag>> {
+    pub fn audit(&self) -> (usize, usize) {
+        let count = usize::from(self.key.is_some());
+        let bytes = match self.pending.get() {
+            Some((value, _)) => transfer::Len::from_nonzero(value.geometry().wire()).into_raw(),
+            None => 0,
+        };
+        (count, bytes)
+    }
+
+    pub fn cancel<ID: Identity, L>(
+        &mut self,
+        life: &mut L,
+        session: &mut L::Session,
+        id: conn::Id<'d, ID>,
+    ) where
+        L: sequence::Mode<conn::Id<'d, ID>, TransportTag = Tag>,
+    {
+        if let Some(value) = self.pending.occupied() {
+            let tag = value.get().1;
+            value.clear();
+            if let Some((owner, charge)) = life.transport(id, tag) {
+                life.unstage(session, owner, charge);
+            }
+        }
+    }
 }
 
 pub struct Proof<'step, const LIVE: bool>(pub(in crate::session) slot::Resume<'step, LIVE>);
 
 pub struct Progress<'a, Key, Session, V> {
-    action: active::Action<V>,
+    action: turn::Action<V>,
     key: &'a mut Option<Key>,
     connect: &'a mut Connection,
     session: &'a mut Session,
@@ -207,7 +274,7 @@ where
     pub(in crate::session) fn idle(
         self,
         turn: &mut session::Turn<'_, 'd, D, ID, W, L>,
-        state: impl Pending<D::Request>,
+        state: impl request::Pending<D::Request>,
         input: &mut crate::Cursor<'_, '_>,
         life: &mut L,
         started: Option<Started>,

@@ -6,14 +6,8 @@ use dope_quic::{
     conn::stream::resident,
     wire::stream::{self, Kind},
 };
-use o3::{
-    buffer::segments,
-    depot::{arena::slab::key, heap::keyed},
-};
-use sark_core::{
-    body::{self, credit},
-    duplex::machine,
-};
+use o3::{buffer::segments, depot::arena::slab::key};
+use sark_core::{body::flow::Failure, duplex::machine};
 
 use crate::{frame::ErrorCode, stream::Target};
 
@@ -21,12 +15,6 @@ pub(in crate::manifold) mod exchange;
 
 #[derive(Debug)]
 pub enum Tag {}
-
-impl From<keyed::Error<key::Handle<Tag>>> for ErrorCode {
-    fn from(_: keyed::Error<key::Handle<Tag>>) -> Self {
-        Self::Internal
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::manifold) struct Identity {
@@ -105,45 +93,20 @@ const _: () = {
 };
 
 /// One refused request, classified at its rejection site.
-/// Phase-only rejection sites map every observed phase to the same internal failure.
 #[derive(Debug)]
 pub(in crate::manifold) enum Error {
-    Lookup,
-    Identity,
-    Body(body::Error),
     Segments(segments::Error),
     Duplex(machine::FinishError),
-    Dispatch,
 }
 
 impl Error {
-    pub(in crate::manifold) fn code(self) -> ErrorCode {
+    pub(in crate::manifold) fn code(&self) -> ErrorCode {
         match self {
-            Self::Segments(error) => ErrorCode::CODES.segments(&error),
-            Self::Body(error) => ErrorCode::CODES.body(&error),
+            Self::Segments(error) => ErrorCode::CODES.reject(error.reject()),
             Self::Duplex(machine::FinishError::Finished | machine::FinishError::Closed) => {
                 ErrorCode::Message
             }
-            Self::Lookup | Self::Identity | Self::Dispatch => ErrorCode::Internal,
         }
-    }
-}
-
-impl From<credit::Error> for Error {
-    fn from(error: credit::Error) -> Self {
-        Self::Body(body::Error::Credit(error))
-    }
-}
-
-impl From<body::Error> for Error {
-    fn from(error: body::Error) -> Self {
-        Self::Body(error)
-    }
-}
-
-impl From<machine::FinishError> for Error {
-    fn from(error: machine::FinishError) -> Self {
-        Self::Duplex(error)
     }
 }
 

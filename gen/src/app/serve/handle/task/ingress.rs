@@ -50,7 +50,7 @@ pub(super) fn build(
         true,
         Some((&entries, &reject)),
     );
-    let [rejected, closed] = names.lives(["__h3_body_rejected", "__h3_head_closed"]);
+    let [rejected] = names.lives(["__h3_body_rejected"]);
     if context
         .plan
         .entries
@@ -59,13 +59,7 @@ pub(super) fn build(
     {
         select = quote! {
             let #code = #rejected: { #select };
-            return #native.fail_start::<false, _>(#root, #code);
-        };
-    }
-    if !context.plan.entries.is_empty() {
-        select = quote! {
-            let #code = #closed: { #select };
-            #native.fail_start::<true, _>(#root, #code);
+            #native.fail_start(#root, #code);
         };
     }
     let state = context
@@ -124,7 +118,7 @@ fn h3_entry(
         "__response",
         "__code",
     ]);
-    let [rejected, closed] = names.lives(["__h3_body_rejected", "__h3_head_closed"]);
+    let [rejected] = names.lives(["__h3_body_rejected"]);
     let admit = (!matches!(item.mode, serve::Mode::Duplex { .. })).then(|| {
         let buffer = if item.kind == spec::Kind::Fiber {
             quote!(<<#schema as #core::route::Own<
@@ -231,9 +225,8 @@ fn h3_entry(
     };
     quote! {
         #admit
-        if let ::core::result::Result::Err(#code) = #native.admitted(&#root, #boundary) {
-            break #closed #code;
-        }
+        let mut #root = #root;
+        #native.admitted(&mut #root, #boundary);
         #guarded
         #init
     }

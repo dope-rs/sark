@@ -68,8 +68,11 @@ impl<'a, 'd> Prepared<'a, 'd> {
         let trailing = body.map(|body| Entry::new(body.plan.into_content(), boundary));
         if let Some(entry) = trailing.as_ref()
             && regular.is_err()
-            && let Err(error) =
-                fault::Overflow::try_add(self.fields.content.retained(), entry.content.retained())
+            && let Err(error) = self
+                .fields
+                .content
+                .retained()
+                .try_add(entry.content.retained())
         {
             self.discard();
             return Err(Refusal::Fatal(conn::Error::Retention(error)));

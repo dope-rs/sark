@@ -31,12 +31,6 @@ pub struct Cursor {
     state: State,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Progress {
-    consumed: usize,
-    decoded: usize,
-}
-
 impl Cursor {
     pub const fn new(len: usize, encoding: Encoding) -> Self {
         Self {
@@ -73,7 +67,7 @@ impl Cursor {
         }
     }
 
-    pub fn feed_count(&mut self, input: &[u8]) -> Result<Progress, decoder::Error> {
+    pub fn feed_count(&mut self, input: &[u8]) -> Result<(), decoder::Error> {
         let consumed = input.len().min(self.remaining);
         let payload = &input[..consumed];
         let (state, decoded) = match self.state {
@@ -90,7 +84,7 @@ impl Cursor {
         &mut self,
         input: &[u8],
         sink: W,
-    ) -> Result<(Progress, W), decoder::Failure<W, W::Error>> {
+    ) -> Result<(usize, W), decoder::Failure<W, W::Error>> {
         let consumed = input.len().min(self.remaining);
         let payload = &input[..consumed];
         let (state, sink, decoded) = match self.state {
@@ -111,17 +105,14 @@ impl Cursor {
                 (State::Plain, sink, consumed)
             }
         };
-        let progress = match self.advance(consumed, decoded, state) {
-            Ok(progress) => progress,
-            Err(cause) => {
-                return Err(decoder::Failure {
-                    sink,
-                    cause: decoder::DecodeError::InvalidEncoding(cause),
-                    progress: decoder::Progress::new(consumed, decoded),
-                });
-            }
-        };
-        Ok((progress, sink))
+        if let Err(cause) = self.advance(consumed, decoded, state) {
+            return Err(decoder::Failure {
+                sink,
+                cause: decoder::DecodeError::InvalidEncoding(cause),
+                progress: decoder::Progress::new(consumed, decoded),
+            });
+        }
+        Ok((consumed, sink))
     }
 
     pub fn finish(self) -> Result<usize, decoder::Error> {
@@ -139,7 +130,7 @@ impl Cursor {
         consumed: usize,
         decoded: usize,
         state: State,
-    ) -> Result<Progress, decoder::Error> {
+    ) -> Result<(), decoder::Error> {
         if decoded > u32::MAX as usize {
             return Err(decoder::Error);
         }
@@ -151,20 +142,7 @@ impl Cursor {
         self.remaining -= consumed;
         self.decoded_len = total;
         self.state = state;
-        Ok(Progress {
-            consumed,
-            decoded: decoded as usize,
-        })
-    }
-}
-
-impl Progress {
-    pub const fn consumed(self) -> usize {
-        self.consumed
-    }
-
-    pub const fn decoded(self) -> usize {
-        self.decoded
+        Ok(())
     }
 }
 

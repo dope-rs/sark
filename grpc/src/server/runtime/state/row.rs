@@ -1,16 +1,16 @@
 use crate::Key;
 use crate::{
-    Code, FieldPlan, Retained, message,
-    protocol::{request, section::Destination},
+    Code, FieldPlan, message,
+    protocol::request,
     server::{
         BLOCKED, Connection, OUTPUT, SEMANTIC, call, config::Limits, input, output::Headers,
         runtime::state,
     },
 };
-use o3::depot::queue::{indexed::lanes::Position, pool};
-use sark_core::{
-    deadline::Book as _,
-    manifold::{schedule, stream::Boundary},
+use o3::depot::queue::indexed::lanes::Position;
+use sark_core::manifold::{
+    schedule::{self, seat},
+    stream::Boundary,
 };
 use sark_h2::{
     conn::{self, event},
@@ -19,14 +19,27 @@ use sark_h2::{
 };
 use sark_http::field::metadata::section::{rules::RawSelection, state::decode::Head};
 
-type Entry<'a, 'd, G> = schedule::Occupied<'a, Key, call::State<'d, G>, conn::DataBlock>;
-
-pub(super) struct Row<'a, 'bank, 'd, G: call::Application<'d>> {
+pub(super) struct Row<'a, 'bank, 'd, G: call::Application<'d>, D = seat::Timer<'a, 'd>> {
     pub(super) io: &'a mut state::Io<'d>,
-    pub(super) deadlines: &'a mut state::Deadlines<'d>,
-    pub(super) row: Entry<'a, 'd, G>,
+    pub(super) row:
+        seat::Occupied<'a, Key, call::State<'d, G>, conn::DataBlock, { schedule::LANES }, D>,
     pub(super) position: Position<'a, state::Queues<'bank, 'd>>,
     pub(super) limits: &'a Limits,
+}
+
+type Cleared<'a, 'bank, 'd, G> = Row<'a, 'bank, 'd, G, seat::Disarmed>;
+
+impl<'a, 'bank, 'd, G: call::Application<'d>> From<Row<'a, 'bank, 'd, G>>
+    for Cleared<'a, 'bank, 'd, G>
+{
+    fn from(call: Row<'a, 'bank, 'd, G>) -> Self {
+        Self {
+            io: call.io,
+            row: call.row.disarm(),
+            position: call.position,
+            limits: call.limits,
+        }
+    }
 }
 
 impl<'bank, 'd, G: call::Application<'d>> Row<'_, 'bank, 'd, G> {
@@ -64,45 +77,6 @@ impl<'bank, 'd, G: call::Application<'d>> Row<'_, 'bank, 'd, G> {
         }
     }
 
-    pub(super) fn clear<const EXPIRED: bool, E: event::Evidence>(
-        &mut self,
-        native: &mut Connection<'d, E, impl RawSelection>,
-    ) -> Option<Headers> {
-        let key = self.row.key();
-        if !EXPIRED {
-            self.deadlines.cancel(key);
-        }
-        if native.egress().discard(key).is_continue() {
-            self.row.wake_egress();
-        }
-        let mut released = false;
-        let phase = Self::clear_row::<false>(
-            self.io,
-            &mut self.position,
-            self.row.get_mut(),
-            &mut released,
-        );
-        if released {
-            self.io.work.released(self.limits.calls.get() as usize);
-        }
-        phase
-    }
-
-    pub(super) fn fail<const EXPIRED: bool, E: event::Evidence>(
-        mut self,
-        native: &mut Connection<'d, E, impl RawSelection>,
-        code: Code,
-    ) {
-        let Some(phase) = self.clear::<EXPIRED, _>(native) else {
-            let key = self.row.key();
-            self.row.discard();
-            native.egress().cancel(key, ErrorCode::InternalError);
-            return;
-        };
-        *self.row.get_mut() = call::State::Status { code, phase };
-        self.row.activate(schedule::Activation::control(None));
-    }
-
     pub(super) fn stage(
         &mut self,
         chunk: event::DataPayload<'d>,
@@ -111,71 +85,31 @@ impl<'bank, 'd, G: call::Application<'d>> Row<'_, 'bank, 'd, G> {
         let call::State::Input { input, .. } = self.row.get_mut() else {
             return Ok(());
         };
-        let limits = self.limits.input();
-        let lane = self.position.first();
-        if Self::admit(
-            input,
-            lane,
-            &mut self.io.input_bytes,
-            chunk,
-            boundary,
-            limits.stream_wire(),
-            limits.wire(),
-        )? {
-            self.position.ready().set(SEMANTIC);
-        }
-        Ok(())
-    }
-
-    fn admit(
-        input: &mut input::Input<'d, G::Trailers>,
-        mut lane: pool::Lane<'_, event::DataPayload<'d>>,
-        total: &mut usize,
-        chunk: event::DataPayload<'d>,
-        boundary: Boundary,
-        local: usize,
-        limit: usize,
-    ) -> Result<bool, Code> {
         if matches!(input.boundary, Boundary::End) {
             return Err(Code::Internal);
         }
-        if chunk.is_empty() {
-            drop(chunk);
-            input.boundary = boundary;
-            return Ok(matches!(boundary, Boundary::End) || !lane.is_empty());
-        }
+        let mut lane = self.position.first();
         let added = chunk.len();
-        let charge = input.charge.checked_add(added).ok_or(Code::Internal)?;
-        let used = total.checked_add(added).ok_or(Code::Internal)?;
-        if charge > local || used > limit {
-            return Err(Code::ResourceExhausted);
-        }
-        let vacant = lane.vacant().ok_or(Code::ResourceExhausted)?;
-        vacant.append(chunk);
-        input.boundary = boundary;
-        input.charge = charge;
-        *total = used;
-        Ok(true)
-    }
-
-    pub(super) fn trailers<E: event::Evidence>(
-        mut self,
-        native: &mut Connection<'d, E, impl RawSelection>,
-        raw: Retained,
-        boundary: Boundary,
-    ) {
-        match request::Head::trailers(raw) {
-            Err(error) => self.fail::<false, _>(native, error.code()),
-            Ok(trailers) => {
-                if let call::State::Input { input, .. } = self.row.get_mut()
-                    && matches!(boundary, Boundary::End)
-                {
-                    input.trailers = G::Trailers::from(trailers);
-                    input.boundary = Boundary::End;
-                    self.position.ready().set(SEMANTIC);
-                }
+        if added == 0 {
+            drop(chunk);
+            if matches!(boundary, Boundary::More) && lane.is_empty() {
+                return Ok(());
             }
+        } else {
+            let limits = self.limits.input();
+            let total = &mut self.io.input_bytes;
+            let charge = input.charge.checked_add(added).ok_or(Code::Internal)?;
+            let used = total.checked_add(added).ok_or(Code::Internal)?;
+            if charge > limits.stream_wire() || used > limits.wire() {
+                return Err(Code::ResourceExhausted);
+            }
+            lane.vacant().ok_or(Code::ResourceExhausted)?.append(chunk);
+            input.charge = charge;
+            *total = used;
         }
+        input.boundary = boundary;
+        self.position.ready().set(SEMANTIC);
+        Ok(())
     }
 
     pub(super) fn step(&mut self) -> Result<input::Turn, Code> {
@@ -240,29 +174,85 @@ impl<'bank, 'd, G: call::Application<'d>> Row<'_, 'bank, 'd, G> {
     }
 }
 
-impl<'d, G: call::Application<'d>> events::Stream<'d, FieldPlan<Destination>>
-    for Row<'_, '_, 'd, G>
+impl<'d, G: call::Application<'d>> Cleared<'_, '_, 'd, G> {
+    fn clear<E: event::Evidence>(
+        &mut self,
+        native: &mut Connection<'d, E, impl RawSelection>,
+    ) -> Option<Headers> {
+        let key = self.row.key();
+        if native.egress().discard(key).is_continue() {
+            self.row.wake_egress();
+        }
+        let mut released = false;
+        let phase = Row::<G>::clear_row::<false>(
+            self.io,
+            &mut self.position,
+            self.row.get_mut(),
+            &mut released,
+        );
+        if released {
+            self.io.work.released(self.limits.calls.get() as usize);
+        }
+        phase
+    }
+}
+
+impl<'a, 'bank, 'd, G: call::Application<'d>, D> Row<'a, 'bank, 'd, G, D>
+where
+    Cleared<'a, 'bank, 'd, G>: From<Self>,
+{
+    pub(super) fn fail<E: event::Evidence>(
+        self,
+        native: &mut Connection<'d, E, impl RawSelection>,
+        code: Code,
+    ) {
+        let mut call = Cleared::from(self);
+        let Some(phase) = call.clear(native) else {
+            let key = call.row.key();
+            call.row.discard();
+            native.egress().cancel(key, ErrorCode::InternalError);
+            return;
+        };
+        *call.row.get_mut() = call::State::Status { code, phase };
+        call.row.activate(schedule::Activation::control(None));
+    }
+}
+
+impl<'d, G: call::Application<'d>, F: RawSelection, E: event::Evidence>
+    events::Stream<'d, FieldPlan<F>, E> for Row<'_, '_, 'd, G>
 {
     fn data(
         mut self,
-        native: &mut Connection<'d, event::Retirement, Destination>,
+        native: &mut Connection<'d, E, F>,
         data: event::DataPayload<'d>,
         boundary: Boundary,
     ) {
         if let Err(code) = self.stage(data, boundary) {
-            self.fail::<false, _>(native, code);
+            self.fail(native, code);
         }
     }
     fn trailers(
-        self,
-        native: &mut Connection<'d, event::Retirement, Destination>,
-        head: Head<FieldPlan<Destination>, ()>,
+        mut self,
+        native: &mut Connection<'d, E, F>,
+        head: Head<FieldPlan<F>, ()>,
         boundary: Boundary,
     ) {
-        self.trailers(native, head.into_parts().0, boundary);
+        match request::Head::trailers(head.into_parts().0) {
+            Err(error) => self.fail(native, error.code()),
+            Ok(trailers) => {
+                if let call::State::Input { input, .. } = self.row.get_mut()
+                    && matches!(boundary, Boundary::End)
+                {
+                    input.trailers = G::Trailers::from(trailers);
+                    input.boundary = Boundary::End;
+                    self.position.ready().set(SEMANTIC);
+                }
+            }
+        }
     }
-    fn reset(mut self, native: &mut Connection<'d, event::Retirement, Destination>) {
-        let _ = self.clear::<false, _>(native);
-        self.row.discard();
+    fn reset(self, native: &mut Connection<'d, E, F>) {
+        let mut call = Cleared::from(self);
+        let _ = call.clear(native);
+        call.row.discard();
     }
 }

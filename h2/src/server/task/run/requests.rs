@@ -27,7 +27,7 @@ impl<'d, R: super::Family<'d>, const N: usize> credit::Family for Requests<'d, R
 impl<'d, R: super::Family<'d>, const N: usize> Requests<'d, R, N> {
     pub fn try_new(plan: map::Plan) -> Result<Self, alloc::Error> {
         Ok(Self {
-            rows: credit::Account::<Self>::try_new(|_origin| Runtime::try_bounded(plan, ()))?,
+            rows: credit::Account::<Self>::try_new(|_origin| Runtime::try_new(plan))?,
             family: PhantomData,
         })
     }

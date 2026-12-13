@@ -32,7 +32,14 @@ use o3::{
     alloc,
     depot::{capacity, heap},
 };
-use sark_core::{deadline::config::Config, manifold::stream::Boundary, route::fault::Full};
+use sark_core::{
+    deadline::{
+        config::Config,
+        control::{Control, Policy},
+    },
+    manifold::stream::Boundary,
+    route::fault::Full,
+};
 use sark_grpc::{
     Code, Status, message, metadata,
     protocol::request,
@@ -43,11 +50,7 @@ use sark_h2::{
     server::{
         app::link,
         runtime,
-        task::{
-            self,
-            run::Fallback,
-            timers::{Controller, Policy},
-        },
+        task::{self, run::Fallback, timers::Critical},
     },
 };
 use sark_http::field::metadata::{
@@ -476,29 +479,29 @@ impl<'d>
 
 pub struct Deadlines(pub Config, pub bool);
 
-impl<'d> Policy<'d> for Deadlines {
-    const ENABLED: bool = true;
-    type State = Controller<'d>;
+impl<'d> Policy<'d, Key, Critical<'d>> for Deadlines {
+    type State = Control<'d, Key, Critical<'d>>;
 
-    fn state(&self, capacity: capacity::Count) -> Result<Self::State, heap::Error> {
+    fn try_state(&self, capacity: capacity::Count) -> Result<Self::State, heap::Error> {
         if self.1 {
-            Tracker::fail_after(0, || self.0.state(capacity))
+            Tracker::fail_after(0, || self.0.try_state(capacity))
         } else {
-            self.0.state(capacity)
+            self.0.try_state(capacity)
         }
     }
 
-    fn controller<'a>(&self, state: &'a mut Self::State) -> Option<&'a mut Controller<'d>> {
-        self.0.controller(state)
+    fn controller(state: &mut Self::State) -> Option<&mut Self::State> {
+        Some(state)
     }
 }
 
 #[sark_fiber::handler]
 pub(crate) async fn shared(request: DuplexReq, state: &State) -> Fixed<'d> {
-    if request.marker.as_ref() == b"window" {
+    let marker = request.marker.as_slice();
+    if marker == b"window" {
         return Fixed::ok(WINDOW);
     }
-    if !request.marker.is_empty() {
+    if !marker.is_empty() {
         drop(request);
         PollFn::new(|_| Poll::<()>::Pending).await;
     }
@@ -567,6 +570,7 @@ impl<'d> call::Application<'d> for Rpc {
     ) -> Result<call::Response<Self::Unary, Self::Producer>, Code> {
         let head = self.0.metadata();
         let trailers = mem::take(trailers);
+        let trailers = trailers.view();
         assert_eq!(
             head.values(b"x-request").next(),
             Some(b"request-only".as_slice())

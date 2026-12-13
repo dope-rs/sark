@@ -31,6 +31,7 @@ sark-core.workspace = true
 sark-gen.workspace = true
 sark-h1.workspace = true
 sark-http.workspace = true
+sark-task.workspace = true
 dope.workspace = true
 o3.workspace = true
 pin-project.workspace = true

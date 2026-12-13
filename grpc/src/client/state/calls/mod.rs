@@ -99,7 +99,7 @@ pub(in crate::client) fn finish<'d>(
 
 pub(in crate::client) struct Store<'d> {
     pub(in crate::client) records:
-        schedule::Runtime<crate::Key, Record<'d>, conn::DataBlock, LANES, (), Requests>,
+        schedule::Runtime<crate::Key, Record<'d>, conn::DataBlock, LANES, Requests>,
     pub(in crate::client) max_message_len: usize,
 }
 

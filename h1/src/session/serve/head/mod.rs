@@ -9,7 +9,10 @@ use crate::{
         read,
     },
 };
-use core::{borrow::Borrow, pin::Pin};
+use core::{
+    borrow::{Borrow, BorrowMut},
+    pin::Pin,
+};
 use dope::{
     core::driver::route::Identity,
     manifold::network::{listener::conn, wire::Spec},
@@ -29,8 +32,13 @@ use sark_core::{
     life::sequence,
     route::{self, guard},
 };
-use sark_http::h1::head;
 use sark_http::payload::response::dispatch::route::PolicyOf;
+use sark_http::{
+    h1::head::{self, line, request::Admitted},
+    request::Fields,
+};
+
+type Fresh<'i, 'c, 'f> = line::Request<&'i mut crate::Cursor<'c, 'f>>;
 
 type Buffered<'s, 'd, R, ID, B, Parser, S, T> =
     serve::Selected<'s, serve::BufferedIn<'d, R, conn::Id<'d, ID>, B, Parser>, S, T>;
@@ -55,9 +63,66 @@ where
     type Input<S: buffer::raw::Source>;
     const LIMIT: Limit;
 
+    fn scan<'turn, 'i, 'c: 'i, 'f: 'i, 'step, 'a, 'w, const NEGOTIATE: bool>(
+        self: Pin<&mut Self>,
+        origin: Fresh<'i, 'c, 'f>,
+        params: <Self::Schema as route::Schema>::RawParams,
+        mut fields: impl BorrowMut<serve::Query<<Self::Schema as Fields>::RawHeaders>>,
+        state: <Self::Request as session::Request>::Empty<'_>,
+        scope: session::Scope<'_, '_, 'd, Self, ID, W, L>,
+        native: Ready<'step, 'turn, 'a, 'w, 'd, Self, ID, W, L>,
+    ) -> session::Step<'step, 'turn, 'd>
+    where
+        'd: 'a + 'w,
+        wire::Failure: From<<Self::Admission as head::Admission>::Error>,
+        Fresh<'i, 'c, 'f>: serve::ReadHead<
+                'i,
+                'c,
+                'f,
+                Self::Schema,
+                Self::Storage,
+                Self::Line,
+                Head = Fresh<'i, 'c, 'f>,
+                Wire = &'i mut crate::Cursor<'c, 'f>,
+            > + session::Check<'d, Self::State, Self::Guard, Self::Method>
+            + Borrow<Self::Input<&'i mut crate::Cursor<'c, 'f>>>,
+    {
+        let serve::RequestScope { turn, life } = scope;
+        let fields = fields.borrow_mut();
+        let mut permit = Self::Admission::default();
+        let (end, head) =
+            match serve::Scanned::<Self::Schema, Self::Admission, Self::Storage, _>::scan::<NEGOTIATE>(
+                &origin,
+                fields,
+                &mut permit,
+                Self::Output::METHOD,
+            ) {
+                Ok(Some(scan)) => scan,
+                Ok(None) => return native.retain(turn, origin.into_source(), life),
+                Err(error) => return turn.reject(origin.into_source(), life, (), error, native),
+            };
+        let scanned = serve::Scanned {
+            parsed: serve::Parsed {
+                origin,
+                end,
+                layout: head.layout,
+                params,
+                fields,
+            },
+            permit,
+            head: Admitted {
+                layout: (),
+                framing: head.framing,
+                connection: head.connection,
+                coding: head.coding,
+            },
+        };
+        self.finish_head(scanned, state, turn, life, native)
+    }
+
     fn finish_head<'turn, 'input, 'cursor: 'input, 'fresh: 'input, 'step, 'a, 'w, O>(
         self: Pin<&mut Self>,
-        scanned: super::Scanned<Self::Schema, Self::Admission, Self::Storage, O>,
+        scanned: super::Scanned<'_, Self::Schema, Self::Admission, Self::Storage, O>,
         state: <Self::Request as session::Request>::Empty<'_>,
         turn: &mut Turn<'_, 'd, Self, ID, W, L>,
         life: &mut L,

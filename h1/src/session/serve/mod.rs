@@ -5,7 +5,7 @@ use crate::wire::{
     parsing::{Reason, Rejection},
     response::Context,
 };
-use core::{borrow::Borrow, convert::Infallible, num::NonZero, ops::ControlFlow, pin::Pin};
+use core::{borrow::Borrow, convert::Infallible, num::NonZero, pin::Pin};
 use dope_fiber::task::storage::{
     Scope,
     fixed::{Admit, Id, Slab},
@@ -14,13 +14,12 @@ use o3::{
     base::cell::region,
     buffer::{self, storage},
     depot::arena::slab,
-    mem::{Rejected, slot},
+    mem::slot,
 };
 use sark_core::{
     body::{admit, credit, flow},
     life::exchange,
-    manifold::task::{Available, Quota},
-    request::{Projection, Read, Values, Wire, frame::proof},
+    request::{Projection, Read, Values, Wire, binding, frame::proof},
     route::{self, field::query},
 };
 use sark_http::{
@@ -32,6 +31,7 @@ use sark_http::{
     payload::response::Method,
     request,
 };
+use sark_task::{Available, Quota};
 
 mod input;
 mod receive;
@@ -118,7 +118,8 @@ type Received<'ranges, 'slot, 'd, C, I = admit::Bound<NonZero<usize>>> =
     (usize, Payload<'ranges, 'slot, 'd, C, I>);
 type QueryInput<Q, S> =
     <<Q as route::Schema>::Query as query::Fields<Q>>::Input<line::Request<S>, line::Parts>;
-type RequestHead<O, R> = Parsed<
+type RequestHead<'fields, O, R> = Parsed<
+    'fields,
     O,
     <R as request::Fields>::RawHeaders,
     <R as route::Schema>::RawParams,
@@ -259,51 +260,30 @@ mod parsed;
 pub use parsed::Parsed;
 use parsed::reject_decode;
 
-type Scanning<I, S, E> = Result<ControlFlow<I, S>, Rejected<I, E>>;
+type Scanning<M, E, A> = Result<Option<(field::End, Admitted<M>)>, Error<E, A>>;
 
-pub struct Scanned<Q: route::Schema, A, S: Read<Q>, O> {
-    pub parsed: Parsed<O, Q::RawHeaders, Q::RawParams, S::Layout>,
+pub struct Scanned<'fields, Q: route::Schema, A, S: Read<Q>, O> {
+    pub parsed: Parsed<'fields, O, Q::RawHeaders, Q::RawParams, S::Layout>,
     pub permit: A,
     pub head: Admitted<()>,
 }
 
 impl<'i, 'c, 'f, Q: route::Schema, A: Admission, S: Read<Q>>
-    Scanned<Q, A, S, line::Request<&'i mut crate::Cursor<'c, 'f>>>
+    Scanned<'_, Q, A, S, line::Request<&'i mut crate::Cursor<'c, 'f>>>
 {
     pub fn scan<const NEGOTIATE: bool>(
-        origin: line::Request<&'i mut crate::Cursor<'c, 'f>>,
-        params: Q::RawParams,
-        mut fields: Query<Q::RawHeaders>,
+        origin: &line::Request<&'i mut crate::Cursor<'c, 'f>>,
+        fields: &mut Query<Q::RawHeaders>,
+        permit: &mut A,
         method: Method,
-    ) -> Scanning<&'i mut crate::Cursor<'c, 'f>, Self, Error<Q::Error, A::Error>> {
-        let mut permit = A::default();
-        let (end, head) = match field::Cursor::request::<Q, A, S::Layout, NEGOTIATE>(
-            &origin.request(),
+    ) -> Scanning<S::Layout, Q::Error, A::Error> {
+        field::Cursor::request::<Q, A, S::Layout, NEGOTIATE>(
+            origin,
             128,
             method,
             &mut fields.raw,
-            &mut permit,
-        ) {
-            Ok(Some(scan)) => scan,
-            Ok(None) => return Ok(ControlFlow::Break(origin.into_source())),
-            Err(error) => return Err(Rejected::new(origin.into_source(), error)),
-        };
-        Ok(ControlFlow::Continue(Self {
-            parsed: Parsed {
-                origin,
-                end,
-                layout: head.layout,
-                params,
-                fields,
-            },
             permit,
-            head: Admitted {
-                layout: (),
-                framing: head.framing,
-                connection: head.connection,
-                coding: head.coding,
-            },
-        }))
+        )
     }
 }
 
@@ -322,11 +302,15 @@ impl<H: Default> Default for Query<H> {
 }
 
 impl<H: Default> Query<H> {
-    pub fn ready(fields: Option<H>) -> Self {
-        match fields {
+    pub fn ready<R>(input: &<R::Head as binding::Compressed<R>>::Query) -> Self
+    where
+        R: route::Schema<RawHeaders = H>,
+        R::Head: binding::Compressed<R>,
+    {
+        match <R::Head as binding::Compressed<R>>::query_fields(input) {
             Some(raw) => Self {
                 raw,
-                parsed: Some(true),
+                parsed: <R::Query as query::Fields<R>>::READ.then_some(true),
             },
             None => Self {
                 raw: H::default(),

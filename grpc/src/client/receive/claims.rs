@@ -134,7 +134,7 @@ pub(in crate::client) struct Claims<'d> {
 }
 
 impl<'d> Claims<'d> {
-    pub(super) fn try_new(limits: config::Limits) -> Result<Self, alloc::Error> {
+    pub(super) fn try_new(limits: &config::Limits) -> Result<Self, alloc::Error> {
         let input = limits.input();
         Ok(Self {
             completions: slab::Store::<_, UnaryTag>::try_new(limits.unary_count())?,

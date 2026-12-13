@@ -2,7 +2,7 @@ use o3::{
     alloc,
     depot::{capacity, heap},
 };
-use sark_core::manifold::schedule::seat;
+use sark_core::manifold::schedule::seat::Build;
 use std::num;
 
 #[derive(Debug)]
@@ -18,11 +18,11 @@ pub enum Error {
     },
 }
 
-impl From<seat::Build> for Error {
-    fn from(error: seat::Build) -> Self {
+impl From<Build> for Error {
+    fn from(error: Build) -> Self {
         match error {
-            seat::Build::Storage(cause) => Self::Storage(cause),
-            seat::Build::Deadlines(cause) => Self::Deadlines(cause),
+            Build::Storage(cause) => Self::Storage(cause),
+            Build::Deadlines(cause) => Self::Deadlines(cause),
         }
     }
 }

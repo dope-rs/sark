@@ -22,11 +22,13 @@ use dope::{
 use o3::{
     base::time::Positive,
     buffer::{resident, storage::Shared},
-    depot::{Bounds, map::keyed::exact},
+    depot::{
+        Bounds,
+        map::{Entry, keyed::exact},
+    },
 };
 use sark_core::{
     body::credit,
-    deadline::{self, Book as _},
     life::{self, Mode as _, exchange},
     manifold::{server::drain, stream::Boundary},
 };
@@ -37,7 +39,10 @@ use sark_h2::{
         app, lane,
         task::{
             self, run,
-            works::{self, events},
+            works::{
+                self,
+                events::{self, Stream as _},
+            },
         },
     },
 };
@@ -55,7 +60,7 @@ pub(super) trait Storage<'a, 'bank: 'a, 'd: 'a, G: call::Application<'d> + 'a>:
 {
     type Open: Default;
     type Loan: BorrowMut<state::Store<'a, 'bank, 'd, G>>;
-    fn current(&mut self) -> Option<&mut state::Store<'a, 'bank, 'd, G>>;
+    fn call(&mut self, key: Key) -> Option<state::Row<'_, 'bank, 'd, G>>;
     fn open(self) -> Result<Self::Loan, state::Error>;
     fn opened(_: Self::Loan) -> Self::Open {
         Self::Open::default()
@@ -67,28 +72,24 @@ impl<'a, 'bank: 'a, 'd, G: call::Application<'d>> Storage<'a, 'bank, 'd, G>
 {
     type Open = ();
     type Loan = Self;
-    fn current(&mut self) -> Option<&mut state::Store<'a, 'bank, 'd, G>> {
-        Some(self)
+    fn call(&mut self, key: Key) -> Option<state::Row<'_, 'bank, 'd, G>> {
+        state::Store::call(self, key)
     }
     fn open(self) -> Result<Self, state::Error> {
         Ok(self)
     }
 }
 
-pub(super) struct Cold<'a, 'bank, 'd, G: call::Application<'d>>(
-    pub(super) &'a mut state::Active<'bank, 'd, G>,
-);
-
 impl<'a, 'bank: 'a, 'd, G: call::Application<'d>> Storage<'a, 'bank, 'd, G>
-    for Cold<'a, 'bank, 'd, G>
+    for &'a mut state::Active<'bank, 'd, G>
 {
     type Open = Option<Self::Loan>;
     type Loan = state::Store<'a, 'bank, 'd, G>;
-    fn current(&mut self) -> Option<&mut state::Store<'a, 'bank, 'd, G>> {
+    fn call(&mut self, _: Key) -> Option<state::Row<'_, 'bank, 'd, G>> {
         None
     }
     fn open(self) -> Result<Self::Loan, state::Error> {
-        self.0.open()
+        state::Active::open(self)
     }
     fn opened(store: Self::Loan) -> Self::Open {
         Some(store)
@@ -117,7 +118,7 @@ where
         let store = loan.borrow_mut();
         let limits = store.limits;
         'admit: {
-            let (selected, position) = match store.rows.pair_select(key) {
+            let (selected, position) = match store.seats.select(key) {
                 Ok(selected) => selected,
                 Err(exact::Refusal::Outside { key, index, limit }) => {
                     return Err(Failure::Readiness {
@@ -136,23 +137,22 @@ where
             };
             let head = request::Head::from_owner(head);
             let vacant = match selected {
-                ControlFlow::Break((row, full)) => {
+                Entry::Occupied((row, full)) => {
                     let code = match head {
                         Err(error) => error.code(),
                         Ok(_) if full => Code::ResourceExhausted,
                         Ok(_) => Code::Internal,
                     };
                     let call = state::Row {
-                        deadlines: store.deadlines,
                         io: store.io,
                         position,
                         row,
                         limits,
                     };
-                    call.fail::<false, _>(native, code);
+                    call.fail(native, code);
                     break 'admit;
                 }
-                ControlFlow::Continue(vacant) => vacant,
+                Entry::Vacant(vacant) => vacant,
             };
             let head = match head {
                 Ok(head) => head,
@@ -161,33 +161,31 @@ where
                         seal::Error::Stored(Fault::ContentType) => Headers::Unsupported,
                         _ => Headers::Rejected,
                     };
-                    call::State::reject(vacant, error.code(), headers);
+                    call::State::reject(vacant, error.code(), headers, None);
                     break 'admit;
                 }
             };
-            if let Some(timeout) = head.timeout() {
+            let at = if let Some(timeout) = head.timeout() {
                 let Ok(timeout) = Positive::try_new(timeout) else {
-                    call::State::reject(vacant, Code::DeadlineExceeded, Headers::Rejected);
+                    call::State::reject(vacant, Code::DeadlineExceeded, Headers::Rejected, None);
                     break 'admit;
                 };
                 let Ok(at) = self.now.try_add(timeout.get()) else {
-                    call::State::reject(vacant, Code::Internal, Headers::Rejected);
+                    call::State::reject(vacant, Code::Internal, Headers::Rejected, None);
                     break 'admit;
                 };
-                let item = deadline::Scheduled::expire(at, deadline::Phase::Total);
-                if store.deadlines.schedule(key, item).is_err() {
-                    call::State::reject(vacant, Code::Internal, Headers::Rejected);
-                    break 'admit;
-                }
-            }
+                Some(at)
+            } else {
+                None
+            };
             match G::route(head) {
                 Ok(route) => {
-                    call::State::begin(vacant, route, limits.bytes(), boundary);
+                    call::State::begin(vacant, route, limits.bytes(), boundary, at);
                     if matches!(boundary, Boundary::End) {
                         position.ready().set(SEMANTIC);
                     }
                 }
-                Err(code) => call::State::reject(vacant, code, Headers::Rejected),
+                Err(code) => call::State::reject(vacant, code, Headers::Rejected, at),
             }
         }
         Ok(S::opened(loan))
@@ -209,11 +207,9 @@ where
         delivery: events::Delivery<'_, '_, 'work, 'd, X>,
     ) -> ControlFlow<(), Permit<'work, 'd>> {
         let (native, data, end, permit) = delivery.take()?;
-        if let Some(store) = self.storage.current()
-            && let Some(mut row) = store.call(key)
-        {
+        if let Some(mut row) = self.storage.call(key) {
             if let Err(code) = row.stage(data, end) {
-                row.fail::<false, _>(native, code);
+                row.fail(native, code);
             }
         } else {
             data.discard();
@@ -240,10 +236,8 @@ where
         head: Head<FieldPlan, ()>,
         end: Boundary,
     ) {
-        if let Some(store) = self.storage.current()
-            && let Some(call) = store.call(key)
-        {
-            call.trailers(native, head.into_parts().0, end);
+        if let Some(row) = self.storage.call(key) {
+            row.trailers(native, head, end);
         }
     }
 
@@ -254,11 +248,8 @@ where
         _: ErrorCode,
         _: Option<Infallible>,
     ) {
-        if let Some(store) = self.storage.current()
-            && let Some(mut call) = store.call(key)
-        {
-            let _ = call.clear::<false, _>(native);
-            call.row.discard();
+        if let Some(row) = self.storage.call(key) {
+            row.reset(native);
         }
     }
 
@@ -293,7 +284,7 @@ where
         Self: 'r;
 
     fn stream(&mut self, key: Key) -> Option<Self::Stream<'_>> {
-        self.storage.current()?.call(key)
+        self.storage.call(key)
     }
     fn head<O: credit::Origin>(
         self,
@@ -342,7 +333,7 @@ where
 
     fn wake(
         &mut self,
-        rows: &mut state::Rows<'_, 'd, G>,
+        rows: &mut state::Seats<'_, 'd, G>,
         native: &mut Connection<'d, X::Evidence, F>,
         target: Target<'d>,
     );
@@ -359,9 +350,7 @@ where
         S: Storage<'a, 'bank, 'd, G>;
 }
 
-pub(super) struct Solo<'a, R>(pub(super) &'a mut R);
-
-impl<'d, ID, G, X> Peer<'d, ID, G, X, ()> for Solo<'_, X::Report>
+impl<'d, ID, G, X> Peer<'d, ID, G, X, ()> for &mut X::Report
 where
     G: call::Application<'d>,
     X: lane::Plan<'d, Fields = FieldPlan, Evidence = event::Ignore>,
@@ -369,12 +358,12 @@ where
     const MIXED: bool = false;
 
     fn report(&mut self) -> &mut X::Report {
-        self.0
+        self
     }
 
     fn wake(
         &mut self,
-        rows: &mut state::Rows<'_, 'd, G>,
+        rows: &mut state::Seats<'_, 'd, G>,
         native: &mut Connection<'d, event::Ignore>,
         _: Target<'d>,
     ) {
@@ -429,7 +418,7 @@ where
 
     fn wake(
         &mut self,
-        rows: &mut state::Rows<'_, 'd, G>,
+        rows: &mut state::Seats<'_, 'd, G>,
         native: &mut Connection<'d, event::Retirement, Destination>,
         target: Target<'d>,
     ) {

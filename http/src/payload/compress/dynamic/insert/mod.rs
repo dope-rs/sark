@@ -3,15 +3,11 @@ use o3::depot::map::ledger;
 use crate::field::metadata::block;
 
 mod draft;
-mod name;
 pub mod stages;
-mod value;
 pub mod write;
 mod writer;
 
 pub use draft::Draft;
-pub use name::Name;
-pub use value::Value;
 pub use writer::Writer;
 
 #[derive(Default)]
@@ -22,6 +18,10 @@ pub struct State {
 }
 
 impl State {
+    fn flags(&self) -> u8 {
+        super::Whole::from_value(self.proof, self.value).compact()
+    }
+
     fn scan<S: write::Phase>(&mut self) -> &mut S {
         S::scan(&mut self.name, &mut self.value)
     }

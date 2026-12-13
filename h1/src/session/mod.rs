@@ -110,12 +110,6 @@ impl<N> Admitted<N, 0> {
     }
 }
 
-impl<N, const ROOM: usize> Admitted<N, ROOM> {
-    pub fn into_inner(self) -> N {
-        self.0
-    }
-}
-
 type Ready<'step, 'turn, 'a, 'w, 'd, D, ID, W, L> =
     output::Loan<'step, 'turn, 'a, 'w, 'd, D, ID, W, L>;
 

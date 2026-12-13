@@ -42,9 +42,9 @@ impl Attrs {
                     } else if meta.path.is_ident("gzip") {
                         attrs.gzip = false;
                     } else {
-                        return Err(meta.error(
-                            "unknown #[skip(...)] target; expected `date` | `gzip`",
-                        ));
+                        return Err(
+                            meta.error("unknown #[skip(...)] target; expected `date` | `gzip`")
+                        );
                     }
                     Ok(())
                 })?;

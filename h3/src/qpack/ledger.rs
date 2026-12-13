@@ -1,14 +1,16 @@
 use core::num::NonZero;
+use dope_quic::wire::stream::Kind;
 use o3::depot::{heap::packed, map::keyed};
+use sark_core::manifold::stream::Home;
 
-use crate::{qpack, stream};
+use crate::qpack;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Id(pub(super) u64);
 
 impl keyed::Cell for Id {
     fn home(&self) -> u64 {
-        stream::home(self.0)
+        self.0.home::<{ Kind::BITS }>()
     }
 }
 
@@ -43,7 +45,18 @@ pub(super) struct Ledger<'a> {
 
 pub(super) struct Search<'a> {
     limit: NonZero<u64>,
+    base: u64,
+    next: u64,
+    floor: &'a mut u64,
     range: &'a mut Option<Range>,
+}
+
+pub(super) struct Relative<const POST: bool>(u64);
+
+impl<const POST: bool> Relative<POST> {
+    pub(super) const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 pub(super) struct Tracked<'a> {
@@ -75,21 +88,27 @@ impl Range {
 }
 
 impl Search<'_> {
-    pub(super) fn allows_after(&self, base: u64) -> bool {
-        self.limit.get() > base
+    pub(super) fn has_staged(&self) -> bool {
+        self.limit.get() > self.base
     }
 
-    pub(super) fn first(&self, end: u64) -> u64 {
-        end.saturating_sub(self.limit.get())
+    pub(super) fn first(&self) -> Option<usize> {
+        usize::try_from(self.base.saturating_sub(self.limit.get())).ok()
     }
 
-    pub(super) fn publish(&mut self, end: u64, relative: u64) -> Option<qpack::Reference> {
-        let index = qpack::Reference::from_count(NonZero::new(end - relative)?);
+    pub(super) fn publish<const POST: bool>(&mut self, relative: usize) -> Option<Relative<POST>> {
+        let end = if POST { self.next } else { self.base };
+        let index = qpack::Reference::from_count(NonZero::new(end - relative as u64)?);
         *self.range = Some(match *self.range {
             None => Range::new(index),
             Some(range) => Range::extend(range, index),
         });
-        Some(index)
+        Some(Relative(if POST {
+            index.absolute() - self.base
+        } else {
+            *self.floor = (*self.floor).min(index.absolute());
+            relative as u64
+        }))
     }
 }
 
@@ -113,10 +132,18 @@ impl<'a> Ledger<'a> {
         })
     }
 
-    pub(super) fn search(&mut self, next: u64) -> Option<Search<'_>> {
+    pub(super) fn search<'s>(
+        &'s mut self,
+        base: u64,
+        next: u64,
+        floor: &'s mut u64,
+    ) -> Option<Search<'s>> {
         let limit = if self.can_block { next } else { self.received };
         Some(Search {
             limit: NonZero::new(limit)?,
+            base,
+            next,
+            floor,
             range: &mut self.range,
         })
     }

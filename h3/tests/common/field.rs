@@ -2,6 +2,20 @@ use std::cell::Cell;
 
 use sark_http::field::{self, Lower, Pseudo, Value};
 use sark_http::literal;
+use sark_http::payload::response::headers::{Application, Fields, Group, Line};
+
+const TEXT: field::Entry<'static, Application> = field::Entry::new(
+    literal!(Lower::try_header(b"content-type")),
+    literal!(Value::try_bytes(b"text/plain")),
+);
+
+pub struct Text;
+
+impl Fields for Text {
+    const FIELDS: Group<'static> =
+        literal!(Group::try_new(&[TEXT], b"content-type: text/plain\r\n"));
+    type Lines = Line<Self, 0>;
+}
 
 pub(crate) const REQUEST: [field::Entry<'_>; 4] = [
     literal!(entry(b":method", b"GET")),

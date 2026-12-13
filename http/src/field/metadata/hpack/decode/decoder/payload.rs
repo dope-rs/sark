@@ -3,7 +3,7 @@ use crate::{
     field::metadata::{
         block::{self, buffer},
         hpack::huffman::{decoder, source},
-        strings::{Cursor, Encoding},
+        strings::Encoding,
     },
     payload::compress::dynamic::insert::{self, write},
 };
@@ -109,7 +109,7 @@ fn retain(
     payload: &[u8],
 ) -> Result<(), decode::Error> {
     match string.retention {
-        strings::Retention::Counted => count(&mut string.string, payload),
+        strings::Retention::Counted => string.string.feed_count(payload).map_err(Into::into),
         strings::Retention::Retained => append(string, buf.writer(limit.0), payload),
     }
 }
@@ -130,12 +130,7 @@ fn discard(
     {
         return append(string, buf.writer(0), payload);
     }
-    count(&mut string.string, payload)
-}
-
-fn count(string: &mut Cursor, payload: &[u8]) -> Result<(), decode::Error> {
-    string.feed_count(payload)?;
-    Ok(())
+    string.string.feed_count(payload).map_err(Into::into)
 }
 
 fn append(

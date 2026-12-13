@@ -1,4 +1,4 @@
-use o3::buffer::{self, bytes::window, storage::Shared};
+use o3::buffer::{self, bytes::window, storage::Shared, write::Sink as _};
 use std::{cell::Cell, convert::Infallible, num::NonZero};
 
 use dope_test::alloc::Tracker;
@@ -7,21 +7,24 @@ use sark_core::{
     route::{self, field::query},
 };
 use sark_h1::{
-    session::serve::ReadHead,
-    wire::{Failure, head::Header, recv::BODY_CAPACITY},
+    session::serve::{ReadHead, Scanned},
+    wire::{Failure, recv::BODY_CAPACITY},
 };
 use sark_http::field::head::{Flags, Qualities};
 use sark_http::h1::{
-    field::{Cursor, End, syntax},
-    head::{self, request::Fields},
+    field::{Cursor, End, Progress, syntax},
+    head::{
+        self,
+        request::{Admitted, Fields},
+    },
 };
-use sark_http::request::{self, Form, Layout, Prefix, Slot, Source, Tag};
+use sark_http::request::{self, Prefix, Slot, Source, Tag};
 use sark_http::{
     field::metadata::{map::record, section::storage},
     h1::head::line::{self, error},
+    payload::response::Method,
     request::span::Span,
 };
-use sark_ws::upgrade;
 
 thread_local! {
     pub static EXPECTED: Cell<Option<&'static [u8]>> = const { Cell::new(None) };
@@ -52,17 +55,9 @@ pub const OWNED: &[u8] =
     b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\nX-Count: once\r\n\r\n";
 pub const CSV_FIELD: &[u8] =
     b"GET / HTTP/1.1\r\nHost: local\r\nAccept-Encoding: \t,gzip, \t\r\n\r\n";
-pub const INVALID_UPGRADES: [(&[u8], upgrade::Error); 3] = [
-    (
-        b"GET / HTTP/1.1\r\nHost: local\r\nSec-WebSocket-Key: invalid\r\n",
-        upgrade::Error::Key(upgrade::KeyError::Length { actual: 7 }),
-    ),
-    (
-        b"GET / HTTP/1.1\r\nHost: local\r\nSec-WebSocket-Key: invalid\r\nBroken header\r\n\r\n",
-        upgrade::Error::Key(upgrade::KeyError::Length { actual: 7 }),
-    ),
-    (CSV_FIELD, upgrade::Error::Connection),
-];
+pub const BAD_KEY: &[u8] = b"GET / HTTP/1.1\r\nHost: local\r\nSec-WebSocket-Key: invalid\r\n";
+pub const BROKEN: &[u8] =
+    b"GET / HTTP/1.1\r\nHost: local\r\nSec-WebSocket-Key: invalid\r\nBroken header\r\n\r\n";
 pub const TRANSFER_CODINGS: &[(&[u8], bool)] = &[
     (b"chunked", true),
     (b"\tChUnKeD \t", true),
@@ -72,7 +67,6 @@ pub const TRANSFER_CODINGS: &[(&[u8], bool)] = &[
     (b"gzip\r\nTransfer-Encoding: chunked", false),
 ];
 
-type Captured<A> = Header<Request, Wire, line::Parts, A>;
 type ResultOf<T, A> = Result<T, head::Error<Infallible, <A as head::Admission>::Error>>;
 type Retained = <Wire as Projection<Request>>::Data<Shared>;
 
@@ -81,8 +75,55 @@ pub enum Setup {
     Line(error::Request),
     Incomplete,
     Cursor(syntax::Error),
-    Layout(request::Error),
+    Head(head::Error<Infallible, Infallible>),
     Retain(Failure),
+}
+
+pub struct Captured<A> {
+    pub source: line::Request<window::Snapshot<BODY_CAPACITY>>,
+    cursor: Cursor,
+    pub admission: A,
+    pub canonical: Fields,
+    flags: Flags,
+}
+
+impl<A: head::Admission> Captured<A> {
+    pub fn resume(&mut self, input: &[u8]) -> ResultOf<Option<End>, A> {
+        let base = self.cursor.next();
+        let maximum = A::MAX_BYTES.min(head::MAX_BYTES);
+        let prefix = &input[..input.len().min(maximum.saturating_sub(base))];
+        let prefix = End::prefix(self.source.as_ref(), prefix).unwrap_or(prefix);
+        self.source
+            .write_slice(prefix)
+            .map_err(head::Error::Storage)?;
+        let mut unread = prefix;
+        loop {
+            match self.cursor.read(&mut unread).map_err(head::Error::Syntax)? {
+                Progress::Field(line) => {
+                    let wire = self
+                        .source
+                        .as_ref()
+                        .get(line.start()..line.wire_end())
+                        .ok_or(head::Error::Syntax(syntax::Error::Invalid))?;
+                    let entry = line.bind(wire).map_err(head::Error::Syntax)?;
+                    entry.apply::<Request, A, false>(
+                        &mut (),
+                        &mut self.admission,
+                        &mut self.canonical,
+                        &mut self.flags,
+                        self.source.version(),
+                    )?;
+                }
+                Progress::More if input.len() > prefix.len() => {
+                    return Err(head::Error::Length {
+                        len: base.saturating_add(input.len()),
+                    });
+                }
+                Progress::More => return Ok(None),
+                Progress::End(end) => return Ok(Some(end)),
+            }
+        }
+    }
 }
 
 pub struct Scan<'a, A> {
@@ -117,15 +158,12 @@ impl<'a, A: head::Admission> Scan<'a, A> {
 
     pub fn capture(self) -> ResultOf<Captured<A>, A> {
         let len = NonZero::new(self.line.as_ref().len()).ok_or(head::Error::Length { len: 0 })?;
-        Ok(Header {
+        Ok(Captured {
             source: self.line.try_snapshot(len).map_err(head::Error::Storage)?,
             cursor: self.cursor,
             admission: self.permit,
             canonical: self.canonical,
             flags: self.flags,
-            raw: Default::default(),
-            token: (),
-            params: (),
         })
     }
 
@@ -140,7 +178,7 @@ impl<'a, A: head::Admission> Scan<'a, A> {
         }
         let version = self.line.version();
         let mut header = self.capture()?;
-        assert!(header.resume::<false>(suffix)?.is_some());
+        assert!(header.resume(suffix)?.is_some());
         assert_eq!(header.source.request().version(), version);
         Ok((header.canonical, header.admission))
     }
@@ -153,46 +191,54 @@ impl Request {
             .ok_or(Setup::Incomplete)
     }
 
+    pub fn wire(
+        origin: &line::Request<&mut window::Cursor<'_, '_, BODY_CAPACITY>>,
+    ) -> Result<(End, Admitted), Setup> {
+        Scanned::<Self, Admission, Wire, _>::scan::<false>(
+            origin,
+            &mut Default::default(),
+            &mut Admission::default(),
+            Method::Other,
+        )
+        .map_err(Setup::Head)?
+        .ok_or(Setup::Incomplete)
+    }
+
     pub fn retain(
         mut cursor: window::Cursor<'_, '_, BODY_CAPACITY>,
-        len: usize,
-    ) -> Result<(Retained, usize), Setup> {
+        allocs: usize,
+    ) -> Result<Retained, Setup> {
+        let pointer = cursor.as_ref().as_ptr();
         let origin = Self::line(&mut cursor)?;
-        let layout = Layout::try_new(
-            Form::Path,
-            origin.target_span(),
-            None,
-            Some(origin.plan().path_span()),
+        let (end, wire) = Self::wire(&origin)?;
+        let sample = Tracker::begin();
+        let retained = ReadHead::<Self, Wire, line::Parts>::retained(
+            &origin,
+            end.wire_len(),
+            wire.layout,
+            (),
+            (),
         )
-        .map_err(Setup::Layout)?;
-        let end = NonZero::new(len as u32).ok_or(Setup::Incomplete)?;
-        let (owner, count) = Tracker::count(|| {
-            ReadHead::<Self, Wire, line::Parts>::retained(&origin, end, layout, (), ())
-        });
-        Ok((owner.map_err(Setup::Retain)?, count))
+        .map_err(Setup::Retain)?;
+        assert_eq!(sample.finish().allocations, allocs);
+        assert_eq!(retained.owner().as_ref().as_ptr() == pointer, allocs == 0);
+        Ok(retained)
     }
 
     pub const PREFIX: &[u8] = b"GET / HTTP/1.1\r\nHost: local\r\n";
     pub const LONG_FIELDS: [&[u8]; 2] = [b"X-Other: ", b"Connection: "];
     pub const TRANSFER_PREFIX: &[u8] = b"POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: ";
 
-    pub fn transfer(coding: &[u8]) -> Vec<u8> {
-        let mut input = Self::TRANSFER_PREFIX.to_vec();
-        input.extend_from_slice(coding);
-        input.extend_from_slice(b"\r\n\r\n");
-        input
-    }
-
     pub fn long(width: usize, field: &[u8]) -> Vec<u8> {
-        let mut input = Self::PREFIX.to_vec();
+        let mut input = Vec::with_capacity(Self::PREFIX.len() + width + 4);
+        input.extend_from_slice(Self::PREFIX);
         input.extend_from_slice(field);
         input.resize(input.len() + width - field.len(), b'a');
         input.extend_from_slice(b"\r\n\r\n");
         input
     }
 
-    pub fn bounded(limit: usize, extra: usize) -> Vec<u8> {
-        let len = limit + extra;
+    pub fn bounded(len: usize) -> Vec<u8> {
         let mut input = Vec::with_capacity(len + 128 * 1024);
         input.extend_from_slice(Self::PREFIX);
         while input.len() + 2 < len {
@@ -205,16 +251,16 @@ impl Request {
         input
     }
 
-    pub fn upgrade(extra: bool) -> Vec<u8> {
-        let mut input = Self::PREFIX.to_vec();
+    pub fn upgrades() -> (Vec<u8>, Vec<u8>) {
+        let field = b"X-Other: valid\r\n";
+        let mut input = Vec::with_capacity(Self::PREFIX.len() + 127 * field.len() + 2);
+        input.extend_from_slice(Self::PREFIX);
         for _ in 1..128 {
-            input.extend_from_slice(b"X-Other: valid\r\n");
+            input.extend_from_slice(field);
         }
-        if extra {
-            input.extend_from_slice(b"Sec-WebSocket-Key: invalid\r\n");
-        }
+        let limit = [input.as_slice(), b"Sec-WebSocket-Key: invalid\r\n\r\n"].concat();
         input.extend_from_slice(b"\r\n");
-        input
+        (input, limit)
     }
 }
 

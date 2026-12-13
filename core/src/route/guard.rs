@@ -7,7 +7,6 @@ use sark_http::{method::Method, payload::response::dispatch, request::Form};
 #[derive(Clone, Copy)]
 pub struct Head<'req> {
     method: &'req Method,
-    form: Form,
     path: Option<&'req [u8]>,
     authority: Option<&'req [u8]>,
 }
@@ -22,7 +21,6 @@ impl<'req> Head<'req> {
     ) -> Self {
         Self {
             method,
-            form,
             path: match form {
                 Form::Authority => None,
                 Form::Path | Form::Root | Form::Asterisk | Form::Extended => path,
@@ -33,10 +31,6 @@ impl<'req> Head<'req> {
 
     pub const fn method(&self) -> &'req Method {
         self.method
-    }
-
-    pub const fn form(&self) -> Form {
-        self.form
     }
 
     /// Authority-form requests have no path; asterisk-form requests retain `*`.

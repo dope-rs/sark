@@ -4,7 +4,7 @@ use core::cmp;
 use std::{mem, ops::Add, ptr::NonNull};
 
 use o3::depot::{
-    capacity,
+    self, capacity,
     heap::{self, keyed},
     map,
 };
@@ -17,7 +17,10 @@ mod exact;
 pub mod staging;
 pub mod timeline;
 pub use exact::Exact;
-type ResidentTree<K, V, R> = keyed::raw::Table<K, V, R, NonNull<R>>;
+type ResidentTree<K, V, R> = keyed::Table<K, V, R, NonNull<R>>;
+type Choice<'a, K, P, W> = map::Entry<Branch<'a, K, P, W, u32>, Branch<'a, K, P, W, ()>>;
+type Branch<'a, K, P, W, I> =
+    keyed::Row<'a, K, Scheduled<P, W>, Lane<P, W>, NonNull<Lane<P, W>>, I>;
 
 /// The exchange phase whose progress authority expires.
 #[repr(u8)]
@@ -79,6 +82,15 @@ pub struct Scheduled<P, W = WakeReason> {
     pub action: Action<W>,
 }
 
+impl<P: Ord> Scheduled<P> {
+    pub fn first(left: Option<P>, right: Option<P>) -> Option<P> {
+        match (left, right) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
 impl<P: Ord, W: Ord> Ord for Scheduled<P, W> {
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         match self.at.cmp(&other.at) {
@@ -132,7 +144,7 @@ impl Mutation {
     }
 
     fn cancel<K: manifold::Key, P: Copy + Ord, R, X>(
-        heap: &mut keyed::raw::Table<K, P, R, X>,
+        heap: &mut keyed::Table<K, P, R, X>,
         key: K,
     ) -> Self {
         match heap.try_entry(key) {
@@ -150,7 +162,7 @@ pub struct Expired<K, P, W = WakeReason> {
 }
 
 /// The due head of an exclusively borrowed book. Dropping it leaves the head scheduled.
-pub struct Due<'a, K, P>(keyed::raw::Minimum<'a, K, Scheduled<P>, (), ()>);
+pub struct Due<'a, K, P>(keyed::Minimum<'a, K, Scheduled<P>, (), ()>);
 
 impl<K: manifold::Key, P: Copy + Ord> Due<'_, K, P> {
     pub fn remove(self) -> Expired<K, P> {
@@ -205,8 +217,8 @@ pub struct Agenda<K: manifold::Key, P: Copy + Ord, W: Copy + Ord = WakeReason> {
 }
 
 #[derive(Clone, Copy)]
-struct Lane<P, W> {
-    phases: timeline::Timeline<P>,
+pub(crate) struct Lane<P, W> {
+    pub(crate) phases: timeline::Timeline<P>,
     wake: Option<Wake<P, W>>,
 }
 
@@ -222,7 +234,7 @@ const _: () = {
 };
 
 impl<P: Copy + Ord, W: Copy + Ord> Lane<P, W> {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         phases: timeline::Timeline::EMPTY,
         wake: None,
     };
@@ -263,19 +275,23 @@ impl<P: Copy + Ord, W: Copy + Ord> Lane<P, W> {
     }
 
     fn next(&self) -> Option<Scheduled<P, W>> {
-        self.phases
-            .next()
-            .map(|item| Scheduled::expire(item.at, item.phase))
-            .into_iter()
-            .chain(self.wake.map(|item| Scheduled::wake(item.at, item.reason)))
-            .min()
+        Scheduled::first(
+            self.phases
+                .next()
+                .map(|item| Scheduled::expire(item.at, item.phase)),
+            self.wake.map(|item| Scheduled::wake(item.at, item.reason)),
+        )
     }
 }
 
 impl<K: manifold::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
+    fn root(&self) -> Option<P> {
+        Some(self.heap.first_ref()?.1.at)
+    }
+
     pub fn try_new(capacity: capacity::Count) -> Result<Self, heap::Error> {
         Ok(Self {
-            heap: keyed::raw::Table::repeat(capacity, Lane::EMPTY)?,
+            heap: keyed::Table::repeat(capacity, Lane::EMPTY)?,
         })
     }
 
@@ -286,13 +302,25 @@ impl<K: manifold::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
         change: timeline::Transition,
         now: impl Copy + Add<config::Window, Output = P>,
     ) -> Result<(), keyed::Error<K>> {
-        match self.heap.try_entry(key)? {
+        Lane::apply(self.heap.try_entry(key)?, config, change, now);
+        Ok(())
+    }
+}
+
+impl<P: Copy + Ord, W: Copy + Ord> Lane<P, W> {
+    pub(crate) fn apply<K: depot::raw::Address>(
+        entry: Choice<'_, K, P, W>,
+        config: &config::Config,
+        change: timeline::Transition,
+        now: impl Copy + Add<config::Window, Output = P>,
+    ) {
+        match entry {
             map::Entry::Vacant(mut row) => {
                 if matches!(
                     change,
                     timeline::Transition::BodyProgress | timeline::Transition::Retired
                 ) {
-                    return Ok(());
+                    return;
                 }
                 let lane = row.resident();
                 *lane = Lane::EMPTY;
@@ -320,7 +348,37 @@ impl<K: manifold::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
                 }
             },
         }
-        Ok(())
+    }
+
+    pub(crate) fn poll<K: depot::raw::Address, const ALL: bool, T: From<Expired<K, P, W>>>(
+        heap: &mut ResidentTree<K, Scheduled<P, W>, Self>,
+        now: P,
+    ) -> Poll<T> {
+        let Some(head) = heap.first_mut().filter(|head| head.priority.at <= now) else {
+            return Poll::Idle;
+        };
+        let item = head.priority;
+        let mut row = head.row;
+        let key = row.key();
+        let lane = row.resident();
+        if item.action == Action::Expire(Phase::BodyIdle)
+            && lane.phases.refresh(item.at) == timeline::Change::Changed
+        {
+            let next = lane.next();
+            row.commit(next);
+            return Poll::Renewed;
+        }
+        if ALL {
+            row.remove();
+        } else {
+            lane.retire(item.action);
+            let next = lane.next();
+            row.commit(next);
+        }
+        Poll::Expired(T::from(Expired {
+            key,
+            scheduled: item,
+        }))
     }
 }
 
@@ -380,28 +438,7 @@ impl<K: manifold::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agenda<K,
     }
 
     fn poll_due(&mut self, now: P) -> Poll<Expired<K, P, W>> {
-        let Some(head) = self.heap.first_mut().filter(|head| head.priority.at <= now) else {
-            return Poll::Idle;
-        };
-        let item = head.priority;
-        let mut row = head.row;
-        let key = row.key();
-        let lane = row.resident();
-        let renewed = item.action == Action::Expire(Phase::BodyIdle)
-            && lane.phases.refresh(item.at) == timeline::Change::Changed;
-        if !renewed {
-            lane.retire(item.action);
-        }
-        let next = lane.next();
-        row.commit(next);
-        if renewed {
-            Poll::Renewed
-        } else {
-            Poll::Expired(Expired {
-                key,
-                scheduled: item,
-            })
-        }
+        Lane::poll::<_, false, _>(&mut self.heap, now)
     }
 
     fn len(&self) -> usize {

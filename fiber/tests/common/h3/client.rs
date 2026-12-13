@@ -548,7 +548,7 @@ impl<'d, B: Retain<'d>> handler::Handler<'d, DIALER, B, id::Driver<'d>> for Clie
             }
         };
         let h3 = plan::Config::new(protocol)
-            .and_then(|protocol| Session::from_seed(protocol, this.seed.clone()));
+            .and_then(|protocol| Session::from_seed(&protocol, this.seed.clone()));
         match h3 {
             Ok(h3) => Ok(Link {
                 h3,

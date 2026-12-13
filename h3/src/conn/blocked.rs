@@ -1,4 +1,4 @@
-use dope_quic::wire::stream::Id;
+use dope_quic::wire::stream::{Id, Kind};
 use o3::{
     alloc,
     depot::capacity::Full,
@@ -7,11 +7,9 @@ use o3::{
         keyed::{Hashed, Ranked, linked, pool::Owner as _},
     },
 };
+use sark_core::manifold::stream::Home;
 
-use crate::{
-    qpack::{self, decoder},
-    stream,
-};
+use crate::qpack::{self, decoder};
 
 type Waits = Ranked<Id, qpack::Reference, ()>;
 type Cells = Box<[Option<linked::Link>]>;
@@ -24,7 +22,7 @@ pub(super) struct Blocked {
 fn hashed(id: Id) -> Hashed<Id> {
     Hashed {
         key: id,
-        hash: stream::home(id.get()),
+        hash: id.get().home::<{ Kind::BITS }>(),
     }
 }
 

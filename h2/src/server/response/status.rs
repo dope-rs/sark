@@ -19,7 +19,7 @@ use sark_http::{
     field::{self, date},
     payload::response::status::Code,
 };
-use std::time::Instant;
+use std::{convert::Infallible, ops::ControlFlow, time::Instant};
 
 pub(in crate::server) fn install<'d, I, C: Copy, M, const N: usize, const TASK: bool>(
     root: Vacant<'_, I, N>,
@@ -92,12 +92,13 @@ where
     );
     let prepared = match writer.prepare::<true, _>(fields, Boundary::End) {
         Ok(prepared) => prepared,
-        Err((_, error)) if error.is_pressure() => {
-            return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
-        }
         Err((writer, error)) => {
+            let class = error.class();
+            if class.is_pressure() {
+                return ControlTurn::blocked(crate::conn::DataBlock::Egress).apply(row);
+            }
             row.retire();
-            let code = error.code();
+            let code = class.code();
             let error = report.failure(mode, call, error);
             report.retired(mode, owner, writer.reset::<E>(code));
             if TASK {
@@ -107,11 +108,13 @@ where
             return ControlTurn::idle();
         }
     };
-    write::commit::<_, E, _, _, _, _, N, _, false, TASK>(
-        Output::empty(row, life::Outcome::Rejected),
-        prepared,
-        None,
+    let output = Output::empty(row, life::Outcome::Rejected);
+    let (writer, progress) = prepared.commit();
+    write::head::<_, E, _, _, _, Infallible, N, _, false, TASK>(
+        output,
+        writer,
+        progress,
         run::Exchange { call, mode, report },
-        life::Outcome::Rejected,
+        ControlFlow::Break(life::Outcome::Rejected),
     )
 }

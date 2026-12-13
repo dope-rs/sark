@@ -141,15 +141,11 @@ fn read<'a, R: Schema, const QUERY: bool>(
 
 pub trait Compressed<R: route::Schema>: Projection<R> {
     type Query;
+    const VALID_QUERY: ();
+
     fn query<const QUERY: bool, const WIRE: bool, P: Syntax>(
-        _: Option<&mut Entries<'_, WIRE, P>>,
-    ) -> Option<Self::Query> {
-        None
-    }
-    fn resume_query<const WIRE: bool, P: Syntax>(
-        input: &mut Self::Query,
-        entries: &mut Entries<'_, WIRE, P>,
-    );
+        entries: Option<&mut Entries<'_, WIRE, P>>,
+    ) -> Option<Self::Query>;
     fn from_query(input: Self::Query) -> Result<Self::Data<Bytes>, R::Error>;
     fn query_fields(input: &Self::Query) -> Option<R::RawHeaders>;
 
@@ -166,12 +162,13 @@ pub trait Compressed<R: route::Schema>: Projection<R> {
 
 impl<R: route::Schema> Compressed<R> for Wire {
     type Query = Infallible;
+    const VALID_QUERY: () = assert!(!R::SCALAR_QUERY, "wire");
 
-    fn resume_query<const WIRE: bool, P: Syntax>(
-        input: &mut Self::Query,
-        _: &mut Entries<'_, WIRE, P>,
-    ) {
-        match *input {}
+    fn query<const QUERY: bool, const WIRE: bool, P: Syntax>(
+        _: Option<&mut Entries<'_, WIRE, P>>,
+    ) -> Option<Self::Query> {
+        let () = <Self as Compressed<R>>::VALID_QUERY;
+        None
     }
 
     fn query_fields(input: &Self::Query) -> Option<R::RawHeaders> {
@@ -203,26 +200,19 @@ impl<R: route::Schema<Frame = proof::Plan, RawParams = ()>, T: From<R::RawHeader
     Compressed<R> for Values<T>
 {
     type Query = Result<R::RawHeaders, R::Error>;
+    const VALID_QUERY: () = ();
 
     fn query<const QUERY: bool, const WIRE: bool, P: Syntax>(
         entries: Option<&mut Entries<'_, WIRE, P>>,
     ) -> Option<Self::Query> {
-        let mut input = Ok(R::RawHeaders::default());
-        if QUERY && let Some(entries) = entries {
-            <Self as Compressed<R>>::resume_query(&mut input, entries);
-        }
-        Some(input)
-    }
-
-    fn resume_query<const WIRE: bool, P: Syntax>(
-        input: &mut Self::Query,
-        entries: &mut Entries<'_, WIRE, P>,
-    ) {
-        if let Ok(headers) = input
-            && let Err(cause) = <R::Query as query::Fields<R>>::parse(headers, entries)
+        let mut headers = R::RawHeaders::default();
+        if QUERY
+            && let Some(entries) = entries
+            && let Err(cause) = <R::Query as query::Fields<R>>::parse(&mut headers, entries)
         {
-            *input = Err(cause);
+            return Some(Err(cause));
         }
+        Some(Ok(headers))
     }
 
     fn from_query(input: Self::Query) -> Result<T, R::Error> {

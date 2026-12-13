@@ -1,5 +1,18 @@
 //! Static HTTP stream emission shared by protocol carriers.
 
+pub const FRONT: usize = 1024;
+
+pub trait Home {
+    fn home<const BITS: u32>(self) -> u64;
+}
+
+impl Home for u64 {
+    fn home<const BITS: u32>(self) -> u64 {
+        let lap = self.unbounded_shr(BITS) >> FRONT.trailing_zeros();
+        u64::from((self as u32).wrapping_add(lap as u32))
+    }
+}
+
 /// Whether one semantic stream event owns the peer's end marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]

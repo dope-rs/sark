@@ -10,12 +10,12 @@ use crate::{
         runtime::state,
     },
 };
-use o3::depot::{map::keyed::exact::phase, queue::indexed::lanes::entry};
+use dope::core::driver::schedule::clock::Deadline;
 use sark_core::manifold::{
-    schedule::{self, LANES},
+    schedule::{self, seat},
     stream::Boundary,
 };
-use sark_h2::server::response;
+use sark_h2::{conn::DataBlock, server::response};
 use std::mem;
 
 pub enum Response<M, P> {
@@ -92,30 +92,35 @@ pub(in crate::server) enum State<'d, G: Application<'d>> {
 
 impl<'d, G: Application<'d>> State<'d, G> {
     pub(in crate::server) fn begin(
-        vacant: entry::raw::Slot<'_, Key, Self, LANES, phase::Vacant>,
+        vacant: seat::Free<'_, 'd, Key, Self, DataBlock>,
         route: G,
         limit: usize,
         boundary: Boundary,
+        at: Option<Deadline<'d>>,
     ) {
-        vacant.insert(Self::Input {
-            route,
-            input: Input {
-                deframer: message::Deframer::new(limit),
-                charge: 0,
-                boundary,
-                trailers: G::Trailers::default(),
+        let _ = vacant.insert(
+            Self::Input {
+                route,
+                input: Input {
+                    deframer: message::Deframer::new(limit),
+                    charge: 0,
+                    boundary,
+                    trailers: G::Trailers::default(),
+                },
             },
-        });
+            at,
+        );
     }
 
     pub(in crate::server) fn reject(
-        vacant: entry::raw::Slot<'_, Key, Self, LANES, phase::Vacant>,
+        vacant: seat::Free<'_, 'd, Key, Self, DataBlock>,
         code: Code,
         phase: Headers,
+        at: Option<Deadline<'d>>,
     ) {
         vacant
-            .insert(Self::Status { code, phase })
-            .move_to_back(schedule::WorkClass::Control.ready_lane());
+            .insert(Self::Status { code, phase }, at)
+            .activate(schedule::Activation::control(None));
     }
 
     fn install(&mut self, next: Self) -> G {

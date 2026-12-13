@@ -32,8 +32,10 @@ pub(crate) struct Section<'a, C = ()> {
 
 /// Unit capture removes identity state and work from ordinary field sections.
 pub(crate) trait Capture {
+    const IDENTITY: bool = false;
+
     fn has_room(&self, _: usize) -> bool {
-        false
+        true
     }
 
     fn check<const FIT: bool, const RAW: bool>(
@@ -61,6 +63,8 @@ impl Capture for () {
 }
 
 impl Capture for (Identity, usize) {
+    const IDENTITY: bool = true;
+
     fn check<const FIT: bool, const RAW: bool>(
         &mut self,
         name: &[u8],
@@ -118,6 +122,8 @@ impl<C> Peer<C> {
 }
 
 impl<C: Capture> Capture for Peer<C> {
+    const IDENTITY: bool = C::IDENTITY;
+
     fn has_room(&self, size: usize) -> bool {
         size as u64 <= self.remaining
     }
@@ -274,6 +280,13 @@ impl<C: Capture> Lines for Section<'_, C> {
         self.identity.has_room(bytes)
     }
 
+    fn reserve<S: field::Source>(&mut self, source: &S) -> Result<(), encoder::Error> {
+        if !C::IDENTITY {
+            self.output.reserve(source, self.encoding)?;
+        }
+        Ok(())
+    }
+
     fn admit<const FIT: bool, const RAW: bool>(
         &mut self,
         name: &[u8],
@@ -298,9 +311,7 @@ impl<C: Capture> Lines for Section<'_, C> {
         let Some(Dynamic { delta, permit }) = Idle::open(&mut self.idle, &mut self.dynamic)? else {
             return self.output.literal(field, self.encoding);
         };
-        delta
-            .query(field)
-            .encode(permit, &mut self.output, self.encoding)
+        delta.encode(field, permit, &mut self.output, self.encoding)
     }
 
     fn encoded<E: field::Encode>(
@@ -315,22 +326,13 @@ impl<C: Capture> Lines for Section<'_, C> {
             self.output.name(name, self.encoding, indexing)?;
         } else if let Some(found) = statics::Index::find::<Entry<'_>, false>(name, &[]) {
             self.output.static_name(found.name)?;
+        } else if let Some(Dynamic { delta, permit }) =
+            Idle::open(&mut self.idle, &mut self.dynamic)?
+            && let Some(result) = delta.name(name, permit, &mut self.output)
+        {
+            result?;
         } else {
-            let indexed = match Idle::open(&mut self.idle, &mut self.dynamic)? {
-                Some(Dynamic { delta, permit }) => {
-                    let index = delta.needle(name, permit);
-                    if let Some(index) = index {
-                        delta.protect(index);
-                    }
-                    index.map(|index| (index, delta.base()))
-                }
-                None => None,
-            };
-            if let Some((index, base)) = indexed {
-                self.output.dynamic_name(index, base)?;
-            } else {
-                self.output.name(name, self.encoding, indexing)?;
-            }
+            self.output.name(name, self.encoding, indexing)?;
         }
         let value = self.output.encoded(encoded, len)?;
         self.identity.try_field::<false>(name, value)?;

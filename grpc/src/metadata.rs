@@ -7,13 +7,6 @@ use sark_http::field;
 
 use crate::protocol::section::{PREFIX, Valid};
 
-fn values<'a, I>(entries: I, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a
-where
-    I: Iterator<Item = Entry<'a>> + 'a,
-{
-    entries.filter_map(move |entry| (entry.name == name).then_some(entry.value))
-}
-
 /// Application-built gRPC metadata in one contiguous packed allocation.
 /// Protocol and pseudo fields are rejected at insertion, so repeated sends
 /// do not rescan the block before encoding it.
@@ -112,22 +105,6 @@ impl Metadata {
         field::Source::emit(&self.fields, sink)
     }
 
-    pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
-        self.fields.iter()
-    }
-
-    pub fn values<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
-        values(self.entries(), name)
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries().count()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.fields.as_bytes().is_empty()
-    }
-
     fn try_name(bytes: &[u8], base: usize) -> Result<field::Lower<&[u8]>, Error> {
         match field::Lower::try_dotted(bytes) {
             Ok(name) => Ok(name),
@@ -198,22 +175,6 @@ impl Decoded {
             fields: self.fields.as_ref().map(Valid::owner),
         }
     }
-
-    pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
-        self.view().entries()
-    }
-
-    pub fn values<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
-        values(self.entries(), name)
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries().count()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries().next().is_none()
-    }
 }
 
 impl<'a> View<'a> {
@@ -234,15 +195,8 @@ impl<'a> View<'a> {
     }
 
     pub fn values(self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
-        values(self.entries(), name)
-    }
-
-    pub fn len(self) -> usize {
-        self.entries().count()
-    }
-
-    pub fn is_empty(self) -> bool {
-        self.entries().next().is_none()
+        self.entries()
+            .filter_map(move |entry| (entry.name == name).then_some(entry.value))
     }
 }
 

@@ -40,6 +40,10 @@ pub trait Constant {
     const CODE: Code;
 }
 
+impl Constant for () {
+    const CODE: Code = Code::OK;
+}
+
 impl<S: dispatch::Success> Constant for S {
     const CODE: Code = S::STATUS;
 }
@@ -77,7 +81,6 @@ impl Code {
     pub const EARLY_HINTS: Self = Self::exact::<103>();
     pub const OK: Self = Self::exact::<200>();
     pub const CREATED: Self = Self::exact::<201>();
-    pub const ACCEPTED: Self = Self::exact::<202>();
     pub const NO_CONTENT: Self = Self::exact::<204>();
     pub const RESET_CONTENT: Self = Self::exact::<205>();
     pub const MOVED_PERMANENTLY: Self = Self::exact::<301>();
@@ -88,14 +91,11 @@ impl Code {
     pub const PERMANENT_REDIRECT: Self = Self::exact::<308>();
     pub const BAD_REQUEST: Self = Self::exact::<400>();
     pub const UNAUTHORIZED: Self = Self::exact::<401>();
-    pub const FORBIDDEN: Self = Self::exact::<403>();
     pub const NOT_FOUND: Self = Self::exact::<404>();
     pub const NOT_ACCEPTABLE: Self = Self::exact::<406>();
-    pub const CONFLICT: Self = Self::exact::<409>();
     pub const PAYLOAD_TOO_LARGE: Self = Self::exact::<413>();
     pub const IM_A_TEAPOT: Self = Self::exact::<418>();
     pub const INTERNAL_SERVER_ERROR: Self = Self::exact::<500>();
-    pub const NOT_IMPLEMENTED: Self = Self::exact::<501>();
     pub const BAD_GATEWAY: Self = Self::exact::<502>();
     pub const SERVICE_UNAVAILABLE: Self = Self::exact::<503>();
 

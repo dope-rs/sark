@@ -23,13 +23,6 @@ impl Length {
     pub(crate) const FIVE: Self = Self(5);
     pub(crate) const EIGHT: Self = Self(8);
 
-    pub const fn new(value: u32) -> Option<Self> {
-        match bounded::raw::U32::<0, 0x00ff_ffff>::new(value) {
-            Some(value) => Some(Self(value.get())),
-            None => None,
-        }
-    }
-
     pub const fn from_usize(value: usize) -> Option<Self> {
         match bounded::raw::U32::<0, 0x00ff_ffff>::from_usize(value) {
             Some(value) => Some(Self(value.get())),
@@ -57,7 +50,6 @@ pub(crate) const fn low24(value: u32) -> [u8; 3] {
 
 impl Limit {
     pub const DEFAULT: Self = Self(bounded::raw::NonZeroU32::exact::<16_384>());
-    pub const MAX: Self = Self(bounded::raw::NonZeroU32::exact::<0x00ff_ffff>());
 
     pub const fn new(value: u32) -> Option<Self> {
         match bounded::raw::NonZeroU32::<16_384, 0x00ff_ffff>::new(value) {

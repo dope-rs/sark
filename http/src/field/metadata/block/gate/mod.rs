@@ -11,8 +11,7 @@ use crate::{
         head::Name,
         metadata::{
             block::{
-                Connect, Framing, Initial, Kind, Plan, Response, Validation, Version,
-                table::Token,
+                Connect, Framing, Initial, Kind, Plan, Response, Validation, Version, table::Token,
             },
             map::record::Span,
         },

@@ -10,15 +10,22 @@ use dope_quic::{
 };
 use driver::schedule::{app, ready};
 use mux::{app::Driver, router::Set};
-use o3::{depot::arena::slab::key, mem::quota};
+use o3::mem::quota;
 use ready::node::owner;
 use task::ingress::item::Item;
 
 use crate::manifold::{
-    requests, server,
+    server,
     server::{Session, rotation, run, task},
 };
-use sark_core::deadline::control;
+use sark_core::manifold::{
+    schedule::seat::exchange::Policy,
+    task::app::{Owners, Spec},
+};
+
+fn is_ready<'d>(router: pin::Pin<&impl Spec<'d>>) -> bool {
+    router.owners().has_work(owner::Scope::Any)
+}
 
 #[derive(Clone, Copy, Eq, PartialEq, dope::WorkGraph)]
 #[repr(u8)]
@@ -51,11 +58,11 @@ where
     R: run::Application<'d, ID>,
     O: server::Mode<'d, ID>,
     L: rotation::Policy<'d>,
-    E: control::Policy<'d, key::Handle<requests::Tag>>,
+    E: Policy<'d>,
     B: stream::Retain<'d>,
 {
     fn has_work(&self, task: pin::Pin<&server::Handler<'d, R, O, L, E>>) -> bool {
-        R::has_work(task.project_ref().router, owner::Scope::Any)
+        is_ready(task.project_ref().router)
     }
 
     fn drive<'scope, 'turn, A>(
@@ -72,7 +79,7 @@ where
         let build = conns.has_ready();
         let source = match self.work.find(|source| match source {
             Work::Build => build,
-            Work::Task => R::has_work(task.as_ref().project_ref().router, owner::Scope::Any),
+            Work::Task => is_ready(task.as_ref().project_ref().router),
         }) {
             Some(source) => source,
             None => return quota::Admission::Empty,
@@ -101,7 +108,7 @@ where
                 }) else {
                     return quota::Admission::Empty;
                 };
-                if local || R::has_work(task.as_ref().project_ref().router, owner::Scope::Any) {
+                if local || is_ready(task.as_ref().project_ref().router) {
                     step::Flow::Batch
                 } else {
                     step::Flow::Yield

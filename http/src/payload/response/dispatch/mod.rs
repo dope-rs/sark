@@ -1,13 +1,14 @@
-use std::{convert::Infallible, marker::PhantomData};
+use std::{convert::Infallible, fmt::NumBuffer, marker::PhantomData};
 
 use o3::{base::Either, buffer::resident::bound};
 
 use crate::{
-    field, payload,
+    field::{self, date, head::Length},
+    payload,
     payload::{
         fixed::Body,
         response::{
-            self, declared, encoded, headers,
+            self, Content, Method, declared, encoded, headers,
             status::{self, Code},
         },
     },
@@ -122,6 +123,189 @@ pub trait Transaction<'req, 'd, S, Ranges: Copy + 'd = (), Kind = Sync>: Sized {
     }
 }
 
+pub trait Stage<'d, S>: Sized {
+    type Stamp: date::Value;
+    type Entry;
+    type Grant;
+    type Target;
+    type Storage;
+    type Done;
+    const METHOD: u8;
+
+    fn stamp(&self) -> Option<Self::Stamp>;
+    fn split(self) -> (Self::Entry, Self::Target, Self::Storage);
+    fn admit(
+        entry: Self::Entry,
+        status: Code,
+        method: Option<Method>,
+    ) -> Result<(Self::Grant, Method), Self::Done>;
+    fn prepare<V: response::Body<'d, Infallible>>(
+        grant: Self::Grant,
+        target: Self::Target,
+        storage: Self::Storage,
+        fields: impl field::Source,
+        body: V,
+        source: Option<S>,
+    ) -> Self::Done;
+    fn encode<const EXACT: bool>(
+        grant: Self::Grant,
+        target: Self::Target,
+        storage: Self::Storage,
+        fields: impl field::Source,
+        body: impl encoded::Source<EXACT>,
+    ) -> Self::Done;
+    fn resident(
+        grant: Self::Grant,
+        target: Self::Target,
+        storage: Self::Storage,
+        fields: impl field::Source,
+        body: chunk::Chunk<'d>,
+        bytes: usize,
+    ) -> Self::Done
+    where
+        S: From<chunk::Chunk<'d>>;
+}
+
+fn begin<'d, S, T: Stage<'d, S>>(
+    entry: T::Entry,
+    status: Code,
+) -> Result<(T::Grant, Content), T::Done> {
+    let method = match T::METHOD {
+        code if code == Method::Other as u8 => Some(Method::Other),
+        code if code == Method::Head as u8 => Some(Method::Head),
+        code if code == Method::Connect as u8 => Some(Method::Connect),
+        _ => None,
+    };
+    let (grant, method) = T::admit(entry, status, method)?;
+    Ok((grant, Content::new(method, status.as_u16())))
+}
+
+impl<'d, S, Kind, T: Stage<'d, S>> Transaction<'_, 'd, S, Infallible, Kind> for T {
+    type Done = T::Done;
+    const RESIDENT: bool = true;
+
+    fn fixed<
+        Status: status::Source,
+        H: field::Source<headers::Application>,
+        V: response::Body<'d, Infallible>,
+    >(
+        self,
+        status: Status::Value,
+        fields: H,
+        body: V,
+    ) -> Self::Done {
+        let (status, fields) = Status::fields(status, fields, self.stamp());
+        let (entry, target, storage) = self.split();
+        let (grant, content) = match begin::<S, T>(entry, status) {
+            Ok(pair) => pair,
+            Err(done) => return done,
+        };
+        if content.allows_data() {
+            T::prepare(grant, target, storage, fields, body, None)
+        } else {
+            T::prepare(grant, target, storage, fields, Body::new(&[]), None)
+        }
+    }
+
+    fn sized_static<
+        'body: 'd,
+        Status: status::Source,
+        H: field::Source<headers::Application>,
+        const N: usize,
+    >(
+        self,
+        status: Status::Value,
+        fields: H,
+        body: &'body [u8; N],
+    ) -> Self::Done {
+        let (status, fields) = Status::fields(status, fields, self.stamp());
+        let (entry, target, storage) = self.split();
+        let (grant, content) = match begin::<S, T>(entry, status) {
+            Ok(pair) => pair,
+            Err(done) => return done,
+        };
+        let (length, body) = content.sized_static(status, body);
+        T::prepare(grant, target, storage, (fields, length), body, None)
+    }
+
+    fn encoded<const EXACT: bool, Status: status::Source>(
+        self,
+        status: Status::Value,
+        fields: impl field::Source<headers::Application>,
+        body: impl encoded::Source<EXACT>,
+    ) -> Self::Done {
+        let (status, fields) = Status::fields(status, fields, self.stamp());
+        let (entry, target, storage) = self.split();
+        let (grant, content) = match begin::<S, T>(entry, status) {
+            Ok(pair) => pair,
+            Err(done) => return done,
+        };
+        if content.allows_data() {
+            T::encode::<EXACT>(grant, target, storage, fields, body)
+        } else {
+            T::prepare(grant, target, storage, fields, Body::new(&[]), None)
+        }
+    }
+
+    fn stream<Status: status::Source>(
+        self,
+        status: Status::Value,
+        fields: impl field::Source<headers::Application>,
+        source: Option<S>,
+    ) -> Self::Done
+    where
+        S: Source<Kind>,
+    {
+        let (status, fields) = Status::fields(status, fields, self.stamp());
+        let (entry, target, storage) = self.split();
+        let (grant, content) = match begin::<S, T>(entry, status) {
+            Ok(pair) => pair,
+            Err(done) => return done,
+        };
+        let mut digits = NumBuffer::new();
+        let length = Length::new(
+            content.length::<S, Kind>(status, source.as_ref()),
+            &mut digits,
+        );
+        let source = if content.allows_data() { source } else { None };
+        T::prepare(
+            grant,
+            target,
+            storage,
+            (fields, length),
+            Body::new(&[]),
+            source,
+        )
+    }
+
+    fn resident<Status: status::Source>(
+        self,
+        status: Status::Value,
+        fields: impl field::Source<headers::Application>,
+        body: chunk::Chunk<'d>,
+    ) -> Self::Done
+    where
+        S: From<chunk::Chunk<'d>> + Source<Kind>,
+    {
+        let (status, fields) = Status::fields(status, fields, self.stamp());
+        let (entry, target, storage) = self.split();
+        let (grant, content) = match begin::<S, T>(entry, status) {
+            Ok(pair) => pair,
+            Err(done) => return done,
+        };
+        let bytes = body.owner().len();
+        let known = content.is_counted::<S, Kind>(status);
+        let mut digits = NumBuffer::new();
+        let length = Length::new(known.then_some(bytes as u64), &mut digits);
+        let fields = (fields, length);
+        if content.allows_data() {
+            <T as Stage<'d, S>>::resident(grant, target, storage, fields, body, bytes)
+        } else {
+            T::prepare(grant, target, storage, fields, Body::new(&[]), None)
+        }
+    }
+}
+
 pub trait Emit<'req, 'd, D = (), Ranges: Copy + 'd = ()>: Sized {
     type Kind;
     type Stream: Extent<Self::Kind>;
@@ -215,45 +399,37 @@ where
     }
 }
 
-pub struct Stream<S, H = (), const KNOWN: bool = false> {
-    status: Code,
+pub struct Stream<S, H = (), const KNOWN: bool = false, C = ()> {
+    status: C,
     headers: H,
     stream: Option<S>,
 }
 
-impl<S, H, const KNOWN: bool> Stream<S, H, KNOWN> {
-    pub fn with_status(mut self, status: Code) -> Self {
-        self.status = status;
-        self
+impl<S, H, const KNOWN: bool, C> Stream<S, H, KNOWN, C> {
+    pub fn with_status(self, status: Code) -> Stream<S, H, KNOWN, Code> {
+        Stream {
+            status,
+            headers: self.headers,
+            stream: self.stream,
+        }
     }
 }
 
-impl<S> Stream<S> {
+impl<S: Source<Polled<KNOWN>>, const KNOWN: bool> Stream<S, (), KNOWN> {
     pub fn new(stream: Option<S>) -> Self {
         Self {
-            status: Code::OK,
-            headers: (),
-            stream,
-        }
-    }
-
-    pub fn known(stream: Option<S>) -> Stream<S, (), true>
-    where
-        S: Source,
-    {
-        Stream {
-            status: Code::OK,
+            status: (),
             headers: (),
             stream,
         }
     }
 }
 
-impl<S, const KNOWN: bool> Stream<S, (), KNOWN> {
+impl<S, const KNOWN: bool, C> Stream<S, (), KNOWN, C> {
     pub fn headers<H: field::Source<headers::Application>>(
         self,
         headers: H,
-    ) -> Stream<S, H, KNOWN> {
+    ) -> Stream<S, H, KNOWN, C> {
         Stream {
             status: self.status,
             headers,
@@ -270,7 +446,8 @@ impl<
     S: Source<Polled<KNOWN>>,
     H: field::Source<headers::Application>,
     const KNOWN: bool,
-> Emit<'req, 'd, D, Ranges> for Stream<S, H, KNOWN>
+    C: status::Source<Value = C>,
+> Emit<'req, 'd, D, Ranges> for Stream<S, H, KNOWN, C>
 {
     type Kind = Polled<KNOWN>;
     type Stream = S;
@@ -279,7 +456,7 @@ impl<
     const BODY: payload::Kind = payload::Kind::Stream;
 
     fn consume<W: Transaction<'req, 'd, S, Ranges, Self::Kind>>(self, writer: W) -> W::Done {
-        writer.stream::<Code>(self.status, self.headers, self.stream)
+        writer.stream::<C>(self.status, self.headers, self.stream)
     }
 }
 

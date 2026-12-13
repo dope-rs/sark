@@ -13,7 +13,7 @@ use o3::{
     depot::{map, queue::ring},
     mem,
 };
-use sark_core::route::fault::{Full, Overflow};
+use sark_core::route::fault::Full;
 use sark_http::field::metadata::{block, section::rules};
 
 use self::{
@@ -398,7 +398,8 @@ impl<'d, P: rules::Policy, A: rules::Push, H: block::Initial> Connection<'d, P, 
         if let Some(owner) = self.queues.writes.owner(id.get()) {
             for lane in [WriteClass::Regular.lane(), WriteClass::Critical.lane()] {
                 for write in owner.iter(lane) {
-                    total = Overflow::try_add(total, write.content.retained())
+                    total = total
+                        .try_add(write.content.retained())
                         .map_err(Error::Retention)?;
                 }
             }

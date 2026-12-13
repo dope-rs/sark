@@ -20,16 +20,14 @@ use dope::{
 };
 use dope_fiber::task::{Fiber, context, storage::Scope, storage::fixed::Id, storage::fixed::Slab};
 use o3::{base::num, buffer::resident::bound::Bound, depot::arena::slab, mem};
-use sark_core::{
-    life::{self, exchange, sequence},
-    manifold::task::response::StreamSlot,
-};
+use sark_core::life::{self, exchange, sequence};
 use sark_http::payload::response::dispatch::route::{Mounted, PolicyOf};
 use sark_http::{
     field::date::{Clock, Value as _},
     payload::response::dispatch,
     request,
 };
+use sark_task::StreamSlot;
 
 use crate::{
     Content,
@@ -176,7 +174,7 @@ impl<'d, A, S> Response<'d, A, S> {
     }
 }
 
-impl<'s, 'd, ID: Identity, S> Response<'d, Option<Id<'s, 'd, ID>>, S> {
+impl<'s, 'd, ID: Identity, S> Response<'d, super::Active<Id<'s, 'd, ID>>, S> {
     pub fn cancel<const N: usize, W, L, D>(
         &mut self,
         pool: &mut Scope<'s, Pin<&mut Slab<'d, D::Task, N, ID, slab::Heap>>>,
@@ -186,7 +184,7 @@ impl<'s, 'd, ID: Identity, S> Response<'d, Option<Id<'s, 'd, ID>>, S> {
     ) where
         W: Spec + 'd,
         L: sequence::Mode<conn::Id<'d, ID>, Session = S>,
-        D: crate::session::Dispatch<'d, ID, W, L, Activity = Option<Id<'s, 'd, ID>>>,
+        D: crate::session::Dispatch<'d, ID, W, L, Activity = super::Active<Id<'s, 'd, ID>>>,
     {
         let exchange = life.current(&self.session, id);
         self.discard::<N, ID, W, L, D>(pool, quotas, life, exchange);

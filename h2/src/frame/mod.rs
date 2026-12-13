@@ -5,6 +5,30 @@ pub mod payload;
 
 pub const HEADER_LEN: usize = 9;
 
+fn word(kind: numbers::Type, id: crate::stream::Id, bytes: [u8; 4]) -> [u8; HEADER_LEN + 4] {
+    let header = layout::Header {
+        length: numbers::Length::FOUR,
+        kind,
+        flags: numbers::Flags::new(0),
+        stream_id: id,
+    };
+    framed(header.wire_bytes(), [bytes])
+}
+
+fn framed<const W: usize, const N: usize, const OUT: usize>(
+    header: [u8; HEADER_LEN],
+    parts: [[u8; W]; N],
+) -> [u8; OUT] {
+    const {
+        assert!(OUT == HEADER_LEN + W * N);
+    }
+    let mut wire = [0; OUT];
+    let (head, body) = wire.split_at_mut(HEADER_LEN);
+    head.copy_from_slice(&header);
+    body.copy_from_slice(parts.as_flattened());
+    wire
+}
+
 /// Whether a control frame requires or completes acknowledgment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

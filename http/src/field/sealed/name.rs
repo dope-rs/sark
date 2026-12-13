@@ -20,19 +20,11 @@ impl<T: storage::Bytes> Name<T> {
         Name::try_bytes(name.as_bytes())?;
         Ok(Self(name))
     }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        self.0.as_bytes()
-    }
 }
 
 impl<T: storage::Text> Name<T> {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
-    }
-
-    pub fn borrow(&self) -> Name<&str> {
-        Name(self.as_str())
     }
 }
 
@@ -56,8 +48,6 @@ impl<'a> Name<&'a str> {
 }
 
 impl Name<Cow<'_, str>> {
-    pub const CONTENT_TYPE: Self = Self(Cow::Borrowed(known::CONTENT_TYPE));
-
     pub fn try_copy(name: &[u8]) -> Result<Self, storage::Error> {
         if let Some(known) = known::NAMES.get(name) {
             return Ok(Self(Cow::Borrowed(known)));

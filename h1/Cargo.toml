@@ -14,6 +14,7 @@ dope-fiber.workspace = true
 dope.workspace = true
 sark-http.workspace = true
 sark-core.workspace = true
+sark-task.workspace = true
 sark-ws.workspace = true
 o3.workspace = true
 pin-project.workspace = true

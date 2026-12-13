@@ -1,6 +1,4 @@
-use core::{
-    convert::Infallible, fmt::NumBuffer, marker::PhantomData, mem::MaybeUninit, num::NonZero,
-};
+use core::{convert::Infallible, marker::PhantomData, mem::MaybeUninit, num::NonZero};
 
 use crate::block::Plan;
 use crate::{
@@ -13,24 +11,22 @@ use crate::{
 use o3::buffer::{hold, segments, storage};
 use sark_core::{
     life,
-    manifold::{
-        stream::Boundary,
-        task::response::{State, StreamSlot},
-    },
+    manifold::{stream::Boundary, task::response::State},
 };
 use sark_http::{
-    field::{self, date, head::Length},
+    field::{self, date},
     payload::{
-        fixed, owned,
+        owned,
         response::{
-            Body, Content, Destination, Encoded, Method,
+            Body, Destination, Encoded, Method,
             dispatch::{self, chunk::Chunk, route::PolicyOf},
-            encoded, headers,
-            status::{self, Code},
+            encoded,
+            status::Code,
         },
     },
     request,
 };
+use sark_task::StreamSlot;
 use std::time::Instant;
 
 type Native<'a, 'd> = (streams::Egress<'a, 'd, Plan>, crate::Key);
@@ -76,44 +72,19 @@ impl<'head, 'd, W, M, A, C, R: PolicyOf, const FRESH: bool, const METHOD: u8>
             mode: PhantomData,
         }
     }
-}
 
-impl<'connection, 'd, M, A, C, R, const FRESH: bool, const METHOD: u8>
-    Encoder<'_, 'd, Native<'connection, 'd>, M, A, C, R, FRESH, METHOD>
-where
-    C: Copy,
-    R: PolicyOf,
-    M: life::Mode<C, crate::Key>,
-{
-    fn writer(
-        native: Native<'connection, 'd>,
-        status: Code,
-    ) -> Result<(streams::Writer<'connection, 'd, Plan>, Option<Method>), conn::Error> {
-        if status.is_info() {
-            return Err(conn::Error::Informational(status));
-        }
-        let writer = streams::Writer::new(native.0, native.1)?;
-        let method = match METHOD {
-            code if code == Method::Other as u8 => Some(Method::Other),
-            code if code == Method::Head as u8 => Some(Method::Head),
-            code if code == Method::Connect as u8 => Some(Method::Connect),
-            _ => writer.method(),
-        };
-        Ok((writer, method))
-    }
-
-    fn prepare<S, H, V>(
-        native: streams::Writer<'connection, 'd, Plan>,
+    fn stage<'a, S, V: Body<'d, Infallible>>(
+        native: streams::Writer<'a, 'd, Plan>,
         target: &mut Head<'d>,
         id: Option<request::Id<'d>>,
         storage: A,
-        fields: H,
+        fields: impl field::Source,
         value: V,
         source: Option<S>,
-    ) -> Prepared<'connection, 'd, A::Owner>
+    ) -> Prepared<'a, 'd, A::Owner>
     where
-        H: field::Source,
-        V: Body<'d, Infallible>,
+        C: Copy,
+        M: life::Mode<C, crate::Key>,
         A: StreamSlot<S>,
     {
         let boundary = if value.is_empty() && source.is_none() {
@@ -125,43 +96,102 @@ where
         if source.is_some() {
             target.state = State::Streaming;
         }
-        let value = match <V as Body<'d, Infallible>>::try_prepare(value) {
+        let value = match value.try_prepare() {
             Ok(value) => value,
             Err(error) => return Err((native.discard(), conn::Error::Response(error))),
         };
-        if let Err(error) = <V as Body<'d, Infallible>>::store::<false, S, Self>(value, target, id)
-        {
+        if let Err(error) = V::store::<false, S, Self>(value, target, id) {
             return Err((native.discard(), error));
         }
         Ok((native, storage.insert(source)))
     }
+}
 
-    fn encode<const EXACT: bool, S>(
-        self,
+impl<'connection, 'head, 'd, M, A, C, R, S, const FRESH: bool, const METHOD: u8>
+    dispatch::Stage<'d, S>
+    for Encoder<'head, 'd, Native<'connection, 'd>, M, A, C, R, FRESH, METHOD>
+where
+    C: Copy,
+    R: PolicyOf,
+    M: life::Mode<C, crate::Key>,
+    A: StreamSlot<S>,
+{
+    type Stamp = R::Stamp;
+    type Entry = Native<'connection, 'd>;
+    type Grant = streams::Writer<'connection, 'd, Plan>;
+    type Target = (&'head mut Head<'d>, Option<request::Id<'d>>);
+    type Storage = A;
+    type Done = Result<Prepared<'connection, 'd, A::Owner>, conn::Error>;
+    const METHOD: u8 = METHOD;
+
+    fn stamp(&self) -> Option<Self::Stamp> {
+        self.stamp
+    }
+
+    fn split(self) -> (Self::Entry, Self::Target, Self::Storage) {
+        (self.native, (self.target, self.id), self.storage)
+    }
+
+    fn admit(
+        (egress, key): Self::Entry,
         status: Code,
+        method: Option<Method>,
+    ) -> Result<(Self::Grant, Method), Self::Done> {
+        if status.is_info() {
+            return Err(Err(conn::Error::Informational(status)));
+        }
+        let writer = streams::Writer::new(egress, key).map_err(Err)?;
+        let method = match method {
+            Some(method) => method,
+            None => match writer.method() {
+                Some(method) => method,
+                None => return Err(Ok(Err((writer, conn::Error::InactiveStream(key))))),
+            },
+        };
+        Ok((writer, method))
+    }
+
+    fn resident(
+        native: Self::Grant,
+        target: Self::Target,
+        storage: A,
+        fields: impl field::Source,
+        body: Chunk<'d>,
+        _: usize,
+    ) -> Self::Done
+    where
+        S: From<Chunk<'d>>,
+    {
+        Self::prepare(
+            native,
+            target,
+            storage,
+            fields,
+            segments::raw::Data::from(body.into_owner()),
+            None::<S>,
+        )
+    }
+
+    fn prepare<V: Body<'d, Infallible>>(
+        native: Self::Grant,
+        (target, id): Self::Target,
+        storage: A,
+        fields: impl field::Source,
+        value: V,
+        source: Option<S>,
+    ) -> Self::Done {
+        Ok(Self::stage(
+            native, target, id, storage, fields, value, source,
+        ))
+    }
+
+    fn encode<const EXACT: bool>(
+        native: Self::Grant,
+        (target, _): Self::Target,
+        storage: A,
         fields: impl field::Source,
         body: impl encoded::Source<EXACT>,
-    ) -> Result<Prepared<'connection, 'd, A::Owner>, conn::Error>
-    where
-        A: StreamSlot<S>,
-    {
-        let storage = self.storage;
-        let key = self.native.1;
-        let (native, method) = Self::writer(self.native, status)?;
-        let Some(method) = method else {
-            return Ok(Err((native, conn::Error::InactiveStream(key))));
-        };
-        if !Content::new(method, status.as_u16()).allows_data() {
-            return Ok(Self::prepare(
-                native,
-                self.target,
-                self.id,
-                storage,
-                fields,
-                fixed::Body::new(&[]),
-                None::<S>,
-            ));
-        }
+    ) -> Self::Done {
         use encoded::Prepared as _;
 
         let body = match body.try_prepare() {
@@ -169,7 +199,7 @@ where
             Err(error) => return Ok(Err((native, conn::Error::Size(error.discard().into())))),
         };
         let limit = body.limit();
-        if let Some(grant) = self.target.pending.try_inline(limit) {
+        if let Some(grant) = target.pending.try_inline(limit) {
             let built = grant.body(|row| {
                 if FRESH && EXACT && !M::ENABLED && limit != 0 {
                     return encode::inline(native, fields, body, row);
@@ -223,164 +253,10 @@ where
             Err(error) => return Ok(Err(error)),
         };
         match body {
-            Ok(body) => self.target.pending = response::Pending::single(body.into()),
+            Ok(body) => target.pending = response::Pending::single(body.into()),
             Err(empty) => drop(empty),
         }
         Ok(Ok((native, storage.insert(None))))
-    }
-}
-
-impl<
-    'connection,
-    'response,
-    'd: 'response,
-    M,
-    A,
-    C,
-    R,
-    S,
-    Kind,
-    const FRESH: bool,
-    const METHOD: u8,
-> dispatch::Transaction<'response, 'd, S, Infallible, Kind>
-    for Encoder<'_, 'd, Native<'connection, 'd>, M, A, C, R, FRESH, METHOD>
-where
-    C: Copy,
-    R: PolicyOf,
-    M: life::Mode<C, crate::Key>,
-    A: StreamSlot<S>,
-{
-    type Done = Result<Prepared<'connection, 'd, A::Owner>, conn::Error>;
-
-    const RESIDENT: bool = true;
-
-    fn fixed<
-        Status: status::Source,
-        H: field::Source<headers::Application>,
-        V: Body<'d, Infallible>,
-    >(
-        self,
-        status: Status::Value,
-        fields: H,
-        body: V,
-    ) -> Self::Done {
-        let (status, fields) = Status::fields(status, fields, self.stamp);
-        let storage = self.storage;
-        let key = self.native.1;
-        let (native, method) = Self::writer(self.native, status)?;
-        let Some(method) = method else {
-            return Ok(Err((native, conn::Error::InactiveStream(key))));
-        };
-        let (target, id, empty) = (self.target, self.id, fixed::Body::new(&[]));
-        Ok(if Content::new(method, status.as_u16()).allows_data() {
-            Self::prepare(native, target, id, storage, fields, body, None::<S>)
-        } else {
-            Self::prepare(native, target, id, storage, fields, empty, None::<S>)
-        })
-    }
-
-    fn sized_static<
-        'body: 'd,
-        Status: status::Source,
-        H: field::Source<headers::Application>,
-        const N: usize,
-    >(
-        self,
-        status: Status::Value,
-        fields: H,
-        body: &'body [u8; N],
-    ) -> Self::Done {
-        let (status, fields) = Status::fields(status, fields, self.stamp);
-        let storage = self.storage;
-        let key = self.native.1;
-        let (native, method) = Self::writer(self.native, status)?;
-        let Some(method) = method else {
-            return Ok(Err((native, conn::Error::InactiveStream(key))));
-        };
-        let (length, body) = Content::new(method, status.as_u16()).sized_static(status, body);
-        Ok(Self::prepare(
-            native,
-            self.target,
-            self.id,
-            storage,
-            (fields, length),
-            body,
-            None::<S>,
-        ))
-    }
-
-    fn encoded<const EXACT: bool, Status: status::Source>(
-        self,
-        status: Status::Value,
-        fields: impl field::Source<headers::Application>,
-        body: impl encoded::Source<EXACT>,
-    ) -> Self::Done {
-        let (status, fields) = Status::fields(status, fields, self.stamp);
-        self.encode::<EXACT, S>(status, fields, body)
-    }
-
-    fn stream<Status: status::Source>(
-        self,
-        status: Status::Value,
-        fields: impl field::Source<headers::Application>,
-        source: Option<S>,
-    ) -> Self::Done
-    where
-        S: dispatch::Source<Kind>,
-    {
-        let (status, fields) = Status::fields(status, fields, self.stamp);
-        let storage = self.storage;
-        let key = self.native.1;
-        let (native, method) = Self::writer(self.native, status)?;
-        let Some(method) = method else {
-            return Ok(Err((native, conn::Error::InactiveStream(key))));
-        };
-        let content = Content::new(method, status.as_u16());
-        let mut digits = NumBuffer::new();
-        let length = Length::new(
-            content.length::<S, Kind>(status, source.as_ref()),
-            &mut digits,
-        );
-        let stream = if content.allows_data() { source } else { None };
-        Ok(Self::prepare(
-            native,
-            self.target,
-            self.id,
-            storage,
-            (fields, length),
-            fixed::Body::new(&[]),
-            stream,
-        ))
-    }
-
-    fn resident<Status: status::Source>(
-        self,
-        status: Status::Value,
-        fields: impl field::Source<headers::Application>,
-        body: Chunk<'d>,
-    ) -> Self::Done
-    where
-        S: From<Chunk<'d>> + dispatch::Source<Kind>,
-    {
-        let (status, fields) = Status::fields(status, fields, self.stamp);
-        let storage = self.storage;
-        let key = self.native.1;
-        let (native, method) = Self::writer(self.native, status)?;
-        let Some(method) = method else {
-            return Ok(Err((native, conn::Error::InactiveStream(key))));
-        };
-        let content = Content::new(method, status.as_u16());
-        let known = content.is_counted::<S, Kind>(status);
-        let mut digits = NumBuffer::new();
-        let length = Length::new(known.then_some(body.owner().len() as u64), &mut digits);
-        let (target, id, fields) = (self.target, self.id, (fields, length));
-        Ok(if content.allows_data() {
-            let body = segments::raw::Data::from(body.into_owner());
-            Self::prepare(native, target, id, storage, fields, body, None::<S>)
-        } else {
-            let empty = fixed::Body::new(&[]);
-            Self::prepare(native, target, id, storage, fields, empty, None::<S>)
-        })
     }
 }
 

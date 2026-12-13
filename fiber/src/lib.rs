@@ -11,6 +11,7 @@ pub use sark_core::{manifold::EmptyState, request};
 pub use sark_h1;
 #[doc(hidden)]
 pub use sark_http;
+pub use sark_task;
 
 mod config;
 pub mod fiber;

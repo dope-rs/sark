@@ -4,7 +4,6 @@ use crate::{
     server::{
         Vacant,
         lane::Plan,
-        payload,
         response::{guard::Selection, status},
         task::{
             Buffer, Connection, Guarded, Product, WORK_LANES, identify,
@@ -15,7 +14,7 @@ use crate::{
 };
 use dope::core::BranchError;
 use sark_core::{
-    body::{self, admit, credit, flow},
+    body::{admit, credit, flow},
     life::Mode as _,
     request::Read,
     route::{self, guard::Guard},
@@ -27,7 +26,7 @@ type Request<'row, 'd, I, Q, P, O> =
     Result<(Vacant<'row, I>, credit::Loan<Product<'d, Q, P>, O>), ControlFlow<ErrorCode>>;
 
 fn failed(error: credit::Error) -> ControlFlow<ErrorCode> {
-    ControlFlow::Break(payload::Error::Body(body::Error::Credit(error)).code())
+    ControlFlow::Break(ErrorCode::CODES.credit(&error))
 }
 
 pub(in crate::server::task) fn request<'row, 'd, I, Q, G, S, O, X, P, Next>(

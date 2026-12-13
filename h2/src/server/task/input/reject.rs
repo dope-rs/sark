@@ -3,7 +3,7 @@ use crate::{
     conn::{event, machine::streams},
     frame::numbers,
     server::{
-        Vacant, lane, payload,
+        Vacant, lane,
         response::{Count, Head, encode},
         task::{Connection, identify, run},
     },
@@ -117,7 +117,7 @@ where
         let released = body.release(mode, call);
         return ControlFlow::Break(match released {
             Ok(()) => code,
-            Err(error) => payload::Error::Body(body::Error::Credit(error)).code(),
+            Err(error) => numbers::ErrorCode::CODES.credit(&error),
         });
     };
     if let Err(error) = body.release(mode, call) {
@@ -125,7 +125,7 @@ where
         if progress.is_break() {
             let _ = writer.clear();
         }
-        return ControlFlow::Break(payload::Error::Body(body::Error::Credit(error)).code());
+        return ControlFlow::Break(numbers::ErrorCode::CODES.credit(&error));
     }
     if let Some(observer) = mode.observer() {
         Transitions::transition(observer, call.stream(), Transition::ResponseReady);

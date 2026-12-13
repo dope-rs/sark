@@ -33,12 +33,6 @@ impl<T: storage::Bytes> Value<T> {
     }
 }
 
-impl<T> Value<T> {
-    pub fn into_inner(self) -> T {
-        self.0
-    }
-}
-
 impl<'a> Value<&'a [u8]> {
     pub const fn try_bytes(value: &'a [u8]) -> Result<Self, Error> {
         match Error::check(value) {
