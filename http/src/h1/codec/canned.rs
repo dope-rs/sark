@@ -1,17 +1,12 @@
 //! Canonical static HTTP error responses shared by execution adapters.
 use crate::payload::fixed;
 
-pub const BAD_REQUEST: fixed::Body = fixed::Body::new(
-    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-);
-pub const NOT_FOUND: fixed::Body = fixed::Body::new(
-    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-);
+pub const BAD_REQUEST: fixed::Body =
+    fixed::Body::new(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+pub const NOT_FOUND: fixed::Body =
+    fixed::Body::new(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 pub const NOT_ACCEPTABLE: fixed::Body = fixed::Body::new(
     b"HTTP/1.1 406 Not Acceptable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-);
-pub const REQUEST_TIMEOUT: fixed::Body = fixed::Body::new(
-    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 );
 pub const PAYLOAD_TOO_LARGE: fixed::Body = fixed::Body::new(
     b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

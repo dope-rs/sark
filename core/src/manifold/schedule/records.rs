@@ -11,26 +11,30 @@ use o3::{
 
 use crate::manifold::{
     self,
-    schedule::{Insert, LANES, Slot},
+    schedule::{Insert, LANES, Limit, Sealed, Slot},
 };
 
-type Vacant<'a, K, T, const N: usize, I> = (Slot<'a, K, T, N, phase::Vacant>, I);
+type Entry<'a, K, T, const N: usize> =
+    map::Entry<Slot<'a, K, T, N>, Slot<'a, K, T, N, phase::Vacant>>;
 
 /// Fixed resident values and their one canonical queue membership.
-pub struct Records<K: manifold::raw::Key, T, const N: usize = LANES> {
-    pub(super) slots: lanes::Table<K, T, N>,
-    pub(super) limit: capacity::Count,
+pub struct Records<K: manifold::Key, T, const N: usize = LANES, L: Limit = (), S = ()> {
+    pub(super) slots: lanes::Table<K, T, N, S>,
+    pub(super) limit: L,
 }
 
-impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
-    pub(super) fn try_new(
-        cap: map::Plan,
-        limit: capacity::Count,
-    ) -> Result<Self, alloc::Error> {
+impl<K: manifold::Key, T, const N: usize, L: Limit> Records<K, T, N, L> {
+    pub fn try_new(cap: map::Plan, limit: L) -> Result<Self, alloc::Error> {
         Ok(Self {
             slots: lanes::Table::try_new(cap)?,
-            limit: limit.min(cap.capacity()),
+            limit,
         })
+    }
+}
+
+impl<K: manifold::Key, T, const N: usize, L: Limit, S> Records<K, T, N, L, S> {
+    pub fn side(&self) -> &S {
+        self.slots.as_ref()
     }
 
     pub fn capacity(&self) -> usize {
@@ -54,35 +58,33 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
     }
 
     pub fn has_work(&self) -> bool {
-        Index::<LANES>::iter().any(|lane| !self.slots.is_vacant(lane.widen()))
+        for lane in Index::<N>::iter().take(LANES) {
+            if !self.is_vacant(lane) {
+                return true;
+            }
+        }
+        false
     }
 
-    pub fn try_vacant<I>(
+    pub fn try_vacant(
         &mut self,
         stream: K,
-        value: I,
-    ) -> Result<Vacant<'_, K, T, N, I>, Insert<K, I>> {
-        let used = self.slots.len();
-        let limit = self.limit.get();
-        let vacant = match self.slots.try_vacant(stream) {
-            Ok(vacant) => vacant,
-            Err(error) => return Err(Insert::refused(error, value)),
-        };
-        if used == limit {
-            return Err(Insert::Full {
-                stream,
-                value,
-                used,
-                limit,
-            });
-        }
-        Ok((vacant, value))
+    ) -> Result<Slot<'_, K, T, N, phase::Vacant>, L::Refusal<K>> {
+        let usage = self.limit.usage(&self.slots);
+        let vacant = self.slots.try_vacant(stream)?;
+        L::check(usage, stream)?;
+        Ok(vacant)
     }
 
-    pub fn front(
-        &mut self,
-        lane: Index<N>,
-    ) -> Option<Slot<'_, K, T, N>> {
+    pub fn occupied(&mut self, stream: K) -> Option<Slot<'_, K, T, N>> {
+        self.slots.occupied(stream)
+    }
+
+    pub fn scan(&mut self, indices: impl Iterator<Item = usize>) -> Option<Slot<'_, K, T, N>> {
+        self.slots.scan(indices)
+    }
+
+    pub fn front(&mut self, lane: Index<N>) -> Option<Slot<'_, K, T, N>> {
         self.slots.front(lane)
     }
 
@@ -95,10 +97,17 @@ impl<K: manifold::raw::Key, T, const N: usize> Records<K, T, N> {
     }
 
     pub fn get_mut(&mut self, stream: K) -> Option<&mut T> {
-        self.slots.occupied(stream).map(entry::raw::Slot::detach)
+        self.occupied(stream).map(entry::raw::Slot::detach)
     }
+}
 
-    pub fn remove(&mut self, stream: K) -> Option<T> {
-        self.slots.occupied(stream).map(entry::raw::Slot::remove)
+impl<K: manifold::Key, T, const N: usize, S> Records<K, T, N, capacity::Count, S> {
+    pub fn entry(&mut self, stream: K) -> Result<Entry<'_, K, T, N>, Insert<K>> {
+        let usage = self.limit.usage(&self.slots);
+        let entry = self.slots.entry(stream)?;
+        if matches!(entry, map::Entry::Vacant(_)) {
+            capacity::Count::check(usage, stream)?;
+        }
+        Ok(entry)
     }
 }

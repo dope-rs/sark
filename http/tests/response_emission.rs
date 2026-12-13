@@ -4,23 +4,20 @@ use std::{cell::Cell, num::NonZero};
 
 use common::response::{
     self, Capture, Success,
-    body::{self, Short},
+    body::{self, Mismatch},
     headers::STATIC,
     status,
 };
 use dope_test::alloc::Tracker;
 use o3::base::Either;
 use o3::buffer::{
-    resident::{
-        self,
-        bound::{Bound as _, Limit},
-    },
-    segments,
+    resident::bound::{Bound as _, Limit},
+    segments::raw::Data,
     storage::{self, Shared},
     write::{consume::Error, raw::Slice},
 };
 use sark_http::{
-    field::{self, Value, storage::Lower},
+    field::{self, Lower, Value},
     literal,
     payload::{
         fixed::Body,
@@ -45,58 +42,45 @@ fn headers_stay_structured() {
     assert_eq!(field.name().as_ptr(), name.as_bytes().as_ptr());
     let response = Output::<_, _>::new(Code::CREATED, (STATIC, [field]), Body::new(b"body"));
 
-    let capture = dispatch::Emit::<'_, '_, ()>::consume(response, Capture::default())
-        .expect("response encoding");
-    assert_eq!(capture.status(), Some(Code::CREATED));
+    let capture = Emit::<'_, '_, ()>::consume(response, Capture::default()).expect("response");
+    capture.check(Code::CREATED, b"body");
     assert_eq!(
-        capture.fields(),
+        capture.fields,
         [
             (b"content-type".to_vec(), b"text/plain".to_vec()),
             (b"x-static".to_vec(), b" yes".to_vec()),
             (b"x-dynamic".to_vec(), b"value".to_vec()),
         ]
     );
-    assert_eq!(capture.body(), b"body");
 }
 
 #[test]
 fn retained_keeps_pointer() {
-    let result = Shared::try_copy(b"retained");
-    let shared = result.expect("the retained body must allocate");
+    let shared = Shared::try_copy(b"retained").expect("retained body");
     let pointer = shared.as_ref().as_ptr() as usize;
     let response = Output::<_, _>::new(Code::OK, (), shared);
 
-    let capture = dispatch::Emit::<'_, '_, ()>::consume(response, Capture::default())
-        .expect("response encoding");
-    assert_eq!(capture.pointer(), Some(pointer));
+    let capture = Emit::<'_, '_, ()>::consume(response, Capture::default()).expect("response");
+    assert_eq!(capture.pointer, Some(pointer));
 }
 
 #[test]
 fn segments_remain_distinct() {
-    let result = (Shared::try_copy(b"first"), Shared::try_copy(b"second"));
-    assert!(
-        matches!(result, (Ok(_), Ok(_))),
-        "both retained segments must allocate"
-    );
-    let (Ok(first), Ok(second)) = result else {
-        return;
-    };
-    let ranges = [
-        first.as_ref().as_ptr_range(),
-        second.as_ref().as_ptr_range(),
-    ];
-    let mut body: Option<segments::raw::Data<'_>> =
-        segments::raw::Data::new(Shared::<resident::State<'_>>::from(first));
-    segments::raw::Data::try_extend(
-        &mut body,
-        segments::raw::Data::new(Shared::<resident::State<'_>>::from(second))
-            .expect("second segment is nonempty"),
-    )
-    .expect("the second segment must append");
+    let owners = [b"fi".as_slice(), b"rst", b"se", b"cond"]
+        .map(|bytes| Shared::try_copy(bytes).expect("retained segment"));
+    let ranges = owners.each_ref().map(|part| part.as_ref().as_ptr_range());
+    let [a, b, c, d]: [Data<'_>; 4] =
+        owners.map(|part| Data::new(part.into()).expect("nonempty segment"));
+    let [mut body, tail] = [[a, b], [c, d]].map(|[first, second]| {
+        let mut pair = Some(first);
+        Data::try_extend(&mut pair, second).expect("segment pair");
+        pair
+    });
+    Data::try_extend(&mut body, tail.expect("nonempty tail")).expect("join pairs");
     let response = Output::<_, _>::new(Code::OK, (), body.expect("nonempty body"));
 
     assert_eq!(response.body().len().get(), 11);
-    assert_eq!(response.body().count().get(), 2);
+    assert_eq!(response.body().count().get(), 4);
     assert_eq!(response.body().as_slice(), None);
     assert!(
         response
@@ -106,10 +90,9 @@ fn segments_remain_distinct() {
             .eq(ranges)
     );
 
-    let capture = dispatch::Emit::<'_, '_, ()>::consume(response, Capture::default())
-        .expect("response encoding");
-    assert_eq!(capture.body(), b"firstsecond");
-    assert_eq!(capture.pointer(), None);
+    let capture = Emit::<'_, '_, ()>::consume(response, Capture::default()).expect("response");
+    capture.check(Code::OK, b"firstsecond");
+    assert_eq!(capture.pointer, None);
 }
 
 #[test]
@@ -128,25 +111,21 @@ fn result_keeps_bound() {
         .into_iter()
         .zip([(Code::OK, &bytes[..1]), (Code::BAD_REQUEST, &bytes[1..])])
     {
-        let capture = dispatch::Emit::<'_, '_, ()>::consume(response, Capture::default())
-            .expect("response encoding");
-        assert_eq!(capture.status(), Some(status));
-        assert_eq!(capture.body(), body);
-        assert_eq!(capture.calls(), 1);
+        let capture = Emit::<'_, '_, ()>::consume(response, Capture::default()).expect("response");
+        capture.check(status, body);
     }
 
     let selected: Result<Vec<u8>, Output<(), Body<'_>>> = Ok(Vec::from(&bytes[..1]));
     let capture =
         Emit::<'_, '_, Success>::consume(selected, Capture::default()).expect("declared success");
-    assert_eq!(capture.status(), Some(Code::CREATED));
+    capture.check(Code::CREATED, &bytes[..1]);
     assert_eq!(
-        capture.fields(),
+        capture.fields,
         [
             (b"content-type".to_vec(), b"text/plain".to_vec()),
             (b"x-static".to_vec(), b" yes".to_vec()),
         ]
     );
-    assert_eq!((capture.body(), capture.calls()), (&bytes[..1], 1));
 
     let selected = Err::<Vec<u8>, _>(Output::<_, _>::new(
         Code::BAD_REQUEST,
@@ -155,9 +134,8 @@ fn result_keeps_bound() {
     ));
     let capture = Emit::<'_, '_, Success>::consume(selected, Capture::default())
         .expect("error preserves its own head");
-    assert_eq!(capture.status(), Some(Code::BAD_REQUEST));
-    assert!(capture.fields().is_empty());
-    assert_eq!((capture.body(), capture.calls()), (&bytes[1..], 1));
+    capture.check(Code::BAD_REQUEST, &bytes[1..]);
+    assert!(capture.fields.is_empty());
 
     type Raw = Either<Shared, Body<'static>>;
     assert!(matches!(
@@ -169,37 +147,32 @@ fn result_keeps_bound() {
         Limit::AtMost(0, ())
     ));
     let shared = Shared::try_copy(b"on").expect("raw shared body");
-    let pointer = shared.as_ref().as_ptr() as usize;
-    let fixed = Body::new(b"on");
-    let rejected = Body::new(b"no");
-    let replies: [Result<Raw, Output<(), Body<'static>>>; 3] = [
-        Ok(Either::Left(shared)),
-        Ok(Either::Right(fixed)),
-        Err(Output::new(Code::BAD_REQUEST, (), rejected)),
-    ];
-    for (reply, (status, bytes, fields, pointer)) in replies.into_iter().zip([
-        (Code::CREATED, b"on", 2, Some(pointer)),
+    let pointer = shared.as_ref().as_ptr();
+    let fixed = b"on";
+    let rejected = b"no";
+    let error = Output::<_, _>::new(Code::BAD_REQUEST, (), Body::new(rejected));
+    for (reply, status, bytes, fields, pointer) in [
+        (Ok(Either::Left(shared)), Code::CREATED, fixed, 2, pointer),
         (
+            Ok(Either::Right(Body::new(fixed))),
             Code::CREATED,
-            b"on",
+            fixed,
             2,
-            Some(fixed.as_slice().as_ptr() as usize),
+            fixed.as_ptr(),
         ),
         (
+            Err(error),
             Code::BAD_REQUEST,
-            b"no",
+            rejected,
             0,
-            Some(rejected.as_slice().as_ptr() as usize),
+            rejected.as_ptr(),
         ),
-    ]) {
+    ] {
         let capture = Emit::<'_, '_, Success>::consume(reply, Capture::default())
             .expect("raw selected response");
-        assert_eq!(capture.status(), Some(status));
-        assert_eq!((capture.body(), capture.calls()), (bytes.as_slice(), 1));
-        assert_eq!(
-            (capture.fields().len(), capture.pointer()),
-            (fields, pointer)
-        );
+        capture.check(status, bytes);
+        assert_eq!(capture.fields.len(), fields);
+        assert_eq!(capture.pointer, Some(pointer as usize));
     }
 
     assert!(matches!(
@@ -209,8 +182,7 @@ fn result_keeps_bound() {
     let reply: Result<(), Output<(), Body<'_>>> = Ok(());
     let capture = Emit::<'_, '_, Success>::consume(reply, Capture::default())
         .expect("empty declared success");
-    assert_eq!(capture.status(), Some(Code::CREATED));
-    assert_eq!((capture.body(), capture.calls()), (b"".as_slice(), 1));
+    capture.check(Code::CREATED, b"");
 }
 
 #[test]
@@ -225,17 +197,17 @@ fn stream_keeps_headers() {
         let output = dispatch::Stream::new(Some(stream))
             .with_status(Code::CREATED)
             .headers(header);
-        let capture = dispatch::Emit::<'_, '_, ()>::consume(output, Capture::default())
-            .expect("stream response");
-        assert_eq!(capture.status(), Some(Code::CREATED));
+        let capture =
+            Emit::<'_, '_, ()>::consume(output, Capture::default()).expect("stream response");
+        assert_eq!(capture.status, Some(Code::CREATED));
         assert!(
             capture
-                .fields()
+                .fields
                 .iter()
                 .map(|(n, v)| (n.as_slice(), v.as_slice()))
                 .eq(header.map(|_| (b"x-stream".as_slice(), stream)))
         );
-        assert_eq!(capture.calls(), 1);
+        assert_eq!(capture.calls, 1);
         assert!(matches!(capture.stream, Some(body) if std::ptr::eq(body, stream)));
     }
 }
@@ -249,54 +221,43 @@ fn rejects_bad_bound() {
         encodes: &encodes,
     };
     let output = Output::<_, _, Encoded<false>>::new(Code::OK, (), body);
-    let result = dispatch::Emit::<'_, '_, ()>::consume(output, Capture::default());
+    let result = Emit::<'_, '_, ()>::consume(output, Capture::default());
     assert!(matches!(
         result,
         Err((response::Error::Bounded(storage::BuildError::Build(error)), capture))
             if error.into_parts() == (NonZero::<usize>::MIN.saturating_add(8), 1)
-                && capture.calls() == 1
+                && capture.calls == 1
     ));
     assert_eq!(encodes.get(), 1);
 }
 
 #[test]
 fn output_measures_once() {
-    let bounds = Cell::new(0);
-    let encodes = Cell::new(0);
-    let body = body::Body {
-        bytes: b"body",
-        bound: (Ok(32), &bounds),
-        encodes: &encodes,
-    };
-    let output = Output::<_, _, Encoded<false>>::new(Code::OK, (), body);
-    let capture = dispatch::Emit::<'_, '_, ()>::consume(output, Capture::default())
-        .expect("response encoding");
-    assert_eq!((bounds.get(), encodes.get()), (1, 1));
-    assert_eq!(capture.status(), Some(Code::OK));
-    assert_eq!(capture.body(), b"body");
-}
-
-#[test]
-fn size_error_returns_sink() {
-    let bounds = Cell::new(0);
-    let encodes = Cell::new(0);
     let error = exact::Overflow {
         current: usize::MAX,
         added: NonZero::<usize>::MIN,
     };
-    let body = body::Body {
-        bytes: b"body",
-        bound: (Err(error), &bounds),
-        encodes: &encodes,
-    };
-    let output = Output::<_, _, Encoded<false>>::new(Code::OK, (), body);
-    let result = dispatch::Emit::<'_, '_, ()>::consume(output, Capture::default());
-    assert!(matches!(
-        result,
-        Err((response::Error::Size(actual), capture))
-            if actual == error && capture.status() == Some(Code::OK) && capture.body().is_empty()
-    ));
-    assert_eq!((bounds.get(), encodes.get()), (1, 0));
+    for bound in [Ok(32), Err(error)] {
+        let bounds = Cell::new(0);
+        let encodes = Cell::new(0);
+        let body = body::Body {
+            bytes: b"body",
+            bound: (bound, &bounds),
+            encodes: &encodes,
+        };
+        let output = Output::<_, _, Encoded<false>>::new(Code::OK, (), body);
+        let result = Emit::<'_, '_, ()>::consume(output, Capture::default());
+        assert_eq!(bounds.get(), 1);
+        assert_eq!(encodes.get(), usize::from(bound.is_ok()));
+        match bound {
+            Ok(_) => result.expect("response").check(Code::OK, b"body"),
+            Err(expected) => {
+                let (cause, sink) = result.err().expect("size");
+                assert!(matches!(cause, response::Error::Size(actual) if actual == expected));
+                sink.check(Code::OK, b"");
+            }
+        }
+    }
 }
 
 #[test]
@@ -315,12 +276,38 @@ fn admits_status_extensions() {
 }
 
 #[test]
+fn borrowed_fallback() {
+    use encoded::Prepared as _;
+
+    let error = storage::BuildError::Build(Error::new(NonZero::<usize>::MIN.saturating_add(1), 1));
+    for (limit, expected) in [(3, Ok(b"ok".as_slice())), (1, Err(&error))] {
+        for accept in [false, true] {
+            let attempts = Cell::new(0);
+            let encodes = Cell::new(0);
+            let borrowed = Cell::new(0);
+            let result = body::Body {
+                bytes: b"ok",
+                bound: (limit, &attempts, accept.then_some(&borrowed)),
+                encodes: &encodes,
+            }
+            .build();
+            assert_eq!(attempts.get(), 1);
+            assert_eq!(
+                (encodes.get(), borrowed.get()),
+                if accept { (0, 1) } else { (1, 0) }
+            );
+            assert_eq!(result.as_deref(), expected);
+        }
+    }
+}
+
+#[test]
 fn direct_underflow() {
-    use encoded::raw::Prepared as _;
+    use encoded::Prepared as _;
 
     let mut bytes = [0xa5; 3];
     let mut out = Slice::new(&mut bytes);
-    let (limit, short) = encoded::Source::<true>::try_prepare(Short)
+    let (limit, short) = encoded::Source::<true>::try_prepare(Mismatch(b""))
         .unwrap_or_else(|_| panic!("exact length"))
         .into_parts();
     let direct = Encoded::<true>.write(
@@ -333,9 +320,20 @@ fn direct_underflow() {
     )));
     assert_eq!(direct.err(), expected);
     assert!(out.is_empty());
-    let owned = Encoded::<true>.build(Short, limit);
+    let owned = Encoded::<true>.build(Mismatch(b""), limit);
     assert_eq!(owned.err(), expected);
-    let bounded = Encoded::<false>.build(Short, limit).expect("bounded body");
+    let bounded = Encoded::<false>
+        .build(Mismatch(b""), limit)
+        .expect("bounded body");
     assert_eq!(bounded.as_ref(), b"x");
     assert_eq!(bytes, [b'x', 0xa5, 0xa5]);
+}
+
+#[test]
+fn direct_overflow() {
+    let mut bytes = *b"!__!";
+    let direct = Encoded::<true>.write(Mismatch(b"yzw"), Slice::new(&mut bytes[1..3]));
+    let error = Error::new(NonZero::new(3).expect("fragment"), 1);
+    assert_eq!(direct, Err(storage::BuildError::Build(error)));
+    assert_eq!(&bytes, b"!x_!");
 }

@@ -1,87 +1,54 @@
-use sark_json::{parsing, writing};
 pub mod common;
-use crate::common::decode::Number;
+
+use std::fmt::Display;
+
+use common::{
+    decode::Number,
+    encode::{Signed, Widths},
+};
+use sark_json::{
+    parsing,
+    writing::{TryEncode, TrySize},
+};
 
 #[test]
 fn direct_codegen() {
     let message = <Number as parsing::Decode>::decode_ref(br#"{"value":7}"#)
         .expect("the literal message must decode");
     assert_eq!(message.value, 7);
-    assert_eq!(
-        writing::TryEncode::try_encode(&message).expect("encode"),
-        br#"{"value":7}"#
-    );
+    assert_eq!(message.try_encode().expect("encode"), br#"{"value":7}"#);
 }
 
-#[sark_json::json(encode)]
-struct Widths {
-    head: u64,
-    maybe: Option<u64>,
-    tail: u64,
+fn check<T: Display>(message: impl TryEncode + TrySize, head: T, other: T, tail: T) {
+    let expected = format!(r#"{{"head":{head},"maybe":{other},"tail":{tail}}}"#);
+    assert_eq!(message.try_encode().expect("encode"), expected.as_bytes());
+    assert_eq!(message.try_size().expect("size"), expected.len());
 }
 
 #[test]
 fn integer_widths() {
-    let values = (0..=19)
-        .flat_map(|exponent| {
-            let value = 10u64.pow(exponent);
-            [value - 1, value, value + 1]
-        })
-        .chain([4_321, 87_654_321, u64::MAX]);
-    for value in values {
+    for value in Widths::cases().chain([4_321, 87_654_321]) {
         let other = u64::MAX - value;
         let message = Widths {
             head: value,
             maybe: Some(other),
             tail: value,
         };
-        let expected = format!(r#"{{"head":{value},"maybe":{other},"tail":{value}}}"#);
+        check(message, value, other, value);
         assert_eq!(
-            writing::TryEncode::try_encode(&message).expect("encode"),
-            expected.as_bytes()
-        );
-        assert_eq!(
-            writing::TrySize::try_size(&message).expect("size"),
-            expected.len()
-        );
-        assert_eq!(
-            writing::TryEncode::try_encode(&Number { value }).expect("encode"),
+            Number { value }.try_encode().expect("encode"),
             format!(r#"{{"value":{value}}}"#).as_bytes()
         );
     }
-}
-
-#[sark_json::json(encode)]
-struct Signed {
-    head: i64,
-    maybe: Option<i64>,
-    tail: i64,
-}
-
-#[test]
-fn signed_widths() {
-    let values = (0..=18)
-        .flat_map(|exponent| {
-            let value = 10i64.pow(exponent);
-            [value - 1, value, value + 1]
-        })
-        .chain([i64::MAX]);
-    for value in values {
+    for value in Signed::cases() {
         let other = i64::MIN + value;
+        let head = -value;
         let message = Signed {
-            head: -value,
+            head,
             maybe: Some(other),
             tail: value,
         };
-        let expected = format!(r#"{{"head":{},"maybe":{other},"tail":{value}}}"#, -value);
-        assert_eq!(
-            writing::TryEncode::try_encode(&message).expect("encode"),
-            expected.as_bytes()
-        );
-        assert_eq!(
-            writing::TrySize::try_size(&message).expect("size"),
-            expected.len()
-        );
+        check(message, head, other, value);
     }
 }
 

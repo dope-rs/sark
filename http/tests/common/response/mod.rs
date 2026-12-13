@@ -9,23 +9,19 @@ pub mod status;
 use std::collections::TryReserveError;
 
 use o3::{
-    alloc,
-    alloc::BoxSliceExt as _,
+    alloc::{self, Global},
     buffer::{
         storage,
         write::{self, consume},
     },
 };
 use sark_http::{
-    field::{self, storage::Lower},
+    field::{self, Lower},
     literal,
-    payload::{
-        fixed,
-        response::{
-            Body, Encoded, dispatch, encoded, exact,
-            headers::{Application, Fields, Group, Line},
-            status::{Code, Source},
-        },
+    payload::response::{
+        Body, Encoded, dispatch, encoded, exact,
+        headers::{Application, Fields, Group, Line},
+        status::{Code, Source},
     },
 };
 
@@ -56,11 +52,11 @@ impl Fields for Success {
 
 #[derive(Debug)]
 pub struct Capture<S = dispatch::Never> {
-    status: Option<Code>,
-    fields: Vec<(Vec<u8>, Vec<u8>)>,
-    body: Vec<u8>,
-    calls: usize,
-    pointer: Option<usize>,
+    pub status: Option<Code>,
+    pub fields: Vec<(Vec<u8>, Vec<u8>)>,
+    pub body: Vec<u8>,
+    pub calls: usize,
+    pub pointer: Option<usize>,
     pub stream: Option<S>,
 }
 
@@ -78,24 +74,10 @@ impl<S> Default for Capture<S> {
 }
 
 impl<S> Capture<S> {
-    pub const fn status(&self) -> Option<Code> {
-        self.status
-    }
-
-    pub fn fields(&self) -> &[(Vec<u8>, Vec<u8>)] {
-        &self.fields
-    }
-
-    pub fn body(&self) -> &[u8] {
-        &self.body
-    }
-
-    pub const fn calls(&self) -> usize {
-        self.calls
-    }
-
-    pub const fn pointer(&self) -> Option<usize> {
-        self.pointer
+    pub fn check(&self, status: Code, body: &[u8]) {
+        assert_eq!(self.calls, 1);
+        assert_eq!(self.status, Some(status));
+        assert_eq!(self.body, body);
     }
 
     fn head<H: field::Source<Application>>(
@@ -139,10 +121,11 @@ impl Sink<'_> {
                 Error::FieldLength { expected, actual }
             })?
             .commit();
-        let name = Box::<[u8]>::try_copy(name)
+        let name = Global
+            .try_copy(name)
             .map_err(|error| Error::Allocation(error.into()))?
             .into_vec();
-        alloc::VecExt::try_reserve(self.0, 1).map_err(Error::Allocation)?;
+        Global.try_reserve(self.0, 1).map_err(Error::Allocation)?;
         self.0.push((name, value));
         Ok(())
     }
@@ -187,29 +170,6 @@ impl<'req, 'd, S, Kind> dispatch::Transaction<'req, 'd, S, (), Kind> for Capture
         }
     }
 
-    fn statics<'body, Status: Source, H>(
-        mut self,
-        status: Status::Value,
-        headers: H,
-        body: fixed::Body<'body>,
-    ) -> Self::Done
-    where
-        H: field::Source<Application>,
-        'body: 'd,
-    {
-        self = self.head(Status::code(status), &headers)?;
-        let bytes = body.as_slice();
-        if let Err(error) = self
-            .body
-            .try_reserve_exact(bytes.len())
-            .map_err(Error::Reserve)
-        {
-            return Err((error, self));
-        }
-        self.body.extend_from_slice(bytes);
-        Ok(self)
-    }
-
     fn encoded<const EXACT: bool, Status: Source>(
         mut self,
         status: Status::Value,
@@ -217,7 +177,7 @@ impl<'req, 'd, S, Kind> dispatch::Transaction<'req, 'd, S, (), Kind> for Capture
         body: impl encoded::Source<EXACT>,
     ) -> Self::Done {
         self = self.head(Status::code(status), &headers)?;
-        use encoded::raw::Prepared as _;
+        use encoded::Prepared as _;
 
         let (limit, body) = match body.try_prepare() {
             Ok(prepared) => prepared.into_parts(),

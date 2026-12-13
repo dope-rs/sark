@@ -1,6 +1,5 @@
 mod iter;
 mod owned;
-mod sealed;
 mod view;
 
 pub(in crate::h1) use iter::Iter;

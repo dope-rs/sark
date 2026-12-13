@@ -4,9 +4,9 @@ use o3::buffer::{
     storage,
     write::{self, Commit, SpareExt as _, consume},
 };
-use offers::{Iter, Owned, sealed};
+use offers::{Iter, Owned};
 
-use crate::h1::head::request::{Route, offers};
+use crate::h1::head::request::{Route, offers, sealed};
 
 #[derive(Clone, Copy)]
 pub(in crate::h1::head::request) enum Source<'a> {

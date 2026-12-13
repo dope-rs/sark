@@ -1,7 +1,5 @@
-use std::{ops::ControlFlow, task::Poll};
+use std::{num::NonZero, ops::ControlFlow, task::Poll};
 pub mod common;
-
-use std::num::NonZero;
 
 use common::{
     Bytes as _,
@@ -21,8 +19,9 @@ use o3::{
 };
 use sark_json::{
     Error,
+    input::Name,
     parsing::{self, Decode, Request},
-    segment::Decoder,
+    segment::{Decoder, Field, Order, Projection, Schema},
     writing::TryEncode,
 };
 
@@ -37,7 +36,7 @@ fn borrowed_scalars() {
     .expect("scalar view transfer without allocation");
     assert_eq!(value.value, Some(7));
     assert!(value.flag);
-    assert_eq!(value.token.as_bytes(), b"[1]");
+    assert_eq!(value.token.as_slice(), b"[1]");
 }
 
 #[test]
@@ -45,8 +44,23 @@ fn same_length_names() {
     let value = Tracker::fail_after(0, || <Scalars as Request>::decode(SAME_LENGTH_NAMES))
         .expect("name selection");
     assert_eq!(value.value, Some(7));
-    assert_eq!(value.token.as_bytes(), b"[1]");
+    assert_eq!(value.token.as_slice(), b"[1]");
     assert!(value.flag);
+}
+
+#[test]
+fn shared_first() {
+    const SCHEMA: Schema<'static, 3> = Schema::new(
+        Order::Unordered,
+        [
+            Field::new(b"cat", Projection::Scalar),
+            Field::new(b"D", Projection::Scalar),
+            Field::new(b"car", Projection::Scalar),
+        ],
+    );
+    for (key, index) in [(br#""\u0063at":"#, 0), (br#""ca\u0072":"#, 2)] {
+        assert!(matches!(SCHEMA.name(key, &mut 0), Ok(Name::Field(Some(i))) if i == index));
+    }
 }
 
 #[test]
@@ -65,18 +79,9 @@ fn ignored_value_grammar() {
 #[test]
 fn rejects_text_no_alloc() {
     for input in NON_STRING_FIELDS {
-        let mut decoder =
-            Decoder::<OwnedItem>::new(vec![Shared::<resident::State<'_>>::from(input)])
-                .expect("decoder");
-        let result = Tracker::fail_after(0, || {
-            loop {
-                if let Poll::Ready(result) =
-                    decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(()))
-                {
-                    break result;
-                }
-            }
-        });
+        let mut decoder = Decoder::<OwnedItem>::new([Shared::<resident::State<'_>>::from(input)])
+            .expect("decoder");
+        let result = Tracker::fail_after(0, || decoder.finish(NonZero::<usize>::MIN));
         assert!(matches!(result, Err(parsing::Error::Parse(Error::Invalid))));
     }
 }
@@ -121,17 +126,17 @@ fn optional_presence() {
             Some(u64::MAX),
         ),
     ] {
-        let mut decoder = Decoder::<schema::Option>::new(input.try_segments().expect("segments"))
-            .expect("decoder");
+        let mut decoder =
+            Decoder::<schema::Option>::new(input.segments().map(|s| s.expect("owner")))
+                .expect("decoder");
         assert!(matches!(
             decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())),
             Poll::Ready(Ok(ControlFlow::Break(((), schema::Option { value })))) if value == expected
         ));
     }
-    let mut decoder = Decoder::<NullableText>::new(vec![Shared::<resident::State<'_>>::from(
-        NULL_TEXT_DUPLICATE,
-    )])
-    .expect("nullable decoder");
+    let mut decoder =
+        Decoder::<NullableText>::new([Shared::<resident::State<'_>>::from(NULL_TEXT_DUPLICATE)])
+            .expect("nullable decoder");
     assert!(matches!(
         Tracker::fail_after(0, || decoder
             .poll(NonZero::<usize>::MAX, ControlFlow::Break(()))),
@@ -141,8 +146,7 @@ fn optional_presence() {
 
 #[test]
 fn sequence_alloc_failure() {
-    let input = SEQUENCE;
-    for allows in [0, 1] {
+    for (input, allows) in [(SEQUENCE, 0), (SEQUENCE, 1), (PLAIN_SEQUENCE_ESCAPED, 0)] {
         let result = Tracker::fail_after(allows, || <Sequence as Request>::decode(input));
         assert!(matches!(
             result,
@@ -151,12 +155,7 @@ fn sequence_alloc_failure() {
             ))),
         ));
     }
-    assert!(matches!(
-        Tracker::fail_after(0, || <Sequence as Request>::decode(PLAIN_SEQUENCE_ESCAPED)),
-        Err(parsing::Error::Parse(Error::Allocation(
-            alloc::Error::Exhausted,
-        ))),
-    ));
+    let input = SEQUENCE;
     let (decoded, activity) = Tracker::activity(|| <Sequence as Request>::decode(input));
     let decoded = decoded.expect("sequence");
     assert_eq!(decoded.values.len(), 9);
@@ -183,9 +182,8 @@ fn raw_sequence() {
             .expect("borrowed raw sequence encoding"),
         RAW_SEQUENCE,
     );
-    let input = RAW_SEQUENCE.try_segments().expect("raw sequence owners");
-    let mut decoder = Decoder::<RawSequence>::new(input).expect("raw decoder");
-    let decoded = decoder
+    let decoded = Decoder::<RawSequence>::new(RAW_SEQUENCE.segments().map(|s| s.expect("owner")))
+        .expect("decoder")
         .finish(NonZero::<usize>::MIN)
         .expect("segmented raw sequence");
     assert_eq!(
@@ -195,26 +193,18 @@ fn raw_sequence() {
 }
 
 #[test]
-fn known_depth() {
-    let valid = Node::json(NonZero::new(64).expect("nodes"), "");
-    <Node as Request>::decode(valid.as_bytes()).expect("known nesting within limit");
-    let invalid = Node::json(NonZero::new(65).expect("nodes"), "");
-    assert!(matches!(
-        <Node as Request>::decode(invalid.as_bytes()),
-        Err(parsing::Error::Parse(Error::Depth)),
-    ));
-}
-
-#[test]
-fn raw_depth() {
-    let depth = NonZero::new(63).expect("nodes");
-    for (within, beyond) in [
-        (r#","ignored":[[[[]]]]"#, r#","ignored":[[[[[]]]]]"#),
-        (r#","extra":[[[[]]]]"#, r#","extra":[[[[[]]]]]"#),
+fn depth_limit() {
+    for ((valid, within), (invalid, beyond)) in [
+        ((64, ""), (65, "")),
+        (
+            (63, r#","ignored":[[[[]]]]"#),
+            (63, r#","ignored":[[[[[]]]]]"#),
+        ),
+        ((63, r#","extra":[[[[]]]]"#), (63, r#","extra":[[[[[]]]]]"#)),
     ] {
-        let valid = Node::json(depth, within);
+        let valid = Node::json(NonZero::new(valid).expect("depth"), within);
         <Node as Request>::decode(valid.as_bytes()).expect("remaining nesting allowance");
-        let invalid = Node::json(depth, beyond);
+        let invalid = Node::json(NonZero::new(invalid).expect("depth"), beyond);
         assert!(matches!(
             <Node as Request>::decode(invalid.as_bytes()),
             Err(parsing::Error::Parse(Error::Depth)),

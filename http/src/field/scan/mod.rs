@@ -27,21 +27,22 @@ pub struct Match<'a> {
 }
 
 impl<'a> Match<'a> {
+    pub fn find_end(byte: u8, bytes: &[u8]) -> Option<NonZero<usize>> {
+        NonZero::new(memchr::memchr(byte, bytes)? + 1)
+    }
+
     pub fn find(byte: u8, bytes: &'a [u8]) -> Option<Self> {
-        let at = memchr::memchr(byte, bytes)?;
-        Some(Self::found(bytes, at))
+        Some(Self {
+            bytes,
+            end: Self::find_end(byte, bytes)?,
+        })
     }
 
     pub fn find2(first: u8, second: u8, bytes: &'a [u8]) -> Option<Self> {
-        let at = memchr::memchr2(first, second, bytes)?;
-        Some(Self::found(bytes, at))
-    }
-
-    fn found(bytes: &'a [u8], at: usize) -> Self {
-        Self {
+        Some(Self {
             bytes,
-            end: NonZero::<usize>::MIN.saturating_add(at),
-        }
+            end: NonZero::new(memchr::memchr2(first, second, bytes)? + 1)?,
+        })
     }
 
     pub const fn start(self) -> usize {
@@ -53,7 +54,7 @@ impl<'a> Match<'a> {
     }
 
     pub fn byte(self) -> u8 {
-        *sealed::byte(self)
+        sealed::split::<true>(self).0[self.start()]
     }
 
     pub fn prefix(self) -> &'a [u8] {
@@ -70,34 +71,12 @@ impl<'a> Match<'a> {
 }
 
 pub(crate) fn after<const CLASS: u8>(bytes: &[u8]) -> &[u8] {
-    sealed::cut::<CLASS>(bytes).1
+    sealed::cut::<CLASS, NONE>(bytes, 0).1
 }
 
 /// The first name boundary and the first value boundary after its colon.
-pub(crate) fn colon<const LEFT: u8, const RIGHT: u8>(
-    bytes: &[u8],
-    started: bool,
-) -> (&[u8], &[u8]) {
-    let name = if let Some((lane, more)) = bytes.split_first_chunk::<16>() {
-        if let Some(at) = Lane::new::<LEFT, 16>(lane).first::<16>() {
-            let name = &bytes[at..];
-            if lane[at] != b':' || (at == 0 && !started) {
-                return (name, name);
-            }
-            let end = match Lane::next::<RIGHT>(lane, at) {
-                Some(n) => &bytes[n..],
-                None => after::<RIGHT>(more),
-            };
-            return (name, end);
-        }
-        after::<LEFT>(more)
-    } else {
-        after::<LEFT>(bytes)
-    };
-    match name {
-        [b':', value @ ..] if started || name.len() != bytes.len() => (name, after::<RIGHT>(value)),
-        _ => (name, name),
-    }
+pub(crate) fn colon(bytes: &[u8], started: bool) -> (&[u8], &[u8]) {
+    sealed::cut::<REGISTERED, DIGITS>(bytes, usize::from(!started))
 }
 
 #[derive(PartialEq, Eq)]
@@ -117,15 +96,16 @@ impl<'a> Bytes<'a> {
     }
 
     pub(crate) fn token(self) -> (&'a [u8], &'a [u8]) {
-        sealed::cut::<NAME>(self.0)
+        sealed::cut::<NAME, NONE>(self.0, 0)
     }
 
     pub fn name(&self, start: usize) -> Outcome<(usize, u8)> {
         let Some(rest) = self.0.get(start..) else {
             return Outcome::Partial;
         };
-        let at = first_stop::<NAME>(rest);
-        match rest.get(at) {
+        let (name, tail) = Self::new(rest).token();
+        let at = name.len();
+        match tail.first() {
             Some(&byte) if matches!(byte, b':' | b'\r') => Outcome::Found((start + at, byte)),
             Some(&actual) => Outcome::Invalid {
                 offset: start + at,
@@ -136,24 +116,31 @@ impl<'a> Bytes<'a> {
     }
 
     pub fn value(&self, start: usize) -> Outcome<usize> {
-        let Some(rest) = self.0.get(start..) else {
+        let mut bytes = self.0;
+        Self::take_value(&mut bytes, start)
+    }
+
+    pub(crate) fn take_value(bytes: &mut &'a [u8], start: usize) -> Outcome<usize> {
+        let input = *bytes;
+        let Some(rest) = input.get(start..) else {
             return Outcome::Partial;
         };
-        let at = first_stop::<VALUE>(rest);
-        match rest.get(at) {
-            Some(b'\r') => match rest.get(at + 1) {
-                Some(b'\n') => Outcome::Found(start + at),
-                Some(&actual) => Outcome::Invalid {
-                    offset: start + at + 1,
-                    actual,
-                },
-                None => Outcome::Partial,
+        let (value, tail) = sealed::cut::<VALUE, NONE>(rest, 0);
+        let offset = start + value.len();
+        match tail {
+            [b'\r', b'\n', after @ ..] => {
+                *bytes = after;
+                Outcome::Found(offset)
+            }
+            [b'\r', actual, ..] => Outcome::Invalid {
+                offset: offset + 1,
+                actual: *actual,
             },
-            Some(&actual) => Outcome::Invalid {
-                offset: start + at,
-                actual,
+            [] | [b'\r'] => Outcome::Partial,
+            [actual, ..] => Outcome::Invalid {
+                offset,
+                actual: *actual,
             },
-            None => Outcome::Partial,
         }
     }
 
@@ -166,6 +153,7 @@ impl<'a> Bytes<'a> {
     }
 }
 
+const NONE: u8 = 0;
 const NAME: u8 = 1;
 const VALUE: u8 = 2;
 pub(crate) const REGISTERED: u8 = 4;
@@ -194,71 +182,22 @@ pub(crate) const fn is_query_byte(byte: u8) -> bool {
     CLASSES[byte as usize] & QUERY != 0
 }
 
-fn first_stop<const CLASS: u8>(bytes: &[u8]) -> usize {
-    if matches!(CLASS, NAME | VALUE) {
-        let (lanes, tail) = bytes.as_chunks::<16>();
-        let mut at = 0;
-        for lane in lanes {
-            if let Some(offset) = Lane::new::<CLASS, 16>(lane).first::<16>() {
-                return at + offset;
-            }
-            at += 16;
-        }
-        return at + boundary::<CLASS>(tail).unwrap_or(tail.len());
-    }
-    let (mut at, more) = if let Some((head, more)) = bytes.split_first_chunk::<16>() {
-        if let Some(n) = Lane::new::<CLASS, 16>(head).first::<16>() {
-            return n;
-        }
-        (16, more)
-    } else {
-        (0, bytes)
-    };
-    let (lanes, partial) = more.as_chunks::<16>();
-    let (groups, tail) = lanes.as_chunks::<4>();
-    for group in groups {
-        if let Some(n) = Lane::group::<CLASS>(group) {
-            return at + n;
-        }
-        at += 64;
-    }
-    for lane in tail {
-        if let Some(n) = Lane::new::<CLASS, 16>(lane).first::<16>() {
-            return at + n;
-        }
-        at += 16;
-    }
-    let rest = if let Some((lane, rest)) = partial.split_first_chunk::<8>() {
-        if let Some(n) = Lane::new::<CLASS, 8>(lane).first::<8>() {
-            return at + n;
-        }
-        at += 8;
-        rest
-    } else {
-        partial
-    };
-    match boundary::<CLASS>(rest) {
-        Some(n) => at + n,
-        None => bytes.len(),
-    }
-}
-
-fn first(masks: impl IntoIterator<Item = Lane>) -> Option<usize> {
-    for (i, mask) in masks.into_iter().enumerate() {
-        if let Some(n) = mask.first::<16>() {
+fn first(masks: impl Iterator<Item = Option<usize>>) -> Option<usize> {
+    for (i, mask) in masks.enumerate() {
+        if let Some(n) = mask {
             return Some(i * 16 + n);
         }
     }
     None
 }
 
-fn boundary<const CLASS: u8>(bytes: &[u8]) -> Option<usize> {
-    bytes.iter().position(|&byte| match CLASS {
+fn is_stop<const CLASS: u8>(&byte: &u8) -> bool {
+    match CLASS {
         NAME => !super::Error::is_name_byte(byte),
         VALUE => (byte < b' ' && byte != b'\t') || byte == 0x7f,
         DIGITS => !byte.is_ascii_digit(),
         _ => CLASSES[usize::from(byte)] & CLASS == 0,
-    })
+    }
 }
 
 const _: () = {

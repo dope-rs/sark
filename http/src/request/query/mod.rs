@@ -11,7 +11,22 @@ use crate::{
     uri::path,
 };
 
-pub mod raw;
+mod field;
+pub use field::Field;
+
+pub trait Name<const SLOT: u16> {
+    const BYTES: &'static [u8];
+}
+
+const fn is_allowed<P: Syntax>(mut name: &[u8]) -> bool {
+    while let [byte, tail @ ..] = name {
+        if matches!(*byte, b'=' | b'&') || P::LINE && *byte == b' ' {
+            return false;
+        }
+        name = tail;
+    }
+    true
+}
 
 /// A query range admitted once against its immutable request storage.
 pub struct Entries<'a, const WIRE: bool = false, P = ()> {
@@ -137,12 +152,48 @@ impl<'a, const WIRE: bool, P: Syntax> Entries<'a, WIRE, P> {
         (!self.rest.is_empty() && !(P::LINE && self.rest[0] == b' ')).then_some(self.rest)
     }
 
-    pub fn field(&mut self, name: usize) -> raw::Field<'_, 'a, WIRE, P> {
-        raw::Field::checked(self, name)
+    pub fn matched<N: Name<SLOT>, const SLOT: u16>(
+        &mut self,
+    ) -> Option<Field<'_, 'a, WIRE, P, true>> {
+        if const { !is_allowed::<P>(N::BYTES) } {
+            return None;
+        }
+        let suffix = self.rest.strip_prefix(N::BYTES)?;
+        let value = match suffix {
+            [b'=', value @ ..] => value,
+            [b'&', ..] => suffix,
+            [b' ', ..] if P::LINE => suffix,
+            [] if !P::LINE => suffix,
+            _ => return None,
+        };
+        let value = if const { P::MATCHED_NAME && Uri::<false>::is_uri_name(N::BYTES) } {
+            value
+        } else {
+            self.checked(N::BYTES.len(), value)
+        };
+        Some(Field::new(value, self))
+    }
+
+    fn checked(&mut self, name: usize, value: &'a [u8]) -> &'a [u8] {
+        let bytes = self.rest;
+        if self.policy.is_name(bytes, name, offset(self.origin, bytes)) {
+            value
+        } else {
+            &bytes[bytes.len()..]
+        }
+    }
+
+    pub fn field(&mut self, name: usize) -> Field<'_, 'a, WIRE, P> {
+        let suffix = self.rest.split_at(name.min(self.rest.len())).1;
+        Field::new(suffix, self)
+    }
+
+    fn whole(&mut self) -> Entry<'a, WIRE> {
+        Field::<WIRE, P, true>::new(self.rest, self).read()
     }
 
     pub fn take_name(&mut self) -> Entry<'a, WIRE> {
-        raw::Field::whole(self).read().split().0
+        self.whole().split().0
     }
 }
 
@@ -258,6 +309,6 @@ impl<'a, const WIRE: bool, P: Syntax> Iterator for Entries<'a, WIRE, P> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.remaining()?;
-        Some(raw::Field::whole(self).read())
+        Some(self.whole())
     }
 }

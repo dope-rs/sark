@@ -1,13 +1,13 @@
 use core::mem;
 
-use o3::buffer::{pool, write};
+use o3::buffer::write;
 
 use crate::field::{
     self, head,
     metadata::{
         block,
         hpack::huffman::decoder,
-        lower::{self, Commit, Payload},
+        lower::{self, Commit, Lease, Payload},
         map::record,
         section::{rules, state, storage},
         strings,
@@ -34,11 +34,12 @@ impl<P: rules::Plan, C: block::Initial> Commit<state::Decoder<P, C>> for Scratch
     fn commit<A: rules::Push>(
         mut self,
         state: &mut state::Decoder<P, C>,
-        lease: &mut pool::Span,
+        lease: &mut Lease,
         scratch: &mut storage::Scratch,
     ) {
         let value = block::Valued::from(record::Span::from_slice(&self.bytes));
         rules::Validate::value(state, value.validation());
+        let lease = lease.owner();
         match state.retain::<A>(head::Name::Authority, value, lease.as_slice(), &self.bytes) {
             rules::Retention::Discard => self.bytes.clear(),
             rules::Retention::Retain => state.store(
@@ -54,14 +55,14 @@ impl<P: rules::Plan, C: block::Initial> Commit<state::Decoder<P, C>> for Scratch
 }
 
 impl Payload for Scratch {
-    fn cancel(mut self, _: &mut pool::Span, scratch: &mut storage::Scratch) {
+    fn cancel(mut self, _: &mut Lease, scratch: &mut storage::Scratch) {
         self.bytes.clear();
         scratch.authority = self.bytes;
     }
 
     fn feed(
         &mut self,
-        _: &mut pool::Span,
+        _: &mut Lease,
         cursor: &mut strings::Cursor,
         input: &[u8],
     ) -> Result<(), lower::StringError> {

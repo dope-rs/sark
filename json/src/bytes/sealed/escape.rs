@@ -37,19 +37,20 @@ pub(crate) fn split_plain<M: Validation>(input: &[u8]) -> (&[u8], &[u8]) {
             .count();
         input.len() - tail.len() + plain
     };
-    // SAFETY: a nonzero word mask selects lane 0..8 of an existing word.
-    // The tail count is bounded by the remaining bytes of this same slice.
-    unsafe { input.split_at_unchecked(end) }
+    input.split_at(end)
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Escape(NonZero<u8>);
 
 impl Escape {
+    const LEN: usize = 7 * 2 + 27 * 6;
+    const SHORT: usize = Self::LEN - 6 + 1;
+
     /// Short forms precede the remaining control bytes, each encoded as `\u00XX`.
-    const ENCODING: ([u8; 256], [u8; 176]) = {
+    const ENCODING: ([u8; 256], [u8; Self::LEN]) = {
         let mut table = [0; 256];
-        let mut bytes = [0; 176];
+        let mut bytes = [0; Self::LEN];
         let short = [
             (b'"', b'"'),
             (b'\\', b'\\'),
@@ -61,7 +62,7 @@ impl Escape {
         ];
         let mut index = 0;
         while index < short.len() {
-            table[short[index].0 as usize] = index as u8 + 1;
+            table[short[index].0 as usize] = (Self::SHORT + index * 2) as u8;
             bytes[index * 2] = b'\\';
             bytes[index * 2 + 1] = short[index].1;
             index += 1;
@@ -69,8 +70,8 @@ impl Escape {
         let mut byte = 0;
         while byte < 32 {
             if table[byte] == 0 {
-                table[byte] = index as u8 + 1;
                 let start = 14 + (index - 7) * 6;
+                table[byte] = start as u8;
                 bytes[start] = b'\\';
                 bytes[start + 1] = b'u';
                 bytes[start + 2] = b'0';
@@ -93,19 +94,20 @@ impl Escape {
     }
 
     pub(crate) fn overhead(&self) -> usize {
-        if self.0.get() <= 7 { 1 } else { 5 }
+        if usize::from(self.0.get()) >= Self::SHORT {
+            1
+        } else {
+            5
+        }
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
-        let index = usize::from(self.0.get()) - 1;
-        let len = self.overhead() + 1;
-        let start = if len == 2 {
-            index * 2
+        let code = usize::from(self.0.get());
+        if code >= Self::SHORT {
+            let start = code - Self::SHORT;
+            &Self::ENCODING.1[start..start + 2]
         } else {
-            14 + (index - 7) * 6
-        };
-        // SAFETY: the private constructor carries an index into the same constant
-        // encoding; its first seven entries have two bytes and the rest have six.
-        unsafe { Self::ENCODING.1.get_unchecked(start..start + len) }
+            &Self::ENCODING.1[code..code + 6]
+        }
     }
 }

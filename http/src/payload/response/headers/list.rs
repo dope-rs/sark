@@ -17,7 +17,7 @@ pub enum Error {
 }
 
 #[derive(PartialEq, Eq)]
-pub struct List<'field, N = Lower<Cow<'field, str>>> {
+pub struct List<'field, N = Lower<Cow<'field, [u8]>>> {
     entries: Vec<Field<'field, N>>,
 }
 
@@ -47,7 +47,7 @@ impl<'field, N> List<'field, N> {
     }
 
     fn try_append(&mut self, field: Field<'field, N>) -> Result<(), alloc::Error> {
-        alloc::VecExt::try_vacant::<true>(&mut self.entries)?.insert(field);
+        alloc::raw::Vacant::try_one::<true>(&mut self.entries)?.insert(field);
         Ok(())
     }
 }
@@ -59,13 +59,9 @@ impl<'field, N: AsRef<[u8]>> List<'field, N> {
             .find(|entry| entry.0.as_ref().eq_ignore_ascii_case(name.as_bytes()))
             .map(|entry| &entry.1)
     }
-
-    pub fn contains_key(&self, name: &str) -> bool {
-        self.get(name).is_some()
-    }
 }
 
-impl<Scope: Copy> field::Source<Scope> for List<'_, storage::Lower<Cow<'_, str>, Scope>> {
+impl<T: storage::Bytes, Scope: Copy> field::Source<Scope> for List<'_, Lower<T, Scope>> {
     fn emit<'field, Out: field::Sink<'field, Scope>>(
         &'field self,
         mut sink: Out,
@@ -84,7 +80,7 @@ impl List<'_> {
         self.try_append((name, value)).map_err(Error::Allocation)
     }
 
-    pub fn try_entry(&mut self, field: Entry<'_>) -> Result<(), Error> {
+    pub(crate) fn try_entry(&mut self, field: Entry<'_>) -> Result<(), Error> {
         let name = Lower::try_entry(field)
             .map_err(storage::Error::Allocation)
             .map_err(Error::Name)?;

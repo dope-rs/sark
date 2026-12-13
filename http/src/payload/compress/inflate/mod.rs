@@ -1,4 +1,4 @@
-use std::mem;
+use std::{mem, num::NonZero};
 
 use dope_core::driver::schedule::clock::Check;
 use miniz_oxide::inflate::TINFLStatus;
@@ -256,8 +256,8 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Plan<'a, I> {
                         check.check().map_err(Checked::Check)?;
                     }
                     let window = self.chunk(part, checks)?;
-                    let end = scan::Match::find(0, window);
-                    let bytes = self.take(end.map_or(window.len(), |found| found.end().get()));
+                    let end = scan::Match::find_end(0, window);
+                    let bytes = self.take(end.map_or(window.len(), NonZero::get));
                     for crc in &mut checksum {
                         crc.update(bytes);
                     }

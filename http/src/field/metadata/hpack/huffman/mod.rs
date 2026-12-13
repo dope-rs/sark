@@ -1,3 +1,5 @@
+use crate::field::metadata::block;
+
 pub mod decoder;
 pub mod source;
 
@@ -105,7 +107,8 @@ const fn build_byte_table() -> [[u32; 256]; STATE_COUNT] {
             } else {
                 low.byte
             };
-            let mut flags = (high.flags & DECODED) + (low.flags & DECODED);
+            let count = (high.flags & DECODED) + (low.flags & DECODED);
+            let mut flags = count | (block::Value::pair(first, low.byte, count) << 4);
             if low.flags & ERROR != 0 {
                 flags |= BYTE_ERROR;
             }

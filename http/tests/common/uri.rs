@@ -1,6 +1,13 @@
 use sark_http::uri::PortError;
 
+pub const HTTP: &[(&[u8], &[u8], bool)] = &[
+    (b"EXAMPLE.com:080", b"example.com", true),
+    (b"example.com:81", b"example.com", false),
+];
+
 pub const NAMES: &[(&[u8], &[u8], bool)] = &[
+    (b"%65xample.com", b"example.com", true),
+    (b"[2001:0db8::1]:0443", b"[2001:db8:0:0::1]", true),
     (b"abcdefgh:443", b"abcdefg%68:00000000443", true),
     (b"a", b"%41", true),
     (b"%2f", b"%2F", true),
@@ -63,6 +70,7 @@ pub const RESOLVED: &[(&str, &str, &str)] = &[
     (BASE, "..", "https://example.test/"),
     (BASE, "../../../c?", "https://example.test/c?"),
     (BASE, "c//d/../e", "https://example.test/a/c//e"),
+    (BASE, "c//?new", "https://example.test/a/c//?new"),
     (BASE, "/a//b/../c", "https://example.test/a//c"),
     (BASE, "/a//..", "https://example.test/a/"),
     (BASE, "/a/.", "https://example.test/a/"),
@@ -71,6 +79,11 @@ pub const RESOLVED: &[(&str, &str, &str)] = &[
         BASE,
         "/%2e/%2E%2E/%2F/./c?x=/../",
         "https://example.test/%2e/%2E%2E/%2F/c?x=/../",
+    ),
+    (
+        "https://example.test/%C3%A9//leaf?old",
+        "%E2%82%AC",
+        "https://example.test/%C3%A9//%E2%82%AC",
     ),
     (
         "HTTPS://[2001:db8::1]:0443/a/../b?old",

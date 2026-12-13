@@ -7,7 +7,6 @@ use crate::field::{
 
 mod bound;
 pub mod query;
-pub mod raw;
 pub mod span;
 pub use bound::Bound;
 
@@ -70,6 +69,19 @@ pub trait Fields: Sized {
         span: Span,
         encoding: Option<Qualities>,
     ) -> Result<(), Self::Error>;
+
+    fn assign(
+        headers: &mut Self::RawHeaders,
+        slot: Option<Self::Header>,
+        value: &[u8],
+        span: Span,
+        encoding: Option<Qualities>,
+    ) -> Result<(), Self::Error> {
+        match slot {
+            Some(slot) => Self::set(headers, slot, value, span, encoding),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -85,10 +97,23 @@ impl Slot for Discard {
     }
 }
 
-impl Fields for () {
+pub trait Unselected {
+    type Storage: Copy + Default;
+    type Failure;
+    const RETAIN: bool = false;
+}
+
+impl Unselected for () {
+    type Storage = ();
+    type Failure = Infallible;
+}
+
+impl<T: Unselected> Fields for T {
     type Header = Discard;
-    type RawHeaders = ();
-    type Error = Infallible;
+    type RawHeaders = T::Storage;
+    type Error = T::Failure;
+
+    const FULL: bool = T::RETAIN;
 
     fn prefix(_: &[u8]) -> Prefix<Discard> {
         Prefix::Miss(0)
@@ -103,7 +128,7 @@ impl Fields for () {
     }
 
     fn set(
-        _: &mut (),
+        _: &mut Self::RawHeaders,
         slot: Discard,
         _: &[u8],
         _: Span,
@@ -214,7 +239,7 @@ impl Target {
     }
 
     pub const fn check_start(start: usize) -> Result<(), Error> {
-        if start >= (1usize << (u32::BITS - Self::FORM_BITS)) {
+        if start > span::MAX_START as usize {
             Err(Error::OutOfBounds)
         } else {
             Ok(())
@@ -228,7 +253,11 @@ impl Target {
         Ok(Self::packed(form, span))
     }
 
-    pub(crate) const fn packed(form: Form, span: Span) -> Self {
+    pub(crate) const fn from_checked(form: Form, start: span::Start, end: u32) -> Self {
+        Self::packed(form, start.to(end))
+    }
+
+    const fn packed(form: Form, span: Span) -> Self {
         let packed = ((span.start() as u32) << Self::FORM_BITS) | form as u32;
         let packed = NonZero::<u32>::MIN.saturating_add(packed);
         Self {
@@ -324,7 +353,7 @@ impl Layout {
             return Err(Error::InvalidRange);
         }
         let layout = Self::from_spans(path, path_len, pseudo, host, plan)?;
-        if layout.checked(owner).is_some() {
+        if layout.target_in(owner).is_some() {
             Ok(layout)
         } else {
             Err(Error::InvalidRange)
@@ -421,11 +450,12 @@ impl Layout {
     }
 
     pub fn is_valid(self, owner: &[u8]) -> bool {
-        self.checked(owner).is_some_and(Target::is_valid)
+        self.authority.is_none_or(|span| span.end() <= owner.len())
+            && self.target_in(owner).is_some_and(Target::is_valid)
     }
 
-    fn checked(self, owner: &[u8]) -> Option<&[u8]> {
-        if !self.is_shaped() || self.authority.is_some_and(|span| span.end() > owner.len()) {
+    pub fn target_in(self, owner: &[u8]) -> Option<&[u8]> {
+        if !self.is_shaped() {
             return None;
         }
         let target = self.target.get(owner)?;

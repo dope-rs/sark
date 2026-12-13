@@ -34,7 +34,7 @@ fn keeps_exchange_tag() {
     life::Mode::<u8, u64>::audit(&mut mode, 0, audit::Snapshot::default);
 
     assert!(sequence::Mode::transport(&mode, 0, tag) == Some((first, charge)));
-    assert!((sequence::Mode::current(&mode, &session, 0)) == (Some(second)));
+    assert!(sequence::Mode::current(&mode, &session, 0) == Some(second));
     assert_eq!(mode.observer().events, 4);
     assert_eq!(mode.observer().audits, 1);
 }
@@ -60,7 +60,7 @@ fn keeps_stream_type() {
     let exchange = exchange::Id::new(7_u16, NativeStream(13));
 
     assert_eq!(exchange.connection(), 7);
-    assert!((exchange.stream()) == (NativeStream(13)));
+    assert!(exchange.stream() == NativeStream(13));
     assert_eq!(
         mem::size_of_val(&exchange),
         mem::size_of::<(u16, NativeStream)>(),
@@ -75,20 +75,13 @@ fn audit_fails_closed() {
         .union(audit::Capability::H3_RESPONSE_OWNER_BYTES);
 
     assert!(!audit::Snapshot::default().is_zero(required));
-    assert!(
-        audit::Snapshot::default()
-            .request(0, 0, 0, 0)
+    for (bytes, empty) in [(0, true), (1, false)] {
+        let snapshot = audit::Snapshot::default()
+            .request(0, bytes, 0, 0)
             .live_tasks(0)
-            .h3_bytes(0)
-            .is_zero(required),
-    );
-    assert!(
-        !audit::Snapshot::default()
-            .request(0, 1, 0, 0)
-            .live_tasks(0)
-            .h3_bytes(0)
-            .is_zero(required),
-    );
+            .h3_bytes(0);
+        assert_eq!(snapshot.is_zero(required), empty);
+    }
 }
 
 #[test]

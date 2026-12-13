@@ -17,22 +17,45 @@ enum State {
 pub struct Value(State);
 
 impl Value {
+    const BAD: u8 = 1;
+    const LEAD: u8 = 2;
+    const TRAIL: u8 = 4;
+
+    const fn classify(byte: u8) -> u8 {
+        if !crate::field::Error::is_text(byte) {
+            Self::BAD
+        } else if matches!(byte, b' ' | b'\t') {
+            Self::LEAD | Self::TRAIL
+        } else {
+            0
+        }
+    }
+
+    pub(in crate::field::metadata) const fn pair(first: u8, last: u8, count: u8) -> u8 {
+        let flags = Self::classify(first);
+        if count == 2 {
+            (flags & !Self::TRAIL) | (Self::classify(last) & !Self::LEAD)
+        } else {
+            flags
+        }
+    }
+
     pub const fn new() -> Self {
         Self(State::Empty)
     }
 
     pub const fn push(&mut self, byte: u8) {
-        if matches!(self.0, State::Invalid) {
-            return;
-        }
-        self.0 = if !crate::field::Error::is_text(byte) {
+        self.apply(Self::classify(byte));
+    }
+
+    pub(in crate::field::metadata) const fn apply(&mut self, flags: u8) {
+        self.0 = if matches!(self.0, State::Invalid)
+            || flags & Self::BAD != 0
+            || matches!(self.0, State::Empty) && flags & Self::LEAD != 0
+        {
             State::Invalid
-        } else if matches!(byte, b' ' | b'\t') {
-            match self.0 {
-                State::Empty => State::Invalid,
-                State::Text | State::Whitespace => State::Whitespace,
-                State::Invalid => State::Invalid,
-            }
+        } else if flags & Self::TRAIL != 0 {
+            State::Whitespace
         } else {
             State::Text
         };
@@ -62,9 +85,9 @@ impl Value {
         let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
             return;
         };
-        let text = bytes
-            .iter()
-            .fold(true, |text, &byte| text & crate::field::Error::is_text(byte));
+        let text = bytes.iter().fold(true, |text, &byte| {
+            text & crate::field::Error::is_text(byte)
+        });
         let led = matches!(self.0, State::Empty) & matches!(first, b' ' | b'\t');
         self.0 = match (self.0, text & !led, last) {
             (State::Invalid, ..) | (_, false, _) => State::Invalid,

@@ -42,6 +42,27 @@ fn body_allocation_failures() {
 }
 
 #[test]
+fn header_input_errors() {
+    use sark_http::{
+        field::{Error::InvalidByte, storage::Error::Syntax},
+        payload::response::headers::list::{Error, List},
+    };
+
+    let mut list = List::new();
+    let bad = Syntax(InvalidByte {
+        index: 1,
+        byte: b' ',
+    });
+    assert!(matches!(list.try_push(b"x bad", b"ok"), Err(Error::Name(e)) if e == bad));
+    let bad = Syntax(InvalidByte {
+        index: 1,
+        byte: b'\n',
+    });
+    assert!(matches!(list.try_push(b"host", b"x\n"), Err(Error::Value(e)) if e == bad));
+    assert!(list.is_empty());
+}
+
+#[test]
 fn header_allocation_fails() {
     use sark_http::payload::response::headers::list::{self, List};
 
@@ -67,19 +88,22 @@ fn constructors_keep_parts() {
 
 #[test]
 fn trailers_stay_separate() {
-    let response = Decoder::new(Method::Other)
-        .decode(headers::TRAILERS)
-        .expect("response must decode")
-        .expect("test input must be complete");
-    assert_eq!(
-        response.headers().get("x-head").map(Value::as_bytes),
-        Some(b"head".as_slice()),
-    );
-    assert!(!response.headers().contains_key("x-tail"));
-    assert_eq!(
-        response.trailers().get("x-tail").map(Value::as_bytes),
-        Some(headers::OPAQUE),
-    );
+    let decoder = Decoder::new(Method::Other);
+    let wire = headers::TRAILERS.to_vec();
+    let complete = decoder.decode(&wire).expect("decode").expect("complete");
+    let finished = decoder.finish(&wire).expect("finish");
+    drop(wire);
+    for response in [complete, finished] {
+        assert_eq!(
+            response.headers().get("x-head").map(Value::as_bytes),
+            Some(b"head".as_slice())
+        );
+        assert!(response.headers().get("x-tail").is_none());
+        assert_eq!(
+            response.trailers().get("x-tail").map(Value::as_bytes),
+            Some(headers::OPAQUE)
+        );
+    }
 }
 
 #[test]
@@ -88,31 +112,19 @@ fn header_repeats_preserved() {
         .decode(headers::REPEATED)
         .expect("response must decode")
         .expect("test input must be complete");
-    let cookies: Vec<_> = response
-        .headers()
+    let fields = response.headers();
+    assert_eq!(fields.len(), 3);
+    let entries = fields
         .iter()
-        .filter(|entry| entry.0.as_ref() == b"set-cookie")
-        .map(|entry| entry.1.as_bytes())
-        .collect();
-
-    assert_eq!(cookies, [b"a=1".as_slice(), headers::OPAQUE]);
+        .map(|(name, value)| (name.as_bytes(), value.as_bytes()));
+    assert!(entries.eq([
+        (b"set-cookie".as_slice(), b"a=1".as_slice()),
+        (b"set-cookie", headers::OPAQUE),
+        (b"content-length", b"0"),
+    ]));
     assert_eq!(
-        response.headers().get("Set-Cookie").map(Value::as_bytes),
+        fields.get("Set-Cookie").map(Value::as_bytes),
         Some(b"a=1".as_slice())
-    );
-    assert_eq!(response.headers().len(), 3);
-    let names: Vec<_> = response
-        .headers()
-        .iter()
-        .map(|(name, _)| name.as_ref())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            b"set-cookie".as_slice(),
-            b"set-cookie",
-            b"content-length"
-        ]
     );
 }
 
@@ -123,24 +135,6 @@ fn status_code() {
         .expect("response must decode")
         .expect("test input must be complete");
     assert_eq!(response.status().as_u16(), 599);
-}
-
-#[test]
-fn decoded_headers_own_data() {
-    let response = {
-        let wire = headers::TRAILERS.to_vec();
-        Decoder::new(Method::Other)
-            .finish(&wire)
-            .expect("complete owned response")
-    };
-    assert_eq!(
-        response.headers().get("x-head").map(Value::as_bytes),
-        Some(b"head".as_slice())
-    );
-    assert_eq!(
-        response.trailers().get("x-tail").map(Value::as_bytes),
-        Some(headers::OPAQUE)
-    );
 }
 
 #[test]

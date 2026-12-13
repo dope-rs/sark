@@ -1,56 +1,50 @@
 use sark_core::body::flow;
 pub mod common;
-use common::BodyStorage;
+use common::Ingress;
 
 use sark_core::body::{
     self, Segmented,
-    admit::{Finished, Length, Plan, Retention},
-    credit,
-    credit::raw::Account,
+    admit::{Length, Plan, Retention},
+    credit::{self, Account},
 };
 
-use std::{convert::Infallible, mem::MaybeUninit, num::NonZero, task::Poll};
+use std::{convert::Infallible, num::NonZero, task::Poll};
 
 #[test]
 fn counts_discarded_total() {
-    for counted in [0, 1, 3] {
+    for (counted, prefix) in [(0, None), (1, Some(b"a".into())), (3, Some(b"abc".into()))] {
         Account::new().scope(|mut ledger| {
-            let mut storage = MaybeUninit::uninit();
-            let mut open = Plan::new(Retention::Discarded, 3, Length::Known(3))
+            let open = Plan::new(Retention::Discarded, 3, Length::Known(3))
                 .try_open(usize::MAX)
                 .expect("admitted body");
-            open.advance(counted).expect("discarded prefix");
-            let body = BodyStorage::<()>::start(&mut storage, open, &ledger);
-            body.into_uninit();
-            let finished = storage.as_mut_ptr();
-            // SAFETY: both phase layouts belong to the same full root; its body loan ended.
-            let result = unsafe {
-                flow::raw::Receiver::<'_, (), (), Infallible>::close_exact(finished.cast(), 2)
-            };
-            assert_eq!(
-                result,
-                Err(if counted == 3 {
-                    body::Error::SegmentMismatch
-                } else {
+            let mut body = ledger.start::<(), (), Infallible>(open);
+            if let Some(source) = prefix {
+                let result = Ingress::try_seed(
+                    body.borrow(),
+                    &mut ledger,
+                    &mut credit::Disabled,
+                    [Some(source)],
+                );
+                assert!(matches!(result, Ok([Ok(n)]) if n == counted));
+            }
+            assert_eq!(body.len(), counted);
+            let result = body.borrow().try_exact(2);
+            if counted == 3 {
+                assert_eq!(result, Err(body::Error::SegmentMismatch));
+            } else {
+                result.expect("discarded total");
+                let (open, error) = body.try_close().err().expect("underrun").into_parts();
+                assert_eq!(
+                    error,
                     body::Error::LengthMismatch {
                         actual: 2,
                         declared: 3,
                     }
-                })
-            );
-            // SAFETY: The original union retains both full layouts at this base.
-            unsafe {
-                flow::raw::Receiver::<'_, (), (), Infallible>::close_exact(finished.cast(), 3)
+                );
+                body = open;
             }
-            .expect("complete logical total");
-            let body = unsafe {
-                ledger
-                    .bind_mut(
-                        &mut *finished
-                            .cast::<flow::raw::Receiver<'_, (), (), Infallible, Finished>>(),
-                    )
-                    .into_slot()
-            };
+            body.borrow().try_exact(3).expect("complete logical total");
+            let body = body.try_close().ok().expect("declared total");
             assert_eq!(body.len(), 3);
             assert!(ledger.retained().is_empty());
             assert!(
@@ -65,55 +59,19 @@ fn counts_discarded_total() {
 #[test]
 fn retained_keeps_credit() {
     Account::new().scope(|mut ledger| {
-        let mut storage = MaybeUninit::uninit();
-        let mut body = BodyStorage::<Segmented>::start(
-            &mut storage,
-            BodyStorage::retained(3).expect("admitted body"),
-            &ledger,
-        );
-        assert!(
-            unsafe {
-                BodyStorage::seed(&mut body, &mut ledger, &mut credit::Disabled, b"abc".into())
-            }
-            .is_ok()
-        );
-        body.into_uninit();
-        let finished = storage.as_mut_ptr();
-        // SAFETY: the issuing union owns both layouts and no narrow body loan remains.
+        let mut body = Ingress::try_three(3, &mut ledger, &mut credit::Disabled, b"abc".into())
+            .expect("admitted body");
         assert_eq!(
-            unsafe {
-                flow::raw::Receiver::<'_, Segmented, (), Infallible>::close_exact(
-                    finished.cast(),
-                    2,
-                )
-            },
+            body.borrow().try_exact(2),
             Err(body::Error::SegmentMismatch)
         );
-        assert_eq!(
-            unsafe { &*finished.cast::<flow::raw::Receiver<'_, Segmented, (), Infallible>>() }
-                .len(),
-            3
-        );
+        assert_eq!(body.len(), 3);
         assert_eq!(ledger.retained(), common::CREDIT);
-        // SAFETY: rejection returned the unchanged owner of this same root.
-        unsafe {
-            flow::raw::Receiver::<'_, Segmented, (), Infallible>::close_exact(finished.cast(), 3)
-        }
-        .expect("exact retained total");
-        let mut body = unsafe {
-            ledger
-                .bind_mut(&mut *finished.cast::<flow::raw::Receiver<
-                    '_,
-                    Segmented,
-                    (),
-                    Infallible,
-                    Finished,
-                >>())
-                .into_slot()
-        };
+        body.borrow().try_exact(3).expect("exact retained total");
+        let mut body = body.try_close().ok().expect("declared total");
         assert!(matches!(
-            <Segmented as flow::raw::Codec<'_>>::step_closed(
-                body.reborrow(),
+            <Segmented as flow::Codec<'_>>::step_closed(
+                body.borrow(),
                 &mut ledger,
                 &mut credit::Disabled,
                 NonZero::<usize>::MIN,

@@ -19,6 +19,9 @@ enum State<'d, W, K> {
 
 pub struct Vacated<'a, 'd, W, K>(&'a mut State<'d, W, K>);
 
+type Progress<'a, 'd, F, W, K> =
+    ControlFlow<(K, Vacated<'a, 'd, W, K>, Admitted<'d>), (&'a Document<'d, F>, &'a mut W)>;
+
 impl<W, K> Vacated<'_, '_, W, K> {
     pub fn put(self, worker: W) {
         *self.0 = State::Work(worker);
@@ -72,14 +75,32 @@ impl<'d, F: Layout, W: Default, K: Copy + Into<usize>> Project<'d, F, W, K> {
             let _ = self.retire(budget);
             return Ok(Poll::Pending);
         }
-        let State::Transfer(_, parts) = &mut self.state else {
-            return Err(Error::Invalid);
+        match self.poll(budget)? {
+            Poll::Pending => Ok(Poll::Pending),
+            Poll::Ready(ControlFlow::Break((_, slot, input))) => Ok(Poll::Ready((slot, input))),
+            Poll::Ready(ControlFlow::Continue(_)) => Err(Error::Invalid),
+        }
+    }
+
+    pub fn poll(&mut self, budget: &mut usize) -> crate::Result<Poll<Progress<'_, 'd, F, W, K>>> {
+        let state = &mut self.state;
+        let (field, parts) = match state {
+            State::Work(work) => return Ok(Poll::Ready(ControlFlow::Continue((&self.doc, work)))),
+            State::Transfer(field, parts) => (field, parts),
         };
+        if self.closing {
+            return Err(Error::Invalid);
+        }
         let Some(input) = parts.step(&self.doc.input, budget)? else {
             return Ok(Poll::Pending);
         };
-        self.reset();
-        Ok(Poll::Ready((Vacated(&mut self.state), Admitted { input })))
+        let field = *field;
+        *state = State::Work(W::default());
+        Ok(Poll::Ready(ControlFlow::Break((
+            field,
+            Vacated(state),
+            Admitted { input },
+        ))))
     }
 
     pub fn retire(&mut self, budget: &mut usize) -> Poll<()> {

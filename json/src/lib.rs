@@ -7,8 +7,8 @@ use o3::{
 };
 
 mod bytes;
+pub mod dynamic;
 pub mod input;
-mod nesting;
 pub mod parsing;
 pub mod segment;
 mod source;
@@ -17,9 +17,9 @@ pub mod writing;
 
 pub use bytes::{
     Bytes,
-    sealed::proofs::{Backing, Plain, PlainError, Raw, Text, TextValue},
+    sealed::proofs::{Backing, Plain, PlainError, Raw, Text},
 };
-pub(crate) use nesting::Nesting;
+pub(crate) use input::Nesting;
 #[doc(hidden)]
 pub use o3;
 /// Derives decoding/encoding on nongeneric structs; `encode`/`try_encode` also accept generics.

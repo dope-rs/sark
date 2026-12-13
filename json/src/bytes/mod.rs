@@ -24,9 +24,7 @@ impl<'req> Bytes<'req> {
     pub fn try_share(mut self) -> Result<storage::Shared, Rejected<Self, storage::AllocError>> {
         let result = match &mut self.0 {
             borrow::Cow::Borrowed(bytes) => storage::Shared::try_copy(bytes),
-            borrow::Cow::Owned(bytes) => {
-                storage::Shared::try_from(bytes).map_err(storage::AllocError::Exhausted)
-            }
+            borrow::Cow::Owned(bytes) => storage::Shared::try_from(bytes).map_err(Into::into),
         };
         result.map_err(|error| Rejected::new(self, error))
     }

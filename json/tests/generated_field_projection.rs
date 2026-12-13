@@ -1,16 +1,15 @@
-use std::{ops::ControlFlow, task::Poll};
+use std::{num::NonZero, ops::ControlFlow, task::Poll};
 pub mod common;
-
-use std::num::NonZero;
 
 use common::{
     Bytes as _,
     members::OwnedItem,
     nested::Node,
     schema::{
-        FIELD_VALUES, MISSING_FIELDS, NON_STRING_FIELDS, NULL_CHILDREN, NULL_FLAG, Renamed,
+        FIELD_VALUES, Inline, MISSING_FIELDS, NON_STRING_FIELDS, NULL_CHILDREN, NULL_FLAG, Renamed,
         SIGNED_INVALID, SIGNED_VALUES, Scalars, Signed,
     },
+    segment::DecoderExt as _,
 };
 use o3::buffer::storage::Shared;
 use sark_json::{
@@ -25,7 +24,7 @@ fn signed_fields() {
         let value = <Signed as Request>::decode(input).expect("signed request");
         assert_eq!((value.price, value.quantity), expected);
         let mut decoder =
-            Decoder::<Signed>::new(input.try_segments().expect("segments")).expect("decoder");
+            Decoder::<Signed>::new(input.segments().map(|s| s.expect("owner"))).expect("decoder");
         assert!(matches!(
             decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(())),
             Poll::Ready(Ok(ControlFlow::Break(((), value)))) if (value.price, value.quantity) == expected,
@@ -37,13 +36,8 @@ fn signed_fields() {
             Err(parsing::Error::Parse(Error::Invalid)),
         ));
         let mut decoder =
-            Decoder::<Signed>::new(input.try_segments().expect("segments")).expect("decoder");
-        let result = loop {
-            if let Poll::Ready(result) = decoder.poll(NonZero::<usize>::MAX, ControlFlow::Break(()))
-            {
-                break result;
-            }
-        };
+            Decoder::<Signed>::new(input.segments().map(|s| s.expect("owner"))).expect("decoder");
+        let result = decoder.finish(NonZero::<usize>::MAX);
         assert!(matches!(result, Err(parsing::Error::Parse(Error::Invalid))));
     }
 }
@@ -54,12 +48,60 @@ fn field_null_presence() {
         let value = <Scalars as Decode>::decode(Shared::try_copy(input).expect("input owner"))
             .expect("field projection");
         assert_eq!(value.value, expected);
-        assert_eq!(value.token.as_bytes(), b"null");
+        assert_eq!(value.token.as_slice(), b"null");
     }
 }
 
 #[test]
-fn required_scalar_errors() {
+fn inline_tokens() {
+    let input = r#"{"name":"éa"}"#.as_bytes();
+    let view = <Inline as Request>::decode(input).expect("plain request");
+    assert_eq!(view.name.as_slice(), "éa".as_bytes());
+    let item = Decoder::<Inline>::new(input.segments().map(|s| s.expect("owner")))
+        .expect("decoder")
+        .finish(NonZero::<usize>::MIN)
+        .expect("field");
+    assert_eq!(item.name.as_slice(), view.name.as_slice());
+
+    let escaped = br#"{"name":"\n"}"#;
+    assert!(matches!(
+        <Inline as Request>::decode(escaped),
+        Err(parsing::Error::Parse(Error::Invalid))
+    ));
+    assert!(matches!(
+        <Inline as Decode>::decode_ref(escaped),
+        Err(parsing::Error::Parse(Error::Invalid))
+    ));
+    let long = br#"{"name":"abcd"}"#;
+    for split in [true, false] {
+        let mut decoder = if split {
+            long.try_split::<Inline>(1).expect("one token chunk")
+        } else {
+            Decoder::new(long.segments().map(|s| s.expect("owner"))).expect("split token")
+        };
+        assert!(matches!(
+            decoder.finish(NonZero::<usize>::MIN),
+            Err(parsing::Error::Parse(Error::Token(error)))
+                if error.into_parts() == (NonZero::<usize>::MIN, 0)
+        ));
+    }
+}
+
+fn required<T: Decode>(field: &str, null: &[u8]) {
+    assert!(matches!(
+        T::decode(Shared::try_copy(MISSING_FIELDS).expect("owner")),
+        Err(parsing::Error::Missing(name)) if name == field
+    ));
+    assert!(matches!(
+        T::decode(Shared::try_copy(null).expect("owner")),
+        Err(parsing::Error::Parse(Error::Invalid)),
+    ));
+}
+
+#[test]
+fn field_errors() {
+    required::<Scalars>("flag", NULL_FLAG);
+    required::<Node>("children", NULL_CHILDREN);
     for input in [
         br#"{"value":-0,"flag":true,"token":null}"#.as_slice(),
         br#"{"value":-1,"flag":true,"token":null}"#,
@@ -69,46 +111,23 @@ fn required_scalar_errors() {
             Err(parsing::Error::Parse(Error::Invalid)),
         ));
     }
-    assert!(matches!(
-        <Scalars as Decode>::decode(Shared::try_copy(MISSING_FIELDS).expect("input owner")),
-        Err(parsing::Error::Missing("flag")),
-    ));
-    assert!(matches!(
-        <Scalars as Decode>::decode(Shared::try_copy(NULL_FLAG).expect("input owner"),),
-        Err(parsing::Error::Parse(Error::Invalid)),
-    ));
 }
 
-#[test]
-fn required_compound_errors() {
-    assert!(matches!(
-        <Node as Decode>::decode(Shared::try_copy(MISSING_FIELDS).expect("input owner")),
-        Err(parsing::Error::Missing("children")),
-    ));
-    assert!(matches!(
-        <Node as Decode>::decode(Shared::try_copy(NULL_CHILDREN).expect("input owner"),),
-        Err(parsing::Error::Parse(Error::Invalid)),
-    ));
+fn non_strings<T: Request + Decode>() {
+    for input in NON_STRING_FIELDS {
+        assert!(matches!(
+            <T as Request>::decode(input),
+            Err(parsing::Error::Parse(Error::Invalid)),
+        ));
+        assert!(matches!(
+            <T as Decode>::decode(Shared::try_copy(input).expect("owner")),
+            Err(parsing::Error::Parse(Error::Invalid)),
+        ));
+    }
 }
 
 #[test]
 fn rejects_non_strings() {
-    for input in NON_STRING_FIELDS {
-        assert!(matches!(
-            <OwnedItem as Request>::decode(input),
-            Err(parsing::Error::Parse(Error::Invalid)),
-        ));
-        assert!(matches!(
-            <Renamed as Request>::decode(input),
-            Err(parsing::Error::Parse(Error::Invalid)),
-        ));
-        assert!(matches!(
-            <OwnedItem as Decode>::decode(Shared::try_copy(input).expect("owner")),
-            Err(parsing::Error::Parse(Error::Invalid)),
-        ));
-        assert!(matches!(
-            <Renamed as Decode>::decode(Shared::try_copy(input).expect("owner")),
-            Err(parsing::Error::Parse(Error::Invalid)),
-        ));
-    }
+    non_strings::<OwnedItem>();
+    non_strings::<Renamed>();
 }

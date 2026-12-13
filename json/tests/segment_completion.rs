@@ -1,35 +1,24 @@
-use o3::buffer::segments::raw::Data;
-use o3::mem::slot::{Occupied, Vacant};
-use sark_json::segment::raw::Materialize;
-use std::{convert::Infallible, mem::MaybeUninit};
-use std::{ops::ControlFlow, task::Poll};
-
+use std::{convert::Infallible, num::NonZero, ops::ControlFlow, task::Poll};
 pub mod common;
 
-use std::num::NonZero;
-
-use common::{
-    Bytes as _,
-    decode::Number,
-    members::OwnedItem,
-    schema::{RawSequence, Sequence},
-    segment,
-};
+use common::{Bytes as _, decode::Strings, members::OwnedItem, schema::Sequence, segment};
 use dope_test::alloc::Tracker;
-use o3::{base::cell::region::Seed, buffer::resident};
+use o3::{
+    base::cell::region::Seed,
+    buffer::{resident, segments::raw::Data},
+};
 use sark_json::{
     Error, parsing,
-    segment::{Decode, Decoder, Nested, Outcome, PushError, frames::Frames},
+    segment::{Decode, Decoder, PushError},
 };
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-/// One copied field or final pair of tables owns at most two allocations.
 #[test]
 fn scalar_release_budget() {
-    let owners = segment::SCALARS.try_segments().expect("scalar owners");
-    let mut decoder = Decoder::<segment::Scalars>::new(owners).expect("scalar decoder");
+    let owners = segment::SCALARS.segments().map(|s| s.expect("input owner"));
+    let mut decoder = Decoder::<segment::Scalars>::new(owners).expect("decoder");
     let mut released = 0;
     let mut ending = 0;
     let value = loop {
@@ -41,26 +30,21 @@ fn scalar_release_budget() {
         released += decoder.take_bytes();
         assert!(activity.deallocations <= 2, "{activity:?}");
 
-        match progress {
-            Poll::Pending => {}
-            Poll::Ready(Ok(ControlFlow::Continue(never))) => match never {},
-            Poll::Ready(Ok(ControlFlow::Break(((), value)))) => break Ok(value),
-            Poll::Ready(Err(error)) => break Err(error),
+        if let Poll::Ready(result) = progress {
+            let ControlFlow::Break(((), value)) = result.expect("scalar decode");
+            break value;
         }
-    }
-    .expect("scalar decode");
+    };
     assert!(ending >= segment::SCALARS.len() + 2 * 8);
-    assert_eq!(value.a.as_bytes(), b"[1]");
-    assert_eq!(value.h.as_bytes(), b"[1]");
+    assert_eq!(value.a.as_slice(), b"[1]");
+    assert_eq!(value.h.as_slice(), b"[1]");
 }
 
 #[test]
 fn drops_partial_object() {
     let measure = Tracker::begin();
-    let input = br#"{"name":"held","tags":["one"]}"#
-        .try_split(br#"{"name":"held""#.len())
-        .expect("independent field owners");
-    let mut decoder = Decoder::<OwnedItem>::new(input).expect("item decoder");
+    let mut decoder =
+        br#"{"name":"held","tags":["one"]}"#.try_split::<OwnedItem>(br#"{"name":"held""#.len()).expect("split");
     assert!(
         decoder
             .poll(NonZero::<usize>::MAX, ControlFlow::Break(()))
@@ -71,107 +55,43 @@ fn drops_partial_object() {
     assert_eq!(activity.allocations, activity.deallocations, "{activity:?}");
 }
 
-#[test]
-fn compound_release_budget() {
+fn complete<T: Decode>(input: &[u8]) -> T {
     let mut domain = resident::Domain::new();
     Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
-            .try_budget(segment::COMPOUND.len(), seed)
+            .try_budget(input.len(), seed)
             .expect("resident budget")
             .any();
-        let owners = segment::COMPOUND
-            .try_scoped(&resident)
-            .expect("compound owners");
-        let mut decoder = Decoder::<Sequence>::new(owners).expect("compound decoder");
-        let value = loop {
+        let owners = input.scoped(resident).map(|s| s.expect("owner"));
+        let mut decoder = Decoder::<T>::new(owners).expect("sequence decoder");
+        loop {
             let before = resident.resident();
             let progress = decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(()));
             assert!(before - resident.resident() <= 1);
-
-            match progress {
-                Poll::Pending => {}
-                Poll::Ready(Ok(ControlFlow::Continue(never))) => match never {},
-                Poll::Ready(Ok(ControlFlow::Break(((), value)))) => break Ok(value),
-                Poll::Ready(Err(error)) => break Err(error),
+            if let Poll::Ready(result) = progress {
+                let ControlFlow::Break(((), value)) = result.expect("sequence decode");
+                assert_eq!(resident.resident(), 0);
+                return value;
             }
         }
-        .expect("compound decode");
-        assert_eq!(resident.resident(), 0);
-        assert_eq!(value.values.len(), segment::VALUES.len());
-        for (value, expected) in value.values.iter().zip(segment::VALUES) {
-            assert_eq!(value.as_slice(), expected);
-        }
-    });
+    })
 }
 
 #[test]
-fn frames_release_budget() {
-    let mut domain = resident::Domain::new();
-    Seed::scope(&mut domain, |seed, domain| {
-        let resident = domain
-            .try_budget(segment::FRAMES.len(), seed)
-            .expect("resident budget")
-            .any();
-        let owners = segment::FRAMES.try_scoped(&resident).expect("frame owners");
-        let mut place = MaybeUninit::uninit();
-        let mut frames =
-            Vacant::new(&mut place).insert(Frames::from_scoped(owners).expect("frames"));
-        let values = loop {
-            let before = resident.resident();
-            let outcome = Materialize::step(frames, NonZero::<usize>::MIN);
-            assert!(before - resident.resident() <= 1);
-            match outcome {
-                Outcome::Pending(next) => frames = next,
-                Outcome::Ready(values) => break Ok(values),
-                Outcome::Failed(error) => break Err(error),
-            }
-        }
-        .expect("frames decode");
-        assert_eq!(resident.resident(), 0);
-        assert_eq!(values.len(), segment::VALUES.len());
-        for (value, expected) in values.iter().zip(segment::VALUES) {
-            assert_eq!(value.as_slice(), expected);
-        }
-    });
+fn compound_release_budget() {
+    assert_eq!(
+        complete::<Sequence>(segment::COMPOUND).values,
+        segment::VALUES
+    );
+    assert_eq!(
+        complete::<Strings>(segment::COMPOUND).values,
+        segment::VALUES
+    );
+    let value = complete::<segment::Rows>(segment::NESTED);
+    assert!(value.rows.iter().map(|row| row.value).eq([1, 2]));
 }
 
-#[test]
-fn nested_release_budget() {
-    let mut domain = resident::Domain::new();
-    Seed::scope(&mut domain, |seed, domain| {
-        let resident = domain
-            .try_budget(segment::NESTED.len(), seed)
-            .expect("resident budget")
-            .any();
-        let owners = segment::NESTED
-            .try_scoped(&resident)
-            .expect("nested owners");
-        let mut place = MaybeUninit::uninit();
-        let mut sequence =
-            Vacant::new(&mut place).insert(Nested::<Number>::new(owners).expect("nested sequence"));
-        let values = loop {
-            let before = resident.resident();
-            let outcome = Materialize::step(sequence, NonZero::<usize>::MIN);
-            assert!(before - resident.resident() <= 1);
-            match outcome {
-                Outcome::Pending(next) => sequence = next,
-                Outcome::Ready(values) => break Ok(values),
-                Outcome::Failed(error) => break Err(error),
-            }
-        }
-        .expect("nested decode");
-        assert_eq!(resident.resident(), 0);
-        assert_eq!(
-            values
-                .into_iter()
-                .map(|value| value.value)
-                .collect::<Vec<_>>(),
-            [1, 2],
-        );
-    });
-}
-
-fn failed_bytes<T: Decode>(input: &[u8]) -> usize {
+fn failed_bytes<T: Decode>(input: &[u8], missing: Option<&str>) -> usize {
     let mut domain = resident::Domain::new();
     Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
@@ -179,7 +99,7 @@ fn failed_bytes<T: Decode>(input: &[u8]) -> usize {
             .expect("resident budget")
             .any();
         let measure = Tracker::begin();
-        let owners = input.try_scoped(&resident).expect("input owners");
+        let owners = input.scoped(resident).map(|s| s.expect("owner"));
         let mut decoder = Decoder::<T>::new(owners).expect("decoder");
         let mut released = 0;
         let result = loop {
@@ -197,7 +117,11 @@ fn failed_bytes<T: Decode>(input: &[u8]) -> usize {
                 break result;
             }
         };
-        assert!(matches!(result, Err(parsing::Error::Parse(Error::Invalid))));
+        match result {
+            Err(parsing::Error::Parse(Error::Invalid)) => assert!(missing.is_none()),
+            Err(parsing::Error::Missing(name)) => assert_eq!(missing, Some(name)),
+            _ => panic!("unexpected sequence result"),
+        }
         assert_eq!(resident.resident(), 0);
         assert_eq!(decoder.take_bytes(), 0);
         assert_eq!(decoder.take_chunks().into_raw(), 0);
@@ -209,10 +133,13 @@ fn failed_bytes<T: Decode>(input: &[u8]) -> usize {
 }
 
 #[test]
-fn scan_error_budget() {
+fn decode_error_budget() {
     for bytes in [segment::INVALID_FIRST, segment::INVALID_AFTER_VALUE] {
-        assert_eq!(failed_bytes::<segment::Number>(bytes), bytes.len());
+        assert_eq!(failed_bytes::<segment::Number>(bytes, None), bytes.len());
     }
+    failed_bytes::<Sequence>(segment::INVALID_MATERIALIZE, None);
+    failed_bytes::<Strings>(segment::INVALID_FRAMES, None);
+    failed_bytes::<segment::RawRows>(segment::INVALID_NESTED, Some("values"));
 }
 
 #[test]
@@ -224,37 +151,31 @@ fn returns_rejected_owner() {
             .expect("resident budget")
             .any();
         let measure = Tracker::begin();
-        let owners = segment::INVALID_FIRST
-            .try_scoped(&resident)
-            .expect("input owners");
-        let held = owners[0].try_clone().expect("retained input owner");
-        let mut output = MaybeUninit::uninit();
-        let mut decoder = Decoder::<segment::Number>::feed((), Vacant::new(&mut output));
+        let mut owners = segment::INVALID_FIRST
+            .scoped(resident)
+            .map(|s| s.expect("owner"))
+            .peekable();
+        let held = owners
+            .peek()
+            .expect("first")
+            .try_clone()
+            .expect("retained input owner");
+        let mut decoder = Decoder::<segment::Number, (), Infallible, ()>::open(());
         for owner in owners {
-            assert!(
-                decoder
-                    .get_mut()
-                    .try_push(Data::<(), Infallible>::new(owner))
-                    .is_ok()
-            );
+            assert!(decoder.try_push(Data::<(), Infallible>::new(owner)).is_ok());
         }
         assert!(matches!(
-            decoder
-                .get_mut()
-                .poll(NonZero::<usize>::MIN, ControlFlow::Continue(())),
+            decoder.poll(NonZero::<usize>::MIN, ControlFlow::Continue(())),
             Poll::Pending
         ));
         assert_eq!(resident.resident(), segment::INVALID_FIRST.len());
-        assert_eq!(decoder.get_mut().take_bytes(), 0);
-        assert_eq!(decoder.get_mut().take_chunks().into_raw(), 0);
-        let foreign = resident::Exact::try_copy(resident, segment::COPIED)
+        assert_eq!(decoder.take_bytes(), 0);
+        assert_eq!(decoder.take_chunks().into_raw(), 0);
+        let foreign = resident::Exact::try_slices(resident, [segment::COPIED])
             .expect("foreign owner")
             .into_shared();
         let pointer = foreign.as_ref().as_ptr();
-        let Err(rejected) = decoder
-            .get_mut()
-            .try_push(Data::<(), Infallible>::new(foreign))
-        else {
+        let Err(rejected) = decoder.try_push(Data::<(), Infallible>::new(foreign)) else {
             panic!("a failed scan rejects subsequent input");
         };
         let (foreign, error) = rejected.into_parts();
@@ -262,17 +183,16 @@ fn returns_rejected_owner() {
         let foreign = foreign.expect("the failed scan must return the new owner");
         assert_eq!(foreign.front().as_inner().as_ptr(), pointer);
         let result = loop {
-            if let Poll::Ready(result) = decoder
-                .get_mut()
-                .poll(NonZero::<usize>::MIN, ControlFlow::Continue(()))
+            if let Poll::Ready(result) =
+                decoder.poll(NonZero::<usize>::MIN, ControlFlow::Continue(()))
             {
                 break result;
             }
         };
         assert!(matches!(result, Err(parsing::Error::Parse(Error::Invalid))));
-        assert_eq!(decoder.get_mut().take_bytes(), segment::INVALID_FIRST.len());
+        assert_eq!(decoder.take_bytes(), segment::INVALID_FIRST.len());
         assert_eq!(
-            decoder.get_mut().take_chunks().into_raw() as usize,
+            decoder.take_chunks().into_raw() as usize,
             segment::INVALID_FIRST.len()
         );
         drop(decoder);
@@ -298,8 +218,8 @@ fn drops_failed_scan() {
             .any();
         let measure = Tracker::begin();
         let owners = segment::INVALID_FIRST
-            .try_scoped(&resident)
-            .expect("input owners");
+            .scoped(resident)
+            .map(|s| s.expect("owner"));
         let mut decoder = Decoder::<segment::Number>::new(owners).expect("decoder");
         let mut released = 0;
         while released == 0 {
@@ -320,105 +240,40 @@ fn drops_failed_scan() {
     });
 }
 
-#[test]
-fn decode_error_budget() {
-    failed_bytes::<Sequence>(segment::INVALID_MATERIALIZE);
+fn cancel<T: Decode>(input: &[u8], resident: resident::Budget<'_>) {
+    let owners = input.scoped(resident).map(|s| s.expect("owner"));
+    let mut decoder = Decoder::<T>::new(owners).expect("sequence decoder");
+    assert!(
+        decoder
+            .poll(NonZero::<usize>::MAX, ControlFlow::Break(()))
+            .is_pending()
+    );
+    let held = resident.resident();
+    assert!(held > 1);
+    assert!(decoder.release(&mut 0).is_pending());
+    let mut left = 1;
+    assert!(decoder.release(&mut left).is_pending());
+    assert_eq!(left, 0);
+    assert_eq!(resident.resident(), held);
+    drained(&mut decoder, resident, 3 * input.len());
 }
 
-#[test]
-fn frames_error_budget() {
-    let mut domain = resident::Domain::new();
-    Seed::scope(&mut domain, |seed, domain| {
-        let resident = domain
-            .try_budget(segment::INVALID_FRAMES.len(), seed)
-            .expect("resident budget")
-            .any();
-        let measure = Tracker::begin();
-        let owners = segment::INVALID_FRAMES
-            .try_scoped(&resident)
-            .expect("input owners");
-        let mut place = MaybeUninit::uninit();
-        let mut frames =
-            Vacant::new(&mut place).insert(Frames::from_scoped(owners).expect("frames"));
-        let terminal = loop {
-            let before = resident.resident();
-            let (outcome, activity) =
-                Tracker::activity(|| Materialize::step(frames, NonZero::<usize>::MIN));
-            assert!(before - resident.resident() <= 1);
-            assert!(activity.deallocations <= 3, "{activity:?}");
-            match outcome {
-                Outcome::Pending(next) => frames = next,
-                terminal => break terminal,
-            }
-        };
-        assert!(matches!(
-            terminal,
-            Outcome::Failed(parsing::Error::Parse(Error::Invalid))
-        ));
-        assert_eq!(resident.resident(), 0);
-        let activity = measure.finish();
-        assert_eq!(activity.allocations, activity.deallocations, "{activity:?}");
-    });
-}
-
-#[test]
-fn nested_error_budget() {
-    let mut domain = resident::Domain::new();
-    Seed::scope(&mut domain, |seed, domain| {
-        let resident = domain
-            .try_budget(segment::INVALID_NESTED.len(), seed)
-            .expect("resident budget")
-            .any();
-        let measure = Tracker::begin();
-        let owners = segment::INVALID_NESTED
-            .try_scoped(&resident)
-            .expect("input owners");
-        let mut place = MaybeUninit::uninit();
-        let mut nested = Vacant::new(&mut place)
-            .insert(Nested::<RawSequence>::new(owners).expect("nested sequence"));
-        let terminal = loop {
-            let before = resident.resident();
-            let (outcome, activity) =
-                Tracker::activity(|| Materialize::step(nested, NonZero::<usize>::MIN));
-            assert!(before - resident.resident() <= 1);
-            let limit = if matches!(&outcome, Outcome::Failed(_)) {
-                4
-            } else {
-                3
-            };
-            assert!(activity.deallocations <= limit, "{activity:?}");
-            match outcome {
-                Outcome::Pending(next) => nested = next,
-                terminal => break terminal,
-            }
-        };
-        assert!(matches!(
-            terminal,
-            Outcome::Failed(parsing::Error::Missing("values"))
-        ));
-        assert_eq!(resident.resident(), 0);
-        let activity = measure.finish();
-        assert_eq!(activity.allocations, activity.deallocations, "{activity:?}");
-    });
-}
-
-fn retire_sequence<'d, S: Materialize<'d, T>, T>(
-    mut owner: Occupied<'_, S>,
-    resident: &resident::Budget<'_>,
-    bytes: usize,
+fn drained<'d, T: Decode>(
+    decoder: &mut Decoder<'d, T>,
+    resident: resident::Budget<'d>,
+    turns: usize,
 ) {
-    assert!(S::release(owner.get_mut(), &mut 0).is_pending());
-    assert!(S::release(owner.get_mut(), &mut 1).is_pending());
-    assert_eq!(resident.resident(), bytes - 1);
-    for _ in 0..bytes {
-        owner = match S::step(owner, NonZero::<usize>::MIN) {
-            Outcome::Pending(next) => Some(next),
-            _ => None,
-        }
-        .expect("a released sequence must not resume parsing");
+    for _ in 0..turns {
+        let before = resident.resident();
+        assert!(
+            decoder
+                .poll(NonZero::<usize>::MIN, ControlFlow::Break(()))
+                .is_pending()
+        );
+        assert!(before - resident.resident() <= 1);
     }
-    assert!(S::release(owner.get_mut(), &mut 0).is_ready());
     assert_eq!(resident.resident(), 0);
+    assert!(decoder.release(&mut 0).is_ready());
 }
 
 #[test]
@@ -427,68 +282,35 @@ fn release_is_final() {
     Seed::scope(&mut domain, |seed, domain| {
         let resident = domain
             .try_budget(
-                segment::COMPOUND.len().max(segment::INVALID_FIRST.len()),
+                segment::NESTED.len().max(segment::INVALID_FIRST.len()),
                 seed,
             )
             .expect("resident budget")
             .any();
 
-        let owners = segment::FRAMES.try_scoped(&resident).expect("frame owners");
-        let mut place = MaybeUninit::uninit();
-        let frames = Vacant::new(&mut place).insert(Frames::from_scoped(owners).expect("frames"));
-        retire_sequence(frames, &resident, segment::FRAMES.len());
-
-        let owners = segment::NESTED
-            .try_scoped(&resident)
-            .expect("nested owners");
-        let mut place = MaybeUninit::uninit();
-        let nested =
-            Vacant::new(&mut place).insert(Nested::<Number>::new(owners).expect("nested sequence"));
-        retire_sequence(nested, &resident, segment::NESTED.len());
+        cancel::<Strings>(segment::COMPOUND, resident);
+        cancel::<segment::Rows>(segment::NESTED, resident);
 
         let owners = segment::INVALID_FIRST
-            .try_scoped(&resident)
-            .expect("decoder owners");
+            .scoped(resident)
+            .map(|s| s.expect("owner"));
         let mut decoder = Decoder::<segment::Number>::new(owners).expect("decoder");
         assert!(decoder.release(&mut 0).is_pending());
         assert!(decoder.release(&mut 1).is_pending());
         assert!(decoder.release(&mut 1).is_pending());
         assert_eq!(resident.resident(), segment::INVALID_FIRST.len() - 1);
-        for _ in 0..segment::INVALID_FIRST.len() {
-            assert!(matches!(
-                decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())),
-                Poll::Pending
-            ));
-        }
-        assert!(decoder.release(&mut 0).is_ready());
-        assert_eq!(resident.resident(), 0);
+        drained(&mut decoder, resident, segment::INVALID_FIRST.len());
         drop(decoder);
 
-        let owners = segment::PROJECT
-            .try_scoped(&resident)
-            .expect("projection owners");
-        let mut decoder = Decoder::<segment::Projected<true>>::new(owners).expect("decoder");
-        for _ in 0..8 * segment::PROJECT.len() {
-            assert!(matches!(
-                decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())),
-                Poll::Pending
-            ));
-        }
-        assert_eq!(resident.resident(), 0);
-        assert!(decoder.release(&mut 0).is_ready());
-        drop(decoder);
+        let owners = segment::PROJECT.scoped(resident).map(|s| s.expect("owner"));
+        let mut project = Decoder::<segment::Projected<true>>::new(owners).expect("projection");
+        drained(&mut project, resident, 8 * segment::PROJECT.len());
+        drop(project);
 
         let owners = segment::COMPOUND
-            .try_scoped(&resident)
-            .expect("materializer owners");
-        let mut decoder = Decoder::<segment::Cancel>::new(owners).expect("decoder");
-        for _ in 0..8 * segment::COMPOUND.len() {
-            assert!(matches!(
-                decoder.poll(NonZero::<usize>::MIN, ControlFlow::Break(())),
-                Poll::Pending
-            ));
-        }
-        assert_eq!(resident.resident(), 0);
-        assert!(decoder.release(&mut 0).is_ready());
+            .scoped(resident)
+            .map(|s| s.expect("owner"));
+        let mut sequence = Decoder::<segment::Cancel>::new(owners).expect("materializer");
+        drained(&mut sequence, resident, 8 * segment::COMPOUND.len());
     });
 }

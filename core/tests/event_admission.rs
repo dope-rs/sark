@@ -1,13 +1,11 @@
 use dope_core::driver::{schedule, settings};
 use dope_test::harness::Executor;
-use dope_test::reclaim::Events;
 use sark_core::manifold::server::drain;
 
 #[test]
 fn event_budget_progress() {
-    let mut events = Events::default();
     Executor((), settings::Config::default())
-        .try_run(&mut events, |core, _: &mut (), _| {
+        .try_clean(|core, _: &mut (), _| {
             let (_, _, sched) = core.split();
             let active = sched.begin();
             let work = active.turn().app();
@@ -27,5 +25,4 @@ fn event_budget_progress() {
             assert_eq!(work.remaining(), schedule::LIMIT / 2);
         })
         .expect("native lifecycle");
-    events.assert_empty();
 }

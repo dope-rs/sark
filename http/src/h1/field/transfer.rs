@@ -63,14 +63,6 @@ impl Transfer {
         }
     }
 
-    pub const fn has_encoding(self) -> bool {
-        self.codings != 0
-    }
-
-    pub const fn is_chunked(self) -> bool {
-        matches!(self.last, framing::Transfer::Chunked)
-    }
-
     pub(in crate::h1) const fn has_other(self) -> bool {
         self.codings > 1 || matches!(self.last, framing::Transfer::Other)
     }

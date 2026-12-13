@@ -3,8 +3,8 @@ pub mod base64;
 pub mod date;
 pub mod head;
 pub mod metadata;
-pub mod raw;
 pub mod scan;
+mod sealed;
 pub mod storage;
 pub mod text;
 
@@ -12,7 +12,7 @@ use std::{iter::Copied, marker::PhantomData, ops::ControlFlow, slice};
 
 use o3::buffer::write;
 
-pub use storage::{Lower, Name, Value};
+pub use sealed::{lower::Lower, name::Name, value::Value};
 
 /// Requires successful field admission at compile time.
 /// Invalid input fails during constant evaluation.
@@ -79,6 +79,7 @@ pub trait Constant<Scope: Copy = ()> {
 }
 
 pub trait Origin: Copy {
+    const DECLARED: Option<Self> = None;
     const FIELD: Option<Entry<'static>>;
     const HUFFMAN: Option<Shorter<'static>> = None;
     fn record(&self) -> record::Entry<'_>;
@@ -92,6 +93,7 @@ impl Origin for record::Entry<'_> {
 }
 
 impl<C: Constant> Origin for PhantomData<C> {
+    const DECLARED: Option<Self> = Some(PhantomData);
     const FIELD: Option<Entry<'static>> = Some(C::ENTRY);
     const HUFFMAN: Option<Shorter<'static>> = C::HUFFMAN;
     fn record(&self) -> record::Entry<'_> {
@@ -132,7 +134,7 @@ pub trait Sink<'field, Scope: Copy = ()>: Sized {
 
     fn field(
         self,
-        name: storage::Lower<&'field [u8], Scope>,
+        name: Lower<&'field [u8], Scope>,
         value: Value<&'field [u8]>,
     ) -> Result<Self, Self::Error> {
         self.entry(Entry::new(name, value))
@@ -140,7 +142,7 @@ pub trait Sink<'field, Scope: Copy = ()>: Sized {
 
     fn encoded_with<E: Encode>(
         self,
-        name: storage::Lower<&'field [u8], Scope>,
+        name: Lower<&'field [u8], Scope>,
         value: E,
         indexing: Indexing,
     ) -> Result<Self, Self::Error>;
@@ -148,7 +150,7 @@ pub trait Sink<'field, Scope: Copy = ()>: Sized {
     /// Emits a newly generated value with indexing permitted.
     fn generated<E: Encode>(
         self,
-        name: storage::Lower<&'field [u8], Scope>,
+        name: Lower<&'field [u8], Scope>,
         value: E,
     ) -> Result<Self, Self::Error> {
         self.encoded_with(name, value, Indexing::Allowed)
@@ -364,19 +366,11 @@ impl Error {
             | (byte == b'~')
     }
 
-    const fn check<const NAME: bool, const LOWER: bool>(bytes: &[u8]) -> Result<(), Self> {
-        if NAME && bytes.is_empty() {
-            return Err(Self::Empty);
-        }
+    const fn check(bytes: &[u8]) -> Result<(), Self> {
         let mut index = 0;
         while index < bytes.len() {
             let byte = bytes[index];
-            let valid = if NAME {
-                Self::is_name_byte(byte) && (!LOWER || !byte.is_ascii_uppercase())
-            } else {
-                Self::is_text(byte)
-            };
-            if !valid {
+            if !Self::is_text(byte) {
                 return Err(Self::InvalidByte { index, byte });
             }
             index += 1;
@@ -432,7 +426,7 @@ impl<'a> Entry<'a> {
 }
 
 impl<'a, Scope> Entry<'a, Scope> {
-    pub const fn new(name: storage::Lower<&'a [u8], Scope>, value: Value<&'a [u8]>) -> Self {
+    pub const fn new(name: Lower<&'a [u8], Scope>, value: Value<&'a [u8]>) -> Self {
         Self(record::Entry::new(name.get(), value.0), PhantomData)
     }
 
@@ -475,7 +469,7 @@ impl<'field, S: Sink<'field>> Sink<'field, Application> for S {
 
     fn encoded_with<E: Encode>(
         self,
-        name: storage::Lower<&'field [u8], Application>,
+        name: Lower<&'field [u8], Application>,
         value: E,
         indexing: Indexing,
     ) -> Result<Self, <S as Sink<'field>>::Error> {

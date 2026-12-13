@@ -1,8 +1,4 @@
-use crate::{
-    field::scan::Match,
-    h1::head::Boundary,
-    method::Known,
-};
+use crate::{field::scan::Match, h1::head::Boundary, method::Known};
 use core::num::NonZero;
 
 /// Owner-free progress to the end of one growing start line.
@@ -82,7 +78,7 @@ const _: () = assert!(core::mem::size_of::<Cursor>() == 4);
 
 pub(super) fn known(bytes: &[u8]) -> Option<(Known, &[u8], NonZero<u8>)> {
     match bytes.strip_prefix(b"GET ") {
-        Some(tail) => Some((Known::Get, tail, NonZero::<u8>::MIN.saturating_add(4))),
+        Some(tail) => Some((Known::Get, tail, NonZero::<u8>::MIN.saturating_add(3))),
         None => other_method(bytes),
     }
 }
@@ -96,7 +92,7 @@ fn other_method(input: &[u8]) -> Option<(Known, &[u8], NonZero<u8>)> {
         method: Known,
     ) -> Option<(Known, &'a [u8], NonZero<u8>)> {
         let tail = input.strip_prefix(literal)?;
-        let first = NonZero::<u8>::MIN.saturating_add(2 + N as u8);
+        let first = NonZero::<u8>::MIN.saturating_add(1 + N as u8);
         Some((method, tail, first))
     }
 

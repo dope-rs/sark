@@ -1,4 +1,4 @@
-use core::num::NonZero;
+use core::{num::NonZero, ops::ControlFlow};
 
 use crate::h1::field::cursor::{Capture, Phase, Read};
 use crate::{
@@ -35,10 +35,10 @@ impl Section<'_> {
                 Read::Field(tail) => self.advance(tail),
             }
             word = self.word();
-            if let Some(stop) = self.stop(word, cursor.limit) {
-                return self.finish(cursor, stop);
-            }
-            prefix = R::prefix(self.rest);
+            prefix = match self.probe::<R>(cursor.limit, word) {
+                ControlFlow::Break(stop) => return self.finish(cursor, stop),
+                ControlFlow::Continue(field) => field,
+            };
         }
     }
 
@@ -50,15 +50,21 @@ impl Section<'_> {
         self.rest.first_chunk().copied().map(u64::from_le_bytes)
     }
 
-    pub(super) fn stop(&self, word: Option<u64>, limit: Limit) -> Option<Stop> {
+    pub(super) fn probe<R: request::Fields>(
+        &self,
+        limit: Limit,
+        word: Option<u64>,
+    ) -> ControlFlow<Stop, Prefix<R::Header>> {
         let blank = match word {
             Some(word) => word as u16 == u16::from_le_bytes(*b"\r\n"),
             None => self.rest.starts_with(b"\r\n"),
         };
         if blank {
-            Some(Stop::End)
+            ControlFlow::Break(Stop::End)
+        } else if self.count >= limit.count as usize {
+            ControlFlow::Break(Stop::Limit)
         } else {
-            (self.count >= limit.count as usize).then_some(Stop::Limit)
+            ControlFlow::Continue(R::prefix(self.rest))
         }
     }
 

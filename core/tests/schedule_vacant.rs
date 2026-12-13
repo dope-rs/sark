@@ -1,125 +1,141 @@
 pub mod common;
 
-use std::ptr;
+use std::{ops::ControlFlow, ptr};
 
-use common::schedule::{
-    turns::Blocked,
-    vacant::{Bounded as _, Handle as _, TryInsert as _},
-};
+use common::schedule::{Rows, turns::Blocked};
 use dope_test::alloc::Tracker;
 use o3::depot::{
     arena::slab::key::{Generation, Handle, Parts},
     array::Index,
     capacity::Count,
-    map,
+    map::{self, keyed::exact::Refusal},
 };
-use sark_core::manifold::schedule::{self, Activation, Runtime};
+use sark_core::manifold::schedule::{self, Activation, Insert, Records, Runtime};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
 #[test]
 fn rejects_spent_identity() {
-    use dope_core::executor::task::storage::fixed::schedule::queue;
-    use sark_core::{manifold::task, route::Reject};
+    use dope_fiber::task::storage::fixed::schedule::queue;
+    use sark_core::route::Reject;
 
-    let error = task::Error::Admission(queue::Error::<()>::IdentityExhausted);
+    let error = queue::Error::<()>::IdentityExhausted;
     assert!(matches!(Reject::from(error), Reject::Unavailable));
 }
 
 #[test]
-fn vacancy_admission() -> Result<(), &'static str> {
-    let mut run =
-        Runtime::<Handle, Box<usize>, Blocked>::try_new().expect("bounded runtime fixture");
-    let [stored, full, outside] = [0, 1, 4].map(Handle::key);
+fn vacancy_admission() {
+    let mut run = Runtime::<_, Box<usize>, Blocked, { schedule::LANES }, Count>::try_bounded(
+        map::Plan::fixed::<4>(),
+        Count::new(1),
+    )
+    .expect("bounded runtime fixture");
+    let [stored, full, outside] = [0, 1, 4].map(Rows::key);
     assert!(run.try_vacant(outside).is_err());
     assert!(run.try_vacant(stored).is_ok());
     assert!(!run.contains(stored));
     assert_eq!(run.len(), 0);
 
     let value = Box::new(7);
-    Tracker::no_alloc(|| {
-        run.try_vacant(stored).expect("vacant owner").insert(value);
-    });
+    let measure = Tracker::begin();
+    run.try_vacant(stored).expect("vacant owner").insert(value);
+    let usage = measure.finish();
+    assert_eq!((usage.allocations, usage.allocated_bytes), (0, 0));
     assert_eq!(run.get(stored).map(|value| **value), Some(7));
     assert_eq!(
         run.try_vacant(stored).err(),
-        Some(schedule::Insert::Occupied {
-            stream: stored,
-            stored,
-            value: ()
-        }),
+        Some(Insert::Physical(Refusal::Held {
+            key: stored,
+            stored
+        })),
     );
 
     let version = Generation::MIN.checked_add(1).expect("next generation");
     let conflict = Handle::from_parts(Parts::new(0, version));
-    for (key, original) in [(full, 11), (conflict, 13), (outside, 17)] {
-        let value = Box::new(original);
-        let address = ptr::from_ref(&*value);
-        let Err(failure) = Tracker::no_alloc(|| run.try_insert(key, value, Activation::control(None)))
-        else {
-            return Err("rejected insertion");
-        };
-        let returned = match failure {
-            schedule::Insert::Full {
-                stream,
-                value,
+    for (key, original, expected) in [
+        (
+            full,
+            11,
+            Insert::Full {
+                stream: full,
                 used: 1,
                 limit: 1,
-            } if key == full && stream == key => Some(value),
-            schedule::Insert::Occupied {
-                stream,
-                stored: resident,
-                value,
-            } if key == conflict && stream == key && resident == stored => Some(value),
-            schedule::Insert::Excluded {
-                stream,
-                value,
+            },
+        ),
+        (
+            conflict,
+            13,
+            Insert::Physical(Refusal::Held {
+                key: conflict,
+                stored,
+            }),
+        ),
+        (
+            outside,
+            17,
+            Insert::Physical(Refusal::Outside {
+                key: outside,
                 index: 4,
-                capacity: 4,
-            } if key == outside && stream == key => Some(value),
-            _ => None,
-        }
-        .expect("exact admission failure");
+                limit: 4,
+            }),
+        ),
+    ] {
+        let value = Box::new(original);
+        let address = ptr::from_ref(&*value);
+        let measure = Tracker::begin();
+        let result = Rows::try_insert(&mut run, key, value, Activation::control(None));
+        let usage = measure.finish();
+        assert_eq!((usage.allocations, usage.allocated_bytes), (0, 0));
+        let (failure, returned) = result.err().expect("rejected insertion");
+        assert_eq!(failure, expected);
         assert_eq!((ptr::from_ref(&*returned), *returned), (address, original));
     }
     assert_eq!(run.get(stored).map(|value| **value), Some(7));
-    Ok(())
 }
 
 #[test]
 fn moves_wait_lane() {
-    let mut run = Runtime::<Handle, usize, Blocked>::try_new().expect("bounded runtime fixture");
-    let stream = Handle::key(0);
-    (run.try_insert(stream, 7, Activation::control(Some(Blocked::Connection))))
-        .as_ref()
-        .expect("test operation must succeed");
+    let mut run = Rows::try_runtime::<usize, 1>().expect("one row");
+    let stream = Rows::key(0);
+    let wait = Activation::control(Some(Blocked::Connection));
+    Rows::try_insert(&mut run, stream, 7, wait).expect("waiting stream");
 
+    let blocked = Activation::control(Some(Blocked::Stream));
     run.entry(stream)
         .expect("resident stream")
-        .activate(Activation::control(Some(Blocked::Stream)));
+        .activate(blocked);
 
     assert_eq!(run.wake(schedule::Wake::Connection), 0);
     assert_eq!(run.wake(schedule::Wake::Stream(stream)), 1);
+
+    run.entry(stream).expect("woken stream").discard();
+    let version = Generation::MIN.checked_add(1).expect("next generation");
+    let next = Handle::from_parts(Parts::new(0, version));
+    Rows::try_insert(&mut run, next, 8, blocked).expect("reused slot");
+    assert_eq!(run.wake(schedule::Wake::Stream(stream)), 0);
+    assert_eq!(run.wake(schedule::Wake::Stream(next)), 1);
 }
 
 #[test]
 fn insertion_schedules_data() {
-    let mut run = Runtime::<Handle, usize, Blocked>::try_new().expect("bounded runtime fixture");
-    let stream = Handle::key(0);
-    let (result, allocs) = Tracker::count(|| run.try_insert(stream, 7, Activation::data(None)));
-    (result).as_ref().expect("test operation must succeed");
-    assert_eq!(allocs, 0);
+    let mut run = Rows::try_runtime::<usize, 1>().expect("one row");
+    let stream = Rows::key(0);
+    let measure = Tracker::begin();
+    Rows::try_insert(&mut run, stream, 7, Activation::data(None)).expect("data row");
+    assert_eq!(measure.finish().allocations, 0);
     assert!(run.has_runnable());
-    assert_eq!(run.remove(stream), Some(7));
+    let row = run.entry(stream).expect("resident stream");
+    assert_eq!(row.into_inner().remove(), 7);
     assert!(!run.has_runnable());
 }
 
 #[test]
 fn counts_work_lanes() {
-    let mut run = Runtime::<Handle, usize, Blocked, 9>::try_bounded(map::Plan::fixed::<1>(), Count::new(1))
-        .expect("one resident row");
-    let key = Handle::key(0);
+    let run = Runtime::<_, usize, Blocked, 9>::try_bounded(map::Plan::fixed::<2>(), ())
+        .expect("two resident rows");
+    let mut run = run.try_lanes::<u32>(Count::new(1)).expect("queue storage");
+    let key = Rows::key(0);
     run.try_vacant(key).expect("vacant owner").insert(7);
     assert!(!run.has_runnable());
     assert!(!run.has_work());
@@ -130,5 +146,76 @@ fn counts_work_lanes() {
             .move_to_back(lane);
         assert_eq!(run.has_work(), lane.index() < schedule::LANES);
     }
-    assert_eq!(run.remove(key), Some(7));
+    let (row, owner) = run.pair_select(key).expect("occupied key");
+    assert!(matches!(row, ControlFlow::Break((_, false))));
+    owner.lane().vacant().expect("free slot").append(13);
+    let (row, other) = run.pair_select(Rows::key(1)).expect("valid key");
+    assert!(other.lane().is_empty());
+    row.continue_value().expect("last vacant row").insert(9);
+    let (row, owner) = run.pair_select(key).expect("valid key");
+    let (row, full) = row.break_value().expect("occupied row");
+    assert_eq!(owner.lane().pop_front(), Some(13));
+    assert!(full);
+    assert_eq!(row.into_inner().remove(), 7);
+}
+
+#[test]
+fn scans_idle_rows() {
+    let mut run = Rows::try_runtime::<usize, 4>().expect("sparse table");
+    for index in [0, 2] {
+        run.try_vacant(Rows::key(index))
+            .expect("vacant row")
+            .insert(index as usize);
+    }
+    let mut indices = 0..run.capacity();
+    let first = run.scan(&mut indices).expect("first idle row");
+    assert_eq!(first.into_inner().remove(), 0);
+    assert_eq!(
+        run.scan(&mut indices).expect("remaining row").key(),
+        Rows::key(2)
+    );
+    assert!(run.scan(&mut indices).is_none());
+    assert_eq!(run.len(), 1);
+}
+
+#[test]
+fn selects_capped_row() -> Result<(), &'static str> {
+    let mut zero = Records::<_, (), 2, Count>::try_new(map::Plan::fixed::<1>(), Count::EMPTY)
+        .expect("one physical row");
+    let mut rows = Records::<_, usize, 2, Count>::try_new(map::Plan::fixed::<2>(), Count::new(1))
+        .expect("one admitted row");
+    let [key, full, outside] = [0, 1, 2].map(Rows::key);
+    let Ok(map::Entry::Vacant(slot)) = rows.entry(key) else {
+        return Err("initial admission");
+    };
+    slot.insert(7);
+    let Ok(map::Entry::Occupied(mut row)) = rows.entry(key) else {
+        return Err("resident at quota");
+    };
+    assert_eq!(*row.get_mut(), 7);
+    for (failure, stream, limit) in [
+        (zero.try_vacant(key).err(), key, 0),
+        (rows.entry(full).err(), full, 1),
+    ] {
+        assert_eq!(
+            failure,
+            Some(Insert::Full {
+                stream,
+                used: limit,
+                limit
+            })
+        );
+    }
+    for (failure, key, limit) in [
+        (zero.try_vacant(full).err(), full, 1),
+        (rows.entry(outside).err(), outside, 2),
+    ] {
+        let refusal = Refusal::Outside {
+            key,
+            index: limit,
+            limit,
+        };
+        assert_eq!(failure, Some(Insert::Physical(refusal)));
+    }
+    Ok(())
 }

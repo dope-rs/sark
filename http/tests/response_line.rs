@@ -2,19 +2,7 @@ use sark_http::h1::head::line::{Response, Version};
 
 #[test]
 fn borrows_reason() {
-    let raw = b"HTTP/1.1 204 No Content\r\nDate: now\r\n\r\n";
-    let line = (Response::parse(raw))
-        .expect("complete response line must parse")
-        .expect("complete response line must parse");
-
-    assert!((line.version()) == (Version::Eleven));
-    assert_eq!(line.status().as_u16(), 204);
-    assert_eq!(line.reason(), b"No Content");
-    assert_eq!(&raw[line.end()..], b"Date: now\r\n\r\n");
-}
-
-#[test]
-fn keeps_prefixes_pending() {
+    let head = b"HTTP/1.1 204 No Content\r\nDate: now\r\n\r\n";
     let raw = b"HTTP/1.0 599 extension\tstatus\r\n";
     for end in 0..raw.len() {
         assert!(
@@ -22,13 +10,23 @@ fn keeps_prefixes_pending() {
             "prefix {end}"
         );
     }
-
-    let line = (Response::parse(raw))
-        .expect("complete response line must parse")
-        .expect("complete response line must parse");
-    assert!((line.version()) == (Version::Ten));
-    assert_eq!(line.status().as_u16(), 599);
-    assert_eq!(line.reason(), b"extension\tstatus");
+    let tail = b"Date: now\r\n\r\n".as_slice();
+    for (wire, version, code, reason, rest) in [
+        (
+            head.as_slice(),
+            Version::Eleven,
+            204,
+            b"No Content".as_slice(),
+            tail,
+        ),
+        (raw, Version::Ten, 599, b"extension\tstatus", b""),
+    ] {
+        let line = Response::parse(wire).expect("valid").expect("complete");
+        assert!(line.version() == version);
+        assert_eq!(line.status().as_u16(), code);
+        assert_eq!(line.reason(), reason);
+        assert_eq!(&wire[line.end()..], rest);
+    }
 }
 
 #[test]

@@ -131,7 +131,7 @@ impl Mutation {
         }
     }
 
-    fn cancel<K: manifold::raw::Key, P: Copy + Ord, R, X>(
+    fn cancel<K: manifold::Key, P: Copy + Ord, R, X>(
         heap: &mut keyed::raw::Table<K, P, R, X>,
         key: K,
     ) -> Self {
@@ -152,7 +152,7 @@ pub struct Expired<K, P, W = WakeReason> {
 /// The due head of an exclusively borrowed book. Dropping it leaves the head scheduled.
 pub struct Due<'a, K, P>(keyed::raw::Minimum<'a, K, Scheduled<P>, (), ()>);
 
-impl<K: manifold::raw::Key, P: Copy + Ord> Due<'_, K, P> {
+impl<K: manifold::Key, P: Copy + Ord> Due<'_, K, P> {
     pub fn remove(self) -> Expired<K, P> {
         let (key, item) = self.0.remove();
         Expired {
@@ -174,7 +174,7 @@ pub enum Poll<T> {
 }
 
 /// Fixed-capacity deadline storage.
-pub trait Book<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord = WakeReason> {
+pub trait Book<K: manifold::Key, P: Copy + Ord, W: Copy + Ord = WakeReason> {
     fn schedule(&mut self, key: K, item: Scheduled<P, W>) -> Result<(), keyed::Error<K>>;
     fn cancel(&mut self, key: K) -> Mutation;
     fn cancel_one(&mut self, key: K, action: Action<W>) -> Mutation;
@@ -200,7 +200,7 @@ pub trait Book<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord = WakeReason>
 
 /// One-allocation total, ingress, work, and wake agenda. Separate ingress and
 /// work lanes allow duplex body receipt and application work to overlap.
-pub struct Agenda<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord = WakeReason> {
+pub struct Agenda<K: manifold::Key, P: Copy + Ord, W: Copy + Ord = WakeReason> {
     heap: ResidentTree<K, Scheduled<P, W>, Lane<P, W>>,
 }
 
@@ -272,7 +272,7 @@ impl<P: Copy + Ord, W: Copy + Ord> Lane<P, W> {
     }
 }
 
-impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
+impl<K: manifold::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
     pub fn try_new(capacity: capacity::Count) -> Result<Self, heap::Error> {
         Ok(Self {
             heap: keyed::raw::Table::repeat(capacity, Lane::EMPTY)?,
@@ -324,7 +324,7 @@ impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Agenda<K, P, W> {
     }
 }
 
-impl<K: manifold::raw::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agenda<K, P, W> {
+impl<K: manifold::Key, P: Copy + Ord, W: Copy + Ord> Book<K, P, W> for Agenda<K, P, W> {
     fn schedule(&mut self, key: K, item: Scheduled<P, W>) -> Result<(), keyed::Error<K>> {
         match self.heap.try_entry(key)? {
             map::Entry::Vacant(mut row) => {

@@ -1,9 +1,11 @@
+use o3::depot::map::ledger;
+
 use crate::{
-    field::metadata::map::record::{Entry, Match},
-    payload::compress::dynamic::{
-        hash,
-        table::delta::{self, Draft},
+    field::metadata::{
+        block,
+        map::record::{Entry, Match},
     },
+    payload::compress::dynamic::{Whole, hash, mode, table::delta::Draft},
 };
 
 pub struct Query<'a, 'field, 'table> {
@@ -14,7 +16,7 @@ pub struct Query<'a, 'field, 'table> {
 impl<'a, 'field, 'table> Query<'a, 'field, 'table> {
     pub(super) fn new(draft: &'a mut Draft<'table>, field: Entry<'field>) -> Self {
         Self {
-            probe: draft.table.probe(field),
+            probe: draft.probe(field),
             draft,
         }
     }
@@ -22,13 +24,7 @@ impl<'a, 'field, 'table> Query<'a, 'field, 'table> {
     pub fn staged_exact(&self, first: usize) -> Option<usize> {
         let field = self.probe.field();
         let [_, tag] = self.probe.digest().tags();
-        delta::raw::newest(
-            self.draft.pending,
-            [field.name, field.value],
-            tag,
-            first,
-            self.draft.change.staged as usize,
-        )
+        self.draft.0.staged([field.name, field.value], tag, first)
     }
 
     pub fn staged_name(&self, first: usize) -> Option<usize> {
@@ -36,10 +32,9 @@ impl<'a, 'field, 'table> Query<'a, 'field, 'table> {
     }
 
     pub fn base_exact(&self, first: usize) -> Option<usize> {
-        let table = &*self.draft.table;
-        table
-            .view()
-            .exact(self.probe, first, self.draft.change.base_len(table))
+        let field = self.probe.field();
+        let [_, tag] = self.probe.digest().tags();
+        self.draft.0.base([field.name, field.value], tag, first)
     }
 
     pub fn base_name(&self, first: usize) -> Option<usize> {
@@ -54,17 +49,16 @@ impl<'a, 'field, 'table> Query<'a, 'field, 'table> {
             };
         }
         let name = self.staged_name(0);
-        let pending = &*self.draft.pending;
         let exact = self
             .base_exact(0)
-            .and_then(|relative| self.draft.change.relative(pending, relative));
+            .and_then(|relative| self.draft.0.relative(relative));
         let name = match name {
             Some(name) => Some(name),
             None => match exact {
                 Some(exact) => Some(exact),
                 None => self
                     .base_name(0)
-                    .and_then(|relative| self.draft.change.relative(pending, relative)),
+                    .and_then(|relative| self.draft.0.relative(relative)),
             },
         };
         Match { exact, name }
@@ -73,42 +67,40 @@ impl<'a, 'field, 'table> Query<'a, 'field, 'table> {
     pub fn exact_index(&self) -> Option<usize> {
         match self.staged_exact(0) {
             Some(relative) => Some(relative),
-            None => self
-                .draft
-                .change
-                .relative(self.draft.pending, self.base_exact(0)?),
+            None => self.draft.0.relative(self.base_exact(0)?),
         }
     }
 
-    pub fn try_insert<const NAME: bool>(&mut self) -> Result<(), delta::Failure> {
-        let Draft {
-            table,
-            pending,
-            change,
-        } = &mut *self.draft;
-        let (entry, room) = delta::Insertion::new(&self.probe, table.max_size())?;
-        let next = change.evict(table, pending, room);
-        let size = entry.size;
-        delta::raw::append::<NAME>(pending, entry)?;
-        *change = next.added(size);
+    pub fn try_insert<const NAME: bool>(&mut self) -> Result<(), ledger::Failure> {
+        let field = self.probe.field();
+        let [name, exact] = self.probe.digest().tags();
+        let grant =
+            self.draft
+                .0
+                .try_append([field.name, field.value], NAME.then_some(name), exact)?;
+        commit(grant, field);
         Ok(())
     }
 
-    pub fn try_admit(&mut self, oldest: delta::Position) -> Result<(), delta::Error> {
-        let Draft {
-            table,
-            pending,
-            change,
-        } = &mut *self.draft;
-        let (entry, room) = delta::Insertion::new(&self.probe, table.max_size())?;
-        let next = change.try_evict(table, pending, room, oldest)?;
-        let size = entry.size;
-        delta::raw::append::<true>(pending, entry)?;
-        *change = next.added(size);
+    pub fn try_admit(&mut self, oldest: ledger::Position) -> Result<(), ledger::Error> {
+        let field = self.probe.field();
+        let tags = self.probe.digest().tags();
+        let grant = self
+            .draft
+            .0
+            .try_admit([field.name, field.value], tags, oldest)?;
+        commit(grant, field);
         Ok(())
     }
 
     pub const fn field(&self) -> Entry<'field> {
         self.probe.field()
     }
+}
+
+fn commit(grant: ledger::Reservation<'_, mode::Direct>, field: Entry<'_>) {
+    let mut value = block::Value::new();
+    value.extend(field.value);
+    let check = Whole::from_value(block::Name::classify(field.name), value);
+    grant.commit(check.compact());
 }

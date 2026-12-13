@@ -7,11 +7,11 @@ use o3::depot::{
 use crate::{deadline, manifold};
 
 /// Specialized one-action book with the minimum resident footprint.
-pub struct Exact<K: manifold::raw::Key, P: Copy + Ord> {
+pub struct Exact<K: manifold::Key, P: Copy + Ord> {
     heap: keyed::raw::Table<K, deadline::Scheduled<P>>,
 }
 
-impl<K: manifold::raw::Key, P: Copy + Ord> Exact<K, P> {
+impl<K: manifold::Key, P: Copy + Ord> Exact<K, P> {
     pub fn try_new(capacity: capacity::Count) -> Result<Self, heap::Error> {
         Ok(Self {
             heap: keyed::raw::Table::try_new(capacity)?,
@@ -24,7 +24,7 @@ impl<K: manifold::raw::Key, P: Copy + Ord> Exact<K, P> {
     }
 }
 
-impl<K: manifold::raw::Key, P: Copy + Ord> deadline::Book<K, P> for Exact<K, P> {
+impl<K: manifold::Key, P: Copy + Ord> deadline::Book<K, P> for Exact<K, P> {
     fn schedule(&mut self, key: K, item: deadline::Scheduled<P>) -> Result<(), keyed::Error<K>> {
         match self.heap.try_entry(key)? {
             map::Entry::Vacant(row) => {

@@ -5,8 +5,8 @@ use o3::buffer::storage;
 use crate::{
     Error, Nesting,
     segment::{
-        self,
         input::{Input, Position},
+        sealed,
     },
 };
 
@@ -65,7 +65,7 @@ impl Span {
                 None => storage::Shared::try_copy(view.as_slice()).map_err(Error::from),
             };
         }
-        segment::raw::copy(position.next(last), input, tail.as_slice(), len)
+        sealed::copy(position.next(last), input, tail.as_slice(), len)
     }
 }
 

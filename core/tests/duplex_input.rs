@@ -1,23 +1,22 @@
-use std::{cell::Cell, collections::VecDeque, ops::ControlFlow};
+pub mod common;
 
+use std::{cell::Cell, ops::ControlFlow};
+
+use common::duplex::{Buf, Event, Session::*};
 use o3::buffer::{
-    resident,
     segments::raw::Data,
-    storage::{AllocError, Shared},
+    storage::AllocError,
     write::{Sink as _, raw::Slice},
 };
-pub mod common;
 use sark_core::{
     duplex::{input, machine},
     manifold::stream::Boundary,
 };
 
-use crate::common::duplex::*;
-
 #[test]
 fn orders_input_and_fin() {
     let events = Cell::new(Vec::new());
-    let mut input = input::State::open(Session(&events), Buf(VecDeque::new()));
+    let mut input = input::State::open(Ordered(&events), Buf::default());
 
     input.push(b"first", Boundary::More).expect("first input");
     let full = b"refused";
@@ -60,7 +59,7 @@ fn orders_input_and_fin() {
 #[test]
 fn cancel_returns_queue() {
     let events = Cell::new(Vec::new());
-    let mut input = input::State::open(Session(&events), Buf(VecDeque::new()));
+    let mut input = input::State::open(Ordered(&events), Buf::default());
     input.push(b"first", Boundary::More).expect("first input");
     input.push(b"second", Boundary::End).expect("queued input");
     let (step, used) = Buf::feed(&mut input);
@@ -79,7 +78,7 @@ fn cancel_returns_queue() {
 #[test]
 fn empty_fin_becomes_idle() {
     let events = Cell::new(Vec::new());
-    let mut input = input::State::finished(Idle(&events), Buf(VecDeque::new()));
+    let mut input = input::State::finished(Idle(&events), Buf::default());
 
     for after in [machine::After::Turn, machine::After::Idle] {
         assert!(matches!(input.work(), input::Work::Ready));
@@ -98,7 +97,7 @@ fn empty_fin_becomes_idle() {
 
 #[test]
 fn rejects_late_input() {
-    let mut input = input::State::open(Terminal, Buf(VecDeque::new()));
+    let mut input = input::State::open(Terminal, Buf::default());
     let step = Buf::feed(&mut input).0;
     assert!(matches!(step, Ok(Some(machine::After::Finished))));
 
@@ -110,7 +109,7 @@ fn rejects_late_input() {
 }
 
 #[test]
-fn pending_fin_runs_once() -> Result<(), String> {
+fn pending_fin_runs_once() -> Result<(), &'static str> {
     let events = Cell::new(Vec::new());
     let mut machine = machine::Machine::new(Ending(&events));
     assert!(matches!(
@@ -123,7 +122,7 @@ fn pending_fin_runs_once() -> Result<(), String> {
         let mut bytes = [];
         let mut output = Slice::new(&mut bytes);
         let Ok(Some(mut emit)) = machine.prepare(output.stage(), &mut Vec::new()) else {
-            return Err("expected a staged finish".into());
+            return Err("expected a staged finish");
         };
         assert!(matches!(emit.end(), machine::End::FinishOutput));
         if pending {
@@ -151,7 +150,7 @@ fn pending_fin_runs_once() -> Result<(), String> {
 }
 
 #[test]
-fn late_fin_emits_once() -> Result<(), String> {
+fn late_fin_emits_once() -> Result<(), &'static str> {
     let calls = Cell::new(0);
     let mut machine = machine::Machine::new(Prefix {
         calls: &calls,
@@ -160,11 +159,11 @@ fn late_fin_emits_once() -> Result<(), String> {
     });
     let mut scratch = Vec::new();
     let ControlFlow::Continue(open) = machine.egress(&mut scratch) else {
-        return Err("expected open output".into());
+        return Err("expected open output");
     };
     let mut output = Slice::new(&mut []);
     let Ok(Some(mut emit)) = open.prepare(output.stage(), &mut scratch) else {
-        return Err("expected output finish".into());
+        return Err("expected output finish");
     };
     assert!(matches!(emit.end(), machine::End::FinishOutput));
     assert!(emit.output().is_none());
@@ -190,13 +189,7 @@ fn rejects_late_output() -> Result<(), String> {
         Buf::commit(machine.prepare(Slice::new(&mut []).stage(), &mut Vec::new())),
         Ok(Some(_))
     ));
-    let machine::Access::Vacant(input) = machine.input() else {
-        return Err("expected vacant input".into());
-    };
-    input.commit(
-        Data::new(Shared::<resident::State<'_>>::from(b"input".as_slice()))
-            .expect("nonempty input"),
-    );
+    Buf::try_queue(&mut machine)?;
     let mut bytes = [0; 2];
     let mut output = Slice::new(&mut bytes);
     output.write_byte(b'q').expect("prior prefix");
@@ -221,13 +214,7 @@ fn rejects_pending_prefix() -> Result<(), String> {
             prefix: b"p",
             body,
         });
-        let machine::Access::Vacant(input) = machine.input() else {
-            return Err("expected vacant input".into());
-        };
-        input.commit(
-            Data::new(Shared::<resident::State<'_>>::from(b"input".as_slice()))
-                .expect("nonempty input"),
-        );
+        Buf::try_queue(&mut machine)?;
         machine.finish().expect("input finish");
         let mut bytes = [0];
         let mut output = Slice::new(&mut bytes);

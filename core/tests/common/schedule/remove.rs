@@ -1,9 +1,8 @@
 use std::cell::Cell;
 
-use o3::depot::{arena::slab::key, map::keyed::exact::phase, queue::indexed::lanes::entry};
-use sark_core::manifold::schedule::{self, LANES, drive::Advance};
+use sark_core::manifold::schedule;
 
-use crate::common::schedule::turns::Blocked;
+use crate::common::schedule::{Drive, Slot, Step};
 
 pub struct Permit<'a>(&'a Cell<bool>);
 
@@ -16,23 +15,14 @@ impl Drop for Permit<'_> {
 pub struct Reject<'a> {
     pub calls: usize,
     pub settled: Option<(usize, usize, Result<(), usize>, bool)>,
-    pub repeat: bool,
-    pub data: bool,
     pub retain: bool,
-    pub live: bool,
     pub dropped: &'a Cell<bool>,
 }
 
 impl Reject<'_> {
-    fn settle(
-        &mut self,
-        mut slot: entry::raw::Slot<'_, key::Handle, Box<usize>, LANES, phase::Occupied>,
-        terminal: Result<(), usize>,
-    ) {
-        self.repeat |= self
-            .settled
-            .replace((**slot.get_mut(), self.calls, terminal, self.dropped.get()))
-            .is_some();
+    fn settle(&mut self, mut slot: Slot<'_, Box<usize>>, terminal: Result<(), usize>) {
+        assert!(self.settled.is_none());
+        self.settled = Some((**slot.get_mut(), self.calls, terminal, self.dropped.get()));
         if self.retain {
             slot.idle();
         } else {
@@ -41,44 +31,23 @@ impl Reject<'_> {
     }
 }
 
-impl<'a> Reject<'a> {
-    pub fn drive(
-        &mut self,
-        run: &mut schedule::Runtime<key::Handle, Box<usize>, Blocked>,
-    ) -> schedule::Report {
-        let mut round = run.round::<false>();
-        while let Some((entry, advance)) = round.next_entry() {
-            let Some(permit) = self.permit() else {
-                break;
-            };
-            self.turn(permit, entry, advance);
+impl<'a> Drive<Box<usize>> for Reject<'a> {
+    type Permit = Permit<'a>;
+
+    fn permit(&mut self) -> Option<Self::Permit> {
+        if self.calls == 0 {
+            Some(Permit(self.dropped))
+        } else {
+            None
         }
-        round.finish().1
     }
 
-    fn permit(&mut self) -> Option<Permit<'a>> {
-        (self.calls == 0).then(|| Permit(self.dropped))
-    }
-
-    fn turn(
-        &mut self,
-        permit: Permit<'a>,
-        slot: entry::raw::Slot<'_, key::Handle, Box<usize>, LANES, phase::Occupied>,
-        advance: Advance<'_, key::Handle, Blocked>,
-    ) {
-        match advance.class() {
-            schedule::WorkClass::Control => {
-                self.calls += 1;
-                self.live = !permit.0.get();
-                drop(permit);
-                self.settle(slot, Err(13));
-            }
-            schedule::WorkClass::Data => {
-                self.data = true;
-                drop(permit);
-                self.settle(slot, Ok(()));
-            }
-        }
+    fn turn(&mut self, permit: Self::Permit, slot: Slot<'_, Box<usize>>, advance: Step<'_>) {
+        assert!(advance.class() == schedule::WorkClass::Control);
+        self.calls += 1;
+        assert!(!permit.0.get());
+        drop(permit);
+        self.settle(slot, Err(13));
         advance.record(schedule::WorkClass::Control);
     }
 }

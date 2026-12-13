@@ -18,11 +18,11 @@ pub trait Body: Encode {
 
 /// An encoder whose size must be admitted before transport output is prepared.
 pub trait TryBody: Encode {
-    fn try_prepare(self) -> Result<impl encoded::raw::Prepared, Rejected<Self, Overflow>>;
+    fn try_prepare(self) -> Result<impl encoded::Prepared, Rejected<Self, Overflow>>;
 }
 
 impl<B: Body> TryBody for B {
-    fn try_prepare(self) -> Result<impl encoded::raw::Prepared, Rejected<Self, Overflow>> {
+    fn try_prepare(self) -> Result<impl encoded::Prepared, Rejected<Self, Overflow>> {
         Ok((self.encoded_len(), self))
     }
 }

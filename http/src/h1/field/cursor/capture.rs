@@ -189,9 +189,7 @@ pub(super) fn set<R: request::Fields, A: Admission>(
         relative: end,
         available: bytes.len(),
     })?;
-    if let Some(slot) = slot {
-        R::set(raw, slot, value, span, encoding).map_err(head::Error::Header)?;
-    }
+    R::assign(raw, slot, value, span, encoding).map_err(head::Error::Header)?;
     if A::FIELDS {
         let name = bytes.get(..at - 1).ok_or(head::Error::Point {
             base,

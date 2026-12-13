@@ -1,51 +1,120 @@
-use std::convert::Infallible;
+use std::{convert::Infallible, marker::PhantomData, mem::size_of};
 
 use o3::base::cell::region;
 use o3::buffer::segments;
 
 use crate::body::Seal;
 
-pub mod raw;
+mod account;
+mod ledger;
+mod loan;
+mod single;
+pub use account::Account;
+pub use ledger::Ledger;
+pub use loan::Loan;
+pub use single::Single;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Stored<'id, C = Amount>(PhantomData<(region::Identity<'id>, C)>);
+
+pub trait Family {
+    type Rows<O: Origin>;
+}
+
+impl Family for () {
+    type Rows<O: Origin> = ();
+}
 
 /// An unforgeable zero-sized account identity or its private persisted form.
-pub trait Origin: Seal + Copy {}
+pub trait Origin: Domain<Total = Amount> {}
 
-impl Origin for raw::Stored {}
+pub trait Domain: Seal + Copy {
+    type Total: Balance;
+}
+
+impl<C: Balance> Domain for Stored<'_, C> {
+    type Total = C;
+}
+
+impl Domain for region::Identity<'_> {
+    type Total = Amount;
+}
+
+impl Origin for Stored<'_> {}
 impl Origin for region::Identity<'_> {}
 
-pub trait Balance: Seal + Copy + Default + Into<Amount> {
-    type Prepared<'a>: Into<Amount>
-    where
-        Self: 'a;
-
-    fn reserve<'a>(
-        &'a mut self,
-        conn: &'a mut Amount,
-        amount: Amount,
-        request: Limits,
-        total: Limits,
-    ) -> Result<Self::Prepared<'a>, Error>;
-    fn retire(&mut self, conn: &mut Amount, amount: Amount) -> Amount;
+pub trait Parts: Seal + Copy {
     fn parts(&self) -> &segments::Count;
 }
 
-impl Balance for () {
-    type Prepared<'a> = ();
+impl Parts for () {
+    fn parts(&self) -> &segments::Count {
+        &segments::Count::EMPTY
+    }
+}
 
-    fn reserve<'a>(
+impl Parts for segments::Count {
+    fn parts(&self) -> &segments::Count {
+        self
+    }
+}
+
+impl Parts for Amount {
+    fn parts(&self) -> &segments::Count {
+        &self.chunks
+    }
+}
+
+pub trait Balance: Parts + Default + Into<Amount> {
+    type Ceiling: Copy;
+    type Prepared<'a, C: Balance + 'a>: Into<Amount>
+    where
+        Self: 'a;
+
+    fn reserve<'a, C: Balance>(
         &'a mut self,
-        _: &'a mut Amount,
+        conn: &'a mut C,
+        amount: Amount,
+        request: Limits,
+        total: C::Ceiling,
+    ) -> Result<Self::Prepared<'a, C>, Error>;
+    fn retire<C: Balance>(&mut self, conn: &mut C, amount: Amount) -> Amount;
+    fn try_charge(
+        self,
+        amount: Amount,
+        after: Amount,
+        request: Limits,
+        total: Self::Ceiling,
+    ) -> Result<Self, Error>;
+    fn debit(&mut self, amount: Amount) -> Amount;
+    fn try_debit(&mut self, amount: Amount) -> Result<(), Error>;
+}
+
+impl Balance for () {
+    type Ceiling = ();
+    type Prepared<'a, C: Balance + 'a> = ();
+
+    fn reserve<'a, C: Balance>(
+        &'a mut self,
+        _: &'a mut C,
         _: Amount,
         _: Limits,
-        _: Limits,
+        _: C::Ceiling,
     ) -> Result<(), Error> {
         Ok(())
     }
-    fn retire(&mut self, _: &mut Amount, _: Amount) -> Amount {
+    fn retire<C: Balance>(&mut self, _: &mut C, _: Amount) -> Amount {
         Amount::default()
     }
-    fn parts(&self) -> &segments::Count {
-        &segments::Count::EMPTY
+    fn try_charge(self, _: Amount, after: Amount, request: Limits, _: ()) -> Result<Self, Error> {
+        after.try_fit(request, Scope::Request)?;
+        Ok(())
+    }
+    fn debit(&mut self, _: Amount) -> Amount {
+        Amount::default()
+    }
+    fn try_debit(&mut self, _: Amount) -> Result<(), Error> {
+        Ok(())
     }
 }
 
@@ -88,11 +157,6 @@ impl Amount {
             disposition: kind,
         }
         .record(event);
-    }
-
-    pub(in crate::body) fn retire(&mut self, amount: Self) {
-        self.bytes -= amount.bytes;
-        self.chunks = segments::Count::new(self.chunks.into_raw() - amount.chunks.into_raw());
     }
 
     fn try_add(self, added: Self, scope: Scope) -> Result<Self, Error> {
@@ -167,19 +231,18 @@ impl From<()> for Amount {
 }
 
 impl Balance for Amount {
-    type Prepared<'a> = Change<'a>;
+    type Ceiling = Limits;
+    type Prepared<'a, C: Balance + 'a> = Change<'a, C>;
 
-    fn reserve<'a>(
+    fn reserve<'a, C: Balance>(
         &'a mut self,
-        conn: &'a mut Amount,
+        conn: &'a mut C,
         amount: Amount,
         request: Limits,
-        total: Limits,
-    ) -> Result<Change<'a>, Error> {
+        total: C::Ceiling,
+    ) -> Result<Change<'a, C>, Error> {
         let after = self.try_add(amount, Scope::Request)?;
-        let all = conn.try_add(amount, Scope::Connection)?;
-        let after = after.try_fit(request, Scope::Request)?;
-        let all = all.try_fit(total, Scope::Connection)?;
+        let all = conn.try_charge(amount, after, request, total)?;
         Ok(Change {
             request: self,
             connection: conn,
@@ -188,13 +251,29 @@ impl Balance for Amount {
             changed: amount,
         })
     }
-    fn retire(&mut self, conn: &mut Amount, amount: Amount) -> Amount {
-        Amount::retire(self, amount);
-        conn.retire(amount);
+    fn retire<C: Balance>(&mut self, conn: &mut C, amount: Amount) -> Amount {
+        conn.debit(amount);
+        self.debit(amount)
+    }
+    fn try_charge(
+        self,
+        amount: Amount,
+        after: Amount,
+        request: Limits,
+        total: Limits,
+    ) -> Result<Self, Error> {
+        let all = self.try_add(amount, Scope::Connection)?;
+        after.try_fit(request, Scope::Request)?;
+        all.try_fit(total, Scope::Connection)
+    }
+    fn debit(&mut self, amount: Amount) -> Amount {
+        self.bytes -= amount.bytes;
+        self.chunks = segments::Count::new(self.chunks.into_raw() - amount.chunks.into_raw());
         amount
     }
-    fn parts(&self) -> &segments::Count {
-        &self.chunks
+    fn try_debit(&mut self, amount: Amount) -> Result<(), Error> {
+        *self = self.try_sub(amount, Scope::Connection)?;
+        Ok(())
     }
 }
 
@@ -272,19 +351,19 @@ impl Evidence for Disabled {
 /// Remaining pre-admission credit detached from its ingress state.
 #[must_use = "released credit must be recorded with its final disposition"]
 #[derive(Debug)]
-pub struct Release<O: Origin = raw::Stored> {
+pub struct Release<O: Domain> {
     pub(in crate::body) amount: Amount,
     _origin: O,
 }
 
 /// Committed connection-credit disposition after a body is consumed.
 #[must_use = "a rejected release must be explicitly abandoned"]
-pub enum Discard<O: Origin = raw::Stored> {
+pub enum Discard<O: Domain> {
     Applied,
     Rejected { release: Release<O>, error: Error },
 }
 
-impl<O: Origin> Release<O> {
+impl<O: Domain> Release<O> {
     pub(in crate::body) const fn new(amount: Amount, origin: O) -> Self {
         Self {
             amount,
@@ -293,28 +372,24 @@ impl<O: Origin> Release<O> {
     }
 
     pub fn try_discard<E: Evidence>(
-        mut self,
-        ledger: &mut raw::Ledger<'_, O>,
+        self,
+        ledger: &mut Ledger<'_, O>,
         mut evidence: E,
     ) -> Discard<O> {
-        let change = match ledger.amount().try_drain(&mut self.amount) {
-            Ok(change) => change,
-            Err(error) => {
-                return Discard::Rejected {
-                    release: self,
-                    error,
-                };
-            }
-        };
-        let freed = Amount::from(change);
-        freed.released(&mut evidence, Disposition::Discarded);
+        if let Err(error) = ledger.amount().try_debit(self.amount) {
+            return Discard::Rejected {
+                release: self,
+                error,
+            };
+        }
+        self.amount.released(&mut evidence, Disposition::Discarded);
         Discard::Applied
     }
 
     /// Abandons rejected credit and returns its original settlement error.
     pub fn try_abandon<E: Evidence>(
         self,
-        ledger: &mut raw::Ledger<'_, O>,
+        ledger: &mut Ledger<'_, O>,
         mut evidence: E,
     ) -> Result<(), Error> {
         match self.try_discard(ledger, &mut evidence) {
@@ -386,54 +461,30 @@ pub enum Error {
 }
 
 /// A fully validated body-credit mutation with exclusive commit authority.
-pub struct Change<'a> {
+pub struct Change<'a, C> {
     request: &'a mut Amount,
-    connection: &'a mut Amount,
+    connection: &'a mut C,
     next_request: Amount,
-    next_connection: Amount,
+    next_connection: C,
     changed: Amount,
 }
 
-impl From<Change<'_>> for Amount {
-    fn from(change: Change<'_>) -> Self {
+impl<C> From<Change<'_, C>> for Amount {
+    fn from(change: Change<'_, C>) -> Self {
         *change.request = change.next_request;
         *change.connection = change.next_connection;
         change.changed
     }
 }
 
-impl Amount {
-    pub(in crate::body) fn try_release<'a>(
-        &'a mut self,
-        req: &'a mut Amount,
-        amount: Amount,
-    ) -> Result<Change<'a>, Error> {
-        let next = req.try_sub(amount, Scope::Request)?;
-        let total = self.try_sub(amount, Scope::Connection)?;
-        Ok(Change {
-            request: req,
-            connection: self,
-            next_request: next,
-            next_connection: total,
-            changed: amount,
-        })
-    }
-
-    pub(in crate::body) fn try_drain<'a>(
-        &'a mut self,
-        req: &'a mut Amount,
-    ) -> Result<Change<'a>, Error> {
-        let freed = *req;
-        self.try_release(req, freed)
-    }
-}
-
 const _: () = {
-    assert!(core::mem::size_of::<Amount>() == 2 * core::mem::size_of::<usize>());
-    assert!(core::mem::size_of::<Release>() == core::mem::size_of::<Amount>());
-    assert!(
-        core::mem::size_of::<Release<region::Identity<'static>>>()
-            == core::mem::size_of::<Amount>()
-    );
-    assert!(core::mem::size_of::<Disabled>() == 0);
+    assert!(size_of::<Stored<'static>>() == 0);
+    assert!(size_of::<Single>() == 0);
+    assert!(size_of::<Account<'_>>() == size_of::<Amount>());
+    assert!(size_of::<Ledger<'static, region::Identity<'static>>>() == size_of::<&mut Amount>());
+    assert!(size_of::<Loan<&'static mut (), region::Identity<'static>>>() == size_of::<&mut ()>());
+    assert!(size_of::<Amount>() == 2 * size_of::<usize>());
+    assert!(size_of::<Release<Stored<'_>>>() == size_of::<Amount>());
+    assert!(size_of::<Release<region::Identity<'static>>>() == size_of::<Amount>());
+    assert!(size_of::<Disabled>() == 0);
 };

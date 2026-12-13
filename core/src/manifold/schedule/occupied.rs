@@ -7,17 +7,14 @@ use crate::manifold::{
 
 /// One admitted resident owner.
 #[must_use = "an occupied entry retains its exclusive schedule borrow"]
-pub struct Occupied<'a, K: manifold::raw::Key, T, B: Block, const N: usize = LANES> {
+pub struct Occupied<'a, K: manifold::Key, T, B: Block, const N: usize = LANES> {
     slot: Slot<'a, K, T, N>,
     policy: &'a mut Policy,
     block: marker::PhantomData<cell::Cell<B>>,
 }
 
-impl<'a, K: manifold::raw::Key, T, B: Block, const N: usize> Occupied<'a, K, T, B, N> {
-    pub(super) const fn new(
-        slot: Slot<'a, K, T, N>,
-        policy: &'a mut Policy,
-    ) -> Self {
+impl<'a, K: manifold::Key, T, B: Block, const N: usize> Occupied<'a, K, T, B, N> {
+    pub(super) const fn new(slot: Slot<'a, K, T, N>, policy: &'a mut Policy) -> Self {
         Self {
             slot,
             policy,

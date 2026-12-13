@@ -97,20 +97,19 @@ fn parse<const MAX: u64, const SIGNED: bool, const PREFIX: bool, const QUERY: bo
             if QUERY && P::LINE && byte == b' ' || PREFIX && rest.len() != bytes.len() {
                 break rest;
             }
-            return (Err(IntError::InvalidByte), rest, bytes.len() - rest.len());
+            return (Err(IntError::InvalidByte), rest, rest.len());
         }
         let digit = u64::from(byte - b'0');
         if checked && (value > maximum / 10 || value == maximum / 10 && digit > maximum % 10) {
-            return (Err(IntError::Overflow), rest, bytes.len() - rest.len());
+            return (Err(IntError::Overflow), rest, rest.len());
         }
         value = value * 10 + digit;
         rest = tail;
     };
-    let len = bytes.len() - rest.len();
-    let value = if len == 0 {
+    let value = if rest.len() == bytes.len() {
         Err(IntError::Empty)
     } else {
         Ok(value)
     };
-    (value, next, len)
+    (value, next, rest.len())
 }

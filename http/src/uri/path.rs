@@ -109,18 +109,17 @@ fn tail<'a, const PREFIX: bool, const STOP: bool, S: Source<'a>>(
             return Ok((rest, query));
         };
         let at = len - rest.len();
-        let skip = match byte {
+        let next = match byte {
             b' ' if PREFIX => return Ok((rest, query)),
             b'?' if STOP => return Ok((rest, None)),
             b'?' => {
                 query = NonZero::new(at + 1);
-                1
+                rest.sub(1, rest.len())
             }
-            b'%' if escape::<PREFIX>(at, rest.get(1), rest.get(2))? => 3,
-            b'%' => return Ok((rest, query)),
+            b'%' => escape::<PREFIX, _>(at, rest)?,
             byte => return Err(Error::Byte { at, byte }),
         };
-        let Some(next) = rest.sub(skip, rest.len()) else {
+        let Some(next) = next else {
             return Ok((rest, query));
         };
         rest = if query.is_some() {
@@ -131,17 +130,15 @@ fn tail<'a, const PREFIX: bool, const STOP: bool, S: Source<'a>>(
     }
 }
 
-fn escape<const PREFIX: bool>(
-    at: usize,
-    first: Option<u8>,
-    second: Option<u8>,
-) -> Result<bool, Error> {
+fn escape<'a, const PREFIX: bool, S: Source<'a>>(at: usize, rest: S) -> Result<Option<S>, Error> {
+    let first = rest.get(1);
+    let second = rest.get(2);
     if first.is_some_and(|byte| byte.is_ascii_hexdigit())
         && second.is_some_and(|byte| byte.is_ascii_hexdigit())
     {
-        Ok(true)
+        Ok(rest.sub(3, rest.len()))
     } else if PREFIX && second.is_none() && first.is_none_or(|byte| byte.is_ascii_hexdigit()) {
-        Ok(false)
+        Ok(None)
     } else {
         Err(Error::Escape { at, first, second })
     }
@@ -171,11 +168,11 @@ pub(crate) fn query_end<const LINE: bool, const FIELD: bool>(
             [] => return Ok(rest),
             [b'&', ..] if FIELD => return Ok(rest),
             [b' ', ..] if LINE => return Ok(rest),
-            [b'%', tail @ ..] => {
-                if !escape::<LINE>(start + len, tail.first().copied(), tail.get(1).copied())? {
+            [b'%', ..] => {
+                let Some(next) = escape::<LINE, _>(start + len, rest)? else {
                     return Ok(rest);
-                }
-                rest = after(&tail[2..]);
+                };
+                rest = after(next);
             }
             [byte, ..] => {
                 return Err(Error::Byte {

@@ -2,7 +2,7 @@ pub mod common;
 
 use common::wire::scan::{LANE_OFFSETS, LENGTHS, STARTS};
 use sark_http::field::{
-    head::Flags,
+    head::{Flags, MAX_HEADER_LINE_BYTES},
     scan::{
         Bytes,
         Outcome::{Found, Invalid, Partial},
@@ -12,6 +12,42 @@ use sark_http::h1::{
     field::Cursor,
     head::{self, line::Version, request::Fields},
 };
+use std::convert::Infallible;
+
+fn try_scan(
+    wire: &[u8],
+    count: usize,
+) -> Result<Option<usize>, head::Error<Infallible, Infallible>> {
+    Cursor::fields(count)
+        .scan::<(), (), false>(
+            &mut (),
+            &mut (),
+            &mut Fields::default(),
+            &mut Flags::default(),
+            wire,
+            Version::Eleven,
+        )
+        .map(|end| end.map(|end| end.wire_len().get() as usize))
+}
+
+#[test]
+fn field_limits() {
+    assert_eq!(try_scan(b"\r\n", 0).expect("blank"), Some(2));
+    std::assert_matches!(
+        try_scan(b"Host: example.com\r\n\r\n", 0),
+        Err(head::Error::Fields {
+            actual: 1,
+            limit: 0
+        })
+    );
+    let mut block = vec![b'a'; MAX_HEADER_LINE_BYTES + 24];
+    block[..8].copy_from_slice(b"X-Long: ");
+    block.extend_from_slice(b"\r\n\r\n");
+    std::assert_matches!(
+        try_scan(&block, 16),
+        Err(head::Error::Limit { observed, limit: MAX_HEADER_LINE_BYTES }) if observed == block.len()
+    );
+}
 
 #[test]
 fn field_after_colon() {
@@ -22,16 +58,7 @@ fn field_after_colon() {
         for at in name + 1..name + 19 {
             for byte in [0, b'\t', b'\n', b'\r', b' ', b':', 0x7f, 0x80, 0xff] {
                 wire[at] = byte;
-                let found = Cursor::fields(1)
-                    .scan::<(), (), false>(
-                        &mut (),
-                        &mut (),
-                        &mut Fields::default(),
-                        &mut Flags::default(),
-                        &wire,
-                        Version::Eleven,
-                    )
-                    .map(|end| end.map(|end| end.wire_len().get() as usize));
+                let found = try_scan(&wire, 1);
                 match byte {
                     0 | b'\n' | 0x7f => assert!(
                         matches!(found, Err(head::Error::Value { offset, actual }) if offset == at && actual == byte)
@@ -41,8 +68,8 @@ fn field_after_colon() {
                     ),
                     _ => assert!(found.is_ok_and(|end| end == Some(wire.len()))),
                 }
-                wire[at] = b'+';
             }
+            wire[at] = b'+';
         }
     }
 }

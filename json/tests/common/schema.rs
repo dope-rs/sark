@@ -11,6 +11,12 @@ pub struct Scalars {
 }
 
 #[sark_json::json]
+pub struct Inline {
+    #[field(plain)]
+    pub name: sark_json::Token<3>,
+}
+
+#[sark_json::json]
 pub struct Signed {
     pub name: Shared,
     pub price: i64,

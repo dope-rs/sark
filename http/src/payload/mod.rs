@@ -5,5 +5,6 @@ pub mod owned;
 pub mod response;
 
 mod kind;
+mod sealed;
 
 pub use kind::Kind;

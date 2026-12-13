@@ -9,11 +9,11 @@ use sark_http::{
 
 #[test]
 fn upgrade_selection() {
-    let choice =
-        (switch::Selection::select([b"h2c, websocket".as_slice(), b"example/1"], b"WebSocket"))
-            .expect("test operation must succeed");
-    let conn =
-        (field::Connection::default().try_push(b"upgrade")).expect("test operation must succeed");
+    let offers = [b"h2c, websocket".as_slice(), b"example/1"];
+    let choice = switch::Selection::select(offers, b"WebSocket").expect("selection");
+    let conn = field::Connection::default()
+        .try_push(b"upgrade")
+        .expect("connection");
 
     assert!(
         framing::Outcome::admit(
@@ -25,17 +25,18 @@ fn upgrade_selection() {
             Some(choice),
         ) == Ok(framing::Outcome::Switch(switch::Kind::Upgrade))
     );
-    assert!(
-        switch::Selection::select([b"websocket".as_slice()], b"h2c")
-            == Err(switch::UpgradeError::NotOffered)
-    );
-    assert!(
-        switch::Selection::select([b"websocket".as_slice()], b"websocket, h2c")
-            == Err(switch::UpgradeError::MultipleSelections)
-    );
+    for (selected, error) in [
+        (b"h2c".as_slice(), switch::UpgradeError::NotOffered),
+        (b"websocket, h2c", switch::UpgradeError::MultipleSelections),
+    ] {
+        assert_eq!(
+            switch::Selection::select([b"websocket".as_slice()], selected).err(),
+            Some(error)
+        );
+    }
     let wire = b"GET / HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\n\r\n";
     assert!(matches!(
-        head::request::Parts::scan(wire, head::Limit::DEFAULT),
+        Parts::scan(wire, head::Limit::DEFAULT),
         Err(head::ParseError::Semantic(head::Semantic::Transition(
             switch::Error::IncompleteUpgradeRequest
         )))
@@ -52,15 +53,21 @@ fn retention_length() {
     let mut seen = Vec::new();
     let mut parser = scan::State::new(wire.as_bytes(), head::Limit::DEFAULT);
     while let Some(field) = parser.field::<()>().expect("parser operation") {
-        seen.push((field.name(), field.value()));
+        seen.push(field.value());
     }
     let scan::Progress::Complete(parts) = parser.finish() else {
         panic!("complete input");
     };
-    assert_eq!(seen.len(), 4);
-    assert_eq!(seen[2].1, b"h2c, websocket");
-    assert_eq!(seen[3].1, b"chat/1");
-    assert!((parts.transition()) == (switch::Intent::Upgrade));
+    assert_eq!(
+        seen,
+        [
+            b"example.test".as_slice(),
+            b"upgrade",
+            b"h2c, websocket",
+            b"chat/1"
+        ]
+    );
+    assert_eq!(parts.transition(), switch::Intent::Upgrade);
     assert!(parts.upgrades().is_present());
     assert_eq!(
         parts.upgrades().compact_len(),

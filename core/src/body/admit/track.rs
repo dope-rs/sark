@@ -104,11 +104,6 @@ impl<B: admit::Extent> Track<admit::Open, B> {
         })
     }
 
-    pub fn advance(&mut self, added: usize) -> Result<(), body::Error> {
-        self.try_advance(added)?.commit();
-        Ok(())
-    }
-
     pub(in crate::body) fn try_advance(
         &mut self,
         added: usize,
@@ -159,7 +154,7 @@ const _: () = {
 };
 
 impl<B: admit::Extent> Track<admit::Finished, B> {
-    pub fn try_body<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy>(
+    pub fn try_body<'d, C: flow::Buffer<'d>, I: Copy, R: Copy>(
         self,
         source: segments::raw::Data<'d, I, R>,
     ) -> body::Projection<'d, C, (Self, segments::raw::Data<'d, I, R>), I, R> {
@@ -168,7 +163,7 @@ impl<B: admit::Extent> Track<admit::Finished, B> {
             return Err(Rejected::new((self, source), error));
         }
         let mut account = C::Parts::default();
-        Ok(flow::raw::Receiver {
+        Ok(flow::Receiver {
             source: C::from_source(source, &mut account),
             length: body::Len(len),
             scan: C::Scan::default(),
@@ -176,14 +171,14 @@ impl<B: admit::Extent> Track<admit::Finished, B> {
         })
     }
 
-    pub fn try_empty<'d, C: flow::raw::Buffer<'d>, I: Copy, R: Copy>(
+    pub fn try_empty<'d, C: flow::Buffer<'d>, I: Copy, R: Copy>(
         self,
         scan: C::Scan,
     ) -> body::Projection<'d, C, Self, I, R> {
         if let Err(error) = self.try_storage(0) {
             return Err(Rejected::new(self, error));
         }
-        Ok(flow::raw::Receiver {
+        Ok(flow::Receiver {
             source: Default::default(),
             length: body::Len(self.len()),
             scan,

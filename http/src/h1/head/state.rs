@@ -65,8 +65,9 @@ impl<K: Kind> State<K> {
 
     pub(super) fn read<'owner, E>(
         &mut self,
-        owner: &'owner [u8],
+        source: &mut &'owner [u8],
     ) -> Result<Option<field::Entry<'owner>>, ParseError<E>> {
+        let owner = *source;
         loop {
             match &mut self.phase {
                 Phase::Start { kind, limit } => {
@@ -113,12 +114,9 @@ impl<K: Kind> State<K> {
                     bytes,
                 } => {
                     let bounded = &owner[..owner.len().min(*bytes)];
-                    let unread = match bounded.get(cursor.next()..) {
-                        Some(bytes) => bytes,
-                        None => &[],
-                    };
+                    let mut unread = bounded.get(cursor.next()..).unwrap_or_default();
                     let mut next = *cursor;
-                    match next.read(unread).map_err(ParseError::Field)? {
+                    match next.read(&mut unread).map_err(ParseError::Field)? {
                         field::Progress::Field(line) => {
                             let token = bounded
                                 .get(line.start()..)
@@ -141,6 +139,7 @@ impl<K: Kind> State<K> {
                             let tail =
                                 Tail::new(K::fields(start), end).map_err(ParseError::Boundary)?;
                             self.phase = Phase::Done(K::finish(*fields, *start, tail)?);
+                            *source = unread;
                             return Ok(None);
                         }
                     }
@@ -157,8 +156,8 @@ impl<K: Kind> State<K> {
         }
     }
 
-    pub(super) fn scan(&mut self, owner: &[u8]) -> Result<Option<K>, ParseError<Infallible>> {
-        while self.read::<Infallible>(owner)?.is_some() {}
+    pub(super) fn scan(&mut self, mut owner: &[u8]) -> Result<Option<K>, ParseError<Infallible>> {
+        while self.read::<Infallible>(&mut owner)?.is_some() {}
         Ok(self.parts())
     }
 

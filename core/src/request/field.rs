@@ -14,7 +14,7 @@ use sark_http::{
     },
     request::{
         RangeError,
-        query::{self, Syntax},
+        query::{self, Field, Syntax},
         span,
     },
 };
@@ -54,7 +54,7 @@ pub trait Value: Sized {
     fn parse(value: &[u8], range: ops::Range<usize>) -> Result<Self, Error>;
 
     fn take_query<const CHECK: bool, const WIRE: bool, P: Syntax, const MATCHED: bool>(
-        field: query::raw::Field<'_, '_, WIRE, P, MATCHED>,
+        field: Field<'_, '_, WIRE, P, MATCHED>,
     ) -> Result<Self, Error> {
         let entry = field.read();
         let bytes = entry.as_bytes();
@@ -71,7 +71,7 @@ pub trait Value: Sized {
 }
 
 fn integer<const MAX: u64, const CHECK: bool, const WIRE: bool, P: Syntax, const MATCHED: bool>(
-    field: query::raw::Field<'_, '_, WIRE, P, MATCHED>,
+    field: Field<'_, '_, WIRE, P, MATCHED>,
 ) -> Result<u64, Error> {
     let start = field.start();
     field
@@ -93,7 +93,7 @@ impl Value for u8 {
     }
 
     fn take_query<const CHECK: bool, const WIRE: bool, P: Syntax, const MATCHED: bool>(
-        field: query::raw::Field<'_, '_, WIRE, P, MATCHED>,
+        field: Field<'_, '_, WIRE, P, MATCHED>,
     ) -> Result<Self, Error> {
         integer::<{ u8::MAX as u64 }, CHECK, WIRE, P, MATCHED>(field).map(|value| value as u8)
     }
@@ -109,7 +109,7 @@ impl Value for u16 {
     }
 
     fn take_query<const CHECK: bool, const WIRE: bool, P: Syntax, const MATCHED: bool>(
-        field: query::raw::Field<'_, '_, WIRE, P, MATCHED>,
+        field: Field<'_, '_, WIRE, P, MATCHED>,
     ) -> Result<Self, Error> {
         integer::<{ u16::MAX as u64 }, CHECK, WIRE, P, MATCHED>(field).map(|value| value as u16)
     }
@@ -125,7 +125,7 @@ impl Value for usize {
     }
 
     fn take_query<const CHECK: bool, const WIRE: bool, P: Syntax, const MATCHED: bool>(
-        field: query::raw::Field<'_, '_, WIRE, P, MATCHED>,
+        field: Field<'_, '_, WIRE, P, MATCHED>,
     ) -> Result<Self, Error> {
         integer::<{ usize::MAX as u64 }, CHECK, WIRE, P, MATCHED>(field).map(|value| value as usize)
     }
@@ -141,7 +141,7 @@ impl Value for u64 {
     }
 
     fn take_query<const CHECK: bool, const WIRE: bool, P: Syntax, const MATCHED: bool>(
-        field: query::raw::Field<'_, '_, WIRE, P, MATCHED>,
+        field: Field<'_, '_, WIRE, P, MATCHED>,
     ) -> Result<Self, Error> {
         integer::<{ u64::MAX }, CHECK, WIRE, P, MATCHED>(field)
     }
@@ -201,7 +201,7 @@ impl<T: Signed> Value for Result<T, NumberError> {
     }
 
     fn take_query<const CHECK: bool, const WIRE: bool, P: Syntax, const MATCHED: bool>(
-        field: query::raw::Field<'_, '_, WIRE, P, MATCHED>,
+        field: Field<'_, '_, WIRE, P, MATCHED>,
     ) -> Result<Self, Error> {
         let scanned = if const { T::WIDE } {
             field.take_integer::<{ i64::MAX as u64 }, true, CHECK>()
@@ -221,7 +221,6 @@ impl<T: Signed> Value for Result<T, NumberError> {
     }
 }
 
-#[cold]
 fn parse_number<T: FromStr<Err = ParseIntError>>(
     bytes: &[u8],
     cause: Option<IntError>,

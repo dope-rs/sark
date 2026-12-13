@@ -1,25 +1,21 @@
 //! Cooperative JSON decoding over independently retained transport segments.
 
-use o3::buffer::{
-    segments::ranges,
-    storage::{NonEmpty, Shared},
-};
 use std::{
     convert::Infallible,
     marker,
     mem::{MaybeUninit, replace, take},
     num::NonZero,
-    ops::{ControlFlow, Deref, DerefMut},
+    ops::{ControlFlow, Deref, DerefMut, Range},
     slice,
-    task::Poll,
+    task::{Poll, ready},
 };
 
 use o3::{
-    alloc,
-    base::{Either, marker::ThreadBound},
-    buffer::{self, resident, segments},
+    alloc::{self, Global},
+    base::marker::ThreadBound,
+    buffer::{self, resident, segments, storage::Shared},
     depot::array,
-    mem::{self, Rejected, slot},
+    mem::Rejected,
 };
 use sark_http::request;
 
@@ -28,8 +24,8 @@ mod document;
 pub mod frames;
 mod input;
 mod nested;
-pub mod raw;
 mod scanner;
+mod sealed;
 mod state;
 
 use crate::{
@@ -223,14 +219,28 @@ pub enum Projection {
 
 #[doc(hidden)]
 pub struct Entry {
-    value: Option<state::Value>,
-    retained: usize,
+    stored: Stored,
+    kind: ValueKind,
 }
 
-pub struct Fields<const N: usize>(array::Vec<Entry, N>);
+impl Entry {
+    fn original(&self) -> Option<Range<usize>> {
+        match &self.stored {
+            Stored::Bytes(span) | Stored::Frame(span) | Stored::Segments(span) => {
+                Some(span.start.absolute..span.end)
+            }
+            _ => None,
+        }
+    }
+}
+
+type Row = array::Field<Entry>;
+
+#[derive(Default)]
+pub struct Fields<const N: usize>(array::Vec<Row, N>);
 
 impl<const N: usize> Deref for Fields<N> {
-    type Target = [Entry];
+    type Target = [Row];
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -244,7 +254,7 @@ impl<const N: usize> DerefMut for Fields<N> {
 }
 
 /// A schema declaration and its equally sized field storage.
-pub trait Layout: raw::Table {
+pub trait Layout: sealed::Table {
     type Schema<'a>;
 
     fn declaration<'a>(schema: Self::Schema<'a>) -> &'a Names<[Field<'a>]>;
@@ -266,7 +276,7 @@ impl<const N: usize> Layout for Fields<N> {
 /// Implemented by generated owned JSON values.
 pub trait Decode<C: Copy = ()>: Sized {
     type Fields: Layout;
-    type State<'d>: raw::Materialize<'d, Self>;
+    type State<'d>: Materialize<'d, Self>;
 
     const SCHEMA: <Self::Fields as Layout>::Schema<'static>;
 
@@ -285,15 +295,15 @@ pub trait IntoRequest: Decode {
 
 type Progress<'d, E, T, W> = Result<ControlFlow<(E, T), W>, crate::parsing::Error<'d>>;
 
-pub enum Outcome<'d, S, T> {
-    Pending(S),
-    Ready(T),
-    Failed(crate::parsing::Error<'d>),
+pub trait Materialize<'d, T>: Sized {
+    fn step(&mut self, budget: NonZero<usize>) -> Poll<Result<T, crate::parsing::Error<'d>>>;
+
+    fn release(&mut self, budget: &mut usize) -> Poll<()>;
 }
 
 /// A materialized value retained until its source owners finish bounded release.
 pub struct Ready<'d, T, F: Layout> {
-    value: Result<T, crate::parsing::Error<'d>>,
+    value: Poll<Result<T, crate::parsing::Error<'d>>>,
     release: Release<'d, F>,
 }
 
@@ -306,22 +316,22 @@ impl<'d, T, F: Layout> Ready<'d, T, F> {
     #[must_use]
     pub fn try_new(value: Result<T, crate::parsing::Error<'d>>, document: Document<'d, F>) -> Self {
         Self {
-            value,
+            value: Poll::Ready(value),
             release: document.release(),
         }
     }
 }
 
-type Page<'a, 'd, N> = buffer::raw::Input<
-    (
-        Option<segments::raw::Data<'d>>,
-        Either<
-            NonEmpty<Shared<resident::State<'d>>>,
-            buffer::raw::Input<mem::raw::Owner<ranges::raw::Header<'d>>, &'a [(N, N)]>,
-        >,
-    ),
-    (NonZero<usize>, NonZero<u32>, NonZero<u32>),
->;
+impl<'d, T, F: Layout> Materialize<'d, T> for Ready<'d, T, F> {
+    fn step(&mut self, budget: NonZero<usize>) -> Poll<Result<T, crate::parsing::Error<'d>>> {
+        ready!(self.release.retire(&mut budget.get()));
+        replace(&mut self.value, Poll::Pending)
+    }
+
+    fn release(&mut self, budget: &mut usize) -> Poll<()> {
+        self.release.retire(budget)
+    }
+}
 
 /// Failure to transfer one retained input owner into a streaming decoder.
 #[derive(Debug)]
@@ -342,7 +352,7 @@ pub enum PushError {
 /// User materializers and destructors own their work bounds. Drop cancels immediately.
 #[repr(C)]
 pub struct Decoder<'d, T: Decode<C>, C: Copy = (), E = (), W = Infallible> {
-    phase: raw::Phase<'d, T::State<'d>, E, T::Fields>,
+    phase: sealed::Phase<'d, T::State<'d>, E, T::Fields>,
     context: C,
     credit: Released,
     marker: marker::PhantomData<fn() -> (T, W)>,
@@ -355,70 +365,81 @@ impl<'d, T: Decode> Decoder<'d, T> {
         I: IntoIterator<IntoIter: ExactSizeIterator>,
         Shared<resident::State<'d>>: From<I::Item>,
     {
-        let input = input::Input::new(owners)?;
-        let mut output = MaybeUninit::uninit();
-        Ok(
-            raw::initialize::<T, (), (), Infallible>(slot::Vacant::new(&mut output), input, ())
-                .into_inner(),
-        )
+        Ok(Self::scanning(input::Input::new(owners)?, ()))
     }
 }
 
 impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C> {
-    pub fn feed<'a>(
-        context: C,
-        output: slot::Vacant<'a, Decoder<'d, T, C, Infallible, ()>>,
-    ) -> slot::Occupied<'a, Decoder<'d, T, C, Infallible, ()>> {
-        raw::initialize(output, input::Input::empty(), context)
-    }
-
     /// Allocation failure leaves the admitted input unchanged.
     #[doc(hidden)]
     pub fn try_admitted(input: &mut Admitted<'d>, context: C) -> crate::Result<Box<Self>> {
-        raw::boxed(input, context)
+        let output = Global
+            .try_box(MaybeUninit::uninit())
+            .map_err(Error::Exhausted)?;
+        let input = replace(&mut input.input, input::Input::empty());
+        Ok(Box::write(output, Self::scanning(input, context)))
     }
+}
 
-    pub fn close<'a>(
-        owner: slot::Occupied<'a, Decoder<'d, T, C, Infallible, ()>>,
-    ) -> slot::Occupied<'a, Self> {
-        raw::close(owner)
+impl<'d, T: Decode<C>, C: Copy> From<Decoder<'d, T, C, Infallible, ()>> for Decoder<'d, T, C> {
+    fn from(open: Decoder<'d, T, C, Infallible, ()>) -> Self {
+        Self {
+            phase: open.phase.close(),
+            context: open.context,
+            credit: open.credit,
+            marker: marker::PhantomData,
+            bound: open.bound,
+        }
     }
 }
 
 impl<'d, T: Decode<C>, C: Copy> Decoder<'d, T, C, Infallible, ()> {
+    pub fn open(context: C) -> Self {
+        Self::scanning(input::Input::empty(), context)
+    }
+
     pub fn try_push<I: Copy, R: Copy>(
         &mut self,
         segment: Option<segments::raw::Data<'d, I, R>>,
     ) -> Result<(), Rejected<Option<segments::raw::Data<'d, I, R>>, PushError>> {
         match &mut self.phase {
-            raw::Phase::Scan(scan) => raw::push(&mut scan.input, segment),
+            sealed::Phase::Scan(scan) => sealed::push(&mut scan.input, segment),
             _ => Err(Rejected::new(segment, PushError::Complete)),
         }
     }
     pub fn try_page<'a, N: buffer::raw::Length>(
         &mut self,
-        input: Page<'a, 'd, N>,
-    ) -> Result<(), Rejected<Page<'a, 'd, N>, PushError>> {
+        input: segments::raw::Page<'a, 'd, N>,
+    ) -> Result<(), Rejected<segments::raw::Page<'a, 'd, N>, PushError>> {
         match &mut self.phase {
-            raw::Phase::Scan(scan) => raw::push_page(&mut scan.input, input),
+            sealed::Phase::Scan(scan) => sealed::push_page(&mut scan.input, input),
             _ => Err(Rejected::new(input, PushError::Complete)),
         }
     }
 }
 
 impl<'d, T: Decode<C>, C: Copy, E: Copy, W: Copy> Decoder<'d, T, C, E, W> {
+    fn scanning(input: input::Input<'d>, context: C) -> Self {
+        Self {
+            phase: sealed::Phase::scanning(input),
+            context,
+            credit: Released::new(),
+            marker: marker::PhantomData,
+            bound: ThreadBound::NEW,
+        }
+    }
+
     /// Builds from exact retained payload owners.
     #[doc(hidden)]
-    pub fn try_scoped<'a, I: Copy, R: Copy>(
+    pub fn try_load<I: Copy, R: Copy>(
         segments: Option<segments::raw::Data<'d, I, R>>,
         context: C,
-        output: slot::Vacant<'a, Self>,
-    ) -> Result<slot::Occupied<'a, Self>, alloc::Error> {
+    ) -> Result<Self, alloc::Error> {
         let input = match segments {
-            Some(segments) => raw::try_new(segments)?,
+            Some(segments) => sealed::try_new(segments)?,
             None => input::Input::empty(),
         };
-        Ok(raw::initialize(output, input, context))
+        Ok(Self::scanning(input, context))
     }
 
     /// Returns original input bytes retired by scanning or scanner-error cleanup

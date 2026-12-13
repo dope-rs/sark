@@ -2,7 +2,7 @@ use core::ops::ControlFlow;
 
 use crate::field::metadata::{
     block::{self, buffer},
-    hpack::huffman::source,
+    hpack::huffman::{decoder::Decoder, source},
     map::record,
     strings,
 };
@@ -142,11 +142,19 @@ impl<'a> Encoded<'a> {
     }
 
     pub(super) fn validate(self) -> Result<(Decoded, block::Validation), decode::Error> {
-        let mut cursor = strings::Cursor::new(self.payload.len(), self.encoding);
-        let (.., value) = cursor
-            .feed_into(self.payload, block::Value::new())
-            .map_err(|failure| decode::Error::encoding(failure.cause, failure.progress))?;
-        let len = cursor.finish().map_err(decode::Error::from)?;
+        let (len, value) = match self.encoding {
+            strings::Encoding::Plain => (
+                self.payload.len(),
+                block::Value::from_span(record::Span::from_slice(self.payload)),
+            ),
+            strings::Encoding::Huffman => {
+                let (decoder, value, len) = Decoder::check(self.payload)
+                    .map_err(|failure| decode::Error::encoding(failure.cause, failure.progress))?
+                    .into_parts();
+                decoder.finish()?;
+                (len, value)
+            }
+        };
         Ok((Decoded::new(len, false), value.finish()))
     }
 }

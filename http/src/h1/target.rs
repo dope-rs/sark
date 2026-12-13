@@ -70,14 +70,14 @@ pub enum Host {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct Request<H = ()>(Received<H>);
+pub(crate) struct Request(Received);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Received<H> {
+enum Received {
     #[default]
     Missing,
     Empty,
-    Authority(H),
+    Authority(Option<span::Span>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -113,6 +113,21 @@ struct Shape {
     kind: Kind,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Route(span::Span, Shape);
+
+impl Route {
+    pub(super) const fn target(self, query: Option<span::Span>) -> Target {
+        Target {
+            ranges: Ranges {
+                path: self.0,
+                query,
+            },
+            shape: self.1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Ranges {
     path: span::Span,
@@ -133,6 +148,10 @@ impl Ranges {
 }
 
 impl Target {
+    pub(super) const fn route(self) -> Route {
+        Route(self.ranges.path, self.shape)
+    }
+
     pub(super) const fn from_parts(path: span::Span, plan: Option<Self>) -> Self {
         match plan {
             Some(plan) => plan,
@@ -347,13 +366,13 @@ pub enum Source {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::h1) enum Selected<H> {
+pub(in crate::h1) enum Selected {
     Empty,
-    Host(H),
+    Host(Option<span::Span>),
     Target(span::Span),
 }
 
-impl<H> Selected<H> {
+impl Selected {
     pub(super) fn source(&self) -> Source {
         match self {
             Self::Empty => Source::Empty,
@@ -361,9 +380,7 @@ impl<H> Selected<H> {
             Self::Target(_) => Source::Target,
         }
     }
-}
 
-impl Selected<Option<span::Span>> {
     pub(super) fn location(self) -> Option<Option<span::Span>> {
         match self {
             Self::Empty => None,
@@ -387,25 +404,20 @@ pub enum Policy {
 }
 
 impl Request {
-    pub fn try_host(mut self, value: &[u8]) -> Result<Self, HostError> {
-        self.record_value(value, ())?;
-        Ok(self)
-    }
-
-    /// Finalizes authority semantics from a request-target that was already
-    /// validated by the request-line parser.
-    pub fn finish(self, target: Target, version: Version, policy: Policy) -> Result<Source, Error> {
-        Ok(self.select(target, version, policy)?.source())
-    }
-}
-
-impl<H> Request<H> {
-    pub(crate) fn record_value(&mut self, value: &[u8], location: H) -> Result<(), HostError> {
+    pub(crate) fn record_value(
+        &mut self,
+        value: &[u8],
+        location: Option<span::Span>,
+    ) -> Result<(), HostError> {
         let host = Host::parse(value).map_err(HostError::Authority)?;
         self.record(matches!(host, Host::Empty), location)
     }
 
-    pub(crate) fn record(&mut self, empty: bool, location: H) -> Result<(), HostError> {
+    pub(crate) fn record(
+        &mut self,
+        empty: bool,
+        location: Option<span::Span>,
+    ) -> Result<(), HostError> {
         if !matches!(self.0, Received::Missing) {
             return Err(HostError::Duplicate);
         }
@@ -422,7 +434,7 @@ impl<H> Request<H> {
         target: Target,
         version: Version,
         policy: Policy,
-    ) -> Result<Selected<H>, Error> {
+    ) -> Result<Selected, Error> {
         let selected = self.lookup(target, version).ok_or(Error::MissingHost)?;
         if matches!(selected, Selected::Empty) && matches!(policy, Policy::Require) {
             return Err(Error::EmptyAuthority);
@@ -430,7 +442,7 @@ impl<H> Request<H> {
         Ok(selected)
     }
 
-    pub(super) fn lookup(self, target: Target, version: Version) -> Option<Selected<H>> {
+    pub(super) fn lookup(self, target: Target, version: Version) -> Option<Selected> {
         match self.0 {
             Received::Authority(host)
                 if matches!(target.shape.kind, Kind::Origin | Kind::Asterisk) =>
@@ -480,7 +492,7 @@ fn scheme(value: &[u8]) -> Option<&[u8]> {
 const _: () = assert!(core::mem::size_of::<Target>() <= 4 * core::mem::size_of::<usize>());
 const _: () =
     assert!(core::mem::size_of::<Option<span::Span>>() == core::mem::size_of::<span::Span>());
-const _: () = assert!(core::mem::size_of::<Request>() == 1);
+const _: () = assert!(core::mem::size_of::<Request>() == 3 * size_of::<u32>());
 const _: () = assert!(core::mem::size_of::<Operation>() == 1);
 const _: () = assert!(core::mem::size_of::<Error>() == 5 * core::mem::size_of::<usize>());
 const _: () = assert!(core::mem::size_of::<Option<Error>>() == core::mem::size_of::<Error>());

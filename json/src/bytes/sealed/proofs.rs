@@ -105,7 +105,7 @@ impl<T: Backing> TryFrom<Text<T>> for Raw<T> {
     type Error = Rejected<Text<T>, crate::Error>;
 
     fn try_from(text: Text<T>) -> Result<Self, Self::Error> {
-        if let Err(error) = crate::input::try_raw(text.as_str()) {
+        if let Err(error) = crate::input::try_raw(&text) {
             return Err(Rejected::new(text, error));
         }
         Ok(Self { text })
@@ -138,16 +138,6 @@ impl<T> From<Raw<T>> for Text<T> {
     }
 }
 
-/// String inputs whose UTF-8 proof survives until the complete write.
-pub trait TextValue: sealed::Text {
-    fn as_bytes(&self) -> &[u8];
-}
-
-impl<T: sealed::Text + AsRef<[u8]> + ?Sized> TextValue for T {
-    fn as_bytes(&self) -> &[u8] {
-        self.as_ref()
-    }
-}
 impl<T: Backing> sealed::Text for Text<T> {}
 impl<T: Backing> sealed::Text for Plain<T> {}
 
@@ -183,15 +173,6 @@ impl<T> Raw<T> {
 impl<T: Backing> Text<T> {
     pub fn as_slice(&self) -> &[u8] {
         self.owner.as_ref()
-    }
-    pub fn as_bytes(&self) -> &[u8] {
-        self.owner.as_ref()
-    }
-
-    pub fn as_str(&self) -> &str {
-        // SAFETY: admission establishes UTF-8 on this complete immutable owner;
-        // no API exposes a mutable owner or changes its byte range under this proof.
-        unsafe { str::from_utf8_unchecked(self.owner.as_ref()) }
     }
 }
 

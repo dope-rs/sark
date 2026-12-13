@@ -1,7 +1,12 @@
-use o3::alloc::{self, tail};
-use std::{alloc::Layout, mem};
+use std::alloc::Layout;
 
-use crate::payload::compress::dynamic::table::{self, delta};
+use o3::{
+    alloc,
+    base::num::bounded,
+    depot::map::{self, keyed, ledger},
+};
+
+use crate::payload::compress::dynamic::ENTRY_OVERHEAD;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -35,21 +40,32 @@ pub enum Error {
     },
 }
 
-pub(super) struct Header {
-    pub(super) data: usize,
-    pub(super) cells: u32,
-    pub(super) len: u32,
-    pub(super) used: u32,
-    pub(super) bytes: u32,
-    pub(super) entries: u32,
-    pub(super) change: delta::Change,
+impl From<keyed::PlaneError> for Error {
+    fn from(error: keyed::PlaneError) -> Self {
+        match error {
+            keyed::PlaneError::Records { entries, width } => Self::Records { entries, width },
+            keyed::PlaneError::IndexEnd { start, len } => Self::IndexEnd { start, len },
+            keyed::PlaneError::DataEnd { start, len } => Self::DataEnd { start, len },
+            keyed::PlaneError::Resident { bytes, cause } => Self::Resident { bytes, cause },
+        }
+    }
 }
 
-pub struct Storage {
-    pub(super) block: tail::raw::Block<Header, mem::MaybeUninit<u8>>,
+impl From<ledger::StoreError> for Error {
+    fn from(error: ledger::StoreError) -> Self {
+        match error {
+            ledger::StoreError::Plan(cause) => cause.into(),
+            ledger::StoreError::Allocation { layout, cause } => Self::Allocation {
+                layout,
+                cause: cause.into(),
+            },
+        }
+    }
 }
 
-const ENTRIES: usize = 1 << 29;
+pub struct Storage(pub(super) ledger::Store);
+
+const ENTRIES: u32 = 1 << 29;
 
 impl Storage {
     pub fn try_new(bytes: usize, entries: usize) -> Result<Self, Error> {
@@ -60,85 +76,28 @@ impl Storage {
                 maximum,
             });
         }
-        if entries > ENTRIES {
+        let Some(count) = bounded::raw::U32::<0, ENTRIES>::from_usize(entries) else {
             return Err(Error::Entries {
                 actual: entries,
-                maximum: ENTRIES,
+                maximum: ENTRIES as usize,
             });
-        }
-        let width = mem::size_of::<delta::raw::Record>();
-        let index = match entries.checked_mul(width) {
-            Some(len) => len,
-            None => return Err(Error::Records { entries, width }),
         };
-        let cells = 2 * entries.max(1).next_power_of_two();
-        let indexed = cells.saturating_mul(2 * mem::size_of::<Option<table::raw::Tip>>());
-        let data = match index.checked_add(indexed) {
-            Some(end) => end,
-            None => {
-                return Err(Error::IndexEnd {
-                    start: index,
-                    len: indexed,
-                });
-            }
-        };
-        let size = match data.checked_add(bytes) {
-            Some(end) => end,
-            None => {
-                return Err(Error::DataEnd {
-                    start: data,
-                    len: bytes,
-                });
-            }
-        };
-        let backing =
-            tail::Plan::try_new(size).map_err(|cause| Error::Resident { bytes: size, cause })?;
-        let memory = backing.try_allocate().map_err(|cause| Error::Allocation {
-            layout: backing.layout(),
-            cause: cause.into(),
-        })?;
-        let block = memory.init(Header {
-            data,
-            cells: 2 * cells as u32,
-            len: 0,
-            used: 0,
-            bytes: bytes as u32,
-            entries: entries as u32,
-            change: delta::Change::default(),
-        });
-        let mut storage = Self { block };
-        delta::raw::initialize(&mut storage);
-        Ok(storage)
+        let plan = map::Plan::from_bounded(count);
+        Ok(Self(ledger::Store::try_new(plan, bytes as u32)?))
     }
 
     pub fn limits(&self) -> (usize, usize) {
-        let head = self.header();
-        (head.bytes as usize, head.entries as usize)
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.header().len as usize
+        let (rows, bytes) = self.0.limits();
+        (bytes, rows)
     }
 
     pub fn clear(&mut self) {
-        if self.header().len != 0 {
-            delta::raw::clear(self);
-        }
-    }
-
-    pub(super) fn header(&self) -> &Header {
-        tail::raw::View::new(&self.block).header()
+        self.0.clear();
     }
 }
 
 const _: () = {
-    assert!(!mem::needs_drop::<delta::raw::Record>());
-    assert!(mem::align_of::<Header>() >= mem::align_of::<delta::raw::Record>());
-    assert!(mem::align_of::<Header>() >= mem::align_of::<Option<table::raw::Tip>>());
-    assert!(
-        mem::size_of::<delta::raw::Record>()
-            .is_multiple_of(mem::align_of::<Option<table::raw::Tip>>())
-    );
-    assert!(mem::size_of::<Storage>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Error>() <= 5 * mem::size_of::<usize>());
+    assert!(ledger::Store::WIDTH == ENTRY_OVERHEAD);
+    assert!(size_of::<Storage>() == size_of::<usize>());
+    assert!(size_of::<Error>() <= 5 * size_of::<usize>());
 };

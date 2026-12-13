@@ -1,6 +1,6 @@
 use std::num::NonZero;
 
-use dope_core::driver::{self, schedule, schedule::ready::task::owner, settings};
+use dope_core::driver::{self, schedule, schedule::ready::node::owner, settings};
 use o3::buffer::{segments, storage};
 use sark_http::{payload::response, request};
 

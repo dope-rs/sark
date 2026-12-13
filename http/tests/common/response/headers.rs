@@ -1,11 +1,10 @@
 use sark_http::{
     field::{
-        self, head,
+        self, Lower, head,
         metadata::{
             block::{self, Connect, Gate, Initial as _, Kind, Validation, Version},
             map::record::Span,
         },
-        storage::Lower,
     },
     literal,
     payload::response::{

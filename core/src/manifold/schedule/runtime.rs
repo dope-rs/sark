@@ -2,14 +2,23 @@ use std::{cell, marker, ops};
 
 use o3::{
     alloc,
-    depot::{capacity, map::{self, keyed::exact::phase}, queue::indexed::lanes::entry},
+    depot::{
+        capacity::Count,
+        map::{
+            self,
+            keyed::exact::{self, phase},
+        },
+        queue::{
+            indexed::lanes::{Position, entry},
+            pool,
+        },
+    },
 };
 
 use crate::manifold::{
     self,
     schedule::{
-        Block, Insert, LANES, Occupied, Records, Wait, Wake, WorkClass, drive::Round,
-        policy::Policy,
+        Block, LANES, Limit, Occupied, Records, Wait, Wake, WorkClass, drive::Round, policy::Policy,
     },
 };
 
@@ -17,26 +26,78 @@ type Selected<'a, K, T, B, const N: usize> = ops::ControlFlow<
     (Occupied<'a, K, T, B, N>, bool),
     entry::raw::Slot<'a, K, T, N, phase::Vacant>,
 >;
+type Paired<'a, K, T, B, const N: usize, S> = (Occupied<'a, K, T, B, N>, Position<'a, S>);
+type Choice<'a, K, T, B, const N: usize, S> = (Selected<'a, K, T, B, N>, Position<'a, S>);
 
 /// Bounded scheduling driver over one canonical resident queue domain.
-pub struct Runtime<K: manifold::raw::Key, T, B: Block, const N: usize = LANES> {
-    pub(super) records: Records<K, T, N>,
+pub struct Runtime<K: manifold::Key, T, B: Block, const N: usize = LANES, L: Limit = (), S = ()> {
+    pub(super) records: Records<K, T, N, L, S>,
     pub(super) policy: Policy,
     block: marker::PhantomData<cell::Cell<B>>,
 }
 
-impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
-    pub fn try_bounded(cap: map::Plan, limit: capacity::Count) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            records: Records::try_new(cap, limit)?,
-            policy: Policy::default(),
-            block: marker::PhantomData,
-        })
+pub(super) fn bind<K: manifold::Key, T, B: Block, const N: usize, L: Limit, S>(
+    records: Records<K, T, N, L, S>,
+    policy: Policy,
+) -> Runtime<K, T, B, N, L, S> {
+    Runtime {
+        records,
+        policy,
+        block: marker::PhantomData,
+    }
+}
+
+impl<K: manifold::Key, T, B: Block, const N: usize, S> Runtime<K, T, B, N, (), S> {
+    /// Retains the selected row and reports whether an occupied selection is at the limit.
+    pub fn pair_select(
+        &mut self,
+        stream: K,
+    ) -> Result<Choice<'_, K, T, B, N, S>, exact::Refusal<K>> {
+        let full = self.records.len() == self.records.capacity();
+        let (entry, position) = Position::entry(&mut self.records.slots, stream)?;
+        let row = match entry {
+            map::Entry::Occupied(slot) => {
+                ops::ControlFlow::Break((Occupied::new(slot, &mut self.policy), full))
+            }
+            map::Entry::Vacant(slot) => ops::ControlFlow::Continue(slot),
+        };
+        Ok((row, position))
+    }
+}
+
+impl<K: manifold::Key, T, B: Block, const N: usize, L: Limit> Runtime<K, T, B, N, L> {
+    pub fn try_bounded(cap: map::Plan, limit: L) -> Result<Self, alloc::Error> {
+        Ok(bind(Records::try_new(cap, limit)?, Policy::default()))
     }
 
+    pub fn try_lanes<U>(
+        self,
+        slots: Count,
+    ) -> Result<Runtime<K, T, B, N, L, pool::Lanes<U>>, alloc::Error> {
+        Ok(bind(
+            Records {
+                slots: self.records.slots.try_lanes(slots)?,
+                limit: self.records.limit,
+            },
+            self.policy,
+        ))
+    }
+}
+
+impl<K: manifold::Key, T, B: Block, const N: usize, L: Limit, S> Runtime<K, T, B, N, L, S> {
     /// The direct operation already published only its remaining resident work.
     pub fn account(&mut self, turn: super::ControlTurn<B>) {
         turn.account(&mut self.policy);
+    }
+
+    pub fn progress(&self, egress: super::Egress) -> super::Quiescence {
+        if !self.records.is_empty()
+            || (egress == super::Egress::Released && self.policy.is_blocked())
+        {
+            super::Quiescence::Busy
+        } else {
+            super::Quiescence::Quiet
+        }
     }
 
     pub fn has_runnable(&self) -> bool {
@@ -50,49 +111,27 @@ impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
 
     /// Admits one resident owner and retains its exact queue membership.
     pub fn entry(&mut self, stream: K) -> Option<Occupied<'_, K, T, B, N>> {
-        Some(Occupied::new(
-            self.records.slots.occupied(stream)?,
-            &mut self.policy,
-        ))
+        Some(self.paired_entry(stream)?.0)
     }
 
-    pub fn entry_at_mut(&mut self, index: usize) -> Option<Occupied<'_, K, T, B, N>> {
-        Some(Occupied::new(
-            self.records.slots.at(index)?,
-            &mut self.policy,
-        ))
+    pub fn paired_entry(&mut self, stream: K) -> Option<Paired<'_, K, T, B, N, S>> {
+        let (slot, position) = Position::occupied(&mut self.records.slots, stream)?;
+        Some((Occupied::new(slot, &mut self.policy), position))
     }
 
-    /// Retains the selected row and reports whether an occupied selection is at the limit.
-    pub fn select(&mut self, stream: K) -> Result<Selected<'_, K, T, B, N>, Insert<K, ()>> {
-        let used = self.records.len();
-        let limit = self.records.limit.get();
-        match self.records.slots.entry(stream) {
-            Ok(map::Entry::Occupied(slot)) => Ok(ops::ControlFlow::Break((
-                Occupied::new(slot, &mut self.policy),
-                used == limit,
-            ))),
-            Ok(map::Entry::Vacant(slot)) => {
-                if used == limit {
-                    return Err(Insert::Full {
-                        stream,
-                        value: (),
-                        used,
-                        limit,
-                    });
-                }
-                Ok(ops::ControlFlow::Continue(slot))
-            }
-            Err(error) => Err(Insert::refused(error, ())),
-        }
-    }
-
-    pub fn try_vacant(
+    pub fn scan(
         &mut self,
-        stream: K,
-    ) -> Result<entry::raw::Slot<'_, K, T, N, phase::Vacant>, Insert<K, ()>> {
-        let (slot, ()) = self.records.try_vacant(stream, ())?;
-        Ok(slot)
+        indices: impl Iterator<Item = usize>,
+    ) -> Option<Occupied<'_, K, T, B, N>> {
+        Some(self.paired_scan(indices)?.0)
+    }
+
+    pub fn paired_scan(
+        &mut self,
+        indices: impl Iterator<Item = usize>,
+    ) -> Option<Paired<'_, K, T, B, N, S>> {
+        let (slot, position) = Position::scan(&mut self.records.slots, indices)?;
+        Some((Occupied::new(slot, &mut self.policy), position))
     }
 
     pub fn wake(&mut self, wake: Wake<K>) -> usize {
@@ -102,7 +141,7 @@ impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
                     + self.release(WorkClass::Data, Wait::Connection)
             }
             Wake::Stream(stream) => {
-                let mut entry = match self.records.slots.occupied(stream) {
+                let mut entry = match self.records.occupied(stream) {
                     Some(entry) => entry,
                     None => return 0,
                 };
@@ -138,30 +177,33 @@ impl<K: manifold::raw::Key, T, B: Block, const N: usize> Runtime<K, T, B, N> {
         self.policy.reset();
     }
 
-    pub fn round<const ONCE: bool>(&mut self) -> Round<'_, K, T, B, N, ONCE> {
+    pub fn round<const ONCE: bool>(&mut self) -> Round<'_, K, T, B, N, ONCE, L, S> {
         Round::new(self)
     }
 
-    pub fn front_data(&mut self) -> Option<Occupied<'_, K, T, B, N>> {
+    pub fn paired_data(&mut self) -> Option<Paired<'_, K, T, B, N, S>> {
         if self.policy.is_blocked() {
             return None;
         }
-        Some(Occupied::new(
-            self.records.slots.front(WorkClass::Data.ready_lane())?,
-            &mut self.policy,
-        ))
+        let (slot, position) =
+            Position::front(&mut self.records.slots, WorkClass::Data.ready_lane())?;
+        Some((Occupied::new(slot, &mut self.policy), position))
     }
 }
 
-impl<K: manifold::raw::Key, T, B: Block, const N: usize> ops::Deref for Runtime<K, T, B, N> {
-    type Target = Records<K, T, N>;
+impl<K: manifold::Key, T, B: Block, const N: usize, L: Limit, S> ops::Deref
+    for Runtime<K, T, B, N, L, S>
+{
+    type Target = Records<K, T, N, L, S>;
 
     fn deref(&self) -> &Self::Target {
         &self.records
     }
 }
 
-impl<K: manifold::raw::Key, T, B: Block, const N: usize> ops::DerefMut for Runtime<K, T, B, N> {
+impl<K: manifold::Key, T, B: Block, const N: usize, L: Limit, S> ops::DerefMut
+    for Runtime<K, T, B, N, L, S>
+{
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.records
     }

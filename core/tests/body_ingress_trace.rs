@@ -1,11 +1,9 @@
 pub mod common;
 
-use common::{BodyStorage, Trace};
-use o3::buffer::storage::{NonEmpty, Shared};
-
-use o3::buffer::{pool, resident};
-use sark_core::body::{Segmented, credit, credit::raw::Account};
-use std::mem::{self, MaybeUninit};
+use common::{Ingress, Released, Trace};
+use o3::buffer::{pool, storage::NonEmpty};
+use sark_core::body::credit::{self, Account};
+use std::mem;
 
 #[test]
 fn constructs_by_policy() {
@@ -19,21 +17,6 @@ fn constructs_by_policy() {
     assert!(trace.changes == [credit::Mutation::Head, credit::Mutation::BuildReady]);
 }
 
-struct Released<'a> {
-    pool: &'a pool::Pool,
-    available: Option<usize>,
-}
-
-impl credit::Evidence for Released<'_> {
-    type Change = credit::Mutation;
-
-    fn record(&mut self, change: Self::Change) {
-        if matches!(change, credit::Mutation::Released { .. }) {
-            self.available = Some(self.pool.available());
-        }
-    }
-}
-
 #[test]
 fn release_follows_drop() {
     Account::new().scope(|mut ledger| {
@@ -43,24 +26,8 @@ fn release_follows_drop() {
             .expect("input fits")
             .expect("vacant slot")
             .freeze();
-        let mut storage = MaybeUninit::uninit();
-        let mut body = BodyStorage::<Segmented>::start(
-            &mut storage,
-            BodyStorage::retained(3).expect("admitted body"),
-            &ledger,
-        );
-        assert!(
-            unsafe {
-                BodyStorage::seed(
-                    &mut body,
-                    &mut ledger,
-                    &mut credit::Disabled,
-                    NonEmpty::try_new(Shared::<resident::State<'_>>::from(source.into_shared()))
-                        .expect("nonempty retained input"),
-                )
-            }
-            .is_ok()
-        );
+        let input = NonEmpty::try_new(source.into_shared().into()).expect("nonempty input");
+        let body = Ingress::try_three(3, &mut ledger, &mut credit::Disabled, input).expect("body");
         let mut event = Released {
             pool: &pool,
             available: None,

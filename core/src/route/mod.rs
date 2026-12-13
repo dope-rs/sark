@@ -1,7 +1,7 @@
 use crate::body::{admit, flow};
-use o3::{buffer::storage, mem::slot};
+use o3::buffer::storage;
 use sark_http::request::{self, Id, Source};
-use std::convert::Infallible;
+use std::{borrow::Borrow, convert::Infallible, marker::PhantomData, mem, ops};
 
 use crate::request::{Projection, Values, frame::proof};
 
@@ -14,23 +14,25 @@ pub use error::Error;
 pub use input::Input;
 pub use never::Never;
 pub use reject::Reject;
+pub mod fault;
 pub mod field;
 pub mod guard;
-pub mod raw;
 
 use field::query::{self, Discard};
 
 /// Wire-level request schema shared by every transport and execution mode.
 pub trait Schema: request::Fields + Sized {
     type Query: query::Fields<Self>;
-    type RawParams: RawParams;
-    type Body: for<'d> flow::raw::Buffer<'d>;
+    type RawParams: Copy;
+    type Body: for<'d> flow::Buffer<'d>;
     type Head: Projection<Self>;
-    type Frame: proof::Proof;
+    type Frame: proof::Bind<Self::RawParams, Self::RawHeaders>;
     type View<'req, 'd, O: Source + 'req, B>
     where
         'd: 'req;
 
+    /// Canonically sorted request path-field names.
+    const PATH_NAMES: &'static [&'static [u8]] = &[];
     /// Whether the generated handler projects the effective request
     /// authority and therefore requires compressed protocols to retain it.
     const AUTHORITY: bool = false;
@@ -59,7 +61,7 @@ pub trait Project<'d, B, Ranges: Copy + 'd = ()>: Schema {
 
 pub trait Own<'d, I: Copy = (), R: Copy = ()>: Schema {
     type Fields;
-    type Codec: flow::raw::Codec<'d>;
+    type Codec: flow::Codec<'d>;
     type Ready;
     type Error;
 
@@ -75,27 +77,79 @@ pub trait Own<'d, I: Copy = (), R: Copy = ()>: Schema {
 
     fn finish<A: Copy>(
         fields: Self::Fields,
-        body: slot::Occupied<'_, flow::raw::Receiver<'d, Self::Codec, I, R, admit::Finished, A>>,
-        part: <Self::Codec as flow::raw::Codec<'d>>::Part,
+        body: impl Borrow<flow::Receiver<'d, Self::Codec, I, R, admit::Finished, A>>
+        + Into<flow::Receiver<'d, Self::Codec, I, R, admit::Finished, A>>,
+        part: <Self::Codec as flow::Codec<'d>>::Part,
         id: Id<'d>,
     ) -> Self::Ready;
 }
 
-pub trait RawParams: Copy {
-    type Captures;
-
-    /// Canonically sorted request path-field names.
-    const PATH_NAMES: &'static [&'static [u8]];
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PathCapture {
+    start: usize,
+    end: usize,
 }
 
-/// Raw path fields constructed directly from a trusted route match.
-pub trait Params: RawParams {
-    fn from_match(captures: Self::Captures) -> Self;
+impl PathCapture {
+    pub fn new(target: &[u8], range: ops::Range<usize>) -> Option<Self> {
+        let ops::Range { start, end } = range;
+        target.get(start..end)?;
+        Some(Self { start, end })
+    }
+
+    pub(crate) const fn range(self) -> ops::Range<usize> {
+        self.start..self.end
+    }
+
+    #[doc(hidden)]
+    pub const fn mismatch(expected: &[&[u8]], actual: &[&[u8]]) -> Option<usize> {
+        let mut field = 0;
+        while field < expected.len() && field < actual.len() {
+            if expected[field].len() != actual[field].len() {
+                return Some(field);
+            }
+            let mut byte = 0;
+            while byte < expected[field].len() {
+                if expected[field][byte] != actual[field][byte] {
+                    return Some(field);
+                }
+                byte += 1;
+            }
+            field += 1;
+        }
+        if expected.len() == actual.len() {
+            None
+        } else {
+            Some(field)
+        }
+    }
 }
 
-impl RawParams for () {
-    type Captures = ();
-    const PATH_NAMES: &'static [&'static [u8]] = &[];
+const _: () = {
+    assert!(mem::size_of::<PathCapture>() == 2 * mem::size_of::<usize>());
+    assert!(!mem::needs_drop::<PathCapture>());
+};
+
+pub struct Captures<R, const N: usize> {
+    pub(crate) values: [PathCapture; N],
+    schema: PhantomData<fn(R) -> R>,
+}
+
+impl<R, const N: usize> Copy for Captures<R, N> {}
+
+impl<R, const N: usize> Clone for Captures<R, N> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R, const N: usize> From<[PathCapture; N]> for Captures<R, N> {
+    fn from(values: [PathCapture; N]) -> Self {
+        Self {
+            values,
+            schema: PhantomData,
+        }
+    }
 }
 
 impl Schema for () {
@@ -104,7 +158,7 @@ impl Schema for () {
     type Query = Discard;
     type RawParams = ();
     type Body = ();
-    type Frame = proof::Maybe;
+    type Frame = proof::Plan;
     type View<'req, 'd, O: Source + 'req, B>
         = ()
     where
@@ -150,7 +204,8 @@ impl<'d, I: Copy, R: Copy> Own<'d, I, R> for () {
     }
     fn finish<A: Copy>(
         _: (),
-        body: slot::Occupied<'_, flow::raw::Receiver<'d, Self::Codec, I, R, admit::Finished, A>>,
+        body: impl Borrow<flow::Receiver<'d, Self::Codec, I, R, admit::Finished, A>>
+        + Into<flow::Receiver<'d, Self::Codec, I, R, admit::Finished, A>>,
         _: (),
         _: Id<'d>,
     ) {

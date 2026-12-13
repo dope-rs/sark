@@ -1,20 +1,17 @@
 //! JSON decoding contracts.
 
-use std::{mem::MaybeUninit, num::NonZero};
+use std::{num::NonZero, task::Poll};
 
-use o3::{buffer::storage, mem::slot};
+use o3::buffer::storage;
 
-use crate::{
-    segment::{self, Nested, Outcome},
-    writing,
-};
+use crate::{segment, segment::Materialize, writing};
 
 /// Remaining containers below the current typed object; the root object is excluded.
 #[derive(Clone, Copy, Debug)]
 pub struct Depth(u8);
 
 impl Depth {
-    pub const ROOT: Self = Self(crate::nesting::MAX_DEPTH as u8);
+    pub const ROOT: Self = Self(crate::input::MAX_DEPTH as u8);
 
     pub fn child(self) -> crate::Result<Self> {
         Ok(Self(self.nonzero()?.get() - 1))
@@ -48,13 +45,10 @@ pub trait Decode: Sized {
 
 impl<T: segment::Decode> Decode for Vec<T> {
     fn decode<'a>(input: storage::Shared) -> Result<Self, Error<'a>> {
-        let mut storage = MaybeUninit::uninit();
-        let mut decoder = slot::Vacant::new(&mut storage).insert(Nested::<T>::try_json(input)?);
+        let mut decoder = segment::Nested::<T>::try_json(input)?;
         loop {
-            match segment::raw::Materialize::step(decoder, NonZero::<usize>::MAX) {
-                Outcome::Pending(next) => decoder = next,
-                Outcome::Ready(values) => return Ok(values),
-                Outcome::Failed(error) => return Err(error),
+            if let Poll::Ready(result) = decoder.step(NonZero::<usize>::MAX) {
+                return result;
             }
         }
     }

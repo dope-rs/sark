@@ -55,17 +55,15 @@ pub trait Body<'d, Ranges: Copy + 'd = ()>: Sized + Sealed {
     }
 
     #[doc(hidden)]
-    fn store<'place, const DEFERRED_FIXED: bool, S, D: Destination<'place, 'd, S, Ranges>>(
+    fn store<'place, const DEFERRED: bool, S, D: Destination<'place, 'd, S, Ranges>>(
         body: Self::Prepared,
         place: D::Place,
         current: Option<Id<'d>>,
     ) -> D::Stored {
         match body.into() {
-            Some(owner) => {
-                <Self::Storage as Store<'d, Ranges, Self>>::place::<DEFERRED_FIXED, S, D>(
-                    owner, place, current,
-                )
-            }
+            Some(owner) => <Self::Storage as Store<'d, Ranges, Self>>::place::<DEFERRED, S, D>(
+                owner, place, current,
+            ),
             None => D::empty(place),
         }
     }

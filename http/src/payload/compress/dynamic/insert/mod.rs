@@ -1,100 +1,77 @@
+use o3::depot::map::ledger;
+
+use crate::field::metadata::block;
+
 mod draft;
 mod name;
 pub mod stages;
-mod state;
 mod value;
 pub mod write;
 mod writer;
 
 pub use draft::Draft;
 pub use name::Name;
-pub(crate) use state::State;
 pub use value::Value;
 pub use writer::Writer;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Capacity {
-    pub required: usize,
-    pub limit: usize,
+#[derive(Default)]
+pub struct State {
+    name: block::Scan,
+    value: block::Value,
+    proof: block::Name,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Range {
-    requested: usize,
-    start: u32,
-    end: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Span {
-    start: u32,
-    extent: u32,
-    capacity: u32,
+impl State {
+    fn scan<S: write::Phase>(&mut self) -> &mut S {
+        S::scan(&mut self.name, &mut self.value)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Capacity { required: usize, limit: usize },
     Index { index: usize, len: usize },
-    Length { len: usize, additional: usize },
     Name { actual: usize, limit: usize },
-    Range(Range),
-    Span(Span),
+    Range(ledger::Range),
 }
 
-impl Range {
-    pub(in crate::payload::compress::dynamic) const fn new(
-        value: usize,
-        start: u32,
-        end: u32,
-    ) -> Self {
-        Self {
-            requested: value,
-            start,
-            end,
+impl From<ledger::Capacity> for Error {
+    fn from(ledger::Capacity { required, limit }: ledger::Capacity) -> Self {
+        Self::Capacity { required, limit }
+    }
+}
+
+impl From<ledger::Index> for Error {
+    fn from(ledger::Index { index, len }: ledger::Index) -> Self {
+        Self::Index { index, len }
+    }
+}
+
+impl From<ledger::Prefix> for Error {
+    fn from(ledger::Prefix { actual, limit }: ledger::Prefix) -> Self {
+        Self::Name { actual, limit }
+    }
+}
+
+impl From<ledger::CopyError> for Error {
+    fn from(error: ledger::CopyError) -> Self {
+        match error {
+            ledger::CopyError::Capacity(error) => error.into(),
+            ledger::CopyError::Index(error) => error.into(),
         }
     }
-
-    pub const fn requested(self) -> usize {
-        self.requested
-    }
-
-    pub const fn start(self) -> usize {
-        self.start as usize
-    }
-
-    pub const fn end(self) -> usize {
-        self.end as usize
-    }
 }
 
-impl Span {
-    pub(in crate::payload::compress::dynamic) const fn new(
-        start: u32,
-        extent: u32,
-        capacity: u32,
-    ) -> Self {
-        Self {
-            start,
-            extent,
-            capacity,
+impl From<ledger::ReplaceError> for Error {
+    fn from(error: ledger::ReplaceError) -> Self {
+        match error {
+            ledger::ReplaceError::Capacity(error) => error.into(),
+            ledger::ReplaceError::Prefix(error) => error.into(),
         }
     }
-
-    pub const fn start(self) -> usize {
-        self.start as usize
-    }
-
-    pub const fn extent(self) -> usize {
-        self.extent as usize
-    }
-
-    pub const fn capacity(self) -> usize {
-        self.capacity as usize
-    }
 }
 
-const _: () = assert!(core::mem::size_of::<Capacity>() == 2 * core::mem::size_of::<usize>());
-const _: () = assert!(core::mem::size_of::<Range>() == 2 * core::mem::size_of::<usize>());
-const _: () = assert!(core::mem::size_of::<Span>() == 3 * core::mem::size_of::<u32>());
-const _: () = assert!(core::mem::size_of::<Error>() <= 3 * core::mem::size_of::<usize>());
+const _: () = {
+    assert!(size_of::<State>() == size_of::<u32>());
+    assert!(size_of::<Error>() <= 3 * size_of::<usize>());
+};

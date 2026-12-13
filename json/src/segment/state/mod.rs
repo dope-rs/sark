@@ -1,10 +1,10 @@
 use std::ops;
 
-use o3::{buffer::storage, mem::slice::Ext as _};
+use o3::buffer::storage;
 
 use crate::{
     Nesting,
-    segment::{Atom, Cursor, Field, Projection, ValueKind, cursor::Span},
+    segment::{Atom, Cursor, Entry, Field, Projection, ValueKind, cursor::Span},
     source::string::Scan,
 };
 
@@ -19,63 +19,44 @@ pub(super) enum Stored {
     Decoded(storage::Shared),
 }
 
-pub(super) struct Value {
-    pub(super) stored: Stored,
-    pub(super) kind: ValueKind,
-}
-
-impl Value {
-    pub(super) fn original(&self) -> Option<ops::Range<usize>> {
-        match &self.stored {
-            Stored::Bytes(span) | Stored::Frame(span) | Stored::Segments(span) => {
-                Some(span.start.absolute..span.end)
-            }
-            _ => None,
-        }
-    }
-}
-
 pub(super) enum Capture {
-    Scalar(Option<usize>),
-    Bytes(usize, Cursor),
-    Frame(usize, Cursor),
-    Segments(usize, Cursor),
+    Scalar,
+    Bytes(Cursor),
+    Frame(Cursor),
+    Segments(Cursor),
 }
 
 impl Capture {
     pub(super) fn new<const ROW: bool>(
-        field: Option<usize>,
-        mode: Projection,
+        mode: Option<Projection>,
+        byte: u8,
         cursor: Cursor,
         origin: &Cursor,
     ) -> Self {
-        let Some(field) = field else {
-            return Self::Scalar(None);
-        };
         let start = || if ROW { cursor.relative(origin) } else { cursor };
         match mode {
-            Projection::None | Projection::Scalar => Self::Scalar(Some(field)),
-            Projection::Bytes => Self::Bytes(field, start()),
-            Projection::Frame => Self::Frame(field, start()),
-            Projection::Segments => Self::Segments(field, start()),
+            Some(Projection::Bytes) => Self::Bytes(start()),
+            Some(Projection::Frame) if byte == b'"' => Self::Frame(start()),
+            Some(Projection::Segments) => Self::Segments(start()),
+            _ => Self::Scalar,
         }
     }
 
-    pub(super) fn finish(self, end: usize, kind: ValueKind) -> Option<(usize, Value)> {
+    pub(super) fn finish(self, end: usize, kind: ValueKind) -> Entry {
         let span = |start| Span { start, end };
-        let (field, stored) = match self {
-            Self::Scalar(field) => (field?, Stored::None),
-            Self::Bytes(field, start) => (field, Stored::Bytes(span(start))),
-            Self::Frame(field, start) => (field, Stored::Frame(span(start))),
-            Self::Segments(field, start) => (field, Stored::Segments(span(start))),
+        let stored = match self {
+            Self::Scalar => Stored::None,
+            Self::Bytes(start) => Stored::Bytes(span(start)),
+            Self::Frame(start) => Stored::Frame(span(start)),
+            Self::Segments(start) => Stored::Segments(span(start)),
         };
-        Some((field, Value { stored, kind }))
+        Entry { stored, kind }
     }
 
     fn pin(&self, end: usize) -> Pin {
         match self {
-            Self::Scalar(_) => Pin::Free,
-            Self::Bytes(_, start) | Self::Frame(_, start) | Self::Segments(_, start) => {
+            Self::Scalar => Pin::Free,
+            Self::Bytes(start) | Self::Frame(start) | Self::Segments(start) => {
                 Pin::Range(start.absolute..end)
             }
         }
@@ -115,11 +96,7 @@ impl State<'_> {
             | Self::NameStart
             | Self::Colon(_)
             | Self::ValueStart(_)
-            | Self::Trailing => {
-                chunk
-                    .split_while(|byte| crate::input::is_whitespace(*byte))
-                    .0
-            }
+            | Self::Trailing => crate::input::leading(chunk),
             Self::Name(name) => name.skip(chunk, first),
             Self::String { string, .. } => string.skip(chunk),
             Self::Compound { nesting, .. } => nesting.skip(chunk),

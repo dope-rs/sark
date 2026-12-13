@@ -6,32 +6,21 @@ use common::members::{
 use common::nested::Rating;
 use dope_test::alloc::Tracker;
 use sark_json::parsing::Decode as _;
-use sark_json::writing::{TryEncode as _, TrySize as _};
+use sark_json::writing::{Members, TryEncode, TrySize};
 
 #[global_allocator]
 static ALLOCATOR: Tracker = Tracker::new();
 
-#[test]
-fn generic_members() {
-    let value = Generic::<8> {
-        price: Price {
-            price: 3,
-            quantity: 4,
-        },
-        token: sark_json::Text::try_new(sark_json::Token::default()).expect("text"),
-    };
-    assert_eq!(
-        value.try_encode().expect("encode"),
-        br#"{"price":3,"quantity":4,"token":""}"#
-    );
-    let joined = Joined {
-        id: 7,
-        fields: value,
-    };
-    assert_eq!(
-        joined.try_encode().expect("joined"),
-        br#"{"id":7,"price":3,"quantity":4,"token":""}"#
-    );
+fn joined<T: Members + TryEncode + TrySize>(fields: T, expected: &[u8]) {
+    let (wire, usage) = Tracker::usage(|| fields.try_encode().expect("encode"));
+    assert_eq!(wire, expected);
+    assert_eq!(fields.try_size().expect("size"), expected.len());
+    assert_eq!(usage, (1, expected.len()));
+    let value = Joined { id: 7, fields };
+    assert_eq!(value.try_size().expect("size"), 7 + expected.len());
+    let wire = value.try_encode().expect("joined");
+    assert_eq!(&wire[..8], b"{\"id\":7,");
+    assert_eq!(&wire[8..], &expected[1..]);
 }
 
 #[test]
@@ -70,29 +59,25 @@ fn flattens_borrowed_item() {
 
 #[test]
 fn composes_first_and_last() {
+    let price = Price {
+        price: 3,
+        quantity: 4,
+    };
+    let value = Generic::<8> {
+        price,
+        token: sark_json::Text::try_new(sark_json::Token::default()).expect("text"),
+    };
+    joined(value, br#"{"price":3,"quantity":4,"token":""}"#);
     let name = String::from("offer");
     let envelope = Envelope {
         offer: Offer {
-            price: Price {
-                price: 3,
-                quantity: 4,
-            },
+            price,
             name: sark_json::Text::from(name.as_str()),
             rating: Rating { score: 5, count: 6 },
         },
     };
-    let expected = br#"{"price":3,"quantity":4,"name":"offer","score":5,"count":6}"#;
-    let (wire, (allocs, bytes)) = Tracker::usage(|| envelope.try_encode().expect("encode"));
-    assert_eq!(wire, expected);
-    assert_eq!(envelope.try_size().expect("size"), expected.len());
-    assert_eq!((allocs, bytes), (1, expected.len()));
-
-    let joined = Joined {
-        id: 7,
-        fields: envelope,
-    };
-    assert_eq!(joined.try_size().expect("size"), 7 + expected.len());
-    let wire = joined.try_encode().expect("joined");
-    assert_eq!(&wire[..8], b"{\"id\":7,");
-    assert_eq!(&wire[8..], &expected[1..]);
+    joined(
+        envelope,
+        br#"{"price":3,"quantity":4,"name":"offer","score":5,"count":6}"#,
+    );
 }

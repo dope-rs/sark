@@ -1,6 +1,6 @@
 pub mod common;
 
-use std::ops;
+use std::{iter, ops};
 
 use common::wire::base64::VECTORS;
 use o3::buffer::write::Reserved;
@@ -35,27 +35,23 @@ fn matches_all_overlaps() {
         let raw = (0..raw_len)
             .map(|index| (index * 37 % 256) as u8)
             .collect::<Vec<_>>();
-        for encoder in [Encoder::new(&raw), Encoder::padded(&raw)] {
+        let padded = (!raw.len().is_multiple_of(3)).then_some(Encoder::padded(&raw));
+        for encoder in iter::once(Encoder::new(&raw)).chain(padded) {
             let mut encoded = Vec::with_capacity(encoder.encoded_len());
             encoder.try_write(&mut encoded).expect("field emission");
             assert_eq!(Encoded::new(&encoded).decoded_len(), Ok(raw.len()));
-            let ranges = [
-                (32, 0),
-                (17, 0),
-                (17, 16),
-                (17, 17),
-                (17, 18),
-                (17, 19),
-                (17, 17 + encoded.len() / 2),
-                (17, 18 + encoded.len()),
-            ];
-            for (source, dst) in ranges {
+            let fixed = [(32, 0), (17, 0), (17, 16), (17, 17), (17, 18), (17, 19)];
+            let later = [17 + encoded.len() / 2, 18 + encoded.len()]
+                .into_iter()
+                .filter(|&dst| dst > 19)
+                .map(|dst| (17, dst));
+            for (source, dst) in fixed.into_iter().chain(later) {
                 let src_end = source + encoded.len();
                 let dst_end = dst + raw.len();
                 let mut owner = vec![0xa5; src_end.max(dst_end) + 17];
                 owner[source..src_end].copy_from_slice(&encoded);
                 assert!(Decoder::new(&mut owner).decode(source..src_end, dst) == Ok(raw.len()));
-                assert_eq!(&owner[dst..dst + raw.len()], raw);
+                assert_eq!(&owner[dst..dst_end], raw);
             }
         }
     }
@@ -130,20 +126,14 @@ fn reports_storage_bounds() {
                 capacity: 4,
             })
     );
-    assert!(
-        Decoder::new(&mut owner).decode(0..4, 2)
-            == Err(Error::Output {
-                start: 2,
+    for start in [2, usize::MAX] {
+        assert_eq!(
+            Decoder::new(&mut owner).decode(0..4, start),
+            Err(Error::Output {
+                start,
                 len: 3,
                 capacity: 4,
             })
-    );
-    assert!(
-        Decoder::new(&mut owner).decode(0..4, usize::MAX)
-            == Err(Error::Output {
-                start: usize::MAX,
-                len: 3,
-                capacity: 4,
-            })
-    );
+        );
+    }
 }

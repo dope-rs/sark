@@ -14,6 +14,10 @@ impl Policy {
         Self { mode }
     }
 
+    pub const fn allows_gzip(&self) -> bool {
+        matches!(self.mode, Mode::Gzip | Mode::RequiredGzip)
+    }
+
     pub const fn is_required(&self) -> bool {
         matches!(self.mode, Mode::RequiredGzip)
     }

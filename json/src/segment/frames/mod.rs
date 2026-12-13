@@ -1,10 +1,20 @@
-use std::marker;
+use std::{
+    marker, mem,
+    num::NonZero,
+    ops::ControlFlow,
+    task::{Poll, ready},
+};
 
-use o3::buffer::{resident, storage};
+use o3::{
+    alloc::{self, Global},
+    buffer::storage,
+};
 use sark_http::request;
 
 use crate::{
-    Nesting, Plain, Raw, Text,
+    Error, Nesting, Plain, Raw, Text,
+    input::is_delimiter,
+    parsing,
     segment::{self, Atom, Cursor, Sequence, cursor::Replay, input::Input},
     source::string::Scan,
 };
@@ -25,8 +35,8 @@ pub enum Mode {
 /// Bytes admitted by this array's selected grammar, before owner binding.
 #[repr(transparent)]
 pub struct Captured<F> {
-    pub(in crate::segment) bytes: storage::Shared,
-    pub(in crate::segment) marker: marker::PhantomData<F>,
+    bytes: storage::Shared,
+    marker: marker::PhantomData<F>,
 }
 
 /// The admitted byte domain selected for each array element.
@@ -88,15 +98,15 @@ impl<'d> Capture<request::Id<'d>> for Raw<storage::Shared> {
 /// Copy states replay only a completed string's content in this same immutable
 /// input. Their cursor and end stay with that input across budget yields.
 pub struct Frames<'d, C: Context = (), F: Capture<C> = Text<storage::Shared>> {
-    pub(in crate::segment) input: Input<'d>,
-    pub(in crate::segment) cursor: Cursor,
-    pub(in crate::segment) state: State,
-    pub(in crate::segment) values: Vec<F::Value>,
-    pub(in crate::segment) context: C,
+    input: Input<'d>,
+    cursor: Cursor,
+    state: State,
+    values: Vec<F::Value>,
+    context: C,
     marker: marker::PhantomData<F>,
 }
 
-pub(in crate::segment) enum State {
+enum State {
     Array(Sequence),
     String { start: Cursor, string: Scan },
     Atom { start: Cursor, atom: Atom },
@@ -105,25 +115,170 @@ pub(in crate::segment) enum State {
     Failed(Option<crate::Error>),
 }
 
-impl<'d> Frames<'d> {
-    pub fn from_scoped(input: Vec<storage::Shared<resident::State<'d>>>) -> crate::Result<Self> {
-        Ok(Self::with_input(Input::new(input)?, ()))
-    }
-}
-
 impl<'d, C: Context, F: Capture<C>> Frames<'d, C, F> {
     pub fn admitted(input: segment::Admitted<'d>, context: C) -> Self {
-        Self::with_input(input.input, context)
-    }
-
-    fn with_input(input: Input<'d>, context: C) -> Self {
         Self {
-            input,
+            input: input.input,
             cursor: Cursor::new(),
             state: State::Array(Sequence::Leading),
             values: Vec::new(),
             context,
             marker: marker::PhantomData,
+        }
+    }
+
+    fn capture(&mut self, start: Cursor, end: usize, removed: usize) -> crate::Result<()> {
+        let len = end - start.absolute;
+        let slot =
+            alloc::raw::Vacant::try_one::<true>(&mut self.values).map_err(Error::Allocation)?;
+        let owned = if removed == 0 {
+            start.try_own(&self.input, len)?
+        } else {
+            None
+        };
+        self.state = if let Some(shared) = owned {
+            Self::store(slot, self.context, shared)
+        } else {
+            let output = Global.try_vec(len - removed).map_err(Error::Allocation)?;
+            State::Copy(Replay::new(start, end, output, removed != 0))
+        };
+        Ok(())
+    }
+
+    fn store(slot: alloc::raw::Vacant<'_, F::Value>, context: C, bytes: storage::Shared) -> State {
+        slot.insert(F::bind(
+            context,
+            Captured {
+                bytes,
+                marker: marker::PhantomData,
+            },
+        ));
+        State::Array(Sequence::Delimiter)
+    }
+
+    fn advance(&mut self, budget: NonZero<usize>) -> crate::Result<ControlFlow<Vec<F::Value>>> {
+        let mut left = budget.get();
+        while let Some(budget) = NonZero::new(left) {
+            let input = &mut self.input;
+            match &mut self.state {
+                State::Failed(_) => break,
+                State::Array(seq) => {
+                    let (byte, start) = match seq.next(&mut self.cursor, input, &mut left)? {
+                        Poll::Pending => break,
+                        Poll::Ready(None) => {
+                            return Ok(ControlFlow::Break(mem::take(&mut self.values)));
+                        }
+                        Poll::Ready(Some(element)) => element,
+                    };
+                    if byte == b'"' {
+                        self.state = State::String {
+                            start: if F::MODE == Mode::Raw {
+                                start
+                            } else {
+                                self.cursor
+                            },
+                            string: Scan::new(input.is_admitted()),
+                        };
+                    } else if F::MODE != Mode::Raw {
+                        return Err(Error::Invalid);
+                    } else if matches!(byte, b'{' | b'[') {
+                        let nesting = if input.is_admitted() {
+                            Nesting::admitted()
+                        } else {
+                            Nesting::start(byte)?
+                        };
+                        self.state = State::Compound { start, nesting };
+                    } else {
+                        let atom = Atom::new(byte, false)?;
+                        self.state = State::Atom { start, atom };
+                    }
+                }
+                State::String { start, string } => {
+                    let (byte, advance) = self.cursor.read(input).ok_or(Error::Invalid)?;
+                    let decoded = string.step(byte)?;
+                    if decoded.is_none() {
+                        let (end, removed) = match F::MODE {
+                            Mode::Raw => (self.cursor.absolute + 1, 0),
+                            Mode::Plain if string.removed() != 0 => {
+                                return Err(Error::Invalid);
+                            }
+                            Mode::Plain | Mode::Frame => (self.cursor.absolute, string.removed()),
+                        };
+                        self.cursor.advance(advance);
+                        left -= 1;
+                        let start = *start;
+                        self.capture(start, end, removed)?;
+                    } else {
+                        self.cursor.advance(advance);
+                        left -= 1;
+                    }
+                }
+                State::Atom { start, atom } => {
+                    let (byte, advance) = self.cursor.read(input).ok_or(Error::Invalid)?;
+                    if is_delimiter(byte) {
+                        atom.finish::<()>()?;
+                        let start = *start;
+                        self.capture(start, self.cursor.absolute, 0)?;
+                    } else {
+                        *atom = atom.step(byte)?;
+                        self.cursor.advance(advance);
+                        left -= 1;
+                    }
+                }
+                State::Compound { start, nesting } => {
+                    if self.cursor.compound(input, nesting, &mut left)? {
+                        let start = *start;
+                        self.capture(start, self.cursor.absolute, 0)?;
+                    }
+                }
+                State::Copy(replay) => {
+                    if replay.is_done() {
+                        let shared = replay.try_finish()?;
+                        let slot = alloc::raw::Vacant::new(&mut self.values);
+                        self.state = Self::store(slot, self.context, shared);
+                    } else {
+                        let copied = replay.try_copy(input, budget)?;
+                        left -= copied.get();
+                    }
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
+impl<'d, C: Context, F: Capture<C>> segment::Materialize<'d, Vec<F::Value>> for Frames<'d, C, F> {
+    fn release(&mut self, budget: &mut usize) -> Poll<()> {
+        if !matches!(self.state, State::Failed(_)) {
+            self.state = State::Failed(None);
+        }
+        while !self.values.is_empty() {
+            if *budget == 0 {
+                return Poll::Pending;
+            }
+            drop(self.values.pop());
+            *budget -= 1;
+        }
+        self.input.release(budget)
+    }
+
+    fn step(&mut self, budget: NonZero<usize>) -> Poll<Result<Vec<F::Value>, parsing::Error<'d>>> {
+        if matches!(self.state, State::Failed(_)) {
+            ready!(self.release(&mut budget.get()));
+            if let State::Failed(error) = &mut self.state
+                && let Some(error) = error.take()
+            {
+                return Poll::Ready(Err(error.into()));
+            }
+            return Poll::Pending;
+        }
+        match self.advance(budget) {
+            Ok(ControlFlow::Continue(())) => Poll::Pending,
+            Ok(ControlFlow::Break(values)) => Poll::Ready(Ok(values)),
+            Err(error) => {
+                self.state = State::Failed(Some(error));
+                Poll::Pending
+            }
         }
     }
 }

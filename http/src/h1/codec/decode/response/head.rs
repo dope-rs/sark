@@ -1,13 +1,12 @@
 use std::num::NonZero;
 
-use o3::alloc::{self, BoxSliceExt as _};
+use o3::alloc;
 
 use crate::{
     h1::{
         codec::decode::{
             chunks,
             response::{Collected, Error, Parsed},
-            sealed,
         },
         framing,
         head::{line::Version, response},
@@ -49,9 +48,7 @@ impl<'field> Head<List<'field>> {
         match self.payload {
             framing::ResponseBody::Chunked
             | framing::ResponseBody::Empty(framing::Empty::Chunked) => {
-                let Some(result) = sealed::chunks(body, chunks::Decoder::DEFAULT_MAX_BODY)
-                    .map_err(Error::Chunk)?
-                else {
+                let Some(result) = chunks::Decoder::collect(body).map_err(Error::Chunk)? else {
                     return if EOF {
                         Err(Error::Chunk(chunks::Error::Incomplete))
                     } else {
@@ -94,7 +91,7 @@ impl<'field> Head<List<'field>> {
     }
 
     pub(super) fn try_copy(self, body: &[u8]) -> Result<Collected<'field>, alloc::Exhausted> {
-        Ok(self.complete(Box::try_copy(body)?.into_vec(), List::new()))
+        Ok(self.complete(alloc::Global.try_copy(body)?.into_vec(), List::new()))
     }
 
     pub(super) fn complete<B>(self, body: B, trailers: List<'field>) -> Collected<'field, B> {

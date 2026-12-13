@@ -27,7 +27,6 @@ use crate::field::{
 #[derive(Debug)]
 pub enum Error {
     Plain(plain::Error),
-    Layout([usize; 3]),
     Prefix(storage::Tag, usize),
     Capacity {
         cause: consume::Error,
@@ -65,37 +64,30 @@ pub enum StringError {
     Store(Error),
 }
 
-pub trait Payload: Sized {
-    fn feed(
-        &mut self,
-        lease: &mut pool::Span,
-        cursor: &mut Cursor,
-        input: &[u8],
-    ) -> Result<(), StringError>;
-    fn cancel(self, lease: &mut pool::Span, scratch: &mut storage::Scratch);
+type Lease = pool::Field<{ storage::Tag::PREFIX_LEN }>;
+
+pub trait Payload<L = Lease>: Sized {
+    fn feed(&mut self, lease: &mut L, cursor: &mut Cursor, input: &[u8])
+    -> Result<(), StringError>;
+    fn cancel(self, lease: &mut L, scratch: &mut storage::Scratch);
 }
 
-pub trait Commit<S>: Payload {
-    fn commit<A: rules::Push>(
-        self,
-        state: &mut S,
-        lease: &mut pool::Span,
-        scratch: &mut storage::Scratch,
-    );
+pub trait Commit<S, L = Lease>: Payload<L> {
+    fn commit<A: rules::Push>(self, state: &mut S, lease: &mut L, scratch: &mut storage::Scratch);
 }
 
-impl Payload for Infallible {
-    fn feed(&mut self, _: &mut pool::Span, _: &mut Cursor, _: &[u8]) -> Result<(), StringError> {
+impl<L> Payload<L> for Infallible {
+    fn feed(&mut self, _: &mut L, _: &mut Cursor, _: &[u8]) -> Result<(), StringError> {
         match *self {}
     }
 
-    fn cancel(self, _: &mut pool::Span, _: &mut storage::Scratch) {
+    fn cancel(self, _: &mut L, _: &mut storage::Scratch) {
         match self {}
     }
 }
 
-impl<S> Commit<S> for Infallible {
-    fn commit<A: rules::Push>(self, _: &mut S, _: &mut pool::Span, _: &mut storage::Scratch) {
+impl<S, L> Commit<S, L> for Infallible {
+    fn commit<A: rules::Push>(self, _: &mut S, _: &mut L, _: &mut storage::Scratch) {
         match self {}
     }
 }
@@ -105,7 +97,7 @@ const _: () = assert!(mem::size_of::<Result<(), StringError>>() == mem::size_of:
 
 pub(super) fn push<P: rules::Plan, A: rules::Push>(
     state: &mut Decoder<P, impl block::Initial>,
-    lease: &mut pool::Span,
+    lease: &mut Lease,
     scratch: &mut storage::Scratch,
     decision: rules::Decision<P::Inspect>,
     name: record::Span<'_>,
@@ -115,7 +107,7 @@ pub(super) fn push<P: rules::Plan, A: rules::Push>(
     let value = field.span();
     match decision {
         rules::Decision::Discard(known) => {
-            state.retain::<A>(known, field, lease.as_slice(), scratch.authority());
+            state.retain::<A>(known, field, lease.owner().as_slice(), scratch.authority());
         }
         rules::Decision::Inspect(token, known) => {
             state.inspect::<A>(
@@ -123,7 +115,7 @@ pub(super) fn push<P: rules::Plan, A: rules::Push>(
                 name,
                 field,
                 indexing,
-                lease,
+                lease.owner(),
                 scratch.authority(),
             );
         }
@@ -138,7 +130,7 @@ pub(super) fn push<P: rules::Plan, A: rules::Push>(
                     record::Span::from_slice(scratch.authority()),
                     field.validation(),
                 ),
-                lease.as_slice(),
+                lease.owner().as_slice(),
                 scratch.authority(),
             );
             match keep {
@@ -146,7 +138,7 @@ pub(super) fn push<P: rules::Plan, A: rules::Push>(
                     head::Name::Authority,
                     rules::Store::Scratch,
                     0..scratch.authority().len(),
-                    lease,
+                    lease.owner(),
                 ),
                 rules::Retention::Discard => scratch.clear(),
             }
@@ -156,23 +148,19 @@ pub(super) fn push<P: rules::Plan, A: rules::Push>(
             let prefix = tag
                 .prefix_with(len, indexing)
                 .ok_or(Error::Prefix(tag, len))?;
-            let start = lease.len();
-            let end = start
-                .checked_add(storage::Tag::PREFIX_LEN)
-                .and_then(|offset| offset.checked_add(len))
-                .ok_or(Error::Layout([start, name.len(), len]))?;
-            let value_at = start + storage::Tag::PREFIX_LEN;
+            let lease = lease.reset();
+            let start = lease.len() + storage::Tag::PREFIX_LEN;
             let (first, second) = value.parts();
             let append =
                 pool::Append::try_prefixed(lease, prefix, [first, second]).map_err(Error::Write)?;
             let keep = if known == head::Name::Path && tag == storage::Tag::PATH {
-                state.path(value, value_at)
+                state.path(value, start..start + len)
             } else {
                 state.retain::<A>(known, field, append.as_slice(), scratch.authority())
             };
             if keep == rules::Retention::Retain {
                 append.commit();
-                state.store(known, rules::Store::Tagged(tag), value_at..end, lease);
+                state.store(known, rules::Store::Tagged(tag), start..lease.len(), lease);
             }
         }
     }

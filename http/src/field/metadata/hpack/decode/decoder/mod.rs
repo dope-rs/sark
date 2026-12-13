@@ -7,7 +7,7 @@ pub(in crate::field::metadata::hpack::decode) mod repr;
 use crate::{
     field::metadata::{
         block::{self, buffer},
-        map::record,
+        map::record::Span,
         section::rules,
     },
     payload::compress::dynamic,
@@ -31,11 +31,12 @@ pub(crate) struct Core {
 }
 
 impl Core {
-    pub(in crate::field::metadata::hpack::decode) fn field(
-        &self,
-        budget: &mut limit::Budget,
-    ) -> Result<(), decode::Error> {
-        budget.close_resize(self.required_resize)
+    pub(super) fn set_max_size(&mut self, table: &stages::Ready, n: usize) {
+        let limit = n.min(table.capacity());
+        self.max_size_setting = limit;
+        if limit < table.max_size() {
+            self.required_resize = Some(self.required_resize.map_or(limit, |old| old.min(limit)));
+        }
     }
 
     pub(in crate::field::metadata::hpack::decode) fn check_resize(
@@ -81,10 +82,6 @@ impl Core {
 }
 
 impl Decoder {
-    pub(crate) fn budget(&self) -> limit::Budget {
-        limit::Budget::new(self.core.max_header_list_size)
-    }
-
     pub fn try_from(plan: plan::Plan<Staged>, initial: usize) -> Result<Self, alloc::Error> {
         let table = plan.try_table(initial)?;
         Ok(Self::from_table(table, initial))
@@ -106,24 +103,15 @@ impl Decoder {
     /// Applies an acknowledged maximum. The peer's next leading size update
     /// performs any required eviction before another field can be decoded.
     pub fn set_max_size(&mut self, n: usize) {
-        let limit = n.min(self.dyn_table.capacity());
-        self.core.max_size_setting = limit;
-        if limit < self.dyn_table.max_size() {
-            self.core.required_resize = Some(
-                self.core
-                    .required_resize
-                    .map_or(limit, |pending| pending.min(limit)),
-            );
-        }
-    }
-
-    pub(crate) fn finish(self) -> Result<Self, decode::Error> {
-        self.core.check_resize()?;
-        Ok(self)
+        self.core.set_max_size(&self.dyn_table, n);
     }
 
     pub fn set_max_list(&mut self, n: Option<usize>) {
         self.core.max_header_list_size = n;
+    }
+
+    pub fn dyn_len(&self) -> usize {
+        self.dyn_table.entry_count()
     }
 
     pub fn dyn_size(&self) -> usize {
@@ -134,14 +122,9 @@ impl Decoder {
         self.dyn_table.max_size()
     }
 
-    pub fn dyn_len(&self) -> usize {
-        self.dyn_table.entry_count()
-    }
-
-    pub fn dyn_get(&self, index: usize) -> Option<(record::Span<'_>, record::Span<'_>)> {
-        self.dyn_table
-            .field(index)
-            .map(|field| (field.name().span(), field.value()))
+    pub fn dyn_get(&self, index: usize) -> Option<(Span<'_>, Span<'_>)> {
+        let field = self.dyn_table.field(index)?;
+        Some((field.name, field.value))
     }
 
     pub fn discard(mut self, input: &[u8]) -> Result<Self, decode::Error> {

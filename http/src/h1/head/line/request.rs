@@ -4,24 +4,24 @@ use crate::{
     field::scan::{self, Bytes, Match},
     h1::{
         head::line::{
-            Capture, Cursor, Parts, Progress, Version, cursor::known, error, scan_target, sealed,
+            Capture, Columns, Cursor, Data, Parts, Progress, Summary, Version, cursor::known,
+            error, scan_target,
         },
         target,
     },
     method::Known,
-    request::{
-        query::{Entries, Uri},
-        span,
-    },
+    request::{query::Entries, span},
     uri::path,
 };
-use o3::buffer::{self, View, bytes::window::Snapshot, storage, write::Sink};
+use o3::buffer::{self, bytes::window::Snapshot, storage, write::Sink};
 
+#[derive(Copy)]
+pub struct Request<S, P = Columns>(storage::Line<S, P>);
 
-#[derive(Clone, Copy)]
-pub struct Request<S, P = Parts> {
-    pub(super) source: S,
-    pub(super) parts: P,
+impl<S: Copy, P: Copy> Clone for Request<S, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<S: buffer::raw::Source> Request<S> {
@@ -40,18 +40,20 @@ impl<S: buffer::raw::Source> Request<S> {
     ) -> Result<Option<Self>, error::Request> {
         let bytes = source.as_ref();
         let (method, target, first) = match known(bytes) {
-            Some((method, target, first)) => (Some(method), target, NonZero::<u32>::from(first)),
+            Some((method, target, first)) => (Some(method), target, span::Start::from(first)),
             None => {
                 let Some(start) = method_end(bytes)? else {
                     return Ok(None);
                 };
                 let target = bytes.get(start..).ok_or(error::Request::Syntax)?;
-                let first = u32::try_from(start).map_err(|_cause| error::Request::Syntax)?;
-                (None, target, NonZero::<u32>::MIN.saturating_add(first))
+                let first = span::Start::checked(start)
+                    .map_err(target::Error::Layout)
+                    .map_err(error::Request::Target)?;
+                (None, target, first)
             }
         };
         let matched = method.filter(|method| methods & method.bit() != 0);
-        let start = first.get() as usize - 1;
+        let start = first.offset() as usize;
         let (end, plan, rest) = match target.strip_prefix(b"/") {
             Some(path) if method != Some(Known::Connect) => {
                 let rest = scan::after::<{ scan::PATH }>(path);
@@ -93,76 +95,43 @@ impl<S: buffer::raw::Source> Request<S> {
             }
         };
         let Some(suffix) = rest.first_chunk() else {
-            let tail = rest.get(1..).unwrap_or_default();
-            return match tail.iter().position(|&byte| byte == b'\r') {
-                Some(at) if at + 1 != tail.len() => Err(error::Request::Syntax),
+            return match rest {
+                [_, text @ .., _] if text.contains(&b'\r') => Err(error::Request::Syntax),
                 _ => Ok(None),
             };
         };
         let version = version(suffix).ok_or(error::Request::Syntax)?;
-        let parts = Parts {
-            first,
-            end,
-            plan,
-            version,
-            matched,
-        };
-        Ok(Some(Self { source, parts }))
+        bind(source, first, end, plan, version, matched).map(Some)
     }
+}
 
-    pub fn matched(source: S, method: Known, path: usize) -> Option<Self> {
-        let first = NonZero::<u32>::MIN.saturating_add(method.as_str().len() as u32 + 1);
-        let end = u32::try_from(path).ok()?.checked_add(first.get() - 1)?;
-        let suffix = source.as_ref().get(end as usize..)?.first_chunk::<11>()?;
-        let [b' ', ..] = suffix else {
-            return None;
-        };
-        let version = version(suffix)?;
-        Some(Self {
-            source,
-            parts: Parts {
-                first,
-                end,
-                plan: None,
-                version,
-                matched: Some(method),
-            },
+pub(super) fn bind<S: buffer::raw::Source>(
+    source: S,
+    first: span::Start,
+    end: u32,
+    plan: Option<target::Target>,
+    version: Version,
+    matched: Option<Known>,
+) -> Result<Request<S>, error::Request> {
+    let mark = match plan.and_then(target::Target::query_span) {
+        Some(query) => Some(NonZero::new(query.start() as u32).ok_or(error::Request::Syntax)?),
+        None => None,
+    };
+    let parts = Parts {
+        route: plan.map(target::Target::route),
+        version,
+        matched,
+    };
+    storage::Line::try_new(source, first.0, end, mark, parts)
+        .map(Request)
+        .map_err(|rejected| {
+            let range = rejected.discard();
+            let (start, end) = (range.start(), range.end());
+            error::Request::Span(match end.checked_sub(start) {
+                Some(len) => span::Error::Bounds { start, len },
+                None => span::Error::Order { start, end },
+            })
         })
-    }
-
-    pub fn queried<C: Capture>(
-        source: S,
-        method: Known,
-        path: usize,
-        capture: Option<&mut C>,
-    ) -> Option<Self> {
-        let first = NonZero::<u32>::MIN.saturating_add(method.as_str().len() as u32 + 1);
-        let start = first.get() as usize - 1;
-        let target = source.as_ref().get(start..)?;
-        let (route, rest) = target.split_at_checked(path)?;
-        let [b'?', query @ ..] = rest else {
-            return None;
-        };
-        let from = NonZero::<usize>::MIN.saturating_add(path);
-        let mut entries = Uri::<true>::entries(query, start + from.get());
-        if let Some(capture) = capture {
-            capture.query(method, route, &mut entries);
-        }
-        let rest = entries.finish().ok()?;
-        let scan = path::Plan::new(target.len() - rest.len(), Some(from));
-        let (whole, plan) = target::Target::origin(scan, start).ok()?;
-        let version = version(rest.first_chunk()?)?;
-        Some(Self {
-            source,
-            parts: Parts {
-                first,
-                end: whole.end() as u32,
-                plan,
-                version,
-                matched: Some(method),
-            },
-        })
-    }
 }
 
 fn method_end(bytes: &[u8]) -> Result<Option<usize>, error::Request> {
@@ -205,76 +174,87 @@ impl<'a> Request<&'a [u8]> {
     }
 }
 
-impl<S, P: Borrow<Parts>> Deref for Request<S, P> {
+impl<S, P: Data> Deref for Request<S, P> {
     type Target = Parts;
 
     fn deref(&self) -> &Parts {
-        self.parts.borrow()
+        self.0.columns().borrow()
     }
 }
 
 impl<S, P> Request<S, P> {
     pub fn owner(&self) -> &S {
-        &self.source
+        self.0.source()
     }
 
     pub fn into_source(self) -> S {
-        self.source
+        self.0.into_source()
     }
 }
 
-impl<S: buffer::raw::Source, P: Borrow<Parts>> Request<S, P> {
-    pub fn request(&self) -> Request<&[u8], &Parts> {
-        Request {
-            source: self.source.as_ref(),
-            parts: self.parts.borrow(),
-        }
+impl<S, P: Data> From<&Request<S, P>> for Summary {
+    fn from(line: &Request<S, P>) -> Self {
+        Self(*line.0.columns().borrow())
+    }
+}
+
+impl<S, P: Data> Borrow<Columns> for Request<S, P> {
+    fn borrow(&self) -> &Columns {
+        self.0.columns().borrow()
+    }
+}
+
+impl<S: buffer::raw::Source, P: Data> Request<S, P> {
+    pub fn request(&self) -> Request<&[u8], &Columns> {
+        Request(self.0.borrow())
+    }
+
+    pub fn end(&self) -> usize {
+        self.0.columns().borrow().stop() as usize + 11
+    }
+
+    pub fn target_span(&self) -> span::Span {
+        self.0.columns().target_span()
+    }
+
+    pub fn plan(&self) -> target::Target {
+        self.0.columns().plan()
     }
 
     pub fn method(&self) -> &[u8] {
-        sealed::parts(self).0
+        self.0.borrow().pair().0
     }
 
     pub fn target(&self) -> &[u8] {
-        sealed::parts(self).1
+        self.0.borrow().pair().1
     }
 
     pub fn path(&self) -> Option<&[u8]> {
-        self.plan().route_path(self.source.as_ref())
+        self.plan().route_path(self.as_ref())
     }
 
     pub fn query(&self) -> Option<Entries<'_, true>> {
-        let (rest, start) = sealed::query(self)?;
+        let (rest, start) = self.0.borrow().marked()?;
         Some(Entries::decoded(rest, start))
     }
 
     pub fn authority(&self) -> Option<&[u8]> {
         self.plan()
             .authority()
-            .and_then(|span| span.get(self.source.as_ref()))
+            .and_then(|span| span.get(self.as_ref()))
     }
 
     pub fn try_snapshot<const MAX: usize>(
         &self,
         capacity: NonZero<usize>,
     ) -> Result<Request<Snapshot<MAX>>, storage::AllocError> {
-        let source = Snapshot::try_copy(self.source.as_ref(), capacity)?;
-        Ok(Request {
-            source,
-            parts: **self,
-        })
-    }
-}
-
-impl<const MAX: usize> Request<Snapshot<MAX>> {
-    pub fn view(&self) -> View<'_, Snapshot<MAX>> {
-        View::new(&self.source)
+        self.0.borrow().try_snapshot(capacity).map(Request)
     }
 }
 
 impl<S: buffer::raw::Source, P> AsRef<[u8]> for Request<S, P> {
     fn as_ref(&self) -> &[u8] {
-        self.source.as_ref()
+        self.owner().as_ref()
     }
 }
 
@@ -282,33 +262,16 @@ impl<const MAX: usize> Sink for Request<Snapshot<MAX>> {
     type Error = storage::AllocError;
 
     fn write_slice(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.source.write_slice(bytes)
+        self.0.write_slice(bytes)
     }
 
     fn write_slices<const N: usize>(&mut self, slices: [&[u8]; N]) -> Result<(), Self::Error> {
-        self.source.write_slices(slices)
+        self.0.write_slices(slices)
     }
 }
-
-// SAFETY: the private Snapshot retains the exact initialized source; shared access
-// preserves its prefix, and every write::Sink operation only appends.
-unsafe impl<const MAX: usize> buffer::raw::Source for Request<Snapshot<MAX>> {}
 
 impl<S> Borrow<Parts> for Request<S> {
     fn borrow(&self) -> &Parts {
-        &self.parts
-    }
-}
-
-impl<S: buffer::raw::Source, P: Borrow<Parts>, const MAX: usize>
-    TryFrom<(&Request<S, P>, NonZero<usize>)> for Request<Snapshot<MAX>>
-{
-    type Error = storage::AllocError;
-
-    fn try_from((line, capacity): (&Request<S, P>, NonZero<usize>)) -> Result<Self, Self::Error> {
-        Ok(Self {
-            source: Snapshot::try_copy(sealed::prefix(line), capacity)?,
-            parts: **line,
-        })
+        self.0.columns()
     }
 }

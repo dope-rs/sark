@@ -1,6 +1,6 @@
 use o3::{base::num::bounded, buffer::write};
 use sark_http::{
-    h1::codec::numbers::{Decimal, Wire as _},
+    h1::codec::numbers::Wire as _,
     payload::response::{Encode, Encoded},
 };
 
@@ -32,12 +32,12 @@ fn writes_bounded_decimal() {
 
     for value in 0..100 {
         let bound = bounded::raw::U32::<0, 99>::new(value).expect("decimal pair");
-        check(value, Decimal::short(bound));
+        check(value, write::Digits::short(bound));
     }
     for value in [
         19, 99, 100, 999, 1_000, 9_999, 10_000, 99_999, 100_000, 262_144,
     ] {
         let bound = bounded::raw::U32::<19, 262_144>::new(value).expect("gzip length");
-        check(value, Decimal::from_bounded(bound));
+        check(value, write::Digits::from_bounded(bound));
     }
 }

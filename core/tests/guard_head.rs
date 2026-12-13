@@ -1,51 +1,19 @@
 pub mod common;
 
-use common::requests::{GUARD_PATHS, ORIGIN_AUTHORITY};
-use sark_core::{request, route::guard::Head};
+use common::requests::GUARDS;
+use sark_core::{request::binding, route::guard::Head};
 use sark_http::{
     h1::target,
-    method::Method,
     request::{Form, Layout, span::Span},
 };
 
 #[test]
-fn omits_authority_path() {
-    let method = Method::CONNECT;
-    let bytes = ORIGIN_AUTHORITY;
-    let target = target::Target::parse(method.as_bytes(), bytes).expect("CONNECT target");
-    let span = Span::checked(0, bytes.len()).expect("authority span");
-    let layout = Layout::try_new(Form::Authority, span, None, None).expect("authority layout");
-    let retained = request::raw::Head::<_>::bind(bytes, layout).expect("retained head");
-
-    for head in [
-        Head::from_parts(
-            &method,
-            Form::Authority,
-            target.route_path(bytes),
-            target.authority().and_then(|span| span.get(bytes)),
-        ),
-        Head::from_parts(
-            &method,
-            retained.form(),
-            Some(retained.path()),
-            retained.authority(),
-        ),
-    ] {
-        assert!(head.path().is_none());
-        assert!(std::ptr::eq(
-            head.authority().expect("borrowed authority"),
-            bytes,
-        ));
-    }
-}
-
-#[test]
-fn keeps_star_and_extended() {
-    for (method, form, path) in GUARD_PATHS {
-        let span = Span::checked(0, path.len()).expect("target span");
+fn guard_paths() {
+    for (method, form, bytes) in GUARDS {
+        let span = Span::checked(0, bytes.len()).expect("target span");
         let route = (form == Form::Extended).then_some(span);
         let layout = Layout::try_new(form, span, None, route).expect("request layout");
-        let retained = request::raw::Head::<_>::bind(path, layout).expect("retained head");
+        let retained = binding::Head::<_>::bind(bytes, layout).expect("retained head");
         let head = Head::from_parts(
             &method,
             retained.form(),
@@ -53,6 +21,23 @@ fn keeps_star_and_extended() {
             retained.authority(),
         );
 
-        assert_eq!(head.path(), Some(path));
+        if form != Form::Authority {
+            assert_eq!(head.path(), Some(bytes));
+            continue;
+        }
+        let target = target::Target::parse(method.as_bytes(), bytes).expect("CONNECT target");
+        let parsed = Head::from_parts(
+            &method,
+            form,
+            target.route_path(bytes),
+            target.authority().and_then(|span| span.get(bytes)),
+        );
+        for guard in [parsed, head] {
+            assert!(guard.path().is_none());
+            assert!(std::ptr::eq(
+                guard.authority().expect("borrowed authority"),
+                bytes,
+            ));
+        }
     }
 }

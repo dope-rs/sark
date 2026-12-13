@@ -14,10 +14,6 @@ pub(in crate::segment) struct Prepared<'d, F: Layout> {
     pub(in crate::segment) retained: usize,
 }
 impl<'d, F: Layout> Prepared<'d, F> {
-    pub(in crate::segment) fn release(self) -> crate::segment::Release<'d, F> {
-        self.document.release()
-    }
-
     pub(in crate::segment) fn step<T: Decode<C, Fields = F>, C: Copy>(
         &mut self,
         budget: usize,

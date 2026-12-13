@@ -1,4 +1,4 @@
-use std::task::Poll;
+use std::{mem, task::Poll};
 
 use crate::Error;
 
@@ -19,6 +19,13 @@ pub struct Document<'d, F: Layout> {
 impl<'d, F: Layout> Document<'d, F> {
     pub(super) fn new(input: Input<'d>, fields: F) -> Self {
         Self { input, fields }
+    }
+
+    pub(super) fn take(&mut self) -> Self {
+        Self::new(
+            mem::replace(&mut self.input, Input::empty()),
+            mem::take(&mut self.fields),
+        )
     }
 
     /// Retires field slots and input owners within the remaining work budget.

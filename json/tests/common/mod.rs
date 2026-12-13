@@ -2,6 +2,10 @@ use o3::buffer::{
     resident,
     storage::{AllocError, Shared},
 };
+use sark_json::{
+    Error,
+    segment::{Decode, Decoder},
+};
 
 pub mod decode;
 pub mod encode;
@@ -16,16 +20,17 @@ pub mod values;
 pub enum SplitError {
     Position { split: usize, len: usize },
     Allocation(AllocError),
+    Decoder(Error),
 }
 
 pub trait Bytes {
     fn is_within(&self, owner: &[u8]) -> bool;
-    fn try_segments(&self) -> Result<Vec<Shared>, AllocError>;
-    fn try_scoped<'d>(
+    fn segments(&self) -> impl ExactSizeIterator<Item = Result<Shared, AllocError>>;
+    fn try_split<T: Decode>(&self, split: usize) -> Result<Decoder<'_, T>, SplitError>;
+    fn scoped<'d>(
         &self,
-        budget: &resident::Budget<'d>,
-    ) -> Result<Vec<Shared<resident::State<'d>>>, resident::AllocError>;
-    fn try_split(&self, split: usize) -> Result<Vec<Shared>, SplitError>;
+        budget: resident::Budget<'d>,
+    ) -> impl ExactSizeIterator<Item = Result<Shared<resident::State<'d>>, resident::AllocError>>;
 }
 
 impl Bytes for [u8] {
@@ -36,29 +41,30 @@ impl Bytes for [u8] {
         base <= start && start + self.len() <= end
     }
 
-    fn try_segments(&self) -> Result<Vec<Shared>, AllocError> {
-        self.chunks(1).map(Shared::try_copy).collect()
+    fn segments(&self) -> impl ExactSizeIterator<Item = Result<Shared, AllocError>> {
+        self.chunks(1).map(Shared::try_copy)
     }
 
-    fn try_scoped<'d>(
+    fn scoped<'d>(
         &self,
-        budget: &resident::Budget<'d>,
-    ) -> Result<Vec<Shared<resident::State<'d>>>, resident::AllocError> {
-        self.chunks(1)
-            .map(|bytes| resident::Exact::try_copy(*budget, bytes).map(resident::Exact::into_shared))
-            .collect()
+        budget: resident::Budget<'d>,
+    ) -> impl ExactSizeIterator<Item = Result<Shared<resident::State<'d>>, resident::AllocError>>
+    {
+        self.chunks(1).map(move |part| {
+            resident::Exact::try_slices(budget, [part]).map(resident::Exact::into_shared)
+        })
     }
 
-    fn try_split(&self, split: usize) -> Result<Vec<Shared>, SplitError> {
-        let (before, after) = self.split_at_checked(split).ok_or(SplitError::Position {
+    fn try_split<T: Decode>(&self, split: usize) -> Result<Decoder<'_, T>, SplitError> {
+        let parts = self.split_at_checked(split).ok_or(SplitError::Position {
             split,
             len: self.len(),
         })?;
-        [before, after]
-            .into_iter()
-            .filter(|segment| !segment.is_empty())
-            .map(Shared::try_copy)
-            .collect::<Result<_, _>>()
-            .map_err(SplitError::Allocation)
+        let copy = |bytes| Shared::try_copy(bytes).map_err(SplitError::Allocation);
+        match parts {
+            ([], part) | (part, []) => Decoder::new([copy(part)?]),
+            (first, last) => Decoder::new([copy(first)?, copy(last)?]),
+        }
+        .map_err(SplitError::Decoder)
     }
 }

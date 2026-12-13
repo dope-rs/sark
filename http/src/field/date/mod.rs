@@ -13,6 +13,7 @@ use crate::{
         Entry, Sink, Source,
         metadata::{map::record, section::ListSize},
     },
+    h1::codec::numbers,
     payload::compress::dynamic::ENTRY_OVERHEAD,
 };
 
@@ -61,13 +62,45 @@ impl Value for Omit {
 #[repr(transparent)]
 pub struct Stamp([u8; 29]);
 
+const DAYS: [[u8; 3]; 7] = [
+    *b"Thu", *b"Fri", *b"Sat", *b"Sun", *b"Mon", *b"Tue", *b"Wed",
+];
+const MONTHS: [[u8; 3]; 12] = [
+    *b"Mar", *b"Apr", *b"May", *b"Jun", *b"Jul", *b"Aug", *b"Sep", *b"Oct", *b"Nov", *b"Dec",
+    *b"Jan", *b"Feb",
+];
+
 impl Stamp {
     pub const LEN: usize = 29;
 
     /// Formats a Unix timestamp when its civil year fits IMF-fixdate.
     pub const fn from_unix(unix: time::Unix<time::Seconds>) -> Option<Self> {
         let seconds = unix.ticks();
-        sealed::stamp(seconds / 86_400, seconds)
+        let day = seconds / 86_400;
+        let shifted = (day + 719_468) * 4 + 3;
+        let century = shifted / 146_097;
+        let within = (shifted % 146_097) as u32 | 3;
+        let ordinal = (within % 1_461) / 4;
+        let march = 5 * ordinal + 2;
+        let month = march / 153;
+        let date = (march % 153) / 5 + 1;
+        let year = century * 100 + (within / 1_461 + (month >= 10) as u32) as u64;
+        if year >= 10_000 {
+            return None;
+        }
+        let daytime = (seconds % 86_400) as usize;
+        let [w1, w2, w3] = DAYS[(day % 7) as usize];
+        let [d1, d2] = numbers::PAIRS[date as usize];
+        let [m1, m2, m3] = MONTHS[month as usize];
+        let [y1, y2] = numbers::PAIRS[(year / 100) as usize];
+        let [y3, y4] = numbers::PAIRS[(year % 100) as usize];
+        let [h1, h2] = numbers::PAIRS[daytime / 3_600];
+        let [n1, n2] = numbers::PAIRS[daytime % 3_600 / 60];
+        let [s1, s2] = numbers::PAIRS[daytime % 60];
+        Some(Stamp([
+            w1, w2, w3, b',', b' ', d1, d2, b' ', m1, m2, m3, b' ', y1, y2, y3, y4, b' ', h1, h2,
+            b':', n1, n2, b':', s1, s2, b' ', b'G', b'M', b'T',
+        ]))
     }
 }
 

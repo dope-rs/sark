@@ -1,9 +1,13 @@
-use core::{marker, mem, ops};
+use core::{mem, ops};
 use std::collections;
 
 use o3::{
     base::num::bounded,
-    buffer::{pool, pool::owners, storage, write::consume},
+    buffer::{
+        pool::{self, owners, packed},
+        storage,
+        write::consume,
+    },
 };
 
 use crate::{
@@ -17,6 +21,8 @@ use crate::{
     payload::compress::dynamic::ENTRY_OVERHEAD,
     request::query::Entries,
 };
+
+type Frozen = pool::Span<owners::Plain, pool::Owned, pool::Frozen>;
 
 const MAX_SLOT: u32 = u16::MAX as u32 - Tag::USER_BASE as u32;
 
@@ -97,7 +103,7 @@ impl Tag {
 
 #[doc(hidden)]
 pub struct Fields {
-    storage: pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
+    storage: Frozen,
 }
 
 impl Fields {
@@ -123,14 +129,18 @@ impl Fields {
 
 #[doc(hidden)]
 pub struct Bytes {
-    storage: pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
+    storage: Frozen,
 }
 
-impl Bytes {
-    pub fn new(
-        storage: pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>,
-    ) -> Self {
+impl From<Frozen> for Bytes {
+    fn from(storage: Frozen) -> Self {
         Self { storage }
+    }
+}
+
+impl From<Bytes> for Frozen {
+    fn from(bytes: Bytes) -> Self {
+        bytes.storage
     }
 }
 
@@ -219,86 +229,98 @@ impl<'a> Iterator for Iter<'a> {
 }
 
 #[doc(hidden)]
-pub trait Format {
-    const TAGGED: bool;
+pub trait Format: Sized {
+    const PREFIX: &'static [u8];
+
+    fn try_parse(storage: pool::Span) -> Result<Self, Fault>;
+    fn try_reset(storage: pool::Span) -> Result<Self, consume::Error>;
 }
 
-#[doc(hidden)]
-pub enum Raw {}
+impl Format for pool::Field<{ Tag::PREFIX_LEN }> {
+    const PREFIX: &'static [u8] = &[];
 
-#[doc(hidden)]
-pub enum Tagged {}
+    fn try_parse(storage: pool::Span) -> Result<Self, Fault> {
+        let records = Iter {
+            bytes: storage.as_ref(),
+            offset: 0,
+        };
+        for record in records {
+            record?;
+        }
+        Ok(storage.into())
+    }
 
-impl Format for Raw {
-    const TAGGED: bool = false;
+    fn try_reset(mut storage: pool::Span) -> Result<Self, consume::Error> {
+        storage.truncate(0);
+        Ok(storage.into())
+    }
 }
 
-impl Format for Tagged {
-    const TAGGED: bool = true;
+impl<const N: usize> Format for Decoded<pool::Span, N> {
+    const PREFIX: &'static [u8] = &[0; N];
+
+    fn try_parse(storage: pool::Span) -> Result<Self, Fault> {
+        let fault = match packed::Records::try_from(storage) {
+            Ok(records) => return Ok(Self::from_packed(records)),
+            Err(fault) => fault,
+        };
+        let (offset, cause) = match fault {
+            packed::Fault::Start { available: room } => {
+                return Err(Fault::Record {
+                    offset: 0,
+                    required: N,
+                    available: room,
+                });
+            }
+            packed::Fault::Header {
+                offset,
+                available: room,
+            } => (
+                offset,
+                prefix::Error::Prefix {
+                    required: packed::LEN,
+                    available: room,
+                },
+            ),
+            packed::Fault::Flag { offset, value } => (offset, prefix::Error::Indexing { value }),
+            packed::Fault::Payload {
+                offset,
+                required,
+                available: room,
+            } => (
+                offset,
+                prefix::Error::Payload {
+                    required,
+                    available: room,
+                },
+            ),
+        };
+        Err(Fault::Packed { offset, cause })
+    }
+
+    fn try_reset(storage: pool::Span) -> Result<Self, consume::Error> {
+        Ok(Self::from_packed(packed::Records::try_new(storage)?))
+    }
 }
 
 /// Storage whose complete records belong to this exact block and prefix contract.
 #[repr(transparent)]
 pub struct Finished<B: Block> {
-    storage: pool::Span,
-    block: marker::PhantomData<B>,
+    pub(in crate::field::metadata) storage: B::Format,
 }
 
 impl<B: Block> Finished<B> {
     pub fn try_from(storage: pool::Span) -> Result<Self, Fault> {
-        let bytes = storage.as_ref();
-        let Some(rest) = bytes.strip_prefix(B::PREFIX) else {
-            return Err(Fault::Record {
-                offset: 0,
-                required: B::PREFIX.len(),
-                available: bytes.len(),
-            });
-        };
-        if B::TAGGED {
-            for field in (Iter {
-                bytes: rest,
-                offset: B::PREFIX.len(),
-            }) {
-                field?;
-            }
-        } else {
-            let mut tail = rest;
-            let mut offset = B::PREFIX.len();
-            while !tail.is_empty() {
-                let prefix = prefix::Prefix::try_read(tail)
-                    .map_err(|cause| Fault::Packed { offset, cause })?;
-                let (_, next) = prefix
-                    .try_take(tail, prefix.name_len() as usize)
-                    .map_err(|cause| Fault::Packed { offset, cause })?;
-                offset += tail.len() - next.len();
-                tail = next;
-            }
-        }
-        Ok(Self::from_lease(storage))
-    }
-
-    pub(in crate::field::metadata) fn from_lease(storage: pool::Span) -> Self {
-        Self {
-            storage,
-            block: marker::PhantomData,
-        }
-    }
-
-    pub fn into_frozen(self) -> pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen> {
-        self.storage.freeze()
-    }
-
-    /// Taking mutable storage consumes its completion proof.
-    pub fn into_lease(self) -> pool::Span {
-        self.storage
+        Ok(Self {
+            storage: B::Format::try_parse(storage)?,
+        })
     }
 }
 
 /// An empty block initialized with its own prefix; only record producers can edit it.
 #[repr(transparent)]
 pub struct Writer<B: Block> {
-    pub(in crate::field::metadata) lease: pool::Span,
-    block: marker::PhantomData<B>,
+    pub(in crate::field::metadata) lease: B::Format,
 }
 
 impl<B: Block> Writer<B> {
@@ -317,30 +339,28 @@ impl<B: Block> Writer<B> {
             let covered = ENTRY_OVERHEAD - prefix::Prefix::LEN;
             limit
                 .checked_add(prefix.saturating_sub(covered))
-                .ok_or((limit, pool::LayoutError::CapacityTooLarge))?
+                .ok_or((limit, pool::LayoutError::CapTooWide))?
         };
         pool::Layout::new(base.slots() as usize, capacity).map_err(|error| (capacity, error))
     }
 
-    pub fn try_new(mut lease: pool::Span) -> Result<Self, consume::Error> {
-        lease.truncate(0);
-        lease.try_append(B::PREFIX)?.commit();
+    pub fn try_new(lease: pool::Span) -> Result<Self, consume::Error> {
         Ok(Self {
-            lease,
-            block: marker::PhantomData,
+            lease: B::Format::try_reset(lease)?,
         })
     }
 
     pub fn finish(self) -> Finished<B> {
-        Finished::from_lease(self.lease)
+        Finished {
+            storage: self.lease,
+        }
     }
 }
 
 #[doc(hidden)]
 pub trait Block: Sized {
     type Format: Format;
-    const TAGGED: bool = <Self::Format as Format>::TAGGED;
-    const PREFIX: &'static [u8] = &[];
+    const PREFIX: &'static [u8] = Self::Format::PREFIX;
 
     fn from(storage: Finished<Self>) -> Self;
 
@@ -348,23 +368,20 @@ pub trait Block: Sized {
 }
 
 impl Block for Fields {
-    type Format = Tagged;
+    type Format = pool::Field<{ Tag::PREFIX_LEN }>;
 
     fn from(storage: Finished<Self>) -> Self {
         Self {
-            storage: storage.into_frozen(),
+            storage: storage.storage.into_span().freeze(),
         }
     }
 
     fn into_bytes(self) -> Bytes {
-        Bytes::new(self.storage)
+        self.storage.into()
     }
 }
 
-const _: () = assert!(
-    mem::size_of::<Finished<Decoded>>()
-        == mem::size_of::<pool::Span<owners::Plain<pool::Layout>, pool::Owned, pool::Frozen>>()
-);
+const _: () = assert!(mem::size_of::<Finished<Decoded>>() == mem::size_of::<Frozen>());
 
 #[derive(Default)]
 #[doc(hidden)]

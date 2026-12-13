@@ -4,9 +4,9 @@ use std::{convert::Infallible, fmt};
 
 use hold::evidence;
 use o3::buffer::{hold, segments};
-use sark_http::owner::{self, evidence::Cause};
+use sark_http::owner::{self, cause::Acquire, evidence::Cause};
 
-use crate::{body::credit, deadline};
+use crate::{body::credit, deadline, route};
 
 pub mod audit;
 pub mod endpoint;
@@ -46,6 +46,10 @@ pub enum Event<C, S> {
     },
     RequestOwnerScopeClosed(exchange::Id<C, S>),
     InputFinished(exchange::Id<C, S>),
+    InputFailed {
+        exchange: exchange::Id<C, S>,
+        cause: route::Reject,
+    },
     BuildReady(exchange::Id<C, S>),
     TaskAdmitted(exchange::Id<C, S>),
     TaskPollPending(exchange::Id<C, S>),
@@ -122,6 +126,26 @@ pub trait Mode<C: Copy, S: Copy> {
         if let Some(out) = self.observer() {
             out.observe(event);
         }
+    }
+
+    fn staging(&mut self, exchange: exchange::Id<C, S>, charge: hold::Charge)
+    where
+        Self: Sized,
+    {
+        owners::Projection::new(self).apply(owner::Effect::new(
+            exchange,
+            charge,
+            owner::Change::StagingAcquired(Acquire::StreamChunk),
+        ));
+    }
+
+    fn ending(&mut self, exchange: exchange::Id<C, S>, charge: hold::Charge, linked: hold::Charge) {
+        self.observe(Event::ResponseCommitted {
+            exchange,
+            body_bytes: charge.logical,
+            charge,
+            linked,
+        });
     }
 
     /// Observes a borrowed local cause without changing lifecycle decisions.

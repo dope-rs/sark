@@ -6,14 +6,13 @@ use o3::{
     alloc,
     buffer::{
         resident::bound::Unbounded,
-        write::{self, SpareExt as _, consume, spans},
+        write::{self, consume},
     },
     mem::Rejected,
 };
 use ryu;
 use sark_http::{
-    field::{self, Value, storage::Lower},
-    h1::codec::numbers::Decimal,
+    field::{self, Lower, Value},
     literal,
     payload::Kind,
     payload::response::{
@@ -23,11 +22,17 @@ use sark_http::{
     },
 };
 
-use crate::{Backing, Plain, Raw, Text, TextValue, bytes::sealed::escape::Escape};
+use crate::{
+    Backing, Plain, Raw, Text,
+    bytes::sealed::{self, escape::Escape},
+};
 
 pub trait Write: write::Init {
-    fn put_str<T: TextValue + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        SplitText::new(value.as_bytes()).write(self)
+    fn put_str<T: sealed::Text + AsRef<[u8]> + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        SplitText::new(value.as_ref()).write(self)
     }
 
     fn put_plain<T: Backing>(&mut self, value: &Plain<T>) -> Result<(), Self::Error> {
@@ -35,7 +40,7 @@ pub trait Write: write::Init {
     }
 
     fn put_u64(&mut self, value: u64) -> Result<(), Self::Error> {
-        self.try_init(Decimal::tabled(value).digits())
+        self.try_init(&write::Digits::tabled(value))
     }
 
     fn put_i64(&mut self, value: i64) -> Result<(), Self::Error> {
@@ -154,7 +159,7 @@ pub enum EncodeError {
     Size(Overflow),
     Allocate(alloc::Error),
     Capacity(consume::Error),
-    Length(spans::Gap),
+    Length(consume::Error<u32>),
 }
 
 #[doc(hidden)]
@@ -182,7 +187,7 @@ impl<T: Members + ?Sized> Members for &T {
 
 impl Size for u64 {
     fn json_size(&self) -> usize {
-        Decimal::tabled(*self).width()
+        write::Digits::tabled(*self).width().get()
     }
 }
 
@@ -263,7 +268,7 @@ pub trait TryEncode: Sized {
 
     fn try_write<W: write::Init>(&self, writer: &mut W) -> Result<(), W::Error>;
 
-    fn prepare(self) -> Result<impl encoded::raw::Prepared, Rejected<Self, Overflow>>
+    fn prepare(self) -> Result<impl encoded::Prepared, Rejected<Self, Overflow>>
     where
         Self: TrySize,
     {
@@ -280,11 +285,10 @@ pub trait TryEncode: Sized {
     {
         let expected = self.try_size().map_err(EncodeError::Size)?;
         consume::Error::check(expected, u32::MAX as usize).map_err(EncodeError::Capacity)?;
-        let mut staged =
-            write::Staged::try_grow(out, expected as u32).map_err(EncodeError::Allocate)?;
-        let mut spare = staged.spare();
-        self.try_write(&mut spare).map_err(EncodeError::Capacity)?;
-        spare.try_complete().map_err(EncodeError::Length)?;
+        let expected = expected as u32;
+        let mut staged = write::Staged::try_grow(out, expected).map_err(EncodeError::Allocate)?;
+        self.try_write(&mut staged).map_err(EncodeError::Capacity)?;
+        consume::Error::check(expected, staged.len() as u32).map_err(EncodeError::Length)?;
         staged.commit();
         Ok(())
     }
@@ -345,8 +349,8 @@ impl TryEncode for u64 {
         writer.put_u64(*self)
     }
 
-    fn prepare(self) -> Result<impl encoded::raw::Prepared, Rejected<Self, Overflow>> {
-        Ok(Decimal::new(self).prepared())
+    fn prepare(self) -> Result<impl encoded::Prepared, Rejected<Self, Overflow>> {
+        Ok(write::Digits::new(self))
     }
 }
 
@@ -357,23 +361,23 @@ impl TryEncode for usize {
         (*self as u64).try_write(writer)
     }
 
-    fn prepare(self) -> Result<impl encoded::raw::Prepared, Rejected<Self, Overflow>> {
-        Ok(Decimal::new(self as u64).prepared())
+    fn prepare(self) -> Result<impl encoded::Prepared, Rejected<Self, Overflow>> {
+        Ok(write::Digits::new(self as u64))
     }
 }
 
 pub struct Body<T, const STATIC_MAX: bool = true>(T);
 
-pub struct Response<T, L = ()> {
+pub struct Response<T> {
     body: T,
-    limit: L,
+    limit: usize,
 }
 
-impl<T, L> status::Constant for Response<T, L> {
+impl<T> status::Constant for Response<T> {
     const CODE: Code = Code::OK;
 }
 
-impl<T, L> Fields for Response<T, L> {
+impl<T> Fields for Response<T> {
     const FIELDS: Group<'static> = {
         const ENTRIES: [field::Entry<'_, Application>; 1] = [field::Entry::new(
             literal!(Lower::try_header(b"content-type")),
@@ -394,21 +398,14 @@ impl<T> Body<T> {
     }
 }
 
-impl<T: TryEncode> Response<T, usize> {
+impl<T: TryEncode> Response<T> {
     pub const fn new(body: T, limit: usize) -> Self {
         Self { body, limit }
     }
 }
 
-impl<T: write::raw::Bounded> Response<T> {
-    pub const fn bounded(body: T) -> Self {
-        Self { body, limit: () }
-    }
-}
-
-impl<'req, 'd, Ranges: Copy + 'd, D, T, L> dispatch::Emit<'req, 'd, D, Ranges> for Response<T, L>
-where
-    Self: bounded::Body,
+impl<'req, 'd, Ranges: Copy + 'd, D, T: TryEncode> dispatch::Emit<'req, 'd, D, Ranges>
+    for Response<T>
 {
     type Kind = dispatch::Sync;
     type Stream = dispatch::Never;
@@ -425,7 +422,7 @@ where
 }
 
 impl<T: TryEncode + TrySize> exact::TryBody for Body<T> {
-    fn try_prepare(self) -> Result<impl encoded::raw::Prepared, Rejected<Self, Overflow>> {
+    fn try_prepare(self) -> Result<impl encoded::Prepared, Rejected<Self, Overflow>> {
         self.0.prepare().map_err(|rejected| {
             let (value, cause) = rejected.into_parts();
             Rejected::new(Body(value), cause)
@@ -444,14 +441,8 @@ impl<T: TryEncode, const STATIC_MAX: bool> Encode for Body<T, STATIC_MAX> {
     }
 }
 
-impl<T: write::raw::Bounded> bounded::Body for Response<T> {
-    fn prepare(self) -> impl encoded::raw::Prepared {
-        encoded::raw::Bounded(self.body)
-    }
-}
-
-impl<T: TryEncode> bounded::Body for Response<T, usize> {
-    fn prepare(self) -> impl encoded::raw::Prepared {
+impl<T: TryEncode> bounded::Body for Response<T> {
+    fn prepare(self) -> impl encoded::Prepared {
         (self.limit, Body::<_, false>(self.body))
     }
 }

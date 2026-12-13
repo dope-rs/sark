@@ -1,7 +1,7 @@
-use core::{convert::Infallible, num::NonZero};
+use core::convert::Infallible;
 
 use o3::{
-    buffer::{self, bytes::window::Snapshot, storage, write},
+    buffer::{self, write},
     mem::Rejected,
 };
 use scan::Progress;
@@ -31,49 +31,29 @@ impl<S> State<S> {
 
 impl<'a> State<&'a [u8]> {
     pub fn field<E>(&mut self) -> Result<Option<field::Entry<'a>>, ParseError<E>> {
-        self.inner.read(self.source)
-    }
-
-    /// Continues with fields in the exact input that admitted this request line.
-    pub fn try_request(
-        request: Request<&'a [u8]>,
-        limit: Limit,
-    ) -> Result<Self, ParseError<Infallible>> {
-        let start = Start::try_new(request, limit)?;
-        Ok(Self {
-            source: request.into_source(),
-            inner: state::State::fields(start, limit),
-        })
-    }
-}
-
-impl<const MAX: usize> State<Snapshot<MAX>> {
-    /// Continues with fields using the line proof retained by this exact input.
-    pub fn try_line(
-        source: Request<Snapshot<MAX>>,
-        limit: Limit,
-    ) -> Result<Self, Rejected<Request<Snapshot<MAX>>, ParseError<Infallible>>> {
-        let start = match Start::try_new(source.request(), limit) {
-            Ok(start) => start,
-            Err(error) => return Err(Rejected::new(source, error)),
-        };
-        Ok(Self {
-            source: source.into_source(),
-            inner: state::State::fields(start, limit),
-        })
+        let mut source = self.source;
+        self.inner.read(&mut source)
     }
 }
 
 impl<S: buffer::raw::Source> State<S> {
-    /// Copies this exact prefix into a newly allocated append-only snapshot.
-    pub fn try_snapshot<const MAX: usize>(
-        &self,
-        capacity: NonZero<usize>,
-    ) -> Result<State<Snapshot<MAX>>, storage::AllocError> {
-        let source = Snapshot::try_copy(self.source.as_ref(), capacity)?;
-        Ok(State {
-            source,
-            inner: self.inner.clone(),
+    /// Continues with fields using the line proof retained by this exact input.
+    pub fn try_line(
+        source: Request<S>,
+        limit: Limit,
+    ) -> Result<Self, Rejected<Request<S>, ParseError<Infallible>>> {
+        let end = source.end();
+        if end > limit.bytes() {
+            let error = ParseError::too_large(end, limit.bytes());
+            return Err(Rejected::new(source, error));
+        }
+        let start = match Start::from(source.request()) {
+            Ok(start) => start,
+            Err(error) => return Err(Rejected::new(source, ParseError::Boundary(error))),
+        };
+        Ok(Self {
+            source: source.into_source(),
+            inner: state::State::fields(start, limit),
         })
     }
 
@@ -90,7 +70,7 @@ impl<S: buffer::raw::Source> State<S> {
     }
 
     pub fn read<E>(&mut self) -> Result<Option<field::Entry<'_>>, ParseError<E>> {
-        self.inner.read(self.source.as_ref())
+        self.inner.read(&mut self.source.as_ref())
     }
 
     pub fn finish(self) -> Progress<S> {

@@ -2,10 +2,7 @@ use std::{mem, num::NonZero, task::Poll};
 
 use o3::buffer::segments;
 
-use crate::segment::{
-    Entry, input, is_overlap,
-    state::{Pin, Value},
-};
+use crate::segment::{Entry, Row, input, is_overlap, state::Pin};
 mod plan;
 mod prepared;
 mod scan;
@@ -61,7 +58,7 @@ impl Stream {
     fn reap(
         &mut self,
         input: &mut input::Input<'_>,
-        fields: &[Entry],
+        fields: &[Row],
         retained: usize,
         end: input::Position,
         pin: Pin,
@@ -91,7 +88,7 @@ impl Stream {
                 let original = fields[entry.retained]
                     .value
                     .as_ref()
-                    .and_then(Value::original);
+                    .and_then(Entry::original);
                 match original {
                     Some(original) if original.end > range.start => {
                         if original.start < range.end {

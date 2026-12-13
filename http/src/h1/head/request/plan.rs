@@ -1,4 +1,4 @@
-use std::{borrow::Borrow, convert::Infallible, num::NonZero};
+use std::num::NonZero;
 
 use line::error;
 use o3::buffer;
@@ -9,8 +9,8 @@ use crate::{
         field::Connection,
         framing,
         head::{
-            Boundary, Limit, ParseError, Semantic, line,
-            request::{Fields, route},
+            Boundary, ParseError, Semantic, line,
+            request::{Fields, sealed::route},
             state,
             tail::Tail,
         },
@@ -33,28 +33,18 @@ pub struct Plan {
 
 #[derive(Clone, Copy)]
 pub(in crate::h1::head) struct Start {
-    line: line::Parts,
+    line: line::Summary,
     transition: Method,
     fields: u32,
 }
 
 impl Start {
-    pub(super) fn try_new<S: buffer::raw::Source, P: Borrow<line::Parts>>(
-        line: line::Request<S, P>,
-        limit: Limit,
-    ) -> Result<Self, ParseError<Infallible>> {
-        if line.end() > limit.bytes() {
-            return Err(ParseError::too_large(line.end(), limit.bytes()));
-        }
-        Self::from(line).map_err(ParseError::Boundary)
-    }
-
-    pub(super) fn from<S: buffer::raw::Source, P: Borrow<line::Parts>>(
+    pub(super) fn from<S: buffer::raw::Source, P: line::Data>(
         line: line::Request<S, P>,
     ) -> Result<Self, Boundary> {
         let fields = Boundary::fields(line.end())?;
         Ok(Self {
-            line: *line,
+            line: (&line).into(),
             transition: Method::from_bytes(line.method()),
             fields,
         })

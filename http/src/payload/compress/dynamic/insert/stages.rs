@@ -1,9 +1,12 @@
 use core::{marker::PhantomData, ops};
 
+use o3::depot::map::ledger;
+
 use crate::{
     field::metadata::block,
     payload::compress::dynamic::{
-        insert::{self, Draft, Name, Value, write},
+        insert::{self, Draft, Name, Value, Writer, write},
+        mode::Staged,
         table,
     },
 };
@@ -11,7 +14,15 @@ use crate::{
 /// Dynamic table ready for an insertion.
 pub struct Ready(table::Table);
 
-type Writing<'a, P, S> = (&'a mut P, Draft<&'a mut table::Table, S, false>);
+type Writing<'a, P, S> = (&'a mut P, Window<'a, S>);
+
+pub struct Window<'a, S>(ledger::Window<'a, Staged>, PhantomData<fn() -> S>);
+
+impl<'a, S: write::Phase> Window<'a, S> {
+    pub fn writer(self) -> Writer<'a, S> {
+        Writer::new(self.0.writer())
+    }
+}
 
 /// Result of starting an owned insertion.
 pub enum Begin {
@@ -24,10 +35,12 @@ impl Ready {
         Self(table)
     }
 
-    pub fn begin(mut self) -> Begin {
-        match self.0.try_begin() {
-            Ok(_) => Begin::Name(Name::new(self.0)),
-            Err(_) => Begin::Omitted(self),
+    pub fn begin(self) -> Begin {
+        match ledger::Active::try_begin(self.0.storage) {
+            Ok(active) => Begin::Name(Name::new(active)),
+            Err(rejected) => Begin::Omitted(Self(table::Table {
+                storage: rejected.into_parts().0,
+            })),
         }
     }
 }
@@ -47,132 +60,125 @@ impl ops::DerefMut for Ready {
 }
 
 /// One table owner whose protocol state retains its current insertion proof.
-pub struct Owner<R, N, V> {
-    table: table::Table,
-    phase: View<R, N, V>,
-}
+pub struct Owner<R, N, V>(ledger::Session<Staged, R, Phase<N, V>>);
 
-pub enum View<R, N, V> {
-    Ready(R),
+#[derive(Clone, Copy)]
+enum Phase<N, V> {
     Name(N),
     Value(V),
 }
 
+pub enum View<'a, N, V> {
+    Ready,
+    Name(Writing<'a, N, block::Scan>),
+    Value(Writing<'a, V, block::Value>),
+}
+
 pub enum Borrowed<'a, R, N, V> {
-    Ready(R, Loan<'a, Ready, R, N, V>),
+    Ready(R, Idle<'a, R, N, V>),
     Name(N, Loan<'a, block::Scan, R, N, V>),
     Value(V, Loan<'a, block::Value, R, N, V>),
 }
 
 /// Exclusive projection of a stage and the same owner's protocol-state slot.
-pub struct Loan<'a, S, R, N, V> {
-    owner: &'a mut Owner<R, N, V>,
-    stage: PhantomData<fn() -> S>,
-}
+pub struct Loan<'a, S, R, N, V>(Draft<ledger::Open<'a, Staged, R, Phase<N, V>>, S>);
+
+pub struct Idle<'a, R, N, V>(ledger::Idle<'a, Staged, R, Phase<N, V>>);
 
 impl<R, N, V> Owner<R, N, V> {
     pub fn new(table: table::Table, phase: R) -> Self {
-        Self {
-            table,
-            phase: View::Ready(phase),
-        }
+        Self(ledger::Session::new(table.storage, phase))
     }
 
-    pub fn table(&self) -> &table::Table {
-        &self.table
+    pub fn table(&self) -> table::View<'_> {
+        table::View::new(self.0.table())
     }
 
     pub fn reset(&mut self, phase: R) {
-        self.phase = View::Ready(phase);
+        self.0.reset(phase);
     }
 
-    pub fn writing(
-        &mut self,
-    ) -> View<(), Writing<'_, N, block::Scan>, Writing<'_, V, block::Value>> {
-        match &mut self.phase {
-            View::Ready(_) => View::Ready(()),
-            View::Name(value) => View::Name((value, Draft::new(&mut self.table))),
-            View::Value(value) => View::Value((value, Draft::new(&mut self.table))),
+    pub fn writing(&mut self) -> View<'_, N, V> {
+        match self.0.writing() {
+            None => View::Ready,
+            Some((Phase::Name(value), window)) => View::Name((value, Window(window, PhantomData))),
+            Some((Phase::Value(value), window)) => {
+                View::Value((value, Window(window, PhantomData)))
+            }
         }
     }
 }
 
 impl<R: Copy, N: Copy, V: Copy> Owner<R, N, V> {
     pub fn view(&mut self) -> Borrowed<'_, R, N, V> {
-        match self.phase {
-            View::Ready(value) => Borrowed::Ready(value, Loan::new(self)),
-            View::Name(value) => Borrowed::Name(value, Loan::new(self)),
-            View::Value(value) => Borrowed::Value(value, Loan::new(self)),
+        match self.0.view() {
+            Err((value, idle)) => Borrowed::Ready(value, Idle(idle)),
+            Ok((Phase::Name(value), active)) => Borrowed::Name(value, Loan(Draft::new(active))),
+            Ok((Phase::Value(value), active)) => Borrowed::Value(value, Loan(Draft::new(active))),
         }
     }
 }
 
-impl<'a, S, R, N, V> Loan<'a, S, R, N, V> {
-    fn new(owner: &'a mut Owner<R, N, V>) -> Self {
-        Self {
-            owner,
-            stage: PhantomData,
-        }
+impl<'a, R, N, V> Idle<'a, R, N, V> {
+    pub fn table(&self) -> table::View<'_> {
+        table::View::new(self.0.table())
     }
 
-    pub fn table(&self) -> &table::Table {
-        &self.owner.table
-    }
-}
-
-impl<'a, R, N, V> Loan<'a, Ready, R, N, V> {
-    pub fn table_mut(&mut self) -> &mut table::Table {
-        &mut self.owner.table
+    pub fn edit(&mut self) -> table::Edit<'_, Staged> {
+        table::Edit::new(self.0.table_mut())
     }
 
     pub fn pending(self, phase: R) {
-        self.owner.phase = View::Ready(phase);
+        self.0.pending(phase);
     }
 
-    pub fn begin(self) -> Result<Loan<'a, block::Scan, R, N, V>, insert::Capacity> {
-        self.owner.table.try_begin()?;
-        Ok(Loan::new(self.owner))
+    pub fn begin(self) -> Result<Loan<'a, block::Scan, R, N, V>, ledger::Capacity> {
+        Ok(Loan(Draft::begin(self.0.try_begin()?)))
     }
 }
 
 impl<R, N, V> Loan<'_, block::Scan, R, N, V> {
+    pub fn table(&self) -> table::View<'_> {
+        table::View::new(self.0.active.table())
+    }
+
     pub fn pending(self, phase: N) {
-        self.owner.phase = View::Name(phase);
+        self.0.active.resume(Phase::Name(phase));
     }
 
-    pub fn copy(self, index: usize, phase: V) -> Result<(), insert::Error> {
-        self.owner.table.name().copy_name(index)?;
-        self.owner.phase = View::Value(phase);
+    pub fn copy(mut self, index: usize, phase: V) -> Result<(), insert::Error> {
+        self.0.copy_name(index)?;
+        self.0.active.resume(Phase::Value(phase));
         Ok(())
     }
 
-    pub fn set_name(self, name: block::Named<'_>, phase: V) -> Result<(), insert::Error> {
-        self.owner.table.name().replace_name(name)?;
-        self.owner.phase = View::Value(phase);
+    pub fn set_name(mut self, name: block::Named<'_>, phase: V) -> Result<(), insert::Error> {
+        self.0.replace_name(name)?;
+        self.0.active.resume(Phase::Value(phase));
         Ok(())
     }
 
-    pub fn finish(self, phase: V) -> Result<(), insert::Error> {
-        self.owner.table.storage.state_mut().insert.finish()?;
-        self.owner.phase = View::Value(phase);
+    pub fn finish(mut self, phase: V) -> Result<(), insert::Error> {
+        self.0.finish_name()?;
+        self.0.active.resume(Phase::Value(phase));
         Ok(())
     }
 }
 
 impl<R, N, V> Loan<'_, block::Value, R, N, V> {
     pub fn pending(self, phase: V) {
-        self.owner.phase = View::Value(phase);
+        self.0.active.resume(Phase::Value(phase));
     }
 
     pub fn commit(self, phase: R) {
-        self.owner.table.value().commit();
-        self.owner.phase = View::Ready(phase);
+        let flags = self.0.flags();
+        self.0.active.publish(flags, phase);
     }
 }
 
 impl<S: write::Phase, R, N, V> Loan<'_, S, R, N, V> {
     pub fn writer(&mut self) -> insert::Writer<'_, S> {
-        insert::Writer::new(&mut self.owner.table)
+        self.0.writer()
     }
 }
 

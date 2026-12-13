@@ -41,6 +41,15 @@ fn requires_nonempty_port() {
                     fields.reverse();
                 }
             }
+            if expected == Validation::Malformed {
+                let (plan, check) = Gate::new(Kind::Initial, Connect::Disabled, version).fields(&[
+                    (Name::Authority, value),
+                    (Name::Method, METHOD),
+                    (Name::Host, HOST),
+                ]);
+                assert_eq!(check, Validation::Malformed);
+                assert!(plan.is_none());
+            }
         }
     }
 }
@@ -64,24 +73,6 @@ fn preserves_other_forms() {
                 assert_eq!(plan.map(Plan::form), Some(Form::ExtendedConnect));
                 fields.reverse();
             }
-        }
-    }
-}
-
-#[test]
-fn host_port_does_not_admit() {
-    for version in [Version::Two, Version::Three] {
-        for &(value, expected) in AUTHORITIES {
-            if expected == Validation::Valid {
-                continue;
-            }
-            let (plan, check) = Gate::new(Kind::Initial, Connect::Disabled, version).fields(&[
-                (Name::Authority, value),
-                (Name::Method, METHOD),
-                (Name::Host, HOST),
-            ]);
-            assert_eq!(check, Validation::Malformed);
-            assert!(plan.is_none());
         }
     }
 }

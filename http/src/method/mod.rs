@@ -1,10 +1,9 @@
 mod known;
-mod sealed;
 
 pub use known::Known;
 use o3::{
-    alloc::{self, BoxSliceExt as _},
-    buffer::storage::inline,
+    alloc,
+    buffer::storage::{Str, inline},
 };
 
 use crate::field;
@@ -18,8 +17,8 @@ enum Kind {
     Known(Known),
     Trace,
     Query,
-    Inline(inline::Bytes<15>),
-    Owned(Box<[u8]>),
+    Inline(Str<inline::Bytes<15>>),
+    Owned(Box<str>),
 }
 
 impl Method {
@@ -44,15 +43,29 @@ impl Method {
         if bytes == b"QUERY" {
             return Ok(Self::QUERY);
         }
-        field::Name::try_bytes(bytes).map_err(Error::Syntax)?;
-        Ok(Self(match inline::Bytes::from_slice(bytes) {
-            Ok(short) => Kind::Inline(short),
-            Err(_) => Kind::Owned(Box::try_copy(bytes).map_err(Error::Allocation)?),
+        let token = field::Name::try_bytes(bytes)
+            .map_err(Error::Syntax)?
+            .into_inner();
+        Ok(Self(if token.len() <= 15 {
+            Kind::Inline(Str::prefix(token))
+        } else {
+            Kind::Owned(
+                alloc::Global
+                    .try_string(token)
+                    .map_err(Error::Allocation)?
+                    .into_boxed_str(),
+            )
         }))
     }
 
     pub fn as_str(&self) -> &str {
-        sealed::text(&self.0)
+        match &self.0 {
+            Kind::Known(known) => known.as_str(),
+            Kind::Trace => "TRACE",
+            Kind::Query => "QUERY",
+            Kind::Inline(short) => short.as_str(),
+            Kind::Owned(long) => long,
+        }
     }
 
     pub fn as_bytes(&self) -> &[u8] {

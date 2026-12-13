@@ -1,7 +1,14 @@
-use o3::buffer::write::Sink;
+use core::convert::Infallible;
 
-use crate::field::metadata::hpack::huffman::{
-    BYTE_DECODE_MASK, BYTE_ERROR, BYTE_MAYBE_EOS, BYTE_TABLE,
+use o3::{
+    alloc,
+    base::num::bounded,
+    buffer::write::{self, Sink},
+};
+
+use crate::field::metadata::{
+    block,
+    hpack::huffman::{BYTE_DECODE_MASK, BYTE_ERROR, BYTE_MAYBE_EOS, BYTE_TABLE},
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -60,6 +67,55 @@ impl Decoder {
             state: 0,
             tail: Tail::Valid,
         }
+    }
+
+    fn step(&mut self, byte: u8) -> Result<([u8; 2], bounded::Usize<2>, u8), Error> {
+        let [first, second, flags, next] =
+            BYTE_TABLE[self.state as usize][byte as usize].to_le_bytes();
+        let count = bounded::Usize::ZERO
+            .try_add(usize::from(flags & (BYTE_DECODE_MASK | BYTE_ERROR)))
+            .map_err(|_limit| Error)?;
+        self.state = next;
+        self.tail = Tail::from_flags(flags);
+        Ok(([first, second], count, flags >> 4))
+    }
+
+    pub fn try_stage<'a>(
+        input: &[u8],
+        out: &'a mut Vec<u8>,
+    ) -> Result<write::Staged<'a, usize>, DecodeError<alloc::Error>> {
+        let mut blocks = write::Blocks::<2>::try_new(input, out).map_err(DecodeError::Sink)?;
+        let mut decoder = Self::new();
+        while let Some((byte, block)) = blocks.take() {
+            let (bytes, count, _) = decoder.step(byte).map_err(DecodeError::InvalidEncoding)?;
+            block.write(bytes, count);
+        }
+        decoder.finish().map_err(DecodeError::InvalidEncoding)?;
+        Ok(blocks.into_staged())
+    }
+
+    pub fn check(input: &[u8]) -> Result<Output<block::Value>, Failure<block::Value, Infallible>> {
+        let mut decoder = Self::new();
+        let mut sink = block::Value::new();
+        let mut decoded = 0;
+        for (consumed, &byte) in input.iter().enumerate() {
+            let Ok((_, count, flags)) = decoder.step(byte) else {
+                return Err(Failure {
+                    sink,
+                    cause: DecodeError::InvalidEncoding(Error),
+                    progress: Progress::new(consumed, decoded),
+                });
+            };
+            if count.get() != 0 {
+                sink.apply(flags);
+                decoded += count.get();
+            }
+        }
+        Ok(Output {
+            decoder,
+            sink,
+            decoded,
+        })
     }
 
     pub fn feed_count(mut self, input: &[u8]) -> Result<(Self, usize), Error> {

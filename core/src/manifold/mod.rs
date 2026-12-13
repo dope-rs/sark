@@ -1,35 +1,40 @@
-use core::{convert::Infallible, mem};
+use core::mem;
 
-use o3::buffer::{resident::bound, segments, storage};
+use o3::{
+    buffer::resident::bound,
+    depot::{
+        self,
+        arena::slab::{self, key},
+        map::keyed::exact,
+    },
+};
 use sark_http::{
     payload::response::{
         declared,
         dispatch::{self, route::PolicyOf},
     },
-    payload::{compress, fixed},
     request,
 };
 
-use crate::route;
+use crate::{request::Projection, route};
 
 pub mod client;
 pub mod lane;
-pub mod raw;
 pub mod schedule;
 pub mod server;
 pub mod stream;
 pub mod task;
 
-#[doc(hidden)]
-pub enum Content<'d, S = Infallible> {
-    Owned(storage::NonEmpty<Vec<u8>>),
-    Allocated(storage::NonEmpty<storage::Owned>),
-    Complete(storage::Exact),
-    Retained(segments::raw::Data<'d>),
-    Frozen(compress::Frozen),
-    Fixed(fixed::Body<'d>),
-    Stream(S),
+/// One-word generation-bearing identity for a connection-local slot.
+pub trait Key: depot::raw::Key<Raw = u64> + exact::Index {
+    fn slot(self) -> usize {
+        depot::raw::Address::index(self)
+    }
 }
+
+impl<Tag, const MAX: u32> Key for key::Handle<Tag, MAX> {}
+
+impl<I: Copy + Eq, D: Copy + Eq> Key for slab::raw::Packed<I, D> {}
 
 pub struct EmptyState;
 
@@ -43,6 +48,9 @@ pub trait Route<State>: Sized + PolicyOf {
     type Stream<'d>: dispatch::Extent<Self::Kind>;
     type Bound<'d>: bound::Bound + 'd;
 }
+
+type ProjectionError<'d, 'body, R, B, P> = <R as route::Project<'d, B, P>>::Error<'body>;
+type Served<T, E, W> = Result<T, (E, W)>;
 
 pub trait Invoke<'d, State, B, Ranges: Copy + 'd = ()>:
     Route<State, Request: route::Project<'d, B, Ranges>>
@@ -67,6 +75,40 @@ pub trait Invoke<'d, State, B, Ranges: Copy + 'd = ()>:
     where
         'state: 'req,
         'd: 'req;
+
+    fn try_invoke<'req, 'body: 'req, O>(
+        view: &'req <<Self::Request as route::Schema>::Head as Projection<Self::Request>>::Data<O>,
+        body: B,
+        app: &'req State,
+    ) -> Result<Self::Response<'req>, ProjectionError<'d, 'body, Self::Request, B, Ranges>>
+    where
+        'd: 'body,
+        B: 'body,
+        O: request::Source + 'req,
+    {
+        let request = <Self::Request as route::Project<'d, B, Ranges>>::try_view::<O>(view, body)?;
+        Ok(Self::invoke::<O>(request, app))
+    }
+
+    fn serve<'req, 'body: 'req, O, W>(
+        view: &'req <<Self::Request as route::Schema>::Head as Projection<Self::Request>>::Data<O>,
+        body: B,
+        app: &'req State,
+        writer: W,
+    ) -> Served<W::Done, ProjectionError<'d, 'body, Self::Request, B, Ranges>, W>
+    where
+        'd: 'body,
+        B: 'body,
+        O: request::Source + 'req,
+        W: dispatch::Transaction<'req, 'd, Self::Stream<'d>, Ranges, Self::Kind>,
+    {
+        match Self::try_invoke::<O>(view, body, app) {
+            Ok(reply) => Ok(dispatch::Emit::<'req, 'd, Self, Ranges>::consume(
+                reply, writer,
+            )),
+            Err(error) => Err((error, writer)),
+        }
+    }
 }
 
 impl<D: declared::Spec, State> Route<State> for D {
