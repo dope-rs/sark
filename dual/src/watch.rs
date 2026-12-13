@@ -1,16 +1,15 @@
-use crate::Key;
+use crate::{Key, Pair};
 use dope::{
     core::{
-        driver::{
-            self,
-            result::SubmitCause,
-            schedule::ready::wake::{Address, store::Slot},
-            settings::Resource,
-        },
+        driver::{self, result::SubmitCause, schedule::ready::wake::Address, settings::Resource},
         executor::{self, root},
         io::datagram::ReceiveError,
     },
-    manifold::network::{datagram::RejectCause, listener::AcceptError},
+    manifold::network::{
+        self, Wait,
+        datagram::RejectCause,
+        listener::{AcceptError, Watch},
+    },
 };
 use dope_quic::{
     errors::{Receive, detail},
@@ -55,38 +54,63 @@ impl From<AcceptError> for Stop {
     }
 }
 
-pub struct Signal<'d> {
-    failure: Cell<Option<RejectCause>>,
-    waiter: Slot<'d>,
+impl From<RejectCause> for Stop {
+    fn from(cause: RejectCause) -> Self {
+        Self::Quic(cause)
+    }
 }
 
-impl Default for Signal<'_> {
-    fn default() -> Self {
-        Self {
-            failure: Cell::new(None),
-            waiter: Slot::empty(),
+type Udp<'d> = network::Signal<'d, RejectCause>;
+type Waits<'a, 'd> = Pair<Wait<'a, 'd, AcceptError>, Wait<'a, 'd, RejectCause>>;
+
+#[derive(Default)]
+pub struct Signal<'d>(Udp<'d>);
+
+pub struct Target<'a, 'd>(&'a Udp<'d>);
+
+impl<'d> Pair<Watch<'d>, Signal<'d>> {
+    pub fn split(&mut self) -> (Pair<&Watch<'d>, Target<'_, 'd>>, Waits<'_, 'd>) {
+        let (tcp, accept) = self.tcp.split();
+        let (udp, packet) = self.udp.0.split();
+        (
+            Pair {
+                tcp,
+                udp: Target(udp),
+            },
+            Pair {
+                tcp: accept,
+                udp: packet,
+            },
+        )
+    }
+
+    pub fn error(&self) -> Option<Stop> {
+        match (self.tcp.error(), self.udp.0.error()) {
+            (Some(tcp), Some(udp)) => Some(Stop::Both(tcp, udp)),
+            (Some(tcp), None) => Some(Stop::Tcp(tcp)),
+            (None, Some(udp)) => Some(Stop::Quic(udp)),
+            (None, None) => None,
         }
     }
 }
 
-impl<'d> Signal<'d> {
-    pub fn split(&mut self) -> (&Self, Wait<'_, 'd>) {
-        (self, Wait(self))
-    }
+impl<'d> root::Root<'d> for Waits<'_, 'd> {
+    type Output = Stop;
 
-    pub fn error(&self) -> Option<RejectCause> {
-        self.failure.get()
-    }
-
-    fn fail(&self, cause: RejectCause) {
-        if self.error().is_none() {
-            self.failure.set(Some(cause));
-            self.waiter.wake_once();
+    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Stop> {
+        let (wait, target, _, _) = context.into_parts();
+        let wait = wait.get_mut();
+        let wake = Address::from(target);
+        match wait.tcp.poll(wake) {
+            Poll::Ready(tcp) => Poll::Ready(Stop::Tcp(tcp)),
+            Poll::Pending => wait.udp.poll(wake).map(Stop::Quic),
         }
     }
+}
 
-    pub fn bind<'a, 'g: 'd, const ID: u8, L: routing::LocalRoute + 'a, A>(
-        &'a self,
+impl<'a, 'd> Target<'a, 'd> {
+    pub fn bind<'g: 'd, const ID: u8, L: routing::LocalRoute + 'a, A>(
+        self,
         plan: Quic<'g, ID, L>,
         driver: &mut driver::Local<'d>,
         (seed, domains): (Key<'d, ID>, &'d mut <Quic<'g, ID, L> as Resource>::Domains),
@@ -105,7 +129,7 @@ impl<'d> Signal<'d> {
         let handler = Handler::new(
             router,
             config,
-            Disabled(On(Log(run::Log(errors), self))),
+            Disabled(On(Log(run::Log(errors), self.0))),
             lifetime,
             deadline,
             hash::Seed::new(driver.driver_ref().random_seed()),
@@ -114,37 +138,7 @@ impl<'d> Signal<'d> {
     }
 }
 
-#[must_use]
-pub struct Wait<'a, 'd>(&'a Signal<'d>);
-
-impl<'d> Wait<'_, 'd> {
-    pub(crate) fn poll(&mut self, wake: Address<'d>) -> Poll<Stop> {
-        match self.0.error() {
-            Some(cause) => Poll::Ready(Stop::Quic(cause)),
-            None => {
-                self.0.waiter.set(wake);
-                Poll::Pending
-            }
-        }
-    }
-}
-
-impl<'d> root::Root<'d> for Wait<'_, 'd> {
-    type Output = Stop;
-
-    fn poll(context: root::Context<'_, 'd, Self>) -> Poll<Stop> {
-        let (wait, target, _, _) = context.into_parts();
-        wait.get_mut().poll(Address::from(target))
-    }
-}
-
-impl Drop for Wait<'_, '_> {
-    fn drop(&mut self) {
-        self.0.waiter.clear();
-    }
-}
-
-struct Log<'a, 'd>(run::Log<'a>, &'a Signal<'d>);
+struct Log<'a, 'd>(run::Log<'a>, &'a Udp<'d>);
 
 impl<C: Debug, S: Debug, P: Debug> Sink<C, S, P> for Log<'_, '_> {
     fn report<A: Debug + ?Sized>(&mut self, event: Event<'_, C, S, P, A>) {
@@ -171,9 +165,9 @@ impl Packet for Log<'_, '_> {
             | failure::Endpoint::Submit(error)
                 if error.cause() != SubmitCause::Full =>
             {
-                self.1.fail(RejectCause::Submit(error));
+                self.1.record(RejectCause::Submit(error));
             }
-            failure::Endpoint::Rejected(error) => self.1.fail(error),
+            failure::Endpoint::Rejected(error) => self.1.record(error),
             _ => self.0.write(format_args!("h3: {event:?}")),
         }
     }

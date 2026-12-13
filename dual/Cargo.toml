@@ -3,6 +3,7 @@ name = "sark-dual"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+description = "Serve HTTP and HTTP/3 on paired TCP and UDP listeners"
 authors.workspace = true
 repository.workspace = true
 license.workspace = true
