@@ -15,7 +15,7 @@ use dope::{
     },
     manifold::file::read,
 };
-use dope_fiber::task::Fiber;
+use dope_fiber::{file::Operation, task::Fiber};
 use o3::{
     alloc::Global,
     buffer::{resident, storage},
@@ -329,7 +329,7 @@ pub(super) fn read<'p, 'd>(
             return Ok(Data::new());
         }
         loop {
-            let (read, result) = read::Operation::new(port, request)
+            let (read, result) = Operation::new(port, request)
                 .await.map_err(|error| Error::Admission(error.into_parts().1))?;
             let amount: transfer::Len = result.map_err(Error::Read)?;
             let next = read.offset().checked_add(amount).map_err(Error::Offset)?;

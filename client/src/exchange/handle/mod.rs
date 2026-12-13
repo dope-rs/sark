@@ -52,21 +52,6 @@ impl<'app, 'd, B: ?Sized, P> Handle<'app, 'd, B, P> {
     {
         self.send_with(Method::GET, path, &[], &[])
     }
-
-    pub fn send<'r, ID: Identity>(
-        &'r self,
-        method: Method,
-        path: &'r str,
-        body: &'r [u8],
-    ) -> impl Fiber<
-        'd,
-        Output = Result<reply::Scoped<'app, 'd>, <Self as Request<'app, 'd, ID>>::Error>,
-    > + 'r
-    where
-        Self: Request<'app, 'd, ID>,
-    {
-        self.send_with(method, path, &[], body)
-    }
 }
 
 impl<'app, 'd, B: ?Sized, P> crate::Host<'app> for Handle<'app, 'd, B, P>

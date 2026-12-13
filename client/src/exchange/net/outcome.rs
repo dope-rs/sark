@@ -21,7 +21,7 @@ impl<E> usage::Footprint for Outcome<'_, E> {
                     response::Event::Informational(head) | response::Event::Head(head) => {
                         head.headers().as_bytes().len()
                     }
-                    response::Event::Data(data) => data.len(),
+                    response::Event::Data(data) => data.as_slice().len(),
                     response::Event::Trailers(fields) => fields.as_bytes().len(),
                 };
                 usage::Usage::new(usage::Bytes::new(bytes), 1)

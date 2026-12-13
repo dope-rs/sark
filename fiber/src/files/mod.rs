@@ -15,8 +15,9 @@ use dope::{
         },
         io::fs,
     },
-    manifold::file::read::{self, Opening},
+    manifold::file::read,
 };
+use dope_fiber::file::Opening;
 use dope_fiber::task::{Fiber, time::clock::Clock};
 use fs::{
     open,

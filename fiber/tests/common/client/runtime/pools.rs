@@ -194,7 +194,7 @@ where
         while let Some(event) = self.app.drive((), &mut *stream).map_err(Exchange::Drive)? {
             match event.map_err(|error| Exchange::Response(error.widen()))? {
                 response::Event::Head(head) => status = Some(head.status().as_u16()),
-                response::Event::Data(data) => body += data.len(),
+                response::Event::Data(data) => body += data.as_slice().len(),
                 response::Event::Informational(_) | response::Event::Trailers(_) => extras += 1,
             }
         }

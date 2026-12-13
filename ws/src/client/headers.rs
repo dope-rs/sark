@@ -47,11 +47,6 @@ pub struct Field<N = String, V = String> {
     value: field::Value<V>,
 }
 
-pub struct Changes<'a, N, V, R> {
-    added: &'a [Field<N, V>],
-    removed: &'a [R],
-}
-
 #[must_use = "a handshake request must be finished or rejected"]
 pub struct Request<'a> {
     config: &'a client::Config,
@@ -113,16 +108,6 @@ impl Field<Cow<'_, str>, Cow<'_, str>> {
     }
 }
 
-impl<'a, N, V, R> Changes<'a, N, V, R> {
-    #[must_use]
-    pub const fn new(added: &'a [Field<N, V>], omit: &'a [R]) -> Self {
-        Self {
-            added,
-            removed: omit,
-        }
-    }
-}
-
 impl<'request> Request<'request> {
     pub(in crate::client) const fn new(
         config: &'request client::Config,
@@ -145,27 +130,20 @@ impl<'request> Request<'request> {
 
     pub fn finish(self) -> Result<Encoded, client::Error> {
         let added = &[] as &[Field<&str, &str>];
-        self.finish_with(added)
+        self.finish_with(added, &[] as &[&str])
     }
 
-    pub fn finish_with<N, V>(self, added: &[Field<N, V>]) -> Result<Encoded, client::Error>
-    where
-        N: storage::Text,
-        V: storage::Text,
-    {
-        self.plan(added, &[] as &[&str]).encode()
-    }
-
-    pub fn finish_edits<N, V, R>(
+    pub fn finish_with<N, V, R>(
         self,
-        edits: Changes<'_, N, V, R>,
+        added: &[Field<N, V>],
+        removed: &[R],
     ) -> Result<Encoded, client::Error>
     where
         N: storage::Text,
         V: storage::Text,
         R: storage::Text,
     {
-        self.plan(edits.added, edits.removed).encode()
+        self.plan(added, removed).encode()
     }
 
     fn plan<'a, N, V, R>(
@@ -182,14 +160,6 @@ impl<'request> Request<'request> {
 }
 
 impl Encoded {
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
     pub(in crate::client) fn into_shared(self) -> Shared {
         self.bytes
     }
@@ -271,10 +241,6 @@ const _: () = {
     assert!(core::mem::size_of::<field::Value<String>>() == core::mem::size_of::<String>());
     assert!(core::mem::size_of::<Field>() == 2 * core::mem::size_of::<String>());
     assert!(core::mem::size_of::<Request<'static>>() == 2 * core::mem::size_of::<usize>());
-    assert!(
-        core::mem::size_of::<Changes<'static, &str, &str, &str>>()
-            == 4 * core::mem::size_of::<usize>()
-    );
     assert!(
         core::mem::size_of::<Plan<'static, 'static, &'static str, &'static str, &'static str>>()
             == 6 * core::mem::size_of::<usize>()

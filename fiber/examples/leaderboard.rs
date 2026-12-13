@@ -1,7 +1,4 @@
-use std::{
-    process::{ExitCode, Termination},
-    str,
-};
+use std::process::{ExitCode, Termination};
 
 use cartel_redis::client::ops::Sorted as _;
 use cartel_redis::protocol::parser::frame::Groups;

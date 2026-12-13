@@ -1,25 +1,33 @@
-use std::{convert::Infallible, task::Poll};
+use std::{assert_matches, convert::Infallible, fmt::Debug, task::Poll};
 
-use dope::manifold::client::attempt::queue::mailbox;
-use dope_fiber::task::{Fiber, context::PollCall};
-use sark_client::{Error, Failure, Safety, exchange::capacity, reply};
+use dope::core::executor::drive;
+use dope_fiber::{
+    session::Drive,
+    task::{Fiber, context::PollCall},
+};
+use sark_client::{Error, Failure, Request, Safety, exchange::capacity};
+use sark_http::method::Method;
 
 pub struct Pending;
 
 impl Pending {
-    pub fn staging(
-        outcome: Result<reply::Scoped<'_, '_>, Failure<Infallible, mailbox::Error<'_>>>,
+    pub fn staging<'app, 'd: 'app, M: Debug>(
+        app: &mut impl Drive<'d>,
+        client: impl Request<'app, 'd, Error = Failure<Infallible, M>>,
         checked: &mut bool,
-    ) -> Self {
-        assert!(
-            matches!(&outcome, Err(error)
-                if matches!(error.cause(), Error::Capacity(capacity::Error::ResponseStaging))
-                    && error.safety() == Safety::PossiblyCommitted),
-            "{:?}",
-            outcome.as_ref().err(),
-        );
-        *checked = true;
-        Self
+    ) {
+        let task = dope_fiber::fiber!('_ => async move {
+            match client.send_with(Method::GET, "/", &[], &[]).await {
+                Err(error) => {
+                    assert_matches!(error.cause(), Error::Capacity(capacity::Error::ResponseStaging));
+                    assert_eq!(error.safety(), Safety::PossiblyCommitted);
+                }
+                Ok(_) => unreachable!("response"),
+            }
+            *checked = true;
+            Pending.await;
+        });
+        assert_matches!(app.drive((), task), Err(drive::Error::Shutdown));
     }
 }
 

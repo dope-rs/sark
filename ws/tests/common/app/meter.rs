@@ -5,7 +5,6 @@ use sark_ws::client::{self, headers};
 
 pub struct Usage {
     pub count: usize,
-    pub len: usize,
     pub opened: bool,
     pub messages: [usize; 4],
     pub close: Option<client::Closed>,
@@ -19,11 +18,10 @@ pub struct Meter<'a> {
 impl client::Handshake for Meter<'_> {
     fn handshake(&mut self, req: headers::Request<'_>) -> Result<headers::Encoded, client::Error> {
         let added = slice::from_ref(&self.auth);
-        let (head, count) = Tracker::count(|| req.finish_with(added));
+        let (head, count) = Tracker::count(|| req.finish_with(added, &[] as &[&str]));
         let head = head?;
         self.proof.set(Some(Usage {
             count,
-            len: head.len(),
             opened: false,
             messages: [0; 4],
             close: None,

@@ -248,6 +248,7 @@ impl<'app, 'd: 'app, B: ?Sized, ID: Identity, P: 'd, N: 'd> Backend<'app, 'd>
         let dial = vacant.start(
             origin.index(),
             attempt::StreamTarget::new(&origin.address(), option::Set::EMPTY),
+            None,
         );
         Ok(Admit::Dial(mem::raw::Storage::filled((dial, encoded), ())))
     }

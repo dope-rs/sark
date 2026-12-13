@@ -145,19 +145,6 @@ impl<D> Error<D> {
             Self::Wire { .. } | Self::Transmit { wire: Some(_), .. } => Kind::Wire,
         }
     }
-
-    pub const fn detail(&self) -> Option<&D> {
-        match self {
-            Self::Wire { detail, .. } => Some(detail),
-            Self::Transmit { wire, .. } => wire.as_ref(),
-            Self::Classified(_)
-            | Self::Park(_)
-            | Self::Retain(_)
-            | Self::Ingress(_)
-            | Self::Egress(_)
-            | Self::Receive { .. } => None,
-        }
-    }
 }
 
 impl Error<Infallible> {

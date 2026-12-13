@@ -8,7 +8,10 @@ use dope::{
     core::io::{fs, transfer},
     manifold::file::read,
 };
-use dope_fiber::task::{self, context};
+use dope_fiber::{
+    file::Operation,
+    task::{self, context},
+};
 use o3::buffer::{resident, storage, storage::Shared};
 use sark_http::{
     field,
@@ -88,7 +91,7 @@ struct Reading<'p, 'd> {
     port: &'p read::Port<'d>,
     budget: resident::Budget<'d>,
     end: fs::Offset,
-    read: Option<read::Operation<'p, 'd, Read<'d>>>,
+    read: Option<Operation<'p, 'd, Read<'d>>>,
 }
 
 impl<'p, 'd: 'p> Mode<'p, 'd> for Method<false> {
@@ -105,7 +108,7 @@ impl<'p, 'd: 'p> Mode<'p, 'd> for Method<false> {
         if end == start {
             return Ok(None);
         }
-        let read = Some(read::Operation::new(
+        let read = Some(Operation::new(
             port,
             Reading::try_read(&budget, file, start)?,
         ));
@@ -206,7 +209,7 @@ impl<'p, 'd> Reading<'p, 'd> {
             expected: end,
             observed: offset,
         })?;
-        self.read = read.map(|request| read::Operation::new(self.port, request));
+        self.read = read.map(|request| Operation::new(self.port, request));
         Ok(chunk)
     }
 }
